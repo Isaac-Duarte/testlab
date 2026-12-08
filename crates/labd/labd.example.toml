@@ -25,8 +25,14 @@ tailscale_socket = "/var/run/tailscale/tailscaled.sock"
 reconcile_interval_secs = 10
 job_workers = 4
 
+# Seconds a graceful stop may take before it fails with "Use Force stop".
+stop_timeout_secs = 180
+
 # Network new machines are attached to.
 network = "default"
+
+# libvirt connection; "" disables the libvirt backend.
+libvirt_uri = "qemu:///system"
 
 # ---- DEV ONLY -------------------------------------------------------------
 # Every request is this user (no Tailscale needed). labd logs a loud warning.

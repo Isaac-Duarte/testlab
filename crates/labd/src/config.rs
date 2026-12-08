@@ -36,6 +36,8 @@ pub struct Config {
     pub network: String,
     /// libvirt connection URI; empty string disables the libvirt backend.
     pub libvirt_uri: String,
+    /// How long a graceful stop may take before it fails with "Use Force stop".
+    pub stop_timeout_secs: u64,
 }
 
 impl Default for Config {
@@ -53,6 +55,7 @@ impl Default for Config {
             job_workers: 4,
             network: "default".into(),
             libvirt_uri: "qemu:///system".into(),
+            stop_timeout_secs: 180,
         }
     }
 }
@@ -133,6 +136,9 @@ impl Config {
         if let Some(v) = get("LABD_NETWORK") {
             self.network = v;
         }
+        if let Some(v) = get("LABD_STOP_TIMEOUT_SECS") {
+            self.stop_timeout_secs = parse("LABD_STOP_TIMEOUT_SECS", &v)?;
+        }
         if let Some(v) = get("LABD_LIBVIRT_URI") {
             self.libvirt_uri = v.trim().to_owned();
         }
@@ -142,6 +148,9 @@ impl Config {
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.job_workers == 0 {
             bail!("job_workers must be at least 1");
+        }
+        if self.stop_timeout_secs == 0 {
+            bail!("stop_timeout_secs must be at least 1");
         }
         if self.reconcile_interval_secs == 0 {
             bail!("reconcile_interval_secs must be at least 1");

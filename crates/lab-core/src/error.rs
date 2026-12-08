@@ -15,8 +15,20 @@ pub enum LabError {
         message: String,
         hint: Option<String>,
     },
-    #[error("you don't have permission to do that")]
-    Forbidden,
+    /// The request clashes with the current state, e.g. another operation is running.
+    #[error("{message}")]
+    Conflict {
+        message: String,
+        hint: Option<String>,
+    },
+    /// We don't know who is asking (e.g. not coming through Tailscale).
+    #[error("we couldn't tell who you are")]
+    Unauthenticated { hint: String },
+    #[error("{message}")]
+    Forbidden {
+        message: String,
+        hint: Option<String>,
+    },
     #[error("{action} is not supported for this machine type")]
     Unsupported { action: String },
     #[error("backend error: {message}")]
@@ -38,6 +50,21 @@ impl LabError {
             hint: hint.map(str::to_owned),
         }
     }
+    pub fn conflict(message: impl Into<String>, hint: Option<&str>) -> Self {
+        Self::Conflict {
+            message: message.into(),
+            hint: hint.map(str::to_owned),
+        }
+    }
+    pub fn unauthenticated(hint: impl Into<String>) -> Self {
+        Self::Unauthenticated { hint: hint.into() }
+    }
+    pub fn forbidden(message: impl Into<String>, hint: Option<&str>) -> Self {
+        Self::Forbidden {
+            message: message.into(),
+            hint: hint.map(str::to_owned),
+        }
+    }
     pub fn backend(message: impl Into<String>, hint: Option<&str>) -> Self {
         Self::Backend {
             message: message.into(),
@@ -55,8 +82,10 @@ impl LabError {
         match self {
             Self::Invalid { hint, .. }
             | Self::Capacity { hint, .. }
+            | Self::Conflict { hint, .. }
             | Self::Backend { hint, .. } => hint.as_deref(),
-            Self::Forbidden => Some("Ask an admin for access."),
+            Self::Forbidden { hint, .. } => hint.as_deref().or(Some("Ask an admin for access.")),
+            Self::Unauthenticated { hint } => Some(hint),
             _ => None,
         }
     }
@@ -67,7 +96,9 @@ impl LabError {
             Self::NotFound { .. } => "not_found",
             Self::Invalid { .. } => "invalid",
             Self::Capacity { .. } => "capacity",
-            Self::Forbidden => "forbidden",
+            Self::Conflict { .. } => "conflict",
+            Self::Unauthenticated { .. } => "unauthenticated",
+            Self::Forbidden { .. } => "forbidden",
             Self::Unsupported { .. } => "unsupported",
             Self::Backend { .. } => "backend",
             Self::Other(_) => "internal",
@@ -76,3 +107,23 @@ impl LabError {
 }
 
 pub type LabResult<T> = Result<T, LabError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_and_hints() {
+        let e = LabError::unauthenticated("Open Testlab through Tailscale");
+        assert_eq!(e.code(), "unauthenticated");
+        assert_eq!(e.hint(), Some("Open Testlab through Tailscale"));
+        let e = LabError::conflict("busy", Some("wait"));
+        assert_eq!(
+            (e.code(), e.to_string().as_str(), e.hint()),
+            ("conflict", "busy", Some("wait"))
+        );
+        let e = LabError::forbidden("Only the owner can do that", None);
+        assert_eq!(e.to_string(), "Only the owner can do that");
+        assert_eq!(e.hint(), Some("Ask an admin for access."));
+    }
+}

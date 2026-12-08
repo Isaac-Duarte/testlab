@@ -2,50 +2,17 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use lab_core::{Provider, ProviderKind};
 
 use crate::config::Config;
 
-/// `HashMap<ProviderKind, Arc<dyn Provider>>` in spirit. lab-core's `ProviderKind` doesn't
-/// derive `Eq + Hash` (proposed), so it's keyed by its stable serde name for now.
-#[derive(Clone, Default)]
-pub struct Registry {
-    map: HashMap<String, (ProviderKind, Arc<dyn Provider>)>,
-}
+pub type Registry = HashMap<ProviderKind, Arc<dyn Provider>>;
 
-fn key(kind: &ProviderKind) -> String {
-    crate::db::enc(kind)
-}
-
-impl Registry {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Add a provider under its own `kind()`. Returns the provider it replaced, if any.
-    pub fn register(&mut self, provider: Arc<dyn Provider>) -> Option<Arc<dyn Provider>> {
-        let kind = provider.kind();
-        self.map
-            .insert(key(&kind), (kind, provider))
-            .map(|(_, p)| p)
-    }
-
-    pub fn get(&self, kind: &ProviderKind) -> Option<&Arc<dyn Provider>> {
-        self.map.get(&key(kind)).map(|(_, p)| p)
-    }
-
-    pub fn contains(&self, kind: &ProviderKind) -> bool {
-        self.map.contains_key(&key(kind))
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&ProviderKind, &Arc<dyn Provider>)> {
-        self.map.values().map(|(k, p)| (k, p))
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
+/// Add a provider under its own `kind()`.
+pub fn register(registry: &mut Registry, provider: Arc<dyn Provider>) {
+    registry.insert(provider.kind(), provider);
 }
 
 /// Build the registry from config. Called once at startup by `main`.
@@ -58,10 +25,12 @@ pub async fn build_registry(config: &Config) -> anyhow::Result<Registry> {
     if !config.libvirt_uri.is_empty() && !config.dev_fake_provider {
         let mut cfg = lab_libvirt::LibvirtConfig::new(config.data_dir.join("machines"));
         cfg.default_network = config.network.clone();
+        // labd's stop job enforces the same limit; both fail with "Use Force stop".
+        cfg.shutdown_timeout = Duration::from_secs(config.stop_timeout_secs);
         match lab_libvirt::LibvirtProvider::connect(&config.libvirt_uri, cfg).await {
             Ok(p) => {
                 tracing::info!(uri = %config.libvirt_uri, "libvirt backend connected");
-                registry.register(Arc::new(p));
+                register(&mut registry, Arc::new(p));
             }
             Err(e) => tracing::error!(
                 uri = %config.libvirt_uri,
@@ -76,7 +45,7 @@ pub async fn build_registry(config: &Config) -> anyhow::Result<Registry> {
         tracing::warn!(
             "!!! dev_fake_provider is ON: machines are simulated in memory, nothing real is created !!!"
         );
-        registry.register(Arc::new(crate::fake::FakeProvider::new()));
+        register(&mut registry, Arc::new(crate::fake::FakeProvider::new()));
     }
 
     if registry.is_empty() {

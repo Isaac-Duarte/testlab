@@ -62,15 +62,24 @@ pub async fn test_app() -> TestApp {
 }
 
 pub async fn test_app_with(images: Arc<dyn ImageCatalog>) -> TestApp {
+    test_app_custom(images, |_| {}).await
+}
+
+/// Like [`test_app_with`], with a hook to adjust the config first.
+pub async fn test_app_custom(
+    images: Arc<dyn ImageCatalog>,
+    tweak: impl FnOnce(&mut Config),
+) -> TestApp {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config = Config {
+    let mut config = Config {
         data_dir: dir.path().to_owned(),
         ..Config::default()
     };
+    tweak(&mut config);
     let db = crate::db::open(&config.db_path()).await.expect("open db");
     let provider = Arc::new(FakeProvider::new());
     let mut providers = Registry::new();
-    providers.register(provider.clone());
+    crate::providers::register(&mut providers, provider.clone());
     let probe = Arc::new(FixedProbe::new(roomy_host()));
     let state = AppState::new(Deps {
         config,

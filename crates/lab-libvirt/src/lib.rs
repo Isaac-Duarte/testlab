@@ -693,7 +693,7 @@ impl Provider for LibvirtProvider {
     }
 
     async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
-        self.blocking(|_, conn| {
+        self.blocking(|inner, conn| {
             let doms = conn
                 .list_all_domains(0)
                 .map_err(|e| from_virt(e, "list machines"))?;
@@ -715,7 +715,6 @@ impl Provider for LibvirtProvider {
                     .filter_map(|d| block_capacity(&dom, &d.target))
                     .sum();
                 out.push(DiscoveredMachine {
-                    backend_ref: name,
                     state,
                     resources: Resources {
                         vcpus: f.vcpus,
@@ -723,6 +722,8 @@ impl Provider for LibvirtProvider {
                         disk_gib: disk_bytes.div_ceil(1 << 30),
                     },
                     os_hint: Some(f.os_hint()),
+                    managed: f.testlab.is_some() || name.starts_with(&inner.cfg.name_prefix),
+                    backend_ref: name,
                 });
             }
             out.sort_by(|a, b| a.backend_ref.cmp(&b.backend_ref));
@@ -942,6 +943,7 @@ impl Provider for LibvirtProvider {
         backend_ref: &str,
         program: &str,
         args: &[String],
+        timeout: Option<Duration>,
     ) -> LabResult<ExecOutput> {
         let (program, args) = (program.to_owned(), args.to_vec());
         self.on_running(backend_ref, move |inner, dom| {
@@ -953,7 +955,7 @@ impl Provider for LibvirtProvider {
                 &t,
                 &program,
                 &args,
-                inner.cfg.exec_timeout,
+                timeout.unwrap_or(inner.cfg.exec_timeout),
                 Duration::from_millis(200),
             )
         })

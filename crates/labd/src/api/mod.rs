@@ -5,9 +5,8 @@ use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
-use lab_core::ApiError;
-use serde::Serialize;
-use utoipa::{OpenApi, ToSchema};
+use lab_core::{ApiError, Health};
+use utoipa::OpenApi;
 
 use crate::error::ApiJson;
 use crate::state::AppState;
@@ -67,9 +66,16 @@ pub mod users;
         lab_core::JobState,
         lab_core::HostCapacity,
         lab_core::GpuInfo,
-        crate::events::Event,
-        crate::db::AuditEntry,
-        Health,
+        lab_core::Event,
+        lab_core::AuditEntry,
+        lab_core::Health,
+        lab_core::CreateMachineRequest,
+        lab_core::CreateMachineResponse,
+        lab_core::StopRequest,
+        lab_core::DeleteMachineRequest,
+        lab_core::UpdateMachineRequest,
+        lab_core::CreateSnapshotRequest,
+        lab_core::UpdateUserRequest,
     )),
     tags(
         (name = "me", description = "The signed-in user"),
@@ -126,12 +132,6 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/health", get(health))
         .route("/openapi.json", get(openapi_json))
         .fallback(not_found)
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct Health {
-    pub status: String,
-    pub version: String,
 }
 
 /// Liveness check (no auth).

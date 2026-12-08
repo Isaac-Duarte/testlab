@@ -246,7 +246,10 @@ impl CurrentUser {
         if self.is_admin() {
             Ok(())
         } else {
-            Err(LabError::Forbidden)
+            Err(LabError::forbidden(
+                "Only admins can do that",
+                Some("Ask an admin for access."),
+            ))
         }
     }
 }
@@ -275,7 +278,15 @@ pub async fn require_user(
     let Some(id) = st.auth.identify(peer, req.headers()).await? else {
         return Err(AppError::unauthenticated());
     };
-    let user = db::upsert_user(&st.db, &id.login, &id.display_name).await?;
+    let (user, created) = db::upsert_user(&st.db, &id.login, &id.display_name).await?;
+    if created && user.role == Role::Admin {
+        // The very first user: adopt existing backend VMs now (they need an admin owner),
+        // so they're already listed on this person's first page load.
+        tracing::info!(login = %user.login, "first user signed in; made admin");
+        if let Err(e) = crate::reconciler::reconcile_once(&st).await {
+            tracing::warn!(error = %e, "initial reconcile failed");
+        }
+    }
     req.extensions_mut().insert(CurrentUser(user));
     Ok(next.run(req).await)
 }

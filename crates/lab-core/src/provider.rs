@@ -23,10 +23,21 @@ pub struct CreateSpec {
     pub gpu: bool,
 }
 
+/// From where a [`ConsoleEndpoint`] is reachable.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsoleScope {
+    /// A host-side listener (VNC/SPICE of the hypervisor), reachable from the host.
+    HostLoopback,
+    /// A service inside the guest (RDP/SSH) on the guest's own network address.
+    GuestNetwork,
+}
+
 /// Where and how to reach a machine's console. labd turns this into a guacd/Selkies session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConsoleEndpoint {
     pub protocol: ConsoleProtocol,
+    pub scope: ConsoleScope,
     pub host: String,
     pub port: u16,
     pub password: Option<String>,
@@ -69,11 +80,13 @@ pub trait Provider: Send + Sync {
     async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>>;
 
     /// Run a command in the guest (guest agent / docker exec / tart exec).
+    /// `timeout`: how long to wait for it to finish (None = the provider's default).
     async fn exec(
         &self,
         backend_ref: &str,
         program: &str,
         args: &[String],
+        timeout: Option<std::time::Duration>,
     ) -> LabResult<ExecOutput>;
     async fn push_file(
         &self,
@@ -96,4 +109,7 @@ pub struct DiscoveredMachine {
     pub state: MachineState,
     pub resources: Resources,
     pub os_hint: Option<OsFamily>,
+    /// Created by Testlab (has the provider's name prefix / Testlab metadata), as opposed
+    /// to a pre-existing machine labd merely adopts.
+    pub managed: bool,
 }

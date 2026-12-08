@@ -1,0 +1,333 @@
+<div class="page">
+<div class="ph">
+<div>
+<nav class="crumb" aria-label="Breadcrumb"><a href="Main.dc.html">Machines</a><span aria-hidden="true">/</span><span>New machine</span></nav>
+<h1 style="margin-top:6px">New machine</h1>
+<p class="lead">{{ lead }}</p>
+</div>
+<sc-if value="{{ notDone }}" hint-placeholder-val="{{ true }}"><a class="btn btn-gh" href="Main.dc.html">Cancel</a></sc-if>
+</div>
+
+<sc-if value="{{ notDone }}" hint-placeholder-val="{{ true }}">
+<ol aria-label="Steps" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+<sc-for list="{{ steps }}" as="s" hint-placeholder-count="4">
+<li aria-current="{{ s.cur }}" style="display:flex;gap:10px;align-items:center;flex:1 1 180px">
+<sc-if value="{{ s.notFirst }}" hint-placeholder-val="{{ false }}"><span aria-hidden="true" style="flex:0 1 36px;height:2px;border-radius:2px;background:{{ s.line }}"></span></sc-if>
+<button type="button" onClick="{{ s.go }}" disabled="{{ s.locked }}" style="display:flex;gap:10px;align-items:center;border:0;background:none;padding:4px;border-radius:8px;font:inherit;color:inherit;text-align:left;cursor:{{ s.cursor }}">
+<span style="width:28px;height:28px;border-radius:9999px;display:grid;place-items:center;flex:none;font-weight:700;font-size:13px;background:{{ s.dotBg }};color:{{ s.dotFg }};border:{{ s.dotBorder }};box-shadow:{{ s.dotRing }}">
+<sc-if value="{{ s.done }}" hint-placeholder-val="{{ false }}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"></path></svg></sc-if>
+<sc-if value="{{ s.notDone }}" hint-placeholder-val="{{ true }}">{{ s.n }}</sc-if>
+</span>
+<span style="display:flex;flex-direction:column;line-height:1.3"><span style="font-weight:600;font-size:14px;color:{{ s.labelColor }}">{{ s.label }}</span><span class="xs muted">{{ s.sub }}</span></span>
+</button>
+</li>
+</sc-for>
+</ol>
+
+<div style="display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start">
+<section class="card" style="flex:999 1 560px;padding:24px;display:flex;flex-direction:column;gap:20px">
+
+<sc-if value="{{ s1 }}" hint-placeholder-val="{{ true }}">
+<div><h2 style="font-size:22px;line-height:28px">Choose an operating system</h2><p class="sm muted" style="margin-top:4px">This is what the machine runs. Pick the one you need to test on; you can make more machines later.</p></div>
+<sc-for list="{{ groups }}" as="g" hint-placeholder-count="3">
+<div style="display:flex;flex-direction:column;gap:10px">
+<h3 class="sm" style="font-family:var(--font-sans);letter-spacing:0;color:var(--muted-foreground)">{{ g.label }}</h3>
+<div role="radiogroup" aria-label="{{ g.label }}" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px">
+<sc-for list="{{ g.items }}" as="t" hint-placeholder-count="2">
+<sc-if value="{{ t.on }}" hint-placeholder-val="{{ true }}">
+<button type="button" class="tile" role="radio" aria-checked="{{ t.checked }}" onClick="{{ t.pick }}">
+<span style="display:flex;justify-content:space-between;align-items:flex-start;width:100%"><span class="os {{ t.kcls }}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ t.d }}"></path></svg></span><span class="radio"><span></span></span></span>
+<span style="display:flex;flex-direction:column;gap:2px"><span style="font-weight:600;font-size:15px">{{ t.name }}</span><span style="font-size:12.5px;color:var(--muted-foreground)">{{ t.desc }}</span></span>
+<span class="xs muted" style="font-weight:500">{{ t.note }}</span>
+</button>
+</sc-if>
+<sc-if value="{{ t.off }}" hint-placeholder-val="{{ false }}">
+<div class="tile off" role="radio" aria-checked="false" aria-disabled="true">
+<span style="display:flex;justify-content:space-between;align-items:flex-start;width:100%;opacity:0.7"><span class="os {{ t.kcls }}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ t.d }}"></path></svg></span><span class="radio"><span></span></span></span>
+<span style="display:flex;flex-direction:column;gap:2px"><span style="font-weight:600;font-size:15px">{{ t.name }}</span><span style="font-size:12.5px;color:var(--muted-foreground)">{{ t.desc }}</span></span>
+<span class="xs" style="font-weight:500;color:{{ t.whyColor }}">{{ t.why }}</span>
+<sc-if value="{{ t.canDl }}" hint-placeholder-val="{{ false }}"><button type="button" class="btn btn-sec btn-sm" onClick="{{ t.dl }}" style="align-self:flex-start"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"></path></svg>{{ t.dlLabel }}</button></sc-if>
+<sc-if value="{{ t.loading }}" hint-placeholder-val="{{ false }}"><span style="display:flex;flex-direction:column;gap:5px"><span class="prog"><span style="width:{{ t.dlPct }}"></span></span><span class="xs muted">{{ t.dlNote }}</span></span></sc-if>
+</div>
+</sc-if>
+</sc-for>
+</div>
+</div>
+</sc-for>
+</sc-if>
+
+<sc-if value="{{ s2 }}" hint-placeholder-val="{{ false }}">
+<div><h2 style="font-size:22px;line-height:28px">Choose a size</h2><p class="sm muted" style="margin-top:4px">Every machine borrows RAM from lab-01, which the whole team shares. The bar on each size shows what it would take.</p></div>
+<div role="radiogroup" aria-label="Machine size" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px">
+<sc-for list="{{ presets }}" as="p" hint-placeholder-count="4">
+<button type="button" class="tile" role="radio" aria-checked="{{ p.checked }}" disabled="{{ p.off }}" onClick="{{ p.pick }}" style="gap:12px;background:{{ p.bg }};cursor:{{ p.cursor }}">
+<span style="display:flex;justify-content:space-between;align-items:center;width:100%;gap:8px"><span style="font-weight:600;font-size:16px">{{ p.name }}</span><span class="xs" style="font-weight:600;padding:2px 8px;border-radius:9999px;background:{{ p.tagBg }};color:{{ p.tagFg }}">{{ p.tag }}</span></span>
+<span class="num" style="font-family:var(--font-display);font-size:26px;font-weight:600;letter-spacing:-0.02em;line-height:1">{{ p.ram }}<span style="font-size:14px;font-family:var(--font-sans);font-weight:500;color:var(--muted-foreground)"> GB RAM</span></span>
+<span class="sm muted">{{ p.spec }}</span>
+<span style="display:flex;flex-direction:column;gap:6px;width:100%"><span class="meter" style="height:8px"><span class="m-used" style="width:56.5%"></span><span class="m-add stripes" style="width:{{ p.addPct }};background-color:{{ p.addColor }}"></span></span><span style="font-size:12.5px;color:{{ p.costColor }}">{{ p.cost }}</span></span>
+</button>
+</sc-for>
+</div>
+<div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12.5px;color:var(--muted-foreground)"><span><span class="key m-used"></span>Already in use on lab-01</span><span><span class="key m-add stripes"></span>This machine would add</span><span><span class="key" style="background:var(--meter-track);box-shadow:inset 0 0 0 1px var(--border)"></span>Free</span></div>
+
+<div style="border-top:1px solid var(--border);padding-top:16px;display:flex;flex-direction:column;gap:16px">
+<button type="button" class="btn btn-gh" aria-expanded="{{ advOpen }}" aria-controls="adv" onClick="{{ toggleAdv }}" style="align-self:flex-start;padding-left:8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="transform:{{ advRot }};transition:transform var(--duration-fast) var(--ease-standard)"><path d="M9 6l6 6-6 6"></path></svg>Advanced options<span class="sm muted" style="font-weight:400">{{ advSummary }}</span></button>
+<sc-if value="{{ adv }}" hint-placeholder-val="{{ false }}">
+<div id="adv" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px">
+<fieldset style="border:1px solid var(--border);border-radius:10px;padding:14px 16px 16px;margin:0;display:flex;flex-direction:column;gap:12px;grid-column:1 / -1">
+<legend class="label" style="padding:0 6px">Custom size</legend>
+<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px">
+<div class="field"><label class="label" for="cpu">vCPU</label><input id="cpu" class="input num" type="number" min="1" max="16" value="{{ cpu }}" onChange="{{ onCpu }}"></div>
+<div class="field"><label class="label" for="ram">RAM (GB)</label><input id="ram" class="input num" type="number" min="1" max="32" value="{{ ramC }}" onChange="{{ onRam }}"></div>
+<div class="field"><label class="label" for="disk">Disk (GB)</label><input id="disk" class="input num" type="number" min="20" max="400" value="{{ diskC }}" onChange="{{ onDisk }}"></div>
+</div>
+<p class="help">Changing these switches the size to Custom. lab-01 has 24 CPU threads; machines share them, so 8 vCPU or less is a good limit.</p>
+</fieldset>
+<div class="field">
+<label class="check" for="gpu"><input id="gpu" type="checkbox" checked="{{ gpuOn }}" disabled="{{ gpuLocked }}" onChange="{{ onGpu }}"><span><span class="label">GPU acceleration</span><span class="help" style="display:block;margin-top:2px">{{ gpuHelp }}</span></span></label>
+</div>
+<div class="field"><label class="label" for="net">Network</label>
+<select id="net" class="input" value="{{ net }}" onChange="{{ onNet }}"><option value="lab">Lab network: internet, private to lab-01</option><option value="iso">Isolated: no internet, lab machines only</option><option value="lan">Office LAN: own address on the office network</option></select>
+<span class="help">{{ netHelp }}</span></div>
+<div class="field"><label class="label" for="exp">Delete automatically</label>
+<select id="exp" class="input" value="{{ exp }}" onChange="{{ onExp }}"><option value="never">Never</option><option value="1">After 1 day</option><option value="7">After 7 days</option><option value="30">After 30 days</option></select>
+<span class="help">We remind you the day before. Handy for quick throwaway tests.</span></div>
+</div>
+</sc-if>
+</div>
+</sc-if>
+
+<sc-if value="{{ s3 }}" hint-placeholder-val="{{ false }}">
+<div><h2 style="font-size:22px;line-height:28px">ControlUp agent</h2><p class="sm muted" style="margin-top:4px">The agent lets ControlUp monitor this machine. Testlab installs it for you after setup, so the machine shows up in ControlUp a minute after it’s ready.</p></div>
+<sc-if value="{{ agentNA }}" hint-placeholder-val="{{ false }}"><div class="note info"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 11v5M12 8h.01"></path></svg><span>{{ agentNAText }}</span></div></sc-if>
+<sc-if value="{{ agentOK }}" hint-placeholder-val="{{ true }}">
+<div role="radiogroup" aria-label="Install the agent" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">
+<button type="button" class="tile" role="radio" aria-checked="{{ agentYes }}" onClick="{{ pickYes }}"><span style="display:flex;justify-content:space-between;width:100%;gap:8px"><span style="font-weight:600;font-size:15px">Yes, install the agent</span><span class="radio"><span></span></span></span><span class="sm muted">Uses an agent profile to know which tenant to report to.</span></button>
+<button type="button" class="tile" role="radio" aria-checked="{{ agentNo }}" onClick="{{ pickNo }}"><span style="display:flex;justify-content:space-between;width:100%;gap:8px"><span style="font-weight:600;font-size:15px">No agent</span><span class="radio"><span></span></span></span><span class="sm muted">A plain machine. You can install it later from the machine’s Agent tab.</span></button>
+</div>
+<sc-if value="{{ agentYesB }}" hint-placeholder-val="{{ true }}">
+<div class="field" style="max-width:460px"><label class="label" for="prof">Agent profile</label>
+<select id="prof" class="input" value="{{ profile }}" onChange="{{ onProf }}"><option value="default">Default lab profile (Lab tenant)</option><option value="verbose">Verbose logging (Lab tenant)</option><option value="demo">Sales demo (Demo tenant)</option></select>
+<span class="help">An agent profile is a saved tenant and registration code that an admin set up. Pick the default unless someone asked you to use another.</span></div>
+</sc-if>
+</sc-if>
+<label class="check" for="snap" style="padding:14px 16px;border:1px solid var(--border);border-radius:10px"><input id="snap" type="checkbox" checked="{{ snap }}" onChange="{{ onSnap }}"><span><span class="label">Take a clean snapshot first</span><span class="help" style="display:block;margin-top:2px">{{ snapHelp }}</span></span></label>
+</sc-if>
+
+<sc-if value="{{ s4 }}" hint-placeholder-val="{{ false }}">
+<div><h2 style="font-size:22px;line-height:28px">Review and name</h2><p class="sm muted" style="margin-top:4px">Check the choices, then create. You can change anything by going back.</p></div>
+<div class="field" style="max-width:460px"><label class="label" for="mname">Machine name <span class="opt">(required)</span></label>
+<input id="mname" class="input {{ nameCls }}" value="{{ name }}" onChange="{{ onName }}" aria-invalid="{{ nameBad }}" aria-describedby="mname-help" spellcheck="false" style="font-family:var(--font-mono)">
+<span id="mname-help" class="help {{ nameHelpCls }}">{{ nameHelp }}</span></div>
+<dl style="margin:0;border:1px solid var(--border);border-radius:10px;overflow:hidden">
+<sc-for list="{{ review }}" as="r" hint-placeholder-count="5">
+<div style="display:grid;grid-template-columns:160px minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px 16px;border-top:{{ r.edge }}"><dt class="sm muted" style="margin:0">{{ r.k }}</dt><dd style="margin:0">{{ r.v }}</dd><button type="button" class="btn btn-gh btn-sm" onClick="{{ r.go }}" aria-label="Change {{ r.k }}">Change</button></div>
+</sc-for>
+</dl>
+<div class="note"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg><span><b style="font-weight:600">What happens next:</b> {{ nextText }}</span></div>
+</sc-if>
+
+<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:16px">
+<sc-if value="{{ hasBack }}" hint-placeholder-val="{{ false }}"><button type="button" class="btn btn-gh" onClick="{{ back }}">Back</button></sc-if>
+<sc-if value="{{ noBack }}" hint-placeholder-val="{{ true }}"><span class="sm muted">Step 1 of 4</span></sc-if>
+<button type="button" class="btn btn-pri" onClick="{{ next }}" disabled="{{ nextOff }}">{{ nextLabel }}</button>
+</div>
+</section>
+
+<aside class="card" aria-label="Summary" style="flex:1 1 280px;padding:20px;display:flex;flex-direction:column;gap:16px">
+<h2 class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">Your machine</h2>
+<div style="display:flex;gap:12px;align-items:center"><span class="os {{ sum.kcls }}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ sum.d }}"></path></svg></span><div><div class="mono" style="font-weight:600;overflow-wrap:anywhere">{{ name }}</div><div class="sm muted">{{ sum.os }}</div></div></div>
+<div style="display:flex;flex-direction:column;gap:8px;font-size:13px">
+<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Size</span><span class="num" style="text-align:right">{{ sum.size }}</span></div>
+<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Agent</span><span style="text-align:right">{{ sum.agent }}</span></div>
+<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Ready in</span><span style="text-align:right">{{ sum.ready }}</span></div>
+</div>
+<hr class="rule">
+<div style="display:flex;flex-direction:column;gap:8px">
+<div style="display:flex;justify-content:space-between;align-items:baseline"><span style="font-weight:600">RAM on lab-01</span><span class="sm num">{{ sum.after }} of 46 GB</span></div>
+<div class="meter" role="meter" aria-label="RAM after this machine" aria-valuemin="0" aria-valuemax="46" aria-valuenow="{{ sum.after }}"><span class="m-used" style="width:56.5%"></span><span class="m-add stripes" style="width:{{ sum.addPct }};background-color:{{ sum.addColor }}"></span></div>
+<span class="xs" style="color:{{ sum.freeColor }}">{{ sum.freeText }}</span>
+</div>
+<div style="display:flex;flex-direction:column;gap:8px">
+<div style="display:flex;justify-content:space-between;align-items:baseline"><span style="font-weight:600">Your quota</span><span class="sm num">{{ sum.quota }} of 24 GB</span></div>
+<div class="meter thin"><span class="m-used" style="width:58%"></span><span class="m-add stripes" style="width:{{ sum.qAddPct }};background-color:{{ sum.qColor }}"></span></div>
+<span class="xs" style="color:{{ sum.qTextColor }}">{{ sum.qText }}</span>
+</div>
+</aside>
+</div>
+</sc-if>
+
+<sc-if value="{{ s5 }}" hint-placeholder-val="{{ false }}">
+<section class="card" style="padding:clamp(20px,4vw,40px);display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:40px;align-items:center">
+<div aria-hidden="true" style="position:relative;aspect-ratio:16/11;max-width:520px;width:100%;justify-self:center">
+<div style="position:absolute;left:0;right:0;top:0;bottom:12%;border-radius:18px;border:4px solid var(--foreground);background:var(--muted);overflow:hidden">
+<div style="position:absolute;left:0;right:0;bottom:0;height:{{ pctStr }};background:color-mix(in srgb, var(--primary) 30%, var(--muted));transition:height var(--duration-slow) var(--ease-standard)"><svg width="100%" height="16" viewBox="0 0 200 10" preserveAspectRatio="none" style="position:absolute;top:-15px;left:0;display:block"><path d="M0 6 C25 0 50 0 75 5 S125 10 150 5 S185 1 200 4 V10 H0Z" fill="color-mix(in srgb, var(--primary) 30%, var(--muted))"></path></svg></div>
+<span class="num" style="position:absolute;left:24px;top:20px;font:600 56px/1 var(--font-display);letter-spacing:-0.03em">{{ pctStr }}</span>
+</div>
+<div style="position:absolute;left:36%;right:36%;bottom:0;height:6px;border-radius:9999px;background:var(--foreground)"></div>
+</div>
+<div style="display:flex;flex-direction:column;gap:18px">
+<span class="badge s-busy" style="align-self:flex-start"><svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="15 8"></circle></svg>Creating {{ pctStr }}</span>
+<h2 style="font-size:28px;line-height:34px">Creating <span class="mono" style="font-size:0.9em">{{ name }}</span></h2>
+<ol style="display:flex;flex-direction:column;gap:12px">
+<sc-for list="{{ jobSteps }}" as="j" hint-placeholder-count="4">
+<li style="display:flex;gap:12px;align-items:center">
+<span style="width:24px;height:24px;border-radius:9999px;display:grid;place-items:center;flex:none;background:{{ j.bg }};color:{{ j.fg }};border:{{ j.border }}">
+<sc-if value="{{ j.done }}" hint-placeholder-val="{{ false }}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"></path></svg></sc-if>
+<sc-if value="{{ j.now }}" hint-placeholder-val="{{ false }}"><svg class="spin" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.3" stroke-width="2"></circle><path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path></svg></sc-if>
+</span>
+<span style="font-weight:{{ j.weight }};color:{{ j.color }}">{{ j.label }}</span>
+</li>
+</sc-for>
+</ol>
+<div style="display:flex;flex-direction:column;gap:6px"><div class="prog" style="height:8px"><span style="width:{{ pctStr }}"></span></div><span class="sm muted">{{ etaText }}</span></div>
+<p class="sm muted" style="max-width:440px">You can leave this page. The machine keeps building on the server, and its card on Machines shows the progress. We’ll tell you when it’s ready.</p>
+<div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn btn-pri btn-lg" href="MachinesCreating.dc.html">Go to machines</a><button type="button" class="btn btn-gh btn-lg" onClick="{{ again }}">Create another</button></div>
+</div>
+</section>
+</sc-if>
+</div>
+<!--SCRIPT-->
+state = { step: 1, os: 'win11', preset: 'm', adv: false, cpu: 4, ramC: 8, diskC: 64, gpu: false, net: 'lab', exp: 'never', agent: 'yes', profile: 'default', snap: true, name: null, dl: 0, pct: 0 };
+componentWillUnmount() { clearInterval(this.dlT); clearInterval(this.cT); }
+startDl() {
+  if (this.dlT) return;
+  this.setState({ dl: 1 });
+  this.dlT = setInterval(() => { const d = this.state.dl + 3; if (d >= 100) { clearInterval(this.dlT); this.dlT = null; this.setState({ dl: 100 }); } else this.setState({ dl: d }); }, 700);
+}
+create() {
+  this.setState({ step: 5, pct: 2 });
+  clearInterval(this.cT);
+  this.cT = setInterval(() => { const p = this.state.pct; if (p >= 40) { clearInterval(this.cT); return; } this.setState({ pct: p + 1 }); }, 900);
+}
+renderVals() {
+  const D = {
+    win: 'M5.5 4.5h13a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17V7a2.5 2.5 0 0 1 2.5-2.5ZM3 9h18M6 6.75h.01M8.5 6.75h.01',
+    linux: 'M5 7l5 5-5 5M12.5 17.5H19',
+    cros: 'M6.5 5h11A1.5 1.5 0 0 1 19 6.5v7a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 13.5v-7A1.5 1.5 0 0 1 6.5 5ZM2.5 19h19',
+    mac: 'M9 9V6.5A2.5 2.5 0 1 0 6.5 9H17.5A2.5 2.5 0 1 0 15 6.5V17.5A2.5 2.5 0 1 0 17.5 15H6.5A2.5 2.5 0 1 0 9 17.5Z',
+    gpu: 'M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2ZM10 9.5h4a.5.5 0 0 1 .5.5v4a.5.5 0 0 1-.5.5h-4a.5.5 0 0 1-.5-.5v-4a.5.5 0 0 1 .5-.5ZM9 2.5v3M15 2.5v3M9 18.5v3M15 18.5v3M2.5 9h3M2.5 15h3M18.5 9h3M18.5 15h3'
+  };
+  const KC = { win: 'k-win', linux: 'k-linux', cros: 'k-cros', mac: 'k-mac', gpu: 'k-gpu' };
+  const st = this.state, dl = st.dl;
+  const OS = [
+    { id: 'win11', g: 0, k: 'win', name: 'Windows 11', desc: '24H2 Enterprise. Intune, GPO and app testing.', note: 'Ready in about 6 min', mins: 6, px: 'win11', agent: true },
+    { id: 'winsrv', g: 0, k: 'win', name: 'Windows Server 2025', desc: 'Datacenter. AD, RDS and server roles.', note: 'Ready in about 8 min', mins: 8, px: 'winsrv', agent: true,
+      off: dl < 100, why: dl === 0 ? 'Image not downloaded yet.' : 'Downloading the image. You can pick it when it’s done.', canDl: dl === 0, dlLabel: 'Download (6.2 GB, about 4 min)', loading: dl > 0 && dl < 100, dlPct: dl + '%', dlNote: (dl * 0.062).toFixed(1) + ' of 6.2 GB, 26 MB/s, about ' + Math.max(1, Math.round((100 - dl) / 25)) + ' min left' },
+    { id: 'ubdesk', g: 1, k: 'linux', name: 'Ubuntu Desktop 24.04', desc: 'GNOME desktop in the browser.', note: 'Ready in about 4 min', mins: 4, px: 'ubuntu-desk', agent: true },
+    { id: 'ubsrv', g: 1, k: 'linux', name: 'Ubuntu Server 24.04', desc: 'No desktop. Opens in a terminal.', note: 'Ready in about 2 min', mins: 2, px: 'ubuntu-srv', agent: true },
+    { id: 'fedora', g: 1, k: 'linux', name: 'Fedora 45 Workstation', desc: 'GNOME desktop, newest packages.', off: true, why: 'Image downloading for Dana: 46%, about 1 min left.', whyBusy: true, loading: true, dlPct: '46%', dlNote: '1.1 of 2.4 GB, 21 MB/s' },
+    { id: 'cros', g: 2, k: 'cros', name: 'ChromeOS Flex', desc: 'Managed-device and kiosk testing.', note: 'Ready in about 5 min', mins: 5, px: 'chromeos', agent: false },
+    { id: 'gpu', g: 2, k: 'gpu', name: 'GPU Linux desktop', desc: 'Container on the A6000. 3D, CUDA and VDI tests.', note: 'Ready in under a minute', mins: 1, px: 'gpu-desktop', agent: true },
+    { id: 'mac', g: 2, k: 'mac', name: 'macOS 15', desc: 'Runs on the Mac node, 2 at a time.', off: true, why: 'Unavailable: the Mac node is offline. Try later or tell an admin.', whyErr: true }
+  ];
+  const os = OS.find(o => o.id === st.os);
+  const tiles = OS.map(o => ({ ...o, d: D[o.k], kcls: KC[o.k], on: !o.off, off: !!o.off, checked: st.os === o.id ? 'true' : 'false',
+    canDl: !!o.canDl, loading: !!o.loading, dl: () => this.startDl(),
+    whyColor: o.whyErr ? 'var(--status-error-text)' : o.whyBusy ? 'var(--status-busy-text)' : 'var(--muted-foreground)',
+    pick: () => this.setState({ os: o.id, gpu: o.id === 'gpu' ? true : st.gpu }) }));
+  const groups = ['Windows', 'Linux', 'ChromeOS, GPU and Mac'].map((label, i) => ({ label, items: tiles.filter(t => t.g === i) }));
+
+  const used = 26, total = 46, free = total - used, qUsed = 14, qMax = 24;
+  const PR = [
+    { id: 's', name: 'Small', ram: 4, cpu: 2, disk: 40, spec: '2 vCPU, disk up to 40 GB. Fine for a server with no desktop.' },
+    { id: 'm', name: 'Medium', ram: 8, cpu: 4, disk: 64, spec: '4 vCPU, disk up to 64 GB. Right for most Windows tests.', tag: 'Recommended' },
+    { id: 'l', name: 'Large', ram: 16, cpu: 8, disk: 100, spec: '8 vCPU, disk up to 100 GB. Heavy apps, many users.' },
+    { id: 'xl', name: 'Extra large', ram: 32, cpu: 12, disk: 160, spec: '12 vCPU, disk up to 160 GB.' }
+  ];
+  const presets = PR.map(p => {
+    const hostOk = p.ram <= free, qOk = qUsed + p.ram <= qMax, fits = hostOk && qOk, on = st.preset === p.id;
+    return { ...p, checked: on ? 'true' : 'false', off: !fits, bg: fits ? '' : 'var(--muted)', cursor: fits ? 'pointer' : 'not-allowed',
+      tag: !hostOk ? 'Too big' : !qOk ? 'Over quota' : (p.tag || (on ? 'Selected' : '')),
+      tagBg: fits ? ((p.tag || on) ? 'var(--accent)' : 'transparent') : 'var(--status-error-soft)', tagFg: fits ? 'var(--accent-foreground)' : 'var(--status-error-text)',
+      addPct: (Math.min(p.ram, free + 3) / total * 100).toFixed(1) + '%', addColor: fits ? 'var(--primary)' : 'var(--status-error)',
+      cost: !hostOk ? 'Needs ' + p.ram + ' GB, only ' + free + ' GB free. Stop a machine or pick a smaller size.' : !qOk ? 'Your machines would use ' + (qUsed + p.ram) + ' of your ' + qMax + ' GB quota. Stop one, or ask an admin for more.' : 'Uses ' + p.ram + ' of ' + free + ' GB free on lab-01',
+      costColor: fits ? 'var(--muted-foreground)' : 'var(--status-error-text)',
+      pick: () => { if (fits) this.setState({ preset: p.id, cpu: p.cpu, ramC: p.ram, diskC: p.disk }); } };
+  });
+  const custom = st.preset === 'custom';
+  const pr = PR.find(p => p.id === st.preset);
+  const ram = custom ? Number(st.ramC) || 0 : pr.ram, cpu = custom ? Number(st.cpu) || 0 : pr.cpu, disk = custom ? Number(st.diskC) || 0 : pr.disk;
+  const after = used + ram, hostOk = ram <= free, qOk = qUsed + ram <= qMax;
+  const gpuOn = st.os === 'gpu' ? true : st.gpu;
+  const agentOK = os.agent, agentYes = agentOK && st.agent === 'yes';
+  const profName = { default: 'Default lab profile', verbose: 'Verbose logging', demo: 'Sales demo' }[st.profile];
+  const suggested = os.px + '-dana-' + (os.px === 'win11' ? 2 : 1);
+  const name = st.name ?? suggested;
+  const TAKEN = ['win11-controlup', 'chromeos-flex', 'ubuntu-srv-01', 'winsrv-2025-dc', 'ubuntu-desk-sam', 'gpu-desktop-priya', 'macos-15-qa'];
+  let nameErr = '';
+  if (!name) nameErr = 'Give the machine a name. Try “' + suggested + '”.';
+  else if (!/^[a-z0-9-]+$/.test(name)) nameErr = 'Use only lower-case letters, numbers and dashes. Try “' + name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') + '”.';
+  else if (TAKEN.includes(name)) nameErr = 'That name is already used by another machine. Try ' + name + '-2.';
+  else if (name.length > 40) nameErr = 'Keep it under 40 characters so it fits on cards and in ControlUp.';
+  const netL = { lab: 'Lab network', iso: 'Isolated network', lan: 'Office LAN' }[st.net];
+  const expL = st.exp === 'never' ? 'never deleted automatically' : 'deleted after ' + st.exp + (st.exp === '1' ? ' day' : ' days');
+  const sizeText = ram + ' GB RAM, ' + cpu + ' vCPU, disk up to ' + disk + ' GB';
+  const step = st.step;
+  const LABELS = ['Operating system', 'Size', 'ControlUp agent', 'Review and name'];
+  const SUBS = [os.name, custom ? 'Custom, ' + ram + ' GB' : pr.name + ', ' + ram + ' GB', agentYes ? profName : 'No agent', name];
+  const steps = LABELS.map((label, i) => {
+    const n = i + 1, done = n < step, cur = n === step;
+    return { n, label, notFirst: i > 0, done, notDone: !done, cur: cur ? 'step' : 'false', locked: !done,
+      sub: done ? SUBS[i] : cur ? 'In progress' : 'Not started', cursor: done ? 'pointer' : 'default',
+      line: n <= step ? 'var(--primary)' : 'var(--border)',
+      dotBg: done ? 'var(--primary)' : 'var(--card)', dotFg: done ? 'var(--primary-foreground)' : cur ? 'var(--primary)' : 'var(--muted-foreground)',
+      dotBorder: done ? '0' : cur ? '2px solid var(--primary)' : '1.5px solid var(--input)', dotRing: cur ? '0 0 0 4px var(--accent)' : 'none',
+      labelColor: n <= step ? 'var(--foreground)' : 'var(--muted-foreground)', go: () => { if (done) this.setState({ step: n }); } };
+  });
+  const NEXT = ['Next: choose a size', 'Next: ControlUp agent', 'Next: review and name', 'Create machine'];
+  const nextOff = (step === 1 && !!os.off) || (step === 2 && (!hostOk || !qOk || ram < 1)) || (step === 4 && !!nameErr);
+  const go = (n) => () => this.setState({ step: n });
+  const review = [
+    { k: 'Operating system', v: os.name + (os.id === 'win11' ? ' 24H2 Enterprise' : ''), go: go(1) },
+    { k: 'Size', v: sizeText, go: go(2) },
+    { k: 'Options', v: netL + ', GPU acceleration ' + (gpuOn ? 'on' : 'off') + ', ' + expL, go: go(2) },
+    { k: 'ControlUp agent', v: agentYes ? 'Install with ' + profName : 'Not installed', go: go(3) },
+    { k: 'Clean snapshot', v: st.snap ? (agentYes ? 'Taken before the agent goes on' : 'Taken when setup finishes') : 'Not taken', go: go(3) }
+  ].map((r, i) => ({ ...r, edge: i ? '1px solid var(--border)' : '0' }));
+  const plan = ['Copy the ' + os.name + ' image'];
+  plan.push(os.k === 'win' ? 'Windows setup and first boot' : 'First boot');
+  if (st.snap) plan.push('Take the clean snapshot');
+  if (agentYes) plan.push('Install the ControlUp agent');
+  const pct = st.pct, per = 100 / plan.length, curIdx = Math.min(plan.length - 1, Math.floor(pct / per));
+  const jobSteps = plan.map((label, i) => ({ label: 'Step ' + (i + 1) + ' of ' + plan.length + ': ' + label, done: i < curIdx, now: i === curIdx,
+    bg: i < curIdx ? 'var(--status-running-soft)' : i === curIdx ? 'var(--status-busy-soft)' : 'transparent',
+    fg: i < curIdx ? 'var(--status-running)' : 'var(--status-busy)', border: i > curIdx ? '1.5px solid var(--input)' : '0',
+    weight: i === curIdx ? '600' : '400', color: i > curIdx ? 'var(--muted-foreground)' : 'var(--foreground)' }));
+  const mLeft = Math.max(1, Math.round((100 - pct) / 100 * (os.mins || 6)));
+  return {
+    themeClass: this.tc(),
+    lead: step === 5 ? 'Your machine is on its way. Here is what Testlab is doing.' : 'Four short steps. Nothing is created until you press Create machine at the end.',
+    notDone: step < 5, s1: step === 1, s2: step === 2, s3: step === 3, s4: step === 4, s5: step === 5,
+    steps, groups, presets,
+    adv: st.adv, advOpen: st.adv ? 'true' : 'false', advRot: st.adv ? 'rotate(90deg)' : 'none', toggleAdv: () => this.setState({ adv: !st.adv }),
+    advSummary: '  ' + (custom ? 'Custom size, ' : '') + netL + ', GPU ' + (gpuOn ? 'on' : 'off') + ', ' + (st.exp === 'never' ? 'no expiry' : st.exp + ' d expiry'),
+    cpu: st.cpu, ramC: st.ramC, diskC: st.diskC,
+    onCpu: (e) => this.setState({ cpu: e.target.value, preset: 'custom' }), onRam: (e) => this.setState({ ramC: e.target.value, preset: 'custom' }), onDisk: (e) => this.setState({ diskC: e.target.value, preset: 'custom' }),
+    gpuOn, gpuLocked: st.os === 'gpu', onGpu: (e) => this.setState({ gpu: e.target.checked }),
+    gpuHelp: st.os === 'gpu' ? 'Always on for GPU desktops. Takes up to 6 GB of the A6000; 10 GB is free.' : 'Shares the RTX A6000 for smoother 3D and video. Takes 2 GB of GPU memory; 10 GB is free.',
+    net: st.net, onNet: (e) => this.setState({ net: e.target.value }),
+    netHelp: st.net === 'lab' ? 'Can reach the internet. Other people only reach it through Testlab.' : st.net === 'iso' ? 'No internet. Good for malware or offline-install tests.' : 'Visible on the office network like a real PC. Needs an admin to allow it.',
+    exp: st.exp, onExp: (e) => this.setState({ exp: e.target.value }),
+    agentOK, agentNA: !agentOK, agentNAText: 'The ControlUp agent can’t be installed on ' + os.name + ' machines, so this machine won’t have one.',
+    agentYes: agentYes ? 'true' : 'false', agentNo: agentYes ? 'false' : 'true', agentYesB: agentYes,
+    pickYes: () => this.setState({ agent: 'yes' }), pickNo: () => this.setState({ agent: 'no' }),
+    profile: st.profile, onProf: (e) => this.setState({ profile: e.target.value }),
+    snap: st.snap, onSnap: (e) => this.setState({ snap: e.target.checked }),
+    snapHelp: agentYes ? 'Saves the machine right after setup, before the agent goes on. Reset to clean then gives you a fresh machine without the agent, in one click.' : 'Saves the machine right after setup. Reset to clean then gives you a fresh machine in one click.',
+    name, onName: (e) => this.setState({ name: e.target.value }),
+    nameBad: nameErr ? 'true' : 'false', nameCls: nameErr ? 'bad' : '', nameHelpCls: nameErr ? 'err' : (st.name === null ? '' : 'ok'),
+    nameHelp: nameErr || (st.name === null ? 'Suggested from the system and your name. Lower case, numbers and dashes.' : 'Looks good. You’ll see this name everywhere, and in ControlUp.'),
+    review, nextText: 'Testlab ' + plan.map(p => p.charAt(0).toLowerCase() + p.slice(1)).join(', then ') + '. That takes about ' + (os.mins || 6) + ' min, and you can close this tab while it works.',
+    hasBack: step > 1, noBack: step === 1, back: () => this.setState({ step: step - 1 }),
+    nextLabel: NEXT[step - 1] || '', nextOff,
+    next: () => { if (nextOff) return; if (step === 4) this.create(); else this.setState({ step: step + 1 }); },
+    sum: { d: D[os.k], kcls: KC[os.k], os: os.name, size: ram + ' GB, ' + cpu + ' vCPU, ' + disk + ' GB disk', agent: agentYes ? profName : 'No agent', ready: os.note ? os.note.replace('Ready in ', '') : 'not available',
+      after, addPct: (Math.min(ram, free + 3) / total * 100).toFixed(1) + '%', addColor: hostOk ? 'var(--primary)' : 'var(--status-error)',
+      freeText: hostOk ? 'Leaves ' + (free - ram) + ' GB free for the team.' : 'Doesn’t fit: only ' + free + ' GB free.', freeColor: hostOk ? 'var(--muted-foreground)' : 'var(--status-error-text)',
+      quota: qUsed + ram, qAddPct: (Math.min(ram, 10) / qMax * 100).toFixed(1) + '%', qColor: qOk ? 'var(--primary)' : 'var(--status-error)',
+      qText: qOk ? 'Your running machines use 14 GB. This one fits.' : 'Over your quota. Stop one of your machines or ask an admin.', qTextColor: qOk ? 'var(--muted-foreground)' : 'var(--status-error-text)' },
+    pctStr: pct + '%', jobSteps, etaText: (pct < 100 ? 'About ' + mLeft + ' min left. ' : '') + 'Started just now by Dana Kim.',
+    again: () => { clearInterval(this.cT); this.setState({ step: 1, name: null, pct: 0 }); }
+  };
+}

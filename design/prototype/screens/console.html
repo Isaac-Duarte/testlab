@@ -1,0 +1,148 @@
+<div class="tl {{ themeClass }}" style="--hover:rgb(255 255 255 / 0.08);--ring:#7D9BFF;--foreground:#C9D1E4;--card:#10141F;height:100vh;min-height:640px;display:flex;flex-direction:column;background:var(--console-background);color:var(--console-foreground);position:relative;overflow:hidden">
+<div role="toolbar" aria-label="Remote console" style="background:var(--console-toolbar);border-bottom:1px solid var(--console-border);padding:6px 10px;display:flex;align-items:center;gap:4px;flex-wrap:wrap;position:relative;z-index:20">
+<a class="btn btn-gh btn-sm" href="Machine.dc.html" style="padding-left:6px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg>Back to machine</a>
+<span aria-hidden="true" style="width:1px;height:20px;background:var(--console-border);margin:0 6px"></span>
+<span style="display:inline-flex;align-items:center;gap:8px;font-weight:600;font-size:14px;margin-right:auto;min-width:0">
+<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" style="flex:none;color:{{ dotColor }}" class="{{ dotSpin }}"><path d="{{ dotShape }}" fill="{{ dotFill }}" stroke="currentColor" stroke-width="{{ dotStroke }}" stroke-dasharray="{{ dotDash }}"></path></svg>
+<span class="mono" style="font-size:13.5px">{{ machine }}</span><span style="font-weight:400;font-size:12.5px;color:#8D96AD">{{ statusText }}</span></span>
+<sc-if value="{{ isDesk }}" hint-placeholder-val="{{ true }}"><button type="button" class="btn btn-gh btn-sm" disabled="{{ notLive }}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"></rect><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"></path></svg>Send Ctrl+Alt+Del</button></sc-if>
+<button type="button" class="btn btn-gh btn-sm" aria-expanded="{{ clipOpen }}" onClick="{{ toggleClip }}" disabled="{{ notLive }}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="3" width="8" height="4" rx="1"></rect><path d="M8 5H6v16h12V5h-2"></path></svg>Clipboard</button>
+<button type="button" class="btn btn-gh btn-sm" disabled="{{ notLive }}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"></path></svg>{{ fitLabel }}</button>
+<button type="button" class="btn btn-gh btn-sm"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"></path></svg>Fullscreen</button>
+<span aria-hidden="true" style="width:1px;height:20px;background:var(--console-border);margin:0 4px"></span>
+<sc-if value="{{ live }}" hint-placeholder-val="{{ true }}"><button type="button" class="btn btn-gh btn-sm" onClick="{{ disconnect }}" style="color:#FF9A9E"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0Z"></path><path d="M12 17v4"></path></svg>Disconnect</button></sc-if>
+<sc-if value="{{ lost }}" hint-placeholder-val="{{ false }}"><button type="button" class="btn btn-pri btn-sm" onClick="{{ reconnect }}" style="background:#7D9BFF;color:#0A1030">Reconnect</button></sc-if>
+<sc-if value="{{ clip }}" hint-placeholder-val="{{ false }}">
+<div style="position:absolute;right:120px;top:48px;width:320px;max-width:calc(100% - 32px);background:#161B2A;border:1px solid #232A3B;border-radius:10px;padding:12px;box-shadow:0 20px 48px rgb(0 0 0 / 0.6);display:flex;flex-direction:column;gap:8px;z-index:30">
+<label for="clip-in" style="font-size:13px;font-weight:600;color:#E6E9F2">Paste text into the machine</label>
+<textarea id="clip-in" rows="3" style="resize:none;border-radius:8px;border:1px solid #5B6580;background:#121623;color:#E6E9F2;font:13px var(--font-mono);padding:8px">{{ clipText }}</textarea>
+<div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span style="font-size:12px;color:#99A2B8">Typed into the machine as keystrokes</span><button type="button" class="btn btn-sm" onClick="{{ toggleClip }}" style="background:#7D9BFF;color:#0A1030">Send text</button></div>
+</div>
+</sc-if>
+</div>
+
+<div style="flex:1;position:relative;min-height:0;overflow:hidden">
+<sc-if value="{{ isDesk }}" hint-placeholder-val="{{ true }}">
+<div aria-label="Remote desktop of win11-controlup" role="img" style="position:absolute;inset:0;background:linear-gradient(165deg,#1A4C8C 0%,#0E2A55 45%,#071733 100%);opacity:{{ screenOpacity }};transition:opacity var(--duration-slow) var(--ease-standard)">
+<svg width="100%" height="100%" viewBox="0 0 1440 820" preserveAspectRatio="xMidYMid slice" aria-hidden="true" style="position:absolute;inset:0"><defs><linearGradient id="rb1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5AA9FF" stop-opacity="0.75"></stop><stop offset="1" stop-color="#1F72D6" stop-opacity="0.15"></stop></linearGradient><linearGradient id="rb2" x1="1" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9CC9FF" stop-opacity="0.55"></stop><stop offset="1" stop-color="#2D6FD0" stop-opacity="0.05"></stop></linearGradient></defs><path d="M520 820 C640 600 760 520 980 470 S1340 380 1500 300 V820Z" fill="url(#rb1)"></path><path d="M640 820 C760 660 900 600 1080 560 S1380 500 1500 460 V820Z" fill="url(#rb2)"></path><path d="M760 820 C880 700 1020 660 1180 640 S1420 610 1500 600 V820Z" fill="#071733" opacity="0.35"></path></svg>
+<div style="position:absolute;left:24px;top:24px;display:flex;flex-direction:column;gap:22px;color:#fff;font:12px var(--font-sans);text-align:center;text-shadow:0 1px 2px rgb(0 0 0 / 0.6)">
+<span style="display:flex;flex-direction:column;align-items:center;gap:6px;width:76px"><span style="width:40px;height:34px;border-radius:5px;background:linear-gradient(#DCE7F7,#A9C1E4);box-shadow:inset 0 -6px 0 rgb(0 0 0 / 0.12)"></span>This PC</span>
+<span style="display:flex;flex-direction:column;align-items:center;gap:6px;width:76px"><span style="width:32px;height:38px;border-radius:3px 3px 6px 6px;background:linear-gradient(#EEF2F8,#BCC8DA);border-top:5px solid #D5DDEA"></span>Recycle Bin</span>
+<span style="display:flex;flex-direction:column;align-items:center;gap:6px;width:76px"><span style="width:40px;height:32px;border-radius:3px;background:linear-gradient(#FFD777,#F0B532)"></span>gpo-baseline</span>
+</div>
+<div style="position:absolute;left:15%;top:9%;width:54%;height:60%;border-radius:8px;background:#0C1220;border:1px solid #2B3A5A;box-shadow:0 24px 60px rgb(0 0 0 / 0.55);overflow:hidden;display:flex;flex-direction:column">
+<div style="height:32px;background:#161E31;display:flex;align-items:center;justify-content:space-between;padding-left:12px;font-size:12px;color:#C9D1E4;flex:none"><span>Administrator: Windows PowerShell</span><span style="display:flex;height:100%"><span style="width:44px;display:grid;place-items:center">–</span><span style="width:44px;display:grid;place-items:center">□</span><span style="width:44px;display:grid;place-items:center">×</span></span></div>
+<pre style="margin:0;padding:12px 14px;font:13px/1.6 var(--font-mono);color:#DCE3F2;white-space:pre-wrap;overflow:hidden;flex:1">PS C:\Users\labadmin&gt; hostname
+WIN11-CTRLUP
+PS C:\Users\labadmin&gt; Get-Service -DisplayName "*ControlUp*" | Format-Table Status, DisplayName
+
+Status  DisplayName
+------  -----------
+Running ControlUp Agent
+
+PS C:\Users\labadmin&gt; gpupdate /force
+Updating policy...
+
+Computer Policy update has completed successfully.
+User Policy update has completed successfully.
+
+PS C:\Users\labadmin&gt; <span class="caret" style="background:#DCE3F2;color:#0C1220"> </span></pre>
+</div>
+<div style="position:absolute;right:7%;top:20%;width:30%;height:50%;border-radius:8px;background:#F4F6FA;color:#1B2233;border:1px solid #CBD3E1;box-shadow:0 24px 60px rgb(0 0 0 / 0.45);overflow:hidden;font-size:12px;display:flex;flex-direction:column">
+<div style="height:32px;background:#E6EBF3;display:flex;align-items:center;padding-left:12px;font-weight:600;flex:none">gpo-baseline</div>
+<div style="display:flex;flex:1;min-height:0"><div style="width:30%;background:#EDF1F7;padding:10px;display:flex;flex-direction:column;gap:8px;color:#4A5266"><span>Home</span><span>Desktop</span><span>Documents</span><span style="font-weight:600;color:#1B2233">gpo-baseline</span></div>
+<div style="flex:1;padding:10px;display:flex;flex-direction:column;gap:0">
+<span style="display:flex;justify-content:space-between;padding:6px 4px;border-bottom:1px solid #E1E6EE;color:#576077"><span>Name</span><span>Modified</span></span>
+<span style="display:flex;justify-content:space-between;padding:6px 4px"><span>baseline-2026-12.pol</span><span style="color:#576077">09:28</span></span>
+<span style="display:flex;justify-content:space-between;padding:6px 4px;background:#DCE8FB;border-radius:4px"><span>apply-baseline.ps1</span><span style="color:#576077">09:30</span></span>
+<span style="display:flex;justify-content:space-between;padding:6px 4px"><span>README.txt</span><span style="color:#576077">Yesterday</span></span>
+</div></div>
+</div>
+<div style="position:absolute;left:0;right:0;bottom:0;height:48px;background:rgb(16 22 38 / 0.86);border-top:1px solid rgb(255 255 255 / 0.08);display:flex;align-items:center;justify-content:center;gap:10px">
+<span style="width:32px;height:32px;border-radius:6px;background:rgb(255 255 255 / 0.1);display:grid;place-items:center"><span style="width:16px;height:16px;border-radius:9999px;border:2px solid #9CC9FF"></span></span>
+<span style="width:190px;height:32px;border-radius:9999px;background:rgb(255 255 255 / 0.1);display:flex;align-items:center;padding-left:14px;font-size:12px;color:#B4BBCB">Search</span>
+<span style="width:32px;height:32px;border-radius:6px;background:#F0B532;opacity:0.9"></span>
+<span style="width:32px;height:32px;border-radius:6px;background:#0C1220;border:1px solid #5AA9FF;display:grid;place-items:center;color:#5AA9FF;font:700 12px var(--font-mono)">&gt;_</span>
+<span style="width:32px;height:32px;border-radius:6px;background:#3CCB7F;opacity:0.85"></span>
+<span style="position:absolute;right:16px;font-size:12px;color:#E6E9F2;text-align:right;line-height:1.3">10:42<br>08/12/2026</span>
+</div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isTerm }}" hint-placeholder-val="{{ false }}">
+<pre aria-label="Terminal of ubuntu-srv-01" style="position:absolute;inset:0;margin:0;padding:16px 20px;font:14px/1.6 var(--font-mono);color:#C9D1E4;background:var(--console-background);white-space:pre-wrap;overflow:auto;opacity:{{ screenOpacity }}">Welcome to Ubuntu 24.04.3 LTS (GNU/Linux 6.8.0-88-generic x86_64)
+
+  System load:  0.08               Processes:              118
+  Usage of /:   14.2% of 30.34GB   Users logged in:        1
+  Memory usage: 21%                IPv4 address for enp1s0: 192.168.122.63
+
+Last login: Mon Dec  7 16:02:11 2026 from 192.168.122.1
+<span style="color:#3CCB7F">labadmin@ubuntu-srv-01</span>:<span style="color:#7D9BFF">~</span>$ ip -brief addr
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+enp1s0           UP             192.168.122.63/24 fe80::5054:ff:fe3a:91c2/64
+<span style="color:#3CCB7F">labadmin@ubuntu-srv-01</span>:<span style="color:#7D9BFF">~</span>$ df -h /
+Filesystem                         Size  Used Avail Use% Mounted on
+/dev/mapper/ubuntu--vg-ubuntu--lv   31G  4.3G   25G  15% /
+<span style="color:#3CCB7F">labadmin@ubuntu-srv-01</span>:<span style="color:#7D9BFF">~</span>$ sudo apt list --upgradable 2&gt;/dev/null | wc -l
+4
+<span style="color:#3CCB7F">labadmin@ubuntu-srv-01</span>:<span style="color:#7D9BFF">~</span>$ <span class="caret" style="background:#C9D1E4;color:#05070C"> </span></pre>
+</sc-if>
+
+<sc-if value="{{ connecting }}" hint-placeholder-val="{{ false }}">
+<div role="status" style="position:absolute;inset:0;display:grid;place-items:center;background:var(--console-background);padding:16px">
+<div style="background:var(--console-toolbar);border:1px solid var(--console-border);border-radius:var(--radius-xl);padding:24px 28px;width:min(420px,100%);display:flex;flex-direction:column;gap:14px">
+<div style="display:flex;gap:12px;align-items:center"><span style="color:#F2B035"><svg class="spin" width="20" height="20" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.3" stroke-width="2"></circle><path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path></svg></span><span style="font-size:16px;font-weight:600;color:#E6E9F2">Connecting to <span class="mono">{{ machine }}</span>…</span></div>
+<span style="font-size:13px;color:#8D96AD">Usually 5 to 10 s. The machine is running; we’re opening its {{ screenWord }}.</span>
+<div style="display:flex;flex-direction:column;gap:8px;font-size:13px">
+<span style="display:flex;gap:8px;align-items:center"><span style="color:#3CCB7F">✓</span>Reached lab-01</span>
+<span style="display:flex;gap:8px;align-items:center"><span style="color:#F2B035">•</span>Opening the {{ proto }} session</span>
+</div>
+</div>
+</div>
+</sc-if>
+
+<sc-if value="{{ lost }}" hint-placeholder-val="{{ false }}">
+<div style="position:absolute;inset:0;display:grid;place-items:center;background:rgb(5 7 12 / 0.7);padding:16px">
+<div role="alertdialog" aria-labelledby="dc-t" style="background:var(--console-toolbar);border:1px solid var(--console-border);border-radius:var(--radius-xl);padding:24px 28px;width:min(440px,100%);display:flex;flex-direction:column;gap:12px;box-shadow:0 20px 48px rgb(0 0 0 / 0.6)">
+<h2 id="dc-t" style="font-size:18px;line-height:26px;color:#E6E9F2;font-family:var(--font-sans);letter-spacing:0">Disconnected. The machine is still running.</h2>
+<p style="font-size:14px;color:#99A2B8">{{ lostText }}</p>
+<div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:4px"><button type="button" class="btn" onClick="{{ reconnect }}" style="background:#7D9BFF;color:#0A1030">Reconnect</button><a class="btn btn-gh" href="Machine.dc.html">Back to machine</a></div>
+</div>
+</div>
+</sc-if>
+</div>
+</div>
+<!--SCRIPT-->
+<!--PROPS{"start":{"editor":"enum","options":["connecting","connected","disconnected"],"default":"connecting","section":"Prototype"}}-->
+state = { conn: null, why: 'you', clip: false };
+componentDidMount() { this.begin(); }
+componentWillUnmount() { clearTimeout(this.t); }
+begin() {
+  const start = this.props.start ?? 'connecting';
+  if (this.state.conn === null && start !== 'connecting') return;
+  clearTimeout(this.t);
+  this.setState({ conn: 'connecting' });
+  this.t = setTimeout(() => this.setState({ conn: 'live' }), 1800);
+}
+renderVals() {
+  const kind = '@@KIND@@', desk = kind === 'desktop';
+  const start = this.props.start ?? 'connecting';
+  const conn = this.state.conn ?? (start === 'connected' ? 'live' : start === 'disconnected' ? 'lost' : 'connecting');
+  const live = conn === 'live';
+  const DOT = 'M5 1A4 4 0 1 1 5 9A4 4 0 1 1 5 1Z';
+  return {
+    themeClass: this.tc(), isDesk: desk, isTerm: !desk,
+    machine: desk ? 'win11-controlup' : 'ubuntu-srv-01', screenWord: desk ? 'desktop' : 'terminal', proto: desk ? 'noVNC' : 'SSH',
+    live, notLive: !live, connecting: conn === 'connecting', lost: conn === 'lost',
+    statusText: live ? (desk ? 'Connected, 18 ms' : 'Connected over SSH, 9 ms') : conn === 'connecting' ? 'Connecting…' : 'Disconnected',
+    dotColor: live ? '#3CCB7F' : conn === 'connecting' ? '#F2B035' : '#8A93A8', dotFill: live ? '#3CCB7F' : 'none',
+    dotShape: live ? DOT : conn === 'connecting' ? DOT : 'M1.5 1.5H8.5V8.5H1.5Z', dotStroke: live ? '0' : '1.8', dotDash: conn === 'connecting' ? '15 8' : 'none',
+    dotSpin: conn === 'connecting' ? 'spin' : '', fitLabel: desk ? 'Fit to window' : 'Text size',
+    screenOpacity: conn === 'connecting' ? '0' : '1',
+    lostText: this.state.why === 'you' && this.state.conn === 'lost' ? 'You closed the console. Nothing on the machine was closed or logged out. Reconnect to carry on where you were.' : 'The connection to lab-01 dropped, usually because the network blinked. Nothing on the machine was closed. Reconnect to carry on where you were.',
+    disconnect: () => this.setState({ conn: 'lost', why: 'you', clip: false }),
+    reconnect: () => { clearTimeout(this.t); this.setState({ conn: 'connecting' }); this.t = setTimeout(() => this.setState({ conn: 'live' }), 1800); },
+    clip: this.state.clip && live, clipOpen: this.state.clip ? 'true' : 'false', toggleClip: () => this.setState({ clip: !this.state.clip }),
+    clipText: desk ? 'Get-ComputerInfo | Select-Object OsName, OsVersion' : 'journalctl -u ssh --since today'
+  };
+}

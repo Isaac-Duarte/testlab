@@ -1,0 +1,266 @@
+<div class="page">
+<div style="display:flex;flex-direction:column;gap:14px">
+<nav class="crumb" aria-label="Breadcrumb"><a href="Main.dc.html">Machines</a><span aria-hidden="true">/</span><span>win11-controlup</span></nav>
+<div class="ph" style="align-items:center">
+<div style="display:flex;gap:16px;align-items:center">
+<span class="os k-win" style="width:52px;height:52px;border-radius:12px"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 4.5h13a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17V7a2.5 2.5 0 0 1 2.5-2.5ZM3 9h18M6 6.75h.01M8.5 6.75h.01"></path></svg></span>
+<div style="display:flex;flex-direction:column;gap:6px">
+<h1 style="font-size:28px;line-height:34px">win11-controlup</h1>
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="badge s-run"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><circle cx="5" cy="5" r="4"></circle></svg>Running</span><span class="sm muted">Windows 11 24H2, 8 GB, 4 vCPU. Up 2 days 4 hours.</span><span class="chip">Imported</span></div>
+</div>
+</div>
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;position:relative">
+<button type="button" class="btn btn-gh" onClick="{{ toSnapNew }}">Take snapshot</button>
+<button type="button" class="btn btn-sec"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>Stop</button>
+<a class="btn btn-pri btn-lg" href="Console.dc.html"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"></rect><path d="M8 21h8M12 17v4"></path></svg>Open desktop</a>
+<button type="button" class="btn btn-gh btn-icon" aria-label="More actions" aria-haspopup="menu" aria-expanded="{{ menuOpen }}" onClick="{{ toggleMenu }}"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"></circle><circle cx="12" cy="12" r="1.7"></circle><circle cx="19" cy="12" r="1.7"></circle></svg></button>
+<sc-if value="{{ menu }}" hint-placeholder-val="{{ false }}">
+<div role="menu" aria-label="More actions" style="position:absolute;right:0;top:50px;z-index:50;width:250px;background:var(--popover);border:1px solid var(--border);border-radius:var(--radius-md);box-shadow:var(--shadow-md);padding:4px;display:flex;flex-direction:column">
+<button type="button" role="menuitem" class="btn btn-gh" style="justify-content:flex-start;height:34px">Restart</button>
+<button type="button" role="menuitem" class="btn btn-gh" style="justify-content:flex-start;height:34px">Force stop <span class="xs muted" style="margin-left:auto">when Stop hangs</span></button>
+<button type="button" role="menuitem" class="btn btn-gh" style="justify-content:flex-start;height:34px" onClick="{{ toSnap }}">Reset to clean…</button>
+<hr class="rule" style="margin:4px 0">
+<button type="button" role="menuitem" class="btn btn-red" style="justify-content:flex-start;height:34px" onClick="{{ openDel }}">Delete machine…</button>
+</div>
+</sc-if>
+</div>
+</div>
+</div>
+
+<div class="tabs" role="tablist" aria-label="Machine sections">
+<sc-for list="{{ tabs }}" as="t" hint-placeholder-count="4">
+<button type="button" class="tab" role="tab" aria-selected="{{ t.sel }}" onClick="{{ t.go }}">{{ t.label }}<sc-if value="{{ t.hasCount }}" hint-placeholder-val="{{ false }}"><span class="count">{{ t.count }}</span></sc-if></button>
+</sc-for>
+</div>
+
+<sc-if value="{{ tOver }}" hint-placeholder-val="{{ true }}">
+<div style="display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start">
+<div style="flex:999 1 520px;display:flex;flex-direction:column;gap:20px">
+<section class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
+<div aria-hidden="true" style="position:relative;aspect-ratio:16/8.5;border-radius:8px;overflow:hidden;background:linear-gradient(160deg,#123A6B,#0A1C38 60%,#081428)">
+<svg width="100%" height="100%" viewBox="0 0 640 340" preserveAspectRatio="xMidYMid slice" style="position:absolute;inset:0"><path d="M-20 260 C120 170 260 300 420 200 S620 150 680 180 V360 H-20Z" fill="#1F5FA8" opacity="0.45"></path><path d="M-20 300 C160 230 300 330 460 250 S640 230 680 240 V360 H-20Z" fill="#5AA9FF" opacity="0.25"></path></svg>
+<div style="position:absolute;left:7%;top:9%;width:52%;height:58%;border-radius:6px;background:#0C0F18;border:1px solid #2A3550;box-shadow:0 12px 30px rgb(0 0 0 / 0.4);overflow:hidden"><div style="height:16px;background:#1A2236"></div><div style="padding:8px;display:flex;flex-direction:column;gap:6px"><span style="height:5px;width:58%;background:#C9D1E4;opacity:0.6;border-radius:2px"></span><span style="height:5px;width:40%;background:#5AA9FF;border-radius:2px"></span><span style="height:5px;width:70%;background:#C9D1E4;opacity:0.4;border-radius:2px"></span><span style="height:5px;width:34%;background:#C9D1E4;opacity:0.4;border-radius:2px"></span></div></div>
+<div style="position:absolute;right:8%;top:16%;width:28%;height:44%;border-radius:6px;background:#F3F5F9;box-shadow:0 12px 30px rgb(0 0 0 / 0.35)"><div style="height:16px;background:#E2E7F0;border-radius:6px 6px 0 0"></div></div>
+<div style="position:absolute;left:0;right:0;bottom:0;height:8%;background:rgb(10 14 24 / 0.82);display:flex;justify-content:center;align-items:center;gap:6px"><span style="width:12px;height:12px;border-radius:3px;background:#5AA9FF"></span><span style="width:12px;height:12px;border-radius:3px;background:#C9D1E4;opacity:0.7"></span><span style="width:12px;height:12px;border-radius:3px;background:#C9D1E4;opacity:0.7"></span><span style="width:12px;height:12px;border-radius:3px;background:#C9D1E4;opacity:0.7"></span></div>
+</div>
+<div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap" class="sm"><span class="muted">Live view, updated 10 s ago. Open the desktop to use it.</span><span class="muted">Console: noVNC, 1920 × 1080</span></div>
+</section>
+<section class="card pad" style="display:flex;flex-direction:column;gap:14px">
+<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><h2 class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">ControlUp agent</h2><span class="badge s-run"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><circle cx="5" cy="5" r="4"></circle></svg>Installed, reporting</span></div>
+<p class="sm muted">Reporting to the Lab tenant with the Default lab profile. Last check-in 30 s ago. Logs were last collected today at 09:58.</p>
+<button type="button" class="btn btn-sec btn-sm" style="align-self:flex-start" onClick="{{ toAgent }}">Manage agent</button>
+</section>
+<section class="card pad" style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;border-color:color-mix(in srgb, var(--status-error) 35%, var(--border))">
+<div style="flex:1 1 320px"><h2 class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">Delete this machine</h2><p class="sm muted" style="margin-top:2px">Removes the machine, its disk and its 3 snapshots for good. Take what you need off it first.</p></div>
+<button type="button" class="btn btn-red" onClick="{{ openDel }}" style="border:1px solid color-mix(in srgb, var(--status-error) 45%, transparent)">Delete machine…</button>
+</section>
+</div>
+<section class="card pad" style="flex:1 1 300px;display:flex;flex-direction:column;gap:2px">
+<h2 class="sec-title" style="font-family:var(--font-sans);letter-spacing:0;margin-bottom:8px">Details</h2>
+<sc-for list="{{ specs }}" as="s" hint-placeholder-count="10">
+<div style="display:flex;justify-content:space-between;gap:16px;padding:9px 0;border-top:{{ s.edge }};font-size:13px"><span class="muted nowrap">{{ s.k }}</span><span class="{{ s.cls }}" style="text-align:right;overflow-wrap:anywhere">{{ s.v }}</span></div>
+</sc-for>
+<div style="display:flex;flex-direction:column;gap:6px;padding-top:10px;border-top:1px solid var(--border)"><div class="sm" style="display:flex;justify-content:space-between"><span class="muted">Disk used</span><span class="num">31 of 80 GB</span></div><div class="meter thin"><span class="m-used" style="width:39%"></span></div></div>
+</section>
+</div>
+</sc-if>
+
+<sc-if value="{{ tSnap }}" hint-placeholder-val="{{ false }}">
+<div style="display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start">
+<section class="card pad" style="flex:999 1 520px;display:flex;flex-direction:column;gap:18px">
+<div style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap">
+<div><h2 class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">Snapshots</h2><p class="sm muted" style="margin-top:2px">Newest first. Take one before a risky change, then go back to it in one click.</p></div>
+<button type="button" class="btn btn-sec" onClick="{{ toggleNew }}">Take snapshot</button>
+</div>
+<sc-if value="{{ newOpen }}" hint-placeholder-val="{{ false }}">
+<div style="border:1px solid var(--border);border-radius:10px;padding:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;align-items:end;background:var(--muted)">
+<div class="field"><label class="label" for="sn">Name</label><input id="sn" class="input mono" value="{{ snapName }}" onChange="{{ onSnapName }}"></div>
+<div class="field"><label class="label" for="sd">What’s about to change <span class="opt">(optional)</span></label><input id="sd" class="input" placeholder="e.g. Before the agent upgrade"></div>
+<div style="display:flex;gap:8px;grid-column:1 / -1;align-items:center;flex-wrap:wrap"><button type="button" class="btn btn-pri" onClick="{{ saveSnap }}">Save snapshot</button><button type="button" class="btn btn-gh" onClick="{{ toggleNew }}">Cancel</button><span class="xs muted">Takes about 20 s. The machine keeps running.</span></div>
+</div>
+</sc-if>
+<ol style="position:relative;display:flex;flex-direction:column">
+<sc-for list="{{ snaps }}" as="s" hint-placeholder-count="4">
+<li style="display:grid;grid-template-columns:28px minmax(0,1fr);gap:14px;position:relative">
+<span aria-hidden="true" style="position:relative;display:flex;justify-content:center"><span style="position:absolute;top:0;bottom:0;width:2px;background:var(--border);top:{{ s.lineTop }};bottom:{{ s.lineBottom }}"></span><span style="position:relative;margin-top:16px;width:{{ s.dot }};height:{{ s.dot }};border-radius:9999px;background:{{ s.dotBg }};border:{{ s.dotBorder }};box-shadow:0 0 0 4px var(--card)"></span></span>
+<div style="padding:10px 0 14px;display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap;border-bottom:{{ s.edge }}">
+<div style="display:flex;flex-direction:column;gap:3px;flex:1 1 260px">
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="{{ s.nameCls }}" style="font-weight:600">{{ s.name }}</span><sc-if value="{{ s.clean }}" hint-placeholder-val="{{ false }}"><span class="chip" style="background:var(--status-running-soft);color:var(--status-running-text)">Clean</span></sc-if><sc-if value="{{ s.isNew }}" hint-placeholder-val="{{ false }}"><span class="chip" style="background:var(--accent);color:var(--accent-foreground)">Just saved</span></sc-if></div>
+<span class="sm">{{ s.desc }}</span>
+<span class="xs muted">{{ s.meta }}</span>
+</div>
+<sc-if value="{{ s.canGo }}" hint-placeholder-val="{{ true }}"><div style="display:flex;gap:6px;align-items:center"><button type="button" class="btn btn-sec btn-sm" onClick="{{ s.go }}">{{ s.goLabel }}</button><button type="button" class="btn btn-gh btn-sm btn-icon" aria-label="Delete snapshot {{ s.name }}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"></path></svg></button></div></sc-if>
+</div>
+</li>
+</sc-for>
+</ol>
+</section>
+<aside class="card pad" style="flex:1 1 300px;display:flex;flex-direction:column;gap:12px">
+<h2 class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">What “go back” does</h2>
+<ul style="display:flex;flex-direction:column;gap:12px;font-size:13.5px">
+<li style="display:flex;gap:10px"><span style="color:var(--primary);flex:none;margin-top:3px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.5-5.8"></path><path d="M4 4v5h5"></path></svg></span><span>The machine’s disk and memory return to the moment of the snapshot, like an undo for the whole computer.</span></li>
+<li style="display:flex;gap:10px"><span style="color:var(--status-busy);flex:none;margin-top:3px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4L2.5 20h19Z"></path><path d="M12 10v4M12 17h.01"></path></svg></span><span>Anything you did after it is lost. We offer to snapshot the current state first, so you can come back.</span></li>
+<li style="display:flex;gap:10px"><span style="color:var(--status-running);flex:none;margin-top:3px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"></path></svg></span><span>Your other snapshots stay. Going back never deletes one.</span></li>
+</ul>
+<div class="note"><span><b style="font-weight:600">Reset to clean</b> is the same thing for the snapshot called clean: the machine as it was when it arrived in Testlab.</span></div>
+<p class="xs muted">Snapshots use 4.9 GB of lab-01’s disk.</p>
+</aside>
+</div>
+</sc-if>
+
+<sc-if value="{{ tAgent }}" hint-placeholder-val="{{ false }}">
+<div style="display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start">
+<section class="card pad" style="flex:999 1 520px;display:flex;flex-direction:column;gap:18px">
+<div style="display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap"><h2 class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">ControlUp agent</h2><span class="badge s-run"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><circle cx="5" cy="5" r="4"></circle></svg>Installed, reporting</span></div>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px 24px;font-size:13px">
+<div><div class="muted">Agent profile</div><div style="font-weight:500">Default lab profile</div></div>
+<div><div class="muted">Reports to</div><div style="font-weight:500">Lab tenant</div></div>
+<div><div class="muted">Installed</div><div style="font-weight:500">2 Dec 2026, 11:12 by Dana Kim</div></div>
+<div><div class="muted">Last check-in</div><div style="font-weight:500">30 s ago</div></div>
+<div><div class="muted">Installer</div><div class="mono" style="font-weight:500">agent-x64.msi</div></div>
+<div><div class="muted">Clean snapshot</div><div style="font-weight:500">Taken before install</div></div>
+</div>
+<hr class="rule">
+<div style="display:flex;flex-direction:column;gap:12px">
+<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><button type="button" class="btn btn-pri" onClick="{{ collect }}" disabled="{{ collecting }}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"></path></svg>Collect logs</button><span class="sm muted">Zips the agent’s log folders so you can download them or attach them to a ticket.</span></div>
+<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><button type="button" class="btn btn-sec">Reinstall</button><span class="sm muted">Removes and installs the agent again with the same profile. Try this when it stops reporting.</span></div>
+<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><button type="button" class="btn btn-red">Uninstall</button><span class="sm muted">Takes the agent off. The machine stops reporting to the Lab tenant.</span></div>
+</div>
+</section>
+<aside class="card pad" style="flex:1 1 300px;display:flex;flex-direction:column;gap:14px">
+<h2 class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">Log collections</h2>
+<sc-if value="{{ collecting }}" hint-placeholder-val="{{ false }}"><div style="display:flex;flex-direction:column;gap:6px;padding:12px;border-radius:10px;background:var(--muted)"><div class="sm" style="display:flex;justify-content:space-between;gap:8px"><span>{{ collectStep }}</span><span class="muted num">{{ collectPct }}</span></div><div class="prog"><span style="width:{{ collectPct }}"></span></div><span class="xs muted">You can leave this page. It finishes on the server.</span></div></sc-if>
+<sc-for list="{{ logs }}" as="l" hint-placeholder-count="2">
+<div style="display:flex;justify-content:space-between;gap:12px;align-items:center;padding-top:12px;border-top:1px solid var(--border)"><div style="display:flex;flex-direction:column;gap:2px;min-width:0"><span style="font-weight:600;font-size:13px">{{ l.when }}</span><span class="mono xs muted" style="overflow-wrap:anywhere">{{ l.file }}</span><span class="xs muted">{{ l.size }}</span></div><button type="button" class="btn btn-sec btn-sm btn-icon" aria-label="Download {{ l.file }}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"></path></svg></button></div>
+</sc-for>
+</aside>
+</div>
+</sc-if>
+
+<sc-if value="{{ tAct }}" hint-placeholder-val="{{ false }}">
+<section class="card" style="overflow:hidden">
+<div class="pad" style="padding-bottom:12px"><h2 class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">Activity</h2><p class="sm muted" style="margin-top:2px">Everything done to this machine, by whom, and how it went. Times are in UTC.</p></div>
+<div class="scroll"><div role="table" aria-label="Activity" style="min-width:700px;font-size:13px">
+<div role="row" style="display:grid;grid-template-columns:130px 100px minmax(220px,2fr) minmax(200px,1.5fr);gap:12px;align-items:center;padding:0 20px;background:var(--muted);height:34px"><span role="columnheader" style="font-size:12px;font-weight:600;color:var(--muted-foreground)">When (UTC)</span><span role="columnheader" style="font-size:12px;font-weight:600;color:var(--muted-foreground)">Who</span><span role="columnheader" style="font-size:12px;font-weight:600;color:var(--muted-foreground)">What</span><span role="columnheader" style="font-size:12px;font-weight:600;color:var(--muted-foreground)">Result</span></div>
+<sc-for list="{{ acts }}" as="a" hint-placeholder-count="8">
+<div role="row" style="display:grid;grid-template-columns:130px 100px minmax(220px,2fr) minmax(200px,1.5fr);gap:12px;align-items:center;padding:0 20px;min-height:44px;padding-top:8px;padding-bottom:8px;border-top:1px solid var(--border)"><span role="cell" class="num">{{ a.when }}</span><span role="cell">{{ a.who }}</span><span role="cell">{{ a.what }}</span><span role="cell" style="display:flex;gap:6px;align-items:flex-start;font-weight:600;color:{{ a.color }}"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true" style="flex:none;margin-top:4px"><path d="{{ a.shape }}"></path></svg>{{ a.res }}</span></div>
+</sc-for>
+</div></div>
+</section>
+</sc-if>
+</div>
+
+<sc-if value="{{ delOpen }}" hint-placeholder-val="{{ false }}">
+<div class="overlay">
+<div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="del-t" aria-describedby="del-d">
+<h2 id="del-t">Delete win11-controlup?</h2>
+<p id="del-d" style="font-size:16px;line-height:24px">This removes the machine for good. You can’t undo it.</p>
+<ul style="display:flex;flex-direction:column;gap:8px;font-size:14px">
+<li style="display:flex;gap:10px"><span style="color:var(--status-error)">–</span>The machine and its 80 GB disk (31 GB used)</li>
+<li style="display:flex;gap:10px"><span style="color:var(--status-error)">–</span>3 snapshots, including “clean” and “before-gpo-test”</li>
+<li style="display:flex;gap:10px"><span style="color:var(--status-error)">–</span>Its ControlUp agent registration. It stops reporting to the Lab tenant.</li>
+</ul>
+<div class="field"><label class="label" for="confirm">Type <span class="mono">win11-controlup</span> to confirm</label><input id="confirm" class="input mono {{ confirmCls }}" value="{{ confirmText }}" onChange="{{ onConfirm }}" autocomplete="off" spellcheck="false"><span class="help" style="color:{{ confirmHintColor }}">{{ confirmHint }}</span></div>
+<div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
+<button type="button" class="btn btn-gh" onClick="{{ closeDel }}">Keep machine</button>
+<sc-if value="{{ delReady }}" hint-placeholder-val="{{ false }}"><a class="btn btn-des" href="Main.dc.html">Delete machine</a></sc-if>
+<sc-if value="{{ delNotReady }}" hint-placeholder-val="{{ true }}"><button type="button" class="btn btn-des" disabled="{{ true }}">Delete machine</button></sc-if>
+</div>
+</div>
+</div>
+</sc-if>
+
+<sc-if value="{{ revOpen }}" hint-placeholder-val="{{ false }}">
+<div class="overlay">
+<div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="rev-t">
+<h2 id="rev-t">{{ revTitle }}</h2>
+<p style="font-size:16px;line-height:24px">{{ revBody }}</p>
+<label class="check" for="keepnow"><input id="keepnow" type="checkbox" checked="{{ keepNow }}" onChange="{{ onKeepNow }}"><span><span class="label">Snapshot the current state first</span><span class="help" style="display:block;margin-top:2px">Saved as “before-going-back”, so you can return to now.</span></span></label>
+<div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-gh" onClick="{{ closeRev }}">Keep current state</button><button type="button" class="btn btn-pri" onClick="{{ doRev }}">{{ revBtn }}</button></div>
+</div>
+</div>
+</sc-if>
+
+<sc-if value="{{ toast }}" hint-placeholder-val="{{ false }}">
+<div class="toast" role="status" style="position:absolute;right:24px;bottom:24px;z-index:200">
+<span style="padding-top:2px;color:var(--status-busy)"><svg class="spin" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.3" stroke-width="2"></circle><path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path></svg></span>
+<div style="flex:1;display:flex;flex-direction:column;gap:4px"><div style="font-weight:600">{{ toastTitle }}</div><div class="sm muted">{{ toastBody }}</div></div>
+<button type="button" class="btn btn-gh btn-sm btn-icon" aria-label="Dismiss" onClick="{{ hideToast }}" style="color:var(--muted-foreground)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button>
+</div>
+</sc-if>
+<!--SCRIPT-->
+<!--PROPS{"tab":{"editor":"enum","options":["overview","snapshots","agent","activity"],"default":"overview","section":"Prototype"},"dialog":{"editor":"enum","options":["none","delete"],"default":"none","section":"Prototype"}}-->
+state = { tab: null, menu: false, del: null, confirmText: '', rev: null, keepNow: true, newOpen: false, snapName: 'before-agent-upgrade', added: false, collecting: false, cPct: 0, collected: false, toast: null };
+componentWillUnmount() { clearInterval(this.cT); }
+startCollect() {
+  if (this.state.collecting) return;
+  this.setState({ collecting: true, cPct: 5 });
+  this.cT = setInterval(() => { const p = this.state.cPct + 9; if (p >= 100) { clearInterval(this.cT); this.setState({ collecting: false, collected: true, cPct: 0 }); } else this.setState({ cPct: p }); }, 600);
+}
+renderVals() {
+  const st = this.state;
+  const tab = st.tab ?? (this.props.tab ?? 'overview');
+  const delOpen = st.del ?? ((this.props.dialog ?? 'none') === 'delete');
+  const T = [['overview', 'Overview'], ['snapshots', 'Snapshots'], ['agent', 'Agent'], ['activity', 'Activity']];
+  const nSnaps = st.added ? 4 : 3;
+  const tabs = T.map(([id, label]) => ({ label, sel: tab === id ? 'true' : 'false', go: () => this.setState({ tab: id, menu: false }), hasCount: id === 'snapshots', count: nSnaps }));
+  const specs = [
+    ['System', 'Windows 11 24H2 Enterprise'], ['Size', '8 GB RAM, 4 vCPU'], ['IP address', '192.168.122.41', 'mono'], ['Hostname', 'WIN11-CTRLUP', 'mono'],
+    ['Network', 'Lab network'], ['GPU acceleration', 'Off'], ['Running since', '6 Dec 2026, 06:31'], ['Owner', 'Dana Kim'],
+    ['Came from', 'Imported disk, 28 Nov 2026'], ['Deletes itself', 'Never']
+  ].map(([k, v, cls], i) => ({ k, v, cls: cls || '', edge: i ? '1px solid var(--border)' : '0' }));
+  const S = [
+    { name: 'before-gpo-test', desc: 'Before applying the new GPO baseline', meta: 'Today 09:31 by Dana Kim, 2.1 GB' },
+    { name: 'agent-installed', desc: 'ControlUp agent installed with Default lab profile', meta: '2 Dec 2026, 11:20 by Dana Kim, 1.4 GB' },
+    { name: 'clean', desc: 'As imported, before any changes', meta: '28 Nov 2026, 14:05 by Dana Kim, 1.4 GB', clean: true }
+  ];
+  if (st.added) S.unshift({ name: st.snapName || 'snapshot-1', desc: 'Saved from the current state', meta: 'Today 10:44 by Dana Kim, 0.3 GB', isNew: true });
+  const rows = [{ name: 'Now', desc: st.added ? 'Same as ' + (st.snapName || 'snapshot-1') + '. No changes yet.' : 'Changed since before-gpo-test. Not saved in any snapshot.', meta: 'The machine as it is right now', now: true }].concat(S);
+  const snaps = rows.map((s, i) => ({ ...s, clean: !!s.clean, isNew: !!s.isNew, canGo: !s.now,
+    nameCls: s.now ? '' : 'mono', goLabel: s.clean ? 'Reset to clean' : 'Go back to this',
+    dot: s.now ? '14px' : '12px', dotBg: s.now ? 'var(--primary)' : s.clean ? 'var(--status-running)' : 'var(--card)', dotBorder: s.now || s.clean ? '0' : '2px solid var(--input)',
+    lineTop: i === 0 ? '22px' : '0', lineBottom: i === rows.length - 1 ? 'calc(100% - 22px)' : '0', edge: i === rows.length - 1 ? '0' : '1px solid var(--border)',
+    go: () => this.setState({ rev: s }) }));
+  const rev = st.rev;
+  const logs = (st.collected ? [{ when: 'Today 10:45', file: 'logs-win11-controlup-20261208-1045.zip', size: '14.6 MB' }] : []).concat([
+    { when: 'Today 09:58', file: 'logs-win11-controlup-20261208-0958.zip', size: '14.2 MB' },
+    { when: '3 Dec 2026, 16:20', file: 'logs-win11-controlup-20261203-1620.zip', size: '9.8 MB' }]);
+  const OK = 'M5 0.6A4.4 4.4 0 1 1 5 9.4A4.4 4.4 0 1 1 5 0.6Z', ERR = 'M5 0.6L9.6 9H0.4Z', NA = 'M1.5 1.5H8.5V8.5H1.5Z';
+  const acts = [
+    ['Today 10:02:14', 'Dana Kim', 'Opened the desktop', 'Done', 'ok'],
+    ['Today 09:58:40', 'Dana Kim', 'Collected agent logs (14.2 MB)', 'Succeeded', 'ok'],
+    ['Today 09:31:05', 'Dana Kim', 'Took snapshot “before-gpo-test”', 'Succeeded', 'ok'],
+    ['7 Dec 17:40:22', 'Lee Morgan', 'Tried to stop the machine', 'Not allowed: only Dana and admins can', 'na'],
+    ['6 Dec 06:31:12', 'Dana Kim', 'Started the machine', 'Succeeded', 'ok'],
+    ['2 Dec 11:20:03', 'Dana Kim', 'Took snapshot “agent-installed”', 'Succeeded', 'ok'],
+    ['2 Dec 11:12:47', 'Dana Kim', 'Installed ControlUp agent with Default lab profile', 'Succeeded on 2nd try', 'ok'],
+    ['2 Dec 11:05:31', 'Dana Kim', 'Installed ControlUp agent', 'Couldn’t install: Windows blocked the installer (0x80070005)', 'err'],
+    ['28 Nov 14:05:10', 'Dana Kim', 'Took snapshot “clean”', 'Succeeded', 'ok'],
+    ['28 Nov 13:58:02', 'Dana Kim', 'Imported disk win11-controlup.qcow2 (31 GB)', 'Succeeded', 'ok']
+  ].map(([when, who, what, res, r]) => ({ when, who, what, res, cls: r === 'ok' ? 's-run' : r === 'err' ? 's-err' : 's-stop',
+    color: r === 'ok' ? 'var(--status-running-text)' : r === 'err' ? 'var(--status-error-text)' : 'var(--status-stopped-text)', shape: r === 'ok' ? OK : r === 'err' ? ERR : NA }));
+  const ct = st.confirmText, match = ct === 'win11-controlup', partial = ct === '' || 'win11-controlup'.startsWith(ct);
+  const cp = st.cPct;
+  return {
+    themeClass: this.tc(), tabs, specs, snaps, logs, acts,
+    tOver: tab === 'overview', tSnap: tab === 'snapshots', tAgent: tab === 'agent', tAct: tab === 'activity',
+    menu: st.menu, menuOpen: st.menu ? 'true' : 'false', toggleMenu: () => this.setState({ menu: !st.menu }),
+    toSnap: () => this.setState({ tab: 'snapshots', menu: false }), toSnapNew: () => this.setState({ tab: 'snapshots', newOpen: true, menu: false }),
+    toAgent: () => this.setState({ tab: 'agent' }),
+    openDel: () => this.setState({ del: true, menu: false, confirmText: '' }), closeDel: () => this.setState({ del: false, confirmText: '' }),
+    delOpen, confirmText: ct, onConfirm: (e) => this.setState({ confirmText: e.target.value }),
+    delReady: match, delNotReady: !match, confirmCls: partial ? '' : 'bad',
+    confirmHint: match ? 'Name matches. Delete machine is now available.' : partial ? 'Type the name exactly as shown.' : 'That doesn’t match the machine name yet.',
+    confirmHintColor: match ? 'var(--status-running-text)' : partial ? 'var(--muted-foreground)' : 'var(--status-error-text)',
+    newOpen: st.newOpen, toggleNew: () => this.setState({ newOpen: !st.newOpen }), snapName: st.snapName, onSnapName: (e) => this.setState({ snapName: e.target.value }),
+    saveSnap: () => this.setState({ newOpen: false, added: true, toast: { t: 'Saving snapshot “' + (st.snapName || 'snapshot-1') + '”', b: 'About 20 s. The machine keeps running.' } }),
+    revOpen: !!rev, revTitle: rev ? (rev.clean ? 'Reset win11-controlup to clean?' : 'Go back to “' + rev.name + '”?') : '',
+    revBody: rev ? (rev.clean ? 'The machine returns to how it was when it was imported on 28 Nov 2026. Everything since then is lost unless you snapshot it first. Your snapshots stay.' : 'win11-controlup returns to ' + rev.meta.split(' by ')[0] + '. Changes since then are lost unless you snapshot them first. Your snapshots stay.') : '',
+    revBtn: rev && rev.clean ? 'Reset to clean' : 'Go back to snapshot', keepNow: st.keepNow, onKeepNow: (e) => this.setState({ keepNow: e.target.checked }),
+    closeRev: () => this.setState({ rev: null }),
+    doRev: () => this.setState({ rev: null, toast: { t: rev.clean ? 'Resetting to clean' : 'Going back to “' + rev.name + '”', b: (st.keepNow ? 'Saving “before-going-back” first. ' : '') + 'About 40 s, then the machine restarts.' } }),
+    toast: !!st.toast, toastTitle: st.toast ? st.toast.t : '', toastBody: st.toast ? st.toast.b : '', hideToast: () => this.setState({ toast: null }),
+    collect: () => this.startCollect(), collecting: st.collecting, collectPct: cp + '%',
+    collectStep: cp < 40 ? 'Step 1 of 3: zipping log folders' : cp < 75 ? 'Step 2 of 3: copying to lab-01' : 'Step 3 of 3: checking the archive'
+  };
+}

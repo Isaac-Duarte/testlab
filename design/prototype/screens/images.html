@@ -1,0 +1,89 @@
+<div class="page">
+<div class="ph">
+<div><h1>Images</h1><p class="lead">Images are the install discs machines are built from. Download one once and everyone on the team can build machines from it.</p></div>
+<button type="button" class="btn btn-pri btn-lg" onClick="{{ toggleAdd }}" aria-expanded="{{ addOpenS }}"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Add image</button>
+</div>
+
+<sc-if value="{{ addOpen }}" hint-placeholder-val="{{ false }}">
+<section class="card pad" aria-label="Add an image" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:20px">
+<div style="border:2px dashed var(--input);border-radius:12px;padding:24px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;background:var(--muted)">
+<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="var(--muted-foreground)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V5M7 10l5-5 5 5M5 19h14"></path></svg>
+<span style="font-weight:600">Drop an .iso, .qcow2 or .img file here</span>
+<span class="sm muted">Up to 64 GB. It uploads to lab-01 and shows up below as Custom.</span>
+<button type="button" class="btn btn-sec">Choose a file</button>
+</div>
+<div style="display:flex;flex-direction:column;gap:14px">
+<div class="field"><label class="label" for="url">Or paste a download link</label><input id="url" class="input mono" placeholder="https://…/image.iso" spellcheck="false"></div>
+<div class="field"><label class="label" for="sha">SHA-256 checksum <span class="opt">(recommended)</span></label><input id="sha" class="input mono" placeholder="64 characters from the download page" spellcheck="false"><span class="help">We check the file against it when the download finishes. Without one we can’t tell if the file was damaged or changed.</span></div>
+<div style="display:flex;gap:8px"><button type="button" class="btn btn-pri">Add and download</button><button type="button" class="btn btn-gh" onClick="{{ toggleAdd }}">Cancel</button></div>
+</div>
+</section>
+</sc-if>
+
+<section class="card" style="padding:16px 20px;display:flex;flex-direction:column;gap:10px">
+<div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-weight:600">Disk on lab-01</span><span class="sm num"><b style="font-weight:600">131</b> of 229 GB used</span></div>
+<div class="meter" role="meter" aria-label="Disk on lab-01" aria-valuemin="0" aria-valuemax="229" aria-valuenow="131"><span class="m-used" style="width:11.8%"></span><span class="m-held hatch" style="width:45.4%"></span></div>
+<div style="display:flex;gap:18px;flex-wrap:wrap" class="xs muted"><span><span class="key m-used"></span>Images, 27 GB</span><span><span class="key m-held hatch"></span>Machines and snapshots, 104 GB</span><span><span class="key" style="background:var(--meter-track);box-shadow:inset 0 0 0 1px var(--border)"></span>Free, 98 GB</span><span>The macOS image is stored on the Mac node and isn’t counted here.</span></div>
+</section>
+
+<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+<div class="seg" role="group" aria-label="Show images">
+<sc-for list="{{ filters }}" as="f" hint-placeholder-count="4"><button type="button" aria-pressed="{{ f.on }}" onClick="{{ f.go }}">{{ f.label }} <span class="count">{{ f.n }}</span></button></sc-for>
+</div>
+<span class="sm muted">Checksums are checked after every download.</span>
+</div>
+
+<section class="card scroll">
+<sc-for list="{{ rows }}" as="r" hint-placeholder-count="8">
+<div style="display:grid;grid-template-columns:minmax(220px,2.2fr) minmax(200px,2fr) 110px minmax(150px,auto);gap:16px;align-items:center;padding:14px 20px;border-top:{{ r.edge }};min-width:780px">
+<div style="display:flex;gap:12px;align-items:center;min-width:0"><span class="os sm {{ r.kcls }}"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ r.d }}"></path></svg></span><div style="min-width:0"><div style="font-weight:600;display:flex;gap:8px;align-items:center;flex-wrap:wrap">{{ r.name }}<sc-if value="{{ r.custom }}" hint-placeholder-val="{{ false }}"><span class="chip">Custom upload</span></sc-if></div><div class="mono xs muted" style="overflow-wrap:anywhere">{{ r.id }}</div></div></div>
+<div style="display:flex;flex-direction:column;gap:5px;min-width:0">
+<sc-if value="{{ r.isDone }}" hint-placeholder-val="{{ true }}"><div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center"><span class="badge s-run" style="height:22px"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><circle cx="5" cy="5" r="4"></circle></svg>{{ r.doneWord }}</span><sc-if value="{{ r.verified }}" hint-placeholder-val="{{ true }}"><span class="chip" title="{{ r.sum }}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--status-running)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6Z"></path><path d="M9 12l2 2 4-4"></path></svg>{{ r.verWord }}</span></sc-if><sc-if value="{{ r.unverified }}" hint-placeholder-val="{{ false }}"><span class="chip" style="background:var(--status-busy-soft);color:var(--status-busy-text)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6Z"></path><path d="M12 8v4M12 15h.01"></path></svg>No checksum to compare</span></sc-if></div><span class="xs muted">{{ r.note }}</span></sc-if>
+<sc-if value="{{ r.isDl }}" hint-placeholder-val="{{ false }}"><div style="display:flex;justify-content:space-between;gap:8px" class="sm"><span class="badge s-busy" style="height:22px"><svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="15 8"></circle></svg>Downloading {{ r.pct }}</span><span class="muted nowrap">{{ r.eta }}</span></div><div class="prog"><span style="width:{{ r.pct }}"></span></div><span class="xs muted num">{{ r.note }}</span></sc-if>
+<sc-if value="{{ r.isAvail }}" hint-placeholder-val="{{ false }}"><span class="badge s-stop" style="height:22px;align-self:flex-start"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="7" height="7" rx="1.5"></rect></svg>Not downloaded</span><span class="xs muted">{{ r.note }}</span></sc-if>
+</div>
+<div class="sm num" style="display:flex;flex-direction:column"><span>{{ r.size }}</span><span class="xs muted">{{ r.used }}</span></div>
+<div style="display:flex;gap:6px;justify-content:flex-end;align-items:center;flex-wrap:wrap">
+<sc-if value="{{ r.isAvail }}" hint-placeholder-val="{{ false }}"><button type="button" class="btn btn-sec btn-sm" onClick="{{ r.start }}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"></path></svg>Download ({{ r.dlHint }})</button></sc-if>
+<sc-if value="{{ r.isDl }}" hint-placeholder-val="{{ false }}"><button type="button" class="btn btn-gh btn-sm">Pause</button><button type="button" class="btn btn-gh btn-sm">Cancel</button></sc-if>
+<sc-if value="{{ r.isDone }}" hint-placeholder-val="{{ true }}"><a class="btn btn-gh btn-sm" href="NewMachine.dc.html">New machine</a><button type="button" class="btn btn-gh btn-sm btn-icon" aria-label="Delete image {{ r.name }}" disabled="{{ r.inUse }}" title="{{ r.delTip }}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"></path></svg></button></sc-if>
+</div>
+</div>
+</sc-for>
+</section>
+<p class="sm muted">An image in use can’t be deleted until the machines built from it are gone, because snapshots of those machines still read from it.</p>
+</div>
+<!--SCRIPT-->
+state = { filter: 'all', add: false, fed: 46, srv: -1 };
+componentDidMount() { this.t = setInterval(() => { const s = {}; if (this.state.fed < 100) s.fed = Math.min(100, this.state.fed + 2); if (this.state.srv >= 0 && this.state.srv < 100) s.srv = Math.min(100, this.state.srv + 3); if (Object.keys(s).length) this.setState(s); }, 1200); }
+componentWillUnmount() { clearInterval(this.t); }
+renderVals() {
+  const D = { win: 'M5.5 4.5h13a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17V7a2.5 2.5 0 0 1 2.5-2.5ZM3 9h18M6 6.75h.01M8.5 6.75h.01', linux: 'M5 7l5 5-5 5M12.5 17.5H19', cros: 'M6.5 5h11A1.5 1.5 0 0 1 19 6.5v7a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 13.5v-7A1.5 1.5 0 0 1 6.5 5ZM2.5 19h19', mac: 'M9 9V6.5A2.5 2.5 0 1 0 6.5 9H17.5A2.5 2.5 0 1 0 15 6.5V17.5A2.5 2.5 0 1 0 17.5 15H6.5A2.5 2.5 0 1 0 9 17.5Z', gpu: 'M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2ZM10 9.5h4a.5.5 0 0 1 .5.5v4a.5.5 0 0 1-.5.5h-4a.5.5 0 0 1-.5-.5v-4a.5.5 0 0 1 .5-.5ZM9 2.5v3M15 2.5v3M9 18.5v3M15 18.5v3M2.5 9h3M2.5 15h3M18.5 9h3M18.5 15h3' };
+  const KC = { win: 'k-win', linux: 'k-linux', cros: 'k-cros', mac: 'k-mac', gpu: 'k-gpu' };
+  const st = this.state;
+  const dlRow = (p, gb, speed) => ({ st: p >= 100 ? 'done' : 'dl', pct: p + '%', eta: p >= 100 ? '' : (Math.round((100 - p) / 100 * gb * 1024 / speed) < 60 ? 'less than a minute left' : 'about ' + Math.round((100 - p) / 100 * gb * 1024 / speed / 60) + ' min left'), note: (gb * p / 100).toFixed(1) + ' of ' + gb + ' GB, ' + speed + ' MB/s' });
+  const fed = dlRow(st.fed, 2.4, 21), srv = st.srv >= 0 ? dlRow(st.srv, 6.2, 26) : null;
+  const R = [
+    { k: 'win', name: 'Windows 11 24H2 Enterprise', id: 'win11-24h2', st: 'done', size: '6.4 GB', used: 'Used by 1 machine', inUse: true, note: 'Downloaded 28 Nov by Dana Kim', sum: 'SHA-256 matches Microsoft’s published value' },
+    { k: 'win', name: 'Windows Server 2025 Datacenter', id: 'winsrv-2025', st: 'avail', size: '6.2 GB', used: 'Used by 1 machine', note: 'Deleted 2 Dec to free space. winsrv-2025-dc keeps working.', dlHint: '6.2 GB, about 4 min' },
+    { k: 'linux', name: 'Ubuntu Desktop 24.04', id: 'ubuntu-24.04-desktop', st: 'done', size: '6.0 GB', used: 'Used by 1 machine', inUse: true, note: 'Downloaded 30 Nov by Sam Rivera', sum: 'SHA-256 matches SHA256SUMS' },
+    { k: 'linux', name: 'Ubuntu Server 24.04', id: 'ubuntu-24.04-server', st: 'done', size: '2.7 GB', used: 'Used by 1 machine', inUse: true, note: 'Downloaded 30 Nov by Dana Kim', sum: 'SHA-256 matches SHA256SUMS' },
+    { k: 'linux', name: 'Fedora 45 Workstation', id: 'fedora-45-workstation', size: '2.4 GB', used: 'Not used yet', note: '', sum: 'SHA-256 matches the CHECKSUM file', ...fed },
+    { k: 'cros', name: 'ChromeOS Flex', id: 'chromeos-flex-stable', st: 'done', size: '1.3 GB', used: 'Used by 1 machine', inUse: true, note: 'Downloaded 1 Dec by Dana Kim', sum: 'SHA-256 matches the recovery manifest' },
+    { k: 'gpu', name: 'GPU Linux desktop', id: 'gpu-desktop-ubuntu:24.04', st: 'done', doneWord: 'Pulled', verWord: 'Digest verified', size: '9.8 GB', used: 'Used by 1 machine', inUse: true, note: 'Container image, streams over WebRTC', sum: 'Image digest matches the registry' },
+    { k: 'mac', name: 'macOS 15', id: 'macos-15-base (Mac node)', st: 'done', size: '32 GB', used: 'Used by 1 machine', inUse: true, note: 'Stored on the Mac node, which is offline', sum: 'Signed by Apple' },
+    { k: 'win', name: 'Windows 10 22H2 LTSC', id: 'custom-win10-ltsc.iso', st: 'done', custom: true, verWord: '', unverified: true, size: '4.7 GB', used: 'Not used yet', note: 'Uploaded 5 Dec by Lee Morgan. SHA-256 recorded at upload.', sum: '' }
+  ];
+  if (srv) Object.assign(R[1], srv, { note: srv.note, used: R[1].used });
+  const cat = (r) => r.custom ? 'custom' : r.st === 'avail' ? 'avail' : 'down';
+  const F = [['all', 'All'], ['down', 'Downloaded'], ['avail', 'Not downloaded'], ['custom', 'Custom']];
+  const filters = F.map(([id, label]) => ({ label, n: id === 'all' ? R.length : R.filter(r => cat(r) === id || (id === 'down' && r.st === 'dl')).length, on: st.filter === id ? 'true' : 'false', go: () => this.setState({ filter: id }) }));
+  const shown = R.filter(r => st.filter === 'all' || cat(r) === st.filter || (st.filter === 'down' && r.st === 'dl'));
+  const rows = shown.map((r, i) => ({ ...r, d: D[r.k], kcls: KC[r.k], edge: i ? '1px solid var(--border)' : '0', custom: !!r.custom,
+    isDone: r.st === 'done', isDl: r.st === 'dl', isAvail: r.st === 'avail', doneWord: r.doneWord || 'Downloaded',
+    verified: !r.unverified, unverified: !!r.unverified, verWord: r.verWord || 'Checksum verified',
+    note: r.st === 'done' && r.id === 'fedora-45-workstation' ? 'Downloaded just now by Dana Kim' : r.note,
+    inUse: !!r.inUse, delTip: r.inUse ? 'In use by a machine. Delete the machine first.' : 'Delete image',
+    start: () => this.setState({ srv: 0 }) }));
+  return { themeClass: this.tc(), filters, rows, addOpen: st.add, addOpenS: st.add ? 'true' : 'false', toggleAdd: () => this.setState({ add: !st.add }) };
+}

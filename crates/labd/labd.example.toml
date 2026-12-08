@@ -31,6 +31,9 @@ stop_timeout_secs = 180
 # Network new machines are attached to.
 network = "default"
 
+# guacd (browser consoles: deploy/guacd/compose.yaml). Keep it on loopback.
+guacd_addr = "127.0.0.1:4822"
+
 # libvirt connection; "" disables the libvirt backend.
 libvirt_uri = "qemu:///system"
 

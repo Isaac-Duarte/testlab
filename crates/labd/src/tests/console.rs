@@ -1,0 +1,375 @@
+//! Console API: permissions, endpoint choice, and the WebSocket tunnel end to end against a
+//! scripted guacd over real TCP.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use futures_util::{SinkExt, StreamExt};
+use lab_core::{ConsoleEndpoint, ConsoleProtocol, ConsoleScope, MachineState};
+use lab_guac::{Instruction, LengthUnit, Parser};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+use super::*;
+use crate::images::FakeImages;
+
+fn size() -> Value {
+    json!({ "width": 1280, "height": 800, "dpi": 96, "timezone": "Europe/Berlin" })
+}
+
+async fn open(app: &TestApp, id: &str, user: &str, body: Value) -> (StatusCode, Value) {
+    post(app, &format!("/api/machines/{id}/console"), user, body).await
+}
+
+fn id(m: &Value) -> String {
+    m["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn console_permissions_follow_adr_0002() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await; // admin
+    get(&app, "/api/me", CAROL).await;
+    let m = create_ready(&app, BOB, "desk").await;
+    let mid = id(&m);
+
+    let (s, v) = open(&app, &mid, BOB, size()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["protocol"], "vnc");
+    assert_eq!(v["ws_url"], "/api/console/ws");
+    assert_eq!(v["expires_in_secs"], 60);
+    assert_eq!(v["token"].as_str().unwrap().len(), 64);
+
+    // Someone else: 403 with a hint naming the owner.
+    let (s, v) = open(&app, &mid, CAROL, size()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_api_error(&v, "forbidden");
+    assert!(v["hint"].as_str().unwrap().contains(BOB), "{v}");
+
+    // Admins always can.
+    let (s, _) = open(&app, &mid, ALICE, size()).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Shared: everyone it's shared with can.
+    let (s, _) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{mid}"),
+        Some(BOB),
+        Some(json!({ "shared": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = open(&app, &mid, CAROL, size()).await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, v) = call(
+        &app,
+        "POST",
+        &format!("/api/machines/{mid}/console"),
+        None,
+        Some(size()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
+    let (s, _) = open(&app, &Uuid::new_v4().to_string(), BOB, size()).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // Tokens are in memory only.
+    assert_eq!(app.state.consoles.len(), 3);
+}
+
+#[tokio::test]
+async fn console_request_validation_and_endpoint_choice() {
+    let app = test_app().await;
+    let m = create_ready(&app, ALICE, "srv").await;
+    let mid = id(&m);
+
+    for bad in [
+        json!({ "width": 0, "height": 800, "dpi": 96 }),
+        json!({ "width": 1280, "height": 800, "dpi": 9000 }),
+        json!({ "width": 1280, "height": 800, "dpi": 96, "timezone": "Europe/Berlin; rm" }),
+        json!({ "width": 1280 }),
+    ] {
+        let (s, v) = open(&app, &mid, ALICE, bad.clone()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+        assert_api_error(&v, "invalid");
+    }
+
+    // Asking for a console the machine doesn't have: 409 naming what it does have.
+    let (s, v) = open(
+        &app,
+        &mid,
+        ALICE,
+        json!({ "protocol": "ssh", "width": 800, "height": 600, "dpi": 96 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["hint"], "Open it with VNC instead.");
+
+    // SSH when asked for and available.
+    *app.provider.consoles.lock().unwrap() = Some(vec![
+        ConsoleEndpoint {
+            protocol: ConsoleProtocol::Vnc,
+            scope: ConsoleScope::HostLoopback,
+            host: "127.0.0.1".into(),
+            port: 5901,
+            password: None,
+            username: None,
+        },
+        ConsoleEndpoint {
+            protocol: ConsoleProtocol::Ssh,
+            scope: ConsoleScope::GuestNetwork,
+            host: "192.168.122.50".into(),
+            port: 22,
+            password: None,
+            username: None,
+        },
+    ]);
+    let (s, v) = open(
+        &app,
+        &mid,
+        ALICE,
+        json!({ "protocol": "ssh", "width": 800, "height": 600, "dpi": 96 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["protocol"], "ssh");
+
+    // A SPICE-only display: 422 with the "switch it to VNC" hint.
+    *app.provider.consoles.lock().unwrap() = Some(vec![ConsoleEndpoint {
+        protocol: ConsoleProtocol::Spice,
+        scope: ConsoleScope::HostLoopback,
+        host: "127.0.0.1".into(),
+        port: 5930,
+        password: None,
+        username: None,
+    }]);
+    let (s, v) = open(&app, &mid, ALICE, size()).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_api_error(&v, "unsupported");
+    assert_eq!(v["hint"], lab_guac::SPICE_HINT);
+
+    // Not running: 409 "Start it first."
+    app.provider
+        .set_state(m["backend_ref"].as_str().unwrap(), MachineState::Stopped);
+    reconciler::reconcile_once(&app.state).await.unwrap();
+    let (s, v) = open(&app, &mid, ALICE, size()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["hint"], "Start it first.");
+}
+
+/// A scripted guacd on a real TCP port: answers the handshake, sends a first frame, and
+/// records everything it receives. Hangs up when told `disconnect`.
+async fn fake_guacd() -> (String, Arc<Mutex<Vec<Instruction>>>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let seen = Arc::new(Mutex::new(vec![]));
+    let seen2 = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let seen = seen2.clone();
+            tokio::spawn(async move {
+                let mut p = Parser::new(LengthUnit::CodePoints);
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    p.push(&buf[..n]);
+                    while let Some(i) = p.next_instruction().unwrap() {
+                        seen.lock().unwrap().push(i.clone());
+                        let reply: &[u8] = match i.opcode.as_str() {
+                            "select" => b"4.args,13.VERSION_1_5_0,8.hostname,4.port,8.password;",
+                            "connect" => {
+                                b"5.ready,5.$c0ff;4.size,1.0,4.1280,3.800;4.sync,2.42,1.0;"
+                            }
+                            "disconnect" => return,
+                            _ => b"",
+                        };
+                        s.write_all(reply).await.unwrap();
+                    }
+                }
+            });
+        }
+    });
+    (addr, seen)
+}
+
+async fn serve(app: &TestApp) -> SocketAddr {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let router = app.router.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            l,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    addr
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_ws(addr: SocketAddr, token: &str, user: &str) -> Ws {
+    let mut req = format!("ws://{addr}/api/console/ws?token={token}")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("sec-websocket-protocol", "guacamole".parse().unwrap());
+    req.headers_mut()
+        .insert(TEST_USER_HEADER, user.parse().unwrap());
+    let (ws, resp) = tokio_tungstenite::connect_async(req).await.unwrap();
+    assert_eq!(resp.headers()["sec-websocket-protocol"], "guacamole");
+    ws
+}
+
+/// Next message: `Ok(text)` or `Err((close code, reason))`.
+async fn next(ws: &mut Ws) -> Result<String, (u16, String)> {
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("tunnel went quiet")
+            .expect("stream ended")
+            .unwrap();
+        match m {
+            Message::Text(t) => return Ok(t.as_str().to_owned()),
+            Message::Close(Some(f)) => return Err((f.code.into(), f.reason.as_str().to_owned())),
+            Message::Close(None) => return Err((0, String::new())),
+            _ => continue,
+        }
+    }
+}
+
+async fn wait_audit(app: &TestApp, action: &str) -> lab_core::AuditEntry {
+    for _ in 0..200 {
+        let rows = db::list_audit(&app.state.db, None, 100).await.unwrap();
+        if let Some(r) = rows.into_iter().find(|r| r.action == action) {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no {action} audit row");
+}
+
+#[tokio::test]
+async fn console_tunnel_end_to_end() {
+    let (guacd, seen) = fake_guacd().await;
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.guacd_addr = guacd).await;
+    let addr = serve(&app).await;
+    let m = create_ready(&app, ALICE, "desk").await;
+    let (s, v) = open(&app, &id(&m), ALICE, size()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let token = v["token"].as_str().unwrap();
+
+    let mut ws = connect_ws(addr, token, ALICE).await;
+    // 1. the tunnel UUID, exactly as WebSocketTunnel expects it
+    let first = next(&mut ws).await.unwrap();
+    assert!(first.starts_with("0.,36."), "{first}");
+    let mut got = lab_guac::protocol::parse_all(&first, LengthUnit::Utf16).unwrap();
+    assert_eq!(got[0].opcode, "");
+    let tunnel_id: Uuid = got[0].args[0].parse().unwrap();
+    // 2. ready + display instructions
+    while got.len() < 4 {
+        got.extend(
+            lab_guac::protocol::parse_all(&next(&mut ws).await.unwrap(), LengthUnit::Utf16)
+                .unwrap(),
+        );
+    }
+    let ops: Vec<_> = got.iter().map(|i| i.opcode.as_str()).collect();
+    assert_eq!(ops, ["", "ready", "size", "sync"]);
+    assert_eq!(got[1].args, ["$c0ff"]);
+
+    // guacd got the handshake: VNC to the fake endpoint, our size, timezone and name.
+    {
+        let seen = seen.lock().unwrap();
+        let by = |op: &str| seen.iter().find(|i| i.opcode == op).cloned().unwrap();
+        assert_eq!(by("select").args, ["vnc"]);
+        assert_eq!(by("size").args, ["1280", "800", "96"]);
+        assert_eq!(by("timezone").args, ["Europe/Berlin"]);
+        assert_eq!(by("name").args, [ALICE]);
+        assert_eq!(
+            by("connect").args,
+            ["VERSION_1_5_0", "127.0.0.1", "5900", ""]
+        );
+    }
+    let open_row = wait_audit(&app, "console.open").await;
+    assert_eq!(open_row.detail["protocol"], "vnc");
+    assert_eq!(open_row.detail["tunnel_id"], tunnel_id.to_string());
+    assert_eq!(open_row.target_id, Some(id(&m)));
+
+    // Pings are answered by labd, not forwarded; real instructions are.
+    ws.send(Message::text("0.,4.ping,13.1700000000000;"))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut ws).await.unwrap(), "0.,4.ping,13.1700000000000;");
+    ws.send(Message::text("4.sync,2.42;")).await.unwrap();
+    ws.send(Message::text("10.disconnect;")).await.unwrap();
+    // guacd hangs up after `disconnect`: a normal close, reason "0".
+    assert_eq!(next(&mut ws).await, Err((1000, "0".into())));
+    {
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|i| i.opcode == "sync"));
+        assert!(
+            !seen.iter().any(|i| i.opcode.is_empty()),
+            "pings leaked to guacd"
+        );
+    }
+    let close_row = wait_audit(&app, "console.close").await;
+    assert_eq!(close_row.detail["reason"], "client_disconnected");
+    assert!(
+        close_row.detail["duration_secs"].is_number(),
+        "{close_row:?}"
+    );
+    assert_eq!(close_row.detail["tunnel_id"], tunnel_id.to_string());
+
+    // The token was single-use.
+    let mut ws = connect_ws(addr, token, ALICE).await;
+    let err = next(&mut ws).await.unwrap();
+    assert!(err.starts_with("5.error,"), "{err}");
+    assert!(err.ends_with(",3.769;"), "{err}");
+    assert_eq!(next(&mut ws).await, Err((1008, "769".into())));
+}
+
+#[tokio::test]
+async fn console_tunnel_rejections() {
+    let app = test_app_custom(Arc::new(FakeImages), |c| {
+        // Nothing listens here.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        c.guacd_addr = l.local_addr().unwrap().to_string();
+    })
+    .await;
+    let addr = serve(&app).await;
+    get(&app, "/api/me", ALICE).await;
+    let m = create_ready(&app, BOB, "desk").await;
+
+    // Someone else's token.
+    let (_, v) = open(&app, &id(&m), BOB, size()).await;
+    let mut ws = connect_ws(addr, v["token"].as_str().unwrap(), ALICE).await;
+    let err = next(&mut ws).await.unwrap();
+    assert!(err.contains("someone else"), "{err}");
+    assert_eq!(next(&mut ws).await, Err((1008, "771".into())));
+
+    // guacd down: UPSTREAM_NOT_FOUND (519) with a hint to start it.
+    let (_, v) = open(&app, &id(&m), BOB, size()).await;
+    let mut ws = connect_ws(addr, v["token"].as_str().unwrap(), BOB).await;
+    let err = next(&mut ws).await.unwrap();
+    assert!(err.contains("guacd") && err.contains("compose"), "{err}");
+    assert_eq!(next(&mut ws).await, Err((1011, "519".into())));
+
+    // Plain HTTP (no upgrade) and a missing token: ordinary ApiErrors.
+    let (s, v) = get(&app, "/api/console/ws?token=abc", BOB).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_api_error(&v, "invalid");
+    let (s, v) = get(&app, "/api/console/ws", BOB).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_api_error(&v, "invalid");
+}

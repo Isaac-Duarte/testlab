@@ -84,7 +84,7 @@ fn is_root() -> bool {
     rustix::process::geteuid().is_root()
 }
 
-fn copy_meta(src: &std::fs::Metadata, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn copy_meta(src: &std::fs::Metadata, dst: &Path) -> std::io::Result<()> {
     if is_root() {
         std::os::unix::fs::lchown(dst, Some(src.uid()), Some(src.gid()))?;
     }

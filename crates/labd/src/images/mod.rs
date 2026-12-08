@@ -1,9 +1,12 @@
 //! Where a new machine's disk comes from: the OS catalog, the image library (ISOs, golden
 //! images, downloads, builds) and per-machine first-boot seeds (WP-08/WP-09).
 //!
-//! Files live under `<data_dir>/images/`: `iso/` (downloaded discs), `golden/` (read-only
-//! base disks that machines are linked clones of), `build/` (scratch while building),
-//! `logs/` (one build log per job). Per-machine seed discs go to `<data_dir>/seeds/`.
+//! Downloaded discs go to the library (`library_dir`, default `<data_dir>/images/iso/`;
+//! may be a removable drive, see docs/storage.md). Everything else lives under
+//! `<data_dir>/images/`: `golden/` (read-only base disks that machines are linked clones
+//! of: kept on the fast disk), `build/` (scratch while building), `logs/` (one build log
+//! per job). Per-machine seed discs go to `<data_dir>/seeds/`. Free space is checked
+//! before a download or build starts ([`crate::storage::Storage::require_space`]).
 //!
 //! [`ImageCatalog`] is what the machine-create flow needs; [`ImageLibrary`] is the real one.
 //! [`NoImages`] / [`FakeImages`] are for tests and `dev_fake_provider`.

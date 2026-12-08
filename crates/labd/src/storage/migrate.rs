@@ -736,13 +736,24 @@ pub async fn run(
             let _ = writeln!(out, "  {what} {}%", last.min(100));
         }
     };
-    let r = {
+    let r = if p.from.is_dir() {
         let mut buf = Vec::new();
         let r = copy::copy_tree(&p.from, &p.to, &p.entries, &mut |d| {
             tick(d, "copied", &mut buf)
         });
         out.write_all(&buf)?;
         r
+    } else {
+        // Nothing there yet (e.g. no ISO downloaded): just the new folder, owned like the
+        // nearest existing parent of the old one (the data folder: labd's).
+        let like = p
+            .from
+            .ancestors()
+            .find(|a| a.is_dir())
+            .unwrap_or(Path::new("/"))
+            .to_owned();
+        std::fs::create_dir_all(&p.to)
+            .and_then(|()| copy::copy_meta(&std::fs::metadata(&like)?, &p.to))
     };
     if let Err(e) = r {
         remove_copy(&p.to, to_existed);
@@ -1220,6 +1231,53 @@ mod tests {
             doms.defs.lock().unwrap()[0]
                 .xml
                 .contains(&lib.join("x.iso").display().to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_move_with_nothing_archived_yet_and_manifests() {
+        let s = setup().await;
+        let new = s.root.join("store/archive");
+        let req = Request {
+            config_path: s.config_path.clone(),
+            kind: StorageKind::Archive,
+            to: new.clone(),
+            mount: None,
+            dry_run: false,
+        };
+        run(&req, &s.cfg, &RealFs, &NoDomains, &mut Vec::new())
+            .await
+            .unwrap();
+        assert!(new.is_dir());
+        let cfg = Config::load(&s.config_path, true).unwrap();
+        assert_eq!(cfg.archive_dir(), new);
+
+        // Moving data_dir rewrites archive manifests (golden path, definition) elsewhere.
+        let m = new.join("machines/box-1");
+        std::fs::create_dir_all(&m).unwrap();
+        let golden = cfg.data_dir.join("images/golden/g.qcow2");
+        std::fs::write(
+            m.join("manifest.json"),
+            serde_json::json!({"export": {"base_image": golden, "definition": format!("<disk><backingStore><source file='{}'/></backingStore></disk>", golden.display())}}).to_string(),
+        )
+        .unwrap();
+        let fast = s.root.join("fast");
+        let req = Request {
+            kind: StorageKind::Data,
+            to: fast.clone(),
+            ..req
+        };
+        run(&req, &cfg, &RealFs, &NoDomains, &mut Vec::new())
+            .await
+            .unwrap();
+        let text = std::fs::read_to_string(m.join("manifest.json")).unwrap();
+        let moved_golden = fast.join("images/golden/g.qcow2").display().to_string();
+        assert_eq!(text.matches(&moved_golden).count(), 2, "{text}");
+        let cfg = Config::load(&s.config_path, true).unwrap();
+        assert_eq!(
+            cfg.archive_dir(),
+            new,
+            "explicit archive outside data stays"
         );
     }
 }

@@ -43,6 +43,32 @@ Your `/etc/labd/labd.toml` is kept. The new example is installed next to it at
 `/usr/local/share/testlab/labd.example.toml`. labd restarts, and jobs that were running at
 that moment are marked failed with "try again", so upgrade when nobody is creating machines.
 
+## Storage: data folder, library, archive
+
+Testlab keeps VM disks, golden images and its database in `data_dir`, which must be fast.
+ISOs (`library_dir`) and archives (`archive_dir`) can live on a slower or removable drive.
+They default to folders inside data_dir. [docs/storage.md](../docs/storage.md) covers:
+
+- the settings;
+- how labd behaves when a drive is unplugged (it marks the location unavailable, keeps
+  running, and never writes into the empty mountpoint);
+- free-space checks;
+- archiving machines;
+- moving a location.
+
+The short version:
+
+- **After changing data_dir, library_dir, archive_dir or their `*_mount`, run
+  `sudo deploy/install.sh --skip-build`.** install.sh derives the unit's `ReadWritePaths=`
+  from labd.toml. A location on a removable drive is listed as `-<mountpoint>`, so labd
+  still starts without the drive.
+- **To move a location, use `migrate-storage`.** Don't copy files by hand: VM definitions,
+  overlays and database rows point at the old paths. Run
+  `sudo systemctl stop labd && sudo labctl migrate-storage --data-dir /new/place --dry-run`,
+  then the same without `--dry-run`, then `sudo deploy/install.sh --skip-build`.
+- `labctl doctor` checks each location: it exists, labd can write to it, its drive is
+  mounted, and there's free space. It warns if data_dir is on a spinning or USB disk.
+
 ## Backing up the key
 
 ControlUp registration codes (agent profiles) and the passwords of machines' local accounts
@@ -124,7 +150,7 @@ gateway address instead of the person.
   it) and its data_dir. It doesn't open `/dev/kvm` (QEMU does), so it isn't in `kvm`. It doesn't
   run Docker (install.sh starts guacd as root), so it isn't in `docker`. Note that `libvirt`
   membership is root-equivalent, as it is for anything that manages system VMs.
-- **Hardened unit.** `ProtectSystem=strict` (only data_dir is writable), `NoNewPrivileges`,
+- **Hardened unit.** `ProtectSystem=strict` (only data_dir, and library/archive folders outside it, are writable), `NoNewPrivileges`,
   `PrivateTmp`, no capabilities, `@system-service` syscalls, and more. Each directive was
   checked against what labd does: socket connects, `qemu-img`, `nvidia-smi`,
   `/proc/meminfo`, `/dev/dri`. `PrivateUsers`, `PrivateDevices` and `ProcSubset=pid` would

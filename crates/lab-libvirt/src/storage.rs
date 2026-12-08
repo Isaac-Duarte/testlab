@@ -439,12 +439,12 @@ fn export_name(source: &Path) -> String {
         .unwrap_or_else(|| "disk.qcow2".into())
 }
 
+/// `(source, file name in the export)` pairs, and the base image the disks were linked to.
+type ExportPlan = (Vec<(PathBuf, String)>, Option<String>);
+
 /// What an export of a stopped domain will copy: `(source, file name in the export)`.
 /// Only files inside the machine's own folder; refuses anything else.
-pub(crate) fn export_plan(
-    xml: &str,
-    machine_dir: &Path,
-) -> LabResult<(Vec<(PathBuf, String)>, Option<String>)> {
+pub(crate) fn export_plan(xml: &str, machine_dir: &Path) -> LabResult<ExportPlan> {
     let f = crate::inspect::parse_domain(xml)?;
     let mut files = Vec::new();
     for d in f.disks.iter().filter(|d| d.device == "disk") {

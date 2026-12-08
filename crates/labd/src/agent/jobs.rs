@@ -499,7 +499,7 @@ async fn install_inner(
         .await?;
     for (what, text) in [("output", &out.stdout), ("errors", &out.stderr)] {
         let t = text.trim();
-        if !t.is_empty() {
+        if !t.is_empty() && !windows::is_progress_noise(t) {
             let t: String = scrub.text(t).chars().take(2000).collect();
             ctx.log(format!("Installer {what}: {t}")).await?;
         }

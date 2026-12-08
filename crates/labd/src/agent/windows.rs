@@ -81,6 +81,7 @@ pub fn run_script(program: &str, command_line: &str) -> String {
     format!(
         "{RUN_MARKER}\n\
          $ErrorActionPreference = 'Stop'\n\
+         $ProgressPreference = 'SilentlyContinue'\n\
          $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
          $psi.FileName = '{}'\n\
          $psi.Arguments = '{}'\n\
@@ -91,6 +92,13 @@ pub fn run_script(program: &str, command_line: &str) -> String {
         q(program),
         q(command_line)
     )
+}
+
+/// PowerShell's serialized progress records on stderr ("#< CLIXML" with only progress
+/// objects, e.g. "Preparing modules for first use"): not an error, so not worth logging.
+pub fn is_progress_noise(stderr: &str) -> bool {
+    let t = stderr.trim();
+    t.starts_with("#< CLIXML") && !t.contains("S=\"Error\"") && !t.contains("S=\"Warning\"")
 }
 
 /// The command line inside a [`run_script`] (for tests and the fake guest).
@@ -455,6 +463,17 @@ mod tests {
             "C/Program Files/ControlUp/x.log"
         );
         assert_eq!(resolve_program("MSIEXEC"), MSIEXEC);
+    }
+
+    #[test]
+    fn progress_noise() {
+        assert!(is_progress_noise(
+            "#< CLIXML\r\n<Objs Version=\"1.1.0.1\"><Obj S=\"progress\" RefId=\"0\"></Obj></Objs>"
+        ));
+        assert!(!is_progress_noise(
+            "#< CLIXML\r\n<Objs><S S=\"Error\">boom</S></Objs>"
+        ));
+        assert!(!is_progress_noise("msiexec failed"));
     }
 
     #[test]

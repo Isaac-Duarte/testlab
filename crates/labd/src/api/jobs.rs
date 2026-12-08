@@ -1,25 +1,21 @@
-//! Jobs: list, get, cancel.
+//! Jobs: list, get, log, cancel.
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use lab_core::{Job, JobsQuery, LabError, LabResult};
+use lab_core::{Job, JobLogLine, JobLogQuery, JobsQuery, LabError};
 use uuid::Uuid;
 
-use super::machines::{can_act, load_visible};
+use super::machines::{can_manage, load_visible};
 use crate::auth::CurrentUser;
 use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
 use crate::state::AppState;
 
-/// May `user` see `job`? Admins: all. Members: jobs they started, or on machines they can see.
-pub async fn can_view_job(st: &AppState, user: &CurrentUser, job: &Job) -> LabResult<bool> {
-    if user.is_admin() || job.user_id == user.0.id {
-        return Ok(true);
-    }
-    let Some(mid) = job.machine_id else {
-        return Ok(false);
-    };
-    Ok(load_visible(st, user, mid).await.is_ok())
+/// May `user` see `job`? Admins: all. Members: jobs they started, and every job on a
+/// machine (everyone sees every machine and its activity, ADR-0002 #2), even one that has
+/// since been deleted.
+pub fn can_view_job(user: &CurrentUser, job: &Job) -> bool {
+    user.is_admin() || job.user_id == user.0.id || job.machine_id.is_some()
 }
 
 #[utoipa::path(get, path = "/api/jobs", tag = "jobs", params(JobsQuery),
@@ -52,9 +48,28 @@ pub async fn get_job(
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<ApiJson<Job>> {
     match db::get_job(&st.db, id).await? {
-        Some(j) if can_view_job(&st, &user, &j).await? => Ok(ApiJson(j)),
+        Some(j) if can_view_job(&user, &j) => Ok(ApiJson(j)),
         _ => Err(LabError::not_found("That job").into()),
     }
+}
+
+/// What a job reported, line by line: the most recent `limit` lines, oldest first. Kept
+/// after the job finishes (up to 500 lines per job).
+#[utoipa::path(get, path = "/api/jobs/{id}/log", tag = "jobs",
+    params(("id" = Uuid, Path, description = "Job id"), JobLogQuery),
+    responses((status = 200, body = Vec<JobLogLine>), (status = 404, body = lab_core::ApiError)))]
+pub async fn job_log(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<JobLogQuery>,
+) -> AppResult<ApiJson<Vec<JobLogLine>>> {
+    match db::get_job(&st.db, id).await? {
+        Some(j) if can_view_job(&user, &j) => {}
+        _ => return Err(LabError::not_found("That job").into()),
+    }
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    Ok(ApiJson(db::job_log(&st.db, id, limit).await?))
 }
 
 /// Ask a queued or running job to stop. Returns 202; watch the job for `cancelled`.
@@ -67,14 +82,14 @@ pub async fn cancel_job(
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     let job = match db::get_job(&st.db, id).await? {
-        Some(j) if can_view_job(&st, &user, &j).await? => j,
+        Some(j) if can_view_job(&user, &j) => j,
         _ => return Err(LabError::not_found("That job").into()),
     };
     let allowed = user.is_admin()
         || job.user_id == user.0.id
         || match job.machine_id {
             Some(mid) => match db::get_machine(&st.db, mid).await? {
-                Some(m) => can_act(&user, &m),
+                Some(m) => can_manage(&user, &m),
                 None => false,
             },
             None => false,

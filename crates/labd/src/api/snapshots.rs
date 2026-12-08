@@ -1,11 +1,16 @@
 //! Snapshots of a machine. Taking, reverting and deleting run as jobs; listing is direct.
+//!
+//! Everyone can list a machine's snapshots; whoever may use the machine can take one;
+//! going back to one and deleting one stay with the owner and admins (ADR-0002 #2).
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use lab_core::{CreateSnapshotRequest, Job, JobKind, LabError, LabResult, MachineState, Snapshot};
+use lab_core::{
+    CreateSnapshotRequest, Job, JobKind, LabError, LabResult, Machine, MachineState, Snapshot,
+};
 use uuid::Uuid;
 
-use super::machines::{emit_machine, load_actionable, load_visible, provider_for};
+use super::machines::{emit_machine, load_manageable, load_usable, load_visible, provider_for};
 use crate::auth::CurrentUser;
 use crate::db;
 use crate::error::{ApiJson, ApiPath, AppResult};
@@ -26,20 +31,21 @@ fn validate_snapshot_name(name: &str) -> LabResult<()> {
     Ok(())
 }
 
+/// Audit a snapshot action; the detail carries the machine's name (as machine entries do).
 async fn audit(
     st: &AppState,
     user: &CurrentUser,
     action: &str,
-    machine_id: Uuid,
-    name: &str,
+    m: &Machine,
+    snapshot: &str,
 ) -> LabResult<()> {
     db::audit(
         &st.db,
         Some(&user.0),
         action,
         "machine",
-        Some(machine_id.to_string()),
-        serde_json::json!({ "snapshot": name }),
+        Some(m.id.to_string()),
+        serde_json::json!({ "name": m.name, "snapshot": snapshot }),
     )
     .await
 }
@@ -54,7 +60,14 @@ pub async fn list_snapshots(
 ) -> AppResult<ApiJson<Vec<Snapshot>>> {
     let m = load_visible(&st, &user, id).await?;
     let provider = provider_for(&st, &m.provider)?;
-    Ok(ApiJson(provider.snapshots(&m.backend_ref).await?))
+    let mut list = provider.snapshots(&m.backend_ref).await?;
+    let creators = db::snapshot_creators(&st.db, id).await?;
+    for s in &mut list {
+        if s.created_by.is_none() {
+            s.created_by = creators.get(&s.name).cloned();
+        }
+    }
+    Ok(ApiJson(list))
 }
 
 #[utoipa::path(post, path = "/api/machines/{id}/snapshots", tag = "snapshots",
@@ -68,7 +81,7 @@ pub async fn create_snapshot(
     ApiJson(req): ApiJson<CreateSnapshotRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     validate_snapshot_name(&req.name)?;
-    let m = load_actionable(&st, &user, id).await?;
+    let m = load_usable(&st, &user, id).await?;
     if matches!(m.state, MachineState::Creating | MachineState::Deleting) {
         return Err(LabError::conflict(
             "This machine is still being set up or removed",
@@ -82,6 +95,7 @@ pub async fn create_snapshot(
         req.description.clone(),
         m.backend_ref.clone(),
     );
+    let (st2, login) = (st.clone(), user.0.login.clone());
     let job = st
         .jobs
         .submit(
@@ -93,12 +107,13 @@ pub async fn create_snapshot(
                 ctx.update(format!("Taking snapshot \"{name}\""), Some(0.2))
                     .await?;
                 provider.snapshot(&backend_ref, &name, &desc).await?;
+                db::record_snapshot(&st2.db, id, &name, &login).await?;
                 ctx.update(format!("Snapshot \"{name}\" taken"), Some(1.0))
                     .await
             },
         )
         .await?;
-    audit(&st, &user, "snapshot.create", id, &req.name).await?;
+    audit(&st, &user, "snapshot.create", &m, &req.name).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
@@ -112,7 +127,7 @@ pub async fn revert_snapshot(
     ApiPath((id, name)): ApiPath<(Uuid, String)>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     validate_snapshot_name(&name)?;
-    let m = load_actionable(&st, &user, id).await?;
+    let m = load_manageable(&st, &user, id, "go back to a snapshot").await?;
     let provider = provider_for(&st, &m.provider)?;
     let (st2, snap, backend_ref) = (st.clone(), name.clone(), m.backend_ref.clone());
     let job = st
@@ -137,7 +152,7 @@ pub async fn revert_snapshot(
             },
         )
         .await?;
-    audit(&st, &user, "snapshot.revert", id, &name).await?;
+    audit(&st, &user, "snapshot.revert", &m, &name).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
@@ -150,9 +165,9 @@ pub async fn delete_snapshot(
     ApiPath((id, name)): ApiPath<(Uuid, String)>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     validate_snapshot_name(&name)?;
-    let m = load_actionable(&st, &user, id).await?;
+    let m = load_manageable(&st, &user, id, "delete snapshots").await?;
     let provider = provider_for(&st, &m.provider)?;
-    let (snap, backend_ref) = (name.clone(), m.backend_ref.clone());
+    let (st2, snap, backend_ref) = (st.clone(), name.clone(), m.backend_ref.clone());
     let job = st
         .jobs
         .submit(
@@ -164,11 +179,12 @@ pub async fn delete_snapshot(
                 ctx.update(format!("Deleting snapshot \"{snap}\""), Some(0.2))
                     .await?;
                 provider.delete_snapshot(&backend_ref, &snap).await?;
+                db::forget_snapshot(&st2.db, id, &snap).await?;
                 ctx.update(format!("Snapshot \"{snap}\" deleted"), Some(1.0))
                     .await
             },
         )
         .await?;
-    audit(&st, &user, "snapshot.delete", id, &name).await?;
+    audit(&st, &user, "snapshot.delete", &m, &name).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }

@@ -17,10 +17,12 @@
 	<Shell me={me.data}>{@render children()}</Shell>
 {:else if me.isPending}
 	<div class="app" aria-busy="true">
-		<aside class="side" aria-label="Loading navigation">
-			<div style="padding:2px 10px 14px;display:flex;gap:8px;align-items:center"><Logo /></div>
-			{#each [1, 2, 3] as i (i)}<div style="padding:9px 10px"><Skeleton w="70%" /></div>{/each}
-		</aside>
+		<div class="side-rail">
+			<aside class="side" aria-label="Loading navigation">
+				<div style="padding:2px 10px 14px;display:flex;gap:8px;align-items:center"><Logo /></div>
+				{#each [1, 2, 3] as i (i)}<div style="padding:9px 10px"><Skeleton w="70%" /></div>{/each}
+			</aside>
+		</div>
 		<main class="main"><div class="page"><Skeleton w="220px" h="34px" /><Skeleton h="96px" r="10px" /><Skeleton h="240px" r="10px" /></div></main>
 	</div>
 	<span class="sr-only" role="status">Loading Testlab…</span>

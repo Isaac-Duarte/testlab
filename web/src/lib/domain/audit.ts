@@ -13,6 +13,11 @@ export interface AuditLine {
 	tone: 'ok' | 'admin' | 'err' | 'neutral';
 }
 
+const SETTING_NAMES: Record<string, string> = {
+	agent_code_help: '“Where do I find the registration code?”',
+	team_contact: 'Team contact on Help'
+};
+
 const str = (v: unknown) => (typeof v === 'string' ? v : v == null ? '' : String(v));
 
 function quotaText(q: unknown): string {
@@ -21,7 +26,10 @@ function quotaText(q: unknown): string {
 	return `${o.max_vcpus} vCPU, ${gb(o.max_memory_mib)} RAM, ${o.max_disk_gib} GB disk, ${o.max_running} running`;
 }
 
-/** `names` maps machine ids to names, for entries (snapshots) that only carry the id. */
+/**
+ * labd puts the machine's name in every machine entry's detail (snapshot entries too, since
+ * WP-05b). `names` (machine id → name) is only a fallback for entries written before that.
+ */
 export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>): AuditLine {
 	const d = a.detail ?? {};
 	const name = str(d.name) || names?.get(str(a.target_id)) || str(a.target_id).slice(0, 8);
@@ -47,11 +55,23 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 		case 'machine.import':
 			return { what: 'Found an existing machine', on: name, details: 'Testlab didn’t create it, so it won’t delete it', group: 'machines', tone: 'admin' };
 		case 'snapshot.create':
-			return { what: 'Took snapshot', on: name, details: snap, group: 'machines', tone: 'ok' };
+			return { what: 'Took snapshot', on: name, details: d.automatic ? `${snap} (taken automatically when it was ready)` : snap, group: 'machines', tone: 'ok' };
 		case 'snapshot.revert':
 			return { what: 'Went back to snapshot', on: name, details: snap, group: 'machines', tone: 'neutral' };
 		case 'snapshot.delete':
 			return { what: 'Deleted snapshot', on: name, details: snap, group: 'machines', tone: 'neutral' };
+		case 'host.update': {
+			const r = d.memory_reserve_mib as { before?: number; after?: number } | undefined;
+			return {
+				what: 'Changed the RAM held back',
+				on: 'The host',
+				details: r?.after != null ? `${r.before != null ? `${gb(r.before)} to ` : ''}${gb(r.after)}` : '',
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
+		case 'setting.update':
+			return { what: 'Changed help text', on: SETTING_NAMES[str(d.key)] ?? str(d.key), details: '', group: 'admin', tone: 'admin' };
 		case 'job.cancel':
 			return { what: 'Cancelled a job', on: str(d.kind).replace(/_/g, ' '), details: '', group: 'machines', tone: 'neutral' };
 		case 'user.update': {

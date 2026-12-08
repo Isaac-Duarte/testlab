@@ -74,7 +74,7 @@
 			<SearchBox bind:value={q} label="Search machines" placeholder="Name, system or owner" width="280px" />
 		</div>
 		{#if machines.isSuccess && !emptyMine}
-			<span class="sm muted" role="status">{view === 'mine' ? 'Your machines' : session.isAdmin ? 'Everyone’s machines' : 'Yours and the ones teammates shared'}, {shown.length} shown</span>
+			<span class="sm muted" role="status">{view === 'mine' ? 'Your machines' : 'Everyone’s machines'}, {shown.length} shown</span>
 		{/if}
 	</div>
 
@@ -107,7 +107,8 @@
 				<MachineCard
 					{m}
 					job={jobs.activeFor(m.id)}
-					canAct={session.canAct(m)}
+					canAct={session.canUse(m)}
+					canManage={session.canManage(m)}
 					ownerName={session.nameOf(m.owner_id, m.owner_login)}
 					showOwner={view === 'team'}
 					isMine={m.owner_id === session.me.id}

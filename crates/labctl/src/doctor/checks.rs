@@ -638,7 +638,7 @@ pub fn docker_forward(f: &Facts) -> CheckResult {
         T,
         "Docker's firewall drops forwarded traffic, so VMs get an IP address but no internet.",
         format!(
-            "{add_rules}; to survive reboots, install the libvirt network hook (step 2 of scripts/01-host-setup.sh)"
+            "{add_rules}; to keep them across reboots and Docker restarts, run deploy/install.sh (it installs testlab-docker-user.service)"
         ),
     )
 }

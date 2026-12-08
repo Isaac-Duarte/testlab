@@ -1,5 +1,5 @@
-// SAMPLE DATA. labd has no agent-profile, agent-install or settings endpoints yet
-// (ADR-0002 #5, #12, #13). Everything the UI shows about agent profiles comes from here,
+// SAMPLE DATA. labd has no agent-profile or agent-install endpoints yet (ADR-0002 #5, #13;
+// the #12 help text is a real setting now, see #lib/api/settings.ts). Everything the UI shows about agent profiles comes from here,
 // and every screen that uses it says so with a "Coming soon" banner or a disabled action.
 // Replace these with API calls when the endpoints exist.
 import type { OsKind } from '#lib/domain/catalog.js';

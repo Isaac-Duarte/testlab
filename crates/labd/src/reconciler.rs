@@ -1,8 +1,9 @@
 //! Keeps the `machines` table in step with what the backends actually have.
 //!
 //! READ-ONLY towards backends: it only ever calls `list()` and `ip_address()`. It updates
-//! state/IP of known machines and imports unknown backend machines (owned by the first
-//! admin). It never starts, stops, creates or deletes anything on a backend.
+//! state/IP (and best-effort disk usage) of known machines and imports unknown backend
+//! machines (owned by the first admin). It never starts, stops, creates or deletes anything
+//! on a backend.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -108,6 +109,8 @@ async fn update_known(
     m: &Machine,
     d: &DiscoveredMachine,
 ) -> LabResult<bool> {
+    // Disk usage changes slowly and constantly: store it quietly, no event.
+    db::set_machine_disk_used(&st.db, m.id, d.disk_used_bytes).await?;
     if st.jobs.machine_busy(m.id) {
         return Ok(false); // a job owns this machine's state until it finishes
     }
@@ -117,12 +120,16 @@ async fn update_known(
         return Ok(false);
     }
     db::set_machine_state(&st.db, m.id, &new_state, ip.as_deref()).await?;
-    st.events.send(Event::Machine(Machine {
-        state: new_state,
-        ip_address: ip,
-        ..m.clone()
-    }));
+    emit(st, m.id).await?;
     Ok(true)
+}
+
+/// Broadcast a machine as stored (so derived fields like `state_changed_at` are current).
+async fn emit(st: &AppState, id: Uuid) -> LabResult<()> {
+    if let Some(m) = db::get_machine(&st.db, id).await? {
+        st.events.send(Event::Machine(m));
+    }
+    Ok(())
 }
 
 async fn handle_missing(st: &AppState, m: &Machine) -> LabResult<bool> {
@@ -146,11 +153,7 @@ async fn handle_missing(st: &AppState, m: &Machine) -> LabResult<bool> {
 async fn set_state(st: &AppState, m: &Machine, state: MachineState) -> LabResult<bool> {
     tracing::warn!(machine = %m.name, backend_ref = %m.backend_ref, ?state, "machine not found on its backend");
     db::set_machine_state(&st.db, m.id, &state, None).await?;
-    st.events.send(Event::Machine(Machine {
-        state,
-        ip_address: None,
-        ..m.clone()
-    }));
+    emit(st, m.id).await?;
     Ok(true)
 }
 
@@ -198,9 +201,12 @@ async fn import(
         imported,
         created_at: db::now(),
         expires_at: None,
+        state_changed_at: db::now(),
+        disk_used_gib: None,
     };
     machine.ip_address = ip_of(provider, &machine, &d.state).await;
     db::insert_machine(&st.db, &machine).await?;
+    db::set_machine_disk_used(&st.db, machine.id, d.disk_used_bytes).await?;
     db::audit(
         &st.db,
         None,
@@ -211,7 +217,7 @@ async fn import(
     )
     .await?;
     tracing::info!(backend_ref = %d.backend_ref, owner = %owner.login, "imported existing machine");
-    st.events.send(Event::Machine(machine));
+    emit(st, machine.id).await?;
     Ok(true)
 }
 

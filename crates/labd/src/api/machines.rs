@@ -1,7 +1,9 @@
 //! Machines: list/get/create/update/start/stop/reboot/delete.
 //!
-//! Ownership: members see their own machines plus shared ones, and act only on their own.
-//! Admins can see (`?all=true`) and act on every machine. Every mutation writes an audit row.
+//! Access (ADR-0002 #2): everyone sees every machine. Using one (start, stop, restart,
+//! console, taking snapshots) is for its owner, admins, and every member when it's shared
+//! with the team. Managing one (delete, going back to or deleting a snapshot, renaming,
+//! notes, sharing) stays with the owner and admins. Every mutation writes an audit row.
 //! Everything that touches a backend runs as a job (202 + `Job`), so the UI shows uniform
 //! progress; checks (ownership, quota, RAM) happen up front and fail the request directly.
 
@@ -14,7 +16,7 @@ use axum::http::StatusCode;
 use lab_core::{
     CreateMachineRequest, CreateMachineResponse, CreateSpec, DeleteMachineRequest, Job, JobKind,
     LabError, LabResult, ListMachinesQuery, Machine, MachineState, OsFamily, Provider,
-    ProviderKind, Resources, StopRequest, UpdateMachineRequest, User,
+    ProviderKind, Resources, Role, StopRequest, UpdateMachineRequest, User,
 };
 use uuid::Uuid;
 
@@ -32,32 +34,63 @@ pub const FORCE_STOP_HINT: &str = "Use Force stop.";
 
 // ---------- access helpers ----------
 
-pub fn can_view(user: &CurrentUser, m: &Machine) -> bool {
+/// Open and use it: start, stop, restart, console, take snapshots.
+pub fn can_use(user: &CurrentUser, m: &Machine) -> bool {
     user.is_admin() || m.owner_id == user.0.id || m.shared
 }
 
-pub fn can_act(user: &CurrentUser, m: &Machine) -> bool {
+/// Manage it: delete it, go back to or delete a snapshot, rename it, edit its notes,
+/// change its sharing.
+pub fn can_manage(user: &CurrentUser, m: &Machine) -> bool {
     user.is_admin() || m.owner_id == user.0.id
 }
 
-/// The machine if the user may see it; NotFound otherwise (don't reveal it exists).
-pub async fn load_visible(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
-    match db::get_machine(&st.db, id).await? {
-        Some(m) if can_view(user, &m) => Ok(m),
-        _ => Err(LabError::not_found("That machine")),
-    }
+/// Any signed-in user may see any machine (ADR-0002 #2); NotFound if it doesn't exist.
+pub async fn load_visible(st: &AppState, _user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
+    db::get_machine(&st.db, id)
+        .await?
+        .ok_or_else(|| LabError::not_found("That machine"))
 }
 
-/// The machine if the user may change it.
-pub async fn load_actionable(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
+/// The machine if the user may use it (see [`can_use`]).
+pub async fn load_usable(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
     let m = load_visible(st, user, id).await?;
-    if !can_act(user, &m) {
+    if !can_use(user, &m) {
         return Err(LabError::forbidden(
             format!(
-                "Only {} (the owner) or an admin can change this machine",
-                m.owner_login
+                "Only {} (the owner) or an admin can use {}, because it isn't shared with the team",
+                m.owner_login, m.name
             ),
-            Some("Ask the owner, or create your own machine."),
+            Some(&format!(
+                "Ask {} to share it with the team, or create your own machine.",
+                m.owner_login
+            )),
+        ));
+    }
+    Ok(m)
+}
+
+/// The machine if the user may manage it (see [`can_manage`]); `what` completes
+/// "Only the owner or an admin can ...", e.g. "delete it".
+pub async fn load_manageable(
+    st: &AppState,
+    user: &CurrentUser,
+    id: Uuid,
+    what: &str,
+) -> LabResult<Machine> {
+    let m = load_visible(st, user, id).await?;
+    if !can_manage(user, &m) {
+        let hint = if m.shared {
+            format!(
+                "{} is shared, so you can start, stop and open it and take snapshots. Deleting it, going back to a snapshot and changing its sharing stay with {} and admins.",
+                m.name, m.owner_login
+            )
+        } else {
+            format!("Ask {}, or create your own machine.", m.owner_login)
+        };
+        return Err(LabError::forbidden(
+            format!("Only {} (the owner) or an admin can {what}", m.owner_login),
+            Some(&hint),
         ));
     }
     Ok(m)
@@ -224,64 +257,115 @@ fn is_active(s: &MachineState) -> bool {
     )
 }
 
-const QUOTA_HINT: &str = "Delete a machine you no longer need, pick a smaller size, or ask an admin to raise your quota.";
-
-/// `owner`'s quota vs. the sum of their machines plus `new` (if creating).
-pub fn check_quota(owner: &User, owned: &[Machine], new: Option<&Resources>) -> LabResult<()> {
-    let q = &owner.quota;
-    let (mut cpu, mut mem, mut disk) = (0u64, 0u64, 0u64);
-    for m in owned.iter().map(|m| &m.resources).chain(new) {
-        cpu += m.vcpus as u64;
-        mem += m.memory_mib;
-        disk += m.disk_gib;
-    }
-    let over = |what: String| LabError::Capacity {
-        message: format!("this would go over your quota: {what}"),
-        hint: Some(QUOTA_HINT.into()),
-    };
-    if cpu > q.max_vcpus as u64 {
-        return Err(over(format!("{cpu} vCPUs of {} allowed", q.max_vcpus)));
-    }
-    if mem > q.max_memory_mib {
-        return Err(over(format!(
-            "{} of {} memory allowed",
-            gib(mem),
-            gib(q.max_memory_mib)
-        )));
-    }
-    if disk > q.max_disk_gib {
-        return Err(over(format!(
-            "{disk} GiB of {} GiB disk allowed",
-            q.max_disk_gib
-        )));
-    }
-    Ok(())
+/// Quotas belong to a machine's owner. Admins are exempt (ADR-0002 #1): machines an admin
+/// owns, and anything an admin does (an admin could raise the quota anyway). RAM
+/// admission control still applies to everyone.
+pub fn quota_applies(owner: &User, actor: &CurrentUser) -> bool {
+    owner.role != Role::Admin && !actor.is_admin()
 }
 
-/// `max_running`: may one more of `owner`'s machines run (excluding `except`)?
-pub fn check_running_quota(owner: &User, owned: &[Machine], except: Option<Uuid>) -> LabResult<()> {
-    let running = owned
-        .iter()
-        .filter(|m| Some(m.id) != except && is_active(&m.state))
-        .count();
-    if running as u32 >= owner.quota.max_running {
+/// Whose quota a message talks about.
+fn whose(owner: &User, actor: &CurrentUser) -> (String, String) {
+    if owner.id == actor.0.id {
+        ("your".into(), "your".into())
+    } else {
+        (format!("{}'s", owner.login), "their".into())
+    }
+}
+
+/// Disk quota (ADR-0002 #1: counts every machine, running or not) for a new machine.
+pub fn check_disk_quota(
+    owner: &User,
+    actor: &CurrentUser,
+    owned: &[Machine],
+    new: &Resources,
+) -> LabResult<()> {
+    if !quota_applies(owner, actor) {
+        return Ok(());
+    }
+    let disk: u64 = owned.iter().map(|m| m.resources.disk_gib).sum::<u64>() + new.disk_gib;
+    let max = owner.quota.max_disk_gib;
+    if disk > max {
+        let (who, _) = whose(owner, actor);
         return Err(LabError::Capacity {
             message: format!(
-                "you already have {running} running machine(s), your limit is {}",
-                owner.quota.max_running
+                "this would go over {who} quota: {disk} GiB of {max} GiB disk allowed (every machine counts, running or not)"
             ),
             hint: Some(
-                "Stop one of your running machines first, or ask an admin to raise your limit."
-                    .into(),
+                "Delete a machine you no longer need, pick a smaller disk, or ask an admin to raise your quota.".into(),
             ),
         });
     }
     Ok(())
 }
 
+/// Running quotas (ADR-0002 #1: vCPUs, RAM and `max_running` count running machines only)
+/// for running one more machine needing `need`; `except` is that machine, if it exists.
+pub fn check_running_quota(
+    owner: &User,
+    actor: &CurrentUser,
+    owned: &[Machine],
+    except: Option<Uuid>,
+    need: &Resources,
+) -> LabResult<()> {
+    if !quota_applies(owner, actor) {
+        return Ok(());
+    }
+    let q = &owner.quota;
+    let active: Vec<&Machine> = owned
+        .iter()
+        .filter(|m| Some(m.id) != except && is_active(&m.state))
+        .collect();
+    let (who, their) = whose(owner, actor);
+    let stop_hint = if their == "your" {
+        "Stop one of your running machines first, or ask an admin to raise your quota.".to_owned()
+    } else {
+        format!(
+            "Ask {} to stop one of their running machines, or ask an admin to raise their quota.",
+            owner.login
+        )
+    };
+    let over = |what: String| LabError::Capacity {
+        message: format!("this would go over {who} quota: {what}"),
+        hint: Some(stop_hint.clone()),
+    };
+    if active.len() as u32 >= q.max_running {
+        return Err(LabError::Capacity {
+            message: format!(
+                "{} already {} {} running machine(s), the limit is {}",
+                if their == "your" {
+                    "you".to_owned()
+                } else {
+                    owner.login.clone()
+                },
+                if their == "your" { "have" } else { "has" },
+                active.len(),
+                q.max_running
+            ),
+            hint: Some(stop_hint.clone()),
+        });
+    }
+    let cpu: u64 = active.iter().map(|m| m.resources.vcpus as u64).sum::<u64>() + need.vcpus as u64;
+    if cpu > q.max_vcpus as u64 {
+        return Err(over(format!(
+            "{cpu} vCPUs running of {} allowed",
+            q.max_vcpus
+        )));
+    }
+    let mem: u64 = active.iter().map(|m| m.resources.memory_mib).sum::<u64>() + need.memory_mib;
+    if mem > q.max_memory_mib {
+        return Err(over(format!(
+            "{} of memory running of {} allowed",
+            gib(mem),
+            gib(q.max_memory_mib)
+        )));
+    }
+    Ok(())
+}
+
 /// RAM admission control at start time.
 pub async fn admit(st: &AppState, need_mib: u64, except: Option<Uuid>) -> LabResult<()> {
-    let cap = st.probe.capacity().await?;
+    let cap = super::host::capacity_now(st).await?;
     // Machines being created/started don't show in MemAvailable yet; count them as taken.
     let pending: u64 = db::list_machines(&st.db)
         .await?
@@ -333,20 +417,15 @@ where
 
 // ---------- handlers ----------
 
-/// Your machines plus shared ones (admins: `?all=true` for every machine).
+/// Every machine: everyone sees the whole team's machines (ADR-0002 #2).
 #[utoipa::path(get, path = "/api/machines", tag = "machines", params(ListMachinesQuery),
     responses((status = 200, body = Vec<Machine>), (status = 401, body = lab_core::ApiError)))]
 pub async fn list_machines(
     State(st): State<AppState>,
-    user: CurrentUser,
-    ApiQuery(q): ApiQuery<ListMachinesQuery>,
+    _user: CurrentUser,
+    ApiQuery(_q): ApiQuery<ListMachinesQuery>,
 ) -> AppResult<ApiJson<Vec<Machine>>> {
-    let list = if q.all && user.is_admin() {
-        db::list_machines(&st.db).await?
-    } else {
-        db::list_visible_machines(&st.db, user.0.id).await?
-    };
-    Ok(ApiJson(list))
+    Ok(ApiJson(db::list_machines(&st.db).await?))
 }
 
 #[utoipa::path(get, path = "/api/machines/{id}", tag = "machines",
@@ -393,10 +472,31 @@ pub async fn create_machine(
         )
         .into());
     }
-    // 2. quota (creating also starts it, so max_running applies too)
+    let network = match req.network.as_deref().map(str::trim) {
+        None | Some("") | Some("lab") => st.config.network.clone(),
+        Some(other) => {
+            return Err(LabError::unsupported_with_hint(
+                format!("The \"{other}\" network"),
+                "Use the \"lab\" network (the private lab network). Other networks, like the office LAN, arrive in a later release.",
+            )
+            .into());
+        }
+    };
+    let expires_at = match req.expires_in_days {
+        None => None,
+        Some(d @ 1..=365) => Some(db::now() + time::Duration::days(d.into())),
+        Some(_) => {
+            return Err(LabError::invalid(
+                "Automatic deletion must be between 1 and 365 days away",
+                Some("Pick a number of days from 1 to 365, or leave it off to keep the machine until you delete it."),
+            )
+            .into());
+        }
+    };
+    // 2. quota (creating also starts it, so the running quotas apply too)
     let owned = db::list_owned_machines(&st.db, user.0.id).await?;
-    check_quota(&user.0, &owned, Some(&resources))?;
-    check_running_quota(&user.0, &owned, None)?;
+    check_disk_quota(&user.0, &user, &owned, &resources)?;
+    check_running_quota(&user.0, &user, &owned, None, &resources)?;
     // 3. image: a golden image must exist for this variant (the seed is written in the job)
     st.images.check(&st.db, &req.os, &req.os_variant).await?;
     // 4. RAM admission
@@ -422,7 +522,9 @@ pub async fn create_machine(
         gpu: req.gpu,
         imported: false,
         created_at: db::now(),
-        expires_at: None,
+        expires_at,
+        state_changed_at: db::now(),
+        disk_used_gib: None,
     };
     db::insert_machine(&st.db, &machine).await?;
     let spec = CreateSpec {
@@ -432,7 +534,7 @@ pub async fn create_machine(
         resources,
         base_image: None,
         install_media: vec![],
-        network: st.config.network.clone(),
+        network,
         gpu: req.gpu,
     };
     let new = NewMachine {
@@ -442,15 +544,18 @@ pub async fn create_machine(
         os: req.os,
         os_variant: req.os_variant.clone(),
     };
+    let clean = req.take_clean_snapshot.then(|| user.0.clone());
+    let steps = create_steps(&req.os, clean.is_some());
     let st2 = st.clone();
     let job = st
         .jobs
-        .submit(
+        .submit_with_steps(
             JobKind::CreateMachine,
             Some(id),
             user.0.id,
             format!("Waiting to create {name}"),
-            move |ctx| run_create(st2, ctx, new, provider, spec),
+            steps,
+            move |ctx| run_create(st2, ctx, new, provider, spec, clean),
         )
         .await;
     let job = match job {
@@ -475,18 +580,44 @@ pub async fn create_machine(
     ))
 }
 
+/// Name and description of the snapshot a create job takes when asked to.
+pub const CLEAN_SNAPSHOT: &str = "clean";
+pub const CLEAN_DESCRIPTION: &str =
+    "Right after Testlab set it up, before the agent and your changes";
+
+/// The steps of a create job, as shown to the user.
+pub fn create_steps(os: &OsFamily, clean: bool) -> Vec<String> {
+    let mut steps = vec![
+        "Copying the image".to_owned(),
+        "Starting the machine".to_owned(),
+    ];
+    if clean {
+        steps.push(match os {
+            OsFamily::Windows => "Waiting for Windows to finish setting up".to_owned(),
+            _ => "Waiting for the first boot to finish".to_owned(),
+        });
+        steps.push("Taking the clean snapshot".to_owned());
+    }
+    steps
+}
+
+/// How often to ask a new machine whether it's ready.
+const READY_POLL: Duration = Duration::from_secs(2);
+
+/// `clean`: take the "clean" snapshot once the machine is ready, on behalf of this user.
 async fn run_create(
     st: AppState,
     ctx: JobCtx,
     new: NewMachine,
     provider: Arc<dyn Provider>,
     mut spec: CreateSpec,
+    clean: Option<User>,
 ) -> LabResult<()> {
     let id = new.id;
     let mut prepared: Option<Prepared> = None;
     let result = async {
-        ctx.update("Preparing the machine's first-boot settings", Some(0.05))
-            .await?;
+        // Copying the image: the linked clone and its first-boot settings disc.
+        ctx.step(0, Some(0.05)).await?;
         let p = st.images.prepare(&st.db, &new).await?;
         spec.base_image = p.media.base_image.clone();
         spec.install_media = p.media.install_media.clone();
@@ -494,20 +625,64 @@ async fn run_create(
             image_store::insert_guest(&st.db, g).await?;
         }
         prepared = Some(p);
-        ctx.update("Creating the machine", Some(0.1)).await?;
         let backend_ref = provider.create(&spec).await?;
         if backend_ref != spec.backend_name {
             db::set_machine_backend_ref(&st.db, id, &backend_ref).await?;
         }
-        ctx.update("Starting the machine", Some(0.7)).await?;
+        ctx.step(1, None).await?;
         provider.start(&backend_ref).await?;
+        let mut done = "Machine created and started".to_owned();
+        if let Some(by) = &clean {
+            ctx.step(2, None).await?;
+            let limit = Duration::from_secs(st.config.ready_timeout_secs);
+            if !wait_ready(&ctx, &provider, &backend_ref, limit).await? {
+                ctx.log(format!(
+                    "It didn't report a network address within {} minutes; taking the clean snapshot anyway.",
+                    limit.as_secs().div_ceil(60)
+                ))
+                .await?;
+            }
+            ctx.step(3, None).await?;
+            done = match provider
+                .snapshot(&backend_ref, CLEAN_SNAPSHOT, CLEAN_DESCRIPTION)
+                .await
+            {
+                Ok(()) => {
+                    db::record_snapshot(&st.db, id, CLEAN_SNAPSHOT, &by.login).await?;
+                    if let Some(m) = db::get_machine(&st.db, id).await? {
+                        db::audit(
+                            &st.db,
+                            Some(by),
+                            "snapshot.create",
+                            "machine",
+                            Some(id.to_string()),
+                            serde_json::json!({
+                                "name": m.name,
+                                "snapshot": CLEAN_SNAPSHOT,
+                                "automatic": true,
+                            }),
+                        )
+                        .await?;
+                    }
+                    "Machine ready, clean snapshot taken".to_owned()
+                }
+                // The machine itself is fine: say so, and how to get the snapshot.
+                Err(e) => {
+                    let line = format!(
+                        "The machine is ready, but the clean snapshot failed: {e}. Take one yourself on its Snapshots tab."
+                    );
+                    ctx.log(line.clone()).await?;
+                    line
+                }
+            };
+        }
         let state = provider
             .state(&backend_ref)
             .await
             .unwrap_or(MachineState::Running);
         let ip = provider.ip_address(&backend_ref).await.ok().flatten();
         set_state(&st, id, state, ip.as_deref()).await?;
-        ctx.update("Machine created and started", Some(1.0)).await
+        ctx.update(done, Some(1.0)).await
     }
     .await;
     if result.is_err() {
@@ -522,6 +697,38 @@ async fn run_create(
     result
 }
 
+/// Wait until the guest reports a network address (our sign that it finished booting and
+/// setting up), up to `limit`. `Ok(false)` on timeout.
+async fn wait_ready(
+    ctx: &JobCtx,
+    provider: &Arc<dyn Provider>,
+    backend_ref: &str,
+    limit: Duration,
+) -> LabResult<bool> {
+    let started = tokio::time::Instant::now();
+    let mut last_note = 0;
+    loop {
+        if let Ok(Some(ip)) = provider.ip_address(backend_ref).await {
+            ctx.log(format!("It's up: network address {ip}")).await?;
+            return Ok(true);
+        }
+        let waited = started.elapsed();
+        if waited >= limit {
+            return Ok(false);
+        }
+        let minutes = waited.as_secs() / 60;
+        if minutes > last_note {
+            last_note = minutes;
+            ctx.log(format!("Still setting up ({minutes} min so far)"))
+                .await?;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(READY_POLL) => {}
+            _ = ctx.cancellation().cancelled() => return Ok(false),
+        }
+    }
+}
+
 /// Rename, edit notes, or share a machine.
 #[utoipa::path(patch, path = "/api/machines/{id}", tag = "machines",
     params(("id" = Uuid, Path, description = "Machine id")),
@@ -533,7 +740,11 @@ pub async fn update_machine(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<UpdateMachineRequest>,
 ) -> AppResult<ApiJson<Machine>> {
-    let m = load_actionable(&st, &user, id).await?;
+    let m = if req.shared.is_some() {
+        load_manageable(&st, &user, id, "change who can use this machine").await?
+    } else {
+        load_manageable(&st, &user, id, "rename this machine or edit its notes").await?
+    };
     let name = match &req.name {
         Some(n) => validate_name(n)?,
         None => m.name.clone(),
@@ -564,7 +775,7 @@ pub async fn start_machine(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
-    let m = load_actionable(&st, &user, id).await?;
+    let m = load_usable(&st, &user, id).await?;
     st.jobs.ensure_idle(id)?;
     not_while_transient(&m)?;
     let provider = provider_for(&st, &m.provider)?;
@@ -583,7 +794,7 @@ pub async fn start_machine(
         .await?
         .ok_or_else(|| LabError::not_found("The machine's owner"))?;
     let owned = db::list_owned_machines(&st.db, owner.id).await?;
-    check_running_quota(&owner, &owned, Some(id))?;
+    check_running_quota(&owner, &user, &owned, Some(id), &m.resources)?;
     admit(&st, m.resources.memory_mib, Some(id)).await?;
 
     audit(&st, &user, "machine.start", &m, serde_json::json!({})).await?;
@@ -639,7 +850,7 @@ pub async fn stop_machine(
             )
         })?
     };
-    let m = load_actionable(&st, &user, id).await?;
+    let m = load_usable(&st, &user, id).await?;
     st.jobs.ensure_idle(id)?;
     not_while_transient(&m)?;
     let provider = provider_for(&st, &m.provider)?;
@@ -724,7 +935,7 @@ pub async fn reboot_machine(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
-    let m = load_actionable(&st, &user, id).await?;
+    let m = load_usable(&st, &user, id).await?;
     st.jobs.ensure_idle(id)?;
     if m.state != MachineState::Running {
         return Err(
@@ -764,7 +975,7 @@ pub async fn delete_machine(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<DeleteMachineRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
-    let m = load_actionable(&st, &user, id).await?;
+    let m = load_manageable(&st, &user, id, "delete this machine").await?;
     if req.confirm_name != m.name {
         return Err(LabError::invalid(
             "The name you typed doesn't match the machine's name",

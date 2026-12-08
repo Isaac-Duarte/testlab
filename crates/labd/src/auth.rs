@@ -4,6 +4,14 @@
 //! when the peer is a trusted proxy such as Caddy on loopback), ask tailscaled's LocalAPI
 //! `whois` who owns that tailnet address, and upsert that login as a labd user.
 //! The lookup is behind [`IdentityResolver`] so tests and dev mode can inject identities.
+//!
+//! Behind `tailscale serve` (the recommended deployment, see deploy/README.md) this needs no
+//! special handling: tailscaled connects from loopback and *sets* (replaces, never appends)
+//! `X-Forwarded-For` to the client's tailnet IP, so the whois above sees the real device.
+//! The `Tailscale-User-Login`/`-Name` headers it also sends are deliberately ignored: any
+//! local process can connect to loopback and send them, and they add nothing whois doesn't
+//! already give us. A local process can forge `X-Forwarded-For` too, but only to claim a
+//! tailnet IP; whois still decides who owns it.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -327,6 +335,37 @@ mod tests {
         // IPv4-mapped IPv6 peers are normalised.
         let (ip, _) = client_addr("[::ffff:127.0.0.1]:1".parse().unwrap(), &h, &trusted);
         assert_eq!(ip.to_string(), "100.64.0.7");
+    }
+
+    /// What `tailscale serve --https=7610 http://127.0.0.1:7610` sends: a loopback peer, a
+    /// single-entry X-Forwarded-For with the client's tailnet IP (no port), and identity
+    /// headers that labd ignores.
+    #[test]
+    fn tailscale_serve_request_resolves_to_tailnet_client() {
+        let trusted: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()];
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "100.86.114.76".parse().unwrap());
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        h.insert(
+            "tailscale-user-login",
+            "mallory@example.com".parse().unwrap(),
+        );
+        let (ip, port) = client_addr("127.0.0.1:40122".parse().unwrap(), &h, &trusted);
+        assert_eq!(ip.to_string(), "100.86.114.76");
+        assert_eq!(port, None);
+        // IPv6 tailnet client.
+        h.insert("x-forwarded-for", "fd7a:115c:a1e0::1".parse().unwrap());
+        let (ip, _) = client_addr("[::1]:40122".parse().unwrap(), &h, &trusted);
+        assert_eq!(ip.to_string(), "fd7a:115c:a1e0::1");
+        // Identity headers alone (no X-Forwarded-For) leave the loopback peer, which whois
+        // doesn't know, so the request stays unauthenticated.
+        let mut h = HeaderMap::new();
+        h.insert(
+            "tailscale-user-login",
+            "mallory@example.com".parse().unwrap(),
+        );
+        let (ip, _) = client_addr("127.0.0.1:40122".parse().unwrap(), &h, &trusted);
+        assert!(ip.is_loopback());
     }
 
     #[test]

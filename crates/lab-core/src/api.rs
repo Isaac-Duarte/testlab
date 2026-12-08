@@ -25,6 +25,21 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub agent_profile_id: Option<Uuid>,
+        /// Take a snapshot called "clean" once the new machine is ready (default true).
+        /// labd takes it as part of the create job, so it happens even if you close the tab.
+        #[serde(default = "default_true")]
+        #[ts(as = "Option<bool>", optional)]
+        pub take_clean_snapshot: bool,
+        /// Network to attach it to. Only `"lab"` (the private lab network) for now;
+        /// omit for the default.
+        #[serde(default)]
+        #[ts(optional)]
+        pub network: Option<String>,
+        /// Delete automatically after this many days (1-365). Stored as the machine's
+        /// `expires_at`; Testlab doesn't act on it yet.
+        #[serde(default)]
+        #[ts(optional)]
+        pub expires_in_days: Option<u32>,
     }
 
     /// 202 response of `POST /api/machines`.
@@ -57,7 +72,7 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub notes: Option<String>,
-        /// Let every teammate see this machine (read-only).
+        /// Share with the whole team: every member can open and use it. Owner/admin only.
         #[serde(default)]
         #[ts(optional)]
         pub shared: Option<bool>,
@@ -120,9 +135,48 @@ api_type! {
     #[derive(Default, IntoParams)]
     #[into_params(parameter_in = Query)]
     pub struct ListMachinesQuery {
-        /// Admins only: every machine, not just yours and shared ones.
+        /// Ignored: everyone sees every machine (ADR-0002 #2). Kept so older clients work.
         #[serde(default)]
         pub all: bool,
+    }
+
+    /// `PATCH /api/host` (admins); omitted fields are unchanged.
+    #[derive(Default)]
+    pub struct UpdateHostRequest {
+        /// RAM (MiB) always left free for non-lab services. Overrides labd's config.
+        #[serde(default)]
+        #[ts(optional)]
+        pub memory_reserve_mib: Option<u64>,
+    }
+
+    /// An org setting (`GET`/`PUT /api/settings/{key}`), e.g. admin-written help text.
+    pub struct Setting {
+        /// One of the known keys: `agent_code_help`, `team_contact`.
+        pub key: String,
+        /// The text (Markdown). Empty until an admin sets it.
+        pub value: String,
+        /// None until an admin first saves it.
+        #[ts(type = "string | null")]
+        #[schema(value_type = Option<String>)]
+        #[serde(with = "time::serde::rfc3339::option")]
+        pub updated_at: Option<OffsetDateTime>,
+        /// Login of the admin who last saved it.
+        pub updated_by: Option<String>,
+    }
+
+    /// `PUT /api/settings/{key}` (admins).
+    pub struct PutSettingRequest {
+        pub value: String,
+    }
+
+    /// Query of `GET /api/jobs/{id}/log`.
+    #[derive(Default, IntoParams)]
+    #[into_params(parameter_in = Query)]
+    pub struct JobLogQuery {
+        /// Max lines (default 200, max 1000): the most recent ones, oldest first.
+        #[serde(default)]
+        #[ts(optional)]
+        pub limit: Option<u32>,
     }
 
     /// Query of `GET /api/jobs`.
@@ -192,4 +246,8 @@ api_type! {
         pub status: String,
         pub version: String,
     }
+}
+
+fn default_true() -> bool {
+    true
 }

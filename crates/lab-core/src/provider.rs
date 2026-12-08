@@ -112,4 +112,8 @@ pub struct DiscoveredMachine {
     /// Created by Testlab (has the provider's name prefix / Testlab metadata), as opposed
     /// to a pre-existing machine labd merely adopts.
     pub managed: bool,
+    /// Bytes of host storage the machine's own disks take (a linked clone's overlay, not
+    /// the shared base image). Best effort: None when the backend can't tell.
+    #[serde(default)]
+    pub disk_used_bytes: Option<u64>,
 }

@@ -350,17 +350,20 @@ impl ImageLibrary {
         let (st2, name) = (st.clone(), entry.name().to_owned());
         let job = st
             .jobs
-            .submit(
+            .submit_with_steps(
                 JobKind::DownloadImage,
                 None,
                 user,
                 format!("Waiting to download {name}"),
+                vec![
+                    "Looking up the published checksum".to_owned(),
+                    format!("Downloading {name}"),
+                ],
                 move |ctx| async move {
                     let _guard = guard;
                     let r = async {
                         let client = download::client()?;
-                        ctx.update(format!("Looking up the checksum of {name}"), None)
-                            .await?;
+                        ctx.step(0, Some(0.0)).await?;
                         let expected = download::expected_sha256(
                             &client,
                             src.sha256.as_deref(),
@@ -368,6 +371,7 @@ impl ImageLibrary {
                             &file,
                         )
                         .await?;
+                        ctx.step(1, Some(0.0)).await?;
                         let (size, sha) = download::download(
                             &ctx,
                             &client,
@@ -505,14 +509,16 @@ impl ImageLibrary {
         );
         let job = st
             .jobs
-            .submit(
+            .submit_with_steps(
                 JobKind::DownloadImage,
                 None,
                 user,
                 format!("Waiting to check {name}"),
+                vec![format!("Checking {name} (SHA-256)")],
                 move |ctx| async move {
                     let _guard = guard;
                     let r = async {
+                        ctx.step(0, Some(0.0)).await?;
                         let (size, sha) = download::hash_file(Some(&ctx), &canon, &name).await?;
                         if let Some(exp) = &expected
                             && !exp.eq_ignore_ascii_case(&sha)
@@ -655,11 +661,12 @@ impl ImageLibrary {
         let st2 = st.clone();
         let job = st
             .jobs
-            .submit(
+            .submit_with_steps(
                 JobKind::BuildGolden,
                 None,
                 user,
                 format!("Waiting to build the {} base image", o.name),
+                golden::build_steps_plan(),
                 move |ctx| async move {
                     let _guard = guard;
                     golden::run_windows_build(st2, ctx, build).await

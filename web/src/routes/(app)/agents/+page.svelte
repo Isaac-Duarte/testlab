@@ -1,7 +1,8 @@
 <script lang="ts">
-	// Agent profiles (admins). labd has no profile endpoints yet: everything here is the
+	// Agent profiles (admins). labd has no profile endpoints yet: the profiles are the
 	// sample data in #lib/stubs/agent.ts, edited in this page only, under a Coming soon banner.
-	// The "Where do I find the registration code?" text is an org setting (ADR-0002 #12).
+	// The "Where do I find the registration code?" text is a real org setting (ADR-0002 #12):
+	// everyone reads it, admins edit and save it.
 	import { createQuery } from '@tanstack/svelte-query';
 	import { getSetting, putSetting } from '#lib/api/settings.js';
 	import { toUiError } from '#lib/api/errors.js';
@@ -48,25 +49,23 @@
 	// ---- Code help (admin-editable Markdown) ----
 	const help = createQuery(() => ({ queryKey: ['settings', 'agent_code_help'], queryFn: () => getSetting('agent_code_help', DEFAULT_CODE_HELP) }));
 	let helpDraft = $state<string | null>(null);
-	let helpLocal = $state<string | null>(null);
 	let helpTab = $state<'write' | 'preview'>('write');
 	let helpSaving = $state(false);
-	const helpText = $derived(helpLocal ?? help.data?.value ?? DEFAULT_CODE_HELP);
+	const helpText = $derived(help.data?.value ?? DEFAULT_CODE_HELP);
 	async function saveHelp() {
 		if (helpDraft == null) return;
 		helpSaving = true;
 		try {
 			await putSetting('agent_code_help', helpDraft);
-			toasts.success('Help text saved');
-			helpLocal = null;
+			toasts.success('Help text saved', 'Everyone sees the new text now.');
+			helpDraft = null;
 			void help.refetch();
 		} catch (e) {
+			// Keep the draft open so nothing typed is lost.
 			const u = toUiError(e, 'Couldn’t save the help text');
 			toasts.error(u.title, u.detail, u.hint);
-			helpLocal = helpDraft; // keep the edit visible in this page
 		}
 		helpSaving = false;
-		helpDraft = null;
 	}
 </script>
 
@@ -141,7 +140,9 @@
 				{:else}
 					<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderMarkdown escapes all HTML -->
 					<div class="md sm" style="margin-top:8px">{@html renderMarkdown(helpText)}</div>
-					{#if help.data?.stub || helpLocal != null}<p class="xs muted">Sample text. {helpLocal != null ? 'Your edit is shown on this page only. ' : ''}{LATER}.</p>{/if}
+					{#if help.isError}<p class="xs muted">Couldn’t load the saved text, so this is the default.</p>
+					{:else if help.data?.isDefault}<p class="xs muted">Default text{session.isAdmin ? ': edit it to match how your team finds its codes' : ''}.</p>
+					{:else if help.data?.updated_at}<p class="xs muted">Last changed by {help.data.updated_by ?? 'an admin'} on {new Date(help.data.updated_at).toLocaleDateString(undefined, { dateStyle: 'medium' })}.</p>{/if}
 					{#if session.isAdmin}<button type="button" class="link-btn sm" onclick={() => ((helpDraft = helpText), (helpTab = 'write'))}><Icon name="edit" size={14} />Edit</button>{/if}
 				{/if}
 			</details>

@@ -5,6 +5,6 @@
  */
 export type ListMachinesQuery = { 
 /**
- * Admins only: every machine, not just yours and shared ones.
+ * Ignored: everyone sees every machine (ADR-0002 #2). Kept so older clients work.
  */
 all: boolean, };

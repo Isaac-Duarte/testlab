@@ -32,6 +32,7 @@ impl HostProbe for SystemProbe {
             .map(|n| n.get() as u32)
             .unwrap_or(1);
         Ok(HostCapacity {
+            hostname: hostname().await,
             memory_total_mib,
             memory_available_mib,
             memory_reserved_mib: self.memory_reserve_mib,
@@ -41,6 +42,18 @@ impl HostProbe for SystemProbe {
             gpu: nvidia_gpu().await,
         })
     }
+}
+
+/// The kernel's host name (Linux), else `/etc/hostname`, else "localhost".
+pub async fn hostname() -> String {
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(s) = tokio::fs::read_to_string(path).await
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_owned();
+        }
+    }
+    "localhost".into()
 }
 
 /// `(MemTotal, MemAvailable)` in MiB.
@@ -187,6 +200,7 @@ mod tests {
     #[test]
     fn admission_hint_names_amount() {
         let cap = HostCapacity {
+            hostname: "h".into(),
             memory_total_mib: 65536,
             memory_available_mib: 20480,
             memory_reserved_mib: 16384,
@@ -215,5 +229,6 @@ mod tests {
         assert!(c.memory_total_mib > 0);
         assert!(c.disk_total_gib > 0);
         assert!(c.cpu_threads > 0);
+        assert!(!c.hostname.is_empty());
     }
 }

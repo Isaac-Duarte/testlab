@@ -70,17 +70,45 @@ impl KeySender for lab_libvirt::LibvirtProvider {
     }
 }
 
-/// Appends timestamped lines to the build log (`<data_dir>/images/logs/<job>.log`).
-pub struct BuildLog {
-    path: PathBuf,
+/// The steps of a Windows golden build, as shown on the job (`Job::steps`).
+pub const BUILD_STEPS: [&str; 8] = [
+    "Writing the answer file",
+    "Creating the build machine",
+    "Starting the installer",
+    "Installing Windows",
+    "Installing drivers, guest agent, Remote Desktop and OpenSSH",
+    "Generalizing Windows with sysprep",
+    "Saving the golden image",
+    "Removing the build machine",
+];
+
+pub fn build_steps_plan() -> Vec<String> {
+    BUILD_STEPS.iter().map(|s| (*s).to_owned()).collect()
 }
 
-impl BuildLog {
-    pub fn new(path: PathBuf) -> Self {
-        BuildLog { path }
+/// The build's log: every line goes to the job's log (`GET /api/jobs/{id}/log`) and, with
+/// the guest's own setup log in full, to `<data_dir>/images/logs/<job>.log`. Never holds
+/// secrets (the build VM has no password; clone passwords are made later, per clone).
+pub struct BuildLog<'a> {
+    path: PathBuf,
+    ctx: &'a JobCtx,
+}
+
+impl<'a> BuildLog<'a> {
+    pub fn new(path: PathBuf, ctx: &'a JobCtx) -> Self {
+        BuildLog { path, ctx }
     }
 
+    /// One line (or several) to both logs.
     pub async fn line(&self, msg: impl AsRef<str>) {
+        for l in msg.as_ref().lines() {
+            let _ = self.ctx.log(l).await;
+        }
+        self.file(msg).await;
+    }
+
+    /// Only to the file (long dumps such as the guest's setup log).
+    pub async fn file(&self, msg: impl AsRef<str>) {
         let ts = crate::db::fmt_ts(crate::db::now());
         let mut text = String::new();
         for l in msg.as_ref().lines() {
@@ -100,32 +128,39 @@ impl BuildLog {
     }
 }
 
-/// "Step 3 of 8: ..." messages, with overall progress from the step plus a within-step part.
+/// Moves through [`BUILD_STEPS`] with `JobCtx::step`, with progress inside a step.
 struct Steps<'a> {
     ctx: &'a JobCtx,
-    log: &'a BuildLog,
-    count: u32,
-    index: u32,
-    title: String,
+    log: &'a BuildLog<'a>,
+    index: usize,
 }
 
 impl<'a> Steps<'a> {
     async fn begin(&mut self, title: &str) -> LabResult<()> {
-        self.index += 1;
-        self.title = title.to_owned();
+        let i = BUILD_STEPS
+            .iter()
+            .position(|s| *s == title)
+            .expect("a step from BUILD_STEPS");
+        self.index = i;
         self.log
-            .line(format!("== Step {} of {}: {title}", self.index, self.count))
+            .file(format!(
+                "== Step {} of {}: {title}",
+                i + 1,
+                BUILD_STEPS.len()
+            ))
             .await;
-        self.within(0.0, None).await
+        self.ctx.step(i, None).await
     }
 
     /// Progress inside the current step (0..1), with an optional detail.
     async fn within(&self, frac: f32, detail: Option<&str>) -> LabResult<()> {
-        let overall = ((self.index - 1) as f32 + frac.clamp(0.0, 0.99)) / self.count as f32;
-        let mut msg = format!("Step {} of {}: {}", self.index, self.count, self.title);
-        if let Some(d) = detail {
-            msg.push_str(&format!(" ({d})"));
-        }
+        let n = BUILD_STEPS.len() as f32;
+        let overall = (self.index as f32 + frac.clamp(0.0, 0.99)) / n;
+        let title = BUILD_STEPS[self.index];
+        let msg = match detail {
+            Some(d) => format!("{title} ({d})"),
+            None => title.to_owned(),
+        };
         self.ctx.update(msg, Some(overall)).await
     }
 }
@@ -217,7 +252,7 @@ pub fn build_vm_name(catalog_id: &str) -> String {
 /// The whole Windows build (runs inside a `BuildGolden` job).
 pub async fn run_windows_build(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()> {
     let images = st.config.data_dir.join("images");
-    let log = BuildLog::new(images.join("logs").join(format!("{}.log", ctx.id())));
+    let log = BuildLog::new(images.join("logs").join(format!("{}.log", ctx.id())), &ctx);
     let vm = build_vm_name(&b.entry.id);
     let work = images.join("build").join(&vm);
     let provider = st
@@ -238,9 +273,7 @@ pub async fn run_windows_build(st: AppState, ctx: JobCtx, b: WindowsBuild) -> La
     let mut steps = Steps {
         ctx: &ctx,
         log: &log,
-        count: 8,
         index: 0,
-        title: String::new(),
     };
     let mut created = false;
     let result = build_steps(
@@ -293,7 +326,7 @@ async fn build_steps(
     b: &WindowsBuild,
     vm: &str,
     work: &Path,
-    log: &BuildLog,
+    log: &BuildLog<'_>,
     steps: &mut Steps<'_>,
     created: &mut bool,
 ) -> LabResult<()> {

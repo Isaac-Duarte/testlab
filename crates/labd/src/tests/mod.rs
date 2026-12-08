@@ -18,6 +18,8 @@ use crate::test_support::*;
 
 mod console;
 mod images;
+mod sharing_quotas;
+mod wp05b;
 
 const ALICE: &str = "alice@example.com";
 const BOB: &str = "bob@example.com";
@@ -84,7 +86,7 @@ async fn act(app: &TestApp, uri: &str, user: &str, body: Value) -> Job {
 }
 
 fn linux(name: &str) -> Value {
-    json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-desktop", "size": "small", "gpu": false })
+    json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-desktop", "size": "small", "gpu": false, "take_clean_snapshot": false })
 }
 
 /// Create a machine and wait for its job; returns the machine JSON (running).
@@ -264,157 +266,6 @@ async fn create_job_and_sse_flow() {
     let (_, audit) = get(&app, "/api/audit", ALICE).await;
     assert_eq!(audit[0]["action"], "machine.create");
     assert_eq!(audit[0]["user_login"], ALICE);
-}
-
-#[tokio::test]
-async fn members_cannot_see_or_touch_others_machines() {
-    let app = test_app().await;
-    get(&app, "/api/me", ALICE).await; // admin
-    let bobs = create_ready(&app, BOB, "bob-box").await;
-    let carols = create_ready(&app, CAROL, "carol-box").await;
-    let carol_id = carols["id"].as_str().unwrap();
-
-    // Bob sees only his own machine; ?all is ignored for members.
-    for uri in ["/api/machines", "/api/machines?all=true"] {
-        let (_, list) = get(&app, uri, BOB).await;
-        let names: Vec<_> = list
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|m| m["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, vec!["bob-box"]);
-    }
-    // ...and can't see or act on Carol's (404, so it doesn't even reveal it exists).
-    let (s, _) = get(&app, &format!("/api/machines/{carol_id}"), BOB).await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
-    for action in ["start", "stop", "reboot"] {
-        let (s, v) = post(
-            &app,
-            &format!("/api/machines/{carol_id}/{action}"),
-            BOB,
-            json!({}),
-        )
-        .await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "{action}: {v}");
-    }
-    let (s, _) = call(
-        &app,
-        "DELETE",
-        &format!("/api/machines/{carol_id}"),
-        Some(BOB),
-        Some(json!({"confirm_name": "carol-box"})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
-    let (s, _) = post(
-        &app,
-        &format!("/api/machines/{carol_id}/snapshots"),
-        BOB,
-        json!({"name": "x"}),
-    )
-    .await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
-    let (_, jobs) = get(&app, "/api/jobs", BOB).await;
-    assert!(
-        jobs.as_array()
-            .unwrap()
-            .iter()
-            .all(|j| j["machine_id"] == bobs["id"])
-    );
-
-    // Shared: visible read-only.
-    let (s, _) = call(
-        &app,
-        "PATCH",
-        &format!("/api/machines/{carol_id}"),
-        Some(CAROL),
-        Some(json!({"shared": true})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    let (_, list) = get(&app, "/api/machines", BOB).await;
-    assert_eq!(list.as_array().unwrap().len(), 2);
-    let (s, _) = get(&app, &format!("/api/machines/{carol_id}"), BOB).await;
-    assert_eq!(s, StatusCode::OK);
-    let (s, v) = post(
-        &app,
-        &format!("/api/machines/{carol_id}/stop"),
-        BOB,
-        json!({}),
-    )
-    .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-    assert_api_error(&v, "forbidden");
-    assert!(v["message"].as_str().unwrap().contains(CAROL), "{v}");
-
-    // Admins: own + shared by default, everything with ?all=true, and can act on any.
-    let (_, list) = get(&app, "/api/machines", ALICE).await;
-    assert_eq!(list.as_array().unwrap().len(), 1);
-    let (_, list) = get(&app, "/api/machines?all=true", ALICE).await;
-    assert_eq!(list.as_array().unwrap().len(), 2);
-    let bob_id = bobs["id"].as_str().unwrap();
-    let job = act(
-        &app,
-        &format!("/api/machines/{bob_id}/stop"),
-        ALICE,
-        json!({"force": true}),
-    )
-    .await;
-    assert_eq!(job.kind, lab_core::JobKind::StopMachine);
-    assert_eq!(job.state, JobState::Succeeded);
-    let (_, m) = get(&app, &format!("/api/machines/{bob_id}"), BOB).await;
-    assert_eq!(m["state"], "stopped");
-
-    // Admin-only endpoints.
-    let (s, _) = get(&app, "/api/audit", BOB).await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-    let (s, _) = call(
-        &app,
-        "PATCH",
-        &format!("/api/users/{}", bobs["owner_id"].as_str().unwrap()),
-        Some(BOB),
-        Some(json!({"role": "admin"})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-}
-
-#[tokio::test]
-async fn quota_rejection_has_hint() {
-    let app = test_app().await;
-    let (_, me) = get(&app, "/api/me", ALICE).await;
-    let (_, bob) = get(&app, "/api/me", BOB).await;
-    let (s, _) = call(&app, "PATCH", &format!("/api/users/{}", bob["id"].as_str().unwrap()), Some(ALICE),
-        Some(json!({"quota": {"max_vcpus": 16, "max_memory_mib": 3072, "max_disk_gib": 400, "max_running": 3}}))).await;
-    assert_eq!(s, StatusCode::OK);
-    create_ready(&app, BOB, "one").await; // 2 GiB
-    let (s, v) = post(&app, "/api/machines", BOB, linux("two")).await;
-    assert_eq!(s, StatusCode::CONFLICT);
-    assert_api_error(&v, "capacity");
-    assert!(v["message"].as_str().unwrap().contains("quota"), "{v}");
-    assert!(
-        v["hint"]
-            .as_str()
-            .unwrap()
-            .contains("ask an admin to raise your quota"),
-        "{v}"
-    );
-
-    // max_running is checked on start too.
-    let (s, _) = call(&app, "PATCH", &format!("/api/users/{}", me["id"].as_str().unwrap()), Some(ALICE),
-        Some(json!({"quota": {"max_vcpus": 16, "max_memory_mib": 32768, "max_disk_gib": 400, "max_running": 1}}))).await;
-    assert_eq!(s, StatusCode::OK);
-    let a = create_ready(&app, ALICE, "a").await;
-    let (s, v) = post(&app, "/api/machines", ALICE, linux("b")).await;
-    assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    assert!(
-        v["hint"]
-            .as_str()
-            .unwrap()
-            .contains("Stop one of your running machines")
-    );
-    let _ = a;
 }
 
 #[tokio::test]
@@ -605,8 +456,17 @@ async fn reconciler_imports_existing_vm_read_only() {
     assert_eq!(m["state"], "running");
     assert_eq!(m["resources"]["memory_mib"], 8192);
     assert!(m["ip_address"].is_string());
+    // Members see it too (everyone sees every machine), but can't use it.
     let (_, bobs) = get(&app, "/api/machines", BOB).await;
-    assert!(bobs.as_array().unwrap().is_empty());
+    assert_eq!(bobs.as_array().unwrap().len(), 1);
+    let (s, _) = post(
+        &app,
+        &format!("/api/machines/{}/stop", m["id"].as_str().unwrap()),
+        BOB,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 
     // Idempotent, follows backend state changes.
     let r = reconciler::reconcile_once(&app.state).await.unwrap();
@@ -680,9 +540,10 @@ async fn cancel_running_job() {
     assert_eq!(s, StatusCode::CONFLICT);
     assert_api_error(&b, "conflict");
     assert!(b["hint"].as_str().unwrap().contains("cancel"), "{b}");
-    // Bob can't cancel Alice's job (can't even see it).
-    let (s, _) = post(&app, &format!("/api/jobs/{job_id}/cancel"), BOB, json!({})).await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
+    // Bob can see Alice's job (everyone sees every machine) but can't cancel it.
+    let (s, v) = post(&app, &format!("/api/jobs/{job_id}/cancel"), BOB, json!({})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_api_error(&v, "forbidden");
 
     let (s, _) = post(
         &app,
@@ -825,6 +686,10 @@ async fn interrupted_jobs_fail_at_startup() {
         message: "Creating".into(),
         progress: Some(0.4),
         eta_seconds: None,
+        step_index: None,
+        step_count: None,
+        step_label: None,
+        steps: vec![],
         error: None,
         created_at: now,
         updated_at: now,
@@ -1115,6 +980,10 @@ async fn member_job_list_filters_before_limit() {
             message: String::new(),
             progress: None,
             eta_seconds: None,
+            step_index: None,
+            step_count: None,
+            step_label: None,
+            steps: vec![],
             error: None,
             created_at: t,
             updated_at: t,

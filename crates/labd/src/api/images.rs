@@ -9,7 +9,7 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use crate::api::machines::load_actionable;
+use crate::api::machines::load_usable;
 use crate::auth::CurrentUser;
 use crate::db;
 use crate::error::{ApiJson, ApiPath, AppResult};
@@ -171,7 +171,8 @@ pub async fn build_log(
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text))
 }
 
-/// The local account inside the machine (owner and admins only). Every reveal is audited.
+/// The local account inside the machine, for anyone who may use it (owner, admins, and
+/// everyone when it is shared). Every reveal is audited; the password is never logged.
 #[utoipa::path(get, path = "/api/machines/{id}/login", tag = "machines",
     params(("id" = Uuid, Path, description = "Machine id")),
     responses((status = 200, body = MachineLogin), (status = 403, body = lab_core::ApiError),
@@ -181,7 +182,7 @@ pub async fn machine_login(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<ApiJson<MachineLogin>> {
-    let m = load_actionable(&st, &user, id).await?;
+    let m = load_usable(&st, &user, id).await?;
     let g = store::get_guest(&st.db, m.id).await?.ok_or_else(|| {
         LabError::not_found(format!(
             "A Testlab-made login for {} (it wasn't created from a golden image)",

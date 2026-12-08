@@ -306,7 +306,7 @@ async fn clones_get_a_seed_a_login_and_rdp_credentials() {
         "unattend with the password is on the seed"
     );
 
-    // Login: the owner and admins see it (audited), other members don't.
+    // Login: the owner and admins see it (audited); others only once it's shared.
     let (s, login) = get(&l.app, &format!("/api/machines/{id}/login"), BOB).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(login["password"], g.password.as_str());
@@ -320,6 +320,19 @@ async fn clones_get_a_seed_a_login_and_rdp_credentials() {
         "{s} {v}"
     );
     assert!(!v.to_string().contains(&g.password));
+    // Once shared with the team, anyone who can use it can see the login (still audited).
+    let (s, v) = super::call(
+        &l.app,
+        "PATCH",
+        &format!("/api/machines/{id}"),
+        Some(BOB),
+        Some(json!({ "shared": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = get(&l.app, &format!("/api/machines/{id}/login"), CAROL).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["password"], g.password.as_str());
     let (_, audit) = get(&l.app, &format!("/api/audit?target_id={id}"), ALICE).await;
     assert!(audit.to_string().contains("machine.login.reveal"));
     assert!(
@@ -331,6 +344,7 @@ async fn clones_get_a_seed_a_login_and_rdp_credentials() {
         format!("/api/machines/{id}"),
         "/api/machines".into(),
         format!("/api/jobs/{}", job.id),
+        format!("/api/jobs/{}/log", job.id),
     ] {
         let (_, v) = get(&l.app, &uri, BOB).await;
         assert!(

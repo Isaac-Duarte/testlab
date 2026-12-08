@@ -31,6 +31,8 @@ pub struct FakeProvider {
     pub fail_next: Mutex<Option<String>>,
     /// Guests ignore graceful shutdown: `stop(force = false)` never returns.
     pub ignore_shutdown: std::sync::atomic::AtomicBool,
+    /// What `consoles()` returns for every VM (default: one VNC display on 127.0.0.1:5900).
+    pub consoles: Mutex<Option<Vec<ConsoleEndpoint>>>,
 }
 
 impl Default for FakeProvider {
@@ -67,6 +69,7 @@ impl FakeProvider {
             create_delay: Mutex::new(Duration::ZERO),
             fail_next: Mutex::new(None),
             ignore_shutdown: Default::default(),
+            consoles: Mutex::new(None),
         }
     }
 
@@ -289,7 +292,11 @@ impl Provider for FakeProvider {
 
     async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
         self.record("consoles", backend_ref);
+        let set = self.consoles.lock().unwrap().clone();
         self.with_vm(backend_ref, |_| {
+            if let Some(list) = set {
+                return Ok(list);
+            }
             Ok(vec![ConsoleEndpoint {
                 protocol: ConsoleProtocol::Vnc,
                 scope: ConsoleScope::HostLoopback,

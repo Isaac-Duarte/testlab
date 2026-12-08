@@ -38,6 +38,9 @@ pub struct Config {
     pub libvirt_uri: String,
     /// How long a graceful stop may take before it fails with "Use Force stop".
     pub stop_timeout_secs: u64,
+    /// guacd (browser consoles), `host:port`. Keep it on loopback: guacd runs with host
+    /// networking and has no authentication of its own.
+    pub guacd_addr: String,
 }
 
 impl Default for Config {
@@ -56,6 +59,7 @@ impl Default for Config {
             network: "default".into(),
             libvirt_uri: "qemu:///system".into(),
             stop_timeout_secs: 180,
+            guacd_addr: "127.0.0.1:4822".into(),
         }
     }
 }
@@ -139,6 +143,9 @@ impl Config {
         if let Some(v) = get("LABD_STOP_TIMEOUT_SECS") {
             self.stop_timeout_secs = parse("LABD_STOP_TIMEOUT_SECS", &v)?;
         }
+        if let Some(v) = get("LABD_GUACD_ADDR") {
+            self.guacd_addr = v.trim().to_owned();
+        }
         if let Some(v) = get("LABD_LIBVIRT_URI") {
             self.libvirt_uri = v.trim().to_owned();
         }
@@ -154,6 +161,13 @@ impl Config {
         }
         if self.reconcile_interval_secs == 0 {
             bail!("reconcile_interval_secs must be at least 1");
+        }
+        match self.guacd_addr.rsplit_once(':') {
+            Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => {}
+            _ => bail!(
+                "guacd_addr must be host:port, e.g. 127.0.0.1:4822 (got {:?})",
+                self.guacd_addr
+            ),
         }
         if let Some(u) = &self.dev_user
             && !u.contains('@')
@@ -192,13 +206,28 @@ mod tests {
             "LABD_LISTEN" => Some("127.0.0.1:9999".into()),
             "LABD_TRUSTED_PROXIES" => Some("10.0.0.1, ::1".into()),
             "LABD_DEV_USER" => Some("bob@example.com".into()),
+            "LABD_GUACD_ADDR" => Some(" 127.0.0.1:14822 ".into()),
             _ => None,
         })
         .unwrap();
+        assert_eq!(c.guacd_addr, "127.0.0.1:14822");
         assert_eq!(c.listen.port(), 9999);
         assert_eq!(c.memory_reserve_mib, 1);
         assert_eq!(c.trusted_proxies.len(), 2);
         assert_eq!(c.dev_user.as_deref(), Some("bob@example.com"));
+    }
+
+    #[test]
+    fn guacd_addr_default_and_validation() {
+        let c = Config::from_toml("").unwrap();
+        assert_eq!(c.guacd_addr, "127.0.0.1:4822");
+        c.validate().unwrap();
+        for bad in ["127.0.0.1", ":4822", "localhost:http"] {
+            let c = Config::from_toml(&format!("guacd_addr = {bad:?}")).unwrap();
+            assert!(c.validate().is_err(), "{bad}");
+        }
+        let c = Config::from_toml("guacd_addr = \"localhost:4822\"").unwrap();
+        c.validate().unwrap();
     }
 
     #[test]

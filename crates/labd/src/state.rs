@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::IdentityResolver;
 use crate::capacity::HostProbe;
 use crate::config::Config;
+use crate::console::ConsoleTickets;
 use crate::db::Db;
 use crate::events::EventBus;
 use crate::images::ImageCatalog;
@@ -28,8 +29,10 @@ pub struct Inner {
     pub reconcile: Arc<Notify>,
     /// Serialises reconcile passes.
     pub reconcile_lock: tokio::sync::Mutex<()>,
-    /// Cancelled on shutdown; ends SSE streams and background tasks.
+    /// Cancelled on shutdown; ends SSE streams, console tunnels and background tasks.
     pub shutdown: CancellationToken,
+    /// Unredeemed console tokens (memory only).
+    pub consoles: ConsoleTickets,
 }
 
 #[derive(Clone)]
@@ -74,6 +77,7 @@ impl AppState {
             reconcile,
             reconcile_lock: tokio::sync::Mutex::new(()),
             shutdown: CancellationToken::new(),
+            consoles: ConsoleTickets::default(),
         }))
     }
 }

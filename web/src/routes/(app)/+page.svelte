@@ -59,7 +59,7 @@
 		{/if}
 	</div>
 
-	<CapacityStrip machines={machines.data} />
+	<CapacityStrip machines={machines.data} admin={session.isAdmin} />
 
 	<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
 		<div class="row" style="gap:12px">

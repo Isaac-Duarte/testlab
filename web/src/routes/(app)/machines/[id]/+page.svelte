@@ -7,7 +7,7 @@
 	import { page } from '$app/state';
 	import { api } from '#lib/api/client.js';
 	import type { Machine } from '#lib/api/types/Machine.js';
-	import { cancelJob, rebootMachine, startMachine, stopMachine } from '#lib/data/actions.js';
+	import { rebootMachine, setShared, startMachine, stopMachine } from '#lib/data/actions.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { live } from '#lib/data/live.svelte.js';
 	import { getSession } from '#lib/data/queries.svelte.js';
@@ -16,10 +16,13 @@
 	import { firstName, sizeLine, timeLeft } from '#lib/domain/format.js';
 	import { machineStatus } from '#lib/domain/status.js';
 	import ActivityTab from '#lib/machines/ActivityTab.svelte';
+	import AgentTab from '#lib/machines/AgentTab.svelte';
+	import CreatingView from '#lib/machines/CreatingView.svelte';
 	import DeleteDialog from '#lib/machines/DeleteDialog.svelte';
 	import OverviewTab from '#lib/machines/OverviewTab.svelte';
 	import RevertDialog from '#lib/machines/RevertDialog.svelte';
 	import SnapshotsTab from '#lib/machines/SnapshotsTab.svelte';
+	import { AGENT_ACTIONS_AVAILABLE, agentSupport } from '#lib/stubs/agent.js';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
@@ -46,8 +49,8 @@
 		enabled: !!id && !!machine.data && machine.data.state !== 'creating' && !live.deleted[id]
 	}));
 
-	type Tab = 'overview' | 'snapshots' | 'activity';
-	const TABS: Tab[] = ['overview', 'snapshots', 'activity'];
+	type Tab = 'overview' | 'snapshots' | 'agent' | 'activity';
+	const TABS: Tab[] = ['overview', 'snapshots', 'agent', 'activity'];
 	let tab = $state<Tab>(TABS.includes(page.url.searchParams.get('tab') as Tab) ? (page.url.searchParams.get('tab') as Tab) : 'overview');
 	$effect(() => {
 		const want = tab === 'overview' ? null : tab;
@@ -62,14 +65,21 @@
 	let deleteOpen = $state(page.url.searchParams.get('delete') === '1');
 	let snapFormOpen = $state(false);
 	let resetOpen = $state(false);
+	let cancelOpen = $state(false);
 
 	const m = $derived(machine.data);
 	const job = $derived(m ? jobs.activeFor(m.id) : undefined);
 	const look = $derived(m ? machineStatus(m.state, job) : null);
 	const canAct = $derived(m ? session.canAct(m) : false);
+	const creating = $derived(m?.state === 'creating');
 	const busy = $derived(!!m && (look?.tone === 'busy' || ['creating', 'starting', 'stopping', 'deleting'].includes(m.state)));
 	const terminal = $derived(m ? opensTerminal(m) : false);
 	const clean = $derived(snapshots.data?.find((s) => s.name === 'clean'));
+	// PM decision (rev 1): right after a reset to clean the agent is gone, so Install agent is
+	// the main action. Only once Testlab can actually install it.
+	const agentFirst = $derived(
+		AGENT_ACTIONS_AVAILABLE && !!m && !m.agent_installed && !!clean?.is_current && agentSupport(kindOf(m.os, m.gpu)) !== 'none'
+	);
 
 	function takeSnapshot() {
 		tab = 'snapshots';
@@ -86,7 +96,7 @@
 			items.push({ label: 'Force stop', aside: 'pulls the plug', run: () => void stopMachine(m, true) });
 		}
 		if (clean) items.push({ label: 'Reset to clean…', run: () => (resetOpen = true) });
-		items.push({ label: 'Take snapshot…', run: takeSnapshot });
+		items.push({ label: m.shared ? 'Stop sharing with team' : 'Share with team', aside: m.shared ? 'shared now' : undefined, run: () => void setShared(m, !m.shared) });
 		if (m.imported) items.push({ label: 'Can’t delete: not created by Testlab', sep: true, disabled: true, run: () => {} });
 		else items.push({ label: 'Delete machine…', red: true, sep: true, run: () => (deleteOpen = true) });
 		return items;
@@ -122,11 +132,16 @@
 				{#if canAct}
 					<div class="row">
 						{#if busy}
-							{#if job && m.state === 'creating'}<button type="button" class="btn btn-gh" onclick={() => job && cancelJob(job, `creating ${m.name}`)}>Cancel</button>{/if}
+							{#if job && creating}<button type="button" class="btn btn-sec" onclick={() => (cancelOpen = true)}>Cancel and delete…</button>{/if}
 						{:else if m.state === 'running'}
 							<button type="button" class="btn btn-gh" onclick={takeSnapshot}><Icon name="snapshot" />Take snapshot</button>
 							<button type="button" class="btn btn-sec" onclick={() => stopMachine(m)}><Icon name="stop" />Stop</button>
-							<a class="btn btn-pri btn-lg" href="/machines/{m.id}/console"><Icon name={terminal ? 'terminal' : 'desktop'} size={18} />{terminal ? 'Open terminal' : 'Open desktop'}</a>
+							{#if agentFirst}
+								<a class="btn btn-sec" href="/machines/{m.id}/console"><Icon name={terminal ? 'terminal' : 'desktop'} />{terminal ? 'Open terminal' : 'Open desktop'}</a>
+								<button type="button" class="btn btn-pri btn-lg" onclick={() => (tab = 'agent')}>Install agent</button>
+							{:else}
+								<a class="btn btn-pri btn-lg" href="/machines/{m.id}/console"><Icon name={terminal ? 'terminal' : 'desktop'} size={18} />{terminal ? 'Open terminal' : 'Open desktop'}</a>
+							{/if}
 						{:else if m.state === 'stopped'}
 							<button type="button" class="btn btn-gh" onclick={takeSnapshot}><Icon name="snapshot" />Take snapshot</button>
 							<button type="button" class="btn btn-pri btn-lg" onclick={() => startMachine(m)}><Icon name="play" size={18} />Start</button>
@@ -141,7 +156,7 @@
 					</p>
 				{/if}
 			</div>
-			{#if busy}
+			{#if busy && !creating}
 				<div class="card" style="padding:12px 16px;display:flex;flex-direction:column;gap:8px" role="status">
 					<div class="sm" style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
 						<span>{job?.message ?? `${look.label}…`}</span>
@@ -157,22 +172,30 @@
 			{/if}
 		</div>
 
+		{#if creating}
+			<CreatingView {m} {job} {canAct} bind:cancelOpen />
+		{:else}
 		<Tabs.Root bind:value={tab}>
 			<Tabs.List class="tabs" aria-label="Machine sections">
 				<Tabs.Trigger class="tab" value="overview">Overview</Tabs.Trigger>
 				<Tabs.Trigger class="tab" value="snapshots">Snapshots{#if snapshots.data}<span class="count">{snapshots.data.length}</span>{/if}</Tabs.Trigger>
+				<Tabs.Trigger class="tab" value="agent">Agent</Tabs.Trigger>
 				<Tabs.Trigger class="tab" value="activity">Activity</Tabs.Trigger>
 			</Tabs.List>
 			<Tabs.Content value="overview" style="padding-top:24px">
-				<OverviewTab {m} {canAct} snapshotCount={snapshots.data?.length} ondelete={() => (deleteOpen = true)} />
+				<OverviewTab {m} {canAct} snapshotCount={snapshots.data?.length} ondelete={() => (deleteOpen = true)} onagent={() => (tab = 'agent')} />
 			</Tabs.Content>
 			<Tabs.Content value="snapshots" style="padding-top:24px">
 				<SnapshotsTab {m} {canAct} query={snapshots} bind:formOpen={snapFormOpen} />
+			</Tabs.Content>
+			<Tabs.Content value="agent" style="padding-top:24px">
+				<AgentTab {m} {canAct} />
 			</Tabs.Content>
 			<Tabs.Content value="activity" style="padding-top:24px;display:flex;flex-direction:column;gap:20px">
 				<ActivityTab {m} />
 			</Tabs.Content>
 		</Tabs.Root>
+		{/if}
 
 		{#if canAct && !m.imported}<DeleteDialog bind:open={deleteOpen} {m} snapshots={snapshots.data} />{/if}
 		{#if clean}<RevertDialog bind:open={resetOpen} {m} snapshot={clean} />{/if}

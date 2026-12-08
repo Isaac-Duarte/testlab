@@ -11,7 +11,7 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import Tip from '#lib/ui/Tip.svelte';
-	import RevertDialog from './RevertDialog.svelte';
+	import RevertDialog, { CLEAN_MEANS } from './RevertDialog.svelte';
 
 	let {
 		m,
@@ -25,6 +25,8 @@
 	const current = $derived(list.find((s) => s.is_current));
 	const blocked = $derived(m.state === 'creating' || m.state === 'deleting');
 	const working = $derived(!!jobs.activeFor(m.id));
+	const agentSnap = $derived(list.find((s) => s.name === 'agent-installed'));
+	const justSaved = (s: Snapshot) => Date.now() - Date.parse(s.created_at) < 10 * 60_000;
 
 	let name = $state('');
 	let desc = $state('');
@@ -91,7 +93,7 @@
 				<div class="row" style="grid-column:1 / -1">
 					<button type="submit" class="btn btn-pri">Save snapshot</button>
 					<button type="button" class="btn btn-gh" onclick={() => (formOpen = false)}>Cancel</button>
-					<span class="xs muted">Usually takes under a minute. The machine keeps running.</span>
+					<span class="xs muted">Takes about 20 s. The machine keeps running.</span>
 				</div>
 			</form>
 		{/if}
@@ -116,6 +118,7 @@
 				</li>
 				{#each list as s (s.name)}
 					{@const clean = s.name === 'clean'}
+					{@const delLabel = clean ? 'The clean snapshot can’t be deleted: Reset to clean needs it' : `Delete snapshot ${s.name}`}
 					<li class={clean ? 'clean' : ''}>
 						<span class="dot" aria-hidden="true"></span>
 						<div class="body">
@@ -123,7 +126,7 @@
 								<div class="row" style="gap:8px">
 									<span class="mono" style="font-weight:600;overflow-wrap:anywhere">{s.name}</span>
 									{#if clean}<span class="chip ok">Clean</span>{/if}
-									{#if s.is_current}<span class="chip">Now started from here</span>{/if}
+									{#if justSaved(s) && !clean}<span class="chip accent">Just saved</span>{/if}
 								</div>
 								{#if s.description}<span class="sm">{s.description}</span>{/if}
 								<span class="xs muted" title={utcTitle(s.created_at)}>{dateTime(s.created_at)}</span>
@@ -131,8 +134,8 @@
 							{#if canAct}
 								<div class="row" style="gap:6px">
 									<button type="button" class="btn btn-sec btn-sm" disabled={working || blocked} onclick={() => ((revertTo = s), (revertOpen = true))}>{clean ? 'Reset to clean' : 'Go back to this'}</button>
-									<Tip text="Delete snapshot {s.name}">
-										<button type="button" class="btn btn-gh btn-sm btn-icon" aria-label="Delete snapshot {s.name}" disabled={working} onclick={() => ((deleting = s), (deleteOpen = true))}><Icon name="trash" size={15} /></button>
+									<Tip text={delLabel}>
+										<button type="button" class="btn btn-gh btn-sm btn-icon" aria-label={delLabel} aria-disabled={clean || working} onclick={() => !clean && !working && ((deleting = s), (deleteOpen = true))}><Icon name="trash" size={15} /></button>
 									</Tip>
 								</div>
 							{/if}
@@ -157,7 +160,13 @@
 			<li style="display:flex;gap:10px"><span style="color:var(--status-busy);flex:none;margin-top:2px"><Icon name="warning" size={14} stroke={2.4} /></span><span>Anything you did after it is lost. We offer to snapshot the current state first, so you can come back.</span></li>
 			<li style="display:flex;gap:10px"><span style="color:var(--status-running);flex:none;margin-top:2px"><Icon name="check" size={14} stroke={2.6} /></span><span>Your other snapshots stay. Going back never deletes one.</span></li>
 		</ul>
-		<div class="note"><span><b style="font-weight:600">Reset to clean</b> is the same thing for the snapshot called clean: the machine as it was when it was first set up.</span></div>
+		<div class="note"><span>{CLEAN_MEANS} <b style="font-weight:600">Reset to clean</b> goes back to it.</span></div>
+		{#if agentSnap && canAct}
+			<div class="note info" style="flex-direction:column;gap:8px">
+				<span>Want a fresh machine that still has the agent? Go back to <b class="mono" style="font-weight:600">agent-installed</b>.</span>
+				<button type="button" class="btn btn-sec btn-sm" style="align-self:flex-start" disabled={working} onclick={() => ((revertTo = agentSnap ?? null), (revertOpen = true))}>Go back to agent-installed</button>
+			</div>
+		{/if}
 	</aside>
 </div>
 

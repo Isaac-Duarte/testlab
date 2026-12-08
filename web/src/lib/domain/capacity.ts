@@ -94,7 +94,7 @@ export interface Cost {
 	fits: boolean;
 	/** Host problems first, then quota problems. Empty when it fits. */
 	problems: Problem[];
-	/** Short tag for a preset card: "Too big", "Over quota" or "". */
+	/** Short tag for a preset card: "Won’t fit", "Over your quota" or "". */
 	tag: string;
 	/** One line under a preset: what it uses, or why it doesn't fit. */
 	line: string;
@@ -122,7 +122,7 @@ export function sizeCost(res: Resources, ctx: CostContext): Cost {
 	if (ram && !hostFits) {
 		problems.push({
 			kind: 'host-ram',
-			message: `Needs ${gb(addMib)} of RAM, and only ${gb(ram.freeMib)} is free on the host. Stop a machine you aren’t using, or pick a smaller size.`
+			message: `Needs ${gb(addMib)}, but only ${gb(ram.freeMib)} is free on the host right now. Stopping one of your machines frees its RAM.`
 		});
 	}
 
@@ -139,7 +139,7 @@ export function sizeCost(res: Resources, ctx: CostContext): Cost {
 		if (after.memoryMib > max.max_memory_mib)
 			problems.push({
 				kind: 'quota-ram',
-				message: `Your running machines would use ${gb(after.memoryMib)} of your ${gb(max.max_memory_mib)} RAM quota. Stop one, pick a smaller size, or ask an admin for more.`
+				message: `Your running machines would use ${gb(after.memoryMib)} of your ${gb(max.max_memory_mib)} quota. Stop one first, or ask an admin for more.`
 			});
 		if (after.vcpus > max.max_vcpus)
 			problems.push({
@@ -159,8 +159,8 @@ export function sizeCost(res: Resources, ctx: CostContext): Cost {
 	}
 	const quotaFits = !problems.some((p) => p.kind.startsWith('quota'));
 	const fits = hostFits && quotaFits;
-	const tag = !hostFits ? 'Too big' : !quotaFits ? 'Over quota' : '';
-	const line = problems[0]?.message ?? (ram ? `Uses ${gb(addMib)} of ${gb(ram.freeMib)} free on the host.` : `Uses ${gb(addMib)} of RAM.`);
+	const tag = !hostFits ? 'Won’t fit' : !quotaFits ? 'Over your quota' : '';
+	const line = problems[0]?.message ?? (ram ? `Uses ${gb(addMib)} of ${gb(ram.freeMib)} free on the host` : `Uses ${gb(addMib)} of RAM.`);
 
 	return {
 		resources: res,

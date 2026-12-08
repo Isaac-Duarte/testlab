@@ -2,11 +2,17 @@
 	// One machine on the Machines page. The preview doubles as status; the first button is
 	// always the most likely next step for that state.
 	import { goto } from '$app/navigation';
+	import { api } from '#lib/api/client.js';
+	import type { Snapshot } from '#lib/api/types/Snapshot.js';
+	import { queryClient, keys } from '#lib/data/query.js';
+	import { toasts } from '#lib/data/toasts.svelte.js';
+	import { toUiError } from '#lib/api/errors.js';
+	import RevertDialog from './RevertDialog.svelte';
 	import type { Job } from '#lib/api/types/Job.js';
 	import type { Machine } from '#lib/api/types/Machine.js';
-	import { cancelJob, rebootMachine, startMachine, stopMachine } from '#lib/data/actions.js';
+	import { rebootMachine, startMachine, stopMachine } from '#lib/data/actions.js';
 	import { kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
-	import { dateOnly, firstName, initials, sizeLine, timeLeft } from '#lib/domain/format.js';
+	import { firstName, initials, plural, sizeLine, timeLeft } from '#lib/domain/format.js';
 	import { machineStatus, TRANSIENT_STATES } from '#lib/domain/status.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
@@ -31,19 +37,42 @@
 	const pct = $derived(job?.progress != null ? Math.round(job.progress * 100) : null);
 	const href = $derived(`/machines/${m.id}`);
 
+	// Reset to clean straight from the card (prototype rev 1): find the clean snapshot, then
+	// open the same dialog as the machine page.
+	let cleanSnap = $state<Snapshot | null>(null);
+	let resetOpen = $state(false);
+	async function openReset() {
+		try {
+			const list = await queryClient.fetchQuery({ queryKey: keys.snapshots(m.id), queryFn: () => api.snapshots(m.id) });
+			const clean = list.find((s) => s.name === 'clean');
+			if (!clean) {
+				toasts.error(
+					`Couldn’t reset ${m.name} to clean`,
+					'It has no snapshot called clean. Testlab takes one when it creates a machine; machines from before that, or imported ones, may not have it.',
+					'Take a snapshot called clean from its Snapshots tab if you want one.'
+				);
+				return;
+			}
+			cleanSnap = clean;
+			resetOpen = true;
+		} catch (e) {
+			const u = toUiError(e, `Couldn’t reset ${m.name} to clean`);
+			toasts.error(u.title, u.detail, u.hint);
+		}
+	}
+
 	const menu: MenuItem[] = $derived.by(() => {
 		const items: MenuItem[] = [];
 		if (m.state === 'running') {
 			items.push({ label: 'Stop', run: () => void stopMachine(m) });
 			items.push({ label: 'Restart', run: () => void rebootMachine(m) });
-			items.push({ label: 'Force stop', aside: 'when Stop hangs', run: () => void stopMachine(m, true) });
-		} else if (m.state === 'stopped' || m.state === 'error' || m.state === 'unknown') {
-			items.push({ label: 'Start', run: () => void startMachine(m) });
 		}
-		items.push({ label: 'Snapshots…', run: () => goto(`${href}?tab=snapshots`) });
-		items.push({ label: 'Delete machine…', red: true, sep: true, run: () => goto(`${href}?delete=1`) });
+		items.push({ label: 'Reset to clean…', run: () => void openReset() });
+		items.push({ label: 'Snapshots and more', run: () => goto(`${href}?tab=snapshots`) });
 		return items;
 	});
+	const hasMenu = $derived(canAct && !busy && (m.state === 'running' || m.state === 'stopped'));
+	const daysLeft = $derived(m.expires_at ? Math.max(0, Math.ceil((Date.parse(m.expires_at) - Date.now()) / 86_400_000)) : null);
 </script>
 
 <article
@@ -89,9 +118,9 @@
 		<StatusBadge {look} />
 		{#if fresh}<span class="chip accent">New</span>{/if}
 		{#if m.imported}<span class="chip">Imported</span>{/if}
-		{#if m.gpu}<span class="chip">GPU</span>{/if}
+		{#if m.gpu}<span class="chip">Graphics card</span>{/if}
 		{#if m.shared && isMine}<span class="chip">Shared</span>{/if}
-		{#if m.expires_at}<span class="chip warn">Deletes itself {dateOnly(m.expires_at)}</span>{/if}
+		{#if daysLeft != null}<span class="chip warn">{daysLeft === 0 ? 'Deletes itself today' : `Deletes itself in ${plural(daysLeft, 'day')}`}</span>{/if}
 	</div>
 
 	{#if busy}
@@ -105,7 +134,7 @@
 	{:else if look.tone === 'run'}
 		<div style="font-size:12.5px;color:var(--muted-foreground);display:flex;justify-content:space-between;gap:8px">
 			<span class="mono">{m.ip_address ?? 'Getting an address…'}</span>
-			<span>Agent: {m.agent_installed ? 'installed' : 'not installed'}</span>
+			<span style="text-align:right">{m.os === 'chrome_os' && !m.agent_installed ? 'Agent: not supported on ChromeOS yet' : `Agent: ${m.agent_installed ? 'installed' : 'not installed'}`}</span>
 		</div>
 	{:else if look.tone === 'err'}
 		<p style="font-size:13px;line-height:1.45">Something went wrong with this machine. Its details say what happened; starting it again often fixes it.</p>
@@ -126,12 +155,9 @@
 	<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;align-items:center">
 		{#if !canAct}
 			<a class="btn btn-gh btn-sm" {href}>View details</a>
-			<span class="xs muted">Only {firstName(ownerName)} and admins can change it</span>
+			<span class="xs muted">Only {firstName(ownerName)} or an admin can open or change it.</span>
 		{:else if busy}
 			<a class="btn btn-sec btn-sm" {href}>Watch progress</a>
-			{#if job && m.state === 'creating'}
-				<button type="button" class="btn btn-gh btn-sm" onclick={() => cancelJob(job, `creating ${m.name}`)}>Cancel</button>
-			{/if}
 		{:else if look.tone === 'run'}
 			<a class="btn btn-pri btn-sm" href="{href}/console"><Icon name={terminal ? 'terminal' : 'desktop'} />{terminal ? 'Open terminal' : 'Open desktop'}</a>
 			<a class="btn btn-gh btn-sm" {href}>Details</a>
@@ -144,10 +170,11 @@
 		{:else}
 			<a class="btn btn-sec btn-sm" {href}>Details</a>
 		{/if}
-		{#if canAct && !busy}
+		{#if hasMenu}
 			<span style="margin-left:auto"><Menu label="More actions for {m.name}" items={menu} size="sm" /></span>
 		{/if}
 	</div>
+	{#if cleanSnap}<RevertDialog bind:open={resetOpen} {m} snapshot={cleanSnap} />{/if}
 </article>
 
 <style>

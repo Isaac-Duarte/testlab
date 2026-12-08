@@ -1,10 +1,13 @@
 <script lang="ts">
 	import type { Machine } from '#lib/api/types/Machine.js';
-	import { attempt } from '#lib/data/actions.js';
+	import { attempt, setShared } from '#lib/data/actions.js';
+	import { AGENT_ACTIONS_AVAILABLE, AGENT_LATER, agentSupport } from '#lib/stubs/agent.js';
+	import Tip from '#lib/ui/Tip.svelte';
 	import { api } from '#lib/api/client.js';
 	import { getSession } from '#lib/data/queries.svelte.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
-	import { osLabel, opensTerminal } from '#lib/domain/catalog.js';
+	import { kindOf, osLabel, opensTerminal } from '#lib/domain/catalog.js';
+	import { SHARE_HELP } from '#lib/domain/sharing.js';
 	import { dateTime, gb, plural, utcTitle } from '#lib/domain/format.js';
 	import Icon from '#lib/ui/Icon.svelte';
 
@@ -12,11 +15,13 @@
 		m,
 		canAct,
 		snapshotCount,
-		ondelete
-	}: { m: Machine; canAct: boolean; snapshotCount: number | undefined; ondelete: () => void } = $props();
+		ondelete,
+		onagent
+	}: { m: Machine; canAct: boolean; snapshotCount: number | undefined; ondelete: () => void; onagent: () => void } = $props();
 	const session = getSession();
 	const terminal = $derived(opensTerminal(m));
 	const isOwner = $derived(m.owner_id === session.me.id);
+	const agentPossible = $derived(agentSupport(kindOf(m.os, m.gpu)) !== 'none');
 
 	const specs = $derived(
 		[
@@ -24,11 +29,11 @@
 			['Size', `${gb(m.resources.memory_mib)} RAM, ${m.resources.vcpus} vCPU`],
 			['Disk', `Up to ${m.resources.disk_gib} GB`],
 			['IP address', m.ip_address ?? (m.state === 'running' ? 'Getting an address…' : 'Only while running'), m.ip_address ? 'mono' : ''],
-			['GPU acceleration', m.gpu ? 'On' : 'Off'],
+			['Graphics card', m.gpu ? 'Shared graphics card' : 'Not used'],
 			['Owner', `${session.nameOf(m.owner_id, m.owner_login)}${isOwner ? ' (you)' : ''}`],
 			['Created', dateTime(m.created_at), '', utcTitle(m.created_at)],
 			['Came from', m.imported ? 'Found on the host (made outside Testlab)' : 'Created in Testlab'],
-			['Deletes itself', m.expires_at ? dateTime(m.expires_at) : 'Never'],
+			['Deletes itself', m.expires_at ? dateTime(m.expires_at) : 'Never. Stays until you delete it.'],
 			...(session.isAdmin ? [['Name on the host', m.backend_ref, 'mono']] : [])
 		] as [string, string, string?, string?][]
 	);
@@ -46,10 +51,6 @@
 			draft = null;
 			toasts.success('Notes saved');
 		}
-	}
-	async function setShared(shared: boolean) {
-		const r = await attempt(() => api.updateMachine(m.id, { shared }), shared ? `Couldn’t share ${m.name}` : `Couldn’t stop sharing ${m.name}`);
-		if (r) toasts.success(shared ? `${m.name} is shared with the team` : `${m.name} is no longer shared`);
 	}
 </script>
 
@@ -74,18 +75,25 @@
 			</div>
 		</section>
 
-		<section class="card pad stack" style="gap:12px" aria-labelledby="agent-t">
+		<section class="card pad stack" style="gap:14px" aria-labelledby="agent-t">
 			<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
 				<h2 id="agent-t" class="sec-title">ControlUp agent</h2>
-				<span class="badge s-stop"
-					><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1.5" width="7" height="7" rx="1.5" fill="currentColor" /></svg>{m.agent_installed
-						? 'Installed'
-						: 'Not installed'}</span
-				>
+				{#if m.agent_installed}
+					<span class="badge s-run"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4" fill="currentColor" /></svg>Installed</span>
+				{:else}
+					<span class="badge s-stop"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1.5" width="7" height="7" rx="1.5" fill="currentColor" /></svg>Not installed</span>
+				{/if}
 			</div>
 			<p class="sm muted">
-				Installing, reinstalling and collecting the agent’s logs from here arrives in a later release. Until then, install it inside the machine the usual way.
+				{#if m.agent_installed}Reporting to ControlUp.
+				{:else if !agentPossible}There’s no agent installer for this system in Testlab yet.
+				{:else}It isn’t reporting to ControlUp. {AGENT_ACTIONS_AVAILABLE ? '' : `Installing it from here is ${AGENT_LATER.toLowerCase()}; until then, install it inside the machine the usual way.`}{/if}
 			</p>
+			{#if m.agent_installed}
+				<button type="button" class="btn btn-sec btn-sm" style="align-self:flex-start" onclick={onagent}>Manage agent</button>
+			{:else if agentPossible && canAct}
+				<Tip text={AGENT_LATER}><button type="button" class="btn btn-pri" disabled={!AGENT_ACTIONS_AVAILABLE} onclick={onagent}>Install agent</button></Tip>
+			{/if}
 		</section>
 
 		<section class="card pad stack" style="gap:10px" aria-labelledby="notes-t">
@@ -133,10 +141,10 @@
 				</div>
 			{/each}
 		</dl>
-		{#if isOwner}
+		{#if canAct}
 			<label class="check" style="padding-top:12px;border-top:1px solid var(--border)">
-				<input type="checkbox" checked={m.shared} onchange={(e) => setShared(e.currentTarget.checked)} />
-				<span><span class="label">Show it to the whole team</span><span class="help" style="display:block;margin-top:2px">Teammates can see it and its activity. Only you and admins can change it.</span></span>
+				<input type="checkbox" checked={m.shared} onchange={(e) => void setShared(m, e.currentTarget.checked)} />
+				<span><span class="label">Share with team</span><span class="help" style="display:block;margin-top:2px">{SHARE_HELP}</span></span>
 			</label>
 		{/if}
 	</section>

@@ -26,6 +26,8 @@ code, .mono { font-family: var(--font-mono); font-size: 0.92em; }
 .app { display: flex; flex-wrap: wrap; align-items: stretch; min-height: 100vh; }
 .main { flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; }
 .page { width: 100%; max-width: var(--content-max); margin: 0 auto; padding: 28px 32px 64px; display: flex; flex-direction: column; gap: 24px; }
+html { scrollbar-gutter: stable; }
+.side-foot { margin-top: auto; padding-top: 20px; display: flex; flex-direction: column; gap: 12px; position: sticky; bottom: 0; padding-bottom: 4px; background: var(--sidebar); }
 .side { flex: 1 1 236px; max-width: 280px; background: var(--sidebar); color: var(--sidebar-foreground); border-right: 1px solid var(--sidebar-border); padding: 18px 12px; display: flex; flex-direction: column; gap: 2px; position: sticky; top: 0; height: 100vh; overflow-y: auto; }
 .nav { display: flex; flex-direction: column; gap: 2px; }
 .nav a { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border-radius: var(--radius-md); color: var(--sidebar-foreground); text-decoration: none; font-weight: 500; transition: background var(--duration-instant) var(--ease-standard); }
@@ -63,6 +65,8 @@ code, .mono { font-family: var(--font-mono); font-size: 0.92em; }
 .btn-pri[disabled]:hover { background: var(--primary); }
 .btn-sec[disabled]:hover { background: var(--secondary); }
 .btn-gh[disabled]:hover, .btn-red[disabled]:hover { background: transparent; }
+.btn-gh[disabled], .btn-red[disabled] { opacity: 0.35; background: transparent; }
+.tile .btn { white-space: normal; height: auto; min-height: 30px; padding: 6px 10px; text-align: left; line-height: 1.25; max-width: 100%; }
 .btn-des[disabled]:hover { background: var(--destructive); }
 
 /* Status badge: shape + word + colour */
@@ -165,8 +169,9 @@ textarea.input { height: auto; padding: 8px 12px; resize: vertical; }
 .seg { display: inline-flex; background: var(--secondary); border-radius: var(--radius-md); padding: 3px; gap: 2px; }
 .seg button { height: 30px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; color: var(--secondary-foreground); font: 500 13px var(--font-sans); cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
 .seg button[aria-pressed='true'] { background: var(--card); color: var(--foreground); box-shadow: var(--shadow-sm); }
-.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); overflow-x: auto; }
-.tab { height: 42px; padding: 0 12px; border: 0; background: none; font: 500 14px var(--font-sans); color: var(--muted-foreground); border-bottom: 2px solid transparent; margin-bottom: -1px; cursor: pointer; display: inline-flex; gap: 7px; align-items: center; white-space: nowrap; }
+.tabs { display: flex; gap: 4px; box-shadow: inset 0 -1px 0 var(--border); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
+.tab { height: 42px; padding: 0 12px; border: 0; background: none; font: 500 14px var(--font-sans); color: var(--muted-foreground); border-bottom: 2px solid transparent; cursor: pointer; display: inline-flex; gap: 7px; align-items: center; white-space: nowrap; flex: none; }
 .tab:hover { color: var(--foreground); }
 .tab[aria-selected='true'], .tab[data-state='active'] { color: var(--foreground); border-bottom-color: var(--primary); }
 
@@ -208,6 +213,18 @@ textarea.input { height: auto; padding: 8px 12px; resize: vertical; }
 .note.info { background: var(--accent); color: var(--accent-foreground); }
 .note.warn { background: var(--status-busy-soft); color: var(--status-busy-text); }
 .note.bad { background: var(--status-error-soft); color: var(--status-error-text); }
+/* Non-interactive button name, for help text that talks about a button */
+.btn-label { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border-radius: var(--radius-sm); border: 1px dashed var(--input); background: transparent; color: var(--foreground); font: 500 12.5px/1 var(--font-sans); white-space: nowrap; }
+.btn-label::before { content: ''; width: 8px; height: 8px; border-radius: 2px; background: var(--lbl, var(--muted-foreground)); }
+/* Command block with its own header row, so Copy never covers the command */
+.cmdbox { border: 1px solid var(--console-border); border-radius: var(--radius-md); background: var(--console-background); overflow: hidden; min-width: 0; }
+.cmdbox-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 6px 4px 12px; border-bottom: 1px solid var(--console-border); background: var(--console-toolbar); color: #99a2b8; font-size: 12px; }
+.cmdbox .cmd { border: 0; border-radius: 0; margin: 0; padding: 10px 12px 12px; }
+.btn.cmdbox-copy { background: transparent; color: #e6e9f2; border: 1px solid var(--console-border); height: 26px; }
+.btn.cmdbox-copy:hover { background: rgb(255 255 255 / 0.08); }
+code.mono { font-size: 0.92em; padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, var(--foreground) 8%, transparent); }
+/* Wizard footer stays in view so the next step is reachable without scrolling */
+.sticky-foot { position: sticky; bottom: 0; z-index: 5; background: var(--card); border-top: 1px solid var(--border); margin: 0 -24px -24px; padding: 14px 24px; border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
 .cmd { font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6; background: var(--console-background); color: var(--console-foreground); border-radius: var(--radius-md); padding: 10px 12px; overflow-x: auto; white-space: pre; border: 1px solid var(--console-border); }
 
 /* Loading skeletons */

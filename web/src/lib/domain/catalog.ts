@@ -18,7 +18,7 @@ export interface OsChoice {
 	name: string;
 	/** What it's good for (second line on the tile). */
 	desc: string;
-	group: 'Windows' | 'Linux' | 'ChromeOS, GPU and Mac';
+	group: 'Windows' | 'Linux' | 'ChromeOS, graphics and Mac';
 	/** Rough minutes to ready, for "Ready in about 6 min". */
 	minutes: number;
 	/** Opens in a terminal rather than a desktop. */
@@ -38,12 +38,12 @@ export const OS_CHOICES: OsChoice[] = [
 	{ id: 'ubuntu-24.04-desktop', os: 'linux', kind: 'linux', name: 'Ubuntu Desktop 24.04', desc: 'GNOME desktop in the browser.', group: 'Linux', minutes: 4, prefix: 'ubuntu-desk', agent: 'available' },
 	{ id: 'ubuntu-24.04-server', os: 'linux', kind: 'linux', name: 'Ubuntu Server 24.04', desc: 'No desktop. Opens in a terminal.', group: 'Linux', minutes: 2, prefix: 'ubuntu-srv', terminal: true, agent: 'available' },
 	{ id: 'fedora-45-workstation', os: 'linux', kind: 'linux', name: 'Fedora 45 Workstation', desc: 'GNOME desktop, newest packages.', group: 'Linux', minutes: 4, prefix: 'fedora', agent: 'installer-needed' },
-	{ id: 'chromeos-flex', os: 'chrome_os', kind: 'cros', name: 'ChromeOS Flex', desc: 'Managed-device and kiosk testing.', group: 'ChromeOS, GPU and Mac', minutes: 5, prefix: 'chromeos', agent: 'installer-needed' },
-	{ id: 'gpu-desktop-ubuntu-24.04', os: 'linux', kind: 'gpu', name: 'GPU Linux desktop', desc: 'Ubuntu on the host’s GPU. 3D, CUDA and VDI tests.', group: 'ChromeOS, GPU and Mac', minutes: 2, prefix: 'gpu-desktop', gpu: true, agent: 'available' },
-	{ id: 'macos-15', os: 'mac_os', kind: 'mac', name: 'macOS 15', desc: 'Runs on the Mac node, 2 at a time.', group: 'ChromeOS, GPU and Mac', minutes: 10, prefix: 'macos', agent: 'installer-needed', unavailable: 'Not available yet: the Mac node arrives in a later release.' }
+	{ id: 'chromeos-flex', os: 'chrome_os', kind: 'cros', name: 'ChromeOS Flex', desc: 'Managed-device and kiosk testing.', group: 'ChromeOS, graphics and Mac', minutes: 5, prefix: 'chromeos', agent: 'installer-needed' },
+	{ id: 'gpu-desktop-ubuntu-24.04', os: 'linux', kind: 'gpu', name: 'GPU Linux desktop', desc: 'Linux desktop with the shared graphics card, for 3D and video tests.', group: 'ChromeOS, graphics and Mac', minutes: 2, prefix: 'gpu-desktop', gpu: true, agent: 'available' },
+	{ id: 'macos-15', os: 'mac_os', kind: 'mac', name: 'macOS 15', desc: 'Runs on the Mac node, 2 at a time.', group: 'ChromeOS, graphics and Mac', minutes: 10, prefix: 'macos', agent: 'installer-needed', unavailable: 'Not available yet: the Mac node arrives in a later release.' }
 ];
 
-export const OS_GROUPS = ['Windows', 'Linux', 'ChromeOS, GPU and Mac'] as const;
+export const OS_GROUPS = ['Windows', 'Linux', 'ChromeOS, graphics and Mac'] as const;
 
 const FAMILY_NAMES: Record<OsFamily, string> = {
 	windows: 'Windows',

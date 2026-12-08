@@ -65,7 +65,7 @@
 		</button>
 	</div>
 
-	<div class="hide-sm" style="margin-top:auto;padding-top:20px;display:flex;flex-direction:column;gap:12px">
+	<div class="hide-sm side-foot">
 		<JobsPanel {machines} />
 		{#if live.status === 'reconnecting'}
 			<p class="xs" role="status" style="display:flex;gap:6px;align-items:flex-start;color:var(--status-busy-text);padding:0 6px">

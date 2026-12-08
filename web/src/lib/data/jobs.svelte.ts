@@ -10,6 +10,8 @@ import { toasts, type ToastAction } from './toasts.svelte.js';
 export interface TrackOptions {
 	/** Toast title while it runs, e.g. "Starting win11-test". Omit for a result-only toast. */
 	running?: string;
+	/** Buttons on the running toast, e.g. "Watch progress". */
+	runningActions?: ToastAction[];
 	/** Title when it worked, e.g. "win11-test is running". Omit for no success toast. */
 	done?: string;
 	doneBody?: string;
@@ -28,6 +30,8 @@ const POLL_MS = 5000;
 class Jobs {
 	byId = $state<Record<string, Job>>({});
 	loaded = $state(false);
+	/** What each job said, in order, as seen by this tab (a live log tail until labd streams real logs). */
+	log = $state<Record<string, { at: string; message: string }[]>>({});
 
 	#tracked = new Map<string, TrackOptions & { toastId?: number }>();
 	#waiters = new Map<string, ((j: Job) => void)[]>();
@@ -52,6 +56,12 @@ class Jobs {
 
 	upsert(job: Job) {
 		if (!isNewerJob(job, this.byId[job.id])) return;
+		const lines = (this.log[job.id] ??= []);
+		const said = job.error ? job.error.message : job.message;
+		if (said && lines[lines.length - 1]?.message !== said) {
+			lines.push({ at: job.updated_at, message: said });
+			if (lines.length > 50) lines.splice(0, lines.length - 50);
+		}
 		this.byId[job.id] = job;
 		this.#lastSeen.set(job.id, Date.now());
 		if (TERMINAL.has(job.state)) this.#finish(job);
@@ -71,7 +81,7 @@ class Jobs {
 
 	/** Show progress and the result of a job started from this tab. */
 	track(job: Job, opts: TrackOptions) {
-		const toastId = opts.running ? toasts.push({ kind: 'job', title: opts.running, jobId: job.id }) : undefined;
+		const toastId = opts.running ? toasts.push({ kind: 'job', title: opts.running, jobId: job.id, actions: opts.runningActions }) : undefined;
 		this.#tracked.set(job.id, { ...opts, toastId });
 		this.upsert(job);
 		this.#ensurePolling();

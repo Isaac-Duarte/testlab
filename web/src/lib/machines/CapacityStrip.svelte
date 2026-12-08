@@ -7,7 +7,8 @@
 	import Meter from '#lib/ui/Meter.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 
-	let { machines }: { machines: Machine[] | undefined } = $props();
+	// Members don't see the graphics card strip (prototype rev 1: no jargon on member screens).
+	let { machines, admin = false }: { machines: Machine[] | undefined; admin?: boolean } = $props();
 	const cap = capacityQuery();
 
 	const ram = $derived(cap.data ? hostRam(cap.data, pendingMib(machines ?? [])) : null);
@@ -15,13 +16,13 @@
 	const lvl = (l: 'ok' | 'warn' | 'err') => (l === 'ok' ? 'used' : l);
 </script>
 
-<section class="card" aria-label="Host capacity" style="padding:16px 20px;display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px 28px">
+<section class="card" aria-label="Room on the host" style="padding:16px 20px;display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px 28px">
 	{#if cap.data && ram}
 		{@const c = cap.data}
 		<div class="stack" style="gap:7px">
 			<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
 				<span style="font-weight:600">RAM for machines</span>
-				<span class="sm num"><b style="font-weight:600">{gb(ram.usedMib)}</b> of {gb(ram.poolMib)} used</span>
+				<span class="sm num">{gb(ram.usedMib).replace(' GB', '')} of {gb(ram.poolMib)} used</span>
 			</div>
 			<Meter
 				label="RAM for machines on the host"
@@ -30,13 +31,13 @@
 				segments={[{ value: ram.usedMib, kind: lvl(meterLevel(ram.usedMib, ram.poolMib)) }]}
 			/>
 			<span class="xs {ram.freeMib < 2048 ? 'err-text' : 'muted'}"
-				>{gb(ram.freeMib)} free. Another {gb(ram.reservedMib)} is held back for other services on the host.</span
+				>{gb(ram.freeMib)} free. The host has {gb(ram.poolMib)} for machines: {gb(c.memory_total_mib)} minus {gb(ram.reservedMib)} held back for other services.</span
 			>
 		</div>
 		<div class="stack" style="gap:7px">
 			<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
 				<span style="font-weight:600">Disk</span>
-				<span class="sm num"><b style="font-weight:600">{diskUsed} GB</b> of {c.disk_total_gib} GB used</span>
+				<span class="sm num">{diskUsed} of {c.disk_total_gib} GB used</span>
 			</div>
 			<Meter
 				label="Disk on the host"
@@ -46,20 +47,20 @@
 			/>
 			<span class="xs {c.disk_free_gib < 20 ? 'err-text' : 'muted'}">{c.disk_free_gib} GB free for machines, snapshots and images.</span>
 		</div>
-		{#if c.gpu}
+		{#if c.gpu && admin}
 			{@const g = c.gpu}
 			<div class="stack" style="gap:7px">
 				<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
-					<span style="font-weight:600">GPU memory</span>
-					<span class="sm num"><b style="font-weight:600">{gb(g.memory_used_mib)}</b> of {gb(g.memory_total_mib)} used</span>
+					<span style="font-weight:600">Graphics card memory</span>
+					<span class="sm num">{gb(g.memory_used_mib).replace(' GB', '')} of {gb(g.memory_total_mib)} used</span>
 				</div>
 				<Meter
-					label="GPU memory, {g.name}"
+					label="Graphics card memory"
 					total={g.memory_total_mib}
 					valueText="{gb(g.memory_used_mib)} of {gb(g.memory_total_mib)} used"
 					segments={[{ value: g.memory_used_mib, kind: lvl(meterLevel(g.memory_used_mib, g.memory_total_mib)) }]}
 				/>
-				<span class="xs muted">{gb(g.memory_total_mib - g.memory_used_mib)} free on the {g.name.replace(/^NVIDIA\s+/, '')}. Busy {g.utilization_pct}%.</span>
+				<span class="xs muted">{gb(g.memory_total_mib - g.memory_used_mib)} free on the {g.name.replace(/^NVIDIA\s+/, '')}.</span>
 			</div>
 		{/if}
 	{:else if cap.isPending}

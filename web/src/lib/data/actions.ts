@@ -23,7 +23,7 @@ export async function attempt<T>(fn: () => Promise<T>, failed: string, retry?: (
 	}
 }
 
-type M = Pick<Machine, 'id' | 'name'>;
+type M = Pick<Machine, 'id' | 'name'> & Partial<Pick<Machine, 'agent_installed'>>;
 
 export async function startMachine(m: M): Promise<Job | undefined> {
 	const failed = `Couldn’t start ${m.name}`;
@@ -82,7 +82,7 @@ export async function revertToSnapshot(m: M, snapshot: string, keepNow: boolean,
 	const what = isClean ? `reset ${m.name} to clean` : `go back to “${snapshot}”`;
 	const failed = `Couldn’t ${what}`;
 	if (keepNow) {
-		const saveName = stampedName('before-going-back');
+		const saveName = stampedName('before-reset');
 		const saving = await takeSnapshot(m, saveName, `Saved automatically before going back to ${snapshot}`, true);
 		if (!saving) return;
 		const done = await jobs.waitFor(saving.id);
@@ -96,7 +96,10 @@ export async function revertToSnapshot(m: M, snapshot: string, keepNow: boolean,
 		jobs.track(job, {
 			running: isClean ? `Resetting ${m.name} to clean` : `Going back to “${snapshot}”`,
 			done: isClean ? `${m.name} is clean again` : `${m.name} is back at “${snapshot}”`,
-			doneBody: keepNow ? 'The state before is saved as a snapshot, in case you need it.' : undefined,
+			doneBody:
+				[keepNow ? `The state before is saved as “${'before-reset'}…”, in case you need it.` : '', isClean && m.agent_installed ? 'The ControlUp agent went too: clean is from before it was installed.' : '']
+					.filter(Boolean)
+					.join(' ') || undefined,
 			failed
 		});
 }
@@ -106,6 +109,20 @@ export async function deleteSnapshot(m: M, name: string): Promise<Job | undefine
 	const job = await attempt(() => api.deleteSnapshot(m.id, name), failed, () => void deleteSnapshot(m, name));
 	if (job) jobs.track(job, { done: `Snapshot “${name}” deleted`, failed });
 	return job;
+}
+
+/** Share with the whole team, or stop sharing (owner or admin). */
+export async function setShared(m: M, shared: boolean): Promise<boolean> {
+	const r = await attempt(
+		() => api.updateMachine(m.id, { shared }),
+		shared ? `Couldn’t share ${m.name}` : `Couldn’t stop sharing ${m.name}`,
+		() => void setShared(m, shared)
+	);
+	if (r) {
+		queryClient.setQueryData(keys.machine(m.id), r);
+		toasts.success(shared ? `${m.name} is shared with the team` : `${m.name} is no longer shared`);
+	}
+	return !!r;
 }
 
 export async function cancelJob(job: Job, what: string): Promise<void> {

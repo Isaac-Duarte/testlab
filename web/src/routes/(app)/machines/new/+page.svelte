@@ -1,0 +1,503 @@
+<script lang="ts">
+	// New machine: system, size, agent, review and name. Nothing is created until the last
+	// step; every size shows what it costs from the shared host (and your quota) up front.
+	import { RadioGroup } from 'bits-ui';
+	import { goto } from '$app/navigation';
+	import { api } from '#lib/api/client.js';
+	import type { Job } from '#lib/api/types/Job.js';
+	import type { Machine } from '#lib/api/types/Machine.js';
+	import type { Resources } from '#lib/api/types/Resources.js';
+	import type { SizePreset } from '#lib/api/types/SizePreset.js';
+	import { jobs } from '#lib/data/jobs.svelte.js';
+	import { afterCreate, cleanAfterCreate } from '#lib/data/pending-clean.js';
+	import { capacityQuery, getSession, machinesQuery } from '#lib/data/queries.svelte.js';
+	import { OS_CHOICES, OS_GROUPS, PRESETS, CUSTOM_LIMITS, osChoice, presetResources } from '#lib/domain/catalog.js';
+	import { hostRam, pendingMib, sizeCost } from '#lib/domain/capacity.js';
+	import { gb, timeLeft } from '#lib/domain/format.js';
+	import { checkMachineName, suggestName } from '#lib/domain/names.js';
+	import { createPlan, planIndex } from '#lib/machines/CreatingView.svelte';
+	import { AGENT_LATER, agentSupport } from '#lib/stubs/agent.js';
+	import ErrorNote from '#lib/ui/ErrorNote.svelte';
+	import Icon from '#lib/ui/Icon.svelte';
+	import Meter from '#lib/ui/Meter.svelte';
+	import OsIcon from '#lib/ui/OsIcon.svelte';
+	import OsTile from '#lib/ui/OsTile.svelte';
+	import Progress from '#lib/ui/Progress.svelte';
+	import SizeCard from '#lib/ui/SizeCard.svelte';
+	import Stepper from '#lib/ui/Stepper.svelte';
+
+	const session = getSession();
+	const machines = machinesQuery(session);
+	const cap = capacityQuery();
+
+	let step = $state(1);
+	let osId = $state('win11-24h2');
+	let preset = $state<SizePreset>('medium');
+	let custom = $state({ vcpus: 4, memoryGb: 8, diskGb: 80 });
+	let advOpen = $state(false);
+	let gpuWanted = $state(false);
+	let cleanSnap = $state(true);
+	let name = $state('');
+	let nameTouched = $state(false);
+	let submitting = $state(false);
+	let submitError = $state<unknown>(null);
+	let created = $state<{ machine: Machine; jobId: string } | null>(null);
+
+	const os = $derived(osChoice(osId) ?? OS_CHOICES[0]);
+	const owned = $derived(session.mine(machines.data));
+	const takenNames = $derived(owned.map((m) => m.name));
+	const pending = $derived(pendingMib(machines.data ?? []));
+	const ctx = $derived({ cap: cap.data, me: session.me, owned, pending });
+	const gpuAllowed = $derived(os.os === 'linux');
+	const gpu = $derived(!!os.gpu || (gpuAllowed && gpuWanted));
+
+	function customResources(): Resources {
+		return { vcpus: custom.vcpus, memory_mib: Math.round(custom.memoryGb * 1024), disk_gib: custom.diskGb };
+	}
+	const resources = $derived(preset === 'custom' ? customResources() : (presetResources(preset, os.os) as Resources));
+	const cost = $derived(sizeCost(resources, ctx));
+	const presetCosts = $derived(PRESETS.map((p) => ({ p, cost: sizeCost(presetResources(p.id, os.os) as Resources, ctx) })));
+
+	// When the OS changes, keep the chosen preset if it still fits, else fall back to the first that does.
+	$effect(() => {
+		if (preset !== 'custom' && !presetCosts.find((x) => x.p.id === preset)?.cost.fits) {
+			const ok = presetCosts.find((x) => x.cost.fits);
+			if (ok) preset = ok.p.id;
+		}
+	});
+
+	const customProblem = $derived.by(() => {
+		if (preset !== 'custom') return '';
+		const [c0, c1] = CUSTOM_LIMITS.vcpus, [r0, r1] = CUSTOM_LIMITS.memoryGb, [d0, d1] = CUSTOM_LIMITS.diskGb;
+		if (!(custom.vcpus >= c0 && custom.vcpus <= c1)) return `vCPU must be between ${c0} and ${c1}.`;
+		if (!(custom.memoryGb >= r0 && custom.memoryGb <= r1)) return `RAM must be between ${r0} and ${r1} GB.`;
+		if (!(custom.diskGb >= d0 && custom.diskGb <= d1)) return `Disk must be between ${d0} and ${d1} GB.`;
+		return '';
+	});
+
+	const suggested = $derived(suggestName(os.prefix, session.me.login, takenNames));
+	const finalName = $derived(nameTouched ? name : suggested);
+	const nameCheck = $derived(checkMachineName(finalName, takenNames));
+	const support = $derived(agentSupport(os.kind));
+
+	const STEPS = $derived([
+		{ label: 'System', sub: os.name },
+		{ label: 'Size', sub: preset === 'custom' ? `Custom, ${gb(resources.memory_mib)}` : `${PRESETS.find((p) => p.id === preset)?.name}, ${gb(resources.memory_mib)}` },
+		{ label: 'Agent', sub: 'No agent' },
+		{ label: 'Review and name', sub: finalName }
+	]);
+	const canNext = $derived(step === 1 ? !os.unavailable : step === 2 ? cost.fits && !customProblem : step === 4 ? nameCheck.ok && cost.fits && !submitting : true);
+	const plan = $derived(createPlan(os, cleanSnap));
+	const said = $derived.by(() => {
+		const verbs = plan.map((p) => p.does);
+		return verbs.length > 1 ? `${verbs.slice(0, -1).join(', ')}, then ${verbs[verbs.length - 1]}` : verbs[0];
+	});
+
+	function go(n: number) {
+		step = n;
+		submitError = null;
+		queueMicrotask(() => document.getElementById('wizard-step')?.focus());
+	}
+
+	async function submit() {
+		if (!nameCheck.ok) {
+			nameTouched = true;
+			name = finalName;
+			return;
+		}
+		submitting = true;
+		submitError = null;
+		try {
+			const res = await api.createMachine({
+				name: finalName.trim(),
+				os: os.os,
+				os_variant: os.id,
+				size: preset,
+				resources: preset === 'custom' ? resources : undefined,
+				gpu
+			});
+			const m = res.machine;
+			if (cleanSnap) cleanAfterCreate.add(m.id);
+			jobs.track(res.job, {
+				running: `Creating ${m.name}`,
+				runningActions: [{ label: 'Watch progress', run: () => void goto(`/machines/${m.id}`) }],
+				done: `${m.name} is ready`,
+				doneBody: cleanSnap ? 'Taking its clean snapshot now.' : undefined,
+				failed: `Couldn’t create ${m.name}`,
+				onDone: (j: Job) => void afterCreate(j, m)
+			});
+			created = { machine: m, jobId: res.job.id };
+			step = 5;
+		} catch (e) {
+			submitError = e;
+		} finally {
+			submitting = false;
+		}
+	}
+
+	function again() {
+		created = null;
+		nameTouched = false;
+		name = '';
+		go(1);
+	}
+
+	const job = $derived(created ? jobs.byId[created.jobId] : undefined);
+	const createPct = $derived(job?.state === 'succeeded' ? 100 : job?.progress != null ? Math.round(job.progress * 100) : 0);
+	const createAt = $derived(planIndex(job?.progress, job?.state === 'succeeded'));
+	const ram = $derived(cap.data ? hostRam(cap.data, pending) : null);
+</script>
+
+<svelte:head><title>New machine · Testlab</title></svelte:head>
+
+<div class="page">
+	<div class="ph">
+		<div>
+			<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a><span aria-hidden="true">/</span><span aria-current="page">New machine</span></nav>
+			<h1 style="margin-top:6px">New machine</h1>
+			<p class="lead">
+				{step === 5 ? 'It’s on its way.' : 'Four short steps. Nothing is created until you press Create machine, and you can change anything on the way.'}
+			</p>
+		</div>
+		{#if step < 5}<a class="btn btn-gh" href="/">Cancel</a>{/if}
+	</div>
+
+	{#if step < 5}
+		<Stepper steps={STEPS} current={step} ongo={go} />
+
+		<div class="split">
+			<section class="card grow stack" style="padding:24px;gap:20px" aria-labelledby="wizard-step">
+				{#if step === 1}
+					<div>
+						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">Choose an operating system</h2>
+						<p class="sm muted" style="margin-top:4px">This is what the machine runs. Pick the one you need to test on; you can make more machines later.</p>
+					</div>
+					<RadioGroup.Root bind:value={osId} class="stack" style="gap:20px" aria-label="Operating system">
+						{#each OS_GROUPS as g (g)}
+							<div class="stack" style="gap:10px">
+								<h3 class="sm" style="font-family:var(--font-sans);letter-spacing:0;color:var(--muted-foreground)">{g}</h3>
+								<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px">
+									{#each OS_CHOICES.filter((o) => o.group === g) as choice (choice.id)}
+										<OsTile {choice} />
+									{/each}
+								</div>
+							</div>
+						{/each}
+					</RadioGroup.Root>
+				{:else if step === 2}
+					<div>
+						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">Choose a size</h2>
+						<p class="sm muted" style="margin-top:4px">Every machine borrows RAM from the host, which the whole team shares. The bar on each size shows what it would take.</p>
+					</div>
+					{#if cap.isError}
+						<ErrorNote error={cap.error} context="Couldn’t check how much room the host has" onretry={() => cap.refetch()} />
+					{/if}
+					<RadioGroup.Root bind:value={() => preset, (v) => (preset = v as SizePreset)} aria-label="Machine size" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px">
+						{#each presetCosts as { p, cost: c } (p.id)}
+							<SizeCard value={p.id} name={p.name} blurb={p.blurb} cost={c} recommended={p.recommended} />
+						{/each}
+						{#if preset === 'custom'}
+							<SizeCard value="custom" name="Custom" blurb="Set under Advanced options." {cost} />
+						{/if}
+					</RadioGroup.Root>
+					<div class="row" style="gap:16px;font-size:12.5px;color:var(--muted-foreground)">
+						<span><span class="key m-used"></span>Already in use on the host</span>
+						<span><span class="key m-add stripes"></span>This machine would add</span>
+						<span><span class="key free"></span>Free</span>
+					</div>
+
+					<div class="stack" style="border-top:1px solid var(--border);padding-top:16px;gap:16px">
+						<button type="button" class="btn btn-gh" aria-expanded={advOpen} aria-controls="adv" onclick={() => (advOpen = !advOpen)} style="align-self:flex-start;padding-left:8px">
+							<Icon name={advOpen ? 'chevronLeft' : 'chevronRight'} size={15} />Advanced options
+							<span class="sm muted" style="font-weight:400">{preset === 'custom' ? 'Custom size, ' : ''}Lab network, graphics card {gpu ? 'on' : 'off'}, kept until deleted</span>
+						</button>
+						{#if advOpen}
+							<div id="adv" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px">
+								<fieldset class="stack" style="border:1px solid var(--border);border-radius:10px;padding:14px 16px 16px;margin:0;gap:12px;grid-column:1 / -1">
+									<legend class="label" style="padding:0 6px">Custom size</legend>
+									<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px">
+										<div class="field"><label class="label" for="cpu">vCPU</label><input id="cpu" class="input num" type="number" min={CUSTOM_LIMITS.vcpus[0]} max={CUSTOM_LIMITS.vcpus[1]} bind:value={custom.vcpus} oninput={() => (preset = 'custom')} /></div>
+										<div class="field"><label class="label" for="ram">RAM (GB)</label><input id="ram" class="input num" type="number" step="0.5" min={CUSTOM_LIMITS.memoryGb[0]} max={CUSTOM_LIMITS.memoryGb[1]} bind:value={custom.memoryGb} oninput={() => (preset = 'custom')} /></div>
+										<div class="field"><label class="label" for="disk">Disk (GB)</label><input id="disk" class="input num" type="number" min={CUSTOM_LIMITS.diskGb[0]} max={CUSTOM_LIMITS.diskGb[1]} bind:value={custom.diskGb} oninput={() => (preset = 'custom')} /></div>
+									</div>
+									<p class="help {customProblem ? 'err' : ''}">
+										{customProblem ||
+											`Changing these switches the size to Custom. ${cap.data ? `The host has ${cap.data.cpu_threads} CPU threads; machines share them, so 8 vCPU or less is a good limit.` : ''}`}
+									</p>
+								</fieldset>
+								<div class="field">
+									<label class="check" for="gpu">
+										<input id="gpu" type="checkbox" checked={gpu} disabled={!!os.gpu || !gpuAllowed} onchange={(e) => (gpuWanted = e.currentTarget.checked)} />
+										<span>
+											<span class="label">Use the shared graphics card</span>
+											<span class="help" style="display:block;margin-top:2px">
+												{#if os.gpu}Always on for GPU desktops.
+												{:else if !gpuAllowed}Only Linux machines can use it for now.
+												{:else}Smoother 3D and video.{/if}
+												{#if cap.data?.gpu}{gb(cap.data.gpu.memory_total_mib - cap.data.gpu.memory_used_mib)} of its memory is free.{:else if cap.data}This host has no graphics card.{/if}
+											</span>
+										</span>
+									</label>
+								</div>
+								<div class="field">
+									<label class="label" for="net">Network <span class="chip" style="margin-left:4px">Coming soon</span></label>
+									<select id="net" class="input" disabled>
+										<option>Lab network</option>
+										<option>Isolated</option>
+										{#if session.isAdmin}<option>Office LAN</option>{:else}<option disabled>Office LAN (admins only)</option>{/if}
+									</select>
+									<span class="help">Every machine is on the Lab network for now: it reaches the internet, and others reach it only through Testlab.</span>
+								</div>
+								<div class="field">
+									<label class="label" for="exp">Delete automatically <span class="chip" style="margin-left:4px">Coming soon</span></label>
+									<select id="exp" class="input" disabled>
+										<option>Never</option>
+										<option>After 1 day</option>
+										<option>After 7 days</option>
+										<option>After 30 days</option>
+									</select>
+									<span class="help">Stays until you delete it. Later you can pick a time: we remind you the day before, then it’s stopped and kept 7 days, then deleted.</span>
+								</div>
+							</div>
+						{/if}
+					</div>
+				{:else if step === 3}
+					<div>
+						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">ControlUp agent</h2>
+						<p class="sm muted" style="margin-top:4px">The agent lets ControlUp monitor this machine. Soon Testlab will install it for you after setup.</p>
+					</div>
+					{#if support === 'none'}
+						<div class="note info"><Icon name="info" /><span>Agent: not supported on {os.name} yet. An admin needs to add an installer for it, so this machine won’t have one.</span></div>
+					{/if}
+					<div role="radiogroup" aria-label="Install the agent" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">
+						<div class="tile off" role="radio" aria-checked="false" aria-disabled="true">
+							<span style="display:flex;justify-content:space-between;width:100%;gap:8px"><span style="font-weight:600;font-size:15px">Yes, install the agent</span><span class="radio"><span></span></span></span>
+							<span class="sm muted">Uses an agent profile to know which tenant to report to.</span>
+							<span class="chip" style="align-self:flex-start">{AGENT_LATER}</span>
+						</div>
+						<div class="tile" role="radio" aria-checked="true" tabindex="0">
+							<span style="display:flex;justify-content:space-between;width:100%;gap:8px"><span style="font-weight:600;font-size:15px">No agent</span><span class="radio"><span></span></span></span>
+							<span class="sm muted">A plain machine. You can install the agent inside it yourself, or from its Agent tab once that arrives.</span>
+						</div>
+					</div>
+					<label class="check boxed" for="snap">
+						<input id="snap" type="checkbox" bind:checked={cleanSnap} />
+						<span>
+							<span class="label">Take the clean snapshot</span>
+							<span class="help" style="display:block;margin-top:2px">Clean = the machine right after Testlab sets it up, before the agent and your changes. Reset to clean then gives you that fresh machine in one click.</span>
+						</span>
+					</label>
+				{:else if step === 4}
+					<div>
+						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">Review and name</h2>
+						<p class="sm muted" style="margin-top:4px">Check the choices, then create. You can change anything by going back.</p>
+					</div>
+					<div class="field" style="max-width:460px">
+						<label class="label" for="mname">Machine name <span class="opt">(required)</span></label>
+						<input
+							id="mname"
+							class="input mono {nameTouched && !nameCheck.ok ? 'bad' : ''}"
+							value={finalName}
+							oninput={(e) => {
+								nameTouched = true;
+								name = e.currentTarget.value;
+							}}
+							aria-invalid={!nameCheck.ok}
+							aria-describedby="mname-help"
+							spellcheck="false"
+							autocomplete="off"
+						/>
+						<span id="mname-help" class="help {nameCheck.ok ? 'ok' : 'err'}" aria-live="polite">
+							<Icon name={nameCheck.ok ? 'check' : 'warning'} size={14} />{nameCheck.message}
+							{#if !nameCheck.ok && nameCheck.suggestion}
+								<button
+									type="button"
+									class="link-btn"
+									onclick={() => {
+										nameTouched = true;
+										name = nameCheck.ok ? name : (nameCheck.suggestion ?? name);
+									}}>Use it</button
+								>
+							{/if}
+						</span>
+					</div>
+					<dl style="margin:0;border:1px solid var(--border);border-radius:10px;overflow:hidden">
+						{#each [{ k: 'Operating system', v: os.name, n: 1 }, { k: 'Size', v: `${gb(resources.memory_mib)} RAM, ${resources.vcpus} vCPU, disk up to ${resources.disk_gib} GB`, n: 2 }, { k: 'Options', v: `Lab network, graphics card ${gpu ? 'on' : 'off'}, kept until you delete it`, n: 2 }, { k: 'ControlUp agent', v: support === 'none' ? `Not supported on ${os.name} yet` : 'Not installed', n: 3 }, { k: 'Clean snapshot', v: cleanSnap ? 'Taken when it’s ready' : 'Not taken', n: 3 }] as r, i (r.k)}
+							<div style="display:grid;grid-template-columns:160px minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px 16px;{i ? 'border-top:1px solid var(--border)' : ''}">
+								<dt class="sm muted">{r.k}</dt>
+								<dd style="margin:0">{r.v}</dd>
+								<button type="button" class="btn btn-gh btn-sm" onclick={() => go(r.n)} aria-label="Change {r.k.toLowerCase()}">Change</button>
+							</div>
+						{/each}
+					</dl>
+					<div class="note"><span><b style="font-weight:600">What happens next:</b> Testlab {said}. About {os.minutes} min; you can close this tab.</span></div>
+					{#if !cost.fits}
+						<div class="note bad" role="alert"><Icon name="warning" /><span>{cost.line}</span></div>
+					{/if}
+					{#if submitError}
+						<ErrorNote error={submitError} context="Couldn’t create {finalName}" onretry={submit} />
+					{/if}
+				{/if}
+
+				<div class="sticky-foot" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+					{#if step > 1}
+						<button type="button" class="btn btn-gh" onclick={() => go(step - 1)}><Icon name="chevronLeft" />Back</button>
+					{:else}
+						<span class="sm muted">Step 1 of 4. Nothing is created until the last step.</span>
+					{/if}
+					{#if step < 4}
+						<button type="button" class="btn btn-pri" disabled={!canNext} onclick={() => go(step + 1)}>Next: {STEPS[step].label.toLowerCase()}<Icon name="chevronRight" /></button>
+					{:else}
+						<button type="button" class="btn btn-pri btn-lg" disabled={!canNext} onclick={submit}>{submitting ? 'Creating…' : 'Create machine'}</button>
+					{/if}
+				</div>
+			</section>
+
+			<aside class="card side-col stack" aria-label="Summary" style="padding:20px;gap:16px">
+				<h2 class="sec-title">Your machine</h2>
+				<div style="display:flex;gap:12px;align-items:center">
+					<OsIcon kind={os.kind} />
+					<div style="min-width:0"><div class="mono" style="font-weight:600;overflow-wrap:anywhere">{finalName || '…'}</div><div class="sm muted">{os.name}</div></div>
+				</div>
+				<div class="stack" style="gap:8px;font-size:13px">
+					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Size</span><span class="num" style="text-align:right">{gb(resources.memory_mib)}, {resources.vcpus} vCPU, {resources.disk_gib} GB disk</span></div>
+					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Agent</span><span style="text-align:right">{support === 'none' ? 'Not supported yet' : 'No agent'}</span></div>
+					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Ready in</span><span style="text-align:right">{os.minutes <= 1 ? 'under a minute' : `about ${os.minutes} min`}</span></div>
+				</div>
+				<hr class="rule" />
+				<div class="stack" style="gap:8px">
+					<div style="display:flex;justify-content:space-between;align-items:baseline"><span style="font-weight:600">RAM on the host</span>{#if ram}<span class="sm num">{gb(ram.usedMib + resources.memory_mib).replace(' GB', '')} of {gb(ram.poolMib)}</span>{/if}</div>
+					{#if ram}
+						<Meter
+							label="Host RAM after this machine"
+							total={ram.poolMib}
+							valueText="{gb(ram.usedMib)} in use, this adds {gb(resources.memory_mib)}"
+							segments={[
+								{ value: ram.usedMib, kind: 'used' },
+								{ value: resources.memory_mib, kind: cost.host.fits ? 'add' : 'err' }
+							]}
+						/>
+						<span class="xs {cost.host.fits ? 'muted' : 'err-text'}">
+							{cost.host.fits
+								? `Leaves ${gb(cost.host.freeAfterMib)} free for the team. The host has ${gb(ram.poolMib)} for machines (${gb(cap.data?.memory_total_mib ?? 0)} minus ${gb(ram.reservedMib)} held back).`
+								: `Doesn’t fit: only ${gb(ram.freeMib)} free.`}
+						</span>
+					{:else if cap.isPending}
+						<span class="xs muted">Checking the host…</span>
+					{/if}
+				</div>
+				<div class="stack" style="gap:8px">
+					<div style="display:flex;justify-content:space-between;align-items:baseline">
+						<span style="font-weight:600">Your RAM quota</span>
+						<span class="sm num">{cost.quota.exempt ? 'None' : `${gb(cost.quota.after.memoryMib).replace(' GB', '')} of ${gb(cost.quota.max.max_memory_mib)}`}</span>
+					</div>
+					{#if !cost.quota.exempt}
+						<Meter
+							size="thin"
+							label="Your RAM quota after this machine"
+							total={cost.quota.max.max_memory_mib}
+							valueText="{gb(cost.quota.use.memoryMib)} used by your running machines, this adds {gb(resources.memory_mib)}"
+							segments={[
+								{ value: cost.quota.use.memoryMib, kind: 'used' },
+								{ value: resources.memory_mib, kind: cost.quota.fits ? 'add' : 'err' }
+							]}
+						/>
+					{/if}
+					<span class="xs {cost.quota.fits ? 'muted' : 'err-text'}">
+						{#if cost.quota.exempt}Admins have no quota. Only free room on the host limits you.
+						{:else if cost.quota.fits}Your running machines use {gb(cost.quota.use.memoryMib)}. This one fits. Stopped machines don’t count.
+						{:else}Over your quota. Stop one of your machines or ask an admin for more.{/if}
+					</span>
+				</div>
+			</aside>
+		</div>
+	{:else if created}
+		{@const m = created.machine}
+		<section class="card" style="padding:clamp(20px,4vw,40px);display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:40px;align-items:center">
+			<div aria-hidden="true" class="monitor">
+				<div class="screen">
+					<div class="fill" style:height="{createPct}%"></div>
+					<span class="num big">{createPct}%</span>
+				</div>
+				<div class="stand"></div>
+			</div>
+			<div class="stack" style="gap:18px">
+				{#if job?.state === 'failed' || job?.state === 'cancelled'}
+					<span class="badge s-err" style="align-self:flex-start"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M5 0.6L9.6 9H0.4Z" fill="currentColor" /></svg>{job.state === 'failed' ? 'Didn’t work' : 'Cancelled'}</span>
+					<h2 style="font-size:28px;line-height:34px">Couldn’t create {m.name}</h2>
+					{#if job.error}<ErrorNote error={job.error} />{/if}
+					<div class="row"><button type="button" class="btn btn-pri btn-lg" onclick={() => go(4)}>Back to review</button><a class="btn btn-gh btn-lg" href="/">Go to machines</a></div>
+				{:else}
+					<span class="badge {job?.state === 'succeeded' ? 's-run' : 's-busy'}" style="align-self:flex-start">
+						{#if job?.state === 'succeeded'}<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4" fill="currentColor" /></svg>Ready
+						{:else}<svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="15 8" /></svg>Creating {createPct}%{/if}
+					</span>
+					<h2 style="font-size:28px;line-height:34px">{job?.state === 'succeeded' ? `${m.name} is ready` : `Creating ${m.name}`}</h2>
+					<ol class="plain stack" style="gap:12px">
+						{#each plan as s, i (s.label)}
+							{@const done = i < createAt || job?.state === 'succeeded' && i < 2}
+							{@const now = !done && i === createAt}
+							<li style="display:flex;gap:12px;align-items:center" aria-current={now ? 'step' : undefined}>
+								<span style="width:24px;height:24px;border-radius:9999px;display:grid;place-items:center;flex:none;background:{done ? 'var(--status-running-soft)' : now ? 'var(--status-busy-soft)' : 'transparent'};color:{done ? 'var(--status-running)' : 'var(--status-busy)'};border:{done || now ? '0' : '1.5px solid var(--input)'}">
+									{#if done}<Icon name="check" size={13} stroke={3} />{:else if now}<svg class="spin" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.3" stroke-width="2" /><path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg>{/if}
+								</span>
+								<span style="font-weight:{now ? 600 : 400};color:{done || now ? 'var(--foreground)' : 'var(--muted-foreground)'}">Step {i + 1} of {plan.length}: {s.label.charAt(0).toLowerCase() + s.label.slice(1)}</span>
+							</li>
+						{/each}
+					</ol>
+					<div class="stack" style="gap:6px">
+						<Progress value={job && job.state !== 'queued' ? createPct / 100 : null} label="Creating {m.name}" size="thick" />
+						<span class="sm muted">{job?.eta_seconds != null ? `${timeLeft(job.eta_seconds)}. ` : ''}Started just now by {session.me.display_name}.</span>
+					</div>
+					<p class="sm muted" style="max-width:440px">You can close this tab. The machine keeps building on the server, and its card on Machines shows the progress. We’ll tell you when it’s ready.</p>
+					<div class="row">
+						<a class="btn btn-pri btn-lg" href="/?new={m.id}">Go to machines</a>
+						<button type="button" class="btn btn-gh btn-lg" onclick={again}>Create another</button>
+					</div>
+				{/if}
+			</div>
+		</section>
+	{/if}
+</div>
+
+<style>
+	.monitor {
+		position: relative;
+		aspect-ratio: 16 / 11;
+		max-width: 520px;
+		width: 100%;
+		justify-self: center;
+	}
+	.screen {
+		position: absolute;
+		inset: 0 0 12% 0;
+		border-radius: 18px;
+		border: 4px solid var(--foreground);
+		background: var(--muted);
+		overflow: hidden;
+	}
+	.fill {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		background: color-mix(in srgb, var(--primary) 30%, var(--muted));
+		transition: height var(--duration-slow) var(--ease-standard);
+	}
+	.big {
+		position: absolute;
+		left: 24px;
+		top: 20px;
+		font: 600 56px/1 var(--font-display);
+		letter-spacing: -0.03em;
+	}
+	.stand {
+		position: absolute;
+		left: 36%;
+		right: 36%;
+		bottom: 0;
+		height: 6px;
+		border-radius: 9999px;
+		background: var(--foreground);
+	}
+</style>

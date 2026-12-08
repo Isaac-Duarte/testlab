@@ -35,7 +35,7 @@ export const JOB_VERBS: Partial<Record<JobKind, string>> = {
 	stop_machine: 'Stopping',
 	reboot_machine: 'Restarting',
 	snapshot: 'Saving snapshot',
-	revert: 'Going back to snapshot',
+	revert: 'Going back',
 	delete_snapshot: 'Deleting snapshot',
 	install_agent: 'Installing agent',
 	uninstall_agent: 'Removing agent',
@@ -52,7 +52,8 @@ export function isActiveJob(j: Pick<Job, 'state'>): boolean {
  */
 export function machineStatus(state: MachineState, job?: Job | null): StatusLook {
 	if (job && isActiveJob(job)) {
-		const verb = JOB_VERBS[job.kind];
+		// Going back to the snapshot called clean is "Resetting" everywhere (prototype rev 1).
+		const verb = job.kind === 'revert' && /["“]clean["”]/.test(job.message) ? 'Resetting' : JOB_VERBS[job.kind];
 		if (verb) {
 			const pct = job.progress != null && job.kind === 'create_machine' ? ` ${Math.round(job.progress * 100)}%` : '';
 			return { tone: 'busy', shape: 'ring', label: verb + pct };

@@ -1,13 +1,17 @@
 <script lang="ts">
-	// Help: quick start, every machine button in plain words, who the admins are, and a FAQ.
-	// Static apart from the admin list (from the people list) and the host numbers.
-	import { capacityQuery, usersQuery } from '#lib/data/queries.svelte.js';
+	// Help: quick start, every machine button in plain words, who the admins are (plus the
+	// admin-written team contact, ADR-0002 #11), and a FAQ. Everything else is static.
+	// (In-app help lives at /help; the Starlight docs will live at /docs, WP-16.)
+	import { capacityQuery, getSession, usersQuery } from '#lib/data/queries.svelte.js';
+	import { SHARE_HELP } from '#lib/domain/sharing.js';
+	import SettingText from '#lib/ui/SettingText.svelte';
 	import { gb, initials } from '#lib/domain/format.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import OsIcon from '#lib/ui/OsIcon.svelte';
 	import SearchBox from '#lib/ui/SearchBox.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 
+	const session = getSession();
 	const users = usersQuery();
 	const cap = capacityQuery();
 	let q = $state('');
@@ -22,7 +26,7 @@
 		{ label: 'Take snapshot', kind: 'sec', what: 'Saves the whole machine as it is right now, disk and memory, so you can come back to this moment.', safe: 'Always safe', s: 'ok' },
 		{ label: 'Go back to this', kind: 'sec', what: 'Returns the machine to a snapshot. Anything after it is lost, but we offer to snapshot the current state first.', safe: 'Undo by snapshotting first', s: 'mid' },
 		{ label: 'Reset to clean', kind: 'sec', what: 'Goes back to clean: the machine right after Testlab set it up, before the agent and your changes. The agent goes too. Your other snapshots stay.', safe: 'Undo by snapshotting first', s: 'mid' },
-		{ label: 'Share with team', kind: 'sec', what: 'Lets every teammate see the machine and its activity. Only you and admins can open or change it.', safe: 'Turn it off any time', s: 'ok' },
+		{ label: 'Share with team', kind: 'sec', what: `${SHARE_HELP} Only you and admins can delete it, go back to a snapshot or stop sharing.`, safe: 'Turn it off any time', s: 'ok' },
 		{ label: 'Delete machine', kind: 'red', what: 'Removes the machine, its disk and all its snapshots for good. You type its name to confirm.', safe: 'Can’t be undone', s: 'care' }
 	];
 
@@ -34,7 +38,7 @@
 		return [
 			{ q: 'Why can’t I start my machine?', a: 'Usually because the host is short of RAM or you’ve reached your RAM quota. The message says which, with the numbers. Your quota counts running machines only, so stopping one you aren’t using frees room. Or pick a smaller size, or ask an admin for more.' },
 			{ q: 'How much RAM is there?', a: ramAnswer },
-			{ q: 'Who can see and change my machines?', a: 'Your teammates see the machines you share with the team. Only you and admins can open, start, stop, change or delete yours. Admins see every machine.' },
+			{ q: 'Who can see and use my machines?', a: 'Everyone on the team can see every machine and what happened on it. Only you and admins can open, start or stop yours, unless you share it with the team: then every teammate can open and use it too. Deleting it, going back to a snapshot and sharing stay with you and admins. A shared machine still counts against your quota.' },
 			{ q: 'Snapshot or reset to clean?', a: 'A snapshot is a moment you chose to save. Clean = the machine right after Testlab set it up, before the agent and your changes. Reset to clean goes back to that one.' },
 			{ q: 'Does every machine need the ControlUp agent?', a: 'No. Installing it from Testlab arrives in a later release; until then, install it inside the machine the usual way. Windows and Ubuntu will get it first; ChromeOS, Fedora and macOS need an installer before that.' },
 			{ q: 'What happens when a machine deletes itself?', a: 'Nothing deletes itself: machines stay until you delete them. Automatic deletion is coming; when it does, Testlab reminds you the day before, then stops the machine and keeps it 7 days so you can restore it, then deletes it with its snapshots.' },
@@ -115,7 +119,14 @@
 		<div class="side-col stack" style="gap:20px;flex-basis:360px">
 			<section class="card pad stack" aria-labelledby="ask" style="gap:12px">
 				<h2 id="ask" class="sec-title">Ask an admin</h2>
-				<p class="sm muted">Admins can change quotas, add images and agent profiles, and look after the host. This list updates itself from Team and capacity.</p>
+				<p class="sm muted">Admins can change quotas, add images and agent profiles, and look after the host. This list updates itself from Team.</p>
+				<SettingText
+					key="team_contact"
+					fallback=""
+					canEdit={session.isAdmin}
+					label="Team contact"
+					placeholder="e.g. Ask in **#testlab** on Slack, or email lab-admins@example.com."
+				/>
 				{#if users.isPending}
 					<Skeleton h="30px" />
 				{:else if admins.length}

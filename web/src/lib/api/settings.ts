@@ -1,41 +1,28 @@
-// Org settings (ADR-0002 #12): admin-written help text and the like.
-// Proposed endpoints: GET /api/settings/{key} -> { key, value, updated_at, updated_by }
-//                     PUT /api/settings/{key} { value } (admin) -> same shape.
-// They don't exist yet: a 404 reads as "not set" and saving reports that it arrives later.
-import { LabApiError, request } from './client.js';
+// Org settings (ADR-0002 #11, #12): admin-written help text. Everyone reads, admins write
+// (GET/PUT /api/settings/{key}). A setting nobody has saved yet comes back with
+// `updated_at: null`; we show our built-in default text for it.
+import { api } from './client.js';
+import type { Setting } from './types/Setting.js';
 
-export interface Setting {
-	key: string;
-	value: string;
-	updated_at: string | null;
-	updated_by: string | null;
+export type { Setting };
+
+/** The keys labd knows (labd/src/api/settings.rs `KEYS`). */
+export type SettingKey = 'agent_code_help' | 'team_contact';
+
+export interface ShownSetting extends Setting {
+	/** Never saved by an admin: `value` is the built-in default. */
+	isDefault: boolean;
 }
 
-export type SettingKey = 'agent_code_help';
+export function withDefault(s: Setting, fallback: string): ShownSetting {
+	const isDefault = s.updated_at == null;
+	return { ...s, value: isDefault ? fallback : s.value, isDefault };
+}
 
-export async function getSetting(key: SettingKey, fallback: string): Promise<Setting & { stub: boolean }> {
-	try {
-		const s = await request<Setting>('GET', `/settings/${key}`);
-		return { ...s, stub: false };
-	} catch (e) {
-		if (e instanceof LabApiError && (e.status === 404 || e.status === 405 || e.body.code === 'not_found')) {
-			return { key, value: fallback, updated_at: null, updated_by: null, stub: true };
-		}
-		throw e;
-	}
+export async function getSetting(key: SettingKey, fallback: string): Promise<ShownSetting> {
+	return withDefault(await api.setting(key), fallback);
 }
 
 export async function putSetting(key: SettingKey, value: string): Promise<Setting> {
-	try {
-		return await request<Setting>('PUT', `/settings/${key}`, { value });
-	} catch (e) {
-		if (e instanceof LabApiError && (e.status === 404 || e.status === 405)) {
-			throw new LabApiError(e.status, {
-				code: 'unsupported',
-				message: 'Saving arrives in a later release',
-				hint: 'Testlab can’t store this text yet. Your edit stays in this page until you leave it.'
-			});
-		}
-		throw e;
-	}
+	return api.putSetting(key, value);
 }

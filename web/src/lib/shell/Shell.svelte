@@ -6,6 +6,7 @@
 	import type { User } from '#lib/api/types/User.js';
 	import { live } from '#lib/data/live.svelte.js';
 	import { machinesQuery, setSession, usersQuery, type Session } from '#lib/data/queries.svelte.js';
+	import { canManage, canUse } from '#lib/domain/sharing.js';
 	import Sidebar from './Sidebar.svelte';
 
 	let { me, children }: { me: User; children: Snippet } = $props();
@@ -28,8 +29,11 @@
 		mine(list: Machine[] | undefined) {
 			return (list ?? []).filter((m) => m.owner_id === me.id);
 		},
-		canAct(m: Machine) {
-			return me.role === 'admin' || m.owner_id === me.id;
+		canUse(m: Machine) {
+			return canUse(me, m);
+		},
+		canManage(m: Machine) {
+			return canManage(me, m);
 		}
 	};
 	setSession(session);

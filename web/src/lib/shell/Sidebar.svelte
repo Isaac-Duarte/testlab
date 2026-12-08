@@ -32,6 +32,7 @@
 	const activeJobs = $derived(jobs.active.length);
 </script>
 
+<div class="side-rail">
 <aside class="side" aria-label="Testlab navigation">
 	<a href="/" aria-label="testlab home: Machines" style="display:flex;align-items:center;gap:8px;padding:2px 10px 14px;text-decoration:none;color:var(--foreground)">
 		<Logo />
@@ -84,3 +85,4 @@
 		</div>
 	</div>
 </aside>
+</div>

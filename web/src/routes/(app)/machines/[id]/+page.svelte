@@ -70,7 +70,9 @@
 	const m = $derived(machine.data);
 	const job = $derived(m ? jobs.activeFor(m.id) : undefined);
 	const look = $derived(m ? machineStatus(m.state, job) : null);
-	const canAct = $derived(m ? session.canAct(m) : false);
+	const canUse = $derived(m ? session.canUse(m) : false);
+	const canManage = $derived(m ? session.canManage(m) : false);
+	const ownerFirst = $derived(m ? firstName(session.nameOf(m.owner_id, m.owner_login)) : '');
 	const creating = $derived(m?.state === 'creating');
 	const busy = $derived(!!m && (look?.tone === 'busy' || ['creating', 'starting', 'stopping', 'deleting'].includes(m.state)));
 	const terminal = $derived(m ? opensTerminal(m) : false);
@@ -95,6 +97,7 @@
 		} else if (m.state === 'error' || m.state === 'unknown' || m.state === 'paused') {
 			items.push({ label: 'Force stop', aside: 'pulls the plug', run: () => void stopMachine(m, true) });
 		}
+		if (!canManage) return items;
 		if (clean) items.push({ label: 'Reset to clean…', run: () => (resetOpen = true) });
 		items.push({ label: m.shared ? 'Stop sharing with team' : 'Share with team', aside: m.shared ? 'shared now' : undefined, run: () => void setShared(m, !m.shared) });
 		if (m.imported) items.push({ label: 'Can’t delete: not created by Testlab', sep: true, disabled: true, run: () => {} });
@@ -129,10 +132,10 @@
 						</div>
 					</div>
 				</div>
-				{#if canAct}
+				{#if canUse}
 					<div class="row">
 						{#if busy}
-							{#if job && creating}<button type="button" class="btn btn-sec" onclick={() => (cancelOpen = true)}>Cancel and delete…</button>{/if}
+							{#if job && creating && canManage}<button type="button" class="btn btn-sec" onclick={() => (cancelOpen = true)}>Cancel and delete…</button>{/if}
 						{:else if m.state === 'running'}
 							<button type="button" class="btn btn-gh" onclick={takeSnapshot}><Icon name="snapshot" />Take snapshot</button>
 							<button type="button" class="btn btn-sec" onclick={() => stopMachine(m)}><Icon name="stop" />Stop</button>
@@ -148,14 +151,20 @@
 						{:else}
 							<button type="button" class="btn btn-pri btn-lg" onclick={() => startMachine(m)}><Icon name="play" size={18} />Try starting it</button>
 						{/if}
-						{#if !busy}<Menu label="More actions" items={menu} />{/if}
+						{#if !busy && menu.length}<Menu label="More actions" items={menu} />{/if}
 					</div>
 				{:else}
-					<p class="sm muted" style="max-width:300px">
-						Only {firstName(session.nameOf(m.owner_id, m.owner_login))} (the owner) and admins can change or open this machine.
+					<p class="sm muted" style="max-width:320px">
+						Only {ownerFirst} (the owner) and admins can open or use this machine. Ask {ownerFirst} to share it with the team.
 					</p>
 				{/if}
 			</div>
+			{#if m.shared && canUse && !canManage}
+				<div class="note info" role="note">
+					<Icon name="info" />
+					<span>{ownerFirst} shared this machine with the team: you can open it, start and stop it, and take snapshots. Deleting it, going back to a snapshot and sharing stay with {ownerFirst} and admins.</span>
+				</div>
+			{/if}
 			{#if busy && !creating}
 				<div class="card" style="padding:12px 16px;display:flex;flex-direction:column;gap:8px" role="status">
 					<div class="sm" style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
@@ -173,7 +182,7 @@
 		</div>
 
 		{#if creating}
-			<CreatingView {m} {job} {canAct} bind:cancelOpen />
+			<CreatingView {m} {job} canAct={canManage} bind:cancelOpen />
 		{:else}
 		<Tabs.Root bind:value={tab}>
 			<Tabs.List class="tabs" aria-label="Machine sections">
@@ -183,13 +192,13 @@
 				<Tabs.Trigger class="tab" value="activity">Activity</Tabs.Trigger>
 			</Tabs.List>
 			<Tabs.Content value="overview" style="padding-top:24px">
-				<OverviewTab {m} {canAct} snapshotCount={snapshots.data?.length} ondelete={() => (deleteOpen = true)} onagent={() => (tab = 'agent')} />
+				<OverviewTab {m} {canUse} {canManage} snapshotCount={snapshots.data?.length} ondelete={() => (deleteOpen = true)} onagent={() => (tab = 'agent')} />
 			</Tabs.Content>
 			<Tabs.Content value="snapshots" style="padding-top:24px">
-				<SnapshotsTab {m} {canAct} query={snapshots} bind:formOpen={snapFormOpen} />
+				<SnapshotsTab {m} {canUse} {canManage} query={snapshots} bind:formOpen={snapFormOpen} />
 			</Tabs.Content>
 			<Tabs.Content value="agent" style="padding-top:24px">
-				<AgentTab {m} {canAct} />
+				<AgentTab {m} canAct={canUse} />
 			</Tabs.Content>
 			<Tabs.Content value="activity" style="padding-top:24px;display:flex;flex-direction:column;gap:20px">
 				<ActivityTab {m} />
@@ -197,8 +206,8 @@
 		</Tabs.Root>
 		{/if}
 
-		{#if canAct && !m.imported}<DeleteDialog bind:open={deleteOpen} {m} snapshots={snapshots.data} />{/if}
-		{#if clean}<RevertDialog bind:open={resetOpen} {m} snapshot={clean} />{/if}
+		{#if canManage && !m.imported}<DeleteDialog bind:open={deleteOpen} {m} snapshots={snapshots.data} />{/if}
+		{#if clean && canManage}<RevertDialog bind:open={resetOpen} {m} snapshot={clean} />{/if}
 	{:else if machine.isPending}
 		<div class="stack" style="gap:14px" aria-busy="true">
 			<Skeleton w="160px" h="14px" />

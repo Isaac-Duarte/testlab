@@ -24,11 +24,23 @@
 		m,
 		job,
 		canAct,
+		canManage = canAct,
 		ownerName,
 		showOwner,
 		isMine,
 		fresh = false
-	}: { m: Machine; job: Job | undefined; canAct: boolean; ownerName: string; showOwner: boolean; isMine: boolean; fresh?: boolean } = $props();
+	}: {
+		m: Machine;
+		job: Job | undefined;
+		/** May use it: open, start, stop, restart (owner, admin, or shared with the team). */
+		canAct: boolean;
+		/** May reset it to clean (owner or admin). */
+		canManage?: boolean;
+		ownerName: string;
+		showOwner: boolean;
+		isMine: boolean;
+		fresh?: boolean;
+	} = $props();
 
 	const kind = $derived(kindOf(m.os, m.gpu));
 	const look = $derived(machineStatus(m.state, job));
@@ -67,7 +79,7 @@
 			items.push({ label: 'Stop', run: () => void stopMachine(m) });
 			items.push({ label: 'Restart', run: () => void rebootMachine(m) });
 		}
-		items.push({ label: 'Reset to clean…', run: () => void openReset() });
+		if (canManage) items.push({ label: 'Reset to clean…', run: () => void openReset() });
 		items.push({ label: 'Snapshots and more', run: () => goto(`${href}?tab=snapshots`) });
 		return items;
 	});
@@ -119,7 +131,7 @@
 		{#if fresh}<span class="chip accent">New</span>{/if}
 		{#if m.imported}<span class="chip">Imported</span>{/if}
 		{#if m.gpu}<span class="chip">Graphics card</span>{/if}
-		{#if m.shared && isMine}<span class="chip">Shared</span>{/if}
+		{#if m.shared}<span class="chip">Shared</span>{/if}
 		{#if daysLeft != null}<span class="chip warn">{daysLeft === 0 ? 'Deletes itself today' : `Deletes itself in ${plural(daysLeft, 'day')}`}</span>{/if}
 	</div>
 
@@ -155,7 +167,7 @@
 	<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;align-items:center">
 		{#if !canAct}
 			<a class="btn btn-gh btn-sm" {href}>View details</a>
-			<span class="xs muted">Only {firstName(ownerName)} or an admin can open or change it.</span>
+			<span class="xs muted">Only {firstName(ownerName)} or an admin can open it. It isn’t shared with the team.</span>
 		{:else if busy}
 			<a class="btn btn-sec btn-sm" {href}>Watch progress</a>
 		{:else if look.tone === 'run'}

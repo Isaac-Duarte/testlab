@@ -1,0 +1,64 @@
+<script lang="ts">
+	// Console toolbar: the machine's sign-in details, behind an explicit click (audited), with
+	// "Type it" so nobody has to retype a random password into a login prompt.
+	import { Popover } from 'bits-ui';
+	import { api, LabApiError } from '#lib/api/client.js';
+	import type { MachineLogin } from '#lib/api/types/MachineLogin.js';
+	import { toUiError } from '#lib/api/errors.js';
+	import Icon from '#lib/ui/Icon.svelte';
+
+	let { machineId, live, ontype }: { machineId: string; live: boolean; ontype: (text: string) => void } = $props();
+
+	let open = $state(false);
+	let login = $state<MachineLogin | null>(null);
+	let busy = $state(false);
+	let problem = $state('');
+
+	async function reveal() {
+		busy = true;
+		problem = '';
+		try {
+			login = await api.machineLogin(machineId);
+		} catch (e) {
+			problem =
+				e instanceof LabApiError && e.status === 404
+					? 'Testlab didn’t set up an account on this machine, so there’s nothing to show.'
+					: (() => {
+							const u = toUiError(e, 'Couldn’t show the sign-in details');
+							return `${u.title}. ${u.detail} ${u.hint}`.trim();
+						})();
+		} finally {
+			busy = false;
+		}
+	}
+
+	function type(text: string) {
+		ontype(text);
+		open = false;
+	}
+</script>
+
+<Popover.Root bind:open>
+	<Popover.Trigger class="btn btn-gh btn-sm"><Icon name="lock" size={15} />Sign-in</Popover.Trigger>
+	<Popover.Portal>
+		<Popover.Content class="popover" sideOffset={8} align="end" style="width:340px;display:flex;flex-direction:column;gap:10px">
+			<span style="font-weight:600">Sign-in details</span>
+			{#if login}
+				{#each [['User name', login.username], ['Password', login.password]] as [k, v] (k)}
+					<div style="display:flex;flex-direction:column;gap:4px">
+						<span class="xs muted">{k}</span>
+						<div style="display:flex;gap:6px;align-items:center">
+							<span class="mono" style="flex:1;overflow-wrap:anywhere;user-select:all">{v}</span>
+							<button type="button" class="btn btn-sec btn-sm" disabled={!live} onclick={() => type(v)} aria-label="Type the {k.toLowerCase()} into the machine">Type it</button>
+						</div>
+					</div>
+				{/each}
+				<span class="xs muted">“Type it” types into the machine where its cursor is. Showing these was recorded in the audit log.</span>
+			{:else}
+				<span class="sm muted">The user name and password of the account Testlab made in this machine. Showing them is recorded in the audit log.</span>
+				<button type="button" class="btn btn-pri btn-sm" style="align-self:flex-start" disabled={busy} onclick={reveal}>{busy ? 'Getting it…' : 'Show sign-in details'}</button>
+			{/if}
+			{#if problem}<span class="sm" role="alert">{problem}</span>{/if}
+		</Popover.Content>
+	</Popover.Portal>
+</Popover.Root>

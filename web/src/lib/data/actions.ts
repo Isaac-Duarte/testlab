@@ -67,7 +67,8 @@ export async function takeSnapshot(m: M, name: string, description: string, quie
 	if (job)
 		jobs.track(job, {
 			running: quiet ? undefined : `Saving snapshot “${name}”`,
-			done: `Snapshot “${name}” saved`,
+			// Quiet (the automatic one before a reset): the reset's own toast mentions it.
+			done: quiet ? undefined : `Snapshot “${name}” saved`,
 			doneBody: `You can go back to it from ${m.name}’s Snapshots tab.`,
 			failed
 		});

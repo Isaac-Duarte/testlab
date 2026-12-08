@@ -7,8 +7,8 @@
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { cancelJob } from '#lib/data/actions.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { getSession } from '#lib/data/queries.svelte.js';
-	import { opensTerminal, osChoice, osLabel } from '#lib/domain/catalog.js';
+	import { catalogQuery, getSession } from '#lib/data/queries.svelte.js';
+	import { choiceFrom, kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
 	import { gb, timeLeft } from '#lib/domain/format.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -18,11 +18,14 @@
 	let { m, job, canAct, cancelOpen = $bindable(false) }: { m: Machine; job: Job | undefined; canAct: boolean; cancelOpen?: boolean } = $props();
 	const session = getSession();
 
-	const choice = $derived(osChoice(m.os_variant));
+	const cat = catalogQuery();
+	const entry = $derived(cat.data?.os.find((o) => o.id === m.os_variant));
+	const choice = $derived(entry ? choiceFrom(entry) : { kind: kindOf(m.os, m.gpu), name: osLabel(m), minutes: null });
+	const windows = $derived(m.os === 'windows');
 	const plan = $derived(createPlan(choice, true, job));
 	const at = $derived(planIndex(job, plan.length));
 	const pct = $derived(job?.progress != null ? Math.round(job.progress * 100) : null);
-	const eta = $derived(job?.eta_seconds != null ? timeLeft(job.eta_seconds) : choice ? `About ${choice.minutes} min in total` : '');
+	const eta = $derived(job?.eta_seconds != null ? timeLeft(job.eta_seconds) : choice.minutes ? `About ${choice.minutes} min in total` : '');
 	// The server's log; refetched whenever the job reports something new.
 	const log = createQuery(() => ({
 		queryKey: ['job-log', job?.id, job?.updated_at],
@@ -83,6 +86,12 @@
 	</section>
 	<aside class="card pad side-col stack" style="gap:14px" aria-labelledby="wait-t">
 		<h2 id="wait-t" class="sec-title">While you wait</h2>
+		{#if windows}
+			<div class="note info" role="note" style="margin:0">
+				<Icon name="clock" />
+				<span>Windows takes about {choice.minutes ?? 8} minutes, including <b style="font-weight:600">one automatic restart</b>. The progress can stand still for a few minutes while Windows sets itself up: it hasn’t hung.</span>
+			</div>
+		{/if}
 		<p class="sm">You can close this tab. {m.name} keeps building on the server, and its card on Machines shows the progress.</p>
 		<dl class="stack" style="gap:8px;font-size:13px;margin:0">
 			{#each specs as [k, v], i (k)}

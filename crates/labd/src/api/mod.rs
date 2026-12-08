@@ -99,6 +99,8 @@ pub mod users;
         lab_core::CatalogResponse,
         lab_core::CatalogOs,
         lab_core::CatalogPreset,
+        lab_core::CatalogMedia,
+        lab_core::ImageSetup,
         lab_core::Image,
         lab_core::ImageKind,
         lab_core::ImageState,

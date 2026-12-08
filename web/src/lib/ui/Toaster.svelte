@@ -8,12 +8,23 @@
 	function jobOf(t: Toast) {
 		return t.jobId ? jobs.byId[t.jobId] : undefined;
 	}
+
+	// Screen readers: announce each new toast once, through regions that exist before the
+	// text arrives (a role=status added together with its text is often not read), and never
+	// the job toasts' ticking progress.
+	const newest = $derived(toasts.list[toasts.list.length - 1]);
+	const say = (t: Toast | undefined) => (t ? [t.title, t.kind === 'job' ? '' : t.body, t.hint].filter(Boolean).join('. ') : '');
+	const polite = $derived(newest && newest.kind !== 'error' ? say(newest) : '');
+	const assertive = $derived(newest?.kind === 'error' ? say(newest) : '');
 </script>
+
+<div class="sr-only" aria-live="polite" aria-atomic="true">{polite}</div>
+<div class="sr-only" aria-live="assertive" aria-atomic="true">{assertive}</div>
 
 <section class="toasts" aria-label="Notifications">
 	{#each toasts.visible as t (t.id)}
 		{@const job = jobOf(t)}
-		<div class="toast" role={t.kind === 'error' ? 'alert' : 'status'}>
+		<div class="toast">
 			<span style="padding-top:2px;flex:none">
 				{#if t.kind === 'job'}
 					<svg class="spin" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" style="color:var(--status-busy)"

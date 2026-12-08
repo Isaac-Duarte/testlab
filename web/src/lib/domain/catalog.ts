@@ -1,7 +1,12 @@
 // What a member can create, and how machines are named in the UI.
 //
-// There is no catalog endpoint yet (the image library is WP-08), so the operating systems and
-// size presets live here. The presets mirror `lab_core::Resources::preset` exactly.
+// The list of operating systems, whether each can be used right now (and why not), the
+// "ready in" minutes and the size presets come from labd (`GET /api/catalog`). This file only
+// adds presentation: icon family, group, name prefix, terminal vs desktop. `KNOWN` also gives
+// machine cards a label for their `os_variant` without loading the catalog.
+import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
+import type { CatalogPreset } from '#lib/api/types/CatalogPreset.js';
+import type { ImageSetup } from '#lib/api/types/ImageSetup.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { OsFamily } from '#lib/api/types/OsFamily.js';
 import type { Resources } from '#lib/api/types/Resources.js';
@@ -9,6 +14,9 @@ import type { SizePreset } from '#lib/api/types/SizePreset.js';
 
 /** Visual family: drives the icon and its colour. */
 export type OsKind = 'win' | 'linux' | 'cros' | 'mac' | 'gpu';
+
+export const OS_GROUPS = ['Windows', 'Linux', 'ChromeOS, graphics and Mac'] as const;
+export type OsGroup = (typeof OS_GROUPS)[number];
 
 export interface OsChoice {
 	/** Catalog id sent as `os_variant`. */
@@ -18,7 +26,7 @@ export interface OsChoice {
 	name: string;
 	/** What it's good for (second line on the tile). */
 	desc: string;
-	group: 'Windows' | 'Linux' | 'ChromeOS, graphics and Mac';
+	group: OsGroup;
 	/** Rough minutes to ready, for "Ready in about 6 min". */
 	minutes: number;
 	/** Opens in a terminal rather than a desktop. */
@@ -26,24 +34,23 @@ export interface OsChoice {
 	gpu?: boolean;
 	/** Short prefix for suggested names, e.g. "win11". */
 	prefix: string;
-	/** Not offered yet, with the reason in plain words. */
+	/** Can't be created right now, with the reason in plain words (from labd). */
 	unavailable?: string;
-	/** ADR-0002 #5: agent installers exist for Windows (.msi) and Linux (.deb) first. */
-	agent: 'available' | 'installer-needed';
+	/** How its base image is made; tells admins what to do on the Images screen. */
+	setup: ImageSetup;
 }
 
-export const OS_CHOICES: OsChoice[] = [
-	{ id: 'win11-24h2', os: 'windows', kind: 'win', name: 'Windows 11', desc: '24H2 Enterprise. Intune, GPO and app testing.', group: 'Windows', minutes: 6, prefix: 'win11', agent: 'available' },
-	{ id: 'winsrv-2025', os: 'windows', kind: 'win', name: 'Windows Server 2025', desc: 'Datacenter. AD, RDS and server roles.', group: 'Windows', minutes: 8, prefix: 'winsrv', agent: 'available' },
-	{ id: 'ubuntu-24.04-desktop', os: 'linux', kind: 'linux', name: 'Ubuntu Desktop 24.04', desc: 'GNOME desktop in the browser.', group: 'Linux', minutes: 4, prefix: 'ubuntu-desk', agent: 'available' },
-	{ id: 'ubuntu-24.04-server', os: 'linux', kind: 'linux', name: 'Ubuntu Server 24.04', desc: 'No desktop. Opens in a terminal.', group: 'Linux', minutes: 2, prefix: 'ubuntu-srv', terminal: true, agent: 'available' },
-	{ id: 'fedora-45-workstation', os: 'linux', kind: 'linux', name: 'Fedora 45 Workstation', desc: 'GNOME desktop, newest packages.', group: 'Linux', minutes: 4, prefix: 'fedora', agent: 'installer-needed' },
-	{ id: 'chromeos-flex', os: 'chrome_os', kind: 'cros', name: 'ChromeOS Flex', desc: 'Managed-device and kiosk testing.', group: 'ChromeOS, graphics and Mac', minutes: 5, prefix: 'chromeos', agent: 'installer-needed' },
-	{ id: 'gpu-desktop-ubuntu-24.04', os: 'linux', kind: 'gpu', name: 'GPU Linux desktop', desc: 'Linux desktop with the shared graphics card, for 3D and video tests.', group: 'ChromeOS, graphics and Mac', minutes: 2, prefix: 'gpu-desktop', gpu: true, agent: 'available' },
-	{ id: 'macos-15', os: 'mac_os', kind: 'mac', name: 'macOS 15', desc: 'Runs on the Mac node, 2 at a time.', group: 'ChromeOS, graphics and Mac', minutes: 10, prefix: 'macos', agent: 'installer-needed', unavailable: 'Not available yet: the Mac node arrives in a later release.' }
-];
-
-export const OS_GROUPS = ['Windows', 'Linux', 'ChromeOS, graphics and Mac'] as const;
+/** Presentation for the catalog ids we know; anything else gets sensible defaults. */
+const KNOWN: Record<string, { name: string; kind: OsKind; prefix: string; terminal?: boolean; gpu?: boolean }> = {
+	'win11-24h2': { name: 'Windows 11', kind: 'win', prefix: 'win11' },
+	'winsrv-2025': { name: 'Windows Server 2025', kind: 'win', prefix: 'winsrv' },
+	'ubuntu-24.04-desktop': { name: 'Ubuntu Desktop 24.04', kind: 'linux', prefix: 'ubuntu-desk' },
+	'ubuntu-24.04-server': { name: 'Ubuntu Server 24.04', kind: 'linux', prefix: 'ubuntu-srv', terminal: true },
+	'fedora-45-workstation': { name: 'Fedora 45 Workstation', kind: 'linux', prefix: 'fedora' },
+	'chromeos-flex': { name: 'ChromeOS Flex', kind: 'cros', prefix: 'chromeos' },
+	'gpu-desktop-ubuntu-24.04': { name: 'GPU Linux desktop', kind: 'gpu', prefix: 'gpu-desktop', gpu: true },
+	'macos-15': { name: 'macOS 15', kind: 'mac', prefix: 'macos' }
+};
 
 const FAMILY_NAMES: Record<OsFamily, string> = {
 	windows: 'Windows',
@@ -52,26 +59,81 @@ const FAMILY_NAMES: Record<OsFamily, string> = {
 	mac_os: 'macOS'
 };
 
-export function osChoice(variant: string): OsChoice | undefined {
-	return OS_CHOICES.find((o) => o.id === variant);
-}
-
 export function kindOf(os: OsFamily, gpu = false): OsKind {
 	if (gpu && os === 'linux') return 'gpu';
 	return os === 'windows' ? 'win' : os === 'linux' ? 'linux' : os === 'chrome_os' ? 'cros' : 'mac';
 }
 
-/** "Windows 11 24H2" for a known variant; otherwise the family plus the raw variant id. */
+export function groupOf(kind: OsKind): OsGroup {
+	return kind === 'win' ? 'Windows' : kind === 'linux' ? 'Linux' : 'ChromeOS, graphics and Mac';
+}
+
+/** "ubuntu-24.04-server" → "ubuntu-24" style prefix for unknown ids (letters, digits, '-'). */
+function prefixFor(id: string): string {
+	const p = id.split(/[^a-z0-9]+/i).filter(Boolean).slice(0, 2).join('-').toLowerCase();
+	return p || 'machine';
+}
+
+/** One wizard choice from a catalog entry. */
+export function choiceFrom(c: CatalogOs): OsChoice {
+	const k = KNOWN[c.id];
+	const kind = k?.kind ?? kindOf(c.os);
+	return {
+		id: c.id,
+		os: c.os,
+		kind,
+		name: c.name,
+		desc: c.description,
+		group: groupOf(kind),
+		minutes: c.minutes,
+		terminal: k?.terminal,
+		gpu: k?.gpu,
+		prefix: k?.prefix ?? prefixFor(c.id),
+		unavailable: c.available ? undefined : (c.reason ?? 'Not available right now.'),
+		setup: c.setup ?? 'manual'
+	};
+}
+
+/** The wizard's choices, in catalog order. */
+export function choicesFrom(os: CatalogOs[] | undefined): OsChoice[] {
+	return (os ?? []).map(choiceFrom);
+}
+
+/** The choice to start the wizard on: the requested one if usable, else the first usable one. */
+export function firstUsable(choices: OsChoice[], wanted?: string | null): OsChoice | undefined {
+	const w = wanted ? choices.find((c) => c.id === wanted && !c.unavailable) : undefined;
+	return w ?? choices.find((c) => !c.unavailable);
+}
+
+/** What an admin does on the Images screen so this choice can be created. Undefined if nothing helps. */
+export function fixLabel(c: Pick<OsChoice, 'name' | 'setup' | 'unavailable'>): string | undefined {
+	if (!c.unavailable) return undefined;
+	if (c.setup === 'build') return `Build the ${c.name} base image first`;
+	if (c.setup === 'download') return `Download the ${c.name} image first`;
+	return undefined;
+}
+
+/** "Ready in about 8 min" / "Ready in under a minute". */
+export function readyIn(minutes: number): string {
+	return minutes <= 1 ? 'Ready in under a minute' : `Ready in about ${minutes} min`;
+}
+
+/** "Windows 11" for a known variant; otherwise the family plus the raw variant id. */
 export function osLabel(m: Pick<Machine, 'os' | 'os_variant'>): string {
-	const c = osChoice(m.os_variant);
-	if (c) return c.id === 'win11-24h2' ? 'Windows 11 24H2' : c.name;
+	const k = KNOWN[m.os_variant];
+	if (k) return k.name;
 	const v = m.os_variant && m.os_variant !== 'unknown' ? ` (${m.os_variant})` : '';
 	return `${FAMILY_NAMES[m.os] ?? m.os}${v}`;
 }
 
 /** Desktop or terminal: what "Open" shows for this machine. */
 export function opensTerminal(m: Pick<Machine, 'os_variant'>): boolean {
-	return !!osChoice(m.os_variant)?.terminal;
+	return !!KNOWN[m.os_variant]?.terminal;
+}
+
+/** Windows clones sign in after one automatic restart; they take minutes, not seconds. */
+export function isWindows(m: Pick<Machine, 'os'>): boolean {
+	return m.os === 'windows';
 }
 
 export const PRESETS: { id: Exclude<SizePreset, 'custom'>; name: string; blurb: string; recommended?: boolean }[] = [
@@ -80,8 +142,15 @@ export const PRESETS: { id: Exclude<SizePreset, 'custom'>; name: string; blurb: 
 	{ id: 'large', name: 'Large', blurb: 'Heavy apps, many users.' }
 ];
 
-/** Mirrors `lab_core::Resources::preset` (Windows gets more RAM and disk). */
-export function presetResources(size: SizePreset, os: OsFamily): Resources | null {
+/**
+ * A preset's resources: labd's (`GET /api/catalog` presets, one set for Windows and one for
+ * everything else) when loaded, else the same numbers as `lab_core::Resources::preset`.
+ */
+export function presetResources(size: SizePreset, os: OsFamily, presets?: CatalogPreset[]): Resources | null {
+	if (size === 'custom') return null;
+	const fam: OsFamily = os === 'windows' ? 'windows' : 'linux';
+	const p = presets?.find((x) => x.id === size && x.os === fam);
+	if (p) return { vcpus: p.vcpus, memory_mib: p.memory_mib, disk_gib: p.disk_gib };
 	const win = os === 'windows';
 	switch (size) {
 		case 'small':
@@ -90,9 +159,8 @@ export function presetResources(size: SizePreset, os: OsFamily): Resources | nul
 			return { vcpus: 4, memory_mib: win ? 8192 : 4096, disk_gib: win ? 80 : 40 };
 		case 'large':
 			return { vcpus: 8, memory_mib: 16384, disk_gib: win ? 128 : 80 };
-		default:
-			return null;
 	}
+	return null;
 }
 
 /** Server limits for a custom size (labd's `resolve_resources`). */

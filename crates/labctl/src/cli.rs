@@ -160,7 +160,7 @@ pub enum ImageCommand {
         #[arg(long)]
         wait: bool,
     },
-    /// Build the golden image machines are cloned from (Windows: about 45 minutes,
+    /// Build the golden image machines are cloned from (Windows: about 15 minutes,
     /// fully unattended; cloud images: the download).
     Build {
         /// Catalog id, e.g. win11-24h2.

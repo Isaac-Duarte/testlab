@@ -85,6 +85,29 @@ describe('applyEvent', () => {
 		expect(inv).toHaveBeenCalledWith({ queryKey: ['audit'] });
 	});
 
+	it('image job: refreshes the library and the catalog when its state changes, not on every progress tick', () => {
+		const qc = client();
+		const inv = vi.spyOn(qc, 'invalidateQueries');
+		const base = { id: 'img-job', kind: 'download_image' as const, machine_id: null };
+		applyEvent(qc, { type: 'job', data: job({ ...base, state: 'running', progress: 0.1 }) });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.images });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.catalog });
+		inv.mockClear();
+		applyEvent(qc, { type: 'job', data: job({ ...base, state: 'running', progress: 0.2 }) });
+		expect(inv).not.toHaveBeenCalled();
+		applyEvent(qc, { type: 'job', data: job({ ...base, state: 'succeeded', progress: 1 }) });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.catalog });
+	});
+
+	it('a finished create job refreshes the library’s “used by” counts', () => {
+		const qc = client();
+		const inv = vi.spyOn(qc, 'invalidateQueries');
+		applyEvent(qc, { type: 'job', data: job({ kind: 'create_machine', state: 'running' }) });
+		expect(inv).not.toHaveBeenCalledWith({ queryKey: keys.images });
+		applyEvent(qc, { type: 'job', data: job({ kind: 'create_machine', state: 'succeeded' }) });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.images });
+	});
+
 	it('resync: refetches everything and tells the sink', () => {
 		const qc = client();
 		const inv = vi.spyOn(qc, 'invalidateQueries');

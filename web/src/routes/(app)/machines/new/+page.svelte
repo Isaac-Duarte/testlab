@@ -3,13 +3,14 @@
 	// step; every size shows what it costs from the shared host (and your quota) up front.
 	import { RadioGroup } from 'bits-ui';
 	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { api } from '#lib/api/client.js';
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { Resources } from '#lib/api/types/Resources.js';
 	import type { SizePreset } from '#lib/api/types/SizePreset.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { capacityQuery, getSession, machinesQuery } from '#lib/data/queries.svelte.js';
-	import { OS_CHOICES, OS_GROUPS, PRESETS, CUSTOM_LIMITS, osChoice, presetResources } from '#lib/domain/catalog.js';
+	import { capacityQuery, catalogQuery, getSession, machinesQuery } from '#lib/data/queries.svelte.js';
+	import { OS_GROUPS, PRESETS, CUSTOM_LIMITS, choicesFrom, firstUsable, fixLabel, presetResources, readyIn, type OsChoice } from '#lib/domain/catalog.js';
 	import { hostRam, pendingMib, sizeCost } from '#lib/domain/capacity.js';
 	import { gb, timeLeft } from '#lib/domain/format.js';
 	import { checkMachineName, suggestName } from '#lib/domain/names.js';
@@ -20,6 +21,7 @@
 	import Meter from '#lib/ui/Meter.svelte';
 	import OsIcon from '#lib/ui/OsIcon.svelte';
 	import OsTile from '#lib/ui/OsTile.svelte';
+	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import SizeCard from '#lib/ui/SizeCard.svelte';
 	import Stepper from '#lib/ui/Stepper.svelte';
@@ -27,9 +29,11 @@
 	const session = getSession();
 	const machines = machinesQuery(session);
 	const cap = capacityQuery();
+	const cat = catalogQuery();
 
 	let step = $state(1);
-	let osId = $state('win11-24h2');
+	// Chosen once the catalog arrives: `?os=` (from the Images screen) if usable, else the first usable.
+	let osId = $state('');
 	let preset = $state<SizePreset>('medium');
 	let custom = $state({ vcpus: 4, memoryGb: 8, diskGb: 80 });
 	let advOpen = $state(false);
@@ -41,7 +45,14 @@
 	let submitError = $state<unknown>(null);
 	let created = $state<{ machine: Machine; jobId: string } | null>(null);
 
-	const os = $derived(osChoice(osId) ?? OS_CHOICES[0]);
+	const choices = $derived(choicesFrom(cat.data?.os));
+	const usable = $derived(choices.filter((c) => !c.unavailable));
+	$effect(() => {
+		if (!osId && choices.length) osId = firstUsable(choices, page.url.searchParams.get('os'))?.id ?? '';
+	});
+	// Until something is picked (or nothing can be), a placeholder keeps the summary readable.
+	const NONE: OsChoice = { id: '', os: 'linux', kind: 'linux', name: 'Nothing picked yet', desc: '', group: 'Linux', minutes: 1, prefix: 'machine', setup: 'manual', unavailable: 'Pick an operating system.' };
+	const os = $derived(choices.find((c) => c.id === osId) ?? NONE);
 	const owned = $derived(session.mine(machines.data));
 	const takenNames = $derived(owned.map((m) => m.name));
 	const pending = $derived(pendingMib(machines.data ?? []));
@@ -52,9 +63,9 @@
 	function customResources(): Resources {
 		return { vcpus: custom.vcpus, memory_mib: Math.round(custom.memoryGb * 1024), disk_gib: custom.diskGb };
 	}
-	const resources = $derived(preset === 'custom' ? customResources() : (presetResources(preset, os.os) as Resources));
+	const resources = $derived(preset === 'custom' ? customResources() : (presetResources(preset, os.os, cat.data?.presets) as Resources));
 	const cost = $derived(sizeCost(resources, ctx));
-	const presetCosts = $derived(PRESETS.map((p) => ({ p, cost: sizeCost(presetResources(p.id, os.os) as Resources, ctx) })));
+	const presetCosts = $derived(PRESETS.map((p) => ({ p, cost: sizeCost(presetResources(p.id, os.os, cat.data?.presets) as Resources, ctx) })));
 
 	// When the OS changes, keep the chosen preset if it still fits, else fall back to the first that does.
 	$effect(() => {
@@ -153,7 +164,7 @@
 			<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a><span aria-hidden="true">/</span><span aria-current="page">New machine</span></nav>
 			<h1 style="margin-top:6px">New machine</h1>
 			<p class="lead">
-				{step === 5 ? 'It’s on its way.' : 'Four short steps. Nothing is created until you press Create machine, and you can change anything on the way.'}
+				{step === 5 ? (ready ? 'It’s ready to use.' : 'It’s on its way.') : 'Four short steps. Nothing is created until you press Create machine, and you can change anything on the way.'}
 			</p>
 		</div>
 		{#if step < 5}<a class="btn btn-gh" href="/">Cancel</a>{/if}
@@ -169,18 +180,43 @@
 						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">Choose an operating system</h2>
 						<p class="sm muted" style="margin-top:4px">This is what the machine runs. Pick the one you need to test on; you can make more machines later.</p>
 					</div>
-					<RadioGroup.Root bind:value={osId} class="stack" style="gap:20px" aria-label="Operating system">
-						{#each OS_GROUPS as g (g)}
-							<div class="stack" style="gap:10px">
-								<h3 class="sm" style="font-family:var(--font-sans);letter-spacing:0;color:var(--muted-foreground)">{g}</h3>
-								<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px">
-									{#each OS_CHOICES.filter((o) => o.group === g) as choice (choice.id)}
-										<OsTile {choice} />
-									{/each}
-								</div>
+					{#if cat.isError}
+						<ErrorNote error={cat.error} context="Couldn’t load the list of systems" onretry={() => cat.refetch()} />
+					{:else if !cat.data}
+						<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px" aria-busy="true">
+							{#each [1, 2, 3, 4] as i (i)}<Skeleton h="130px" r="10px" />{/each}
+						</div>
+						<span class="sr-only" role="status">Loading the list of systems…</span>
+					{:else}
+						{#if usable.length === 0}
+							<div class="note info" role="note">
+								<Icon name="info" />
+								<span>
+									<b style="font-weight:600">Nothing can be created yet.</b>
+									{#if session.isAdmin}
+										Each system needs its base image first. Ubuntu Server is the quickest: a few minutes on the <a href="/images">Images</a> page.
+									{:else}
+										An admin needs to prepare a base image first. Ask an admin to set one up on the Images page.
+									{/if}
+								</span>
 							</div>
-						{/each}
-					</RadioGroup.Root>
+						{/if}
+						<RadioGroup.Root bind:value={osId} class="stack" style="gap:20px" aria-label="Operating system">
+							{#each OS_GROUPS as g (g)}
+								{@const inGroup = choices.filter((o) => o.group === g)}
+								{#if inGroup.length}
+									<div class="stack" style="gap:10px" role="group" aria-labelledby="grp-{g.replace(/\W+/g, '-')}">
+										<h3 id="grp-{g.replace(/\W+/g, '-')}" class="sm" style="font-family:var(--font-sans);letter-spacing:0;color:var(--muted-foreground)">{g}</h3>
+										<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px">
+											{#each inGroup as choice (choice.id)}
+												<OsTile {choice} fix={session.isAdmin ? fixLabel(choice) : undefined} />
+											{/each}
+										</div>
+									</div>
+								{/if}
+							{/each}
+						</RadioGroup.Root>
+					{/if}
 				{:else if step === 2}
 					<div>
 						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">Choose a size</h2>
@@ -327,7 +363,7 @@
 							</div>
 						{/each}
 					</dl>
-					<div class="note"><span><b style="font-weight:600">What happens next:</b> Testlab {said}. About {os.minutes} min; you can close this tab.</span></div>
+					<div class="note"><span><b style="font-weight:600">What happens next:</b> Testlab {said}. {readyIn(os.minutes)}{os.os === 'windows' ? ', including one automatic restart' : ''}; you can close this tab.</span></div>
 					{#if !cost.fits}
 						<div class="note bad" role="alert"><Icon name="warning" /><span>{cost.line}</span></div>
 					{/if}
@@ -444,11 +480,19 @@
 					</ol>
 					<div class="stack" style="gap:6px">
 						<Progress value={job && job.state !== 'queued' ? createPct / 100 : null} label="Creating {m.name}" size="thick" />
-						<span class="sm muted">{job?.eta_seconds != null ? `${timeLeft(job.eta_seconds)}. ` : ''}Started just now by {session.me.display_name}.</span>
+						<span class="sm muted">{job?.eta_seconds != null ? `${timeLeft(job.eta_seconds)}. ` : ''}{ready ? `Created by ${session.me.display_name}.` : `Started by ${session.me.display_name}.`}</span>
 					</div>
+					{#if !ready && m.os === 'windows'}
+						<div class="note info" role="note" style="max-width:480px;margin:0"><Icon name="clock" /><span>Windows takes about {os.minutes} minutes, including <b style="font-weight:600">one automatic restart</b>. If the progress stands still for a few minutes, it hasn’t hung: Windows is setting itself up.</span></div>
+					{/if}
 					{#if !ready}<p class="sm muted" style="max-width:440px">You can close this tab. The machine keeps building on the server, and its card on Machines shows the progress. We’ll tell you when it’s ready.</p>{/if}
 					<div class="row">
-						<a class="btn btn-pri btn-lg" href="/?new={m.id}">Go to machines</a>
+						{#if ready}
+							<a class="btn btn-pri btn-lg" href="/machines/{m.id}/console"><Icon name={os.terminal ? 'terminal' : 'desktop'} size={18} />{os.terminal ? 'Open terminal' : 'Open desktop'}</a>
+							<a class="btn btn-gh btn-lg" href="/machines/{m.id}">See its details</a>
+						{:else}
+							<a class="btn btn-pri btn-lg" href="/?new={m.id}">Go to machines</a>
+						{/if}
 						<button type="button" class="btn btn-gh btn-lg" onclick={again}>Create another</button>
 					</div>
 				{/if}

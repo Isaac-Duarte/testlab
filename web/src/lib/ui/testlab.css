@@ -31,7 +31,7 @@ html { scrollbar-gutter: stable; }
 .side-foot { margin-top: auto; padding-top: 20px; display: flex; flex-direction: column; gap: 12px; position: sticky; bottom: 0; padding-bottom: 4px; background: var(--sidebar); }
 /* The rail is the flex item: it stretches to the full height of the page, so the sidebar
    colour reaches the bottom however tall the page is. The sidebar inside sticks to the top. */
-.side-rail { flex: 1 1 236px; max-width: 280px; background: var(--sidebar); border-right: 1px solid var(--sidebar-border); }
+.side-rail { flex: 1 1 236px; max-width: 280px; min-width: 0; background: var(--sidebar); border-right: 1px solid var(--sidebar-border); }
 .side { background: var(--sidebar); color: var(--sidebar-foreground); padding: 18px 12px; display: flex; flex-direction: column; gap: 2px; position: sticky; top: 0; height: 100vh; height: 100dvh; overflow-y: auto; }
 .nav { display: flex; flex-direction: column; gap: 2px; }
 .nav a { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border-radius: var(--radius-md); color: var(--sidebar-foreground); text-decoration: none; font-weight: 500; transition: background var(--duration-instant) var(--ease-standard); }

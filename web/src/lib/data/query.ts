@@ -11,7 +11,12 @@ export const keys = {
 	machine: (id: string) => ['machine', id] as const,
 	snapshots: (id: string) => ['snapshots', id] as const,
 	machineJobs: (id: string) => ['jobs', id] as const,
-	audit: (targetId?: string) => ['audit', targetId ?? 'all'] as const
+	job: (id: string) => ['job', id] as const,
+	audit: (targetId?: string) => ['audit', targetId ?? 'all'] as const,
+	/** `GET /api/catalog`: what can be created, and why not. */
+	catalog: ['catalog'] as const,
+	/** `GET /api/images`: the image library. */
+	images: ['images'] as const
 };
 
 export function createQueryClient() {
@@ -20,6 +25,10 @@ export function createQueryClient() {
 			queries: {
 				// SSE keeps the important caches fresh; refetch on focus catches anything missed.
 				staleTime: 30_000,
+				// Re-render on any change, not only on the properties read so far. With tracked
+				// props, `!a.data || !b.data` never reads b.data while a is loading, so b's
+				// result arriving first is never delivered and the page stays on "Loading".
+				notifyOnChangeProps: 'all',
 				refetchOnWindowFocus: true,
 				retry: (count, err) => {
 					// Don't retry answers that won't change: not found, forbidden, invalid, signed out.

@@ -18,10 +18,10 @@ export default defineConfig({
 		})
 	],
 	server: {
-		proxy: { '/api': { target: labd, changeOrigin: false } }
+		proxy: { '/api': { target: labd, changeOrigin: false, ws: true } }
 	},
 	preview: {
-		proxy: { '/api': { target: labd, changeOrigin: false } }
+		proxy: { '/api': { target: labd, changeOrigin: false, ws: true } }
 	},
 	test: {
 		include: ['src/**/*.test.ts'],

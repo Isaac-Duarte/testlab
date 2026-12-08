@@ -16,7 +16,7 @@ Status: ☐ todo · ◐ in progress · ☑ done (verified by PM on host)
 | WP-08 | 2 | ISO catalog + download manager (SHA256, progress) | | ☐ | |
 | WP-09 | 2 | Unattended installs + golden images + linked clones | | ☐ | Win11 clone boots with no clicks |
 | WP-10 | 2 | Quotas + RAM admission control + capacity meter | | ☐ | |
-| WP-11 | 3 | ControlUp agent profiles (encrypted) + Windows install/uninstall/logs | | ☐ | Machine appears in ControlUp console |
+| WP-11 | 3 | ControlUp agent profiles (encrypted) + Windows install/uninstall/logs; admin-editable help text (ADR-0002 #12); automatic vs guided install methods (#13) | | ☐ | Machine appears in ControlUp console |
 | WP-12 | 3 | Linux agent install; ChromeOS flow (with user) | | ☐ | |
 | WP-13 | 4 | Selkies GPU desktop provider + virgl templates | | ☐ | glxinfo shows A6000 |
 | WP-14 | 5 | macOS: lab-mac-agent + Tart provider | | ☐ | |

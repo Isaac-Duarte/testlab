@@ -13,3 +13,5 @@ Approved by the product owner ("do what you recommend").
 9. **Base images:** they can't be deleted while any machine (linked clone) uses them.
 10. **Audit log:** shown in local time, with UTC on hover; kept for 1 year.
 11. **Help contact:** "Ask an admin", with admin names listed automatically; an optional team channel goes in settings.
+12. **Admin-written help text:** the "Where do I find the registration code?" text is a setting an admin edits (Markdown) on the Agent profiles screen, not hard-coded. The same mechanism is used for other org-specific help (team channel, house rules).
+13. **Agent install methods per OS:** each OS in an agent profile uses either an *automatic* method (installer file + silent-install command: .msi, .deb, later .rpm/.pkg) or a *guided* method (admin-written step list that the user ticks off on the machine page; Testlab records it as installed when every step is ticked). ChromeOS starts as guided until its real flow is defined with the owner.

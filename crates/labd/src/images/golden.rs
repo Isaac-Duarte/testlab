@@ -242,6 +242,38 @@ pub struct WindowsBuild {
     pub timeouts: BuildTimeouts,
 }
 
+/// After a restart that interrupted builds: delete the build VMs still running (nothing builds
+/// while labd starts). Stopped ones are kept: a failed build left them on purpose
+/// (`keep_vm_on_failure`). Returns the names deleted.
+pub async fn remove_interrupted_builds(
+    provider: &Arc<dyn Provider>,
+    data_dir: &Path,
+) -> Vec<String> {
+    let mut removed = vec![];
+    let Ok(list) = provider.list().await else {
+        return removed;
+    };
+    for m in list {
+        if !m.backend_ref.starts_with(GOLDEN_PREFIX) || m.state == MachineState::Stopped {
+            continue;
+        }
+        let _ = provider.stop(&m.backend_ref, true).await;
+        match provider.delete(&m.backend_ref).await {
+            Ok(()) => {
+                let _ = tokio::fs::remove_dir_all(
+                    data_dir.join("images").join("build").join(&m.backend_ref),
+                )
+                .await;
+                removed.push(m.backend_ref);
+            }
+            Err(e) => {
+                tracing::warn!(vm = %m.backend_ref, error = %e, "couldn't delete an interrupted build VM")
+            }
+        }
+    }
+    removed
+}
+
 pub fn build_vm_name(catalog_id: &str) -> String {
     let clean: String = catalog_id
         .to_ascii_lowercase()
@@ -653,6 +685,40 @@ pub async fn make_read_only(path: &Path) -> LabResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restart_removes_only_running_build_vms() {
+        let fake = Arc::new(crate::fake::FakeProvider::new());
+        let r = lab_core::Resources {
+            vcpus: 4,
+            memory_mib: 8192,
+            disk_gib: 64,
+        };
+        fake.add_existing(
+            "tl-golden-win11-24h2-aaaa",
+            MachineState::Running,
+            r.clone(),
+        );
+        fake.add_existing(
+            "tl-golden-win11-24h2-kept",
+            MachineState::Stopped,
+            r.clone(),
+        );
+        fake.add_existing("tl-alice-box-1234", MachineState::Running, r);
+        let p: Arc<dyn Provider> = fake.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let removed = remove_interrupted_builds(&p, dir.path()).await;
+        assert_eq!(removed, ["tl-golden-win11-24h2-aaaa"]);
+        let left: Vec<String> = p
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.backend_ref)
+            .collect();
+        assert!(left.contains(&"tl-golden-win11-24h2-kept".to_owned()));
+        assert!(left.contains(&"tl-alice-box-1234".to_owned()));
+    }
 
     #[test]
     fn build_vm_names() {

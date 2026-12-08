@@ -76,6 +76,13 @@ async fn main() -> anyhow::Result<()> {
         memory_reserve_mib: config.memory_reserve_mib,
     });
     let (registry, libvirt) = providers::build(&config).await?;
+    if stale > 0
+        && let Some(p) = registry.get(&lab_core::ProviderKind::Libvirt)
+    {
+        for vm in labd::images::golden::remove_interrupted_builds(p, &config.data_dir).await {
+            tracing::warn!(vm, "deleted the build VM of an interrupted image build");
+        }
+    }
     let images: Arc<dyn ImageCatalog> = if config.dev_fake_provider {
         Arc::new(FakeImages)
     } else {

@@ -14,8 +14,8 @@ Status: ☐ todo · ◐ in progress · ☑ done (verified by PM on host)
 | WP-05b | 1 | API gaps from UI: catalog, settings, server-side clean snapshot, shared `can_act`, hostname, snapshot/job metadata, `PATCH /api/host` | build agent | ☑ | Merged; permission matrix tested; job-finish busy race fixed by PM |
 | WP-06 | 1 | Guacamole tunnel (`lab-guac`) + console API + guacd deploy + dev console page | build agent | ☑ | Live VNC tunnel verified via real guacd 1.6.0. SPICE unsupported by guacd → templates should expose VNC. RDP awaits creds (WP-09). Follow-ups: reconnect on 515 during boot; inactivity timeout |
 | WP-07 | 1 | Deploy: systemd unit, Caddy route, guacd compose, install.sh (incl. DOCKER-USER hook) | build agent | ☑ | Packaged + statically verified; awaiting user `sudo deploy/install.sh` (exposed via tailscale serve :7610) |
-| WP-08 | 2 | ISO catalog + download manager (SHA256, progress) | build agent | ◐ | |
-| WP-09 | 2 | Unattended installs + golden images + linked clones | build agent | ◐ | Win11 clone boots with no clicks |
+| WP-08 | 2 | ISO catalog + download manager (SHA256, progress) | build agent | ☑ | Catalog + downloads (SHA256, resume) + register local ISO; verified live |
+| WP-09 | 2 | Unattended installs + golden images + linked clones | build agent | ☑ | Win11 golden 15 min unattended; clone → signed-in desktop ~8 min, RDP via guacd; Ubuntu Server clone SSH in ~22 s. Gaps: guest passwords plaintext (encrypt in WP-11), Secure Boot setup mode, images UI (WP-05 B) |
 | WP-10 | 2 | Quotas + RAM admission control + capacity meter | | ☐ | |
 | WP-11 | 3 | ControlUp agent profiles (encrypted) + Windows install/uninstall/logs; admin-editable help text (ADR-0002 #12); automatic vs guided install methods (#13) | | ☐ | Machine appears in ControlUp console |
 | WP-12 | 3 | Linux agent install; ChromeOS flow (with user) | | ☐ | |

@@ -445,7 +445,14 @@ async fn run_image(
                 out,
                 json,
                 &serde_json::json!({ "deleted": img.id }),
-                format!("Deleted {} ({}).\n", img.name, img.path),
+                if img.managed {
+                    format!("Deleted {} and its file {}.\n", img.name, img.path)
+                } else {
+                    format!(
+                        "Removed {} from the library; its file {} was left where it is.\n",
+                        img.name, img.path
+                    )
+                },
             );
             Ok(())
         }

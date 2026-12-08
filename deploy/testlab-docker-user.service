@@ -1,0 +1,22 @@
+# Keeps VM networking working on a host that also runs Docker. See
+# /usr/local/libexec/testlab/testlab-docker-user for what the rules do.
+#
+# Why a systemd unit and not only a libvirt network hook (scripts/01-host-setup.sh step 2):
+# at boot libvirt can start its networks before Docker has created DOCKER-USER. The hook then
+# finds no chain and does nothing, and VMs have no internet until someone restarts the
+# network. This unit runs after docker.service (Type=notify, so it is ready only once its
+# chains exist). Because of PartOf=, it runs again whenever Docker restarts. The rules use the
+# virbr+ wildcard, so they don't depend on when a libvirt network starts.
+[Unit]
+Description=Testlab: let libvirt VM traffic through Docker's DOCKER-USER chain
+After=docker.service libvirtd.service
+PartOf=docker.service
+ConditionPathExists=/usr/local/libexec/testlab/testlab-docker-user
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/testlab/testlab-docker-user
+
+[Install]
+WantedBy=docker.service

@@ -1,0 +1,40 @@
+#!/bin/sh
+# Let libvirt VM traffic through Docker's firewall.
+#
+# Docker sets the iptables FORWARD policy to DROP. Traffic from libvirt's NAT bridges (virbr0
+# for the "default" network) is then forwarded only if a rule in DOCKER-USER, the chain Docker
+# leaves to the admin, accepts it. Without these rules VMs get an IP address but no internet.
+#
+# `virbr+` is iptables' interface wildcard: it matches every libvirt-managed bridge (virbr0,
+# virbr1, ...), whichever network labd is configured to use. The rule is valid while a bridge
+# is down or recreated, so it doesn't have to be re-added when a libvirt network restarts.
+#
+# Run by testlab-docker-user.service after docker.service (and again whenever Docker restarts).
+# Idempotent: a rule is added only if `iptables -C` doesn't already find it.
+#   testlab-docker-user           add the rules
+#   testlab-docker-user --remove  delete them (uninstall.sh leaves them; see deploy/README.md)
+set -eu
+
+IFACE="${TESTLAB_BRIDGE_PATTERN:-virbr+}"
+mode="add"
+[ "${1:-}" = "--remove" ] && mode="remove"
+
+apply() { # $1 = iptables or ip6tables
+  command -v "$1" >/dev/null 2>&1 || return 0
+  # No DOCKER-USER chain: Docker doesn't manage this table, so it can't be blocking anything.
+  "$1" -w -n -L DOCKER-USER >/dev/null 2>&1 || return 0
+  for dir in -i -o; do
+    if [ "$mode" = add ]; then
+      "$1" -w -C DOCKER-USER "$dir" "$IFACE" -j ACCEPT 2>/dev/null ||
+        "$1" -w -I DOCKER-USER "$dir" "$IFACE" -j ACCEPT
+    else
+      while "$1" -w -C DOCKER-USER "$dir" "$IFACE" -j ACCEPT 2>/dev/null; do
+        "$1" -w -D DOCKER-USER "$dir" "$IFACE" -j ACCEPT
+      done
+    fi
+  done
+  echo "$1: DOCKER-USER $mode -i/-o $IFACE -j ACCEPT"
+}
+
+apply iptables
+apply ip6tables

@@ -376,12 +376,18 @@ pub fn passwd_by_name(etc_passwd: &str, name: &str) -> Option<PasswdEntry> {
 // ---------- iptables ----------
 
 /// Does `iptables -S DOCKER-USER` output ACCEPT traffic in *and* out of `iface`?
+/// Rules may name it exactly (`virbr0`) or with iptables' `+` wildcard (`virbr+`, which
+/// deploy/install.sh's testlab-docker-user.service adds).
 pub fn iptables_allows_iface(rules: &str, iface: &str) -> bool {
+    let matches = |pat: &str| match pat.strip_suffix('+') {
+        Some(prefix) => iface.starts_with(prefix),
+        None => pat == iface,
+    };
     let has = |dir: &str| {
         rules.lines().any(|l| {
             let w: Vec<&str> = l.split_whitespace().collect();
             w.first() == Some(&"-A")
-                && w.windows(2).any(|p| p[0] == dir && p[1] == iface)
+                && w.windows(2).any(|p| p[0] == dir && matches(p[1]))
                 && w.windows(2).any(|p| p[0] == "-j" && p[1] == "ACCEPT")
         })
     };
@@ -663,6 +669,11 @@ GPU 00000000:5E:00.0
     fn iptables_parsing() {
         let ok = "-N DOCKER-USER\n-A DOCKER-USER -o virbr0 -j ACCEPT\n-A DOCKER-USER -i virbr0 -j ACCEPT\n-A DOCKER-USER -j RETURN\n";
         assert!(iptables_allows_iface(ok, "virbr0"));
+        let wildcard = "-A DOCKER-USER -o virbr+ -j ACCEPT\n-A DOCKER-USER -i virbr+ -j ACCEPT\n";
+        assert!(iptables_allows_iface(wildcard, "virbr0"));
+        assert!(!iptables_allows_iface(wildcard, "docker0"));
+        let other = "-A DOCKER-USER -o virbr1 -j ACCEPT\n-A DOCKER-USER -i virbr1 -j ACCEPT\n";
+        assert!(!iptables_allows_iface(other, "virbr0"));
         let half = "-N DOCKER-USER\n-A DOCKER-USER -i virbr0 -j ACCEPT\n";
         assert!(!iptables_allows_iface(half, "virbr0"));
         assert!(!iptables_allows_iface(

@@ -1,0 +1,65 @@
+# Testlab portal daemon. Installed by deploy/install.sh to /etc/systemd/system/labd.service.
+# install.sh also writes labd.service.d/10-install.conf, which sets User=/Group= and
+# ReadWritePaths= from the configured data_dir. Edit that drop-in, not this file.
+#
+# Hardening: every directive below was checked against what labd does at runtime:
+# - connects to unix sockets: qemu:///system (/run/libvirt/libvirt-sock, authorised by polkit
+#   because the service user is in the `libvirt` group) and tailscaled's LocalAPI socket.
+#   connect() on a socket doesn't need a writable filesystem, so ProtectSystem=strict is fine;
+# - runs qemu-img (disks under data_dir) and nvidia-smi (capacity probe);
+# - reads /proc/meminfo and stats data_dir; checks /dev/dri/renderD128 exists;
+# - listens on loopback TCP, and talks to guacd on 127.0.0.1:4822.
+# Deliberately NOT used:
+# - PrivateUsers=: libvirtd/polkit must see the real uid and its libvirt group membership.
+# - PrivateDevices= / DevicePolicy=closed: hides /dev/dri/renderD128 (VM GL setup) and
+#   blocks nvidia-smi from opening /dev/nvidia*.
+# - ProcSubset=pid: hides /proc/meminfo, which admission control reads.
+# - IPAddressDeny=: later work packages download ISOs and images.
+[Unit]
+Description=Testlab portal daemon (labd)
+Documentation=file:///usr/local/share/testlab/README.md
+Wants=network-online.target
+After=network-online.target libvirtd.service virtqemud.service tailscaled.service docker.service testlab-docker-user.service
+
+[Service]
+Type=simple
+User=labd
+Group=labd
+ExecStart=/usr/local/bin/labd --config /etc/labd/labd.toml
+Environment=RUST_LOG=info,sqlx=warn
+Restart=on-failure
+RestartSec=5s
+# Lets SSE streams drain; jobs still running are marked failed on next start.
+TimeoutStopSec=30s
+# Machine directories must stay traversable by the qemu user (libvirt relabels the files).
+UMask=0022
+
+# --- Hardening ---
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/srv/controlup/testlab-data
+# Read-only rather than hidden, so ISOs kept in a home directory can still be read.
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

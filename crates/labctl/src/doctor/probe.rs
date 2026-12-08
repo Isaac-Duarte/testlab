@@ -160,14 +160,14 @@ pub fn disk(data_dir: &Path) -> Result<DiskFacts, String> {
         .unwrap_or(Path::new("/"))
         .to_path_buf();
     let probed = probed.canonicalize().unwrap_or(probed);
-    let st = nix::sys::statvfs::statvfs(&probed)
-        .map_err(|e| format!("statvfs {}: {e}", probed.display()))?;
-    let frag = st.fragment_size() as u64;
+    let st =
+        rustix::fs::statvfs(&probed).map_err(|e| format!("statvfs {}: {e}", probed.display()))?;
+    let frag = st.f_frsize;
     Ok(DiskFacts {
         data_dir: data_dir.to_owned(),
         exists,
-        free_bytes: st.blocks_available() as u64 * frag,
-        total_bytes: st.blocks() as u64 * frag,
+        free_bytes: st.f_bavail * frag,
+        total_bytes: st.f_blocks * frag,
         probed,
     })
 }

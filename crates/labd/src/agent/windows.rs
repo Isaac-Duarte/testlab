@@ -2,8 +2,10 @@
 //! state, and what msiexec's exit codes mean.
 //!
 //! The ControlUp agent installs as the MSI product "ControlUp Agent Manager" (product code
-//! and version from the Uninstall registry key) with a Windows service of the same display
-//! name (found by `*ControlUp*` on name or display name, so a renamed service still shows).
+//! and version from the Uninstall registry key) with a Windows service of the same name.
+//! Once the device registers with the tenant, the Agent Manager installs the ControlUp Agent
+//! itself, which brings its own service(s). Status reports both: every service matching
+//! `*ControlUp*` on name or display name, the Agent Manager told apart by "Manager".
 
 use serde::Deserialize;
 
@@ -16,6 +18,33 @@ pub const STAGE_DIR: &str = r"C:\Windows\Temp\testlab-logs";
 pub const MSIEXEC: &str = r"C:\Windows\System32\msiexec.exe";
 /// Registry DisplayName pattern of the agent's MSI product.
 pub const PRODUCT_PATTERN: &str = "ControlUp*";
+
+/// MSI properties from the profile and install options, added to the command unless it
+/// already sets them: GROUP=, PROXY= and ONLYSTARTONBOOT=1. Each is one argument (a group
+/// name may have spaces: guest-exec quotes the whole argument, which msiexec accepts).
+pub fn msi_extras(
+    args: &[String],
+    group: Option<&str>,
+    proxy: Option<&str>,
+    start_on_first_boot: bool,
+) -> Vec<String> {
+    let has = |prop: &str| {
+        let want = format!("{prop}=");
+        args.iter()
+            .any(|a| a.to_ascii_uppercase().starts_with(&want))
+    };
+    let mut out = Vec::new();
+    if let Some(g) = group.filter(|_| !has("GROUP")) {
+        out.push(format!("GROUP={g}"));
+    }
+    if let Some(p) = proxy.filter(|_| !has("PROXY")) {
+        out.push(format!("PROXY={p}"));
+    }
+    if start_on_first_boot && !has("ONLYSTARTONBOOT") {
+        out.push("ONLYSTARTONBOOT=1".to_owned());
+    }
+    out
+}
 
 /// Program names that mean the system's msiexec (guest-exec doesn't search PATH reliably).
 pub fn resolve_program(program: &str) -> String {
@@ -101,8 +130,56 @@ impl Status {
         self.product.as_deref().is_some_and(|p| !p.is_empty())
     }
 
+    fn is_manager(s: &Service) -> bool {
+        s.name.contains("Manager") || s.display.contains("Manager")
+    }
+
+    /// The Agent Manager's service is running (or, if no service is recognisably the
+    /// manager, every ControlUp service is).
     pub fn running(&self) -> bool {
-        !self.services.is_empty() && self.services.iter().all(|s| s.status == "Running")
+        let managers: Vec<&Service> = self
+            .services
+            .iter()
+            .filter(|s| Self::is_manager(s))
+            .collect();
+        if managers.is_empty() {
+            !self.services.is_empty() && self.services.iter().all(|s| s.status == "Running")
+        } else {
+            managers.iter().all(|s| s.status == "Running")
+        }
+    }
+
+    /// The ControlUp Agent's own services (everything but the Agent Manager).
+    pub fn agent_services(&self) -> Vec<&Service> {
+        self.services
+            .iter()
+            .filter(|s| !Self::is_manager(s))
+            .collect()
+    }
+
+    /// One sentence about the ControlUp Agent the Agent Manager installs.
+    pub fn agent_summary(&self) -> String {
+        let a = self.agent_services();
+        if a.is_empty() {
+            return "The ControlUp Agent itself isn't installed yet: the Agent Manager installs it once the device registers with the tenant (it can't with a wrong tenant or code).".to_owned();
+        }
+        let line = a
+            .iter()
+            .map(|s| {
+                let n = if s.display.is_empty() {
+                    &s.name
+                } else {
+                    &s.display
+                };
+                format!("{n}: {}", s.status)
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        if a.iter().all(|s| s.status == "Running") {
+            format!("The ControlUp Agent is installed and running ({line}).")
+        } else {
+            format!("The ControlUp Agent is installed but not running ({line}).")
+        }
     }
 
     /// Product codes look like `{GUID}`; anything else isn't one we'll pass to msiexec /x.
@@ -323,5 +400,49 @@ mod tests {
             "C/Program Files/ControlUp/x.log"
         );
         assert_eq!(resolve_program("MSIEXEC"), MSIEXEC);
+    }
+
+    #[test]
+    fn extras_are_added_unless_the_command_sets_them() {
+        let args: Vec<String> = vec!["/i".into(), "x.msi".into(), "group=Mine".into()];
+        assert_eq!(
+            msi_extras(&args, Some("Lab Group"), Some("p.example:8080"), true),
+            vec![
+                "PROXY=p.example:8080".to_owned(),
+                "ONLYSTARTONBOOT=1".to_owned()
+            ]
+        );
+        assert_eq!(
+            msi_extras(&[], Some("Lab Group"), None, false),
+            vec!["GROUP=Lab Group".to_owned()]
+        );
+        assert!(msi_extras(&[], None, None, false).is_empty());
+    }
+
+    #[test]
+    fn manager_and_agent_services() {
+        let svc = |name: &str, display: &str, status: &str| Service {
+            name: name.into(),
+            display: display.into(),
+            status: status.into(),
+        };
+        let mut s = Status {
+            product: Some("ControlUp Agent Manager".into()),
+            services: vec![svc(
+                "ControlUp Agent Manager",
+                "ControlUp Agent Manager",
+                "Running",
+            )],
+            ..Default::default()
+        };
+        assert!(s.running());
+        assert!(s.agent_summary().contains("isn't installed yet"));
+        s.services
+            .push(svc("cuAgent", "ControlUp Agent", "Stopped"));
+        // The manager decides "running"; the agent's own state is reported alongside.
+        assert!(s.running());
+        assert!(s.agent_summary().contains("installed but not running"));
+        s.services[1].status = "Running".into();
+        assert!(s.agent_summary().contains("installed and running"));
     }
 }

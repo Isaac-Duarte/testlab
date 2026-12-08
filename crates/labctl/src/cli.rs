@@ -156,6 +156,10 @@ pub enum AgentCommand {
         /// Agent profile name, id or id prefix (default: the only profile, if there's one).
         #[arg(long)]
         profile: Option<String>,
+        /// Install without starting the agent (ONLYSTARTONBOOT=1): it starts and registers
+        /// on the machine's next boot. For a machine you'll use as a base image.
+        #[arg(long)]
+        start_on_first_boot: bool,
     },
     /// Uninstall the agent (msiexec /x). Waits for it to finish.
     Uninstall {
@@ -175,7 +179,7 @@ pub enum AgentCommand {
     Logs {
         /// Machine name, id, or id prefix.
         machine: String,
-        /// Where to save the zip (default: agent-logs-<machine>.zip here).
+        /// Where to save the zip: a file, or a folder to save agent-logs-<machine>.zip in (default: here).
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
@@ -494,7 +498,11 @@ async fn run_agent(
     out: &mut dyn Write,
 ) -> Result<(), ClientError> {
     match command {
-        AgentCommand::Install { machine, profile } => {
+        AgentCommand::Install {
+            machine,
+            profile,
+            start_on_first_boot,
+        } => {
             let m = client.resolve(&machine).await?;
             let (ps, _) = client.agent_profiles().await?;
             let p = resolve_profile(&ps, profile.as_deref())?;
@@ -502,7 +510,10 @@ async fn run_agent(
                 .agent_action(
                     m.id,
                     "install",
-                    Some(serde_json::json!({ "profile_id": p.id })),
+                    Some(serde_json::json!({
+                        "profile_id": p.id,
+                        "start_on_first_boot": start_on_first_boot,
+                    })),
                 )
                 .await?;
             let what = format!("Agent install on {} (profile {})", m.name, p.name);
@@ -553,8 +564,12 @@ async fn run_agent(
                 ));
             };
             let bytes = client.download(&l.download_url).await?;
-            let path =
-                output.unwrap_or_else(|| PathBuf::from(format!("agent-logs-{}.zip", m.name)));
+            let file_name = format!("agent-logs-{}.zip", m.name);
+            let path = match output {
+                Some(dir) if dir.is_dir() => dir.join(file_name),
+                Some(file) => file,
+                None => PathBuf::from(file_name),
+            };
             std::fs::write(&path, &bytes).map_err(|e| {
                 ClientError::local(
                     format!("can't write {}: {e}", path.display()),

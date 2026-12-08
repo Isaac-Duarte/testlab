@@ -12,10 +12,19 @@ import {
 	newDraft,
 	noStepsText,
 	shortSha,
+	tenantLooksUsual,
 	usableProfiles
 } from './agent.js';
 
-const om = (method: AgentOsMethod['method'], p: Partial<AgentOsMethod> = {}): AgentOsMethod => ({ method, installer: null, command: '', steps: [], ...p });
+const om = (method: AgentOsMethod['method'], p: Partial<AgentOsMethod> = {}): AgentOsMethod => ({
+	method,
+	source: 'upload',
+	download_url: '',
+	installer: null,
+	command: '',
+	steps: [],
+	...p
+});
 
 function profile(p: Partial<AgentProfile> = {}): AgentProfile {
 	return {
@@ -23,6 +32,9 @@ function profile(p: Partial<AgentProfile> = {}): AgentProfile {
 		name: 'Default lab profile',
 		tenant: 'Lab tenant',
 		code_set: true,
+		group: null,
+		proxy: null,
+		proxy_test_ip: null,
 		methods: { windows: om('automatic', { command: 'msiexec /i "{installer}"' }), linux: om('off'), chrome_os: om('guided', { steps: ['Open the app'] }), mac_os: om('off') },
 		machines: 0,
 		created_at: '2026-12-01T10:00:00Z',
@@ -62,15 +74,31 @@ describe('agent helpers', () => {
 		d.tenant = 'Lab tenant';
 		expect(draftProblem(d, true)).toMatch(/registration code/);
 		expect(draftProblem(d, false)).toBe('');
-		d.methods.linux = { method: 'automatic', command: ' ', steps: [] };
+		d.proxy_test_ip = '192.0.2.10';
+		expect(draftProblem(d, false)).toMatch(/needs a proxy/);
+		d.proxy = 'http://proxy';
+		expect(draftProblem(d, false)).toMatch(/host:port/);
+		d.proxy = 'proxy.example.com:8080';
+		expect(draftProblem(d, false)).toBe('');
+		d.methods.linux = { method: 'automatic', source: 'upload', download_url: '', command: ' ', steps: [] };
 		expect(draftProblem(d, false)).toMatch(/Linux/);
+	});
+
+	it('defaults Windows to downloading the latest installer from ControlUp', () => {
+		const d = newDraft();
+		expect(d.methods.windows.source).toBe('download');
+		expect(d.methods.windows.download_url).toBe('https://downloads.sip.controlup.com/agentmanagersetup.msi');
+		expect(d.methods.windows.command).toContain('DEVREGCODE="{code}"');
+		expect(methodInput(d.methods.windows)).toMatchObject({ source: 'download', download_url: d.methods.windows.download_url });
+		expect(tenantLooksUsual('dex-0123456789abcdef0123456789abcdef.sip.controlup.com')).toBe(true);
+		expect(tenantLooksUsual('test-tenant.invalid')).toBe(false);
 	});
 
 	it('round-trips a profile into a draft and request input, dropping blank steps', () => {
 		const d = draftOf(profile());
 		expect(d.code).toBe('');
 		d.methods.chrome_os.steps.push('  ');
-		expect(methodInput(d.methods.chrome_os)).toEqual({ method: 'guided', command: '', steps: ['Open the app'] });
+		expect(methodInput(d.methods.chrome_os)).toEqual({ method: 'guided', source: 'upload', command: '', steps: ['Open the app'] });
 	});
 
 	it('moves steps and leaves the ends alone', () => {

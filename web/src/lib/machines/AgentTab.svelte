@@ -32,6 +32,7 @@
 	const profiles = agentProfilesQuery();
 	const a = $derived(agent.data);
 	const agentState = $derived(a?.state ?? m.agent_state);
+	let firstBoot = $state(false);
 	const os = $derived(osName(m.os));
 
 	// Refresh when an agent-related job on this machine changes state (started here, by the
@@ -178,7 +179,13 @@
 					</div>
 					{#if pickedMethod?.method === 'automatic' && picked}
 						<div class="note info"><Icon name="snapshot" /><span>Testlab first saves a <b class="mono" style="font-weight:600">before-agent</b> snapshot, then installs the agent. If anything looks wrong afterwards, go back to before-agent from the Snapshots tab. About a minute; the machine keeps running.</span></div>
-						<div class="row">{@render action(agentState === 'failed' ? 'Try installing again' : 'Install agent', 'btn-pri', () => void installAgent(m, picked.id, picked.name))}</div>
+						{#if m.os === 'windows'}
+							<label class="row sm" style="gap:8px;align-items:flex-start">
+								<input type="checkbox" bind:checked={firstBoot} disabled={!canAct} style="margin-top:3px" />
+								<span>Start on first boot <span class="muted">(for a base image)</span><br /><span class="xs muted">Installs without starting the agent; it starts and registers the next time the machine, or a copy of it, boots.</span></span>
+							</label>
+						{/if}
+						<div class="row">{@render action(agentState === 'failed' ? 'Try installing again' : 'Install agent', 'btn-pri', () => void installAgent(m, picked.id, picked.name, m.os === 'windows' && firstBoot))}</div>
 					{:else if pickedMethod?.method === 'guided' && picked}
 						<p class="sm muted">With this profile you install the agent yourself inside the machine, following the steps an admin wrote, and tick them off here.</p>
 						{#if session.isAdmin && pickedMethod.steps.length === 0}
@@ -205,7 +212,7 @@
 						{@const pname = a.profile_name}
 						<div class="row" style="gap:12px">
 							{@render action('Reinstall', 'btn-sec', () => void installAgent(m, pid, pname))}
-							<span class="sm muted" style="flex:1 1 260px">Installs it again with the same profile, after a new before-agent snapshot. Try this when it stops reporting.</span>
+							<span class="sm muted" style="flex:1 1 260px">Installs it again with the same profile (the existing before-agent snapshot is kept). Try this when it stops reporting.</span>
 						</div>
 					{/if}
 					<div class="row" style="gap:12px">

@@ -9,4 +9,4 @@ export type CreateAgentProfileRequest = { name: string, tenant: string,
 /**
  * The registration code (stored encrypted).
  */
-code: string, windows?: AgentOsMethodInput, linux?: AgentOsMethodInput, chrome_os?: AgentOsMethodInput, mac_os?: AgentOsMethodInput, };
+code: string, group?: string, proxy?: string, proxy_test_ip?: string, windows?: AgentOsMethodInput, linux?: AgentOsMethodInput, chrome_os?: AgentOsMethodInput, mac_os?: AgentOsMethodInput, };

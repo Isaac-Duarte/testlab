@@ -1,7 +1,8 @@
 <script lang="ts">
 	// Agent profiles (WP-11, ADR-0002 #5, #6, #12, #13). Admins create and edit profiles: tenant,
-	// registration code (hidden; Show is audited), and per system an install method: automatic
-	// (uploaded installer + silent-install command), guided (admin-written steps) or off.
+	// registration code (hidden; Show is audited), optional device group / proxy, and per system
+	// an install method: automatic (download the latest installer from ControlUp, or an uploaded
+	// one, + silent-install command), guided (admin-written steps) or off.
 	// Members see the names and which systems each profile covers.
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
@@ -18,7 +19,11 @@
 		AGENT_OSES,
 		COMMAND_PLACEHOLDERS,
 		DEFAULT_CODE_HELP,
+		DEFAULT_DOWNLOAD_URLS,
 		DEFAULT_WINDOWS_COMMAND,
+		SOURCE_LABELS,
+		TENANT_EXAMPLE,
+		tenantLooksUsual,
 		MASKED_CODE,
 		draftOf,
 		draftProblem,
@@ -102,7 +107,7 @@
 			chrome_os: methodInput(d.methods.chrome_os),
 			mac_os: methodInput(d.methods.mac_os)
 		};
-		const base = { name: d.name.trim(), tenant: d.tenant.trim(), ...methods };
+		const base = { name: d.name.trim(), tenant: d.tenant.trim(), group: d.group.trim(), proxy: d.proxy.trim(), proxy_test_ip: d.proxy_test_ip.trim(), ...methods };
 		const editing = cur;
 		const saved = await attempt(
 			() =>
@@ -184,6 +189,20 @@
 		}
 	}
 
+	// ---- "Download latest" (straight away; uses the saved download address) ----
+	let downloading = $state<Partial<Record<OsFamily, boolean>>>({});
+	async function downloadNow(os: OsFamily, name: string) {
+		const p = cur;
+		if (!p) return;
+		downloading[os] = true;
+		const saved = await attempt(() => agentApi.downloadInstaller(p.id, os), `Couldn’t download the ${name} installer`);
+		delete downloading[os];
+		if (!saved) return;
+		putInCache(saved);
+		const f = saved.methods[os].installer;
+		toasts.success(`Downloaded ${f?.file_name ?? 'the installer'}`, f ? `${fileSize(f.size_bytes)}, SHA-256 ${shortSha(f.sha256)}…` : undefined);
+	}
+
 	const ACCEPT: Record<OsFamily, string> = { windows: '.msi,.exe', linux: '.deb,.rpm', chrome_os: '', mac_os: '.pkg' };
 	const tileLine = (p: AgentProfile) =>
 		AGENT_OSES.filter((o) => p.methods[o.key].method !== 'off')
@@ -250,7 +269,12 @@
 					</div>
 					<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px">
 						<div class="field"><label class="label" for="pname">Profile name</label><input id="pname" class="input" bind:value={draft.name} maxlength="80" /><span class="help">Shown to teammates in the New machine wizard.</span></div>
-						<div class="field"><label class="label" for="ptenant">Tenant</label><input id="ptenant" class="input" bind:value={draft.tenant} maxlength="120" /><span class="help">The ControlUp tenant it reports to. Goes into the install command as <code class="mono">{'{tenant}'}</code>.</span></div>
+						<div class="field"><label class="label" for="ptenant">Tenant</label><input id="ptenant" class="input" bind:value={draft.tenant} maxlength="120" /><span class="help">The ControlUp tenant it reports to, e.g. <code class="mono">{TENANT_EXAMPLE}</code>. Goes into the install command as <code class="mono">{'{tenant}'}</code>.</span>{#if draft.tenant.trim() && !tenantLooksUsual(draft.tenant)}<span class="help" style="color:var(--status-busy-text)">That isn’t the usual dex-…sip.controlup.com form. Fine for a test value; check it for a real tenant.</span>{/if}</div>
+					</div>
+					<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px">
+						<div class="field"><label class="label" for="pgroup">Device group <span class="opt">(optional)</span></label><input id="pgroup" class="input" bind:value={draft.group} maxlength="128" /><span class="help">Devices join this ControlUp group (GROUP=). On Linux it can’t be changed later.</span></div>
+						<div class="field"><label class="label" for="pproxy">Proxy <span class="opt">(optional)</span></label><input id="pproxy" class="input mono" bind:value={draft.proxy} placeholder="proxy.example.com:8080" spellcheck="false" /><span class="help">host:port, if devices reach ControlUp through a proxy (PROXY=).</span></div>
+						<div class="field"><label class="label" for="pproxyip">Proxy test IP <span class="opt">(Linux, optional)</span></label><input id="pproxyip" class="input mono" bind:value={draft.proxy_test_ip} placeholder="192.0.2.10" spellcheck="false" /><span class="help">Linux installs only (-x); needs a proxy.</span></div>
 					</div>
 
 					<div class="field">
@@ -313,8 +337,39 @@
 								{#if m.method === 'automatic'}
 									<div class="stack" style="gap:6px">
 										<span class="label">Installer <span class="opt">({o.format})</span></span>
+										{#if DEFAULT_DOWNLOAD_URLS[o.key] || m.source === 'download'}
+											<div class="seg" role="group" aria-label="Where the {o.name} installer comes from">
+												<button type="button" aria-pressed={m.source === 'download'} onclick={() => ((m.source = 'download'), m.download_url || (m.download_url = DEFAULT_DOWNLOAD_URLS[o.key]))}>{SOURCE_LABELS.download}</button>
+												<button type="button" aria-pressed={m.source === 'upload'} onclick={() => (m.source = 'upload')}>{SOURCE_LABELS.upload}</button>
+											</div>
+										{/if}
+										{#if m.source === 'download'}
+											<div class="field">
+												<label class="label" for="dl-{o.key}">Download address</label>
+												<input id="dl-{o.key}" class="input mono" bind:value={m.download_url} spellcheck="false" />
+												<span class="help">Each install uses the latest: Testlab downloads it, checks it’s {o.format === '.msi' ? 'an MSI' : 'the right kind of file'}, and keeps it for a day.</span>
+											</div>
+										{/if}
 										{#if isNew}
-											<p class="sm muted">Create the profile first, then upload the installer here.</p>
+											<p class="sm muted">{m.source === 'download' ? 'Testlab downloads it at the first install.' : 'Create the profile first, then upload the installer here.'}</p>
+										{:else if m.source === 'download'}
+											<div class="row" style="gap:12px;justify-content:space-between">
+												{#if installer}
+													<div class="stack" style="gap:2px;min-width:0">
+														<span class="mono sm" style="font-weight:600;overflow-wrap:anywhere">{installer.file_name}</span>
+														<span class="xs muted">
+															{fileSize(installer.size_bytes)}, SHA-256 <span class="mono" title={installer.sha256}>{shortSha(installer.sha256)}…</span>, {installer.source_url ? 'downloaded' : 'uploaded'} {dateTime(installer.uploaded_at)}
+														</span>
+													</div>
+												{:else}
+													<span class="xs muted">Not downloaded yet: the first install fetches it.</span>
+												{/if}
+												{#if dirty}
+													<Tip text="Save the profile first"><button type="button" class="btn btn-sm btn-sec" disabled><Icon name="download" size={15} />Download now</button></Tip>
+												{:else}
+													<button type="button" class="btn btn-sm btn-sec" disabled={!!downloading[o.key]} onclick={() => void downloadNow(o.key, o.name)}><Icon name="download" size={15} />{downloading[o.key] ? 'Downloading…' : 'Download now'}</button>
+												{/if}
+											</div>
 										{:else}
 											<div class="row" style="gap:12px;justify-content:space-between">
 												{#if installer}

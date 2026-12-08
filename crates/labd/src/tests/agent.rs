@@ -22,6 +22,13 @@ use crate::images::store;
 const TENANT: &str = "tenant-7f3a.example-lab";
 const CODE: &str = "c0de9b1e5ec2e7value0042";
 
+/// Bytes that pass for an .msi (the OLE compound-file header).
+fn fake_msi() -> Vec<u8> {
+    let mut v = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    v.extend_from_slice(b"MSI-BYTES");
+    v
+}
+
 /// A fake Windows guest: msiexec /i installs, /x uninstalls; the status script reports it.
 struct Guest {
     installed: AtomicBool,
@@ -124,6 +131,33 @@ async fn send(
     )
 }
 
+async fn patch(app: &TestApp, uri: &str, user: &str, body: Value) -> (StatusCode, Value) {
+    call(app, "PATCH", uri, Some(user), Some(body)).await
+}
+
+/// A local web server standing in for ControlUp's download site: `/agentmanagersetup.msi`
+/// serves an MSI, `/page.msi` a web page. Returns its base URL and a hit counter.
+async fn download_site() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    let router = axum::Router::new()
+        .route(
+            "/agentmanagersetup.msi",
+            axum::routing::get(move || {
+                h.fetch_add(1, Ordering::SeqCst);
+                async { fake_msi() }
+            }),
+        )
+        .route(
+            "/page.msi",
+            axum::routing::get(|| async { "<!DOCTYPE html><html>sign in</html>" }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (format!("http://{addr}"), hits)
+}
+
 /// Admin ALICE makes a profile with an uploaded Windows installer; returns its id.
 async fn profile(app: &TestApp, extra: Value) -> String {
     get(app, "/api/me", ALICE).await;
@@ -142,7 +176,7 @@ async fn profile(app: &TestApp, extra: Value) -> String {
         &format!("/api/agent-profiles/{id}/installers/windows?file_name=agentmanagersetup.msi"),
         ALICE,
         "application/octet-stream",
-        b"MSI-BYTES".to_vec(),
+        fake_msi(),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
@@ -206,7 +240,82 @@ async fn profiles_crud_permissions_and_reveal() {
         v["methods"]["windows"]["installer"]["file_name"],
         "agentmanagersetup.msi"
     );
+    // Uploading switched Windows from "download latest" (the default) to the upload.
+    assert_eq!(v["methods"]["windows"]["source"], "upload");
+    assert_eq!(
+        v["methods"]["windows"]["download_url"],
+        crate::agent::WINDOWS_DOWNLOAD_URL
+    );
+    assert_eq!(
+        v["methods"]["windows"]["installer"]["source_url"],
+        Value::Null
+    );
     assert_eq!(v["methods"]["linux"]["method"], "off");
+    assert_eq!(v["methods"]["linux"]["source"], "download");
+    assert_eq!(v["group"], Value::Null);
+
+    // Optional install properties: group (spaces fine), proxy host:port, Linux test IP.
+    let (s, v) = patch(
+        &app,
+        &format!("/api/agent-profiles/{id}"),
+        ALICE,
+        json!({ "proxy_test_ip": "192.0.2.10" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("needs a proxy"),
+        "{v}"
+    );
+    for bad in [
+        json!({ "proxy": "http://proxy:8080" }),
+        json!({ "proxy": "proxy" }),
+        json!({ "group": "a\"b" }),
+        json!({ "tenant": "https://x.example" }),
+    ] {
+        let (s, v) = patch(
+            &app,
+            &format!("/api/agent-profiles/{id}"),
+            ALICE,
+            bad.clone(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    let (s, v) = patch(
+        &app,
+        &format!("/api/agent-profiles/{id}"),
+        ALICE,
+        json!({ "group": "Lab Group", "proxy": "proxy.example:8080", "proxy_test_ip": "192.0.2.10" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["group"], "Lab Group");
+    assert_eq!(v["proxy"], "proxy.example:8080");
+    assert_eq!(v["proxy_test_ip"], "192.0.2.10");
+    let (s, v) = patch(
+        &app,
+        &format!("/api/agent-profiles/{id}"),
+        ALICE,
+        json!({ "proxy": "", "proxy_test_ip": "" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["proxy"], Value::Null);
+    assert_eq!(v["group"], "Lab Group");
+
+    // Not an MSI: refused before it's kept.
+    let (s, b) = send(
+        &app,
+        "PUT",
+        &format!("/api/agent-profiles/{id}/installers/windows?file_name=page.msi"),
+        ALICE,
+        "application/octet-stream",
+        b"<!DOCTYPE html><html>".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&b).contains("web page"));
     assert_eq!(v["methods"]["chrome_os"]["method"], "guided");
     assert_eq!(v["methods"]["chrome_os"]["steps"], json!([]));
     assert_eq!(v["methods"]["mac_os"]["method"], "off");
@@ -219,6 +328,8 @@ async fn profiles_crud_permissions_and_reveal() {
     assert_eq!(list[0]["tenant"], Value::Null);
     assert_eq!(list[0]["methods"]["windows"]["command"], "");
     assert_eq!(list[0]["methods"]["windows"]["installer"], Value::Null);
+    assert_eq!(list[0]["group"], Value::Null);
+    assert_eq!(list[0]["methods"]["windows"]["download_url"], "");
     assert_no_secret("member list", &list.to_string());
 
     // Members can't change anything or reveal.
@@ -411,7 +522,11 @@ async fn install_check_logs_uninstall_never_leak_the_secrets() {
     let captured = capture_all_logs();
     let app = test_app().await;
     let guest = windows_guest(&app);
-    let pid = profile(&app, json!({})).await;
+    let pid = profile(
+        &app,
+        json!({ "group": "Lab Group", "proxy": "proxy.example:8080" }),
+    )
+    .await;
     get(&app, "/api/me", BOB).await;
     let (m, job) = create_windows(&app, ALICE, windows_vm("win")).await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
@@ -448,7 +563,7 @@ async fn install_check_logs_uninstall_never_leak_the_secrets() {
         pushes.last().unwrap().1,
         r"C:\Windows\Temp\testlab-agent\agentmanagersetup.msi"
     );
-    assert_eq!(pushes.last().unwrap().2, 9);
+    assert_eq!(pushes.last().unwrap().2, fake_msi().len() as u64);
     let execs = app.provider.execs.lock().unwrap().clone();
     let (_, prog, args) = execs
         .iter()
@@ -459,6 +574,13 @@ async fn install_check_logs_uninstall_never_leak_the_secrets() {
     assert!(args.contains(&format!("DEVREGCODE={CODE}")));
     assert!(args.contains(&format!("TENANT={TENANT}")));
     assert!(args.contains(&r"C:\Windows\Temp\testlab-agent\install.log".to_owned()));
+    // The profile's group and proxy ride along, each one argument.
+    assert!(args.contains(&"GROUP=Lab Group".to_owned()), "{args:?}");
+    assert!(
+        args.contains(&"PROXY=proxy.example:8080".to_owned()),
+        "{args:?}"
+    );
+    assert!(!args.iter().any(|a| a.starts_with("ONLYSTARTONBOOT")));
     let log = job_log_text(&app, job.id).await;
     assert!(
         log.contains("DEVREGCODE=<redacted> TENANT=<redacted>"),
@@ -718,7 +840,8 @@ async fn install_refusals_in_plain_words() {
         &app,
         "/api/agent-profiles",
         ALICE,
-        json!({ "name": "bare", "tenant": "t1t", "code": "c1c" }),
+        json!({ "name": "bare", "tenant": "t1t", "code": "c1c",
+                "windows": { "method": "automatic", "source": "upload" } }),
     )
     .await;
     act(
@@ -983,4 +1106,106 @@ async fn migration_upgrades_an_existing_database() {
             .unwrap(),
         "OldPlain42"
     );
+}
+
+#[tokio::test]
+async fn download_latest_and_start_on_first_boot() {
+    let app = test_app().await;
+    let guest = windows_guest(&app);
+    let (site, hits) = download_site().await;
+    get(&app, "/api/me", ALICE).await;
+    get(&app, "/api/me", BOB).await;
+    // A new profile downloads the latest Windows installer by default (no upload needed).
+    let (s, v) = post(
+        &app,
+        "/api/agent-profiles",
+        ALICE,
+        json!({ "name": "Dl", "tenant": TENANT, "code": CODE,
+                "windows": { "method": "automatic", "download_url": format!("{site}/page.msi") } }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["methods"]["windows"]["source"], "download");
+    let pid = v["id"].as_str().unwrap().to_owned();
+
+    // A web page instead of an MSI is refused, and nothing is kept.
+    let dl = format!("/api/agent-profiles/{pid}/installers/windows/download");
+    let (s, v) = post(&app, &dl, ALICE, json!({})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("web page"), "{v}");
+    let (s, v) = post(&app, &dl, BOB, json!({})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // "Download latest" (admin): kept with size, sha256, date and where it came from.
+    let url = format!("{site}/agentmanagersetup.msi");
+    let (s, v) = patch(
+        &app,
+        &format!("/api/agent-profiles/{pid}"),
+        ALICE,
+        json!({ "windows": { "method": "automatic", "source": "download", "download_url": url } }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = post(&app, &dl, ALICE, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let inst = &v["methods"]["windows"]["installer"];
+    assert_eq!(inst["file_name"], "agentmanagersetup.msi");
+    assert_eq!(inst["size_bytes"], fake_msi().len());
+    assert_eq!(inst["source_url"], url.as_str());
+    use sha2::Digest;
+    assert_eq!(
+        inst["sha256"],
+        hex::encode(sha2::Sha256::digest(fake_msi()))
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Install with "start on first boot": ONLYSTARTONBOOT=1, and a stopped service is fine.
+    let (m, job) = create_windows(&app, ALICE, windows_vm("base")).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    let mid = m["id"].as_str().unwrap().to_owned();
+    guest.service_running.store(false, Ordering::SeqCst);
+    app.provider.execs.lock().unwrap().clear();
+    let install = format!("/api/machines/{mid}/agent/install");
+    let job = act(
+        &app,
+        &install,
+        ALICE,
+        json!({ "profile_id": pid, "start_on_first_boot": true }),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert!(job.message.contains("next boot"), "{}", job.message);
+    // The fresh download was reused, not fetched again.
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let execs = app.provider.execs.lock().unwrap().clone();
+    let (_, _, args) = execs
+        .iter()
+        .find(|(_, p, _)| p == windows::MSIEXEC)
+        .unwrap();
+    assert!(args.contains(&"ONLYSTARTONBOOT=1".to_owned()), "{args:?}");
+    let (_, a) = get(&app, &format!("/api/machines/{mid}/agent"), ALICE).await;
+    assert_eq!(a["state"], "installed", "{a}");
+
+    // A day-old download is refreshed before the next install.
+    let id = Uuid::parse_str(&pid).unwrap();
+    let p = crate::agent::require_profile(&app.state.db, id)
+        .await
+        .unwrap();
+    let mut old = p.methods.windows.installer.clone().unwrap();
+    old.uploaded_at -= time::Duration::days(2);
+    crate::agent::set_installer(
+        &app.state.db,
+        id,
+        &lab_core::OsFamily::Windows,
+        old,
+        lab_core::InstallerSource::Download,
+    )
+    .await
+    .unwrap();
+    guest.service_running.store(true, Ordering::SeqCst);
+    let job = act(&app, &install, ALICE, json!({ "profile_id": pid })).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let log = job_log_text(&app, job.id).await;
+    assert!(log.contains("Downloading the latest installer"), "{log}");
 }

@@ -73,6 +73,7 @@ pub mod users;
         agent::delete_profile,
         agent::reveal_code,
         agent::upload_installer,
+        agent::download_installer,
         agent::machine_agent,
         agent::install_agent,
         agent::uninstall_agent,
@@ -129,6 +130,7 @@ pub mod users;
         lab_core::AgentMethod,
         lab_core::AgentState,
         lab_core::InstallerFile,
+        lab_core::InstallerSource,
         lab_core::AgentOsMethod,
         lab_core::AgentOsMethods,
         lab_core::AgentProfile,
@@ -225,6 +227,10 @@ pub fn router(state: AppState) -> Router<AppState> {
             "/agent-profiles/{id}/installers/{os}",
             axum::routing::put(agent::upload_installer)
                 .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/agent-profiles/{id}/installers/{os}/download",
+            post(agent::download_installer),
         )
         .route("/machines/{id}/agent", get(agent::machine_agent))
         .route("/machines/{id}/agent/install", post(agent::install_agent))

@@ -28,8 +28,7 @@ use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult, internal};
 use crate::state::AppState;
 
-/// Biggest installer accepted.
-pub const MAX_INSTALLER_BYTES: u64 = 2 << 30;
+pub use crate::agent::installer::MAX_INSTALLER_BYTES;
 
 /// Parse a JSON body without echoing its values in the error (it may hold a code).
 fn parse_body<T: DeserializeOwned>(body: &Bytes) -> LabResult<T> {
@@ -88,6 +87,8 @@ fn method_audit(input: &Option<AgentOsMethodInput>) -> serde_json::Value {
         None => serde_json::Value::Null,
         Some(i) => serde_json::json!({
             "method": i.method,
+            "source": i.source,
+            "download_url": i.download_url,
             "command": i.command,
             "steps": i.steps.as_ref().map(Vec::len),
         }),
@@ -144,8 +145,12 @@ pub async fn create_profile(
     user.require_admin()?;
     let req: CreateAgentProfileRequest = parse_body(&body)?;
     let name = agent::validate_profile_name(&req.name)?;
-    let tenant = agent::validate_credential("tenant", &req.tenant)?;
+    let tenant = agent::validate_tenant(&req.tenant)?;
     let code = agent::validate_credential("registration code", &req.code)?;
+    let group = agent::validate_group(req.group.as_deref())?.flatten();
+    let proxy = agent::validate_proxy(req.proxy.as_deref())?.flatten();
+    let proxy_test_ip = agent::validate_proxy_test_ip(req.proxy_test_ip.as_deref())?.flatten();
+    agent::check_proxy_pair(proxy.as_deref(), proxy_test_ip.as_deref())?;
     let mut methods = agent::default_methods();
     for (os, input) in [
         (OsFamily::Windows, &req.windows),
@@ -165,6 +170,9 @@ pub async fn create_profile(
         name,
         tenant,
         code_sealed: st.secrets.seal(&agent::code_purpose(id), &code)?,
+        group,
+        proxy,
+        proxy_test_ip,
         methods,
         created_at: now,
         updated_at: now,
@@ -177,6 +185,9 @@ pub async fn create_profile(
         "agent_profile.create",
         &p,
         serde_json::json!({
+            "group": p.group,
+            "proxy": p.proxy,
+            "proxy_test_ip": p.proxy_test_ip,
             "windows": method_audit(&req.windows),
             "linux": method_audit(&req.linux),
             "chrome_os": method_audit(&req.chrome_os),
@@ -206,8 +217,18 @@ pub async fn update_profile(
         p.name = agent::validate_profile_name(n)?;
     }
     if let Some(t) = &req.tenant {
-        p.tenant = agent::validate_credential("tenant", t)?;
+        p.tenant = agent::validate_tenant(t)?;
     }
+    if let Some(g) = agent::validate_group(req.group.as_deref())? {
+        p.group = g;
+    }
+    if let Some(x) = agent::validate_proxy(req.proxy.as_deref())? {
+        p.proxy = x;
+    }
+    if let Some(x) = agent::validate_proxy_test_ip(req.proxy_test_ip.as_deref())? {
+        p.proxy_test_ip = x;
+    }
+    agent::check_proxy_pair(p.proxy.as_deref(), p.proxy_test_ip.as_deref())?;
     if let Some(c) = &req.code {
         let code = agent::validate_credential("registration code", c)?;
         p.code_sealed = st.secrets.seal(&agent::code_purpose(id), &code)?;
@@ -235,6 +256,9 @@ pub async fn update_profile(
             "renamed": req.name.is_some(),
             "tenant_changed": req.tenant.is_some(),
             "code_changed": req.code.is_some(),
+            "group": req.group,
+            "proxy": req.proxy,
+            "proxy_test_ip": req.proxy_test_ip,
             "windows": method_audit(&req.windows),
             "linux": method_audit(&req.linux),
             "chrome_os": method_audit(&req.chrome_os),
@@ -347,6 +371,7 @@ pub async fn upload_installer(
         let mut f = tokio::fs::File::create(&part).await.map_err(internal)?;
         let mut hash = Sha256::new();
         let mut size: u64 = 0;
+        let mut head: Vec<u8> = Vec::with_capacity(64);
         let mut stream = body.into_data_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| {
@@ -362,6 +387,10 @@ pub async fn upload_installer(
                     Some("Upload the agent's installer (.msi / .deb), not a whole media bundle."),
                 ));
             }
+            if head.len() < 64 {
+                let take = (64 - head.len()).min(chunk.len());
+                head.extend_from_slice(&chunk[..take]);
+            }
             hash.update(&chunk);
             f.write_all(&chunk).await.map_err(internal)?;
         }
@@ -372,6 +401,7 @@ pub async fn upload_installer(
                 Some("Pick the installer file again."),
             ));
         }
+        agent::installer::check_kind(&os, &file_name, &head)?;
         Ok((size, hex::encode(hash.finalize())))
     }
     .await;
@@ -382,23 +412,24 @@ pub async fn upload_installer(
             return Err(e.into());
         }
     };
-    // Re-read: the profile may have changed while the file uploaded.
-    let mut p2 = agent::get_profile(&st.db, id).await?.unwrap_or(p);
-    let old = agent::method_for(&p2.methods, &os).installer.clone();
-    let target = dir.join(&file_name);
-    tokio::fs::rename(&part, &target).await.map_err(internal)?;
-    if let Some(o) = old
-        && o.file_name != file_name
-    {
-        let _ = tokio::fs::remove_file(dir.join(&o.file_name)).await;
-    }
-    agent::method_for_mut(&mut p2.methods, &os).installer = Some(InstallerFile {
-        file_name: file_name.clone(),
-        size_bytes: size,
-        sha256: sha256.clone(),
-        uploaded_at: db::now(),
-        uploaded_by: user.0.login.clone(),
-    });
+    // Uploading switches the OS to "use the uploaded installer".
+    let _ = p;
+    let (mut p2, _) = agent::installer::store(
+        &st.db,
+        &dir,
+        id,
+        &os,
+        &part,
+        InstallerFile {
+            file_name: file_name.clone(),
+            size_bytes: size,
+            sha256: sha256.clone(),
+            uploaded_at: db::now(),
+            uploaded_by: user.0.login.clone(),
+            source_url: None,
+        },
+    )
+    .await?;
     p2.updated_at = db::now();
     p2.updated_by = Some(user.0.login.clone());
     agent::update_profile(&st.db, &p2).await?;
@@ -408,6 +439,52 @@ pub async fn upload_installer(
         "agent_profile.upload_installer",
         &p2,
         serde_json::json!({ "os": agent::os_key(&os), "file_name": file_name, "size_bytes": size, "sha256": sha256 }),
+    )
+    .await?;
+    Ok(ApiJson(view(&st, &user, &p2).await?))
+}
+
+/// Admins: download the latest installer for one OS from the profile's download address
+/// (ControlUp's official one by default), check it, and keep it. Switches the OS to
+/// "download latest" (installs then refresh it when it's a day old).
+#[utoipa::path(post, path = "/api/agent-profiles/{id}/installers/{os}/download", tag = "agent",
+    params(("id" = Uuid, Path, description = "Profile id"),
+        ("os" = String, Path, description = "windows, linux or mac_os")),
+    responses((status = 200, body = AgentProfile), (status = 400, body = lab_core::ApiError),
+        (status = 403, body = lab_core::ApiError), (status = 502, body = lab_core::ApiError)))]
+pub async fn download_installer(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath((id, os)): ApiPath<(Uuid, String)>,
+) -> AppResult<ApiJson<AgentProfile>> {
+    user.require_admin()?;
+    let os = agent::parse_os(&os)?;
+    let p = agent::require_profile(&st.db, id).await?;
+    let mut url = agent::method_for(&p.methods, &os).download_url.clone();
+    if url.trim().is_empty() {
+        url = agent::default_method(&os).download_url;
+    }
+    if url.trim().is_empty() {
+        return Err(LabError::invalid(
+            format!("There's nothing to download for {}", agent::os_label(&os)),
+            Some("Upload the installer instead."),
+        )
+        .into());
+    }
+    let (mut p2, file) =
+        agent::installer::download(&st.db, &st.config.data_dir, id, &os, &url, &user.0.login)
+            .await?;
+    agent::method_for_mut(&mut p2.methods, &os).download_url = url.clone();
+    p2.updated_at = db::now();
+    p2.updated_by = Some(user.0.login.clone());
+    agent::update_profile(&st.db, &p2).await?;
+    audit_profile(
+        &st,
+        &user,
+        "agent_profile.download_installer",
+        &p2,
+        serde_json::json!({ "os": agent::os_key(&os), "url": url, "file_name": file.file_name,
+            "size_bytes": file.size_bytes, "sha256": file.sha256 }),
     )
     .await?;
     Ok(ApiJson(view(&st, &user, &p2).await?))
@@ -457,6 +534,7 @@ pub async fn install_agent(
     jobs::check_can_run(&m)?;
     st.jobs.ensure_idle(id)?;
     let provider = provider_for(&st, &m.provider)?;
+    let start_on_first_boot = req.start_on_first_boot.unwrap_or(false);
     let (st2, m2, by) = (st.clone(), m.clone(), user.0.clone());
     let job = st
         .jobs
@@ -467,7 +545,11 @@ pub async fn install_agent(
             format!("Waiting to install the agent on {}", m.name),
             jobs::install_steps(true),
             move |ctx| async move {
-                let msg = jobs::install(&st2, &ctx, &provider, &m2, &p, &by, 0, true).await?;
+                let opts = jobs::InstallOpts {
+                    snapshot: true,
+                    start_on_first_boot,
+                };
+                let msg = jobs::install(&st2, &ctx, &provider, &m2, &p, &by, 0, opts).await?;
                 ctx.update(msg, Some(1.0)).await
             },
         )
@@ -477,7 +559,7 @@ pub async fn install_agent(
         &user,
         "agent.install",
         &m,
-        serde_json::json!({ "profile_id": req.profile_id }),
+        serde_json::json!({ "profile_id": req.profile_id, "start_on_first_boot": start_on_first_boot }),
     )
     .await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))

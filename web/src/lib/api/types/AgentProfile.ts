@@ -14,7 +14,19 @@ tenant: string | null,
  * A registration code is stored. It is never returned here: admins use
  * `POST /api/agent-profiles/{id}/reveal-code` (audited).
  */
-code_set: boolean, methods: AgentOsMethods, 
+code_set: boolean, 
+/**
+ * Admins only: the ControlUp device group to join (GROUP= / -g / "Device Group").
+ */
+group: string | null, 
+/**
+ * Admins only: proxy as host:port (PROXY= / -p).
+ */
+proxy: string | null, 
+/**
+ * Admins only, Linux only (-x): an IP to test the proxy with; needs `proxy`.
+ */
+proxy_test_ip: string | null, methods: AgentOsMethods, 
 /**
  * Machines that use this profile.
  */

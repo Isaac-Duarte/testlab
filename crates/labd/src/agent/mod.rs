@@ -7,6 +7,7 @@
 //! reveal endpoint. The tenant is treated as sensitive too: members never see it, and both
 //! are scrubbed from every job log line, error and collected log file.
 
+pub mod installer;
 pub mod jobs;
 pub mod logs;
 pub mod windows;
@@ -16,7 +17,7 @@ use std::str::FromStr;
 
 use lab_core::{
     AgentLogsInfo, AgentMethod, AgentOsMethod, AgentOsMethodInput, AgentOsMethods, AgentProfile,
-    AgentState, GuidedStep, LabError, LabResult, Machine, MachineAgent, OsFamily,
+    AgentState, GuidedStep, InstallerSource, LabError, LabResult, Machine, MachineAgent, OsFamily,
 };
 use sqlx::FromRow;
 use time::OffsetDateTime;
@@ -30,9 +31,19 @@ use crate::secrets::SecretBox;
 pub const BEFORE_AGENT_SNAPSHOT: &str = "before-agent";
 pub const BEFORE_AGENT_DESCRIPTION: &str = "Taken by Testlab right before installing the agent";
 
-/// Windows default: the shape of ControlUp's documented silent install.
+/// Windows default: ControlUp's documented silent install (docs/controlup-agent-install.md),
+/// plus a verbose log for "Collect logs". The code and tenant are each one quoted argument.
 pub const WINDOWS_DEFAULT_COMMAND: &str =
-    r#"msiexec /i "{installer}" /qn DEVREGCODE={code} TENANT={tenant} ALLUSERS=1 /l*v "{log}""#;
+    r#"msiexec /i "{installer}" /qn DEVREGCODE="{code}" TENANT="{tenant}" ALLUSERS=1 /l*v "{log}""#;
+
+/// ControlUp's official downloads (the "download latest" default per OS).
+pub const WINDOWS_DOWNLOAD_URL: &str = "https://downloads.sip.controlup.com/agentmanagersetup.msi";
+pub const LINUX_DOWNLOAD_URL: &str = "https://downloads.sip.controlup.com/sip-install-v2.sh";
+pub const MAC_DOWNLOAD_URL: &str =
+    "https://downloads.sip.controlup.com/ControlUp%20Agent%20Manager.pkg";
+
+/// A made-up tenant in ControlUp's format, for hints.
+pub const TENANT_EXAMPLE: &str = "dex-0123456789abcdef0123456789abcdef.sip.controlup.com";
 
 pub const PLACEHOLDERS: &[&str] = &["{installer}", "{tenant}", "{code}", "{log}"];
 
@@ -82,8 +93,20 @@ pub fn default_method(os: &OsFamily) -> AgentOsMethod {
         // Linux: off until the owner provides a .deb (WP-12). macOS: no installer yet.
         OsFamily::Linux | OsFamily::MacOs => (AgentMethod::Off, String::new()),
     };
+    let download_url = match os {
+        OsFamily::Windows => WINDOWS_DOWNLOAD_URL,
+        OsFamily::Linux => LINUX_DOWNLOAD_URL,
+        OsFamily::MacOs => MAC_DOWNLOAD_URL,
+        OsFamily::ChromeOs => "",
+    };
     AgentOsMethod {
         method,
+        source: if download_url.is_empty() {
+            InstallerSource::Upload
+        } else {
+            InstallerSource::Download
+        },
+        download_url: download_url.to_owned(),
         installer: None,
         command,
         steps: vec![],
@@ -143,6 +166,121 @@ pub fn validate_credential(what: &str, raw: &str) -> LabResult<String> {
             Some(&format!(
                 "Paste the {what} exactly as ControlUp shows it: no spaces or quotes, up to 256 characters."
             )),
+        ));
+    }
+    Ok(v.to_owned())
+}
+
+/// The tenant: a host name. ControlUp's look like dex-<32 hex>.sip.controlup.com; others
+/// are accepted (test values, other environments) as long as they're a plain host name.
+pub fn validate_tenant(raw: &str) -> LabResult<String> {
+    let v = raw.trim().to_ascii_lowercase();
+    let ok = !v.is_empty()
+        && v.len() <= 253
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        && !v.starts_with(['.', '-'])
+        && !v.ends_with(['.', '-']);
+    if !ok {
+        return Err(LabError::invalid(
+            "That tenant doesn't look right",
+            Some(&format!(
+                "Paste the tenant exactly as ControlUp shows it: a host name like {TENANT_EXAMPLE} (no spaces, quotes or https://)."
+            )),
+        ));
+    }
+    Ok(v)
+}
+
+/// Optional profile fields: `None` = not given; `Some("")` = clear.
+fn optional(raw: Option<&str>) -> Option<Option<String>> {
+    raw.map(|v| {
+        let v = v.trim();
+        (!v.is_empty()).then(|| v.to_owned())
+    })
+}
+
+/// The device group: free text (it can have spaces), but no quotes or control characters
+/// since it goes into a command line.
+pub fn validate_group(raw: Option<&str>) -> LabResult<Option<Option<String>>> {
+    let Some(v) = optional(raw) else {
+        return Ok(None);
+    };
+    if let Some(g) = &v
+        && (g.chars().count() > 128
+            || g.chars()
+                .any(|c| c.is_control() || "\"'`$%^&|<>;".contains(c)))
+    {
+        return Err(LabError::invalid(
+            "That device group name can't be used",
+            Some(
+                "Use up to 128 characters without quotes or any of $ % ^ & | < > ; ` (spaces are fine).",
+            ),
+        ));
+    }
+    Ok(Some(v))
+}
+
+/// Proxy: host:port (no scheme).
+pub fn validate_proxy(raw: Option<&str>) -> LabResult<Option<Option<String>>> {
+    let Some(v) = optional(raw) else {
+        return Ok(None);
+    };
+    if let Some(p) = &v {
+        let ok = p.rsplit_once(':').is_some_and(|(host, port)| {
+            !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-.[]:".contains(c))
+                && port.parse::<u16>().is_ok_and(|n| n > 0)
+        });
+        if !ok {
+            return Err(LabError::invalid(
+                format!("\"{p}\" isn't a proxy Testlab can use"),
+                Some("Write it as host:port, e.g. proxy.example.com:8080 (no http://)."),
+            ));
+        }
+    }
+    Ok(Some(v))
+}
+
+/// Linux proxy test IP (-x): an IP address.
+pub fn validate_proxy_test_ip(raw: Option<&str>) -> LabResult<Option<Option<String>>> {
+    let Some(v) = optional(raw) else {
+        return Ok(None);
+    };
+    if let Some(ip) = &v
+        && ip.parse::<std::net::IpAddr>().is_err()
+    {
+        return Err(LabError::invalid(
+            format!("\"{ip}\" isn't an IP address"),
+            Some(
+                "The proxy test IP is an address such as 192.0.2.10; leave it empty if you don't need it.",
+            ),
+        ));
+    }
+    Ok(Some(v))
+}
+
+/// A proxy test IP only means something with a proxy.
+pub fn check_proxy_pair(proxy: Option<&str>, test_ip: Option<&str>) -> LabResult<()> {
+    if test_ip.is_some() && proxy.is_none() {
+        return Err(LabError::invalid(
+            "A proxy test IP needs a proxy",
+            Some("Fill in the proxy (host:port) too, or clear the proxy test IP."),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_download_url(os: &OsFamily, raw: &str) -> LabResult<String> {
+    let v = raw.trim();
+    let ok = reqwest::Url::parse(v)
+        .is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.host_str().is_some());
+    if !ok {
+        return Err(LabError::invalid(
+            format!("The {} download address isn't a web address", os_label(os)),
+            Some(&format!("e.g. {WINDOWS_DOWNLOAD_URL}")),
         ));
     }
     Ok(v.to_owned())
@@ -221,6 +359,24 @@ pub fn apply_input(
 ) -> LabResult<AgentOsMethod> {
     let mut m = current.clone();
     m.method = input.method;
+    if let Some(src) = input.source {
+        m.source = src;
+    }
+    if let Some(u) = &input.download_url {
+        m.download_url = u.clone();
+    }
+    if m.source == InstallerSource::Download {
+        if m.download_url.trim().is_empty() {
+            m.download_url = default_method(os).download_url;
+        }
+        if m.download_url.trim().is_empty() {
+            return Err(LabError::invalid(
+                format!("{} has no download address", os_label(os)),
+                Some("Fill in where to download the installer, or upload one instead."),
+            ));
+        }
+        m.download_url = validate_download_url(os, &m.download_url)?;
+    }
     if let Some(c) = &input.command {
         m.command = c.clone();
     }
@@ -381,6 +537,9 @@ pub struct ProfileRecord {
     pub name: String,
     pub tenant: String,
     pub code_sealed: String,
+    pub group: Option<String>,
+    pub proxy: Option<String>,
+    pub proxy_test_ip: Option<String>,
     pub methods: AgentOsMethods,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
@@ -424,6 +583,8 @@ impl ProfileRecord {
     pub fn to_api(&self, admin: bool, machines: u32) -> AgentProfile {
         let strip = |m: &AgentOsMethod| AgentOsMethod {
             method: m.method,
+            source: m.source,
+            download_url: String::new(),
             installer: None,
             command: String::new(),
             steps: m.steps.clone(),
@@ -433,6 +594,9 @@ impl ProfileRecord {
             name: self.name.clone(),
             tenant: admin.then(|| self.tenant.clone()),
             code_set: !self.code_sealed.is_empty(),
+            group: self.group.clone().filter(|_| admin),
+            proxy: self.proxy.clone().filter(|_| admin),
+            proxy_test_ip: self.proxy_test_ip.clone().filter(|_| admin),
             methods: if admin {
                 self.methods.clone()
             } else {
@@ -457,6 +621,9 @@ struct ProfileRow {
     name: String,
     tenant: String,
     code_sealed: String,
+    device_group: Option<String>,
+    proxy: Option<String>,
+    proxy_test_ip: Option<String>,
     methods_json: String,
     created_at: String,
     updated_at: String,
@@ -471,6 +638,9 @@ impl TryFrom<ProfileRow> for ProfileRecord {
             name: r.name,
             tenant: r.tenant,
             code_sealed: r.code_sealed,
+            group: r.device_group,
+            proxy: r.proxy,
+            proxy_test_ip: r.proxy_test_ip,
             methods: serde_json::from_str(&r.methods_json).map_err(internal)?,
             created_at: parse_ts(&r.created_at)?,
             updated_at: parse_ts(&r.updated_at)?,
@@ -489,8 +659,8 @@ fn name_taken(name: &str) -> LabError {
 pub async fn insert_profile(db: &Db, p: &ProfileRecord) -> LabResult<()> {
     let res = sqlx::query(
         "INSERT INTO agent_profiles (id, name, tenant, code_sealed, methods_json, created_at,
-                                     updated_at, updated_by)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                     updated_at, updated_by, device_group, proxy, proxy_test_ip)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )
     .bind(p.id.to_string())
     .bind(&p.name)
@@ -500,6 +670,9 @@ pub async fn insert_profile(db: &Db, p: &ProfileRecord) -> LabResult<()> {
     .bind(fmt_ts(p.created_at))
     .bind(fmt_ts(p.updated_at))
     .bind(&p.updated_by)
+    .bind(&p.group)
+    .bind(&p.proxy)
+    .bind(&p.proxy_test_ip)
     .execute(db)
     .await;
     match res {
@@ -512,7 +685,8 @@ pub async fn insert_profile(db: &Db, p: &ProfileRecord) -> LabResult<()> {
 pub async fn update_profile(db: &Db, p: &ProfileRecord) -> LabResult<()> {
     let res = sqlx::query(
         "UPDATE agent_profiles SET name = ?2, tenant = ?3, code_sealed = ?4, methods_json = ?5,
-                updated_at = ?6, updated_by = ?7
+                updated_at = ?6, updated_by = ?7, device_group = ?8, proxy = ?9,
+                proxy_test_ip = ?10
          WHERE id = ?1",
     )
     .bind(p.id.to_string())
@@ -522,6 +696,9 @@ pub async fn update_profile(db: &Db, p: &ProfileRecord) -> LabResult<()> {
     .bind(serde_json::to_string(&p.methods).map_err(internal)?)
     .bind(fmt_ts(p.updated_at))
     .bind(&p.updated_by)
+    .bind(&p.group)
+    .bind(&p.proxy)
+    .bind(&p.proxy_test_ip)
     .execute(db)
     .await;
     match res {
@@ -529,6 +706,27 @@ pub async fn update_profile(db: &Db, p: &ProfileRecord) -> LabResult<()> {
         Err(sqlx::Error::Database(d)) if d.is_unique_violation() => Err(name_taken(&p.name)),
         Err(e) => Err(internal(e)),
     }
+}
+
+/// Store a new installer for one OS without touching anything else in the profile.
+pub async fn set_installer(
+    db: &Db,
+    profile: Uuid,
+    os: &OsFamily,
+    installer: lab_core::InstallerFile,
+    source: InstallerSource,
+) -> LabResult<ProfileRecord> {
+    let mut p = require_profile(db, profile).await?;
+    let m = method_for_mut(&mut p.methods, os);
+    m.installer = Some(installer);
+    m.source = source;
+    sqlx::query("UPDATE agent_profiles SET methods_json = ?2 WHERE id = ?1")
+        .bind(profile.to_string())
+        .bind(serde_json::to_string(&p.methods).map_err(internal)?)
+        .execute(db)
+        .await
+        .map_err(internal)?;
+    Ok(p)
 }
 
 pub async fn list_profiles(db: &Db) -> LabResult<Vec<ProfileRecord>> {

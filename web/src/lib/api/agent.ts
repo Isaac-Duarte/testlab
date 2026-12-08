@@ -21,7 +21,11 @@ export const agentApi = {
 	revealCode: (id: string) => request<RevealCodeResponse>('POST', `/agent-profiles/${enc(id)}/reveal-code`),
 
 	machineAgent: (machineId: string) => request<MachineAgent>('GET', `/machines/${enc(machineId)}/agent`),
-	install: (machineId: string, profileId: string) => request<Job>('POST', `/machines/${enc(machineId)}/agent/install`, { profile_id: profileId }),
+	/** Admins: fetch the latest installer from the profile's download address and keep it. */
+	downloadInstaller: (profileId: string, os: OsFamily) => request<AgentProfile>('POST', `/agent-profiles/${enc(profileId)}/installers/${os}/download`),
+
+	install: (machineId: string, profileId: string, startOnFirstBoot = false) =>
+		request<Job>('POST', `/machines/${enc(machineId)}/agent/install`, { profile_id: profileId, start_on_first_boot: startOnFirstBoot }),
 	uninstall: (machineId: string) => request<Job>('POST', `/machines/${enc(machineId)}/agent/uninstall`),
 	check: (machineId: string) => request<Job>('POST', `/machines/${enc(machineId)}/agent/check`),
 	collectLogs: (machineId: string) => request<Job>('POST', `/machines/${enc(machineId)}/agent/logs`),

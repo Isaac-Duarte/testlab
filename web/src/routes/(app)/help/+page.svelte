@@ -40,7 +40,7 @@
 			{ q: 'How much RAM is there?', a: ramAnswer },
 			{ q: 'Who can see and use my machines?', a: 'Everyone on the team can see every machine and what happened on it. Only you and admins can open, start or stop yours, unless you share it with the team: then every teammate can open and use it too. Deleting it, going back to a snapshot and sharing stay with you and admins. A shared machine still counts against your quota.' },
 			{ q: 'Snapshot or reset to clean?', a: 'A snapshot is a moment you chose to save. Clean = the machine right after Testlab set it up, before the agent and your changes. Reset to clean goes back to that one.' },
-			{ q: 'Does every machine need the ControlUp agent?', a: 'No. Installing it from Testlab arrives in a later release; until then, install it inside the machine the usual way. Windows and Ubuntu will get it first; ChromeOS, Fedora and macOS need an installer before that.' },
+			{ q: 'Does every machine need the ControlUp agent?', a: 'No. Pick an agent profile when you create a machine, or later on its Agent tab. Windows installs automatically (after a before-agent snapshot); other systems follow steps an admin writes, until their installers arrive.' },
 			{ q: 'What happens when a machine deletes itself?', a: 'Nothing deletes itself: machines stay until you delete them. Automatic deletion is coming; when it does, Testlab reminds you the day before, then stops the machine and keeps it 7 days so you can restore it, then deletes it with its snapshots.' },
 			{ q: 'Why can’t I open a machine’s screen?', a: 'It has to be running. If it says it can’t show the machine in the browser yet, its display type isn’t supported; ask an admin to switch it.' }
 		];

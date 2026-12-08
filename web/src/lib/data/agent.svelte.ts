@@ -30,16 +30,18 @@ function refreshAgent(m: M) {
 	void queryClient.invalidateQueries({ queryKey: keys.snapshots(m.id) });
 }
 
-export async function installAgent(m: M, profileId: string, profileName: string): Promise<Job | undefined> {
+/** `startOnFirstBoot`: install without starting it (ONLYSTARTONBOOT=1), for a base image. */
+export async function installAgent(m: M, profileId: string, profileName: string, startOnFirstBoot = false): Promise<Job | undefined> {
 	const failed = `Couldn’t install the agent on ${m.name}`;
-	const job = await attempt(() => agentApi.install(m.id, profileId), failed, () => void installAgent(m, profileId, profileName));
+	const again = () => void installAgent(m, profileId, profileName, startOnFirstBoot);
+	const job = await attempt(() => agentApi.install(m.id, profileId, startOnFirstBoot), failed, again);
 	if (job)
 		jobs.track(job, {
 			running: `Installing the agent on ${m.name}`,
 			done: `The agent is on ${m.name}`,
 			doneBody: `With ${profileName}. The “before-agent” snapshot lets you go back to how it was.`,
 			failed,
-			retry: () => void installAgent(m, profileId, profileName),
+			retry: again,
 			onDone: () => refreshAgent(m)
 		});
 	refreshAgent(m);

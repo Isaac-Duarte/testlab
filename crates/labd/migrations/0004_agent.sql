@@ -2,6 +2,8 @@
 
 -- Agent profiles (ADR-0002 #5, #6, #13). `code_sealed` is the registration code encrypted
 -- with labd's key file (see src/secrets.rs); it is never stored or returned in plain text.
+-- `device_group`, `proxy` (host:port) and `proxy_test_ip` (Linux -x only) are optional
+-- ControlUp install properties; not secret, but shown to admins only.
 -- `methods_json`: per OS ({"windows": {...}, "linux": ..., "chrome_os": ..., "mac_os": ...})
 -- the install method (automatic | guided | off), the uploaded installer, the silent-install
 -- command template and the guided steps.
@@ -13,7 +15,10 @@ CREATE TABLE agent_profiles (
     methods_json  TEXT NOT NULL,
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL,
-    updated_by    TEXT
+    updated_by    TEXT,
+    device_group  TEXT,
+    proxy         TEXT,
+    proxy_test_ip TEXT
 );
 
 -- Where the agent stands on each machine: not_installed | installing | installed | failed.

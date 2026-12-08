@@ -729,7 +729,10 @@ async fn run_create(
                 profile,
                 by,
                 base,
-                clean.is_none(),
+                crate::agent::jobs::InstallOpts {
+                    snapshot: clean.is_none(),
+                    start_on_first_boot: false,
+                },
             )
             .await
             {

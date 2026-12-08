@@ -8,13 +8,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lab_core::{
-    AgentMethod, AgentState, LabError, LabResult, Machine, MachineState, OsFamily, Provider, User,
+    AgentMethod, AgentState, InstallerSource, LabError, LabResult, Machine, MachineState, OsFamily,
+    Provider, User,
 };
 
 use super::windows::{self, Status};
 use super::{
     BEFORE_AGENT_DESCRIPTION, BEFORE_AGENT_SNAPSHOT, ProfileRecord, TemplateValues,
-    display_command, installer_path, method_for, os_label, render, set_details,
+    display_command, installer, installer_dir, installer_path, method_for, os_label, render,
+    set_details,
 };
 use crate::api::machines::emit_machine;
 use crate::db;
@@ -70,6 +72,15 @@ pub async fn all_secrets(st: &AppState, machine: Option<uuid::Uuid>) -> Scrub {
         v.push(g.password);
     }
     Scrub::new(v)
+}
+
+/// How an install runs.
+#[derive(Debug, Clone, Copy)]
+pub struct InstallOpts {
+    /// Take (or keep) the "before-agent" snapshot first.
+    pub snapshot: bool,
+    /// ONLYSTARTONBOOT=1: install without starting the agent; it registers on next boot.
+    pub start_on_first_boot: bool,
 }
 
 /// Step labels of an install (shown from the start).
@@ -141,7 +152,7 @@ pub fn check_profile(p: &ProfileRecord, m: &Machine) -> LabResult<()> {
             ));
         }
     }
-    if method.installer.is_none() {
+    if method.installer.is_none() && method.source != InstallerSource::Download {
         return Err(LabError::invalid(
             format!(
                 "Profile \"{}\" has no {} installer uploaded yet",
@@ -188,22 +199,34 @@ async fn record_status(
     m: &Machine,
     s: &Status,
     note: Option<&str>,
+    expect_stopped: bool,
 ) -> LabResult<(AgentState, String)> {
+    let product = format!(
+        "{} {}",
+        s.product.as_deref().unwrap_or("The agent"),
+        s.version.as_deref().unwrap_or("")
+    )
+    .trim()
+    .to_owned();
     let (state, mut msg) = match (s.installed(), s.running()) {
         (true, true) => (
             AgentState::Installed,
             format!(
-                "{} {} is installed and its service is running.",
-                s.product.as_deref().unwrap_or("The agent"),
-                s.version.as_deref().unwrap_or("")
-            )
-            .replace("  ", " "),
+                "{product} is installed and its service is running. {}",
+                s.agent_summary()
+            ),
+        ),
+        (true, false) if expect_stopped && !s.services.is_empty() => (
+            AgentState::Installed,
+            format!(
+                "{product} is installed and set to start on the machine's next boot (ONLYSTARTONBOOT=1): it registers with the tenant then. Use this machine as a base image, or restart it to connect now."
+            ),
         ),
         (true, false) => (
             AgentState::Failed,
             match s.service_line() {
                 Some(l) => format!(
-                    "The agent is installed, but its service isn't running ({l}). Use Collect logs to see why; with a wrong tenant or code it can't register."
+                    "The agent is installed, but its service isn't running ({l}). If it was installed to start on first boot, restart the machine; otherwise use Collect logs to see why."
                 ),
                 None => "The agent is installed, but Windows has no ControlUp service. Use Collect logs to see why.".to_owned(),
             },
@@ -278,13 +301,13 @@ pub async fn install(
     profile: &ProfileRecord,
     by: &User,
     step_base: usize,
-    snapshot: bool,
+    opts: InstallOpts,
 ) -> LabResult<String> {
     check_profile(profile, m)?;
     let code = profile.open_code(&st.secrets)?;
     let scrub = Scrub::new([profile.tenant.clone(), code.clone()]);
     let result = install_inner(
-        st, ctx, provider, m, profile, by, step_base, snapshot, &code, &scrub,
+        st, ctx, provider, m, profile, by, step_base, opts, &code, &scrub,
     )
     .await;
     match result {
@@ -315,27 +338,13 @@ async fn install_inner(
     profile: &ProfileRecord,
     by: &User,
     step_base: usize,
-    snapshot: bool,
+    opts: InstallOpts,
     code: &str,
     scrub: &Scrub,
 ) -> LabResult<String> {
-    let method = method_for(&profile.methods, &m.os).clone();
-    let installer = method
-        .installer
-        .clone()
-        .ok_or_else(|| LabError::invalid("No installer uploaded", None))?;
-    let local = installer_path(&st.config.data_dir, profile.id, &m.os, &installer.file_name);
-    if !local.is_file() {
-        return Err(LabError::invalid(
-            format!(
-                "The installer {} of profile \"{}\" is missing on the Testlab host",
-                installer.file_name, profile.name
-            ),
-            Some("Upload it again on the Agent profiles page."),
-        ));
-    }
+    let mut method = method_for(&profile.methods, &m.os).clone();
     let mut i = step_base;
-    if snapshot {
+    if opts.snapshot {
         ctx.step(i, None).await?;
         take_before_agent(st, ctx, provider, m, by).await?;
         i += 1;
@@ -351,8 +360,71 @@ async fn install_inner(
     .await?;
     emit_machine(st, m.id).await?;
 
-    // Copying the installer
+    // Copying the installer (downloading the latest first, if that's the source)
     ctx.step(i, None).await?;
+    if installer::needs_download(
+        &method,
+        &installer_dir(&st.config.data_dir, profile.id, &m.os),
+    ) {
+        ctx.log(format!(
+            "Downloading the latest installer from {}",
+            method.download_url
+        ))
+        .await?;
+        match installer::download(
+            &st.db,
+            &st.config.data_dir,
+            profile.id,
+            &m.os,
+            &method.download_url,
+            installer::DOWNLOADED_BY,
+        )
+        .await
+        {
+            Ok((_, file)) => {
+                ctx.log(format!(
+                    "Downloaded {} ({:.1} MB, SHA-256 {})",
+                    file.file_name,
+                    file.size_bytes as f64 / 1e6,
+                    file.sha256
+                ))
+                .await?;
+                method.installer = Some(file);
+            }
+            Err(e) if method.installer.is_some() => {
+                ctx.log(format!(
+                    "Couldn't download a newer installer ({e}); using the copy from {}",
+                    method
+                        .installer
+                        .as_ref()
+                        .map(|f| db::fmt_ts(f.uploaded_at))
+                        .unwrap_or_default()
+                ))
+                .await?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let installer = method.installer.clone().ok_or_else(|| {
+        LabError::invalid(
+            format!(
+                "Profile \"{}\" has no {} installer yet",
+                profile.name,
+                os_label(&m.os)
+            ),
+            Some("An admin can upload one, or download the latest, on the Agent profiles page."),
+        )
+    })?;
+    let local = installer_path(&st.config.data_dir, profile.id, &m.os, &installer.file_name);
+    if !local.is_file() {
+        return Err(LabError::invalid(
+            format!(
+                "The installer {} of profile \"{}\" is missing on the Testlab host",
+                installer.file_name, profile.name
+            ),
+            Some("Upload it again (or download the latest) on the Agent profiles page."),
+        ));
+    }
     let prep = ps(
         provider,
         &m.backend_ref,
@@ -384,7 +456,7 @@ async fn install_inner(
 
     // Running the installer
     ctx.step(i, None).await?;
-    let (program, args) = render(
+    let (program, mut args) = render(
         &method.command,
         &TemplateValues {
             installer: &guest_installer,
@@ -393,6 +465,12 @@ async fn install_inner(
             log: windows::INSTALL_LOG,
         },
     )?;
+    args.extend(windows::msi_extras(
+        &args,
+        profile.group.as_deref(),
+        profile.proxy.as_deref(),
+        opts.start_on_first_boot,
+    ));
     let program = windows::resolve_program(&program);
     ctx.log(format!(
         "Running: {}",
@@ -425,6 +503,10 @@ async fn install_inner(
         if (s.installed() && s.running()) || started.elapsed() >= SERVICE_WAIT {
             break s;
         }
+        // Not meant to start until the next boot: once the service exists, that's it.
+        if opts.start_on_first_boot && s.installed() && !s.services.is_empty() {
+            break s;
+        }
         if !s.installed() && started.elapsed() >= SERVICE_POLL * 2 {
             break s;
         }
@@ -433,7 +515,7 @@ async fn install_inner(
     if let Some(l) = status.service_line() {
         ctx.log(format!("Service: {l}")).await?;
     }
-    let (state, msg) = record_status(st, m, &status, note).await?;
+    let (state, msg) = record_status(st, m, &status, note, opts.start_on_first_boot).await?;
     match state {
         AgentState::Installed => Ok(msg),
         AgentState::NotInstalled => Err(LabError::backend(
@@ -461,7 +543,7 @@ pub async fn uninstall(
         ctx.step(0, None).await?;
         let s = query_status(provider, m, &scrub).await?;
         let Some(product_code) = s.msi_product_code().map(str::to_owned) else {
-            let (_, msg) = record_status(st, m, &s, None).await?;
+            let (_, msg) = record_status(st, m, &s, None, false).await?;
             ctx.log("The agent isn't installed: nothing to uninstall.")
                 .await?;
             return Ok(msg);
@@ -529,7 +611,7 @@ pub async fn uninstall(
         };
         ctx.step(2, None).await?;
         let s = query_status(provider, m, &scrub).await?;
-        let (state, _msg) = record_status(st, m, &s, note).await?;
+        let (state, _msg) = record_status(st, m, &s, note, false).await?;
         if state != AgentState::NotInstalled {
             return Err(LabError::backend(
                 "msiexec finished, but the agent is still installed",
@@ -557,7 +639,7 @@ pub async fn check(
         if let Some(l) = s.service_line() {
             ctx.log(format!("Service: {l}")).await?;
         }
-        let (_, msg) = record_status(st, m, &s, None).await?;
+        let (_, msg) = record_status(st, m, &s, None, false).await?;
         ctx.log(msg.clone()).await?;
         Ok(msg)
     }

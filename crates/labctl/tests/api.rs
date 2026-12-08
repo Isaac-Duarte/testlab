@@ -345,7 +345,7 @@ async fn agent_profiles_install_status_logs_uninstall() {
         .put(format!(
             "{url}/api/agent-profiles/{pid}/installers/windows?file_name=agent.msi"
         ))
-        .body("MSI")
+        .body(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1MSI".to_vec())
         .send()
         .await
         .unwrap()

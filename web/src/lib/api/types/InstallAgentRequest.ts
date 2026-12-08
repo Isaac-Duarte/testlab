@@ -3,4 +3,9 @@
 /**
  * `POST /api/machines/{id}/agent/install`.
  */
-export type InstallAgentRequest = { profile_id: string, };
+export type InstallAgentRequest = { profile_id: string, 
+/**
+ * Install without starting the agent (Windows ONLYSTARTONBOOT=1): it starts and
+ * registers on the machine's next boot. For machines you'll turn into a base image.
+ */
+start_on_first_boot?: boolean, };

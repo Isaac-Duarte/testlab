@@ -2,7 +2,7 @@
 
 use lab_core::{
     AgentMethod, AgentOsMethod, AgentProfile, CatalogResponse, HostCapacity, Image, ImageState,
-    Job, Machine, MachineAgent, MachineLogin, Snapshot, User,
+    InstallerSource, Job, Machine, MachineAgent, MachineLogin, Snapshot, User,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -353,9 +353,13 @@ pub fn images(is: &[Image]) -> String {
 
 fn method_cell(m: &AgentOsMethod) -> String {
     match m.method {
-        AgentMethod::Automatic => match &m.installer {
-            Some(i) => format!("automatic ({})", i.file_name),
-            None => "automatic (no installer yet)".into(),
+        AgentMethod::Automatic => match (&m.installer, m.source) {
+            (Some(i), InstallerSource::Upload) => format!("automatic ({})", i.file_name),
+            (Some(i), InstallerSource::Download) => {
+                format!("automatic (latest; {})", i.file_name)
+            }
+            (None, InstallerSource::Download) => "automatic (download latest)".into(),
+            (None, InstallerSource::Upload) => "automatic (no installer yet)".into(),
         },
         AgentMethod::Guided if m.steps.is_empty() => "guided (no steps yet)".into(),
         AgentMethod::Guided => format!("guided ({} steps)", m.steps.len()),

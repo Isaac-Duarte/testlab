@@ -35,7 +35,20 @@ api_type! {
         Failed,
     }
 
-    /// An installer an admin uploaded to a profile (stored under `<data_dir>/agent/`).
+    /// Where an automatic install gets its installer.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum InstallerSource {
+        /// Fetch the latest from ControlUp (`download_url`) before installing; the copy is
+        /// kept and refreshed when it's older than a day.
+        Download,
+        /// Use the file an admin uploaded.
+        #[default]
+        Upload,
+    }
+
+    /// The installer a profile holds for one OS (stored under `<data_dir>/agent/`): uploaded
+    /// by an admin, or downloaded from `source_url`.
     pub struct InstallerFile {
         pub file_name: String,
         pub size_bytes: u64,
@@ -44,17 +57,31 @@ api_type! {
         #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub uploaded_at: OffsetDateTime,
+        /// Admin login, or "testlab" when an install downloaded it.
         pub uploaded_by: String,
+        /// Where it was downloaded from (None: uploaded).
+        #[serde(default)]
+        pub source_url: Option<String>,
     }
 
     /// One OS's install method in a profile. Members get `method` and `steps` only.
     pub struct AgentOsMethod {
         pub method: AgentMethod,
-        /// automatic: the uploaded installer; None until an admin uploads one.
+        /// automatic: download the latest installer, or use the uploaded one.
+        #[serde(default)]
+        pub source: InstallerSource,
+        /// automatic + download: where the latest installer is (ControlUp's official URL by
+        /// default).
+        #[serde(default)]
+        pub download_url: String,
+        /// automatic: the installer on hand (uploaded, or the last download); None until
+        /// there is one.
         pub installer: Option<InstallerFile>,
         /// automatic: the silent-install command. Placeholders: `{installer}` (the
         /// installer's path inside the machine), `{tenant}`, `{code}`, and `{log}` (where
-        /// the installer should write its log, collected by "Collect logs").
+        /// the installer should write its log, collected by "Collect logs"). The profile's
+        /// group and proxy (and "start on first boot") are added as GROUP=, PROXY= and
+        /// ONLYSTARTONBOOT=1 unless the command already sets them.
         pub command: String,
         /// guided: the steps, in order (Markdown each).
         pub steps: Vec<String>,
@@ -78,6 +105,12 @@ api_type! {
         /// A registration code is stored. It is never returned here: admins use
         /// `POST /api/agent-profiles/{id}/reveal-code` (audited).
         pub code_set: bool,
+        /// Admins only: the ControlUp device group to join (GROUP= / -g / "Device Group").
+        pub group: Option<String>,
+        /// Admins only: proxy as host:port (PROXY= / -p).
+        pub proxy: Option<String>,
+        /// Admins only, Linux only (-x): an IP to test the proxy with; needs `proxy`.
+        pub proxy_test_ip: Option<String>,
         pub methods: AgentOsMethods,
         /// Machines that use this profile.
         pub machines: u32,
@@ -100,6 +133,12 @@ api_type! {
         pub method: AgentMethod,
         #[serde(default)]
         #[ts(optional)]
+        pub source: Option<InstallerSource>,
+        #[serde(default)]
+        #[ts(optional)]
+        pub download_url: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
         pub command: Option<String>,
         #[serde(default)]
         #[ts(optional)]
@@ -113,6 +152,15 @@ api_type! {
         pub tenant: String,
         /// The registration code (stored encrypted).
         pub code: String,
+        #[serde(default)]
+        #[ts(optional)]
+        pub group: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        pub proxy: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        pub proxy_test_ip: Option<String>,
         #[serde(default)]
         #[ts(optional)]
         pub windows: Option<AgentOsMethodInput>,
@@ -140,6 +188,16 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub code: Option<String>,
+        /// group / proxy / proxy_test_ip: an empty string clears it.
+        #[serde(default)]
+        #[ts(optional)]
+        pub group: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        pub proxy: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        pub proxy_test_ip: Option<String>,
         #[serde(default)]
         #[ts(optional)]
         pub windows: Option<AgentOsMethodInput>,
@@ -171,6 +229,11 @@ api_type! {
     /// `POST /api/machines/{id}/agent/install`.
     pub struct InstallAgentRequest {
         pub profile_id: Uuid,
+        /// Install without starting the agent (Windows ONLYSTARTONBOOT=1): it starts and
+        /// registers on the machine's next boot. For machines you'll turn into a base image.
+        #[serde(default)]
+        #[ts(optional)]
+        pub start_on_first_boot: Option<bool>,
     }
 
     /// `POST /api/machines/{id}/agent/guided-step`: tick or untick one guided step.

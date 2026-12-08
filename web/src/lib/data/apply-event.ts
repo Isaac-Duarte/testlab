@@ -1,0 +1,96 @@
+// The SSE reducer: one `/api/events` message → cache patches. Pure apart from the QueryClient
+// it is given, so it is unit-tested with a real QueryClient.
+import type { QueryClient } from '@tanstack/svelte-query';
+import type { Event } from '#lib/api/types/Event.js';
+import type { Job } from '#lib/api/types/Job.js';
+import type { Machine } from '#lib/api/types/Machine.js';
+import { keys } from './query.js';
+
+type WithId = { id: string };
+
+/** Replace the item with the same id, or add it (at the front when `prepend`). */
+export function upsertById<T extends WithId>(list: T[] | undefined, item: T, prepend = false): T[] | undefined {
+	if (!list) return list;
+	const i = list.findIndex((x) => x.id === item.id);
+	if (i === -1) return prepend ? [item, ...list] : [...list, item];
+	const next = list.slice();
+	next[i] = item;
+	return next;
+}
+
+export function removeById<T extends WithId>(list: T[] | undefined, id: string): T[] | undefined {
+	if (!list) return list;
+	const next = list.filter((x) => x.id !== id);
+	return next.length === list.length ? list : next;
+}
+
+/** Newer wins; equal timestamps take the incoming one (states only move forward). */
+export function isNewerJob(incoming: Job, existing: Job | undefined): boolean {
+	return !existing || incoming.updated_at >= existing.updated_at;
+}
+
+const SNAPSHOT_JOBS = new Set<Job['kind']>(['snapshot', 'revert', 'delete_snapshot']);
+const TERMINAL = new Set<Job['state']>(['succeeded', 'failed', 'cancelled']);
+
+export interface EventSinks {
+	/** Feed the global jobs store. */
+	job?(job: Job): void;
+	/** A machine was deleted (detail pages show "was deleted" instead of an error). */
+	machineDeleted?(id: string): void;
+	/** The server says we missed events: reload everything. */
+	resync?(): void;
+}
+
+export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): void {
+	switch (ev.type) {
+		case 'machine': {
+			const m = ev.data;
+			const before = qc.getQueryData<Machine>(keys.machine(m.id));
+			qc.setQueryData<Machine[]>(keys.machines, (list) => upsertById(list, m));
+			qc.setQueryData<Machine>(keys.machine(m.id), m);
+			// RAM in use changes with power state.
+			if (!before || before.state !== m.state) void qc.invalidateQueries({ queryKey: keys.capacity });
+			break;
+		}
+		case 'machine_deleted': {
+			const { id } = ev.data;
+			qc.setQueryData<Machine[]>(keys.machines, (list) => removeById(list, id));
+			qc.removeQueries({ queryKey: keys.snapshots(id) });
+			sinks.machineDeleted?.(id);
+			void qc.invalidateQueries({ queryKey: keys.capacity });
+			break;
+		}
+		case 'job': {
+			const job = ev.data;
+			sinks.job?.(job);
+			if (job.machine_id) {
+				const mid = job.machine_id;
+				qc.setQueryData<Job[]>(keys.machineJobs(mid), (list) => {
+					const existing = list?.find((j) => j.id === job.id);
+					return isNewerJob(job, existing) ? upsertById(list, job, true) : list;
+				});
+				if (TERMINAL.has(job.state)) {
+					if (SNAPSHOT_JOBS.has(job.kind)) void qc.invalidateQueries({ queryKey: keys.snapshots(mid) });
+					void qc.invalidateQueries({ queryKey: ['audit'] });
+				}
+			}
+			break;
+		}
+		case 'resync': {
+			void qc.invalidateQueries();
+			sinks.resync?.();
+			break;
+		}
+	}
+}
+
+/** Parse one SSE `data:` payload; null for anything that isn't a known event. */
+export function parseEvent(data: string): Event | null {
+	try {
+		const ev = JSON.parse(data);
+		if (ev && typeof ev.type === 'string' && ['job', 'machine', 'machine_deleted', 'resync'].includes(ev.type)) return ev as Event;
+	} catch {
+		// ignore keep-alives and junk
+	}
+	return null;
+}

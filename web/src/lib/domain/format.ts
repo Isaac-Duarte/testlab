@@ -1,0 +1,105 @@
+// Numbers with units, dates people read, and times left (Voice page: house rules).
+import type { Resources } from '#lib/api/types/Resources.js';
+
+/** MiB → "8 GB" / "3.5 GB" / "512 MB". The UI says GB (binary under the hood, like labd). */
+export function gb(mib: number): string {
+	if (mib < 1024) return `${Math.round(mib)} MB`;
+	const g = mib / 1024;
+	return `${Number.isInteger(g) || g >= 10 ? Math.round(g) : g.toFixed(1)} GB`;
+}
+
+/** MiB → number of GB for meters and inputs (1 decimal). */
+export function gbNum(mib: number): number {
+	return Math.round((mib / 1024) * 10) / 10;
+}
+
+/** "8 GB, 4 vCPU" (the card line). */
+export function sizeLine(r: Resources): string {
+	return `${gb(r.memory_mib)}, ${r.vcpus} vCPU`;
+}
+
+/** "8 GB RAM, 4 vCPU, 80 GB disk" (detail and review). */
+export function sizeFull(r: Resources): string {
+	return `${gb(r.memory_mib)} RAM, ${r.vcpus} vCPU, ${r.disk_gib} GB disk`;
+}
+
+export function plural(n: number, one: string, many = `${one}s`): string {
+	return `${n} ${n === 1 ? one : many}`;
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const pad = (n: number) => String(n).padStart(2, '0');
+
+function sameDay(a: Date, b: Date) {
+	return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
+/** "Today 09:42", "Yesterday 17:40", "12 Nov 2026, 14:05" (local time). */
+export function dateTime(iso: string, now = new Date()): string {
+	const d = new Date(iso);
+	if (Number.isNaN(d.getTime())) return iso;
+	const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+	if (sameDay(d, now)) return `Today ${hm}`;
+	const y = new Date(now);
+	y.setDate(now.getDate() - 1);
+	if (sameDay(d, y)) return `Yesterday ${hm}`;
+	return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}, ${hm}`;
+}
+
+/** "12 Nov 2026" (local). */
+export function dateOnly(iso: string): string {
+	const d = new Date(iso);
+	if (Number.isNaN(d.getTime())) return iso;
+	return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+}
+
+/** Audit log: local time with seconds ("Today 10:44:02", "7 Dec 17:40:22"). */
+export function auditTime(iso: string, now = new Date()): string {
+	const d = new Date(iso);
+	if (Number.isNaN(d.getTime())) return iso;
+	const t = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+	if (sameDay(d, now)) return `Today ${t}`;
+	const yr = d.getFullYear() === now.getFullYear() ? '' : ` ${d.getFullYear()}`;
+	return `${d.getDate()} ${MONTHS[d.getMonth()]}${yr} ${t}`;
+}
+
+/** The exact UTC time for hover titles: "2026-12-08 10:44:02 UTC". */
+export function utcTitle(iso: string): string {
+	const d = new Date(iso);
+	if (Number.isNaN(d.getTime())) return iso;
+	return `${d.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+}
+
+/** "just now", "5 min ago", "3 hours ago", "2 days ago". */
+export function ago(iso: string, now = Date.now()): string {
+	const s = Math.max(0, (now - new Date(iso).getTime()) / 1000);
+	if (s < 45) return 'just now';
+	const m = Math.round(s / 60);
+	if (m < 60) return `${m} min ago`;
+	const h = Math.round(m / 60);
+	if (h < 24) return plural(h, 'hour') + ' ago';
+	return plural(Math.round(h / 24), 'day') + ' ago';
+}
+
+/** Rounded time left: "less than a minute left", "about 4 min left", "about 1 h 20 min left". */
+export function timeLeft(seconds: number | null | undefined): string {
+	if (seconds == null) return '';
+	if (seconds < 60) return 'less than a minute left';
+	const m = Math.round(seconds / 60);
+	if (m < 60) return `about ${m} min left`;
+	const h = Math.floor(m / 60);
+	const rest = m % 60;
+	return `about ${h} h${rest ? ` ${rest} min` : ''} left`;
+}
+
+/** "Dana Kim" → "DK", "dana@example.com" → "DA". */
+export function initials(name: string): string {
+	const base = name.split('@')[0];
+	const parts = base.split(/[\s._-]+/).filter(Boolean);
+	if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+	return base.slice(0, 2).toUpperCase();
+}
+
+export function firstName(name: string): string {
+	return name.split('@')[0].split(/\s+/)[0];
+}

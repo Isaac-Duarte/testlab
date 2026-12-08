@@ -1,0 +1,73 @@
+// Audit rows in plain words. Actions are labd's `machine.create`, `snapshot.revert`, ...
+import type { AuditEntry } from '#lib/api/types/AuditEntry.js';
+import { gb } from './format.js';
+
+export type AuditGroup = 'machines' | 'admin';
+
+export interface AuditLine {
+	what: string;
+	/** Machine name, snapshot, person: what it was done to. */
+	on: string;
+	details: string;
+	group: AuditGroup;
+	tone: 'ok' | 'admin' | 'err' | 'neutral';
+}
+
+const str = (v: unknown) => (typeof v === 'string' ? v : v == null ? '' : String(v));
+
+function quotaText(q: unknown): string {
+	if (!q || typeof q !== 'object') return '';
+	const o = q as Record<string, number>;
+	return `${o.max_vcpus} vCPU, ${gb(o.max_memory_mib)} RAM, ${o.max_disk_gib} GB disk, ${o.max_running} running`;
+}
+
+export function describeAudit(a: AuditEntry): AuditLine {
+	const d = a.detail ?? {};
+	const name = str(d.name) || str(a.target_id).slice(0, 8);
+	const snap = str(d.snapshot);
+	switch (a.action) {
+		case 'machine.create':
+			return { what: 'Created machine', on: name, details: [str(d.os_variant), str(d.size)].filter(Boolean).join(', '), group: 'machines', tone: 'ok' };
+		case 'machine.start':
+			return { what: 'Started machine', on: name, details: '', group: 'machines', tone: 'ok' };
+		case 'machine.stop':
+			return { what: d.force ? 'Force stopped machine' : 'Stopped machine', on: name, details: '', group: 'machines', tone: 'neutral' };
+		case 'machine.reboot':
+			return { what: 'Restarted machine', on: name, details: '', group: 'machines', tone: 'neutral' };
+		case 'machine.delete':
+			return { what: 'Deleted machine', on: name, details: 'With its disk and snapshots', group: 'machines', tone: 'neutral' };
+		case 'machine.update': {
+			const parts: string[] = [];
+			if (d.name !== undefined && d.name !== name) parts.push(`renamed to ${str(d.name)}`);
+			if (d.notes !== undefined) parts.push('notes changed');
+			if (d.shared !== undefined) parts.push(d.shared ? 'shared with the team' : 'no longer shared');
+			return { what: 'Changed machine details', on: name, details: parts.join(', '), group: 'machines', tone: 'neutral' };
+		}
+		case 'machine.import':
+			return { what: 'Found an existing machine', on: name, details: 'Testlab didn’t create it, so it won’t delete it', group: 'machines', tone: 'admin' };
+		case 'snapshot.create':
+			return { what: 'Took snapshot', on: name, details: snap, group: 'machines', tone: 'ok' };
+		case 'snapshot.revert':
+			return { what: 'Went back to snapshot', on: name, details: snap, group: 'machines', tone: 'neutral' };
+		case 'snapshot.delete':
+			return { what: 'Deleted snapshot', on: name, details: snap, group: 'machines', tone: 'neutral' };
+		case 'job.cancel':
+			return { what: 'Cancelled a job', on: str(d.kind).replace(/_/g, ' '), details: '', group: 'machines', tone: 'neutral' };
+		case 'user.update': {
+			const before = d.before as Record<string, unknown> | undefined;
+			const after = d.after as Record<string, unknown> | undefined;
+			const parts: string[] = [];
+			if (before?.role !== after?.role) parts.push(`role ${str(before?.role)} to ${str(after?.role)}`);
+			if (JSON.stringify(before?.quota) !== JSON.stringify(after?.quota)) parts.push(`quota now ${quotaText(after?.quota)}`);
+			return { what: 'Changed role or quota', on: str(d.login), details: parts.join('; '), group: 'admin', tone: 'admin' };
+		}
+		default:
+			return {
+				what: a.action,
+				on: name,
+				details: Object.keys(d).length ? JSON.stringify(d) : '',
+				group: a.target_kind === 'user' ? 'admin' : 'machines',
+				tone: 'neutral'
+			};
+	}
+}

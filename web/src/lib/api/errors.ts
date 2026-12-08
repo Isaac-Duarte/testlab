@@ -1,0 +1,75 @@
+// Every error the UI shows is a message plus a hint (what to do), per the Voice page:
+// what happened, why (if we know), what to do, and a button that does it.
+import type { ApiError } from './types/ApiError.js';
+import { LabApiError, NETWORK_ERROR } from './client.js';
+
+export interface UiError {
+	/** What happened, e.g. "Couldn’t start win11-test". */
+	title: string;
+	/** Why, from the server, as a sentence. Empty when the title already says it. */
+	detail: string;
+	/** What to do about it. */
+	hint: string;
+	code: string;
+	/** HTTP status; 0 = no answer at all, -1 = not from an HTTP response (e.g. a failed job). */
+	status: number;
+	/** Trying the same thing again may work (network blips, busy, server errors). */
+	retryable: boolean;
+}
+
+const DEFAULT_HINTS: Record<string, string> = {
+	network: NETWORK_ERROR.hint!,
+	internal: 'Try again. If it keeps happening, ask an admin to check the labd logs.',
+	backend: 'Try again in a minute. If it keeps happening, ask an admin.',
+	unauthenticated: 'Open Testlab through Tailscale.',
+	forbidden: 'Ask the owner or an admin.',
+	not_found: 'It may have been deleted. Refresh the page.',
+	conflict: 'Wait a moment, then try again.',
+	capacity: 'Stop a machine you aren’t using, pick a smaller size, or ask an admin.',
+	invalid: 'Check what you entered, then try again.'
+};
+
+const RETRYABLE = new Set(['network', 'internal', 'backend', 'conflict', 'http']);
+
+/** Server prefixes that read like log lines; the UI says the rest as a sentence. */
+const PREFIXES = [/^not enough capacity:\s*/i, /^backend error:\s*/i];
+
+export function sentence(text: string): string {
+	let s = text.trim();
+	for (const p of PREFIXES) s = s.replace(p, '');
+	if (!s) return s;
+	s = s.charAt(0).toUpperCase() + s.slice(1);
+	if (!/[.!?…]$/.test(s)) s += '.';
+	return s;
+}
+
+function fromApiError(status: number, body: ApiError, context?: string): UiError {
+	const code = body.code || 'unknown';
+	const msg = sentence(body.message);
+	const hint = body.hint ? sentence(body.hint) : (DEFAULT_HINTS[code] ?? DEFAULT_HINTS.internal);
+	const retryable = RETRYABLE.has(code) || status >= 500 || status === 0;
+	if (context) return { title: context, detail: msg, hint, code, status, retryable };
+	return { title: msg.replace(/\.$/, ''), detail: '', hint, code, status, retryable };
+}
+
+/**
+ * Map anything thrown by a request to what the UI shows.
+ * `context` is the "what happened" part in the UI's own words, e.g. "Couldn’t start win11-test";
+ * the server's message becomes the "why".
+ */
+export function toUiError(err: unknown, context?: string): UiError {
+	if (err instanceof LabApiError) return fromApiError(err.status, err.body, context);
+	if (err && typeof err === 'object' && 'code' in err && 'message' in err) {
+		// An ApiError body that arrived some other way, e.g. a failed Job's `error` (no HTTP status).
+		return fromApiError(-1, err as ApiError, context);
+	}
+	const detail = err instanceof Error && err.message ? sentence(err.message) : '';
+	return {
+		title: context ?? 'Something went wrong in this page',
+		detail,
+		hint: 'Reload the page and try again.',
+		code: 'client',
+		status: 0,
+		retryable: true
+	};
+}

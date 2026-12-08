@@ -1,0 +1,120 @@
+// Machine actions: call labd, follow the job, and say how it went (toasts with message + hint,
+// and a way out: "Try again", "Force stop").
+import { api } from '#lib/api/client.js';
+import { toUiError } from '#lib/api/errors.js';
+import type { Job } from '#lib/api/types/Job.js';
+import type { Machine } from '#lib/api/types/Machine.js';
+import { stampedName } from '#lib/domain/names.js';
+import { jobs } from './jobs.svelte.js';
+import { queryClient } from './query.js';
+import { keys } from './query.js';
+import { toasts, type ToastAction } from './toasts.svelte.js';
+
+/** Run a request; on failure show "what happened" + why + hint, with "Try again" if it may help. */
+export async function attempt<T>(fn: () => Promise<T>, failed: string, retry?: () => void, extra: ToastAction[] = []): Promise<T | undefined> {
+	try {
+		return await fn();
+	} catch (err) {
+		const e = toUiError(err, failed);
+		const actions = [...extra];
+		if (retry && e.retryable) actions.push({ label: 'Try again', run: retry });
+		toasts.error(e.title, e.detail, e.hint, actions);
+		return undefined;
+	}
+}
+
+type M = Pick<Machine, 'id' | 'name'>;
+
+export async function startMachine(m: M): Promise<Job | undefined> {
+	const failed = `Couldn’t start ${m.name}`;
+	const job = await attempt(() => api.startMachine(m.id), failed, () => void startMachine(m));
+	if (job) jobs.track(job, { running: `Starting ${m.name}`, done: `${m.name} is running`, failed, retry: () => void startMachine(m) });
+	return job;
+}
+
+export async function stopMachine(m: M, force = false): Promise<Job | undefined> {
+	const failed = force ? `Couldn’t force stop ${m.name}` : `Couldn’t stop ${m.name}`;
+	const forceAction: ToastAction[] = force ? [] : [{ label: 'Force stop', run: () => void stopMachine(m, true) }];
+	const job = await attempt(() => api.stopMachine(m.id, { force }), failed, () => void stopMachine(m, force));
+	if (job)
+		jobs.track(job, {
+			running: force ? `Force stopping ${m.name}` : `Stopping ${m.name}`,
+			done: `${m.name} is stopped`,
+			doneBody: 'It keeps its disk and snapshots, and uses no RAM while stopped.',
+			failed,
+			failActions: () => forceAction
+		});
+	return job;
+}
+
+export async function rebootMachine(m: M): Promise<Job | undefined> {
+	const failed = `Couldn’t restart ${m.name}`;
+	const job = await attempt(() => api.rebootMachine(m.id), failed, () => void rebootMachine(m));
+	if (job) jobs.track(job, { running: `Restarting ${m.name}`, done: `${m.name} is restarting`, failed, retry: () => void rebootMachine(m) });
+	return job;
+}
+
+export async function deleteMachine(m: M, confirmName: string): Promise<Job | undefined> {
+	const failed = `Couldn’t delete ${m.name}`;
+	const job = await attempt(() => api.deleteMachine(m.id, { confirm_name: confirmName }), failed);
+	if (job) jobs.track(job, { running: `Deleting ${m.name}`, done: `${m.name} was deleted`, doneBody: 'Its disk and snapshots are gone too.', failed });
+	return job;
+}
+
+export async function takeSnapshot(m: M, name: string, description: string, quiet = false): Promise<Job | undefined> {
+	const failed = `Couldn’t save snapshot “${name}”`;
+	const job = await attempt(() => api.createSnapshot(m.id, { name, description }), failed, () => void takeSnapshot(m, name, description));
+	if (job)
+		jobs.track(job, {
+			running: quiet ? undefined : `Saving snapshot “${name}”`,
+			done: `Snapshot “${name}” saved`,
+			doneBody: `You can go back to it from ${m.name}’s Snapshots tab.`,
+			failed
+		});
+	return job;
+}
+
+/**
+ * Go back to a snapshot. With `keepNow`, first snapshot the current state (and only go back
+ * once that worked), so the user can return to now.
+ */
+export async function revertToSnapshot(m: M, snapshot: string, keepNow: boolean, isClean = false): Promise<void> {
+	const what = isClean ? `reset ${m.name} to clean` : `go back to “${snapshot}”`;
+	const failed = `Couldn’t ${what}`;
+	if (keepNow) {
+		const saveName = stampedName('before-going-back');
+		const saving = await takeSnapshot(m, saveName, `Saved automatically before going back to ${snapshot}`, true);
+		if (!saving) return;
+		const done = await jobs.waitFor(saving.id);
+		if (done.state !== 'succeeded') {
+			toasts.error(failed, 'Saving the current state first didn’t work, so nothing was changed.', 'Try again, or go back without saving the current state.');
+			return;
+		}
+	}
+	const job = await attempt(() => api.revertSnapshot(m.id, snapshot), failed, () => void revertToSnapshot(m, snapshot, false, isClean));
+	if (job)
+		jobs.track(job, {
+			running: isClean ? `Resetting ${m.name} to clean` : `Going back to “${snapshot}”`,
+			done: isClean ? `${m.name} is clean again` : `${m.name} is back at “${snapshot}”`,
+			doneBody: keepNow ? 'The state before is saved as a snapshot, in case you need it.' : undefined,
+			failed
+		});
+}
+
+export async function deleteSnapshot(m: M, name: string): Promise<Job | undefined> {
+	const failed = `Couldn’t delete snapshot “${name}”`;
+	const job = await attempt(() => api.deleteSnapshot(m.id, name), failed, () => void deleteSnapshot(m, name));
+	if (job) jobs.track(job, { done: `Snapshot “${name}” deleted`, failed });
+	return job;
+}
+
+export async function cancelJob(job: Job, what: string): Promise<void> {
+	await attempt(() => api.cancelJob(job.id), `Couldn’t cancel ${what}`);
+}
+
+/** Refresh the caches a page shows after a mutation that has no event (users, audit). */
+export function refresh(key: readonly unknown[]) {
+	return queryClient.invalidateQueries({ queryKey: key });
+}
+
+export { keys };

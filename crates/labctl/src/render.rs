@@ -1,0 +1,421 @@
+//! Human-friendly text for API objects: aligned tables and key/value blocks.
+
+use lab_core::{HostCapacity, Job, Machine, Snapshot, User};
+use serde::Serialize;
+use time::OffsetDateTime;
+
+/// The serde name of a unit enum (`MachineState::Running` → "running").
+pub fn label<T: Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(serde_json::Value::String(s)) => s.replace('_', " "),
+        Ok(other) => other.to_string(),
+        Err(_) => "?".into(),
+    }
+}
+
+/// Left-aligned columns separated by two spaces; no trailing whitespace.
+pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if let Some(w) = widths.get_mut(i) {
+                *w = (*w).max(cell.chars().count());
+            }
+        }
+    }
+    let line = |cells: Vec<&str>| {
+        let mut s = String::new();
+        for (i, c) in cells.iter().enumerate() {
+            if i > 0 {
+                s.push_str("  ");
+            }
+            s.push_str(c);
+            if i + 1 < cells.len() {
+                s.push_str(&" ".repeat(widths[i] - c.chars().count()));
+            }
+        }
+        s.trim_end().to_owned() + "\n"
+    };
+    let mut out = line(headers.to_vec());
+    for row in rows {
+        out.push_str(&line(row.iter().map(String::as_str).collect()));
+    }
+    out
+}
+
+/// `key: value` lines with aligned values.
+pub fn kv(pairs: &[(&str, String)]) -> String {
+    let w = pairs
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{k}:{} {v}\n", " ".repeat(w - k.chars().count())))
+        .collect()
+}
+
+pub fn short_id(id: &uuid::Uuid) -> String {
+    id.to_string()[..8].to_owned()
+}
+
+pub fn mib(m: u64) -> String {
+    if m >= 1024 && m.is_multiple_of(1024) {
+        format!("{} GiB", m / 1024)
+    } else if m >= 1024 {
+        format!("{:.1} GiB", m as f64 / 1024.0)
+    } else {
+        format!("{m} MiB")
+    }
+}
+
+pub fn when(t: &OffsetDateTime) -> String {
+    let t = t.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute()
+    )
+}
+
+fn or_dash(s: Option<&str>) -> String {
+    s.filter(|s| !s.is_empty()).unwrap_or("-").to_owned()
+}
+
+pub fn machines(ms: &[Machine]) -> String {
+    if ms.is_empty() {
+        return "No machines yet. Create one in the portal.\n".into();
+    }
+    let rows: Vec<Vec<String>> = ms
+        .iter()
+        .map(|m| {
+            vec![
+                m.name.clone(),
+                label(&m.state),
+                m.os_variant.clone(),
+                m.resources.vcpus.to_string(),
+                mib(m.resources.memory_mib),
+                format!("{} GiB", m.resources.disk_gib),
+                or_dash(m.ip_address.as_deref()),
+                short_id(&m.id),
+            ]
+        })
+        .collect();
+    table(
+        &["NAME", "STATE", "OS", "CPUS", "RAM", "DISK", "IP", "ID"],
+        &rows,
+    )
+}
+
+pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
+    let mut out = kv(&[
+        ("Name", m.name.clone()),
+        ("ID", m.id.to_string()),
+        ("State", label(&m.state)),
+        ("OS", format!("{} ({})", m.os_variant, label(&m.os))),
+        (
+            "Size",
+            format!(
+                "{} vCPUs, {} RAM, {} GiB disk",
+                m.resources.vcpus,
+                mib(m.resources.memory_mib),
+                m.resources.disk_gib
+            ),
+        ),
+        ("IP address", or_dash(m.ip_address.as_deref())),
+        (
+            "Backend",
+            format!("{} {}", label(&m.provider), m.backend_ref),
+        ),
+        (
+            "Agent",
+            if m.agent_installed {
+                "installed".into()
+            } else {
+                "not installed".into()
+            },
+        ),
+        ("Created", when(&m.created_at)),
+        (
+            "Expires",
+            m.expires_at
+                .as_ref()
+                .map(when)
+                .unwrap_or_else(|| "never".into()),
+        ),
+    ]);
+    if !m.notes.is_empty() {
+        out.push_str(&format!("Notes:\n  {}\n", m.notes.replace('\n', "\n  ")));
+    }
+    out.push('\n');
+    if snaps.is_empty() {
+        out.push_str("No snapshots.\n");
+    } else {
+        out.push_str("Snapshots:\n");
+        let rows: Vec<Vec<String>> = snaps
+            .iter()
+            .map(|s| {
+                vec![
+                    format!("{}{}", s.name, if s.is_current { " *" } else { "" }),
+                    when(&s.created_at),
+                    or_dash(Some(&s.description)),
+                ]
+            })
+            .collect();
+        out.push_str(&table(&["NAME", "CREATED", "DESCRIPTION"], &rows));
+    }
+    out
+}
+
+fn progress(j: &Job) -> String {
+    match j.progress {
+        Some(p) => format!("{:.0}%", (p * 100.0).clamp(0.0, 100.0)),
+        None => "-".into(),
+    }
+}
+
+/// What a job is doing, or why it failed.
+pub fn job_message(j: &Job) -> String {
+    match &j.error {
+        Some(e) => match &e.hint {
+            Some(h) => format!("{} ({h})", e.message),
+            None => e.message.clone(),
+        },
+        None => j.message.clone(),
+    }
+}
+
+pub fn jobs(js: &[Job]) -> String {
+    if js.is_empty() {
+        return "No jobs.\n".into();
+    }
+    let rows: Vec<Vec<String>> = js
+        .iter()
+        .map(|j| {
+            vec![
+                short_id(&j.id),
+                label(&j.kind),
+                label(&j.state),
+                progress(j),
+                when(&j.updated_at),
+                job_message(j),
+            ]
+        })
+        .collect();
+    table(
+        &["ID", "KIND", "STATE", "PROGRESS", "UPDATED", "MESSAGE"],
+        &rows,
+    )
+}
+
+pub fn user(u: &User) -> String {
+    kv(&[
+        ("Login", u.login.clone()),
+        ("Name", u.display_name.clone()),
+        ("Role", label(&u.role)),
+        (
+            "Quota",
+            format!(
+                "{} running machines, {} vCPUs, {} RAM, {} GiB disk",
+                u.quota.max_running,
+                u.quota.max_vcpus,
+                mib(u.quota.max_memory_mib),
+                u.quota.max_disk_gib
+            ),
+        ),
+        ("Member since", when(&u.created_at)),
+    ])
+}
+
+pub fn capacity(c: &HostCapacity) -> String {
+    let usable = c.memory_available_mib.saturating_sub(c.memory_reserved_mib);
+    let mut pairs = vec![
+        (
+            "Memory",
+            format!(
+                "{} available of {} ({} kept back for other services, so {} for new machines)",
+                mib(c.memory_available_mib),
+                mib(c.memory_total_mib),
+                mib(c.memory_reserved_mib),
+                mib(usable)
+            ),
+        ),
+        (
+            "Disk",
+            format!("{} GiB free of {} GiB", c.disk_free_gib, c.disk_total_gib),
+        ),
+        ("CPU threads", c.cpu_threads.to_string()),
+    ];
+    pairs.push((
+        "GPU",
+        match &c.gpu {
+            Some(g) => format!(
+                "{}: {} of {} used, {}% busy, {} encoder sessions",
+                g.name,
+                mib(g.memory_used_mib),
+                mib(g.memory_total_mib),
+                g.utilization_pct,
+                g.encoder_sessions
+            ),
+            None => "none".into(),
+        },
+    ));
+    kv(&pairs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::tests::machine as m;
+    use lab_core::{ApiError, GpuInfo, JobKind, JobState, MachineState, Quota, Role};
+    use uuid::Uuid;
+
+    #[test]
+    fn table_alignment() {
+        let t = table(
+            &["A", "LONGER", "C"],
+            &[
+                vec!["xxxx".into(), "y".into(), "".into()],
+                vec!["z".into(), "wwwwwww".into(), "end".into()],
+            ],
+        );
+        assert_eq!(t, "A     LONGER   C\nxxxx  y\nz     wwwwwww  end\n");
+    }
+
+    #[test]
+    fn machines_table() {
+        let mut web = m("web-1", "3f2a1b4c-0000-4000-8000-000000000001");
+        web.ip_address = Some("192.168.122.15".into());
+        let mut win = m("win11", "9c0d2e11-0000-4000-8000-000000000002");
+        win.state = MachineState::Stopped;
+        win.os_variant = "win11-24h2".into();
+        win.resources.memory_mib = 8192;
+        win.resources.disk_gib = 80;
+        assert_eq!(
+            machines(&[web, win]),
+            "\
+NAME   STATE    OS                    CPUS  RAM    DISK    IP              ID
+web-1  running  ubuntu-24.04-desktop  2     2 GiB  24 GiB  192.168.122.15  3f2a1b4c
+win11  stopped  win11-24h2            2     8 GiB  80 GiB  -               9c0d2e11
+"
+        );
+        assert_eq!(
+            machines(&[]),
+            "No machines yet. Create one in the portal.\n"
+        );
+    }
+
+    #[test]
+    fn machine_detail() {
+        let mut x = m("web-1", "3f2a1b4c-0000-4000-8000-000000000001");
+        x.notes = "for the demo".into();
+        let snaps = vec![Snapshot {
+            name: "clean".into(),
+            description: "".into(),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            is_current: true,
+        }];
+        let text = machine(&x, &snaps);
+        assert!(text.starts_with("Name:       web-1\nID:         3f2a1b4c-0000-4000-8000-000000000001\nState:      running\n"), "{text}");
+        assert!(text.contains("Size:       2 vCPUs, 2 GiB RAM, 24 GiB disk\n"));
+        assert!(text.contains("Backend:    libvirt tl-web-1\n"));
+        assert!(text.contains("Notes:\n  for the demo\n"));
+        assert!(text.ends_with("Snapshots:\nNAME     CREATED            DESCRIPTION\nclean *  1970-01-01 00:00Z  -\n"), "{text}");
+        assert!(machine(&x, &[]).ends_with("No snapshots.\n"));
+    }
+
+    fn job(state: JobState, error: Option<ApiError>) -> Job {
+        Job {
+            id: "1a2b3c4d-0000-4000-8000-000000000000".parse().unwrap(),
+            kind: JobKind::CreateMachine,
+            state,
+            machine_id: None,
+            user_id: Uuid::nil(),
+            message: "Copying disk".into(),
+            progress: Some(0.456),
+            eta_seconds: None,
+            error,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn jobs_table() {
+        let failed = job(
+            JobState::Failed,
+            Some(ApiError {
+                code: "capacity".into(),
+                message: "not enough RAM".into(),
+                hint: Some("Stop a machine".into()),
+            }),
+        );
+        assert_eq!(
+            jobs(&[job(JobState::Running, None), failed]),
+            "\
+ID        KIND            STATE    PROGRESS  UPDATED            MESSAGE
+1a2b3c4d  create machine  running  46%       1970-01-01 00:00Z  Copying disk
+1a2b3c4d  create machine  failed   46%       1970-01-01 00:00Z  not enough RAM (Stop a machine)
+"
+        );
+    }
+
+    #[test]
+    fn user_and_capacity() {
+        let u = User {
+            id: Uuid::nil(),
+            login: "alice@example.com".into(),
+            display_name: "Alice".into(),
+            role: Role::Admin,
+            quota: Quota {
+                max_vcpus: 16,
+                max_memory_mib: 32768,
+                max_disk_gib: 500,
+                max_running: 3,
+            },
+            created_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        assert_eq!(
+            user(&u),
+            "\
+Login:        alice@example.com
+Name:         Alice
+Role:         admin
+Quota:        3 running machines, 16 vCPUs, 32 GiB RAM, 500 GiB disk
+Member since: 1970-01-01 00:00Z
+"
+        );
+        let c = HostCapacity {
+            memory_total_mib: 65536,
+            memory_available_mib: 40960,
+            memory_reserved_mib: 16384,
+            disk_total_gib: 228,
+            disk_free_gib: 155,
+            cpu_threads: 48,
+            gpu: Some(GpuInfo {
+                name: "NVIDIA RTX A6000".into(),
+                memory_total_mib: 49140,
+                memory_used_mib: 512,
+                utilization_pct: 3,
+                encoder_sessions: 0,
+            }),
+        };
+        let text = capacity(&c);
+        assert!(text.starts_with("Memory:      40 GiB available of 64 GiB (16 GiB kept back for other services, so 24 GiB for new machines)\n"), "{text}");
+        assert!(text.contains(
+            "GPU:         NVIDIA RTX A6000: 512 MiB of 48.0 GiB used, 3% busy, 0 encoder sessions\n"
+        ));
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(label(&MachineState::Running), "running");
+        assert_eq!(label(&JobKind::InstallAgent), "install agent");
+        assert_eq!(mib(1536), "1.5 GiB");
+        assert_eq!(mib(512), "512 MiB");
+    }
+}

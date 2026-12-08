@@ -45,7 +45,7 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 	switch (ev.type) {
 		case 'machine': {
 			const m = ev.data;
-			const before = qc.getQueryData<Machine>(keys.machine(m.id));
+			const before = qc.getQueryData<Machine>(keys.machine(m.id)) ?? qc.getQueryData<Machine[]>(keys.machines)?.find((x) => x.id === m.id);
 			qc.setQueryData<Machine[]>(keys.machines, (list) => upsertById(list, m));
 			qc.setQueryData<Machine>(keys.machine(m.id), m);
 			// RAM in use changes with power state.

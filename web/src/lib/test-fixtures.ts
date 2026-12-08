@@ -1,0 +1,74 @@
+// Builders for unit tests.
+import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
+import type { Job } from '#lib/api/types/Job.js';
+import type { Machine } from '#lib/api/types/Machine.js';
+import type { User } from '#lib/api/types/User.js';
+
+export const GIB = 1024;
+
+export function machine(p: Partial<Machine> = {}): Machine {
+	return {
+		id: 'm1',
+		name: 'win11-dana',
+		owner_id: 'u1',
+		owner_login: 'dana@example.com',
+		os: 'windows',
+		os_variant: 'win11-24h2',
+		provider: 'libvirt',
+		backend_ref: 'testlab-m1',
+		state: 'running',
+		resources: { vcpus: 4, memory_mib: 8 * GIB, disk_gib: 80 },
+		agent_profile_id: null,
+		agent_installed: false,
+		ip_address: null,
+		notes: '',
+		shared: false,
+		gpu: false,
+		imported: false,
+		created_at: '2026-12-01T10:00:00Z',
+		expires_at: null,
+		...p
+	};
+}
+
+export function job(p: Partial<Job> = {}): Job {
+	return {
+		id: 'j1',
+		kind: 'start_machine',
+		state: 'running',
+		machine_id: 'm1',
+		user_id: 'u1',
+		message: 'Starting the machine',
+		progress: 0.5,
+		eta_seconds: null,
+		error: null,
+		created_at: '2026-12-08T10:00:00Z',
+		updated_at: '2026-12-08T10:00:01Z',
+		...p
+	} as Job;
+}
+
+export function user(p: Partial<User> = {}): User {
+	return {
+		id: 'u1',
+		login: 'dana@example.com',
+		display_name: 'Dana Kim',
+		role: 'member',
+		quota: { max_vcpus: 16, max_memory_mib: 32 * GIB, max_disk_gib: 400, max_running: 3 },
+		created_at: '2026-12-01T09:00:00Z',
+		...p
+	};
+}
+
+export function capacity(p: Partial<HostCapacity> = {}): HostCapacity {
+	return {
+		memory_total_mib: 64 * GIB,
+		memory_available_mib: 40 * GIB,
+		memory_reserved_mib: 16 * GIB,
+		disk_total_gib: 229,
+		disk_free_gib: 98,
+		cpu_threads: 24,
+		gpu: null,
+		...p
+	};
+}

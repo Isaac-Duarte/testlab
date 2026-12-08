@@ -21,3 +21,19 @@ Approved by the product owner ("do what you recommend").
 **Decision:** labd does not import VMs that were on the host before Testlab. `import_existing_vms` (default `false`) turns the read-only import back on. The owner's existing VMs (`win11-controlup`, `chromeos-flex`) stay outside Testlab. Team machines come from golden images (WP-09) instead.
 
 **Why:** the owner uses those VMs day to day, and there's nothing to gain from porting them. Leaving them out also means the portal can never show or touch them by mistake.
+
+## Amendment to #2: what sharing allows (2026-12-08, WP-05b)
+
+**Decision:** sharing is team-wide (the machine's `shared` switch), and it means *use*, not just *look*:
+
+| | Owner | Admin | Any member, machine shared | Any member, not shared |
+|---|---|---|---|---|
+| See it, its snapshots and its activity | yes | yes | yes | yes |
+| Open the console, start, stop, restart, take a snapshot | yes | yes | yes | no |
+| Delete it, go back to a snapshot, delete a snapshot | yes | yes | no | no |
+| Rename it, edit its notes, change its sharing | yes | yes | no | no |
+| Cancel a job on it | yes | yes | only jobs they started | only jobs they started |
+
+A shared machine still belongs to its owner: it counts against the owner's quota, whoever starts it (#1). Admins are exempt from quotas both for machines they own and when they start someone else's machine; RAM admission control still applies to everyone.
+
+**Why:** the point of sharing is "use my test machine", e.g. to reproduce a bug on it. Destructive or ownership-level changes stay with the owner so a teammate can't lose the owner's work. Per-person sharing (share with Alice only) isn't built; if it's needed later, the same rules apply per person.

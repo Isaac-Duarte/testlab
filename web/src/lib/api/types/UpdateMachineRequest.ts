@@ -5,6 +5,6 @@
  */
 export type UpdateMachineRequest = { name?: string, notes?: string, 
 /**
- * Let every teammate see this machine (read-only).
+ * Share with the whole team: every member can open and use it. Owner/admin only.
  */
 shared?: boolean, };

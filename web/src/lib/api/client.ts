@@ -12,11 +12,15 @@ import type { DeleteMachineRequest } from './types/DeleteMachineRequest.js';
 import type { Health } from './types/Health.js';
 import type { HostCapacity } from './types/HostCapacity.js';
 import type { Job } from './types/Job.js';
+import type { JobLogLine } from './types/JobLogLine.js';
+import type { JobLogQuery } from './types/JobLogQuery.js';
 import type { JobsQuery } from './types/JobsQuery.js';
 import type { ListMachinesQuery } from './types/ListMachinesQuery.js';
 import type { Machine } from './types/Machine.js';
+import type { Setting } from './types/Setting.js';
 import type { Snapshot } from './types/Snapshot.js';
 import type { StopRequest } from './types/StopRequest.js';
+import type { UpdateHostRequest } from './types/UpdateHostRequest.js';
 import type { UpdateMachineRequest } from './types/UpdateMachineRequest.js';
 import type { UpdateUserRequest } from './types/UpdateUserRequest.js';
 import type { User } from './types/User.js';
@@ -133,8 +137,13 @@ export const api = Object.assign(call, {
 	audit: (q: AuditQuery = {}) => get<AuditEntry[]>(`/audit${queryString(q)}`),
 
 	capacity: () => get<HostCapacity>('/host/capacity'),
+	updateHost: (req: UpdateHostRequest) => request<HostCapacity>('PATCH', '/host', req),
 
-	machines: (q: ListMachinesQuery) => get<Machine[]>(`/machines${queryString(q.all ? { all: true } : {})}`),
+	setting: (key: string) => get<Setting>(`/settings/${enc(key)}`),
+	putSetting: (key: string, value: string) => request<Setting>('PUT', `/settings/${enc(key)}`, { value }),
+
+	/** Every machine: everyone sees the whole team's (ADR-0002 #2). `all` is ignored by labd. */
+	machines: (q: ListMachinesQuery = { all: false }) => get<Machine[]>(`/machines${queryString(q.all ? { all: true } : {})}`),
 	machine: (id: string) => get<Machine>(`/machines/${enc(id)}`),
 	createMachine: (req: CreateMachineRequest) => request<CreateMachineResponse>('POST', '/machines', req),
 	updateMachine: (id: string, req: UpdateMachineRequest) =>
@@ -155,6 +164,7 @@ export const api = Object.assign(call, {
 
 	jobs: (q: JobsQuery = {}) => get<Job[]>(`/jobs${queryString(q)}`),
 	job: (id: string) => get<Job>(`/jobs/${enc(id)}`),
+	jobLog: (id: string, q: JobLogQuery = {}) => get<JobLogLine[]>(`/jobs/${enc(id)}/log${queryString(q)}`),
 	openConsole: (id: string, req: OpenConsoleRequest) => request<OpenConsoleResponse>('POST', `/machines/${enc(id)}/console`, req),
 	cancelJob: (id: string) => request<Job>('POST', `/jobs/${enc(id)}/cancel`)
 });

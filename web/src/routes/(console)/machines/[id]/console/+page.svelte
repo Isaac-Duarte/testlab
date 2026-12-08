@@ -14,6 +14,7 @@
 	import { opensTerminal } from '#lib/domain/catalog.js';
 	import { MAX_RECONNECTS } from '#lib/console/rules.js';
 	import { ConsoleSession } from '#lib/console/session.svelte.js';
+	import { canUse } from '#lib/domain/sharing.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
 
@@ -23,7 +24,8 @@
 	const m = $derived(machine.data);
 	const terminal = $derived(m ? opensTerminal(m) : false);
 	const what = $derived(terminal ? 'terminal' : 'desktop');
-	const canAct = $derived(!!m && !!me.data && (me.data.role === 'admin' || m.owner_id === me.data.id));
+	// Starting it from here: whoever may use it (owner, admin, or anyone when it's shared).
+	const canAct = $derived(!!m && !!me.data && canUse(me.data, m));
 
 	let host = $state<HTMLDivElement>();
 	let session = $state<ConsoleSession | null>(null);

@@ -73,7 +73,10 @@ api_type! {
         pub agent_installed: bool,
         pub ip_address: Option<String>,
         pub notes: String,
-        /// Visible (read-only) to every teammate, not just the owner and admins.
+        /// Shared with the whole team: every member can open and use it (start, stop,
+        /// restart, console, take snapshots). Deleting it, going back to a snapshot and
+        /// changing sharing stay with the owner and admins (ADR-0002 #2). Every member can
+        /// *see* every machine either way.
         pub shared: bool,
         /// Asked for GPU acceleration.
         pub gpu: bool,
@@ -83,9 +86,18 @@ api_type! {
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
+        /// When it should be deleted automatically (ADR-0002 #3). Stored, not yet acted on.
         #[ts(type = "string | null")]
         #[serde(with = "time::serde::rfc3339::option")]
         pub expires_at: Option<OffsetDateTime>,
+        /// When `state` last changed (e.g. "running since").
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub state_changed_at: OffsetDateTime,
+        /// Host disk space its own disks actually take (GiB; a linked clone only counts
+        /// what it changed). Best effort: None when the backend can't tell.
+        #[serde(default)]
+        pub disk_used_gib: Option<f64>,
     }
 
     pub struct Snapshot {
@@ -95,6 +107,12 @@ api_type! {
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
         pub is_current: bool,
+        /// Login of whoever took it through Testlab; None if it was taken outside Testlab.
+        #[serde(default)]
+        pub created_by: Option<String>,
+        /// Host disk space it takes, best effort; None when the backend can't tell.
+        #[serde(default)]
+        pub size_bytes: Option<u64>,
     }
 
     #[derive(Copy, Eq, Hash)]
@@ -121,6 +139,18 @@ api_type! {
         /// 0.0..=1.0 when known
         pub progress: Option<f32>,
         pub eta_seconds: Option<u64>,
+        /// 0-based index of the current step, for jobs that report steps (see `steps`).
+        #[serde(default)]
+        pub step_index: Option<u32>,
+        /// How many steps the job has; None for jobs without steps.
+        #[serde(default)]
+        pub step_count: Option<u32>,
+        /// Label of the current step, e.g. "Copying the image".
+        #[serde(default)]
+        pub step_label: Option<String>,
+        /// Every step's label, in order (empty for jobs without steps).
+        #[serde(default)]
+        pub steps: Vec<String>,
         pub error: Option<ApiError>,
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
@@ -140,14 +170,25 @@ api_type! {
 
     /// Host capacity for the capacity meter and admission control.
     pub struct HostCapacity {
+        /// The host's name, e.g. "labhost".
+        pub hostname: String,
         pub memory_total_mib: u64,
         pub memory_available_mib: u64,
-        /// Memory held back for non-lab services (media stack, LLMs).
+        /// Memory held back for non-lab services (media stack, LLMs). Starts as labd's
+        /// `memory_reserve_mib` config; admins change it with `PATCH /api/host`.
         pub memory_reserved_mib: u64,
         pub disk_total_gib: u64,
         pub disk_free_gib: u64,
         pub cpu_threads: u32,
         pub gpu: Option<GpuInfo>,
+    }
+
+    /// One line of a job's log (`GET /api/jobs/{id}/log`).
+    pub struct JobLogLine {
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub at: OffsetDateTime,
+        pub message: String,
     }
 
     pub struct GpuInfo {

@@ -1,0 +1,35 @@
+import { describe, expect, it } from 'vitest';
+import type { AuditEntry } from '#lib/api/types/AuditEntry.js';
+import { describeAudit } from './audit.js';
+
+const entry = (action: string, detail: Record<string, unknown>, target_id: string | null = 'm-1234567890'): AuditEntry => ({
+	id: 1,
+	at: '2026-12-08T10:00:00Z',
+	user_id: 'u1',
+	user_login: 'dana@example.com',
+	action,
+	target_kind: 'machine',
+	target_id,
+	detail
+});
+
+describe('describeAudit', () => {
+	it('names the machine of snapshot entries from their detail, no lookup needed', () => {
+		const l = describeAudit(entry('snapshot.revert', { name: 'win11-dana', snapshot: 'clean' }));
+		expect(l).toMatchObject({ what: 'Went back to snapshot', on: 'win11-dana', details: 'clean' });
+		// Older entries without a name still fall back to the lookup, then the id.
+		expect(describeAudit(entry('snapshot.delete', { snapshot: 'x' }), new Map([['m-1234567890', 'old-box']])).on).toBe('old-box');
+		expect(describeAudit(entry('snapshot.delete', { snapshot: 'x' })).on).toBe('m-123456');
+	});
+
+	it('marks the automatic clean snapshot', () => {
+		expect(describeAudit(entry('snapshot.create', { name: 'w', snapshot: 'clean', automatic: true })).details).toContain('automatically');
+	});
+
+	it('describes host and setting changes as admin entries', () => {
+		const h = describeAudit(entry('host.update', { memory_reserve_mib: { before: 16384, after: 8192 } }, null));
+		expect(h).toMatchObject({ what: 'Changed the RAM held back', group: 'admin', details: '16 GB to 8 GB' });
+		const s = describeAudit(entry('setting.update', { key: 'team_contact', before: '', after: 'x' }, 'team_contact'));
+		expect(s).toMatchObject({ what: 'Changed help text', on: 'Team contact on Help', group: 'admin' });
+	});
+});

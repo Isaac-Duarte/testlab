@@ -1,15 +1,77 @@
+//! The host: capacity for the meter and admission control, and the admin-set RAM reserve.
+
 use axum::extract::State;
-use lab_core::HostCapacity;
+use lab_core::{HostCapacity, LabError, LabResult, UpdateHostRequest};
 
 use crate::auth::CurrentUser;
+use crate::capacity::gib;
+use crate::db;
 use crate::error::{ApiJson, AppResult};
 use crate::state::AppState;
 
-/// RAM, disk (of the data dir), CPU threads and GPU (if `nvidia-smi` is present).
+/// Settings-table key of the admin override of `memory_reserve_mib` (not an API setting).
+pub const MEMORY_RESERVE_KEY: &str = "memory_reserve_mib";
+
+/// The RAM reserve in effect: the admin's override if there is one, else the config.
+pub async fn memory_reserve_mib(st: &AppState) -> LabResult<u64> {
+    Ok(db::get_setting::<u64>(&st.db, MEMORY_RESERVE_KEY)
+        .await?
+        .unwrap_or(st.config.memory_reserve_mib))
+}
+
+/// Host capacity as everything in labd should see it (with the reserve in effect).
+pub async fn capacity_now(st: &AppState) -> LabResult<HostCapacity> {
+    let mut cap = st.probe.capacity().await?;
+    cap.memory_reserved_mib = memory_reserve_mib(st).await?;
+    Ok(cap)
+}
+
+/// RAM, disk (of the data dir), CPU threads, GPU (if `nvidia-smi` is present), host name.
 #[utoipa::path(get, path = "/api/host/capacity", tag = "host", responses((status = 200, body = HostCapacity)))]
 pub async fn capacity(
     State(st): State<AppState>,
     _user: CurrentUser,
 ) -> AppResult<ApiJson<HostCapacity>> {
-    Ok(ApiJson(st.probe.capacity().await?))
+    Ok(ApiJson(capacity_now(&st).await?))
+}
+
+/// Admins: change how much RAM is always left free for non-lab services. Kept in the
+/// database (survives restarts) and wins over `memory_reserve_mib` in labd's config.
+#[utoipa::path(patch, path = "/api/host", tag = "host",
+    request_body = UpdateHostRequest,
+    responses((status = 200, body = HostCapacity), (status = 400, body = lab_core::ApiError),
+        (status = 403, body = lab_core::ApiError)))]
+pub async fn update_host(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiJson(req): ApiJson<UpdateHostRequest>,
+) -> AppResult<ApiJson<HostCapacity>> {
+    user.require_admin()?;
+    if let Some(mib) = req.memory_reserve_mib {
+        let cap = st.probe.capacity().await?;
+        if mib > cap.memory_total_mib {
+            return Err(LabError::invalid(
+                format!(
+                    "The reserve can't be more than the host's {} of RAM",
+                    gib(cap.memory_total_mib)
+                ),
+                Some("Enter the reserve in MiB, e.g. 16384 for 16 GiB."),
+            )
+            .into());
+        }
+        let before = memory_reserve_mib(&st).await?;
+        db::set_setting_by(&st.db, MEMORY_RESERVE_KEY, &mib, &user.0.login).await?;
+        db::audit(
+            &st.db,
+            Some(&user.0),
+            "host.update",
+            "host",
+            None,
+            serde_json::json!({
+                "memory_reserve_mib": { "before": before, "after": mib },
+            }),
+        )
+        .await?;
+    }
+    Ok(ApiJson(capacity_now(&st).await?))
 }

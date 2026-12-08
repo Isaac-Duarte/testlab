@@ -376,6 +376,8 @@ pub(crate) mod tests {
             notes: String::new(),
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             expires_at: None,
+            state_changed_at: time::OffsetDateTime::UNIX_EPOCH,
+            disk_used_gib: None,
         }
     }
 

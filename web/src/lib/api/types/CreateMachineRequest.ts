@@ -18,4 +18,19 @@ os_variant: string, size: SizePreset,
 /**
  * Required when `size` is `custom`; overrides the preset otherwise.
  */
-resources?: Resources, gpu: boolean, agent_profile_id?: string, };
+resources?: Resources, gpu: boolean, agent_profile_id?: string, 
+/**
+ * Take a snapshot called "clean" once the new machine is ready (default true).
+ * labd takes it as part of the create job, so it happens even if you close the tab.
+ */
+take_clean_snapshot?: boolean, 
+/**
+ * Network to attach it to. Only `"lab"` (the private lab network) for now;
+ * omit for the default.
+ */
+network?: string, 
+/**
+ * Delete automatically after this many days (1-365). Stored as the machine's
+ * `expires_at`; Testlab doesn't act on it yet.
+ */
+expires_in_days?: number, };

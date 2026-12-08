@@ -1,27 +1,8 @@
-<script lang="ts" module>
-	import type { OsChoice } from '#lib/domain/catalog.js';
-
-	/** The steps of creating a machine, shared by the wizard, the card and this page. */
-	export function createPlan(choice: Pick<OsChoice, 'kind' | 'name'> | undefined, clean: boolean): { label: string; help: string; does: string }[] {
-		const win = choice?.kind === 'win';
-		const plan = [
-			{ label: 'Copying the image', help: `Copies the ${choice?.name ?? 'system'} image from the image library.`, does: `copies the ${choice?.name ?? 'system'} image` },
-			win
-				? { label: 'Running Windows setup', help: 'Windows installs itself and restarts a few times. The screen stays dark; that’s normal.', does: 'runs Windows setup' }
-				: { label: 'Running first-boot setup', help: 'The system starts for the first time and sets itself up.', does: 'runs first-boot setup' }
-		];
-		if (clean) plan.push({ label: 'Taking the clean snapshot', help: 'Saves the fresh machine so you can always reset to it.', does: 'takes the clean snapshot' });
-		return plan;
-	}
-
-	/** Where a create job is in that plan. labd reports "Creating the machine" (10%), then "Starting the machine" (70%). */
-	export function planIndex(progress: number | null | undefined, finished = false): number {
-		if (finished) return 2;
-		return (progress ?? 0) >= 0.7 ? 1 : 0;
-	}
-</script>
-
 <script lang="ts">
+	// A machine being created: labd's steps for its create job, the job's log (from labd,
+	// so it's there after a reload or from another tab), and what to expect.
+	import { createQuery } from '@tanstack/svelte-query';
+	import { api } from '#lib/api/client.js';
 	import type { Job } from '#lib/api/types/Job.js';
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { cancelJob } from '#lib/data/actions.js';
@@ -32,17 +13,24 @@
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
-	import { cleanAfterCreate } from '#lib/data/pending-clean.js';
+	import { createPlan, planIndex } from '#lib/domain/create-plan.js';
 
 	let { m, job, canAct, cancelOpen = $bindable(false) }: { m: Machine; job: Job | undefined; canAct: boolean; cancelOpen?: boolean } = $props();
 	const session = getSession();
 
 	const choice = $derived(osChoice(m.os_variant));
-	const plan = $derived(createPlan(choice, cleanAfterCreate.has(m.id)));
-	const at = $derived(planIndex(job?.progress));
+	const plan = $derived(createPlan(choice, true, job));
+	const at = $derived(planIndex(job, plan.length));
 	const pct = $derived(job?.progress != null ? Math.round(job.progress * 100) : null);
 	const eta = $derived(job?.eta_seconds != null ? timeLeft(job.eta_seconds) : choice ? `About ${choice.minutes} min in total` : '');
-	const lines = $derived((job ? (jobs.log[job.id] ?? []) : []).slice(-6));
+	// The server's log; refetched whenever the job reports something new.
+	const log = createQuery(() => ({
+		queryKey: ['job-log', job?.id, job?.updated_at],
+		queryFn: () => api.jobLog(job!.id, { limit: 50 }),
+		enabled: !!job,
+		placeholderData: (prev) => prev
+	}));
+	const lines = $derived((log.data ?? (job ? (jobs.log[job.id] ?? []) : [])).slice(-8));
 	const openLabel = $derived(opensTerminal(m) ? 'Open terminal' : 'Open desktop');
 	const clock = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 	const specs = $derived([
@@ -50,7 +38,7 @@
 		['Size', `${gb(m.resources.memory_mib)} RAM, ${m.resources.vcpus} vCPU, disk up to ${m.resources.disk_gib} GB`],
 		['Graphics card', m.gpu ? 'Shared graphics card' : 'Not used'],
 		['Owner', session.nameOf(m.owner_id, m.owner_login)],
-		['Deletes itself', m.expires_at ? 'Yes' : 'Never. Stays until you delete it.']
+		['Deletes itself', m.expires_at ? `On ${new Date(m.expires_at).toLocaleDateString(undefined, { dateStyle: 'medium' })} (automatic deletion is coming soon; until then it stays)` : 'Never. Stays until you delete it.']
 	]);
 </script>
 
@@ -90,7 +78,7 @@
 			<div class="cmd" role="log" aria-live="polite" aria-label="Creation log" style="white-space:pre-wrap;max-height:180px;overflow:auto">
 				{#each lines as l, i (i)}<div style="display:flex;gap:14px"><span style="opacity:0.6;flex:none">{clock(l.at)}</span><span>{l.message}</span></div>{:else}<span style="opacity:0.6">Waiting for the first update…</span>{/each}
 			</div>
-			<span class="xs muted">A detailed setup log from inside the machine arrives in a later release.</span>
+			<span class="xs muted">These are the server’s steps. A log from inside the machine (setup screens, installers) arrives in a later release.</span>
 		</div>
 	</section>
 	<aside class="card pad side-col stack" style="gap:14px" aria-labelledby="wait-t">

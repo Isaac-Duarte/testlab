@@ -27,6 +27,8 @@ export function machine(p: Partial<Machine> = {}): Machine {
 		imported: false,
 		created_at: '2026-12-01T10:00:00Z',
 		expires_at: null,
+		state_changed_at: '2026-12-01T10:05:00Z',
+		disk_used_gib: null,
 		...p
 	};
 }
@@ -41,6 +43,10 @@ export function job(p: Partial<Job> = {}): Job {
 		message: 'Starting the machine',
 		progress: 0.5,
 		eta_seconds: null,
+		step_index: null,
+		step_count: null,
+		step_label: null,
+		steps: [],
 		error: null,
 		created_at: '2026-12-08T10:00:00Z',
 		updated_at: '2026-12-08T10:00:01Z',
@@ -62,6 +68,7 @@ export function user(p: Partial<User> = {}): User {
 
 export function capacity(p: Partial<HostCapacity> = {}): HostCapacity {
 	return {
+		hostname: 'labhost',
 		memory_total_mib: 64 * GIB,
 		memory_available_mib: 40 * GIB,
 		memory_reserved_mib: 16 * GIB,

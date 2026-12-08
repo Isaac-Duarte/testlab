@@ -41,6 +41,9 @@ pub struct Config {
     pub import_existing_vms: bool,
     /// How long a graceful stop may take before it fails with "Use Force stop".
     pub stop_timeout_secs: u64,
+    /// How long a new machine may take to report a network address (its sign of being
+    /// ready) before labd takes its "clean" snapshot anyway.
+    pub ready_timeout_secs: u64,
     /// guacd (browser consoles), `host:port`. Keep it on loopback: guacd runs with host
     /// networking and has no authentication of its own.
     pub guacd_addr: String,
@@ -63,6 +66,7 @@ impl Default for Config {
             libvirt_uri: "qemu:///system".into(),
             import_existing_vms: false,
             stop_timeout_secs: 180,
+            ready_timeout_secs: 900,
             guacd_addr: "127.0.0.1:4822".into(),
         }
     }
@@ -146,6 +150,9 @@ impl Config {
         }
         if let Some(v) = get("LABD_STOP_TIMEOUT_SECS") {
             self.stop_timeout_secs = parse("LABD_STOP_TIMEOUT_SECS", &v)?;
+        }
+        if let Some(v) = get("LABD_READY_TIMEOUT_SECS") {
+            self.ready_timeout_secs = parse("LABD_READY_TIMEOUT_SECS", &v)?;
         }
         if let Some(v) = get("LABD_GUACD_ADDR") {
             self.guacd_addr = v.trim().to_owned();

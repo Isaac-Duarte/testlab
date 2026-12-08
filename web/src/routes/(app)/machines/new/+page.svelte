@@ -4,18 +4,16 @@
 	import { RadioGroup } from 'bits-ui';
 	import { goto } from '$app/navigation';
 	import { api } from '#lib/api/client.js';
-	import type { Job } from '#lib/api/types/Job.js';
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { Resources } from '#lib/api/types/Resources.js';
 	import type { SizePreset } from '#lib/api/types/SizePreset.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { afterCreate, cleanAfterCreate } from '#lib/data/pending-clean.js';
 	import { capacityQuery, getSession, machinesQuery } from '#lib/data/queries.svelte.js';
 	import { OS_CHOICES, OS_GROUPS, PRESETS, CUSTOM_LIMITS, osChoice, presetResources } from '#lib/domain/catalog.js';
 	import { hostRam, pendingMib, sizeCost } from '#lib/domain/capacity.js';
 	import { gb, timeLeft } from '#lib/domain/format.js';
 	import { checkMachineName, suggestName } from '#lib/domain/names.js';
-	import { createPlan, planIndex } from '#lib/machines/CreatingView.svelte';
+	import { createPlan, planIndex, planSentence } from '#lib/domain/create-plan.js';
 	import { AGENT_LATER, agentSupport } from '#lib/stubs/agent.js';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -87,11 +85,7 @@
 		{ label: 'Review and name', sub: finalName }
 	]);
 	const canNext = $derived(step === 1 ? !os.unavailable : step === 2 ? cost.fits && !customProblem : step === 4 ? nameCheck.ok && cost.fits && !submitting : true);
-	const plan = $derived(createPlan(os, cleanSnap));
-	const said = $derived.by(() => {
-		const verbs = plan.map((p) => p.does);
-		return verbs.length > 1 ? `${verbs.slice(0, -1).join(', ')}, then ${verbs[verbs.length - 1]}` : verbs[0];
-	});
+	const said = $derived(planSentence(createPlan(os, cleanSnap)));
 
 	function go(n: number) {
 		step = n;
@@ -114,17 +108,18 @@
 				os_variant: os.id,
 				size: preset,
 				resources: preset === 'custom' ? resources : undefined,
-				gpu
+				gpu,
+				// labd takes it in the create job, so it happens even if this tab closes.
+				take_clean_snapshot: cleanSnap,
+				network: 'lab'
 			});
 			const m = res.machine;
-			if (cleanSnap) cleanAfterCreate.add(m.id);
 			jobs.track(res.job, {
 				running: `Creating ${m.name}`,
 				runningActions: [{ label: 'Watch progress', run: () => void goto(`/machines/${m.id}`) }],
 				done: `${m.name} is ready`,
-				doneBody: cleanSnap ? 'Taking its clean snapshot now.' : undefined,
-				failed: `Couldn’t create ${m.name}`,
-				onDone: (j: Job) => void afterCreate(j, m)
+				doneBody: cleanSnap ? 'Its clean snapshot is saved: reset to clean any time.' : undefined,
+				failed: `Couldn’t create ${m.name}`
 			});
 			created = { machine: m, jobId: res.job.id };
 			step = 5;
@@ -143,11 +138,10 @@
 	}
 
 	const job = $derived(created ? jobs.byId[created.jobId] : undefined);
+	const plan = $derived(createPlan(os, cleanSnap, job));
 	const createPct = $derived(job?.state === 'succeeded' ? 100 : job?.progress != null ? Math.round(job.progress * 100) : 0);
-	const createAt = $derived(planIndex(job?.progress, job?.state === 'succeeded'));
-	// With a clean snapshot, "ready" waits for that snapshot job too (afterCreate starts it).
-	const cleanJob = $derived(created && plan.length > 2 ? Object.values(jobs.byId).find((j) => j.machine_id === created!.machine.id && j.kind === 'snapshot') : undefined);
-	const ready = $derived(job?.state === 'succeeded' && (plan.length <= 2 || (cleanJob != null && cleanJob.state !== 'queued' && cleanJob.state !== 'running')));
+	const createAt = $derived(planIndex(job, plan.length));
+	const ready = $derived(job?.state === 'succeeded');
 	const ram = $derived(cap.data ? hostRam(cap.data, pending) : null);
 </script>
 
@@ -243,13 +237,13 @@
 									</label>
 								</div>
 								<div class="field">
-									<label class="label" for="net">Network <span class="chip" style="margin-left:4px">Coming soon</span></label>
-									<select id="net" class="input" disabled>
-										<option>Lab network</option>
-										<option>Isolated</option>
-										{#if session.isAdmin}<option>Office LAN</option>{:else}<option disabled>Office LAN (admins only)</option>{/if}
+									<label class="label" for="net">Network</label>
+									<select id="net" class="input">
+										<option value="lab" selected>Lab network</option>
+										<option disabled>Isolated (coming soon)</option>
+										<option disabled>{session.isAdmin ? 'Office LAN (coming soon)' : 'Office LAN (admins only, coming soon)'}</option>
 									</select>
-									<span class="help">Every machine is on the Lab network for now: it reaches the internet, and others reach it only through Testlab.</span>
+									<span class="help">The Lab network reaches the internet, and others reach the machine only through Testlab. Other networks arrive in a later release.</span>
 								</div>
 								<div class="field">
 									<label class="label" for="exp">Delete automatically <span class="chip" style="margin-left:4px">Coming soon</span></label>
@@ -433,7 +427,7 @@
 				{:else}
 					<span class="badge {ready ? 's-run' : 's-busy'}" style="align-self:flex-start">
 						{#if ready}<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4" fill="currentColor" /></svg>Ready
-						{:else}<svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="15 8" /></svg>{job?.state === 'succeeded' ? 'Taking the clean snapshot' : `Creating ${createPct}%`}{/if}
+						{:else}<svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="15 8" /></svg>Creating {createPct}%{/if}
 					</span>
 					<h2 style="font-size:28px;line-height:34px">{ready ? `${m.name} is ready` : `Creating ${m.name}`}</h2>
 					<ol class="plain stack" style="gap:12px">

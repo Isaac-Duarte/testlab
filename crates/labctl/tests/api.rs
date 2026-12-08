@@ -58,7 +58,7 @@ async fn labctl(url: &str, args: &[&str]) -> Out {
 /// Create a running Linux machine through the API and wait for its job.
 async fn create(url: &str, name: &str) -> Value {
     let c = Client::new(url).unwrap();
-    let body = json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-desktop", "size": "small" });
+    let body = json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-desktop", "size": "small", "take_clean_snapshot": false });
     let v = c
         .request(reqwest::Method::POST, "/api/machines", Some(body))
         .await

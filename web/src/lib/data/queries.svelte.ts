@@ -19,11 +19,11 @@ export function capacityQuery() {
 	return createQuery(() => ({ queryKey: keys.capacity, queryFn: api.capacity, refetchInterval: 15_000 }));
 }
 
-/** Every machine this user can see: admins get all of them (`?all=true`). */
-export function machinesQuery(session: Session) {
+/** Every machine: everyone sees the whole team's (ADR-0002 #2). */
+export function machinesQuery(_session?: Session) {
 	return createQuery(() => ({
 		queryKey: keys.machines,
-		queryFn: () => api.machines({ all: session.isAdmin })
+		queryFn: () => api.machines()
 	}));
 }
 
@@ -34,8 +34,10 @@ export interface Session {
 	nameOf(userId: string | null | undefined, fallback?: string): string;
 	/** The user's own machines out of a list. */
 	mine(list: Machine[] | undefined): Machine[];
-	/** Can this user change this machine (owner or admin)? */
-	canAct(m: Machine): boolean;
+	/** May this user open and use it: console, start, stop, restart, snapshot (owner, admin, or shared)? */
+	canUse(m: Machine): boolean;
+	/** May this user delete it, go back to/delete snapshots, rename it, share it (owner or admin)? */
+	canManage(m: Machine): boolean;
 }
 
 const KEY = Symbol('session');

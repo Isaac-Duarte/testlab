@@ -59,7 +59,7 @@ pub fn api_error(e: &LabError) -> ApiError {
             hint: Some("It may have been deleted. Refresh the page.".into()),
             ..ApiError::from(e)
         },
-        LabError::Unsupported { .. } => ApiError {
+        LabError::Unsupported { hint: None, .. } => ApiError {
             hint: Some("This machine's backend can't do that yet.".into()),
             ..ApiError::from(e)
         },

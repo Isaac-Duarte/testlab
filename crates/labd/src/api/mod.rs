@@ -16,6 +16,7 @@ pub mod events;
 pub mod host;
 pub mod jobs;
 pub mod machines;
+pub mod settings;
 pub mod snapshots;
 pub mod users;
 
@@ -33,6 +34,9 @@ pub mod users;
         users::update_user,
         users::list_audit,
         host::capacity,
+        host::update_host,
+        settings::get_setting,
+        settings::put_setting,
         machines::list_machines,
         machines::get_machine,
         machines::create_machine,
@@ -49,6 +53,7 @@ pub mod users;
         snapshots::delete_snapshot,
         jobs::list_jobs,
         jobs::get_job,
+        jobs::job_log,
         jobs::cancel_job,
         events::events,
     ),
@@ -82,6 +87,10 @@ pub mod users;
         lab_core::ConsoleProtocol,
         lab_core::OpenConsoleRequest,
         lab_core::OpenConsoleResponse,
+        lab_core::UpdateHostRequest,
+        lab_core::Setting,
+        lab_core::PutSettingRequest,
+        lab_core::JobLogLine,
     )),
     tags(
         (name = "me", description = "The signed-in user"),
@@ -89,7 +98,8 @@ pub mod users;
         (name = "snapshots", description = "Machine snapshots"),
         (name = "jobs", description = "Long-running operations"),
         (name = "admin", description = "Users and audit log (admins)"),
-        (name = "host", description = "Host capacity"),
+        (name = "host", description = "Host capacity and the RAM reserve"),
+        (name = "settings", description = "Org settings such as admin-written help text"),
         (name = "events", description = "Live updates (Server-Sent Events)"),
     )
 )]
@@ -101,7 +111,12 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/users", get(users::list_users))
         .route("/users/{id}", axum::routing::patch(users::update_user))
         .route("/audit", get(users::list_audit))
+        .route("/host", axum::routing::patch(host::update_host))
         .route("/host/capacity", get(host::capacity))
+        .route(
+            "/settings/{key}",
+            get(settings::get_setting).put(settings::put_setting),
+        )
         .route(
             "/machines",
             get(machines::list_machines).post(machines::create_machine),
@@ -131,6 +146,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route("/jobs", get(jobs::list_jobs))
         .route("/jobs/{id}", get(jobs::get_job))
+        .route("/jobs/{id}/log", get(jobs::job_log))
         .route("/jobs/{id}/cancel", post(jobs::cancel_job))
         .route("/events", get(events::events))
         .route_layer(from_fn_with_state(state, crate::auth::require_user));

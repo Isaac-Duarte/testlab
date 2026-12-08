@@ -22,4 +22,4 @@ Status: ☐ todo · ◐ in progress · ☑ done (verified by PM on host)
 | WP-13 | 4 | Selkies GPU desktop provider + virgl templates | | ☐ | glxinfo shows A6000 |
 | WP-14 | 5 | macOS: lab-mac-agent + Tart provider | | ☐ | |
 | WP-15 | 6 | Network profiles/shaping, scenarios, metrics, idle auto-stop | | ☐ | |
-| WP-16 | all | Astro Starlight docs + in-app guided tour | | ☐ | Newcomer can finish quick-start unaided |
+| WP-16 | all | Astro Starlight docs + in-app guided tour. Routes: Starlight is served under `/docs/` (labd serves it before the SPA fallback); `/help` stays the SPA's in-app Help page, which links into `/docs/` | | ☐ | Newcomer can finish quick-start unaided |

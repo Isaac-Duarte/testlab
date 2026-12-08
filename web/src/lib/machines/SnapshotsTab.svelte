@@ -4,7 +4,8 @@
 	import type { Snapshot } from '#lib/api/types/Snapshot.js';
 	import { deleteSnapshot, takeSnapshot } from '#lib/data/actions.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { dateTime, utcTitle } from '#lib/domain/format.js';
+	import { dateTime, gb, utcTitle } from '#lib/domain/format.js';
+	import { getSession } from '#lib/data/queries.svelte.js';
 	import { checkSnapshotName, firstFree } from '#lib/domain/names.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
@@ -15,10 +16,18 @@
 
 	let {
 		m,
-		canAct,
+		canUse,
+		canManage,
 		query,
 		formOpen = $bindable(false)
-	}: { m: Machine; canAct: boolean; query: CreateQueryResult<Snapshot[]>; formOpen?: boolean } = $props();
+	}: { m: Machine; canUse: boolean; canManage: boolean; query: CreateQueryResult<Snapshot[]>; formOpen?: boolean } = $props();
+	const session = getSession();
+	/** "by Dana Kim, 1.2 GB" from the snapshot's metadata (each part only when known). */
+	function meta(s: Snapshot): string {
+		const by = s.created_by ? `by ${s.created_by === session.me.login ? 'you' : s.created_by}` : '';
+		const size = s.size_bytes != null ? gb(Math.max(1, Math.round(s.size_bytes / 1048576))) : '';
+		return [by, size].filter(Boolean).join(', ');
+	}
 
 	const list = $derived([...(query.data ?? [])].sort((a, b) => b.created_at.localeCompare(a.created_at)));
 	const names = $derived(list.map((s) => s.name));
@@ -64,7 +73,7 @@
 				<h2 id="snaps-t" class="sec-title">Snapshots</h2>
 				<p class="sm muted" style="margin-top:2px">Newest first. Take one before a risky change, then go back to it in one click.</p>
 			</div>
-			{#if canAct && !formOpen}
+			{#if canUse && !formOpen}
 				{#if blocked}
 					<Tip text="You can take snapshots once the machine has finished being set up.">
 						<button type="button" class="btn btn-sec" disabled><Icon name="snapshot" />Take snapshot</button>
@@ -129,9 +138,9 @@
 									{#if justSaved(s) && !clean}<span class="chip accent">Just saved</span>{/if}
 								</div>
 								{#if s.description}<span class="sm">{s.description}</span>{/if}
-								<span class="xs muted" title={utcTitle(s.created_at)}>{dateTime(s.created_at)}</span>
+								<span class="xs muted"><span title={utcTitle(s.created_at)}>{dateTime(s.created_at)}</span>{#if meta(s)}<span>, {meta(s)}</span>{/if}</span>
 							</div>
-							{#if canAct}
+							{#if canManage}
 								<div class="row" style="gap:6px">
 									<button type="button" class="btn btn-sec btn-sm" disabled={working || blocked} onclick={() => ((revertTo = s), (revertOpen = true))}>{clean ? 'Reset to clean' : 'Go back to this'}</button>
 									<Tip text={delLabel}>
@@ -146,10 +155,12 @@
 			{#if list.length === 0}
 				<p class="sm muted">No snapshots yet. Take one before a risky change, then go back to it in one click.</p>
 			{/if}
-			{#if working && canAct}<p class="xs muted">Something is running on this machine. Going back and deleting are available again when it finishes.</p>{/if}
+			{#if working && canManage}<p class="xs muted">Something is running on this machine. Going back and deleting are available again when it finishes.</p>{/if}
 		{/if}
-		{#if !canAct}
-			<p class="sm muted">Only the owner and admins can take, use or delete this machine’s snapshots.</p>
+		{#if !canUse}
+			<p class="sm muted">Only the owner and admins can take, go back to or delete this machine’s snapshots, because it isn’t shared with the team.</p>
+		{:else if !canManage}
+			<p class="sm muted">You can take snapshots of this shared machine. Going back to one or deleting one stays with the owner and admins.</p>
 		{/if}
 	</section>
 
@@ -161,7 +172,7 @@
 			<li style="display:flex;gap:10px"><span style="color:var(--status-running);flex:none;margin-top:2px"><Icon name="check" size={14} stroke={2.6} /></span><span>Your other snapshots stay. Going back never deletes one.</span></li>
 		</ul>
 		<div class="note"><span>{CLEAN_MEANS} <b style="font-weight:600">Reset to clean</b> goes back to it.</span></div>
-		{#if agentSnap && canAct}
+		{#if agentSnap && canManage}
 			<div class="note info" style="flex-direction:column;gap:8px">
 				<span>Want a fresh machine that still has the agent? Go back to <b class="mono" style="font-weight:600">agent-installed</b>.</span>
 				<button type="button" class="btn btn-sec btn-sm" style="align-self:flex-start" disabled={working} onclick={() => ((revertTo = agentSnap ?? null), (revertOpen = true))}>Go back to agent-installed</button>

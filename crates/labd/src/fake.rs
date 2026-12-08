@@ -29,6 +29,10 @@ pub struct FakeProvider {
     pub create_delay: Mutex<Duration>,
     /// If set, the next mutating call fails with this backend error.
     pub fail_next: Mutex<Option<String>>,
+    /// If set, the next call of this method (e.g. "snapshot") fails with this message.
+    pub fail_method: Mutex<Option<(String, String)>>,
+    /// Guests never report a network address (e.g. still installing).
+    pub no_ip: std::sync::atomic::AtomicBool,
     /// Guests ignore graceful shutdown: `stop(force = false)` never returns.
     pub ignore_shutdown: std::sync::atomic::AtomicBool,
     /// What `consoles()` returns for every VM (default: one VNC display on 127.0.0.1:5900).
@@ -40,6 +44,9 @@ impl Default for FakeProvider {
         Self::new()
     }
 }
+
+/// What every fake snapshot takes on disk.
+pub const FAKE_SNAPSHOT_BYTES: u64 = 512 << 20;
 
 /// Methods that change a backend. The reconciler must never call these.
 pub const MUTATING_METHODS: &[&str] = &[
@@ -68,6 +75,8 @@ impl FakeProvider {
             calls: Mutex::new(Vec::new()),
             create_delay: Mutex::new(Duration::ZERO),
             fail_next: Mutex::new(None),
+            fail_method: Mutex::new(None),
+            no_ip: Default::default(),
             ignore_shutdown: Default::default(),
             consoles: Mutex::new(None),
         }
@@ -118,6 +127,11 @@ impl FakeProvider {
         if let Some(msg) = self.fail_next.lock().unwrap().take() {
             return Err(LabError::backend(msg, Some("This is the fake provider.")));
         }
+        let mut fm = self.fail_method.lock().unwrap();
+        if fm.as_ref().is_some_and(|(m, _)| m == method) {
+            let (_, msg) = fm.take().unwrap_or_default();
+            return Err(LabError::backend(msg, Some("This is the fake provider.")));
+        }
         Ok(())
     }
 
@@ -131,6 +145,11 @@ impl FakeProvider {
             .get_mut(backend_ref)
             .ok_or_else(|| LabError::not_found(format!("VM {backend_ref}")))?;
         f(vm)
+    }
+
+    /// A tenth of the disk, plus what the snapshots take.
+    fn fake_disk_used(vm: &FakeVm) -> u64 {
+        vm.resources.disk_gib * (1 << 30) / 10 + vm.snapshots.len() as u64 * FAKE_SNAPSHOT_BYTES
     }
 
     fn fake_ip(backend_ref: &str) -> String {
@@ -158,6 +177,7 @@ impl Provider for FakeProvider {
                 resources: vm.resources.clone(),
                 os_hint: vm.os,
                 managed: vm.managed,
+                disk_used_bytes: Some(Self::fake_disk_used(vm)),
             })
             .collect();
         out.sort_by(|a, b| a.backend_ref.cmp(&b.backend_ref));
@@ -260,6 +280,8 @@ impl Provider for FakeProvider {
                 description: description.to_owned(),
                 created_at: time::OffsetDateTime::now_utc(),
                 is_current: true,
+                created_by: None,
+                size_bytes: Some(FAKE_SNAPSHOT_BYTES),
             });
             Ok(())
         })
@@ -311,7 +333,8 @@ impl Provider for FakeProvider {
     async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
         self.record("ip_address", backend_ref);
         self.with_vm(backend_ref, |vm| {
-            Ok((vm.state == MachineState::Running).then(|| Self::fake_ip(backend_ref)))
+            let no_ip = self.no_ip.load(std::sync::atomic::Ordering::SeqCst);
+            Ok((vm.state == MachineState::Running && !no_ip).then(|| Self::fake_ip(backend_ref)))
         })
     }
 

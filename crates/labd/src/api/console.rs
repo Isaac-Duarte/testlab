@@ -22,7 +22,7 @@ use std::time::Duration;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
-use crate::api::machines::{audit, provider_for};
+use crate::api::machines::{audit, can_use, provider_for};
 use crate::auth::CurrentUser;
 use crate::console::{RedeemError, Ticket};
 use crate::db;
@@ -33,10 +33,10 @@ pub const WS_PATH: &str = "/api/console/ws";
 /// Connecting to guacd plus the whole handshake.
 const GUACD_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Who may open a machine's console: its owner, people it's shared with, admins.
-/// (Sharing is the machine-wide `shared` flag until per-user sharing exists.)
+/// Who may open a machine's console: whoever may use it (owner, everyone when it's shared
+/// with the team, admins). Same rule as start/stop, see [`can_use`].
 pub fn can_open_console(user: &CurrentUser, m: &Machine) -> bool {
-    user.is_admin() || m.owner_id == user.0.id || m.shared
+    can_use(user, m)
 }
 
 /// The error type of the console endpoint: an [`AppError`], or an "unsupported" with a
@@ -206,11 +206,11 @@ pub async fn open_console(
     if !can_open_console(&user, &m) {
         return Err(LabError::forbidden(
             format!(
-                "Only {} (the owner), people they share it with, or an admin can open this machine's console",
+                "Only {} (the owner) or an admin can open this machine's console, because it isn't shared with the team",
                 m.owner_login
             ),
             Some(&format!(
-                "Ask {} to share it with you, or ask an admin.",
+                "Ask {} to share it with the team, or create your own machine.",
                 m.owner_login
             )),
         )
@@ -466,6 +466,8 @@ mod tests {
             imported: false,
             created_at: db::now(),
             expires_at: None,
+            state_changed_at: db::now(),
+            disk_used_gib: None,
         }
     }
 

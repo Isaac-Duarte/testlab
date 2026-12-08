@@ -14,4 +14,20 @@ message: string,
 /**
  * 0.0..=1.0 when known
  */
-progress: number | null, eta_seconds: number | null, error: ApiError | null, created_at: string, updated_at: string, };
+progress: number | null, eta_seconds: number | null, 
+/**
+ * 0-based index of the current step, for jobs that report steps (see `steps`).
+ */
+step_index: number | null, 
+/**
+ * How many steps the job has; None for jobs without steps.
+ */
+step_count: number | null, 
+/**
+ * Label of the current step, e.g. "Copying the image".
+ */
+step_label: string | null, 
+/**
+ * Every step's label, in order (empty for jobs without steps).
+ */
+steps: Array<string>, error: ApiError | null, created_at: string, updated_at: string, };

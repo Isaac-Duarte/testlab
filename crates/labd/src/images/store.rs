@@ -322,3 +322,23 @@ pub async fn get_guest(
     })
     .transpose()
 }
+
+/// A machine's guest row exactly as stored (the password still sealed with labd's key),
+/// for archive manifests: they carry the login the way the database does.
+pub async fn get_guest_raw(db: &Db, machine_id: Uuid) -> LabResult<Option<serde_json::Value>> {
+    let row: Option<GuestRow> = sqlx::query_as("SELECT * FROM machine_guest WHERE machine_id = ?1")
+        .bind(machine_id.to_string())
+        .fetch_optional(db)
+        .await
+        .map_err(internal)?;
+    Ok(row.map(|r| {
+        serde_json::json!({
+            "image_id": r.image_id,
+            "hostname": r.hostname,
+            "username": r.username,
+            "password": r.password,
+            "password_sealed": r.password_sealed,
+            "seed_path": r.seed_path,
+        })
+    }))
+}

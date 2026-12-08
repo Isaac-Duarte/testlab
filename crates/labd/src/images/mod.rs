@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use lab_core::{
     CatalogMedia, CatalogOs, CatalogPreset, CatalogResponse, Image, ImageKind, ImageSetup,
-    ImageState, Job, JobKind, LabError, LabResult, OsFamily, Resources, SizePreset,
+    ImageState, Job, JobKind, LabError, LabResult, OsFamily, Resources, SizePreset, StorageKind,
 };
 use uuid::Uuid;
 
@@ -346,10 +346,26 @@ impl ImageLibrary {
                 Some("Delete the old copy first if you want a fresh one."),
             ));
         }
+        // ISOs go to the library (which may be a drive that's unplugged); images machines
+        // are cloned from stay on the fast data disk.
+        let loc = if golden {
+            StorageKind::Data
+        } else {
+            StorageKind::Library
+        };
+        let dir = if golden {
+            st.storage.require(StorageKind::Data)?;
+            self.images_dir().join("golden")
+        } else {
+            st.storage.require(StorageKind::Library)?
+        };
+        // Free space before anything starts: what the server says the file is.
+        let client = download::client()?;
+        if let Some(size) = download::content_length(&client, &url).await {
+            st.storage
+                .require_space(loc, size, &format!("Downloading {}", entry.name()))?;
+        }
         let guard = self.claim(st, catalog_id, Activity::Downloading)?;
-        let dir = self
-            .images_dir()
-            .join(if golden { "golden" } else { "iso" });
         let dest = dir.join(&file);
         let id = Uuid::new_v4();
         let rec = ImageRecord {
@@ -397,6 +413,8 @@ impl ImageLibrary {
                         )
                         .await?;
                         ctx.step(1, Some(0.0)).await?;
+                        let storage = st2.storage.clone();
+                        let what = format!("Downloading {name}");
                         let (size, sha) = download::download(
                             &ctx,
                             &client,
@@ -404,6 +422,7 @@ impl ImageLibrary {
                             &dest,
                             &name,
                             expected.as_deref(),
+                            &move |n| storage.require_space(loc, n, &what),
                         )
                         .await?;
                         if golden {
@@ -651,6 +670,24 @@ impl ImageLibrary {
         let virtio = virtio.ok_or_else(|| {
             LabError::invalid(format!("{} must list virtio-win under `needs`", o.id), None)
         })?;
+        // The installer discs may be on a library drive that's unplugged.
+        st.storage
+            .require_readable(Path::new(&iso.image.path))?;
+        st.storage
+            .require_readable(Path::new(&virtio.image.path))?;
+        // Room for the build VM's disk and the golden copy of it, before anything starts:
+        // a previous build's real size if there is one, else the estimate.
+        let expected = self
+            .ready(&st.db, catalog_id, ImageKind::Golden)
+            .await?
+            .and_then(|g| g.image.size_bytes)
+            .unwrap_or_else(|| crate::storage::golden_estimate(o.os))
+            .max(crate::storage::golden_estimate(o.os) / 2);
+        st.storage.require_space(
+            StorageKind::Data,
+            crate::storage::golden_build_need(expected),
+            &format!("Building the {} base image", o.name),
+        )?;
         crate::api::machines::admit(st, golden::BUILD_RESOURCES.memory_mib, None).await?;
         let guard = self.claim(st, catalog_id, Activity::Building)?;
         let id = Uuid::new_v4();
@@ -750,8 +787,13 @@ impl ImageLibrary {
         }
         if img.managed && !img.path.is_empty() {
             let p = Path::new(&img.path);
-            // Only ever delete inside our own images folder.
-            if p.starts_with(self.images_dir()) {
+            // A file on a drive that's unplugged can't be deleted now; refuse rather than
+            // forget it (it would stay on the drive forever).
+            st.storage.require_readable(p)?;
+            // Only ever delete inside our own images folder or the library.
+            if p.starts_with(self.images_dir())
+                || p.starts_with(st.storage.path(StorageKind::Library))
+            {
                 for f in [p.to_path_buf(), PathBuf::from(format!("{}.part", img.path))] {
                     match tokio::fs::remove_file(&f).await {
                         Ok(()) => tracing::info!(file = %f.display(), "deleted image file"),

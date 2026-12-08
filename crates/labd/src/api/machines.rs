@@ -505,7 +505,12 @@ pub async fn create_machine(
         Some(pid) => Some(super::agent::check_create_choice(&st, &req.os, pid).await?),
         None => None,
     };
-    // 5. RAM admission
+    // 5. room on the data disk for the new linked clone, and RAM admission
+    st.storage.require_space(
+        lab_core::StorageKind::Data,
+        crate::storage::CLONE_NEED_BYTES,
+        &format!("A new machine ({name})"),
+    )?;
     admit(&st, resources.memory_mib, None).await?;
 
     let id = Uuid::new_v4();

@@ -1,6 +1,8 @@
 // Typed client for labd's JSON API. Every shape comes from the generated types in ./types
 // (ts-rs, from lab-core): don't hand-write API types here.
 import type { ApiError } from './types/ApiError.js';
+import type { OpenConsoleRequest } from './types/OpenConsoleRequest.js';
+import type { OpenConsoleResponse } from './types/OpenConsoleResponse.js';
 import type { AuditEntry } from './types/AuditEntry.js';
 import type { AuditQuery } from './types/AuditQuery.js';
 import type { CreateMachineRequest } from './types/CreateMachineRequest.js';
@@ -153,5 +155,6 @@ export const api = Object.assign(call, {
 
 	jobs: (q: JobsQuery = {}) => get<Job[]>(`/jobs${queryString(q)}`),
 	job: (id: string) => get<Job>(`/jobs/${enc(id)}`),
+	openConsole: (id: string, req: OpenConsoleRequest) => request<OpenConsoleResponse>('POST', `/machines/${enc(id)}/console`, req),
 	cancelJob: (id: string) => request<Job>('POST', `/jobs/${enc(id)}/cancel`)
 });

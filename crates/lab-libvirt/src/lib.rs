@@ -23,7 +23,8 @@
 //!   * macOS: [`LabError::Unsupported`] (macOS runs on the Tart node).
 //!
 //!   Testlab domains carry a `<testlab:machine xmlns:testlab="https://testlab.local/schema/1">`
-//!   metadata element (OS, variant, base image, creation time) plus `<title>`/`<description>`.
+//!   metadata element (OS, variant, base image, creation time, and the defining labd's
+//!   instance id) plus `<title>`/`<description>`.
 //! * **Disks** live in a per-machine directory `<machines_dir>/<domain name>/`:
 //!   `disk0.qcow2` (a qcow2 *linked clone* via `qemu-img create -b <base> -F <fmt>`, or a
 //!   blank sparse qcow2), `VARS.qcow2` (the UEFI NVRAM, see below), and `snapshots/` for
@@ -65,12 +66,21 @@
 //!
 //! ## Safety
 //!
-//! [`Provider::list`] returns **all** domains (so pre-existing VMs can be imported), and
-//! lifecycle / snapshot / guest-agent calls work on any domain. Destruction is guarded
-//! ([`guard`]): `delete` refuses domains whose name lacks
-//! [`LibvirtConfig::name_prefix`], and only deletes regular files that resolve inside the
-//! machine's own directory (never symlinks, never the recorded base image, never anything
-//! else on the host).
+//! Several labds can share one libvirt host (production + dev instances). Each has an
+//! instance id ([`LibvirtConfig::instance_id`]) that is stamped into every domain it
+//! defines, and every domain is classified ([`guard::classify`]) as *ours*, *foreign*
+//! (another labd's), *legacy* (made by Testlab before instance ids) or *pre-existing*.
+//!
+//! [`Provider::list`] returns every domain **except foreign ones** (so pre-existing VMs can
+//! be imported and legacy ones claimed, see [`Provider::claim`]). Every per-domain call
+//! checks the class first ([`guard::ensure_access`]): foreign domains are refused
+//! outright; unclaimed legacy domains can only be read; lifecycle / snapshot /
+//! guest-agent / console calls work on our own and pre-existing domains. Destruction is
+//! guarded twice: `delete` refuses domains whose name lacks
+//! [`LibvirtConfig::name_prefix`] (before any libvirt call) and domains that don't carry
+//! our instance id, and only deletes regular files that resolve inside the machine's own
+//! directory (never symlinks, never the recorded base image, never anything else on the
+//! host).
 //!
 //! ## Guest agent
 //!
@@ -96,7 +106,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lab_core::{
     ConsoleEndpoint, CreateSpec, DiscoveredMachine, ExecOutput, LabError, LabResult, MachineState,
-    OsFamily, Provider, ProviderKind, Resources, Snapshot,
+    OsFamily, Ownership, Provider, ProviderKind, Resources, Snapshot,
 };
 use serde_json::Value;
 use virt::connect::Connect;
@@ -112,6 +122,7 @@ pub use error::CONNECT_HINT;
 pub use firmware::{Firmware, FirmwareSet};
 
 use crate::error::from_virt;
+use crate::guard::{Access, DomainClass};
 use crate::inspect::DomainFacts;
 
 /// Configuration for [`LibvirtProvider`].
@@ -131,10 +142,14 @@ pub struct LibvirtConfig {
     pub shutdown_timeout: Duration,
     /// Per-command guest-agent timeout.
     pub agent_timeout: Duration,
+    /// This labd's instance id (stored in its database). Stamped into every domain it
+    /// defines; domains with another id are never listed or touched. Must not be empty.
+    pub instance_id: String,
 }
 
 impl LibvirtConfig {
     /// Defaults: network "default", prefix "tl-", render node `/dev/dri/renderD128` if present.
+    /// `instance_id` is left empty and must be set before [`LibvirtProvider::connect`].
     pub fn new(machines_dir: impl Into<PathBuf>) -> Self {
         let rn = "/dev/dri/renderD128";
         LibvirtConfig {
@@ -145,6 +160,7 @@ impl LibvirtConfig {
             exec_timeout: Duration::from_secs(600),
             shutdown_timeout: Duration::from_secs(180),
             agent_timeout: Duration::from_secs(30),
+            instance_id: String::new(),
         }
     }
 }
@@ -205,6 +221,51 @@ fn facts(dom: &Domain, flags: sys::virDomainXMLFlags, name: &str) -> LabResult<D
         .xml_desc(flags)
         .map_err(|e| from_virt(e, &format!("read the definition of '{name}'")))?;
     inspect::parse_domain(&xml)
+}
+
+fn class_of(inner: &Inner, dom: &Domain, name: &str) -> LabResult<DomainClass> {
+    let f = facts(dom, 0, name)?;
+    Ok(guard::classify(
+        name,
+        f.testlab.as_ref(),
+        &inner.cfg.name_prefix,
+        &inner.cfg.instance_id,
+    ))
+}
+
+/// Look up `name` and check that this labd may `access` it ([`guard::ensure_access`]).
+/// For [`Access::Destroy`] the name-prefix guard runs first, before any libvirt call.
+fn lookup_for(inner: &Inner, conn: &Connect, name: &str, access: Access) -> LabResult<Domain> {
+    if access == Access::Destroy {
+        guard::ensure_managed(name, &inner.cfg.name_prefix)?;
+    }
+    let dom = lookup(conn, name)?;
+    guard::ensure_access(name, &class_of(inner, &dom, name)?, access)?;
+    Ok(dom)
+}
+
+/// Write this labd's instance id into the domain's Testlab metadata (keeping the other
+/// attributes), in the persistent definition and, if running, the live one.
+fn stamp(inner: &Inner, dom: &Domain, name: &str) -> LabResult<()> {
+    let f = facts(dom, sys::VIR_DOMAIN_XML_INACTIVE, name)?;
+    let existing = f
+        .testlab
+        .as_ref()
+        .map(|t| t.attributes.clone())
+        .unwrap_or_default();
+    let element = xml::render_claim_element(&existing, &f.os_hint(), &inner.cfg.instance_id);
+    let mut flags = sys::VIR_DOMAIN_AFFECT_CONFIG;
+    if is_active(dom, name)? {
+        flags |= sys::VIR_DOMAIN_AFFECT_LIVE;
+    }
+    dom.set_metadata(
+        sys::VIR_DOMAIN_METADATA_ELEMENT as i32,
+        Some(&element),
+        Some(xml::TESTLAB_KEY),
+        Some(xml::TESTLAB_NS),
+        flags,
+    )
+    .map_err(|e| from_virt(e, &format!("mark '{name}' as this labd's machine")))
 }
 
 fn is_active(dom: &Domain, name: &str) -> LabResult<bool> {
@@ -343,6 +404,12 @@ impl LibvirtProvider {
                 Some("Set a prefix such as 'tl-' so Testlab can tell its machines apart."),
             ));
         }
+        if cfg.instance_id.trim().is_empty() {
+            return Err(LabError::invalid(
+                "instance_id must not be empty",
+                Some("labd passes the instance id stored in its database; set one in tests."),
+            ));
+        }
         if !cfg.machines_dir.is_absolute() || cfg.machines_dir.parent().is_none() {
             return Err(LabError::invalid(
                 format!(
@@ -393,11 +460,10 @@ impl LibvirtProvider {
 
     /// Press keys on a running machine's virtual keyboard (Linux evdev key codes, e.g.
     /// 28 = Enter, 57 = Space). Used to get past "Press any key to boot from CD" prompts.
-    /// Only for Testlab's own domains (name prefix).
+    /// Only for this labd's own domains (name prefix and instance id).
     pub async fn send_key(&self, name: &str, keycodes: &[u32]) -> LabResult<()> {
-        guard::ensure_managed(name, &self.inner.cfg.name_prefix)?;
         let mut codes = keycodes.to_vec();
-        self.on_running(name, move |_, dom| {
+        self.on_running(name, Access::Destroy, move |_, dom| {
             dom.send_key(
                 sys::VIR_KEYCODE_SET_LINUX,
                 50,
@@ -429,15 +495,15 @@ impl LibvirtProvider {
         .map_err(join_err)?
     }
 
-    /// Run `f` on a running domain (looked up by name).
-    async fn on_running<T, F>(&self, name: &str, f: F) -> LabResult<T>
+    /// Run `f` on a running domain (looked up by name, checked for `access`).
+    async fn on_running<T, F>(&self, name: &str, access: Access, f: F) -> LabResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&Inner, &Domain) -> LabResult<T> + Send + 'static,
     {
         let name = name.to_owned();
         self.blocking(move |inner, conn| {
-            let dom = lookup(conn, &name)?;
+            let dom = lookup_for(inner, conn, &name, access)?;
             if !is_active(&dom, &name)? {
                 return Err(not_running(&name));
             }
@@ -522,6 +588,7 @@ fn create_blocking(inner: &Inner, conn: &Connect, spec: &CreateSpec) -> LabResul
         console_password: random_password(),
         base_image: base.clone(),
         install_media: media,
+        instance: cfg.instance_id.clone(),
     })?;
     // A base inside machines_dir would be another machine's disk, which `delete` of that
     // machine would remove and break this clone. Golden images must live elsewhere.
@@ -592,8 +659,7 @@ fn create_blocking(inner: &Inner, conn: &Connect, spec: &CreateSpec) -> LabResul
 }
 
 fn delete_blocking(inner: &Inner, conn: &Connect, name: &str, keep_tpm: bool) -> LabResult<()> {
-    guard::ensure_managed(name, &inner.cfg.name_prefix)?;
-    let dom = lookup(conn, name)?;
+    let dom = lookup_for(inner, conn, name, Access::Destroy)?;
     let mdir = inner.machine_dir(name);
 
     // Collect every file the domain references (live + persistent XML + snapshots).
@@ -671,7 +737,7 @@ fn snapshot_blocking(
     description: &str,
 ) -> LabResult<()> {
     guard::validate_snapshot_name(snap)?;
-    let dom = lookup(conn, name)?;
+    let dom = lookup_for(inner, conn, name, Access::Use)?;
     if Domain::lookup_snapshot_by_name(&dom, snap, 0).is_ok() {
         return Err(LabError::invalid(
             format!("'{name}' already has a snapshot called '{snap}'"),
@@ -740,6 +806,18 @@ impl Provider for LibvirtProvider {
                         continue;
                     }
                 };
+                let ownership = match guard::classify(
+                    &name,
+                    f.testlab.as_ref(),
+                    &inner.cfg.name_prefix,
+                    &inner.cfg.instance_id,
+                ) {
+                    DomainClass::Ours => Ownership::Ours,
+                    DomainClass::Legacy => Ownership::Legacy,
+                    DomainClass::PreExisting => Ownership::Unmanaged,
+                    // Another labd's machine: not ours to show, adopt or touch.
+                    DomainClass::Foreign { .. } => continue,
+                };
                 let state = domain_state(&dom, &name).unwrap_or(MachineState::Unknown);
                 let blocks: Vec<(u64, u64)> = f
                     .disks
@@ -757,7 +835,8 @@ impl Provider for LibvirtProvider {
                         disk_gib: disk_bytes.div_ceil(1 << 30),
                     },
                     os_hint: Some(f.os_hint()),
-                    managed: f.testlab.is_some() || name.starts_with(&inner.cfg.name_prefix),
+                    managed: ownership != Ownership::Unmanaged,
+                    ownership,
                     disk_used_bytes: (!blocks.is_empty()).then_some(used),
                     backend_ref: name,
                 });
@@ -770,8 +849,10 @@ impl Provider for LibvirtProvider {
 
     async fn state(&self, backend_ref: &str) -> LabResult<MachineState> {
         let name = backend_ref.to_owned();
-        self.blocking(move |_, conn| domain_state(&lookup(conn, &name)?, &name))
-            .await
+        self.blocking(move |inner, conn| {
+            domain_state(&lookup_for(inner, conn, &name, Access::Read)?, &name)
+        })
+        .await
     }
 
     async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
@@ -782,8 +863,8 @@ impl Provider for LibvirtProvider {
 
     async fn start(&self, backend_ref: &str) -> LabResult<()> {
         let name = backend_ref.to_owned();
-        self.blocking(move |_, conn| {
-            let dom = lookup(conn, &name)?;
+        self.blocking(move |inner, conn| {
+            let dom = lookup_for(inner, conn, &name, Access::Use)?;
             if is_active(&dom, &name)? {
                 return Ok(());
             }
@@ -808,8 +889,8 @@ impl Provider for LibvirtProvider {
         let requested = self
             .blocking({
                 let name = name.clone();
-                move |_, conn| {
-                    let dom = lookup(conn, &name)?;
+                move |inner, conn| {
+                    let dom = lookup_for(inner, conn, &name, Access::Use)?;
                     if !is_active(&dom, &name)? {
                         return Ok(false);
                     }
@@ -854,7 +935,7 @@ impl Provider for LibvirtProvider {
 
     async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
         let name = backend_ref.to_owned();
-        self.on_running(backend_ref, move |_, dom| {
+        self.on_running(backend_ref, Access::Use, move |_, dom| {
             dom.reboot(0)
                 .map_err(|e| from_virt(e, &format!("reboot '{name}'")))
         })
@@ -869,8 +950,8 @@ impl Provider for LibvirtProvider {
 
     async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
         let name = backend_ref.to_owned();
-        self.blocking(move |_, conn| {
-            let dom = lookup(conn, &name)?;
+        self.blocking(move |inner, conn| {
+            let dom = lookup_for(inner, conn, &name, Access::Read)?;
             let snaps = dom
                 .list_all_snapshots(0)
                 .map_err(|e| from_virt(e, &format!("list snapshots of '{name}'")))?;
@@ -917,15 +998,15 @@ impl Provider for LibvirtProvider {
 
     async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
         let (dname, snap) = (backend_ref.to_owned(), name.to_owned());
-        self.blocking(move |_, conn| {
-            let dom = lookup(conn, &dname)?;
+        self.blocking(move |inner, conn| {
+            let dom = lookup_for(inner, conn, &dname, Access::Use)?;
             let s = find_snapshot(&dom, &dname, &snap)?;
             let what = format!("revert '{dname}' to '{snap}'");
             let mut flags = 0;
             let mut collisions = 0;
             loop {
                 match s.revert(flags) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => break,
                     Err(e)
                         if flags == 0
                             && e.code() == Enum::Known(ErrorNumber::SnapshotRevertRisky) =>
@@ -946,14 +1027,20 @@ impl Provider for LibvirtProvider {
                     Err(e) => return Err(from_virt(e, &what)),
                 }
             }
+            // A snapshot taken before this labd claimed the machine brings back a
+            // definition without our instance id: stamp it again.
+            if class_of(inner, &dom, &dname)? == DomainClass::Legacy {
+                stamp(inner, &dom, &dname)?;
+            }
+            Ok(())
         })
         .await
     }
 
     async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()> {
         let (dname, snap) = (backend_ref.to_owned(), name.to_owned());
-        self.blocking(move |_, conn| {
-            let dom = lookup(conn, &dname)?;
+        self.blocking(move |inner, conn| {
+            let dom = lookup_for(inner, conn, &dname, Access::Use)?;
             find_snapshot(&dom, &dname, &snap)?
                 .delete(0)
                 .map_err(|e| from_virt(e, &format!("delete snapshot '{snap}' of '{dname}'")))
@@ -963,8 +1050,8 @@ impl Provider for LibvirtProvider {
 
     async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
         let name = backend_ref.to_owned();
-        self.blocking(move |_, conn| {
-            let dom = lookup(conn, &name)?;
+        self.blocking(move |inner, conn| {
+            let dom = lookup_for(inner, conn, &name, Access::Use)?;
             if !is_active(&dom, &name)? {
                 return Ok(vec![]);
             }
@@ -981,8 +1068,10 @@ impl Provider for LibvirtProvider {
 
     async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
         let name = backend_ref.to_owned();
-        self.blocking(move |_, conn| Ok(guest_ip(&lookup(conn, &name)?)))
-            .await
+        self.blocking(move |inner, conn| {
+            Ok(guest_ip(&lookup_for(inner, conn, &name, Access::Read)?))
+        })
+        .await
     }
 
     async fn exec(
@@ -993,7 +1082,7 @@ impl Provider for LibvirtProvider {
         timeout: Option<Duration>,
     ) -> LabResult<ExecOutput> {
         let (program, args) = (program.to_owned(), args.to_vec());
-        self.on_running(backend_ref, move |inner, dom| {
+        self.on_running(backend_ref, Access::Use, move |inner, dom| {
             let t = DomainAgent {
                 dom,
                 timeout_secs: inner.cfg.agent_timeout.as_secs().max(1) as i32,
@@ -1011,7 +1100,7 @@ impl Provider for LibvirtProvider {
 
     async fn push_file(&self, backend_ref: &str, local: &Path, guest_path: &str) -> LabResult<u64> {
         let (local, guest_path) = (local.to_owned(), guest_path.to_owned());
-        self.on_running(backend_ref, move |inner, dom| {
+        self.on_running(backend_ref, Access::Use, move |inner, dom| {
             let t = DomainAgent {
                 dom,
                 timeout_secs: inner.cfg.agent_timeout.as_secs().max(1) as i32,
@@ -1023,12 +1112,41 @@ impl Provider for LibvirtProvider {
 
     async fn pull_file(&self, backend_ref: &str, guest_path: &str, local: &Path) -> LabResult<u64> {
         let (local, guest_path) = (local.to_owned(), guest_path.to_owned());
-        self.on_running(backend_ref, move |inner, dom| {
+        self.on_running(backend_ref, Access::Use, move |inner, dom| {
             let t = DomainAgent {
                 dom,
                 timeout_secs: inner.cfg.agent_timeout.as_secs().max(1) as i32,
             };
             agent::pull(&t, &guest_path, &local)
+        })
+        .await
+    }
+
+    async fn claim(&self, backend_ref: &str) -> LabResult<()> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| {
+            let dom = lookup(conn, &name)?;
+            match class_of(inner, &dom, &name)? {
+                DomainClass::Ours => Ok(()),
+                DomainClass::Legacy => {
+                    stamp(inner, &dom, &name)?;
+                    if class_of(inner, &dom, &name)? != DomainClass::Ours {
+                        return Err(LabError::backend(
+                            format!(
+                                "'{name}' still lacks this labd's instance id after claiming it"
+                            ),
+                            Some("Check the domain's <metadata> with `virsh dumpxml`."),
+                        ));
+                    }
+                    tracing::info!(%name, instance = %inner.cfg.instance_id, "claimed legacy Testlab machine");
+                    Ok(())
+                }
+                c @ DomainClass::Foreign { .. } => guard::ensure_access(&name, &c, Access::Use),
+                DomainClass::PreExisting => Err(LabError::invalid(
+                    format!("'{name}' was not created by Testlab, so it can't be claimed"),
+                    None,
+                )),
+            }
         })
         .await
     }
@@ -1204,7 +1322,14 @@ mod tests {
 
     #[tokio::test]
     async fn connect_rejects_bad_config() {
+        // No instance id: refused (a labd must know which domains are its own).
+        let e = LibvirtProvider::connect("test:///default", LibvirtConfig::new("/tmp/x"))
+            .await
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("instance_id"), "{e}");
         let mut c = LibvirtConfig::new("relative/dir");
+        c.instance_id = "test-instance".into();
         assert_eq!(
             LibvirtProvider::connect("test:///default", c.clone())
                 .await

@@ -29,5 +29,5 @@ pub use model::*;
 pub use storage::*;
 pub use provider::{
     ConsoleEndpoint, ConsoleScope, CreateSpec, DiscoveredMachine, ExecOutput, MachineExport,
-    ProgressFn, Provider,
+    Ownership, ProgressFn, Provider,
 };

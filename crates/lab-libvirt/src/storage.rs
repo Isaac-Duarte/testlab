@@ -406,6 +406,24 @@ impl Host {
         read_definition(&self.conn, name)
     }
 
+    /// Who a domain belongs to (see [`crate::guard::classify`]), from its persistent
+    /// definition.
+    pub fn class(
+        &self,
+        name: &str,
+        prefix: &str,
+        instance: &str,
+    ) -> LabResult<crate::guard::DomainClass> {
+        let dom = crate::lookup(&self.conn, name)?;
+        let f = crate::facts(&dom, sys::VIR_DOMAIN_XML_INACTIVE, name)?;
+        Ok(crate::guard::classify(
+            name,
+            f.testlab.as_ref(),
+            prefix,
+            instance,
+        ))
+    }
+
     /// Define `def` again (see [`SavedDefinition::rewritten`]). Refuses running domains.
     pub fn apply_definition(&self, def: &SavedDefinition) -> LabResult<()> {
         let dom = crate::lookup(&self.conn, &def.name)?;
@@ -475,8 +493,7 @@ pub(crate) fn export_blocking(
     dest: &Path,
     progress: &(dyn Fn(f32) + Send + Sync),
 ) -> LabResult<MachineExport> {
-    crate::guard::ensure_managed(name, &inner.cfg.name_prefix)?;
-    let dom = crate::lookup(conn, name)?;
+    let dom = crate::lookup_for(inner, conn, name, crate::guard::Access::Use)?;
     if crate::is_active(&dom, name)? {
         return Err(LabError::conflict(
             format!("'{name}' is running"),
@@ -642,7 +659,18 @@ pub(crate) fn discard_blocking(
 ) -> LabResult<()> {
     let name = &export.backend_ref;
     crate::guard::ensure_managed(name, &inner.cfg.name_prefix)?;
-    if !export.definition.contains("<tpm") || conn.lookup_domain_by_name(name).is_ok() {
+    // Only an export of this labd's own machine.
+    let facts = crate::inspect::parse_domain(&export.definition)?;
+    let class = crate::guard::classify(
+        name,
+        facts.testlab.as_ref(),
+        &inner.cfg.name_prefix,
+        &inner.cfg.instance_id,
+    );
+    if class != crate::guard::DomainClass::Ours
+        || !export.definition.contains("<tpm")
+        || conn.lookup_domain_by_name(name).is_ok()
+    {
         return Ok(());
     }
     let gone = std::env::temp_dir().join("testlab-discarded-archive");

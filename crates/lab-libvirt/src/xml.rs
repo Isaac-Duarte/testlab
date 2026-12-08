@@ -56,6 +56,9 @@ pub struct TestlabMeta {
     pub base: Option<String>,
     pub created: String,
     pub gpu: bool,
+    /// The labd instance that defined the domain (WP-17); only that labd adopts or acts
+    /// on it.
+    pub instance: String,
 }
 
 /// Everything needed to render one domain. Built by [`crate::plan`]; rendering is pure.
@@ -101,6 +104,37 @@ pub fn os_from_slug(s: &str) -> Option<OsFamily> {
     })
 }
 
+/// Namespace prefix of the Testlab metadata element (`virDomainSetMetadata` key).
+pub const TESTLAB_KEY: &str = "testlab";
+
+/// The `<machine .../>` element (no namespace: `virDomainSetMetadata` adds it) that claims a
+/// legacy domain for `instance`: its existing Testlab attributes are kept, `instance` is
+/// added or replaced, and a domain without Testlab metadata gets `os` from `os_hint`.
+pub fn render_claim_element(
+    existing: &[(String, String)],
+    os_hint: &OsFamily,
+    instance: &str,
+) -> String {
+    let mut attrs: Vec<(String, String)> = existing
+        .iter()
+        .filter(|(k, _)| k != "instance")
+        .cloned()
+        .collect();
+    if !attrs.iter().any(|(k, _)| k == "os") {
+        attrs.insert(0, ("os".into(), os_slug(os_hint).into()));
+    }
+    attrs.push(("instance".into(), instance.to_owned()));
+    let mut out = String::from("<machine");
+    for (k, v) in &attrs {
+        // Attribute names come from libvirt's own parse of our element; keep only sane ones.
+        if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            let _ = write!(out, " {k}='{}'", esc(v));
+        }
+    }
+    out.push_str("/>");
+    out
+}
+
 /// Render the full `<domain>` document.
 pub fn render_domain(d: &DomainPlan) -> String {
     let win = d.hyperv;
@@ -118,12 +152,13 @@ pub fn render_domain(d: &DomainPlan) -> String {
     let _ = writeln!(w, "  <metadata>");
     let _ = write!(
         w,
-        "    <testlab:machine xmlns:testlab='{}' os='{}' variant='{}' created='{}' gpu='{}'",
+        "    <testlab:machine xmlns:testlab='{}' os='{}' variant='{}' created='{}' gpu='{}' instance='{}'",
         TESTLAB_NS,
         os_slug(&m.os),
         esc(&m.variant),
         esc(&m.created),
         if m.gpu { "yes" } else { "no" },
+        esc(&m.instance),
     );
     if let Some(base) = &m.base {
         let _ = write!(w, " base='{}'", esc(base));
@@ -523,5 +558,56 @@ mod tests {
             .find(|n| n.has_tag_name("description"))
             .unwrap();
         assert_eq!(d.text(), Some("before 'agent' & co"));
+    }
+
+    /// What libvirt shows after `virDomainSetMetadata(ELEMENT, <machine .../>, "testlab", NS)`.
+    fn as_libvirt_shows(element: &str) -> String {
+        let inner = element.replacen(
+            "<machine",
+            &format!("<testlab:machine xmlns:testlab=\"{TESTLAB_NS}\""),
+            1,
+        );
+        format!("<domain><name>tl-old</name><metadata>{inner}</metadata></domain>")
+    }
+
+    #[test]
+    fn claim_element_keeps_attributes_and_sets_instance() {
+        use crate::inspect::parse_domain;
+        // A pre-WP-17 Testlab domain: metadata without an instance.
+        let old = format!(
+            "<domain><name>tl-old</name><metadata><testlab:machine xmlns:testlab='{TESTLAB_NS}' \
+             os='windows' variant='win11-24h2' created='2026-01-01T00:00:00Z' gpu='no' \
+             base='/img/a&amp;b.qcow2'/></metadata></domain>"
+        );
+        let f = parse_domain(&old).unwrap();
+        let t = f.testlab.as_ref().unwrap();
+        assert_eq!(t.instance, None);
+        let el = render_claim_element(&t.attributes, &f.os_hint(), "inst-1");
+        assert!(el.starts_with("<machine ") && el.ends_with("/>"), "{el}");
+        let after = parse_domain(&as_libvirt_shows(&el)).unwrap();
+        let t2 = after.testlab.unwrap();
+        assert_eq!(t2.instance.as_deref(), Some("inst-1"));
+        assert_eq!(t2.os, Some(OsFamily::Windows));
+        assert_eq!(t2.variant.as_deref(), Some("win11-24h2"));
+        assert_eq!(t2.base.as_deref(), Some("/img/a&b.qcow2"));
+
+        // Re-claiming replaces the instance instead of adding a second one.
+        let again = render_claim_element(&t2.attributes, &OsFamily::Linux, "inst-2");
+        assert_eq!(again.matches("instance=").count(), 1, "{again}");
+        let t3 = parse_domain(&as_libvirt_shows(&again))
+            .unwrap()
+            .testlab
+            .unwrap();
+        assert_eq!(t3.instance.as_deref(), Some("inst-2"));
+        assert_eq!(t3.os, Some(OsFamily::Windows));
+
+        // Prefix-only legacy domain (no metadata at all): os comes from the hint.
+        let bare = render_claim_element(&[], &OsFamily::Linux, "inst-1");
+        let t4 = parse_domain(&as_libvirt_shows(&bare))
+            .unwrap()
+            .testlab
+            .unwrap();
+        assert_eq!(t4.os, Some(OsFamily::Linux));
+        assert_eq!(t4.instance.as_deref(), Some("inst-1"));
     }
 }

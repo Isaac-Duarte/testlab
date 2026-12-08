@@ -260,12 +260,14 @@ pub fn router(state: AppState) -> Router<AppState> {
         .fallback(not_found)
 }
 
-/// Liveness check (no auth).
+/// Liveness check (no auth). Also names this labd's instance id (WP-17), for telling
+/// several labds on one host apart.
 #[utoipa::path(get, path = "/api/health", tag = "host", responses((status = 200, body = Health)))]
-pub async fn health() -> ApiJson<Health> {
+pub async fn health(axum::extract::State(st): axum::extract::State<AppState>) -> ApiJson<Health> {
     ApiJson(Health {
         status: "ok".into(),
         version: env!("CARGO_PKG_VERSION").into(),
+        instance_id: crate::db::instance_id(&st.db).await.ok(),
     })
 }
 

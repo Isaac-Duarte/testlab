@@ -19,6 +19,7 @@ use crate::test_support::*;
 mod agent;
 mod console;
 mod images;
+mod instances;
 mod sharing_quotas;
 mod wp05b;
 
@@ -1034,7 +1035,11 @@ async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
         import_existing_vms: true,
         ..Default::default()
     };
-    let providers = crate::providers::build_registry(&config).await.unwrap();
+    let db = db::open(&config.db_path()).await.unwrap();
+    let instance = db::instance_id(&db).await.unwrap();
+    let providers = crate::providers::build_registry(&config, &instance)
+        .await
+        .unwrap();
     let libvirt = providers
         .get(&ProviderKind::Libvirt)
         .expect("libvirt connected")
@@ -1046,7 +1051,6 @@ async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
         .expect("win11-controlup exists on this host");
     assert!(!win_before.managed);
 
-    let db = db::open(&config.db_path()).await.unwrap();
     let state = crate::AppState::new(crate::Deps {
         config,
         db,

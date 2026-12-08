@@ -3,4 +3,9 @@
 /**
  * `GET /api/health`
  */
-export type Health = { status: string, version: string, };
+export type Health = { status: string, version: string, 
+/**
+ * This labd's instance id (stamped into every VM it defines). Absent from labds
+ * older than WP-17.
+ */
+instance_id: string | null, };

@@ -15,6 +15,8 @@ use crate::images::NoImages;
 use crate::reconciler::{self, IMPORT_NOTE};
 use crate::test_support::*;
 
+mod console;
+
 const ALICE: &str = "alice@example.com";
 const BOB: &str = "bob@example.com";
 const CAROL: &str = "carol@example.com";

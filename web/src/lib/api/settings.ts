@@ -15,7 +15,7 @@ export type SettingKey = 'agent_code_help';
 
 export async function getSetting(key: SettingKey, fallback: string): Promise<Setting & { stub: boolean }> {
 	try {
-		const s = await request<Setting>('GET', `/api/settings/${key}`);
+		const s = await request<Setting>('GET', `/settings/${key}`);
 		return { ...s, stub: false };
 	} catch (e) {
 		if (e instanceof LabApiError && (e.status === 404 || e.status === 405 || e.body.code === 'not_found')) {
@@ -27,7 +27,7 @@ export async function getSetting(key: SettingKey, fallback: string): Promise<Set
 
 export async function putSetting(key: SettingKey, value: string): Promise<Setting> {
 	try {
-		return await request<Setting>('PUT', `/api/settings/${key}`, { value });
+		return await request<Setting>('PUT', `/settings/${key}`, { value });
 	} catch (e) {
 		if (e instanceof LabApiError && (e.status === 404 || e.status === 405)) {
 			throw new LabApiError(e.status, {

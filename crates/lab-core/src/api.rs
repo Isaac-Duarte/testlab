@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
-use crate::{Job, Machine, OsFamily, Quota, Resources, Role, SizePreset};
+use crate::{ConsoleProtocol, Job, Machine, OsFamily, Quota, Resources, Role, SizePreset};
 
 api_type! {
     /// `POST /api/machines`
@@ -69,6 +69,40 @@ api_type! {
         pub name: String,
         #[serde(default)]
         pub description: String,
+    }
+
+    /// `POST /api/machines/{id}/console`: ask for a browser console.
+    pub struct OpenConsoleRequest {
+        /// Which console to open; omit to get the best one for this machine (Windows: RDP
+        /// when the guest has an IP and RDP credentials, otherwise VNC; everything else:
+        /// the graphical display).
+        #[serde(default)]
+        #[ts(optional)]
+        pub protocol: Option<ConsoleProtocol>,
+        /// Display width in device pixels (1-8192).
+        pub width: u32,
+        /// Display height in device pixels (1-8192).
+        pub height: u32,
+        /// Display resolution, 96 for a normal screen (48-480).
+        pub dpi: u32,
+        /// The browser's IANA time zone, e.g. "Europe/Berlin" (used by RDP).
+        #[serde(default)]
+        #[ts(optional)]
+        pub timezone: Option<String>,
+    }
+
+    /// Response of `POST /api/machines/{id}/console`.
+    ///
+    /// With guacamole-common-js: `new Guacamole.Client(new Guacamole.WebSocketTunnel(ws_url))`
+    /// then `client.connect("token=" + encodeURIComponent(token))`.
+    pub struct OpenConsoleResponse {
+        /// Single-use; only works for you, for this machine, within `expires_in_secs`.
+        pub token: String,
+        /// The console that was picked.
+        pub protocol: ConsoleProtocol,
+        /// WebSocket path (relative to the portal's origin), without the token.
+        pub ws_url: String,
+        pub expires_in_secs: u32,
     }
 
     /// `PATCH /api/users/{id}` (admins); omitted fields are unchanged.

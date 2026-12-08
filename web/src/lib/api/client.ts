@@ -105,7 +105,24 @@ export async function request<T>(
 const get = <T>(path: string, signal?: AbortSignal) => request<T>('GET', path, undefined, signal);
 const enc = encodeURIComponent;
 
-export const api = {
+/**
+ * The original low-level call (path under /api, fetch-style init), kept callable so existing
+ * code such as the dev console page works unchanged. New code uses the typed methods below.
+ */
+async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+	let res: Response;
+	try {
+		res = await fetchImpl(`/api${path}`, { ...init, headers: { 'content-type': 'application/json', ...(init.headers ?? {}) } });
+	} catch (e) {
+		if (e instanceof DOMException && e.name === 'AbortError') throw e;
+		throw new LabApiError(0, { ...NETWORK_ERROR });
+	}
+	if (!res.ok) throw await errorFromResponse(res);
+	if (res.status === 204) return undefined as T;
+	return (await res.json()) as T;
+}
+
+export const api = Object.assign(call, {
 	health: () => get<Health>('/health'),
 
 	me: () => get<User>('/me'),
@@ -137,4 +154,4 @@ export const api = {
 	jobs: (q: JobsQuery = {}) => get<Job[]>(`/jobs${queryString(q)}`),
 	job: (id: string) => get<Job>(`/jobs/${enc(id)}`),
 	cancelJob: (id: string) => request<Job>('POST', `/jobs/${enc(id)}/cancel`)
-};
+});

@@ -11,6 +11,7 @@ use utoipa::OpenApi;
 use crate::error::ApiJson;
 use crate::state::AppState;
 
+pub mod console;
 pub mod events;
 pub mod host;
 pub mod jobs;
@@ -40,6 +41,8 @@ pub mod users;
         machines::stop_machine,
         machines::reboot_machine,
         machines::delete_machine,
+        console::open_console,
+        console::console_ws,
         snapshots::list_snapshots,
         snapshots::create_snapshot,
         snapshots::revert_snapshot,
@@ -76,6 +79,9 @@ pub mod users;
         lab_core::UpdateMachineRequest,
         lab_core::CreateSnapshotRequest,
         lab_core::UpdateUserRequest,
+        lab_core::ConsoleProtocol,
+        lab_core::OpenConsoleRequest,
+        lab_core::OpenConsoleResponse,
     )),
     tags(
         (name = "me", description = "The signed-in user"),
@@ -109,6 +115,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/machines/{id}/start", post(machines::start_machine))
         .route("/machines/{id}/stop", post(machines::stop_machine))
         .route("/machines/{id}/reboot", post(machines::reboot_machine))
+        .route("/machines/{id}/console", post(console::open_console))
+        .route("/console/ws", get(console::console_ws))
         .route(
             "/machines/{id}/snapshots",
             get(snapshots::list_snapshots).post(snapshots::create_snapshot),

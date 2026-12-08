@@ -36,6 +36,9 @@ pub struct Config {
     pub network: String,
     /// libvirt connection URI; empty string disables the libvirt backend.
     pub libvirt_uri: String,
+    /// Show VMs that already existed on the host (not made by Testlab) in the portal,
+    /// read-only, owned by the first admin. Off by default: Testlab leaves them alone.
+    pub import_existing_vms: bool,
     /// How long a graceful stop may take before it fails with "Use Force stop".
     pub stop_timeout_secs: u64,
     /// guacd (browser consoles), `host:port`. Keep it on loopback: guacd runs with host
@@ -58,6 +61,7 @@ impl Default for Config {
             job_workers: 4,
             network: "default".into(),
             libvirt_uri: "qemu:///system".into(),
+            import_existing_vms: false,
             stop_timeout_secs: 180,
             guacd_addr: "127.0.0.1:4822".into(),
         }
@@ -145,6 +149,9 @@ impl Config {
         }
         if let Some(v) = get("LABD_GUACD_ADDR") {
             self.guacd_addr = v.trim().to_owned();
+        }
+        if let Some(v) = get("LABD_IMPORT_EXISTING_VMS") {
+            self.import_existing_vms = parse("LABD_IMPORT_EXISTING_VMS", &v)?;
         }
         if let Some(v) = get("LABD_LIBVIRT_URI") {
             self.libvirt_uri = v.trim().to_owned();

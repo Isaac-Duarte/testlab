@@ -15,3 +15,9 @@ Approved by the product owner ("do what you recommend").
 11. **Help contact:** "Ask an admin", with admin names listed automatically; an optional team channel goes in settings.
 12. **Admin-written help text:** the "Where do I find the registration code?" text is a setting an admin edits (Markdown) on the Agent profiles screen, not hard-coded. The same mechanism is used for other org-specific help (team channel, house rules).
 13. **Agent install methods per OS:** each OS in an agent profile uses either an *automatic* method (installer file + silent-install command: .msi, .deb, later .rpm/.pkg) or a *guided* method (admin-written step list that the user ticks off on the machine page; Testlab records it as installed when every step is ticked). ChromeOS starts as guided until its real flow is defined with the owner.
+
+## 14. Pre-existing VMs are left alone (2026-12-08)
+
+**Decision:** labd does not import VMs that were on the host before Testlab. `import_existing_vms` (default `false`) turns the read-only import back on. The owner's existing VMs (`win11-controlup`, `chromeos-flex`) stay outside Testlab. Team machines come from golden images (WP-09) instead.
+
+**Why:** the owner uses those VMs day to day, and there's nothing to gain from porting them. Leaving them out also means the portal can never show or touch them by mistake.

@@ -37,6 +37,10 @@ guacd_addr = "127.0.0.1:4822"
 # libvirt connection; "" disables the libvirt backend.
 libvirt_uri = "qemu:///system"
 
+# Also list VMs that were on the host before Testlab (read-only, owned by the first
+# admin). Off by default: Testlab only shows and manages machines it created.
+import_existing_vms = false
+
 # ---- DEV ONLY -------------------------------------------------------------
 # Every request is this user (no Tailscale needed). labd logs a loud warning.
 # dev_user = "alice@example.com"

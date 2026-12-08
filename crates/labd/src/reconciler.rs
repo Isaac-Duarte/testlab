@@ -160,6 +160,10 @@ async fn import(
     provider: &Arc<dyn Provider>,
     d: &DiscoveredMachine,
 ) -> LabResult<bool> {
+    if !d.managed && !st.config.import_existing_vms {
+        // A VM that was on the host before Testlab: leave it out unless asked for.
+        return Ok(false);
+    }
     let Some(owner) = db::first_admin(&st.db).await? else {
         tracing::debug!(backend_ref = %d.backend_ref, "not importing yet: no admin user exists");
         return Ok(false);

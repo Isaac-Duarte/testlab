@@ -1,5 +1,6 @@
 //! API tests: FakeProvider + injected identities (`x-test-user`), driven with tower `oneshot`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -11,7 +12,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use crate::db;
-use crate::images::NoImages;
+use crate::images::{FakeImages, NoImages};
 use crate::reconciler::{self, IMPORT_NOTE};
 use crate::test_support::*;
 
@@ -556,8 +557,27 @@ async fn delete_requires_confirm_name() {
 }
 
 #[tokio::test]
-async fn reconciler_imports_existing_vm_read_only() {
+async fn reconciler_ignores_existing_vms_by_default() {
     let app = test_app().await;
+    app.provider.add_existing(
+        "old-win10",
+        MachineState::Running,
+        Resources {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+        },
+    );
+    get(&app, "/api/me", ALICE).await;
+    let r = reconciler::reconcile_once(&app.state).await.unwrap();
+    assert_eq!(r.imported, 0);
+    let (_, list) = get(&app, "/api/machines?all=true", ALICE).await;
+    assert!(list.as_array().unwrap().is_empty(), "{list}");
+}
+
+#[tokio::test]
+async fn reconciler_imports_existing_vm_read_only() {
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.import_existing_vms = true).await;
     let res = Resources {
         vcpus: 4,
         memory_mib: 8192,
@@ -1020,7 +1040,7 @@ async fn graceful_stop_timeout_says_use_force_stop() {
 #[tokio::test]
 async fn imported_vs_managed_and_imported_cannot_be_deleted() {
     use lab_core::Provider;
-    let app = test_app().await;
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.import_existing_vms = true).await;
     let res = Resources {
         vcpus: 2,
         memory_mib: 2048,
@@ -1140,6 +1160,7 @@ async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
     let config = crate::config::Config {
         data_dir: dir.path().to_owned(),
         libvirt_uri: "qemu:///system".into(),
+        import_existing_vms: true,
         ..Default::default()
     };
     let providers = crate::providers::build_registry(&config).await.unwrap();

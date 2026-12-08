@@ -1,0 +1,256 @@
+/* Testlab design tokens v1.0. Paste into src/app.css (SvelteKit + shadcn-svelte).
+   Light is :root; dark is .dark on <html>. Dark is the default theme. */
+:root {
+  color-scheme: light;
+
+  /* Surfaces and text */
+  --background: #F6F7FA;
+  --foreground: #0F1322;
+  --card: #FFFFFF;
+  --card-foreground: #0F1322;
+  --popover: #FFFFFF;
+  --popover-foreground: #0F1322;
+  --muted: #EEF1F6;
+  --muted-foreground: #576077;
+  --hover: rgb(15 19 34 / 0.05);
+  --overlay: rgb(15 19 34 / 0.5);
+
+  /* Actions */
+  --primary: #2147D9;
+  --primary-hover: #1A3BBF;
+  --primary-foreground: #FFFFFF;
+  --secondary: #E9EDF5;
+  --secondary-hover: #DDE3EE;
+  --secondary-foreground: #1A2036;
+  --accent: #E7ECFD;
+  --accent-foreground: #1B2F8F;
+  --destructive: #C42B2B;
+  --destructive-hover: #A82222;
+  --destructive-foreground: #FFFFFF;
+
+  /* Lines and focus */
+  --border: #DCE1EB;
+  --input: #7C8599;
+  --ring: #2147D9;
+
+  /* Machine status: solid = dot, bar, icon; -text = label on -soft or card; -soft = tint */
+  --status-running: #14945A;
+  --status-running-text: #0B6A3D;
+  --status-running-soft: #E2F4EA;
+  --status-stopped: #7A8396;
+  --status-stopped-text: #4A5266;
+  --status-stopped-soft: #EEF0F4;
+  --status-busy: #B86E00;
+  --status-busy-text: #8A4B00;
+  --status-busy-soft: #FFF0D4;
+  --status-error: #D02F2F;
+  --status-error-text: #A3191C;
+  --status-error-soft: #FDE7E7;
+  --status-paused: #7A5AD6;
+  --status-paused-text: #5634B0;
+  --status-paused-soft: #EFEAFD;
+
+  /* OS accents: glyph colour on -soft tile; chip text stays --foreground */
+  --os-windows: #1F72D6;
+  --os-windows-soft: #E3EFFD;
+  --os-linux: #C9530E;
+  --os-linux-soft: #FDEADB;
+  --os-chromeos: #0B8574;
+  --os-chromeos-soft: #DCF4EF;
+  --os-macos: #B8336F;
+  --os-macos-soft: #FBE5EF;
+  --os-gpu: #5A8500;
+  --os-gpu-soft: #EDF5DA;
+
+  /* Capacity meters: track, existing use, then --primary (striped) for "this machine" */
+  --meter-track: #E3E7EF;
+  --meter-used: #6B7488;
+
+  /* Remote console chrome: always dark, in both themes */
+  --console-background: #05070C;
+  --console-toolbar: #10141F;
+  --console-foreground: #C9D1E4;
+  --console-border: #232A3B;
+
+  /* shadcn-svelte sidebar + charts */
+  --sidebar: #FFFFFF;
+  --sidebar-foreground: #0F1322;
+  --sidebar-primary: #2147D9;
+  --sidebar-primary-foreground: #FFFFFF;
+  --sidebar-accent: #E7ECFD;
+  --sidebar-accent-foreground: #1B2F8F;
+  --sidebar-border: #DCE1EB;
+  --sidebar-ring: #2147D9;
+  --chart-1: #2147D9;
+  --chart-2: #0B8574;
+  --chart-3: #C9530E;
+  --chart-4: #B8336F;
+  --chart-5: #7A5AD6;
+
+  /* Elevation */
+  --shadow-xs: 0 1px 2px rgb(15 19 34 / 0.06);
+  --shadow-sm: 0 1px 2px rgb(15 19 34 / 0.06), 0 2px 6px rgb(15 19 34 / 0.06);
+  --shadow-md: 0 4px 12px rgb(15 19 34 / 0.08), 0 1px 3px rgb(15 19 34 / 0.06);
+  --shadow-lg: 0 16px 40px rgb(15 19 34 / 0.16), 0 2px 8px rgb(15 19 34 / 0.08);
+
+  /* Type */
+  --font-sans: "Inter Variable", "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Instrument Sans Variable", "Instrument Sans", "Inter Variable", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --text-xs: 0.75rem;     /* 12/16 meta, timestamps */
+  --text-sm: 0.8125rem;   /* 13/20 tables, helper text */
+  --text-base: 0.875rem;  /* 14/22 default UI text */
+  --text-md: 1rem;        /* 16/24 dialog + empty-state body */
+  --text-lg: 1.125rem;    /* 18/26 card titles */
+  --text-xl: 1.375rem;    /* 22/28 section headings */
+  --text-2xl: 1.75rem;    /* 28/34 page titles */
+  --text-3xl: 2.25rem;    /* 36/40 empty-state hero, login */
+  --leading-tight: 1.2;
+  --leading-normal: 1.55;
+  --tracking-display: -0.02em;
+
+  /* Space (4px grid) */
+  --space-0-5: 2px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+
+  /* Radius (shadcn reads --radius) */
+  --radius: 0.625rem;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --radius-full: 9999px;
+
+  /* Motion */
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-enter: cubic-bezier(0, 0, 0.2, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --duration-instant: 80ms;
+  --duration-fast: 140ms;
+  --duration-base: 200ms;
+  --duration-slow: 320ms;
+
+  /* Layers and layout */
+  --z-dropdown: 50;
+  --z-sticky: 60;
+  --z-dialog: 100;
+  --z-toast: 200;
+  --sidebar-width: 240px;
+  --content-max: 1200px;
+  --control-height: 36px;
+  --control-height-sm: 30px;
+  --control-height-lg: 44px;
+}
+
+.dark {
+  color-scheme: dark;
+
+  --background: #0B0E17;
+  --foreground: #E6E9F2;
+  --card: #121623;
+  --card-foreground: #E6E9F2;
+  --popover: #161B2A;
+  --popover-foreground: #E6E9F2;
+  --muted: #1A1F2D;
+  --muted-foreground: #99A2B8;
+  --hover: rgb(255 255 255 / 0.05);
+  --overlay: rgb(0 0 0 / 0.6);
+
+  --primary: #7D9BFF;
+  --primary-hover: #95AEFF;
+  --primary-foreground: #0A1030;
+  --secondary: #1C2232;
+  --secondary-hover: #252C3F;
+  --secondary-foreground: #E6E9F2;
+  --accent: #1D2642;
+  --accent-foreground: #C9D5FF;
+  --destructive: #D63A40;           /* fills only; red text uses --status-error-text */
+  --destructive-hover: #E5484D;
+  --destructive-foreground: #FFFFFF;
+
+  --border: #252B3B;
+  --input: #5B6580;
+  --ring: #7D9BFF;
+
+  --status-running: #3CCB7F;
+  --status-running-text: #6EE0A3;
+  --status-running-soft: #0F2A1E;
+  --status-stopped: #8A93A8;
+  --status-stopped-text: #B4BBCB;
+  --status-stopped-soft: #1D2230;
+  --status-busy: #F2B035;
+  --status-busy-text: #F7C866;
+  --status-busy-soft: #2E2410;
+  --status-error: #FF6369;
+  --status-error-text: #FF9A9E;
+  --status-error-soft: #331417;
+  --status-paused: #A98BFF;
+  --status-paused-text: #C6B3FF;
+  --status-paused-soft: #241D3D;
+
+  --os-windows: #5AA9FF;
+  --os-windows-soft: #12233A;
+  --os-linux: #FF9A4D;
+  --os-linux-soft: #2E1D10;
+  --os-chromeos: #3FD3BD;
+  --os-chromeos-soft: #0F2926;
+  --os-macos: #FF7FB8;
+  --os-macos-soft: #301726;
+  --os-gpu: #A8E05A;
+  --os-gpu-soft: #1E2810;
+
+  --meter-track: #222838;
+  --meter-used: #7A84A0;
+
+  --sidebar: #0E121C;
+  --sidebar-foreground: #E6E9F2;
+  --sidebar-primary: #7D9BFF;
+  --sidebar-primary-foreground: #0A1030;
+  --sidebar-accent: #1D2642;
+  --sidebar-accent-foreground: #C9D5FF;
+  --sidebar-border: #252B3B;
+  --sidebar-ring: #7D9BFF;
+  --chart-1: #7D9BFF;
+  --chart-2: #3FD3BD;
+  --chart-3: #FF9A4D;
+  --chart-4: #FF7FB8;
+  --chart-5: #A98BFF;
+
+  --shadow-xs: 0 1px 2px rgb(0 0 0 / 0.4);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.4), 0 2px 6px rgb(0 0 0 / 0.3);
+  --shadow-md: 0 6px 16px rgb(0 0 0 / 0.45), 0 1px 3px rgb(0 0 0 / 0.4);
+  --shadow-lg: 0 20px 48px rgb(0 0 0 / 0.6), 0 2px 8px rgb(0 0 0 / 0.4);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-instant: 0ms;
+    --duration-fast: 0ms;
+    --duration-base: 0ms;
+    --duration-slow: 0ms;
+  }
+}
+
+/* Base */
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+	background: var(--background);
+	color: var(--foreground);
+	font-family: var(--font-sans);
+	font-size: var(--text-base);
+	line-height: var(--leading-normal);
+	-webkit-font-smoothing: antialiased;
+}
+h1, h2, h3 { font-family: var(--font-display); letter-spacing: var(--tracking-display); line-height: var(--leading-tight); }
+code, kbd, .mono { font-family: var(--font-mono); }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }

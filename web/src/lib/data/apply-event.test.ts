@@ -1,0 +1,104 @@
+import { QueryClient } from '@tanstack/query-core';
+import { describe, expect, it, vi } from 'vitest';
+import type { Job } from '#lib/api/types/Job.js';
+import type { Machine } from '#lib/api/types/Machine.js';
+import { job, machine } from '#lib/test-fixtures.js';
+import { applyEvent, isNewerJob, parseEvent, removeById, upsertById } from './apply-event.js';
+import { keys } from './query.js';
+
+function client() {
+	return new QueryClient({ defaultOptions: { queries: { retry: false } } });
+}
+
+describe('list helpers', () => {
+	it('upserts by id, replacing in place or appending/prepending', () => {
+		const a = { id: 'a', v: 1 };
+		const b = { id: 'b', v: 1 };
+		expect(upsertById([a], { id: 'a', v: 2 })).toEqual([{ id: 'a', v: 2 }]);
+		expect(upsertById([a], b)).toEqual([a, b]);
+		expect(upsertById([a], b, true)).toEqual([b, a]);
+		expect(upsertById(undefined, b)).toBeUndefined();
+	});
+	it('removes by id', () => {
+		expect(removeById([{ id: 'a' }, { id: 'b' }], 'a')).toEqual([{ id: 'b' }]);
+		expect(removeById(undefined, 'a')).toBeUndefined();
+	});
+	it('only takes a job update that is at least as new', () => {
+		const old = job({ updated_at: '2026-12-08T10:00:01Z' });
+		expect(isNewerJob(job({ updated_at: '2026-12-08T10:00:02Z' }), old)).toBe(true);
+		expect(isNewerJob(job({ updated_at: '2026-12-08T10:00:00Z' }), old)).toBe(false);
+		expect(isNewerJob(old, undefined)).toBe(true);
+	});
+});
+
+describe('applyEvent', () => {
+	it('machine: patches the list and the detail cache, and refreshes capacity when the state changes', () => {
+		const qc = client();
+		qc.setQueryData<Machine[]>(keys.machines, [machine({ state: 'stopped' })]);
+		const inv = vi.spyOn(qc, 'invalidateQueries');
+		applyEvent(qc, { type: 'machine', data: machine({ state: 'running' }) });
+		expect(qc.getQueryData<Machine[]>(keys.machines)?.[0].state).toBe('running');
+		expect(qc.getQueryData<Machine>(keys.machine('m1'))?.state).toBe('running');
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.capacity });
+	});
+
+	it('machine: a same-state update does not refresh capacity', () => {
+		const qc = client();
+		qc.setQueryData<Machine[]>(keys.machines, [machine()]);
+		const inv = vi.spyOn(qc, 'invalidateQueries');
+		applyEvent(qc, { type: 'machine', data: machine({ notes: 'hi' }) });
+		expect(qc.getQueryData<Machine[]>(keys.machines)?.[0].notes).toBe('hi');
+		expect(inv).not.toHaveBeenCalled();
+	});
+
+	it('machine_deleted: removes it, drops its snapshots, tells the sink', () => {
+		const qc = client();
+		qc.setQueryData<Machine[]>(keys.machines, [machine(), machine({ id: 'm2', name: 'other' })]);
+		qc.setQueryData(keys.snapshots('m1'), []);
+		const machineDeleted = vi.fn();
+		applyEvent(qc, { type: 'machine_deleted', data: { id: 'm1' } }, { machineDeleted });
+		expect(qc.getQueryData<Machine[]>(keys.machines)?.map((m) => m.id)).toEqual(['m2']);
+		expect(qc.getQueryData(keys.snapshots('m1'))).toBeUndefined();
+		expect(machineDeleted).toHaveBeenCalledWith('m1');
+	});
+
+	it('job: feeds the sink and the machine’s activity list, newest first, ignoring stale updates', () => {
+		const qc = client();
+		const first = job({ id: 'j1', created_at: '2026-12-08T09:00:00Z' });
+		qc.setQueryData<Job[]>(keys.machineJobs('m1'), [first]);
+		const sink = vi.fn();
+		const fresh = job({ id: 'j2', created_at: '2026-12-08T10:00:00Z' });
+		applyEvent(qc, { type: 'job', data: fresh }, { job: sink });
+		expect(sink).toHaveBeenCalledWith(fresh);
+		expect(qc.getQueryData<Job[]>(keys.machineJobs('m1'))?.map((j) => j.id)).toEqual(['j2', 'j1']);
+
+		const stale = job({ id: 'j2', message: 'old', updated_at: '2026-12-08T09:59:59Z' });
+		applyEvent(qc, { type: 'job', data: stale });
+		expect(qc.getQueryData<Job[]>(keys.machineJobs('m1'))?.[0].message).toBe(fresh.message);
+	});
+
+	it('job: a finished snapshot job refreshes the snapshots and the audit log', () => {
+		const qc = client();
+		const inv = vi.spyOn(qc, 'invalidateQueries');
+		applyEvent(qc, { type: 'job', data: job({ kind: 'snapshot', state: 'succeeded' }) });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.snapshots('m1') });
+		expect(inv).toHaveBeenCalledWith({ queryKey: ['audit'] });
+	});
+
+	it('resync: refetches everything and tells the sink', () => {
+		const qc = client();
+		const inv = vi.spyOn(qc, 'invalidateQueries');
+		const resync = vi.fn();
+		applyEvent(qc, { type: 'resync' }, { resync });
+		expect(inv).toHaveBeenCalledWith();
+		expect(resync).toHaveBeenCalled();
+	});
+});
+
+describe('parseEvent', () => {
+	it('accepts known events and rejects junk', () => {
+		expect(parseEvent('{"type":"resync"}')).toEqual({ type: 'resync' });
+		expect(parseEvent('not json')).toBeNull();
+		expect(parseEvent('{"type":"weird"}')).toBeNull();
+	});
+});

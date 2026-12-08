@@ -1,6 +1,10 @@
 import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
-import { defineConfig } from 'vite';
+import { defineConfig } from 'vitest/config';
+
+// `npm run dev` proxies /api to a local labd (dev_user mode). Override with LABD_URL,
+// e.g. LABD_URL=http://127.0.0.1:7613 npm run dev
+const labd = process.env.LABD_URL ?? 'http://127.0.0.1:7610';
 
 // SPA: labd embeds `build/` and serves index.html for unknown routes.
 export default defineConfig({
@@ -14,7 +18,13 @@ export default defineConfig({
 		})
 	],
 	server: {
-		// `npm run dev` talks to a local labd (dev_user mode)
-		proxy: { '/api': { target: 'http://127.0.0.1:7610', changeOrigin: false } }
+		proxy: { '/api': { target: labd, changeOrigin: false } }
+	},
+	preview: {
+		proxy: { '/api': { target: labd, changeOrigin: false } }
+	},
+	test: {
+		include: ['src/**/*.test.ts'],
+		environment: 'node'
 	}
 });

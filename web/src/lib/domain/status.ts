@@ -1,0 +1,108 @@
+// Machine and job status as shape + word + colour (never colour alone).
+import type { Job } from '#lib/api/types/Job.js';
+import type { JobKind } from '#lib/api/types/JobKind.js';
+import type { MachineState } from '#lib/api/types/MachineState.js';
+
+export type Tone = 'run' | 'stop' | 'busy' | 'err' | 'pause';
+/** circle = running, square = stopped, ring (spins) = busy, triangle = error, bars = paused */
+export type Shape = 'circle' | 'square' | 'ring' | 'triangle' | 'bars' | 'diamond';
+
+export interface StatusLook {
+	tone: Tone;
+	shape: Shape;
+	label: string;
+}
+
+const TONE_SHAPE: Record<Tone, Shape> = { run: 'circle', stop: 'square', busy: 'ring', err: 'triangle', pause: 'bars' };
+
+const STATES: Record<MachineState, { tone: Tone; label: string }> = {
+	running: { tone: 'run', label: 'Running' },
+	stopped: { tone: 'stop', label: 'Stopped' },
+	creating: { tone: 'busy', label: 'Creating' },
+	starting: { tone: 'busy', label: 'Starting' },
+	stopping: { tone: 'busy', label: 'Stopping' },
+	deleting: { tone: 'busy', label: 'Deleting' },
+	paused: { tone: 'pause', label: 'Paused' },
+	error: { tone: 'err', label: 'Needs attention' },
+	unknown: { tone: 'stop', label: 'Status unknown' }
+};
+
+/** What a running job is doing to a machine, as a busy-badge verb. */
+export const JOB_VERBS: Partial<Record<JobKind, string>> = {
+	create_machine: 'Creating',
+	delete_machine: 'Deleting',
+	start_machine: 'Starting',
+	stop_machine: 'Stopping',
+	reboot_machine: 'Restarting',
+	snapshot: 'Saving snapshot',
+	revert: 'Going back',
+	delete_snapshot: 'Deleting snapshot',
+	install_agent: 'Installing agent',
+	uninstall_agent: 'Removing agent',
+	collect_logs: 'Collecting logs'
+};
+
+export function isActiveJob(j: Pick<Job, 'state'>): boolean {
+	return j.state === 'queued' || j.state === 'running';
+}
+
+/**
+ * Badge for a machine. A running job on it wins (its verb is more precise than the state),
+ * and a known progress is appended: "Creating 62%".
+ */
+export function machineStatus(state: MachineState, job?: Job | null): StatusLook {
+	if (job && isActiveJob(job)) {
+		// Going back to the snapshot called clean is "Resetting" everywhere (prototype rev 1).
+		const verb = job.kind === 'revert' && /["“]clean["”]/.test(job.message) ? 'Resetting' : JOB_VERBS[job.kind];
+		if (verb) {
+			const pct = job.progress != null && job.kind === 'create_machine' ? ` ${Math.round(job.progress * 100)}%` : '';
+			return { tone: 'busy', shape: 'ring', label: verb + pct };
+		}
+	}
+	const s = STATES[state] ?? STATES.unknown;
+	return { tone: s.tone, shape: TONE_SHAPE[s.tone], label: s.label };
+}
+
+export function jobStatus(j: Pick<Job, 'state'>): StatusLook {
+	switch (j.state) {
+		case 'queued':
+			return { tone: 'busy', shape: 'ring', label: 'Waiting' };
+		case 'running':
+			return { tone: 'busy', shape: 'ring', label: 'Running' };
+		case 'succeeded':
+			return { tone: 'run', shape: 'circle', label: 'Succeeded' };
+		case 'failed':
+			return { tone: 'err', shape: 'triangle', label: 'Couldn’t finish' };
+		case 'cancelled':
+			return { tone: 'stop', shape: 'square', label: 'Cancelled' };
+	}
+}
+
+/** Plain words for a job kind ("Take snapshot"), for activity lists. */
+export const JOB_NAMES: Record<JobKind, string> = {
+	create_machine: 'Create machine',
+	delete_machine: 'Delete machine',
+	start_machine: 'Start',
+	stop_machine: 'Stop',
+	reboot_machine: 'Restart',
+	download_image: 'Download image',
+	build_golden: 'Prepare image',
+	install_agent: 'Install ControlUp agent',
+	uninstall_agent: 'Remove ControlUp agent',
+	collect_logs: 'Collect logs',
+	snapshot: 'Take snapshot',
+	revert: 'Go back to snapshot',
+	delete_snapshot: 'Delete snapshot'
+};
+
+/** Machine states that hold host RAM and count as "running" for quotas (labd's `is_active`). */
+export const ACTIVE_STATES: readonly MachineState[] = ['running', 'starting', 'paused', 'creating'];
+export const TRANSIENT_STATES: readonly MachineState[] = ['creating', 'starting', 'stopping', 'deleting'];
+
+/** "Creating win11-test", "Saving snapshot on win11-test"; falls back to the job's own message. */
+export function jobTitle(j: Pick<Job, 'kind' | 'message'>, machineName?: string): string {
+	const verb = JOB_VERBS[j.kind];
+	if (!verb || !machineName) return j.message;
+	const on = ['snapshot', 'revert', 'delete_snapshot', 'install_agent', 'uninstall_agent', 'collect_logs'].includes(j.kind);
+	return `${verb} ${on ? 'on ' : ''}${machineName}`;
+}

@@ -1,28 +1,160 @@
+// Typed client for labd's JSON API. Every shape comes from the generated types in ./types
+// (ts-rs, from lab-core): don't hand-write API types here.
 import type { ApiError } from './types/ApiError.js';
+import type { OpenConsoleRequest } from './types/OpenConsoleRequest.js';
+import type { OpenConsoleResponse } from './types/OpenConsoleResponse.js';
+import type { AuditEntry } from './types/AuditEntry.js';
+import type { AuditQuery } from './types/AuditQuery.js';
+import type { CreateMachineRequest } from './types/CreateMachineRequest.js';
+import type { CreateMachineResponse } from './types/CreateMachineResponse.js';
+import type { CreateSnapshotRequest } from './types/CreateSnapshotRequest.js';
+import type { DeleteMachineRequest } from './types/DeleteMachineRequest.js';
+import type { Health } from './types/Health.js';
+import type { HostCapacity } from './types/HostCapacity.js';
+import type { Job } from './types/Job.js';
+import type { JobsQuery } from './types/JobsQuery.js';
+import type { ListMachinesQuery } from './types/ListMachinesQuery.js';
+import type { Machine } from './types/Machine.js';
+import type { Snapshot } from './types/Snapshot.js';
+import type { StopRequest } from './types/StopRequest.js';
+import type { UpdateMachineRequest } from './types/UpdateMachineRequest.js';
+import type { UpdateUserRequest } from './types/UpdateUserRequest.js';
+import type { User } from './types/User.js';
 
-/** Thrown for any non-2xx response; carries the server's human message + hint. */
+/** Thrown for any failed request; carries the server's human message + hint. */
 export class LabApiError extends Error {
 	constructor(
+		/** HTTP status; 0 when the request never got an answer (network down, labd stopped). */
 		public status: number,
 		public body: ApiError
 	) {
 		super(body.message);
+		this.name = 'LabApiError';
 	}
 }
 
-export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
-	const res = await fetch(`/api${path}`, {
-		...init,
-		headers: { 'content-type': 'application/json', ...(init.headers ?? {}) }
-	});
-	if (!res.ok) {
-		let body: ApiError;
-		try {
-			body = await res.json();
-		} catch {
-			body = { code: 'network', message: `Request failed (${res.status})`, hint: 'Check that labd is running.' };
-		}
-		throw new LabApiError(res.status, body);
-	}
-	return res.status === 204 ? (undefined as T) : res.json();
+export const NETWORK_ERROR: ApiError = {
+	code: 'network',
+	message: 'Couldn’t reach Testlab',
+	hint: 'Check your network and Tailscale connection, then try again. If it keeps happening, ask an admin to check that labd is running.'
+};
+
+type Fetch = typeof fetch;
+let fetchImpl: Fetch = (...args) => fetch(...args);
+
+/** For tests: swap the fetch implementation. */
+export function setFetch(f: Fetch) {
+	fetchImpl = f;
 }
+
+type Query = Record<string, string | number | boolean | undefined>;
+
+export function queryString(q: Query | undefined): string {
+	if (!q) return '';
+	const p = new URLSearchParams();
+	for (const [k, v] of Object.entries(q)) if (v !== undefined) p.set(k, String(v));
+	const s = p.toString();
+	return s ? `?${s}` : '';
+}
+
+/** Turn a non-2xx response into a LabApiError, tolerating bodies that aren't ApiError JSON. */
+export async function errorFromResponse(res: Response): Promise<LabApiError> {
+	let body: ApiError | undefined;
+	try {
+		const json = await res.json();
+		if (json && typeof json.message === 'string') {
+			body = { code: String(json.code ?? 'unknown'), message: json.message, hint: json.hint ?? null };
+		}
+	} catch {
+		// not JSON: a proxy error page, or labd isn't running behind the dev proxy
+	}
+	if (!body) {
+		body =
+			res.status >= 502 && res.status <= 504
+				? { ...NETWORK_ERROR }
+				: {
+						code: 'http',
+						message: `Testlab answered with an unexpected error (HTTP ${res.status})`,
+						hint: 'Try again. If it keeps happening, ask an admin to check the labd logs.'
+					};
+	}
+	return new LabApiError(res.status, body);
+}
+
+export async function request<T>(
+	method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+	path: string,
+	body?: unknown,
+	signal?: AbortSignal
+): Promise<T> {
+	let res: Response;
+	try {
+		res = await fetchImpl(`/api${path}`, {
+			method,
+			signal,
+			headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+			body: body === undefined ? undefined : JSON.stringify(body)
+		});
+	} catch (e) {
+		if (e instanceof DOMException && e.name === 'AbortError') throw e;
+		throw new LabApiError(0, { ...NETWORK_ERROR });
+	}
+	if (!res.ok) throw await errorFromResponse(res);
+	if (res.status === 204) return undefined as T;
+	return (await res.json()) as T;
+}
+
+const get = <T>(path: string, signal?: AbortSignal) => request<T>('GET', path, undefined, signal);
+const enc = encodeURIComponent;
+
+/**
+ * The original low-level call (path under /api, fetch-style init), kept callable so existing
+ * code such as the dev console page works unchanged. New code uses the typed methods below.
+ */
+async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+	let res: Response;
+	try {
+		res = await fetchImpl(`/api${path}`, { ...init, headers: { 'content-type': 'application/json', ...(init.headers ?? {}) } });
+	} catch (e) {
+		if (e instanceof DOMException && e.name === 'AbortError') throw e;
+		throw new LabApiError(0, { ...NETWORK_ERROR });
+	}
+	if (!res.ok) throw await errorFromResponse(res);
+	if (res.status === 204) return undefined as T;
+	return (await res.json()) as T;
+}
+
+export const api = Object.assign(call, {
+	health: () => get<Health>('/health'),
+
+	me: () => get<User>('/me'),
+	users: () => get<User[]>('/users'),
+	updateUser: (id: string, req: UpdateUserRequest) => request<User>('PATCH', `/users/${enc(id)}`, req),
+	audit: (q: AuditQuery = {}) => get<AuditEntry[]>(`/audit${queryString(q)}`),
+
+	capacity: () => get<HostCapacity>('/host/capacity'),
+
+	machines: (q: ListMachinesQuery) => get<Machine[]>(`/machines${queryString(q.all ? { all: true } : {})}`),
+	machine: (id: string) => get<Machine>(`/machines/${enc(id)}`),
+	createMachine: (req: CreateMachineRequest) => request<CreateMachineResponse>('POST', '/machines', req),
+	updateMachine: (id: string, req: UpdateMachineRequest) =>
+		request<Machine>('PATCH', `/machines/${enc(id)}`, req),
+	startMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/start`),
+	stopMachine: (id: string, req: StopRequest) => request<Job>('POST', `/machines/${enc(id)}/stop`, req),
+	rebootMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/reboot`),
+	deleteMachine: (id: string, req: DeleteMachineRequest) =>
+		request<Job>('DELETE', `/machines/${enc(id)}`, req),
+
+	snapshots: (id: string) => get<Snapshot[]>(`/machines/${enc(id)}/snapshots`),
+	createSnapshot: (id: string, req: CreateSnapshotRequest) =>
+		request<Job>('POST', `/machines/${enc(id)}/snapshots`, req),
+	revertSnapshot: (id: string, name: string) =>
+		request<Job>('POST', `/machines/${enc(id)}/snapshots/${enc(name)}/revert`),
+	deleteSnapshot: (id: string, name: string) =>
+		request<Job>('DELETE', `/machines/${enc(id)}/snapshots/${enc(name)}`),
+
+	jobs: (q: JobsQuery = {}) => get<Job[]>(`/jobs${queryString(q)}`),
+	job: (id: string) => get<Job>(`/jobs/${enc(id)}`),
+	openConsole: (id: string, req: OpenConsoleRequest) => request<OpenConsoleResponse>('POST', `/machines/${enc(id)}/console`, req),
+	cancelJob: (id: string) => request<Job>('POST', `/jobs/${enc(id)}/cancel`)
+});

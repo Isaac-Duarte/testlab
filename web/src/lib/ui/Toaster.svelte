@@ -1,0 +1,66 @@
+<script lang="ts">
+	import { jobs } from '#lib/data/jobs.svelte.js';
+	import { toasts, type Toast } from '#lib/data/toasts.svelte.js';
+	import { timeLeft } from '#lib/domain/format.js';
+	import Icon from './Icon.svelte';
+	import Progress from './Progress.svelte';
+
+	function jobOf(t: Toast) {
+		return t.jobId ? jobs.byId[t.jobId] : undefined;
+	}
+</script>
+
+<section class="toasts" aria-label="Notifications">
+	{#each toasts.visible as t (t.id)}
+		{@const job = jobOf(t)}
+		<div class="toast" role={t.kind === 'error' ? 'alert' : 'status'}>
+			<span style="padding-top:2px;flex:none">
+				{#if t.kind === 'job'}
+					<svg class="spin" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" style="color:var(--status-busy)"
+						><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.3" stroke-width="2"></circle><path
+							d="M14 8a6 6 0 0 0-6-6"
+							stroke="currentColor"
+							stroke-width="2"
+							stroke-linecap="round"
+						></path></svg
+					>
+				{:else if t.kind === 'success'}
+					<span style="color:var(--status-running)"><Icon name="check" size={18} stroke={2.4} /></span>
+				{:else if t.kind === 'error'}
+					<span style="color:var(--status-error)"><Icon name="warning" size={18} /></span>
+				{:else}
+					<span style="color:var(--muted-foreground)"><Icon name="info" size={18} /></span>
+				{/if}
+			</span>
+			<div class="stack" style="flex:1;gap:6px;min-width:0">
+				<div style="font-weight:600">{t.title}</div>
+				{#if job}
+					<div class="sm muted" style="line-height:1.45">
+						{job.message}{#if job.eta_seconds != null}, {timeLeft(job.eta_seconds)}{/if}. You can leave this page; it carries on on the server.
+					</div>
+					<Progress value={job.state === 'queued' ? null : job.progress} label={t.title} />
+				{:else}
+					{#if t.body}<div class="sm muted" style="line-height:1.45">{t.body}</div>{/if}
+					{#if t.hint}<div class="sm" style="line-height:1.45">{t.hint}</div>{/if}
+				{/if}
+				{#if t.actions?.length}
+					<div class="row" style="gap:6px">
+						{#each t.actions as a (a.label)}
+							<button
+								type="button"
+								class="btn btn-sec btn-sm"
+								onclick={() => {
+									toasts.dismiss(t.id);
+									a.run();
+								}}>{a.label}</button
+							>
+						{/each}
+					</div>
+				{/if}
+			</div>
+			<button type="button" class="btn btn-gh btn-sm btn-icon" aria-label="Dismiss" style="color:var(--muted-foreground)" onclick={() => toasts.dismiss(t.id)}>
+				<Icon name="x" size={15} />
+			</button>
+		</div>
+	{/each}
+</section>

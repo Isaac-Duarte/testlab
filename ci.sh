@@ -9,5 +9,5 @@ if [[ "${1:-}" == "--integration" ]]; then
   cargo test --workspace -- --ignored --test-threads=1
 fi
 if [[ -f web/package.json ]]; then
-  (cd web && npm ci --silent && npm run check && npm run build)
+  (cd web && npm ci --silent && npm run check && npm test && npm run build)
 fi

@@ -14,6 +14,10 @@ pub struct TestlabFacts {
     pub os: Option<OsFamily>,
     pub variant: Option<String>,
     pub base: Option<String>,
+    /// The labd instance that defined the domain; None for domains made before WP-17.
+    pub instance: Option<String>,
+    /// Every attribute of the element (kept when a legacy domain is claimed).
+    pub attributes: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +142,16 @@ pub fn parse_domain(xml: &str) -> LabResult<DomainFacts> {
                     os: n.attribute("os").and_then(os_from_slug),
                     variant: n.attribute("variant").map(str::to_owned),
                     base: n.attribute("base").map(str::to_owned),
+                    instance: n
+                        .attribute("instance")
+                        .map(str::trim)
+                        .filter(|i| !i.is_empty())
+                        .map(str::to_owned),
+                    attributes: n
+                        .attributes()
+                        .filter(|a| a.namespace().is_none())
+                        .map(|a| (a.name().to_owned(), a.value().to_owned()))
+                        .collect(),
                 });
             }
         }
@@ -587,5 +601,29 @@ mod tests {
         assert_eq!(unit_to_mib(8388608, "KiB"), 8192);
         assert_eq!(unit_to_mib(4, "GiB"), 4096);
         assert_eq!(unit_to_mib(512, "MiB"), 512);
+    }
+
+    #[test]
+    fn testlab_instance_is_parsed() {
+        let with = format!(
+            "<domain><name>tl-a</name><metadata><testlab:machine xmlns:testlab='{TESTLAB_NS}' \
+             os='linux' variant='ubuntu' instance=' 3f2a-inst '/></metadata></domain>"
+        );
+        let t = parse_domain(&with).unwrap().testlab.unwrap();
+        assert_eq!(t.instance.as_deref(), Some("3f2a-inst"));
+        assert!(t.attributes.contains(&("variant".into(), "ubuntu".into())));
+        // No attribute, or an empty one: no instance (a legacy domain).
+        for attr in ["", " instance=''"] {
+            let xml = format!(
+                "<domain><name>tl-a</name><metadata><testlab:machine \
+                 xmlns:testlab='{TESTLAB_NS}' os='linux'{attr}/></metadata></domain>"
+            );
+            let t = parse_domain(&xml).unwrap().testlab.unwrap();
+            assert_eq!(t.instance, None, "{xml}");
+        }
+        // Another namespace's `machine` element is not Testlab's.
+        let other = "<domain><name>x</name><metadata><o:machine xmlns:o='urn:other' \
+                     instance='zzz'/></metadata></domain>";
+        assert!(parse_domain(other).unwrap().testlab.is_none());
     }
 }

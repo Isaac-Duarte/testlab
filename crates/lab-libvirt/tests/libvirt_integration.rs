@@ -3,8 +3,10 @@
 //! Run with: `cargo test -p lab-libvirt -- --ignored --test-threads=1`
 //!
 //! Rules: every domain is named `tl-test-*`, all data lives under
-//! `/srv/controlup/testlab-data/test/`, and a Drop guard removes domain + files even when
-//! an assertion fails. Pre-existing VMs (`win11-controlup`, `chromeos-flex`) are only listed.
+//! `/srv/controlup/testlab-data/test/` (or `$LAB_TEST_ROOT`, e.g. a scratch dir when the
+//! production data dir must not be touched), and a Drop guard removes domain + files even
+//! when an assertion fails. Pre-existing VMs (`win11-controlup`, `chromeos-flex`) are only
+//! listed.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,18 +18,26 @@ use lab_core::{
 use lab_libvirt::{LibvirtConfig, LibvirtProvider};
 
 const URI: &str = "qemu:///system";
-const TEST_ROOT: &str = "/srv/controlup/testlab-data/test";
+const DEFAULT_TEST_ROOT: &str = "/srv/controlup/testlab-data/test";
+/// The labd instance id these tests act as (WP-17).
+const TEST_INSTANCE: &str = "lab-libvirt-integration-tests";
 const ALPINE_URL: &str =
     "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/cloud/alpine-3.25.0-x86_64-tiny-r0.qcow2";
 const ALPINE_FILE: &str = "alpine-3.25.0-x86_64-tiny-r0.qcow2";
 
+fn test_root() -> PathBuf {
+    std::env::var_os("LAB_TEST_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_TEST_ROOT))
+}
+
 fn machines_dir() -> PathBuf {
-    Path::new(TEST_ROOT).join("machines")
+    test_root().join("machines")
 }
 
 /// The tiny Alpine nocloud image (~95 MB), downloaded once into the cache.
 fn alpine_base() -> PathBuf {
-    let cache = Path::new(TEST_ROOT).join("cache");
+    let cache = test_root().join("cache");
     let img = cache.join(ALPINE_FILE);
     if !img.exists() {
         std::fs::create_dir_all(&cache).unwrap();
@@ -45,7 +55,14 @@ fn alpine_base() -> PathBuf {
 }
 
 async fn provider() -> LibvirtProvider {
-    LibvirtProvider::connect(URI, LibvirtConfig::new(machines_dir()))
+    provider_as(TEST_INSTANCE).await
+}
+
+/// A provider acting as the labd with instance id `instance`.
+async fn provider_as(instance: &str) -> LibvirtProvider {
+    let mut cfg = LibvirtConfig::new(machines_dir());
+    cfg.instance_id = instance.to_owned();
+    LibvirtProvider::connect(URI, cfg)
         .await
         .expect("connect to libvirt")
 }
@@ -413,7 +430,7 @@ async fn gpu_templates_define_and_boot() {
 
 /// NoCloud seed ISO that makes the Alpine image install + start qemu-guest-agent.
 fn qga_seed_iso() -> PathBuf {
-    let cache = Path::new(TEST_ROOT).join("cache");
+    let cache = test_root().join("cache");
     let iso = cache.join("seed-qga.iso");
     if iso.exists() {
         return iso;
@@ -485,7 +502,7 @@ async fn guest_agent_exec_and_file_copy() {
     assert_eq!(out.stdout, "hello\n");
     assert_eq!(out.stderr, "oops\n");
 
-    let work = Path::new(TEST_ROOT).join("work").join(name);
+    let work = test_root().join("work").join(name);
     std::fs::create_dir_all(&work).unwrap();
     let src = work.join("payload.bin");
     let data: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
@@ -565,6 +582,12 @@ async fn external_snapshot_fallback_for_raw_nvram_domains() {
     );
     let conn = virt::connect::Connect::open(Some(URI)).unwrap();
     conn.define_domain_xml(&xml).unwrap();
+    // Prefix, no Testlab metadata: a legacy domain, which labd claims before using it.
+    assert!(
+        p.start(name).await.is_err(),
+        "unclaimed legacy domains are refused"
+    );
+    p.claim(name).await.unwrap();
 
     p.start(name).await.unwrap();
     wait_state(&p, name, MachineState::Running).await;
@@ -634,4 +657,122 @@ async fn delete_refuses_foreign_domains() {
         .map(|m| m.backend_ref)
         .collect();
     assert!(names.contains(&"win11-controlup".to_owned()));
+}
+
+/// WP-17: two labds share the host. Each lists and acts on only its own `tl-test-*`
+/// domain; a legacy (pre-instance-id) domain can be claimed by one of them, after which the
+/// other no longer sees it. Nothing boots: blank disks, define/undefine only.
+#[tokio::test]
+#[ignore = "needs libvirt on the host"]
+async fn two_instances_never_see_or_touch_each_others_domains() {
+    use lab_core::Ownership;
+    let run = &uuid::Uuid::new_v4().simple().to_string()[..6];
+    let (ia, ib) = (
+        format!("test-instance-a-{run}"),
+        format!("test-instance-b-{run}"),
+    );
+    let a = provider_as(&ia).await;
+    let b = provider_as(&ib).await;
+    let ta = TestDomain::new("inst-a");
+    let tb = TestDomain::new("inst-b");
+    let tl = TestDomain::new("legacy");
+    a.create(&spec(&ta.name, OsFamily::Linux, None, false))
+        .await
+        .unwrap();
+    b.create(&spec(&tb.name, OsFamily::Linux, None, false))
+        .await
+        .unwrap();
+    eprintln!("instance A = {ia} defined {}", ta.name);
+    eprintln!("instance B = {ib} defined {}", tb.name);
+
+    async fn listing(p: &LibvirtProvider) -> Vec<(String, lab_core::Ownership)> {
+        p.list()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.backend_ref.starts_with("tl-test-"))
+            .map(|m| (m.backend_ref, m.ownership))
+            .collect()
+    }
+    let la = listing(&a).await;
+    let lb = listing(&b).await;
+    eprintln!("A lists: {la:?}");
+    eprintln!("B lists: {lb:?}");
+    assert!(la.contains(&(ta.name.clone(), Ownership::Ours)));
+    assert!(lb.contains(&(tb.name.clone(), Ownership::Ours)));
+    assert!(!la.iter().any(|(n, _)| *n == tb.name), "A must not see B's");
+    assert!(!lb.iter().any(|(n, _)| *n == ta.name), "B must not see A's");
+
+    // Every per-domain call on the other instance's domain is refused.
+    for (p, other) in [(&a, &tb.name), (&b, &ta.name)] {
+        let mut refused = vec![];
+        let mut check = |what: &str, r: Result<(), LabError>| {
+            let e = r.expect_err(what);
+            assert!(
+                e.to_string().contains("another Testlab instance"),
+                "{what}: {e}"
+            );
+            refused.push(what.to_owned());
+        };
+        check("delete", p.delete(other).await);
+        check("start", p.start(other).await);
+        check("stop", p.stop(other, true).await);
+        check("reboot", p.reboot(other).await);
+        check("snapshot", p.snapshot(other, "x", "").await);
+        check("revert", p.revert(other, "x").await);
+        check("delete_snapshot", p.delete_snapshot(other, "x").await);
+        check("claim", p.claim(other).await);
+        check("send_key", p.send_key(other, &[28]).await);
+        check("state", p.state(other).await.map(|_| ()));
+        check("snapshots", p.snapshots(other).await.map(|_| ()));
+        check("consoles", p.consoles(other).await.map(|_| ()));
+        check("ip_address", p.ip_address(other).await.map(|_| ()));
+        check("exec", p.exec(other, "true", &[], None).await.map(|_| ()));
+        eprintln!("refused on {other}: {}", refused.join(", "));
+    }
+    // ... and both domains are still there.
+    let conn = virt::connect::Connect::open(Some(URI)).unwrap();
+    assert!(conn.lookup_domain_by_name(&ta.name).is_ok());
+    assert!(conn.lookup_domain_by_name(&tb.name).is_ok());
+
+    // A domain from a Testlab before instance ids (prefix, no metadata): both see it as
+    // legacy, neither may use or delete it until one claims it.
+    let xml = format!(
+        "<domain type='kvm'><name>{}</name><memory unit='MiB'>256</memory><vcpu>1</vcpu>
+          <os><type arch='x86_64' machine='q35'>hvm</type></os></domain>",
+        tl.name
+    );
+    conn.define_domain_xml(&xml).unwrap();
+    for p in [&a, &b] {
+        let l = listing(p).await;
+        assert!(l.contains(&(tl.name.clone(), Ownership::Legacy)), "{l:?}");
+        assert!(p.delete(&tl.name).await.is_err());
+        assert!(p.start(&tl.name).await.is_err());
+    }
+    a.claim(&tl.name).await.unwrap();
+    let la = listing(&a).await;
+    let lb = listing(&b).await;
+    eprintln!(
+        "after A claimed {}: A lists {la:?}, B lists {lb:?}",
+        tl.name
+    );
+    assert!(la.contains(&(tl.name.clone(), Ownership::Ours)));
+    assert!(!lb.iter().any(|(n, _)| *n == tl.name));
+    assert!(b.claim(&tl.name).await.is_err(), "B can't steal it back");
+    let meta = conn
+        .lookup_domain_by_name(&tl.name)
+        .unwrap()
+        .xml_desc(virt::sys::VIR_DOMAIN_XML_INACTIVE)
+        .unwrap();
+    assert!(meta.contains(&format!("instance=\"{ia}\"")), "{meta}");
+
+    // Each instance deletes its own.
+    a.delete(&ta.name).await.unwrap();
+    a.delete(&tl.name).await.unwrap();
+    b.delete(&tb.name).await.unwrap();
+    for n in [&ta.name, &tb.name, &tl.name] {
+        assert!(conn.lookup_domain_by_name(n).is_err(), "{n} left over");
+        assert!(!machines_dir().join(n).exists());
+    }
+    eprintln!("all three tl-test domains deleted by their owners");
 }

@@ -101,6 +101,26 @@ pub fn now() -> OffsetDateTime {
     t.replace_nanosecond(t.microsecond() * 1000).unwrap_or(t)
 }
 
+// ---------- instance id (WP-17) ----------
+
+/// This labd's stable instance id: a random UUID created on first start, then always the
+/// same (it is stamped into every VM this labd defines).
+pub async fn instance_id(db: &Db) -> LabResult<String> {
+    sqlx::query(
+        "INSERT INTO labd_instance (id, instance_id, created_at) VALUES (1, ?1, ?2)
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(fmt_ts(now()))
+    .execute(db)
+    .await
+    .db()?;
+    sqlx::query_scalar("SELECT instance_id FROM labd_instance WHERE id = 1")
+        .fetch_one(db)
+        .await
+        .db()
+}
+
 // ---------- settings ----------
 
 pub async fn get_setting<T: DeserializeOwned>(db: &Db, key: &str) -> LabResult<Option<T>> {
@@ -1024,5 +1044,21 @@ mod tests {
         let b = fmt_ts(t + time::Duration::milliseconds(1));
         assert_eq!(a.len(), b.len());
         assert!(a < b);
+    }
+
+    #[tokio::test]
+    async fn instance_id_is_created_once_and_stable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labd.sqlite");
+        let db = open(&path).await.unwrap();
+        let first = instance_id(&db).await.unwrap();
+        assert!(Uuid::parse_str(&first).is_ok(), "{first}");
+        assert_eq!(instance_id(&db).await.unwrap(), first);
+        db.close().await;
+        // Survives a restart; another database gets another id.
+        let db = open(&path).await.unwrap();
+        assert_eq!(instance_id(&db).await.unwrap(), first);
+        let other = open(&dir.path().join("other.sqlite")).await.unwrap();
+        assert_ne!(instance_id(&other).await.unwrap(), first);
     }
 }

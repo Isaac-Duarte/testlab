@@ -26,5 +26,5 @@ pub use error::{LabError, LabResult};
 pub use images::*;
 pub use model::*;
 pub use provider::{
-    ConsoleEndpoint, ConsoleScope, CreateSpec, DiscoveredMachine, ExecOutput, Provider,
+    ConsoleEndpoint, ConsoleScope, CreateSpec, DiscoveredMachine, ExecOutput, Ownership, Provider,
 };

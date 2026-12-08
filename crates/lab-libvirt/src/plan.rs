@@ -22,6 +22,8 @@ pub struct PlanInputs<'a> {
     /// Canonical base image path, if linked-cloning.
     pub base_image: Option<PathBuf>,
     pub install_media: Vec<PathBuf>,
+    /// The labd instance id stamped into the domain's Testlab metadata.
+    pub instance: String,
 }
 
 const FIRMWARE_HINT: &str = "Install the UEFI firmware package (Arch: `pacman -S edk2-ovmf`, \
@@ -116,6 +118,7 @@ pub fn plan(i: PlanInputs<'_>) -> LabResult<DomainPlan> {
             base: i.base_image.map(|b| b.to_string_lossy().into_owned()),
             created: i.created,
             gpu,
+            instance: i.instance,
         },
     })
 }
@@ -178,6 +181,7 @@ mod tests {
             console_password: "pw<&>".into(),
             base_image: s.base_image.as_ref().map(PathBuf::from),
             install_media: s.install_media.iter().map(PathBuf::from).collect(),
+            instance: "0f0e0d0c-test-inst".into(),
         })
         .unwrap();
         render_domain(&p)
@@ -291,6 +295,11 @@ mod tests {
         // Round-trip through our own parser: identifiable + inferred as Windows.
         let f = parse_domain(&xml).unwrap();
         assert_eq!(f.os_hint(), OsFamily::Windows);
+        // WP-17: the defining labd's instance id round-trips.
+        assert_eq!(
+            f.testlab.as_ref().unwrap().instance.as_deref(),
+            Some("0f0e0d0c-test-inst")
+        );
         assert_eq!(
             f.testlab.as_ref().unwrap().variant.as_deref(),
             Some("test-variant")
@@ -425,6 +434,7 @@ mod tests {
             console_password: String::new(),
             base_image: None,
             install_media: vec![],
+            instance: String::new(),
         })
         .unwrap_err();
         assert_eq!(e.code(), "unsupported");
@@ -444,6 +454,7 @@ mod tests {
             console_password: String::new(),
             base_image: None,
             install_media: vec![],
+            instance: String::new(),
         })
         .unwrap_err();
         assert!(e.hint().unwrap().contains("edk2-ovmf"));

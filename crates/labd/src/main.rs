@@ -95,7 +95,10 @@ async fn main() -> anyhow::Result<()> {
         data_dir: config.data_dir.clone(),
         memory_reserve_mib: config.memory_reserve_mib,
     });
-    let (registry, libvirt) = providers::build(&config).await?;
+    // WP-17: several labds may share this libvirt host; this id marks our machines.
+    let instance_id = db::instance_id(&db).await?;
+    tracing::info!(%instance_id, "labd instance");
+    let (registry, libvirt) = providers::build(&config, &instance_id).await?;
     if stale > 0
         && let Some(p) = registry.get(&lab_core::ProviderKind::Libvirt)
     {

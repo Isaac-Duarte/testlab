@@ -4,11 +4,19 @@
 //! Testlab may *list* and *use* them, but destructive operations are limited to domains
 //! named with the configured prefix, and file deletion is limited to the machine's own
 //! directory `<machines_dir>/<domain name>/`. Base images are never deleted.
+//!
+//! Several labd instances (production, dev instances of build agents) can share one
+//! libvirt host (WP-17). Every domain labd defines carries the instance id of that labd in
+//! its Testlab metadata, and [`classify`] sorts domains into [`DomainClass`]es: a labd
+//! never lists or touches another instance's domains, only *uses* (start, snapshot,
+//! guest agent, ...) its own and pre-existing ones, and only *destroys* its own.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use lab_core::{LabError, LabResult};
+
+use crate::inspect::TestlabFacts;
 
 const MAX_NAME: usize = 63;
 
@@ -43,6 +51,87 @@ pub fn ensure_managed(name: &str, prefix: &str) -> LabResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Whose domain this is, from this labd's point of view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DomainClass {
+    /// Testlab metadata with this labd's instance id.
+    Ours,
+    /// Testlab metadata with another labd's instance id.
+    Foreign { instance: String },
+    /// Made by a Testlab from before instance ids: Testlab metadata without an instance
+    /// id, or just the name prefix. Ours only once claimed (labd does that for machines
+    /// its database has); until then treated like a foreign domain.
+    Legacy,
+    /// Not made by Testlab (no metadata, no prefix): the host's own VMs.
+    PreExisting,
+}
+
+/// Sort a domain into its [`DomainClass`] for the labd with instance id `instance`.
+pub fn classify(
+    name: &str,
+    testlab: Option<&TestlabFacts>,
+    prefix: &str,
+    instance: &str,
+) -> DomainClass {
+    match testlab.and_then(|t| t.instance.as_deref()) {
+        Some(i) if !instance.is_empty() && i == instance => DomainClass::Ours,
+        Some(i) => DomainClass::Foreign {
+            instance: i.to_owned(),
+        },
+        None if testlab.is_some() || (!prefix.is_empty() && name.starts_with(prefix)) => {
+            DomainClass::Legacy
+        }
+        None => DomainClass::PreExisting,
+    }
+}
+
+/// What a provider call is about to do to a domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Look at it (state, snapshots list, IP).
+    Read,
+    /// Change it without destroying it: lifecycle, snapshots, guest agent, consoles.
+    Use,
+    /// Undefine it and delete its files, or drive it (keyboard) unattended.
+    Destroy,
+}
+
+/// Refuse `access` to a domain of class `class`:
+///
+/// * another instance's domains: nothing at all;
+/// * unclaimed legacy domains: reading only;
+/// * pre-existing VMs: reading and using (if labd imported them), never destroying;
+/// * our own: everything.
+pub fn ensure_access(name: &str, class: &DomainClass, access: Access) -> LabResult<()> {
+    match (class, access) {
+        (DomainClass::Ours, _) => Ok(()),
+        (DomainClass::Foreign { instance }, _) => Err(LabError::invalid(
+            format!(
+                "'{name}' belongs to another Testlab instance (labd {instance}), so this one won't touch it"
+            ),
+            Some(
+                "Several labds share this host. Manage the machine from the labd that \
+                 created it.",
+            ),
+        )),
+        (DomainClass::Legacy, Access::Read) => Ok(()),
+        (DomainClass::Legacy, _) => Err(LabError::invalid(
+            format!(
+                "'{name}' was made by an older Testlab and this labd hasn't adopted it, so it won't touch it"
+            ),
+            Some(
+                "labd adopts its own older machines within seconds of starting. If this \
+                 persists, the machine belongs to another Testlab instance on this host.",
+            ),
+        )),
+        (DomainClass::PreExisting, Access::Read | Access::Use) => Ok(()),
+        (DomainClass::PreExisting, Access::Destroy) => Err(LabError::invalid(
+            format!("'{name}' was not created by Testlab, so Testlab won't delete or rebuild it"),
+            Some("Remove VMs made outside Testlab yourself with virt-manager or `virsh undefine`."),
+        )),
+    }
 }
 
 pub fn validate_snapshot_name(name: &str) -> LabResult<()> {
@@ -127,6 +216,63 @@ mod tests {
         assert!(ensure_managed("tl-test-x", "tl-").is_ok());
         // An empty prefix would match everything: refuse.
         assert!(ensure_managed("anything", "").is_err());
+    }
+
+    fn meta(instance: Option<&str>) -> TestlabFacts {
+        TestlabFacts {
+            instance: instance.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn classify_by_instance() {
+        let me = "11111111-aaaa";
+        let mine = meta(Some(me));
+        let other = meta(Some("22222222-bbbb"));
+        let old = meta(None);
+        assert_eq!(classify("tl-a", Some(&mine), "tl-", me), DomainClass::Ours);
+        assert_eq!(
+            classify("tl-a", Some(&other), "tl-", me),
+            DomainClass::Foreign {
+                instance: "22222222-bbbb".into()
+            }
+        );
+        // Metadata without an instance, or just the prefix: an older Testlab's.
+        assert_eq!(classify("tl-a", Some(&old), "tl-", me), DomainClass::Legacy);
+        assert_eq!(classify("x-a", Some(&old), "tl-", me), DomainClass::Legacy);
+        assert_eq!(classify("tl-a", None, "tl-", me), DomainClass::Legacy);
+        assert_eq!(
+            classify("win11-controlup", None, "tl-", me),
+            DomainClass::PreExisting
+        );
+        // Our instance id on a domain without the prefix is still ours.
+        assert_eq!(classify("odd", Some(&mine), "tl-", me), DomainClass::Ours);
+        // An empty instance id never matches anything.
+        assert!(matches!(
+            classify("tl-a", Some(&meta(Some("x"))), "tl-", ""),
+            DomainClass::Foreign { .. }
+        ));
+    }
+
+    #[test]
+    fn access_rules() {
+        use Access::*;
+        let foreign = DomainClass::Foreign {
+            instance: "other".into(),
+        };
+        for a in [Read, Use, Destroy] {
+            assert!(ensure_access("tl-a", &DomainClass::Ours, a).is_ok());
+            let e = ensure_access("tl-a", &foreign, a).unwrap_err();
+            assert_eq!(e.code(), "invalid");
+            assert!(e.to_string().contains("another Testlab instance"), "{e}");
+        }
+        assert!(ensure_access("tl-a", &DomainClass::Legacy, Read).is_ok());
+        assert!(ensure_access("tl-a", &DomainClass::Legacy, Use).is_err());
+        assert!(ensure_access("tl-a", &DomainClass::Legacy, Destroy).is_err());
+        assert!(ensure_access("win11-controlup", &DomainClass::PreExisting, Read).is_ok());
+        assert!(ensure_access("win11-controlup", &DomainClass::PreExisting, Use).is_ok());
+        assert!(ensure_access("win11-controlup", &DomainClass::PreExisting, Destroy).is_err());
     }
 
     #[test]

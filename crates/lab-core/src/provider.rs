@@ -100,6 +100,29 @@ pub trait Provider: Send + Sync {
         guest_path: &str,
         local: &std::path::Path,
     ) -> LabResult<u64>;
+
+    /// Make a [`Ownership::Legacy`] machine this labd's own (e.g. stamp the labd instance id
+    /// into its metadata). Called by the reconciler only for legacy machines that labd's
+    /// database already has. Backends without instance ownership have nothing to do.
+    async fn claim(&self, _backend_ref: &str) -> LabResult<()> {
+        Ok(())
+    }
+}
+
+/// Which labd a machine on a backend belongs to. Several labds (production and dev
+/// instances) can share one host; each only adopts and acts on its own machines.
+/// Machines of *another* labd instance are never reported by [`Provider::list`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Ownership {
+    /// Made by this labd (carries its instance id).
+    Ours,
+    /// Made by a Testlab from before instance ids: this labd's only if its database
+    /// already has the machine (then it is claimed), otherwise another instance's.
+    Legacy,
+    /// Not made by Testlab (e.g. a VM built by hand before Testlab existed).
+    #[default]
+    Unmanaged,
 }
 
 /// A machine found on a backend, possibly not yet known to labd (e.g. pre-existing VMs).
@@ -112,6 +135,9 @@ pub struct DiscoveredMachine {
     /// Created by Testlab (has the provider's name prefix / Testlab metadata), as opposed
     /// to a pre-existing machine labd merely adopts.
     pub managed: bool,
+    /// Whose machine this is (WP-17). `managed` = `Ours` or `Legacy`.
+    #[serde(default)]
+    pub ownership: Ownership,
     /// Bytes of host storage the machine's own disks take (a linked clone's overlay, not
     /// the shared base image). Best effort: None when the backend can't tell.
     #[serde(default)]

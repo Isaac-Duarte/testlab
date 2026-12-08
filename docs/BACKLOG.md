@@ -23,3 +23,6 @@ Status: ☐ todo · ◐ in progress · ☑ done (verified by PM on host)
 | WP-14 | 5 | macOS: lab-mac-agent + Tart provider | | ☐ | |
 | WP-15 | 6 | Network profiles/shaping, scenarios, metrics, idle auto-stop | | ☐ | |
 | WP-16 | all | Astro Starlight docs + in-app guided tour. Routes: Starlight is served under `/docs/` (labd serves it before the SPA fallback); `/help` stays the SPA's in-app Help page, which links into `/docs/` | | ☐ | Newcomer can finish quick-start unaided |
+
+## Parked ideas (not planned)
+- **ControlUp environment scenario** (AD domain + Monitor + Real-Time DX agents + Scoutbees hive), modelled on github.com/IsaiahDuarte/cu-lab (Hyper-V/AutomatedLab). User said 2026-12-08: not needed now; the team tests only the DEX agent. Would need a Windows Server base image and encrypted DEX API / Scoutbees keys.

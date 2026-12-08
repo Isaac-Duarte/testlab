@@ -170,7 +170,15 @@ async fn machines_table_detail_and_lifecycle() {
     assert!(o.stdout.contains("create machine"));
     assert!(o.stdout.contains("snapshot"));
 
-    let o = labctl(&url, &["stop", "web-1", "--force"]).await;
+    // The revert above was only queued: wait until it no longer holds the machine.
+    let mut o = labctl(&url, &["stop", "web-1", "--force"]).await;
+    for _ in 0..50 {
+        if o.code == 0 || !o.stderr.contains("already running") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        o = labctl(&url, &["stop", "web-1", "--force"]).await;
+    }
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(o.stdout, "Force stop web-1: done.\n");
 

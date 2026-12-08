@@ -61,13 +61,10 @@ fn disk_usage(dir: &Path) -> LabResult<(u64, u64)> {
     while !p.exists() {
         p = p.parent().unwrap_or(Path::new("/"));
     }
-    let st = nix::sys::statvfs::statvfs(p).map_err(crate::error::internal)?;
-    let frag = st.fragment_size() as u64;
+    let st = rustix::fs::statvfs(p).map_err(|e| crate::error::internal(std::io::Error::from(e)))?;
+    let frag = st.f_frsize;
     let gib = 1024 * 1024 * 1024;
-    Ok((
-        st.blocks() as u64 * frag / gib,
-        st.blocks_available() as u64 * frag / gib,
-    ))
+    Ok((st.f_blocks * frag / gib, st.f_bavail * frag / gib))
 }
 
 const NVIDIA_QUERY: &[&str] = &[

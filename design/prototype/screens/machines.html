@@ -9,27 +9,29 @@
 </sc-if>
 </div>
 
-<section class="card" aria-label="Host capacity" style="padding:16px 20px;display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px 28px">
+<section class="card" aria-label="Room on lab-01" style="padding:16px 20px;display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px 28px">
 <div style="display:flex;flex-direction:column;gap:7px">
-<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-weight:600">RAM on lab-01</span><span class="sm num"><b style="font-weight:600">{{ ramUsed }}</b> of 46 GB used</span></div>
+<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-weight:600">RAM for machines</span><span class="sm num">{{ ramLine }}</span></div>
 <div class="meter" role="meter" aria-label="RAM for machines" aria-valuemin="0" aria-valuemax="46" aria-valuenow="{{ ramUsed }}"><span class="m-used" style="width:{{ ramPct }}"></span></div>
-<span class="xs muted">{{ ramFree }} GB free. Another 16 GB is held back for other services.</span>
+<span class="xs muted">{{ ramNote }}</span>
 </div>
 <div style="display:flex;flex-direction:column;gap:7px">
-<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-weight:600">Disk</span><span class="sm num"><b style="font-weight:600">131</b> of 229 GB used</span></div>
+<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-weight:600">Disk</span><span class="sm num">131 of 229 GB used</span></div>
 <div class="meter" role="meter" aria-label="Disk" aria-valuemin="0" aria-valuemax="229" aria-valuenow="131"><span class="m-used" style="width:57%"></span></div>
 <span class="xs muted">98 GB free. A new Windows machine starts near 14 GB.</span>
 </div>
+<sc-if value="{{ admin }}" hint-placeholder-val="{{ true }}">
 <div style="display:flex;flex-direction:column;gap:7px">
-<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-weight:600">GPU memory</span><span class="sm num"><b style="font-weight:600">38</b> of 48 GB used</span></div>
-<div class="meter" role="meter" aria-label="GPU memory, RTX A6000" aria-valuemin="0" aria-valuemax="48" aria-valuenow="38"><span class="m-held hatch" style="width:62.5%"></span><span class="m-used" style="width:16.7%"></span></div>
-<span class="xs muted">10 GB free. Other services use 30 GB of the A6000.</span>
+<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-weight:600">Graphics card memory</span><span class="sm num">38 of 48 GB used</span></div>
+<div class="meter" role="meter" aria-label="Graphics card memory" aria-valuemin="0" aria-valuemax="48" aria-valuenow="38"><span class="m-held hatch" style="width:62.5%"></span><span class="m-used" style="width:16.7%"></span></div>
+<span class="xs muted">10 GB free. Other services use 30 GB of it.</span>
 </div>
 <div style="display:flex;flex-direction:column;gap:7px">
-<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-weight:600">Mac node</span><span class="dense s-err xs" style="font-weight:600;color:var(--status-error-text)"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><path d="M5 0.6L9.6 9H0.4Z"></path></svg>Offline</span></div>
+<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-weight:600">Mac node</span><span class="dense xs" style="font-weight:600;color:var(--status-error-text)"><svg width="10" height="10" viewBox="0 0 10 10" fill="var(--status-error)" aria-hidden="true"><path d="M5 0.6L9.6 9H0.4Z"></path></svg>Offline</span></div>
 <div class="meter" aria-hidden="true"><span style="width:0"></span></div>
-<span class="xs" style="color:var(--status-error-text)">Not answering since 07:58. macOS machines can’t start until it’s back.</span>
+<span class="xs" style="color:var(--status-error-text)">Not answering since 07:58. macOS machines can’t start until it’s back. <a href="Team.dc.html">Check the Mac node</a></span>
 </div>
+</sc-if>
 </section>
 
 <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
@@ -38,7 +40,7 @@
 <button type="button" aria-pressed="{{ mineOn }}" onClick="{{ showMine }}">Mine <span class="count">{{ mineCount }}</span></button>
 <button type="button" aria-pressed="{{ teamOn }}" onClick="{{ showTeam }}">Team <span class="count">{{ teamCount }}</span></button>
 </div>
-<label for="q" class="sm muted" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Search machines</label>
+<label for="q" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Search machines</label>
 <div style="position:relative;width:260px;max-width:100%">
 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--muted-foreground)" stroke-width="2" stroke-linecap="round" aria-hidden="true" style="position:absolute;left:11px;top:10px"><circle cx="11" cy="11" r="6.5"></circle><path d="M16 16l4 4"></path></svg>
 <input id="q" class="input" type="search" placeholder="Search by name or system" value="{{ q }}" onChange="{{ onQ }}" style="padding-left:34px">
@@ -62,7 +64,7 @@
 <a class="btn btn-pri btn-lg" href="NewMachine.dc.html">Create your first machine</a>
 <a class="btn btn-gh btn-lg" href="Help.dc.html">How do test machines work?</a>
 </div>
-<p class="sm muted">Your team already has 7 machines. You can look at them under <button type="button" onClick="{{ showTeam }}" style="border:0;background:none;padding:0;font:inherit;color:var(--primary);text-decoration:underline;cursor:pointer">Team</button>; only their owners and admins can change them.</p>
+<p class="sm muted">Your team already has 7 machines. You can see them under <button type="button" onClick="{{ showTeam }}" style="border:0;background:none;padding:0;font:inherit;color:var(--primary);text-decoration:underline;cursor:pointer">Team</button>; only their owners, people they share with and admins can open or change them.</p>
 </div>
 <div aria-hidden="true" style="position:relative;aspect-ratio:4/3;border-radius:14px;background:var(--muted);border:1px solid var(--border);overflow:hidden">
 <div style="position:absolute;left:9%;top:11%;width:82%;height:66%;border-radius:12px;border:3px solid var(--foreground);background:var(--card);overflow:hidden">
@@ -76,12 +78,12 @@
 </sc-if>
 
 <sc-if value="{{ noMatch }}" hint-placeholder-val="{{ false }}">
-<div class="card" style="padding:28px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap"><span style="font-size:16px">No machines match “{{ q }}”.</span><button type="button" class="btn btn-sec" onClick="{{ clearQ }}">Clear the search to see all {{ listCount }}</button></div>
+<div class="card" style="padding:28px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap"><span style="font-size:16px">{{ noMatchText }}</span><button type="button" class="btn btn-sec" onClick="{{ clearQ }}">{{ clearText }}</button></div>
 </sc-if>
 
 <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(268px,1fr));gap:16px">
 <sc-for list="{{ cards }}" as="m" hint-placeholder-count="6">
-<article class="card" style="padding:14px;display:flex;flex-direction:column;gap:12px;border-color:{{ m.edge }};box-shadow:{{ m.glow }}">
+<article class="card" style="padding:14px;display:flex;flex-direction:column;gap:12px;position:relative;border-color:{{ m.edge }};box-shadow:{{ m.glow }}">
 <div aria-hidden="true" style="height:124px;border-radius:8px;position:relative;overflow:hidden;border:1px solid var(--border);background:{{ m.pvBg }}">
 <sc-if value="{{ m.pvWin }}" hint-placeholder-val="{{ false }}">
 <div style="position:absolute;left:14px;top:14px;width:46%;height:58px;border-radius:5px;background:var(--card);box-shadow:var(--shadow-sm)"><div style="height:9px;border-radius:5px 5px 0 0;background:var(--os-windows)"></div><div style="margin:8px;height:5px;width:60%;border-radius:3px;background:var(--muted)"></div><div style="margin:0 8px;height:5px;width:40%;border-radius:3px;background:var(--muted)"></div></div>
@@ -111,43 +113,64 @@
 </div>
 <div style="display:flex;gap:10px;align-items:flex-start">
 <span class="os sm {{ m.kcls }}"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ m.d }}"></path></svg></span>
-<div style="flex:1;min-width:0"><h3 style="font-family:var(--font-sans);letter-spacing:0;font-size:15px;overflow-wrap:anywhere"><a href="Machine.dc.html" style="color:var(--foreground);text-decoration:none">{{ m.name }}</a></h3><div style="font-size:12.5px;color:var(--muted-foreground)">{{ m.osl }}, {{ m.size }}</div></div>
+<div style="flex:1;min-width:0"><h3 style="font-family:var(--font-sans);letter-spacing:0;font-size:15px;overflow-wrap:anywhere"><a href="{{ m.detailHref }}" style="color:var(--foreground);text-decoration:none">{{ m.name }}</a></h3><div style="font-size:12.5px;color:var(--muted-foreground)">{{ m.sub }}</div></div>
 </div>
 <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
 <sc-if value="{{ m.isRun }}" hint-placeholder-val="{{ true }}"><span class="badge s-run"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><circle cx="5" cy="5" r="4"></circle></svg>Running</span></sc-if>
 <sc-if value="{{ m.isStop }}" hint-placeholder-val="{{ false }}"><span class="badge s-stop"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="7" height="7" rx="1.5"></rect></svg>Stopped</span></sc-if>
-<sc-if value="{{ m.isBusy }}" hint-placeholder-val="{{ false }}"><span class="badge s-busy"><svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="15 8"></circle></svg>Creating {{ m.pctStr }}</span></sc-if>
+<sc-if value="{{ m.isBusy }}" hint-placeholder-val="{{ false }}"><span class="badge s-busy"><svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="15 8"></circle></svg>{{ m.busyLabel }}</span></sc-if>
 <sc-if value="{{ m.isErr }}" hint-placeholder-val="{{ false }}"><span class="badge s-err"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><path d="M5 0.6L9.6 9H0.4Z"></path></svg>Couldn’t start</span></sc-if>
 <sc-for list="{{ m.tags }}" as="t" hint-placeholder-count="1"><span class="chip">{{ t }}</span></sc-for>
 </div>
-<sc-if value="{{ m.isRun }}" hint-placeholder-val="{{ true }}"><div style="font-size:12.5px;color:var(--muted-foreground);display:flex;justify-content:space-between;gap:8px"><span class="mono">{{ m.ip }}</span><span>{{ m.agent }}</span></div></sc-if>
+<sc-if value="{{ m.isRun }}" hint-placeholder-val="{{ true }}"><div style="font-size:12.5px;color:var(--muted-foreground);display:flex;justify-content:space-between;gap:8px"><span class="mono">{{ m.ip }}</span><span style="text-align:right">{{ m.agent }}</span></div></sc-if>
 <sc-if value="{{ m.isStop }}" hint-placeholder-val="{{ false }}"><div style="font-size:12.5px;color:var(--muted-foreground)">{{ m.note }}</div></sc-if>
 <sc-if value="{{ m.isBusy }}" hint-placeholder-val="{{ false }}"><div style="display:flex;flex-direction:column;gap:6px"><div style="display:flex;justify-content:space-between;font-size:12.5px;gap:8px"><span>{{ m.step }}</span><span class="muted nowrap">{{ m.eta }}</span></div><div class="prog"><span style="width:{{ m.pctStr }}"></span></div></div></sc-if>
 <sc-if value="{{ m.isErr }}" hint-placeholder-val="{{ false }}"><p style="font-size:13px;line-height:1.45">{{ m.note }}</p></sc-if>
-<sc-if value="{{ m.showOwner }}" hint-placeholder-val="{{ false }}"><div style="display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--muted-foreground)"><span aria-hidden="true" style="width:20px;height:20px;border-radius:9999px;background:var(--secondary);color:var(--secondary-foreground);display:grid;place-items:center;font-size:10px;font-weight:700">{{ m.ini }}</span>{{ m.ownerName }}</div></sc-if>
+<sc-if value="{{ m.showOwner }}" hint-placeholder-val="{{ false }}"><div style="display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--muted-foreground)"><span aria-hidden="true" style="width:20px;height:20px;border-radius:9999px;background:var(--secondary);color:var(--secondary-foreground);display:grid;place-items:center;font-size:10px;font-weight:700">{{ m.ini }}</span><span>{{ m.ownerName }}</span></div></sc-if>
 <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;align-items:center">
-<sc-if value="{{ m.actRun }}" hint-placeholder-val="{{ true }}"><a class="btn btn-pri btn-sm" href="{{ m.consoleHref }}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ m.openIcon }}"></path></svg>{{ m.openLabel }}</a><a class="btn btn-gh btn-sm" href="Machine.dc.html">Details</a></sc-if>
-<sc-if value="{{ m.actStop }}" hint-placeholder-val="{{ false }}"><button type="button" class="btn btn-pri btn-sm"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M7 5l12 7-12 7Z"></path></svg>Start</button><button type="button" class="btn btn-gh btn-sm">Reset to clean</button></sc-if>
-<sc-if value="{{ m.actBusy }}" hint-placeholder-val="{{ false }}"><a class="btn btn-sec btn-sm" href="Machine.dc.html">Watch progress</a><button type="button" class="btn btn-gh btn-sm">Cancel</button></sc-if>
-<sc-if value="{{ m.actErr }}" hint-placeholder-val="{{ false }}"><button type="button" class="btn btn-sec btn-sm">Try again</button><a class="btn btn-gh btn-sm" href="Machine.dc.html">Show details</a></sc-if>
-<sc-if value="{{ m.viewOnly }}" hint-placeholder-val="{{ false }}"><a class="btn btn-gh btn-sm" href="Machine.dc.html">View details</a><span class="xs muted">Only {{ m.ownerFirst }} can change it</span></sc-if>
-<sc-if value="{{ m.canAct }}" hint-placeholder-val="{{ true }}"><button type="button" class="btn btn-gh btn-sm btn-icon" aria-label="More actions for {{ m.name }}" style="margin-left:auto"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"></circle><circle cx="12" cy="12" r="1.6"></circle><circle cx="19" cy="12" r="1.6"></circle></svg></button></sc-if>
+<sc-if value="{{ m.actRun }}" hint-placeholder-val="{{ true }}"><a class="btn btn-pri btn-sm" href="{{ m.consoleHref }}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ m.openIcon }}"></path></svg>{{ m.openLabel }}</a><a class="btn btn-gh btn-sm" href="{{ m.detailHref }}">Details</a></sc-if>
+<sc-if value="{{ m.actStop }}" hint-placeholder-val="{{ false }}"><button type="button" class="btn btn-pri btn-sm"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M7 5l12 7-12 7Z"></path></svg>Start</button><a class="btn btn-gh btn-sm" href="{{ m.detailHref }}">Details</a></sc-if>
+<sc-if value="{{ m.actBusy }}" hint-placeholder-val="{{ false }}"><a class="btn btn-sec btn-sm" href="MachineCreating.dc.html">Watch progress</a></sc-if>
+<sc-if value="{{ m.actErr }}" hint-placeholder-val="{{ false }}"><button type="button" class="btn btn-sec btn-sm">Try again</button><a class="btn btn-gh btn-sm" href="{{ m.errHref }}">{{ m.errLabel }}</a></sc-if>
+<sc-if value="{{ m.viewOnly }}" hint-placeholder-val="{{ false }}"><a class="btn btn-gh btn-sm" href="{{ m.detailHref }}">View details</a><span class="xs muted">{{ m.onlyText }}</span></sc-if>
+<sc-if value="{{ m.hasMenu }}" hint-placeholder-val="{{ true }}"><button type="button" class="btn btn-gh btn-sm btn-icon" aria-label="{{ m.menuLabel }}" aria-haspopup="menu" aria-expanded="{{ m.menuOpenS }}" onClick="{{ m.toggleMenu }}" style="margin-left:auto"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"></circle><circle cx="12" cy="12" r="1.6"></circle><circle cx="19" cy="12" r="1.6"></circle></svg></button></sc-if>
 </div>
+<sc-if value="{{ m.menuOpen }}" hint-placeholder-val="{{ false }}">
+<div class="menu" role="menu" aria-label="{{ m.menuLabel }}" style="right:12px;bottom:52px">
+<sc-if value="{{ m.isRun }}" hint-placeholder-val="{{ false }}"><button type="button" role="menuitem" class="btn btn-gh">Stop</button><button type="button" role="menuitem" class="btn btn-gh">Restart</button></sc-if>
+<button type="button" role="menuitem" class="btn btn-gh" onClick="{{ m.openReset }}">Reset to clean…</button>
+<a role="menuitem" class="btn btn-gh" href="{{ m.detailHref }}">Snapshots and more</a>
+</div>
+</sc-if>
 </article>
 </sc-for>
 </div>
 </div>
 
+<sc-if value="{{ resetOpen }}" hint-placeholder-val="{{ false }}">
+<div class="overlay">
+<div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="rs-t">
+<h2 id="rs-t">{{ resetTitle }}</h2>
+<p style="font-size:16px;line-height:24px">Clean is the machine right after Testlab set it up, before the agent and your changes. Everything since then is lost unless you snapshot it first. Your snapshots stay.</p>
+<sc-if value="{{ resetHasAgent }}" hint-placeholder-val="{{ false }}"><p class="sm" style="display:flex;gap:8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--status-busy)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:2px"><path d="M12 4L2.5 20h19Z"></path><path d="M12 10v4M12 17h.01"></path></svg><span>The ControlUp agent goes too: clean is from before it was installed.</span></p>
+<label class="check" for="rs-agent"><input id="rs-agent" type="checkbox" checked="{{ resetReinstall }}" onChange="{{ onResetReinstall }}"><span class="label">Install the ControlUp agent again afterwards (Default lab profile)</span></label></sc-if>
+<label class="check" for="rs-keep"><input id="rs-keep" type="checkbox" checked="{{ resetKeep }}" onChange="{{ onResetKeep }}"><span><span class="label">Snapshot the current state first</span><span class="help" style="display:block;margin-top:2px">Saved as “before-reset”, so you can come back to now.</span></span></label>
+<sc-if value="{{ resetNoUndo }}" hint-placeholder-val="{{ false }}"><p class="sm" style="color:var(--status-error-text);font-weight:600">You can’t undo this.</p></sc-if>
+<div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-gh" onClick="{{ closeReset }}">Keep current state</button><button type="button" class="btn {{ resetBtnCls }}" onClick="{{ doReset }}">{{ resetBtn }}</button></div>
+</div>
+</div>
+</sc-if>
+
 <sc-if value="{{ showToast }}" hint-placeholder-val="{{ false }}">
 <div class="toast" role="status" style="position:absolute;right:24px;bottom:24px;z-index:200">
 <span style="padding-top:2px;color:var(--status-busy)"><svg class="spin" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.3" stroke-width="2"></circle><path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path></svg></span>
-<div style="flex:1;display:flex;flex-direction:column;gap:6px"><div style="font-weight:600">Creating win11-dana-2</div><div class="sm muted" style="line-height:1.45">{{ newStep }}, {{ newEta }}. You can leave this page; it keeps building on the server and we’ll tell you when it’s ready.</div><div class="prog"><span style="width:{{ newPct }}%"></span></div></div>
+<div style="flex:1;display:flex;flex-direction:column;gap:6px"><div style="font-weight:600">{{ toastTitle }}</div><div class="sm muted" style="line-height:1.45">{{ toastBody }}</div><sc-if value="{{ toastHasBar }}" hint-placeholder-val="{{ false }}"><div class="prog"><span style="width:{{ newPctStr }}"></span></div><a class="btn btn-gh btn-sm" href="MachineCreating.dc.html" style="align-self:flex-start;padding-left:0">Watch progress</a></sc-if></div>
 <button type="button" class="btn btn-gh btn-sm btn-icon" aria-label="Dismiss" onClick="{{ hideToast }}" style="color:var(--muted-foreground)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button>
 </div>
 </sc-if>
 <!--SCRIPT-->
 <!--PROPS{"variant":{"editor":"enum","options":["team","created","empty"],"default":"@@VARIANT@@","section":"Prototype"}}-->
-state = { filter: null, q: '', pct: 4, toast: true };
+state = { filter: null, q: '', pct: 4, toast: true, menu: null, reset: null, resetKeep: true, resetReinstall: true, resetting: null };
 v() { return this.props.variant ?? '@@VARIANT@@'; }
 componentDidMount() {
   if (this.v() === 'created') {
@@ -157,7 +180,7 @@ componentDidMount() {
     }, 1500);
   }
 }
-componentWillUnmount() { clearInterval(this.tick); }
+componentWillUnmount() { clearInterval(this.tick); clearTimeout(this.rt); }
 renderVals() {
   const D = {
     win: 'M5.5 4.5h13a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17V7a2.5 2.5 0 0 1 2.5-2.5ZM3 9h18M6 6.75h.01M8.5 6.75h.01',
@@ -168,58 +191,85 @@ renderVals() {
   };
   const PEOPLE = { dana: ['DK', 'Dana Kim'], sam: ['SR', 'Sam Rivera'], lee: ['LM', 'Lee Morgan'], priya: ['PN', 'Priya Nair'], alex: ['AC', 'Alex Chen'] };
   const DESK = 'M3 4h18v13H3ZM8 21h8M12 17v4', TERM = 'M5 7l5 5-5 5M12.5 17.5H19';
-  const v = this.v(), me = v === 'empty' ? 'alex' : 'dana', admin = me === 'dana';
-  const pct = this.state.pct;
-  const step = pct < 30 ? 'Step 1 of 4: copying disk image' : pct < 72 ? 'Step 2 of 4: Windows setup and first boot' : pct < 84 ? 'Step 3 of 4: taking the clean snapshot' : 'Step 4 of 4: installing ControlUp agent';
+  const st = this.state, v = this.v(), me = v === 'empty' ? 'alex' : 'dana', admin = me === 'dana';
+  const pct = st.pct;
+  // Same step names as the wizard and the machine page.
+  const STEPS = ['copying the image', 'running Windows setup', 'taking the clean snapshot', 'installing the ControlUp agent'];
+  const si = pct < 30 ? 0 : pct < 72 ? 1 : pct < 84 ? 2 : 3;
+  const step = 'Step ' + (si + 1) + ' of 4: ' + STEPS[si];
   const mins = Math.max(1, Math.round((100 - pct) * 6 / 96));
   const eta = mins <= 1 ? 'less than a minute left' : 'about ' + mins + ' min left';
   const base = [
-    { name: 'win11-controlup', k: 'win', osl: 'Windows 11 24H2', size: '8 GB, 4 vCPU', st: 'run', owner: 'dana', ip: '192.168.122.41', agent: 'Agent: installed', tags: ['Imported'], pv: 'win', open: 'desk' },
-    { name: 'chromeos-flex', k: 'cros', osl: 'ChromeOS Flex', size: '4 GB, 2 vCPU', st: 'run', owner: 'dana', ip: '192.168.122.57', agent: 'Agent: not available', tags: ['GPU'], pv: 'cros', open: 'desk' },
-    { name: 'ubuntu-srv-01', k: 'linux', osl: 'Ubuntu Server 24.04', size: '2 GB, 2 vCPU', st: 'run', owner: 'dana', ip: '192.168.122.63', agent: 'Agent: installed', tags: [], pv: 'term', open: 'term' },
-    { name: 'winsrv-2025-dc', k: 'win', osl: 'Windows Server 2025', size: '8 GB, 4 vCPU', st: 'stop', owner: 'dana', note: 'Stopped 3 days ago. Uses no RAM while stopped.', tags: [] },
-    { name: 'ubuntu-desk-sam', k: 'linux', osl: 'Ubuntu Desktop 24.04', size: '4 GB, 2 vCPU', st: 'busy', owner: 'sam', pct: 62, step: 'Step 2 of 3: first boot', eta: 'about 2 min left', tags: [] },
-    { name: 'gpu-desktop-priya', k: 'gpu', osl: 'GPU Linux desktop', size: '8 GB, 6 vCPU, 6 GB GPU', st: 'run', owner: 'priya', ip: '172.30.0.12', agent: 'Agent: installed', tags: ['Expires in 5 days'], pv: 'gpu', open: 'desk' },
-    { name: 'macos-15-qa', k: 'mac', osl: 'macOS 15', size: '8 GB, Mac node', st: 'err', owner: 'lee', note: 'The Mac node isn’t answering. It may be restarting. Try again in a few minutes; if it keeps failing, tell an admin.', tags: [] }
+    { name: 'win11-controlup', k: 'win', osl: 'Windows 11 24H2', size: '8 GB, 4 vCPU', st: 'run', owner: 'dana', ip: '192.168.122.41', agent: 'Agent: installed', agentOn: true, tags: ['Imported'], pv: 'win', open: 'desk', href: 'Machine.dc.html' },
+    { name: 'chromeos-flex', k: 'cros', osl: 'ChromeOS Flex', size: '4 GB, 2 vCPU', st: 'run', owner: 'dana', ip: '192.168.122.57', agent: 'Agent: not supported on ChromeOS yet', tags: ['Graphics card'], pv: 'cros', open: 'desk' },
+    { name: 'ubuntu-srv-01', k: 'linux', osl: 'Ubuntu Server 24.04', size: '2 GB, 2 vCPU', st: 'run', owner: 'dana', ip: '192.168.122.63', agent: 'Agent: installed', agentOn: true, tags: [], pv: 'term', open: 'term', href: 'MachineUbuntu.dc.html' },
+    { name: 'win11-sales-demo', k: 'win', osl: 'Windows 11 24H2', size: '8 GB, 4 vCPU', st: 'stop', owner: 'dana', agentOn: true, note: 'Stopped 3 days ago. Uses no RAM while stopped.', tags: [] },
+    { name: 'ubuntu-desk-sam', k: 'linux', osl: 'Ubuntu Desktop 24.04', size: '4 GB, 2 vCPU', st: 'busy', owner: 'sam', pct: 62, step: 'Step 2 of 3: running first-boot setup', eta: 'about 2 min left', tags: [] },
+    { name: 'gpu-desktop-priya', k: 'gpu', osl: 'GPU Linux desktop', size: '8 GB, 6 vCPU', st: 'run', owner: 'priya', ip: '172.30.0.12', agent: 'Agent: installed', agentOn: true, tags: ['Deletes itself in 5 days'], pv: 'gpu', open: 'desk' },
+    { name: 'macos-15-qa', k: 'mac', osl: 'macOS 15', size: '8 GB, on the Mac node', st: 'err', owner: 'lee', note: 'The Mac node isn’t answering. It may be restarting. Try again in a few minutes; if it keeps failing, tell an admin.', tags: [] }
   ];
   let all = base.slice();
-  if (v === 'created') all.unshift({ name: 'win11-dana-2', k: 'win', osl: 'Windows 11 24H2', size: '8 GB, 4 vCPU', st: 'busy', owner: 'dana', pct: pct, step: step, eta: eta, tags: ['New'], fresh: true });
+  if (v === 'created') all.unshift({ name: 'win11-dana-2', k: 'win', osl: 'Windows 11 24H2', size: '8 GB, 4 vCPU', st: 'busy', owner: 'dana', pct: pct, step: step, eta: eta, tags: ['New'], fresh: true, href: 'MachineCreating.dc.html' });
   const mine = all.filter(m => m.owner === me);
-  const filter = this.state.filter ?? (v === 'team' ? 'team' : 'mine');
+  const filter = st.filter ?? (v === 'team' ? 'team' : 'mine');
   const list = filter === 'mine' ? mine : all;
-  const q = this.state.q.trim().toLowerCase();
+  const q = st.q.trim().toLowerCase();
   const shown = q ? list.filter(m => m.name.includes(q) || m.osl.toLowerCase().includes(q)) : list;
   const kcls = { win: 'k-win', linux: 'k-linux', cros: 'k-cros', mac: 'k-mac', gpu: 'k-gpu' };
   const pvBg = { win: 'var(--os-windows-soft)', cros: 'var(--os-chromeos-soft)', term: 'var(--console-background)', gpu: '#0C1407' };
   const cards = shown.map(m => {
     const can = m.owner === me || admin;
-    const pv = m.st === 'run' ? m.pv : m.st;
-    return { ...m, d: D[m.k], kcls: kcls[m.k],
-      isRun: m.st === 'run', isStop: m.st === 'stop', isBusy: m.st === 'busy', isErr: m.st === 'err',
+    const resetting = st.resetting === m.name;
+    const s = resetting ? 'busy' : m.st;
+    const pv = s === 'run' ? m.pv : s === 'busy' && resetting ? m.pv || 'stop' : s;
+    const first = PEOPLE[m.owner][1].split(' ')[0];
+    return { ...m, d: D[m.k], kcls: kcls[m.k], sub: m.osl + ', ' + m.size, detailHref: m.href || 'Machine.dc.html',
+      isRun: s === 'run', isStop: s === 'stop', isBusy: s === 'busy', isErr: s === 'err',
+      busyLabel: resetting ? 'Resetting' : 'Creating ' + (m.pct || 0) + '%',
+      step: resetting ? 'Going back to the clean snapshot' : m.step, eta: resetting ? 'about 40 s' : m.eta,
       pvWin: pv === 'win', pvCros: pv === 'cros', pvTerm: pv === 'term', pvGpu: pv === 'gpu', pvStop: pv === 'stop', pvBusy: pv === 'busy', pvErr: pv === 'err',
-      pvBg: m.st === 'run' ? pvBg[m.pv] : m.st === 'err' ? 'var(--status-error-soft)' : 'var(--muted)',
-      pctStr: (m.pct || 0) + '%',
-      edge: m.fresh ? 'var(--primary)' : m.st === 'err' ? 'color-mix(in srgb, var(--status-error) 55%, var(--border))' : 'var(--border)',
+      pvBg: s === 'run' ? pvBg[m.pv] : s === 'err' ? 'var(--status-error-soft)' : 'var(--muted)',
+      pctStr: (resetting ? 50 : (m.pct || 0)) + '%',
+      edge: m.fresh ? 'var(--primary)' : s === 'err' ? 'color-mix(in srgb, var(--status-error) 55%, var(--border))' : 'var(--border)',
       glow: m.fresh ? '0 0 0 3px color-mix(in srgb, var(--primary) 25%, transparent)' : 'var(--shadow-xs)',
       consoleHref: m.open === 'term' ? 'ConsoleTerminal.dc.html' : 'Console.dc.html',
       openLabel: m.open === 'term' ? 'Open terminal' : 'Open desktop', openIcon: m.open === 'term' ? TERM : DESK,
-      showOwner: filter === 'team', ini: PEOPLE[m.owner][0], ownerName: m.owner === me ? PEOPLE[m.owner][1] + ' (you)' : PEOPLE[m.owner][1], ownerFirst: PEOPLE[m.owner][1].split(' ')[0],
-      canAct: can, viewOnly: !can,
-      actRun: can && m.st === 'run', actStop: can && m.st === 'stop', actBusy: can && m.st === 'busy', actErr: can && m.st === 'err' };
+      showOwner: filter === 'team', ini: PEOPLE[m.owner][0], ownerName: m.owner === me ? PEOPLE[m.owner][1] + ' (you)' : PEOPLE[m.owner][1],
+      onlyText: 'Only ' + first + ', people ' + first + ' shares with, or an admin can open or change it.',
+      viewOnly: !can, actRun: can && s === 'run', actStop: can && s === 'stop', actBusy: can && s === 'busy' && !resetting && !!m.fresh, actErr: can && s === 'err',
+      hasMenu: can && (s === 'run' || s === 'stop'), menuOpen: st.menu === m.name, menuOpenS: st.menu === m.name ? 'true' : 'false',
+      menuLabel: 'More actions for ' + m.name, errHref: admin ? 'Team.dc.html' : 'Help.dc.html', errLabel: admin ? 'Check the Mac node' : 'Ask an admin',
+      toggleMenu: () => this.setState({ menu: st.menu === m.name ? null : m.name }),
+      openReset: () => this.setState({ menu: null, reset: m, resetKeep: true, resetReinstall: true }) };
   });
   const ramUsed = v === 'created' ? 34 : 26;
   const emptyMine = filter === 'mine' && mine.length === 0 && !q;
+  const rs = st.reset;
+  const toastReset = st.toastReset;
   return {
-    themeClass: this.tc(),
-    cards: cards, q: this.state.q,
+    themeClass: this.tc(), admin,
+    cards: cards, q: st.q,
     onQ: (e) => this.setState({ q: e.target.value }), clearQ: () => this.setState({ q: '' }),
+    noMatchText: 'No machines match “' + st.q + '”.', clearText: 'Clear the search to see all ' + list.length,
     mineOn: filter === 'mine' ? 'true' : 'false', teamOn: filter === 'team' ? 'true' : 'false',
     showMine: () => this.setState({ filter: 'mine' }), showTeam: () => this.setState({ filter: 'team' }),
-    mineCount: mine.length, teamCount: all.length, listCount: list.length,
+    mineCount: mine.length, teamCount: all.length,
     summary: emptyMine ? '' : (filter === 'mine' ? 'Your machines' : 'Everyone’s machines on lab-01') + ', ' + shown.length + ' shown',
     emptyMine: emptyMine, noMatch: !!q && shown.length === 0, showNew: !emptyMine,
-    ramUsed: ramUsed, ramFree: 46 - ramUsed, ramPct: Math.round(ramUsed / 46 * 100) + '%',
-    showToast: v === 'created' && this.state.toast, hideToast: () => this.setState({ toast: false }),
-    newPct: pct, newStep: step, newEta: eta
+    ramUsed: ramUsed, ramLine: ramUsed + ' of 46 GB used', ramPct: Math.round(ramUsed / 46 * 100) + '%',
+    ramNote: (46 - ramUsed) + ' GB free. lab-01 has 46 GB for machines: 62 GB minus 16 GB held back for other services.',
+    resetOpen: !!rs, resetTitle: rs ? 'Reset ' + rs.name + ' to clean?' : '', resetHasAgent: !!(rs && rs.agentOn),
+    resetKeep: st.resetKeep, onResetKeep: (e) => this.setState({ resetKeep: e.target.checked }),
+    resetReinstall: st.resetReinstall, onResetReinstall: (e) => this.setState({ resetReinstall: e.target.checked }),
+    resetNoUndo: !st.resetKeep, resetBtn: st.resetKeep ? 'Reset to clean' : 'Reset and lose changes', resetBtnCls: st.resetKeep ? 'btn-pri' : 'btn-des',
+    closeReset: () => this.setState({ reset: null }),
+    doReset: () => { const n = rs.name; this.setState({ reset: null, resetting: n, toastReset: { n, keep: st.resetKeep, agent: rs.agentOn && st.resetReinstall } }); clearTimeout(this.rt); this.rt = setTimeout(() => this.setState({ resetting: null }), 6000); },
+    showToast: (v === 'created' && st.toast) || !!toastReset,
+    toastHasBar: !toastReset,
+    toastTitle: toastReset ? 'Resetting ' + toastReset.n + ' to clean' : 'Creating win11-dana-2',
+    toastBody: toastReset ? (toastReset.keep ? 'Saving “before-reset” first, then going back. ' : 'Going back now. ') + 'About 40 s.' + (toastReset.agent ? ' Then the ControlUp agent goes back on.' : '')
+      : step + ', ' + eta + '. You can leave this page; it keeps building on the server and we’ll tell you when it’s ready.',
+    hideToast: () => this.setState(toastReset ? { toastReset: null } : { toast: false }),
+    newPctStr: pct + '%'
   };
 }

@@ -1,6 +1,6 @@
 <div class="page">
 <div class="ph">
-<div><h1>Help</h1><p class="lead">Testlab in five minutes. Still stuck? Ask an admin: Dana Kim set up lab-01 and can see everything here.</p></div>
+<div><h1>Help</h1><p class="lead">Testlab in five minutes. Still stuck? Ask an admin; their names are below.</p></div>
 <div style="position:relative;width:300px;max-width:100%"><label for="hq" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Search help</label><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--muted-foreground)" stroke-width="2" stroke-linecap="round" aria-hidden="true" style="position:absolute;left:11px;top:10px"><circle cx="11" cy="11" r="6.5"></circle><path d="M16 16l4 4"></path></svg><input id="hq" class="input" type="search" placeholder="Search help, e.g. snapshot" value="{{ q }}" onChange="{{ onQ }}" style="padding-left:34px"></div>
 </div>
 
@@ -27,17 +27,25 @@
 
 <div style="display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start">
 <section class="card" aria-labelledby="btns" style="flex:999 1 520px;overflow:hidden">
-<div class="pad" style="padding-bottom:8px"><h2 id="btns" class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">What does this button do?</h2><p class="sm muted" style="margin-top:2px">Every button on a machine, what it does, and whether you can undo it.</p></div>
+<div class="pad" style="padding-bottom:8px"><h2 id="btns" class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">What does this button do?</h2><p class="sm muted" style="margin-top:2px">Every button on a machine, what it does, and whether you can undo it. These are names, not buttons: the square shows the colour it has in Testlab (blue = main action, grey = everyday, red = removes something).</p></div>
 <sc-for list="{{ buttons }}" as="b" hint-placeholder-count="10">
 <div style="display:grid;grid-template-columns:170px minmax(0,1fr);gap:16px;align-items:start;padding:14px 20px;border-top:1px solid var(--border)">
-<span aria-hidden="true" class="btn btn-sm {{ b.cls }}" style="justify-self:start;cursor:default">{{ b.label }}</span>
-<div style="display:flex;flex-direction:column;gap:4px"><span class="sm"><b style="font-weight:600">{{ b.label }}.</b> {{ b.what }}</span><span class="xs" style="display:flex;gap:6px;align-items:center;color:{{ b.safeColor }}"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><path d="{{ b.safeShape }}"></path></svg>{{ b.safe }}</span></div>
+<span class="btn-label" style="justify-self:start;--lbl:{{ b.lbl }}">{{ b.label }}</span>
+<div style="display:flex;flex-direction:column;gap:4px"><span class="sm">{{ b.what }}</span><span class="xs" style="display:flex;gap:6px;align-items:center;color:{{ b.safeColor }}"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><path d="{{ b.safeShape }}"></path></svg>{{ b.safe }}</span></div>
 </div>
 </sc-for>
-<sc-if value="{{ noButtons }}" hint-placeholder-val="{{ false }}"><p class="sm muted" style="padding:14px 20px;border-top:1px solid var(--border)">No buttons match “{{ q }}”.</p></sc-if>
+<sc-if value="{{ noButtons }}" hint-placeholder-val="{{ false }}"><p class="sm muted" style="padding:14px 20px;border-top:1px solid var(--border)">{{ noButtonsText }}</p></sc-if>
 </section>
 
-<section class="card pad" aria-labelledby="faq" style="flex:1 1 360px;display:flex;flex-direction:column;gap:6px">
+<div style="flex:1 1 360px;display:flex;flex-direction:column;gap:20px">
+<section class="card pad" aria-labelledby="ask" style="display:flex;flex-direction:column;gap:12px">
+<h2 id="ask" class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">Ask an admin</h2>
+<p class="sm muted">Admins can change quotas, add images and agent profiles, and fix lab-01. This list updates itself from Team and capacity.</p>
+<ul style="display:flex;flex-direction:column;gap:10px">
+<sc-for list="{{ admins }}" as="a" hint-placeholder-count="1"><li style="display:flex;gap:10px;align-items:center"><span aria-hidden="true" style="width:30px;height:30px;border-radius:9999px;background:var(--accent);color:var(--accent-foreground);display:grid;place-items:center;font-size:11px;font-weight:700;flex:none">{{ a.ini }}</span><span style="display:flex;flex-direction:column;line-height:1.35"><span style="font-weight:600">{{ a.name }}</span><span class="mono xs muted">{{ a.login }}</span></span></li></sc-for>
+</ul>
+</section>
+<section class="card pad" aria-labelledby="faq" style="display:flex;flex-direction:column;gap:6px">
 <h2 id="faq" class="sec-title" style="font-family:var(--font-sans);letter-spacing:0;margin-bottom:6px">Questions people ask</h2>
 <sc-for list="{{ faq }}" as="f" hint-placeholder-count="8">
 <details style="border-top:1px solid var(--border);padding:10px 0" open="{{ f.open }}">
@@ -45,8 +53,9 @@
 <p class="sm muted" style="margin-top:6px;line-height:1.6">{{ f.a }}</p>
 </details>
 </sc-for>
-<sc-if value="{{ noFaq }}" hint-placeholder-val="{{ false }}"><p class="sm muted">No questions match “{{ q }}”. <button type="button" onClick="{{ clearQ }}" style="border:0;background:none;padding:0;font:inherit;color:var(--primary);text-decoration:underline;cursor:pointer">Clear the search</button>.</p></sc-if>
+<sc-if value="{{ noFaq }}" hint-placeholder-val="{{ false }}"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span class="sm muted">{{ noFaqText }}</span><button type="button" class="btn btn-gh btn-sm" onClick="{{ clearQ }}">Clear the search</button></div></sc-if>
 </section>
+</div>
 </div>
 </div>
 <!--SCRIPT-->
@@ -55,32 +64,34 @@ renderVals() {
   const q = this.state.q.trim().toLowerCase();
   const OK = 'M5 1A4 4 0 1 1 5 9A4 4 0 1 1 5 1Z', CARE = 'M5 0.6L9.6 9H0.4Z', MID = 'M1.5 1.5H8.5V8.5H1.5Z';
   const B = [
-    ['Open desktop', 'btn-pri', 'Shows the machine’s screen in this browser tab. Close the tab and the machine keeps running.', 'Always safe', 'ok'],
-    ['Open terminal', 'btn-pri', 'For machines without a desktop, like Ubuntu Server. A command line in the browser, no password needed.', 'Always safe', 'ok'],
-    ['Start', 'btn-pri', 'Turns a stopped machine on. It takes RAM from lab-01 again, so it may say there isn’t room.', 'Safe', 'ok'],
-    ['Stop', 'btn-sec', 'Shuts the machine down like a normal shutdown. It keeps its disk and snapshots and uses no RAM while stopped.', 'Safe. Start it again any time.', 'ok'],
-    ['Force stop', 'btn-gh', 'Pulls the plug. Only for when Stop hangs; unsaved work inside the machine is lost.', 'Use with care', 'mid'],
-    ['Take snapshot', 'btn-sec', 'Saves the whole machine as it is right now, disk and memory, so you can come back to this moment.', 'Always safe', 'ok'],
-    ['Go back to this', 'btn-sec', 'Returns the machine to a snapshot. Anything after it is lost, but we offer to snapshot the current state first.', 'Undo by snapshotting first', 'mid'],
-    ['Reset to clean', 'btn-gh', 'Goes back to the snapshot called clean: the machine as it was when it was created. Your other snapshots stay.', 'Undo by snapshotting first', 'mid'],
-    ['Collect logs', 'btn-pri', 'Zips the ControlUp agent’s logs so you can download them or attach them to a ticket.', 'Always safe', 'ok'],
-    ['Reinstall', 'btn-sec', 'Takes the ControlUp agent off and puts it back with the same profile. Try it when the agent stops reporting.', 'Safe', 'ok'],
-    ['Uninstall', 'btn-red', 'Removes the ControlUp agent. The machine stops reporting to its tenant.', 'Install again any time', 'mid'],
-    ['Delete machine', 'btn-des', 'Removes the machine, its disk and all its snapshots for good. You type its name to confirm.', 'Can’t be undone', 'care']
-  ].map(([label, cls, what, safe, s]) => ({ label, cls, what, safe, safeColor: s === 'ok' ? 'var(--status-running-text)' : s === 'mid' ? 'var(--status-busy-text)' : 'var(--status-error-text)', safeShape: s === 'ok' ? OK : s === 'mid' ? MID : CARE }));
+    ['Open desktop', 'pri', 'Shows the machine’s screen in this browser tab. Close the tab and the machine keeps running.', 'Always safe', 'ok'],
+    ['Open terminal', 'pri', 'For machines without a desktop, like Ubuntu Server. A command line in the browser, no password needed.', 'Always safe', 'ok'],
+    ['Start', 'pri', 'Turns a stopped machine on. It takes RAM from lab-01 again, so it may say there isn’t room.', 'Safe', 'ok'],
+    ['Stop', 'sec', 'Shuts the machine down like a normal shutdown. It keeps its disk and snapshots and uses no RAM while stopped.', 'Safe. Start it again any time.', 'ok'],
+    ['Force stop', 'sec', 'Pulls the plug. Only for when Stop hangs; unsaved work inside the machine is lost.', 'Use with care', 'mid'],
+    ['Take snapshot', 'sec', 'Saves the whole machine as it is right now, disk and memory, so you can come back to this moment.', 'Always safe', 'ok'],
+    ['Go back to this', 'sec', 'Returns the machine to a snapshot. Anything after it is lost, but we offer to snapshot the current state first.', 'Undo by snapshotting first', 'mid'],
+    ['Reset to clean', 'sec', 'Goes back to clean: the machine right after Testlab set it up (or imported it), before the agent and your changes. The agent goes too, but you can have it put back. Your other snapshots stay.', 'Undo by snapshotting first', 'mid'],
+    ['Collect logs', 'sec', 'Zips the ControlUp agent’s logs so you can download them or attach them to a ticket.', 'Always safe', 'ok'],
+    ['Reinstall', 'sec', 'Takes the ControlUp agent off and puts it back with the same profile. Try it when the agent stops reporting.', 'Safe', 'ok'],
+    ['Uninstall', 'red', 'Removes the ControlUp agent. The machine stops reporting to its tenant.', 'Install again any time', 'mid'],
+    ['Delete machine', 'red', 'Removes the machine, its disk and all its snapshots for good. You type its name to confirm.', 'Can’t be undone', 'care']
+  ].map(([label, cls, what, safe, s]) => ({ label, lbl: cls === 'pri' ? 'var(--primary)' : cls === 'red' ? 'var(--status-error)' : 'var(--muted-foreground)', what, safe, safeColor: s === 'ok' ? 'var(--status-running-text)' : s === 'mid' ? 'var(--status-busy-text)' : 'var(--status-error-text)', safeShape: s === 'ok' ? OK : s === 'mid' ? MID : CARE }));
   const F = [
     ['What is a machine?', 'A complete computer that runs on lab-01, the team’s shared host, and opens in your browser. Other tools call it a VM or virtual machine. It’s yours to break: snapshots put it back.'],
-    ['Why can’t I start my machine?', 'Usually because lab-01 is short of RAM or you’ve reached your quota. The machine card says which, with the numbers. Stop a machine you aren’t using, pick a smaller size, or ask an admin for a bigger quota.'],
+    ['Why can’t I start my machine?', 'Usually because lab-01 is short of RAM or you’ve reached your RAM quota. The machine card says which, with the numbers. Your quota counts running machines only, so stopping one you aren’t using frees room. Or pick a smaller size, or ask an admin for more.'],
+    ['How much RAM is there?', 'lab-01 has 62 GB. 16 GB is held back for other services on the host, so 46 GB is for machines (62 minus 16). The bar on Machines shows how much of that 46 GB is in use.'],
     ['How do I sign in?', 'You don’t: Testlab knows you from Tailscale, the private network you’re already on. There’s no password. If Testlab doesn’t open, check that Tailscale is connected on your computer.'],
-    ['Who can see and change my machines?', 'Everyone on the team can see every machine under Team. Only you and admins can start, stop, change or delete yours.'],
-    ['Snapshot or reset to clean?', 'A snapshot is a moment you chose to save. Clean is the snapshot Testlab takes right after a machine is created, before the agent goes on. Reset to clean goes back to that one.'],
-    ['Does every machine need the ControlUp agent?', 'No. Choose No agent in the wizard for a plain machine. You can install it later from the machine’s Agent tab in one click.'],
+    ['Who can see and change my machines?', 'Everyone on the team can see every machine under Team. Only the owner, people the owner shares it with, and admins can open, start, stop, change or delete it.'],
+    ['Snapshot or reset to clean?', 'A snapshot is a moment you chose to save. Clean = the machine right after Testlab set it up (or imported it), before the agent and your changes. Reset to clean goes back to that one. Want a fresh machine that still has the agent? Go back to agent-installed instead.'],
+    ['Does every machine need the ControlUp agent?', 'No. Choose No agent in the wizard for a plain machine. You can install it later from the machine’s Agent tab in one click. Today the agent installs on Windows and Ubuntu. ChromeOS, Fedora and macOS need an installer first; for ChromeOS it says Agent: not supported on ChromeOS yet.'],
     ['How do I copy text into a machine?', 'In the dark bar above the desktop, press Clipboard, paste your text and press Send text. It’s typed into the machine as keystrokes.'],
     ['Why is macOS unavailable?', 'macOS machines run on a separate Mac mini, the Mac node, which holds at most 2 of them. When it’s offline or full, macOS shows as unavailable with the reason.'],
-    ['What happens when a machine deletes itself?', 'If you set Delete automatically in the wizard, Testlab reminds you the day before. On the day it stops and deletes the machine and its snapshots.']
+    ['What happens when a machine deletes itself?', 'Only if you ask: machines stay until you delete them. If you set Delete automatically in the wizard, Testlab reminds you the day before. On the day it stops the machine and keeps it 7 days, so you can still restore it. After that it’s deleted with its snapshots.']
   ].map(([fq, a], i) => ({ q: fq, a, open: i === 0 }));
   const m = (s) => !q || s.toLowerCase().includes(q);
   const buttons = B.filter(b => m(b.label + ' ' + b.what));
   const faq = F.filter(f => m(f.q + ' ' + f.a)).map(f => ({ ...f, open: q ? true : f.open }));
-  return { themeClass: this.tc(), q: this.state.q, onQ: (e) => this.setState({ q: e.target.value }), clearQ: () => this.setState({ q: '' }), buttons, faq, noButtons: buttons.length === 0, noFaq: faq.length === 0 };
+  const admins = [{ ini: 'DK', name: 'Dana Kim', login: 'dana@example.com' }];
+  return { themeClass: this.tc(), admins, noButtonsText: 'No buttons match “' + this.state.q + '”.', noFaqText: 'No questions match “' + this.state.q + '”.', q: this.state.q, onQ: (e) => this.setState({ q: e.target.value }), clearQ: () => this.setState({ q: '' }), buttons, faq, noButtons: buttons.length === 0, noFaq: faq.length === 0 };
 }

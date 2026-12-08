@@ -6,12 +6,13 @@ Status: ☐ todo · ◐ in progress · ☑ done (verified by PM on host)
 |---|---|---|---|---|---|
 | WP-00 | 0 | Repo, workspace, lab-core contract, CI script, ADR-0001 | PM | ☑ | `./ci.sh` green; TS types generated |
 | WP-01 | 0 | Design system artifact | design agent | ☑ | User approved 2026-12-08 |
-| WP-01b | 0 | Key-screens prototype artifact + newcomer walkthrough | design agents | ◐ | User approves; walkthrough issues resolved |
+| WP-01b | 0 | Key-screens prototype artifact + newcomer walkthrough | design agents | ☑ | User approves; walkthrough issues resolved |
 | WP-02 | 1 | `lab-libvirt` provider (lifecycle, snapshots, consoles, guest agent exec/copy, import) | build agent | ☑ | Unit tests + `--ignored` integration tests on a throwaway domain; existing VMs listed read-only |
 | WP-03 | 1 | `labd` core: axum API, SQLite migrations, Tailscale auth, provider registry, jobs + SSE, OpenAPI, SPA embedding | build agent | ☑ | API tests with a fake provider; `/api/openapi.json` served |
 | WP-04 | 1 | `labctl doctor` + `labctl` API client | build agent | ☑ | Doctor reports correctly on this host with fix hints |
-| WP-05 | 1 | Web UI shell: layout, auth'd user, machines list/detail, start/stop/snapshot | build agent | ◐ | Matches approved design; works against labd |
-| WP-06 | 1 | Guacamole tunnel (`lab-guac`) + console API + guacd deploy + dev console page | build agent | ✅ | Live VNC tunnel verified via real guacd 1.6.0. SPICE unsupported by guacd → templates should expose VNC. RDP awaits creds (WP-09). Follow-ups: reconnect on 515 during boot; inactivity timeout |
+| WP-05 | 1 | Web UI: all screens (phase A ☑ merged: machines, wizard, detail, console, team, help, images/agents stubs) | build agent | ◐ | Phase B: wire stubs to WP-05b APIs, real-guacd console check, sidebar full-height, mobile tabs, screen-reader pass |
+| WP-05b | 1 | API gaps from UI: catalog, settings, server-side clean snapshot, shared `can_act`, hostname, snapshot/job metadata, `PATCH /api/host` | build agent | ☐ | UI stubs have real endpoints; tests |
+| WP-06 | 1 | Guacamole tunnel (`lab-guac`) + console API + guacd deploy + dev console page | build agent | ☑ | Live VNC tunnel verified via real guacd 1.6.0. SPICE unsupported by guacd → templates should expose VNC. RDP awaits creds (WP-09). Follow-ups: reconnect on 515 during boot; inactivity timeout |
 | WP-07 | 1 | Deploy: systemd unit, Caddy route, guacd compose, install.sh (incl. DOCKER-USER hook) | build agent | ☐ | Teammate reaches portal over Tailscale |
 | WP-08 | 2 | ISO catalog + download manager (SHA256, progress) | | ☐ | |
 | WP-09 | 2 | Unattended installs + golden images + linked clones | | ☐ | Win11 clone boots with no clicks |

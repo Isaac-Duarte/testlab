@@ -304,7 +304,7 @@ pub fn storage(locs: &[lab_core::StorageLocation]) -> String {
                 (true, _, _) => "?".into(),
                 (false, _, _) => "UNAVAILABLE".into(),
             };
-            let mut disk = l.device.clone().unwrap_or_else(|| "?".into());
+            let mut disk = l.device.clone().unwrap_or_else(|| "-".into());
             match (l.rotational, l.usb) {
                 (_, Some(true)) => disk.push_str(" (USB)"),
                 (Some(true), _) => disk.push_str(" (spinning disk)"),

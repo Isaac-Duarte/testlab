@@ -240,15 +240,24 @@ async fn capacity_view() {
     let (_app, url) = labd_as_alice().await;
     let o = labctl(&url, &["capacity"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(
-        o.stdout,
-        "\
+    assert!(
+        o.stdout.starts_with(
+            "\
 Memory:      96 GiB available of 128 GiB (16 GiB kept back for other services, so 80 GiB for new machines)
 Disk:        1500 GiB free of 2000 GiB
 CPU threads: 32
 GPU:         none
-"
+
+Storage:
+LOCATION  PATH"
+        ),
+        "{}",
+        o.stdout
     );
+    // The test labd's data folder (a temp dir) and its default library/archive inside it.
+    for loc in ["data ", "library ", "archive "] {
+        assert!(o.stdout.contains(loc), "{}", o.stdout);
+    }
 }
 
 #[tokio::test]

@@ -54,9 +54,14 @@ pub enum Command {
     /// Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run it with sudo
     /// to also verify Docker's firewall rules.
     Doctor {
-        /// Where Testlab keeps VM disks and images (labd's data_dir).
-        #[arg(long, default_value = probe::DEFAULT_DATA_DIR)]
-        data_dir: PathBuf,
+        /// Where Testlab keeps VM disks and images (labd's data_dir). Default: data_dir from
+        /// --config, else /srv/controlup/testlab-data.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// labd's config, read (if readable) for data_dir, library_dir, archive_dir and their
+        /// drives.
+        #[arg(long, default_value = "/etc/labd/labd.toml")]
+        config: PathBuf,
         /// tailscaled's LocalAPI socket (labd's tailscale_socket).
         #[arg(long, default_value = probe::DEFAULT_TAILSCALE_SOCKET)]
         tailscale_socket: PathBuf,
@@ -316,11 +321,21 @@ pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if let Command::Doctor {
         data_dir,
+        config,
         tailscale_socket,
     } = &cli.command
     {
+        let text = std::fs::read_to_string(config).unwrap_or_default();
+        let get = |k: &str| probe::toml_get(&text, k).map(PathBuf::from);
         let opts = probe::Options {
-            data_dir: data_dir.clone(),
+            data_dir: data_dir
+                .clone()
+                .or_else(|| get("data_dir"))
+                .unwrap_or_else(|| probe::DEFAULT_DATA_DIR.into()),
+            library_dir: get("library_dir"),
+            library_mount: get("library_mount"),
+            archive_dir: get("archive_dir"),
+            archive_mount: get("archive_mount"),
             labd_url: cli.url.clone(),
             tailscale_socket: tailscale_socket.clone(),
         };

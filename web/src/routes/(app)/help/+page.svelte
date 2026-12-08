@@ -74,7 +74,7 @@
 			<li class="card stack" style="padding:18px;gap:12px">
 				<div aria-hidden="true" class="art" style="background:var(--muted)"><OsIcon kind="win" /><OsIcon kind="linux" /><OsIcon kind="cros" /></div>
 				<div class="row" style="gap:10px"><span class="num-dot">1</span><h3 style="font-size:18px">Create a machine</h3></div>
-				<p class="sm muted">Press New machine on the Machines page. Pick Windows 11, keep the Medium size, and press Create machine. It’s ready in about 6 minutes.</p>
+				<p class="sm muted">Press New machine on the Machines page. Pick Windows 11, keep the Medium size, and press Create machine. It’s ready in about 8 minutes, including one automatic restart. (If it says a base image is missing, an admin prepares it once on Images.)</p>
 			</li>
 			<li class="card stack" style="padding:18px;gap:12px">
 				<div aria-hidden="true" class="art" style="background:var(--console-background);border:1px solid var(--console-border);flex-direction:column;align-items:stretch;justify-content:flex-start;padding:0">

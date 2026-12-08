@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use lab_core::{
-    CatalogOs, CatalogPreset, CatalogResponse, Image, ImageKind, ImageState, Job, JobKind,
-    LabError, LabResult, OsFamily, Resources, SizePreset,
+    CatalogMedia, CatalogOs, CatalogPreset, CatalogResponse, Image, ImageKind, ImageSetup,
+    ImageState, Job, JobKind, LabError, LabResult, OsFamily, Resources, SizePreset,
 };
 use uuid::Uuid;
 
@@ -91,6 +91,41 @@ fn presets() -> Vec<CatalogPreset> {
     out
 }
 
+/// The API view of a catalog entry; `reason` is why it can't be used now (None = it can).
+fn catalog_os(o: &OsEntry, reason: Option<String>) -> CatalogOs {
+    CatalogOs {
+        id: o.id.clone(),
+        os: o.os,
+        name: o.name.clone(),
+        description: o.description.clone(),
+        available: reason.is_none(),
+        reason,
+        minutes: o.minutes,
+        variant: o.variant.clone(),
+        setup: match (o.unavailable.is_some(), o.install) {
+            (true, _) | (_, InstallMethod::Manual) => ImageSetup::Manual,
+            (_, InstallMethod::CloudInit) => ImageSetup::Download,
+            (_, InstallMethod::Autounattend) => ImageSetup::Build,
+        },
+        needs: o.needs.clone(),
+        downloadable: o.source.downloadable(),
+        source_page: o.source.page.clone(),
+        build_minutes: o.build_minutes,
+    }
+}
+
+fn catalog_media(c: &Catalog) -> Vec<CatalogMedia> {
+    c.media
+        .iter()
+        .map(|m| CatalogMedia {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            description: m.description.clone(),
+            downloadable: m.source.downloadable(),
+        })
+        .collect()
+}
+
 fn no_image(os_variant: &str) -> LabError {
     LabError::invalid(
         format!("No installer or base image is available for \"{os_variant}\""),
@@ -113,6 +148,7 @@ impl ImageCatalog for NoImages {
         Ok(CatalogResponse {
             os: vec![],
             presets: presets(),
+            media: vec![],
         })
     }
 }
@@ -137,20 +173,9 @@ impl ImageCatalog for FakeImages {
     async fn catalog(&self, _: &Db) -> LabResult<CatalogResponse> {
         let c = Catalog::embedded();
         Ok(CatalogResponse {
-            os: c
-                .os
-                .iter()
-                .map(|o| CatalogOs {
-                    id: o.id.clone(),
-                    os: o.os,
-                    name: o.name.clone(),
-                    description: o.description.clone(),
-                    available: true,
-                    reason: None,
-                    minutes: o.minutes,
-                })
-                .collect(),
+            os: c.os.iter().map(|o| catalog_os(o, None)).collect(),
             presets: presets(),
+            media: catalog_media(c),
         })
     }
 }
@@ -273,7 +298,7 @@ impl ImageLibrary {
             (InstallMethod::Autounattend, Some(Activity::Building)) => format!(
                 "The {} base image is being built (about {} minutes). Try again later.",
                 o.name,
-                o.build_minutes.unwrap_or(45)
+                o.build_minutes.unwrap_or(15)
             ),
             (InstallMethod::Autounattend, Some(_)) => format!(
                 "The {} installer is being added. An admin then needs to build the base image.",
@@ -871,19 +896,12 @@ impl ImageCatalog for ImageLibrary {
         let mut os = Vec::new();
         for o in &self.catalog.os {
             let reason = self.unavailable_reason(db, o).await?;
-            os.push(CatalogOs {
-                id: o.id.clone(),
-                os: o.os,
-                name: o.name.clone(),
-                description: o.description.clone(),
-                available: reason.is_none(),
-                reason,
-                minutes: o.minutes,
-            });
+            os.push(catalog_os(o, reason));
         }
         Ok(CatalogResponse {
             os,
             presets: presets(),
+            media: catalog_media(&self.catalog),
         })
     }
 

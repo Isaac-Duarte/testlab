@@ -11,6 +11,7 @@
 	import { ago, dateOnly, dateTime, gb, plural, utcTitle } from '#lib/domain/format.js';
 	import { machineStatus } from '#lib/domain/status.js';
 	import Icon from '#lib/ui/Icon.svelte';
+	import GuestLogin from './GuestLogin.svelte';
 
 	let {
 		m,
@@ -78,6 +79,8 @@
 				{/if}
 			</div>
 		</section>
+
+		{#if canUse && !m.imported && m.state !== 'creating'}<GuestLogin {m} />{/if}
 
 		<section class="card pad stack" style="gap:14px" aria-labelledby="agent-t">
 			<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">

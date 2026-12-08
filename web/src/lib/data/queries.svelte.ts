@@ -19,6 +19,23 @@ export function capacityQuery() {
 	return createQuery(() => ({ queryKey: keys.capacity, queryFn: api.capacity, refetchInterval: 15_000 }));
 }
 
+/** What can be created and why not. Image jobs refresh it (apply-event); this is the backup. */
+export function catalogQuery() {
+	return createQuery(() => ({ queryKey: keys.catalog, queryFn: api.catalog, staleTime: 60_000 }));
+}
+
+/**
+ * The image library. Polled while something is pending: members don't get admins' job
+ * events, and an admin's other tab may have started it.
+ */
+export function imagesQuery() {
+	return createQuery(() => ({
+		queryKey: keys.images,
+		queryFn: api.images,
+		refetchInterval: (q) => (q.state.data?.some((i) => i.state === 'pending') ? 10_000 : false)
+	}));
+}
+
 /** Every machine: everyone sees the whole team's (ADR-0002 #2). */
 export function machinesQuery(_session?: Session) {
 	return createQuery(() => ({

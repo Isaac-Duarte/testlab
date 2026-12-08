@@ -107,7 +107,7 @@ pub async fn register_image(
 }
 
 /// Admins: build the golden image machines are cloned from. Windows: a fully unattended
-/// install (about 45 minutes). Cloud images: the verified download. 202 + job.
+/// install (about 15 minutes). Cloud images: the verified download. 202 + job.
 #[utoipa::path(post, path = "/api/images/build", tag = "images",
     request_body = BuildImageRequest,
     responses((status = 202, body = Job), (status = 400, body = lab_core::ApiError), (status = 403, body = lab_core::ApiError)))]

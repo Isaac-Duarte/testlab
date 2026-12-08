@@ -22,6 +22,12 @@ describe('describeAudit', () => {
 		expect(describeAudit(entry('snapshot.delete', { snapshot: 'x' })).on).toBe('m-123456');
 	});
 
+	it('describes login reveals and image changes', () => {
+		expect(describeAudit(entry('machine.login.reveal', { name: 'ubu', username: 'testlab' }))).toMatchObject({ what: 'Showed the sign-in details', on: 'ubu', details: 'User testlab' });
+		expect(describeAudit(entry('image.register', { path: '/srv/iso/w.iso' }, 'win11-24h2'))).toMatchObject({ on: 'win11-24h2', details: '/srv/iso/w.iso', group: 'admin' });
+		expect(describeAudit(entry('image.delete', { name: 'Windows 11 base image', path: '/x' }, 'id'))).toMatchObject({ what: 'Deleted an image', on: 'Windows 11 base image' });
+	});
+
 	it('marks the automatic clean snapshot', () => {
 		expect(describeAudit(entry('snapshot.create', { name: 'w', snapshot: 'clean', automatic: true })).details).toContain('automatically');
 	});

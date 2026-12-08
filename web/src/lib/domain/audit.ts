@@ -60,6 +60,16 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 			return { what: 'Went back to snapshot', on: name, details: snap, group: 'machines', tone: 'neutral' };
 		case 'snapshot.delete':
 			return { what: 'Deleted snapshot', on: name, details: snap, group: 'machines', tone: 'neutral' };
+		case 'machine.login.reveal':
+			return { what: 'Showed the sign-in details', on: name, details: str(d.username) ? `User ${str(d.username)}` : '', group: 'machines', tone: 'admin' };
+		case 'image.download':
+			return { what: 'Started downloading an image', on: str(a.target_id), details: '', group: 'admin', tone: 'admin' };
+		case 'image.register':
+			return { what: 'Added an image file from the host', on: str(a.target_id), details: str(d.path), group: 'admin', tone: 'admin' };
+		case 'image.build':
+			return { what: 'Started building a base image', on: str(a.target_id), details: '', group: 'admin', tone: 'admin' };
+		case 'image.delete':
+			return { what: 'Deleted an image', on: str(d.name) || str(a.target_id), details: str(d.path), group: 'admin', tone: 'admin' };
 		case 'host.update': {
 			const r = d.memory_reserve_mib as { before?: number; after?: number } | undefined;
 			return {

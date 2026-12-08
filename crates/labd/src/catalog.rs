@@ -33,6 +33,9 @@ pub struct Source {
     pub provide: Option<String>,
     #[serde(default)]
     pub hint: Option<String>,
+    /// Web page where an admin downloads it by hand (shown on the Images screen).
+    #[serde(default)]
+    pub page: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
     /// File name to save the download as (and its name in the `sha256_url` list).

@@ -5,18 +5,24 @@ import type { OpenConsoleRequest } from './types/OpenConsoleRequest.js';
 import type { OpenConsoleResponse } from './types/OpenConsoleResponse.js';
 import type { AuditEntry } from './types/AuditEntry.js';
 import type { AuditQuery } from './types/AuditQuery.js';
+import type { BuildImageRequest } from './types/BuildImageRequest.js';
+import type { CatalogResponse } from './types/CatalogResponse.js';
 import type { CreateMachineRequest } from './types/CreateMachineRequest.js';
 import type { CreateMachineResponse } from './types/CreateMachineResponse.js';
 import type { CreateSnapshotRequest } from './types/CreateSnapshotRequest.js';
 import type { DeleteMachineRequest } from './types/DeleteMachineRequest.js';
+import type { DownloadImageRequest } from './types/DownloadImageRequest.js';
 import type { Health } from './types/Health.js';
 import type { HostCapacity } from './types/HostCapacity.js';
+import type { Image } from './types/Image.js';
 import type { Job } from './types/Job.js';
 import type { JobLogLine } from './types/JobLogLine.js';
 import type { JobLogQuery } from './types/JobLogQuery.js';
 import type { JobsQuery } from './types/JobsQuery.js';
 import type { ListMachinesQuery } from './types/ListMachinesQuery.js';
 import type { Machine } from './types/Machine.js';
+import type { MachineLogin } from './types/MachineLogin.js';
+import type { RegisterImageRequest } from './types/RegisterImageRequest.js';
 import type { Setting } from './types/Setting.js';
 import type { Snapshot } from './types/Snapshot.js';
 import type { StopRequest } from './types/StopRequest.js';
@@ -108,6 +114,19 @@ export async function request<T>(
 	return (await res.json()) as T;
 }
 
+/** GET a plain-text body (e.g. a build log). */
+export async function requestText(path: string, signal?: AbortSignal): Promise<string> {
+	let res: Response;
+	try {
+		res = await fetchImpl(`/api${path}`, { signal });
+	} catch (e) {
+		if (e instanceof DOMException && e.name === 'AbortError') throw e;
+		throw new LabApiError(0, { ...NETWORK_ERROR });
+	}
+	if (!res.ok) throw await errorFromResponse(res);
+	return res.text();
+}
+
 const get = <T>(path: string, signal?: AbortSignal) => request<T>('GET', path, undefined, signal);
 const enc = encodeURIComponent;
 
@@ -166,5 +185,17 @@ export const api = Object.assign(call, {
 	job: (id: string) => get<Job>(`/jobs/${enc(id)}`),
 	jobLog: (id: string, q: JobLogQuery = {}) => get<JobLogLine[]>(`/jobs/${enc(id)}/log${queryString(q)}`),
 	openConsole: (id: string, req: OpenConsoleRequest) => request<OpenConsoleResponse>('POST', `/machines/${enc(id)}/console`, req),
-	cancelJob: (id: string) => request<Job>('POST', `/jobs/${enc(id)}/cancel`)
+	cancelJob: (id: string) => request<Job>('POST', `/jobs/${enc(id)}/cancel`),
+
+	/** What can be created right now (with the reason when not), size presets, supporting discs. */
+	catalog: () => get<CatalogResponse>('/catalog'),
+	images: () => get<Image[]>('/images'),
+	downloadImage: (req: DownloadImageRequest) => request<Job>('POST', '/images/download', req),
+	registerImage: (req: RegisterImageRequest) => request<Job>('POST', '/images/register', req),
+	buildImage: (req: BuildImageRequest) => request<Job>('POST', '/images/build', req),
+	deleteImage: (id: string) => request<void>('DELETE', `/images/${enc(id)}`),
+	/** The full log of a golden-image build (admins, plain text). */
+	buildLog: (jobId: string) => requestText(`/images/logs/${enc(jobId)}`),
+	/** The guest's local account. Every reveal is written to the audit log. */
+	machineLogin: (id: string) => get<MachineLogin>(`/machines/${enc(id)}/login`)
 });

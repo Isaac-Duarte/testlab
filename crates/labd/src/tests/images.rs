@@ -124,6 +124,38 @@ async fn catalog_explains_what_is_missing() {
 }
 
 #[tokio::test]
+async fn catalog_says_how_each_base_image_is_made() {
+    let l = lib_app().await;
+    let (_, cat) = get(&l.app, "/api/catalog", BOB).await;
+    let win = os_entry(&cat, "win11-24h2");
+    assert_eq!(win["setup"], "build");
+    assert_eq!(win["variant"], "Pro");
+    assert_eq!(win["needs"], json!(["virtio-win"]));
+    assert_eq!(win["downloadable"], false);
+    assert!(
+        win["source_page"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://www.microsoft.com/"),
+        "{win}"
+    );
+    assert!(win["build_minutes"].as_u64().unwrap() >= 15, "{win}");
+    let ubu = os_entry(&cat, "ubuntu-24.04-server");
+    assert_eq!(ubu["setup"], "download");
+    assert_eq!(ubu["downloadable"], true);
+    assert_eq!(ubu["source_page"], Value::Null);
+    // Entries marked unavailable in the catalog are manual, whatever their install method.
+    assert_eq!(os_entry(&cat, "macos-15")["setup"], "manual");
+    let media = cat["media"].as_array().unwrap();
+    assert!(
+        media
+            .iter()
+            .any(|m| m["id"] == "virtio-win" && m["downloadable"] == true),
+        "{cat}"
+    );
+}
+
+#[tokio::test]
 async fn register_hashes_a_host_file_and_never_deletes_it() {
     let l = lib_app().await;
     let iso = l.dir.path().join("virtio-win.iso");

@@ -1,0 +1,141 @@
+// The Images screen's model: for each operating system in the catalog, the checklist an
+// admin works through so machines can be created from it, worked out from the image library.
+//
+//   download (Ubuntu Server):  1. Base image: download it (the checked cloud image is the base)
+//   build (Windows 11):        1. Installer ISO: an admin adds it (a file on the host)
+//                              2. Driver disc (virtio-win): download it or add a copy
+//                              3. Base image: build it (an unattended install, 15-20 min)
+import type { CatalogMedia } from '#lib/api/types/CatalogMedia.js';
+import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
+import type { Image } from '#lib/api/types/Image.js';
+import type { ImageKind } from '#lib/api/types/ImageKind.js';
+
+/** Where one checklist item stands. */
+export type ItemState = 'ready' | 'working' | 'failed' | 'missing' | 'blocked';
+
+export interface SetupItem {
+	/** What this item is, e.g. "Installer ISO", "Base image". */
+	label: string;
+	/** Catalog id the file belongs to (the OS, or a supporting disc such as virtio-win). */
+	catalogId: string;
+	kind: ImageKind;
+	state: ItemState;
+	/** The library file behind it (ready, in progress or failed), if any. */
+	image?: Image;
+	/** Testlab can fetch it itself; otherwise an admin adds a file that's on the host. */
+	downloadable: boolean;
+	/** For `blocked`: what has to happen first. */
+	waitingFor?: string;
+}
+
+export interface OsSetup {
+	os: CatalogOs;
+	items: SetupItem[];
+	/** Machines can be created from it now. */
+	ready: boolean;
+	/** Not automated: nothing an admin can do here. */
+	manual: boolean;
+	/** The next thing to do, for the row's summary line. */
+	next?: SetupItem;
+}
+
+/** Newest first; a ready file wins over a pending one, which wins over a failed one. */
+const RANK: Record<Image['state'], number> = { ready: 0, pending: 1, failed: 2 };
+
+/** The library file that stands for (catalog id, kind): ready, else in progress, else the latest failure. */
+export function pickImage(images: Image[], catalogId: string, kind: ImageKind): Image | undefined {
+	return images
+		.filter((i) => i.catalog_id === catalogId && i.kind === kind)
+		.sort((a, b) => RANK[a.state] - RANK[b.state] || b.created_at.localeCompare(a.created_at))[0];
+}
+
+function stateOf(img: Image | undefined): ItemState {
+	if (!img) return 'missing';
+	return img.state === 'ready' ? 'ready' : img.state === 'pending' ? 'working' : 'failed';
+}
+
+function item(images: Image[], label: string, catalogId: string, kind: ImageKind, downloadable: boolean): SetupItem {
+	const image = pickImage(images, catalogId, kind);
+	return { label, catalogId, kind, state: stateOf(image), image, downloadable };
+}
+
+export function osSetup(os: CatalogOs, images: Image[], media: CatalogMedia[]): OsSetup {
+	const items: SetupItem[] = [];
+	if (os.setup === 'download') {
+		items.push(item(images, 'Base image', os.id, 'golden', true));
+	} else if (os.setup === 'build') {
+		items.push(item(images, 'Installer ISO', os.id, 'iso', os.downloadable));
+		for (const need of os.needs) {
+			const m = media.find((x) => x.id === need);
+			items.push(item(images, m?.name ?? need, need, 'iso', m?.downloadable ?? false));
+		}
+		const base = item(images, 'Base image', os.id, 'golden', false);
+		const before = items.filter((i) => i.state !== 'ready');
+		if (base.state === 'missing' && before.length) {
+			base.state = 'blocked';
+			base.waitingFor = before.map((i) => (i.label === 'Installer ISO' ? 'the installer ISO' : `the ${i.label}`)).join(' and ');
+		}
+		items.push(base);
+	}
+	const manual = os.setup === 'manual';
+	const ready = os.available;
+	const next = ready ? undefined : items.find((i) => i.state !== 'ready' && i.state !== 'blocked');
+	return { os, items, ready, manual, next };
+}
+
+/** "Installer ISO" → "installer ISO" (keeps acronyms). */
+const lc = (s: string) => s.charAt(0).toLowerCase() + s.slice(1);
+
+/** One line under the OS name: where it stands, in plain words. */
+export function setupSummary(s: OsSetup): string {
+	if (s.ready) return 'Ready. Anyone on the team can create machines from it.';
+	if (s.manual) return s.os.reason ?? 'Not automated yet.';
+	const working = s.items.find((i) => i.state === 'working');
+	if (working) return working.kind === 'golden' && s.os.setup === 'build' ? 'Building the base image…' : `Getting the ${lc(working.label)} ready…`;
+	const failed = s.items.find((i) => i.state === 'failed');
+	if (failed) return `The ${lc(failed.label)} didn’t work out. Try again, or see why below.`;
+	const done = s.items.filter((i) => i.state === 'ready').length;
+	return `${done} of ${s.items.length} steps done.`;
+}
+
+/** "Used by 2 machines" / "Used by 1 base image" / "Not used". */
+export function usedByLine(img: Pick<Image, 'kind' | 'used_by'>): string {
+	if (!img.used_by) return 'Not used';
+	const what = img.kind === 'golden' ? 'machine' : 'base image';
+	return `Used by ${img.used_by} ${what}${img.used_by === 1 ? '' : 's'}`;
+}
+
+/** Bytes → "6.2 GB" / "840 MB" (decimal, like file managers and download pages). */
+export function fileSize(bytes: number | null | undefined): string {
+	if (bytes == null) return '';
+	if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+	if (bytes >= 1e6) return `${Math.round(bytes / 1e6)} MB`;
+	return `${Math.max(1, Math.round(bytes / 1e3))} KB`;
+}
+
+/** Why a delete would be refused, before asking the server (it re-checks). */
+export function deleteBlocker(img: Pick<Image, 'state' | 'kind' | 'used_by' | 'name'>): string | undefined {
+	if (img.state === 'pending') return 'It’s still being downloaded, checked or built. Cancel that first, or wait for it to finish.';
+	if (img.used_by > 0) {
+		return img.kind === 'golden'
+			? `Machines are built on top of it and keep reading from it. Delete ${img.used_by === 1 ? 'that machine' : `those ${img.used_by} machines`} first.`
+			: `A base image was built from it. Delete that base image first.`;
+	}
+	return undefined;
+}
+
+/** What deleting does to the file on the host. */
+export function deleteEffect(img: Pick<Image, 'managed' | 'path'>): string {
+	return img.managed
+		? 'Testlab downloaded or built this file, so it’s deleted from the host’s disk too.'
+		: `Testlab only forgets it. The file stays where it is on the host (${img.path}).`;
+}
+
+/** A host path the register form accepts: absolute, and not a folder. */
+export function checkHostPath(path: string): string | undefined {
+	const p = path.trim();
+	if (!p) return 'Enter the full path of the file on the Testlab host.';
+	if (!p.startsWith('/')) return 'Use the full path, starting with /, e.g. /srv/iso/Win11.iso.';
+	if (p.endsWith('/')) return 'That’s a folder. Point at the file itself.';
+	return undefined;
+}

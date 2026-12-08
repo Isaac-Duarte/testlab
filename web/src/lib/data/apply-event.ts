@@ -30,6 +30,8 @@ export function isNewerJob(incoming: Job, existing: Job | undefined): boolean {
 }
 
 const SNAPSHOT_JOBS = new Set<Job['kind']>(['snapshot', 'revert', 'delete_snapshot']);
+/** Jobs that change the image library, and so what can be created. */
+export const IMAGE_JOBS = new Set<Job['kind']>(['download_image', 'build_golden']);
 const TERMINAL = new Set<Job['state']>(['succeeded', 'failed', 'cancelled']);
 
 export interface EventSinks {
@@ -63,7 +65,20 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 		case 'job': {
 			const job = ev.data;
 			sinks.job?.(job);
+			if (IMAGE_JOBS.has(job.kind)) {
+				// The library's rows follow their job; a finished one changes what can be created.
+				const known = qc.getQueryData<Job>(keys.job(job.id));
+				if (!known || known.state !== job.state || TERMINAL.has(job.state)) {
+					void qc.invalidateQueries({ queryKey: keys.images });
+					void qc.invalidateQueries({ queryKey: keys.catalog });
+				}
+				qc.setQueryData<Job>(keys.job(job.id), job);
+			}
 			if (job.machine_id) {
+				// A create job that finished frees the image it cloned (its "used by" count).
+				if (job.kind === 'create_machine' || job.kind === 'delete_machine') {
+					if (TERMINAL.has(job.state)) void qc.invalidateQueries({ queryKey: keys.images });
+				}
 				const mid = job.machine_id;
 				qc.setQueryData<Job[]>(keys.machineJobs(mid), (list) => {
 					const existing = list?.find((j) => j.id === job.id);

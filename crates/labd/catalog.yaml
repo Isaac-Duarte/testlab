@@ -12,6 +12,7 @@
 #   source        where the installer/image comes from:
 #                   provide: iso        an admin registers an ISO they downloaded (Microsoft
 #                                       download links expire, so Windows can't be automatic)
+#                   page                a web page where an admin downloads it by hand
 #                   url + file          a download; checked against `sha256`, or against the
 #                                       `file` line of the checksum list at `sha256_url`
 #   needs         other catalog/media ids the build needs (e.g. virtio-win)
@@ -28,6 +29,7 @@ os:
     install: autounattend
     source:
       provide: iso
+      page: https://www.microsoft.com/software-download/windows11
       hint: >-
         Download the Windows 11 (x64) ISO from https://www.microsoft.com/software-download/windows11,
         copy it to the host, then run `labctl image add win11-24h2 /path/to/Win11.iso`.
@@ -39,8 +41,10 @@ os:
       locale: en-US
     needs: [virtio-win]
     min: { vcpus: 2, memory_mib: 4096, disk_gib: 64 }
-    minutes: 3
-    build_minutes: 45
+    # Measured: a clone is a signed-in desktop in ~8 min (one automatic restart); a golden
+    # build takes ~15 min on this host.
+    minutes: 8
+    build_minutes: 15
 
   - id: ubuntu-24.04-server
     os: linux
@@ -53,7 +57,7 @@ os:
       file: ubuntu-24.04-server-cloudimg-amd64.img
       sha256_url: https://cloud-images.ubuntu.com/releases/noble/release/SHA256SUMS
     min: { vcpus: 1, memory_mib: 1024, disk_gib: 8 }
-    minutes: 2
+    minutes: 1
     build_minutes: 3
 
   - id: ubuntu-24.04-desktop

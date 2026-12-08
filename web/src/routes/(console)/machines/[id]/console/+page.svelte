@@ -16,6 +16,7 @@
 	import { ConsoleSession } from '#lib/console/session.svelte.js';
 	import { canUse } from '#lib/domain/sharing.js';
 	import Icon from '#lib/ui/Icon.svelte';
+	import LoginPopover from '#lib/console/LoginPopover.svelte';
 	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
 
 	const id = $derived(page.params.id ?? '');
@@ -70,6 +71,12 @@
 		return () => document.removeEventListener('fullscreenchange', on);
 	});
 
+	/** Type into the machine, then hand the keyboard back to the screen (the popover took it). */
+	function typeIn(text: string) {
+		session?.typeText(text);
+		setTimeout(() => document.querySelector<HTMLElement>('.console [role="application"]')?.focus(), 60);
+	}
+
 	function sendClip() {
 		if (clipText) session?.typeText(clipText);
 		clipText = '';
@@ -108,6 +115,7 @@
 		</span>
 		<span class="wide-flex">
 			{#if !terminal}<button type="button" class="btn btn-gh btn-sm" disabled={!session?.live} onclick={() => session?.ctrlAltDel()}><Icon name="keyboard" size={15} />Send Ctrl+Alt+Del</button>{/if}
+			{#if canAct && m && !m.imported}<LoginPopover machineId={m.id} live={!!session?.live} ontype={typeIn} />{/if}
 			<Popover.Root bind:open={clipOpen}>
 				<Popover.Trigger class="btn btn-gh btn-sm" disabled={!session?.live}><Icon name="clipboard" size={15} />Clipboard</Popover.Trigger>
 				<Popover.Portal>

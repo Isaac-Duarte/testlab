@@ -11,6 +11,31 @@ api_type! {
         pub os: Vec<CatalogOs>,
         /// One entry per (preset, OS family): Windows gets more memory and disk.
         pub presets: Vec<CatalogPreset>,
+        /// Supporting discs that builds need (e.g. virtio-win drivers), for the Images screen.
+        #[serde(default)]
+        pub media: Vec<CatalogMedia>,
+    }
+
+    /// How a catalog entry's base image (the disk machines are cloned from) is made.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ImageSetup {
+        /// Testlab downloads a ready-made cloud image, checks it, and that is the base image.
+        Download,
+        /// An unattended install from an installer ISO (which an admin adds) builds it.
+        Build,
+        /// Not automated yet.
+        #[default]
+        Manual,
+    }
+
+    /// A supporting disc in the catalog (`CatalogResponse::media`).
+    pub struct CatalogMedia {
+        pub id: String,
+        pub name: String,
+        pub description: String,
+        /// Testlab can download it itself (otherwise an admin registers a copy on the host).
+        pub downloadable: bool,
     }
 
     /// One operating system offered in the "New machine" wizard.
@@ -30,6 +55,25 @@ api_type! {
         pub reason: Option<String>,
         /// Rough minutes from "Create" to a usable machine.
         pub minutes: u32,
+        /// Edition or flavour, e.g. "Pro", "LTS cloud image" (may be empty).
+        #[serde(default)]
+        pub variant: String,
+        /// How its base image is made (what an admin does on the Images screen).
+        #[serde(default)]
+        pub setup: ImageSetup,
+        /// For `build`: catalog/media ids of the other discs the build needs.
+        #[serde(default)]
+        pub needs: Vec<String>,
+        /// Testlab can download its installer/image itself. False for e.g. Windows, whose
+        /// ISO an admin downloads from Microsoft and registers.
+        #[serde(default)]
+        pub downloadable: bool,
+        /// Where an admin gets the installer by hand (a web page), when there is one.
+        #[serde(default)]
+        pub source_page: Option<String>,
+        /// Rough minutes to build its base image (`build` entries).
+        #[serde(default)]
+        pub build_minutes: Option<u32>,
     }
 
     pub struct CatalogPreset {

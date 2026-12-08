@@ -15,6 +15,6 @@ export default defineConfig({
 	],
 	server: {
 		// `npm run dev` talks to a local labd (dev_user mode)
-		proxy: { '/api': { target: 'http://127.0.0.1:7600', changeOrigin: false } }
+		proxy: { '/api': { target: 'http://127.0.0.1:7610', changeOrigin: false } }
 	}
 });

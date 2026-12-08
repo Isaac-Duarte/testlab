@@ -435,7 +435,7 @@ pub async fn create_machine(
         id,
         name: name.clone(),
         owner_id: user.0.id,
-        os: req.os.clone(),
+        os: req.os,
         os_variant: req.os_variant.clone(),
         provider: kind,
         backend_ref: backend_name(&user.0.login, &name, id),
@@ -460,7 +460,7 @@ pub async fn create_machine(
     .await?;
     let spec = CreateSpec {
         backend_name: machine.backend_ref.clone(),
-        os: req.os.clone(),
+        os: req.os,
         os_variant: req.os_variant.clone(),
         resources,
         base_image: media.base_image,
@@ -599,7 +599,7 @@ pub async fn start_machine(
     admit(&st, m.resources.memory_mib, Some(id)).await?;
 
     audit(&st, &user, "machine.start", m, serde_json::json!({})).await?;
-    let previous = m.state.clone();
+    let previous = m.state;
     set_state(&st, id, MachineState::Starting, None).await?;
     if let Err(e) = provider.start(&m.backend_ref).await {
         let back = provider.state(&m.backend_ref).await.unwrap_or(previous);

@@ -135,7 +135,7 @@ impl FakeProvider {
 #[async_trait]
 impl Provider for FakeProvider {
     fn kind(&self) -> ProviderKind {
-        self.kind.clone()
+        self.kind
     }
 
     async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
@@ -145,9 +145,9 @@ impl Provider for FakeProvider {
             .iter()
             .map(|(r, vm)| DiscoveredMachine {
                 backend_ref: r.clone(),
-                state: vm.state.clone(),
+                state: vm.state,
                 resources: vm.resources.clone(),
-                os_hint: vm.os.clone(),
+                os_hint: vm.os,
             })
             .collect();
         out.sort_by(|a, b| a.backend_ref.cmp(&b.backend_ref));
@@ -156,7 +156,7 @@ impl Provider for FakeProvider {
 
     async fn state(&self, backend_ref: &str) -> LabResult<MachineState> {
         self.record("state", backend_ref);
-        self.with_vm(backend_ref, |vm| Ok(vm.state.clone()))
+        self.with_vm(backend_ref, |vm| Ok(vm.state))
     }
 
     async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
@@ -177,7 +177,7 @@ impl Provider for FakeProvider {
             FakeVm {
                 state: MachineState::Stopped,
                 resources: spec.resources.clone(),
-                os: Some(spec.os.clone()),
+                os: Some(spec.os),
                 snapshots: vec![],
             },
         );

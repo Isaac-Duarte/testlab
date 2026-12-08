@@ -39,7 +39,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            listen: SocketAddr::from(([127, 0, 0, 1], 7600)),
+            listen: SocketAddr::from(([127, 0, 0, 1], 7610)),
             data_dir: PathBuf::from("/srv/controlup/testlab-data"),
             db_path: None,
             memory_reserve_mib: 16384,
@@ -162,7 +162,7 @@ mod tests {
     #[test]
     fn empty_file_gives_defaults() {
         let c = Config::from_toml("").unwrap();
-        assert_eq!(c.listen.to_string(), "127.0.0.1:7600");
+        assert_eq!(c.listen.to_string(), "127.0.0.1:7610");
         assert_eq!(c.memory_reserve_mib, 16384);
         assert_eq!(
             c.db_path(),

@@ -14,24 +14,30 @@ macro_rules! api_type {
 
 api_type! {
     /// Operating-system family — drives icons, templates and agent install method.
+    #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
     pub enum OsFamily { Windows, Linux, ChromeOs, MacOs }
 
     /// Which backend runs a machine.
+    #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
     pub enum ProviderKind { Libvirt, Container, Tart }
 
     /// Lifecycle state shown on every machine card.
+    #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
     pub enum MachineState { Creating, Stopped, Starting, Running, Paused, Stopping, Deleting, Error, Unknown }
 
+    #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
     pub enum Role { Admin, Member }
 
+    #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
     pub enum ConsoleProtocol { Vnc, Spice, Rdp, Ssh, Webrtc }
 
     /// Size presets offered in the "New machine" wizard.
+    #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
     pub enum SizePreset { Small, Medium, Large, Custom }
 
@@ -49,6 +55,7 @@ api_type! {
         pub role: Role,
         pub quota: Quota,
         #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
     }
 
@@ -76,8 +83,10 @@ api_type! {
         pub ip_address: Option<String>,
         pub notes: String,
         #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
         #[ts(type = "string | null")]
+        #[serde(with = "time::serde::rfc3339::option")]
         pub expires_at: Option<OffsetDateTime>,
     }
 
@@ -85,13 +94,16 @@ api_type! {
         pub name: String,
         pub description: String,
         #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
         pub is_current: bool,
     }
 
+    #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
     pub enum JobKind { CreateMachine, DeleteMachine, DownloadImage, BuildGolden, InstallAgent, UninstallAgent, CollectLogs, Snapshot, Revert }
 
+    #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
     pub enum JobState { Queued, Running, Succeeded, Failed, Cancelled }
 
@@ -109,8 +121,10 @@ api_type! {
         pub eta_seconds: Option<u64>,
         pub error: Option<ApiError>,
         #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
         #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
         pub updated_at: OffsetDateTime,
     }
 

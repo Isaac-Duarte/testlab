@@ -4,7 +4,7 @@
 # e.g. LABD_LISTEN=127.0.0.1:7601, LABD_TRUSTED_PROXIES=127.0.0.1,::1
 
 # Where the API listens. Keep it on loopback; Caddy (or `tailscale serve`) fronts it.
-listen = "127.0.0.1:7600"
+listen = "127.0.0.1:7610"
 
 # Disks, images, ISOs and (by default) the database live here.
 data_dir = "/srv/controlup/testlab-data"

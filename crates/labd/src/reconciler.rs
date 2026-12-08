@@ -115,7 +115,7 @@ async fn update_known(
     let new_state = if m.state == MachineState::Stopping && d.state == MachineState::Running {
         MachineState::Stopping
     } else {
-        d.state.clone()
+        d.state
     };
     let ip = ip_of(provider, m, &new_state).await;
     if new_state == m.state && ip == m.ip_address {
@@ -175,11 +175,11 @@ async fn import(
         id: Uuid::new_v4(),
         name,
         owner_id: owner.id,
-        os: d.os_hint.clone().unwrap_or(OsFamily::Linux),
+        os: d.os_hint.unwrap_or(OsFamily::Linux),
         os_variant: "imported".into(),
-        provider: kind.clone(),
+        provider: *kind,
         backend_ref: d.backend_ref.clone(),
-        state: d.state.clone(),
+        state: d.state,
         resources: d.resources.clone(),
         agent_profile_id: None,
         agent_installed: false,

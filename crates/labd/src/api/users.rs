@@ -48,7 +48,7 @@ pub async fn update_user(
     let target = db::get_user(&st.db, id)
         .await?
         .ok_or_else(|| LabError::not_found("That user"))?;
-    let role = req.role.clone().unwrap_or(target.role.clone());
+    let role = req.role.unwrap_or(target.role);
     let quota = req.quota.clone().unwrap_or(target.quota.clone());
     if target.role == Role::Admin && role != Role::Admin && db::count_admins(&st.db).await? <= 1 {
         return Err(LabError::invalid(

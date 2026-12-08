@@ -1,0 +1,19 @@
+/target
+node_modules/
+/web/build/
+/web/.svelte-kit/
+/site/dist/
+.env*
+*.db
+*.db-*
+# secrets & large artifacts — never commit
+install.txt
+code.txt
+.vnc-password
+*.msi
+*.pkg
+*.iso
+*.qcow2
+*.bin
+*.key
+/data/

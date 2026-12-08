@@ -1,0 +1,10 @@
+[package]
+name = "lab-libvirt"
+description = "libvirt/KVM provider for Testlab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lab-core.workspace = true

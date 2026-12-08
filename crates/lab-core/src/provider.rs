@@ -1,0 +1,99 @@
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ConsoleProtocol, LabResult, MachineState, OsFamily, ProviderKind, Resources, Snapshot,
+};
+
+/// Everything a provider needs to create a machine. Paths are host paths resolved by labd.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSpec {
+    /// Unique backend name, e.g. "tl-alice-win11-3f2a" (labd generates it).
+    pub backend_name: String,
+    pub os: OsFamily,
+    pub os_variant: String,
+    pub resources: Resources,
+    /// Base image to linked-clone from (golden qcow2, container image, tart image).
+    pub base_image: Option<String>,
+    /// Install media to attach (OS ISO, driver ISO, seed/unattend ISO), in boot order.
+    pub install_media: Vec<String>,
+    /// libvirt network / docker network name.
+    pub network: String,
+    /// Ask for GPU acceleration (virgl for VMs, --gpus for containers).
+    pub gpu: bool,
+}
+
+/// Where and how to reach a machine's console. labd turns this into a guacd/Selkies session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConsoleEndpoint {
+    pub protocol: ConsoleProtocol,
+    pub host: String,
+    pub port: u16,
+    pub password: Option<String>,
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// A machine backend. Implementations must be cheap to clone/share (`Arc<dyn Provider>`)
+/// and safe to call concurrently. Long operations should still return promptly where the
+/// backend allows; labd wraps every call in a Job for progress reporting.
+#[async_trait]
+pub trait Provider: Send + Sync {
+    fn kind(&self) -> ProviderKind;
+
+    /// List backend handles this provider manages (used for import + reconciliation).
+    async fn list(&self) -> LabResult<Vec<DiscoveredMachine>>;
+    async fn state(&self, backend_ref: &str) -> LabResult<MachineState>;
+
+    /// Create (but don't necessarily start) a machine; returns its backend_ref.
+    async fn create(&self, spec: &CreateSpec) -> LabResult<String>;
+    async fn start(&self, backend_ref: &str) -> LabResult<()>;
+    /// Graceful shutdown; `force` = power off.
+    async fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()>;
+    async fn reboot(&self, backend_ref: &str) -> LabResult<()>;
+    /// Remove the machine and its own disks (never base images).
+    async fn delete(&self, backend_ref: &str) -> LabResult<()>;
+
+    async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>>;
+    async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()>;
+    async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()>;
+    async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()>;
+
+    async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>>;
+    async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>>;
+
+    /// Run a command in the guest (guest agent / docker exec / tart exec).
+    async fn exec(
+        &self,
+        backend_ref: &str,
+        program: &str,
+        args: &[String],
+    ) -> LabResult<ExecOutput>;
+    async fn push_file(
+        &self,
+        backend_ref: &str,
+        local: &std::path::Path,
+        guest_path: &str,
+    ) -> LabResult<u64>;
+    async fn pull_file(
+        &self,
+        backend_ref: &str,
+        guest_path: &str,
+        local: &std::path::Path,
+    ) -> LabResult<u64>;
+}
+
+/// A machine found on a backend, possibly not yet known to labd (e.g. pre-existing VMs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredMachine {
+    pub backend_ref: String,
+    pub state: MachineState,
+    pub resources: Resources,
+    pub os_hint: Option<OsFamily>,
+}

@@ -1,0 +1,308 @@
+//! Command-line interface: argument parsing and command dispatch. Output goes to the given
+//! writers so tests can run whole commands against a mock labd and check what they print.
+
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use lab_core::JobState;
+use serde_json::Value;
+
+use crate::client::{Client, ClientError, DEFAULT_URL};
+use crate::doctor::{self, probe};
+use crate::render;
+
+const AUTH_HELP: &str = "\
+Authentication:
+  labd has no passwords or tokens: it identifies every caller by Tailscale identity
+  (it asks tailscaled who owns the connecting address). So:
+  - From your own computer on the tailnet, point --url at the portal's tailnet address,
+    e.g. --url https://testlab.<your-tailnet>.ts.net (or wherever Caddy/`tailscale serve`
+    exposes labd).
+  - On the host itself, requests to 127.0.0.1 carry no Tailscale identity and get
+    \"We couldn't tell who you are\". Either use the host's tailnet address (as above), or
+    run labd in dev mode (`dev_user = \"you@example.com\"` in labd.toml, or
+    LABD_DEV_USER=you@example.com), which treats every request as that user. Never use
+    dev mode in production.
+  Set LABCTL_URL once instead of passing --url every time.
+
+  `labctl doctor` needs none of this: it checks the host directly (labd is optional).
+
+Exit codes: 0 = OK. doctor: 1 = warnings only, 2 = at least one failure.
+            Other commands: 1 = the request failed (the error and a hint are printed).";
+
+/// Testlab command-line tool: check the host (`doctor`) and drive labd's API.
+#[derive(Debug, Parser)]
+#[command(name = "labctl", version, after_long_help = AUTH_HELP)]
+pub struct Cli {
+    /// labd's base URL.
+    #[arg(long, global = true, env = "LABCTL_URL", default_value = DEFAULT_URL)]
+    pub url: String,
+    /// Print raw JSON instead of tables (for scripts).
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Check that this host is ready for Testlab (KVM, libvirt, TPM, GPU, Tailscale, disk...),
+    /// with a "Fix:" line for anything that isn't.
+    ///
+    /// Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run it with sudo
+    /// to also verify Docker's firewall rules.
+    Doctor {
+        /// Where Testlab keeps VM disks and images (labd's data_dir).
+        #[arg(long, default_value = probe::DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+        /// tailscaled's LocalAPI socket (labd's tailscale_socket).
+        #[arg(long, default_value = probe::DEFAULT_TAILSCALE_SOCKET)]
+        tailscale_socket: PathBuf,
+    },
+    /// Who labd thinks you are, and your quota.
+    Me,
+    /// List your machines (and shared ones).
+    Machines {
+        /// Admins: every machine on the host, not just yours.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show one machine and its snapshots.
+    Machine {
+        /// Machine name, id, or id prefix (as shown by `labctl machines`).
+        machine: String,
+    },
+    /// Start a machine.
+    Start {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// Shut a machine down (asks the guest OS; --force powers it off).
+    Stop {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Power off immediately instead of a graceful shutdown.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Reboot a running machine.
+    Reboot {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// Take a snapshot of a machine.
+    Snapshot {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Snapshot name: letters, digits, `.`, `_`, `-` (e.g. before-agent-install).
+        name: String,
+        /// Optional description.
+        #[arg(long, short, default_value = "")]
+        description: String,
+        /// Wait for the snapshot to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Revert a machine to a snapshot.
+    Revert {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Snapshot name.
+        name: String,
+        /// Wait for the revert to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Recent jobs (newest first).
+    Jobs {
+        /// Only jobs for this machine (name, id, or id prefix).
+        #[arg(long)]
+        machine: Option<String>,
+    },
+    /// Host capacity: memory, disk, CPU, GPU.
+    Capacity,
+}
+
+/// How long `--wait` waits for a job.
+pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Run a parsed command. Returns the process exit code.
+pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if let Command::Doctor {
+        data_dir,
+        tailscale_socket,
+    } = &cli.command
+    {
+        let opts = probe::Options {
+            data_dir: data_dir.clone(),
+            labd_url: cli.url.clone(),
+            tailscale_socket: tailscale_socket.clone(),
+        };
+        return run_doctor(&opts, cli.json, out).await;
+    }
+    let client = match Client::new(&cli.url) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = err.write_all(e.render().as_bytes());
+            return 1;
+        }
+    };
+    match run_api(&client, cli.command, cli.json, out).await {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = err.write_all(e.render().as_bytes());
+            1
+        }
+    }
+}
+
+async fn run_doctor(opts: &probe::Options, json: bool, out: &mut dyn Write) -> i32 {
+    let results = doctor::run(opts).await;
+    let text = if json {
+        serde_json::to_string_pretty(&results).unwrap_or_default() + "\n"
+    } else {
+        let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        format!(
+            "Testlab doctor: checking that this host is ready for test machines\n\n{}",
+            doctor::render_text(&results, color)
+        )
+    };
+    let _ = out.write_all(text.as_bytes());
+    doctor::exit_code(&results)
+}
+
+fn emit(out: &mut dyn Write, json: bool, raw: &Value, text: String) {
+    let s = if json {
+        serde_json::to_string_pretty(raw).unwrap_or_default() + "\n"
+    } else {
+        text
+    };
+    let _ = out.write_all(s.as_bytes());
+}
+
+/// Print a job, optionally waiting for it. A failed job is an error.
+async fn finish_job(
+    client: &Client,
+    job: lab_core::Job,
+    raw: Value,
+    wait: bool,
+    json: bool,
+    what: &str,
+    out: &mut dyn Write,
+) -> Result<(), ClientError> {
+    if !wait {
+        let text = format!(
+            "{what}: queued as job {}. Follow it with `labctl jobs`, or pass --wait.\n",
+            render::short_id(&job.id)
+        );
+        emit(out, json, &raw, text);
+        return Ok(());
+    }
+    let job = client.wait_job(job.id, WAIT_TIMEOUT).await?;
+    let raw = serde_json::to_value(&job).unwrap_or(Value::Null);
+    match job.state {
+        JobState::Succeeded => {
+            emit(out, json, &raw, format!("{what}: done.\n"));
+            Ok(())
+        }
+        _ => {
+            if json {
+                emit(out, true, &raw, String::new());
+            }
+            let (message, hint) = match &job.error {
+                Some(e) => (e.message.clone(), e.hint.clone()),
+                None => (
+                    format!("the job ended as {}", render::label(&job.state)),
+                    None,
+                ),
+            };
+            Err(ClientError::Local {
+                message: format!("{what} failed: {message}"),
+                hint,
+            })
+        }
+    }
+}
+
+async fn run_api(
+    client: &Client,
+    command: Command,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), ClientError> {
+    match command {
+        Command::Doctor { .. } => unreachable!("handled in run()"),
+        Command::Me => {
+            let (u, raw) = client.me().await?;
+            emit(out, json, &raw, render::user(&u));
+        }
+        Command::Machines { all } => {
+            let (ms, raw) = client.machines(all).await?;
+            emit(out, json, &raw, render::machines(&ms));
+        }
+        Command::Machine { machine } => {
+            let m = client.resolve(&machine).await?;
+            let (m, raw) = client.machine(m.id).await?;
+            let (snaps, raw_snaps) = client.snapshots(m.id).await?;
+            let mut raw = raw;
+            if let Value::Object(o) = &mut raw {
+                o.insert("snapshots".into(), raw_snaps);
+            }
+            emit(out, json, &raw, render::machine(&m, &snaps));
+        }
+        Command::Start { machine } => {
+            let m = client.resolve(&machine).await?;
+            let (m, raw) = client.start(m.id).await?;
+            let text = format!("{}: {}.\n", m.name, render::label(&m.state));
+            emit(out, json, &raw, text);
+        }
+        Command::Stop { machine, force } => {
+            let m = client.resolve(&machine).await?;
+            let (m, raw) = client.stop(m.id, force).await?;
+            let how = if force { " (forced power off)" } else { "" };
+            let text = format!("{}: {}{how}.\n", m.name, render::label(&m.state));
+            emit(out, json, &raw, text);
+        }
+        Command::Reboot { machine } => {
+            let m = client.resolve(&machine).await?;
+            let (m, raw) = client.reboot(m.id).await?;
+            emit(out, json, &raw, format!("{}: rebooting.\n", m.name));
+        }
+        Command::Snapshot {
+            machine,
+            name,
+            description,
+            wait,
+        } => {
+            let m = client.resolve(&machine).await?;
+            let (job, raw) = client.snapshot(m.id, &name, &description).await?;
+            let what = format!("Snapshot '{name}' of {}", m.name);
+            finish_job(client, job, raw, wait, json, &what, out).await?;
+        }
+        Command::Revert {
+            machine,
+            name,
+            wait,
+        } => {
+            let m = client.resolve(&machine).await?;
+            let (job, raw) = client.revert(m.id, &name).await?;
+            let what = format!("Revert of {} to '{name}'", m.name);
+            finish_job(client, job, raw, wait, json, &what, out).await?;
+        }
+        Command::Jobs { machine } => {
+            let id = match machine {
+                Some(q) => Some(client.resolve(&q).await?.id),
+                None => None,
+            };
+            let (js, raw) = client.jobs(id).await?;
+            emit(out, json, &raw, render::jobs(&js));
+        }
+        Command::Capacity => {
+            let (c, raw) = client.capacity().await?;
+            emit(out, json, &raw, render::capacity(&c));
+        }
+    }
+    Ok(())
+}

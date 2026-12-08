@@ -1,0 +1,443 @@
+//! A thin client for labd's JSON API (`/api/*`). Every non-2xx answer becomes a
+//! [`ClientError::Api`] carrying labd's `ApiError` (message + hint) verbatim.
+
+use std::fmt;
+use std::time::Duration;
+
+use lab_core::{ApiError, HostCapacity, Job, Machine, Snapshot, User};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+pub const DEFAULT_URL: &str = "http://127.0.0.1:7610";
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientError {
+    /// labd answered with a non-2xx status.
+    Api { status: u16, error: ApiError },
+    /// Couldn't talk to labd at all.
+    Unreachable { url: String, detail: String },
+    /// A problem on our side (bad input, unexpected response).
+    Local {
+        message: String,
+        hint: Option<String>,
+    },
+}
+
+impl ClientError {
+    pub fn local(message: impl Into<String>, hint: Option<&str>) -> Self {
+        Self::Local {
+            message: message.into(),
+            hint: hint.map(str::to_owned),
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Api { error, .. } => error.message.clone(),
+            Self::Unreachable { url, detail } => format!("can't reach labd at {url} ({detail})"),
+            Self::Local { message, .. } => message.clone(),
+        }
+    }
+
+    pub fn hint(&self) -> Option<String> {
+        match self {
+            Self::Api { error, .. } => error.hint.clone(),
+            Self::Unreachable { .. } => Some(
+                "Is labd running? `labctl doctor` checks it. Otherwise pass --url (or set LABCTL_URL)."
+                    .into(),
+            ),
+            Self::Local { hint, .. } => hint.clone(),
+        }
+    }
+
+    /// What `labctl` prints on stderr: the message, then the hint, then (for auth
+    /// failures) how CLI auth works.
+    pub fn render(&self) -> String {
+        let mut out = format!("error: {}\n", self.message());
+        if let Some(h) = self.hint() {
+            out.push_str(&format!("  hint: {h}\n"));
+        }
+        if matches!(self, Self::Api { status: 401, .. }) {
+            out.push_str(
+                "  note: labd knows you by your Tailscale identity, and requests from 127.0.0.1 have none. \
+                 Use the portal's tailnet address with --url, or run labd in dev mode. See `labctl --help`.\n",
+            );
+        }
+        out
+    }
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+pub type ClientResult<T> = Result<T, ClientError>;
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    base: String,
+}
+
+impl Client {
+    pub fn new(base_url: &str) -> ClientResult<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .user_agent(concat!("labctl/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| ClientError::local(format!("can't set up HTTP: {e}"), None))?;
+        Ok(Self {
+            http,
+            base: base_url.trim_end_matches('/').to_owned(),
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base
+    }
+
+    /// Send a request and return the raw JSON body (or `Null` for an empty 2xx body).
+    pub async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> ClientResult<Value> {
+        let url = format!("{}{path}", self.base);
+        let mut req = self.http.request(method, &url);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await.map_err(|e| ClientError::Unreachable {
+            url: self.base.clone(),
+            detail: if e.is_connect() {
+                "connection refused".into()
+            } else if e.is_timeout() {
+                "timed out".into()
+            } else {
+                e.to_string()
+            },
+        })?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| ClientError::Unreachable {
+            url: self.base.clone(),
+            detail: format!("reading the response failed: {e}"),
+        })?;
+        if !status.is_success() {
+            let error = serde_json::from_slice::<ApiError>(&bytes).unwrap_or_else(|_| ApiError {
+                code: format!("http_{}", status.as_u16()),
+                message: format!("labd answered HTTP {status} without an error body"),
+                hint: Some("Check that --url points at labd (not another service).".into()),
+            });
+            return Err(ClientError::Api {
+                status: status.as_u16(),
+                error,
+            });
+        }
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&bytes).map_err(|e| {
+            ClientError::local(
+                format!("labd sent a response labctl doesn't understand: {e}"),
+                Some("labctl and labd may be different versions."),
+            )
+        })
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> ClientResult<(T, Value)> {
+        let raw = self.request(method, path, body).await?;
+        let typed = serde_json::from_value(raw.clone()).map_err(|e| {
+            ClientError::local(
+                format!("labd sent a response labctl doesn't understand: {e}"),
+                Some("labctl and labd may be different versions."),
+            )
+        })?;
+        Ok((typed, raw))
+    }
+
+    /// GET returning both the typed value and the raw JSON (for `--json`).
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> ClientResult<(T, Value)> {
+        self.call(reqwest::Method::GET, path, None).await
+    }
+
+    pub async fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<Value>,
+    ) -> ClientResult<(T, Value)> {
+        self.call(reqwest::Method::POST, path, body).await
+    }
+
+    pub async fn me(&self) -> ClientResult<(User, Value)> {
+        self.get("/api/me").await
+    }
+
+    pub async fn machines(&self, all: bool) -> ClientResult<(Vec<Machine>, Value)> {
+        self.get(if all {
+            "/api/machines?all=true"
+        } else {
+            "/api/machines"
+        })
+        .await
+    }
+
+    pub async fn machine(&self, id: Uuid) -> ClientResult<(Machine, Value)> {
+        self.get(&format!("/api/machines/{id}")).await
+    }
+
+    pub async fn snapshots(&self, id: Uuid) -> ClientResult<(Vec<Snapshot>, Value)> {
+        self.get(&format!("/api/machines/{id}/snapshots")).await
+    }
+
+    pub async fn start(&self, id: Uuid) -> ClientResult<(Machine, Value)> {
+        self.post(&format!("/api/machines/{id}/start"), None).await
+    }
+
+    pub async fn stop(&self, id: Uuid, force: bool) -> ClientResult<(Machine, Value)> {
+        self.post(
+            &format!("/api/machines/{id}/stop"),
+            Some(json!({ "force": force })),
+        )
+        .await
+    }
+
+    pub async fn reboot(&self, id: Uuid) -> ClientResult<(Machine, Value)> {
+        self.post(&format!("/api/machines/{id}/reboot"), None).await
+    }
+
+    pub async fn snapshot(
+        &self,
+        id: Uuid,
+        name: &str,
+        description: &str,
+    ) -> ClientResult<(Job, Value)> {
+        self.post(
+            &format!("/api/machines/{id}/snapshots"),
+            Some(json!({ "name": name, "description": description })),
+        )
+        .await
+    }
+
+    pub async fn revert(&self, id: Uuid, name: &str) -> ClientResult<(Job, Value)> {
+        self.post(
+            &format!(
+                "/api/machines/{id}/snapshots/{}/revert",
+                encode_segment(name)
+            ),
+            None,
+        )
+        .await
+    }
+
+    pub async fn jobs(&self, machine: Option<Uuid>) -> ClientResult<(Vec<Job>, Value)> {
+        match machine {
+            Some(m) => self.get(&format!("/api/jobs?machine_id={m}")).await,
+            None => self.get("/api/jobs").await,
+        }
+    }
+
+    pub async fn job(&self, id: Uuid) -> ClientResult<(Job, Value)> {
+        self.get(&format!("/api/jobs/{id}")).await
+    }
+
+    pub async fn capacity(&self) -> ClientResult<(HostCapacity, Value)> {
+        self.get("/api/host/capacity").await
+    }
+
+    /// Find a machine by id, unique id prefix (as shown by `labctl machines`) or name.
+    pub async fn resolve(&self, query: &str) -> ClientResult<Machine> {
+        if let Ok(id) = query.parse::<Uuid>() {
+            return Ok(self.machine(id).await?.0);
+        }
+        // `all=true` is ignored for non-admins, so this is "every machine I can see".
+        let (list, _) = self.machines(true).await?;
+        resolve_machine(&list, query).cloned()
+    }
+
+    /// Poll a job until it finishes (or `timeout` passes).
+    pub async fn wait_job(&self, id: Uuid, timeout: Duration) -> ClientResult<Job> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let (job, _) = self.job(id).await?;
+            if is_finished(&job) {
+                return Ok(job);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ClientError::local(
+                    format!(
+                        "job {id} is still {} after {}s",
+                        crate::render::label(&job.state),
+                        timeout.as_secs()
+                    ),
+                    Some("It keeps running in labd; follow it with `labctl jobs`."),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
+pub fn is_finished(job: &Job) -> bool {
+    use lab_core::JobState::*;
+    matches!(job.state, Succeeded | Failed | Cancelled)
+}
+
+/// Percent-encode a path segment (snapshot names are restricted, but be safe).
+fn encode_segment(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Pick the machine `query` names: exact name, else a unique id prefix (4+ chars).
+pub fn resolve_machine<'a>(machines: &'a [Machine], query: &str) -> ClientResult<&'a Machine> {
+    let by_name: Vec<&Machine> = machines.iter().filter(|m| m.name == query).collect();
+    match by_name.len() {
+        1 => return Ok(by_name[0]),
+        n if n > 1 => {
+            let ids: Vec<String> = by_name.iter().map(|m| m.id.to_string()).collect();
+            return Err(ClientError::local(
+                format!("{n} machines are called '{query}'"),
+                Some(&format!("Use the id instead: {}", ids.join(", "))),
+            ));
+        }
+        _ => {}
+    }
+    let q = query.to_ascii_lowercase();
+    if q.len() >= 4 && q.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        let by_id: Vec<&Machine> = machines
+            .iter()
+            .filter(|m| m.id.to_string().starts_with(&q))
+            .collect();
+        match by_id.len() {
+            1 => return Ok(by_id[0]),
+            n if n > 1 => {
+                return Err(ClientError::local(
+                    format!("'{query}' matches {n} machine ids"),
+                    Some("Type more of the id."),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Err(ClientError::local(
+        format!("There's no machine called '{query}' that you can see"),
+        Some("Run `labctl machines` to list names and ids."),
+    ))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use lab_core::{MachineState, OsFamily, ProviderKind, Resources};
+
+    pub fn machine(name: &str, id: &str) -> Machine {
+        Machine {
+            id: id.parse().unwrap(),
+            name: name.into(),
+            owner_id: Uuid::nil(),
+            os: OsFamily::Linux,
+            os_variant: "ubuntu-24.04-desktop".into(),
+            provider: ProviderKind::Libvirt,
+            backend_ref: format!("tl-{name}"),
+            state: MachineState::Running,
+            resources: Resources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 24,
+            },
+            agent_profile_id: None,
+            agent_installed: false,
+            ip_address: None,
+            notes: String::new(),
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn resolve_by_name_prefix_and_ambiguity() {
+        let ms = vec![
+            machine("web", "3f2a0000-0000-4000-8000-000000000001"),
+            machine("db", "3f2b0000-0000-4000-8000-000000000002"),
+            machine("dup", "aaaa0000-0000-4000-8000-000000000003"),
+            machine("dup", "bbbb0000-0000-4000-8000-000000000004"),
+        ];
+        assert_eq!(resolve_machine(&ms, "web").unwrap().name, "web");
+        assert_eq!(resolve_machine(&ms, "3F2B").unwrap().name, "db");
+        let e = resolve_machine(&ms, "3f2").unwrap_err(); // too short to be a prefix
+        assert!(e.message().contains("no machine called '3f2'"));
+        assert_eq!(resolve_machine(&ms, "3f2a0000-0000").unwrap().name, "web");
+        let e = resolve_machine(&ms, "dup").unwrap_err();
+        assert_eq!(e.message(), "2 machines are called 'dup'");
+        assert!(
+            e.hint()
+                .unwrap()
+                .contains("bbbb0000-0000-4000-8000-000000000004")
+        );
+        let e = resolve_machine(&ms, "3f").unwrap_err();
+        assert_eq!(
+            e.hint().as_deref(),
+            Some("Run `labctl machines` to list names and ids.")
+        );
+    }
+
+    #[test]
+    fn error_rendering() {
+        let e = ClientError::Api {
+            status: 409,
+            error: ApiError {
+                code: "capacity".into(),
+                message: "not enough capacity: 4 GiB needed".into(),
+                hint: Some("Stop a machine first.".into()),
+            },
+        };
+        assert_eq!(
+            e.render(),
+            "error: not enough capacity: 4 GiB needed\n  hint: Stop a machine first.\n"
+        );
+        let e = ClientError::Api {
+            status: 401,
+            error: ApiError {
+                code: "unauthenticated".into(),
+                message: "We couldn't tell who you are".into(),
+                hint: Some("Open Testlab through Tailscale".into()),
+            },
+        };
+        let r = e.render();
+        assert!(r.starts_with(
+            "error: We couldn't tell who you are\n  hint: Open Testlab through Tailscale\n  note: "
+        ));
+        let e = ClientError::Unreachable {
+            url: "http://127.0.0.1:1".into(),
+            detail: "connection refused".into(),
+        };
+        assert!(e.render().starts_with("error: can't reach labd at http://127.0.0.1:1 (connection refused)\n  hint: Is labd running?"));
+    }
+
+    #[test]
+    fn segment_encoding() {
+        assert_eq!(encode_segment("before-agent_1.0"), "before-agent_1.0");
+        assert_eq!(encode_segment("a b/c"), "a%20b%2Fc");
+    }
+}

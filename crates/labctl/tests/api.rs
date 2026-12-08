@@ -1,0 +1,291 @@
+//! labctl against a real labd router (labd's `test-support`: FakeProvider, temp SQLite),
+//! served on a random loopback port. Commands run end to end through `labctl::cli::run`.
+
+use axum::extract::Request;
+use axum::http::HeaderValue;
+use axum::middleware::{self, Next};
+use clap::Parser;
+use labctl::cli::{Cli, run};
+use labctl::client::Client;
+use labd::test_support::{TEST_USER_HEADER, TestApp, test_app};
+use serde_json::{Value, json};
+
+const ALICE: &str = "alice@example.com";
+
+async fn serve(router: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+/// labd where every request is Alice (as if she came in over Tailscale).
+async fn labd_as_alice() -> (TestApp, String) {
+    let app = test_app().await;
+    let router = app.router.clone().layer(middleware::from_fn(
+        |mut req: Request, next: Next| async move {
+            req.headers_mut()
+                .insert(TEST_USER_HEADER, HeaderValue::from_static(ALICE));
+            next.run(req).await
+        },
+    ));
+    let url = serve(router).await;
+    (app, url)
+}
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+async fn labctl(url: &str, args: &[&str]) -> Out {
+    let argv = ["labctl", "--url", url]
+        .into_iter()
+        .chain(args.iter().copied());
+    let cli = Cli::try_parse_from(argv).expect("args parse");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(cli, &mut out, &mut err).await;
+    Out {
+        code,
+        stdout: String::from_utf8(out).unwrap(),
+        stderr: String::from_utf8(err).unwrap(),
+    }
+}
+
+/// Create a running Linux machine through the API and wait for its job.
+async fn create(url: &str, name: &str) -> Value {
+    let c = Client::new(url).unwrap();
+    let body = json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-desktop", "size": "small" });
+    let v = c
+        .request(reqwest::Method::POST, "/api/machines", Some(body))
+        .await
+        .unwrap();
+    let job: uuid::Uuid = v["job"]["id"].as_str().unwrap().parse().unwrap();
+    let job = c
+        .wait_job(job, std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(job.state, lab_core::JobState::Succeeded, "{job:?}");
+    v["machine"].clone()
+}
+
+#[tokio::test]
+async fn me_shows_login_role_and_quota() {
+    let (_app, url) = labd_as_alice().await;
+    let o = labctl(&url, &["me"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.starts_with("Login:        alice@example.com\nName:         alice\nRole:         admin\nQuota:        3 running machines"), "{}", o.stdout);
+
+    let o = labctl(&url, &["me", "--json"]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["login"], ALICE);
+}
+
+#[tokio::test]
+async fn machines_table_detail_and_lifecycle() {
+    let (_app, url) = labd_as_alice().await;
+    let o = labctl(&url, &["machines"]).await;
+    assert_eq!(o.stdout, "No machines yet. Create one in the portal.\n");
+
+    let m = create(&url, "web-1").await;
+    let id = m["id"].as_str().unwrap();
+    let short = &id[..8];
+
+    let o = labctl(&url, &["machines"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", o.stdout);
+    assert!(
+        lines[0].starts_with("NAME   STATE    OS                    CPUS  RAM    DISK    IP"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with("web-1  running  ubuntu-24.04-desktop  2     2 GiB  24 GiB"),
+        "{}",
+        lines[1]
+    );
+    assert!(lines[1].ends_with(short));
+
+    // --json is the raw API array.
+    let o = labctl(&url, &["machines", "--all", "--json"]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v[0]["name"], "web-1");
+
+    // By name, and by the short id from the table.
+    for q in ["web-1", short] {
+        let o = labctl(&url, &["machine", q]).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(
+            o.stdout.starts_with(&format!(
+                "Name:       web-1\nID:         {id}\nState:      running\n"
+            )),
+            "{}",
+            o.stdout
+        );
+        assert!(o.stdout.ends_with("No snapshots.\n"));
+    }
+
+    let o = labctl(
+        &url,
+        &[
+            "snapshot",
+            "web-1",
+            "clean",
+            "-d",
+            "fresh install",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "Snapshot 'clean' of web-1: done.\n");
+    let o = labctl(&url, &["machine", "web-1"]).await;
+    assert!(o.stdout.contains("Snapshots:\nNAME"), "{}", o.stdout);
+    assert!(o.stdout.contains("fresh install"));
+
+    let o = labctl(&url, &["machine", "web-1", "--json"]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["snapshots"][0]["name"], "clean");
+
+    let o = labctl(&url, &["revert", "web-1", "clean"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout
+            .starts_with("Revert of web-1 to 'clean': queued as job "),
+        "{}",
+        o.stdout
+    );
+
+    let o = labctl(&url, &["jobs", "--machine", "web-1"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.starts_with("ID        KIND            STATE"),
+        "{}",
+        o.stdout
+    );
+    assert!(o.stdout.contains("create machine"));
+    assert!(o.stdout.contains("snapshot"));
+
+    let o = labctl(&url, &["stop", "web-1", "--force"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "web-1: stopped (forced power off).\n");
+
+    // Rebooting a stopped machine: labd's message and hint, on stderr, exit 1.
+    let o = labctl(&url, &["reboot", "web-1"]).await;
+    assert_eq!(o.code, 1);
+    assert_eq!(o.stdout, "");
+    assert_eq!(
+        o.stderr,
+        "error: This machine isn't running\n  hint: Start it instead.\n"
+    );
+
+    let o = labctl(&url, &["start", "web-1"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "web-1: running.\n");
+}
+
+#[tokio::test]
+async fn api_errors_show_message_and_hint() {
+    let (_app, url) = labd_as_alice().await;
+    create(&url, "web-1").await;
+
+    let o = labctl(&url, &["machine", "nope"]).await;
+    assert_eq!(o.code, 1);
+    assert_eq!(
+        o.stderr,
+        "error: There's no machine called 'nope' that you can see\n  hint: Run `labctl machines` to list names and ids.\n"
+    );
+
+    // A full UUID that doesn't exist goes to labd, which answers 404 with a hint.
+    let o = labctl(&url, &["start", "00000000-0000-4000-8000-000000000000"]).await;
+    assert_eq!(o.code, 1);
+    assert_eq!(
+        o.stderr,
+        "error: That machine was not found\n  hint: It may have been deleted. Refresh the page.\n"
+    );
+
+    let o = labctl(&url, &["snapshot", "web-1", "bad name!"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.starts_with("error: "), "{}", o.stderr);
+    assert!(o.stderr.contains("\n  hint: "), "{}", o.stderr);
+}
+
+#[tokio::test]
+async fn unauthenticated_explains_tailscale_auth() {
+    let app = test_app().await; // no identity header injected
+    let url = serve(app.router.clone()).await;
+    let o = labctl(&url, &["machines"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.starts_with("error: We couldn't tell who you are\n  hint: Open Testlab through Tailscale\n  note: labd knows you by your Tailscale identity"),
+        "{}",
+        o.stderr
+    );
+}
+
+#[tokio::test]
+async fn capacity_view() {
+    let (_app, url) = labd_as_alice().await;
+    let o = labctl(&url, &["capacity"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(
+        o.stdout,
+        "\
+Memory:      96 GiB available of 128 GiB (16 GiB kept back for other services, so 80 GiB for new machines)
+Disk:        1500 GiB free of 2000 GiB
+CPU threads: 32
+GPU:         none
+"
+    );
+}
+
+#[tokio::test]
+async fn unreachable_and_non_labd_servers() {
+    // Nothing listening: port 9 (discard) on loopback is closed on any sane host.
+    let o = labctl("http://127.0.0.1:9", &["me"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.starts_with("error: can't reach labd at http://127.0.0.1:9 (connection refused)\n  hint: Is labd running?"), "{}", o.stderr);
+
+    // Something that isn't labd: no ApiError body.
+    let mock = axum::Router::new().route(
+        "/api/me",
+        axum::routing::get(|| async {
+            (
+                axum::http::StatusCode::BAD_GATEWAY,
+                "<html>bad gateway</html>",
+            )
+        }),
+    );
+    let url = serve(mock).await;
+    let o = labctl(&url, &["me"]).await;
+    assert_eq!(o.code, 1);
+    assert_eq!(
+        o.stderr,
+        "error: labd answered HTTP 502 Bad Gateway without an error body\n  hint: Check that --url points at labd (not another service).\n"
+    );
+}
+
+#[tokio::test]
+async fn doctor_json_against_this_host_is_well_formed() {
+    // Runs the real probes (whatever this machine has); only the shape is asserted.
+    let (_app, url) = labd_as_alice().await;
+    let o = labctl(&url, &["doctor", "--json", "--data-dir", "/tmp"]).await;
+    assert!((0..=2).contains(&o.code));
+    let v: Vec<Value> = serde_json::from_str(&o.stdout).unwrap();
+    let ids: Vec<&str> = v.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, labctl::doctor::checks::CHECK_IDS);
+    for c in &v {
+        let obj = c.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["detail", "fix", "id", "status", "title"]);
+        assert!(["pass", "warn", "fail"].contains(&c["status"].as_str().unwrap()));
+    }
+    // labd is up (the test server), so that check passes.
+    let labd = v.iter().find(|c| c["id"] == "labd").unwrap();
+    assert_eq!(labd["status"], "pass", "{labd}");
+}

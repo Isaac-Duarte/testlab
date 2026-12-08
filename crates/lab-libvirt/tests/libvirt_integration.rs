@@ -1,0 +1,623 @@
+//! Integration tests against the host's real libvirt (`qemu:///system`).
+//!
+//! Run with: `cargo test -p lab-libvirt -- --ignored --test-threads=1`
+//!
+//! Rules: every domain is named `tl-test-*`, all data lives under
+//! `/srv/controlup/testlab-data/test/`, and a Drop guard removes domain + files even when
+//! an assertion fails. Pre-existing VMs (`win11-controlup`, `chromeos-flex`) are only listed.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use lab_core::{
+    ConsoleProtocol, CreateSpec, LabError, MachineState, OsFamily, Provider, Resources,
+};
+use lab_libvirt::{LibvirtConfig, LibvirtProvider};
+
+const URI: &str = "qemu:///system";
+const TEST_ROOT: &str = "/srv/controlup/testlab-data/test";
+const ALPINE_URL: &str =
+    "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/cloud/alpine-3.25.0-x86_64-tiny-r0.qcow2";
+const ALPINE_FILE: &str = "alpine-3.25.0-x86_64-tiny-r0.qcow2";
+
+fn machines_dir() -> PathBuf {
+    Path::new(TEST_ROOT).join("machines")
+}
+
+/// The tiny Alpine nocloud image (~95 MB), downloaded once into the cache.
+fn alpine_base() -> PathBuf {
+    let cache = Path::new(TEST_ROOT).join("cache");
+    let img = cache.join(ALPINE_FILE);
+    if !img.exists() {
+        std::fs::create_dir_all(&cache).unwrap();
+        let part = cache.join(format!("{ALPINE_FILE}.part"));
+        let st = std::process::Command::new("curl")
+            .args(["-sSfL", "-o"])
+            .arg(&part)
+            .arg(ALPINE_URL)
+            .status()
+            .expect("curl");
+        assert!(st.success(), "downloading {ALPINE_URL} failed");
+        std::fs::rename(&part, &img).unwrap();
+    }
+    img
+}
+
+async fn provider() -> LibvirtProvider {
+    LibvirtProvider::connect(URI, LibvirtConfig::new(machines_dir()))
+        .await
+        .expect("connect to libvirt")
+}
+
+/// Removes the domain and its directory on drop, whatever happened in the test.
+struct TestDomain {
+    name: String,
+}
+
+impl TestDomain {
+    fn new(kind: &str) -> Self {
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
+        let name = format!("tl-test-{kind}-{suffix}");
+        assert!(name.starts_with("tl-test-"));
+        TestDomain { name }
+    }
+}
+
+impl Drop for TestDomain {
+    fn drop(&mut self) {
+        assert!(
+            self.name.starts_with("tl-test-"),
+            "refusing to clean up {}",
+            self.name
+        );
+        if let Ok(conn) = virt::connect::Connect::open(Some(URI))
+            && let Ok(dom) = conn.lookup_domain_by_name(&self.name)
+        {
+            eprintln!("cleanup guard: removing leftover domain {}", self.name);
+            let _ = dom.destroy();
+            let _ = dom.undefine_flags(
+                virt::sys::VIR_DOMAIN_UNDEFINE_MANAGED_SAVE
+                    | virt::sys::VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA
+                    | virt::sys::VIR_DOMAIN_UNDEFINE_CHECKPOINTS_METADATA
+                    | virt::sys::VIR_DOMAIN_UNDEFINE_NVRAM
+                    | virt::sys::VIR_DOMAIN_UNDEFINE_TPM,
+            );
+        }
+        let dir = machines_dir().join(&self.name);
+        if dir.exists() {
+            eprintln!("cleanup guard: removing {}", dir.display());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+fn spec(name: &str, os: OsFamily, base: Option<&Path>, gpu: bool) -> CreateSpec {
+    CreateSpec {
+        backend_name: name.to_owned(),
+        os,
+        os_variant: "integration-test".into(),
+        resources: Resources {
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 1,
+        },
+        base_image: base.map(|b| b.to_string_lossy().into_owned()),
+        install_media: vec![],
+        network: String::new(),
+        gpu,
+    }
+}
+
+async fn wait_state(p: &LibvirtProvider, name: &str, want: MachineState) {
+    for _ in 0..60 {
+        if p.state(name).await.unwrap() == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("{name} never reached {want:?}");
+}
+
+const PROBE_OFFSET: &str = "1048576"; // 1 MiB into the disk
+
+fn qemu_img_snapshots(f: &Path) -> Vec<String> {
+    let out = std::process::Command::new("qemu-img")
+        .args(["snapshot", "-U", "-l"])
+        .arg(f)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(2)
+        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_owned))
+        .collect()
+}
+
+fn read_sector(f: &Path) -> String {
+    let out = std::process::Command::new("qemu-io")
+        .args(["-U", "-r", "-f", "qcow2", "-c"])
+        .arg(format!("read -v {PROBE_OFFSET} 512"))
+        .arg(f)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Drop the timing line ("read 512/512 bytes ... ops/sec").
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.contains("ops/sec") && !l.starts_with("read "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn qemu_io_write(f: &Path) {
+    let out = std::process::Command::new("qemu-io")
+        .args(["-f", "qcow2", "-c"])
+        .arg(format!("write -P 0x5a {PROBE_OFFSET} 512"))
+        .arg(f)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "qemu-io write failed (owner uid {}): {}",
+        file_owner(f),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn file_owner(p: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).unwrap().uid()
+}
+
+#[tokio::test]
+#[ignore = "needs libvirt on the host"]
+async fn linked_clone_lifecycle_with_snapshots() {
+    let base = alpine_base();
+    let base_owner = file_owner(&base);
+    let p = provider().await;
+    let t = TestDomain::new("alpine");
+    let name = t.name.as_str();
+
+    // create: linked clone from the Alpine image
+    let r = p
+        .create(&spec(name, OsFamily::Linux, Some(&base), false))
+        .await
+        .unwrap();
+    assert_eq!(r, name);
+    let dir = machines_dir().join(name);
+    let disk = dir.join("disk0.qcow2");
+    let nvram = dir.join("VARS.qcow2");
+    assert!(disk.is_file() && nvram.is_file());
+    let info = std::process::Command::new("qemu-img")
+        .args(["info", "-U", "--output=json"])
+        .arg(&disk)
+        .output()
+        .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(info["backing-filename"], base.to_string_lossy().as_ref());
+    assert_eq!(
+        info["virtual-size"],
+        1u64 << 30,
+        "overlay grown to disk_gib"
+    );
+    assert_eq!(p.state(name).await.unwrap(), MachineState::Stopped);
+
+    // creating it twice is refused
+    let dup = p
+        .create(&spec(name, OsFamily::Linux, Some(&base), false))
+        .await
+        .unwrap_err();
+    assert_eq!(dup.code(), "invalid");
+
+    let listed = p.list().await.unwrap();
+    let me = listed.iter().find(|m| m.backend_ref == name).unwrap();
+    assert_eq!(me.os_hint, Some(OsFamily::Linux));
+    assert_eq!(me.resources.vcpus, 1);
+    assert_eq!(me.resources.memory_mib, 1024);
+    assert_eq!(me.resources.disk_gib, 1);
+
+    // start -> Running, VNC console with a password
+    p.start(name).await.unwrap();
+    wait_state(&p, name, MachineState::Running).await;
+    p.start(name).await.expect("start is idempotent");
+    let consoles = p.consoles(name).await.unwrap();
+    let vnc = consoles
+        .iter()
+        .find(|c| c.protocol == ConsoleProtocol::Vnc)
+        .expect("vnc console");
+    assert_eq!(vnc.host, "127.0.0.1");
+    assert!(vnc.port >= 5900);
+    assert_eq!(vnc.password.as_ref().map(String::len), Some(8));
+
+    // IP via DHCP lease fallback (no agent in this image) -> SSH console appears.
+    let mut ip = None;
+    for _ in 0..90 {
+        ip = p.ip_address(name).await.unwrap();
+        if ip.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let ip = ip.expect("guest got a DHCP lease on the default network");
+    assert!(ip.starts_with("192.168.") || ip.contains(':'), "{ip}");
+    let consoles = p.consoles(name).await.unwrap();
+    let ssh = consoles
+        .iter()
+        .find(|c| c.protocol == ConsoleProtocol::Ssh)
+        .expect("ssh console once the IP is known");
+    assert_eq!((ssh.host.as_str(), ssh.port), (ip.as_str(), 22));
+
+    // no guest agent in this image: clear, actionable error
+    let e = p.exec(name, "/bin/true", &[]).await.unwrap_err();
+    assert_eq!(e.code(), "backend", "{e}");
+    assert!(e.hint().unwrap().contains("guest agent"), "{:?}", e.hint());
+
+    // snapshot "clean" while running, revert to it
+    p.snapshot(name, "clean", "fresh clone").await.unwrap();
+    let snaps = p.snapshots(name).await.unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].name, "clean");
+    assert_eq!(snaps[0].description, "fresh clone");
+    assert!(snaps[0].is_current);
+    let dup = p.snapshot(name, "clean", "").await.unwrap_err();
+    assert_eq!(dup.code(), "invalid");
+    assert_eq!(
+        p.snapshot(name, "../evil", "").await.unwrap_err().code(),
+        "invalid"
+    );
+    p.revert(name, "clean").await.unwrap();
+    wait_state(&p, name, MachineState::Running).await;
+
+    // stop(force) -> Stopped; offline snapshot; revert across states
+    p.stop(name, true).await.unwrap();
+    assert_eq!(p.state(name).await.unwrap(), MachineState::Stopped);
+    assert!(p.consoles(name).await.unwrap().is_empty());
+    assert_eq!(p.ip_address(name).await.unwrap(), None);
+    p.snapshot(name, "offline", "stopped state").await.unwrap();
+    // Both snapshots live inside the overlay and the qcow2 NVRAM (internal snapshots).
+    for f in [&disk, &nvram] {
+        let tags = qemu_img_snapshots(f);
+        assert!(
+            tags.contains(&"clean".to_owned()) && tags.contains(&"offline".to_owned()),
+            "{f:?}: {tags:?}"
+        );
+    }
+    // Scribble on the stopped disk, then prove revert brings the old content back.
+    let before = read_sector(&disk);
+    qemu_io_write(&disk);
+    assert_ne!(read_sector(&disk), before, "scribble landed");
+    p.revert(name, "offline").await.unwrap();
+    assert_eq!(
+        read_sector(&disk),
+        before,
+        "revert restored the disk content"
+    );
+
+    p.revert(name, "clean").await.unwrap();
+    wait_state(&p, name, MachineState::Running).await;
+    p.revert(name, "offline").await.unwrap();
+    wait_state(&p, name, MachineState::Stopped).await;
+    p.delete_snapshot(name, "offline").await.unwrap();
+    let names: Vec<_> = p
+        .snapshots(name)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, vec!["clean"]);
+    assert!(matches!(
+        p.revert(name, "nope").await.unwrap_err(),
+        LabError::NotFound { .. }
+    ));
+
+    // the clean snapshot really is internal (inside the overlay), not extra files
+    let snapdir = dir.join("snapshots");
+    assert!(!snapdir.exists(), "internal snapshots need no extra files");
+
+    // delete (running, with a snapshot): domain + overlay + NVRAM gone, base untouched
+    p.start(name).await.unwrap();
+    p.delete(name).await.unwrap();
+    assert!(matches!(
+        p.state(name).await.unwrap_err(),
+        LabError::NotFound { .. }
+    ));
+    assert!(!disk.exists(), "overlay removed");
+    assert!(!nvram.exists(), "nvram removed");
+    assert!(!dir.exists(), "machine dir removed");
+    assert!(base.is_file(), "base image must survive");
+    assert_eq!(
+        file_owner(&base),
+        base_owner,
+        "base image ownership unchanged"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs libvirt on the host"]
+async fn windows_template_secure_boot_tpm_snapshot_revert() {
+    let p = provider().await;
+    let t = TestDomain::new("win");
+    let name = t.name.as_str();
+    // Blank 1 GiB disk, no media: firmware runs (no OS) which is enough to exercise
+    // SB + SMM + TPM + Hyper-V config and running/stopped snapshots.
+    p.create(&spec(name, OsFamily::Windows, None, false))
+        .await
+        .unwrap();
+    let listed = p.list().await.unwrap();
+    let me = listed.iter().find(|m| m.backend_ref == name).unwrap();
+    assert_eq!(me.os_hint, Some(OsFamily::Windows));
+
+    p.start(name).await.unwrap();
+    wait_state(&p, name, MachineState::Running).await;
+    p.snapshot(name, "clean", "before agent").await.unwrap();
+    p.revert(name, "clean").await.unwrap();
+    wait_state(&p, name, MachineState::Running).await;
+    p.stop(name, true).await.unwrap();
+    // revert a stopped VM to the running checkpoint
+    p.revert(name, "clean").await.unwrap();
+    wait_state(&p, name, MachineState::Running).await;
+    p.reboot(name).await.unwrap();
+    p.stop(name, true).await.unwrap();
+    p.delete(name).await.unwrap();
+    assert!(!machines_dir().join(name).exists());
+}
+
+#[tokio::test]
+#[ignore = "needs libvirt on the host"]
+async fn gpu_templates_define_and_boot() {
+    let base = alpine_base();
+    let p = provider().await;
+
+    // ChromeOS template (always GPU): boots with egl-headless + SPICE.
+    let t = TestDomain::new("chrome");
+    let name = t.name.as_str();
+    p.create(&spec(name, OsFamily::ChromeOs, Some(&base), false))
+        .await
+        .unwrap();
+    p.start(name).await.unwrap();
+    wait_state(&p, name, MachineState::Running).await;
+    let consoles = p.consoles(name).await.unwrap();
+    assert!(
+        consoles
+            .iter()
+            .any(|c| c.protocol == ConsoleProtocol::Spice),
+        "{consoles:?}"
+    );
+    p.stop(name, true).await.unwrap();
+    p.delete(name).await.unwrap();
+
+    // Linux + gpu flag: defines with the same graphics stack.
+    let t2 = TestDomain::new("gpu");
+    p.create(&spec(&t2.name, OsFamily::Linux, Some(&base), true))
+        .await
+        .unwrap();
+    p.delete(&t2.name).await.unwrap();
+
+    // macOS is not a KVM thing.
+    let t3 = TestDomain::new("mac");
+    let e = p
+        .create(&spec(&t3.name, OsFamily::MacOs, None, false))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "unsupported");
+}
+
+/// NoCloud seed ISO that makes the Alpine image install + start qemu-guest-agent.
+fn qga_seed_iso() -> PathBuf {
+    let cache = Path::new(TEST_ROOT).join("cache");
+    let iso = cache.join("seed-qga.iso");
+    if iso.exists() {
+        return iso;
+    }
+    let src = cache.join("seed-qga");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("meta-data"),
+        "instance-id: tl-test-qga\nlocal-hostname: tl-test-qga\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("user-data"),
+        "#cloud-config\npackages:\n  - qemu-guest-agent\nruncmd:\n  - rc-update add qemu-guest-agent default\n  - rc-service qemu-guest-agent start\n",
+    )
+    .unwrap();
+    let st = std::process::Command::new("xorriso")
+        .args(["-as", "mkisofs", "-quiet", "-V", "cidata", "-J", "-r", "-o"])
+        .arg(&iso)
+        .arg(src.join("user-data"))
+        .arg(src.join("meta-data"))
+        .status()
+        .expect("xorriso");
+    assert!(st.success());
+    iso
+}
+
+/// End-to-end guest agent: exec with exit code / stdout / stderr, push + pull, agent IP.
+#[tokio::test]
+#[ignore = "needs libvirt on the host and internet for the guest (apk add)"]
+async fn guest_agent_exec_and_file_copy() {
+    let base = alpine_base();
+    let seed = qga_seed_iso();
+    let p = provider().await;
+    let t = TestDomain::new("qga");
+    let name = t.name.as_str();
+    let mut s = spec(name, OsFamily::Linux, Some(&base), false);
+    s.install_media = vec![seed.to_string_lossy().into_owned()];
+    p.create(&s).await.unwrap();
+    p.start(name).await.unwrap();
+
+    // Wait for cloud-init to install and start the agent.
+    let mut last = None;
+    for _ in 0..120 {
+        match p.exec(name, "/bin/true", &[]).await {
+            Ok(_) => {
+                last = None;
+                break;
+            }
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert!(last.is_none(), "guest agent never came up: {last:?}");
+
+    let out = p
+        .exec(
+            name,
+            "/bin/sh",
+            &["-c".into(), "echo hello; echo oops >&2; exit 3".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, 3);
+    assert_eq!(out.stdout, "hello\n");
+    assert_eq!(out.stderr, "oops\n");
+
+    let work = Path::new(TEST_ROOT).join("work").join(name);
+    std::fs::create_dir_all(&work).unwrap();
+    let src = work.join("payload.bin");
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+    std::fs::write(&src, &data).unwrap();
+    assert_eq!(
+        p.push_file(name, &src, "/tmp/").await.unwrap(),
+        data.len() as u64
+    );
+    let out = p
+        .exec(name, "/usr/bin/sha256sum", &["/tmp/payload.bin".into()])
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    let back = work.join("back.bin");
+    assert_eq!(
+        p.pull_file(name, "/tmp/payload.bin", &back).await.unwrap(),
+        data.len() as u64
+    );
+    assert_eq!(std::fs::read(&back).unwrap(), data);
+    let e = p
+        .pull_file(name, "/no/such/file", &work.join("x"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "backend");
+    std::fs::remove_dir_all(&work).unwrap();
+
+    let ip = p
+        .ip_address(name)
+        .await
+        .unwrap()
+        .expect("agent reports an IP");
+    assert!(!ip.starts_with("127.") && !ip.starts_with("fe80"));
+
+    p.stop(name, false)
+        .await
+        .expect("graceful shutdown via ACPI/agent");
+    assert_eq!(p.state(name).await.unwrap(), MachineState::Stopped);
+    p.delete(name).await.unwrap();
+    assert!(seed.is_file(), "install media are never deleted");
+}
+
+/// A hand-made style domain (libvirt-chosen firmware, raw NVRAM) like the user's own VMs:
+/// internal snapshots are refused by libvirt, so the provider falls back to external ones.
+#[tokio::test]
+#[ignore = "needs libvirt on the host"]
+async fn external_snapshot_fallback_for_raw_nvram_domains() {
+    let base = alpine_base();
+    let p = provider().await;
+    let t = TestDomain::new("ext");
+    let name = t.name.as_str();
+    let dir = machines_dir().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let disk = dir.join("disk0.qcow2");
+    let st = std::process::Command::new("qemu-img")
+        .args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
+        .arg(&base)
+        .arg(&disk)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let xml = format!(
+        "<domain type='kvm'><name>{name}</name><memory unit='MiB'>512</memory><vcpu>1</vcpu>
+          <os firmware='efi'><type arch='x86_64' machine='q35'>hvm</type></os>
+          <features><acpi/><apic/></features><cpu mode='host-passthrough'/>
+          <devices>
+            <disk type='file' device='disk'><driver name='qemu' type='qcow2'/>
+              <source file='{}'/><target dev='vda' bus='virtio'/></disk>
+            <disk type='file' device='cdrom'><target dev='sda' bus='sata'/><readonly/></disk>
+            <graphics type='vnc' autoport='yes' listen='127.0.0.1'/>
+          </devices></domain>",
+        disk.display()
+    );
+    let conn = virt::connect::Connect::open(Some(URI)).unwrap();
+    conn.define_domain_xml(&xml).unwrap();
+
+    p.start(name).await.unwrap();
+    wait_state(&p, name, MachineState::Running).await;
+    p.snapshot(name, "clean", "external, with memory")
+        .await
+        .unwrap();
+    assert!(dir.join("snapshots/clean.mem").exists());
+    assert!(dir.join("snapshots/clean-vda.qcow2").exists());
+    p.revert(name, "clean").await.unwrap();
+    wait_state(&p, name, MachineState::Running).await;
+    p.stop(name, true).await.unwrap();
+    p.snapshot(name, "off", "external, disk only")
+        .await
+        .unwrap();
+    p.revert(name, "clean").await.unwrap();
+    wait_state(&p, name, MachineState::Running).await;
+    p.stop(name, true).await.unwrap();
+    p.delete_snapshot(name, "off").await.unwrap();
+    assert_eq!(p.snapshots(name).await.unwrap().len(), 1);
+
+    // Delete with an external snapshot still present: every file in the dir goes.
+    p.delete(name).await.unwrap();
+    assert!(
+        !dir.exists(),
+        "leftovers: {:?}",
+        std::fs::read_dir(&dir).map(|d| d.count())
+    );
+    assert!(base.is_file());
+}
+
+#[tokio::test]
+#[ignore = "needs libvirt on the host"]
+async fn list_includes_existing_vms_read_only() {
+    let p = provider().await;
+    let all = p.list().await.unwrap();
+    let win = all
+        .iter()
+        .find(|m| m.backend_ref == "win11-controlup")
+        .expect("win11-controlup is listed");
+    assert_eq!(win.os_hint, Some(OsFamily::Windows));
+    assert!(win.resources.vcpus > 0 && win.resources.memory_mib > 0);
+    assert!(win.resources.disk_gib > 0, "{:?}", win.resources);
+    if let Some(cros) = all.iter().find(|m| m.backend_ref == "chromeos-flex") {
+        assert_eq!(cros.os_hint, Some(OsFamily::ChromeOs));
+    }
+    // Read-only peeks are fine.
+    let _ = p.state("win11-controlup").await.unwrap();
+    let _ = p.snapshots("win11-controlup").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs libvirt on the host"]
+async fn delete_refuses_foreign_domains() {
+    let p = provider().await;
+    // The prefix guard runs before any libvirt call, so these never touch the VMs.
+    for name in ["win11-controlup", "chromeos-flex"] {
+        let e = p.delete(name).await.unwrap_err();
+        assert_eq!(e.code(), "invalid");
+        assert!(e.hint().unwrap().contains("tl-"));
+    }
+    let names: Vec<_> = p
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.backend_ref)
+        .collect();
+    assert!(names.contains(&"win11-controlup".to_owned()));
+}

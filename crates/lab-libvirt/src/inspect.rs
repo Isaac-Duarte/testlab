@@ -1,0 +1,588 @@
+//! Read-only parsing of libvirt domain / snapshot XML (roxmltree).
+
+use std::path::PathBuf;
+
+use lab_core::{ConsoleEndpoint, ConsoleProtocol, LabError, LabResult, OsFamily};
+use roxmltree::{Document, Node};
+
+use crate::xml::{TESTLAB_NS, os_from_slug};
+
+pub const LIBOSINFO_NS: &str = "http://libosinfo.org/xmlns/libvirt/domain/1.0";
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TestlabFacts {
+    pub os: Option<OsFamily>,
+    pub variant: Option<String>,
+    pub base: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphicsFacts {
+    pub kind: String,
+    pub port: Option<u16>,
+    pub listen: Option<String>,
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskFacts {
+    /// "disk", "cdrom", "floppy", "lun"
+    pub device: String,
+    pub target: String,
+    pub source: Option<PathBuf>,
+    pub format: Option<String>,
+    pub readonly: bool,
+    /// Backing chain below `source` (only present in live XML), nearest first.
+    pub backing: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DomainFacts {
+    pub name: String,
+    pub vcpus: u32,
+    pub memory_mib: u64,
+    pub libosinfo_id: Option<String>,
+    pub testlab: Option<TestlabFacts>,
+    pub hyperv: bool,
+    pub uefi: bool,
+    pub nvram: Option<PathBuf>,
+    pub nvram_format: Option<String>,
+    pub graphics: Vec<GraphicsFacts>,
+    pub disks: Vec<DiskFacts>,
+}
+
+impl DomainFacts {
+    pub fn os_hint(&self) -> OsFamily {
+        infer_os(
+            &self.name,
+            self.libosinfo_id.as_deref(),
+            self.testlab.as_ref().and_then(|t| t.os.clone()),
+            self.hyperv,
+        )
+    }
+
+    /// Internal snapshots need every writable disk in qcow2 and, for UEFI guests,
+    /// the NVRAM in qcow2 too (libvirt 12: "internal snapshots of a VM with pflash
+    /// based firmware require QCOW2 nvram format").
+    pub fn supports_internal_snapshots(&self) -> bool {
+        let disks_ok = self
+            .disks
+            .iter()
+            .filter(|d| d.device == "disk" && !d.readonly)
+            .all(|d| d.format.as_deref() == Some("qcow2"));
+        let nvram_ok = !self.uefi || self.nvram_format.as_deref() == Some("qcow2");
+        disks_ok && nvram_ok
+    }
+}
+
+fn xml_err(e: roxmltree::Error) -> LabError {
+    LabError::backend(
+        format!("could not parse libvirt XML: {e}"),
+        Some("This is a bug in Testlab or an unusual domain definition; check `virsh dumpxml`."),
+    )
+}
+
+fn child<'a, 'i>(n: Node<'a, 'i>, tag: &str) -> Option<Node<'a, 'i>> {
+    n.children()
+        .find(|c| c.is_element() && c.tag_name().name() == tag)
+}
+
+fn unit_to_mib(value: u64, unit: &str) -> u64 {
+    let bytes: u128 = match unit {
+        "b" | "bytes" => value as u128,
+        "KB" => value as u128 * 1000,
+        "k" | "KiB" => value as u128 * 1024,
+        "MB" => value as u128 * 1_000_000,
+        "M" | "MiB" => value as u128 * 1024 * 1024,
+        "GB" => value as u128 * 1_000_000_000,
+        "G" | "GiB" => value as u128 * 1024 * 1024 * 1024,
+        "TB" => value as u128 * 1_000_000_000_000,
+        "T" | "TiB" => value as u128 * 1024 * 1024 * 1024 * 1024,
+        _ => value as u128 * 1024,
+    };
+    (bytes / (1024 * 1024)) as u64
+}
+
+pub fn parse_domain(xml: &str) -> LabResult<DomainFacts> {
+    let doc = Document::parse(xml).map_err(xml_err)?;
+    let root = doc.root_element();
+    let mut f = DomainFacts {
+        name: child(root, "name")
+            .and_then(|n| n.text())
+            .unwrap_or_default()
+            .to_owned(),
+        ..Default::default()
+    };
+
+    if let Some(v) = child(root, "vcpu") {
+        let total = v.text().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+        f.vcpus = v
+            .attribute("current")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(total);
+    }
+    let mem = child(root, "currentMemory").or_else(|| child(root, "memory"));
+    if let Some(m) = mem {
+        let v = m.text().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+        f.memory_mib = unit_to_mib(v, m.attribute("unit").unwrap_or("KiB"));
+    }
+
+    if let Some(meta) = child(root, "metadata") {
+        for n in meta.descendants().filter(|n| n.is_element()) {
+            let tag = n.tag_name();
+            if tag.namespace() == Some(LIBOSINFO_NS) && tag.name() == "os" {
+                f.libosinfo_id = n.attribute("id").map(str::to_owned);
+            }
+            if tag.namespace() == Some(TESTLAB_NS) && tag.name() == "machine" {
+                f.testlab = Some(TestlabFacts {
+                    os: n.attribute("os").and_then(os_from_slug),
+                    variant: n.attribute("variant").map(str::to_owned),
+                    base: n.attribute("base").map(str::to_owned),
+                });
+            }
+        }
+    }
+
+    if let Some(feat) = child(root, "features") {
+        f.hyperv = child(feat, "hyperv").is_some();
+    }
+    if let Some(os) = child(root, "os") {
+        let loader_pflash =
+            child(os, "loader").is_some_and(|l| l.attribute("type") == Some("pflash"));
+        f.uefi = os.attribute("firmware") == Some("efi") || loader_pflash;
+        if let Some(nv) = child(os, "nvram") {
+            f.nvram = nv
+                .text()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(PathBuf::from);
+            f.nvram_format = Some(nv.attribute("format").unwrap_or("raw").to_owned());
+        }
+    }
+
+    if let Some(devs) = child(root, "devices") {
+        for g in devs.children().filter(|n| n.has_tag_name("graphics")) {
+            let listen_child = g
+                .children()
+                .find(|c| c.has_tag_name("listen"))
+                .filter(|l| l.attribute("type").unwrap_or("address") == "address")
+                .and_then(|l| l.attribute("address"));
+            let is_socket = g
+                .children()
+                .any(|c| c.has_tag_name("listen") && c.attribute("type") == Some("socket"));
+            if is_socket {
+                continue;
+            }
+            f.graphics.push(GraphicsFacts {
+                kind: g.attribute("type").unwrap_or_default().to_owned(),
+                port: g
+                    .attribute("port")
+                    .and_then(|p| p.parse::<i32>().ok())
+                    .filter(|p| *p > 0 && *p <= u16::MAX as i32)
+                    .map(|p| p as u16),
+                listen: g.attribute("listen").or(listen_child).map(str::to_owned),
+                password: g.attribute("passwd").map(str::to_owned),
+            });
+        }
+        for d in devs.children().filter(|n| n.has_tag_name("disk")) {
+            let src = child(d, "source").and_then(|s| {
+                s.attribute("file")
+                    .or_else(|| s.attribute("dev"))
+                    .map(PathBuf::from)
+            });
+            let mut backing = Vec::new();
+            let mut cur = child(d, "backingStore");
+            while let Some(b) = cur {
+                if let Some(file) = child(b, "source").and_then(|s| s.attribute("file")) {
+                    backing.push(PathBuf::from(file));
+                }
+                cur = child(b, "backingStore");
+            }
+            f.disks.push(DiskFacts {
+                device: d.attribute("device").unwrap_or("disk").to_owned(),
+                target: child(d, "target")
+                    .and_then(|t| t.attribute("dev"))
+                    .unwrap_or_default()
+                    .to_owned(),
+                source: src,
+                format: child(d, "driver")
+                    .and_then(|t| t.attribute("type"))
+                    .map(str::to_owned),
+                readonly: child(d, "readonly").is_some() || d.attribute("device") == Some("cdrom"),
+                backing,
+            });
+        }
+    }
+    Ok(f)
+}
+
+/// Infer the OS family of a domain. Order: Testlab metadata, libosinfo id, then name/feature
+/// heuristics for hand-made domains (the pre-existing `chromeos-flex` declares generic
+/// `linux/2022`, so a "chrome" name wins over a generic Linux id).
+pub fn infer_os(
+    name: &str,
+    libosinfo_id: Option<&str>,
+    testlab: Option<OsFamily>,
+    hyperv: bool,
+) -> OsFamily {
+    if let Some(os) = testlab {
+        return os;
+    }
+    let id = libosinfo_id.unwrap_or("").to_ascii_lowercase();
+    let lname = name.to_ascii_lowercase();
+    if id.contains("microsoft.com/win") {
+        return OsFamily::Windows;
+    }
+    if id.contains("apple.com") {
+        return OsFamily::MacOs;
+    }
+    if id.contains("chromeos") || id.contains("chromium") {
+        return OsFamily::ChromeOs;
+    }
+    let generic = id.is_empty()
+        || id.contains("/unknown")
+        || id.ends_with("/linux")
+        || id.contains("libosinfo.org/linux");
+    if generic && lname.contains("chrome") {
+        return OsFamily::ChromeOs;
+    }
+    if id.is_empty() && (hyperv || lname.contains("win")) {
+        return OsFamily::Windows;
+    }
+    OsFamily::Linux
+}
+
+/// Graphics consoles of a running domain. Wildcard listens are reported as loopback
+/// because guacd connects from the host.
+pub fn graphics_endpoints(f: &DomainFacts) -> Vec<ConsoleEndpoint> {
+    f.graphics
+        .iter()
+        .filter_map(|g| {
+            let protocol = match g.kind.as_str() {
+                "vnc" => ConsoleProtocol::Vnc,
+                "spice" => ConsoleProtocol::Spice,
+                _ => return None,
+            };
+            let port = g.port?;
+            let host = match g.listen.as_deref() {
+                None | Some("") | Some("0.0.0.0") | Some("::") => "127.0.0.1".to_owned(),
+                Some(h) => h.to_owned(),
+            };
+            Some(ConsoleEndpoint {
+                protocol,
+                host,
+                port,
+                password: g.password.clone().filter(|p| !p.is_empty()),
+                username: None,
+            })
+        })
+        .collect()
+}
+
+/// Remote-protocol consoles that need a guest IP.
+pub fn network_endpoints(os: &OsFamily, ip: Option<&str>) -> Vec<ConsoleEndpoint> {
+    let Some(ip) = ip else { return vec![] };
+    let (protocol, port) = match os {
+        OsFamily::Windows => (ConsoleProtocol::Rdp, 3389),
+        OsFamily::Linux => (ConsoleProtocol::Ssh, 22),
+        _ => return vec![],
+    };
+    vec![ConsoleEndpoint {
+        protocol,
+        host: ip.to_owned(),
+        port,
+        password: None,
+        username: None,
+    }]
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapshotFacts {
+    pub name: String,
+    pub description: String,
+    pub creation_time: i64,
+    pub state: String,
+    /// Files created for an external snapshot (overlays + memory image).
+    pub files: Vec<PathBuf>,
+}
+
+pub fn parse_snapshot(xml: &str) -> LabResult<SnapshotFacts> {
+    let doc = Document::parse(xml).map_err(xml_err)?;
+    let root = doc.root_element();
+    let text = |tag: &str| {
+        child(root, tag)
+            .and_then(|n| n.text())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut files = Vec::new();
+    if let Some(m) = child(root, "memory")
+        && m.attribute("snapshot") == Some("external")
+        && let Some(file) = m.attribute("file")
+    {
+        files.push(PathBuf::from(file));
+    }
+    if let Some(disks) = child(root, "disks") {
+        for d in disks.children().filter(|n| n.has_tag_name("disk")) {
+            if d.attribute("snapshot") == Some("external")
+                && let Some(file) = child(d, "source").and_then(|s| s.attribute("file"))
+            {
+                files.push(PathBuf::from(file));
+            }
+        }
+    }
+    Ok(SnapshotFacts {
+        name: text("name"),
+        description: text("description"),
+        creation_time: text("creationTime").trim().parse().unwrap_or(0),
+        state: text("state"),
+        files,
+    })
+}
+
+/// Pick the best guest address: IPv4 before IPv6, skipping loopback and link-local.
+pub fn pick_ip<'a>(addrs: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut v6 = None;
+    for a in addrs {
+        let a = a.split('/').next().unwrap_or(a);
+        match a.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => {
+                if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
+                    return Some(ip.to_string());
+                }
+            }
+            Ok(std::net::IpAddr::V6(ip)) => {
+                let link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+                if !ip.is_loopback() && !link_local && !ip.is_unspecified() && v6.is_none() {
+                    v6 = Some(ip.to_string());
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    v6
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIN11: &str = r#"<domain type='kvm' id='2'>
+  <name>win11-controlup</name>
+  <metadata>
+    <libosinfo:libosinfo xmlns:libosinfo="http://libosinfo.org/xmlns/libvirt/domain/1.0">
+      <libosinfo:os id="http://microsoft.com/win/11"/>
+    </libosinfo:libosinfo>
+  </metadata>
+  <memory unit='KiB'>8388608</memory>
+  <currentMemory unit='KiB'>8388608</currentMemory>
+  <vcpu placement='static'>4</vcpu>
+  <os firmware='efi'>
+    <type arch='x86_64' machine='pc-q35-11.1'>hvm</type>
+    <loader readonly='yes' secure='yes' type='pflash' format='raw'>/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd</loader>
+    <nvram template='/usr/share/edk2/x64/OVMF_VARS.4m.fd' templateFormat='raw' format='raw'>/var/lib/libvirt/qemu/nvram/win11-controlup_VARS.fd</nvram>
+  </os>
+  <features><acpi/><hyperv mode='custom'><relaxed state='on'/></hyperv></features>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2' cache='none' discard='unmap'/>
+      <source file='/srv/controlup/images/win11-controlup.qcow2' index='3'/>
+      <backingStore/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/srv/controlup/iso/virtio-win.iso' index='1'/>
+      <target dev='sdb' bus='sata'/>
+      <readonly/>
+    </disk>
+    <graphics type='vnc' port='5900' autoport='no' listen='127.0.0.1' passwd='s3cret'>
+      <listen type='address' address='127.0.0.1'/>
+    </graphics>
+  </devices>
+</domain>"#;
+
+    const CHROME: &str = r#"<domain type='kvm' id='6'>
+  <name>chromeos-flex</name>
+  <metadata xmlns:ns0="http://libosinfo.org/xmlns/libvirt/domain/1.0">
+    <ns0:libosinfo><ns0:os id="http://libosinfo.org/linux/2022"/></ns0:libosinfo>
+  </metadata>
+  <memory unit='KiB'>8388608</memory>
+  <vcpu placement='static'>8</vcpu>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/m/tl-x/disk0.qcow2' index='2'/>
+      <backingStore type='file' index='1'>
+        <format type='qcow2'/>
+        <source file='/golden/base.qcow2'/>
+        <backingStore/>
+      </backingStore>
+      <target dev='sda' bus='sata'/>
+    </disk>
+    <graphics type='spice' port='5901' autoport='yes' listen='127.0.0.1'>
+      <listen type='address' address='127.0.0.1'/>
+    </graphics>
+    <graphics type='egl-headless'><gl rendernode='/dev/dri/renderD128'/></graphics>
+  </devices>
+</domain>"#;
+
+    #[test]
+    fn parses_existing_windows_domain() {
+        let f = parse_domain(WIN11).unwrap();
+        assert_eq!(f.name, "win11-controlup");
+        assert_eq!(f.vcpus, 4);
+        assert_eq!(f.memory_mib, 8192);
+        assert_eq!(f.os_hint(), OsFamily::Windows);
+        assert!(f.uefi);
+        assert_eq!(f.nvram_format.as_deref(), Some("raw"));
+        assert!(!f.supports_internal_snapshots());
+        assert_eq!(f.disks.len(), 2);
+        assert!(f.disks[1].readonly);
+        let c = graphics_endpoints(&f);
+        assert_eq!(
+            c,
+            vec![ConsoleEndpoint {
+                protocol: ConsoleProtocol::Vnc,
+                host: "127.0.0.1".into(),
+                port: 5900,
+                password: Some("s3cret".into()),
+                username: None
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_chromeos_and_backing_chain() {
+        let f = parse_domain(CHROME).unwrap();
+        assert_eq!(f.os_hint(), OsFamily::ChromeOs);
+        assert_eq!(f.memory_mib, 8192);
+        assert_eq!(
+            f.disks[0].backing,
+            vec![PathBuf::from("/golden/base.qcow2")]
+        );
+        // egl-headless has no port -> not a console
+        let c = graphics_endpoints(&f);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].protocol, ConsoleProtocol::Spice);
+        assert_eq!(c[0].port, 5901);
+        assert_eq!(c[0].password, None);
+        // BIOS guest with qcow2 disks supports internal snapshots
+        assert!(f.supports_internal_snapshots());
+    }
+
+    #[test]
+    fn os_inference_rules() {
+        use OsFamily::*;
+        let w = Some("http://microsoft.com/win/11");
+        assert_eq!(infer_os("anything", w, None, false), Windows);
+        assert_eq!(
+            infer_os("x", Some("http://libosinfo.org/unknown"), None, false),
+            Linux
+        );
+        assert_eq!(
+            infer_os(
+                "my-Chrome-box",
+                Some("http://libosinfo.org/unknown"),
+                None,
+                false
+            ),
+            ChromeOs
+        );
+        assert_eq!(infer_os("chromeos-flex", None, None, false), ChromeOs);
+        assert_eq!(
+            infer_os(
+                "chromeos-flex",
+                Some("http://libosinfo.org/linux/2022"),
+                None,
+                false
+            ),
+            ChromeOs
+        );
+        assert_eq!(
+            infer_os(
+                "chrome-test",
+                Some("http://ubuntu.com/ubuntu/24.04"),
+                None,
+                false
+            ),
+            Linux
+        );
+        assert_eq!(
+            infer_os("x", Some("http://google.com/chromeos/flex"), None, false),
+            ChromeOs
+        );
+        assert_eq!(
+            infer_os("x", Some("http://apple.com/macos/14"), None, false),
+            MacOs
+        );
+        assert_eq!(infer_os("ubuntu", None, None, false), Linux);
+        assert_eq!(infer_os("legacy", None, None, true), Windows);
+        assert_eq!(infer_os("win10-old", None, None, false), Windows);
+        // Testlab's own metadata always wins
+        assert_eq!(infer_os("chrome", w, Some(Linux), false), Linux);
+    }
+
+    #[test]
+    fn wildcard_listen_is_loopback_and_unassigned_port_skipped() {
+        let xml = r#"<domain><name>a</name><devices>
+            <graphics type='vnc' port='-1' autoport='yes' listen='0.0.0.0'/>
+            <graphics type='spice' port='5930' listen='0.0.0.0' passwd=''/>
+            <graphics type='vnc' port='5999'><listen type='socket' socket='/x'/></graphics>
+        </devices></domain>"#;
+        let f = parse_domain(xml).unwrap();
+        let c = graphics_endpoints(&f);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].host, "127.0.0.1");
+        assert_eq!(c[0].password, None);
+    }
+
+    #[test]
+    fn network_consoles() {
+        let rdp = network_endpoints(&OsFamily::Windows, Some("192.168.122.5"));
+        assert_eq!(rdp[0].protocol, ConsoleProtocol::Rdp);
+        assert_eq!(rdp[0].port, 3389);
+        let ssh = network_endpoints(&OsFamily::Linux, Some("192.168.122.6"));
+        assert_eq!(ssh[0].protocol, ConsoleProtocol::Ssh);
+        assert_eq!(ssh[0].port, 22);
+        assert!(network_endpoints(&OsFamily::ChromeOs, Some("1.2.3.4")).is_empty());
+        assert!(network_endpoints(&OsFamily::Windows, None).is_empty());
+    }
+
+    #[test]
+    fn ip_selection() {
+        assert_eq!(
+            pick_ip(["127.0.0.1", "fe80::1", "169.254.3.3", "192.168.122.10"]),
+            Some("192.168.122.10".into())
+        );
+        assert_eq!(
+            pick_ip(["::1", "fe80::5054:ff:fe00:1", "2001:db8::5"]),
+            Some("2001:db8::5".into())
+        );
+        assert_eq!(
+            pick_ip(["2001:db8::5", "10.0.0.2"]),
+            Some("10.0.0.2".into())
+        );
+        assert_eq!(pick_ip(["127.0.0.1", "garbage"]), None);
+    }
+
+    #[test]
+    fn snapshot_parsing() {
+        let xml = r#"<domainsnapshot><name>clean</name><description>fresh</description>
+            <state>running</state><creationTime>1796753876</creationTime>
+            <memory snapshot='external' file='/m/tl-a/snapshots/clean.mem'/>
+            <disks><disk name='vda' snapshot='external'><source file='/m/tl-a/snapshots/clean-vda.qcow2'/></disk>
+            <disk name='sda' snapshot='no'/></disks></domainsnapshot>"#;
+        let s = parse_snapshot(xml).unwrap();
+        assert_eq!(s.name, "clean");
+        assert_eq!(s.creation_time, 1796753876);
+        assert_eq!(s.files.len(), 2);
+    }
+
+    #[test]
+    fn memory_units() {
+        assert_eq!(unit_to_mib(8388608, "KiB"), 8192);
+        assert_eq!(unit_to_mib(4, "GiB"), 4096);
+        assert_eq!(unit_to_mib(512, "MiB"), 512);
+    }
+}

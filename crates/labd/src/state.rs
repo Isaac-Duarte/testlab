@@ -1,0 +1,79 @@
+//! Shared application state handed to every handler.
+
+use std::ops::Deref;
+use std::sync::Arc;
+
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+use crate::auth::IdentityResolver;
+use crate::capacity::HostProbe;
+use crate::config::Config;
+use crate::db::Db;
+use crate::events::EventBus;
+use crate::images::ImageCatalog;
+use crate::jobs::JobManager;
+use crate::providers::Registry;
+
+pub struct Inner {
+    pub config: Config,
+    pub db: Db,
+    pub providers: Registry,
+    pub events: EventBus,
+    pub jobs: JobManager,
+    pub auth: Arc<dyn IdentityResolver>,
+    pub probe: Arc<dyn HostProbe>,
+    pub images: Arc<dyn ImageCatalog>,
+    /// `notify_one()` to run a reconcile pass now.
+    pub reconcile: Arc<Notify>,
+    /// Serialises reconcile passes.
+    pub reconcile_lock: tokio::sync::Mutex<()>,
+    /// Cancelled on shutdown; ends SSE streams and background tasks.
+    pub shutdown: CancellationToken,
+}
+
+#[derive(Clone)]
+pub struct AppState(Arc<Inner>);
+
+impl Deref for AppState {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+
+/// Everything that differs between production, dev and tests.
+pub struct Deps {
+    pub config: Config,
+    pub db: Db,
+    pub providers: Registry,
+    pub auth: Arc<dyn IdentityResolver>,
+    pub probe: Arc<dyn HostProbe>,
+    pub images: Arc<dyn ImageCatalog>,
+}
+
+impl AppState {
+    pub fn new(d: Deps) -> Self {
+        let events = EventBus::default();
+        let reconcile = Arc::new(Notify::new());
+        let jobs = JobManager::new(
+            d.db.clone(),
+            events.clone(),
+            d.config.job_workers,
+            reconcile.clone(),
+        );
+        Self(Arc::new(Inner {
+            config: d.config,
+            db: d.db,
+            providers: d.providers,
+            events,
+            jobs,
+            auth: d.auth,
+            probe: d.probe,
+            images: d.images,
+            reconcile,
+            reconcile_lock: tokio::sync::Mutex::new(()),
+            shutdown: CancellationToken::new(),
+        }))
+    }
+}

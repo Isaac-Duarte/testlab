@@ -1,0 +1,36 @@
+# labd configuration. Copy to /etc/labd/labd.toml (production) or pass with --config.
+# Every key is optional; the values below are the defaults unless marked DEV.
+# Each key can also be overridden by an env var: LABD_<KEY IN UPPER CASE>,
+# e.g. LABD_LISTEN=127.0.0.1:7601, LABD_TRUSTED_PROXIES=127.0.0.1,::1
+
+# Where the API listens. Keep it on loopback; Caddy (or `tailscale serve`) fronts it.
+listen = "127.0.0.1:7600"
+
+# Disks, images, ISOs and (by default) the database live here.
+data_dir = "/srv/controlup/testlab-data"
+
+# SQLite database file. Default: <data_dir>/labd.sqlite
+# db_path = "/srv/controlup/testlab-data/labd.sqlite"
+
+# RAM (MiB) admission control always leaves free for other services on the host.
+memory_reserve_mib = 16384
+
+# TCP peers whose X-Forwarded-For header is trusted (Caddy on loopback).
+trusted_proxies = ["127.0.0.1", "::1"]
+
+# tailscaled LocalAPI socket used to ask "who is this?" for each request.
+tailscale_socket = "/var/run/tailscale/tailscaled.sock"
+
+# Background reconcile interval (seconds) and concurrent job workers.
+reconcile_interval_secs = 10
+job_workers = 4
+
+# Network new machines are attached to.
+network = "default"
+
+# ---- DEV ONLY -------------------------------------------------------------
+# Every request is this user (no Tailscale needed). labd logs a loud warning.
+# dev_user = "alice@example.com"
+
+# Register an in-memory fake provider so the UI can be developed without libvirt.
+# dev_fake_provider = true

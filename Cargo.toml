@@ -27,6 +27,19 @@ utoipa = { version = "6", features = ["axum_extras", "uuid", "time"] }
 ts-rs = { version = "12", features = ["uuid-impl", "serde-json-impl"] }
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rust-embed = "8"
+mime_guess = "2"
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["trace"] }
+toml = "1"
+nix = { version = "0.32", features = ["fs"] }
+tempfile = "3"
 
 [profile.release]
 lto = "thin"

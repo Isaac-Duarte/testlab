@@ -1,0 +1,37 @@
+//! labd: the Testlab daemon. JSON API under `/api`, background jobs and reconciler,
+//! Tailscale-identity auth, and the embedded web UI.
+
+pub mod api;
+pub mod auth;
+pub mod capacity;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod events;
+pub mod fake;
+pub mod images;
+pub mod jobs;
+pub mod providers;
+pub mod reconciler;
+pub mod spa;
+pub mod state;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
+#[cfg(test)]
+mod tests;
+
+use axum::Router;
+use tower_http::trace::TraceLayer;
+
+pub use state::{AppState, Deps};
+
+/// The whole HTTP app: `/api/*` plus the SPA on everything else.
+pub fn app(state: AppState) -> Router {
+    Router::new()
+        .nest("/api", api::router(state.clone()))
+        .fallback(spa::serve)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}

@@ -42,9 +42,6 @@ pub const LINUX_DOWNLOAD_URL: &str = "https://downloads.sip.controlup.com/sip-in
 pub const MAC_DOWNLOAD_URL: &str =
     "https://downloads.sip.controlup.com/ControlUp%20Agent%20Manager.pkg";
 
-/// A made-up tenant in ControlUp's format, for hints.
-pub const TENANT_EXAMPLE: &str = "dex-0123456789abcdef0123456789abcdef.sip.controlup.com";
-
 pub const PLACEHOLDERS: &[&str] = &["{installer}", "{tenant}", "{code}", "{log}"];
 
 pub const NO_CHROMEOS_STEPS: &str = "An admin hasn't written the ChromeOS steps yet.";
@@ -171,8 +168,7 @@ pub fn validate_credential(what: &str, raw: &str) -> LabResult<String> {
     Ok(v.to_owned())
 }
 
-/// The tenant: a host name. ControlUp's look like dex-<32 hex>.sip.controlup.com; others
-/// are accepted (test values, other environments) as long as they're a plain host name.
+/// The tenant: any plain host name, exactly as the ControlUp console shows it.
 pub fn validate_tenant(raw: &str) -> LabResult<String> {
     let v = raw.trim().to_ascii_lowercase();
     let ok = !v.is_empty()
@@ -184,9 +180,9 @@ pub fn validate_tenant(raw: &str) -> LabResult<String> {
     if !ok {
         return Err(LabError::invalid(
             "That tenant doesn't look right",
-            Some(&format!(
-                "Paste the tenant exactly as ControlUp shows it: a host name like {TENANT_EXAMPLE} (no spaces, quotes or https://)."
-            )),
+            Some(
+                "Paste the tenant exactly as the ControlUp console shows it, without spaces, quotes or https://.",
+            ),
         ));
     }
     Ok(v)

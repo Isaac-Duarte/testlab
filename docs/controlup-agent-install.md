@@ -4,8 +4,7 @@ A summary of ControlUp's official agent install instructions, as Testlab uses th
 below is a placeholder: `<tenant>` and `<code>` come from an agent profile (Admin → Agent
 profiles). Testlab stores the code encrypted and never logs either value.
 
-- **Tenant**: a host name in the form `dex-<32 hex>.sip.controlup.com`, for example the made-up
-  `dex-0123456789abcdef0123456789abcdef.sip.controlup.com`.
+- **Tenant**: a host name. Copy it exactly as the ControlUp console shows it.
 - **Device registration code** (`<code>`): an opaque token. Copy it exactly as ControlUp shows
   it, and never split it or add spaces. ControlUp's page can render the end of a real code so
   that it looks like a separate argument (`DEVREGCODE={code} -xxxx`). It isn't one: the whole

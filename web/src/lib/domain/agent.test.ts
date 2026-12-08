@@ -12,7 +12,6 @@ import {
 	newDraft,
 	noStepsText,
 	shortSha,
-	tenantLooksUsual,
 	usableProfiles
 } from './agent.js';
 
@@ -90,8 +89,6 @@ describe('agent helpers', () => {
 		expect(d.methods.windows.download_url).toBe('https://downloads.sip.controlup.com/agentmanagersetup.msi');
 		expect(d.methods.windows.command).toContain('DEVREGCODE="{code}"');
 		expect(methodInput(d.methods.windows)).toMatchObject({ source: 'download', download_url: d.methods.windows.download_url });
-		expect(tenantLooksUsual('dex-0123456789abcdef0123456789abcdef.sip.controlup.com')).toBe(true);
-		expect(tenantLooksUsual('test-tenant.invalid')).toBe(false);
 	});
 
 	it('round-trips a profile into a draft and request input, dropping blank steps', () => {

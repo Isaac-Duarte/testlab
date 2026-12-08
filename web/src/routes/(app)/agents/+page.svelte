@@ -22,8 +22,6 @@
 		DEFAULT_DOWNLOAD_URLS,
 		DEFAULT_WINDOWS_COMMAND,
 		SOURCE_LABELS,
-		TENANT_EXAMPLE,
-		tenantLooksUsual,
 		MASKED_CODE,
 		draftOf,
 		draftProblem,
@@ -269,7 +267,7 @@
 					</div>
 					<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px">
 						<div class="field"><label class="label" for="pname">Profile name</label><input id="pname" class="input" bind:value={draft.name} maxlength="80" /><span class="help">Shown to teammates in the New machine wizard.</span></div>
-						<div class="field"><label class="label" for="ptenant">Tenant</label><input id="ptenant" class="input" bind:value={draft.tenant} maxlength="120" /><span class="help">The ControlUp tenant it reports to, e.g. <code class="mono">{TENANT_EXAMPLE}</code>. Goes into the install command as <code class="mono">{'{tenant}'}</code>.</span>{#if draft.tenant.trim() && !tenantLooksUsual(draft.tenant)}<span class="help" style="color:var(--status-busy-text)">That isn’t the usual dex-…sip.controlup.com form. Fine for a test value; check it for a real tenant.</span>{/if}</div>
+						<div class="field"><label class="label" for="ptenant">Tenant</label><input id="ptenant" class="input" bind:value={draft.tenant} maxlength="120" /><span class="help">Copy it from the ControlUp console.</span></div>
 					</div>
 					<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px">
 						<div class="field"><label class="label" for="pgroup">Device group <span class="opt">(optional)</span></label><input id="pgroup" class="input" bind:value={draft.group} maxlength="128" /><span class="help">Devices join this ControlUp group (GROUP=). On Linux it can’t be changed later.</span></div>

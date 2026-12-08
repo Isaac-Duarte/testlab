@@ -100,14 +100,6 @@ export const DEFAULT_DOWNLOAD_URLS: Record<OsFamily, string> = {
 	mac_os: 'https://downloads.sip.controlup.com/ControlUp%20Agent%20Manager.pkg'
 };
 
-/** A made-up tenant in ControlUp's format. */
-export const TENANT_EXAMPLE = 'dex-0123456789abcdef0123456789abcdef.sip.controlup.com';
-
-/** Does the tenant look like ControlUp's dex-<32 hex>.sip.controlup.com? (A hint only.) */
-export function tenantLooksUsual(t: string): boolean {
-	return /^dex-[0-9a-f]{32}\.sip\.controlup\.com$/i.test(t.trim());
-}
-
 export const SOURCE_LABELS: Record<InstallerSource, string> = {
 	download: 'Download latest from ControlUp',
 	upload: 'Use an uploaded installer'

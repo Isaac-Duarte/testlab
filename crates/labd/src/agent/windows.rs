@@ -46,6 +46,61 @@ pub fn msi_extras(
     out
 }
 
+/// One argument in the form msiexec's own parser wants: a property whose value has spaces is
+/// `NAME="value"` (msiexec does NOT accept the usual `"NAME=value"`: it shows its usage
+/// dialog and waits forever, even with /qn); any other word with spaces is `"word"`.
+pub fn msi_arg(a: &str) -> String {
+    if !a.chars().any(char::is_whitespace) {
+        return a.to_owned();
+    }
+    if let Some((name, value)) = a.split_once('=')
+        && !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return format!("{name}=\"{value}\"");
+    }
+    format!("\"{a}\"")
+}
+
+pub fn msi_command_line(args: &[String]) -> String {
+    args.iter()
+        .map(|a| msi_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Marks the PowerShell that runs a program with a hand-built command line.
+pub const RUN_MARKER: &str = "# testlab: run with a raw command line";
+
+/// PowerShell that starts `program` with exactly `command_line` (guest-exec would quote each
+/// argument its own way) and exits with its exit code. Holds secrets: never log it.
+pub fn run_script(program: &str, command_line: &str) -> String {
+    let q = |s: &str| s.replace('\'', "''");
+    format!(
+        "{RUN_MARKER}\n\
+         $ErrorActionPreference = 'Stop'\n\
+         $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
+         $psi.FileName = '{}'\n\
+         $psi.Arguments = '{}'\n\
+         $psi.UseShellExecute = $false\n\
+         $p = [System.Diagnostics.Process]::Start($psi)\n\
+         $p.WaitForExit()\n\
+         exit $p.ExitCode\n",
+        q(program),
+        q(command_line)
+    )
+}
+
+/// The command line inside a [`run_script`] (for tests and the fake guest).
+pub fn run_script_command_line(script: &str) -> Option<String> {
+    let start = script.find("$psi.Arguments = '")? + "$psi.Arguments = '".len();
+    let rest = &script[start..];
+    let end = rest.find("'\n")?;
+    Some(rest[..end].replace("''", "'"))
+}
+
 /// Program names that mean the system's msiexec (guest-exec doesn't search PATH reliably).
 pub fn resolve_program(program: &str) -> String {
     match program.to_ascii_lowercase().as_str() {
@@ -400,6 +455,38 @@ mod tests {
             "C/Program Files/ControlUp/x.log"
         );
         assert_eq!(resolve_program("MSIEXEC"), MSIEXEC);
+    }
+
+    #[test]
+    fn msiexec_command_lines() {
+        let args: Vec<String> = [
+            "/i",
+            r"C:\Windows\Temp\testlab-agent\a.msi",
+            "/qn",
+            "TENANT=t.example",
+            "GROUP=Lab Group",
+            r"C:\Program Files\x.log",
+            "ONLYSTARTONBOOT=1",
+        ]
+        .map(String::from)
+        .to_vec();
+        let line = msi_command_line(&args);
+        // msiexec wants PROP="a b", never "PROP=a b" (that hangs on its usage dialog).
+        assert_eq!(
+            line,
+            r#"/i C:\Windows\Temp\testlab-agent\a.msi /qn TENANT=t.example GROUP="Lab Group" "C:\Program Files\x.log" ONLYSTARTONBOOT=1"#
+        );
+        let script = run_script(MSIEXEC, &format!("{line} NAME=o'brien"));
+        assert!(script.contains("NAME=o''brien"));
+        assert_eq!(
+            run_script_command_line(&script).unwrap(),
+            format!("{line} NAME=o'brien")
+        );
+        assert_eq!(
+            crate::agent::tokenize(&line).unwrap(),
+            args,
+            "the line splits back into the same words"
+        );
     }
 
     #[test]

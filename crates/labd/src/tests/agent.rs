@@ -586,6 +586,7 @@ async fn install_check_logs_uninstall_never_leak_the_secrets() {
         log.contains("DEVREGCODE=<redacted> TENANT=<redacted>"),
         "{log}"
     );
+    assert!(log.contains(r#"GROUP="Lab Group""#), "{log}");
     assert!(log.contains("exited with code 0"), "{log}");
     assert_no_secret("install job log", &log);
 
@@ -1175,6 +1176,18 @@ async fn download_latest_and_start_on_first_boot() {
     .await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
     assert!(job.message.contains("next boot"), "{}", job.message);
+    // The real MSI starts the service anyway: still installed, and the message says when it
+    // registers.
+    guest.service_running.store(true, Ordering::SeqCst);
+    let job = act(
+        &app,
+        &install,
+        ALICE,
+        json!({ "profile_id": pid, "start_on_first_boot": true }),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert!(job.message.contains("ONLYSTARTONBOOT=1"), "{}", job.message);
     // The fresh download was reused, not fetched again.
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     let execs = app.provider.execs.lock().unwrap().clone();

@@ -35,7 +35,7 @@ Optional MSI properties:
 |---|---|
 | `GROUP=<name>` | Device group to join |
 | `PROXY=<host:port>` | Reach ControlUp through a proxy |
-| `ONLYSTARTONBOOT=1` | Install without starting the Agent Manager. It starts and registers on the next boot, so this is for a machine that becomes a base image: each clone registers itself the first time it boots. |
+| `ONLYSTARTONBOOT=1` | Register on the next boot instead of right away, for a machine that becomes a base image: each clone registers itself the first time it boots. Seen live with Agent Manager 2.18.1.411: the MSI still starts the "ControlUp Agent Manager" service, and the flag goes into the agent's settings (`only_start_on_boot=1`). |
 
 In Testlab:
 
@@ -64,6 +64,9 @@ In Testlab:
   4. Turns msiexec's exit code into plain words.
   5. Checks the Uninstall registry for the product and version, and checks the ControlUp
      services.
+- msiexec is started from PowerShell with an exact command line (`GROUP="Lab Group"`), because
+  msiexec needs `PROP="value with spaces"`. Given `"PROP=value with spaces"` instead, it shows
+  its usage dialog and waits forever, even with `/qn`.
 - **Uninstall** runs `msiexec /x {product code}`.
 - **Collect logs** zips:
   - the msiexec log (`C:\Windows\Temp\testlab-agent\install.log`, which is UTF-16; the

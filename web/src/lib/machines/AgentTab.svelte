@@ -182,7 +182,7 @@
 						{#if m.os === 'windows'}
 							<label class="row sm" style="gap:8px;align-items:flex-start">
 								<input type="checkbox" bind:checked={firstBoot} disabled={!canAct} style="margin-top:3px" />
-								<span>Start on first boot <span class="muted">(for a base image)</span><br /><span class="xs muted">Installs without starting the agent; it starts and registers the next time the machine, or a copy of it, boots.</span></span>
+								<span>Start on first boot <span class="muted">(for a base image)</span><br /><span class="xs muted">The agent registers the next time the machine, or a copy of it, boots, rather than now (ONLYSTARTONBOOT=1).</span></span>
 							</label>
 						{/if}
 						<div class="row">{@render action(agentState === 'failed' ? 'Try installing again' : 'Install agent', 'btn-pri', () => void installAgent(m, picked.id, picked.name, m.os === 'windows' && firstBoot))}</div>

@@ -30,7 +30,7 @@ function refreshAgent(m: M) {
 	void queryClient.invalidateQueries({ queryKey: keys.snapshots(m.id) });
 }
 
-/** `startOnFirstBoot`: install without starting it (ONLYSTARTONBOOT=1), for a base image. */
+/** `startOnFirstBoot`: register on the next boot (ONLYSTARTONBOOT=1), for a base image. */
 export async function installAgent(m: M, profileId: string, profileName: string, startOnFirstBoot = false): Promise<Job | undefined> {
 	const failed = `Couldn’t install the agent on ${m.name}`;
 	const again = () => void installAgent(m, profileId, profileName, startOnFirstBoot);

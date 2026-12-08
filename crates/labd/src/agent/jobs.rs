@@ -472,14 +472,29 @@ async fn install_inner(
         opts.start_on_first_boot,
     ));
     let program = windows::resolve_program(&program);
-    ctx.log(format!(
-        "Running: {}",
-        scrub.text(&display_command(&program, &args))
-    ))
-    .await?;
-    let out = provider
-        .exec(&m.backend_ref, &program, &args, Some(INSTALL_TIMEOUT))
+    let out = if program == windows::MSIEXEC {
+        // msiexec parses its own command line (PROP="a b"), which guest-exec's per-argument
+        // quoting can't produce: start it from PowerShell with the exact line instead.
+        let line = windows::msi_command_line(&args);
+        ctx.log(format!("Running: {program} {}", scrub.text(&line)))
+            .await?;
+        ps(
+            provider,
+            &m.backend_ref,
+            &windows::run_script(&program, &line),
+            INSTALL_TIMEOUT,
+        )
+        .await?
+    } else {
+        ctx.log(format!(
+            "Running: {}",
+            scrub.text(&display_command(&program, &args))
+        ))
         .await?;
+        provider
+            .exec(&m.backend_ref, &program, &args, Some(INSTALL_TIMEOUT))
+            .await?
+    };
     ctx.log(format!("The installer exited with code {}", out.exit_code))
         .await?;
     for (what, text) in [("output", &out.stdout), ("errors", &out.stderr)] {
@@ -515,7 +530,17 @@ async fn install_inner(
     if let Some(l) = status.service_line() {
         ctx.log(format!("Service: {l}")).await?;
     }
-    let (state, msg) = record_status(st, m, &status, note, opts.start_on_first_boot).await?;
+    // ONLYSTARTONBOOT=1 goes into the agent's settings; the Agent Manager 2.18 MSI still
+    // starts its service, which then waits for the next boot to register.
+    let boot_note = (opts.start_on_first_boot && status.running()).then_some(
+        "Installed with ONLYSTARTONBOOT=1: it registers with the tenant on the machine's next boot, so this machine (or copies of it) connect then.",
+    );
+    let note = match (note, boot_note) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b).map(str::to_owned),
+    };
+    let (state, msg) =
+        record_status(st, m, &status, note.as_deref(), opts.start_on_first_boot).await?;
     match state {
         AgentState::Installed => Ok(msg),
         AgentState::NotInstalled => Err(LabError::backend(

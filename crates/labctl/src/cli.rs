@@ -156,8 +156,8 @@ pub enum AgentCommand {
         /// Agent profile name, id or id prefix (default: the only profile, if there's one).
         #[arg(long)]
         profile: Option<String>,
-        /// Install without starting the agent (ONLYSTARTONBOOT=1): it starts and registers
-        /// on the machine's next boot. For a machine you'll use as a base image.
+        /// ONLYSTARTONBOOT=1: the agent registers on the machine's next boot rather than
+        /// now. For a machine you'll use as a base image.
         #[arg(long)]
         start_on_first_boot: bool,
     },

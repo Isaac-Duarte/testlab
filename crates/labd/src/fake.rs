@@ -379,6 +379,21 @@ impl Provider for FakeProvider {
         _timeout: Option<Duration>,
     ) -> LabResult<ExecOutput> {
         self.mutate("exec", backend_ref)?;
+        // A program started from PowerShell with a raw command line (the agent's msiexec):
+        // record and handle it as the program itself, with the line split back into words.
+        let unwrapped = decode_powershell(args).and_then(|script| {
+            if !script.contains(crate::agent::windows::RUN_MARKER) {
+                return None;
+            }
+            let start = script.find("$psi.FileName = '")? + "$psi.FileName = '".len();
+            let file = script[start..].split('\'').next()?.to_owned();
+            let line = crate::agent::windows::run_script_command_line(&script)?;
+            Some((file, crate::agent::tokenize(&line).ok()?))
+        });
+        let (program, args): (&str, &[String]) = match &unwrapped {
+            Some((p, a)) => (p.as_str(), a.as_slice()),
+            None => (program, args),
+        };
         self.execs.lock().unwrap().push((
             backend_ref.to_owned(),
             program.to_owned(),

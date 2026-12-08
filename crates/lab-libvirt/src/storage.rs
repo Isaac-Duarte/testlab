@@ -1,0 +1,801 @@
+//! Moving and archiving machines' files (WP-18).
+//!
+//! * Pure helpers: [`rewrite_paths`] (move every path under one folder to another in a
+//!   domain or snapshot XML, leaving everything else, `<metadata>` included, byte for
+//!   byte), [`strip_missing_media`].
+//! * `qemu-img` wrappers: flatten/compress with progress ([`convert`]), [`measure_required`],
+//!   [`backing_of`], [`rebase_unsafe`], [`check`].
+//! * [`Host`]: a plain libvirt connection for `labd migrate-storage`, which runs while labd
+//!   is stopped: list domains, read a definition (with its snapshots), and define it again
+//!   with new paths.
+//! * Archive export/import for [`crate::LibvirtProvider`] (see `Provider::export`).
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use lab_core::{LabError, LabResult, MachineExport};
+use roxmltree::Document;
+use virt::connect::Connect;
+use virt::domain::Domain;
+use virt::sys;
+
+use crate::error::from_virt;
+use crate::xml::esc;
+
+const QEMU_IMG_HINT: &str = "Install qemu-img on the host (Arch: `pacman -S qemu-img`).";
+
+/// Placeholder for the machine's own folder in an exported definition.
+pub const DIR_PLACEHOLDER: &str = "{{dir}}";
+
+// ---------------------------------------------------------------- pure ---
+
+/// Replace path prefixes in libvirt XML. `map` is `(old folder, new folder)`; an
+/// occurrence is replaced only where a whole path value starts (right after `'`, `"` or
+/// `>`) and the folder name ends there (followed by `/`, a quote or `<`), so
+/// `/data/machines` never matches `/data/machines-old`. Longer folders win. Everything
+/// else (including `<metadata>` from other tools) is left exactly as it was.
+pub fn rewrite_paths(xml: &str, map: &[(PathBuf, PathBuf)]) -> String {
+    let mut pairs: Vec<(String, String)> = map
+        .iter()
+        .map(|(o, n)| {
+            (
+                esc(o.to_string_lossy().trim_end_matches('/')),
+                esc(n.to_string_lossy().trim_end_matches('/')),
+            )
+        })
+        .filter(|(o, _)| !o.is_empty())
+        .collect();
+    pairs.sort_by_key(|(o, _)| std::cmp::Reverse(o.len()));
+    let bytes = xml.as_bytes();
+    let mut out = String::with_capacity(xml.len());
+    let mut i = 0;
+    let mut last = 0;
+    while i < bytes.len() {
+        let starts_value = i > 0 && matches!(bytes[i - 1], b'"' | b'\'' | b'>');
+        if starts_value && bytes[i] == b'/' {
+            let hit = pairs.iter().find(|(o, _)| {
+                xml[i..].starts_with(o.as_str())
+                    && matches!(
+                        bytes.get(i + o.len()),
+                        Some(b'/' | b'"' | b'\'' | b'<')
+                    )
+            });
+            if let Some((o, n)) = hit {
+                out.push_str(&xml[last..i]);
+                out.push_str(n);
+                i += o.len();
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&xml[last..]);
+    out
+}
+
+/// Remove the `<source>` of cdrom drives whose file doesn't exist (`exists` decides), so a
+/// restored machine still starts when an installer ISO it once had attached is gone.
+pub fn strip_missing_media(xml: &str, exists: impl Fn(&Path) -> bool) -> LabResult<String> {
+    let doc = Document::parse(xml)
+        .map_err(|e| LabError::backend(format!("could not parse libvirt XML: {e}"), None))?;
+    let mut cut: Vec<std::ops::Range<usize>> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("disk") && n.attribute("device") == Some("cdrom"))
+        .filter_map(|d| d.children().find(|c| c.has_tag_name("source")))
+        .filter(|s| s.attribute("file").is_some_and(|f| !exists(Path::new(f))))
+        .map(|s| s.range())
+        .collect();
+    cut.sort_by_key(|r| std::cmp::Reverse(r.start));
+    let mut out = xml.to_owned();
+    for r in cut {
+        out.replace_range(r, "");
+    }
+    Ok(out)
+}
+
+/// Parse `qemu-img convert -p` output: the last `(NN.NN/100%)` in `text`, as 0..=1.
+pub fn parse_progress(text: &str) -> Option<f32> {
+    let end = text.rfind("/100%")?;
+    let start = text[..end].rfind('(')?;
+    text[start + 1..end]
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .map(|p| (p / 100.0).clamp(0.0, 1.0))
+}
+
+// ------------------------------------------------------------ qemu-img ---
+
+fn qemu_img(args: &[&std::ffi::OsStr]) -> LabResult<String> {
+    let out = Command::new("qemu-img")
+        .args(args)
+        .output()
+        .map_err(|e| {
+            LabError::backend(format!("could not run qemu-img: {e}"), Some(QEMU_IMG_HINT))
+        })?;
+    if !out.status.success() {
+        return Err(LabError::backend(
+            format!(
+                "qemu-img {} failed: {}",
+                args.first()
+                    .map(|a| a.to_string_lossy())
+                    .unwrap_or_default(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            Some("Check free disk space and that the files are readable."),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Bytes a flattened (no backing file), uncompressed qcow2 copy of `path` needs:
+/// `qemu-img measure` "required".
+pub fn measure_required(path: &Path) -> LabResult<u64> {
+    let out = qemu_img(&[
+        "measure".as_ref(),
+        "-U".as_ref(),
+        "--output=json".as_ref(),
+        "-O".as_ref(),
+        "qcow2".as_ref(),
+        path.as_os_str(),
+    ])?;
+    let v: serde_json::Value = serde_json::from_str(&out)
+        .map_err(|e| LabError::backend(format!("unexpected qemu-img output: {e}"), None))?;
+    v.get("required").and_then(|r| r.as_u64()).ok_or_else(|| {
+        LabError::backend("qemu-img measure didn't say how much space is needed", None)
+    })
+}
+
+/// `(backing file, its format)` of a qcow2 image, if it has one.
+pub fn backing_of(path: &Path) -> LabResult<Option<(String, String)>> {
+    let out = qemu_img(&[
+        "info".as_ref(),
+        "-U".as_ref(),
+        "--output=json".as_ref(),
+        path.as_os_str(),
+    ])?;
+    let v: serde_json::Value = serde_json::from_str(&out)
+        .map_err(|e| LabError::backend(format!("unexpected qemu-img output: {e}"), None))?;
+    Ok(v.get("backing-filename")
+        .and_then(|b| b.as_str())
+        .map(|b| {
+            (
+                b.to_owned(),
+                v.get("backing-filename-format")
+                    .and_then(|f| f.as_str())
+                    .unwrap_or("qcow2")
+                    .to_owned(),
+            )
+        }))
+}
+
+/// Point `path`'s backing-file reference at `backing` without touching data
+/// (`qemu-img rebase -u`): for after the base image moved, same content.
+pub fn rebase_unsafe(path: &Path, backing: &Path, format: &str) -> LabResult<()> {
+    qemu_img(&[
+        "rebase".as_ref(),
+        "-u".as_ref(),
+        "-F".as_ref(),
+        format.as_ref(),
+        "-b".as_ref(),
+        backing.as_os_str(),
+        path.as_os_str(),
+    ])
+    .map(|_| ())
+}
+
+/// `qemu-img check`: the image's metadata is consistent.
+pub fn check(path: &Path) -> LabResult<()> {
+    qemu_img(&["check".as_ref(), "-q".as_ref(), path.as_os_str()]).map(|_| ())
+}
+
+/// Options for [`convert`].
+#[derive(Debug, Clone, Default)]
+pub struct ConvertOpts<'a> {
+    /// Compress the output (`-c`): for archives.
+    pub compress: bool,
+    /// Write only what differs from this base (`-B`, `-F`): the output is a linked clone.
+    pub backing: Option<(&'a Path, &'a str)>,
+}
+
+/// `qemu-img convert -p -O qcow2` `src` → `dest` (flattens any backing chain unless
+/// `opts.backing`), reporting progress. `dest` must not exist; on failure it's removed.
+pub fn convert(
+    src: &Path,
+    dest: &Path,
+    opts: &ConvertOpts<'_>,
+    progress: &dyn Fn(f32),
+) -> LabResult<()> {
+    if dest.exists() {
+        return Err(LabError::backend(
+            format!("{} already exists", dest.display()),
+            None,
+        ));
+    }
+    let mut cmd = Command::new("qemu-img");
+    cmd.args(["convert", "-p", "-O", "qcow2"]);
+    if opts.compress {
+        cmd.arg("-c");
+    }
+    if let Some((b, fmt)) = opts.backing {
+        cmd.arg("-B").arg(b).arg("-F").arg(fmt);
+    }
+    cmd.arg(src).arg(dest);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            LabError::backend(format!("could not run qemu-img: {e}"), Some(QEMU_IMG_HINT))
+        })?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut buf = [0u8; 256];
+    let mut tail = String::new();
+    loop {
+        match stdout.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                tail.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if let Some(p) = parse_progress(&tail) {
+                    progress(p);
+                }
+                if tail.len() > 512 {
+                    tail.drain(..tail.len() - 64);
+                }
+            }
+        }
+    }
+    let mut err = String::new();
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut err);
+    }
+    let status = child
+        .wait()
+        .map_err(|e| LabError::backend(format!("qemu-img didn't finish: {e}"), None))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(dest);
+        return Err(LabError::backend(
+            format!(
+                "copying {} failed: {}",
+                src.display(),
+                err.trim().lines().last().unwrap_or("qemu-img failed")
+            ),
+            Some("Check free disk space where it was being written, then try again."),
+        ));
+    }
+    progress(1.0);
+    Ok(())
+}
+
+/// Host bytes a file takes (allocated blocks, so sparse files count what they use).
+pub fn allocated_bytes(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .map(|m| m.blocks() * 512)
+        .unwrap_or(0)
+}
+
+// -------------------------------------------------------- definitions ---
+
+/// A domain's persistent definition and its snapshots' metadata, read with secrets (VNC
+/// passwords) so it can be defined again unchanged except for paths.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedDefinition {
+    pub name: String,
+    pub xml: String,
+    /// `(snapshot XML, is current)`, oldest first.
+    pub snapshots: Vec<(String, bool)>,
+}
+
+impl SavedDefinition {
+    /// The same definition with paths moved (see [`rewrite_paths`]).
+    pub fn rewritten(&self, map: &[(PathBuf, PathBuf)]) -> SavedDefinition {
+        SavedDefinition {
+            name: self.name.clone(),
+            xml: rewrite_paths(&self.xml, map),
+            snapshots: self
+                .snapshots
+                .iter()
+                .map(|(x, c)| (rewrite_paths(x, map), *c))
+                .collect(),
+        }
+    }
+}
+
+fn snapshot_created(xml: &str) -> i64 {
+    Document::parse(xml)
+        .ok()
+        .and_then(|d| {
+            d.root_element()
+                .children()
+                .find(|c| c.has_tag_name("creationTime"))
+                .and_then(|c| c.text())
+                .and_then(|t| t.trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+pub(crate) fn read_definition(conn: &Connect, name: &str) -> LabResult<SavedDefinition> {
+    let dom = crate::lookup(conn, name)?;
+    let xml = dom
+        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE)
+        .map_err(|e| from_virt(e, &format!("read the definition of '{name}'")))?;
+    let mut snapshots = Vec::new();
+    for s in dom
+        .list_all_snapshots(0)
+        .map_err(|e| from_virt(e, &format!("list the snapshots of '{name}'")))?
+    {
+        let x = s
+            .xml_desc(sys::VIR_DOMAIN_SNAPSHOT_XML_SECURE)
+            .map_err(|e| from_virt(e, &format!("read a snapshot of '{name}'")))?;
+        let current = s.is_current(0).unwrap_or(false);
+        snapshots.push((x, current));
+    }
+    snapshots.sort_by_key(|(x, _)| snapshot_created(x));
+    Ok(SavedDefinition {
+        name: name.to_owned(),
+        xml,
+        snapshots,
+    })
+}
+
+/// Define `def` (replacing the domain's persistent definition; the domain must be shut
+/// off) and redefine its snapshots' metadata, the current one last.
+pub(crate) fn apply_definition(conn: &Connect, def: &SavedDefinition) -> LabResult<()> {
+    let name = &def.name;
+    let dom = conn
+        .define_domain_xml_flags(&def.xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+        .map_err(|e| from_virt(e, &format!("define '{name}' with its new paths")))?;
+    let mut snaps: Vec<&(String, bool)> = def.snapshots.iter().collect();
+    snaps.sort_by_key(|(_, current)| *current);
+    for (x, current) in snaps {
+        let mut flags = sys::VIR_DOMAIN_SNAPSHOT_CREATE_REDEFINE;
+        if *current {
+            flags |= sys::VIR_DOMAIN_SNAPSHOT_CREATE_CURRENT;
+        }
+        dom.create_snapshot_xml(x, flags)
+            .map_err(|e| from_virt(e, &format!("update a snapshot of '{name}'")))?;
+    }
+    Ok(())
+}
+
+/// Every file a definition refers to: disk and cdrom sources, backing files, NVRAM.
+pub fn referenced_files(xml: &str) -> LabResult<Vec<PathBuf>> {
+    let f = crate::inspect::parse_domain(xml)?;
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in &f.disks {
+        out.extend(d.source.iter().cloned());
+        out.extend(d.backing.iter().cloned());
+    }
+    out.extend(f.nvram);
+    Ok(out)
+}
+
+/// A plain libvirt connection, for `labd migrate-storage` (labd itself is stopped then).
+pub struct Host {
+    conn: Connect,
+}
+
+impl Host {
+    pub fn connect(uri: &str) -> LabResult<Host> {
+        virt::error::clear_error_callback();
+        Ok(Host {
+            conn: crate::open(uri)?,
+        })
+    }
+
+    /// Every domain: `(name, running or paused)`.
+    pub fn domains(&self) -> LabResult<Vec<(String, bool)>> {
+        let doms = self
+            .conn
+            .list_all_domains(0)
+            .map_err(|e| from_virt(e, "list the virtual machines"))?;
+        let mut out = Vec::new();
+        for d in doms {
+            let name = d.name().unwrap_or_default();
+            out.push((name, d.is_active().unwrap_or(true)));
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    pub fn read_definition(&self, name: &str) -> LabResult<SavedDefinition> {
+        read_definition(&self.conn, name)
+    }
+
+    /// Define `def` again (see [`SavedDefinition::rewritten`]). Refuses running domains.
+    pub fn apply_definition(&self, def: &SavedDefinition) -> LabResult<()> {
+        let dom = crate::lookup(&self.conn, &def.name)?;
+        if dom.is_active().unwrap_or(true) {
+            return Err(LabError::conflict(
+                format!("'{}' is running", def.name),
+                Some("Stop it first."),
+            ));
+        }
+        apply_definition(&self.conn, def)
+    }
+}
+
+// ------------------------------------------------------- export/import ---
+
+/// Name of the files an export writes for the machine's disk `source`: its own file name.
+fn export_name(source: &Path) -> String {
+    source
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "disk.qcow2".into())
+}
+
+/// What an export of a stopped domain will copy: `(source, file name in the export)`.
+/// Only files inside the machine's own folder; refuses anything else.
+pub(crate) fn export_plan(
+    xml: &str,
+    machine_dir: &Path,
+) -> LabResult<(Vec<(PathBuf, String)>, Option<String>)> {
+    let f = crate::inspect::parse_domain(xml)?;
+    let mut files = Vec::new();
+    for d in f.disks.iter().filter(|d| d.device == "disk") {
+        let Some(src) = &d.source else { continue };
+        if !src.starts_with(machine_dir) {
+            return Err(LabError::unsupported_with_hint(
+                "Archiving a machine with disks outside its own folder",
+                "Only machines Testlab created can be archived.",
+            ));
+        }
+        files.push((src.clone(), export_name(src)));
+    }
+    if let Some(nv) = &f.nvram
+        && nv.starts_with(machine_dir)
+    {
+        files.push((nv.clone(), export_name(nv)));
+    }
+    if files.is_empty() {
+        return Err(LabError::unsupported_with_hint(
+            "Archiving a machine without disks",
+            "There's nothing to archive.",
+        ));
+    }
+    let mut names: Vec<&String> = files.iter().map(|(_, n)| n).collect();
+    names.sort();
+    names.dedup();
+    if names.len() != files.len() {
+        return Err(LabError::unsupported("Archiving a machine whose disks share a file name"));
+    }
+    let base = f.testlab.and_then(|t| t.base);
+    Ok((files, base))
+}
+
+pub(crate) fn export_blocking(
+    inner: &crate::Inner,
+    conn: &Connect,
+    name: &str,
+    dest: &Path,
+    progress: &(dyn Fn(f32) + Send + Sync),
+) -> LabResult<MachineExport> {
+    crate::guard::ensure_managed(name, &inner.cfg.name_prefix)?;
+    let dom = crate::lookup(conn, name)?;
+    if crate::is_active(&dom, name)? {
+        return Err(LabError::conflict(
+            format!("'{name}' is running"),
+            Some("Stop it first."),
+        ));
+    }
+    let mdir = inner.machine_dir(name);
+    let def = read_definition(conn, name)?;
+    let (files, base) = export_plan(&def.xml, &mdir)?;
+    std::fs::create_dir_all(dest)
+        .map_err(|e| LabError::backend(format!("can't create {}: {e}", dest.display()), None))?;
+    // Weigh progress by size: the main disk is nearly all of it.
+    let sizes: Vec<u64> = files
+        .iter()
+        .map(|(s, _)| allocated_bytes(s).max(1))
+        .collect();
+    let total: u64 = sizes.iter().sum();
+    let mut done = 0u64;
+    let mut written = Vec::new();
+    for ((src, file), size) in files.iter().zip(&sizes) {
+        let out = dest.join(file);
+        let before = done;
+        let r = convert(
+            src,
+            &out,
+            &ConvertOpts {
+                compress: true,
+                backing: None,
+            },
+            &|p| progress((before as f64 + p as f64 * *size as f64) as f32 / total as f32),
+        );
+        if let Err(e) = r {
+            for f in &written {
+                let _ = std::fs::remove_file(dest.join(f));
+            }
+            return Err(e);
+        }
+        written.push(file.clone());
+        done += size;
+    }
+    let map = [(mdir.clone(), PathBuf::from(DIR_PLACEHOLDER))];
+    let size_bytes = written.iter().map(|f| allocated_bytes(&dest.join(f))).sum();
+    Ok(MachineExport {
+        backend_ref: name.to_owned(),
+        definition: rewrite_paths(&def.xml, &map),
+        files: written,
+        size_bytes,
+        base_image: base,
+    })
+}
+
+pub(crate) fn export_size_blocking(
+    inner: &crate::Inner,
+    conn: &Connect,
+    name: &str,
+) -> LabResult<u64> {
+    let mdir = inner.machine_dir(name);
+    let def = read_definition(conn, name)?;
+    let (files, _) = export_plan(&def.xml, &mdir)?;
+    let mut total = 0;
+    for (src, _) in files {
+        total += measure_required(&src).unwrap_or_else(|_| allocated_bytes(&src));
+    }
+    Ok(total)
+}
+
+pub(crate) fn import_blocking(
+    inner: &crate::Inner,
+    conn: &Connect,
+    src: &Path,
+    export: &MachineExport,
+    base_image: Option<&str>,
+    progress: &(dyn Fn(f32) + Send + Sync),
+) -> LabResult<String> {
+    let name = &export.backend_ref;
+    crate::guard::validate_new_name(name, &inner.cfg.name_prefix)?;
+    if conn.lookup_domain_by_name(name).is_ok() {
+        return Err(LabError::conflict(
+            format!("a machine called '{name}' already exists on the host"),
+            Some("It was restored already, or a machine with that name was made meanwhile."),
+        ));
+    }
+    let mdir = inner.machine_dir(name);
+    std::fs::create_dir_all(&inner.cfg.machines_dir).map_err(|e| {
+        LabError::backend(
+            format!("can't create {}: {e}", inner.cfg.machines_dir.display()),
+            None,
+        )
+    })?;
+    if let Err(e) = std::fs::create_dir(&mdir) {
+        return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+            LabError::conflict(
+                format!("leftover files exist in {}", mdir.display()),
+                Some("Ask an admin to remove that folder, then restore again."),
+            )
+        } else {
+            LabError::backend(format!("can't create {}: {e}", mdir.display()), None)
+        });
+    }
+    let main_disk = crate::plan::DISK_FILE;
+    let base = base_image
+        .map(Path::new)
+        .filter(|b| b.is_file())
+        .map(|b| -> LabResult<(PathBuf, String)> {
+            Ok((b.to_path_buf(), crate::disk::info(b)?.format))
+        })
+        .transpose()?;
+    let sizes: Vec<u64> = export
+        .files
+        .iter()
+        .map(|f| allocated_bytes(&src.join(f)).max(1))
+        .collect();
+    let total: u64 = sizes.iter().sum();
+    let build = || -> LabResult<()> {
+        let mut done = 0u64;
+        for (file, size) in export.files.iter().zip(&sizes) {
+            if file.contains('/') || file.starts_with('.') {
+                return Err(LabError::invalid(
+                    format!("the archive names an odd file: {file}"),
+                    None,
+                ));
+            }
+            let before = done;
+            let backing = base
+                .as_ref()
+                .filter(|_| file == main_disk)
+                .map(|(b, f)| (b.as_path(), f.as_str()));
+            convert(
+                &src.join(file),
+                &mdir.join(file),
+                &ConvertOpts {
+                    compress: false,
+                    backing,
+                },
+                &|p| progress((before as f64 + p as f64 * *size as f64) as f32 / total as f32),
+            )?;
+            done += size;
+        }
+        let dir = esc(&mdir.to_string_lossy());
+        let xml = export.definition.replace(DIR_PLACEHOLDER, &dir);
+        let xml = strip_missing_media(&xml, |p| p.exists())?;
+        conn.define_domain_xml_flags(&xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+            .map_err(|e| from_virt(e, &format!("define '{name}'")))?;
+        Ok(())
+    };
+    if let Err(e) = build() {
+        for f in &export.files {
+            let _ = std::fs::remove_file(mdir.join(f));
+        }
+        let _ = std::fs::remove_dir(&mdir);
+        return Err(e);
+    }
+    tracing::info!(%name, linked = base.is_some(), "restored machine from an archive");
+    Ok(name.clone())
+}
+
+/// Remove the TPM state libvirt kept for an exported domain: define it briefly from its
+/// definition (nothing is started) and undefine it with `VIR_DOMAIN_UNDEFINE_TPM`.
+pub(crate) fn discard_blocking(
+    inner: &crate::Inner,
+    conn: &Connect,
+    export: &MachineExport,
+) -> LabResult<()> {
+    let name = &export.backend_ref;
+    crate::guard::ensure_managed(name, &inner.cfg.name_prefix)?;
+    if !export.definition.contains("<tpm") || conn.lookup_domain_by_name(name).is_ok() {
+        return Ok(());
+    }
+    let gone = std::env::temp_dir().join("testlab-discarded-archive");
+    let xml = export
+        .definition
+        .replace(DIR_PLACEHOLDER, &esc(&gone.to_string_lossy()));
+    let dom: Domain = conn
+        .define_domain_xml_flags(&xml, 0)
+        .map_err(|e| from_virt(e, &format!("clean up after '{name}'")))?;
+    dom.undefine_flags(
+        sys::VIR_DOMAIN_UNDEFINE_TPM
+            | sys::VIR_DOMAIN_UNDEFINE_KEEP_NVRAM
+            | sys::VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA,
+    )
+    .map_err(|e| from_virt(e, &format!("clean up after '{name}'")))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: &[(&str, &str)]) -> Vec<(PathBuf, PathBuf)> {
+        pairs
+            .iter()
+            .map(|(a, b)| (PathBuf::from(a), PathBuf::from(b)))
+            .collect()
+    }
+
+    const DOMAIN: &str = r#"<domain type='kvm'>
+  <name>tl-alice-box-1234</name>
+  <metadata>
+    <testlab:machine xmlns:testlab="https://testlab.local/schema/1" os="linux" variant="ubuntu" base="/data/images/golden/u.qcow2" created="x" instance="abc"/>
+    <other:thing xmlns:other="urn:other">/data/machines/kept-as-text-but-rewritten?</other:thing>
+  </metadata>
+  <os firmware='efi'>
+    <nvram format='qcow2'>/data/machines/tl-alice-box-1234/VARS.qcow2</nvram>
+  </os>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/data/machines/tl-alice-box-1234/disk0.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <source file='/data/seeds/tl-alice-box-1234.iso'/>
+      <target dev='sda' bus='sata'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <source file='/data-old/iso/ubuntu.iso'/>
+      <target dev='sdb' bus='sata'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <source file='/data/images/iso-other/x.iso'/>
+      <target dev='sdc' bus='sata'/>
+    </disk>
+  </devices>
+</domain>"#;
+
+    #[test]
+    fn rewrites_only_whole_paths_under_the_folder() {
+        let out = rewrite_paths(DOMAIN, &map(&[("/data", "/fast/tl")]));
+        assert!(out.contains("<source file='/fast/tl/machines/tl-alice-box-1234/disk0.qcow2'/>"));
+        assert!(out.contains(">/fast/tl/machines/tl-alice-box-1234/VARS.qcow2</nvram>"));
+        assert!(out.contains("'/fast/tl/seeds/tl-alice-box-1234.iso'"));
+        assert!(out.contains("base=\"/fast/tl/images/golden/u.qcow2\""));
+        // A sibling folder that merely starts with the same letters is left alone.
+        assert!(out.contains("'/data-old/iso/ubuntu.iso'"));
+        // Everything else, other tools' metadata included, is unchanged.
+        assert!(out.contains("instance=\"abc\""));
+        assert!(out.contains("<other:thing xmlns:other=\"urn:other\">"));
+        assert_eq!(
+            out.replace("/fast/tl", "/data"),
+            DOMAIN,
+            "only the paths changed"
+        );
+    }
+
+    #[test]
+    fn longest_folder_wins_and_trailing_slashes_are_ignored() {
+        let out = rewrite_paths(
+            DOMAIN,
+            &map(&[("/data/", "/a"), ("/data/images/iso-other", "/lib/")]),
+        );
+        assert!(out.contains("'/lib/x.iso'"));
+        assert!(out.contains("'/a/seeds/tl-alice-box-1234.iso'"));
+    }
+
+    #[test]
+    fn escaped_paths_are_matched_escaped() {
+        let xml = "<d><source file='/my &amp; dir/x.qcow2'/></d>";
+        let out = rewrite_paths(xml, &map(&[("/my & dir", "/new & <dir>")]));
+        assert_eq!(out, "<d><source file='/new &amp; &lt;dir&gt;/x.qcow2'/></d>");
+    }
+
+    #[test]
+    fn exact_folder_value_is_rewritten() {
+        let xml = "<a>/data</a><b x=\"/data\"/><c>/database</c>";
+        assert_eq!(
+            rewrite_paths(xml, &map(&[("/data", "/n")])),
+            "<a>/n</a><b x=\"/n\"/><c>/database</c>"
+        );
+    }
+
+    #[test]
+    fn missing_media_are_ejected() {
+        let out = strip_missing_media(DOMAIN, |p| !p.ends_with("ubuntu.iso")).unwrap();
+        assert!(!out.contains("ubuntu.iso"));
+        assert!(out.contains("tl-alice-box-1234.iso"));
+        assert!(out.contains("<target dev='sdb' bus='sata'/>"));
+        crate::inspect::parse_domain(&out).unwrap();
+    }
+
+    #[test]
+    fn export_plan_takes_the_machine_folder_only() {
+        let (files, base) =
+            export_plan(DOMAIN, Path::new("/data/machines/tl-alice-box-1234")).unwrap();
+        let names: Vec<&str> = files.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, ["disk0.qcow2", "VARS.qcow2"]);
+        assert_eq!(base.as_deref(), Some("/data/images/golden/u.qcow2"));
+        let e = export_plan(DOMAIN, Path::new("/elsewhere")).unwrap_err();
+        assert_eq!(e.code(), "unsupported");
+    }
+
+    #[test]
+    fn placeholder_round_trip() {
+        let mdir = PathBuf::from("/data/machines/tl-alice-box-1234");
+        let def = rewrite_paths(DOMAIN, &[(mdir.clone(), PathBuf::from(DIR_PLACEHOLDER))]);
+        assert!(def.contains("<source file='{{dir}}/disk0.qcow2'/>"));
+        assert_eq!(def.replace(DIR_PLACEHOLDER, "/data/machines/tl-alice-box-1234"), DOMAIN);
+    }
+
+    #[test]
+    fn progress_lines() {
+        assert_eq!(parse_progress("    (0.00/100%)\r    (12.50/100%)\r"), Some(0.125));
+        assert_eq!(parse_progress("nothing"), None);
+        assert_eq!(parse_progress("(100.00/100%)"), Some(1.0));
+    }
+
+    #[test]
+    fn saved_definitions_rewrite_snapshots_too() {
+        let d = SavedDefinition {
+            name: "tl-x".into(),
+            xml: "<domain><source file='/old/a'/></domain>".into(),
+            snapshots: vec![(
+                "<domainsnapshot><domain><source file='/old/a'/></domain></domainsnapshot>"
+                    .into(),
+                true,
+            )],
+        };
+        let r = d.rewritten(&map(&[("/old", "/new")]));
+        assert!(r.xml.contains("'/new/a'"));
+        assert!(r.snapshots[0].0.contains("'/new/a'"));
+        assert!(r.snapshots[0].1);
+    }
+}

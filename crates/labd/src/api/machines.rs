@@ -533,6 +533,7 @@ pub async fn create_machine(
         expires_at,
         state_changed_at: db::now(),
         disk_used_gib: None,
+        archive: None,
     };
     db::insert_machine(&st.db, &machine).await?;
     let spec = CreateSpec {

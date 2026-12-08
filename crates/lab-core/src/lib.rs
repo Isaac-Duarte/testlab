@@ -19,12 +19,15 @@ pub mod error;
 pub mod images;
 pub mod model;
 pub mod provider;
+pub mod storage;
 
 pub use agent::*;
 pub use api::*;
 pub use error::{LabError, LabResult};
 pub use images::*;
 pub use model::*;
+pub use storage::*;
 pub use provider::{
-    ConsoleEndpoint, ConsoleScope, CreateSpec, DiscoveredMachine, ExecOutput, Provider,
+    ConsoleEndpoint, ConsoleScope, CreateSpec, DiscoveredMachine, ExecOutput, MachineExport,
+    ProgressFn, Provider,
 };

@@ -484,6 +484,7 @@ mod tests {
             expires_at: None,
             state_changed_at: db::now(),
             disk_used_gib: None,
+            archive: None,
         }
     }
 

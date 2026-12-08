@@ -267,7 +267,47 @@ pub fn capacity(c: &HostCapacity) -> String {
             None => "none".into(),
         },
     ));
-    kv(&pairs)
+    let mut out = kv(&pairs);
+    if !c.storage.is_empty() {
+        out.push_str("\nStorage:\n");
+        out.push_str(&storage(&c.storage));
+    }
+    out
+}
+
+fn gb(b: u64) -> String {
+    format!("{:.1} GB", b as f64 / 1e9)
+}
+
+/// The storage locations (`Storage:` part of `labctl capacity`).
+pub fn storage(locs: &[lab_core::StorageLocation]) -> String {
+    let rows: Vec<Vec<String>> = locs
+        .iter()
+        .map(|l| {
+            let space = match (l.available, l.free_bytes, l.total_bytes) {
+                (true, Some(f), Some(t)) => format!("{} free of {}", gb(f), gb(t)),
+                (true, _, _) => "?".into(),
+                (false, _, _) => "UNAVAILABLE".into(),
+            };
+            let mut disk = l.device.clone().unwrap_or_else(|| "?".into());
+            match (l.rotational, l.usb) {
+                (_, Some(true)) => disk.push_str(" (USB)"),
+                (Some(true), _) => disk.push_str(" (spinning disk)"),
+                _ => {}
+            }
+            vec![label(&l.kind), l.path.clone(), space, disk]
+        })
+        .collect();
+    let mut out = table(&["LOCATION", "PATH", "SPACE", "DISK"], &rows);
+    for l in locs.iter().filter(|l| !l.available) {
+        out.push_str(&format!(
+            "  {}: {}\n    Fix: {}\n",
+            label(&l.kind),
+            l.reason.as_deref().unwrap_or("unavailable"),
+            l.hint.as_deref().unwrap_or("run `labctl doctor`")
+        ));
+    }
+    out
 }
 
 pub fn catalog(c: &CatalogResponse) -> String {
@@ -597,6 +637,7 @@ Member since: 1970-01-01 00:00Z
                 utilization_pct: 3,
                 encoder_sessions: 0,
             }),
+            storage: vec![],
         };
         let text = capacity(&c);
         assert!(text.starts_with("Memory:      40 GiB available of 64 GiB (16 GiB kept back for other services, so 24 GiB for new machines)\n"), "{text}");

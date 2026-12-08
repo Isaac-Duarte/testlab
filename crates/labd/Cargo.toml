@@ -30,7 +30,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 mime_guess.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
 rust-embed.workspace = true
 reqwest.workspace = true
 serde_yaml_ng.workspace = true

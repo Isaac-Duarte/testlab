@@ -16,6 +16,7 @@ use crate::images::ImageCatalog;
 use crate::jobs::JobManager;
 use crate::providers::Registry;
 use crate::secrets::SecretBox;
+use crate::storage::{RealFs, Storage};
 
 pub struct Inner {
     pub config: Config,
@@ -36,6 +37,8 @@ pub struct Inner {
     pub shutdown: CancellationToken,
     /// Unredeemed console tokens (memory only).
     pub consoles: ConsoleTickets,
+    /// Storage locations (data, library, archive): availability and free space.
+    pub storage: Arc<Storage>,
 }
 
 #[derive(Clone)]
@@ -69,7 +72,9 @@ impl AppState {
             d.config.job_workers,
             reconcile.clone(),
         );
+        let storage = Arc::new(Storage::new(&d.config, Arc::new(RealFs)));
         Self(Arc::new(Inner {
+            storage,
             config: d.config,
             db: d.db,
             providers: d.providers,

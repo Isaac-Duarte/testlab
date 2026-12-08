@@ -1,0 +1,86 @@
+<script lang="ts">
+	import { page } from '$app/state';
+	import type { Machine } from '#lib/api/types/Machine.js';
+	import { jobs } from '#lib/data/jobs.svelte.js';
+	import { live } from '#lib/data/live.svelte.js';
+	import type { Session } from '#lib/data/queries.svelte.js';
+	import { theme } from '#lib/data/theme.svelte.js';
+	import { initials } from '#lib/domain/format.js';
+	import Icon, { type IconName } from '#lib/ui/Icon.svelte';
+	import JobsPanel from './JobsPanel.svelte';
+	import Logo from './Logo.svelte';
+
+	let { session, machines }: { session: Session; machines: Machine[] | undefined } = $props();
+
+	const path = $derived(page.url.pathname);
+	const mineCount = $derived(session.mine(machines).length);
+
+	function current(href: string) {
+		if (href === '/') return path === '/' || path.startsWith('/machines');
+		return path === href || path.startsWith(`${href}/`);
+	}
+
+	const main: { href: string; icon: IconName; label: string }[] = [
+		{ href: '/', icon: 'machines', label: 'Machines' },
+		{ href: '/images', icon: 'images', label: 'Images' },
+		{ href: '/help', icon: 'help', label: 'Help' }
+	];
+	const admin: { href: string; icon: IconName; label: string }[] = [
+		{ href: '/agents', icon: 'agents', label: 'Agent profiles' },
+		{ href: '/team', icon: 'team', label: 'Team and capacity' }
+	];
+	const activeJobs = $derived(jobs.active.length);
+</script>
+
+<aside class="side" aria-label="Testlab navigation">
+	<a href="/" aria-label="testlab home: Machines" style="display:flex;align-items:center;gap:8px;padding:2px 10px 14px;text-decoration:none;color:var(--foreground)">
+		<Logo />
+	</a>
+	<nav class="nav" aria-label="Main">
+		{#each main as l (l.href)}
+			<a href={l.href} aria-current={current(l.href) ? 'page' : undefined}>
+				<Icon name={l.icon} size={18} /><span>{l.label}</span>
+				{#if l.href === '/' && mineCount}<span class="count hide-sm" style="margin-left:auto" aria-label="{mineCount} of yours">{mineCount}</span>{/if}
+			</a>
+		{/each}
+	</nav>
+	{#if session.isAdmin}
+		<div class="nav-label" id="admin-nav">Admin</div>
+		<nav class="nav" aria-labelledby="admin-nav">
+			{#each admin as l (l.href)}
+				<a href={l.href} aria-current={current(l.href) ? 'page' : undefined}><Icon name={l.icon} size={18} /><span>{l.label}</span></a>
+			{/each}
+		</nav>
+	{/if}
+
+	<!-- Narrow screens: the sidebar is a top bar; jobs and theme collapse into compact controls. -->
+	<div class="show-sm row" style="margin-left:auto;gap:4px">
+		{#if activeJobs}<span class="badge s-busy" title="Jobs running on the server"
+				><svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"
+					><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="15 8"></circle></svg
+				>{activeJobs} {activeJobs === 1 ? 'job' : 'jobs'}</span
+			>{/if}
+		<button type="button" class="btn btn-gh btn-icon btn-sm" onclick={() => theme.toggle()} aria-label={theme.current === 'dark' ? 'Use light theme' : 'Use dark theme'}>
+			<Icon name={theme.current === 'dark' ? 'sun' : 'moon'} />
+		</button>
+	</div>
+
+	<div class="hide-sm" style="margin-top:auto;padding-top:20px;display:flex;flex-direction:column;gap:12px">
+		<JobsPanel {machines} />
+		{#if live.status === 'reconnecting'}
+			<p class="xs" role="status" style="display:flex;gap:6px;align-items:flex-start;color:var(--status-busy-text);padding:0 6px">
+				<Icon name="refresh" size={14} />Live updates paused. Reconnecting; nothing is lost.
+			</p>
+		{/if}
+		<div style="display:flex;gap:10px;align-items:center;padding:4px 6px">
+			<span class="avatar" aria-hidden="true">{initials(session.me.display_name)}</span>
+			<span style="display:flex;flex-direction:column;line-height:1.35;flex:1;min-width:0">
+				<span style="font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis" title={session.me.login}>{session.me.display_name}</span>
+				<span class="xs muted">{session.isAdmin ? 'Admin' : 'Member'}, signed in with Tailscale</span>
+			</span>
+			<button type="button" class="btn btn-gh btn-icon btn-sm" onclick={() => theme.toggle()} aria-label={theme.current === 'dark' ? 'Use light theme' : 'Use dark theme'} title={theme.current === 'dark' ? 'Use light theme' : 'Use dark theme'}>
+				<Icon name={theme.current === 'dark' ? 'sun' : 'moon'} />
+			</button>
+		</div>
+	</div>
+</aside>

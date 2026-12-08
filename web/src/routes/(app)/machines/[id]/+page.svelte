@@ -1,0 +1,192 @@
+<script lang="ts">
+	// Machine detail: header with the one main action for its state, then Overview,
+	// Snapshots and Activity.
+	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
+	import { Tabs } from 'bits-ui';
+	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
+	import { api } from '#lib/api/client.js';
+	import type { Machine } from '#lib/api/types/Machine.js';
+	import { cancelJob, rebootMachine, startMachine, stopMachine } from '#lib/data/actions.js';
+	import { jobs } from '#lib/data/jobs.svelte.js';
+	import { live } from '#lib/data/live.svelte.js';
+	import { getSession } from '#lib/data/queries.svelte.js';
+	import { keys } from '#lib/data/query.js';
+	import { kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
+	import { firstName, sizeLine, timeLeft } from '#lib/domain/format.js';
+	import { machineStatus } from '#lib/domain/status.js';
+	import ActivityTab from '#lib/machines/ActivityTab.svelte';
+	import DeleteDialog from '#lib/machines/DeleteDialog.svelte';
+	import OverviewTab from '#lib/machines/OverviewTab.svelte';
+	import RevertDialog from '#lib/machines/RevertDialog.svelte';
+	import SnapshotsTab from '#lib/machines/SnapshotsTab.svelte';
+	import ErrorNote from '#lib/ui/ErrorNote.svelte';
+	import Icon from '#lib/ui/Icon.svelte';
+	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
+	import OsIcon from '#lib/ui/OsIcon.svelte';
+	import Progress from '#lib/ui/Progress.svelte';
+	import Skeleton from '#lib/ui/Skeleton.svelte';
+	import StatusBadge from '#lib/ui/StatusBadge.svelte';
+
+	const session = getSession();
+	const qc = useQueryClient();
+	const id = $derived(page.params.id ?? '');
+
+	const machine = createQuery(() => ({
+		queryKey: keys.machine(id),
+		queryFn: () => api.machine(id),
+		// Show the card's data straight away when coming from the list.
+		initialData: () => qc.getQueryData<Machine[]>(keys.machines)?.find((m) => m.id === id),
+		initialDataUpdatedAt: () => qc.getQueryState(keys.machines)?.dataUpdatedAt,
+		enabled: !!id && !live.deleted[id]
+	}));
+	const snapshots = createQuery(() => ({
+		queryKey: keys.snapshots(id),
+		queryFn: () => api.snapshots(id),
+		enabled: !!id && !!machine.data && machine.data.state !== 'creating' && !live.deleted[id]
+	}));
+
+	type Tab = 'overview' | 'snapshots' | 'activity';
+	const TABS: Tab[] = ['overview', 'snapshots', 'activity'];
+	let tab = $state<Tab>(TABS.includes(page.url.searchParams.get('tab') as Tab) ? (page.url.searchParams.get('tab') as Tab) : 'overview');
+	$effect(() => {
+		const want = tab === 'overview' ? null : tab;
+		if (page.url.searchParams.get('tab') === want) return;
+		const u = new URL(page.url.href);
+		if (want) u.searchParams.set('tab', want);
+		else u.searchParams.delete('tab');
+		u.searchParams.delete('delete');
+		void goto(u, { replace: true, reset: false });
+	});
+
+	let deleteOpen = $state(page.url.searchParams.get('delete') === '1');
+	let snapFormOpen = $state(false);
+	let resetOpen = $state(false);
+
+	const m = $derived(machine.data);
+	const job = $derived(m ? jobs.activeFor(m.id) : undefined);
+	const look = $derived(m ? machineStatus(m.state, job) : null);
+	const canAct = $derived(m ? session.canAct(m) : false);
+	const busy = $derived(!!m && (look?.tone === 'busy' || ['creating', 'starting', 'stopping', 'deleting'].includes(m.state)));
+	const terminal = $derived(m ? opensTerminal(m) : false);
+	const clean = $derived(snapshots.data?.find((s) => s.name === 'clean'));
+
+	function takeSnapshot() {
+		tab = 'snapshots';
+		snapFormOpen = true;
+	}
+
+	const menu: MenuItem[] = $derived.by(() => {
+		if (!m) return [];
+		const items: MenuItem[] = [];
+		if (m.state === 'running') {
+			items.push({ label: 'Restart', run: () => void rebootMachine(m) });
+			items.push({ label: 'Force stop', aside: 'when Stop hangs', run: () => void stopMachine(m, true) });
+		} else if (m.state === 'error' || m.state === 'unknown' || m.state === 'paused') {
+			items.push({ label: 'Force stop', aside: 'pulls the plug', run: () => void stopMachine(m, true) });
+		}
+		if (clean) items.push({ label: 'Reset to clean…', run: () => (resetOpen = true) });
+		items.push({ label: 'Take snapshot…', run: takeSnapshot });
+		if (m.imported) items.push({ label: 'Can’t delete: not created by Testlab', sep: true, disabled: true, run: () => {} });
+		else items.push({ label: 'Delete machine…', red: true, sep: true, run: () => (deleteOpen = true) });
+		return items;
+	});
+</script>
+
+<svelte:head><title>{m?.name ?? 'Machine'} · Testlab</title></svelte:head>
+
+<div class="page">
+	{#if live.deleted[id]}
+		<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a></nav>
+		<section class="card pad stack" style="gap:12px;align-items:flex-start">
+			<h1 style="font-size:var(--text-xl)">This machine was deleted</h1>
+			<p class="muted">{m ? `${m.name} and its disk and snapshots are gone.` : 'It and its disk and snapshots are gone.'} Nothing else changed.</p>
+			<a class="btn btn-pri" href="/">Back to machines</a>
+		</section>
+	{:else if m && look}
+		<div class="stack" style="gap:14px">
+			<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a><span aria-hidden="true">/</span><span aria-current="page">{m.name}</span></nav>
+			<div class="ph" style="align-items:center">
+				<div style="display:flex;gap:16px;align-items:center;min-width:0">
+					<OsIcon kind={kindOf(m.os, m.gpu)} size="lg" />
+					<div class="stack" style="gap:6px;min-width:0">
+						<h1 style="overflow-wrap:anywhere">{m.name}</h1>
+						<div class="row">
+							<StatusBadge {look} />
+							<span class="sm muted">{osLabel(m)}, {sizeLine(m.resources)}.</span>
+							{#if m.imported}<span class="chip">Imported</span>{/if}
+							{#if m.shared}<span class="chip">Shared with the team</span>{/if}
+						</div>
+					</div>
+				</div>
+				{#if canAct}
+					<div class="row">
+						{#if busy}
+							{#if job && m.state === 'creating'}<button type="button" class="btn btn-gh" onclick={() => job && cancelJob(job, `creating ${m.name}`)}>Cancel</button>{/if}
+						{:else if m.state === 'running'}
+							<button type="button" class="btn btn-gh" onclick={takeSnapshot}><Icon name="snapshot" />Take snapshot</button>
+							<button type="button" class="btn btn-sec" onclick={() => stopMachine(m)}><Icon name="stop" />Stop</button>
+							<a class="btn btn-pri btn-lg" href="/machines/{m.id}/console"><Icon name={terminal ? 'terminal' : 'desktop'} size={18} />{terminal ? 'Open terminal' : 'Open desktop'}</a>
+						{:else if m.state === 'stopped'}
+							<button type="button" class="btn btn-gh" onclick={takeSnapshot}><Icon name="snapshot" />Take snapshot</button>
+							<button type="button" class="btn btn-pri btn-lg" onclick={() => startMachine(m)}><Icon name="play" size={18} />Start</button>
+						{:else}
+							<button type="button" class="btn btn-pri btn-lg" onclick={() => startMachine(m)}><Icon name="play" size={18} />Try starting it</button>
+						{/if}
+						{#if !busy}<Menu label="More actions" items={menu} />{/if}
+					</div>
+				{:else}
+					<p class="sm muted" style="max-width:300px">
+						Only {firstName(session.nameOf(m.owner_id, m.owner_login))} (the owner) and admins can change or open this machine.
+					</p>
+				{/if}
+			</div>
+			{#if busy}
+				<div class="card" style="padding:12px 16px;display:flex;flex-direction:column;gap:8px" role="status">
+					<div class="sm" style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
+						<span>{job?.message ?? `${look.label}…`}</span>
+						<span class="muted">{job?.eta_seconds != null ? timeLeft(job.eta_seconds) + '. ' : ''}You can leave this page; it carries on on the server.</span>
+					</div>
+					<Progress value={job && job.state !== 'queued' ? job.progress : null} label={look.label} />
+				</div>
+			{:else if m.state === 'error'}
+				<div class="note bad" role="status">
+					<Icon name="warning" />
+					<span>Something went wrong with this machine. The Activity tab shows the last thing that happened to it. Starting it again often fixes it; if it doesn’t, ask an admin.</span>
+				</div>
+			{/if}
+		</div>
+
+		<Tabs.Root bind:value={tab}>
+			<Tabs.List class="tabs" aria-label="Machine sections">
+				<Tabs.Trigger class="tab" value="overview">Overview</Tabs.Trigger>
+				<Tabs.Trigger class="tab" value="snapshots">Snapshots{#if snapshots.data}<span class="count">{snapshots.data.length}</span>{/if}</Tabs.Trigger>
+				<Tabs.Trigger class="tab" value="activity">Activity</Tabs.Trigger>
+			</Tabs.List>
+			<Tabs.Content value="overview" style="padding-top:24px">
+				<OverviewTab {m} {canAct} snapshotCount={snapshots.data?.length} ondelete={() => (deleteOpen = true)} />
+			</Tabs.Content>
+			<Tabs.Content value="snapshots" style="padding-top:24px">
+				<SnapshotsTab {m} {canAct} query={snapshots} bind:formOpen={snapFormOpen} />
+			</Tabs.Content>
+			<Tabs.Content value="activity" style="padding-top:24px;display:flex;flex-direction:column;gap:20px">
+				<ActivityTab {m} />
+			</Tabs.Content>
+		</Tabs.Root>
+
+		{#if canAct && !m.imported}<DeleteDialog bind:open={deleteOpen} {m} snapshots={snapshots.data} />{/if}
+		{#if clean}<RevertDialog bind:open={resetOpen} {m} snapshot={clean} />{/if}
+	{:else if machine.isPending}
+		<div class="stack" style="gap:14px" aria-busy="true">
+			<Skeleton w="160px" h="14px" />
+			<div style="display:flex;gap:16px;align-items:center"><Skeleton w="52px" h="52px" r="12px" /><div class="stack" style="gap:8px;flex:1"><Skeleton w="260px" h="30px" /><Skeleton w="340px" h="20px" /></div></div>
+			<Skeleton h="42px" />
+			<div class="split"><div class="grow"><Skeleton h="320px" r="10px" /></div><div class="side-col"><Skeleton h="320px" r="10px" /></div></div>
+		</div>
+		<span class="sr-only" role="status">Loading the machine…</span>
+	{:else}
+		<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a></nav>
+		<ErrorNote error={machine.error} context="Couldn’t open this machine" onretry={() => machine.refetch()} />
+		<a class="btn btn-sec" href="/" style="align-self:flex-start">Back to machines</a>
+	{/if}
+</div>

@@ -1,0 +1,40 @@
+<script lang="ts">
+	// Everything with the sidebar. Waits for "who am I" first: pages can rely on the session.
+	import { LabApiError } from '#lib/api/client.js';
+	import { meQuery } from '#lib/data/queries.svelte.js';
+	import Shell from '#lib/shell/Shell.svelte';
+	import ErrorNote from '#lib/ui/ErrorNote.svelte';
+	import Skeleton from '#lib/ui/Skeleton.svelte';
+	import Logo from '#lib/shell/Logo.svelte';
+	import type { LayoutProps } from './$types';
+
+	let { children }: LayoutProps = $props();
+	const me = meQuery();
+	const signedOut = $derived(me.error instanceof LabApiError && me.error.status === 401);
+</script>
+
+{#if me.data}
+	<Shell me={me.data}>{@render children()}</Shell>
+{:else if me.isPending}
+	<div class="app" aria-busy="true">
+		<aside class="side" aria-label="Loading navigation">
+			<div style="padding:2px 10px 14px;display:flex;gap:8px;align-items:center"><Logo /></div>
+			{#each [1, 2, 3] as i (i)}<div style="padding:9px 10px"><Skeleton w="70%" /></div>{/each}
+		</aside>
+		<main class="main"><div class="page"><Skeleton w="220px" h="34px" /><Skeleton h="96px" r="10px" /><Skeleton h="240px" r="10px" /></div></main>
+	</div>
+	<span class="sr-only" role="status">Loading Testlab…</span>
+{:else}
+	<main style="max-width:560px;margin:12vh auto;padding:0 16px;display:flex;flex-direction:column;gap:20px">
+		<div style="display:flex;gap:8px;align-items:center"><Logo /></div>
+		{#if signedOut}
+			<h1 style="font-size:var(--text-3xl);line-height:40px">Testlab doesn’t know who you are yet</h1>
+			<p style="font-size:16px;line-height:24px" class="muted">
+				Testlab signs you in through Tailscale, the private network your team uses, so there’s no password. Open Testlab from a computer that’s connected to Tailscale, using the address your admin gave you.
+			</p>
+			<div class="row"><button type="button" class="btn btn-pri" onclick={() => me.refetch()}>Try again</button></div>
+		{:else}
+			<ErrorNote error={me.error} context="Couldn’t open Testlab" onretry={() => me.refetch()} />
+		{/if}
+	</main>
+{/if}

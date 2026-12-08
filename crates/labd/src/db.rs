@@ -356,6 +356,8 @@ struct MachineRow {
     gpu: bool,
     agent_profile_id: Option<String>,
     agent_installed: bool,
+    agent_state: String,
+    agent_version: Option<String>,
     ip_address: Option<String>,
     notes: String,
     shared: bool,
@@ -391,6 +393,8 @@ impl TryFrom<MachineRow> for Machine {
             },
             agent_profile_id: r.agent_profile_id.as_deref().map(uuid).transpose()?,
             agent_installed: r.agent_installed,
+            agent_state: dec(&r.agent_state)?,
+            agent_version: r.agent_version,
             ip_address: r.ip_address,
             notes: r.notes,
             shared: r.shared,
@@ -414,8 +418,8 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
         "INSERT INTO machines (id, name, owner_id, os, os_variant, provider, backend_ref, state,
                                vcpus, memory_mib, disk_gib, gpu, agent_profile_id, agent_installed,
                                ip_address, notes, shared, imported, created_at, expires_at,
-                               state_changed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                               state_changed_at, agent_state, agent_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
     )
     .bind(m.id.to_string())
     .bind(&m.name)
@@ -438,6 +442,8 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
     .bind(fmt_ts(m.created_at))
     .bind(m.expires_at.map(fmt_ts))
     .bind(fmt_ts(m.state_changed_at))
+    .bind(enc(&m.agent_state))
+    .bind(&m.agent_version)
     .execute(db)
     .await;
     match res {
@@ -595,12 +601,14 @@ pub async fn delete_machine(db: &Db, id: Uuid) -> LabResult<()> {
 
 // ---------- snapshot metadata ----------
 
-/// Remember who took a snapshot (replaces an older record with the same name).
+/// Remember who took a snapshot (replaces an older record with the same name), and the
+/// machine's agent state at that moment (restored when going back to it).
 pub async fn record_snapshot(db: &Db, machine_id: Uuid, name: &str, by: &str) -> LabResult<()> {
     sqlx::query(
-        "INSERT INTO snapshot_meta (machine_id, name, created_by, created_at) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO snapshot_meta (machine_id, name, created_by, created_at, agent_state)
+         VALUES (?1, ?2, ?3, ?4, (SELECT agent_state FROM machines WHERE id = ?1))
          ON CONFLICT(machine_id, name) DO UPDATE SET created_by = excluded.created_by,
-             created_at = excluded.created_at",
+             created_at = excluded.created_at, agent_state = excluded.agent_state",
     )
     .bind(machine_id.to_string())
     .bind(name)
@@ -609,6 +617,57 @@ pub async fn record_snapshot(db: &Db, machine_id: Uuid, name: &str, by: &str) ->
     .execute(db)
     .await
     .db()?;
+    Ok(())
+}
+
+/// The agent state recorded with a snapshot (None if it wasn't taken through Testlab).
+pub async fn snapshot_agent_state(
+    db: &Db,
+    machine_id: Uuid,
+    name: &str,
+) -> LabResult<Option<lab_core::AgentState>> {
+    let v: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT agent_state FROM snapshot_meta WHERE machine_id = ?1 AND name = ?2",
+    )
+    .bind(machine_id.to_string())
+    .bind(name)
+    .fetch_optional(db)
+    .await
+    .db()?;
+    v.flatten().as_deref().map(dec).transpose()
+}
+
+/// Set the machine's agent state (and `agent_installed` with it). `version`: None keeps
+/// the stored version, Some(v) replaces it.
+pub async fn set_agent_state(
+    db: &Db,
+    id: Uuid,
+    state: lab_core::AgentState,
+    version: Option<Option<&str>>,
+) -> LabResult<()> {
+    sqlx::query(
+        "UPDATE machines SET agent_state = ?2, agent_installed = ?3,
+                agent_version = CASE WHEN ?4 THEN ?5 ELSE agent_version END
+         WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .bind(enc(&state))
+    .bind(state == lab_core::AgentState::Installed)
+    .bind(version.is_some())
+    .bind(version.flatten())
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+pub async fn set_agent_profile(db: &Db, id: Uuid, profile: Option<Uuid>) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET agent_profile_id = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(profile.map(|p| p.to_string()))
+        .execute(db)
+        .await
+        .db()?;
     Ok(())
 }
 

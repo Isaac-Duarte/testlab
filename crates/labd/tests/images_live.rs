@@ -121,6 +121,7 @@ async fn start(tag: &str) -> Live {
         providers,
         auth: Arc::new(DevIdentity::new(DEV_USER)),
         images: Arc::new(lib),
+        secrets: std::sync::Arc::new(labd::secrets::SecretBox::ephemeral()),
     });
     let router = labd::app(state.clone());
     let listener = tokio::net::TcpListener::bind(state.config.listen)

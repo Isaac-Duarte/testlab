@@ -137,6 +137,52 @@ pub enum Command {
         /// Machine name, id, or id prefix.
         machine: String,
     },
+    /// The ControlUp agent on a machine: install, uninstall, status, logs.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+    /// List agent profiles (members see names and methods; the tenant is admins only).
+    AgentProfiles,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentCommand {
+    /// Install the agent (Windows). Takes a "before-agent" snapshot first, so you can go
+    /// back and install again. Waits for it to finish.
+    Install {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Agent profile name, id or id prefix (default: the only profile, if there's one).
+        #[arg(long)]
+        profile: Option<String>,
+        /// ONLYSTARTONBOOT=1: the agent registers on the machine's next boot rather than
+        /// now. For a machine you'll use as a base image.
+        #[arg(long)]
+        start_on_first_boot: bool,
+    },
+    /// Uninstall the agent (msiexec /x). Waits for it to finish.
+    Uninstall {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// Check the agent in the machine (installed? version? service running?) and show it.
+    Status {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Show what Testlab last recorded, without asking the machine.
+        #[arg(long)]
+        cached: bool,
+    },
+    /// Collect the installer's and the agent's logs into a zip (secrets scrubbed) and
+    /// download it.
+    Logs {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Where to save the zip: a file, or a folder to save agent-logs-<machine>.zip in (default: here).
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -397,6 +443,146 @@ async fn run_api(
             emit(out, json, &raw, render::login(&m, &l));
         }
         Command::Image { command } => run_image(client, command, json, out).await?,
+        Command::Agent { command } => run_agent(client, command, json, out).await?,
+        Command::AgentProfiles => {
+            let (ps, raw) = client.agent_profiles().await?;
+            emit(out, json, &raw, render::agent_profiles(&ps));
+        }
+    }
+    Ok(())
+}
+
+/// Pick a profile by name, id or id prefix; with no query, the only one.
+pub fn resolve_profile<'a>(
+    ps: &'a [lab_core::AgentProfile],
+    query: Option<&str>,
+) -> Result<&'a lab_core::AgentProfile, ClientError> {
+    let Some(q) = query else {
+        return match ps {
+            [one] => Ok(one),
+            [] => Err(ClientError::local(
+                "there are no agent profiles yet",
+                Some("An admin creates one on the Agent profiles page."),
+            )),
+            _ => Err(ClientError::local(
+                "there's more than one agent profile",
+                Some("Pick one with --profile NAME (see `labctl agent-profiles`)."),
+            )),
+        };
+    };
+    let ql = q.to_lowercase();
+    if let Some(p) = ps.iter().find(|p| p.name.to_lowercase() == ql) {
+        return Ok(p);
+    }
+    let found: Vec<_> = ps
+        .iter()
+        .filter(|p| p.id.to_string().starts_with(&ql))
+        .collect();
+    match found.as_slice() {
+        [one] => Ok(one),
+        [] => Err(ClientError::local(
+            format!("no agent profile called \"{q}\""),
+            Some("See `labctl agent-profiles`."),
+        )),
+        _ => Err(ClientError::local(
+            format!("\"{q}\" matches more than one profile"),
+            Some("Type more of the id, or use the name."),
+        )),
+    }
+}
+
+async fn run_agent(
+    client: &Client,
+    command: AgentCommand,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), ClientError> {
+    match command {
+        AgentCommand::Install {
+            machine,
+            profile,
+            start_on_first_boot,
+        } => {
+            let m = client.resolve(&machine).await?;
+            let (ps, _) = client.agent_profiles().await?;
+            let p = resolve_profile(&ps, profile.as_deref())?;
+            let (job, raw) = client
+                .agent_action(
+                    m.id,
+                    "install",
+                    Some(serde_json::json!({
+                        "profile_id": p.id,
+                        "start_on_first_boot": start_on_first_boot,
+                    })),
+                )
+                .await?;
+            let what = format!("Agent install on {} (profile {})", m.name, p.name);
+            finish_job(client, job, raw, true, json, &what, out).await?;
+            let (a, _) = client.machine_agent(m.id).await?;
+            if !json {
+                let _ = out.write_all(render::machine_agent(&m, &a).as_bytes());
+            }
+        }
+        AgentCommand::Uninstall { machine } => {
+            let m = client.resolve(&machine).await?;
+            let (job, raw) = client.agent_action(m.id, "uninstall", None).await?;
+            let what = format!("Agent uninstall on {}", m.name);
+            finish_job(client, job, raw, true, json, &what, out).await?;
+        }
+        AgentCommand::Status { machine, cached } => {
+            let m = client.resolve(&machine).await?;
+            if !cached {
+                let (job, _) = client.agent_action(m.id, "check", None).await?;
+                let job = client.wait_job(job.id, WAIT_TIMEOUT).await?;
+                if job.state != JobState::Succeeded {
+                    let (message, hint) = match &job.error {
+                        Some(e) => (e.message.clone(), e.hint.clone()),
+                        None => (
+                            format!("the check ended as {}", render::label(&job.state)),
+                            None,
+                        ),
+                    };
+                    return Err(ClientError::Local {
+                        message: format!("Checking the agent on {} failed: {message}", m.name),
+                        hint,
+                    });
+                }
+            }
+            let (a, raw) = client.machine_agent(m.id).await?;
+            emit(out, json, &raw, render::machine_agent(&m, &a));
+        }
+        AgentCommand::Logs { machine, output } => {
+            let m = client.resolve(&machine).await?;
+            let (job, raw) = client.agent_action(m.id, "logs", None).await?;
+            let what = format!("Collecting the agent's logs on {}", m.name);
+            finish_job(client, job, raw, true, json, &what, out).await?;
+            let (a, _) = client.machine_agent(m.id).await?;
+            let Some(l) = a.logs else {
+                return Err(ClientError::local(
+                    "labd collected the logs but has no zip to download",
+                    Some("Try again; check `labctl jobs` for the job's messages."),
+                ));
+            };
+            let bytes = client.download(&l.download_url).await?;
+            let file_name = format!("agent-logs-{}.zip", m.name);
+            let path = match output {
+                Some(dir) if dir.is_dir() => dir.join(file_name),
+                Some(file) => file,
+                None => PathBuf::from(file_name),
+            };
+            std::fs::write(&path, &bytes).map_err(|e| {
+                ClientError::local(
+                    format!("can't write {}: {e}", path.display()),
+                    Some("Pick another place with --output."),
+                )
+            })?;
+            emit(
+                out,
+                json,
+                &serde_json::json!({ "saved": path, "size_bytes": bytes.len() }),
+                format!("Saved {} ({} bytes).\n", path.display(), bytes.len()),
+            );
+        }
     }
     Ok(())
 }

@@ -89,6 +89,7 @@ pub async fn test_app_custom(
         auth: Arc::new(HeaderIdentity),
         probe: probe.clone(),
         images,
+        secrets: std::sync::Arc::new(crate::secrets::SecretBox::ephemeral()),
     });
     TestApp {
         router: crate::app(state.clone()),

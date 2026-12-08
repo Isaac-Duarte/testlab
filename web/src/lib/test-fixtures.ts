@@ -20,6 +20,8 @@ export function machine(p: Partial<Machine> = {}): Machine {
 		resources: { vcpus: 4, memory_mib: 8 * GIB, disk_gib: 80 },
 		agent_profile_id: null,
 		agent_installed: false,
+		agent_state: 'not_installed',
+		agent_version: null,
 		ip_address: null,
 		notes: '',
 		shared: false,

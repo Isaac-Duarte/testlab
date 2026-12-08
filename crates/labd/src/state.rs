@@ -15,6 +15,7 @@ use crate::events::EventBus;
 use crate::images::ImageCatalog;
 use crate::jobs::JobManager;
 use crate::providers::Registry;
+use crate::secrets::SecretBox;
 
 pub struct Inner {
     pub config: Config,
@@ -25,6 +26,8 @@ pub struct Inner {
     pub auth: Arc<dyn IdentityResolver>,
     pub probe: Arc<dyn HostProbe>,
     pub images: Arc<dyn ImageCatalog>,
+    /// Seals/opens registration codes and guest passwords.
+    pub secrets: Arc<SecretBox>,
     /// `notify_one()` to run a reconcile pass now.
     pub reconcile: Arc<Notify>,
     /// Serialises reconcile passes.
@@ -53,6 +56,7 @@ pub struct Deps {
     pub auth: Arc<dyn IdentityResolver>,
     pub probe: Arc<dyn HostProbe>,
     pub images: Arc<dyn ImageCatalog>,
+    pub secrets: Arc<SecretBox>,
 }
 
 impl AppState {
@@ -74,6 +78,7 @@ impl AppState {
             auth: d.auth,
             probe: d.probe,
             images: d.images,
+            secrets: d.secrets,
             reconcile,
             reconcile_lock: tokio::sync::Mutex::new(()),
             shutdown: CancellationToken::new(),

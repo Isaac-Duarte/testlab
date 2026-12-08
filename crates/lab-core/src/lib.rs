@@ -13,12 +13,14 @@ macro_rules! api_type {
     )*};
 }
 
+pub mod agent;
 pub mod api;
 pub mod error;
 pub mod images;
 pub mod model;
 pub mod provider;
 
+pub use agent::*;
 pub use api::*;
 pub use error::{LabError, LabResult};
 pub use images::*;

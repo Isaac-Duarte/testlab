@@ -1,7 +1,8 @@
 //! Human-friendly text for API objects: aligned tables and key/value blocks.
 
 use lab_core::{
-    CatalogResponse, HostCapacity, Image, ImageState, Job, Machine, MachineLogin, Snapshot, User,
+    AgentMethod, AgentOsMethod, AgentProfile, CatalogResponse, HostCapacity, Image, ImageState,
+    InstallerSource, Job, Machine, MachineAgent, MachineLogin, Snapshot, User,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -348,6 +349,96 @@ pub fn images(is: &[Image]) -> String {
         ],
         &rows,
     )
+}
+
+fn method_cell(m: &AgentOsMethod) -> String {
+    match m.method {
+        AgentMethod::Automatic => match (&m.installer, m.source) {
+            (Some(i), InstallerSource::Upload) => format!("automatic ({})", i.file_name),
+            (Some(i), InstallerSource::Download) => {
+                format!("automatic (latest; {})", i.file_name)
+            }
+            (None, InstallerSource::Download) => "automatic (download latest)".into(),
+            (None, InstallerSource::Upload) => "automatic (no installer yet)".into(),
+        },
+        AgentMethod::Guided if m.steps.is_empty() => "guided (no steps yet)".into(),
+        AgentMethod::Guided => format!("guided ({} steps)", m.steps.len()),
+        AgentMethod::Off => "off".into(),
+    }
+}
+
+/// `labctl agent-profiles`. Members see names and methods; the tenant is admins only.
+pub fn agent_profiles(ps: &[AgentProfile]) -> String {
+    if ps.is_empty() {
+        return "No agent profiles yet. An admin creates one on the Agent profiles page.\n".into();
+    }
+    let rows: Vec<Vec<String>> = ps
+        .iter()
+        .map(|p| {
+            vec![
+                short_id(&p.id),
+                p.name.clone(),
+                p.tenant.clone().unwrap_or_else(|| "(admins only)".into()),
+                method_cell(&p.methods.windows),
+                method_cell(&p.methods.linux),
+                method_cell(&p.methods.chrome_os),
+                method_cell(&p.methods.mac_os),
+                p.machines.to_string(),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "ID", "NAME", "TENANT", "WINDOWS", "LINUX", "CHROMEOS", "MACOS", "MACHINES",
+        ],
+        &rows,
+    )
+}
+
+/// `labctl agent status`.
+pub fn machine_agent(m: &Machine, a: &MachineAgent) -> String {
+    let mut pairs = vec![
+        ("Machine", m.name.clone()),
+        ("Agent", label(&a.state)),
+        ("Version", a.version.clone().unwrap_or_else(|| "-".into())),
+        (
+            "Profile",
+            a.profile_name.clone().unwrap_or_else(|| "-".into()),
+        ),
+        ("Method", label(&a.method)),
+        ("Service", a.service.clone().unwrap_or_else(|| "-".into())),
+        (
+            "Checked",
+            a.checked_at
+                .as_ref()
+                .map(when)
+                .unwrap_or_else(|| "never".into()),
+        ),
+    ];
+    if let Some(msg) = &a.message {
+        pairs.push(("Last result", msg.clone()));
+    }
+    if let Some(l) = &a.logs {
+        pairs.push((
+            "Logs",
+            format!(
+                "{} ({} bytes, {})",
+                l.download_url,
+                l.size_bytes,
+                when(&l.created_at)
+            ),
+        ));
+    }
+    let mut out = kv(&pairs);
+    for (i, s) in a.steps.iter().enumerate() {
+        out.push_str(&format!(
+            "  [{}] {}. {}\n",
+            if s.done { "x" } else { " " },
+            i + 1,
+            s.text.lines().next().unwrap_or("")
+        ));
+    }
+    out
 }
 
 pub fn login(m: &Machine, l: &MachineLogin) -> String {

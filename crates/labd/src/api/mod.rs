@@ -11,6 +11,7 @@ use utoipa::OpenApi;
 use crate::error::ApiJson;
 use crate::state::AppState;
 
+pub mod agent;
 pub mod console;
 pub mod events;
 pub mod host;
@@ -65,6 +66,22 @@ pub mod users;
         images::delete_image,
         images::build_log,
         images::machine_login,
+        agent::list_profiles,
+        agent::get_profile,
+        agent::create_profile,
+        agent::update_profile,
+        agent::delete_profile,
+        agent::reveal_code,
+        agent::upload_installer,
+        agent::download_installer,
+        agent::machine_agent,
+        agent::install_agent,
+        agent::uninstall_agent,
+        agent::check_agent,
+        agent::collect_logs,
+        agent::download_logs,
+        agent::guided_step,
+        agent::guided_complete,
     ),
     components(schemas(
         lab_core::ApiError,
@@ -112,6 +129,23 @@ pub mod users;
         lab_core::Setting,
         lab_core::PutSettingRequest,
         lab_core::JobLogLine,
+        lab_core::AgentMethod,
+        lab_core::AgentState,
+        lab_core::InstallerFile,
+        lab_core::InstallerSource,
+        lab_core::AgentOsMethod,
+        lab_core::AgentOsMethods,
+        lab_core::AgentProfile,
+        lab_core::AgentOsMethodInput,
+        lab_core::CreateAgentProfileRequest,
+        lab_core::UpdateAgentProfileRequest,
+        lab_core::RevealCodeResponse,
+        lab_core::InstallAgentRequest,
+        lab_core::GuidedStepRequest,
+        lab_core::GuidedCompleteRequest,
+        lab_core::GuidedStep,
+        lab_core::AgentLogsInfo,
+        lab_core::MachineAgent,
     )),
     tags(
         (name = "me", description = "The signed-in user"),
@@ -123,6 +157,7 @@ pub mod users;
         (name = "settings", description = "Org settings such as admin-written help text"),
         (name = "events", description = "Live updates (Server-Sent Events)"),
         (name = "images", description = "OS catalog and image library"),
+        (name = "agent", description = "ControlUp agent profiles and per-machine agent"),
     )
 )]
 pub struct ApiDoc;
@@ -179,6 +214,43 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/images/{id}", axum::routing::delete(images::delete_image))
         .route("/images/logs/{job_id}", get(images::build_log))
         .route("/machines/{id}/login", get(images::machine_login))
+        .route(
+            "/agent-profiles",
+            get(agent::list_profiles).post(agent::create_profile),
+        )
+        .route(
+            "/agent-profiles/{id}",
+            get(agent::get_profile)
+                .patch(agent::update_profile)
+                .delete(agent::delete_profile),
+        )
+        .route("/agent-profiles/{id}/reveal-code", post(agent::reveal_code))
+        .route(
+            "/agent-profiles/{id}/installers/{os}",
+            axum::routing::put(agent::upload_installer)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/agent-profiles/{id}/installers/{os}/download",
+            post(agent::download_installer),
+        )
+        .route("/machines/{id}/agent", get(agent::machine_agent))
+        .route("/machines/{id}/agent/install", post(agent::install_agent))
+        .route(
+            "/machines/{id}/agent/uninstall",
+            post(agent::uninstall_agent),
+        )
+        .route("/machines/{id}/agent/check", post(agent::check_agent))
+        .route("/machines/{id}/agent/logs", post(agent::collect_logs))
+        .route(
+            "/machines/{id}/agent/logs/{job_id}",
+            get(agent::download_logs),
+        )
+        .route("/machines/{id}/agent/guided-step", post(agent::guided_step))
+        .route(
+            "/machines/{id}/agent/guided-complete",
+            post(agent::guided_complete),
+        )
         .route_layer(from_fn_with_state(state, crate::auth::require_user));
 
     Router::new()

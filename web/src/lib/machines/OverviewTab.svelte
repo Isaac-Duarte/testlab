@@ -1,12 +1,15 @@
 <script lang="ts">
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { attempt, setShared } from '#lib/data/actions.js';
-	import { AGENT_ACTIONS_AVAILABLE, AGENT_LATER, agentSupport } from '#lib/stubs/agent.js';
+	import { agentProfilesQuery, checkAgent } from '#lib/data/agent.svelte.js';
+	import { jobs } from '#lib/data/jobs.svelte.js';
+	import { usableProfiles } from '#lib/domain/agent.js';
 	import Tip from '#lib/ui/Tip.svelte';
+	import AgentBadge from './AgentBadge.svelte';
 	import { api } from '#lib/api/client.js';
 	import { getSession } from '#lib/data/queries.svelte.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
-	import { kindOf, osLabel, opensTerminal } from '#lib/domain/catalog.js';
+	import { osLabel, opensTerminal } from '#lib/domain/catalog.js';
 	import { SHARE_HELP } from '#lib/domain/sharing.js';
 	import { ago, dateOnly, dateTime, gb, plural, utcTitle } from '#lib/domain/format.js';
 	import { machineStatus } from '#lib/domain/status.js';
@@ -24,7 +27,9 @@
 	const session = getSession();
 	const terminal = $derived(opensTerminal(m));
 	const isOwner = $derived(m.owner_id === session.me.id);
-	const agentPossible = $derived(agentSupport(kindOf(m.os, m.gpu)) !== 'none');
+	const profiles = agentProfilesQuery();
+	const agentPossible = $derived(!profiles.data || usableProfiles(profiles.data, m.os).length > 0);
+	const checkWhy = $derived(m.state !== 'running' ? 'Start the machine first.' : jobs.activeFor(m.id) ? 'Wait for what’s running on this machine to finish.' : '');
 
 	const specs = $derived(
 		[
@@ -85,22 +90,28 @@
 		<section class="card pad stack" style="gap:14px" aria-labelledby="agent-t">
 			<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
 				<h2 id="agent-t" class="sec-title">ControlUp agent</h2>
-				{#if m.agent_installed}
-					<span class="badge s-run"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4" fill="currentColor" /></svg>Installed</span>
-				{:else}
-					<span class="badge s-stop"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1.5" width="7" height="7" rx="1.5" fill="currentColor" /></svg>Not installed</span>
-				{/if}
+				<AgentBadge state={m.agent_state} />
 			</div>
 			<p class="sm muted">
-				{#if m.agent_installed}Reporting to ControlUp.
-				{:else if !agentPossible}There’s no agent installer for this system in Testlab yet.
-				{:else}It isn’t reporting to ControlUp. {AGENT_ACTIONS_AVAILABLE ? '' : `Installing it from here is ${AGENT_LATER.toLowerCase()}; until then, install it inside the machine the usual way.`}{/if}
+				{#if m.agent_state === 'installed'}Reporting to ControlUp{m.agent_version ? `, version ${m.agent_version}` : ''}.
+				{:else if m.agent_state === 'installing'}Installing now. The machine keeps running.
+				{:else if m.agent_state === 'failed'}The last install didn’t work. The Agent tab says why and lets you try again.
+				{:else if !agentPossible}No agent profile installs the agent on this system yet.
+				{:else}It isn’t reporting to ControlUp. Install it from the Agent tab: Testlab saves a “before-agent” snapshot first.{/if}
 			</p>
-			{#if m.agent_installed}
-				<button type="button" class="btn btn-sec btn-sm" style="align-self:flex-start" onclick={onagent}>Manage agent</button>
-			{:else if agentPossible && canUse}
-				<Tip text={AGENT_LATER}><button type="button" class="btn btn-pri" disabled={!AGENT_ACTIONS_AVAILABLE} onclick={onagent}>Install agent</button></Tip>
-			{/if}
+			<div class="row">
+				{#if m.agent_state === 'installed'}
+					{#if canUse}
+						{#if checkWhy}<Tip text={checkWhy}><button type="button" class="btn btn-sec btn-sm" disabled>Check status</button></Tip>
+						{:else}<button type="button" class="btn btn-sec btn-sm" onclick={() => void checkAgent(m)}>Check status</button>{/if}
+					{/if}
+					<button type="button" class="btn btn-gh btn-sm" onclick={onagent}>Manage agent</button>
+				{:else if m.agent_state !== 'installing' && agentPossible && canUse}
+					<button type="button" class="btn btn-pri" onclick={onagent}>{m.agent_state === 'failed' ? 'See what happened' : 'Install agent…'}</button>
+				{:else}
+					<button type="button" class="link-btn sm" onclick={onagent}>Open the Agent tab</button>
+				{/if}
+			</div>
 		</section>
 
 		<section class="card pad stack" style="gap:10px" aria-labelledby="notes-t">

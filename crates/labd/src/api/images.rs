@@ -183,12 +183,24 @@ pub async fn machine_login(
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<ApiJson<MachineLogin>> {
     let m = load_usable(&st, &user, id).await?;
-    let g = store::get_guest(&st.db, m.id).await?.ok_or_else(|| {
-        LabError::not_found(format!(
-            "A Testlab-made login for {} (it wasn't created from a golden image)",
-            m.name
-        ))
-    })?;
+    let g = store::get_guest(&st.db, &st.secrets, m.id)
+        .await?
+        .ok_or_else(|| {
+            LabError::not_found(format!(
+                "A Testlab-made login for {} (it wasn't created from a golden image)",
+                m.name
+            ))
+        })?;
+    if g.password.is_empty() {
+        return Err(LabError::conflict(
+            format!("{}'s password can't be decrypted with this server's key", m.name),
+            Some(&format!(
+                "The key file ({}) was replaced. Restore the original key from backup; otherwise sign in to the machine another way (e.g. the VNC display) and reset the password.",
+                st.secrets.path().display()
+            )),
+        )
+        .into());
+    }
     crate::api::machines::audit(
         &st,
         &user,

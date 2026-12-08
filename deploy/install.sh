@@ -300,6 +300,28 @@ else
   sys chown "root:$SVC_GROUP" "$CONFIG"
 fi
 run install -m 644 "$REPO/crates/labd/labd.example.toml" "${DESTDIR}$SHARE_DIR/labd.example.toml"
+# The key that encrypts registration codes and guest passwords (labd can't create it
+# itself: ProtectSystem=strict keeps /etc read-only for it). Created once; an existing key
+# is NEVER replaced (a new key would make every stored code unreadable), only its owner
+# and mode are corrected.
+KEY_FILE="$(toml_get "$CFG_SRC" key_file)"
+KEY_FILE="${KEY_FILE:-$ETC_DIR/key}"
+if [[ -s "${DESTDIR}$KEY_FILE" ]]; then
+  ok "$KEY_FILE exists; kept as is (back it up with the database: see README, 'Backing up the key')"
+else
+  [[ -e "${DESTDIR}$KEY_FILE" ]] && die "$KEY_FILE exists but is empty." "Restore it from your backup, or delete it to have a new key made (then every registration code must be entered again)."
+  info "creating $KEY_FILE (32 random bytes, hex)"
+  if ((!DRY_RUN)); then
+    install -d -m 750 "$(dirname "${DESTDIR}$KEY_FILE")"
+    (umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"${DESTDIR}$KEY_FILE.tmp.$$" && echo >>"${DESTDIR}$KEY_FILE.tmp.$$")
+    # mv -n: never clobber a key that appeared meanwhile.
+    mv -n "${DESTDIR}$KEY_FILE.tmp.$$" "${DESTDIR}$KEY_FILE"
+    rm -f "${DESTDIR}$KEY_FILE.tmp.$$"
+  fi
+  warn "back up $KEY_FILE now (with the database): losing it means re-entering every registration code"
+fi
+run chmod 600 "${DESTDIR}$KEY_FILE"
+sys chown "$SVC_USER:$SVC_GROUP" "$KEY_FILE"
 info "data_dir = $DATA_DIR"
 if [[ ! -d "${DESTDIR}$DATA_DIR" ]]; then
   run install -d -m 755 "${DESTDIR}$DATA_DIR"

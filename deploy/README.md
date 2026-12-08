@@ -22,6 +22,7 @@ What it sets up (each step is idempotent):
 |---|---|
 | `labd`, `labctl` | `/usr/local/bin/` |
 | Config (created from the example only if absent) | `/etc/labd/labd.toml` |
+| Encryption key for codes and passwords (created once, never replaced; back it up) | `/etc/labd/key` |
 | Data: database, VM disks | `data_dir` from the config (default `/srv/controlup/testlab-data`) |
 | Service, running as system user `labd` (in group `libvirt`) | `labd.service` + `labd.service.d/10-install.conf` |
 | Firewall fix so VMs get internet with Docker installed | `testlab-docker-user.service` |
@@ -41,6 +42,37 @@ git pull && sudo deploy/install.sh
 Your `/etc/labd/labd.toml` is kept. The new example is installed next to it at
 `/usr/local/share/testlab/labd.example.toml`. labd restarts, and jobs that were running at
 that moment are marked failed with "try again", so upgrade when nobody is creating machines.
+
+## Backing up the key
+
+ControlUp registration codes (agent profiles) and the passwords of machines' local accounts
+are stored **encrypted** in the database. The key is a separate file, `/etc/labd/key`
+(`key_file` in labd.toml): 32 random bytes in hex, mode `0600`, owned by the `labd` user.
+install.sh creates it on the first install and **never replaces it** on upgrades.
+
+Back it up together with the database, and keep the copy somewhere other than this host:
+
+```sh
+sudo cp -p /etc/labd/key /path/to/backup/labd-key          # the key
+sudo sqlite3 /srv/controlup/testlab-data/labd.sqlite ".backup '/path/to/backup/labd.sqlite'"
+```
+
+To restore, put the key back at the same path (`chmod 600`, owned by `labd`) before labd
+starts.
+
+**If the key is lost**, labd can't decrypt what it encrypted:
+
+- Every agent profile's registration code must be entered again (Agent profiles page,
+  *Change code*). Until then, installs with that profile fail with "can't be decrypted".
+- Existing machines' local-account passwords can't be shown any more (the machines still
+  work; sign in another way, e.g. the VNC console, and reset the password).
+
+labd never creates a new key over an existing one. If the file is missing labd (or
+install.sh) creates a new one and logs where; if it's damaged labd refuses to start and
+says so. The first upgrade to a labd with WP-11 encrypts the passwords already in the
+database at startup (logged as "encrypted guest passwords stored in plain text").
+
+`uninstall.sh --purge` deletes `/etc/labd`, the key included.
 
 ## Uninstall
 

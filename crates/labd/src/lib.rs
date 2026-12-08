@@ -1,6 +1,7 @@
 //! labd: the Testlab daemon. JSON API under `/api`, background jobs and reconciler,
 //! Tailscale-identity auth, and the embedded web UI.
 
+pub mod agent;
 pub mod api;
 pub mod auth;
 pub mod capacity;
@@ -15,6 +16,7 @@ pub mod images;
 pub mod jobs;
 pub mod providers;
 pub mod reconciler;
+pub mod secrets;
 pub mod spa;
 pub mod state;
 

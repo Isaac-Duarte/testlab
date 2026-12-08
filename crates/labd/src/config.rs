@@ -8,6 +8,7 @@ use anyhow::{Context, bail};
 use serde::Deserialize;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/labd/labd.toml";
+pub const DEFAULT_KEY_FILE: &str = "/etc/labd/key";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -47,6 +48,9 @@ pub struct Config {
     /// guacd (browser consoles), `host:port`. Keep it on loopback: guacd runs with host
     /// networking and has no authentication of its own.
     pub guacd_addr: String,
+    /// Key that encrypts registration codes and guest passwords in the database. Created
+    /// (mode 0600) on first start if missing; back it up with the database.
+    pub key_file: PathBuf,
 }
 
 impl Default for Config {
@@ -68,6 +72,7 @@ impl Default for Config {
             stop_timeout_secs: 180,
             ready_timeout_secs: 900,
             guacd_addr: "127.0.0.1:4822".into(),
+            key_file: PathBuf::from(DEFAULT_KEY_FILE),
         }
     }
 }
@@ -159,6 +164,9 @@ impl Config {
         }
         if let Some(v) = get("LABD_IMPORT_EXISTING_VMS") {
             self.import_existing_vms = parse("LABD_IMPORT_EXISTING_VMS", &v)?;
+        }
+        if let Some(v) = get("LABD_KEY_FILE") {
+            self.key_file = v.trim().into();
         }
         if let Some(v) = get("LABD_LIBVIRT_URI") {
             self.libvirt_uri = v.trim().to_owned();

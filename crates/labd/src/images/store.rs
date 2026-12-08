@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::db::{Db, enc, fmt_ts, now, parse_ts};
 use crate::error::internal;
+use crate::secrets::{SecretBox, guest_password_purpose};
 
 fn dec<T: serde::de::DeserializeOwned>(s: &str) -> LabResult<T> {
     serde_json::from_value(serde_json::Value::String(s.to_owned()))
@@ -229,6 +230,7 @@ pub async fn machines_using(db: &Db, id: Uuid) -> LabResult<Vec<String>> {
 // ---------- machine_guest ----------
 
 /// A machine's guest details. `password` is secret: never log or return it to non-owners.
+/// It is stored sealed with labd's key (see `crate::secrets`); empty if it can't be opened.
 #[derive(Clone, PartialEq)]
 pub struct GuestRecord {
     pub machine_id: Uuid,
@@ -259,23 +261,29 @@ struct GuestRow {
     hostname: String,
     username: String,
     password: String,
+    password_sealed: bool,
     seed_path: Option<String>,
 }
 
-pub async fn insert_guest(db: &Db, g: &GuestRecord) -> LabResult<()> {
+pub async fn insert_guest(db: &Db, sb: &SecretBox, g: &GuestRecord) -> LabResult<()> {
+    let sealed = sb.seal(
+        &guest_password_purpose(&g.machine_id.to_string()),
+        &g.password,
+    )?;
     sqlx::query(
         "INSERT INTO machine_guest (machine_id, image_id, hostname, username, password, seed_path,
-                                    created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                                    created_at, password_sealed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)
          ON CONFLICT(machine_id) DO UPDATE SET image_id = excluded.image_id,
             hostname = excluded.hostname, username = excluded.username,
-            password = excluded.password, seed_path = excluded.seed_path",
+            password = excluded.password, seed_path = excluded.seed_path,
+            password_sealed = 1",
     )
     .bind(g.machine_id.to_string())
     .bind(g.image_id.map(|i| i.to_string()))
     .bind(&g.hostname)
     .bind(&g.username)
-    .bind(&g.password)
+    .bind(sealed)
     .bind(&g.seed_path)
     .bind(fmt_ts(now()))
     .execute(db)
@@ -284,7 +292,11 @@ pub async fn insert_guest(db: &Db, g: &GuestRecord) -> LabResult<()> {
     Ok(())
 }
 
-pub async fn get_guest(db: &Db, machine_id: Uuid) -> LabResult<Option<GuestRecord>> {
+pub async fn get_guest(
+    db: &Db,
+    sb: &SecretBox,
+    machine_id: Uuid,
+) -> LabResult<Option<GuestRecord>> {
     let row: Option<GuestRow> = sqlx::query_as("SELECT * FROM machine_guest WHERE machine_id = ?1")
         .bind(machine_id.to_string())
         .fetch_optional(db)
@@ -296,7 +308,15 @@ pub async fn get_guest(db: &Db, machine_id: Uuid) -> LabResult<Option<GuestRecor
             image_id: r.image_id.as_deref().map(uuid).transpose()?,
             hostname: r.hostname,
             username: r.username,
-            password: r.password,
+            password: if r.password_sealed {
+                sb.open(&guest_password_purpose(&r.machine_id), &r.password)
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(machine = %r.machine_id, "can't decrypt the guest password: {e}");
+                        String::new()
+                    })
+            } else {
+                r.password
+            },
             seed_path: r.seed_path,
         })
     })

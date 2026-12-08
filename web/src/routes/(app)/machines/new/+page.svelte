@@ -15,7 +15,8 @@
 	import { gb, timeLeft } from '#lib/domain/format.js';
 	import { checkMachineName, suggestName } from '#lib/domain/names.js';
 	import { createPlan, planIndex, planSentence } from '#lib/domain/create-plan.js';
-	import { AGENT_LATER, agentSupport } from '#lib/stubs/agent.js';
+	import { agentProfilesQuery } from '#lib/data/agent.svelte.js';
+	import { methodLabel, usableProfiles } from '#lib/domain/agent.js';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
@@ -87,16 +88,33 @@
 	const suggested = $derived(suggestName(os.prefix, session.me.login, takenNames));
 	const finalName = $derived(nameTouched ? name : suggested);
 	const nameCheck = $derived(checkMachineName(finalName, takenNames));
-	const support = $derived(agentSupport(os.kind));
+	// Agent: any profile whose method for this system isn't off, or none. Defaults to the first.
+	const agentProfiles = agentProfilesQuery();
+	const usable = $derived(usableProfiles(agentProfiles.data, os.os));
+	let agentPick = $state<string | null>(null);
+	const agentChoice = $derived(agentPick === 'none' || usable.some((p) => p.id === agentPick) ? (agentPick as string) : (usable[0]?.id ?? 'none'));
+	const agentProfile = $derived(usable.find((p) => p.id === agentChoice));
+	const agentMethod = $derived(agentProfile?.methods[os.os].method);
+	const agentSummary = $derived(
+		agentProfile
+			? agentMethod === 'automatic'
+				? `Install with ${agentProfile.name}`
+				: `${agentProfile.name}: guided steps on the Agent tab`
+			: usable.length === 0 && !agentProfiles.isPending
+				? `No agent profile for ${os.name} yet`
+				: 'No agent'
+	);
 
 	const STEPS = $derived([
 		{ label: 'System', sub: os.name },
 		{ label: 'Size', sub: preset === 'custom' ? `Custom, ${gb(resources.memory_mib)}` : `${PRESETS.find((p) => p.id === preset)?.name}, ${gb(resources.memory_mib)}` },
-		{ label: 'Agent', sub: 'No agent' },
+		{ label: 'Agent', sub: agentProfile?.name ?? 'No agent' },
 		{ label: 'Review and name', sub: finalName }
 	]);
 	const canNext = $derived(step === 1 ? !os.unavailable : step === 2 ? cost.fits && !customProblem : step === 4 ? nameCheck.ok && cost.fits && !submitting : true);
-	const said = $derived(planSentence(createPlan(os, cleanSnap)));
+	const said = $derived(
+		planSentence([...createPlan(os, cleanSnap), ...(agentMethod === 'automatic' ? [{ label: '', help: '', does: 'installs the ControlUp agent' }] : [])])
+	);
 
 	function go(n: number) {
 		step = n;
@@ -122,7 +140,8 @@
 				gpu,
 				// labd takes it in the create job, so it happens even if this tab closes.
 				take_clean_snapshot: cleanSnap,
-				network: 'lab'
+				network: 'lab',
+				agent_profile_id: agentProfile?.id
 			});
 			const m = res.machine;
 			jobs.track(res.job, {
@@ -297,22 +316,38 @@
 				{:else if step === 3}
 					<div>
 						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">ControlUp agent</h2>
-						<p class="sm muted" style="margin-top:4px">The agent lets ControlUp monitor this machine. Soon Testlab will install it for you after setup.</p>
+						<p class="sm muted" style="margin-top:4px">The agent lets ControlUp monitor this machine. Testlab installs it for you after setup, so the machine shows up in ControlUp a minute after it’s ready.</p>
 					</div>
-					{#if support === 'none'}
-						<div class="note info"><Icon name="info" /><span>Agent: not supported on {os.name} yet. An admin needs to add an installer for it, so this machine won’t have one.</span></div>
+					{#if agentProfiles.isError}
+						<ErrorNote error={agentProfiles.error} context="Couldn’t load the agent profiles" onretry={() => agentProfiles.refetch()} />
+					{:else if !agentProfiles.isPending && usable.length === 0}
+						<div class="note info"><Icon name="info" /><span>No agent profile installs the agent on {os.name} yet, so this machine won’t have one. An admin can set one up under Agent profiles.</span></div>
 					{/if}
-					<div role="radiogroup" aria-label="Install the agent" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">
-						<div class="tile off" role="radio" aria-checked="false" aria-disabled="true">
-							<span style="display:flex;justify-content:space-between;width:100%;gap:8px"><span style="font-weight:600;font-size:15px">Yes, install the agent</span><span class="radio"><span></span></span></span>
-							<span class="sm muted">Uses an agent profile to know which tenant to report to.</span>
-							<span class="chip" style="align-self:flex-start">{AGENT_LATER}</span>
-						</div>
-						<div class="tile" role="radio" aria-checked="true" tabindex="0">
+					<RadioGroup.Root bind:value={() => agentChoice, (v) => (agentPick = v)} aria-label="ControlUp agent" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">
+						{#each agentProfiles.data ?? [] as p (p.id)}
+							{@const method = p.methods[os.os].method}
+							{#if method === 'off'}
+								<div class="tile off" role="radio" aria-checked="false" aria-disabled="true">
+									<span style="font-weight:600;font-size:15px">{p.name}</span>
+									<span class="sm muted">Not available on {os.name}.</span>
+								</div>
+							{:else}
+								<RadioGroup.Item value={p.id} class="tile">
+									<span style="display:flex;justify-content:space-between;width:100%;gap:8px"><span style="font-weight:600;font-size:15px">{p.name}</span><span class="radio"><span></span></span></span>
+									{#if p.tenant}<span class="sm muted">Reports to {p.tenant}.</span>{/if}
+									<span class="chip" style="align-self:flex-start">{methodLabel(method)}</span>
+									<span class="xs muted">{method === 'automatic' ? 'Testlab installs it after the clean snapshot, so clean stays from before the agent.' : 'You follow an admin’s steps inside the machine and tick them off on its Agent tab.'}</span>
+								</RadioGroup.Item>
+							{/if}
+						{/each}
+						<RadioGroup.Item value="none" class="tile">
 							<span style="display:flex;justify-content:space-between;width:100%;gap:8px"><span style="font-weight:600;font-size:15px">No agent</span><span class="radio"><span></span></span></span>
-							<span class="sm muted">A plain machine. You can install the agent inside it yourself, or from its Agent tab once that arrives.</span>
-						</div>
-					</div>
+							<span class="sm muted">A plain machine. You can install the agent later from the machine’s Agent tab.</span>
+						</RadioGroup.Item>
+					</RadioGroup.Root>
+					{#if usable.length > 0}
+						<span class="help">An agent profile is a saved tenant and registration code that an admin set up. Pick the first one unless someone asked you to use another.</span>
+					{/if}
 					<label class="check boxed" for="snap">
 						<input id="snap" type="checkbox" bind:checked={cleanSnap} />
 						<span>
@@ -355,7 +390,7 @@
 						</span>
 					</div>
 					<dl style="margin:0;border:1px solid var(--border);border-radius:10px;overflow:hidden">
-						{#each [{ k: 'Operating system', v: os.name, n: 1 }, { k: 'Size', v: `${gb(resources.memory_mib)} RAM, ${resources.vcpus} vCPU, disk up to ${resources.disk_gib} GB`, n: 2 }, { k: 'Options', v: `Lab network, graphics card ${gpu ? 'on' : 'off'}, kept until you delete it`, n: 2 }, { k: 'ControlUp agent', v: support === 'none' ? `Not supported on ${os.name} yet` : 'Not installed', n: 3 }, { k: 'Clean snapshot', v: cleanSnap ? 'Taken when it’s ready' : 'Not taken', n: 3 }] as r, i (r.k)}
+						{#each [{ k: 'Operating system', v: os.name, n: 1 }, { k: 'Size', v: `${gb(resources.memory_mib)} RAM, ${resources.vcpus} vCPU, disk up to ${resources.disk_gib} GB`, n: 2 }, { k: 'Options', v: `Lab network, graphics card ${gpu ? 'on' : 'off'}, kept until you delete it`, n: 2 }, { k: 'ControlUp agent', v: agentSummary, n: 3 }, { k: 'Clean snapshot', v: cleanSnap ? (agentMethod === 'automatic' ? 'Taken before the agent goes on' : 'Taken when it’s ready') : 'Not taken', n: 3 }] as r, i (r.k)}
 							<div style="display:grid;grid-template-columns:160px minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px 16px;{i ? 'border-top:1px solid var(--border)' : ''}">
 								<dt class="sm muted">{r.k}</dt>
 								<dd style="margin:0">{r.v}</dd>
@@ -394,7 +429,7 @@
 				</div>
 				<div class="stack" style="gap:8px;font-size:13px">
 					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Size</span><span class="num" style="text-align:right">{gb(resources.memory_mib)}, {resources.vcpus} vCPU, {resources.disk_gib} GB disk</span></div>
-					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Agent</span><span style="text-align:right">{support === 'none' ? 'Not supported yet' : 'No agent'}</span></div>
+					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Agent</span><span style="text-align:right">{agentProfile?.name ?? (usable.length === 0 && !agentProfiles.isPending ? 'Not available' : 'No agent')}</span></div>
 					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Ready in</span><span style="text-align:right">{os.minutes <= 1 ? 'under a minute' : `about ${os.minutes} min`}</span></div>
 				</div>
 				<hr class="rule" />

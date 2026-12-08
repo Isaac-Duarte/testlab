@@ -289,3 +289,115 @@ async fn doctor_json_against_this_host_is_well_formed() {
     let labd = v.iter().find(|c| c["id"] == "labd").unwrap();
     assert_eq!(labd["status"], "pass", "{labd}");
 }
+
+/// A fake Windows guest for the agent commands: msiexec /i installs, the status script
+/// reports it, the log staging finds nothing.
+fn fake_windows_agent(app: &TestApp) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let installed = Arc::new(AtomicBool::new(false));
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |program, args| {
+        let out = |s: String| {
+            Some(lab_core::ExecOutput {
+                exit_code: 0,
+                stdout: s,
+                stderr: String::new(),
+            })
+        };
+        if program.ends_with("msiexec.exe") {
+            installed.store(args[0] == "/i", Ordering::SeqCst);
+            return out(String::new());
+        }
+        let script = labd::fake::decode_powershell(args)?;
+        if script.contains("ConvertTo-Json -Compress -Depth 4") {
+            return out(if installed.load(Ordering::SeqCst) {
+                r#"{"product":"ControlUp Agent Manager","version":"2.18.1.411","product_code":"{2AE0BDC4-26B3-4352-81EA-F4811B5B9B60}","services":[{"name":"cuAgentManager","display":"ControlUp Agent Manager","status":"Running"}]}"#.into()
+            } else {
+                r#"{"product":null,"services":[]}"#.into()
+            });
+        }
+        if script.contains("$stage = ") {
+            return out("[]".into());
+        }
+        out("ok".into())
+    }));
+}
+
+#[tokio::test]
+async fn agent_profiles_install_status_logs_uninstall() {
+    let (app, url) = labd_as_alice().await;
+    fake_windows_agent(&app);
+    let o = labctl(&url, &["agent-profiles"]).await;
+    assert_eq!(o.code, 0);
+    assert!(o.stdout.contains("No agent profiles yet"), "{}", o.stdout);
+
+    let c = Client::new(&url).unwrap();
+    let p = c
+        .request(
+            reqwest::Method::POST,
+            "/api/agent-profiles",
+            Some(json!({ "name": "Lab", "tenant": "ten.example", "code": "c0de42" })),
+        )
+        .await
+        .unwrap();
+    let pid = p["id"].as_str().unwrap();
+    reqwest::Client::new()
+        .put(format!(
+            "{url}/api/agent-profiles/{pid}/installers/windows?file_name=agent.msi"
+        ))
+        .body(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1MSI".to_vec())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let o = labctl(&url, &["agent-profiles"]).await;
+    assert!(o.stdout.contains("automatic (agent.msi)"), "{}", o.stdout);
+    assert!(o.stdout.contains("guided (no steps yet)"), "{}", o.stdout);
+    assert!(!o.stdout.contains("c0de42"));
+
+    let body = json!({ "name": "w1", "os": "windows", "os_variant": "win11-24h2", "size": "small", "take_clean_snapshot": false });
+    let v = c
+        .request(reqwest::Method::POST, "/api/machines", Some(body))
+        .await
+        .unwrap();
+    c.wait_job(
+        v["job"]["id"].as_str().unwrap().parse().unwrap(),
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+
+    let o = labctl(&url, &["agent", "status", "w1", "--cached"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("not installed"), "{}", o.stdout);
+    let o = labctl(&url, &["agent", "install", "w1", "--profile", "nope"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("no agent profile called"), "{}", o.stderr);
+    let o = labctl(&url, &["agent", "install", "w1"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout
+            .contains("Agent install on w1 (profile Lab): done."),
+        "{}",
+        o.stdout
+    );
+    assert!(o.stdout.contains("2.18.1.411"), "{}", o.stdout);
+    let o = labctl(&url, &["agent", "status", "w1"]).await;
+    assert!(
+        o.stdout.contains("cuAgentManager): Running"),
+        "{}",
+        o.stdout
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let zip = dir.path().join("l.zip");
+    let o = labctl(&url, &["agent", "logs", "w1", "-o", zip.to_str().unwrap()]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(std::fs::read(&zip).unwrap().starts_with(b"PK"));
+
+    let o = labctl(&url, &["agent", "uninstall", "w1"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = labctl(&url, &["agent", "status", "w1", "--cached"]).await;
+    assert!(o.stdout.contains("not installed"), "{}", o.stdout);
+}

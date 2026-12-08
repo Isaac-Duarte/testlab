@@ -302,7 +302,10 @@ async fn create(l: &Lib, user: &str, body: Value) -> (Value, Job) {
     // The create job waits (for the clean snapshot) until the guest reports its new name.
     let id: Uuid = v["machine"]["id"].as_str().unwrap().parse().unwrap();
     for _ in 0..200 {
-        if let Some(g) = store::get_guest(&l.app.state.db, id).await.unwrap() {
+        if let Some(g) = store::get_guest(&l.app.state.db, &l.app.state.secrets, id)
+            .await
+            .unwrap()
+        {
             l.app.provider.hostnames.lock().unwrap().insert(
                 v["machine"]["backend_ref"].as_str().unwrap().to_owned(),
                 g.hostname.to_ascii_lowercase(),
@@ -331,7 +334,7 @@ async fn clones_get_a_seed_a_login_and_rdp_credentials() {
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
     let id = m["id"].as_str().unwrap();
     let mid: Uuid = id.parse().unwrap();
-    let g = store::get_guest(&l.app.state.db, mid)
+    let g = store::get_guest(&l.app.state.db, &l.app.state.secrets, mid)
         .await
         .unwrap()
         .unwrap();
@@ -497,10 +500,14 @@ async fn linux_clones_get_a_cloud_init_seed() {
     )
     .await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
-    let g = store::get_guest(&l.app.state.db, m["id"].as_str().unwrap().parse().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+    let g = store::get_guest(
+        &l.app.state.db,
+        &l.app.state.secrets,
+        m["id"].as_str().unwrap().parse().unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(g.hostname.starts_with("srv-"));
     let iso = std::fs::read(g.seed_path.unwrap()).unwrap();
     assert!(find(&iso, b"#cloud-config"));

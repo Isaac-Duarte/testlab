@@ -141,6 +141,8 @@ pub async fn revert_snapshot(
                 ctx.update(format!("Reverting to \"{snap}\""), Some(0.2))
                     .await?;
                 provider.revert(&backend_ref, &snap).await?;
+                // The agent is back to how it was when the snapshot was taken.
+                crate::agent::after_revert(&st2.db, id, &snap).await?;
                 // Reverting can change power state (snapshots of running machines resume running).
                 if let Ok(state) = provider.state(&backend_ref).await {
                     let ip = provider.ip_address(&backend_ref).await.ok().flatten();

@@ -236,7 +236,7 @@ pub async fn open_console(
     let provider = provider_for(&st, &m.provider)?;
     let mut endpoints = provider.consoles(&m.backend_ref).await?;
     // RDP/SSH into the guest use the local account Testlab created in it (never logged).
-    if let Some(g) = crate::images::store::get_guest(&st.db, m.id).await? {
+    if let Some(g) = crate::images::store::get_guest(&st.db, &st.secrets, m.id).await? {
         add_guest_credentials(&mut endpoints, &g.username, &g.password);
     }
     let endpoint = pick_endpoint(&m, &endpoints, req.protocol)?;
@@ -473,6 +473,8 @@ mod tests {
             },
             agent_profile_id: None,
             agent_installed: false,
+            agent_state: lab_core::AgentState::NotInstalled,
+            agent_version: None,
             ip_address: None,
             notes: String::new(),
             shared: false,

@@ -43,6 +43,12 @@ guacd_addr = "127.0.0.1:4822"
 # libvirt connection; "" disables the libvirt backend.
 libvirt_uri = "qemu:///system"
 
+# Key that encrypts agent registration codes and guest passwords in the database.
+# install.sh creates it (32 random bytes, hex, mode 0600, owned by the labd user) and never
+# replaces it. Back it up together with the database: without it, every registration code
+# must be entered again. See deploy/README.md, "Backing up the key".
+key_file = "/etc/labd/key"
+
 # Also list VMs that were on the host before Testlab (read-only, owned by the first
 # admin). Off by default: Testlab only shows and manages machines it created.
 import_existing_vms = false

@@ -1,0 +1,116 @@
+import { describe, expect, it } from 'vitest';
+import type { AgentOsMethod } from '#lib/api/types/AgentOsMethod.js';
+import type { AgentProfile } from '#lib/api/types/AgentProfile.js';
+import {
+	agentLook,
+	draftOf,
+	draftProblem,
+	fileSize,
+	methodInput,
+	methodLabel,
+	moveItem,
+	newDraft,
+	noStepsText,
+	shortSha,
+	tenantLooksUsual,
+	usableProfiles
+} from './agent.js';
+
+const om = (method: AgentOsMethod['method'], p: Partial<AgentOsMethod> = {}): AgentOsMethod => ({
+	method,
+	source: 'upload',
+	download_url: '',
+	installer: null,
+	command: '',
+	steps: [],
+	...p
+});
+
+function profile(p: Partial<AgentProfile> = {}): AgentProfile {
+	return {
+		id: 'p1',
+		name: 'Default lab profile',
+		tenant: 'Lab tenant',
+		code_set: true,
+		group: null,
+		proxy: null,
+		proxy_test_ip: null,
+		methods: { windows: om('automatic', { command: 'msiexec /i "{installer}"' }), linux: om('off'), chrome_os: om('guided', { steps: ['Open the app'] }), mac_os: om('off') },
+		machines: 0,
+		created_at: '2026-12-01T10:00:00Z',
+		updated_at: '2026-12-01T10:00:00Z',
+		updated_by: 'dana@example.com',
+		...p
+	};
+}
+
+describe('agent helpers', () => {
+	it('names methods and states in plain words', () => {
+		expect(methodLabel('automatic')).toBe('Automatic');
+		expect(methodLabel('guided')).toBe('Guided steps');
+		expect(methodLabel('off')).toBe('Not available');
+		expect(agentLook('installed').label).toBe('Installed');
+		expect(agentLook('failed').cls).toBe('s-err');
+		expect(agentLook('not_installed').cls).toBe('s-stop');
+	});
+
+	it('says who has to write missing guided steps', () => {
+		expect(noStepsText('chrome_os')).toBe('An admin hasn’t written the ChromeOS steps yet.');
+		expect(noStepsText('mac_os')).toBe('An admin hasn’t written the steps for this system yet.');
+	});
+
+	it('offers only profiles that are on for the OS', () => {
+		const ps = [profile(), profile({ id: 'p2', methods: { ...profile().methods, windows: om('off') } })];
+		expect(usableProfiles(ps, 'windows').map((p) => p.id)).toEqual(['p1']);
+		expect(usableProfiles(ps, 'linux')).toEqual([]);
+		expect(usableProfiles(ps, 'chrome_os')).toHaveLength(2);
+		expect(usableProfiles(undefined, 'windows')).toEqual([]);
+	});
+
+	it('checks a draft before saving', () => {
+		const d = newDraft();
+		expect(draftProblem(d, true)).toMatch(/name/);
+		d.name = 'Lab';
+		d.tenant = 'Lab tenant';
+		expect(draftProblem(d, true)).toMatch(/registration code/);
+		expect(draftProblem(d, false)).toBe('');
+		d.proxy_test_ip = '192.0.2.10';
+		expect(draftProblem(d, false)).toMatch(/needs a proxy/);
+		d.proxy = 'http://proxy';
+		expect(draftProblem(d, false)).toMatch(/host:port/);
+		d.proxy = 'proxy.example.com:8080';
+		expect(draftProblem(d, false)).toBe('');
+		d.methods.linux = { method: 'automatic', source: 'upload', download_url: '', command: ' ', steps: [] };
+		expect(draftProblem(d, false)).toMatch(/Linux/);
+	});
+
+	it('defaults Windows to downloading the latest installer from ControlUp', () => {
+		const d = newDraft();
+		expect(d.methods.windows.source).toBe('download');
+		expect(d.methods.windows.download_url).toBe('https://downloads.sip.controlup.com/agentmanagersetup.msi');
+		expect(d.methods.windows.command).toContain('DEVREGCODE="{code}"');
+		expect(methodInput(d.methods.windows)).toMatchObject({ source: 'download', download_url: d.methods.windows.download_url });
+		expect(tenantLooksUsual('dex-0123456789abcdef0123456789abcdef.sip.controlup.com')).toBe(true);
+		expect(tenantLooksUsual('test-tenant.invalid')).toBe(false);
+	});
+
+	it('round-trips a profile into a draft and request input, dropping blank steps', () => {
+		const d = draftOf(profile());
+		expect(d.code).toBe('');
+		d.methods.chrome_os.steps.push('  ');
+		expect(methodInput(d.methods.chrome_os)).toEqual({ method: 'guided', source: 'upload', command: '', steps: ['Open the app'] });
+	});
+
+	it('moves steps and leaves the ends alone', () => {
+		expect(moveItem(['a', 'b', 'c'], 0, 1)).toEqual(['b', 'a', 'c']);
+		expect(moveItem(['a', 'b', 'c'], 2, -1)).toEqual(['a', 'c', 'b']);
+		expect(moveItem(['a', 'b'], 0, -1)).toEqual(['a', 'b']);
+	});
+
+	it('formats installer facts', () => {
+		expect(fileSize(512)).toBe('512 B');
+		expect(fileSize(48.2 * 1024 * 1024)).toBe('48.2 MB');
+		expect(fileSize(150 * 1024 * 1024)).toBe('150 MB');
+		expect(shortSha('0123456789abcdef0123')).toBe('0123456789ab');
+	});
+});

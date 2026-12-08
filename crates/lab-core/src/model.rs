@@ -70,7 +70,14 @@ api_type! {
         pub state: MachineState,
         pub resources: Resources,
         pub agent_profile_id: Option<Uuid>,
+        /// Same as `agent_state == installed` (kept for older clients).
         pub agent_installed: bool,
+        /// Where the agent stands on it (WP-11).
+        #[serde(default)]
+        pub agent_state: crate::AgentState,
+        /// The installed agent's version, when known.
+        #[serde(default)]
+        pub agent_version: Option<String>,
         pub ip_address: Option<String>,
         pub notes: String,
         /// Shared with the whole team: every member can open and use it (start, stop,
@@ -119,7 +126,7 @@ api_type! {
     #[serde(rename_all = "snake_case")]
     pub enum JobKind {
         CreateMachine, DeleteMachine, StartMachine, StopMachine, RebootMachine,
-        DownloadImage, BuildGolden, InstallAgent, UninstallAgent, CollectLogs,
+        DownloadImage, BuildGolden, InstallAgent, UninstallAgent, CollectLogs, CheckAgent,
         Snapshot, Revert, DeleteSnapshot,
     }
 

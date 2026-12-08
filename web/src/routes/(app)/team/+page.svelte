@@ -76,9 +76,10 @@
 	const cols = 'grid-template-columns:minmax(220px,2fr) 130px repeat(4,minmax(84px,1fr)) 150px';
 
 	// ---- Audit ----
+	const machineNames = $derived(new Map((machines.data ?? []).map((m) => [m.id, m.name])));
 	let filter = $state<'all' | AuditGroup>('all');
 	const rows = $derived(
-		(audit.data ?? []).map((a) => ({ a, line: describeAudit(a) })).filter((r) => filter === 'all' || r.line.group === filter)
+		(audit.data ?? []).map((a) => ({ a, line: describeAudit(a, machineNames) })).filter((r) => filter === 'all' || r.line.group === filter)
 	);
 	const acols = 'grid-template-columns:130px 120px minmax(190px,1.3fr) minmax(140px,1fr) minmax(220px,2fr)';
 	const who = (a: AuditEntry) => (a.user_id ? session.nameOf(a.user_id, a.user_login) : 'Testlab');

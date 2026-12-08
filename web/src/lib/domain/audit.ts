@@ -21,9 +21,10 @@ function quotaText(q: unknown): string {
 	return `${o.max_vcpus} vCPU, ${gb(o.max_memory_mib)} RAM, ${o.max_disk_gib} GB disk, ${o.max_running} running`;
 }
 
-export function describeAudit(a: AuditEntry): AuditLine {
+/** `names` maps machine ids to names, for entries (snapshots) that only carry the id. */
+export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>): AuditLine {
 	const d = a.detail ?? {};
-	const name = str(d.name) || str(a.target_id).slice(0, 8);
+	const name = str(d.name) || names?.get(str(a.target_id)) || str(a.target_id).slice(0, 8);
 	const snap = str(d.snapshot);
 	switch (a.action) {
 		case 'machine.create':

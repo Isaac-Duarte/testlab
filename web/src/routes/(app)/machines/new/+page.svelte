@@ -145,6 +145,9 @@
 	const job = $derived(created ? jobs.byId[created.jobId] : undefined);
 	const createPct = $derived(job?.state === 'succeeded' ? 100 : job?.progress != null ? Math.round(job.progress * 100) : 0);
 	const createAt = $derived(planIndex(job?.progress, job?.state === 'succeeded'));
+	// With a clean snapshot, "ready" waits for that snapshot job too (afterCreate starts it).
+	const cleanJob = $derived(created && plan.length > 2 ? Object.values(jobs.byId).find((j) => j.machine_id === created!.machine.id && j.kind === 'snapshot') : undefined);
+	const ready = $derived(job?.state === 'succeeded' && (plan.length <= 2 || (cleanJob != null && cleanJob.state !== 'queued' && cleanJob.state !== 'running')));
 	const ram = $derived(cap.data ? hostRam(cap.data, pending) : null);
 </script>
 
@@ -428,14 +431,14 @@
 					{#if job.error}<ErrorNote error={job.error} />{/if}
 					<div class="row"><button type="button" class="btn btn-pri btn-lg" onclick={() => go(4)}>Back to review</button><a class="btn btn-gh btn-lg" href="/">Go to machines</a></div>
 				{:else}
-					<span class="badge {job?.state === 'succeeded' ? 's-run' : 's-busy'}" style="align-self:flex-start">
-						{#if job?.state === 'succeeded'}<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4" fill="currentColor" /></svg>Ready
-						{:else}<svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="15 8" /></svg>Creating {createPct}%{/if}
+					<span class="badge {ready ? 's-run' : 's-busy'}" style="align-self:flex-start">
+						{#if ready}<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4" fill="currentColor" /></svg>Ready
+						{:else}<svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="15 8" /></svg>{job?.state === 'succeeded' ? 'Taking the clean snapshot' : `Creating ${createPct}%`}{/if}
 					</span>
-					<h2 style="font-size:28px;line-height:34px">{job?.state === 'succeeded' ? `${m.name} is ready` : `Creating ${m.name}`}</h2>
+					<h2 style="font-size:28px;line-height:34px">{ready ? `${m.name} is ready` : `Creating ${m.name}`}</h2>
 					<ol class="plain stack" style="gap:12px">
 						{#each plan as s, i (s.label)}
-							{@const done = i < createAt || job?.state === 'succeeded' && i < 2}
+							{@const done = i < createAt || ready}
 							{@const now = !done && i === createAt}
 							<li style="display:flex;gap:12px;align-items:center" aria-current={now ? 'step' : undefined}>
 								<span style="width:24px;height:24px;border-radius:9999px;display:grid;place-items:center;flex:none;background:{done ? 'var(--status-running-soft)' : now ? 'var(--status-busy-soft)' : 'transparent'};color:{done ? 'var(--status-running)' : 'var(--status-busy)'};border:{done || now ? '0' : '1.5px solid var(--input)'}">
@@ -449,7 +452,7 @@
 						<Progress value={job && job.state !== 'queued' ? createPct / 100 : null} label="Creating {m.name}" size="thick" />
 						<span class="sm muted">{job?.eta_seconds != null ? `${timeLeft(job.eta_seconds)}. ` : ''}Started just now by {session.me.display_name}.</span>
 					</div>
-					<p class="sm muted" style="max-width:440px">You can close this tab. The machine keeps building on the server, and its card on Machines shows the progress. We’ll tell you when it’s ready.</p>
+					{#if !ready}<p class="sm muted" style="max-width:440px">You can close this tab. The machine keeps building on the server, and its card on Machines shows the progress. We’ll tell you when it’s ready.</p>{/if}
 					<div class="row">
 						<a class="btn btn-pri btn-lg" href="/?new={m.id}">Go to machines</a>
 						<button type="button" class="btn btn-gh btn-lg" onclick={again}>Create another</button>

@@ -37,7 +37,7 @@
 		<AlertDialog.Portal>
 			<AlertDialog.Overlay class="overlay" />
 			<AlertDialog.Content class="dialog" onOpenAutoFocus={focusFirst}>
-				<AlertDialog.Title>{title}</AlertDialog.Title>
+				<AlertDialog.Title class="dialog-title">{title}</AlertDialog.Title>
 				{#if description}<AlertDialog.Description class="body">{description}</AlertDialog.Description>{/if}
 				{@render children?.()}
 				<div class="actions">{@render actions()}</div>
@@ -49,7 +49,7 @@
 		<Dialog.Portal>
 			<Dialog.Overlay class="overlay" />
 			<Dialog.Content class="dialog" onOpenAutoFocus={focusFirst}>
-				<Dialog.Title>{title}</Dialog.Title>
+				<Dialog.Title class="dialog-title">{title}</Dialog.Title>
 				{#if description}<Dialog.Description class="body">{description}</Dialog.Description>{/if}
 				{@render children?.()}
 				<div class="actions">{@render actions()}</div>

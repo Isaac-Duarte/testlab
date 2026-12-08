@@ -84,7 +84,10 @@ class Jobs {
 		const toastId = opts.running ? toasts.push({ kind: 'job', title: opts.running, jobId: job.id, actions: opts.runningActions }) : undefined;
 		this.#tracked.set(job.id, { ...opts, toastId });
 		this.upsert(job);
-		this.#ensurePolling();
+		// Fast jobs can finish (over SSE) before the POST that started them answers.
+		const known = this.byId[job.id];
+		if (known && !TERMINAL.has(job.state) && TERMINAL.has(known.state)) this.#finish(known);
+		else this.#ensurePolling();
 	}
 
 	/** Resolves when the job finishes (any outcome). */

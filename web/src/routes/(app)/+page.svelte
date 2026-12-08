@@ -71,7 +71,7 @@
 					{ value: 'team', label: 'Team', count: all.length }
 				]}
 			/>
-			<SearchBox bind:value={q} label="Search machines" placeholder="Search by name, system or owner" />
+			<SearchBox bind:value={q} label="Search machines" placeholder="Name, system or owner" width="280px" />
 		</div>
 		{#if machines.isSuccess && !emptyMine}
 			<span class="sm muted" role="status">{view === 'mine' ? 'Your machines' : session.isAdmin ? 'Everyone’s machines' : 'Yours and the ones teammates shared'}, {shown.length} shown</span>

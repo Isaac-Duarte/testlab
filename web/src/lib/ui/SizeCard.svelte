@@ -25,9 +25,7 @@
 		{/if}
 	</span>
 	<span class="num" style="font-family:var(--font-display);font-size:26px;font-weight:600;letter-spacing:-0.02em;line-height:1;{cost.fits ? '' : 'opacity:0.7'}"
-		>{gb(r.memory_mib).replace(/ [GM]B$/, '')}<span style="font-size:14px;font-family:var(--font-sans);font-weight:500;color:var(--muted-foreground)">
-			{gb(r.memory_mib).endsWith('MB') ? 'MB' : 'GB'} RAM</span
-		></span
+		>{gb(r.memory_mib).replace(/ [GM]B$/, '')}<span style="font-size:14px;font-family:var(--font-sans);font-weight:500;color:var(--muted-foreground)">&nbsp;{gb(r.memory_mib).endsWith('MB') ? 'MB' : 'GB'} RAM</span></span
 	>
 	<span class="sm muted">{r.vcpus} vCPU, disk up to {r.disk_gib} GB. {blurb}</span>
 	<span class="stack" style="gap:6px;width:100%">

@@ -1,0 +1,25 @@
+# Testlab behind Caddy: Option B in deploy/README.md. The recommended setup is
+# `tailscale serve` (Option A), which install.sh does for you.
+#
+# labd identifies each person by asking tailscaled who owns the *client's tailnet IP*. Behind a
+# proxy it takes that IP from X-Forwarded-For, but only when the proxy's own address is in
+# labd's trusted_proxies (default: 127.0.0.1 and ::1). So this only works if:
+#   1. Caddy itself sees the tailnet client's IP: it listens on the host's tailnet address
+#      (Caddy on the host, or a container with network_mode: host), not behind Docker's
+#      port publishing or another proxy; and
+#   2. Caddy reaches labd from loopback (127.0.0.1:7610), so labd trusts its X-Forwarded-For.
+# A Caddy container on a Docker bridge network (like the media-stack one on this host) meets
+# neither: it can't reach the host's 127.0.0.1, and it sees the bridge gateway, not the client.
+#
+# Caddy's reverse_proxy replaces X-Forwarded-For with the TCP peer unless the peer is in
+# Caddy's own trusted_proxies, so a client can't spoof it. WebSockets (browser consoles)
+# are proxied automatically. `flush_interval -1` sends Server-Sent Events (live updates)
+# immediately instead of buffering them.
+
+testlab.example-tailnet.ts.net {
+	# Use the host's tailnet certificate. Caddy fetches it from tailscaled when the site name is
+	# a *.ts.net name, if Caddy can reach /var/run/tailscale/tailscaled.sock.
+	reverse_proxy 127.0.0.1:7610 {
+		flush_interval -1
+	}
+}

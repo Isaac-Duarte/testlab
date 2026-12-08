@@ -1,6 +1,7 @@
 //! `GET /api/events`: Server-Sent Events. Each message's data is an [`Event`] JSON object
 //! with a `type` field (`job`, `machine`, `machine_deleted`, `resync`) and a `data` body.
-//! Members only receive events for jobs/machines they can see.
+//! Everyone sees every machine (ADR-0002 #2); members only get job events for jobs they
+//! can see (see [`can_view_job`]).
 
 use std::convert::Infallible;
 
@@ -11,20 +12,14 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 use super::jobs::can_view_job;
-use super::machines::load_visible;
 use crate::auth::CurrentUser;
 use crate::events::Event;
 use crate::state::AppState;
 
-async fn visible(st: &AppState, user: &CurrentUser, e: &Event) -> bool {
-    if user.is_admin() {
-        return true;
-    }
+fn visible(user: &CurrentUser, e: &Event) -> bool {
     match e {
-        Event::Job(j) => can_view_job(st, user, j).await.unwrap_or(false),
-        Event::Machine(m) => m.owner_id == user.0.id || load_visible(st, user, m.id).await.is_ok(),
-        // Only an id; the client ignores ids it doesn't know.
-        Event::MachineDeleted { .. } | Event::Resync => true,
+        Event::Job(j) => can_view_job(user, j),
+        Event::Machine(_) | Event::MachineDeleted { .. } | Event::Resync => true,
     }
 }
 
@@ -39,10 +34,10 @@ pub async fn events(
     let shutdown = st.shutdown.clone().cancelled_owned();
     let stream = BroadcastStream::new(rx)
         .then(move |item| {
-            let (st, user) = (st.clone(), user.clone());
+            let user = user.clone();
             async move {
                 match item {
-                    Ok(e) if visible(&st, &user, &e).await => Some(e),
+                    Ok(e) if visible(&user, &e) => Some(e),
                     Ok(_) => None,
                     Err(BroadcastStreamRecvError::Lagged(_)) => Some(Event::Resync),
                 }

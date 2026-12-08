@@ -5,9 +5,11 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
+use std::collections::HashMap;
+
 use lab_core::{
-    ApiError, AuditEntry, Job, LabError, LabResult, Machine, MachineState, Quota, Resources, Role,
-    User,
+    ApiError, AuditEntry, Job, JobLogLine, LabError, LabResult, Machine, MachineState, Quota,
+    Resources, Role, User,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -120,6 +122,50 @@ pub async fn set_setting<T: Serialize>(db: &Db, key: &str, value: &T) -> LabResu
     .bind(key)
     .bind(json)
     .bind(fmt_ts(now()))
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+/// A setting with who/when: `(value, updated_at, updated_by)`.
+pub async fn get_setting_meta<T: DeserializeOwned>(
+    db: &Db,
+    key: &str,
+) -> LabResult<Option<(T, OffsetDateTime, Option<String>)>> {
+    let row: Option<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT value_json, updated_at, updated_by FROM settings WHERE key = ?1")
+            .bind(key)
+            .fetch_optional(db)
+            .await
+            .db()?;
+    row.map(|(v, at, by)| {
+        Ok((
+            serde_json::from_str(&v).map_err(internal)?,
+            parse_ts(&at)?,
+            by,
+        ))
+    })
+    .transpose()
+}
+
+/// Save a setting and record who changed it.
+pub async fn set_setting_by<T: Serialize>(
+    db: &Db,
+    key: &str,
+    value: &T,
+    by: &str,
+) -> LabResult<()> {
+    let json = serde_json::to_string(value).map_err(internal)?;
+    sqlx::query(
+        "INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
+             updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+    )
+    .bind(key)
+    .bind(json)
+    .bind(fmt_ts(now()))
+    .bind(by)
     .execute(db)
     .await
     .db()?;
@@ -316,6 +362,13 @@ struct MachineRow {
     imported: bool,
     created_at: String,
     expires_at: Option<String>,
+    state_changed_at: Option<String>,
+    disk_used_bytes: Option<i64>,
+}
+
+/// Bytes → GiB, rounded to 0.1.
+fn bytes_to_gib(b: i64) -> f64 {
+    (b as f64 / (1u64 << 30) as f64 * 10.0).round() / 10.0
 }
 
 impl TryFrom<MachineRow> for Machine {
@@ -343,8 +396,10 @@ impl TryFrom<MachineRow> for Machine {
             shared: r.shared,
             gpu: r.gpu,
             imported: r.imported,
+            state_changed_at: parse_ts(r.state_changed_at.as_deref().unwrap_or(&r.created_at))?,
             created_at: parse_ts(&r.created_at)?,
             expires_at: r.expires_at.as_deref().map(parse_ts).transpose()?,
+            disk_used_gib: r.disk_used_bytes.map(bytes_to_gib),
         })
     }
 }
@@ -358,8 +413,9 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
     let res = sqlx::query(
         "INSERT INTO machines (id, name, owner_id, os, os_variant, provider, backend_ref, state,
                                vcpus, memory_mib, disk_gib, gpu, agent_profile_id, agent_installed,
-                               ip_address, notes, shared, imported, created_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                               ip_address, notes, shared, imported, created_at, expires_at,
+                               state_changed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
     )
     .bind(m.id.to_string())
     .bind(&m.name)
@@ -381,6 +437,7 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
     .bind(m.imported)
     .bind(fmt_ts(m.created_at))
     .bind(m.expires_at.map(fmt_ts))
+    .bind(fmt_ts(m.state_changed_at))
     .execute(db)
     .await;
     match res {
@@ -430,20 +487,6 @@ pub async fn list_machines(db: &Db) -> LabResult<Vec<Machine>> {
     )
 }
 
-/// Machines `user` owns plus every shared machine.
-pub async fn list_visible_machines(db: &Db, user: Uuid) -> LabResult<Vec<Machine>> {
-    machines(
-        sqlx::query_as::<_, MachineRow>(
-            "SELECT m.*, u.login AS owner_login FROM machines m JOIN users u ON u.id = m.owner_id
-             WHERE m.owner_id = ?1 OR m.shared = 1 ORDER BY m.created_at",
-        )
-        .bind(user.to_string())
-        .fetch_all(db)
-        .await
-        .db()?,
-    )
-}
-
 pub async fn list_owned_machines(db: &Db, owner: Uuid) -> LabResult<Vec<Machine>> {
     machines(
         sqlx::query_as::<_, MachineRow>(
@@ -463,10 +506,39 @@ pub async fn set_machine_state(
     state: &MachineState,
     ip: Option<&str>,
 ) -> LabResult<()> {
-    sqlx::query("UPDATE machines SET state = ?2, ip_address = ?3 WHERE id = ?1")
+    sqlx::query(
+        "UPDATE machines SET ip_address = ?3,
+             state_changed_at = CASE WHEN state = ?2 THEN state_changed_at ELSE ?4 END,
+             state = ?2
+         WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .bind(enc(state))
+    .bind(ip)
+    .bind(fmt_ts(now()))
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+/// Store the best-effort disk usage; `true` if it changed.
+pub async fn set_machine_disk_used(db: &Db, id: Uuid, bytes: Option<u64>) -> LabResult<bool> {
+    let res = sqlx::query(
+        "UPDATE machines SET disk_used_bytes = ?2 WHERE id = ?1 AND disk_used_bytes IS NOT ?2",
+    )
+    .bind(id.to_string())
+    .bind(bytes.map(|b| b as i64))
+    .execute(db)
+    .await
+    .db()?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn set_machine_expiry(db: &Db, id: Uuid, at: Option<OffsetDateTime>) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET expires_at = ?2 WHERE id = ?1")
         .bind(id.to_string())
-        .bind(enc(state))
-        .bind(ip)
+        .bind(at.map(fmt_ts))
         .execute(db)
         .await
         .db()?;
@@ -513,7 +585,52 @@ pub async fn delete_machine(db: &Db, id: Uuid) -> LabResult<()> {
         .execute(db)
         .await
         .db()?;
+    sqlx::query("DELETE FROM snapshot_meta WHERE machine_id = ?1")
+        .bind(id.to_string())
+        .execute(db)
+        .await
+        .db()?;
     Ok(())
+}
+
+// ---------- snapshot metadata ----------
+
+/// Remember who took a snapshot (replaces an older record with the same name).
+pub async fn record_snapshot(db: &Db, machine_id: Uuid, name: &str, by: &str) -> LabResult<()> {
+    sqlx::query(
+        "INSERT INTO snapshot_meta (machine_id, name, created_by, created_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(machine_id, name) DO UPDATE SET created_by = excluded.created_by,
+             created_at = excluded.created_at",
+    )
+    .bind(machine_id.to_string())
+    .bind(name)
+    .bind(by)
+    .bind(fmt_ts(now()))
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+pub async fn forget_snapshot(db: &Db, machine_id: Uuid, name: &str) -> LabResult<()> {
+    sqlx::query("DELETE FROM snapshot_meta WHERE machine_id = ?1 AND name = ?2")
+        .bind(machine_id.to_string())
+        .bind(name)
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// Snapshot name → login of whoever took it through Testlab.
+pub async fn snapshot_creators(db: &Db, machine_id: Uuid) -> LabResult<HashMap<String, String>> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, created_by FROM snapshot_meta WHERE machine_id = ?1")
+            .bind(machine_id.to_string())
+            .fetch_all(db)
+            .await
+            .db()?;
+    Ok(rows.into_iter().collect())
 }
 
 // ---------- jobs ----------
@@ -531,11 +648,15 @@ struct JobRow {
     error_json: Option<String>,
     created_at: String,
     updated_at: String,
+    steps_json: String,
+    step_index: Option<i64>,
+    step_label: Option<String>,
 }
 
 impl TryFrom<JobRow> for Job {
     type Error = LabError;
     fn try_from(r: JobRow) -> LabResult<Job> {
+        let steps: Vec<String> = serde_json::from_str(&r.steps_json).unwrap_or_default();
         Ok(Job {
             id: uuid(&r.id)?,
             kind: dec(&r.kind)?,
@@ -545,6 +666,10 @@ impl TryFrom<JobRow> for Job {
             message: r.message,
             progress: r.progress.map(|p| p as f32),
             eta_seconds: r.eta_seconds.map(|e| e as u64),
+            step_count: (!steps.is_empty()).then_some(steps.len() as u32),
+            steps,
+            step_index: r.step_index.map(|i| i as u32),
+            step_label: r.step_label,
             error: r
                 .error_json
                 .as_deref()
@@ -560,8 +685,8 @@ impl TryFrom<JobRow> for Job {
 pub async fn insert_job(db: &Db, job: &Job) -> LabResult<()> {
     sqlx::query(
         "INSERT INTO jobs (id, kind, state, machine_id, user_id, message, progress, eta_seconds,
-                           error_json, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                           error_json, created_at, updated_at, steps_json, step_index, step_label)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
     )
     .bind(job.id.to_string())
     .bind(enc(&job.kind))
@@ -580,6 +705,9 @@ pub async fn insert_job(db: &Db, job: &Job) -> LabResult<()> {
     )
     .bind(fmt_ts(job.created_at))
     .bind(fmt_ts(job.updated_at))
+    .bind(serde_json::to_string(&job.steps).map_err(internal)?)
+    .bind(job.step_index.map(i64::from))
+    .bind(&job.step_label)
     .execute(db)
     .await
     .db()?;
@@ -590,7 +718,8 @@ pub async fn insert_job(db: &Db, job: &Job) -> LabResult<()> {
 pub async fn update_job(db: &Db, job: &Job) -> LabResult<()> {
     sqlx::query(
         "UPDATE jobs SET state = ?2, message = ?3, progress = ?4, eta_seconds = ?5,
-                         error_json = ?6, updated_at = ?7 WHERE id = ?1",
+                         error_json = ?6, updated_at = ?7, steps_json = ?8, step_index = ?9,
+                         step_label = ?10 WHERE id = ?1",
     )
     .bind(job.id.to_string())
     .bind(enc(&job.state))
@@ -605,10 +734,64 @@ pub async fn update_job(db: &Db, job: &Job) -> LabResult<()> {
             .map_err(internal)?,
     )
     .bind(fmt_ts(job.updated_at))
+    .bind(serde_json::to_string(&job.steps).map_err(internal)?)
+    .bind(job.step_index.map(i64::from))
+    .bind(&job.step_label)
     .execute(db)
     .await
     .db()?;
     Ok(())
+}
+
+/// Lines kept per job; older ones are dropped.
+pub const JOB_LOG_CAP: i64 = 500;
+
+pub async fn append_job_log(
+    db: &Db,
+    job_id: Uuid,
+    at: OffsetDateTime,
+    message: &str,
+) -> LabResult<()> {
+    let id = job_id.to_string();
+    sqlx::query("INSERT INTO job_log (job_id, at, message) VALUES (?1, ?2, ?3)")
+        .bind(&id)
+        .bind(fmt_ts(at))
+        .bind(message)
+        .execute(db)
+        .await
+        .db()?;
+    sqlx::query(
+        "DELETE FROM job_log WHERE job_id = ?1 AND id <= (
+             SELECT id FROM job_log WHERE job_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+    )
+    .bind(&id)
+    .bind(JOB_LOG_CAP)
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+/// The last `limit` lines of a job's log, oldest first.
+pub async fn job_log(db: &Db, job_id: Uuid, limit: u32) -> LabResult<Vec<JobLogLine>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT at, message FROM (
+             SELECT id, at, message FROM job_log WHERE job_id = ?1 ORDER BY id DESC LIMIT ?2
+         ) ORDER BY id",
+    )
+    .bind(job_id.to_string())
+    .bind(limit as i64)
+    .fetch_all(db)
+    .await
+    .db()?;
+    rows.into_iter()
+        .map(|(at, message)| {
+            Ok(JobLogLine {
+                at: parse_ts(&at)?,
+                message,
+            })
+        })
+        .collect()
 }
 
 pub async fn get_job(db: &Db, id: Uuid) -> LabResult<Option<Job>> {
@@ -637,8 +820,9 @@ pub async fn list_jobs(db: &Db, machine_id: Option<Uuid>, limit: u32) -> LabResu
     .collect()
 }
 
-/// Jobs a member may see (started by them, or on a machine they own or that is shared),
-/// newest first. The filter runs before the LIMIT so members always get `limit` rows.
+/// Jobs a member may see (started by them, or on any machine: everyone sees every machine,
+/// ADR-0002 #2), newest first. The filter runs before the LIMIT so members always get
+/// `limit` rows.
 pub async fn list_jobs_visible(
     db: &Db,
     user: Uuid,
@@ -648,8 +832,7 @@ pub async fn list_jobs_visible(
     sqlx::query_as::<_, JobRow>(
         "SELECT * FROM jobs
          WHERE (?1 IS NULL OR machine_id = ?1)
-           AND (user_id = ?2
-                OR machine_id IN (SELECT id FROM machines WHERE owner_id = ?2 OR shared = 1))
+           AND (user_id = ?2 OR machine_id IS NOT NULL)
          ORDER BY created_at DESC LIMIT ?3",
     )
     .bind(machine_id.map(|u| u.to_string()))

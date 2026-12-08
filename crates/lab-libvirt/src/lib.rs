@@ -218,9 +218,10 @@ fn not_running(name: &str) -> LabError {
     )
 }
 
-/// Capacity (guest-visible size) of one disk, via `virDomainGetBlockInfo`.
+/// `(capacity, allocation)` of one disk, via `virDomainGetBlockInfo`: the guest-visible
+/// size, and the host bytes its top image takes (for a linked clone: the overlay only).
 /// (`virt` 0.5's `Domain::block_info` ignores errors, so we call the C API directly.)
-fn block_capacity(dom: &Domain, target: &str) -> Option<u64> {
+fn block_info(dom: &Domain, target: &str) -> Option<(u64, u64)> {
     let c = std::ffi::CString::new(target).ok()?;
     let mut info = std::mem::MaybeUninit::<sys::virDomainBlockInfo>::zeroed();
     // SAFETY: `dom` keeps the domain pointer alive for this call; `info` is a plain C
@@ -230,7 +231,8 @@ fn block_capacity(dom: &Domain, target: &str) -> Option<u64> {
         return None;
     }
     // SAFETY: zero-initialised POD, filled in by libvirt on success.
-    Some(unsafe { info.assume_init() }.capacity)
+    let info = unsafe { info.assume_init() };
+    Some((info.capacity, info.allocation))
 }
 
 /// Map a libvirt state (+ reason) to the UI state.
@@ -708,12 +710,14 @@ impl Provider for LibvirtProvider {
                     }
                 };
                 let state = domain_state(&dom, &name).unwrap_or(MachineState::Unknown);
-                let disk_bytes: u64 = f
+                let blocks: Vec<(u64, u64)> = f
                     .disks
                     .iter()
                     .filter(|d| d.device == "disk")
-                    .filter_map(|d| block_capacity(&dom, &d.target))
-                    .sum();
+                    .filter_map(|d| block_info(&dom, &d.target))
+                    .collect();
+                let disk_bytes: u64 = blocks.iter().map(|b| b.0).sum();
+                let used: u64 = blocks.iter().map(|b| b.1).sum();
                 out.push(DiscoveredMachine {
                     state,
                     resources: Resources {
@@ -723,6 +727,7 @@ impl Provider for LibvirtProvider {
                     },
                     os_hint: Some(f.os_hint()),
                     managed: f.testlab.is_some() || name.starts_with(&inner.cfg.name_prefix),
+                    disk_used_bytes: (!blocks.is_empty()).then_some(used),
                     backend_ref: name,
                 });
             }
@@ -844,7 +849,18 @@ impl Provider for LibvirtProvider {
                     .xml_desc(0)
                     .map_err(|e| from_virt(e, &format!("read a snapshot of '{name}'")))?;
                 let f = inspect::parse_snapshot(&xml)?;
+                // External snapshots have their own files; internal ones live inside the
+                // qcow2 and libvirt can't say how big they are.
+                let size_bytes = (!f.files.is_empty()).then(|| {
+                    f.files
+                        .iter()
+                        .filter_map(|p| std::fs::metadata(p).ok())
+                        .map(|m| m.len())
+                        .sum()
+                });
                 out.push(Snapshot {
+                    created_by: None,
+                    size_bytes,
                     is_current: s.is_current(0).unwrap_or(false),
                     name: f.name,
                     description: f.description,

@@ -1,5 +1,11 @@
 //! Durable jobs: a row in `jobs` plus a tokio task, limited to `job_workers` at a time.
 //! Every state/progress change is persisted and broadcast as an [`Event::Job`].
+//!
+//! Steps and logs (generic, for any job kind): submit with a list of step labels
+//! ([`JobManager::submit_with_steps`]) and call [`JobCtx::step`] as the work moves on; the
+//! job then carries `step_index`/`step_count`/`step_label`/`steps`. Every new message, step
+//! and [`JobCtx::log`] line goes to the job's log (`GET /api/jobs/{id}/log`, capped at
+//! [`db::JOB_LOG_CAP`] lines per job).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -46,18 +52,62 @@ impl JobCtx {
         self.job.lock().unwrap().id
     }
 
-    /// Set the human-readable step and (optionally) 0.0..=1.0 progress.
+    /// Set the human-readable message and (optionally) 0.0..=1.0 progress. A new message
+    /// is also added to the job's log.
     pub async fn update(&self, message: impl Into<String>, progress: Option<f32>) -> LabResult<()> {
-        let snapshot = {
+        let message = message.into();
+        let (snapshot, changed) = {
             let mut j = self.job.lock().unwrap();
-            j.message = message.into();
+            let changed = j.message != message;
+            j.message = message;
             if progress.is_some() {
                 j.progress = progress.map(|p| p.clamp(0.0, 1.0));
             }
             j.updated_at = db::now();
+            (j.clone(), changed)
+        };
+        self.persist(snapshot, changed).await
+    }
+
+    /// Move to step `index` of the plan given at submit time: the message becomes the
+    /// step's label and progress `index / step_count` unless `progress` says otherwise.
+    /// (Use [`update`](Self::update) afterwards for finer-grained messages within a step.)
+    pub async fn step(&self, index: usize, progress: Option<f32>) -> LabResult<()> {
+        let snapshot = {
+            let mut j = self.job.lock().unwrap();
+            let count = j.steps.len().max(1);
+            let index = index.min(count - 1);
+            let label = j.steps.get(index).cloned().unwrap_or_default();
+            j.step_index = Some(index as u32);
+            j.step_label = Some(label.clone());
+            j.message = label;
+            j.progress = Some(
+                progress
+                    .unwrap_or(index as f32 / count as f32)
+                    .clamp(0.0, 1.0),
+            );
+            j.updated_at = db::now();
             j.clone()
         };
+        self.persist(snapshot, true).await
+    }
+
+    /// Add a line to the job's log without changing its message.
+    pub async fn log(&self, line: impl Into<String>) -> LabResult<()> {
+        db::append_job_log(&self.db, self.id(), db::now(), &line.into()).await
+    }
+
+    async fn persist(&self, snapshot: Job, log_message: bool) -> LabResult<()> {
         db::update_job(&self.db, &snapshot).await?;
+        if log_message && !snapshot.message.is_empty() {
+            db::append_job_log(
+                &self.db,
+                snapshot.id,
+                snapshot.updated_at,
+                &snapshot.message,
+            )
+            .await?;
+        }
         self.events.send(Event::Job(snapshot));
         Ok(())
     }
@@ -122,6 +172,25 @@ impl JobManager {
         F: FnOnce(JobCtx) -> Fut + Send + 'static,
         Fut: Future<Output = LabResult<()>> + Send + 'static,
     {
+        self.submit_with_steps(kind, machine_id, user_id, message, Vec::new(), work)
+            .await
+    }
+
+    /// [`submit`](Self::submit) for a job with a known list of steps (shown to the user
+    /// from the start); the work reports where it is with [`JobCtx::step`].
+    pub async fn submit_with_steps<F, Fut>(
+        &self,
+        kind: JobKind,
+        machine_id: Option<Uuid>,
+        user_id: Uuid,
+        message: impl Into<String>,
+        steps: Vec<String>,
+        work: F,
+    ) -> LabResult<Job>
+    where
+        F: FnOnce(JobCtx) -> Fut + Send + 'static,
+        Fut: Future<Output = LabResult<()>> + Send + 'static,
+    {
         let id = Uuid::new_v4();
         let token = CancellationToken::new();
         {
@@ -152,6 +221,10 @@ impl JobManager {
             message: message.into(),
             progress: None,
             eta_seconds: None,
+            step_index: None,
+            step_count: (!steps.is_empty()).then_some(steps.len() as u32),
+            step_label: None,
+            steps,
             error: None,
             created_at: now,
             updated_at: now,
@@ -159,6 +232,9 @@ impl JobManager {
         if let Err(e) = db::insert_job(&self.db, &job).await {
             self.active.lock().unwrap().remove(&id);
             return Err(e);
+        }
+        if let Err(e) = db::append_job_log(&self.db, id, now, &job.message).await {
+            tracing::warn!(error = %e, "couldn't write the job log");
         }
         self.events.send(Event::Job(job.clone()));
         let this = self.clone();
@@ -256,6 +332,20 @@ impl JobManager {
         }
         if let Err(e) = db::update_job(&self.db, &done).await {
             tracing::error!(error = %e, "couldn't persist finished job");
+        }
+        let last_line = match &done.state {
+            JobState::Succeeded => "Done".to_owned(),
+            JobState::Cancelled => "Cancelled".to_owned(),
+            _ => match &done.error {
+                Some(e) => match &e.hint {
+                    Some(h) => format!("Failed: {} ({h})", e.message),
+                    None => format!("Failed: {}", e.message),
+                },
+                None => "Failed".to_owned(),
+            },
+        };
+        if let Err(e) = db::append_job_log(&self.db, done.id, done.updated_at, &last_line).await {
+            tracing::warn!(error = %e, "couldn't write the job log");
         }
         self.active.lock().unwrap().remove(&done.id);
         self.events.send(Event::Job(done));

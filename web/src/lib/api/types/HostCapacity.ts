@@ -4,8 +4,13 @@ import type { GpuInfo } from "./GpuInfo.js";
 /**
  * Host capacity for the capacity meter and admission control.
  */
-export type HostCapacity = { memory_total_mib: number, memory_available_mib: number, 
+export type HostCapacity = { 
 /**
- * Memory held back for non-lab services (media stack, LLMs).
+ * The host's name, e.g. "labhost".
+ */
+hostname: string, memory_total_mib: number, memory_available_mib: number, 
+/**
+ * Memory held back for non-lab services (media stack, LLMs). Starts as labd's
+ * `memory_reserve_mib` config; admins change it with `PATCH /api/host`.
  */
 memory_reserved_mib: number, disk_total_gib: number, disk_free_gib: number, cpu_threads: number, gpu: GpuInfo | null, };

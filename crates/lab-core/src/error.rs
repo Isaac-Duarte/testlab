@@ -30,7 +30,11 @@ pub enum LabError {
         hint: Option<String>,
     },
     #[error("{action} is not supported for this machine type")]
-    Unsupported { action: String },
+    Unsupported {
+        action: String,
+        /// What to do instead; labd falls back to a generic hint.
+        hint: Option<String>,
+    },
     #[error("backend error: {message}")]
     Backend {
         message: String,
@@ -74,6 +78,14 @@ impl LabError {
     pub fn unsupported(action: impl Into<String>) -> Self {
         Self::Unsupported {
             action: action.into(),
+            hint: None,
+        }
+    }
+    /// Unsupported, with a specific "what to do instead".
+    pub fn unsupported_with_hint(action: impl Into<String>, hint: &str) -> Self {
+        Self::Unsupported {
+            action: action.into(),
+            hint: Some(hint.to_owned()),
         }
     }
 
@@ -83,7 +95,8 @@ impl LabError {
             Self::Invalid { hint, .. }
             | Self::Capacity { hint, .. }
             | Self::Conflict { hint, .. }
-            | Self::Backend { hint, .. } => hint.as_deref(),
+            | Self::Backend { hint, .. }
+            | Self::Unsupported { hint, .. } => hint.as_deref(),
             Self::Forbidden { hint, .. } => hint.as_deref().or(Some("Ask an admin for access.")),
             Self::Unauthenticated { hint } => Some(hint),
             _ => None,

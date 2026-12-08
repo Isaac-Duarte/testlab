@@ -38,6 +38,7 @@ impl IdentityResolver for HeaderIdentity {
 /// A roomy host: 128 GiB RAM with 96 GiB available, 16 GiB reserved.
 pub fn roomy_host() -> HostCapacity {
     HostCapacity {
+        hostname: "labhost".into(),
         memory_total_mib: 131_072,
         memory_available_mib: 98_304,
         memory_reserved_mib: 16_384,

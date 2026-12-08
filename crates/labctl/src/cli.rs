@@ -63,10 +63,10 @@ pub enum Command {
     },
     /// Who labd thinks you are, and your quota.
     Me,
-    /// List your machines (and shared ones).
+    /// List the team's machines (everyone sees every machine).
     Machines {
-        /// Admins: every machine on the host, not just yours.
-        #[arg(long)]
+        /// No effect any more: every machine is listed. Kept so scripts keep working.
+        #[arg(long, hide = true)]
         all: bool,
     },
     /// Show one machine and its snapshots.

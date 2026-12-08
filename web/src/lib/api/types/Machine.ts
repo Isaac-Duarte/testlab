@@ -18,7 +18,10 @@ os_variant: string, provider: ProviderKind,
  */
 backend_ref: string, state: MachineState, resources: Resources, agent_profile_id: string | null, agent_installed: boolean, ip_address: string | null, notes: string, 
 /**
- * Visible (read-only) to every teammate, not just the owner and admins.
+ * Shared with the whole team: every member can open and use it (start, stop,
+ * restart, console, take snapshots). Deleting it, going back to a snapshot and
+ * changing sharing stay with the owner and admins (ADR-0002 #2). Every member can
+ * *see* every machine either way.
  */
 shared: boolean, 
 /**
@@ -29,4 +32,17 @@ gpu: boolean,
  * Adopted from a pre-existing backend machine Testlab didn't create
  * (labd won't delete these).
  */
-imported: boolean, created_at: string, expires_at: string | null, };
+imported: boolean, created_at: string, 
+/**
+ * When it should be deleted automatically (ADR-0002 #3). Stored, not yet acted on.
+ */
+expires_at: string | null, 
+/**
+ * When `state` last changed (e.g. "running since").
+ */
+state_changed_at: string, 
+/**
+ * Host disk space its own disks actually take (GiB; a linked clone only counts
+ * what it changed). Best effort: None when the backend can't tell.
+ */
+disk_used_gib: number | null, };

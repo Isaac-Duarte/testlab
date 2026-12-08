@@ -318,6 +318,8 @@ win11  stopped  win11-24h2            2     8 GiB  80 GiB  -               9c0d2
             description: "".into(),
             created_at: OffsetDateTime::UNIX_EPOCH,
             is_current: true,
+            created_by: None,
+            size_bytes: None,
         }];
         let text = machine(&x, &snaps);
         assert!(text.starts_with("Name:       web-1\nID:         3f2a1b4c-0000-4000-8000-000000000001\nState:      running\n"), "{text}");
@@ -338,6 +340,10 @@ win11  stopped  win11-24h2            2     8 GiB  80 GiB  -               9c0d2
             message: "Copying disk".into(),
             progress: Some(0.456),
             eta_seconds: None,
+            step_index: None,
+            step_count: None,
+            step_label: None,
+            steps: vec![],
             error,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
@@ -390,6 +396,7 @@ Member since: 1970-01-01 00:00Z
 "
         );
         let c = HostCapacity {
+            hostname: "labhost".into(),
             memory_total_mib: 65536,
             memory_available_mib: 40960,
             memory_reserved_mib: 16384,

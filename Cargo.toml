@@ -43,7 +43,13 @@ toml = "1"
 rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
 tokio-tungstenite = "0.29"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+hex = "0.4"
 
 [profile.release]
 lto = "thin"
 strip = true
+
+[profile.dev.package.sha2]
+opt-level = 3

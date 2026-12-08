@@ -160,6 +160,12 @@ async fn import(
     provider: &Arc<dyn Provider>,
     d: &DiscoveredMachine,
 ) -> LabResult<bool> {
+    if d.backend_ref
+        .starts_with(crate::images::golden::GOLDEN_PREFIX)
+    {
+        // A golden-image build VM: owned by its build job, never a machine.
+        return Ok(false);
+    }
     if !d.managed && !st.config.import_existing_vms {
         // A VM that was on the host before Testlab: leave it out unless asked for.
         return Ok(false);

@@ -123,6 +123,65 @@ pub enum Command {
     },
     /// Host capacity: memory, disk, CPU, GPU.
     Capacity,
+    /// What can be created right now (and why not), with the size presets.
+    Catalog,
+    /// The image library: installer discs and golden images.
+    Images,
+    /// Manage the image library (admins): add, download, build, delete.
+    Image {
+        #[command(subcommand)]
+        command: ImageCommand,
+    },
+    /// Show the local account inside a machine (owner and admins; the reveal is audited).
+    Login {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ImageCommand {
+    /// Register a file that's already on the host, e.g. a Windows ISO you downloaded
+    /// (never moved, modified or deleted by Testlab).
+    Add {
+        /// Catalog id (see `labctl catalog`), e.g. win11-24h2 or virtio-win.
+        catalog_id: String,
+        /// Absolute path on the host.
+        path: String,
+        /// Wait for the checksum to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Download a catalog entry's file (checked against its published SHA-256).
+    Download {
+        /// Catalog id, e.g. ubuntu-24.04-server or virtio-win.
+        catalog_id: String,
+        /// Wait for the download to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Build the golden image machines are cloned from (Windows: about 45 minutes,
+    /// fully unattended; cloud images: the download).
+    Build {
+        /// Catalog id, e.g. win11-24h2.
+        catalog_id: String,
+        /// Wait for the build to finish (up to 3 hours).
+        #[arg(long)]
+        wait: bool,
+        /// If the build fails, keep the stopped build VM to look at.
+        #[arg(long)]
+        keep_vm_on_failure: bool,
+    },
+    /// Delete an image (refused while machines or golden images depend on it).
+    Delete {
+        /// Image id or id prefix (as shown by `labctl images`).
+        image: String,
+    },
+    /// Print a build job's log.
+    Log {
+        /// Job id or id prefix (as shown by `labctl jobs`).
+        job: String,
+    },
 }
 
 /// How long `--wait` waits for a job.
@@ -192,6 +251,23 @@ async fn finish_job(
     what: &str,
     out: &mut dyn Write,
 ) -> Result<(), ClientError> {
+    finish_job_within(client, job, raw, wait, json, what, out, WAIT_TIMEOUT).await
+}
+
+/// How long `labctl image build --wait` waits.
+pub const BUILD_WAIT_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_job_within(
+    client: &Client,
+    job: lab_core::Job,
+    raw: Value,
+    wait: bool,
+    json: bool,
+    what: &str,
+    out: &mut dyn Write,
+    timeout: Duration,
+) -> Result<(), ClientError> {
     if !wait {
         let text = format!(
             "{what}: queued as job {}. Follow it with `labctl jobs`, or pass --wait.\n",
@@ -200,7 +276,7 @@ async fn finish_job(
         emit(out, json, &raw, text);
         return Ok(());
     }
-    let job = client.wait_job(job.id, WAIT_TIMEOUT).await?;
+    let job = client.wait_job(job.id, timeout).await?;
     let raw = serde_json::to_value(&job).unwrap_or(Value::Null);
     match job.state {
         JobState::Succeeded => {
@@ -307,6 +383,97 @@ async fn run_api(
             let (c, raw) = client.capacity().await?;
             emit(out, json, &raw, render::capacity(&c));
         }
+        Command::Catalog => {
+            let (c, raw) = client.catalog().await?;
+            emit(out, json, &raw, render::catalog(&c));
+        }
+        Command::Images => {
+            let (is, raw) = client.images().await?;
+            emit(out, json, &raw, render::images(&is));
+        }
+        Command::Login { machine } => {
+            let m = client.resolve(&machine).await?;
+            let (l, raw) = client.login(m.id).await?;
+            emit(out, json, &raw, render::login(&m, &l));
+        }
+        Command::Image { command } => run_image(client, command, json, out).await?,
     }
     Ok(())
+}
+
+async fn run_image(
+    client: &Client,
+    command: ImageCommand,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), ClientError> {
+    match command {
+        ImageCommand::Add {
+            catalog_id,
+            path,
+            wait,
+        } => {
+            let (job, raw) = client.register_image(&catalog_id, &path).await?;
+            let what = format!("Add {path} as {catalog_id}");
+            finish_job(client, job, raw, wait, json, &what, out).await
+        }
+        ImageCommand::Download { catalog_id, wait } => {
+            let (job, raw) = client.download_image(&catalog_id).await?;
+            let what = format!("Download of {catalog_id}");
+            finish_job_within(client, job, raw, wait, json, &what, out, BUILD_WAIT_TIMEOUT).await
+        }
+        ImageCommand::Build {
+            catalog_id,
+            wait,
+            keep_vm_on_failure,
+        } => {
+            let (job, raw) = client.build_image(&catalog_id, keep_vm_on_failure).await?;
+            let what = format!("Build of the {catalog_id} golden image");
+            finish_job_within(client, job, raw, wait, json, &what, out, BUILD_WAIT_TIMEOUT).await
+        }
+        ImageCommand::Delete { image } => {
+            let (is, _) = client.images().await?;
+            let img = crate::client::resolve_image(&is, &image)?;
+            client
+                .request(
+                    reqwest::Method::DELETE,
+                    &format!("/api/images/{}", img.id),
+                    None,
+                )
+                .await?;
+            emit(
+                out,
+                json,
+                &serde_json::json!({ "deleted": img.id }),
+                format!("Deleted {} ({}).\n", img.name, img.path),
+            );
+            Ok(())
+        }
+        ImageCommand::Log { job } => {
+            let (js, _) = client.jobs(None).await?;
+            let q = job.to_lowercase();
+            let found: Vec<_> = js
+                .iter()
+                .filter(|j| j.id.to_string().starts_with(&q))
+                .collect();
+            let j = match found.as_slice() {
+                [one] => *one,
+                [] => {
+                    return Err(ClientError::local(
+                        format!("no recent job starts with \"{job}\""),
+                        Some("Run `labctl jobs` to see job ids."),
+                    ));
+                }
+                _ => {
+                    return Err(ClientError::local(
+                        format!("\"{job}\" matches more than one job"),
+                        Some("Type more of the id."),
+                    ));
+                }
+            };
+            let text = client.build_log(j.id).await?;
+            let _ = out.write_all(text.as_bytes());
+            Ok(())
+        }
+    }
 }

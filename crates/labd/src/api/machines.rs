@@ -23,7 +23,8 @@ use crate::capacity::{admit_memory, gib};
 use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
 use crate::events::Event;
-use crate::images::NO_IMAGE_HINT;
+use crate::images::store as image_store;
+use crate::images::{NewMachine, Prepared};
 use crate::jobs::JobCtx;
 use crate::state::AppState;
 
@@ -396,19 +397,8 @@ pub async fn create_machine(
     let owned = db::list_owned_machines(&st.db, user.0.id).await?;
     check_quota(&user.0, &owned, Some(&resources))?;
     check_running_quota(&user.0, &owned, None)?;
-    // 3. image (stub until the image library lands)
-    let media = st
-        .images
-        .resolve(&req.os, &req.os_variant)?
-        .ok_or_else(|| {
-            LabError::invalid(
-                format!(
-                    "No installer or base image is available for \"{}\"",
-                    req.os_variant
-                ),
-                Some(NO_IMAGE_HINT),
-            )
-        })?;
+    // 3. image: a golden image must exist for this variant (the seed is written in the job)
+    st.images.check(&st.db, &req.os, &req.os_variant).await?;
     // 4. RAM admission
     admit(&st, resources.memory_mib, None).await?;
 
@@ -440,10 +430,17 @@ pub async fn create_machine(
         os: req.os,
         os_variant: req.os_variant.clone(),
         resources,
-        base_image: media.base_image,
-        install_media: media.install_media,
+        base_image: None,
+        install_media: vec![],
         network: st.config.network.clone(),
         gpu: req.gpu,
+    };
+    let new = NewMachine {
+        id,
+        name: name.clone(),
+        backend_ref: machine.backend_ref.clone(),
+        os: req.os,
+        os_variant: req.os_variant.clone(),
     };
     let st2 = st.clone();
     let job = st
@@ -453,7 +450,7 @@ pub async fn create_machine(
             Some(id),
             user.0.id,
             format!("Waiting to create {name}"),
-            move |ctx| run_create(st2, ctx, id, provider, spec),
+            move |ctx| run_create(st2, ctx, new, provider, spec),
         )
         .await;
     let job = match job {
@@ -481,11 +478,22 @@ pub async fn create_machine(
 async fn run_create(
     st: AppState,
     ctx: JobCtx,
-    id: Uuid,
+    new: NewMachine,
     provider: Arc<dyn Provider>,
-    spec: CreateSpec,
+    mut spec: CreateSpec,
 ) -> LabResult<()> {
+    let id = new.id;
+    let mut prepared: Option<Prepared> = None;
     let result = async {
+        ctx.update("Preparing the machine's first-boot settings", Some(0.05))
+            .await?;
+        let p = st.images.prepare(&st.db, &new).await?;
+        spec.base_image = p.media.base_image.clone();
+        spec.install_media = p.media.install_media.clone();
+        if let Some(g) = &p.guest {
+            image_store::insert_guest(&st.db, g).await?;
+        }
+        prepared = Some(p);
         ctx.update("Creating the machine", Some(0.1)).await?;
         let backend_ref = provider.create(&spec).await?;
         if backend_ref != spec.backend_name {
@@ -504,6 +512,12 @@ async fn run_create(
     .await;
     if result.is_err() {
         let _ = set_state(&st, id, MachineState::Error, None).await;
+        // Nothing was defined on the backend: the seed disc isn't needed any more.
+        if let Some(p) = &prepared
+            && provider.state(&spec.backend_name).await.is_err()
+        {
+            st.images.release(p.guest.as_ref()).await;
+        }
     }
     result
 }
@@ -796,7 +810,9 @@ async fn run_delete(
             return Err(e);
         }
     }
+    let guest = image_store::get_guest(&st.db, m.id).await.ok().flatten();
     db::delete_machine(&st.db, m.id).await?;
+    st.images.release(guest.as_ref()).await;
     st.events.send(Event::MachineDeleted { id: m.id });
     ctx.update(format!("Deleted {}", m.name), Some(1.0)).await
 }

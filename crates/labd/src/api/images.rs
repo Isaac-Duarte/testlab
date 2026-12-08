@@ -1,0 +1,204 @@
+//! OS catalog, image library (admins manage it) and a machine's guest login.
+
+use axum::extract::State;
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
+use lab_core::{
+    BuildImageRequest, CatalogResponse, DownloadImageRequest, Image, Job, LabError, LabResult,
+    MachineLogin, RegisterImageRequest,
+};
+use uuid::Uuid;
+
+use crate::api::machines::load_actionable;
+use crate::auth::CurrentUser;
+use crate::db;
+use crate::error::{ApiJson, ApiPath, AppResult};
+use crate::images::{ImageLibrary, store};
+use crate::state::AppState;
+
+fn library(st: &AppState) -> LabResult<&ImageLibrary> {
+    st.images.library().ok_or_else(|| {
+        LabError::unsupported("managing images (this labd runs without an image library)")
+    })
+}
+
+async fn audit_image(
+    st: &AppState,
+    user: &CurrentUser,
+    action: &str,
+    target: Option<String>,
+    detail: serde_json::Value,
+) -> LabResult<()> {
+    db::audit(&st.db, Some(&user.0), action, "image", target, detail).await
+}
+
+/// What can be created right now (with the reason when not), and the size presets.
+#[utoipa::path(get, path = "/api/catalog", tag = "images",
+    responses((status = 200, body = CatalogResponse)))]
+pub async fn catalog(
+    State(st): State<AppState>,
+    _user: CurrentUser,
+) -> AppResult<ApiJson<CatalogResponse>> {
+    Ok(ApiJson(st.images.catalog(&st.db).await?))
+}
+
+/// Every installer disc and golden image in the library.
+#[utoipa::path(get, path = "/api/images", tag = "images",
+    responses((status = 200, body = Vec<Image>)))]
+pub async fn list_images(
+    State(st): State<AppState>,
+    _user: CurrentUser,
+) -> AppResult<ApiJson<Vec<Image>>> {
+    let list = match st.images.library() {
+        Some(lib) => lib.list(&st.db).await?,
+        None => vec![],
+    };
+    Ok(ApiJson(list))
+}
+
+/// Admins: download a catalog entry's file (checked against its SHA-256). 202 + job.
+#[utoipa::path(post, path = "/api/images/download", tag = "images",
+    request_body = DownloadImageRequest,
+    responses((status = 202, body = Job), (status = 403, body = lab_core::ApiError),
+        (status = 409, body = lab_core::ApiError, description = "Already downloaded or in progress")))]
+pub async fn download_image(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiJson(req): ApiJson<DownloadImageRequest>,
+) -> AppResult<(StatusCode, ApiJson<Job>)> {
+    user.require_admin()?;
+    let job = library(&st)?
+        .start_download(&st, user.0.id, &req.catalog_id)
+        .await?;
+    audit_image(
+        &st,
+        &user,
+        "image.download",
+        Some(req.catalog_id.clone()),
+        serde_json::json!({ "job": job.id }),
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, ApiJson(job)))
+}
+
+/// Admins: use a file that's already on the host (e.g. a Windows ISO). It is never moved,
+/// modified or deleted by Testlab. 202 + the checksum job.
+#[utoipa::path(post, path = "/api/images/register", tag = "images",
+    request_body = RegisterImageRequest,
+    responses((status = 202, body = Job), (status = 400, body = lab_core::ApiError), (status = 403, body = lab_core::ApiError)))]
+pub async fn register_image(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiJson(req): ApiJson<RegisterImageRequest>,
+) -> AppResult<(StatusCode, ApiJson<Job>)> {
+    user.require_admin()?;
+    let job = library(&st)?
+        .register(&st, user.0.id, &req.catalog_id, &req.path)
+        .await?;
+    audit_image(
+        &st,
+        &user,
+        "image.register",
+        Some(req.catalog_id.clone()),
+        serde_json::json!({ "path": req.path, "job": job.id }),
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, ApiJson(job)))
+}
+
+/// Admins: build the golden image machines are cloned from. Windows: a fully unattended
+/// install (about 45 minutes). Cloud images: the verified download. 202 + job.
+#[utoipa::path(post, path = "/api/images/build", tag = "images",
+    request_body = BuildImageRequest,
+    responses((status = 202, body = Job), (status = 400, body = lab_core::ApiError), (status = 403, body = lab_core::ApiError)))]
+pub async fn build_image(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiJson(req): ApiJson<BuildImageRequest>,
+) -> AppResult<(StatusCode, ApiJson<Job>)> {
+    user.require_admin()?;
+    let job = library(&st)?
+        .start_build(&st, user.0.id, &req.catalog_id, req.keep_vm_on_failure)
+        .await?;
+    audit_image(
+        &st,
+        &user,
+        "image.build",
+        Some(req.catalog_id.clone()),
+        serde_json::json!({ "job": job.id }),
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, ApiJson(job)))
+}
+
+/// Admins: delete an image. Refused while a machine is cloned from it or a golden image
+/// was built from it (ADR-0002 #9). Registered host files are only forgotten, never deleted.
+#[utoipa::path(delete, path = "/api/images/{id}", tag = "images",
+    params(("id" = Uuid, Path, description = "Image id")),
+    responses((status = 204), (status = 409, body = lab_core::ApiError, description = "In use")))]
+pub async fn delete_image(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+) -> AppResult<StatusCode> {
+    user.require_admin()?;
+    let img = library(&st)?.delete(&st, id).await?;
+    audit_image(
+        &st,
+        &user,
+        "image.delete",
+        Some(id.to_string()),
+        serde_json::json!({ "name": img.name, "path": img.path }),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Admins: the log of a golden-image build job (plain text).
+#[utoipa::path(get, path = "/api/images/logs/{job_id}", tag = "images",
+    params(("job_id" = Uuid, Path, description = "The build job's id")),
+    responses((status = 200, content_type = "text/plain", body = String), (status = 404, body = lab_core::ApiError)))]
+pub async fn build_log(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(job_id): ApiPath<Uuid>,
+) -> AppResult<impl IntoResponse> {
+    user.require_admin()?;
+    let path = library(&st)?.log_path(job_id);
+    let text = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|_| LabError::not_found("A build log for that job"))?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text))
+}
+
+/// The local account inside the machine (owner and admins only). Every reveal is audited.
+#[utoipa::path(get, path = "/api/machines/{id}/login", tag = "machines",
+    params(("id" = Uuid, Path, description = "Machine id")),
+    responses((status = 200, body = MachineLogin), (status = 403, body = lab_core::ApiError),
+        (status = 404, body = lab_core::ApiError, description = "No such machine, or it has no Testlab-made account")))]
+pub async fn machine_login(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+) -> AppResult<ApiJson<MachineLogin>> {
+    let m = load_actionable(&st, &user, id).await?;
+    let g = store::get_guest(&st.db, m.id).await?.ok_or_else(|| {
+        LabError::not_found(format!(
+            "A Testlab-made login for {} (it wasn't created from a golden image)",
+            m.name
+        ))
+    })?;
+    crate::api::machines::audit(
+        &st,
+        &user,
+        "machine.login.reveal",
+        &m,
+        serde_json::json!({ "username": g.username }),
+    )
+    .await?;
+    Ok(ApiJson(MachineLogin {
+        username: g.username,
+        password: g.password,
+        hostname: g.hostname,
+    }))
+}

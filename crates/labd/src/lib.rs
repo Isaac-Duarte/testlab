@@ -4,6 +4,7 @@
 pub mod api;
 pub mod auth;
 pub mod capacity;
+pub mod catalog;
 pub mod config;
 pub mod console;
 pub mod db;

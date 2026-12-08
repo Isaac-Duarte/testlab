@@ -1,0 +1,383 @@
+//! First-boot "seed" discs: the Windows answer files (build + per-clone) and the cloud-init
+//! NoCloud seed for Linux clones, written into a small ISO with `xorriso`.
+
+use std::path::{Path, PathBuf};
+
+use lab_core::{LabError, LabResult};
+use uuid::Uuid;
+
+use crate::catalog::WindowsSettings;
+
+pub const WIN_BUILD_UNATTEND: &str = include_str!("templates/win-build-autounattend.xml");
+pub const WIN_CLONE_UNATTEND: &str = include_str!("templates/win-clone-unattend.xml");
+pub const WIN_SETUP_PS1: &str = include_str!("templates/win-setup.ps1");
+
+/// Local account created in every clone.
+pub const GUEST_USER: &str = "labadmin";
+
+pub const XORRISO_HINT: &str = "Install xorriso on the host (Arch: `sudo pacman -S xorriso`, \
+    Debian/Ubuntu: `sudo apt install xorriso`), then try again. `labctl doctor` checks for it.";
+
+/// Escape for XML text.
+pub fn xml_esc(s: &str) -> String {
+    lab_libvirt::xml::esc(s)
+}
+
+fn fill(template: &str, vars: &[(&str, String)]) -> String {
+    let mut out = template.to_owned();
+    for (k, v) in vars {
+        out = out.replace(&format!("{{{{{k}}}}}"), v);
+    }
+    debug_assert!(!out.contains("{{"), "unfilled placeholder");
+    out
+}
+
+/// `PathAndCredentials` entries for the virtio storage + network drivers on whichever drive
+/// letter the virtio-win disc gets in Windows PE (D: to H:; missing paths are skipped).
+fn driver_paths() -> String {
+    let mut out = Vec::new();
+    let mut key = 1;
+    for drive in ['D', 'E', 'F', 'G', 'H'] {
+        for drv in ["viostor", "NetKVM"] {
+            out.push(format!(
+                "        <PathAndCredentials wcm:action=\"add\" wcm:keyValue=\"{key}\"><Path>{drive}:\\{drv}\\w11\\amd64</Path></PathAndCredentials>"
+            ));
+            key += 1;
+        }
+    }
+    out.join("\n")
+}
+
+/// `autounattend.xml` for the golden-image build.
+pub fn windows_build_unattend(w: &WindowsSettings, computer_name: &str) -> String {
+    fill(
+        WIN_BUILD_UNATTEND,
+        &[
+            ("LOCALE", xml_esc(&w.locale)),
+            ("DRIVER_PATHS", driver_paths()),
+            ("IMAGE_NAME", xml_esc(&w.image_name)),
+            ("PRODUCT_KEY", xml_esc(&w.product_key)),
+            ("COMPUTER_NAME", xml_esc(computer_name)),
+        ],
+    )
+}
+
+/// `Autounattend.xml` for a clone's first boot (specialize + oobeSystem).
+pub fn windows_clone_unattend(
+    locale: &str,
+    computer_name: &str,
+    user: &str,
+    password: &str,
+) -> String {
+    fill(
+        WIN_CLONE_UNATTEND,
+        &[
+            ("LOCALE", xml_esc(locale)),
+            ("COMPUTER_NAME", xml_esc(computer_name)),
+            ("USERNAME", xml_esc(user)),
+            ("PASSWORD", xml_esc(password)),
+        ],
+    )
+}
+
+/// cloud-init NoCloud `user-data` for a Linux clone.
+pub fn cloud_init_user_data(
+    hostname: &str,
+    user: &str,
+    password: &str,
+    ssh_keys: &[String],
+) -> String {
+    // Every interpolated value is JSON-quoted, which is valid YAML.
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    let keys = if ssh_keys.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = ssh_keys.iter().map(|k| q(k.trim())).collect();
+        format!("    ssh_authorized_keys: [{}]\n", list.join(", "))
+    };
+    format!(
+        "#cloud-config
+hostname: {h}
+manage_etc_hosts: true
+users:
+  - name: {u}
+    gecos: Testlab administrator
+    groups: [sudo, adm]
+    shell: /bin/bash
+    sudo: \"ALL=(ALL) NOPASSWD:ALL\"
+    lock_passwd: false
+    plain_text_passwd: {p}
+{keys}ssh_pwauth: true
+package_update: true
+packages: [qemu-guest-agent]
+runcmd:
+  - [systemctl, enable, --now, qemu-guest-agent]
+final_message: \"Testlab: cloud-init finished after $UPTIME seconds\"
+",
+        h = q(hostname),
+        u = q(user),
+        p = q(password),
+    )
+}
+
+pub fn cloud_init_meta_data(instance_id: Uuid, hostname: &str) -> String {
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    format!(
+        "instance-id: {}\nlocal-hostname: {}\n",
+        q(&instance_id.to_string()),
+        q(hostname)
+    )
+}
+
+/// Write `files` (relative path, contents) into a fresh ISO at `iso` with volume `label`.
+/// Builds in a temporary directory next to `iso`, then renames into place.
+pub async fn write_iso(iso: &Path, label: &str, files: &[(&str, String)]) -> LabResult<()> {
+    let parent = iso
+        .parent()
+        .ok_or_else(|| LabError::backend("seed path has no parent directory", None))?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|e| LabError::backend(format!("can't create {}: {e}", parent.display()), None))?;
+    let stage = parent.join(format!(
+        ".stage-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let result = async {
+        for (rel, body) in files {
+            let p = stage.join(rel);
+            if let Some(d) = p.parent() {
+                tokio::fs::create_dir_all(d).await.map_err(io_err)?;
+            }
+            tokio::fs::write(&p, body).await.map_err(io_err)?;
+        }
+        let tmp: PathBuf = iso.with_extension("iso.part");
+        let out = tokio::process::Command::new("xorriso")
+            .args([
+                "-as",
+                "mkisofs",
+                "-quiet",
+                "-J",
+                "-joliet-long",
+                "-r",
+                "-V",
+                label,
+                "-o",
+            ])
+            .arg(&tmp)
+            .arg(&stage)
+            .output()
+            .await
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    LabError::backend("xorriso is not installed on the host", Some(XORRISO_HINT))
+                } else {
+                    LabError::backend(format!("could not run xorriso: {e}"), Some(XORRISO_HINT))
+                }
+            })?;
+        if !out.status.success() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(LabError::backend(
+                format!(
+                    "xorriso failed to write the seed disc: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                Some("Check free disk space in Testlab's data folder."),
+            ));
+        }
+        tokio::fs::rename(&tmp, iso).await.map_err(io_err)
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&stage).await;
+    result
+}
+
+fn io_err(e: std::io::Error) -> LabError {
+    LabError::backend(format!("couldn't write the seed disc: {e}"), None)
+}
+
+/// Is `xorriso` on PATH?
+pub fn xorriso_available() -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join("xorriso").is_file()))
+}
+
+/// A password for a guest's local account: 16 characters from upper, lower and digits
+/// (always at least one of each, so Windows' complexity rules are met; no quoting issues).
+pub fn generate_password() -> String {
+    const UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
+    const LOWER: &[u8] = b"abcdefghijkmnopqrstuvwxyz";
+    const DIGIT: &[u8] = b"23456789";
+    let mut bytes = Vec::with_capacity(32);
+    while bytes.len() < 32 {
+        bytes.extend_from_slice(Uuid::new_v4().as_bytes());
+    }
+    let all: Vec<u8> = [UPPER, LOWER, DIGIT].concat();
+    let mut pw: Vec<u8> = bytes[..16]
+        .iter()
+        .map(|b| all[*b as usize % all.len()])
+        .collect();
+    pw[0] = UPPER[bytes[16] as usize % UPPER.len()];
+    pw[5] = LOWER[bytes[17] as usize % LOWER.len()];
+    pw[10] = DIGIT[bytes[18] as usize % DIGIT.len()];
+    String::from_utf8(pw).expect("ascii")
+}
+
+/// The guest's host name, unique per machine: the machine name (cleaned) plus 4 hex digits of
+/// its id. Windows: at most 15 characters (NetBIOS), upper case; Linux: lower case, max 63.
+pub fn guest_hostname(name: &str, id: Uuid, windows: bool) -> String {
+    let tag = &id.simple().to_string()[..4];
+    let max = if windows { 15 } else { 63 } - tag.len() - 1;
+    let mut clean: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    clean = clean.trim_matches('-').chars().take(max).collect();
+    let clean = clean.trim_matches('-');
+    let base = if clean.is_empty() { "tl" } else { clean };
+    let h = format!("{base}-{tag}");
+    if windows {
+        h.to_ascii_uppercase()
+    } else {
+        h.to_ascii_lowercase()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roxmltree::Document;
+
+    fn win() -> WindowsSettings {
+        WindowsSettings {
+            image_name: "Windows 11 Pro".into(),
+            product_key: "VK7JG-NPHTM-C97JM-9MPGT-3V66T".into(),
+            locale: "en-US".into(),
+        }
+    }
+
+    fn text<'a>(doc: &'a Document, tag: &str) -> Vec<&'a str> {
+        doc.descendants()
+            .filter(|n| n.has_tag_name(tag))
+            .filter_map(|n| n.text())
+            .collect()
+    }
+
+    #[test]
+    fn build_unattend_is_complete_xml() {
+        let x = windows_build_unattend(&win(), "TL-GOLDEN");
+        assert!(!x.contains("{{"));
+        let doc = Document::parse(&x).expect("well-formed");
+        let passes: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("settings"))
+            .filter_map(|n| n.attribute("pass"))
+            .collect();
+        assert_eq!(
+            passes,
+            ["windowsPE", "specialize", "oobeSystem", "auditUser"]
+        );
+        let paths = text(&doc, "Path");
+        assert!(paths.contains(&"E:\\viostor\\w11\\amd64"));
+        assert!(paths.contains(&"E:\\NetKVM\\w11\\amd64"));
+        assert_eq!(text(&doc, "Value"), ["Windows 11 Pro"]);
+        assert_eq!(text(&doc, "Mode"), ["Audit"]);
+        assert_eq!(text(&doc, "ComputerName"), ["TL-GOLDEN"]);
+        assert!(x.contains("PreventDeviceEncryption"));
+        assert!(x.contains("\\testlab\\setup.ps1"));
+    }
+
+    #[test]
+    fn clone_unattend_escapes_and_sets_account() {
+        let x = windows_clone_unattend("en-US", "WIN-<&>-1", "labadmin", "p<w>&\"'");
+        let doc = Document::parse(&x).expect("well-formed");
+        assert_eq!(text(&doc, "ComputerName"), ["WIN-<&>-1"]);
+        assert_eq!(text(&doc, "Name"), ["labadmin"]);
+        assert_eq!(text(&doc, "Value"), ["p<w>&\"'", "p<w>&\"'"]);
+        assert_eq!(text(&doc, "LogonCount"), ["1"]);
+        assert!(!x.contains("Audit"));
+    }
+
+    #[test]
+    fn cloud_init_quotes_everything() {
+        let u = cloud_init_user_data(
+            "box-1a2b",
+            "labadmin",
+            "pw: \"x\"",
+            &["ssh-ed25519 AAA a@b".into()],
+        );
+        assert!(u.starts_with("#cloud-config\n"));
+        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&u).unwrap();
+        assert_eq!(v["hostname"].as_str(), Some("box-1a2b"));
+        assert_eq!(
+            v["users"][0]["plain_text_passwd"].as_str(),
+            Some("pw: \"x\"")
+        );
+        assert_eq!(
+            v["users"][0]["ssh_authorized_keys"][0].as_str(),
+            Some("ssh-ed25519 AAA a@b")
+        );
+        assert_eq!(v["packages"][0].as_str(), Some("qemu-guest-agent"));
+        let none = cloud_init_user_data("h", "u", "p", &[]);
+        assert!(!none.contains("ssh_authorized_keys"));
+        let m: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&cloud_init_meta_data(Uuid::nil(), "h")).unwrap();
+        assert_eq!(m["local-hostname"].as_str(), Some("h"));
+    }
+
+    #[test]
+    fn passwords_meet_windows_complexity() {
+        for _ in 0..50 {
+            let p = generate_password();
+            assert_eq!(p.len(), 16);
+            assert!(p.chars().any(|c| c.is_ascii_uppercase()));
+            assert!(p.chars().any(|c| c.is_ascii_lowercase()));
+            assert!(p.chars().any(|c| c.is_ascii_digit()));
+            assert!(p.chars().all(|c| c.is_ascii_alphanumeric()));
+        }
+        assert_ne!(generate_password(), generate_password());
+    }
+
+    #[test]
+    fn hostnames() {
+        let id = Uuid::parse_str("3f2a0000-0000-0000-0000-000000000000").unwrap();
+        assert_eq!(guest_hostname("win11-test", id, true), "WIN11-TEST-3F2A");
+        assert_eq!(
+            guest_hostname("a-very-long-machine-name", id, true),
+            "A-VERY-LON-3F2A"
+        );
+        assert_eq!(
+            guest_hostname("a-very-long-machine-name", id, true).len(),
+            15
+        );
+        assert_eq!(guest_hostname("My_Box.1", id, false), "my-box-1-3f2a");
+        assert_eq!(guest_hostname("---", id, false), "tl-3f2a");
+    }
+
+    #[tokio::test]
+    async fn writes_an_iso_when_xorriso_exists() {
+        if !xorriso_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("seed.iso");
+        write_iso(
+            &iso,
+            "cidata",
+            &[
+                ("user-data", "#cloud-config\n".into()),
+                ("sub/x", "y".into()),
+            ],
+        )
+        .await
+        .unwrap();
+        let bytes = std::fs::read(&iso).unwrap();
+        // ISO 9660 primary volume descriptor at 32 KiB, label at offset 40.
+        assert_eq!(&bytes[0x8001..0x8006], b"CD001");
+        assert!(String::from_utf8_lossy(&bytes[0x8028..0x8048]).starts_with("cidata"));
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "no leftovers"
+        );
+    }
+}

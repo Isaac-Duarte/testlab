@@ -1,6 +1,8 @@
 //! Human-friendly text for API objects: aligned tables and key/value blocks.
 
-use lab_core::{HostCapacity, Job, Machine, Snapshot, User};
+use lab_core::{
+    CatalogResponse, HostCapacity, Image, ImageState, Job, Machine, MachineLogin, Snapshot, User,
+};
 use serde::Serialize;
 use time::OffsetDateTime;
 
@@ -265,6 +267,100 @@ pub fn capacity(c: &HostCapacity) -> String {
         },
     ));
     kv(&pairs)
+}
+
+pub fn catalog(c: &CatalogResponse) -> String {
+    let rows: Vec<Vec<String>> =
+        c.os.iter()
+            .map(|o| {
+                vec![
+                    o.id.clone(),
+                    o.name.clone(),
+                    if o.available { "yes" } else { "no" }.into(),
+                    format!("~{} min", o.minutes),
+                    o.reason.clone().unwrap_or_default(),
+                ]
+            })
+            .collect();
+    let mut out = table(&["ID", "NAME", "AVAILABLE", "READY IN", "WHY NOT"], &rows);
+    out.push_str("\nSizes:\n");
+    let rows: Vec<Vec<String>> = c
+        .presets
+        .iter()
+        .map(|p| {
+            vec![
+                label(&p.id),
+                label(&p.os),
+                p.vcpus.to_string(),
+                mib(p.memory_mib),
+                format!("{} GiB", p.disk_gib),
+            ]
+        })
+        .collect();
+    out.push_str(&table(&["SIZE", "OS", "VCPUS", "MEMORY", "DISK"], &rows));
+    out
+}
+
+pub fn bytes(n: Option<u64>) -> String {
+    match n {
+        Some(b) if b >= 1_000_000_000 => format!("{:.1} GB", b as f64 / 1e9),
+        Some(b) => format!("{:.0} MB", b as f64 / 1e6),
+        None => "-".into(),
+    }
+}
+
+pub fn images(is: &[Image]) -> String {
+    if is.is_empty() {
+        return "No images yet. See `labctl catalog`, then `labctl image add|download|build`.\n"
+            .into();
+    }
+    let rows: Vec<Vec<String>> = is
+        .iter()
+        .map(|i| {
+            let note = match (&i.error, i.state) {
+                (Some(e), _) => e.clone(),
+                (None, ImageState::Pending) => match i.job_id {
+                    Some(j) => format!("in progress (job {})", short_id(&j)),
+                    None => "in progress".into(),
+                },
+                _ => i.path.clone(),
+            };
+            vec![
+                short_id(&i.id),
+                i.catalog_id.clone(),
+                label(&i.kind),
+                label(&i.state),
+                bytes(i.size_bytes),
+                i.used_by.to_string(),
+                note,
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "ID",
+            "CATALOG",
+            "KIND",
+            "STATE",
+            "SIZE",
+            "USED BY",
+            "PATH / NOTE",
+        ],
+        &rows,
+    )
+}
+
+pub fn login(m: &Machine, l: &MachineLogin) -> String {
+    let mut out = kv(&[
+        ("Machine", m.name.clone()),
+        ("Host name", l.hostname.clone()),
+        ("User", l.username.clone()),
+        ("Password", l.password.clone()),
+    ]);
+    if let Some(ip) = &m.ip_address {
+        out.push_str(&format!("Address:   {ip}\n"));
+    }
+    out
 }
 
 #[cfg(test)]

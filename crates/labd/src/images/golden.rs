@@ -1,0 +1,595 @@
+//! Golden-image builds. Windows: unattended install from the registered ISO into a
+//! `tl-golden-*` VM (q35, UEFI + Secure Boot, TPM 2.0, Hyper-V, virtio, VNC: the normal
+//! Windows template), audit mode runs our setup script (virtio drivers, guest agent, RDP,
+//! OpenSSH, no sleep), then sysprep /generalize /oobe /shutdown. The VM's disk is copied
+//! into `<data_dir>/images/golden/` and made read-only; the VM is deleted.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use lab_core::{
+    CreateSpec, ImageState, LabError, LabResult, MachineState, OsFamily, Provider, ProviderKind,
+    Resources,
+};
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
+
+use super::seed;
+use super::store::{self, ImageRecord};
+use crate::catalog::OsEntry;
+use crate::jobs::JobCtx;
+use crate::state::AppState;
+
+/// Prefix of build VMs (never adopted as machines by the reconciler).
+pub const GOLDEN_PREFIX: &str = "tl-golden-";
+
+pub const BUILD_RESOURCES: Resources = Resources {
+    vcpus: 4,
+    memory_mib: 8192,
+    disk_gib: 64,
+};
+
+const CMD: &str = r"C:\Windows\System32\cmd.exe";
+const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+const SETUP_DONE: &str = r"C:\Windows\Temp\testlab-setup.done";
+const SETUP_LOG: &str = r"C:\Windows\Temp\testlab-setup.log";
+const KEY_ENTER: u32 = 28;
+
+/// Timeouts of the slow steps.
+#[derive(Debug, Clone)]
+pub struct BuildTimeouts {
+    pub install: Duration,
+    pub setup: Duration,
+    pub sysprep: Duration,
+    pub poll: Duration,
+}
+
+impl Default for BuildTimeouts {
+    fn default() -> Self {
+        BuildTimeouts {
+            install: Duration::from_secs(90 * 60),
+            setup: Duration::from_secs(45 * 60),
+            sysprep: Duration::from_secs(30 * 60),
+            poll: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Presses keys on a VM's keyboard (to answer "Press any key to boot from CD").
+#[async_trait::async_trait]
+pub trait KeySender: Send + Sync {
+    async fn send_keys(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()>;
+}
+
+#[async_trait::async_trait]
+impl KeySender for lab_libvirt::LibvirtProvider {
+    async fn send_keys(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
+        self.send_key(backend_ref, keycodes).await
+    }
+}
+
+/// Appends timestamped lines to the build log (`<data_dir>/images/logs/<job>.log`).
+pub struct BuildLog {
+    path: PathBuf,
+}
+
+impl BuildLog {
+    pub fn new(path: PathBuf) -> Self {
+        BuildLog { path }
+    }
+
+    pub async fn line(&self, msg: impl AsRef<str>) {
+        let ts = crate::db::fmt_ts(crate::db::now());
+        let mut text = String::new();
+        for l in msg.as_ref().lines() {
+            text.push_str(&format!("{ts} {l}\n"));
+        }
+        if let Some(d) = self.path.parent() {
+            let _ = tokio::fs::create_dir_all(d).await;
+        }
+        if let Ok(mut f) = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .await
+        {
+            let _ = f.write_all(text.as_bytes()).await;
+        }
+    }
+}
+
+/// "Step 3 of 8: ..." messages, with overall progress from the step plus a within-step part.
+struct Steps<'a> {
+    ctx: &'a JobCtx,
+    log: &'a BuildLog,
+    count: u32,
+    index: u32,
+    title: String,
+}
+
+impl<'a> Steps<'a> {
+    async fn begin(&mut self, title: &str) -> LabResult<()> {
+        self.index += 1;
+        self.title = title.to_owned();
+        self.log
+            .line(format!("== Step {} of {}: {title}", self.index, self.count))
+            .await;
+        self.within(0.0, None).await
+    }
+
+    /// Progress inside the current step (0..1), with an optional detail.
+    async fn within(&self, frac: f32, detail: Option<&str>) -> LabResult<()> {
+        let overall = ((self.index - 1) as f32 + frac.clamp(0.0, 0.99)) / self.count as f32;
+        let mut msg = format!("Step {} of {}: {}", self.index, self.count, self.title);
+        if let Some(d) = detail {
+            msg.push_str(&format!(" ({d})"));
+        }
+        self.ctx.update(msg, Some(overall)).await
+    }
+}
+
+fn mins(d: Duration) -> u64 {
+    d.as_secs() / 60
+}
+
+fn encoded(script: &str) -> String {
+    let utf16: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16)
+}
+
+async fn ps(
+    provider: &Arc<dyn Provider>,
+    vm: &str,
+    script: &str,
+    timeout: Duration,
+) -> LabResult<lab_core::ExecOutput> {
+    provider
+        .exec(
+            vm,
+            POWERSHELL,
+            &[
+                "-NoProfile".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-EncodedCommand".into(),
+                encoded(script),
+            ],
+            Some(timeout),
+        )
+        .await
+}
+
+async fn guest_file(provider: &Arc<dyn Provider>, vm: &str, path: &str) -> Option<String> {
+    let out = provider
+        .exec(
+            vm,
+            CMD,
+            &["/c".into(), "type".into(), path.into()],
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .ok()?;
+    (out.exit_code == 0).then_some(out.stdout)
+}
+
+const PRE_SYSPREP: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Stop-Process -Name sysprep -Force
+Start-Sleep -Seconds 2
+# The install's own answer file is cached here; clones must read their seed disc instead.
+Remove-Item -Force -Path 'C:\Windows\Panther\unattend.xml', 'C:\Windows\Panther\autounattend.xml', 'C:\Windows\Panther\Unattend\*', 'C:\Windows\System32\Sysprep\unattend.xml'
+Remove-Item -Force -Path 'C:\Windows\System32\Sysprep\Panther\setupact.log', 'C:\Windows\System32\Sysprep\Panther\setuperr.log'
+Remove-Item -Force -Path 'C:\Windows\Temp\testlab-setup.done'
+Start-Process -FilePath 'C:\Windows\System32\Sysprep\sysprep.exe' -ArgumentList '/generalize', '/oobe', '/shutdown', '/quiet', '/mode:vm'
+'sysprep started'
+"#;
+
+pub struct WindowsBuild {
+    pub entry: OsEntry,
+    pub iso: ImageRecord,
+    pub virtio: ImageRecord,
+    /// The pending golden image row to fill in.
+    pub golden_id: Uuid,
+    pub keep_vm_on_failure: bool,
+    pub keys: Option<Arc<dyn KeySender>>,
+    pub timeouts: BuildTimeouts,
+}
+
+pub fn build_vm_name(catalog_id: &str) -> String {
+    let clean: String = catalog_id
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(24)
+        .collect();
+    format!(
+        "{GOLDEN_PREFIX}{}-{}",
+        clean.trim_matches('-'),
+        &Uuid::new_v4().simple().to_string()[..4]
+    )
+}
+
+/// The whole Windows build (runs inside a `BuildGolden` job).
+pub async fn run_windows_build(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()> {
+    let images = st.config.data_dir.join("images");
+    let log = BuildLog::new(images.join("logs").join(format!("{}.log", ctx.id())));
+    let vm = build_vm_name(&b.entry.id);
+    let work = images.join("build").join(&vm);
+    let provider = st
+        .providers
+        .get(&ProviderKind::Libvirt)
+        .cloned()
+        .ok_or_else(|| {
+            LabError::backend(
+                "the libvirt backend isn't available, so images can't be built",
+                Some("Run `labctl doctor` on the host and fix what it reports, then restart labd."),
+            )
+        })?;
+    log.line(format!(
+        "Building the golden image for {} ({}) in VM {vm}",
+        b.entry.name, b.entry.id
+    ))
+    .await;
+    let mut steps = Steps {
+        ctx: &ctx,
+        log: &log,
+        count: 8,
+        index: 0,
+        title: String::new(),
+    };
+    let mut created = false;
+    let result = build_steps(
+        &st,
+        &provider,
+        &b,
+        &vm,
+        &work,
+        &log,
+        &mut steps,
+        &mut created,
+    )
+    .await;
+    let _ = tokio::fs::remove_dir_all(&work).await;
+    match &result {
+        Ok(()) => log.line("Build finished").await,
+        Err(e) => {
+            log.line(format!("BUILD FAILED: {e}")).await;
+            if let Some(h) = e.hint() {
+                log.line(format!("Hint: {h}")).await;
+            }
+            store::set_image_result(
+                &st.db,
+                b.golden_id,
+                ImageState::Failed,
+                None,
+                None,
+                Some(&e.to_string()),
+            )
+            .await
+            .ok();
+            if created {
+                if b.keep_vm_on_failure {
+                    let _ = provider.stop(&vm, true).await;
+                    log.line(format!("Kept the stopped build VM {vm} for inspection (delete it with `virsh undefine` when done)")).await;
+                } else {
+                    let _ = provider.delete(&vm).await;
+                    log.line(format!("Deleted the build VM {vm}")).await;
+                }
+            }
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_steps(
+    st: &AppState,
+    provider: &Arc<dyn Provider>,
+    b: &WindowsBuild,
+    vm: &str,
+    work: &Path,
+    log: &BuildLog,
+    steps: &mut Steps<'_>,
+    created: &mut bool,
+) -> LabResult<()> {
+    let win = b.entry.windows.as_ref().ok_or_else(|| {
+        LabError::invalid(format!("{} has no Windows settings", b.entry.id), None)
+    })?;
+
+    // 1. Answer file + setup script on a seed disc.
+    steps.begin("Writing the answer file").await?;
+    let seed_iso = work.join("seed.iso");
+    seed::write_iso(
+        &seed_iso,
+        "TLSEED",
+        &[
+            (
+                "autounattend.xml",
+                seed::windows_build_unattend(win, "TL-GOLDEN"),
+            ),
+            ("testlab/setup.ps1", seed::WIN_SETUP_PS1.to_owned()),
+        ],
+    )
+    .await?;
+
+    // 2. Build VM.
+    steps.begin("Creating the build machine").await?;
+    let spec = CreateSpec {
+        backend_name: vm.to_owned(),
+        os: OsFamily::Windows,
+        os_variant: b.entry.id.clone(),
+        resources: BUILD_RESOURCES,
+        base_image: None,
+        install_media: vec![
+            b.iso.image.path.clone(),
+            b.virtio.image.path.clone(),
+            seed_iso.to_string_lossy().into_owned(),
+        ],
+        network: st.config.network.clone(),
+        gpu: false,
+    };
+    provider.create(&spec).await?;
+    *created = true;
+    log.line(format!("Created {vm}: 4 vCPUs, 8 GB memory, 64 GB disk"))
+        .await;
+
+    // 3. Boot it and answer "Press any key to boot from CD or DVD".
+    steps.begin("Starting the installer").await?;
+    provider.start(vm).await?;
+    match &b.keys {
+        Some(k) => {
+            for _ in 0..20 {
+                let _ = k.send_keys(vm, &[KEY_ENTER]).await;
+                tokio::time::sleep(Duration::from_millis(750)).await;
+            }
+        }
+        None => log.line("No keyboard access: if the VM waits at 'Press any key', press Enter in its console").await,
+    }
+
+    // 4. Windows Setup until the guest agent (installed by our setup script) answers.
+    steps.begin("Installing Windows").await?;
+    let expect = Duration::from_secs(20 * 60);
+    let started = Instant::now();
+    loop {
+        if started.elapsed() > b.timeouts.install {
+            return Err(LabError::backend(
+                format!(
+                    "Windows Setup didn't finish within {} minutes",
+                    mins(b.timeouts.install)
+                ),
+                Some(
+                    "Open the build VM's console (keep it with keep_vm_on_failure) to see where it stopped; check that the ISO is a Windows 11 x64 ISO with the edition named in catalog.yaml.",
+                ),
+            ));
+        }
+        let state = provider.state(vm).await?;
+        if state == MachineState::Stopped {
+            return Err(LabError::backend(
+                "the build VM switched itself off during Windows Setup",
+                Some(
+                    "Usually the answer file was rejected. Build again with keep_vm_on_failure and look at the VM's console, or check the ISO.",
+                ),
+            ));
+        }
+        let ver = ["/c".to_owned(), "ver".to_owned()];
+        if state == MachineState::Running
+            && provider
+                .exec(vm, CMD, &ver, Some(Duration::from_secs(20)))
+                .await
+                .is_ok()
+        {
+            break;
+        }
+        let frac = started.elapsed().as_secs_f32() / expect.as_secs_f32();
+        steps
+            .within(
+                frac.min(0.95),
+                Some(&format!(
+                    "{} min so far, usually about 15",
+                    mins(started.elapsed())
+                )),
+            )
+            .await?;
+        tokio::time::sleep(b.timeouts.poll).await;
+    }
+    log.line(format!(
+        "Guest agent answered after {} min",
+        mins(started.elapsed())
+    ))
+    .await;
+
+    // 5. Our setup script (drivers, agent, RDP, OpenSSH, power) writes a done-marker.
+    steps
+        .begin("Installing drivers, guest agent, Remote Desktop and OpenSSH")
+        .await?;
+    let started = Instant::now();
+    loop {
+        if guest_file(provider, vm, SETUP_DONE).await.is_some() {
+            break;
+        }
+        if started.elapsed() > b.timeouts.setup {
+            if let Some(l) = guest_file(provider, vm, SETUP_LOG).await {
+                log.line(format!("--- testlab-setup.log ---\n{l}")).await;
+            }
+            return Err(LabError::backend(
+                format!(
+                    "the setup script didn't finish within {} minutes",
+                    mins(b.timeouts.setup)
+                ),
+                Some("See the build log for the script's own log."),
+            ));
+        }
+        steps
+            .within((started.elapsed().as_secs_f32() / 600.0).min(0.95), None)
+            .await?;
+        tokio::time::sleep(b.timeouts.poll).await;
+    }
+    if let Some(l) = guest_file(provider, vm, SETUP_LOG).await {
+        log.line(format!("--- testlab-setup.log ---\n{}", l.trim_end()))
+            .await;
+        if l.contains("FAILED") {
+            log.line("Some setup steps failed (see above); continuing")
+                .await;
+        }
+    }
+
+    // 6. sysprep: generalize, OOBE on next boot, shut down.
+    steps.begin("Generalizing Windows with sysprep").await?;
+    let out = ps(provider, vm, PRE_SYSPREP, Duration::from_secs(120)).await?;
+    log.line(format!(
+        "sysprep launch: exit {} {}",
+        out.exit_code,
+        out.stdout.trim()
+    ))
+    .await;
+    let started = Instant::now();
+    loop {
+        if provider.state(vm).await? == MachineState::Stopped {
+            break;
+        }
+        if started.elapsed() > b.timeouts.sysprep {
+            for f in [
+                r"C:\Windows\System32\Sysprep\Panther\setuperr.log",
+                r"C:\Windows\System32\Sysprep\Panther\setupact.log",
+            ] {
+                if let Some(l) = guest_file(provider, vm, f).await {
+                    let tail: Vec<&str> = l.lines().rev().take(60).collect();
+                    let tail: Vec<&str> = tail.into_iter().rev().collect();
+                    log.line(format!("--- {f} (last lines) ---\n{}", tail.join("\n")))
+                        .await;
+                }
+            }
+            return Err(LabError::backend(
+                format!(
+                    "sysprep didn't shut Windows down within {} minutes",
+                    mins(b.timeouts.sysprep)
+                ),
+                Some(
+                    "See the sysprep logs in the build log. A common cause is a Store app installed for one user only; build again.",
+                ),
+            ));
+        }
+        steps
+            .within((started.elapsed().as_secs_f32() / 300.0).min(0.95), None)
+            .await?;
+        tokio::time::sleep(b.timeouts.poll).await;
+    }
+    log.line(format!(
+        "sysprep finished after {} min",
+        mins(started.elapsed())
+    ))
+    .await;
+
+    // 7. Copy the disk into the golden folder, read-only.
+    steps.begin("Saving the golden image").await?;
+    let src = st
+        .config
+        .data_dir
+        .join("machines")
+        .join(vm)
+        .join(lab_libvirt::plan::DISK_FILE);
+    let golden_dir = st.config.data_dir.join("images").join("golden");
+    let stamp = crate::db::fmt_ts(crate::db::now())[..16]
+        .replace([':', '-'], "")
+        .replace('T', "-");
+    let dest = golden_dir.join(format!("{}-{stamp}.qcow2", b.entry.id));
+    let (size, sha) = save_golden(&src, &dest).await?;
+    store::set_image_path(&st.db, b.golden_id, &dest.to_string_lossy()).await?;
+    log.line(format!(
+        "Saved {} ({} bytes, sha256 {sha})",
+        dest.display(),
+        size
+    ))
+    .await;
+
+    // 8. Remove the build VM.
+    steps.begin("Removing the build machine").await?;
+    provider.delete(vm).await?;
+    *created = false;
+    store::set_image_result(
+        &st.db,
+        b.golden_id,
+        ImageState::Ready,
+        Some(size),
+        Some(&sha),
+        None,
+    )
+    .await?;
+    steps
+        .ctx
+        .update(format!("{} golden image is ready", b.entry.name), Some(1.0))
+        .await
+}
+
+/// `qemu-img convert` `src` → `dest` (qcow2, via `.part`), then make it read-only.
+pub async fn save_golden(src: &Path, dest: &Path) -> LabResult<(u64, String)> {
+    if let Some(d) = dest.parent() {
+        tokio::fs::create_dir_all(d)
+            .await
+            .map_err(|e| LabError::backend(format!("can't create {}: {e}", d.display()), None))?;
+    }
+    let part = dest.with_extension("qcow2.part");
+    let out = tokio::process::Command::new("qemu-img")
+        .args(["convert", "-O", "qcow2"])
+        .arg(src)
+        .arg(&part)
+        .output()
+        .await
+        .map_err(|e| {
+            LabError::backend(
+                format!("could not run qemu-img: {e}"),
+                Some("Install qemu-img on the host (Arch: `sudo pacman -S qemu-img`)."),
+            )
+        })?;
+    if !out.status.success() {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(LabError::backend(
+            format!(
+                "copying the disk into the golden image failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            Some("Check free disk space in Testlab's data folder, then build again."),
+        ));
+    }
+    tokio::fs::rename(&part, dest).await.map_err(|e| {
+        LabError::backend(format!("can't move the golden image into place: {e}"), None)
+    })?;
+    make_read_only(dest).await?;
+    super::download::hash_file(None, dest, "the golden image").await
+}
+
+pub async fn make_read_only(path: &Path) -> LabResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444))
+        .await
+        .map_err(|e| {
+            LabError::backend(
+                format!("can't make {} read-only: {e}", path.display()),
+                None,
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_vm_names() {
+        let n = build_vm_name("win11-24h2");
+        assert!(n.starts_with("tl-golden-win11-24h2-"), "{n}");
+        assert_eq!(n.len(), "tl-golden-win11-24h2-".len() + 4);
+        assert!(build_vm_name("Weird id!").starts_with("tl-golden-weird-id-"));
+    }
+
+    #[test]
+    fn encoded_command_is_utf16le_base64() {
+        // "a" → 61 00 → "YQA="
+        assert_eq!(encoded("a"), "YQA=");
+    }
+}

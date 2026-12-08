@@ -301,6 +301,9 @@ impl JobManager {
         };
         let done = {
             let mut j = shared.lock().unwrap();
+            // Free the machine before anyone can see the job as finished: a client that
+            // waits for "succeeded" and immediately acts must not get "busy".
+            self.active.lock().unwrap().remove(&j.id);
             j.updated_at = db::now();
             j.eta_seconds = None;
             match &outcome {
@@ -347,7 +350,6 @@ impl JobManager {
         if let Err(e) = db::append_job_log(&self.db, done.id, done.updated_at, &last_line).await {
             tracing::warn!(error = %e, "couldn't write the job log");
         }
-        self.active.lock().unwrap().remove(&done.id);
         self.events.send(Event::Job(done));
         self.reconcile.notify_one();
     }

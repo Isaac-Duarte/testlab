@@ -32,6 +32,11 @@ hyper-util.workspace = true
 mime_guess.workspace = true
 rustix.workspace = true
 rust-embed.workspace = true
+reqwest.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64 = "0.22"
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
@@ -49,6 +54,7 @@ utoipa.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+roxmltree = "0.20"
 tempfile.workspace = true
 tower.workspace = true
 tokio-tungstenite.workspace = true

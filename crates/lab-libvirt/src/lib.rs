@@ -390,6 +390,30 @@ impl LibvirtProvider {
         &self.inner.firmware
     }
 
+    /// Press keys on a running machine's virtual keyboard (Linux evdev key codes, e.g.
+    /// 28 = Enter, 57 = Space). Used to get past "Press any key to boot from CD" prompts.
+    /// Only for Testlab's own domains (name prefix).
+    pub async fn send_key(&self, name: &str, keycodes: &[u32]) -> LabResult<()> {
+        guard::ensure_managed(name, &self.inner.cfg.name_prefix)?;
+        let mut codes = keycodes.to_vec();
+        self.on_running(name, move |_, dom| {
+            dom.send_key(
+                sys::VIR_KEYCODE_SET_LINUX,
+                50,
+                codes.as_mut_ptr(),
+                codes.len() as i32,
+                0,
+            )
+            .map_err(|e| from_virt(e, "press a key in the machine"))
+        })
+        .await
+    }
+
+    /// Where the per-machine directory (disk, NVRAM) of domain `name` lives.
+    pub fn machine_dir(&self, name: &str) -> PathBuf {
+        self.inner.machine_dir(name)
+    }
+
     async fn blocking<T, F>(&self, f: F) -> LabResult<T>
     where
         T: Send + 'static,

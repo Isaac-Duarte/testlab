@@ -37,6 +37,8 @@ pub struct FakeProvider {
     pub ignore_shutdown: std::sync::atomic::AtomicBool,
     /// What `consoles()` returns for every VM (default: one VNC display on 127.0.0.1:5900).
     pub consoles: Mutex<Option<Vec<ConsoleEndpoint>>>,
+    /// What `hostname` run through `exec` prints, per VM (default: "fake-guest").
+    pub hostnames: Mutex<HashMap<String, String>>,
 }
 
 impl Default for FakeProvider {
@@ -79,6 +81,7 @@ impl FakeProvider {
             no_ip: Default::default(),
             ignore_shutdown: Default::default(),
             consoles: Mutex::new(None),
+            hostnames: Mutex::default(),
         }
     }
 
@@ -346,6 +349,14 @@ impl Provider for FakeProvider {
         _timeout: Option<Duration>,
     ) -> LabResult<ExecOutput> {
         self.mutate("exec", backend_ref)?;
+        if program.ends_with("hostname") || program.ends_with("hostname.exe") {
+            let name = self.hostnames.lock().unwrap().get(backend_ref).cloned();
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: format!("{}\r\n", name.as_deref().unwrap_or("fake-guest")),
+                stderr: String::new(),
+            });
+        }
         Ok(ExecOutput {
             exit_code: 0,
             stdout: format!("{program} {}", args.join(" ")),

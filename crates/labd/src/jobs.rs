@@ -112,6 +112,17 @@ impl JobCtx {
         Ok(())
     }
 
+    /// Like [`update`](Self::update), also setting the estimated seconds left.
+    pub async fn update_eta(
+        &self,
+        message: impl Into<String>,
+        progress: Option<f32>,
+        eta_seconds: Option<u64>,
+    ) -> LabResult<()> {
+        self.job.lock().unwrap().eta_seconds = eta_seconds;
+        self.update(message, progress).await
+    }
+
     /// For work that wants to stop cleanly at its own checkpoints.
     pub fn cancellation(&self) -> &CancellationToken {
         &self.token

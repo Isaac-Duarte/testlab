@@ -20,7 +20,16 @@ pub fn register(registry: &mut Registry, provider: Arc<dyn Provider>) {
 /// A backend that can't be reached is logged (with a hint) and skipped, so labd still
 /// starts and the UI can explain what's wrong instead of the service crash-looping.
 pub async fn build_registry(config: &Config) -> anyhow::Result<Registry> {
+    Ok(build(config).await?.0)
+}
+
+/// Like [`build_registry`], also returning the libvirt backend itself (golden-image builds
+/// need its keyboard access).
+pub async fn build(
+    config: &Config,
+) -> anyhow::Result<(Registry, Option<lab_libvirt::LibvirtProvider>)> {
     let mut registry = Registry::new();
+    let mut libvirt = None;
 
     if !config.libvirt_uri.is_empty() && !config.dev_fake_provider {
         let mut cfg = lab_libvirt::LibvirtConfig::new(config.data_dir.join("machines"));
@@ -30,6 +39,7 @@ pub async fn build_registry(config: &Config) -> anyhow::Result<Registry> {
         match lab_libvirt::LibvirtProvider::connect(&config.libvirt_uri, cfg).await {
             Ok(p) => {
                 tracing::info!(uri = %config.libvirt_uri, "libvirt backend connected");
+                libvirt = Some(p.clone());
                 register(&mut registry, Arc::new(p));
             }
             Err(e) => tracing::error!(
@@ -53,5 +63,5 @@ pub async fn build_registry(config: &Config) -> anyhow::Result<Registry> {
             "no machine backends are registered: creating or starting machines will fail"
         );
     }
-    Ok(registry)
+    Ok((registry, libvirt))
 }

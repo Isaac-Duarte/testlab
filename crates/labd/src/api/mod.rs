@@ -14,6 +14,7 @@ use crate::state::AppState;
 pub mod console;
 pub mod events;
 pub mod host;
+pub mod images;
 pub mod jobs;
 pub mod machines;
 pub mod settings;
@@ -56,6 +57,14 @@ pub mod users;
         jobs::job_log,
         jobs::cancel_job,
         events::events,
+        images::catalog,
+        images::list_images,
+        images::download_image,
+        images::register_image,
+        images::build_image,
+        images::delete_image,
+        images::build_log,
+        images::machine_login,
     ),
     components(schemas(
         lab_core::ApiError,
@@ -87,6 +96,16 @@ pub mod users;
         lab_core::ConsoleProtocol,
         lab_core::OpenConsoleRequest,
         lab_core::OpenConsoleResponse,
+        lab_core::CatalogResponse,
+        lab_core::CatalogOs,
+        lab_core::CatalogPreset,
+        lab_core::Image,
+        lab_core::ImageKind,
+        lab_core::ImageState,
+        lab_core::DownloadImageRequest,
+        lab_core::RegisterImageRequest,
+        lab_core::BuildImageRequest,
+        lab_core::MachineLogin,
         lab_core::UpdateHostRequest,
         lab_core::Setting,
         lab_core::PutSettingRequest,
@@ -101,6 +120,7 @@ pub mod users;
         (name = "host", description = "Host capacity and the RAM reserve"),
         (name = "settings", description = "Org settings such as admin-written help text"),
         (name = "events", description = "Live updates (Server-Sent Events)"),
+        (name = "images", description = "OS catalog and image library"),
     )
 )]
 pub struct ApiDoc;
@@ -149,6 +169,14 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/jobs/{id}/log", get(jobs::job_log))
         .route("/jobs/{id}/cancel", post(jobs::cancel_job))
         .route("/events", get(events::events))
+        .route("/catalog", get(images::catalog))
+        .route("/images", get(images::list_images))
+        .route("/images/download", post(images::download_image))
+        .route("/images/register", post(images::register_image))
+        .route("/images/build", post(images::build_image))
+        .route("/images/{id}", axum::routing::delete(images::delete_image))
+        .route("/images/logs/{job_id}", get(images::build_log))
+        .route("/machines/{id}/login", get(images::machine_login))
         .route_layer(from_fn_with_state(state, crate::auth::require_user));
 
     Router::new()

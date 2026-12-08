@@ -1,0 +1,306 @@
+//! The OS catalog (`catalog.yaml`, embedded at build time): what can be created, where its
+//! installer or image comes from, and how it is installed.
+
+use std::sync::OnceLock;
+
+use lab_core::{LabError, LabResult, OsFamily, Resources};
+use serde::Deserialize;
+
+pub const CATALOG_YAML: &str = include_str!("../catalog.yaml");
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Catalog {
+    pub os: Vec<OsEntry>,
+    #[serde(default)]
+    pub media: Vec<MediaEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallMethod {
+    Autounattend,
+    CloudInit,
+    Manual,
+}
+
+/// Where the installer/image file comes from.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    /// `iso`: an admin must provide (register) the file; there's no stable download.
+    #[serde(default)]
+    pub provide: Option<String>,
+    #[serde(default)]
+    pub hint: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    /// File name to save the download as (and its name in the `sha256_url` list).
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// A `SHA256SUMS`-style list (`<hex>  [*]<file>` per line).
+    #[serde(default)]
+    pub sha256_url: Option<String>,
+}
+
+impl Source {
+    pub fn downloadable(&self) -> bool {
+        self.url.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsSettings {
+    pub image_name: String,
+    pub product_key: String,
+    #[serde(default = "default_locale")]
+    pub locale: String,
+}
+
+fn default_locale() -> String {
+    "en-US".into()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OsEntry {
+    pub id: String,
+    pub os: OsFamily,
+    pub name: String,
+    #[serde(default)]
+    pub variant: String,
+    #[serde(default)]
+    pub description: String,
+    pub install: InstallMethod,
+    #[serde(default)]
+    pub source: Source,
+    #[serde(default)]
+    pub windows: Option<WindowsSettings>,
+    #[serde(default)]
+    pub needs: Vec<String>,
+    pub min: Resources,
+    pub minutes: u32,
+    #[serde(default)]
+    pub build_minutes: Option<u32>,
+    #[serde(default)]
+    pub unavailable: Option<String>,
+}
+
+impl OsEntry {
+    /// Linux cloud images are cloned directly: the verified download *is* the golden image.
+    pub fn download_is_golden(&self) -> bool {
+        self.install == InstallMethod::CloudInit
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub source: Source,
+}
+
+/// A catalog id resolved to what it describes.
+#[derive(Debug, Clone, Copy)]
+pub enum Entry<'a> {
+    Os(&'a OsEntry),
+    Media(&'a MediaEntry),
+}
+
+impl<'a> Entry<'a> {
+    pub fn id(&self) -> &'a str {
+        match self {
+            Entry::Os(o) => &o.id,
+            Entry::Media(m) => &m.id,
+        }
+    }
+    pub fn name(&self) -> &'a str {
+        match self {
+            Entry::Os(o) => &o.name,
+            Entry::Media(m) => &m.name,
+        }
+    }
+    pub fn source(&self) -> &'a Source {
+        match self {
+            Entry::Os(o) => &o.source,
+            Entry::Media(m) => &m.source,
+        }
+    }
+}
+
+impl Catalog {
+    pub fn parse(yaml: &str) -> LabResult<Catalog> {
+        let c: Catalog = serde_yaml_ng::from_str(yaml).map_err(|e| {
+            LabError::invalid(
+                format!("the OS catalog is not valid: {e}"),
+                Some("Fix catalog.yaml (see the comments at its top) and rebuild labd."),
+            )
+        })?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    /// The catalog built into this labd.
+    pub fn embedded() -> &'static Catalog {
+        static C: OnceLock<Catalog> = OnceLock::new();
+        C.get_or_init(|| Catalog::parse(CATALOG_YAML).expect("embedded catalog.yaml is valid"))
+    }
+
+    fn validate(&self) -> LabResult<()> {
+        let mut seen = std::collections::HashSet::new();
+        let ids = self
+            .os
+            .iter()
+            .map(|o| o.id.as_str())
+            .chain(self.media.iter().map(|m| m.id.as_str()));
+        for id in ids {
+            let ok = !id.is_empty()
+                && id.len() <= 64
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+            if !ok || !seen.insert(id) {
+                return Err(LabError::invalid(
+                    format!("catalog id \"{id}\" is invalid or used twice"),
+                    Some("Ids use letters, digits, '.', '_' and '-' and must be unique."),
+                ));
+            }
+        }
+        for o in &self.os {
+            for n in &o.needs {
+                if self.entry(n).is_none() {
+                    return Err(LabError::invalid(
+                        format!("catalog entry {} needs unknown id {n}", o.id),
+                        None,
+                    ));
+                }
+            }
+            if o.install == InstallMethod::Autounattend && o.windows.is_none() {
+                return Err(LabError::invalid(
+                    format!(
+                        "catalog entry {} (autounattend) has no `windows:` settings",
+                        o.id
+                    ),
+                    None,
+                ));
+            }
+            if o.install == InstallMethod::CloudInit && !o.source.downloadable() {
+                return Err(LabError::invalid(
+                    format!("catalog entry {} (cloud_init) has no download url", o.id),
+                    None,
+                ));
+            }
+        }
+        for s in self
+            .os
+            .iter()
+            .map(|o| &o.source)
+            .chain(self.media.iter().map(|m| &m.source))
+        {
+            if s.url.is_some() && s.file.is_none() {
+                return Err(LabError::invalid(
+                    "every catalog download needs a `file` name",
+                    None,
+                ));
+            }
+            if let Some(f) = &s.file
+                && (f.contains('/') || f.starts_with('.') || f.is_empty())
+            {
+                return Err(LabError::invalid(
+                    format!("catalog file name {f:?} must be a plain file name"),
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn os_entry(&self, id: &str) -> Option<&OsEntry> {
+        self.os.iter().find(|o| o.id == id)
+    }
+
+    pub fn entry(&self, id: &str) -> Option<Entry<'_>> {
+        self.os_entry(id)
+            .map(Entry::Os)
+            .or_else(|| self.media.iter().find(|m| m.id == id).map(Entry::Media))
+    }
+
+    pub fn require(&self, id: &str) -> LabResult<Entry<'_>> {
+        self.entry(id).ok_or_else(|| {
+            LabError::invalid(
+                format!("\"{id}\" isn't in the OS catalog"),
+                Some("Run `labctl catalog` to see the ids."),
+            )
+        })
+    }
+}
+
+/// Parse a `SHA256SUMS` list and find `file`'s hash.
+pub fn find_checksum(list: &str, file: &str) -> Option<String> {
+    list.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        (name == file && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_catalog_is_valid() {
+        let c = Catalog::embedded();
+        let win = c.os_entry("win11-24h2").unwrap();
+        assert_eq!(win.os, OsFamily::Windows);
+        assert_eq!(win.install, InstallMethod::Autounattend);
+        assert_eq!(win.needs, vec!["virtio-win".to_owned()]);
+        assert!(win.source.provide.is_some() && !win.source.downloadable());
+        let ubu = c.os_entry("ubuntu-24.04-server").unwrap();
+        assert!(ubu.download_is_golden());
+        assert!(ubu.source.sha256_url.is_some());
+        assert!(matches!(c.entry("virtio-win"), Some(Entry::Media(_))));
+        // Same ids the web UI's static list uses.
+        for id in [
+            "ubuntu-24.04-desktop",
+            "winsrv-2025",
+            "chromeos-flex",
+            "macos-15",
+        ] {
+            assert!(c.os_entry(id).unwrap().unavailable.is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_catalogs() {
+        let dup = "os:\n  - {id: a, os: linux, name: A, install: manual, min: {vcpus: 1, memory_mib: 512, disk_gib: 8}, minutes: 1}\n  - {id: a, os: linux, name: B, install: manual, min: {vcpus: 1, memory_mib: 512, disk_gib: 8}, minutes: 1}\n";
+        assert!(Catalog::parse(dup).is_err());
+        let needs = "os:\n  - {id: a, os: linux, name: A, install: manual, needs: [nope], min: {vcpus: 1, memory_mib: 512, disk_gib: 8}, minutes: 1}\n";
+        assert!(Catalog::parse(needs).is_err());
+        let path = "os: []\nmedia:\n  - {id: m, name: M, source: {url: 'https://x/y', file: '../etc/passwd'}}\n";
+        assert!(Catalog::parse(path).is_err());
+        assert!(Catalog::parse("os: [").is_err());
+    }
+
+    #[test]
+    fn checksum_lists() {
+        let list = "\
+0000000000000000000000000000000000000000000000000000000000000000 *other.img
+ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789 *ubuntu.img
+";
+        assert_eq!(
+            find_checksum(list, "ubuntu.img").as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        );
+        assert_eq!(find_checksum(list, "missing.img"), None);
+        assert_eq!(find_checksum("short *ubuntu.img", "ubuntu.img"), None);
+    }
+}

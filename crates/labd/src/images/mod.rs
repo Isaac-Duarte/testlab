@@ -1,0 +1,893 @@
+//! Where a new machine's disk comes from: the OS catalog, the image library (ISOs, golden
+//! images, downloads, builds) and per-machine first-boot seeds (WP-08/WP-09).
+//!
+//! Files live under `<data_dir>/images/`: `iso/` (downloaded discs), `golden/` (read-only
+//! base disks that machines are linked clones of), `build/` (scratch while building),
+//! `logs/` (one build log per job). Per-machine seed discs go to `<data_dir>/seeds/`.
+//!
+//! [`ImageCatalog`] is what the machine-create flow needs; [`ImageLibrary`] is the real one.
+//! [`NoImages`] / [`FakeImages`] are for tests and `dev_fake_provider`.
+
+pub mod download;
+pub mod golden;
+pub mod seed;
+pub mod store;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use lab_core::{
+    CatalogOs, CatalogPreset, CatalogResponse, Image, ImageKind, ImageState, Job, JobKind,
+    LabError, LabResult, OsFamily, Resources, SizePreset,
+};
+use uuid::Uuid;
+
+use crate::catalog::{Catalog, Entry, InstallMethod, OsEntry};
+use crate::db::Db;
+use crate::state::AppState;
+use golden::{BuildTimeouts, KeySender, WindowsBuild};
+use store::{GuestRecord, ImageRecord};
+
+/// Host paths for a machine's base image / install media (see `lab_core::CreateSpec`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ResolvedMedia {
+    pub base_image: Option<String>,
+    pub install_media: Vec<String>,
+}
+
+/// What a new machine gets: its media, plus the guest's account/host name when the image
+/// sets one up (stored in `machine_guest`).
+#[derive(Debug, Clone, Default)]
+pub struct Prepared {
+    pub media: ResolvedMedia,
+    pub guest: Option<GuestRecord>,
+}
+
+/// The machine being created.
+#[derive(Debug, Clone)]
+pub struct NewMachine {
+    pub id: Uuid,
+    pub name: String,
+    pub backend_ref: String,
+    pub os: OsFamily,
+    pub os_variant: String,
+}
+
+pub const NO_IMAGE_HINT: &str = "Ask an admin to add it on the Images page (`labctl images`).";
+
+#[async_trait]
+pub trait ImageCatalog: Send + Sync {
+    /// Ok if a machine of this variant can be created now, else an error saying why.
+    async fn check(&self, db: &Db, os: &OsFamily, os_variant: &str) -> LabResult<()>;
+    /// Resolve the base image and write the machine's first-boot seed (runs in the job).
+    async fn prepare(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared>;
+    /// Remove what `prepare` wrote (the machine is gone, or creating it failed).
+    async fn release(&self, _guest: Option<&GuestRecord>) {}
+    /// `GET /api/catalog`.
+    async fn catalog(&self, db: &Db) -> LabResult<CatalogResponse>;
+    /// The image library behind `/api/images`, if this catalog has one.
+    fn library(&self) -> Option<&ImageLibrary> {
+        None
+    }
+}
+
+fn presets() -> Vec<CatalogPreset> {
+    let mut out = Vec::new();
+    for os in [OsFamily::Windows, OsFamily::Linux] {
+        for id in [SizePreset::Small, SizePreset::Medium, SizePreset::Large] {
+            if let Some(r) = Resources::preset(&id, &os) {
+                out.push(CatalogPreset {
+                    id,
+                    os,
+                    vcpus: r.vcpus,
+                    memory_mib: r.memory_mib,
+                    disk_gib: r.disk_gib,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn no_image(os_variant: &str) -> LabError {
+    LabError::invalid(
+        format!("No installer or base image is available for \"{os_variant}\""),
+        Some(NO_IMAGE_HINT),
+    )
+}
+
+/// Nothing can be created (tests).
+pub struct NoImages;
+
+#[async_trait]
+impl ImageCatalog for NoImages {
+    async fn check(&self, _: &Db, _: &OsFamily, v: &str) -> LabResult<()> {
+        Err(no_image(v))
+    }
+    async fn prepare(&self, _: &Db, m: &NewMachine) -> LabResult<Prepared> {
+        Err(no_image(&m.os_variant))
+    }
+    async fn catalog(&self, _: &Db) -> LabResult<CatalogResponse> {
+        Ok(CatalogResponse {
+            os: vec![],
+            presets: presets(),
+        })
+    }
+}
+
+/// Resolves every variant to a fake path, no guest account. Tests and `dev_fake_provider`.
+pub struct FakeImages;
+
+#[async_trait]
+impl ImageCatalog for FakeImages {
+    async fn check(&self, _: &Db, _: &OsFamily, _: &str) -> LabResult<()> {
+        Ok(())
+    }
+    async fn prepare(&self, _: &Db, m: &NewMachine) -> LabResult<Prepared> {
+        Ok(Prepared {
+            media: ResolvedMedia {
+                base_image: Some(format!("/fake/images/{}.qcow2", m.os_variant)),
+                install_media: vec![],
+            },
+            guest: None,
+        })
+    }
+    async fn catalog(&self, _: &Db) -> LabResult<CatalogResponse> {
+        let c = Catalog::embedded();
+        Ok(CatalogResponse {
+            os: c
+                .os
+                .iter()
+                .map(|o| CatalogOs {
+                    id: o.id.clone(),
+                    os: o.os,
+                    name: o.name.clone(),
+                    description: o.description.clone(),
+                    available: true,
+                    reason: None,
+                    minutes: o.minutes,
+                })
+                .collect(),
+            presets: presets(),
+        })
+    }
+}
+
+/// The real catalog + image library.
+pub struct ImageLibrary {
+    catalog: Catalog,
+    data_dir: PathBuf,
+    keys: Option<Arc<dyn KeySender>>,
+    /// Catalog ids with a download/check/build running (one at a time per id).
+    busy: Mutex<HashMap<String, Activity>>,
+    pub timeouts: BuildTimeouts,
+    /// SSH public keys added to every Linux clone (admin convenience; optional).
+    pub ssh_keys: Vec<String>,
+}
+
+/// What a busy catalog id is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    Downloading,
+    Checking,
+    Building,
+}
+
+/// Releases a catalog id's busy flag when the job ends.
+struct BusyGuard {
+    st: AppState,
+    id: String,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        if let Some(lib) = self.st.images.library() {
+            lib.busy.lock().unwrap().remove(&self.id);
+        }
+    }
+}
+
+impl ImageLibrary {
+    pub fn new(
+        catalog: Catalog,
+        data_dir: impl Into<PathBuf>,
+        keys: Option<Arc<dyn KeySender>>,
+    ) -> Self {
+        ImageLibrary {
+            catalog,
+            data_dir: data_dir.into(),
+            keys,
+            busy: Mutex::default(),
+            timeouts: BuildTimeouts::default(),
+            ssh_keys: vec![],
+        }
+    }
+
+    pub fn catalog_def(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn images_dir(&self) -> PathBuf {
+        self.data_dir.join("images")
+    }
+
+    pub fn seeds_dir(&self) -> PathBuf {
+        self.data_dir.join("seeds")
+    }
+
+    pub fn log_path(&self, job_id: Uuid) -> PathBuf {
+        self.images_dir().join("logs").join(format!("{job_id}.log"))
+    }
+
+    fn claim(&self, st: &AppState, id: &str, what: Activity) -> LabResult<BusyGuard> {
+        let mut busy = self.busy.lock().unwrap();
+        if busy.contains_key(id) {
+            return Err(LabError::conflict(
+                format!("\"{id}\" is already being downloaded, checked or built"),
+                Some("Wait for that job to finish (see `labctl images`)."),
+            ));
+        }
+        busy.insert(id.to_owned(), what);
+        Ok(BusyGuard {
+            st: st.clone(),
+            id: id.to_owned(),
+        })
+    }
+
+    pub fn activity(&self, id: &str) -> Option<Activity> {
+        self.busy.lock().unwrap().get(id).copied()
+    }
+
+    pub async fn list(&self, db: &Db) -> LabResult<Vec<Image>> {
+        Ok(store::list_images(db)
+            .await?
+            .into_iter()
+            .map(|r| r.image)
+            .collect())
+    }
+
+    async fn ready(&self, db: &Db, id: &str, kind: ImageKind) -> LabResult<Option<ImageRecord>> {
+        store::find_image(db, id, kind, ImageState::Ready).await
+    }
+
+    /// Why `entry` can't be used right now (None = it can).
+    async fn unavailable_reason(&self, db: &Db, o: &OsEntry) -> LabResult<Option<String>> {
+        if let Some(r) = &o.unavailable {
+            return Ok(Some(r.clone()));
+        }
+        if self.ready(db, &o.id, ImageKind::Golden).await?.is_some() {
+            return Ok(None);
+        }
+        let activity = self.activity(&o.id);
+        Ok(Some(match (o.install, activity) {
+            (InstallMethod::Manual, _) => format!("{} isn't automated yet.", o.name),
+            (InstallMethod::CloudInit, Some(_)) => format!(
+                "The {} image is being downloaded. Try again in a few minutes.",
+                o.name
+            ),
+            (InstallMethod::CloudInit, None) => {
+                format!("An admin needs to download the {} image first.", o.name)
+            }
+            (InstallMethod::Autounattend, Some(Activity::Building)) => format!(
+                "The {} base image is being built (about {} minutes). Try again later.",
+                o.name,
+                o.build_minutes.unwrap_or(45)
+            ),
+            (InstallMethod::Autounattend, Some(_)) => format!(
+                "The {} installer is being added. An admin then needs to build the base image.",
+                o.name
+            ),
+            (InstallMethod::Autounattend, None) => {
+                if self.ready(db, &o.id, ImageKind::Iso).await?.is_some() {
+                    format!("An admin needs to build the {} base image first.", o.name)
+                } else {
+                    format!(
+                        "An admin needs to add the {} installer ISO and build the base image first.",
+                        o.name
+                    )
+                }
+            }
+        }))
+    }
+
+    /// Start downloading a catalog entry (an OS image or a driver disc).
+    pub async fn start_download(
+        &self,
+        st: &AppState,
+        user: Uuid,
+        catalog_id: &str,
+    ) -> LabResult<Job> {
+        let entry = self.catalog.require(catalog_id)?;
+        let src = entry.source().clone();
+        let (Some(url), Some(file)) = (src.url.clone(), src.file.clone()) else {
+            return Err(LabError::invalid(
+                format!("{} can't be downloaded automatically", entry.name()),
+                Some(src.hint.as_deref().unwrap_or(
+                    "Download it yourself, copy it to the host and register it with `labctl image add`.",
+                )),
+            ));
+        };
+        let golden = matches!(entry, Entry::Os(o) if o.download_is_golden());
+        let kind = if golden {
+            ImageKind::Golden
+        } else {
+            ImageKind::Iso
+        };
+        if self.ready(&st.db, catalog_id, kind).await?.is_some() {
+            return Err(LabError::conflict(
+                format!("{} is already downloaded", entry.name()),
+                Some("Delete the old copy first if you want a fresh one."),
+            ));
+        }
+        let guard = self.claim(st, catalog_id, Activity::Downloading)?;
+        let dir = self
+            .images_dir()
+            .join(if golden { "golden" } else { "iso" });
+        let dest = dir.join(&file);
+        let id = Uuid::new_v4();
+        let rec = ImageRecord {
+            image: Image {
+                id,
+                catalog_id: catalog_id.to_owned(),
+                kind,
+                name: entry.name().to_owned(),
+                path: dest.to_string_lossy().into_owned(),
+                state: ImageState::Pending,
+                size_bytes: None,
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                job_id: None,
+                error: None,
+                created_at: crate::db::now(),
+            },
+            source_url: Some(url.clone()),
+            built_from: None,
+        };
+        store::insert_image(&st.db, &rec).await?;
+        let (st2, name) = (st.clone(), entry.name().to_owned());
+        let job = st
+            .jobs
+            .submit_with_steps(
+                JobKind::DownloadImage,
+                None,
+                user,
+                format!("Waiting to download {name}"),
+                vec![
+                    "Looking up the published checksum".to_owned(),
+                    format!("Downloading {name}"),
+                ],
+                move |ctx| async move {
+                    let _guard = guard;
+                    let r = async {
+                        let client = download::client()?;
+                        ctx.step(0, Some(0.0)).await?;
+                        let expected = download::expected_sha256(
+                            &client,
+                            src.sha256.as_deref(),
+                            src.sha256_url.as_deref(),
+                            &file,
+                        )
+                        .await?;
+                        ctx.step(1, Some(0.0)).await?;
+                        let (size, sha) = download::download(
+                            &ctx,
+                            &client,
+                            &url,
+                            &dest,
+                            &name,
+                            expected.as_deref(),
+                        )
+                        .await?;
+                        if golden {
+                            golden::make_read_only(&dest).await?;
+                        }
+                        store::set_image_result(
+                            &st2.db,
+                            id,
+                            ImageState::Ready,
+                            Some(size),
+                            Some(&sha),
+                            None,
+                        )
+                        .await?;
+                        let note = if expected.is_some() {
+                            "checksum matches"
+                        } else {
+                            "no published checksum; recorded it"
+                        };
+                        ctx.update(format!("Downloaded {name} ({note})"), Some(1.0))
+                            .await
+                    }
+                    .await;
+                    if let Err(e) = &r {
+                        let _ = store::set_image_result(
+                            &st2.db,
+                            id,
+                            ImageState::Failed,
+                            None,
+                            None,
+                            Some(&e.to_string()),
+                        )
+                        .await;
+                    }
+                    r
+                },
+            )
+            .await;
+        let job = match job {
+            Ok(j) => j,
+            Err(e) => {
+                store::delete_image(&st.db, id).await?;
+                return Err(e);
+            }
+        };
+        store::set_image_job(&st.db, id, job.id).await?;
+        Ok(job)
+    }
+
+    /// Register a file that's already on the host (never moved or modified): hash it in a
+    /// job, and check it against the catalog's checksum if there is one.
+    pub async fn register(
+        &self,
+        st: &AppState,
+        user: Uuid,
+        catalog_id: &str,
+        path: &str,
+    ) -> LabResult<Job> {
+        let entry = self.catalog.require(catalog_id)?;
+        let p = Path::new(path);
+        if !p.is_absolute() {
+            return Err(LabError::invalid(
+                format!("\"{path}\" isn't an absolute path"),
+                Some("Give the full path on the host, e.g. /srv/iso/Win11.iso."),
+            ));
+        }
+        let canon = std::fs::canonicalize(p).map_err(|e| {
+            LabError::invalid(
+                format!("{path} can't be opened on the host: {e}"),
+                Some("Check the path; the file must be on the Testlab host itself."),
+            )
+        })?;
+        let meta = std::fs::metadata(&canon)
+            .map_err(|e| LabError::invalid(format!("{path}: {e}"), None))?;
+        if !meta.is_file() {
+            return Err(LabError::invalid(
+                format!("{path} isn't a regular file"),
+                Some("Point at the .iso / image file itself."),
+            ));
+        }
+        let golden = matches!(entry, Entry::Os(o) if o.download_is_golden());
+        let kind = if golden {
+            ImageKind::Golden
+        } else {
+            ImageKind::Iso
+        };
+        if self.ready(&st.db, catalog_id, kind).await?.is_some() {
+            return Err(LabError::conflict(
+                format!("{} already has a ready image", entry.name()),
+                Some("Delete the old one first (`labctl images`)."),
+            ));
+        }
+        if golden {
+            return Err(LabError::invalid(
+                format!(
+                    "{} images are cloned directly, so they must be downloaded by Testlab",
+                    entry.name()
+                ),
+                Some("Use `labctl image download` instead."),
+            ));
+        }
+        let guard = self.claim(st, catalog_id, Activity::Checking)?;
+        let id = Uuid::new_v4();
+        let rec = ImageRecord {
+            image: Image {
+                id,
+                catalog_id: catalog_id.to_owned(),
+                kind,
+                name: entry.name().to_owned(),
+                path: canon.to_string_lossy().into_owned(),
+                state: ImageState::Pending,
+                size_bytes: Some(meta.len()),
+                sha256: None,
+                managed: false,
+                used_by: 0,
+                job_id: None,
+                error: None,
+                created_at: crate::db::now(),
+            },
+            source_url: None,
+            built_from: None,
+        };
+        store::insert_image(&st.db, &rec).await?;
+        let (st2, name, expected) = (
+            st.clone(),
+            entry.name().to_owned(),
+            entry.source().sha256.clone(),
+        );
+        let job = st
+            .jobs
+            .submit_with_steps(
+                JobKind::DownloadImage,
+                None,
+                user,
+                format!("Waiting to check {name}"),
+                vec![format!("Checking {name} (SHA-256)")],
+                move |ctx| async move {
+                    let _guard = guard;
+                    let r = async {
+                        ctx.step(0, Some(0.0)).await?;
+                        let (size, sha) = download::hash_file(Some(&ctx), &canon, &name).await?;
+                        if let Some(exp) = &expected
+                            && !exp.eq_ignore_ascii_case(&sha)
+                        {
+                            return Err(download::mismatch(&name, exp, &sha));
+                        }
+                        store::set_image_result(
+                            &st2.db,
+                            id,
+                            ImageState::Ready,
+                            Some(size),
+                            Some(&sha),
+                            None,
+                        )
+                        .await?;
+                        ctx.update(format!("{name} is registered"), Some(1.0)).await
+                    }
+                    .await;
+                    if let Err(e) = &r {
+                        let _ = store::set_image_result(
+                            &st2.db,
+                            id,
+                            ImageState::Failed,
+                            None,
+                            None,
+                            Some(&e.to_string()),
+                        )
+                        .await;
+                    }
+                    r
+                },
+            )
+            .await;
+        let job = match job {
+            Ok(j) => j,
+            Err(e) => {
+                store::delete_image(&st.db, id).await?;
+                return Err(e);
+            }
+        };
+        store::set_image_job(&st.db, id, job.id).await?;
+        Ok(job)
+    }
+
+    /// Build the golden image for a catalog entry. Cloud images: this is the download.
+    pub async fn start_build(
+        &self,
+        st: &AppState,
+        user: Uuid,
+        catalog_id: &str,
+        keep_vm_on_failure: bool,
+    ) -> LabResult<Job> {
+        let o = self.catalog.os_entry(catalog_id).ok_or_else(|| {
+            LabError::invalid(
+                format!("\"{catalog_id}\" isn't an operating system in the catalog"),
+                Some("Run `labctl catalog` to see the ids."),
+            )
+        })?;
+        if let Some(r) = &o.unavailable {
+            return Err(LabError::invalid(r.clone(), None));
+        }
+        match o.install {
+            InstallMethod::CloudInit => return self.start_download(st, user, catalog_id).await,
+            InstallMethod::Manual => {
+                return Err(LabError::invalid(
+                    format!("{} can't be built automatically yet", o.name),
+                    None,
+                ));
+            }
+            InstallMethod::Autounattend => {}
+        }
+        if !seed::xorriso_available() {
+            return Err(LabError::backend(
+                "xorriso is not installed on the host",
+                Some(seed::XORRISO_HINT),
+            ));
+        }
+        let iso = self
+            .ready(&st.db, catalog_id, ImageKind::Iso)
+            .await?
+            .ok_or_else(|| {
+                LabError::invalid(
+                    format!("There's no {} installer ISO yet", o.name),
+                    Some(
+                        o.source
+                            .hint
+                            .as_deref()
+                            .unwrap_or("Register the installer ISO first."),
+                    ),
+                )
+            })?;
+        let mut virtio = None;
+        for need in &o.needs {
+            let r = self.ready(&st.db, need, ImageKind::Iso).await?.ok_or_else(|| {
+                let name = self.catalog.entry(need).map(|e| e.name()).unwrap_or(need);
+                LabError::invalid(
+                    format!("Building {} needs the {name} disc, which isn't in the library yet", o.name),
+                    Some(&format!("Run `labctl image download {need}`, or register a copy you have with `labctl image add {need} /path/to/file.iso`.")),
+                )
+            })?;
+            if need == "virtio-win" {
+                virtio = Some(r);
+            }
+        }
+        let virtio = virtio.ok_or_else(|| {
+            LabError::invalid(format!("{} must list virtio-win under `needs`", o.id), None)
+        })?;
+        crate::api::machines::admit(st, golden::BUILD_RESOURCES.memory_mib, None).await?;
+        let guard = self.claim(st, catalog_id, Activity::Building)?;
+        let id = Uuid::new_v4();
+        let rec = ImageRecord {
+            image: Image {
+                id,
+                catalog_id: catalog_id.to_owned(),
+                kind: ImageKind::Golden,
+                name: format!("{} base image", o.name),
+                path: String::new(),
+                state: ImageState::Pending,
+                size_bytes: None,
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                job_id: None,
+                error: None,
+                created_at: crate::db::now(),
+            },
+            source_url: None,
+            built_from: Some(iso.image.id),
+        };
+        store::insert_image(&st.db, &rec).await?;
+        let build = WindowsBuild {
+            entry: o.clone(),
+            iso,
+            virtio,
+            golden_id: id,
+            keep_vm_on_failure,
+            keys: self.keys.clone(),
+            timeouts: self.timeouts.clone(),
+        };
+        let st2 = st.clone();
+        let job = st
+            .jobs
+            .submit_with_steps(
+                JobKind::BuildGolden,
+                None,
+                user,
+                format!("Waiting to build the {} base image", o.name),
+                golden::build_steps_plan(),
+                move |ctx| async move {
+                    let _guard = guard;
+                    golden::run_windows_build(st2, ctx, build).await
+                },
+            )
+            .await;
+        let job = match job {
+            Ok(j) => j,
+            Err(e) => {
+                store::delete_image(&st.db, id).await?;
+                return Err(e);
+            }
+        };
+        store::set_image_job(&st.db, id, job.id).await?;
+        Ok(job)
+    }
+
+    /// Delete an image (ADR-0002 #9: refused while anything depends on it).
+    pub async fn delete(&self, st: &AppState, id: Uuid) -> LabResult<Image> {
+        let rec = store::get_image(&st.db, id)
+            .await?
+            .ok_or_else(|| LabError::not_found("That image"))?;
+        let img = rec.image;
+        if img.state == ImageState::Pending {
+            return Err(LabError::conflict(
+                format!("{} is still being downloaded, checked or built", img.name),
+                Some("Cancel its job first (`labctl jobs`), or wait for it to finish."),
+            ));
+        }
+        let machines = store::machines_using(&st.db, id).await?;
+        if !machines.is_empty() {
+            return Err(LabError::conflict(
+                format!(
+                    "{} is the base of {} machine(s): {}",
+                    img.name,
+                    machines.len(),
+                    machines.join(", ")
+                ),
+                Some(
+                    "Machines are linked clones of their base image. Delete those machines first.",
+                ),
+            ));
+        }
+        let goldens = store::list_images(&st.db)
+            .await?
+            .into_iter()
+            .filter(|r| r.built_from == Some(id))
+            .count();
+        if goldens > 0 {
+            return Err(LabError::conflict(
+                format!("{} was used to build {goldens} golden image(s)", img.name),
+                Some(
+                    "Delete those golden images first if you really want to remove the installer.",
+                ),
+            ));
+        }
+        if img.managed && !img.path.is_empty() {
+            let p = Path::new(&img.path);
+            // Only ever delete inside our own images folder.
+            if p.starts_with(self.images_dir()) {
+                for f in [p.to_path_buf(), PathBuf::from(format!("{}.part", img.path))] {
+                    match tokio::fs::remove_file(&f).await {
+                        Ok(()) => tracing::info!(file = %f.display(), "deleted image file"),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(LabError::backend(
+                                format!("couldn't delete {}: {e}", f.display()),
+                                Some("Check the file's permissions on the host."),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                tracing::warn!(path = %img.path, "managed image outside the images folder; not deleting the file");
+            }
+        }
+        store::delete_image(&st.db, id).await?;
+        Ok(img)
+    }
+
+    async fn prepare_clone(
+        &self,
+        db: &Db,
+        o: &OsEntry,
+        golden: ImageRecord,
+        m: &NewMachine,
+    ) -> LabResult<Prepared> {
+        let windows = o.os == OsFamily::Windows;
+        let hostname = seed::guest_hostname(&m.name, m.id, windows);
+        let password = seed::generate_password();
+        let seed_path = self.seeds_dir().join(format!("{}.iso", m.backend_ref));
+        match o.install {
+            InstallMethod::Autounattend => {
+                let locale = o
+                    .windows
+                    .as_ref()
+                    .map(|w| w.locale.as_str())
+                    .unwrap_or("en-US");
+                let xml =
+                    seed::windows_clone_unattend(locale, &hostname, seed::GUEST_USER, &password);
+                seed::write_iso(
+                    &seed_path,
+                    "TLSEED",
+                    &[
+                        ("autounattend.xml", xml),
+                        (
+                            "testlab/specialize.ps1",
+                            seed::WIN_CLONE_SPECIALIZE.to_owned(),
+                        ),
+                    ],
+                )
+                .await?;
+            }
+            InstallMethod::CloudInit => {
+                let ud = seed::cloud_init_user_data(
+                    &hostname,
+                    seed::GUEST_USER,
+                    &password,
+                    &self.ssh_keys,
+                );
+                let md = seed::cloud_init_meta_data(m.id, &hostname);
+                seed::write_iso(
+                    &seed_path,
+                    "cidata",
+                    &[("user-data", ud), ("meta-data", md)],
+                )
+                .await?;
+            }
+            InstallMethod::Manual => return Err(no_image(&o.id)),
+        }
+        let _ = db;
+        Ok(Prepared {
+            media: ResolvedMedia {
+                base_image: Some(golden.image.path.clone()),
+                install_media: vec![seed_path.to_string_lossy().into_owned()],
+            },
+            guest: Some(GuestRecord {
+                machine_id: m.id,
+                image_id: Some(golden.image.id),
+                hostname,
+                username: seed::GUEST_USER.into(),
+                password,
+                seed_path: Some(seed_path.to_string_lossy().into_owned()),
+            }),
+        })
+    }
+
+    async fn os_and_golden(
+        &self,
+        db: &Db,
+        os: &OsFamily,
+        os_variant: &str,
+    ) -> LabResult<(&OsEntry, ImageRecord)> {
+        let o = self.catalog.os_entry(os_variant).ok_or_else(|| {
+            LabError::invalid(
+                format!("\"{os_variant}\" isn't in the OS catalog"),
+                Some("Pick an operating system from the list."),
+            )
+        })?;
+        if o.os != *os {
+            return Err(LabError::invalid(
+                format!("\"{os_variant}\" is a {:?} image, not {:?}", o.os, os),
+                Some("Pick an operating system from the list."),
+            ));
+        }
+        if let Some(reason) = self.unavailable_reason(db, o).await? {
+            return Err(LabError::invalid(
+                format!("{} isn't available right now", o.name),
+                Some(&reason),
+            ));
+        }
+        let golden = self
+            .ready(db, &o.id, ImageKind::Golden)
+            .await?
+            .ok_or_else(|| no_image(os_variant))?;
+        Ok((o, golden))
+    }
+}
+
+#[async_trait]
+impl ImageCatalog for ImageLibrary {
+    async fn check(&self, db: &Db, os: &OsFamily, os_variant: &str) -> LabResult<()> {
+        self.os_and_golden(db, os, os_variant).await.map(|_| ())
+    }
+
+    async fn prepare(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared> {
+        let (o, golden) = self.os_and_golden(db, &m.os, &m.os_variant).await?;
+        let o = o.clone();
+        self.prepare_clone(db, &o, golden, m).await
+    }
+
+    async fn release(&self, guest: Option<&GuestRecord>) {
+        if let Some(p) = guest.and_then(|g| g.seed_path.as_deref()) {
+            let p = Path::new(p);
+            if p.starts_with(self.seeds_dir()) {
+                let _ = tokio::fs::remove_file(p).await;
+            }
+        }
+    }
+
+    async fn catalog(&self, db: &Db) -> LabResult<CatalogResponse> {
+        let mut os = Vec::new();
+        for o in &self.catalog.os {
+            let reason = self.unavailable_reason(db, o).await?;
+            os.push(CatalogOs {
+                id: o.id.clone(),
+                os: o.os,
+                name: o.name.clone(),
+                description: o.description.clone(),
+                available: reason.is_none(),
+                reason,
+                minutes: o.minutes,
+            });
+        }
+        Ok(CatalogResponse {
+            os,
+            presets: presets(),
+        })
+    }
+
+    fn library(&self) -> Option<&ImageLibrary> {
+        Some(self)
+    }
+}

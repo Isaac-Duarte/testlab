@@ -1,0 +1,117 @@
+//! Catalog, image library and guest logins (WP-08/WP-09). Additive to the v1 contract.
+
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{OsFamily, SizePreset};
+
+api_type! {
+    /// `GET /api/catalog`: what can be created right now, and the size presets.
+    pub struct CatalogResponse {
+        pub os: Vec<CatalogOs>,
+        /// One entry per (preset, OS family): Windows gets more memory and disk.
+        pub presets: Vec<CatalogPreset>,
+    }
+
+    /// One operating system offered in the "New machine" wizard.
+    pub struct CatalogOs {
+        /// Catalog id, sent as `os_variant` (e.g. "win11-24h2").
+        pub id: String,
+        pub os: OsFamily,
+        /// Display name, e.g. "Windows 11".
+        pub name: String,
+        /// What it's good for (one line).
+        pub description: String,
+        /// Can a machine be created from it right now?
+        pub available: bool,
+        /// Why not, in plain English (set when `available` is false).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub reason: Option<String>,
+        /// Rough minutes from "Create" to a usable machine.
+        pub minutes: u32,
+    }
+
+    pub struct CatalogPreset {
+        pub id: SizePreset,
+        pub os: OsFamily,
+        pub vcpus: u32,
+        pub memory_mib: u64,
+        pub disk_gib: u64,
+    }
+
+    /// What an image file is for.
+    #[derive(Copy, Eq, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ImageKind {
+        /// An installer or driver disc (Windows ISO, virtio-win).
+        Iso,
+        /// A ready-to-clone base disk (built from an ISO, or a verified cloud image).
+        Golden,
+    }
+
+    #[derive(Copy, Eq, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ImageState {
+        /// Being downloaded, checked or built (see `job_id`).
+        Pending,
+        Ready,
+        /// The download/check/build failed (see `error`); delete it and try again.
+        Failed,
+    }
+
+    /// One file in the image library (`GET /api/images`).
+    pub struct Image {
+        pub id: Uuid,
+        /// The catalog entry it belongs to, e.g. "win11-24h2", "virtio-win".
+        pub catalog_id: String,
+        pub kind: ImageKind,
+        pub name: String,
+        /// Host path of the file.
+        pub path: String,
+        pub state: ImageState,
+        pub size_bytes: Option<u64>,
+        /// Hex SHA-256 of the file once checked.
+        pub sha256: Option<String>,
+        /// True when Testlab owns the file (downloaded or built into its images folder) and
+        /// deletes it with the image. False for a registered host file, which is never touched.
+        pub managed: bool,
+        /// Machines (for a golden image) or golden images (for an ISO) that depend on it.
+        pub used_by: u32,
+        /// The download/check/build job, while pending or if it failed.
+        pub job_id: Option<Uuid>,
+        pub error: Option<String>,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
+    }
+
+    /// `POST /api/images/download` (admins): download a catalog entry's file.
+    pub struct DownloadImageRequest {
+        pub catalog_id: String,
+    }
+
+    /// `POST /api/images/register` (admins): use a file already on the host (never moved
+    /// or modified), e.g. a Windows ISO you downloaded from Microsoft yourself.
+    pub struct RegisterImageRequest {
+        pub catalog_id: String,
+        /// Absolute path on the host.
+        pub path: String,
+    }
+
+    /// `POST /api/images/build` (admins): build the golden image for a catalog entry.
+    pub struct BuildImageRequest {
+        pub catalog_id: String,
+        /// Debugging: leave the build VM (stopped) if the build fails, instead of deleting it.
+        #[serde(default)]
+        pub keep_vm_on_failure: bool,
+    }
+
+    /// `GET /api/machines/{id}/login` (owner and admins): the guest's local account.
+    pub struct MachineLogin {
+        pub username: String,
+        pub password: String,
+        /// Guest host name (Windows computer name / Linux hostname).
+        pub hostname: String,
+    }
+}

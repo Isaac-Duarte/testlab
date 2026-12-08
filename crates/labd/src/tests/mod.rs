@@ -17,6 +17,7 @@ use crate::reconciler::{self, IMPORT_NOTE};
 use crate::test_support::*;
 
 mod console;
+mod images;
 mod sharing_quotas;
 mod wp05b;
 
@@ -315,7 +316,7 @@ async fn create_without_images_is_a_clear_stub_error() {
     let (s, v) = post(&app, "/api/machines", ALICE, linux("x")).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_api_error(&v, "invalid");
-    assert_eq!(v["hint"], "Image library arrives in a later release");
+    assert_eq!(v["hint"], crate::images::NO_IMAGE_HINT);
     let (_, list) = get(&app, "/api/machines", ALICE).await;
     assert!(list.as_array().unwrap().is_empty());
     assert!(

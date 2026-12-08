@@ -25,7 +25,8 @@ use crate::capacity::{admit_memory, gib};
 use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
 use crate::events::Event;
-use crate::images::NO_IMAGE_HINT;
+use crate::images::store as image_store;
+use crate::images::{NewMachine, Prepared};
 use crate::jobs::JobCtx;
 use crate::state::AppState;
 
@@ -496,19 +497,8 @@ pub async fn create_machine(
     let owned = db::list_owned_machines(&st.db, user.0.id).await?;
     check_disk_quota(&user.0, &user, &owned, &resources)?;
     check_running_quota(&user.0, &user, &owned, None, &resources)?;
-    // 3. image (stub until the image library lands)
-    let media = st
-        .images
-        .resolve(&req.os, &req.os_variant)?
-        .ok_or_else(|| {
-            LabError::invalid(
-                format!(
-                    "No installer or base image is available for \"{}\"",
-                    req.os_variant
-                ),
-                Some(NO_IMAGE_HINT),
-            )
-        })?;
+    // 3. image: a golden image must exist for this variant (the seed is written in the job)
+    st.images.check(&st.db, &req.os, &req.os_variant).await?;
     // 4. RAM admission
     admit(&st, resources.memory_mib, None).await?;
 
@@ -542,10 +532,17 @@ pub async fn create_machine(
         os: req.os,
         os_variant: req.os_variant.clone(),
         resources,
-        base_image: media.base_image,
-        install_media: media.install_media,
+        base_image: None,
+        install_media: vec![],
         network,
         gpu: req.gpu,
+    };
+    let new = NewMachine {
+        id,
+        name: name.clone(),
+        backend_ref: machine.backend_ref.clone(),
+        os: req.os,
+        os_variant: req.os_variant.clone(),
     };
     let clean = req.take_clean_snapshot.then(|| user.0.clone());
     let steps = create_steps(&req.os, clean.is_some());
@@ -558,7 +555,7 @@ pub async fn create_machine(
             user.0.id,
             format!("Waiting to create {name}"),
             steps,
-            move |ctx| run_create(st2, ctx, id, provider, spec, clean),
+            move |ctx| run_create(st2, ctx, new, provider, spec, clean),
         )
         .await;
     let job = match job {
@@ -611,13 +608,23 @@ const READY_POLL: Duration = Duration::from_secs(2);
 async fn run_create(
     st: AppState,
     ctx: JobCtx,
-    id: Uuid,
+    new: NewMachine,
     provider: Arc<dyn Provider>,
-    spec: CreateSpec,
+    mut spec: CreateSpec,
     clean: Option<User>,
 ) -> LabResult<()> {
+    let id = new.id;
+    let mut prepared: Option<Prepared> = None;
     let result = async {
+        // Copying the image: the linked clone and its first-boot settings disc.
         ctx.step(0, Some(0.05)).await?;
+        let p = st.images.prepare(&st.db, &new).await?;
+        spec.base_image = p.media.base_image.clone();
+        spec.install_media = p.media.install_media.clone();
+        if let Some(g) = &p.guest {
+            image_store::insert_guest(&st.db, g).await?;
+        }
+        prepared = Some(p);
         let backend_ref = provider.create(&spec).await?;
         if backend_ref != spec.backend_name {
             db::set_machine_backend_ref(&st.db, id, &backend_ref).await?;
@@ -628,7 +635,13 @@ async fn run_create(
         if let Some(by) = &clean {
             ctx.step(2, None).await?;
             let limit = Duration::from_secs(st.config.ready_timeout_secs);
-            if !wait_ready(&ctx, &provider, &backend_ref, limit).await? {
+            // Made from a golden image: ready once the guest reports its new name (Windows
+            // shows an address while still in setup, and renames itself after it).
+            let expect = prepared
+                .as_ref()
+                .and_then(|p| p.guest.as_ref())
+                .map(|g| (g.hostname.clone(), spec.os));
+            if !wait_ready(&ctx, &provider, &backend_ref, limit, expect).await? {
                 ctx.log(format!(
                     "It didn't report a network address within {} minutes; taking the clean snapshot anyway.",
                     limit.as_secs().div_ceil(60)
@@ -680,6 +693,12 @@ async fn run_create(
     .await;
     if result.is_err() {
         let _ = set_state(&st, id, MachineState::Error, None).await;
+        // Nothing was defined on the backend: the seed disc isn't needed any more.
+        if let Some(p) = &prepared
+            && provider.state(&spec.backend_name).await.is_err()
+        {
+            st.images.release(p.guest.as_ref()).await;
+        }
     }
     result
 }
@@ -691,13 +710,25 @@ async fn wait_ready(
     provider: &Arc<dyn Provider>,
     backend_ref: &str,
     limit: Duration,
+    expect_hostname: Option<(String, OsFamily)>,
 ) -> LabResult<bool> {
     let started = tokio::time::Instant::now();
     let mut last_note = 0;
     loop {
         if let Ok(Some(ip)) = provider.ip_address(backend_ref).await {
-            ctx.log(format!("It's up: network address {ip}")).await?;
-            return Ok(true);
+            match &expect_hostname {
+                None => {
+                    ctx.log(format!("It's up: network address {ip}")).await?;
+                    return Ok(true);
+                }
+                Some((want, os)) => {
+                    if guest_hostname_is(provider, backend_ref, want, os).await {
+                        ctx.log(format!("It's up as {want}: network address {ip}"))
+                            .await?;
+                        return Ok(true);
+                    }
+                }
+            }
         }
         let waited = started.elapsed();
         if waited >= limit {
@@ -713,6 +744,26 @@ async fn wait_ready(
             _ = tokio::time::sleep(READY_POLL) => {}
             _ = ctx.cancellation().cancelled() => return Ok(false),
         }
+    }
+}
+
+/// Does the guest agent report `want` as the guest's host name?
+async fn guest_hostname_is(
+    provider: &Arc<dyn Provider>,
+    backend_ref: &str,
+    want: &str,
+    os: &OsFamily,
+) -> bool {
+    let prog = match os {
+        OsFamily::Windows => r"C:\Windows\System32\hostname.exe",
+        _ => "hostname",
+    };
+    match provider
+        .exec(backend_ref, prog, &[], Some(Duration::from_secs(10)))
+        .await
+    {
+        Ok(o) if o.exit_code == 0 => o.stdout.trim().eq_ignore_ascii_case(want),
+        _ => false,
     }
 }
 
@@ -1008,7 +1059,9 @@ async fn run_delete(
             return Err(e);
         }
     }
+    let guest = image_store::get_guest(&st.db, m.id).await.ok().flatten();
     db::delete_machine(&st.db, m.id).await?;
+    st.images.release(guest.as_ref()).await;
     st.events.send(Event::MachineDeleted { id: m.id });
     ctx.update(format!("Deleted {}", m.name), Some(1.0)).await
 }

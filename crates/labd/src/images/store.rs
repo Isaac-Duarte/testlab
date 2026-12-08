@@ -1,0 +1,304 @@
+//! SQLite access for the image library (`images`) and per-machine guest details
+//! (`machine_guest`). Kept apart from `db.rs`; same conventions (enum names, fixed-width UTC).
+
+use std::str::FromStr;
+
+use lab_core::{Image, ImageKind, ImageState, LabError, LabResult};
+use sqlx::FromRow;
+use uuid::Uuid;
+
+use crate::db::{Db, enc, fmt_ts, now, parse_ts};
+use crate::error::internal;
+
+fn dec<T: serde::de::DeserializeOwned>(s: &str) -> LabResult<T> {
+    serde_json::from_value(serde_json::Value::String(s.to_owned()))
+        .map_err(|e| LabError::Other(format!("bad enum value {s:?} in database: {e}").into()))
+}
+
+fn uuid(s: &str) -> LabResult<Uuid> {
+    Uuid::from_str(s).map_err(internal)
+}
+
+/// An image row plus columns the API type doesn't expose.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageRecord {
+    pub image: Image,
+    pub source_url: Option<String>,
+    pub built_from: Option<Uuid>,
+}
+
+#[derive(FromRow)]
+struct ImageRow {
+    id: String,
+    catalog_id: String,
+    kind: String,
+    name: String,
+    path: String,
+    managed: bool,
+    state: String,
+    size_bytes: Option<i64>,
+    sha256: Option<String>,
+    source_url: Option<String>,
+    built_from: Option<String>,
+    job_id: Option<String>,
+    error: Option<String>,
+    created_at: String,
+    used_by: i64,
+}
+
+/// `SELECT` of every image column plus `used_by`, followed by `$rest` (static SQL).
+macro_rules! select {
+    ($rest:literal) => {
+        concat!(
+            "SELECT i.*,
+                (SELECT COUNT(*) FROM machine_guest g WHERE g.image_id = i.id)
+              + (SELECT COUNT(*) FROM images x WHERE x.built_from = i.id) AS used_by
+             FROM images i ",
+            $rest
+        )
+    };
+}
+
+impl ImageRow {
+    fn into_record(self) -> LabResult<ImageRecord> {
+        Ok(ImageRecord {
+            image: Image {
+                id: uuid(&self.id)?,
+                catalog_id: self.catalog_id,
+                kind: dec(&self.kind)?,
+                name: self.name,
+                path: self.path,
+                state: dec(&self.state)?,
+                size_bytes: self.size_bytes.map(|s| s.max(0) as u64),
+                sha256: self.sha256,
+                managed: self.managed,
+                used_by: self.used_by.max(0) as u32,
+                job_id: self.job_id.as_deref().map(uuid).transpose()?,
+                error: self.error,
+                created_at: parse_ts(&self.created_at)?,
+            },
+            source_url: self.source_url,
+            built_from: self.built_from.as_deref().map(uuid).transpose()?,
+        })
+    }
+}
+
+pub async fn insert_image(db: &Db, r: &ImageRecord) -> LabResult<()> {
+    let i = &r.image;
+    sqlx::query(
+        "INSERT INTO images (id, catalog_id, kind, name, path, managed, state, size_bytes, sha256,
+                             source_url, built_from, job_id, error, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+    )
+    .bind(i.id.to_string())
+    .bind(&i.catalog_id)
+    .bind(enc(&i.kind))
+    .bind(&i.name)
+    .bind(&i.path)
+    .bind(i.managed)
+    .bind(enc(&i.state))
+    .bind(i.size_bytes.map(|s| s as i64))
+    .bind(&i.sha256)
+    .bind(&r.source_url)
+    .bind(r.built_from.map(|b| b.to_string()))
+    .bind(i.job_id.map(|j| j.to_string()))
+    .bind(&i.error)
+    .bind(fmt_ts(i.created_at))
+    .execute(db)
+    .await
+    .map_err(internal)?;
+    Ok(())
+}
+
+pub async fn list_images(db: &Db) -> LabResult<Vec<ImageRecord>> {
+    let rows: Vec<ImageRow> = sqlx::query_as(select!("ORDER BY i.created_at"))
+        .fetch_all(db)
+        .await
+        .map_err(internal)?;
+    rows.into_iter().map(ImageRow::into_record).collect()
+}
+
+pub async fn get_image(db: &Db, id: Uuid) -> LabResult<Option<ImageRecord>> {
+    let row: Option<ImageRow> = sqlx::query_as(select!("WHERE i.id = ?1"))
+        .bind(id.to_string())
+        .fetch_optional(db)
+        .await
+        .map_err(internal)?;
+    row.map(ImageRow::into_record).transpose()
+}
+
+/// Newest image of `kind` for `catalog_id` in `state` (if any).
+pub async fn find_image(
+    db: &Db,
+    catalog_id: &str,
+    kind: ImageKind,
+    state: ImageState,
+) -> LabResult<Option<ImageRecord>> {
+    let row: Option<ImageRow> = sqlx::query_as(select!(
+        "WHERE i.catalog_id = ?1 AND i.kind = ?2 AND i.state = ?3
+         ORDER BY i.created_at DESC LIMIT 1"
+    ))
+    .bind(catalog_id)
+    .bind(enc(&kind))
+    .bind(enc(&state))
+    .fetch_optional(db)
+    .await
+    .map_err(internal)?;
+    row.map(ImageRow::into_record).transpose()
+}
+
+/// Finish (or fail) a pending image.
+pub async fn set_image_result(
+    db: &Db,
+    id: Uuid,
+    state: ImageState,
+    size_bytes: Option<u64>,
+    sha256: Option<&str>,
+    error: Option<&str>,
+) -> LabResult<()> {
+    sqlx::query(
+        "UPDATE images SET state = ?2, size_bytes = COALESCE(?3, size_bytes),
+                           sha256 = COALESCE(?4, sha256), error = ?5
+         WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .bind(enc(&state))
+    .bind(size_bytes.map(|s| s as i64))
+    .bind(sha256)
+    .bind(error)
+    .execute(db)
+    .await
+    .map_err(internal)?;
+    Ok(())
+}
+
+pub async fn set_image_path(db: &Db, id: Uuid, path: &str) -> LabResult<()> {
+    sqlx::query("UPDATE images SET path = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(path)
+        .execute(db)
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
+
+pub async fn set_image_job(db: &Db, id: Uuid, job: Uuid) -> LabResult<()> {
+    sqlx::query("UPDATE images SET job_id = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(job.to_string())
+        .execute(db)
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
+
+pub async fn delete_image(db: &Db, id: Uuid) -> LabResult<()> {
+    sqlx::query("DELETE FROM images WHERE id = ?1")
+        .bind(id.to_string())
+        .execute(db)
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
+
+/// After a restart nothing is downloading or building any more.
+pub async fn fail_interrupted_images(db: &Db) -> LabResult<u64> {
+    let res = sqlx::query(
+        "UPDATE images SET state = 'failed',
+                error = 'Interrupted by a labd restart. Delete it and try again.'
+         WHERE state = 'pending'",
+    )
+    .execute(db)
+    .await
+    .map_err(internal)?;
+    Ok(res.rows_affected())
+}
+
+/// Names of machines cloned from image `id`.
+pub async fn machines_using(db: &Db, id: Uuid) -> LabResult<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT m.name FROM machine_guest g JOIN machines m ON m.id = g.machine_id
+         WHERE g.image_id = ?1 ORDER BY m.name",
+    )
+    .bind(id.to_string())
+    .fetch_all(db)
+    .await
+    .map_err(internal)
+}
+
+// ---------- machine_guest ----------
+
+/// A machine's guest details. `password` is secret: never log or return it to non-owners.
+#[derive(Clone, PartialEq)]
+pub struct GuestRecord {
+    pub machine_id: Uuid,
+    pub image_id: Option<Uuid>,
+    pub hostname: String,
+    pub username: String,
+    pub password: String,
+    pub seed_path: Option<String>,
+}
+
+impl std::fmt::Debug for GuestRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuestRecord")
+            .field("machine_id", &self.machine_id)
+            .field("image_id", &self.image_id)
+            .field("hostname", &self.hostname)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("seed_path", &self.seed_path)
+            .finish()
+    }
+}
+
+#[derive(FromRow)]
+struct GuestRow {
+    machine_id: String,
+    image_id: Option<String>,
+    hostname: String,
+    username: String,
+    password: String,
+    seed_path: Option<String>,
+}
+
+pub async fn insert_guest(db: &Db, g: &GuestRecord) -> LabResult<()> {
+    sqlx::query(
+        "INSERT INTO machine_guest (machine_id, image_id, hostname, username, password, seed_path,
+                                    created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(machine_id) DO UPDATE SET image_id = excluded.image_id,
+            hostname = excluded.hostname, username = excluded.username,
+            password = excluded.password, seed_path = excluded.seed_path",
+    )
+    .bind(g.machine_id.to_string())
+    .bind(g.image_id.map(|i| i.to_string()))
+    .bind(&g.hostname)
+    .bind(&g.username)
+    .bind(&g.password)
+    .bind(&g.seed_path)
+    .bind(fmt_ts(now()))
+    .execute(db)
+    .await
+    .map_err(internal)?;
+    Ok(())
+}
+
+pub async fn get_guest(db: &Db, machine_id: Uuid) -> LabResult<Option<GuestRecord>> {
+    let row: Option<GuestRow> = sqlx::query_as("SELECT * FROM machine_guest WHERE machine_id = ?1")
+        .bind(machine_id.to_string())
+        .fetch_optional(db)
+        .await
+        .map_err(internal)?;
+    row.map(|r| {
+        Ok(GuestRecord {
+            machine_id: uuid(&r.machine_id)?,
+            image_id: r.image_id.as_deref().map(uuid).transpose()?,
+            hostname: r.hostname,
+            username: r.username,
+            password: r.password,
+            seed_path: r.seed_path,
+        })
+    })
+    .transpose()
+}

@@ -155,6 +155,16 @@ pub fn pick_endpoint(
     Ok(picked.clone())
 }
 
+/// Fill in the guest's account on RDP/SSH endpoints that don't carry credentials yet.
+pub fn add_guest_credentials(endpoints: &mut [ConsoleEndpoint], username: &str, password: &str) {
+    for ep in endpoints.iter_mut().filter(|e| {
+        matches!(e.protocol, ConsoleProtocol::Rdp | ConsoleProtocol::Ssh) && e.username.is_none()
+    }) {
+        ep.username = Some(username.to_owned());
+        ep.password = Some(password.to_owned());
+    }
+}
+
 fn validate(req: &OpenConsoleRequest) -> LabResult<()> {
     if !(1..=8192).contains(&req.width) || !(1..=8192).contains(&req.height) {
         return Err(LabError::invalid(
@@ -224,7 +234,11 @@ pub async fn open_console(
         .into());
     }
     let provider = provider_for(&st, &m.provider)?;
-    let endpoints = provider.consoles(&m.backend_ref).await?;
+    let mut endpoints = provider.consoles(&m.backend_ref).await?;
+    // RDP/SSH into the guest use the local account Testlab created in it (never logged).
+    if let Some(g) = crate::images::store::get_guest(&st.db, m.id).await? {
+        add_guest_credentials(&mut endpoints, &g.username, &g.password);
+    }
     let endpoint = pick_endpoint(&m, &endpoints, req.protocol)?;
     let protocol = endpoint.protocol;
     let token = st.consoles.issue(Ticket {

@@ -6,8 +6,10 @@ use anyhow::Context;
 use clap::Parser;
 use labd::auth::{DevIdentity, IdentityResolver, TailscaleIdentity};
 use labd::capacity::SystemProbe;
+use labd::catalog::Catalog;
 use labd::config::{Config, DEFAULT_CONFIG_PATH};
-use labd::images::{FakeImages, ImageCatalog, NoImages};
+use labd::images::golden::KeySender;
+use labd::images::{FakeImages, ImageCatalog, ImageLibrary, store as image_store};
 use labd::{AppState, Deps, db, providers, reconciler};
 use tracing_subscriber::EnvFilter;
 
@@ -62,16 +64,35 @@ async fn main() -> anyhow::Result<()> {
             config.trusted_proxies.clone(),
         )),
     };
-    let images: Arc<dyn ImageCatalog> = if config.dev_fake_provider {
-        Arc::new(FakeImages)
-    } else {
-        Arc::new(NoImages)
-    };
+    let stale = image_store::fail_interrupted_images(&db).await?;
+    if stale > 0 {
+        tracing::warn!(
+            stale,
+            "marked image downloads/builds interrupted by the last restart as failed"
+        );
+    }
     let probe = Arc::new(SystemProbe {
         data_dir: config.data_dir.clone(),
         memory_reserve_mib: config.memory_reserve_mib,
     });
-    let registry = providers::build_registry(&config).await?;
+    let (registry, libvirt) = providers::build(&config).await?;
+    if stale > 0
+        && let Some(p) = registry.get(&lab_core::ProviderKind::Libvirt)
+    {
+        for vm in labd::images::golden::remove_interrupted_builds(p, &config.data_dir).await {
+            tracing::warn!(vm, "deleted the build VM of an interrupted image build");
+        }
+    }
+    let images: Arc<dyn ImageCatalog> = if config.dev_fake_provider {
+        Arc::new(FakeImages)
+    } else {
+        let keys = libvirt.map(|l| Arc::new(l) as Arc<dyn KeySender>);
+        Arc::new(ImageLibrary::new(
+            Catalog::embedded().clone(),
+            config.data_dir.clone(),
+            keys,
+        ))
+    };
     let listen = config.listen;
 
     let state = AppState::new(Deps {

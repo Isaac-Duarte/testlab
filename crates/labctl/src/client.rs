@@ -4,7 +4,9 @@
 use std::fmt;
 use std::time::Duration;
 
-use lab_core::{ApiError, HostCapacity, Job, Machine, Snapshot, User};
+use lab_core::{
+    ApiError, CatalogResponse, HostCapacity, Image, Job, Machine, MachineLogin, Snapshot, User,
+};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -183,6 +185,68 @@ impl Client {
         self.call(reqwest::Method::POST, path, body).await
     }
 
+    pub async fn catalog(&self) -> ClientResult<(CatalogResponse, Value)> {
+        self.get("/api/catalog").await
+    }
+
+    pub async fn images(&self) -> ClientResult<(Vec<Image>, Value)> {
+        self.get("/api/images").await
+    }
+
+    pub async fn register_image(&self, catalog_id: &str, path: &str) -> ClientResult<(Job, Value)> {
+        let body = json!({ "catalog_id": catalog_id, "path": path });
+        self.post("/api/images/register", Some(body)).await
+    }
+
+    pub async fn download_image(&self, catalog_id: &str) -> ClientResult<(Job, Value)> {
+        self.post(
+            "/api/images/download",
+            Some(json!({ "catalog_id": catalog_id })),
+        )
+        .await
+    }
+
+    pub async fn build_image(
+        &self,
+        catalog_id: &str,
+        keep_vm_on_failure: bool,
+    ) -> ClientResult<(Job, Value)> {
+        let body = json!({ "catalog_id": catalog_id, "keep_vm_on_failure": keep_vm_on_failure });
+        self.post("/api/images/build", Some(body)).await
+    }
+
+    /// A build job's log (plain text).
+    pub async fn build_log(&self, job: Uuid) -> ClientResult<String> {
+        let url = format!("{}/api/images/logs/{job}", self.base);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| ClientError::Unreachable {
+                url: self.base.clone(),
+                detail: e.to_string(),
+            })?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.unwrap_or_default();
+        if !status.is_success() {
+            let error = serde_json::from_slice::<ApiError>(&bytes).unwrap_or_else(|_| ApiError {
+                code: format!("http_{}", status.as_u16()),
+                message: format!("labd answered HTTP {status}"),
+                hint: None,
+            });
+            return Err(ClientError::Api {
+                status: status.as_u16(),
+                error,
+            });
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub async fn login(&self, machine: Uuid) -> ClientResult<(MachineLogin, Value)> {
+        self.get(&format!("/api/machines/{machine}/login")).await
+    }
+
     pub async fn me(&self) -> ClientResult<(User, Value)> {
         self.get("/api/me").await
     }
@@ -310,6 +374,26 @@ fn encode_segment(s: &str) -> String {
 }
 
 /// Pick the machine `query` names: exact name, else a unique id prefix (4+ chars).
+/// An image by id or id prefix.
+pub fn resolve_image<'a>(images: &'a [Image], query: &str) -> ClientResult<&'a Image> {
+    let q = query.to_lowercase();
+    let found: Vec<&Image> = images
+        .iter()
+        .filter(|i| i.id.to_string().starts_with(&q))
+        .collect();
+    match found.as_slice() {
+        [one] => Ok(one),
+        [] => Err(ClientError::local(
+            format!("no image has an id starting with \"{query}\""),
+            Some("Run `labctl images` to see the ids."),
+        )),
+        _ => Err(ClientError::local(
+            format!("\"{query}\" matches more than one image"),
+            Some("Type more of the id."),
+        )),
+    }
+}
+
 pub fn resolve_machine<'a>(machines: &'a [Machine], query: &str) -> ClientResult<&'a Machine> {
     let by_name: Vec<&Machine> = machines.iter().filter(|m| m.name == query).collect();
     match by_name.len() {

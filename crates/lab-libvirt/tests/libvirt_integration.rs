@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lab_core::{
-    ConsoleProtocol, CreateSpec, LabError, MachineState, OsFamily, Provider, Resources,
+    ConsoleProtocol, ConsoleScope, CreateSpec, LabError, MachineState, OsFamily, Provider,
+    Resources,
 };
 use lab_libvirt::{LibvirtConfig, LibvirtProvider};
 
@@ -219,6 +220,7 @@ async fn linked_clone_lifecycle_with_snapshots() {
     assert_eq!(me.resources.vcpus, 1);
     assert_eq!(me.resources.memory_mib, 1024);
     assert_eq!(me.resources.disk_gib, 1);
+    assert!(me.managed, "Testlab-created domains are managed");
 
     // start -> Running, VNC console with a password
     p.start(name).await.unwrap();
@@ -230,6 +232,7 @@ async fn linked_clone_lifecycle_with_snapshots() {
         .find(|c| c.protocol == ConsoleProtocol::Vnc)
         .expect("vnc console");
     assert_eq!(vnc.host, "127.0.0.1");
+    assert_eq!(vnc.scope, ConsoleScope::HostLoopback);
     assert!(vnc.port >= 5900);
     assert_eq!(vnc.password.as_ref().map(String::len), Some(8));
 
@@ -250,9 +253,10 @@ async fn linked_clone_lifecycle_with_snapshots() {
         .find(|c| c.protocol == ConsoleProtocol::Ssh)
         .expect("ssh console once the IP is known");
     assert_eq!((ssh.host.as_str(), ssh.port), (ip.as_str(), 22));
+    assert_eq!(ssh.scope, ConsoleScope::GuestNetwork);
 
     // no guest agent in this image: clear, actionable error
-    let e = p.exec(name, "/bin/true", &[]).await.unwrap_err();
+    let e = p.exec(name, "/bin/true", &[], None).await.unwrap_err();
     assert_eq!(e.code(), "backend", "{e}");
     assert!(e.hint().unwrap().contains("guest agent"), "{:?}", e.hint());
 
@@ -454,7 +458,10 @@ async fn guest_agent_exec_and_file_copy() {
     // Wait for cloud-init to install and start the agent.
     let mut last = None;
     for _ in 0..120 {
-        match p.exec(name, "/bin/true", &[]).await {
+        match p
+            .exec(name, "/bin/true", &[], Some(Duration::from_secs(20)))
+            .await
+        {
             Ok(_) => {
                 last = None;
                 break;
@@ -470,6 +477,7 @@ async fn guest_agent_exec_and_file_copy() {
             name,
             "/bin/sh",
             &["-c".into(), "echo hello; echo oops >&2; exit 3".into()],
+            Some(Duration::from_secs(60)),
         )
         .await
         .unwrap();
@@ -487,7 +495,12 @@ async fn guest_agent_exec_and_file_copy() {
         data.len() as u64
     );
     let out = p
-        .exec(name, "/usr/bin/sha256sum", &["/tmp/payload.bin".into()])
+        .exec(
+            name,
+            "/usr/bin/sha256sum",
+            &["/tmp/payload.bin".into()],
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(out.exit_code, 0, "{out:?}");
@@ -592,6 +605,7 @@ async fn list_includes_existing_vms_read_only() {
         .find(|m| m.backend_ref == "win11-controlup")
         .expect("win11-controlup is listed");
     assert_eq!(win.os_hint, Some(OsFamily::Windows));
+    assert!(!win.managed, "pre-existing VMs are not Testlab-managed");
     assert!(win.resources.vcpus > 0 && win.resources.memory_mib > 0);
     assert!(win.resources.disk_gib > 0, "{:?}", win.resources);
     if let Some(cros) = all.iter().find(|m| m.backend_ref == "chromeos-flex") {

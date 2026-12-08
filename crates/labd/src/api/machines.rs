@@ -2,110 +2,64 @@
 //!
 //! Ownership: members see their own machines plus shared ones, and act only on their own.
 //! Admins can see (`?all=true`) and act on every machine. Every mutation writes an audit row.
+//! Everything that touches a backend runs as a job (202 + `Job`), so the UI shows uniform
+//! progress; checks (ownership, quota, RAM) happen up front and fail the request directly.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use lab_core::{
-    CreateSpec, Job, JobKind, LabError, LabResult, Machine, MachineState, OsFamily, Provider,
-    ProviderKind, Resources, SizePreset, User,
+    CreateMachineRequest, CreateMachineResponse, CreateSpec, DeleteMachineRequest, Job, JobKind,
+    LabError, LabResult, ListMachinesQuery, Machine, MachineState, OsFamily, Provider,
+    ProviderKind, Resources, StopRequest, UpdateMachineRequest, User,
 };
-use serde::{Deserialize, Serialize};
-use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
 use crate::capacity::{admit_memory, gib};
-use crate::db::{self, MachineRecord};
+use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
 use crate::events::Event;
 use crate::images::NO_IMAGE_HINT;
 use crate::jobs::JobCtx;
 use crate::state::AppState;
 
-// ---------- request/response types ----------
-
-#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
-pub struct CreateMachineRequest {
-    /// Shown everywhere; letters, digits, `.`, `_`, `-`; unique among your machines.
-    pub name: String,
-    pub os: OsFamily,
-    /// Catalog id, e.g. "win11-24h2", "ubuntu-24.04-desktop".
-    pub os_variant: String,
-    pub size: SizePreset,
-    /// Required when `size` is `custom`; overrides the preset otherwise.
-    pub resources: Option<Resources>,
-    #[serde(default)]
-    pub gpu: bool,
-    pub agent_profile_id: Option<Uuid>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
-pub struct CreateMachineResponse {
-    pub machine: Machine,
-    /// The `create_machine` job; follow it via `/api/events` or `/api/jobs/{id}`.
-    pub job: Job,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, ToSchema)]
-pub struct StopRequest {
-    /// Power off instead of asking the guest OS to shut down.
-    #[serde(default)]
-    pub force: bool,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
-pub struct DeleteMachineRequest {
-    /// Must equal the machine's name exactly.
-    pub confirm_name: String,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, ToSchema)]
-pub struct UpdateMachineRequest {
-    pub name: Option<String>,
-    pub notes: Option<String>,
-    /// Let every teammate see this machine (read-only).
-    pub shared: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, IntoParams)]
-pub struct ListQuery {
-    /// Admins only: every machine, not just yours and shared ones.
-    #[serde(default)]
-    pub all: bool,
-}
+pub const FORCE_STOP_HINT: &str = "Use Force stop.";
 
 // ---------- access helpers ----------
 
-pub fn can_view(user: &CurrentUser, rec: &MachineRecord) -> bool {
-    user.is_admin() || rec.machine.owner_id == user.0.id || rec.shared
+pub fn can_view(user: &CurrentUser, m: &Machine) -> bool {
+    user.is_admin() || m.owner_id == user.0.id || m.shared
 }
 
-pub fn can_act(user: &CurrentUser, rec: &MachineRecord) -> bool {
-    user.is_admin() || rec.machine.owner_id == user.0.id
+pub fn can_act(user: &CurrentUser, m: &Machine) -> bool {
+    user.is_admin() || m.owner_id == user.0.id
 }
 
 /// The machine if the user may see it; NotFound otherwise (don't reveal it exists).
-pub async fn load_visible(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<MachineRecord> {
+pub async fn load_visible(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
     match db::get_machine(&st.db, id).await? {
-        Some(rec) if can_view(user, &rec) => Ok(rec),
+        Some(m) if can_view(user, &m) => Ok(m),
         _ => Err(LabError::not_found("That machine")),
     }
 }
 
 /// The machine if the user may change it.
-pub async fn load_actionable(
-    st: &AppState,
-    user: &CurrentUser,
-    id: Uuid,
-) -> LabResult<MachineRecord> {
-    let rec = load_visible(st, user, id).await?;
-    if !can_act(user, &rec) {
-        return Err(LabError::Forbidden);
+pub async fn load_actionable(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
+    let m = load_visible(st, user, id).await?;
+    if !can_act(user, &m) {
+        return Err(LabError::forbidden(
+            format!(
+                "Only {} (the owner) or an admin can change this machine",
+                m.owner_login
+            ),
+            Some("Ask the owner, or create your own machine."),
+        ));
     }
-    Ok(rec)
+    Ok(m)
 }
 
 pub fn provider_for(st: &AppState, kind: &ProviderKind) -> LabResult<Arc<dyn Provider>> {
@@ -119,14 +73,14 @@ pub fn provider_for(st: &AppState, kind: &ProviderKind) -> LabResult<Arc<dyn Pro
 
 /// Reload a machine and broadcast it.
 pub async fn emit_machine(st: &AppState, id: Uuid) -> LabResult<Machine> {
-    let rec = db::get_machine(&st.db, id)
+    let m = db::get_machine(&st.db, id)
         .await?
         .ok_or_else(|| LabError::not_found("That machine"))?;
-    st.events.send(Event::Machine(rec.machine.clone()));
-    Ok(rec.machine)
+    st.events.send(Event::Machine(m.clone()));
+    Ok(m)
 }
 
-async fn set_state(
+pub async fn set_state(
     st: &AppState,
     id: Uuid,
     state: MachineState,
@@ -136,7 +90,23 @@ async fn set_state(
     emit_machine(st, id).await
 }
 
-async fn audit(
+/// Re-read state + IP from the backend (fallback state if the backend can't say).
+pub async fn refresh_state(
+    st: &AppState,
+    provider: &Arc<dyn Provider>,
+    m: &Machine,
+    fallback: MachineState,
+) -> LabResult<Machine> {
+    let state = provider.state(&m.backend_ref).await.unwrap_or(fallback);
+    let ip = if state == MachineState::Running {
+        provider.ip_address(&m.backend_ref).await.ok().flatten()
+    } else {
+        None
+    };
+    set_state(st, m.id, state, ip.as_deref()).await
+}
+
+pub async fn audit(
     st: &AppState,
     user: &CurrentUser,
     action: &str,
@@ -156,6 +126,16 @@ async fn audit(
         detail,
     )
     .await
+}
+
+fn not_while_transient(m: &Machine) -> LabResult<()> {
+    if matches!(m.state, MachineState::Creating | MachineState::Deleting) {
+        return Err(LabError::conflict(
+            "This machine is still being set up or removed",
+            Some("Wait for that to finish first."),
+        ));
+    }
+    Ok(())
 }
 
 // ---------- validation ----------
@@ -246,22 +226,13 @@ fn is_active(s: &MachineState) -> bool {
 const QUOTA_HINT: &str = "Delete a machine you no longer need, pick a smaller size, or ask an admin to raise your quota.";
 
 /// `owner`'s quota vs. the sum of their machines plus `new` (if creating).
-pub fn check_quota(
-    owner: &User,
-    owned: &[MachineRecord],
-    new: Option<&Resources>,
-) -> LabResult<()> {
+pub fn check_quota(owner: &User, owned: &[Machine], new: Option<&Resources>) -> LabResult<()> {
     let q = &owner.quota;
     let (mut cpu, mut mem, mut disk) = (0u64, 0u64, 0u64);
-    for m in owned {
-        cpu += m.machine.resources.vcpus as u64;
-        mem += m.machine.resources.memory_mib;
-        disk += m.machine.resources.disk_gib;
-    }
-    if let Some(r) = new {
-        cpu += r.vcpus as u64;
-        mem += r.memory_mib;
-        disk += r.disk_gib;
+    for m in owned.iter().map(|m| &m.resources).chain(new) {
+        cpu += m.vcpus as u64;
+        mem += m.memory_mib;
+        disk += m.disk_gib;
     }
     let over = |what: String| LabError::Capacity {
         message: format!("this would go over your quota: {what}"),
@@ -287,14 +258,10 @@ pub fn check_quota(
 }
 
 /// `max_running`: may one more of `owner`'s machines run (excluding `except`)?
-pub fn check_running_quota(
-    owner: &User,
-    owned: &[MachineRecord],
-    except: Option<Uuid>,
-) -> LabResult<()> {
+pub fn check_running_quota(owner: &User, owned: &[Machine], except: Option<Uuid>) -> LabResult<()> {
     let running = owned
         .iter()
-        .filter(|m| Some(m.machine.id) != except && is_active(&m.machine.state))
+        .filter(|m| Some(m.id) != except && is_active(&m.state))
         .count();
     if running as u32 >= owner.quota.max_running {
         return Err(LabError::Capacity {
@@ -318,14 +285,9 @@ pub async fn admit(st: &AppState, need_mib: u64, except: Option<Uuid>) -> LabRes
     let pending: u64 = db::list_machines(&st.db)
         .await?
         .iter()
-        .filter(|m| Some(m.machine.id) != except)
-        .filter(|m| {
-            matches!(
-                m.machine.state,
-                MachineState::Creating | MachineState::Starting
-            )
-        })
-        .map(|m| m.machine.resources.memory_mib)
+        .filter(|m| Some(m.id) != except)
+        .filter(|m| matches!(m.state, MachineState::Creating | MachineState::Starting))
+        .map(|m| m.resources.memory_mib)
         .sum();
     admit_memory(&cap, need_mib, pending)
 }
@@ -348,22 +310,42 @@ fn backend_name(login: &str, name: &str, id: Uuid) -> String {
     format!("tl-{user}-{name}-{tag}")
 }
 
+/// Submit a job for `m`; 202 + the job.
+async fn machine_job<F, Fut>(
+    st: &AppState,
+    user: &CurrentUser,
+    kind: JobKind,
+    m: &Machine,
+    message: String,
+    work: F,
+) -> AppResult<(StatusCode, ApiJson<Job>)>
+where
+    F: FnOnce(JobCtx) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = LabResult<()>> + Send + 'static,
+{
+    let job = st
+        .jobs
+        .submit(kind, Some(m.id), user.0.id, message, work)
+        .await?;
+    Ok((StatusCode::ACCEPTED, ApiJson(job)))
+}
+
 // ---------- handlers ----------
 
 /// Your machines plus shared ones (admins: `?all=true` for every machine).
-#[utoipa::path(get, path = "/api/machines", tag = "machines", params(ListQuery),
+#[utoipa::path(get, path = "/api/machines", tag = "machines", params(ListMachinesQuery),
     responses((status = 200, body = Vec<Machine>), (status = 401, body = lab_core::ApiError)))]
 pub async fn list_machines(
     State(st): State<AppState>,
     user: CurrentUser,
-    ApiQuery(q): ApiQuery<ListQuery>,
+    ApiQuery(q): ApiQuery<ListMachinesQuery>,
 ) -> AppResult<ApiJson<Vec<Machine>>> {
-    let recs = if q.all && user.is_admin() {
+    let list = if q.all && user.is_admin() {
         db::list_machines(&st.db).await?
     } else {
         db::list_visible_machines(&st.db, user.0.id).await?
     };
-    Ok(ApiJson(recs.into_iter().map(|r| r.machine).collect()))
+    Ok(ApiJson(list))
 }
 
 #[utoipa::path(get, path = "/api/machines/{id}", tag = "machines",
@@ -374,7 +356,7 @@ pub async fn get_machine(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<ApiJson<Machine>> {
-    Ok(ApiJson(load_visible(&st, &user, id).await?.machine))
+    Ok(ApiJson(load_visible(&st, &user, id).await?))
 }
 
 /// Create a machine. Validates, checks quota and RAM, then returns 202 with a job.
@@ -435,6 +417,7 @@ pub async fn create_machine(
         id,
         name: name.clone(),
         owner_id: user.0.id,
+        owner_login: user.0.login.clone(),
         os: req.os,
         os_variant: req.os_variant.clone(),
         provider: kind,
@@ -445,19 +428,13 @@ pub async fn create_machine(
         agent_installed: false,
         ip_address: None,
         notes: String::new(),
+        shared: false,
+        gpu: req.gpu,
+        imported: false,
         created_at: db::now(),
         expires_at: None,
     };
-    db::insert_machine(
-        &st.db,
-        &MachineRecord {
-            machine: machine.clone(),
-            gpu: req.gpu,
-            shared: false,
-            imported: false,
-        },
-    )
-    .await?;
+    db::insert_machine(&st.db, &machine).await?;
     let spec = CreateSpec {
         backend_name: machine.backend_ref.clone(),
         os: req.os,
@@ -542,25 +519,22 @@ pub async fn update_machine(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<UpdateMachineRequest>,
 ) -> AppResult<ApiJson<Machine>> {
-    let rec = load_actionable(&st, &user, id).await?;
+    let m = load_actionable(&st, &user, id).await?;
     let name = match &req.name {
         Some(n) => validate_name(n)?,
-        None => rec.machine.name.clone(),
+        None => m.name.clone(),
     };
-    let notes = req
-        .notes
-        .clone()
-        .unwrap_or_else(|| rec.machine.notes.clone());
+    let notes = req.notes.clone().unwrap_or_else(|| m.notes.clone());
     if notes.len() > 4000 {
         return Err(LabError::invalid("Notes are limited to 4000 characters", None).into());
     }
-    let shared = req.shared.unwrap_or(rec.shared);
+    let shared = req.shared.unwrap_or(m.shared);
     db::update_machine_meta(&st.db, id, &name, &notes, shared).await?;
     audit(
         &st,
         &user,
         "machine.update",
-        &rec.machine,
+        &m,
         serde_json::to_value(&req).unwrap_or_default(),
     )
     .await?;
@@ -570,27 +544,27 @@ pub async fn update_machine(
 /// Start a stopped machine (subject to your running-machine limit and free host RAM).
 #[utoipa::path(post, path = "/api/machines/{id}/start", tag = "machines",
     params(("id" = Uuid, Path, description = "Machine id")),
-    responses((status = 200, body = Machine), (status = 409, body = lab_core::ApiError, description = "Not enough RAM / over quota")))]
+    responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError, description = "Busy, not enough RAM, or over quota")))]
 pub async fn start_machine(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
-) -> AppResult<ApiJson<Machine>> {
-    let rec = load_actionable(&st, &user, id).await?;
-    let m = &rec.machine;
+) -> AppResult<(StatusCode, ApiJson<Job>)> {
+    let m = load_actionable(&st, &user, id).await?;
     st.jobs.ensure_idle(id)?;
-    match m.state {
-        MachineState::Running => return Ok(ApiJson(m.clone())),
-        MachineState::Creating | MachineState::Deleting => {
-            return Err(LabError::invalid(
-                "This machine is still being set up or removed",
-                Some("Wait for that to finish first."),
-            )
-            .into());
-        }
-        _ => {}
-    }
+    not_while_transient(&m)?;
     let provider = provider_for(&st, &m.provider)?;
+    if m.state == MachineState::Running {
+        return machine_job(
+            &st,
+            &user,
+            JobKind::StartMachine,
+            &m,
+            format!("Starting {}", m.name),
+            |ctx| async move { ctx.update("Already running", Some(1.0)).await },
+        )
+        .await;
+    }
     let owner = db::get_user(&st.db, m.owner_id)
         .await?
         .ok_or_else(|| LabError::not_found("The machine's owner"))?;
@@ -598,33 +572,49 @@ pub async fn start_machine(
     check_running_quota(&owner, &owned, Some(id))?;
     admit(&st, m.resources.memory_mib, Some(id)).await?;
 
-    audit(&st, &user, "machine.start", m, serde_json::json!({})).await?;
+    audit(&st, &user, "machine.start", &m, serde_json::json!({})).await?;
+    // Mark it starting before queueing, so concurrent admissions count its RAM.
     let previous = m.state;
     set_state(&st, id, MachineState::Starting, None).await?;
-    if let Err(e) = provider.start(&m.backend_ref).await {
-        let back = provider.state(&m.backend_ref).await.unwrap_or(previous);
-        set_state(&st, id, back, None).await?;
-        return Err(e.into());
+    let st2 = st.clone();
+    let m2 = m.clone();
+    let res = machine_job(
+        &st,
+        &user,
+        JobKind::StartMachine,
+        &m,
+        format!("Waiting to start {}", m.name),
+        move |ctx| async move {
+            ctx.update(format!("Starting {}", m2.name), Some(0.3))
+                .await?;
+            if let Err(e) = provider.start(&m2.backend_ref).await {
+                let _ = refresh_state(&st2, &provider, &m2, previous).await;
+                return Err(e);
+            }
+            refresh_state(&st2, &provider, &m2, MachineState::Running).await?;
+            ctx.update(format!("{} is running", m2.name), Some(1.0))
+                .await
+        },
+    )
+    .await;
+    if res.is_err() {
+        set_state(&st, id, previous, m.ip_address.as_deref()).await?;
     }
-    let state = provider
-        .state(&m.backend_ref)
-        .await
-        .unwrap_or(MachineState::Running);
-    let ip = provider.ip_address(&m.backend_ref).await.ok().flatten();
-    Ok(ApiJson(set_state(&st, id, state, ip.as_deref()).await?))
+    res
 }
 
-/// Shut down (`force: true` = power off). Body is optional.
+/// Shut down (`force: true` = power off). Body is optional. A graceful stop that takes
+/// longer than `stop_timeout_secs` fails with the hint "Use Force stop."
 #[utoipa::path(post, path = "/api/machines/{id}/stop", tag = "machines",
     params(("id" = Uuid, Path, description = "Machine id")),
     request_body(content = Option<StopRequest>, description = "Optional; defaults to a graceful shutdown"),
-    responses((status = 200, body = Machine)))]
+    responses((status = 202, body = Job)))]
 pub async fn stop_machine(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
     body: Bytes,
-) -> AppResult<ApiJson<Machine>> {
+) -> AppResult<(StatusCode, ApiJson<Job>)> {
     let req: StopRequest = if body.iter().all(u8::is_ascii_whitespace) {
         StopRequest::default()
     } else {
@@ -635,72 +625,132 @@ pub async fn stop_machine(
             )
         })?
     };
-    let rec = load_actionable(&st, &user, id).await?;
-    let m = &rec.machine;
+    let m = load_actionable(&st, &user, id).await?;
     st.jobs.ensure_idle(id)?;
-    if m.state == MachineState::Stopped {
-        return Ok(ApiJson(m.clone()));
-    }
+    not_while_transient(&m)?;
     let provider = provider_for(&st, &m.provider)?;
+    if m.state == MachineState::Stopped {
+        return machine_job(
+            &st,
+            &user,
+            JobKind::StopMachine,
+            &m,
+            format!("Stopping {}", m.name),
+            |ctx| async move { ctx.update("Already stopped", Some(1.0)).await },
+        )
+        .await;
+    }
     audit(
         &st,
         &user,
         "machine.stop",
-        m,
+        &m,
         serde_json::json!({ "force": req.force }),
     )
     .await?;
-    provider.stop(&m.backend_ref, req.force).await?;
-    let state = match (provider.state(&m.backend_ref).await, req.force) {
-        (Ok(MachineState::Stopped), _) => MachineState::Stopped,
-        // Graceful: the guest is shutting down; the reconciler flips it to stopped.
-        (_, false) => MachineState::Stopping,
-        (Ok(s), true) => s,
-        (Err(_), true) => MachineState::Unknown,
-    };
-    let ip = if state == MachineState::Stopped {
-        None
+    let (st2, m2, force) = (st.clone(), m.clone(), req.force);
+    let limit = Duration::from_secs(st.config.stop_timeout_secs);
+    machine_job(
+        &st,
+        &user,
+        JobKind::StopMachine,
+        &m,
+        format!("Waiting to stop {}", m.name),
+        move |ctx| async move { run_stop(st2, ctx, provider, m2, force, limit).await },
+    )
+    .await
+}
+
+async fn run_stop(
+    st: AppState,
+    ctx: JobCtx,
+    provider: Arc<dyn Provider>,
+    m: Machine,
+    force: bool,
+    limit: Duration,
+) -> LabResult<()> {
+    let verb = if force {
+        "Powering off"
     } else {
-        m.ip_address.as_deref()
+        "Shutting down"
     };
-    Ok(ApiJson(set_state(&st, id, state, ip).await?))
+    set_state(&st, m.id, MachineState::Stopping, m.ip_address.as_deref()).await?;
+    ctx.update(format!("{verb} {}", m.name), Some(0.2)).await?;
+    let result = if force {
+        provider.stop(&m.backend_ref, true).await
+    } else {
+        match tokio::time::timeout(limit, provider.stop(&m.backend_ref, false)).await {
+            Ok(r) => r,
+            Err(_) => Err(LabError::conflict(
+                format!("{} didn't shut down within {}s", m.name, limit.as_secs()),
+                Some(FORCE_STOP_HINT),
+            )),
+        }
+    };
+    let now = refresh_state(&st, &provider, &m, MachineState::Unknown).await?;
+    match result {
+        Ok(()) => {
+            ctx.update(format!("{} is stopped", m.name), Some(1.0))
+                .await
+        }
+        // A graceful stop that didn't get there: always point at Force stop.
+        Err(e) if !force && now.state != MachineState::Stopped => Err(LabError::Conflict {
+            message: e.to_string(),
+            hint: Some(FORCE_STOP_HINT.into()),
+        }),
+        Err(e) => Err(e),
+    }
 }
 
 #[utoipa::path(post, path = "/api/machines/{id}/reboot", tag = "machines",
     params(("id" = Uuid, Path, description = "Machine id")),
-    responses((status = 200, body = Machine), (status = 400, body = lab_core::ApiError, description = "Not running")))]
+    responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError, description = "Not running / busy")))]
 pub async fn reboot_machine(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
-) -> AppResult<ApiJson<Machine>> {
-    let rec = load_actionable(&st, &user, id).await?;
-    let m = &rec.machine;
+) -> AppResult<(StatusCode, ApiJson<Job>)> {
+    let m = load_actionable(&st, &user, id).await?;
     st.jobs.ensure_idle(id)?;
     if m.state != MachineState::Running {
         return Err(
-            LabError::invalid("This machine isn't running", Some("Start it instead.")).into(),
+            LabError::conflict("This machine isn't running", Some("Start it instead.")).into(),
         );
     }
     let provider = provider_for(&st, &m.provider)?;
-    audit(&st, &user, "machine.reboot", m, serde_json::json!({})).await?;
-    provider.reboot(&m.backend_ref).await?;
-    Ok(ApiJson(m.clone()))
+    audit(&st, &user, "machine.reboot", &m, serde_json::json!({})).await?;
+    let m2 = m.clone();
+    machine_job(
+        &st,
+        &user,
+        JobKind::RebootMachine,
+        &m,
+        format!("Waiting to reboot {}", m.name),
+        move |ctx| async move {
+            ctx.update(format!("Rebooting {}", m2.name), Some(0.3))
+                .await?;
+            provider.reboot(&m2.backend_ref).await?;
+            ctx.update(format!("{} is rebooting", m2.name), Some(1.0))
+                .await
+        },
+    )
+    .await
 }
 
 /// Delete a machine and its disks. `confirm_name` must equal the machine's name.
+/// Imported machines (ones Testlab didn't create) can't be deleted here.
 #[utoipa::path(delete, path = "/api/machines/{id}", tag = "machines",
     params(("id" = Uuid, Path, description = "Machine id")),
     request_body = DeleteMachineRequest,
-    responses((status = 202, body = Job), (status = 400, body = lab_core::ApiError, description = "Name didn't match")))]
+    responses((status = 202, body = Job), (status = 400, body = lab_core::ApiError, description = "Name didn't match"),
+        (status = 403, body = lab_core::ApiError, description = "Imported machine")))]
 pub async fn delete_machine(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<DeleteMachineRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
-    let rec = load_actionable(&st, &user, id).await?;
-    let m = rec.machine.clone();
+    let m = load_actionable(&st, &user, id).await?;
     if req.confirm_name != m.name {
         return Err(LabError::invalid(
             "The name you typed doesn't match the machine's name",
@@ -708,28 +758,26 @@ pub async fn delete_machine(
         )
         .into());
     }
-    let provider = provider_for(&st, &m.provider)?;
-    let st2 = st.clone();
-    let m2 = m.clone();
-    let job = st
-        .jobs
-        .submit(
-            JobKind::DeleteMachine,
-            Some(id),
-            user.0.id,
-            format!("Waiting to delete {}", m.name),
-            move |ctx| run_delete(st2, ctx, m2, provider),
+    if m.imported {
+        return Err(LabError::forbidden(
+            "Testlab didn't create this machine, so it won't delete it",
+            Some("Delete it outside Testlab (virt-manager or virsh) if you really mean to."),
         )
-        .await?;
-    audit(
+        .into());
+    }
+    let provider = provider_for(&st, &m.provider)?;
+    let (st2, m2) = (st.clone(), m.clone());
+    let res = machine_job(
         &st,
         &user,
-        "machine.delete",
+        JobKind::DeleteMachine,
         &m,
-        serde_json::json!({ "imported": rec.imported }),
+        format!("Waiting to delete {}", m.name),
+        move |ctx| run_delete(st2, ctx, m2, provider),
     )
     .await?;
-    Ok((StatusCode::ACCEPTED, ApiJson(job)))
+    audit(&st, &user, "machine.delete", &m, serde_json::json!({})).await?;
+    Ok(res)
 }
 
 async fn run_delete(
@@ -744,11 +792,7 @@ async fn run_delete(
     match provider.delete(&m.backend_ref).await {
         Ok(()) | Err(LabError::NotFound { .. }) => {}
         Err(e) => {
-            let back = provider
-                .state(&m.backend_ref)
-                .await
-                .unwrap_or(MachineState::Error);
-            let _ = set_state(&st, m.id, back, None).await;
+            let _ = refresh_state(&st, &provider, &m, MachineState::Error).await;
             return Err(e);
         }
     }

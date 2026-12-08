@@ -8,56 +8,39 @@ use lab_core::{ApiError, LabError};
 
 pub const SIGN_IN_HINT: &str = "Open Testlab through Tailscale";
 
-/// The error type of every handler. Wraps [`LabError`] (which lives in lab-core, so we can't
-/// implement axum's `IntoResponse` on it directly) and adds what lab-core has no variant for.
+/// The error type of every handler: a [`LabError`] that knows its HTTP status. (A newtype
+/// because both `LabError` and axum's `IntoResponse` are foreign to this crate.)
 #[derive(Debug)]
-pub enum AppError {
-    Lab(LabError),
-    /// No Tailscale identity for this request.
-    Unauthenticated {
-        hint: String,
-    },
-}
+pub struct AppError(pub LabError);
 
 pub type AppResult<T> = Result<T, AppError>;
 
 impl From<LabError> for AppError {
     fn from(e: LabError) -> Self {
-        Self::Lab(e)
+        Self(e)
     }
 }
 
 impl AppError {
     pub fn unauthenticated() -> Self {
-        Self::Unauthenticated {
-            hint: SIGN_IN_HINT.into(),
-        }
+        Self(LabError::unauthenticated(SIGN_IN_HINT))
     }
 
     pub fn status(&self) -> StatusCode {
-        match self {
-            Self::Unauthenticated { .. } => StatusCode::UNAUTHORIZED,
-            Self::Lab(e) => match e {
-                LabError::NotFound { .. } => StatusCode::NOT_FOUND,
-                LabError::Invalid { .. } => StatusCode::BAD_REQUEST,
-                LabError::Capacity { .. } => StatusCode::CONFLICT,
-                LabError::Forbidden => StatusCode::FORBIDDEN,
-                LabError::Unsupported { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-                LabError::Backend { .. } => StatusCode::BAD_GATEWAY,
-                LabError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            },
+        match &self.0 {
+            LabError::NotFound { .. } => StatusCode::NOT_FOUND,
+            LabError::Invalid { .. } => StatusCode::BAD_REQUEST,
+            LabError::Capacity { .. } | LabError::Conflict { .. } => StatusCode::CONFLICT,
+            LabError::Unauthenticated { .. } => StatusCode::UNAUTHORIZED,
+            LabError::Forbidden { .. } => StatusCode::FORBIDDEN,
+            LabError::Unsupported { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            LabError::Backend { .. } => StatusCode::BAD_GATEWAY,
+            LabError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
     pub fn body(&self) -> ApiError {
-        match self {
-            Self::Unauthenticated { hint } => ApiError {
-                code: "unauthenticated".into(),
-                message: "We couldn't tell who you are".into(),
-                hint: Some(hint.clone()),
-            },
-            Self::Lab(e) => api_error(e),
-        }
+        api_error(&self.0)
     }
 }
 
@@ -87,10 +70,10 @@ pub fn api_error(e: &LabError) -> ApiError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status();
-        if let Self::Lab(LabError::Other(e)) = &self {
+        if let LabError::Other(e) = &self.0 {
             tracing::error!(error = %e, "internal error");
         } else if status.is_server_error() {
-            tracing::warn!(error = ?self, "request failed");
+            tracing::warn!(error = ?self.0, "request failed");
         }
         (status, axum::Json(self.body())).into_response()
     }

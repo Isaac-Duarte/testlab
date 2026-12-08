@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ConsoleEndpoint, ConsoleProtocol, CreateSpec, DiscoveredMachine, ExecOutput, LabError,
-    LabResult, MachineState, OsFamily, Provider, ProviderKind, Resources, Snapshot,
+    ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine, ExecOutput,
+    LabError, LabResult, MachineState, OsFamily, Provider, ProviderKind, Resources, Snapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -17,6 +17,8 @@ pub struct FakeVm {
     pub resources: Resources,
     pub os: Option<OsFamily>,
     pub snapshots: Vec<Snapshot>,
+    /// Created through `create()` (vs. pre-existing, see `add_existing`).
+    pub managed: bool,
 }
 
 pub struct FakeProvider {
@@ -27,6 +29,8 @@ pub struct FakeProvider {
     pub create_delay: Mutex<Duration>,
     /// If set, the next mutating call fails with this backend error.
     pub fail_next: Mutex<Option<String>>,
+    /// Guests ignore graceful shutdown: `stop(force = false)` never returns.
+    pub ignore_shutdown: std::sync::atomic::AtomicBool,
 }
 
 impl Default for FakeProvider {
@@ -62,6 +66,7 @@ impl FakeProvider {
             calls: Mutex::new(Vec::new()),
             create_delay: Mutex::new(Duration::ZERO),
             fail_next: Mutex::new(None),
+            ignore_shutdown: Default::default(),
         }
     }
 
@@ -74,6 +79,7 @@ impl FakeProvider {
                 resources,
                 os: None,
                 snapshots: vec![],
+                managed: false,
             },
         );
     }
@@ -148,6 +154,7 @@ impl Provider for FakeProvider {
                 state: vm.state,
                 resources: vm.resources.clone(),
                 os_hint: vm.os,
+                managed: vm.managed,
             })
             .collect();
         out.sort_by(|a, b| a.backend_ref.cmp(&b.backend_ref));
@@ -179,6 +186,7 @@ impl Provider for FakeProvider {
                 resources: spec.resources.clone(),
                 os: Some(spec.os),
                 snapshots: vec![],
+                managed: true,
             },
         );
         Ok(spec.backend_name.clone())
@@ -192,8 +200,15 @@ impl Provider for FakeProvider {
         })
     }
 
-    async fn stop(&self, backend_ref: &str, _force: bool) -> LabResult<()> {
+    async fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()> {
         self.mutate("stop", backend_ref)?;
+        if !force
+            && self
+                .ignore_shutdown
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            std::future::pending::<()>().await;
+        }
         self.with_vm(backend_ref, |vm| {
             vm.state = MachineState::Stopped;
             Ok(())
@@ -277,6 +292,7 @@ impl Provider for FakeProvider {
         self.with_vm(backend_ref, |_| {
             Ok(vec![ConsoleEndpoint {
                 protocol: ConsoleProtocol::Vnc,
+                scope: ConsoleScope::HostLoopback,
                 host: "127.0.0.1".into(),
                 port: 5900,
                 password: None,
@@ -297,6 +313,7 @@ impl Provider for FakeProvider {
         backend_ref: &str,
         program: &str,
         args: &[String],
+        _timeout: Option<Duration>,
     ) -> LabResult<ExecOutput> {
         self.mutate("exec", backend_ref)?;
         Ok(ExecOutput {

@@ -1,0 +1,6 @@
+[env]
+# ts-rs (web/src/lib/api/types, written by `cargo test -p lab-core`):
+# - relative imports end in `.js`, matching the web app's ESM/`#lib/*.js` convention;
+# - 64-bit integers are plain `number` (JSON has no bigint; our values are small).
+TS_RS_IMPORT_EXTENSION = "js"
+TS_RS_LARGE_INT = "number"

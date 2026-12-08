@@ -4,10 +4,23 @@
 //! Types deriving `TS` are exported to `web/src/lib/api/types/` by `cargo test -p lab-core`
 //! (ts-rs writes bindings during tests), so the SvelteKit UI shares these exact shapes.
 
+/// Derives for every type the API exposes, and ts-rs export to the web UI.
+macro_rules! api_type {
+    ($($item:item)*) => {$(
+        #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ts_rs::TS, utoipa::ToSchema, PartialEq)]
+        #[ts(export, export_to = "../../../web/src/lib/api/types/")]
+        $item
+    )*};
+}
+
+pub mod api;
 pub mod error;
 pub mod model;
 pub mod provider;
 
+pub use api::*;
 pub use error::{LabError, LabResult};
 pub use model::*;
-pub use provider::{ConsoleEndpoint, CreateSpec, DiscoveredMachine, ExecOutput, Provider};
+pub use provider::{
+    ConsoleEndpoint, ConsoleScope, CreateSpec, DiscoveredMachine, ExecOutput, Provider,
+};

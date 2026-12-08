@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use lab_core::{ConsoleEndpoint, ConsoleProtocol, LabError, LabResult, OsFamily};
+use lab_core::{ConsoleEndpoint, ConsoleProtocol, ConsoleScope, LabError, LabResult, OsFamily};
 use roxmltree::{Document, Node};
 
 use crate::xml::{TESTLAB_NS, os_from_slug};
@@ -270,6 +270,7 @@ pub fn graphics_endpoints(f: &DomainFacts) -> Vec<ConsoleEndpoint> {
             };
             Some(ConsoleEndpoint {
                 protocol,
+                scope: ConsoleScope::HostLoopback,
                 host,
                 port,
                 password: g.password.clone().filter(|p| !p.is_empty()),
@@ -289,6 +290,7 @@ pub fn network_endpoints(os: &OsFamily, ip: Option<&str>) -> Vec<ConsoleEndpoint
     };
     vec![ConsoleEndpoint {
         protocol,
+        scope: ConsoleScope::GuestNetwork,
         host: ip.to_owned(),
         port,
         password: None,
@@ -444,6 +446,7 @@ mod tests {
             c,
             vec![ConsoleEndpoint {
                 protocol: ConsoleProtocol::Vnc,
+                scope: ConsoleScope::HostLoopback,
                 host: "127.0.0.1".into(),
                 port: 5900,
                 password: Some("s3cret".into()),

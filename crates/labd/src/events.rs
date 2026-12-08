@@ -1,24 +1,8 @@
 //! In-process event bus feeding `GET /api/events` (Server-Sent Events).
 
-use lab_core::{Job, Machine};
-use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
-use utoipa::ToSchema;
-use uuid::Uuid;
 
-/// One SSE message. Serialized as `{"type": "job", "data": {...Job}}` etc.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
-pub enum Event {
-    /// A job was created or changed (state, message, progress).
-    Job(Job),
-    /// A machine was created or its state/IP/metadata changed.
-    Machine(Machine),
-    /// A machine row was removed.
-    MachineDeleted { id: Uuid },
-    /// This client fell behind and missed events: refetch everything.
-    Resync,
-}
+pub use lab_core::Event;
 
 #[derive(Clone)]
 pub struct EventBus {

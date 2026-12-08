@@ -1,13 +1,11 @@
 //! The current user, user admin, and the audit log.
 
 use axum::extract::State;
-use lab_core::{LabError, Quota, Role, User};
-use serde::{Deserialize, Serialize};
-use utoipa::{IntoParams, ToSchema};
+use lab_core::{AuditEntry, AuditQuery, LabError, Role, UpdateUserRequest, User};
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
-use crate::db::{self, AuditEntry};
+use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
 use crate::state::AppState;
 
@@ -25,12 +23,6 @@ pub async fn list_users(
     _user: CurrentUser,
 ) -> AppResult<ApiJson<Vec<User>>> {
     Ok(ApiJson(db::list_users(&st.db).await?))
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, ToSchema)]
-pub struct UpdateUserRequest {
-    pub role: Option<Role>,
-    pub quota: Option<Quota>,
 }
 
 /// Admins: change someone's role or quota.
@@ -86,14 +78,6 @@ pub async fn update_user(
             .await?
             .ok_or_else(|| LabError::not_found("That user"))?,
     ))
-}
-
-#[derive(Debug, Deserialize, IntoParams)]
-pub struct AuditQuery {
-    /// Only entries about this target (machine/job/user id).
-    pub target_id: Option<String>,
-    /// Max results (default 100, max 1000). Newest first.
-    pub limit: Option<u32>,
 }
 
 /// Admins: who did what.

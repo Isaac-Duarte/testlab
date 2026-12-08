@@ -6,7 +6,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use lab_core::{
-    ApiError, Job, LabError, LabResult, Machine, MachineState, Quota, Resources, Role, User,
+    ApiError, AuditEntry, Job, LabError, LabResult, Machine, MachineState, Quota, Resources, Role,
+    User,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -188,9 +189,10 @@ pub async fn get_user_by_login(db: &Db, login: &str) -> LabResult<Option<User>> 
         .transpose()
 }
 
-/// Find-or-create the user for a Tailscale login. The very first user becomes admin
-/// (decided inside one INSERT statement, so two simultaneous first requests can't both win).
-pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<User> {
+/// Find-or-create the user for a Tailscale login; `.1` is true if this call created it.
+/// The very first user becomes admin (decided inside one INSERT statement, so two
+/// simultaneous first requests can't both win).
+pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<(User, bool)> {
     let login = login.trim().to_lowercase();
     if let Some(u) = get_user_by_login(db, &login).await? {
         if u.display_name != display_name && !display_name.is_empty() {
@@ -201,12 +203,15 @@ pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<
                 .execute(db)
                 .await
                 .db()?;
-            return Ok(User {
-                display_name: display_name.to_owned(),
-                ..u
-            });
+            return Ok((
+                User {
+                    display_name: display_name.to_owned(),
+                    ..u
+                },
+                false,
+            ));
         }
-        return Ok(u);
+        return Ok((u, false));
     }
     let q = default_quota(db).await?;
     let ts = fmt_ts(now());
@@ -215,7 +220,7 @@ pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<
     } else {
         display_name.to_owned()
     };
-    sqlx::query(
+    let res = sqlx::query(
         "INSERT INTO users (id, login, display_name, role, quota_max_vcpus, quota_max_memory_mib,
                             quota_max_disk_gib, quota_max_running, created_at, last_seen_at)
          VALUES (?1, ?2, ?3,
@@ -234,9 +239,10 @@ pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<
     .execute(db)
     .await
     .db()?;
-    get_user_by_login(db, &login)
+    let user = get_user_by_login(db, &login)
         .await?
-        .ok_or_else(|| LabError::Other("user vanished after insert".into()))
+        .ok_or_else(|| LabError::Other("user vanished after insert".into()))?;
+    Ok((user, res.rows_affected() == 1))
 }
 
 pub async fn list_users(db: &Db) -> LabResult<Vec<User>> {
@@ -287,20 +293,12 @@ pub async fn first_admin(db: &Db) -> LabResult<Option<User>> {
 
 // ---------- machines ----------
 
-/// A machine row: the lab-core [`Machine`] plus labd-only columns.
-#[derive(Debug, Clone)]
-pub struct MachineRecord {
-    pub machine: Machine,
-    pub gpu: bool,
-    pub shared: bool,
-    pub imported: bool,
-}
-
 #[derive(FromRow)]
 struct MachineRow {
     id: String,
     name: String,
     owner_id: String,
+    owner_login: String,
     os: String,
     os_variant: String,
     provider: String,
@@ -320,44 +318,43 @@ struct MachineRow {
     expires_at: Option<String>,
 }
 
-impl TryFrom<MachineRow> for MachineRecord {
+impl TryFrom<MachineRow> for Machine {
     type Error = LabError;
     fn try_from(r: MachineRow) -> LabResult<Self> {
-        Ok(MachineRecord {
-            machine: Machine {
-                id: uuid(&r.id)?,
-                name: r.name,
-                owner_id: uuid(&r.owner_id)?,
-                os: dec(&r.os)?,
-                os_variant: r.os_variant,
-                provider: dec(&r.provider)?,
-                backend_ref: r.backend_ref,
-                state: dec(&r.state)?,
-                resources: Resources {
-                    vcpus: r.vcpus as u32,
-                    memory_mib: r.memory_mib as u64,
-                    disk_gib: r.disk_gib as u64,
-                },
-                agent_profile_id: r.agent_profile_id.as_deref().map(uuid).transpose()?,
-                agent_installed: r.agent_installed,
-                ip_address: r.ip_address,
-                notes: r.notes,
-                created_at: parse_ts(&r.created_at)?,
-                expires_at: r.expires_at.as_deref().map(parse_ts).transpose()?,
+        Ok(Machine {
+            id: uuid(&r.id)?,
+            name: r.name,
+            owner_id: uuid(&r.owner_id)?,
+            owner_login: r.owner_login,
+            os: dec(&r.os)?,
+            os_variant: r.os_variant,
+            provider: dec(&r.provider)?,
+            backend_ref: r.backend_ref,
+            state: dec(&r.state)?,
+            resources: Resources {
+                vcpus: r.vcpus as u32,
+                memory_mib: r.memory_mib as u64,
+                disk_gib: r.disk_gib as u64,
             },
-            gpu: r.gpu,
+            agent_profile_id: r.agent_profile_id.as_deref().map(uuid).transpose()?,
+            agent_installed: r.agent_installed,
+            ip_address: r.ip_address,
+            notes: r.notes,
             shared: r.shared,
+            gpu: r.gpu,
             imported: r.imported,
+            created_at: parse_ts(&r.created_at)?,
+            expires_at: r.expires_at.as_deref().map(parse_ts).transpose()?,
         })
     }
 }
 
-fn machines(rows: Vec<MachineRow>) -> LabResult<Vec<MachineRecord>> {
-    rows.into_iter().map(MachineRecord::try_from).collect()
+fn machines(rows: Vec<MachineRow>) -> LabResult<Vec<Machine>> {
+    rows.into_iter().map(Machine::try_from).collect()
 }
 
-pub async fn insert_machine(db: &Db, rec: &MachineRecord) -> LabResult<()> {
-    let m = &rec.machine;
+/// `owner_login` is ignored: it always comes from the owner's user row.
+pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
     let res = sqlx::query(
         "INSERT INTO machines (id, name, owner_id, os, os_variant, provider, backend_ref, state,
                                vcpus, memory_mib, disk_gib, gpu, agent_profile_id, agent_installed,
@@ -375,13 +372,13 @@ pub async fn insert_machine(db: &Db, rec: &MachineRecord) -> LabResult<()> {
     .bind(m.resources.vcpus as i64)
     .bind(m.resources.memory_mib as i64)
     .bind(m.resources.disk_gib as i64)
-    .bind(rec.gpu)
+    .bind(m.gpu)
     .bind(m.agent_profile_id.map(|u| u.to_string()))
     .bind(m.agent_installed)
     .bind(&m.ip_address)
     .bind(&m.notes)
-    .bind(rec.shared)
-    .bind(rec.imported)
+    .bind(m.shared)
+    .bind(m.imported)
     .bind(fmt_ts(m.created_at))
     .bind(m.expires_at.map(fmt_ts))
     .execute(db)
@@ -396,14 +393,17 @@ pub async fn insert_machine(db: &Db, rec: &MachineRecord) -> LabResult<()> {
     }
 }
 
-pub async fn get_machine(db: &Db, id: Uuid) -> LabResult<Option<MachineRecord>> {
-    sqlx::query_as::<_, MachineRow>("SELECT * FROM machines WHERE id = ?1")
-        .bind(id.to_string())
-        .fetch_optional(db)
-        .await
-        .db()?
-        .map(MachineRecord::try_from)
-        .transpose()
+pub async fn get_machine(db: &Db, id: Uuid) -> LabResult<Option<Machine>> {
+    sqlx::query_as::<_, MachineRow>(
+        "SELECT m.*, u.login AS owner_login FROM machines m JOIN users u ON u.id = m.owner_id
+         WHERE m.id = ?1",
+    )
+    .bind(id.to_string())
+    .fetch_optional(db)
+    .await
+    .db()?
+    .map(Machine::try_from)
+    .transpose()
 }
 
 pub async fn machine_name_taken(db: &Db, owner: Uuid, name: &str) -> LabResult<bool> {
@@ -418,20 +418,24 @@ pub async fn machine_name_taken(db: &Db, owner: Uuid, name: &str) -> LabResult<b
     Ok(n > 0)
 }
 
-pub async fn list_machines(db: &Db) -> LabResult<Vec<MachineRecord>> {
+pub async fn list_machines(db: &Db) -> LabResult<Vec<Machine>> {
     machines(
-        sqlx::query_as::<_, MachineRow>("SELECT * FROM machines ORDER BY created_at")
-            .fetch_all(db)
-            .await
-            .db()?,
+        sqlx::query_as::<_, MachineRow>(
+            "SELECT m.*, u.login AS owner_login FROM machines m JOIN users u ON u.id = m.owner_id
+             ORDER BY m.created_at",
+        )
+        .fetch_all(db)
+        .await
+        .db()?,
     )
 }
 
 /// Machines `user` owns plus every shared machine.
-pub async fn list_visible_machines(db: &Db, user: Uuid) -> LabResult<Vec<MachineRecord>> {
+pub async fn list_visible_machines(db: &Db, user: Uuid) -> LabResult<Vec<Machine>> {
     machines(
         sqlx::query_as::<_, MachineRow>(
-            "SELECT * FROM machines WHERE owner_id = ?1 OR shared = 1 ORDER BY created_at",
+            "SELECT m.*, u.login AS owner_login FROM machines m JOIN users u ON u.id = m.owner_id
+             WHERE m.owner_id = ?1 OR m.shared = 1 ORDER BY m.created_at",
         )
         .bind(user.to_string())
         .fetch_all(db)
@@ -440,10 +444,11 @@ pub async fn list_visible_machines(db: &Db, user: Uuid) -> LabResult<Vec<Machine
     )
 }
 
-pub async fn list_owned_machines(db: &Db, owner: Uuid) -> LabResult<Vec<MachineRecord>> {
+pub async fn list_owned_machines(db: &Db, owner: Uuid) -> LabResult<Vec<Machine>> {
     machines(
         sqlx::query_as::<_, MachineRow>(
-            "SELECT * FROM machines WHERE owner_id = ?1 ORDER BY created_at",
+            "SELECT m.*, u.login AS owner_login FROM machines m JOIN users u ON u.id = m.owner_id
+             WHERE m.owner_id = ?1 ORDER BY m.created_at",
         )
         .bind(owner.to_string())
         .fetch_all(db)
@@ -632,6 +637,32 @@ pub async fn list_jobs(db: &Db, machine_id: Option<Uuid>, limit: u32) -> LabResu
     .collect()
 }
 
+/// Jobs a member may see (started by them, or on a machine they own or that is shared),
+/// newest first. The filter runs before the LIMIT so members always get `limit` rows.
+pub async fn list_jobs_visible(
+    db: &Db,
+    user: Uuid,
+    machine_id: Option<Uuid>,
+    limit: u32,
+) -> LabResult<Vec<Job>> {
+    sqlx::query_as::<_, JobRow>(
+        "SELECT * FROM jobs
+         WHERE (?1 IS NULL OR machine_id = ?1)
+           AND (user_id = ?2
+                OR machine_id IN (SELECT id FROM machines WHERE owner_id = ?2 OR shared = 1))
+         ORDER BY created_at DESC LIMIT ?3",
+    )
+    .bind(machine_id.map(|u| u.to_string()))
+    .bind(user.to_string())
+    .bind(limit as i64)
+    .fetch_all(db)
+    .await
+    .db()?
+    .into_iter()
+    .map(Job::try_from)
+    .collect()
+}
+
 /// At startup: anything still queued/running was interrupted by a restart.
 pub async fn fail_interrupted_jobs(db: &Db) -> LabResult<u64> {
     let err = ApiError {
@@ -653,22 +684,6 @@ pub async fn fail_interrupted_jobs(db: &Db) -> LabResult<u64> {
 }
 
 // ---------- audit ----------
-
-#[derive(Debug, Clone, Serialize, serde::Deserialize, utoipa::ToSchema, PartialEq)]
-pub struct AuditEntry {
-    pub id: i64,
-    #[schema(value_type = String)]
-    #[serde(with = "time::serde::rfc3339")]
-    pub at: OffsetDateTime,
-    pub user_id: Option<Uuid>,
-    pub user_login: String,
-    /// e.g. `machine.create`, `machine.stop`, `user.update`
-    pub action: String,
-    /// `machine`, `job` or `user`
-    pub target_kind: String,
-    pub target_id: Option<String>,
-    pub detail: serde_json::Value,
-}
 
 #[derive(FromRow)]
 struct AuditRow {

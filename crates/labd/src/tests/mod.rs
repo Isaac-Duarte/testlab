@@ -72,6 +72,13 @@ async fn wait_job(app: &TestApp, id: &str) -> Job {
     panic!("job {id} didn't finish");
 }
 
+/// POST an action that answers 202 + Job, wait for the job and return it.
+async fn act(app: &TestApp, uri: &str, user: &str, body: Value) -> Job {
+    let (s, v) = post(app, uri, user, body).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{uri}: {v}");
+    wait_job(app, v["id"].as_str().unwrap()).await
+}
+
 fn linux(name: &str) -> Value {
     json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-desktop", "size": "small", "gpu": false })
 }
@@ -335,20 +342,24 @@ async fn members_cannot_see_or_touch_others_machines() {
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert_api_error(&v, "forbidden");
+    assert!(v["message"].as_str().unwrap().contains(CAROL), "{v}");
 
     // Admins: own + shared by default, everything with ?all=true, and can act on any.
     let (_, list) = get(&app, "/api/machines", ALICE).await;
     assert_eq!(list.as_array().unwrap().len(), 1);
     let (_, list) = get(&app, "/api/machines?all=true", ALICE).await;
     assert_eq!(list.as_array().unwrap().len(), 2);
-    let (s, m) = post(
+    let bob_id = bobs["id"].as_str().unwrap();
+    let job = act(
         &app,
-        &format!("/api/machines/{}/stop", bobs["id"].as_str().unwrap()),
+        &format!("/api/machines/{bob_id}/stop"),
         ALICE,
         json!({"force": true}),
     )
     .await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(job.kind, lab_core::JobKind::StopMachine);
+    assert_eq!(job.state, JobState::Succeeded);
+    let (_, m) = get(&app, &format!("/api/machines/{bob_id}"), BOB).await;
     assert_eq!(m["state"], "stopped");
 
     // Admin-only endpoints.
@@ -408,7 +419,7 @@ async fn ram_admission_rejection_names_amount_to_free() {
     get(&app, "/api/me", ALICE).await;
     let m = create_ready(&app, ALICE, "box").await;
     let id = m["id"].as_str().unwrap();
-    post(
+    act(
         &app,
         &format!("/api/machines/{id}/stop"),
         ALICE,
@@ -436,9 +447,11 @@ async fn ram_admission_rejection_names_amount_to_free() {
     assert_eq!(after["state"], "stopped");
 
     app.probe.set_available(98_304);
-    let (s, v) = post(&app, &format!("/api/machines/{id}/start"), ALICE, json!({})).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["state"], "running");
+    let job = act(&app, &format!("/api/machines/{id}/start"), ALICE, json!({})).await;
+    assert_eq!(job.kind, lab_core::JobKind::StartMachine);
+    assert_eq!(job.state, JobState::Succeeded);
+    let (_, m) = get(&app, &format!("/api/machines/{id}"), ALICE).await;
+    assert_eq!(m["state"], "running");
 }
 
 #[tokio::test]
@@ -451,7 +464,11 @@ async fn create_without_images_is_a_clear_stub_error() {
     assert_eq!(v["hint"], "Image library arrives in a later release");
     let (_, list) = get(&app, "/api/machines", ALICE).await;
     assert!(list.as_array().unwrap().is_empty());
-    assert!(app.provider.calls().is_empty());
+    assert!(
+        app.provider.calls().iter().all(|c| c.starts_with("list")),
+        "{:?}",
+        app.provider.calls()
+    );
 }
 
 #[tokio::test]
@@ -551,16 +568,17 @@ async fn reconciler_imports_existing_vm_read_only() {
     let r = reconciler::reconcile_once(&app.state).await.unwrap();
     assert_eq!(r.imported, 0);
 
+    // The first user's first request adopts it right away (no waiting for the next tick).
     let (_, alice) = get(&app, "/api/me", ALICE).await;
     get(&app, "/api/me", BOB).await;
-    let r = reconciler::reconcile_once(&app.state).await.unwrap();
-    assert_eq!(r.imported, 1);
     let (_, list) = get(&app, "/api/machines", ALICE).await;
     let m = &list[0];
     assert_eq!(m["name"], "old-win10");
     assert_eq!(m["backend_ref"], "old-win10");
     assert_eq!(m["owner_id"], alice["id"]);
     assert_eq!(m["notes"], IMPORT_NOTE);
+    assert_eq!(m["imported"], true);
+    assert_eq!(m["owner_login"], ALICE);
     assert_eq!(m["state"], "running");
     assert_eq!(m["resources"]["memory_mib"], 8192);
     assert!(m["ip_address"].is_string());
@@ -636,7 +654,8 @@ async fn cancel_running_job() {
         json!({}),
     )
     .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_api_error(&b, "conflict");
     assert!(b["hint"].as_str().unwrap().contains("cancel"), "{b}");
     // Bob can't cancel Alice's job (can't even see it).
     let (s, _) = post(&app, &format!("/api/jobs/{job_id}/cancel"), BOB, json!({})).await;
@@ -659,7 +678,7 @@ async fn cancel_running_job() {
         json!({}),
     )
     .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
 
     // The half-created machine is flagged as an error by the reconciler.
     reconciler::reconcile_once(&app.state).await.unwrap();
@@ -715,8 +734,13 @@ async fn snapshot_revert_delete() {
         wait_job(&app, j["id"].as_str().unwrap()).await.state,
         JobState::Succeeded
     );
-    let (s, _) = call(&app, "DELETE", &format!("{base}/clean"), Some(ALICE), None).await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, j) = call(&app, "DELETE", &format!("{base}/clean"), Some(ALICE), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+    assert_eq!(j["kind"], "delete_snapshot");
+    assert_eq!(
+        wait_job(&app, j["id"].as_str().unwrap()).await.state,
+        JobState::Succeeded
+    );
     let (_, list) = get(&app, &base, ALICE).await;
     assert!(list.as_array().unwrap().is_empty());
     let (s, v) = post(&app, &base, ALICE, json!({"name": "no spaces"})).await;
@@ -881,5 +905,289 @@ async fn spa_fallback_and_placeholder() {
             .unwrap();
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert!(String::from_utf8_lossy(&body).contains("UI not built yet"));
+    }
+}
+
+#[tokio::test]
+async fn start_stop_reboot_are_jobs() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let m = create_ready(&app, ALICE, "cycle").await;
+    let id = m["id"].as_str().unwrap();
+    assert_eq!(m["owner_login"], ALICE);
+    assert_eq!(
+        (m["shared"].clone(), m["gpu"].clone(), m["imported"].clone()),
+        (json!(false), json!(false), json!(false))
+    );
+
+    let j = act(
+        &app,
+        &format!("/api/machines/{id}/reboot"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        (j.kind, j.state),
+        (lab_core::JobKind::RebootMachine, JobState::Succeeded)
+    );
+    // Graceful stop with no body.
+    let (s, v) = call(
+        &app,
+        "POST",
+        &format!("/api/machines/{id}/stop"),
+        Some(ALICE),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    assert_eq!(
+        wait_job(&app, v["id"].as_str().unwrap()).await.state,
+        JobState::Succeeded
+    );
+    let (_, after) = get(&app, &format!("/api/machines/{id}"), ALICE).await;
+    assert_eq!(after["state"], "stopped");
+    // Stopping a stopped machine is a no-op job; rebooting it is refused.
+    let j = act(&app, &format!("/api/machines/{id}/stop"), ALICE, json!({})).await;
+    assert_eq!(j.message, "Already stopped");
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/reboot"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(v["hint"], "Start it instead.");
+    let j = act(&app, &format!("/api/machines/{id}/start"), ALICE, json!({})).await;
+    assert_eq!(j.state, JobState::Succeeded);
+    let (_, after) = get(&app, &format!("/api/machines/{id}"), ALICE).await;
+    assert_eq!(after["state"], "running");
+    assert!(after["ip_address"].is_string());
+    let (_, audit) = get(&app, "/api/audit", ALICE).await;
+    let actions: Vec<_> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        &actions[..3],
+        ["machine.start", "machine.stop", "machine.reboot"]
+    );
+}
+
+#[tokio::test]
+async fn graceful_stop_timeout_says_use_force_stop() {
+    let app = test_app_custom(std::sync::Arc::new(crate::images::FakeImages), |c| {
+        c.stop_timeout_secs = 1
+    })
+    .await;
+    get(&app, "/api/me", ALICE).await;
+    let m = create_ready(&app, ALICE, "stubborn").await;
+    let id = m["id"].as_str().unwrap();
+    app.provider
+        .ignore_shutdown
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let j = act(&app, &format!("/api/machines/{id}/stop"), ALICE, json!({})).await;
+    assert_eq!(j.state, JobState::Failed);
+    let err = j.error.unwrap();
+    assert_eq!(err.code, "conflict");
+    assert_eq!(err.hint.as_deref(), Some("Use Force stop."));
+    assert!(
+        err.message.contains("didn't shut down within 1s"),
+        "{}",
+        err.message
+    );
+    let (_, after) = get(&app, &format!("/api/machines/{id}"), ALICE).await;
+    assert_eq!(after["state"], "running");
+
+    let j = act(
+        &app,
+        &format!("/api/machines/{id}/stop"),
+        ALICE,
+        json!({"force": true}),
+    )
+    .await;
+    assert_eq!(j.state, JobState::Succeeded);
+    let (_, after) = get(&app, &format!("/api/machines/{id}"), ALICE).await;
+    assert_eq!(after["state"], "stopped");
+}
+
+#[tokio::test]
+async fn imported_vs_managed_and_imported_cannot_be_deleted() {
+    use lab_core::Provider;
+    let app = test_app().await;
+    let res = Resources {
+        vcpus: 2,
+        memory_mib: 2048,
+        disk_gib: 20,
+    };
+    app.provider
+        .add_existing("win11-controlup", MachineState::Stopped, res.clone());
+    // A Testlab-made VM that labd's DB doesn't know (e.g. after a DB reset).
+    let spec = lab_core::CreateSpec {
+        backend_name: "tl-alice-lost-1234".into(),
+        os: lab_core::OsFamily::Linux,
+        os_variant: "ubuntu".into(),
+        resources: res,
+        base_image: None,
+        install_media: vec![],
+        network: "default".into(),
+        gpu: false,
+    };
+    app.provider.create(&spec).await.unwrap();
+
+    get(&app, "/api/me", ALICE).await;
+    let (_, list) = get(&app, "/api/machines", ALICE).await;
+    let by = |n: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["backend_ref"] == n)
+            .unwrap()
+            .clone()
+    };
+    let win = by("win11-controlup");
+    let lost = by("tl-alice-lost-1234");
+    assert_eq!(win["imported"], true);
+    assert_eq!(win["notes"], IMPORT_NOTE);
+    assert_eq!(lost["imported"], false);
+    assert_eq!(lost["notes"], reconciler::READOPT_NOTE);
+
+    app.provider.clear_calls();
+    let (s, v) = call(
+        &app,
+        "DELETE",
+        &format!("/api/machines/{}", win["id"].as_str().unwrap()),
+        Some(ALICE),
+        Some(json!({"confirm_name": "win11-controlup"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_api_error(&v, "forbidden");
+    assert!(v["hint"].as_str().unwrap().contains("outside Testlab"));
+    assert!(
+        app.provider.calls().is_empty(),
+        "{:?}",
+        app.provider.calls()
+    );
+    assert!(app.provider.vm("win11-controlup").is_some());
+}
+
+#[tokio::test]
+async fn member_job_list_filters_before_limit() {
+    let app = test_app().await;
+    let (_, alice) = get(&app, "/api/me", ALICE).await;
+    let (_, bob) = get(&app, "/api/me", BOB).await;
+    let mk = |user: &Value, offset_ms: i64| {
+        let t = db::now() + time::Duration::milliseconds(offset_ms);
+        Job {
+            id: Uuid::new_v4(),
+            kind: lab_core::JobKind::DownloadImage,
+            state: JobState::Succeeded,
+            machine_id: None,
+            user_id: user["id"].as_str().unwrap().parse().unwrap(),
+            message: String::new(),
+            progress: None,
+            eta_seconds: None,
+            error: None,
+            created_at: t,
+            updated_at: t,
+        }
+    };
+    let bobs = mk(&bob, -10_000);
+    db::insert_job(&app.state.db, &bobs).await.unwrap();
+    for i in 0..10 {
+        db::insert_job(&app.state.db, &mk(&alice, i)).await.unwrap();
+    }
+    let (_, jobs) = get(&app, "/api/jobs?limit=3", BOB).await;
+    let jobs = jobs.as_array().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["id"], bobs.id.to_string());
+    let (_, jobs) = get(&app, "/api/jobs?limit=3", ALICE).await;
+    assert_eq!(jobs.as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn new_contract_types_round_trip() {
+    // Request/response/event types come from lab-core, with RFC 3339 timestamps.
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let (_, v) = post(&app, "/api/machines", ALICE, linux("rt")).await;
+    let resp: lab_core::CreateMachineResponse = serde_json::from_value(v.clone()).unwrap();
+    assert!(v["machine"]["created_at"].as_str().unwrap().ends_with('Z'));
+    let ev = lab_core::Event::Machine(resp.machine.clone());
+    let j = serde_json::to_value(&ev).unwrap();
+    assert_eq!(j["type"], "machine");
+    assert_eq!(serde_json::from_value::<lab_core::Event>(j).unwrap(), ev);
+    let (_, audit) = get(&app, "/api/audit", ALICE).await;
+    let entries: Vec<lab_core::AuditEntry> = serde_json::from_value(audit).unwrap();
+    assert_eq!(entries[0].action, "machine.create");
+}
+
+/// Real libvirt, read-only: the first sign-in adopts the host's pre-existing VMs as
+/// `imported` without touching them. Run with `./ci.sh --integration`.
+#[tokio::test]
+#[ignore = "needs libvirt on the host"]
+async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
+    use lab_core::ProviderKind;
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::config::Config {
+        data_dir: dir.path().to_owned(),
+        libvirt_uri: "qemu:///system".into(),
+        ..Default::default()
+    };
+    let providers = crate::providers::build_registry(&config).await.unwrap();
+    let libvirt = providers
+        .get(&ProviderKind::Libvirt)
+        .expect("libvirt connected")
+        .clone();
+    let before = libvirt.list().await.unwrap();
+    let win_before = before
+        .iter()
+        .find(|d| d.backend_ref == "win11-controlup")
+        .expect("win11-controlup exists on this host");
+    assert!(!win_before.managed);
+
+    let db = db::open(&config.db_path()).await.unwrap();
+    let state = crate::AppState::new(crate::Deps {
+        config,
+        db,
+        providers,
+        auth: Arc::new(HeaderIdentity),
+        probe: Arc::new(crate::capacity::FixedProbe::new(roomy_host())),
+        images: Arc::new(NoImages),
+    });
+    let router = crate::app(state.clone());
+    let req = |uri: &str| {
+        Request::get(uri)
+            .header(TEST_USER_HEADER, ALICE)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let resp = router.clone().oneshot(req("/api/me")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = router.clone().oneshot(req("/api/machines")).await.unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let list: Vec<lab_core::Machine> = serde_json::from_slice(&body).unwrap();
+    for name in ["win11-controlup", "chromeos-flex"] {
+        let Some(m) = list.iter().find(|m| m.backend_ref == name) else {
+            assert_ne!(name, "win11-controlup", "win11-controlup wasn't imported");
+            continue;
+        };
+        assert!(m.imported, "{name}");
+        assert_eq!(m.notes, IMPORT_NOTE);
+        assert_eq!(m.owner_login, ALICE);
+    }
+    // Nothing changed on the host.
+    let after = libvirt.list().await.unwrap();
+    let state_of = |v: &[lab_core::DiscoveredMachine], n: &str| {
+        v.iter().find(|d| d.backend_ref == n).map(|d| d.state)
+    };
+    for name in ["win11-controlup", "chromeos-flex"] {
+        assert_eq!(state_of(&before, name), state_of(&after, name), "{name}");
     }
 }

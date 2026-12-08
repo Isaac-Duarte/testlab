@@ -96,7 +96,7 @@ impl JobManager {
 
     pub fn ensure_idle(&self, machine_id: Uuid) -> LabResult<()> {
         if self.machine_busy(machine_id) {
-            return Err(LabError::invalid(
+            return Err(LabError::conflict(
                 "Another operation is already running on this machine",
                 Some(BUSY_HINT),
             ));
@@ -129,7 +129,7 @@ impl JobManager {
             if let Some(m) = machine_id
                 && active.values().any(|a| a.machine_id == Some(m))
             {
-                return Err(LabError::invalid(
+                return Err(LabError::conflict(
                     "Another operation is already running on this machine",
                     Some(BUSY_HINT),
                 ));

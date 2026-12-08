@@ -1,16 +1,5 @@
-use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use ts_rs::TS;
-use utoipa::ToSchema;
 use uuid::Uuid;
-
-macro_rules! api_type {
-    ($($item:item)*) => {$(
-        #[derive(Debug, Clone, Serialize, Deserialize, TS, ToSchema, PartialEq)]
-        #[ts(export, export_to = "../../../web/src/lib/api/types/")]
-        $item
-    )*};
-}
 
 api_type! {
     /// Operating-system family — drives icons, templates and agent install method.
@@ -70,6 +59,8 @@ api_type! {
         pub id: Uuid,
         pub name: String,
         pub owner_id: Uuid,
+        /// Owner's Tailscale login, for display.
+        pub owner_login: String,
         pub os: OsFamily,
         /// Catalog id, e.g. "win11-24h2", "ubuntu-24.04-desktop"
         pub os_variant: String,
@@ -82,6 +73,13 @@ api_type! {
         pub agent_installed: bool,
         pub ip_address: Option<String>,
         pub notes: String,
+        /// Visible (read-only) to every teammate, not just the owner and admins.
+        pub shared: bool,
+        /// Asked for GPU acceleration.
+        pub gpu: bool,
+        /// Adopted from a pre-existing backend machine Testlab didn't create
+        /// (labd won't delete these).
+        pub imported: bool,
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
@@ -101,7 +99,11 @@ api_type! {
 
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
-    pub enum JobKind { CreateMachine, DeleteMachine, DownloadImage, BuildGolden, InstallAgent, UninstallAgent, CollectLogs, Snapshot, Revert }
+    pub enum JobKind {
+        CreateMachine, DeleteMachine, StartMachine, StopMachine, RebootMachine,
+        DownloadImage, BuildGolden, InstallAgent, UninstallAgent, CollectLogs,
+        Snapshot, Revert, DeleteSnapshot,
+    }
 
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]

@@ -13,11 +13,13 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use crate::db::{self, MachineRecord};
+use crate::db;
 use crate::events::Event;
 use crate::state::AppState;
 
 pub const IMPORT_NOTE: &str = "Imported from existing VM";
+pub const READOPT_NOTE: &str =
+    "Testlab machine found on the backend but missing from labd's database";
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Report {
@@ -64,7 +66,7 @@ pub async fn reconcile_once(st: &AppState) -> LabResult<Report> {
             seen.insert(d.backend_ref.as_str());
             let existing = known
                 .iter()
-                .find(|r| &r.machine.provider == kind && r.machine.backend_ref == d.backend_ref);
+                .find(|m| &m.provider == kind && m.backend_ref == d.backend_ref);
             match existing {
                 Some(rec) => {
                     if update_known(st, provider, rec, d).await? {
@@ -78,9 +80,10 @@ pub async fn reconcile_once(st: &AppState) -> LabResult<Report> {
                 }
             }
         }
-        for rec in known.iter().filter(|r| {
-            &r.machine.provider == kind && !seen.contains(r.machine.backend_ref.as_str())
-        }) {
+        for rec in known
+            .iter()
+            .filter(|r| &r.provider == kind && !seen.contains(r.backend_ref.as_str()))
+        {
             if handle_missing(st, rec).await? {
                 report.missing += 1;
             }
@@ -102,21 +105,13 @@ async fn ip_of(provider: &Arc<dyn Provider>, m: &Machine, state: &MachineState) 
 async fn update_known(
     st: &AppState,
     provider: &Arc<dyn Provider>,
-    rec: &MachineRecord,
+    m: &Machine,
     d: &DiscoveredMachine,
 ) -> LabResult<bool> {
-    let m = &rec.machine;
-    let busy = st.jobs.machine_busy(m.id);
-    if busy && matches!(m.state, MachineState::Creating | MachineState::Deleting) {
-        return Ok(false); // the job owns this machine's state
+    if st.jobs.machine_busy(m.id) {
+        return Ok(false); // a job owns this machine's state until it finishes
     }
-    // A graceful stop is in flight: keep showing "stopping" until the guest is actually off
-    // (the UI offers "force stop" if it never gets there).
-    let new_state = if m.state == MachineState::Stopping && d.state == MachineState::Running {
-        MachineState::Stopping
-    } else {
-        d.state
-    };
+    let new_state = d.state;
     let ip = ip_of(provider, m, &new_state).await;
     if new_state == m.state && ip == m.ip_address {
         return Ok(false);
@@ -130,8 +125,7 @@ async fn update_known(
     Ok(true)
 }
 
-async fn handle_missing(st: &AppState, rec: &MachineRecord) -> LabResult<bool> {
-    let m = &rec.machine;
+async fn handle_missing(st: &AppState, m: &Machine) -> LabResult<bool> {
     if st.jobs.machine_busy(m.id) {
         return Ok(false);
     }
@@ -171,10 +165,14 @@ async fn import(
         return Ok(false);
     };
     let name = free_name(st, owner.id, &d.backend_ref).await?;
+    // Unmanaged = a pre-existing VM; managed but unknown = Testlab made it, but labd's
+    // database doesn't have it (e.g. the DB was reset). Only unmanaged ones are `imported`.
+    let imported = !d.managed;
     let mut machine = Machine {
         id: Uuid::new_v4(),
         name,
         owner_id: owner.id,
+        owner_login: owner.login.clone(),
         os: d.os_hint.unwrap_or(OsFamily::Linux),
         os_variant: "imported".into(),
         provider: *kind,
@@ -184,25 +182,22 @@ async fn import(
         agent_profile_id: None,
         agent_installed: false,
         ip_address: None,
-        notes: IMPORT_NOTE.into(),
+        notes: if imported { IMPORT_NOTE } else { READOPT_NOTE }.into(),
+        shared: false,
+        gpu: false,
+        imported,
         created_at: db::now(),
         expires_at: None,
     };
     machine.ip_address = ip_of(provider, &machine, &d.state).await;
-    let rec = MachineRecord {
-        machine: machine.clone(),
-        gpu: false,
-        shared: false,
-        imported: true,
-    };
-    db::insert_machine(&st.db, &rec).await?;
+    db::insert_machine(&st.db, &machine).await?;
     db::audit(
         &st.db,
         None,
         "machine.import",
         "machine",
         Some(machine.id.to_string()),
-        serde_json::json!({ "backend_ref": d.backend_ref, "owner": owner.login }),
+        serde_json::json!({ "backend_ref": d.backend_ref, "owner": owner.login, "managed": d.managed }),
     )
     .await?;
     tracing::info!(backend_ref = %d.backend_ref, owner = %owner.login, "imported existing machine");

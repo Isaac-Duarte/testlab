@@ -103,3 +103,11 @@ export function initials(name: string): string {
 export function firstName(name: string): string {
 	return name.split('@')[0].split(/\s+/)[0];
 }
+
+/** Bytes → "12 GB" / "1.8 TB" / "640 MB" (binary, like `gb`), for disks and archives. */
+export function diskSize(bytes: number): string {
+	if (bytes > 0 && bytes < 1024 ** 2) return 'under 1 MB';
+	const tib = bytes / 1024 ** 4;
+	if (tib >= 1) return `${tib >= 10 ? Math.round(tib) : tib.toFixed(1)} TB`;
+	return gb(bytes / 1024 ** 2);
+}

@@ -2,6 +2,7 @@
 import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 import type { Job } from '#lib/api/types/Job.js';
 import type { Machine } from '#lib/api/types/Machine.js';
+import type { StorageLocation } from '#lib/api/types/StorageLocation.js';
 import type { User } from '#lib/api/types/User.js';
 
 export const GIB = 1024;
@@ -31,6 +32,7 @@ export function machine(p: Partial<Machine> = {}): Machine {
 		expires_at: null,
 		state_changed_at: '2026-12-01T10:05:00Z',
 		disk_used_gib: null,
+		archive: null,
 		...p
 	};
 }
@@ -78,6 +80,38 @@ export function capacity(p: Partial<HostCapacity> = {}): HostCapacity {
 		disk_free_gib: 98,
 		cpu_threads: 24,
 		gpu: null,
+		storage: [],
 		...p
 	};
+}
+
+export function storage(p: Partial<StorageLocation> = {}): StorageLocation {
+	return {
+		kind: 'data',
+		path: '/srv/testlab',
+		available: true,
+		reason: null,
+		hint: null,
+		total_bytes: 1000 * 1024 ** 3,
+		free_bytes: 400 * 1024 ** 3,
+		required_mount: null,
+		mount_point: '/',
+		device: 'nvme0n1p2',
+		rotational: false,
+		usb: false,
+		same_disk_as: [],
+		...p
+	};
+}
+
+/** An archived machine (as labd lists it after `POST /archive`). */
+export function archived(p: Partial<Machine> = {}): Machine {
+	return machine({
+		id: 'm2',
+		name: 'win10-old',
+		state: 'archived',
+		disk_used_gib: null,
+		archive: { path: '/mnt/labstore/archive/machines/win10-old-m2-20261201-100000', size_bytes: 12 * 1024 ** 3, archived_at: '2026-12-01T10:00:00Z', snapshots: ['clean', 'before-agent'] },
+		...p
+	});
 }

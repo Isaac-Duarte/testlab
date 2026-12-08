@@ -5,10 +5,22 @@
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { Snapshot } from '#lib/api/types/Snapshot.js';
 	import { deleteMachine } from '#lib/data/actions.js';
+	import { diskSize } from '#lib/domain/format.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 
-	let { open = $bindable(false), m, snapshots }: { open?: boolean; m: Machine; snapshots: Snapshot[] | undefined } = $props();
+	let {
+		open = $bindable(false),
+		m,
+		snapshots,
+		ondeleted
+	}: {
+		open?: boolean;
+		m: Machine;
+		snapshots: Snapshot[] | undefined;
+		/** After the delete job started. Default: go to the Machines page. */
+		ondeleted?: () => void;
+	} = $props();
 
 	let typed = $state('');
 	let busy = $state(false);
@@ -20,6 +32,12 @@
 	});
 
 	const snapLine = $derived.by(() => {
+		if (m.archive) {
+			// Archived: the snapshots were folded into the archived disk; only their names are left.
+			const names = m.archive.snapshots;
+			if (!names.length) return null;
+			return `Everything that was in its ${names.length === 1 ? 'snapshot' : 'snapshots'} (${names.slice(0, 2).map((n) => `“${n}”`).join(' and ')}${names.length > 2 ? ', …' : ''}), folded into the archive`;
+		}
 		if (!snapshots) return 'Its snapshots';
 		if (snapshots.length === 0) return null;
 		const named = snapshots.slice(0, 2).map((s) => `“${s.name}”`).join(' and ');
@@ -33,14 +51,19 @@
 		busy = false;
 		if (job) {
 			open = false;
-			await goto('/');
+			if (ondeleted) ondeleted();
+			else await goto('/');
 		}
 	}
 </script>
 
 <Dialog bind:open alert title="Delete {m.name}?" description="This removes the machine for good. You can’t undo it." initialFocus={() => input}>
 	<ul class="loss">
-		<li>The machine and its {m.resources.disk_gib} GB disk</li>
+		{#if m.archive}
+			<li>The archived copy of the machine ({diskSize(m.archive.size_bytes)} on the archive drive)</li>
+		{:else}
+			<li>The machine and its {m.resources.disk_gib} GB disk</li>
+		{/if}
 		{#if snapLine}<li>{snapLine}</li>{/if}
 		{#if m.agent_installed}<li>Its ControlUp agent registration. It stops reporting to its tenant.</li>{/if}
 	</ul>

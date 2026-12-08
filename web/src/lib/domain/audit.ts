@@ -52,6 +52,10 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 			if (d.shared !== undefined) parts.push(d.shared ? 'shared with the team' : 'no longer shared');
 			return { what: 'Changed machine details', on: name, details: parts.join(', '), group: 'machines', tone: 'neutral' };
 		}
+		case 'machine.archive':
+			return { what: 'Archived machine', on: name, details: str(d.path) ? `To ${str(d.path)}` : '', group: 'machines', tone: 'neutral' };
+		case 'machine.restore':
+			return { what: 'Restored machine from the archive', on: name, details: d.start ? 'And started it' : '', group: 'machines', tone: 'ok' };
 		case 'machine.import':
 			return { what: 'Found an existing machine', on: name, details: 'Testlab didn’t create it, so it won’t delete it', group: 'machines', tone: 'admin' };
 		case 'snapshot.create':
@@ -68,6 +72,10 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 			return { what: 'Added an image file from the host', on: str(a.target_id), details: str(d.path), group: 'admin', tone: 'admin' };
 		case 'image.build':
 			return { what: 'Started building a base image', on: str(a.target_id), details: '', group: 'admin', tone: 'admin' };
+		case 'image.backup':
+			return { what: 'Backed up a base image', on: str(d.name) || str(a.target_id), details: str(d.path) ? `To ${str(d.path)}` : '', group: 'admin', tone: 'admin' };
+		case 'image.restore':
+			return { what: 'Restored a base image from a backup', on: str(d.name) || str(a.target_id), details: str(d.from) ? `From ${str(d.from)}` : '', group: 'admin', tone: 'admin' };
 		case 'image.delete':
 			return { what: 'Deleted an image', on: str(d.name) || str(a.target_id), details: str(d.path), group: 'admin', tone: 'admin' };
 		case 'host.update': {

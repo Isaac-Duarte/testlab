@@ -1,9 +1,11 @@
 <script lang="ts">
 	// Machines (home): mine or the team's, search, a card per machine, host capacity.
+	// Archived machines (WP-18) only show under the Archived filter.
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { getSession, machinesQuery } from '#lib/data/queries.svelte.js';
+	import { splitArchived } from '#lib/domain/archive.js';
 	import { osLabel } from '#lib/domain/catalog.js';
 	import { firstName, plural } from '#lib/domain/format.js';
 	import CapacityStrip from '#lib/machines/CapacityStrip.svelte';
@@ -18,14 +20,19 @@
 	const session = getSession();
 	const machines = machinesQuery(session);
 
-	const all = $derived(machines.data ?? []);
-	const mine = $derived(session.mine(machines.data));
+	const split = $derived(splitArchived(machines.data ?? []));
+	const all = $derived(split.onHost);
+	const mine = $derived(session.mine(split.onHost));
+	const archivedAll = $derived(split.archived);
+	const archivedMine = $derived(session.mine(split.archived));
 
+	type View = 'mine' | 'team' | 'archived';
+	const fromUrl = page.url.searchParams.get('view');
 	// The view lives in the URL so Back and shared links keep it.
-	let view = $state<'mine' | 'team'>(page.url.searchParams.get('view') === 'team' ? 'team' : 'mine');
+	let view = $state<View>(fromUrl === 'team' || fromUrl === 'archived' ? fromUrl : 'mine');
 	let q = $state('');
 	$effect(() => {
-		const want = view === 'team' ? 'team' : null;
+		const want = view === 'mine' ? null : view;
 		if (page.url.searchParams.get('view') === want) return;
 		const u = new URL(page.url.href);
 		if (want) u.searchParams.set('view', want);
@@ -33,7 +40,7 @@
 		void goto(u, { replace: true, reset: false });
 	});
 
-	const list = $derived(view === 'mine' ? mine : all);
+	const list = $derived(view === 'mine' ? mine : view === 'team' ? all : archivedAll);
 	const shown = $derived.by(() => {
 		const needle = q.trim().toLowerCase();
 		const sorted = [...list].sort((a, b) => b.created_at.localeCompare(a.created_at));
@@ -68,13 +75,14 @@
 				bind:value={view}
 				options={[
 					{ value: 'mine', label: 'Mine', count: mine.length },
-					{ value: 'team', label: 'Team', count: all.length }
+					{ value: 'team', label: 'Team', count: all.length },
+					{ value: 'archived', label: 'Archived', count: archivedAll.length }
 				]}
 			/>
 			<SearchBox bind:value={q} label="Search machines" placeholder="Name, system or owner" width="280px" />
 		</div>
 		{#if machines.isSuccess && !emptyMine}
-			<span class="sm muted" role="status">{view === 'mine' ? 'Your machines' : 'Everyone’s machines'}, {shown.length} shown</span>
+			<span class="sm muted" role="status">{view === 'mine' ? 'Your machines' : view === 'team' ? 'Everyone’s machines' : 'Archived machines'}, {shown.length} shown</span>
 		{/if}
 	</div>
 
@@ -91,11 +99,18 @@
 		<ErrorNote error={machines.error} context="Couldn’t load the machines" onretry={() => machines.refetch()} />
 	{:else if emptyMine}
 		<WelcomeEmpty name={firstName(session.me.display_name)} teamCount={all.length} onteam={() => (view = 'team')} />
+		{#if archivedMine.length}
+			<p class="sm muted">
+				You also have {plural(archivedMine.length, 'archived machine')} under <button type="button" class="link-btn" onclick={() => (view = 'archived')}>Archived</button>.
+			</p>
+		{/if}
 	{:else if shown.length === 0}
 		<div class="card" style="padding:28px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap">
 			{#if q.trim()}
 				<span style="font-size:16px">No machines match “{q.trim()}”.</span>
 				<button type="button" class="btn btn-sec" onclick={() => (q = '')}>Clear the search to see all {list.length}</button>
+			{:else if view === 'archived'}
+				<span style="font-size:16px">No archived machines. Archive one you aren’t using from its page to free room on the host.</span>
 			{:else}
 				<span style="font-size:16px">Nobody on the team has a machine yet.</span>
 				<a class="btn btn-pri" href="/machines/new">Create the first one</a>
@@ -110,13 +125,15 @@
 					canAct={session.canUse(m)}
 					canManage={session.canManage(m)}
 					ownerName={session.nameOf(m.owner_id, m.owner_login)}
-					showOwner={view === 'team'}
+					showOwner={view !== 'mine'}
 					isMine={m.owner_id === session.me.id}
 					fresh={m.id === freshId}
 				/>
 			{/each}
 		</div>
-		{#if view === 'mine' && all.length > mine.length}
+		{#if view === 'archived'}
+			<p class="sm muted">Archived machines are kept, compressed, on the archive drive. They use no RAM and don’t count toward disk quotas. Restore one to use it again.</p>
+		{:else if view === 'mine' && all.length > mine.length}
 			<p class="sm muted">
 				{plural(all.length - mine.length, 'more machine')} under <button type="button" class="link-btn" onclick={() => (view = 'team')}>Team</button>.
 			</p>

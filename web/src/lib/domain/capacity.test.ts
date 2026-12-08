@@ -22,6 +22,11 @@ describe('quotaUse (ADR-0002: CPU/RAM count running machines, disk counts all)',
 		const u = quotaUse([machine({ state: 'running' }), machine({ state: 'stopped' }), machine({ state: 'paused' })]);
 		expect(u).toEqual({ vcpus: 8, memoryMib: 16 * GIB, diskGib: 240, running: 2 });
 	});
+
+	it('archived machines take no disk quota (they live in the archive)', () => {
+		const u = quotaUse([machine({ state: 'stopped' }), machine({ id: 'm2', state: 'archived' })]);
+		expect(u).toEqual({ vcpus: 0, memoryMib: 0, diskGib: 80, running: 0 });
+	});
 });
 
 describe('sizeCost', () => {

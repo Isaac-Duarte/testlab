@@ -13,7 +13,8 @@
 	let { session, machines }: { session: Session; machines: Machine[] | undefined } = $props();
 
 	const path = $derived(page.url.pathname);
-	const mineCount = $derived(session.mine(machines).length);
+	// Archived machines aren't on the host: the count matches the Mine filter.
+	const mineCount = $derived(session.mine(machines).filter((m) => m.state !== 'archived').length);
 
 	function current(href: string) {
 		if (href === '/') return path === '/' || path.startsWith('/machines');

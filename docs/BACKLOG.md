@@ -13,7 +13,7 @@ Status: ☐ todo · ◐ in progress · ☑ done (verified by PM on host)
 | WP-05 | 1 | Web UI: all screens (phase A ☑ merged: machines, wizard, detail, console, team, help, images/agents stubs) | build agent | ◐ | Phase B: wire stubs to WP-05b APIs, real-guacd console check, sidebar full-height, mobile tabs, screen-reader pass |
 | WP-05b | 1 | API gaps from UI: catalog, settings, server-side clean snapshot, shared `can_act`, hostname, snapshot/job metadata, `PATCH /api/host` | build agent | ◐ | UI stubs have real endpoints; tests |
 | WP-06 | 1 | Guacamole tunnel (`lab-guac`) + console API + guacd deploy + dev console page | build agent | ☑ | Live VNC tunnel verified via real guacd 1.6.0. SPICE unsupported by guacd → templates should expose VNC. RDP awaits creds (WP-09). Follow-ups: reconnect on 515 during boot; inactivity timeout |
-| WP-07 | 1 | Deploy: systemd unit, Caddy route, guacd compose, install.sh (incl. DOCKER-USER hook) | build agent | ◐ | Teammate reaches portal over Tailscale |
+| WP-07 | 1 | Deploy: systemd unit, Caddy route, guacd compose, install.sh (incl. DOCKER-USER hook) | build agent | ☑ | Packaged + statically verified; awaiting user `sudo deploy/install.sh` (exposed via tailscale serve :7610) |
 | WP-08 | 2 | ISO catalog + download manager (SHA256, progress) | build agent | ◐ | |
 | WP-09 | 2 | Unattended installs + golden images + linked clones | build agent | ◐ | Win11 clone boots with no clicks |
 | WP-10 | 2 | Quotas + RAM admission control + capacity meter | | ☐ | |

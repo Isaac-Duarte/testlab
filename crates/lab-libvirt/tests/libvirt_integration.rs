@@ -3,8 +3,8 @@
 //! Run with: `cargo test -p lab-libvirt -- --ignored --test-threads=1`
 //!
 //! Rules: every domain is named `tl-test-*`, all data lives under
-//! `/srv/controlup/testlab-data/test/` (or `$LAB_TEST_ROOT`, e.g. a scratch dir when the
-//! production data dir must not be touched), and a Drop guard removes domain + files even
+//! `$LAB_TEST_ROOT` (default `/srv/controlup/test-scratch`; a root inside production
+//! data is refused), and a Drop guard removes domain + files even
 //! when an assertion fails. Pre-existing VMs (`win11-controlup`, `chromeos-flex`) are only
 //! listed.
 
@@ -18,17 +18,15 @@ use lab_core::{
 use lab_libvirt::{LibvirtConfig, LibvirtProvider};
 
 const URI: &str = "qemu:///system";
-const DEFAULT_TEST_ROOT: &str = "/srv/controlup/testlab-data/test";
 /// The labd instance id these tests act as (WP-17).
 const TEST_INSTANCE: &str = "lab-libvirt-integration-tests";
 const ALPINE_URL: &str =
     "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/cloud/alpine-3.25.0-x86_64-tiny-r0.qcow2";
 const ALPINE_FILE: &str = "alpine-3.25.0-x86_64-tiny-r0.qcow2";
 
+/// Scratch root: `$LAB_TEST_ROOT` or `/srv/controlup/test-scratch`; never production data.
 fn test_root() -> PathBuf {
-    std::env::var_os("LAB_TEST_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_TEST_ROOT))
+    lab_libvirt::testing::live_test_root()
 }
 
 fn machines_dir() -> PathBuf {

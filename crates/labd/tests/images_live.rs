@@ -10,7 +10,7 @@
 //!   through guacd (needs guacd on `LABD_GUACD_ADDR`, default 127.0.0.1:4822).
 //!
 //! Only `tl-test-*` (clones) and `tl-golden-*` (build) domains are created, and removed
-//! again. Scratch data goes to `/srv/controlup/testlab-data/test/work/` and is deleted.
+//! again. Scratch data goes to `$LAB_TEST_ROOT/work/` (default `/srv/controlup/test-scratch`) and is deleted.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,11 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::ServiceExt;
 
 const URI: &str = "qemu:///system";
-const TEST_ROOT: &str = "/srv/controlup/testlab-data/test";
+/// Scratch root: `$LAB_TEST_ROOT` or `/srv/controlup/test-scratch`; a root inside
+/// production data is refused.
+fn test_root() -> PathBuf {
+    lab_libvirt::testing::live_test_root()
+}
 const UBUNTU_FILE: &str = "ubuntu-24.04-server-cloudimg-amd64.img";
 /// Backend names become `tl-test-<name>-<tag>`.
 const DEV_USER: &str = "test@example.com";
@@ -92,7 +96,7 @@ async fn start(tag: &str) -> Live {
         .with_test_writer()
         .try_init();
     let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
-    let data_dir = Path::new(TEST_ROOT)
+    let data_dir = test_root()
         .join("work")
         .join(format!("{tag}-{suffix}"));
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -261,7 +265,7 @@ async fn delete_machine(l: &Live, m: &Value) {
 async fn ubuntu_clone_boots_and_ssh_works() {
     let l = start("images-live-ubuntu").await;
     // Reuse a cached download: an already complete `.part` is verified and accepted.
-    let cache = Path::new(TEST_ROOT).join("cache").join(UBUNTU_FILE);
+    let cache = test_root().join("cache").join(UBUNTU_FILE);
     let golden_dir = l.cleanup.dir.join("images/golden");
     std::fs::create_dir_all(&golden_dir).unwrap();
     if cache.is_file() {

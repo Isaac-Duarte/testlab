@@ -35,7 +35,11 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::ServiceExt;
 
 const URI: &str = "qemu:///system";
-const TEST_ROOT: &str = "/srv/controlup/testlab-data/test";
+/// Scratch root: `$LAB_TEST_ROOT` or `/srv/controlup/test-scratch`; a root inside
+/// production data is refused.
+fn test_root() -> PathBuf {
+    lab_libvirt::testing::live_test_root()
+}
 const ALPINE: &str = "cache/alpine-3.25.0-x86_64-tiny-r0.qcow2";
 const DEV_USER: &str = "console-live@example.com";
 
@@ -57,7 +61,7 @@ impl Drop for TestDomain {
         };
         virsh(&["destroy", &self.0]);
         virsh(&["undefine", &self.0, "--nvram", "--snapshots-metadata"]);
-        let dir = Path::new(TEST_ROOT).join("machines").join(&self.0);
+        let dir = test_root().join("machines").join(&self.0);
         if dir.exists() {
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -96,7 +100,7 @@ async fn vnc_console_through_real_guacd() {
             "guacd isn't reachable at {guacd_addr} ({e}); start it: docker compose -f deploy/guacd/compose.yaml up -d"
         )
     });
-    let base = Path::new(TEST_ROOT).join(ALPINE);
+    let base = test_root().join(ALPINE);
     assert!(
         base.is_file(),
         "{} is missing; run the lab-libvirt integration tests once to download it",
@@ -109,13 +113,13 @@ async fn vnc_console_through_real_guacd() {
     let name = guard.0.clone();
     // labd's scratch data dir and database come first: the VM is created with labd's
     // instance id, so that labd re-adopts it as its own (WP-17).
-    let data_dir: PathBuf = Path::new(TEST_ROOT)
+    let data_dir: PathBuf = test_root()
         .join("work")
         .join(format!("console-live-{suffix}"));
     std::fs::create_dir_all(&data_dir).unwrap();
     let db = labd::db::open(&data_dir.join("labd.sqlite")).await.unwrap();
     let instance = labd::db::instance_id(&db).await.unwrap();
-    let mut lcfg = LibvirtConfig::new(Path::new(TEST_ROOT).join("machines"));
+    let mut lcfg = LibvirtConfig::new(test_root().join("machines"));
     lcfg.instance_id = instance.clone();
     let p = LibvirtProvider::connect(URI, lcfg).await.expect("libvirt");
     p.create(&CreateSpec {

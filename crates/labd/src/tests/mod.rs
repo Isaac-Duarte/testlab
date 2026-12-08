@@ -1,0 +1,885 @@
+//! API tests: FakeProvider + injected identities (`x-test-user`), driven with tower `oneshot`.
+
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use lab_core::{Job, JobState, MachineState, Resources};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::db;
+use crate::images::NoImages;
+use crate::reconciler::{self, IMPORT_NOTE};
+use crate::test_support::*;
+
+const ALICE: &str = "alice@example.com";
+const BOB: &str = "bob@example.com";
+const CAROL: &str = "carol@example.com";
+
+async fn call(
+    app: &TestApp,
+    method: &str,
+    uri: &str,
+    user: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(u) = user {
+        req = req.header(TEST_USER_HEADER, u);
+    }
+    let req = match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string())),
+        None => req.body(Body::empty()),
+    }
+    .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
+    };
+    (status, v)
+}
+
+async fn get(app: &TestApp, uri: &str, user: &str) -> (StatusCode, Value) {
+    call(app, "GET", uri, Some(user), None).await
+}
+
+async fn post(app: &TestApp, uri: &str, user: &str, body: Value) -> (StatusCode, Value) {
+    call(app, "POST", uri, Some(user), Some(body)).await
+}
+
+async fn wait_job(app: &TestApp, id: &str) -> Job {
+    let id: Uuid = id.parse().unwrap();
+    for _ in 0..500 {
+        let j = db::get_job(&app.state.db, id).await.unwrap().unwrap();
+        if matches!(
+            j.state,
+            JobState::Succeeded | JobState::Failed | JobState::Cancelled
+        ) {
+            return j;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("job {id} didn't finish");
+}
+
+fn linux(name: &str) -> Value {
+    json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-desktop", "size": "small", "gpu": false })
+}
+
+/// Create a machine and wait for its job; returns the machine JSON (running).
+async fn create_ready(app: &TestApp, user: &str, name: &str) -> Value {
+    let (s, v) = post(app, "/api/machines", user, linux(name)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let job = wait_job(app, v["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    let (_, m) = get(
+        app,
+        &format!("/api/machines/{}", v["machine"]["id"].as_str().unwrap()),
+        user,
+    )
+    .await;
+    m
+}
+
+fn assert_api_error(v: &Value, code: &str) {
+    let obj = v
+        .as_object()
+        .unwrap_or_else(|| panic!("not an object: {v}"));
+    assert_eq!(obj.len(), 3, "ApiError has exactly code/message/hint: {v}");
+    assert_eq!(v["code"], code, "{v}");
+    assert!(!v["message"].as_str().unwrap().is_empty(), "{v}");
+    assert!(obj.contains_key("hint"));
+}
+
+#[tokio::test]
+async fn first_user_becomes_admin() {
+    let app = test_app().await;
+    let (s, me) = get(&app, "/api/me", ALICE).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(me["login"], ALICE);
+    assert_eq!(me["display_name"], "alice");
+    assert_eq!(me["role"], "admin");
+    let (_, bob) = get(&app, "/api/me", BOB).await;
+    assert_eq!(bob["role"], "member");
+    let (_, again) = get(&app, "/api/me", ALICE).await;
+    assert_eq!(again["role"], "admin");
+    assert_eq!(again["id"], me["id"]);
+    // Default quota comes from settings.
+    assert_eq!(bob["quota"]["max_running"], 3);
+}
+
+#[tokio::test]
+async fn unauthenticated_gets_401_with_hint() {
+    let app = test_app().await;
+    let (s, v) = call(&app, "GET", "/api/me", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_api_error(&v, "unauthenticated");
+    assert_eq!(v["hint"], "Open Testlab through Tailscale");
+    // Health and the OpenAPI document are public.
+    let (s, _) = call(&app, "GET", "/api/health", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn error_json_shape() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let (s, v) = get(&app, &format!("/api/machines/{}", Uuid::new_v4()), ALICE).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_api_error(&v, "not_found");
+    let (s, v) = get(&app, "/api/machines/not-a-uuid", ALICE).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_api_error(&v, "invalid");
+    let (s, v) = post(&app, "/api/machines", ALICE, json!({ "name": "x" })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_api_error(&v, "invalid");
+    assert!(v["hint"].as_str().unwrap().contains("openapi"));
+    let (s, v) = get(&app, "/api/nope", ALICE).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_api_error(&v, "not_found");
+    let (s, v) = post(
+        &app,
+        "/api/machines",
+        ALICE,
+        json!({ "name": "bad name!", "os": "linux", "os_variant": "u", "size": "small" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_api_error(&v, "invalid");
+    assert!(v["hint"].as_str().unwrap().contains("letters"));
+    // Typed body matches lab-core's ApiError exactly.
+    let parsed: lab_core::ApiError = serde_json::from_value(v).unwrap();
+    assert_eq!(parsed.code, "invalid");
+}
+
+#[tokio::test]
+async fn create_job_and_sse_flow() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+
+    // Open the event stream first.
+    let req = Request::get("/api/events")
+        .header(TEST_USER_HEADER, ALICE)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    let mut body = resp.into_body();
+
+    let (s, created) = post(&app, "/api/machines", ALICE, linux("web-1")).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{created}");
+    assert_eq!(created["machine"]["state"], "creating");
+    assert_eq!(created["job"]["kind"], "create_machine");
+    let job_id = created["job"]["id"].as_str().unwrap().to_owned();
+    let machine_id = created["machine"]["id"].as_str().unwrap().to_owned();
+
+    // Read SSE frames until we've seen the job succeed and the machine running.
+    let mut buf = String::new();
+    let mut seen_types = vec![];
+    let (mut job_done, mut machine_running) = (false, false);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(job_done && machine_running) {
+        let frame = tokio::time::timeout_at(deadline, body.frame())
+            .await
+            .expect("timed out waiting for SSE events")
+            .unwrap()
+            .unwrap();
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        buf.push_str(std::str::from_utf8(&data).unwrap());
+        while let Some(end) = buf.find("\n\n") {
+            let msg: String = buf.drain(..end + 2).collect();
+            for line in msg.lines() {
+                let Some(json) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                let ev: Value = serde_json::from_str(json).unwrap();
+                seen_types.push(ev["type"].as_str().unwrap().to_owned());
+                match ev["type"].as_str().unwrap() {
+                    "job" if ev["data"]["id"] == job_id.as_str() => {
+                        let j: Job = serde_json::from_value(ev["data"].clone()).unwrap();
+                        if j.state == JobState::Succeeded {
+                            assert_eq!(j.progress, Some(1.0));
+                            job_done = true;
+                        }
+                    }
+                    "machine"
+                        if ev["data"]["id"] == machine_id.as_str()
+                            && ev["data"]["state"] == "running" =>
+                    {
+                        machine_running = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(seen_types.contains(&"job".to_owned()) && seen_types.contains(&"machine".to_owned()));
+
+    let (_, m) = get(&app, &format!("/api/machines/{machine_id}"), ALICE).await;
+    assert_eq!(m["state"], "running");
+    assert!(
+        m["ip_address"]
+            .as_str()
+            .unwrap()
+            .starts_with("192.168.122.")
+    );
+    assert_eq!(m["resources"]["memory_mib"], 2048);
+    let backend_ref = m["backend_ref"].as_str().unwrap();
+    assert!(backend_ref.starts_with("tl-alice-web-1-"), "{backend_ref}");
+    assert_eq!(
+        app.provider.vm(backend_ref).unwrap().state,
+        MachineState::Running
+    );
+
+    let (_, jobs) = get(&app, &format!("/api/jobs?machine_id={machine_id}"), ALICE).await;
+    assert_eq!(jobs.as_array().unwrap().len(), 1);
+    assert_eq!(jobs[0]["state"], "succeeded");
+    let (_, j) = get(&app, &format!("/api/jobs/{job_id}"), ALICE).await;
+    assert_eq!(j["message"], "Machine created and started");
+
+    let (_, audit) = get(&app, "/api/audit", ALICE).await;
+    assert_eq!(audit[0]["action"], "machine.create");
+    assert_eq!(audit[0]["user_login"], ALICE);
+}
+
+#[tokio::test]
+async fn members_cannot_see_or_touch_others_machines() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await; // admin
+    let bobs = create_ready(&app, BOB, "bob-box").await;
+    let carols = create_ready(&app, CAROL, "carol-box").await;
+    let carol_id = carols["id"].as_str().unwrap();
+
+    // Bob sees only his own machine; ?all is ignored for members.
+    for uri in ["/api/machines", "/api/machines?all=true"] {
+        let (_, list) = get(&app, uri, BOB).await;
+        let names: Vec<_> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["bob-box"]);
+    }
+    // ...and can't see or act on Carol's (404, so it doesn't even reveal it exists).
+    let (s, _) = get(&app, &format!("/api/machines/{carol_id}"), BOB).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    for action in ["start", "stop", "reboot"] {
+        let (s, v) = post(
+            &app,
+            &format!("/api/machines/{carol_id}/{action}"),
+            BOB,
+            json!({}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{action}: {v}");
+    }
+    let (s, _) = call(
+        &app,
+        "DELETE",
+        &format!("/api/machines/{carol_id}"),
+        Some(BOB),
+        Some(json!({"confirm_name": "carol-box"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = post(
+        &app,
+        &format!("/api/machines/{carol_id}/snapshots"),
+        BOB,
+        json!({"name": "x"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, jobs) = get(&app, "/api/jobs", BOB).await;
+    assert!(
+        jobs.as_array()
+            .unwrap()
+            .iter()
+            .all(|j| j["machine_id"] == bobs["id"])
+    );
+
+    // Shared: visible read-only.
+    let (s, _) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{carol_id}"),
+        Some(CAROL),
+        Some(json!({"shared": true})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, list) = get(&app, "/api/machines", BOB).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let (s, _) = get(&app, &format!("/api/machines/{carol_id}"), BOB).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{carol_id}/stop"),
+        BOB,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_api_error(&v, "forbidden");
+
+    // Admins: own + shared by default, everything with ?all=true, and can act on any.
+    let (_, list) = get(&app, "/api/machines", ALICE).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let (_, list) = get(&app, "/api/machines?all=true", ALICE).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let (s, m) = post(
+        &app,
+        &format!("/api/machines/{}/stop", bobs["id"].as_str().unwrap()),
+        ALICE,
+        json!({"force": true}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(m["state"], "stopped");
+
+    // Admin-only endpoints.
+    let (s, _) = get(&app, "/api/audit", BOB).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(
+        &app,
+        "PATCH",
+        &format!("/api/users/{}", bobs["owner_id"].as_str().unwrap()),
+        Some(BOB),
+        Some(json!({"role": "admin"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn quota_rejection_has_hint() {
+    let app = test_app().await;
+    let (_, me) = get(&app, "/api/me", ALICE).await;
+    let (_, bob) = get(&app, "/api/me", BOB).await;
+    let (s, _) = call(&app, "PATCH", &format!("/api/users/{}", bob["id"].as_str().unwrap()), Some(ALICE),
+        Some(json!({"quota": {"max_vcpus": 16, "max_memory_mib": 3072, "max_disk_gib": 400, "max_running": 3}}))).await;
+    assert_eq!(s, StatusCode::OK);
+    create_ready(&app, BOB, "one").await; // 2 GiB
+    let (s, v) = post(&app, "/api/machines", BOB, linux("two")).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_api_error(&v, "capacity");
+    assert!(v["message"].as_str().unwrap().contains("quota"), "{v}");
+    assert!(
+        v["hint"]
+            .as_str()
+            .unwrap()
+            .contains("ask an admin to raise your quota"),
+        "{v}"
+    );
+
+    // max_running is checked on start too.
+    let (s, _) = call(&app, "PATCH", &format!("/api/users/{}", me["id"].as_str().unwrap()), Some(ALICE),
+        Some(json!({"quota": {"max_vcpus": 16, "max_memory_mib": 32768, "max_disk_gib": 400, "max_running": 1}}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let a = create_ready(&app, ALICE, "a").await;
+    let (s, v) = post(&app, "/api/machines", ALICE, linux("b")).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(
+        v["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Stop one of your running machines")
+    );
+    let _ = a;
+}
+
+#[tokio::test]
+async fn ram_admission_rejection_names_amount_to_free() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let m = create_ready(&app, ALICE, "box").await;
+    let id = m["id"].as_str().unwrap();
+    post(
+        &app,
+        &format!("/api/machines/{id}/stop"),
+        ALICE,
+        json!({"force": true}),
+    )
+    .await;
+
+    // Only 1 GiB usable above the 16 GiB reserve.
+    app.probe.set_available(16_384 + 1024);
+    let (s, v) = post(&app, "/api/machines", ALICE, linux("another")).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_api_error(&v, "capacity");
+    assert!(
+        v["hint"].as_str().unwrap().contains("Free at least 1 GiB"),
+        "{v}"
+    );
+
+    let (s, v) = post(&app, &format!("/api/machines/{id}/start"), ALICE, json!({})).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(
+        v["hint"].as_str().unwrap().contains("Free at least 1 GiB"),
+        "{v}"
+    );
+    let (_, after) = get(&app, &format!("/api/machines/{id}"), ALICE).await;
+    assert_eq!(after["state"], "stopped");
+
+    app.probe.set_available(98_304);
+    let (s, v) = post(&app, &format!("/api/machines/{id}/start"), ALICE, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["state"], "running");
+}
+
+#[tokio::test]
+async fn create_without_images_is_a_clear_stub_error() {
+    let app = test_app_with(std::sync::Arc::new(NoImages)).await;
+    get(&app, "/api/me", ALICE).await;
+    let (s, v) = post(&app, "/api/machines", ALICE, linux("x")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_api_error(&v, "invalid");
+    assert_eq!(v["hint"], "Image library arrives in a later release");
+    let (_, list) = get(&app, "/api/machines", ALICE).await;
+    assert!(list.as_array().unwrap().is_empty());
+    assert!(app.provider.calls().is_empty());
+}
+
+#[tokio::test]
+async fn custom_size_and_validation() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let mut req = linux("c");
+    req["size"] = json!("custom");
+    let (s, v) = post(&app, "/api/machines", ALICE, req.clone()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["hint"].as_str().unwrap().contains("custom size"));
+    req["resources"] = json!({"vcpus": 3, "memory_mib": 3000, "disk_gib": 30});
+    let (s, v) = post(&app, "/api/machines", ALICE, req).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    assert_eq!(v["machine"]["resources"]["vcpus"], 3);
+    let mut gpu_win = linux("g");
+    gpu_win["os"] = json!("windows");
+    gpu_win["gpu"] = json!(true);
+    let (s, _) = post(&app, "/api/machines", ALICE, gpu_win).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // No Tart backend registered on this "host".
+    let mut mac = linux("m");
+    mac["os"] = json!("mac_os");
+    let (s, v) = post(&app, "/api/machines", ALICE, mac).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    assert!(v["hint"].as_str().unwrap().contains("labctl doctor"));
+    // Duplicate names are rejected.
+    wait_job(
+        &app,
+        &db::list_jobs(&app.state.db, None, 1).await.unwrap()[0]
+            .id
+            .to_string(),
+    )
+    .await;
+    let mut dup = linux("C");
+    dup["size"] = json!("small");
+    let (s, v) = post(&app, "/api/machines", ALICE, dup).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["message"].as_str().unwrap().contains("already have"));
+}
+
+#[tokio::test]
+async fn delete_requires_confirm_name() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let m = create_ready(&app, ALICE, "doomed").await;
+    let id = m["id"].as_str().unwrap();
+    let backend_ref = m["backend_ref"].as_str().unwrap().to_owned();
+    let uri = format!("/api/machines/{id}");
+
+    let (s, v) = call(&app, "DELETE", &uri, Some(ALICE), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_api_error(&v, "invalid");
+    let (s, v) = call(
+        &app,
+        "DELETE",
+        &uri,
+        Some(ALICE),
+        Some(json!({"confirm_name": "Doomed"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["hint"].as_str().unwrap().contains("\"doomed\""), "{v}");
+    assert!(app.provider.vm(&backend_ref).is_some());
+
+    let (s, job) = call(
+        &app,
+        "DELETE",
+        &uri,
+        Some(ALICE),
+        Some(json!({"confirm_name": "doomed"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    assert_eq!(job["kind"], "delete_machine");
+    let job = wait_job(&app, job["id"].as_str().unwrap()).await;
+    assert_eq!(job.state, JobState::Succeeded);
+    let (s, _) = get(&app, &uri, ALICE).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(app.provider.vm(&backend_ref).is_none());
+    let (_, audit) = get(&app, "/api/audit", ALICE).await;
+    assert_eq!(audit[0]["action"], "machine.delete");
+}
+
+#[tokio::test]
+async fn reconciler_imports_existing_vm_read_only() {
+    let app = test_app().await;
+    let res = Resources {
+        vcpus: 4,
+        memory_mib: 8192,
+        disk_gib: 64,
+    };
+    app.provider
+        .add_existing("old-win10", MachineState::Running, res.clone());
+
+    // No admin yet → nothing to own the import, so nothing happens.
+    let r = reconciler::reconcile_once(&app.state).await.unwrap();
+    assert_eq!(r.imported, 0);
+
+    let (_, alice) = get(&app, "/api/me", ALICE).await;
+    get(&app, "/api/me", BOB).await;
+    let r = reconciler::reconcile_once(&app.state).await.unwrap();
+    assert_eq!(r.imported, 1);
+    let (_, list) = get(&app, "/api/machines", ALICE).await;
+    let m = &list[0];
+    assert_eq!(m["name"], "old-win10");
+    assert_eq!(m["backend_ref"], "old-win10");
+    assert_eq!(m["owner_id"], alice["id"]);
+    assert_eq!(m["notes"], IMPORT_NOTE);
+    assert_eq!(m["state"], "running");
+    assert_eq!(m["resources"]["memory_mib"], 8192);
+    assert!(m["ip_address"].is_string());
+    let (_, bobs) = get(&app, "/api/machines", BOB).await;
+    assert!(bobs.as_array().unwrap().is_empty());
+
+    // Idempotent, follows backend state changes.
+    let r = reconciler::reconcile_once(&app.state).await.unwrap();
+    assert_eq!(r.imported, 0);
+    app.provider.set_state("old-win10", MachineState::Stopped);
+    let r = reconciler::reconcile_once(&app.state).await.unwrap();
+    assert_eq!(r.updated, 1);
+    let (_, m) = get(
+        &app,
+        &format!("/api/machines/{}", m["id"].as_str().unwrap()),
+        ALICE,
+    )
+    .await;
+    assert_eq!(m["state"], "stopped");
+    assert!(m["ip_address"].is_null());
+
+    // It never acted on the backend.
+    let calls = app.provider.calls();
+    assert!(!calls.is_empty());
+    for c in &calls {
+        let method = c.split(':').next().unwrap();
+        assert!(!MUTATING_METHODS.contains(&method), "reconciler called {c}");
+    }
+    let (_, audit) = get(&app, "/api/audit", ALICE).await;
+    assert_eq!(audit[0]["action"], "machine.import");
+    assert_eq!(audit[0]["user_login"], "labd");
+}
+
+#[tokio::test]
+async fn reconciler_marks_vanished_machines_unknown() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let m = create_ready(&app, ALICE, "gone").await;
+    // Removed behind labd's back.
+    use lab_core::Provider;
+    app.provider
+        .delete(m["backend_ref"].as_str().unwrap())
+        .await
+        .unwrap();
+    app.provider.clear_calls();
+    let r = reconciler::reconcile_once(&app.state).await.unwrap();
+    assert_eq!(r.missing, 1);
+    let (_, after) = get(
+        &app,
+        &format!("/api/machines/{}", m["id"].as_str().unwrap()),
+        ALICE,
+    )
+    .await;
+    assert_eq!(after["state"], "unknown");
+    assert!(app.provider.calls().iter().all(|c| c.starts_with("list")));
+}
+
+#[tokio::test]
+async fn cancel_running_job() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    *app.provider.create_delay.lock().unwrap() = Duration::from_secs(30);
+    let (s, v) = post(&app, "/api/machines", ALICE, linux("slow")).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let job_id = v["job"]["id"].as_str().unwrap();
+    let machine_id = v["machine"]["id"].as_str().unwrap();
+
+    // Busy machine: other operations are refused while the job runs.
+    let (s, b) = post(
+        &app,
+        &format!("/api/machines/{machine_id}/start"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(b["hint"].as_str().unwrap().contains("cancel"), "{b}");
+    // Bob can't cancel Alice's job (can't even see it).
+    let (s, _) = post(&app, &format!("/api/jobs/{job_id}/cancel"), BOB, json!({})).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let (s, _) = post(
+        &app,
+        &format!("/api/jobs/{job_id}/cancel"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let job = wait_job(&app, job_id).await;
+    assert_eq!(job.state, JobState::Cancelled);
+    let (s, v) = post(
+        &app,
+        &format!("/api/jobs/{job_id}/cancel"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+
+    // The half-created machine is flagged as an error by the reconciler.
+    reconciler::reconcile_once(&app.state).await.unwrap();
+    let (_, m) = get(&app, &format!("/api/machines/{machine_id}"), ALICE).await;
+    assert_eq!(m["state"], "error");
+}
+
+#[tokio::test]
+async fn failed_job_stores_api_error() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    *app.provider.fail_next.lock().unwrap() = Some("disk pool is full".into());
+    let (_, v) = post(&app, "/api/machines", ALICE, linux("f")).await;
+    let job = wait_job(&app, v["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.error.unwrap();
+    assert_eq!(err.code, "backend");
+    assert!(err.message.contains("disk pool is full"));
+    assert!(err.hint.is_some());
+    let (_, m) = get(
+        &app,
+        &format!("/api/machines/{}", v["machine"]["id"].as_str().unwrap()),
+        ALICE,
+    )
+    .await;
+    assert_eq!(m["state"], "error");
+}
+
+#[tokio::test]
+async fn snapshot_revert_delete() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let m = create_ready(&app, ALICE, "snappy").await;
+    let base = format!("/api/machines/{}/snapshots", m["id"].as_str().unwrap());
+    let (s, j) = post(
+        &app,
+        &base,
+        ALICE,
+        json!({"name": "clean", "description": "fresh install"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+    assert_eq!(j["kind"], "snapshot");
+    assert_eq!(
+        wait_job(&app, j["id"].as_str().unwrap()).await.state,
+        JobState::Succeeded
+    );
+    let (_, list) = get(&app, &base, ALICE).await;
+    assert_eq!(list[0]["name"], "clean");
+    let (s, j) = post(&app, &format!("{base}/clean/revert"), ALICE, json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    assert_eq!(
+        wait_job(&app, j["id"].as_str().unwrap()).await.state,
+        JobState::Succeeded
+    );
+    let (s, _) = call(&app, "DELETE", &format!("{base}/clean"), Some(ALICE), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, list) = get(&app, &base, ALICE).await;
+    assert!(list.as_array().unwrap().is_empty());
+    let (s, v) = post(&app, &base, ALICE, json!({"name": "no spaces"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_api_error(&v, "invalid");
+    let (_, audit) = get(&app, "/api/audit", ALICE).await;
+    let actions: Vec<_> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        &actions[..3],
+        ["snapshot.delete", "snapshot.revert", "snapshot.create"]
+    );
+}
+
+#[tokio::test]
+async fn last_admin_cannot_be_demoted() {
+    let app = test_app().await;
+    let (_, me) = get(&app, "/api/me", ALICE).await;
+    let (s, v) = call(
+        &app,
+        "PATCH",
+        &format!("/api/users/{}", me["id"].as_str().unwrap()),
+        Some(ALICE),
+        Some(json!({"role": "member"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["hint"], "Make someone else an admin first.");
+    let (_, bob) = get(&app, "/api/me", BOB).await;
+    let (s, v) = call(
+        &app,
+        "PATCH",
+        &format!("/api/users/{}", bob["id"].as_str().unwrap()),
+        Some(ALICE),
+        Some(json!({"role": "admin"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["role"], "admin");
+    let (_, users) = get(&app, "/api/users", BOB).await;
+    assert_eq!(users.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn interrupted_jobs_fail_at_startup() {
+    let app = test_app().await;
+    let (_, me) = get(&app, "/api/me", ALICE).await;
+    let now = db::now();
+    let job = Job {
+        id: Uuid::new_v4(),
+        kind: lab_core::JobKind::CreateMachine,
+        state: JobState::Running,
+        machine_id: None,
+        user_id: me["id"].as_str().unwrap().parse().unwrap(),
+        message: "Creating".into(),
+        progress: Some(0.4),
+        eta_seconds: None,
+        error: None,
+        created_at: now,
+        updated_at: now,
+    };
+    db::insert_job(&app.state.db, &job).await.unwrap();
+    assert_eq!(db::fail_interrupted_jobs(&app.state.db).await.unwrap(), 1);
+    let j = db::get_job(&app.state.db, job.id).await.unwrap().unwrap();
+    assert_eq!(j.state, JobState::Failed);
+    assert_eq!(
+        j.error.unwrap().hint.as_deref(),
+        Some("labd restarted during this job — try again")
+    );
+}
+
+#[tokio::test]
+async fn host_capacity() {
+    let app = test_app().await;
+    let (s, v) = get(&app, "/api/host/capacity", ALICE).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["memory_reserved_mib"], 16384);
+    assert!(v["gpu"].is_null());
+}
+
+#[tokio::test]
+async fn openapi_is_valid_json_with_paths() {
+    let app = test_app().await;
+    let (s, v) = call(&app, "GET", "/api/openapi.json", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(v["openapi"].as_str().unwrap().starts_with('3'));
+    let paths = v["paths"].as_object().unwrap();
+    for p in [
+        "/api/me",
+        "/api/host/capacity",
+        "/api/machines",
+        "/api/machines/{id}",
+        "/api/machines/{id}/start",
+        "/api/machines/{id}/stop",
+        "/api/machines/{id}/reboot",
+        "/api/machines/{id}/snapshots",
+        "/api/machines/{id}/snapshots/{name}",
+        "/api/machines/{id}/snapshots/{name}/revert",
+        "/api/jobs",
+        "/api/jobs/{id}",
+        "/api/jobs/{id}/cancel",
+        "/api/users",
+        "/api/users/{id}",
+        "/api/audit",
+        "/api/events",
+    ] {
+        assert!(paths.contains_key(p), "missing {p}");
+    }
+    let schemas = v["components"]["schemas"].as_object().unwrap();
+    for s in [
+        "Machine",
+        "Job",
+        "ApiError",
+        "CreateMachineRequest",
+        "Event",
+    ] {
+        assert!(schemas.contains_key(s), "missing schema {s}");
+    }
+}
+
+#[tokio::test]
+async fn spa_fallback_and_placeholder() {
+    let app = test_app().await;
+    for uri in ["/", "/machines/123"] {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        assert!(
+            resp.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        assert_eq!(resp.headers()["cache-control"], "no-cache");
+    }
+    let resp = app
+        .router
+        .clone()
+        .oneshot(Request::get("/nope.js").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    if !std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../web/build/index.html"
+    ))
+    .exists()
+    {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("UI not built yet"));
+    }
+}

@@ -1,0 +1,329 @@
+//! An in-memory [`Provider`] for tests and UI development (`dev_fake_provider = true`).
+//! It records every call so tests can assert which methods were (not) used.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use lab_core::{
+    ConsoleEndpoint, ConsoleProtocol, CreateSpec, DiscoveredMachine, ExecOutput, LabError,
+    LabResult, MachineState, OsFamily, Provider, ProviderKind, Resources, Snapshot,
+};
+
+#[derive(Debug, Clone)]
+pub struct FakeVm {
+    pub state: MachineState,
+    pub resources: Resources,
+    pub os: Option<OsFamily>,
+    pub snapshots: Vec<Snapshot>,
+}
+
+pub struct FakeProvider {
+    kind: ProviderKind,
+    vms: Mutex<HashMap<String, FakeVm>>,
+    calls: Mutex<Vec<String>>,
+    /// Artificial latency for create(), to test progress and cancellation.
+    pub create_delay: Mutex<Duration>,
+    /// If set, the next mutating call fails with this backend error.
+    pub fail_next: Mutex<Option<String>>,
+}
+
+impl Default for FakeProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Methods that change a backend. The reconciler must never call these.
+pub const MUTATING_METHODS: &[&str] = &[
+    "create",
+    "start",
+    "stop",
+    "reboot",
+    "delete",
+    "snapshot",
+    "revert",
+    "delete_snapshot",
+    "exec",
+    "push_file",
+    "pull_file",
+];
+
+impl FakeProvider {
+    pub fn new() -> Self {
+        Self::with_kind(ProviderKind::Libvirt)
+    }
+
+    pub fn with_kind(kind: ProviderKind) -> Self {
+        Self {
+            kind,
+            vms: Mutex::new(HashMap::new()),
+            calls: Mutex::new(Vec::new()),
+            create_delay: Mutex::new(Duration::ZERO),
+            fail_next: Mutex::new(None),
+        }
+    }
+
+    /// Pretend a VM already exists on the backend (e.g. made by hand with virt-manager).
+    pub fn add_existing(&self, backend_ref: &str, state: MachineState, resources: Resources) {
+        self.vms.lock().unwrap().insert(
+            backend_ref.to_owned(),
+            FakeVm {
+                state,
+                resources,
+                os: None,
+                snapshots: vec![],
+            },
+        );
+    }
+
+    pub fn vm(&self, backend_ref: &str) -> Option<FakeVm> {
+        self.vms.lock().unwrap().get(backend_ref).cloned()
+    }
+
+    pub fn set_state(&self, backend_ref: &str, state: MachineState) {
+        if let Some(vm) = self.vms.lock().unwrap().get_mut(backend_ref) {
+            vm.state = state;
+        }
+    }
+
+    /// Every method called so far, as `"name"` or `"name:backend_ref"`.
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    pub fn clear_calls(&self) {
+        self.calls.lock().unwrap().clear();
+    }
+
+    fn record(&self, method: &str, backend_ref: &str) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("{method}:{backend_ref}"));
+    }
+
+    fn mutate(&self, method: &str, backend_ref: &str) -> LabResult<()> {
+        self.record(method, backend_ref);
+        if let Some(msg) = self.fail_next.lock().unwrap().take() {
+            return Err(LabError::backend(msg, Some("This is the fake provider.")));
+        }
+        Ok(())
+    }
+
+    fn with_vm<T>(
+        &self,
+        backend_ref: &str,
+        f: impl FnOnce(&mut FakeVm) -> LabResult<T>,
+    ) -> LabResult<T> {
+        let mut vms = self.vms.lock().unwrap();
+        let vm = vms
+            .get_mut(backend_ref)
+            .ok_or_else(|| LabError::not_found(format!("VM {backend_ref}")))?;
+        f(vm)
+    }
+
+    fn fake_ip(backend_ref: &str) -> String {
+        let n = backend_ref
+            .bytes()
+            .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+        format!("192.168.122.{}", 10 + n % 200)
+    }
+}
+
+#[async_trait]
+impl Provider for FakeProvider {
+    fn kind(&self) -> ProviderKind {
+        self.kind.clone()
+    }
+
+    async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
+        self.record("list", "");
+        let vms = self.vms.lock().unwrap();
+        let mut out: Vec<_> = vms
+            .iter()
+            .map(|(r, vm)| DiscoveredMachine {
+                backend_ref: r.clone(),
+                state: vm.state.clone(),
+                resources: vm.resources.clone(),
+                os_hint: vm.os.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.backend_ref.cmp(&b.backend_ref));
+        Ok(out)
+    }
+
+    async fn state(&self, backend_ref: &str) -> LabResult<MachineState> {
+        self.record("state", backend_ref);
+        self.with_vm(backend_ref, |vm| Ok(vm.state.clone()))
+    }
+
+    async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
+        self.mutate("create", &spec.backend_name)?;
+        let delay = *self.create_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let mut vms = self.vms.lock().unwrap();
+        if vms.contains_key(&spec.backend_name) {
+            return Err(LabError::backend(
+                format!("{} already exists", spec.backend_name),
+                None,
+            ));
+        }
+        vms.insert(
+            spec.backend_name.clone(),
+            FakeVm {
+                state: MachineState::Stopped,
+                resources: spec.resources.clone(),
+                os: Some(spec.os.clone()),
+                snapshots: vec![],
+            },
+        );
+        Ok(spec.backend_name.clone())
+    }
+
+    async fn start(&self, backend_ref: &str) -> LabResult<()> {
+        self.mutate("start", backend_ref)?;
+        self.with_vm(backend_ref, |vm| {
+            vm.state = MachineState::Running;
+            Ok(())
+        })
+    }
+
+    async fn stop(&self, backend_ref: &str, _force: bool) -> LabResult<()> {
+        self.mutate("stop", backend_ref)?;
+        self.with_vm(backend_ref, |vm| {
+            vm.state = MachineState::Stopped;
+            Ok(())
+        })
+    }
+
+    async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
+        self.mutate("reboot", backend_ref)?;
+        self.with_vm(backend_ref, |vm| {
+            if vm.state != MachineState::Running {
+                return Err(LabError::invalid("The machine isn't running", None));
+            }
+            Ok(())
+        })
+    }
+
+    async fn delete(&self, backend_ref: &str) -> LabResult<()> {
+        self.mutate("delete", backend_ref)?;
+        self.vms
+            .lock()
+            .unwrap()
+            .remove(backend_ref)
+            .map(|_| ())
+            .ok_or_else(|| LabError::not_found(format!("VM {backend_ref}")))
+    }
+
+    async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
+        self.record("snapshots", backend_ref);
+        self.with_vm(backend_ref, |vm| Ok(vm.snapshots.clone()))
+    }
+
+    async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()> {
+        self.mutate("snapshot", backend_ref)?;
+        self.with_vm(backend_ref, |vm| {
+            if vm.snapshots.iter().any(|s| s.name == name) {
+                return Err(LabError::invalid(
+                    format!("A snapshot called \"{name}\" already exists"),
+                    Some("Pick a different name."),
+                ));
+            }
+            for s in &mut vm.snapshots {
+                s.is_current = false;
+            }
+            vm.snapshots.push(Snapshot {
+                name: name.to_owned(),
+                description: description.to_owned(),
+                created_at: time::OffsetDateTime::now_utc(),
+                is_current: true,
+            });
+            Ok(())
+        })
+    }
+
+    async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
+        self.mutate("revert", backend_ref)?;
+        self.with_vm(backend_ref, |vm| {
+            if !vm.snapshots.iter().any(|s| s.name == name) {
+                return Err(LabError::not_found(format!("Snapshot \"{name}\"")));
+            }
+            for s in &mut vm.snapshots {
+                s.is_current = s.name == name;
+            }
+            Ok(())
+        })
+    }
+
+    async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()> {
+        self.mutate("delete_snapshot", backend_ref)?;
+        self.with_vm(backend_ref, |vm| {
+            let before = vm.snapshots.len();
+            vm.snapshots.retain(|s| s.name != name);
+            if vm.snapshots.len() == before {
+                return Err(LabError::not_found(format!("Snapshot \"{name}\"")));
+            }
+            Ok(())
+        })
+    }
+
+    async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
+        self.record("consoles", backend_ref);
+        self.with_vm(backend_ref, |_| {
+            Ok(vec![ConsoleEndpoint {
+                protocol: ConsoleProtocol::Vnc,
+                host: "127.0.0.1".into(),
+                port: 5900,
+                password: None,
+                username: None,
+            }])
+        })
+    }
+
+    async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
+        self.record("ip_address", backend_ref);
+        self.with_vm(backend_ref, |vm| {
+            Ok((vm.state == MachineState::Running).then(|| Self::fake_ip(backend_ref)))
+        })
+    }
+
+    async fn exec(
+        &self,
+        backend_ref: &str,
+        program: &str,
+        args: &[String],
+    ) -> LabResult<ExecOutput> {
+        self.mutate("exec", backend_ref)?;
+        Ok(ExecOutput {
+            exit_code: 0,
+            stdout: format!("{program} {}", args.join(" ")),
+            stderr: String::new(),
+        })
+    }
+
+    async fn push_file(
+        &self,
+        backend_ref: &str,
+        local: &std::path::Path,
+        _guest_path: &str,
+    ) -> LabResult<u64> {
+        self.mutate("push_file", backend_ref)?;
+        Ok(std::fs::metadata(local).map(|m| m.len()).unwrap_or(0))
+    }
+
+    async fn pull_file(
+        &self,
+        backend_ref: &str,
+        _guest_path: &str,
+        local: &std::path::Path,
+    ) -> LabResult<u64> {
+        self.mutate("pull_file", backend_ref)?;
+        std::fs::write(local, b"").map_err(crate::error::internal)?;
+        Ok(0)
+    }
+}

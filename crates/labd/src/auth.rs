@@ -1,0 +1,336 @@
+//! Authentication = Tailscale identity.
+//!
+//! For each request we find the client IP (the TCP peer, or the `X-Forwarded-For` client
+//! when the peer is a trusted proxy such as Caddy on loopback), ask tailscaled's LocalAPI
+//! `whois` who owns that tailnet address, and upsert that login as a labd user.
+//! The lookup is behind [`IdentityResolver`] so tests and dev mode can inject identities.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
+use axum::http::{HeaderMap, StatusCode, request::Parts};
+use axum::middleware::Next;
+use axum::response::Response;
+use http_body_util::{BodyExt, Empty};
+use hyper_util::rt::TokioIo;
+use lab_core::{LabError, LabResult, Role, User};
+use serde::Deserialize;
+
+use crate::db;
+use crate::error::AppError;
+use crate::state::AppState;
+
+/// Who is making a request, as reported by the identity source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub login: String,
+    pub display_name: String,
+}
+
+/// Turns a request (peer address + headers) into an identity, or `None` = unauthenticated.
+#[async_trait]
+pub trait IdentityResolver: Send + Sync {
+    async fn identify(
+        &self,
+        peer: Option<SocketAddr>,
+        headers: &HeaderMap,
+    ) -> LabResult<Option<Identity>>;
+}
+
+/// DEV ONLY: every request is this user.
+pub struct DevIdentity(pub Identity);
+
+impl DevIdentity {
+    pub fn new(login: &str) -> Self {
+        let login = login.trim().to_lowercase();
+        let display = login.split('@').next().unwrap_or(&login).to_owned();
+        Self(Identity {
+            login,
+            display_name: display,
+        })
+    }
+}
+
+#[async_trait]
+impl IdentityResolver for DevIdentity {
+    async fn identify(&self, _: Option<SocketAddr>, _: &HeaderMap) -> LabResult<Option<Identity>> {
+        Ok(Some(self.0.clone()))
+    }
+}
+
+/// The real thing: tailscaled LocalAPI whois over its unix socket, cached ~60s per IP.
+pub struct TailscaleIdentity {
+    socket: PathBuf,
+    trusted_proxies: Vec<IpAddr>,
+    cache: Mutex<HashMap<IpAddr, (Instant, Option<Identity>)>>,
+}
+
+const POSITIVE_TTL: Duration = Duration::from_secs(60);
+const NEGATIVE_TTL: Duration = Duration::from_secs(10);
+
+impl TailscaleIdentity {
+    pub fn new(socket: PathBuf, trusted_proxies: Vec<IpAddr>) -> Self {
+        Self {
+            socket,
+            trusted_proxies,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn whois(&self, addr: &str) -> LabResult<Option<Identity>> {
+        let unreachable = |e: &dyn std::fmt::Display| {
+            tracing::warn!(error = %e, socket = %self.socket.display(), "tailscale whois failed");
+            LabError::backend(
+                "Couldn't ask Tailscale who you are",
+                Some("Check that tailscaled is running on the host (`tailscale status`)."),
+            )
+        };
+        let fut = async {
+            let stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|e| unreachable(&e))?;
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .map_err(|e| unreachable(&e))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = axum::http::Request::get(format!(
+                "/localapi/v0/whois?addr={}",
+                percent_encode(addr)
+            ))
+            .header(axum::http::header::HOST, "local-tailscaled.sock")
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| unreachable(&e))?;
+            let resp = sender
+                .send_request(req)
+                .await
+                .map_err(|e| unreachable(&e))?;
+            let status = resp.status();
+            let body = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| unreachable(&e))?
+                .to_bytes();
+            if status != StatusCode::OK {
+                // 404 etc: not a tailnet peer (or tailscaled doesn't know it).
+                tracing::debug!(%status, addr, "whois: no identity");
+                return Ok(None);
+            }
+            parse_whois(&body).map_err(|e| unreachable(&e))
+        };
+        tokio::time::timeout(Duration::from_secs(3), fut)
+            .await
+            .map_err(|e| unreachable(&e))?
+    }
+}
+
+#[async_trait]
+impl IdentityResolver for TailscaleIdentity {
+    async fn identify(
+        &self,
+        peer: Option<SocketAddr>,
+        headers: &HeaderMap,
+    ) -> LabResult<Option<Identity>> {
+        let Some(peer) = peer else { return Ok(None) };
+        let (ip, port) = client_addr(peer, headers, &self.trusted_proxies);
+        if let Some((at, id)) = self.cache.lock().unwrap().get(&ip).cloned() {
+            let ttl = if id.is_some() {
+                POSITIVE_TTL
+            } else {
+                NEGATIVE_TTL
+            };
+            if at.elapsed() < ttl {
+                return Ok(id);
+            }
+        }
+        // Behind a proxy we don't know the client's source port; tailscaled looks peers up by
+        // IP first, so port 0 works.
+        let addr = SocketAddr::new(ip, port.unwrap_or(0)).to_string();
+        let id = self.whois(&addr).await?;
+        let mut cache = self.cache.lock().unwrap();
+        cache.retain(|_, (at, _)| at.elapsed() < POSITIVE_TTL);
+        cache.insert(ip, (Instant::now(), id.clone()));
+        Ok(id)
+    }
+}
+
+#[derive(Deserialize)]
+struct WhoIs {
+    #[serde(rename = "UserProfile")]
+    user_profile: Option<UserProfile>,
+}
+
+#[derive(Deserialize)]
+struct UserProfile {
+    #[serde(rename = "LoginName", default)]
+    login_name: String,
+    #[serde(rename = "DisplayName", default)]
+    display_name: String,
+}
+
+/// Parse a LocalAPI whois response. Tagged devices (no human owner) don't count as users.
+pub fn parse_whois(body: &[u8]) -> Result<Option<Identity>, serde_json::Error> {
+    let w: WhoIs = serde_json::from_slice(body)?;
+    Ok(w.user_profile.and_then(|p| {
+        let login = p.login_name.trim().to_lowercase();
+        if login.is_empty() || login == "tagged-devices" {
+            return None;
+        }
+        let display_name = if p.display_name.trim().is_empty() {
+            login.split('@').next().unwrap_or(&login).to_owned()
+        } else {
+            p.display_name.trim().to_owned()
+        };
+        Some(Identity {
+            login,
+            display_name,
+        })
+    }))
+}
+
+/// The client address: the TCP peer, unless the peer is a trusted proxy, in which case the
+/// right-most `X-Forwarded-For` entry that isn't itself a trusted proxy.
+pub fn client_addr(
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    trusted: &[IpAddr],
+) -> (IpAddr, Option<u16>) {
+    let peer_ip = peer.ip().to_canonical();
+    if trusted.iter().any(|t| t.to_canonical() == peer_ip) {
+        let forwarded = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .filter_map(|s| s.parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
+            .collect::<Vec<_>>();
+        if let Some(ip) = forwarded
+            .iter()
+            .rev()
+            .find(|ip| !trusted.iter().any(|t| t.to_canonical() == **ip))
+        {
+            return (*ip, None);
+        }
+    }
+    (peer_ip, Some(peer.port()))
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The authenticated user, put in request extensions by [`require_user`].
+#[derive(Debug, Clone)]
+pub struct CurrentUser(pub User);
+
+impl CurrentUser {
+    pub fn is_admin(&self) -> bool {
+        self.0.role == Role::Admin
+    }
+    pub fn require_admin(&self) -> LabResult<()> {
+        if self.is_admin() {
+            Ok(())
+        } else {
+            Err(LabError::Forbidden)
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for CurrentUser {
+    type Rejection = AppError;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, AppError> {
+        parts
+            .extensions
+            .get::<CurrentUser>()
+            .cloned()
+            .ok_or_else(AppError::unauthenticated)
+    }
+}
+
+/// Middleware for every protected `/api` route.
+pub async fn require_user(
+    State(st): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    let Some(id) = st.auth.identify(peer, req.headers()).await? else {
+        return Err(AppError::unauthenticated());
+    };
+    let user = db::upsert_user(&st.db, &id.login, &id.display_name).await?;
+    req.extensions_mut().insert(CurrentUser(user));
+    Ok(next.run(req).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whois_parsing() {
+        let body = br#"{"Node":{"ID":1},"UserProfile":{"ID":7,"LoginName":"Alice@Example.com","DisplayName":"Alice A","ProfilePicURL":""}}"#;
+        assert_eq!(
+            parse_whois(body).unwrap(),
+            Some(Identity {
+                login: "alice@example.com".into(),
+                display_name: "Alice A".into()
+            })
+        );
+        let tagged =
+            br#"{"UserProfile":{"LoginName":"tagged-devices","DisplayName":"Tagged Devices"}}"#;
+        assert_eq!(parse_whois(tagged).unwrap(), None);
+        assert_eq!(parse_whois(b"{}").unwrap(), None);
+    }
+
+    #[test]
+    fn forwarded_for_only_from_trusted_proxy() {
+        let trusted = vec!["127.0.0.1".parse().unwrap()];
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "1.2.3.4, 100.64.0.7".parse().unwrap());
+        // From Caddy on loopback: believe the header (right-most untrusted entry).
+        let (ip, port) = client_addr("127.0.0.1:5555".parse().unwrap(), &h, &trusted);
+        assert_eq!(ip.to_string(), "100.64.0.7");
+        assert_eq!(port, None);
+        // Directly from a tailnet peer: ignore the (spoofable) header.
+        let (ip, port) = client_addr("100.64.0.9:4444".parse().unwrap(), &h, &trusted);
+        assert_eq!(ip.to_string(), "100.64.0.9");
+        assert_eq!(port, Some(4444));
+        // IPv4-mapped IPv6 peers are normalised.
+        let (ip, _) = client_addr("[::ffff:127.0.0.1]:1".parse().unwrap(), &h, &trusted);
+        assert_eq!(ip.to_string(), "100.64.0.7");
+    }
+
+    #[test]
+    fn encodes_ipv6_addr() {
+        assert_eq!(percent_encode("[fd7a::1]:80"), "%5Bfd7a%3A%3A1%5D%3A80");
+    }
+
+    #[tokio::test]
+    async fn missing_socket_is_a_backend_error() {
+        let t = TailscaleIdentity::new("/nonexistent/tailscaled.sock".into(), vec![]);
+        let err = t
+            .identify(Some("100.64.0.1:1".parse().unwrap()), &HeaderMap::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "backend");
+        assert!(err.hint().unwrap().contains("tailscaled"));
+    }
+}

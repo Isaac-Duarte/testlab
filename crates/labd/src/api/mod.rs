@@ -1,0 +1,159 @@
+//! The `/api` router and its OpenAPI document.
+
+use axum::Router;
+use axum::http::StatusCode;
+use axum::middleware::from_fn_with_state;
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use lab_core::ApiError;
+use serde::Serialize;
+use utoipa::{OpenApi, ToSchema};
+
+use crate::error::ApiJson;
+use crate::state::AppState;
+
+pub mod events;
+pub mod host;
+pub mod jobs;
+pub mod machines;
+pub mod snapshots;
+pub mod users;
+
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "Testlab API",
+        description = "labd JSON API. Every request is authenticated by Tailscale identity. \
+                       Every non-2xx response body is an ApiError.",
+    ),
+    paths(
+        health,
+        users::me,
+        users::list_users,
+        users::update_user,
+        users::list_audit,
+        host::capacity,
+        machines::list_machines,
+        machines::get_machine,
+        machines::create_machine,
+        machines::update_machine,
+        machines::start_machine,
+        machines::stop_machine,
+        machines::reboot_machine,
+        machines::delete_machine,
+        snapshots::list_snapshots,
+        snapshots::create_snapshot,
+        snapshots::revert_snapshot,
+        snapshots::delete_snapshot,
+        jobs::list_jobs,
+        jobs::get_job,
+        jobs::cancel_job,
+        events::events,
+    ),
+    components(schemas(
+        lab_core::ApiError,
+        lab_core::User,
+        lab_core::Role,
+        lab_core::Quota,
+        lab_core::Machine,
+        lab_core::MachineState,
+        lab_core::OsFamily,
+        lab_core::ProviderKind,
+        lab_core::Resources,
+        lab_core::SizePreset,
+        lab_core::Snapshot,
+        lab_core::Job,
+        lab_core::JobKind,
+        lab_core::JobState,
+        lab_core::HostCapacity,
+        lab_core::GpuInfo,
+        crate::events::Event,
+        crate::db::AuditEntry,
+        Health,
+    )),
+    tags(
+        (name = "me", description = "The signed-in user"),
+        (name = "machines", description = "Test machines"),
+        (name = "snapshots", description = "Machine snapshots"),
+        (name = "jobs", description = "Long-running operations"),
+        (name = "admin", description = "Users and audit log (admins)"),
+        (name = "host", description = "Host capacity"),
+        (name = "events", description = "Live updates (Server-Sent Events)"),
+    )
+)]
+pub struct ApiDoc;
+
+pub fn router(state: AppState) -> Router<AppState> {
+    let protected = Router::new()
+        .route("/me", get(users::me))
+        .route("/users", get(users::list_users))
+        .route("/users/{id}", axum::routing::patch(users::update_user))
+        .route("/audit", get(users::list_audit))
+        .route("/host/capacity", get(host::capacity))
+        .route(
+            "/machines",
+            get(machines::list_machines).post(machines::create_machine),
+        )
+        .route(
+            "/machines/{id}",
+            get(machines::get_machine)
+                .patch(machines::update_machine)
+                .delete(machines::delete_machine),
+        )
+        .route("/machines/{id}/start", post(machines::start_machine))
+        .route("/machines/{id}/stop", post(machines::stop_machine))
+        .route("/machines/{id}/reboot", post(machines::reboot_machine))
+        .route(
+            "/machines/{id}/snapshots",
+            get(snapshots::list_snapshots).post(snapshots::create_snapshot),
+        )
+        .route(
+            "/machines/{id}/snapshots/{name}",
+            axum::routing::delete(snapshots::delete_snapshot),
+        )
+        .route(
+            "/machines/{id}/snapshots/{name}/revert",
+            post(snapshots::revert_snapshot),
+        )
+        .route("/jobs", get(jobs::list_jobs))
+        .route("/jobs/{id}", get(jobs::get_job))
+        .route("/jobs/{id}/cancel", post(jobs::cancel_job))
+        .route("/events", get(events::events))
+        .route_layer(from_fn_with_state(state, crate::auth::require_user));
+
+    Router::new()
+        .merge(protected)
+        .route("/health", get(health))
+        .route("/openapi.json", get(openapi_json))
+        .fallback(not_found)
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Health {
+    pub status: String,
+    pub version: String,
+}
+
+/// Liveness check (no auth).
+#[utoipa::path(get, path = "/api/health", tag = "host", responses((status = 200, body = Health)))]
+pub async fn health() -> ApiJson<Health> {
+    ApiJson(Health {
+        status: "ok".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    })
+}
+
+async fn openapi_json() -> impl IntoResponse {
+    axum::Json(ApiDoc::openapi())
+}
+
+async fn not_found() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        axum::Json(ApiError {
+            code: "not_found".into(),
+            message: "There's no such API endpoint".into(),
+            hint: Some("See /api/openapi.json for the list of endpoints.".into()),
+        }),
+    )
+}

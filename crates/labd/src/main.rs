@@ -1,3 +1,130 @@
-fn main() {
-    println!("labd: scaffold (WP-03)");
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Context;
+use clap::Parser;
+use labd::auth::{DevIdentity, IdentityResolver, TailscaleIdentity};
+use labd::capacity::SystemProbe;
+use labd::config::{Config, DEFAULT_CONFIG_PATH};
+use labd::images::{FakeImages, ImageCatalog, NoImages};
+use labd::{AppState, Deps, db, providers, reconciler};
+use tracing_subscriber::EnvFilter;
+
+/// Testlab daemon: JSON API, jobs, Tailscale auth, embedded web UI.
+#[derive(Parser)]
+#[command(version, about)]
+struct Args {
+    /// Config file (TOML). `LABD_*` env vars override it.
+    #[arg(long, short)]
+    config: Option<PathBuf>,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let (path, explicit) = match args.config {
+        Some(p) => (p, true),
+        None => (PathBuf::from(DEFAULT_CONFIG_PATH), false),
+    };
+    let config = Config::load(&path, explicit)?;
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), listen = %config.listen, data_dir = %config.data_dir.display(), "starting labd");
+
+    let db_path = config.db_path();
+    let db = db::open(&db_path)
+        .await
+        .with_context(|| format!("can't open database {}", db_path.display()))?;
+    let failed = db::fail_interrupted_jobs(&db).await?;
+    if failed > 0 {
+        tracing::warn!(
+            failed,
+            "marked jobs interrupted by the last restart as failed"
+        );
+    }
+
+    let auth: Arc<dyn IdentityResolver> = match &config.dev_user {
+        Some(login) => {
+            for _ in 0..3 {
+                tracing::warn!(
+                    "!!! DEV MODE: dev_user = {login:?}: EVERY request is treated as this user, with no Tailscale check. Never use this in production. !!!"
+                );
+            }
+            Arc::new(DevIdentity::new(login))
+        }
+        None => Arc::new(TailscaleIdentity::new(
+            config.tailscale_socket.clone(),
+            config.trusted_proxies.clone(),
+        )),
+    };
+    let images: Arc<dyn ImageCatalog> = if config.dev_fake_provider {
+        Arc::new(FakeImages)
+    } else {
+        Arc::new(NoImages)
+    };
+    let probe = Arc::new(SystemProbe {
+        data_dir: config.data_dir.clone(),
+        memory_reserve_mib: config.memory_reserve_mib,
+    });
+    let registry = providers::build_registry(&config)?;
+    let listen = config.listen;
+
+    let state = AppState::new(Deps {
+        config,
+        db,
+        providers: registry,
+        auth,
+        probe,
+        images,
+    });
+    let reconciler = reconciler::spawn(state.clone());
+
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("can't listen on {listen}"))?;
+    tracing::info!("listening on http://{listen}");
+
+    let shutdown = state.shutdown.clone();
+    axum::serve(
+        listener,
+        labd::app(state.clone()).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        wait_for_signal().await;
+        tracing::info!("shutting down");
+        // Ends SSE streams (so open connections can drain) and the reconciler.
+        shutdown.cancel();
+    })
+    .await?;
+
+    let _ = reconciler.await;
+    // Jobs still running are marked failed (with a "try again" hint) on next startup.
+    if state.jobs.active_count() > 0 {
+        tracing::warn!(
+            active = state.jobs.active_count(),
+            "exiting with jobs still running"
+        );
+    }
+    state.db.close().await;
+    Ok(())
+}
+
+async fn wait_for_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = ctrl_c.await;
 }

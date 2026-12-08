@@ -1,0 +1,771 @@
+//! SQLite persistence. Runtime-checked queries only (no `query!` macros), so building
+//! doesn't need a DATABASE_URL. Rows are mapped to lab-core types here.
+
+use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
+
+use lab_core::{
+    ApiError, Job, LabError, LabResult, Machine, MachineState, Quota, Resources, Role, User,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{FromRow, SqlitePool};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::error::internal;
+
+pub type Db = SqlitePool;
+
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// Open (creating if needed) the database at `path` and run migrations.
+pub async fn open(path: &Path) -> anyhow::Result<Db> {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(8)
+        .connect_with(opts)
+        .await?;
+    MIGRATOR.run(&pool).await?;
+    Ok(pool)
+}
+
+// ---------- encoding helpers ----------
+
+trait DbExt<T> {
+    fn db(self) -> LabResult<T>;
+}
+impl<T> DbExt<T> for Result<T, sqlx::Error> {
+    fn db(self) -> LabResult<T> {
+        self.map_err(internal)
+    }
+}
+
+fn is_unique_violation(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.is_unique_violation())
+}
+
+/// Enum → its serde (snake_case) name.
+pub fn enc<T: Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(serde_json::Value::String(s)) => s,
+        other => panic!("enc() is for unit enums, got {other:?}"),
+    }
+}
+
+fn dec<T: DeserializeOwned>(s: &str) -> LabResult<T> {
+    serde_json::from_value(serde_json::Value::String(s.to_owned()))
+        .map_err(|e| LabError::Other(format!("bad enum value {s:?} in database: {e}").into()))
+}
+
+fn uuid(s: &str) -> LabResult<Uuid> {
+    Uuid::from_str(s).map_err(internal)
+}
+
+/// Fixed-width UTC timestamp (microseconds) that sorts lexicographically.
+pub fn fmt_ts(t: OffsetDateTime) -> String {
+    let t = t.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second(),
+        t.microsecond()
+    )
+}
+
+pub fn parse_ts(s: &str) -> LabResult<OffsetDateTime> {
+    OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).map_err(internal)
+}
+
+pub fn now() -> OffsetDateTime {
+    // Truncate to what we store, so values round-trip exactly.
+    let t = OffsetDateTime::now_utc();
+    t.replace_nanosecond(t.microsecond() * 1000).unwrap_or(t)
+}
+
+// ---------- settings ----------
+
+pub async fn get_setting<T: DeserializeOwned>(db: &Db, key: &str) -> LabResult<Option<T>> {
+    let v: Option<String> = sqlx::query_scalar("SELECT value_json FROM settings WHERE key = ?1")
+        .bind(key)
+        .fetch_optional(db)
+        .await
+        .db()?;
+    v.map(|s| serde_json::from_str(&s).map_err(internal))
+        .transpose()
+}
+
+pub async fn set_setting<T: Serialize>(db: &Db, key: &str, value: &T) -> LabResult<()> {
+    let json = serde_json::to_string(value).map_err(internal)?;
+    sqlx::query(
+        "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+    )
+    .bind(key)
+    .bind(json)
+    .bind(fmt_ts(now()))
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+pub async fn default_quota(db: &Db) -> LabResult<Quota> {
+    Ok(get_setting(db, "default_quota").await?.unwrap_or(Quota {
+        max_vcpus: 16,
+        max_memory_mib: 32768,
+        max_disk_gib: 400,
+        max_running: 3,
+    }))
+}
+
+// ---------- users ----------
+
+#[derive(FromRow)]
+struct UserRow {
+    id: String,
+    login: String,
+    display_name: String,
+    role: String,
+    quota_max_vcpus: i64,
+    quota_max_memory_mib: i64,
+    quota_max_disk_gib: i64,
+    quota_max_running: i64,
+    created_at: String,
+}
+
+impl TryFrom<UserRow> for User {
+    type Error = LabError;
+    fn try_from(r: UserRow) -> LabResult<User> {
+        Ok(User {
+            id: uuid(&r.id)?,
+            login: r.login,
+            display_name: r.display_name,
+            role: dec(&r.role)?,
+            quota: Quota {
+                max_vcpus: r.quota_max_vcpus as u32,
+                max_memory_mib: r.quota_max_memory_mib as u64,
+                max_disk_gib: r.quota_max_disk_gib as u64,
+                max_running: r.quota_max_running as u32,
+            },
+            created_at: parse_ts(&r.created_at)?,
+        })
+    }
+}
+
+pub async fn get_user(db: &Db, id: Uuid) -> LabResult<Option<User>> {
+    sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE id = ?1")
+        .bind(id.to_string())
+        .fetch_optional(db)
+        .await
+        .db()?
+        .map(User::try_from)
+        .transpose()
+}
+
+pub async fn get_user_by_login(db: &Db, login: &str) -> LabResult<Option<User>> {
+    sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE login = ?1")
+        .bind(login)
+        .fetch_optional(db)
+        .await
+        .db()?
+        .map(User::try_from)
+        .transpose()
+}
+
+/// Find-or-create the user for a Tailscale login. The very first user becomes admin
+/// (decided inside one INSERT statement, so two simultaneous first requests can't both win).
+pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<User> {
+    let login = login.trim().to_lowercase();
+    if let Some(u) = get_user_by_login(db, &login).await? {
+        if u.display_name != display_name && !display_name.is_empty() {
+            sqlx::query("UPDATE users SET display_name = ?2, last_seen_at = ?3 WHERE id = ?1")
+                .bind(u.id.to_string())
+                .bind(display_name)
+                .bind(fmt_ts(now()))
+                .execute(db)
+                .await
+                .db()?;
+            return Ok(User {
+                display_name: display_name.to_owned(),
+                ..u
+            });
+        }
+        return Ok(u);
+    }
+    let q = default_quota(db).await?;
+    let ts = fmt_ts(now());
+    let display = if display_name.is_empty() {
+        login.split('@').next().unwrap_or(&login).to_owned()
+    } else {
+        display_name.to_owned()
+    };
+    sqlx::query(
+        "INSERT INTO users (id, login, display_name, role, quota_max_vcpus, quota_max_memory_mib,
+                            quota_max_disk_gib, quota_max_running, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3,
+                 CASE WHEN EXISTS (SELECT 1 FROM users) THEN 'member' ELSE 'admin' END,
+                 ?4, ?5, ?6, ?7, ?8, ?8)
+         ON CONFLICT(login) DO NOTHING",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&login)
+    .bind(&display)
+    .bind(q.max_vcpus as i64)
+    .bind(q.max_memory_mib as i64)
+    .bind(q.max_disk_gib as i64)
+    .bind(q.max_running as i64)
+    .bind(ts)
+    .execute(db)
+    .await
+    .db()?;
+    get_user_by_login(db, &login)
+        .await?
+        .ok_or_else(|| LabError::Other("user vanished after insert".into()))
+}
+
+pub async fn list_users(db: &Db) -> LabResult<Vec<User>> {
+    sqlx::query_as::<_, UserRow>("SELECT * FROM users ORDER BY created_at")
+        .fetch_all(db)
+        .await
+        .db()?
+        .into_iter()
+        .map(User::try_from)
+        .collect()
+}
+
+pub async fn update_user(db: &Db, id: Uuid, role: &Role, quota: &Quota) -> LabResult<()> {
+    sqlx::query(
+        "UPDATE users SET role = ?2, quota_max_vcpus = ?3, quota_max_memory_mib = ?4,
+                          quota_max_disk_gib = ?5, quota_max_running = ?6 WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .bind(enc(role))
+    .bind(quota.max_vcpus as i64)
+    .bind(quota.max_memory_mib as i64)
+    .bind(quota.max_disk_gib as i64)
+    .bind(quota.max_running as i64)
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+pub async fn count_admins(db: &Db) -> LabResult<i64> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
+        .fetch_one(db)
+        .await
+        .db()
+}
+
+/// The earliest admin: owner of machines the reconciler imports.
+pub async fn first_admin(db: &Db) -> LabResult<Option<User>> {
+    sqlx::query_as::<_, UserRow>(
+        "SELECT * FROM users WHERE role = 'admin' ORDER BY created_at LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .db()?
+    .map(User::try_from)
+    .transpose()
+}
+
+// ---------- machines ----------
+
+/// A machine row: the lab-core [`Machine`] plus labd-only columns.
+#[derive(Debug, Clone)]
+pub struct MachineRecord {
+    pub machine: Machine,
+    pub gpu: bool,
+    pub shared: bool,
+    pub imported: bool,
+}
+
+#[derive(FromRow)]
+struct MachineRow {
+    id: String,
+    name: String,
+    owner_id: String,
+    os: String,
+    os_variant: String,
+    provider: String,
+    backend_ref: String,
+    state: String,
+    vcpus: i64,
+    memory_mib: i64,
+    disk_gib: i64,
+    gpu: bool,
+    agent_profile_id: Option<String>,
+    agent_installed: bool,
+    ip_address: Option<String>,
+    notes: String,
+    shared: bool,
+    imported: bool,
+    created_at: String,
+    expires_at: Option<String>,
+}
+
+impl TryFrom<MachineRow> for MachineRecord {
+    type Error = LabError;
+    fn try_from(r: MachineRow) -> LabResult<Self> {
+        Ok(MachineRecord {
+            machine: Machine {
+                id: uuid(&r.id)?,
+                name: r.name,
+                owner_id: uuid(&r.owner_id)?,
+                os: dec(&r.os)?,
+                os_variant: r.os_variant,
+                provider: dec(&r.provider)?,
+                backend_ref: r.backend_ref,
+                state: dec(&r.state)?,
+                resources: Resources {
+                    vcpus: r.vcpus as u32,
+                    memory_mib: r.memory_mib as u64,
+                    disk_gib: r.disk_gib as u64,
+                },
+                agent_profile_id: r.agent_profile_id.as_deref().map(uuid).transpose()?,
+                agent_installed: r.agent_installed,
+                ip_address: r.ip_address,
+                notes: r.notes,
+                created_at: parse_ts(&r.created_at)?,
+                expires_at: r.expires_at.as_deref().map(parse_ts).transpose()?,
+            },
+            gpu: r.gpu,
+            shared: r.shared,
+            imported: r.imported,
+        })
+    }
+}
+
+fn machines(rows: Vec<MachineRow>) -> LabResult<Vec<MachineRecord>> {
+    rows.into_iter().map(MachineRecord::try_from).collect()
+}
+
+pub async fn insert_machine(db: &Db, rec: &MachineRecord) -> LabResult<()> {
+    let m = &rec.machine;
+    let res = sqlx::query(
+        "INSERT INTO machines (id, name, owner_id, os, os_variant, provider, backend_ref, state,
+                               vcpus, memory_mib, disk_gib, gpu, agent_profile_id, agent_installed,
+                               ip_address, notes, shared, imported, created_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+    )
+    .bind(m.id.to_string())
+    .bind(&m.name)
+    .bind(m.owner_id.to_string())
+    .bind(enc(&m.os))
+    .bind(&m.os_variant)
+    .bind(enc(&m.provider))
+    .bind(&m.backend_ref)
+    .bind(enc(&m.state))
+    .bind(m.resources.vcpus as i64)
+    .bind(m.resources.memory_mib as i64)
+    .bind(m.resources.disk_gib as i64)
+    .bind(rec.gpu)
+    .bind(m.agent_profile_id.map(|u| u.to_string()))
+    .bind(m.agent_installed)
+    .bind(&m.ip_address)
+    .bind(&m.notes)
+    .bind(rec.shared)
+    .bind(rec.imported)
+    .bind(fmt_ts(m.created_at))
+    .bind(m.expires_at.map(fmt_ts))
+    .execute(db)
+    .await;
+    match res {
+        Ok(_) => Ok(()),
+        Err(e) if is_unique_violation(&e) => Err(LabError::invalid(
+            format!("There's already a machine called \"{}\"", m.name),
+            Some("Pick a different name."),
+        )),
+        Err(e) => Err(internal(e)),
+    }
+}
+
+pub async fn get_machine(db: &Db, id: Uuid) -> LabResult<Option<MachineRecord>> {
+    sqlx::query_as::<_, MachineRow>("SELECT * FROM machines WHERE id = ?1")
+        .bind(id.to_string())
+        .fetch_optional(db)
+        .await
+        .db()?
+        .map(MachineRecord::try_from)
+        .transpose()
+}
+
+pub async fn machine_name_taken(db: &Db, owner: Uuid, name: &str) -> LabResult<bool> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM machines WHERE owner_id = ?1 AND name = ?2 COLLATE NOCASE",
+    )
+    .bind(owner.to_string())
+    .bind(name)
+    .fetch_one(db)
+    .await
+    .db()?;
+    Ok(n > 0)
+}
+
+pub async fn list_machines(db: &Db) -> LabResult<Vec<MachineRecord>> {
+    machines(
+        sqlx::query_as::<_, MachineRow>("SELECT * FROM machines ORDER BY created_at")
+            .fetch_all(db)
+            .await
+            .db()?,
+    )
+}
+
+/// Machines `user` owns plus every shared machine.
+pub async fn list_visible_machines(db: &Db, user: Uuid) -> LabResult<Vec<MachineRecord>> {
+    machines(
+        sqlx::query_as::<_, MachineRow>(
+            "SELECT * FROM machines WHERE owner_id = ?1 OR shared = 1 ORDER BY created_at",
+        )
+        .bind(user.to_string())
+        .fetch_all(db)
+        .await
+        .db()?,
+    )
+}
+
+pub async fn list_owned_machines(db: &Db, owner: Uuid) -> LabResult<Vec<MachineRecord>> {
+    machines(
+        sqlx::query_as::<_, MachineRow>(
+            "SELECT * FROM machines WHERE owner_id = ?1 ORDER BY created_at",
+        )
+        .bind(owner.to_string())
+        .fetch_all(db)
+        .await
+        .db()?,
+    )
+}
+
+pub async fn set_machine_state(
+    db: &Db,
+    id: Uuid,
+    state: &MachineState,
+    ip: Option<&str>,
+) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET state = ?2, ip_address = ?3 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(enc(state))
+        .bind(ip)
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+pub async fn set_machine_backend_ref(db: &Db, id: Uuid, backend_ref: &str) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET backend_ref = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(backend_ref)
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+pub async fn update_machine_meta(
+    db: &Db,
+    id: Uuid,
+    name: &str,
+    notes: &str,
+    shared: bool,
+) -> LabResult<()> {
+    let res = sqlx::query("UPDATE machines SET name = ?2, notes = ?3, shared = ?4 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(name)
+        .bind(notes)
+        .bind(shared)
+        .execute(db)
+        .await;
+    match res {
+        Ok(_) => Ok(()),
+        Err(e) if is_unique_violation(&e) => Err(LabError::invalid(
+            format!("There's already a machine called \"{name}\""),
+            Some("Pick a different name."),
+        )),
+        Err(e) => Err(internal(e)),
+    }
+}
+
+pub async fn delete_machine(db: &Db, id: Uuid) -> LabResult<()> {
+    sqlx::query("DELETE FROM machines WHERE id = ?1")
+        .bind(id.to_string())
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+// ---------- jobs ----------
+
+#[derive(FromRow)]
+struct JobRow {
+    id: String,
+    kind: String,
+    state: String,
+    machine_id: Option<String>,
+    user_id: String,
+    message: String,
+    progress: Option<f64>,
+    eta_seconds: Option<i64>,
+    error_json: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl TryFrom<JobRow> for Job {
+    type Error = LabError;
+    fn try_from(r: JobRow) -> LabResult<Job> {
+        Ok(Job {
+            id: uuid(&r.id)?,
+            kind: dec(&r.kind)?,
+            state: dec(&r.state)?,
+            machine_id: r.machine_id.as_deref().map(uuid).transpose()?,
+            user_id: uuid(&r.user_id)?,
+            message: r.message,
+            progress: r.progress.map(|p| p as f32),
+            eta_seconds: r.eta_seconds.map(|e| e as u64),
+            error: r
+                .error_json
+                .as_deref()
+                .map(serde_json::from_str::<ApiError>)
+                .transpose()
+                .map_err(internal)?,
+            created_at: parse_ts(&r.created_at)?,
+            updated_at: parse_ts(&r.updated_at)?,
+        })
+    }
+}
+
+pub async fn insert_job(db: &Db, job: &Job) -> LabResult<()> {
+    sqlx::query(
+        "INSERT INTO jobs (id, kind, state, machine_id, user_id, message, progress, eta_seconds,
+                           error_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )
+    .bind(job.id.to_string())
+    .bind(enc(&job.kind))
+    .bind(enc(&job.state))
+    .bind(job.machine_id.map(|u| u.to_string()))
+    .bind(job.user_id.to_string())
+    .bind(&job.message)
+    .bind(job.progress.map(f64::from))
+    .bind(job.eta_seconds.map(|e| e as i64))
+    .bind(
+        job.error
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(internal)?,
+    )
+    .bind(fmt_ts(job.created_at))
+    .bind(fmt_ts(job.updated_at))
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+/// Persist the mutable fields of a job (state, message, progress, eta, error).
+pub async fn update_job(db: &Db, job: &Job) -> LabResult<()> {
+    sqlx::query(
+        "UPDATE jobs SET state = ?2, message = ?3, progress = ?4, eta_seconds = ?5,
+                         error_json = ?6, updated_at = ?7 WHERE id = ?1",
+    )
+    .bind(job.id.to_string())
+    .bind(enc(&job.state))
+    .bind(&job.message)
+    .bind(job.progress.map(f64::from))
+    .bind(job.eta_seconds.map(|e| e as i64))
+    .bind(
+        job.error
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(internal)?,
+    )
+    .bind(fmt_ts(job.updated_at))
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+pub async fn get_job(db: &Db, id: Uuid) -> LabResult<Option<Job>> {
+    sqlx::query_as::<_, JobRow>("SELECT * FROM jobs WHERE id = ?1")
+        .bind(id.to_string())
+        .fetch_optional(db)
+        .await
+        .db()?
+        .map(Job::try_from)
+        .transpose()
+}
+
+/// Newest first. `machine_id` filters to one machine.
+pub async fn list_jobs(db: &Db, machine_id: Option<Uuid>, limit: u32) -> LabResult<Vec<Job>> {
+    sqlx::query_as::<_, JobRow>(
+        "SELECT * FROM jobs WHERE (?1 IS NULL OR machine_id = ?1)
+         ORDER BY created_at DESC LIMIT ?2",
+    )
+    .bind(machine_id.map(|u| u.to_string()))
+    .bind(limit as i64)
+    .fetch_all(db)
+    .await
+    .db()?
+    .into_iter()
+    .map(Job::try_from)
+    .collect()
+}
+
+/// At startup: anything still queued/running was interrupted by a restart.
+pub async fn fail_interrupted_jobs(db: &Db) -> LabResult<u64> {
+    let err = ApiError {
+        code: "interrupted".into(),
+        message: "This job was interrupted".into(),
+        hint: Some("labd restarted during this job — try again".into()),
+    };
+    let res = sqlx::query(
+        "UPDATE jobs SET state = 'failed', error_json = ?1, updated_at = ?2,
+                         message = 'Interrupted by a labd restart'
+         WHERE state IN ('running', 'queued')",
+    )
+    .bind(serde_json::to_string(&err).map_err(internal)?)
+    .bind(fmt_ts(now()))
+    .execute(db)
+    .await
+    .db()?;
+    Ok(res.rows_affected())
+}
+
+// ---------- audit ----------
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize, utoipa::ToSchema, PartialEq)]
+pub struct AuditEntry {
+    pub id: i64,
+    #[schema(value_type = String)]
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub user_id: Option<Uuid>,
+    pub user_login: String,
+    /// e.g. `machine.create`, `machine.stop`, `user.update`
+    pub action: String,
+    /// `machine`, `job` or `user`
+    pub target_kind: String,
+    pub target_id: Option<String>,
+    pub detail: serde_json::Value,
+}
+
+#[derive(FromRow)]
+struct AuditRow {
+    id: i64,
+    at: String,
+    user_id: Option<String>,
+    user_login: String,
+    action: String,
+    target_kind: String,
+    target_id: Option<String>,
+    detail_json: String,
+}
+
+pub async fn audit(
+    db: &Db,
+    user: Option<&User>,
+    action: &str,
+    target_kind: &str,
+    target_id: Option<String>,
+    detail: serde_json::Value,
+) -> LabResult<()> {
+    sqlx::query(
+        "INSERT INTO audit_log (at, user_id, user_login, action, target_kind, target_id, detail_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )
+    .bind(fmt_ts(now()))
+    .bind(user.map(|u| u.id.to_string()))
+    .bind(user.map(|u| u.login.as_str()).unwrap_or("labd"))
+    .bind(action)
+    .bind(target_kind)
+    .bind(target_id)
+    .bind(detail.to_string())
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+/// Newest first, optionally only entries about one target id.
+pub async fn list_audit(
+    db: &Db,
+    target_id: Option<&str>,
+    limit: u32,
+) -> LabResult<Vec<AuditEntry>> {
+    sqlx::query_as::<_, AuditRow>(
+        "SELECT * FROM audit_log WHERE (?1 IS NULL OR target_id = ?1) ORDER BY id DESC LIMIT ?2",
+    )
+    .bind(target_id)
+    .bind(limit as i64)
+    .fetch_all(db)
+    .await
+    .db()?
+    .into_iter()
+    .map(|r| {
+        Ok(AuditEntry {
+            id: r.id,
+            at: parse_ts(&r.at)?,
+            user_id: r.user_id.as_deref().map(uuid).transpose()?,
+            user_login: r.user_login,
+            action: r.action,
+            target_kind: r.target_kind,
+            target_id: r.target_id,
+            detail: serde_json::from_str(&r.detail_json).unwrap_or(serde_json::Value::Null),
+        })
+    })
+    .collect()
+}
+
+// Keep the compiler honest that every enum we store round-trips.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lab_core::{JobKind, JobState, OsFamily, ProviderKind};
+
+    #[test]
+    fn enums_round_trip() {
+        for s in [
+            MachineState::Creating,
+            MachineState::Running,
+            MachineState::Error,
+        ] {
+            assert_eq!(dec::<MachineState>(&enc(&s)).unwrap(), s);
+        }
+        assert_eq!(enc(&OsFamily::ChromeOs), "chrome_os");
+        assert_eq!(enc(&ProviderKind::Libvirt), "libvirt");
+        assert_eq!(enc(&JobKind::CreateMachine), "create_machine");
+        assert_eq!(enc(&JobState::Running), "running");
+        assert_eq!(enc(&Role::Admin), "admin");
+    }
+
+    #[test]
+    fn timestamps_round_trip_and_sort() {
+        let t = now();
+        assert_eq!(parse_ts(&fmt_ts(t)).unwrap(), t);
+        let a = fmt_ts(t);
+        let b = fmt_ts(t + time::Duration::milliseconds(1));
+        assert_eq!(a.len(), b.len());
+        assert!(a < b);
+    }
+}

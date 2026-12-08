@@ -58,6 +58,11 @@
         </SynchronousCommand>
         <SynchronousCommand wcm:action="add">
           <Order>2</Order>
+          <Description>Testlab: allow SSH on the lab network (Windows treats it as public)</Description>
+          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Set-NetFirewallRule -Name OpenSSH-Server-In-TCP -Profile Any -Enabled True"</CommandLine>
+        </SynchronousCommand>
+        <SynchronousCommand wcm:action="add">
+          <Order>3</Order>
           <Description>Testlab: apply the computer name (Windows setup picks a random one) and restart once</Description>
           <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "if ($env:COMPUTERNAME -ne '{{COMPUTER_NAME}}') { Rename-Computer -NewName '{{COMPUTER_NAME}}' -Force; shutdown.exe /r /t 2 /c 'Testlab: applying the computer name' }"</CommandLine>
         </SynchronousCommand>

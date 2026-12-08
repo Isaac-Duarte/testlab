@@ -52,6 +52,8 @@ Step 'OpenSSH Server' {
     if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {
         New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
     }
+    # Windows' own rule only covers private networks; the lab network counts as public.
+    Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Profile Any -Enabled True
 }
 Step 'never sleep' {
     powercfg.exe /change standby-timeout-ac 0

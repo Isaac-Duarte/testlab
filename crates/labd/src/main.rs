@@ -71,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
         data_dir: config.data_dir.clone(),
         memory_reserve_mib: config.memory_reserve_mib,
     });
-    let registry = providers::build_registry(&config)?;
+    let registry = providers::build_registry(&config).await?;
     let listen = config.listen;
 
     let state = AppState::new(Deps {

@@ -19,6 +19,7 @@ test-support = ["dep:tempfile"]
 
 [dependencies]
 lab-core.workspace = true
+lab-libvirt.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true

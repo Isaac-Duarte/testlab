@@ -34,6 +34,8 @@ pub struct Config {
     pub job_workers: usize,
     /// Network new machines are attached to (libvirt network / docker network).
     pub network: String,
+    /// libvirt connection URI; empty string disables the libvirt backend.
+    pub libvirt_uri: String,
 }
 
 impl Default for Config {
@@ -50,6 +52,7 @@ impl Default for Config {
             reconcile_interval_secs: 10,
             job_workers: 4,
             network: "default".into(),
+            libvirt_uri: "qemu:///system".into(),
         }
     }
 }
@@ -129,6 +132,9 @@ impl Config {
         }
         if let Some(v) = get("LABD_NETWORK") {
             self.network = v;
+        }
+        if let Some(v) = get("LABD_LIBVIRT_URI") {
+            self.libvirt_uri = v.trim().to_owned();
         }
         Ok(())
     }

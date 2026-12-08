@@ -49,19 +49,30 @@ impl Registry {
 }
 
 /// Build the registry from config. Called once at startup by `main`.
-pub fn build_registry(config: &Config) -> anyhow::Result<Registry> {
+///
+/// A backend that can't be reached is logged (with a hint) and skipped, so labd still
+/// starts and the UI can explain what's wrong instead of the service crash-looping.
+pub async fn build_registry(config: &Config) -> anyhow::Result<Registry> {
     let mut registry = Registry::new();
 
-    // ======================================================================
-    // PM WIRING POINT (after WP-02 merges):
-    //   1. crates/labd/Cargo.toml [dependencies]: add `lab-libvirt.workspace = true`
-    //   2. uncomment and adapt to LibvirtProvider's real constructor:
-    //
-    // let libvirt = lab_libvirt::LibvirtProvider::new(/* e.g. "qemu:///system", &config.data_dir */)?;
-    // registry.register(Arc::new(libvirt));
-    // ======================================================================
+    if !config.libvirt_uri.is_empty() && !config.dev_fake_provider {
+        let mut cfg = lab_libvirt::LibvirtConfig::new(config.data_dir.join("machines"));
+        cfg.default_network = config.network.clone();
+        match lab_libvirt::LibvirtProvider::connect(&config.libvirt_uri, cfg).await {
+            Ok(p) => {
+                tracing::info!(uri = %config.libvirt_uri, "libvirt backend connected");
+                registry.register(Arc::new(p));
+            }
+            Err(e) => tracing::error!(
+                uri = %config.libvirt_uri,
+                error = %e,
+                hint = e.hint().unwrap_or("run `labctl doctor`"),
+                "libvirt backend unavailable; VMs can't be managed until this is fixed"
+            ),
+        }
+    }
 
-    if config.dev_fake_provider && !registry.contains(&ProviderKind::Libvirt) {
+    if config.dev_fake_provider {
         tracing::warn!(
             "!!! dev_fake_provider is ON: machines are simulated in memory, nothing real is created !!!"
         );

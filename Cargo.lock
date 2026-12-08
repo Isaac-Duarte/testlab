@@ -913,6 +913,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "lab-core",
+ "lab-libvirt",
  "mime_guess",
  "rust-embed",
  "rustix",

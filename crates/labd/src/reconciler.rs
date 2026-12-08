@@ -1,16 +1,36 @@
 //! Keeps the `machines` table in step with what the backends actually have.
 //!
-//! READ-ONLY towards backends: it only ever calls `list()` and `ip_address()`. It updates
-//! state/IP (and best-effort disk usage) of known machines and imports unknown backend
-//! machines (owned by the first admin). It never starts, stops, creates or deletes anything
-//! on a backend.
+//! READ-ONLY towards backends: it only ever calls `list()`, `ip_address()` and, for legacy
+//! machines of its own, `claim()` (which only adds this labd's instance id to the machine's
+//! metadata). It updates state/IP (and best-effort disk usage) of known machines and imports
+//! unknown backend machines (owned by the first admin). It never starts, stops, creates or
+//! deletes anything on a backend.
+//!
+//! ## Several labds on one host (WP-17)
+//!
+//! Providers never list another labd instance's machines. What they do list is handled by
+//! [`Ownership`]:
+//!
+//! * **Ours** (carries this labd's instance id): updated, or re-adopted if the database lost
+//!   it.
+//! * **Legacy** (made by a Testlab from before instance ids): claimed (stamped with our
+//!   instance id) only if the database has a row for it that labd *created* (not one the
+//!   reconciler adopted: earlier labds adopted other instances' machines by mistake).
+//!   Otherwise it is another instance's machine and is ignored like one.
+//! * **Unmanaged** (pre-existing VMs): imported read-only if `import_existing_vms` is on.
+//!
+//! Rows the reconciler adopted (imported or re-adopted, see [`was_adopted`]) whose machine
+//! is gone from the backend, or now belongs to someone else, are removed ("forgotten"):
+//! labd never had anything of its own in them. Rows labd created itself are kept and marked
+//! `unknown` instead, as before.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use lab_core::{
-    DiscoveredMachine, LabResult, Machine, MachineState, OsFamily, Provider, ProviderKind,
+    DiscoveredMachine, LabResult, Machine, MachineState, OsFamily, Ownership, Provider,
+    ProviderKind,
 };
 use uuid::Uuid;
 
@@ -27,6 +47,19 @@ pub struct Report {
     pub updated: usize,
     pub imported: usize,
     pub missing: usize,
+    /// Legacy machines stamped with this labd's instance id.
+    pub claimed: usize,
+    /// Adopted rows removed because their machine is gone or another instance's.
+    pub forgotten: usize,
+}
+
+/// `os_variant` of every row the reconciler creates.
+pub const IMPORTED_VARIANT: &str = "imported";
+
+/// A row the reconciler adopted from the backend (a pre-existing VM, or a Testlab machine
+/// the database didn't have) rather than one labd created.
+pub fn was_adopted(m: &Machine) -> bool {
+    m.imported || m.os_variant == IMPORTED_VARIANT
 }
 
 /// Run forever: every `reconcile_interval_secs`, and whenever someone pokes `state.reconcile`.
@@ -64,10 +97,25 @@ pub async fn reconcile_once(st: &AppState) -> LabResult<Report> {
         };
         let mut seen = HashSet::new();
         for d in &discovered {
-            seen.insert(d.backend_ref.as_str());
             let existing = known
                 .iter()
                 .find(|m| &m.provider == kind && m.backend_ref == d.backend_ref);
+            if d.ownership == Ownership::Legacy {
+                match existing {
+                    Some(rec) if !was_adopted(rec) => {
+                        if claim(st, provider, rec).await? {
+                            report.claimed += 1;
+                        }
+                    }
+                    // Another instance's machine from before instance ids (or a ghost row
+                    // from when labd adopted those): not ours, leave it alone.
+                    _ => {
+                        tracing::debug!(backend_ref = %d.backend_ref, "ignoring a legacy Testlab machine this labd didn't create");
+                        continue;
+                    }
+                }
+            }
+            seen.insert(d.backend_ref.as_str());
             match existing {
                 Some(rec) => {
                     if update_known(st, provider, rec, d).await? {
@@ -85,7 +133,13 @@ pub async fn reconcile_once(st: &AppState) -> LabResult<Report> {
             .iter()
             .filter(|r| &r.provider == kind && !seen.contains(r.backend_ref.as_str()))
         {
-            if handle_missing(st, rec).await? {
+            if st.jobs.machine_busy(rec.id) {
+                continue;
+            }
+            if was_adopted(rec) {
+                forget(st, rec).await?;
+                report.forgotten += 1;
+            } else if handle_missing(st, rec).await? {
                 report.missing += 1;
             }
         }
@@ -132,6 +186,43 @@ async fn emit(st: &AppState, id: Uuid) -> LabResult<()> {
     Ok(())
 }
 
+/// Stamp a legacy machine labd created with this labd's instance id. A failure is logged
+/// and retried next pass; the machine keeps being tracked meanwhile.
+async fn claim(st: &AppState, provider: &Arc<dyn Provider>, m: &Machine) -> LabResult<bool> {
+    if let Err(e) = provider.claim(&m.backend_ref).await {
+        tracing::warn!(machine = %m.name, backend_ref = %m.backend_ref, error = %e, "couldn't claim a legacy machine of this labd");
+        return Ok(false);
+    }
+    tracing::info!(machine = %m.name, backend_ref = %m.backend_ref, "claimed a machine made before instance ids");
+    db::audit(
+        &st.db,
+        None,
+        "machine.claim",
+        "machine",
+        Some(m.id.to_string()),
+        serde_json::json!({ "backend_ref": m.backend_ref }),
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Remove an adopted row whose machine is gone (or turned out to be another labd's).
+async fn forget(st: &AppState, m: &Machine) -> LabResult<()> {
+    tracing::warn!(machine = %m.name, backend_ref = %m.backend_ref, "forgetting an adopted machine that is no longer on its backend (or isn't this labd's)");
+    db::delete_machine(&st.db, m.id).await?;
+    db::audit(
+        &st.db,
+        None,
+        "machine.forget",
+        "machine",
+        Some(m.id.to_string()),
+        serde_json::json!({ "backend_ref": m.backend_ref, "name": m.name, "owner": m.owner_login }),
+    )
+    .await?;
+    st.events.send(Event::MachineDeleted { id: m.id });
+    Ok(())
+}
+
 async fn handle_missing(st: &AppState, m: &Machine) -> LabResult<bool> {
     if st.jobs.machine_busy(m.id) {
         return Ok(false);
@@ -169,6 +260,9 @@ async fn import(
         // A golden-image build VM: owned by its build job, never a machine.
         return Ok(false);
     }
+    if d.ownership == Ownership::Legacy {
+        return Ok(false); // never adopted: see the module docs
+    }
     if !d.managed && !st.config.import_existing_vms {
         // A VM that was on the host before Testlab: leave it out unless asked for.
         return Ok(false);
@@ -187,7 +281,7 @@ async fn import(
         owner_id: owner.id,
         owner_login: owner.login.clone(),
         os: d.os_hint.unwrap_or(OsFamily::Linux),
-        os_variant: "imported".into(),
+        os_variant: IMPORTED_VARIANT.into(),
         provider: *kind,
         backend_ref: d.backend_ref.clone(),
         state: d.state,

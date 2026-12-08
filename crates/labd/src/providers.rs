@@ -19,14 +19,18 @@ pub fn register(registry: &mut Registry, provider: Arc<dyn Provider>) {
 ///
 /// A backend that can't be reached is logged (with a hint) and skipped, so labd still
 /// starts and the UI can explain what's wrong instead of the service crash-looping.
-pub async fn build_registry(config: &Config) -> anyhow::Result<Registry> {
-    Ok(build(config).await?.0)
+///
+/// `instance_id` is this labd's id ([`crate::db::instance_id`]): backends stamp it into the
+/// machines they define and leave machines with another id alone (WP-17).
+pub async fn build_registry(config: &Config, instance_id: &str) -> anyhow::Result<Registry> {
+    Ok(build(config, instance_id).await?.0)
 }
 
 /// Like [`build_registry`], also returning the libvirt backend itself (golden-image builds
 /// need its keyboard access).
 pub async fn build(
     config: &Config,
+    instance_id: &str,
 ) -> anyhow::Result<(Registry, Option<lab_libvirt::LibvirtProvider>)> {
     let mut registry = Registry::new();
     let mut libvirt = None;
@@ -36,6 +40,7 @@ pub async fn build(
         cfg.default_network = config.network.clone();
         // labd's stop job enforces the same limit; both fail with "Use Force stop".
         cfg.shutdown_timeout = Duration::from_secs(config.stop_timeout_secs);
+        cfg.instance_id = instance_id.to_owned();
         match lab_libvirt::LibvirtProvider::connect(&config.libvirt_uri, cfg).await {
             Ok(p) => {
                 tracing::info!(uri = %config.libvirt_uri, "libvirt backend connected");

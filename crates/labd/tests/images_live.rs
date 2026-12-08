@@ -107,7 +107,8 @@ async fn start(tag: &str) -> Live {
     };
     config.validate().unwrap();
     let db = labd::db::open(&config.db_path()).await.unwrap();
-    let (providers, libvirt) = labd::providers::build(&config).await.unwrap();
+    let instance = labd::db::instance_id(&db).await.unwrap();
+    let (providers, libvirt) = labd::providers::build(&config, &instance).await.unwrap();
     assert!(libvirt.is_some(), "libvirt isn't reachable at {URI}");
     let keys = libvirt.map(|l| Arc::new(l) as Arc<dyn KeySender>);
     let lib = ImageLibrary::new(Catalog::embedded().clone(), data_dir.clone(), keys);

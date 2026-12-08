@@ -107,12 +107,17 @@ async fn vnc_console_through_real_guacd() {
     let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
     let guard = TestDomain(format!("tl-test-console-{suffix}"));
     let name = guard.0.clone();
-    let p = LibvirtProvider::connect(
-        URI,
-        LibvirtConfig::new(Path::new(TEST_ROOT).join("machines")),
-    )
-    .await
-    .expect("libvirt");
+    // labd's scratch data dir and database come first: the VM is created with labd's
+    // instance id, so that labd re-adopts it as its own (WP-17).
+    let data_dir: PathBuf = Path::new(TEST_ROOT)
+        .join("work")
+        .join(format!("console-live-{suffix}"));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db = labd::db::open(&data_dir.join("labd.sqlite")).await.unwrap();
+    let instance = labd::db::instance_id(&db).await.unwrap();
+    let mut lcfg = LibvirtConfig::new(Path::new(TEST_ROOT).join("machines"));
+    lcfg.instance_id = instance.clone();
+    let p = LibvirtProvider::connect(URI, lcfg).await.expect("libvirt");
     p.create(&CreateSpec {
         backend_name: name.clone(),
         os: OsFamily::Linux,
@@ -133,10 +138,6 @@ async fn vnc_console_through_real_guacd() {
     eprintln!("created and started {name}");
 
     // 2. labd in dev mode with a scratch data dir and the real libvirt backend.
-    let data_dir: PathBuf = Path::new(TEST_ROOT)
-        .join("work")
-        .join(format!("console-live-{suffix}"));
-    std::fs::create_dir_all(&data_dir).unwrap();
     let port: u16 = std::env::var("LAB_CONSOLE_LIVE_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
@@ -150,8 +151,10 @@ async fn vnc_console_through_real_guacd() {
         ..Config::default()
     };
     config.validate().unwrap();
-    let db = labd::db::open(&config.db_path()).await.unwrap();
-    let providers = labd::providers::build_registry(&config).await.unwrap();
+    assert_eq!(config.db_path(), data_dir.join("labd.sqlite"));
+    let providers = labd::providers::build_registry(&config, &instance)
+        .await
+        .unwrap();
     let state = AppState::new(Deps {
         probe: Arc::new(SystemProbe {
             data_dir: data_dir.clone(),

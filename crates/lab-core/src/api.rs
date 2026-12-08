@@ -245,6 +245,10 @@ api_type! {
     pub struct Health {
         pub status: String,
         pub version: String,
+        /// This labd's instance id (stamped into every VM it defines). Absent from labds
+        /// older than WP-17.
+        #[serde(default)]
+        pub instance_id: Option<String>,
     }
 }
 

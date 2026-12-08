@@ -244,7 +244,8 @@ pub struct WindowsBuild {
 
 /// After a restart that interrupted builds: delete the build VMs still running (nothing builds
 /// while labd starts). Stopped ones are kept: a failed build left them on purpose
-/// (`keep_vm_on_failure`). Returns the names deleted.
+/// (`keep_vm_on_failure`). Only this labd's own build VMs: another labd on the same host may
+/// be building right now (WP-17). Returns the names deleted.
 pub async fn remove_interrupted_builds(
     provider: &Arc<dyn Provider>,
     data_dir: &Path,
@@ -254,7 +255,10 @@ pub async fn remove_interrupted_builds(
         return removed;
     };
     for m in list {
-        if !m.backend_ref.starts_with(GOLDEN_PREFIX) || m.state == MachineState::Stopped {
+        if !m.backend_ref.starts_with(GOLDEN_PREFIX)
+            || m.state == MachineState::Stopped
+            || m.ownership != lab_core::Ownership::Ours
+        {
             continue;
         }
         let _ = provider.stop(&m.backend_ref, true).await;
@@ -694,14 +698,25 @@ mod tests {
             memory_mib: 8192,
             disk_gib: 64,
         };
-        fake.add_existing(
+        fake.add_ours(
             "tl-golden-win11-24h2-aaaa",
             MachineState::Running,
             r.clone(),
         );
-        fake.add_existing(
+        fake.add_ours(
             "tl-golden-win11-24h2-kept",
             MachineState::Stopped,
+            r.clone(),
+        );
+        // Another labd's build in progress, and one from before instance ids: not ours.
+        fake.add_foreign(
+            "tl-golden-win11-24h2-othr",
+            MachineState::Running,
+            r.clone(),
+        );
+        fake.add_legacy(
+            "tl-golden-win11-24h2-legc",
+            MachineState::Running,
             r.clone(),
         );
         fake.add_existing("tl-alice-box-1234", MachineState::Running, r);
@@ -717,6 +732,8 @@ mod tests {
             .map(|m| m.backend_ref)
             .collect();
         assert!(left.contains(&"tl-golden-win11-24h2-kept".to_owned()));
+        assert!(left.contains(&"tl-golden-win11-24h2-legc".to_owned()));
+        assert!(fake.vm("tl-golden-win11-24h2-othr").is_some());
         assert!(left.contains(&"tl-alice-box-1234".to_owned()));
     }
 

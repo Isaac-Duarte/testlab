@@ -8,7 +8,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lab_core::{
     ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine, ExecOutput,
-    LabError, LabResult, MachineState, OsFamily, Provider, ProviderKind, Resources, Snapshot,
+    LabError, LabResult, MachineState, OsFamily, Ownership, Provider, ProviderKind, Resources,
+    Snapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -17,8 +18,11 @@ pub struct FakeVm {
     pub resources: Resources,
     pub os: Option<OsFamily>,
     pub snapshots: Vec<Snapshot>,
-    /// Created through `create()` (vs. pre-existing, see `add_existing`).
-    pub managed: bool,
+    /// Whose VM it is, like the libvirt provider's classes (WP-17): `create()` makes `Ours`,
+    /// `add_existing` `Unmanaged`, `add_legacy` `Legacy`.
+    pub ownership: Ownership,
+    /// Another labd instance's VM (see `add_foreign`): never listed, every call refused.
+    pub foreign: bool,
 }
 
 pub struct FakeProvider {
@@ -91,6 +95,9 @@ pub const MUTATING_METHODS: &[&str] = &[
     "pull_file",
 ];
 
+/// The error the fake (like the libvirt provider) gives for another instance's VM.
+pub const FOREIGN_ERROR: &str = "belongs to another Testlab instance";
+
 impl FakeProvider {
     pub fn new() -> Self {
         Self::with_kind(ProviderKind::Libvirt)
@@ -117,6 +124,32 @@ impl FakeProvider {
 
     /// Pretend a VM already exists on the backend (e.g. made by hand with virt-manager).
     pub fn add_existing(&self, backend_ref: &str, state: MachineState, resources: Resources) {
+        self.add(backend_ref, state, resources, Ownership::Unmanaged, false);
+    }
+
+    /// Pretend this labd made a VM that the database may not know (e.g. after a DB reset).
+    pub fn add_ours(&self, backend_ref: &str, state: MachineState, resources: Resources) {
+        self.add(backend_ref, state, resources, Ownership::Ours, false);
+    }
+
+    /// Pretend a Testlab from before instance ids made a VM (claimable, see `claim`).
+    pub fn add_legacy(&self, backend_ref: &str, state: MachineState, resources: Resources) {
+        self.add(backend_ref, state, resources, Ownership::Legacy, false);
+    }
+
+    /// Pretend another labd instance on the same host made a VM.
+    pub fn add_foreign(&self, backend_ref: &str, state: MachineState, resources: Resources) {
+        self.add(backend_ref, state, resources, Ownership::Ours, true);
+    }
+
+    fn add(
+        &self,
+        backend_ref: &str,
+        state: MachineState,
+        resources: Resources,
+        ownership: Ownership,
+        foreign: bool,
+    ) {
         self.vms.lock().unwrap().insert(
             backend_ref.to_owned(),
             FakeVm {
@@ -124,9 +157,41 @@ impl FakeProvider {
                 resources,
                 os: None,
                 snapshots: vec![],
-                managed: false,
+                ownership,
+                foreign,
             },
         );
+    }
+
+    /// Change whose VM it is (e.g. to simulate a VM made before instance ids, or one that
+    /// turns out to be another labd's).
+    pub fn set_ownership(&self, backend_ref: &str, ownership: Ownership, foreign: bool) {
+        if let Some(vm) = self.vms.lock().unwrap().get_mut(backend_ref) {
+            vm.ownership = ownership;
+            vm.foreign = foreign;
+        }
+    }
+
+    /// Like the libvirt provider: another instance's VMs are refused for everything,
+    /// unclaimed legacy ones for anything but reading.
+    fn check_access(&self, backend_ref: &str, mutating: bool) -> LabResult<()> {
+        let vms = self.vms.lock().unwrap();
+        let Some(vm) = vms.get(backend_ref) else {
+            return Ok(());
+        };
+        if vm.foreign {
+            return Err(LabError::invalid(
+                format!("'{backend_ref}' {FOREIGN_ERROR}"),
+                Some("This is the fake provider."),
+            ));
+        }
+        if mutating && vm.ownership == Ownership::Legacy {
+            return Err(LabError::invalid(
+                format!("'{backend_ref}' was made by an older Testlab and isn't claimed"),
+                Some("This is the fake provider."),
+            ));
+        }
+        Ok(())
     }
 
     pub fn vm(&self, backend_ref: &str) -> Option<FakeVm> {
@@ -157,6 +222,7 @@ impl FakeProvider {
 
     fn mutate(&self, method: &str, backend_ref: &str) -> LabResult<()> {
         self.record(method, backend_ref);
+        self.check_access(backend_ref, true)?;
         if let Some(msg) = self.fail_next.lock().unwrap().take() {
             return Err(LabError::backend(msg, Some("This is the fake provider.")));
         }
@@ -173,6 +239,7 @@ impl FakeProvider {
         backend_ref: &str,
         f: impl FnOnce(&mut FakeVm) -> LabResult<T>,
     ) -> LabResult<T> {
+        self.check_access(backend_ref, false)?;
         let mut vms = self.vms.lock().unwrap();
         let vm = vms
             .get_mut(backend_ref)
@@ -204,12 +271,14 @@ impl Provider for FakeProvider {
         let vms = self.vms.lock().unwrap();
         let mut out: Vec<_> = vms
             .iter()
+            .filter(|(_, vm)| !vm.foreign)
             .map(|(r, vm)| DiscoveredMachine {
                 backend_ref: r.clone(),
                 state: vm.state,
                 resources: vm.resources.clone(),
                 os_hint: vm.os,
-                managed: vm.managed,
+                managed: vm.ownership != Ownership::Unmanaged,
+                ownership: vm.ownership,
                 disk_used_bytes: Some(Self::fake_disk_used(vm)),
             })
             .collect();
@@ -242,7 +311,8 @@ impl Provider for FakeProvider {
                 resources: spec.resources.clone(),
                 os: Some(spec.os),
                 snapshots: vec![],
-                managed: true,
+                ownership: Ownership::Ours,
+                foreign: false,
             },
         );
         Ok(spec.backend_name.clone())
@@ -451,5 +521,21 @@ impl Provider for FakeProvider {
             .unwrap_or_default();
         std::fs::write(local, &data).map_err(crate::error::internal)?;
         Ok(data.len() as u64)
+    }
+
+    async fn claim(&self, backend_ref: &str) -> LabResult<()> {
+        self.record("claim", backend_ref);
+        self.check_access(backend_ref, false)?;
+        self.with_vm(backend_ref, |vm| match vm.ownership {
+            Ownership::Ours => Ok(()),
+            Ownership::Legacy => {
+                vm.ownership = Ownership::Ours;
+                Ok(())
+            }
+            Ownership::Unmanaged => Err(LabError::invalid(
+                format!("'{backend_ref}' was not created by Testlab, so it can't be claimed"),
+                None,
+            )),
+        })
     }
 }

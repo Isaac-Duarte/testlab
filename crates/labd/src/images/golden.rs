@@ -216,11 +216,18 @@ const PRE_SYSPREP: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 Stop-Process -Name sysprep -Force
 Start-Sleep -Seconds 2
-# The install's own answer file is cached here; clones must read their seed disc instead.
+# The install's own answer file is cached here; clones get theirs from their seed disc,
+# through the small answer file setup.ps1 put next to sysprep (Windows doesn't search
+# removable media after sysprep).
 Remove-Item -Force -Path 'C:\Windows\Panther\unattend.xml', 'C:\Windows\Panther\autounattend.xml', 'C:\Windows\Panther\Unattend\*', 'C:\Windows\System32\Sysprep\unattend.xml'
 Remove-Item -Force -Path 'C:\Windows\System32\Sysprep\Panther\setupact.log', 'C:\Windows\System32\Sysprep\Panther\setuperr.log'
 Remove-Item -Force -Path 'C:\Windows\Temp\testlab-setup.done'
-Start-Process -FilePath 'C:\Windows\System32\Sysprep\sysprep.exe' -ArgumentList '/generalize', '/oobe', '/shutdown', '/quiet', '/mode:vm'
+$answer = 'C:\Windows\System32\Sysprep\testlab-generalize.xml'
+if (-not (Test-Path $answer) -or -not (Test-Path 'C:\Windows\Setup\Scripts\testlab-specialize.ps1')) {
+    'missing the clone first-boot files'
+    exit 3
+}
+Start-Process -FilePath 'C:\Windows\System32\Sysprep\sysprep.exe' -ArgumentList '/generalize', '/oobe', '/shutdown', '/quiet', '/mode:vm', "/unattend:$answer"
 'sysprep started'
 "#;
 
@@ -250,7 +257,18 @@ pub fn build_vm_name(catalog_id: &str) -> String {
 }
 
 /// The whole Windows build (runs inside a `BuildGolden` job).
+///
+/// Runs in its own task: when the job is cancelled the job manager drops this future, but the
+/// task notices the cancellation, stops at the next await and still cleans up (build VM,
+/// image row) like after a failure.
 pub async fn run_windows_build(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()> {
+    tokio::spawn(build_task(st, ctx, b))
+        .await
+        .map_err(|e| LabError::backend(format!("the build task stopped unexpectedly: {e}"), None))?
+}
+
+async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()> {
+    let token = ctx.cancellation().clone();
     let images = st.config.data_dir.join("images");
     let log = BuildLog::new(images.join("logs").join(format!("{}.log", ctx.id())), &ctx);
     let vm = build_vm_name(&b.entry.id);
@@ -276,17 +294,22 @@ pub async fn run_windows_build(st: AppState, ctx: JobCtx, b: WindowsBuild) -> La
         index: 0,
     };
     let mut created = false;
-    let result = build_steps(
-        &st,
-        &provider,
-        &b,
-        &vm,
-        &work,
-        &log,
-        &mut steps,
-        &mut created,
-    )
-    .await;
+    let result = tokio::select! {
+        r = build_steps(
+            &st,
+            &provider,
+            &b,
+            &vm,
+            &work,
+            &log,
+            &mut steps,
+            &mut created,
+        ) => r,
+        _ = token.cancelled() => Err(LabError::conflict(
+            "the build was cancelled",
+            Some("Start the build again when you're ready."),
+        )),
+    };
     let _ = tokio::fs::remove_dir_all(&work).await;
     match &result {
         Ok(()) => log.line("Build finished").await,
@@ -346,6 +369,14 @@ async fn build_steps(
                 seed::windows_build_unattend(win, "TL-GOLDEN"),
             ),
             ("testlab/setup.ps1", seed::WIN_SETUP_PS1.to_owned()),
+            (
+                "testlab/generalize.xml",
+                seed::WIN_GENERALIZE_UNATTEND.to_owned(),
+            ),
+            (
+                "testlab/specialize-bootstrap.ps1",
+                seed::WIN_SPECIALIZE_BOOTSTRAP.to_owned(),
+            ),
         ],
     )
     .await?;
@@ -480,6 +511,17 @@ async fn build_steps(
         out.stdout.trim()
     ))
     .await;
+    if out.exit_code != 0 {
+        return Err(LabError::backend(
+            format!(
+                "sysprep couldn't start in the build VM: {}",
+                out.stdout.trim()
+            ),
+            Some(
+                "The setup script didn't put the clone first-boot files in place; read the build log for its FAILED steps.",
+            ),
+        ));
+    }
     let started = Instant::now();
     loop {
         if provider.state(vm).await? == MachineState::Stopped {

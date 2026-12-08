@@ -635,7 +635,13 @@ async fn run_create(
         if let Some(by) = &clean {
             ctx.step(2, None).await?;
             let limit = Duration::from_secs(st.config.ready_timeout_secs);
-            if !wait_ready(&ctx, &provider, &backend_ref, limit).await? {
+            // Made from a golden image: ready once the guest reports its new name (Windows
+            // shows an address while still in setup, and renames itself after it).
+            let expect = prepared
+                .as_ref()
+                .and_then(|p| p.guest.as_ref())
+                .map(|g| (g.hostname.clone(), spec.os));
+            if !wait_ready(&ctx, &provider, &backend_ref, limit, expect).await? {
                 ctx.log(format!(
                     "It didn't report a network address within {} minutes; taking the clean snapshot anyway.",
                     limit.as_secs().div_ceil(60)
@@ -704,13 +710,25 @@ async fn wait_ready(
     provider: &Arc<dyn Provider>,
     backend_ref: &str,
     limit: Duration,
+    expect_hostname: Option<(String, OsFamily)>,
 ) -> LabResult<bool> {
     let started = tokio::time::Instant::now();
     let mut last_note = 0;
     loop {
         if let Ok(Some(ip)) = provider.ip_address(backend_ref).await {
-            ctx.log(format!("It's up: network address {ip}")).await?;
-            return Ok(true);
+            match &expect_hostname {
+                None => {
+                    ctx.log(format!("It's up: network address {ip}")).await?;
+                    return Ok(true);
+                }
+                Some((want, os)) => {
+                    if guest_hostname_is(provider, backend_ref, want, os).await {
+                        ctx.log(format!("It's up as {want}: network address {ip}"))
+                            .await?;
+                        return Ok(true);
+                    }
+                }
+            }
         }
         let waited = started.elapsed();
         if waited >= limit {
@@ -726,6 +744,26 @@ async fn wait_ready(
             _ = tokio::time::sleep(READY_POLL) => {}
             _ = ctx.cancellation().cancelled() => return Ok(false),
         }
+    }
+}
+
+/// Does the guest agent report `want` as the guest's host name?
+async fn guest_hostname_is(
+    provider: &Arc<dyn Provider>,
+    backend_ref: &str,
+    want: &str,
+    os: &OsFamily,
+) -> bool {
+    let prog = match os {
+        OsFamily::Windows => r"C:\Windows\System32\hostname.exe",
+        _ => "hostname",
+    };
+    match provider
+        .exec(backend_ref, prog, &[], Some(Duration::from_secs(10)))
+        .await
+    {
+        Ok(o) if o.exit_code == 0 => o.stdout.trim().eq_ignore_ascii_case(want),
+        _ => false,
     }
 }
 

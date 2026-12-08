@@ -357,9 +357,16 @@ async fn first_frame(l: &Live, id: &str, protocol: &str) {
     )
     .await;
     assert_eq!(open["protocol"], protocol);
+    frame_through(&l.addr.to_string(), &open).await;
+}
+
+/// Connect to an opened console (`POST /api/machines/{id}/console` response) on labd at
+/// `host:port` and wait for the first full frame from guacd.
+async fn frame_through(labd: &str, open: &Value) {
+    let protocol = open["protocol"].as_str().unwrap_or_default().to_owned();
     let mut req = format!(
         "ws://{}{}?token={}",
-        l.addr,
+        labd,
         open["ws_url"].as_str().unwrap(),
         open["token"].as_str().unwrap()
     )
@@ -466,4 +473,32 @@ async fn windows_golden_build_and_rdp_console() {
     first_frame(&l, id, "vnc").await;
     first_frame(&l, id, "rdp").await;
     delete_machine(&l, &m).await;
+}
+
+/// Open a console on a machine of an already running labd (e.g. a dev-mode labd with real
+/// libvirt) and wait for guacd's first frame:
+/// `LAB_LABD=127.0.0.1:7619 LAB_MACHINE=<id> LAB_PROTOCOL=rdp cargo test -p labd --test images_live existing -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "needs a running labd (LAB_LABD), a running machine (LAB_MACHINE) and guacd"]
+async fn console_on_existing_machine() {
+    let (Ok(labd), Ok(id)) = (std::env::var("LAB_LABD"), std::env::var("LAB_MACHINE")) else {
+        eprintln!("skipped: set LAB_LABD and LAB_MACHINE");
+        return;
+    };
+    let protocol = std::env::var("LAB_PROTOCOL").unwrap_or_else(|_| "rdp".into());
+    let resp = reqwest::Client::new()
+        .post(format!("http://{labd}/api/machines/{id}/console"))
+        .json(&json!({ "protocol": protocol, "width": 1280, "height": 800, "dpi": 96 }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let open: Value = resp.json().await.unwrap();
+    assert!(status.is_success(), "{status} {open}");
+    assert_eq!(open["protocol"], protocol.as_str());
+    assert!(
+        !open.to_string().contains("password"),
+        "the browser never gets the guest password"
+    );
+    frame_through(&labd, &open).await;
 }

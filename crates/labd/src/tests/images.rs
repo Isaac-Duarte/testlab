@@ -267,6 +267,18 @@ async fn build_needs_iso_and_drivers_and_explains() {
 async fn create(l: &Lib, user: &str, body: Value) -> (Value, Job) {
     let (s, v) = post(&l.app, "/api/machines", user, body).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    // The create job waits (for the clean snapshot) until the guest reports its new name.
+    let id: Uuid = v["machine"]["id"].as_str().unwrap().parse().unwrap();
+    for _ in 0..200 {
+        if let Some(g) = store::get_guest(&l.app.state.db, id).await.unwrap() {
+            l.app.provider.hostnames.lock().unwrap().insert(
+                v["machine"]["backend_ref"].as_str().unwrap().to_owned(),
+                g.hostname.to_ascii_lowercase(),
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let job = wait_job(&l.app, v["job"]["id"].as_str().unwrap()).await;
     (v["machine"].clone(), job)
 }
@@ -304,6 +316,10 @@ async fn clones_get_a_seed_a_login_and_rdp_credentials() {
     assert!(
         find(&iso, g.password.as_bytes()),
         "unattend with the password is on the seed"
+    );
+    assert!(
+        find(&iso, b"HKLM:\\SYSTEM\\Setup' -Name UnattendFile"),
+        "the specialize script (run by the golden's bootstrap) is on the seed"
     );
 
     // Login: the owner and admins see it (audited); others only once it's shared.

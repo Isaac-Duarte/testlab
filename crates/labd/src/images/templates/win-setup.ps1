@@ -73,6 +73,12 @@ Step 'clone first-boot script' {
     New-Item -Path 'C:\Windows\Setup\Scripts' -ItemType Directory -Force | Out-Null
     $cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$s = Get-PartitionSupportedSize -DriveLetter C; if ($s.SizeMax -gt (Get-Partition -DriveLetter C).Size + 1MB) { Resize-Partition -DriveLetter C -Size $s.SizeMax }" > C:\Windows\Temp\testlab-clone.log 2>&1'
     Set-Content -Path 'C:\Windows\Setup\Scripts\SetupComplete.cmd' -Value $cmd -Encoding Ascii
+    # Early in every clone's first boot: run the clone seed disc's specialize script
+    # (sysprep is started with testlab-generalize.xml; see labd's golden build).
+    $seed = Find-Root 'testlab\specialize-bootstrap.ps1'
+    if (-not $seed) { throw 'the seed disc has no testlab\specialize-bootstrap.ps1' }
+    Copy-Item -Path (Join-Path $seed 'testlab\specialize-bootstrap.ps1') -Destination 'C:\Windows\Setup\Scripts\testlab-specialize.ps1' -Force
+    Copy-Item -Path (Join-Path $seed 'testlab\generalize.xml') -Destination 'C:\Windows\System32\Sysprep\testlab-generalize.xml' -Force
 }
 
 $agent = Get-Service QEMU-GA -ErrorAction SilentlyContinue

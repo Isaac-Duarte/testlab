@@ -767,7 +767,18 @@ impl ImageLibrary {
                     .unwrap_or("en-US");
                 let xml =
                     seed::windows_clone_unattend(locale, &hostname, seed::GUEST_USER, &password);
-                seed::write_iso(&seed_path, "TLSEED", &[("autounattend.xml", xml)]).await?;
+                seed::write_iso(
+                    &seed_path,
+                    "TLSEED",
+                    &[
+                        ("autounattend.xml", xml),
+                        (
+                            "testlab/specialize.ps1",
+                            seed::WIN_CLONE_SPECIALIZE.to_owned(),
+                        ),
+                    ],
+                )
+                .await?;
             }
             InstallMethod::CloudInit => {
                 let ud = seed::cloud_init_user_data(

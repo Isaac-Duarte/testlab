@@ -11,6 +11,12 @@ use crate::catalog::WindowsSettings;
 pub const WIN_BUILD_UNATTEND: &str = include_str!("templates/win-build-autounattend.xml");
 pub const WIN_CLONE_UNATTEND: &str = include_str!("templates/win-clone-unattend.xml");
 pub const WIN_SETUP_PS1: &str = include_str!("templates/win-setup.ps1");
+/// Baked into goldens; passed to `sysprep /unattend` (runs the seed's specialize script).
+pub const WIN_GENERALIZE_UNATTEND: &str = include_str!("templates/win-generalize-unattend.xml");
+/// Baked into goldens as `C:\Windows\Setup\Scripts\testlab-specialize.ps1`.
+pub const WIN_SPECIALIZE_BOOTSTRAP: &str = include_str!("templates/win-specialize-bootstrap.ps1");
+/// On every Windows clone's seed disc as `testlab\specialize.ps1`.
+pub const WIN_CLONE_SPECIALIZE: &str = include_str!("templates/win-clone-specialize.ps1");
 
 /// Local account created in every clone.
 pub const GUEST_USER: &str = "labadmin";
@@ -293,7 +299,8 @@ mod tests {
         assert_eq!(text(&doc, "ComputerName"), ["WIN-<&>-1"]);
         assert_eq!(text(&doc, "Name"), ["labadmin"]);
         assert_eq!(text(&doc, "Value"), ["p<w>&\"'", "p<w>&\"'"]);
-        assert_eq!(text(&doc, "LogonCount"), ["1"]);
+        assert_eq!(text(&doc, "LogonCount"), ["2"]);
+        assert!(x.contains("Rename-Computer -NewName 'WIN-&lt;&amp;&gt;-1'"));
         assert!(!x.contains("Audit"));
     }
 

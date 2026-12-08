@@ -47,7 +47,7 @@
 	let created = $state<{ machine: Machine; jobId: string } | null>(null);
 
 	const choices = $derived(choicesFrom(cat.data?.os));
-	const usable = $derived(choices.filter((c) => !c.unavailable));
+	const usableOs = $derived(choices.filter((c) => !c.unavailable));
 	$effect(() => {
 		if (!osId && choices.length) osId = firstUsable(choices, page.url.searchParams.get('os'))?.id ?? '';
 	});
@@ -207,7 +207,7 @@
 						</div>
 						<span class="sr-only" role="status">Loading the list of systems…</span>
 					{:else}
-						{#if usable.length === 0}
+						{#if usableOs.length === 0}
 							<div class="note info" role="note">
 								<Icon name="info" />
 								<span>

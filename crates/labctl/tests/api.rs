@@ -172,7 +172,7 @@ async fn machines_table_detail_and_lifecycle() {
 
     let o = labctl(&url, &["stop", "web-1", "--force"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(o.stdout, "web-1: stopped (forced power off).\n");
+    assert_eq!(o.stdout, "Force stop web-1: done.\n");
 
     // Rebooting a stopped machine: labd's message and hint, on stderr, exit 1.
     let o = labctl(&url, &["reboot", "web-1"]).await;
@@ -185,7 +185,7 @@ async fn machines_table_detail_and_lifecycle() {
 
     let o = labctl(&url, &["start", "web-1"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(o.stdout, "web-1: running.\n");
+    assert_eq!(o.stdout, "Start web-1: done.\n");
 }
 
 #[tokio::test]

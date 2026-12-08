@@ -204,11 +204,11 @@ impl Client {
         self.get(&format!("/api/machines/{id}/snapshots")).await
     }
 
-    pub async fn start(&self, id: Uuid) -> ClientResult<(Machine, Value)> {
+    pub async fn start(&self, id: Uuid) -> ClientResult<(Job, Value)> {
         self.post(&format!("/api/machines/{id}/start"), None).await
     }
 
-    pub async fn stop(&self, id: Uuid, force: bool) -> ClientResult<(Machine, Value)> {
+    pub async fn stop(&self, id: Uuid, force: bool) -> ClientResult<(Job, Value)> {
         self.post(
             &format!("/api/machines/{id}/stop"),
             Some(json!({ "force": force })),
@@ -216,7 +216,7 @@ impl Client {
         .await
     }
 
-    pub async fn reboot(&self, id: Uuid) -> ClientResult<(Machine, Value)> {
+    pub async fn reboot(&self, id: Uuid) -> ClientResult<(Job, Value)> {
         self.post(&format!("/api/machines/{id}/reboot"), None).await
     }
 
@@ -356,6 +356,10 @@ pub(crate) mod tests {
             id: id.parse().unwrap(),
             name: name.into(),
             owner_id: Uuid::nil(),
+            owner_login: "alice@example.com".into(),
+            shared: false,
+            gpu: false,
+            imported: false,
             os: OsFamily::Linux,
             os_variant: "ubuntu-24.04-desktop".into(),
             provider: ProviderKind::Libvirt,

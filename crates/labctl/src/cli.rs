@@ -254,21 +254,25 @@ async fn run_api(
         }
         Command::Start { machine } => {
             let m = client.resolve(&machine).await?;
-            let (m, raw) = client.start(m.id).await?;
-            let text = format!("{}: {}.\n", m.name, render::label(&m.state));
-            emit(out, json, &raw, text);
+            let (job, raw) = client.start(m.id).await?;
+            let what = format!("Start {}", m.name);
+            finish_job(client, job, raw, true, json, &what, out).await?;
         }
         Command::Stop { machine, force } => {
             let m = client.resolve(&machine).await?;
-            let (m, raw) = client.stop(m.id, force).await?;
-            let how = if force { " (forced power off)" } else { "" };
-            let text = format!("{}: {}{how}.\n", m.name, render::label(&m.state));
-            emit(out, json, &raw, text);
+            let (job, raw) = client.stop(m.id, force).await?;
+            let what = if force {
+                format!("Force stop {}", m.name)
+            } else {
+                format!("Stop {}", m.name)
+            };
+            finish_job(client, job, raw, true, json, &what, out).await?;
         }
         Command::Reboot { machine } => {
             let m = client.resolve(&machine).await?;
-            let (m, raw) = client.reboot(m.id).await?;
-            emit(out, json, &raw, format!("{}: rebooting.\n", m.name));
+            let (job, raw) = client.reboot(m.id).await?;
+            let what = format!("Reboot {}", m.name);
+            finish_job(client, job, raw, true, json, &what, out).await?;
         }
         Command::Snapshot {
             machine,

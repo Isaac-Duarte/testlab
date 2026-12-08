@@ -22,7 +22,7 @@ pub enum LabError {
         hint: Option<String>,
     },
     /// We don't know who is asking (e.g. not coming through Tailscale).
-    #[error("we couldn't tell who you are")]
+    #[error("We couldn't tell who you are")]
     Unauthenticated { hint: String },
     #[error("{message}")]
     Forbidden {

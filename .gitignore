@@ -17,3 +17,4 @@ code.txt
 *.bin
 *.key
 /data/
+.claude/

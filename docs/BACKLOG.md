@@ -11,7 +11,7 @@ Status: ☐ todo · ◐ in progress · ☑ done (verified by PM on host)
 | WP-03 | 1 | `labd` core: axum API, SQLite migrations, Tailscale auth, provider registry, jobs + SSE, OpenAPI, SPA embedding | build agent | ☑ | API tests with a fake provider; `/api/openapi.json` served |
 | WP-04 | 1 | `labctl doctor` + `labctl` API client | build agent | ☑ | Doctor reports correctly on this host with fix hints |
 | WP-05 | 1 | Web UI shell: layout, auth'd user, machines list/detail, start/stop/snapshot | build agent | ☐ | Matches approved design; works against labd |
-| WP-06 | 1 | Guacamole tunnel (`lab-guac`) + console page (VNC/SPICE/RDP) | build agent | ☐ | Open desktop of an existing VM in browser |
+| WP-06 | 1 | Guacamole tunnel (`lab-guac`) + console page (VNC/SPICE/RDP) | build agent | ◐ | Open desktop of an existing VM in browser |
 | WP-07 | 1 | Deploy: systemd unit, Caddy route, guacd compose, install.sh (incl. DOCKER-USER hook) | build agent | ☐ | Teammate reaches portal over Tailscale |
 | WP-08 | 2 | ISO catalog + download manager (SHA256, progress) | | ☐ | |
 | WP-09 | 2 | Unattended installs + golden images + linked clones | | ☐ | Win11 clone boots with no clicks |

@@ -78,17 +78,17 @@ export async function takeSnapshot(m: M, name: string, description: string, quie
  * Go back to a snapshot. With `keepNow`, first snapshot the current state (and only go back
  * once that worked), so the user can return to now.
  */
-export async function revertToSnapshot(m: M, snapshot: string, keepNow: boolean, isClean = false): Promise<void> {
+export async function revertToSnapshot(m: M, snapshot: string, keepNow: boolean, isClean = false): Promise<Job | undefined> {
 	const what = isClean ? `reset ${m.name} to clean` : `go back to “${snapshot}”`;
 	const failed = `Couldn’t ${what}`;
 	if (keepNow) {
 		const saveName = stampedName('before-reset');
 		const saving = await takeSnapshot(m, saveName, `Saved automatically before going back to ${snapshot}`, true);
-		if (!saving) return;
+		if (!saving) return undefined;
 		const done = await jobs.waitFor(saving.id);
 		if (done.state !== 'succeeded') {
 			toasts.error(failed, 'Saving the current state first didn’t work, so nothing was changed.', 'Try again, or go back without saving the current state.');
-			return;
+			return undefined;
 		}
 	}
 	const job = await attempt(() => api.revertSnapshot(m.id, snapshot), failed, () => void revertToSnapshot(m, snapshot, false, isClean));
@@ -102,6 +102,7 @@ export async function revertToSnapshot(m: M, snapshot: string, keepNow: boolean,
 					.join(' ') || undefined,
 			failed
 		});
+	return job;
 }
 
 export async function deleteSnapshot(m: M, name: string): Promise<Job | undefined> {

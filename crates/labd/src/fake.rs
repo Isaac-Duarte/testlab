@@ -39,6 +39,32 @@ pub struct FakeProvider {
     pub consoles: Mutex<Option<Vec<ConsoleEndpoint>>>,
     /// What `hostname` run through `exec` prints, per VM (default: "fake-guest").
     pub hostnames: Mutex<HashMap<String, String>>,
+    /// Every `exec` call: (backend_ref, program, args).
+    pub execs: Mutex<Vec<(String, String, Vec<String>)>>,
+    /// Every `push_file` call: (backend_ref, guest path, bytes).
+    pub pushes: Mutex<Vec<(String, String, u64)>>,
+    /// Answers `exec` calls (program, args) before the defaults; None = use the default.
+    #[allow(clippy::type_complexity)]
+    pub exec_handler: Mutex<Option<ExecHandler>>,
+    /// What `pull_file` writes for a guest path (default: empty).
+    pub guest_files: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+/// See [`FakeProvider::exec_handler`].
+pub type ExecHandler = std::sync::Arc<dyn Fn(&str, &[String]) -> Option<ExecOutput> + Send + Sync>;
+
+/// The script of a `powershell.exe ... -EncodedCommand <base64 UTF-16LE>` call.
+pub fn decode_powershell(args: &[String]) -> Option<String> {
+    use base64::Engine as _;
+    let i = args.iter().position(|a| a == "-EncodedCommand")?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(args.get(i + 1)?)
+        .ok()?;
+    let units: Vec<u16> = raw
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]))
+        .collect();
+    String::from_utf16(&units).ok()
 }
 
 impl Default for FakeProvider {
@@ -82,6 +108,10 @@ impl FakeProvider {
             ignore_shutdown: Default::default(),
             consoles: Mutex::new(None),
             hostnames: Mutex::default(),
+            execs: Mutex::default(),
+            pushes: Mutex::default(),
+            exec_handler: Mutex::new(None),
+            guest_files: Mutex::default(),
         }
     }
 
@@ -349,6 +379,17 @@ impl Provider for FakeProvider {
         _timeout: Option<Duration>,
     ) -> LabResult<ExecOutput> {
         self.mutate("exec", backend_ref)?;
+        self.execs.lock().unwrap().push((
+            backend_ref.to_owned(),
+            program.to_owned(),
+            args.to_vec(),
+        ));
+        let handler = self.exec_handler.lock().unwrap().clone();
+        if let Some(h) = handler
+            && let Some(out) = h(program, args)
+        {
+            return Ok(out);
+        }
         if program.ends_with("hostname") || program.ends_with("hostname.exe") {
             let name = self.hostnames.lock().unwrap().get(backend_ref).cloned();
             return Ok(ExecOutput {
@@ -368,20 +409,32 @@ impl Provider for FakeProvider {
         &self,
         backend_ref: &str,
         local: &std::path::Path,
-        _guest_path: &str,
+        guest_path: &str,
     ) -> LabResult<u64> {
         self.mutate("push_file", backend_ref)?;
-        Ok(std::fs::metadata(local).map(|m| m.len()).unwrap_or(0))
+        let n = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+        self.pushes
+            .lock()
+            .unwrap()
+            .push((backend_ref.to_owned(), guest_path.to_owned(), n));
+        Ok(n)
     }
 
     async fn pull_file(
         &self,
         backend_ref: &str,
-        _guest_path: &str,
+        guest_path: &str,
         local: &std::path::Path,
     ) -> LabResult<u64> {
         self.mutate("pull_file", backend_ref)?;
-        std::fs::write(local, b"").map_err(crate::error::internal)?;
-        Ok(0)
+        let data = self
+            .guest_files
+            .lock()
+            .unwrap()
+            .get(guest_path)
+            .cloned()
+            .unwrap_or_default();
+        std::fs::write(local, &data).map_err(crate::error::internal)?;
+        Ok(data.len() as u64)
     }
 }

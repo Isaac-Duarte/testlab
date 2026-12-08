@@ -8,10 +8,12 @@
 	import { api } from '#lib/api/client.js';
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { rebootMachine, setShared, startMachine, stopMachine } from '#lib/data/actions.js';
+	import { agentProfilesQuery } from '#lib/data/agent.svelte.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { live } from '#lib/data/live.svelte.js';
 	import { getSession } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
+	import { usableProfiles } from '#lib/domain/agent.js';
 	import { kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
 	import { firstName, sizeLine, timeLeft } from '#lib/domain/format.js';
 	import { machineStatus } from '#lib/domain/status.js';
@@ -22,7 +24,6 @@
 	import OverviewTab from '#lib/machines/OverviewTab.svelte';
 	import RevertDialog from '#lib/machines/RevertDialog.svelte';
 	import SnapshotsTab from '#lib/machines/SnapshotsTab.svelte';
-	import { AGENT_ACTIONS_AVAILABLE, agentSupport } from '#lib/stubs/agent.js';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
@@ -78,9 +79,10 @@
 	const terminal = $derived(m ? opensTerminal(m) : false);
 	const clean = $derived(snapshots.data?.find((s) => s.name === 'clean'));
 	// PM decision (rev 1): right after a reset to clean the agent is gone, so Install agent is
-	// the main action. Only once Testlab can actually install it.
+	// the main action, when some profile can install it on this system.
+	const agentProfiles = agentProfilesQuery();
 	const agentFirst = $derived(
-		AGENT_ACTIONS_AVAILABLE && !!m && !m.agent_installed && !!clean?.is_current && agentSupport(kindOf(m.os, m.gpu)) !== 'none'
+		!!m && m.agent_state === 'not_installed' && !!clean?.is_current && usableProfiles(agentProfiles.data, m.os).length > 0
 	);
 
 	function takeSnapshot() {

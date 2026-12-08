@@ -16,6 +16,7 @@ use crate::images::{FakeImages, NoImages};
 use crate::reconciler::{self, IMPORT_NOTE};
 use crate::test_support::*;
 
+mod agent;
 mod console;
 mod images;
 mod sharing_quotas;
@@ -1053,6 +1054,7 @@ async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
         auth: Arc::new(HeaderIdentity),
         probe: Arc::new(crate::capacity::FixedProbe::new(roomy_host())),
         images: Arc::new(NoImages),
+        secrets: std::sync::Arc::new(crate::secrets::SecretBox::ephemeral()),
     });
     let router = crate::app(state.clone());
     let req = |uri: &str| {

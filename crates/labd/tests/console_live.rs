@@ -162,6 +162,7 @@ async fn vnc_console_through_real_guacd() {
         providers,
         auth: Arc::new(DevIdentity::new(DEV_USER)),
         images: Arc::new(NoImages),
+        secrets: std::sync::Arc::new(labd::secrets::SecretBox::ephemeral()),
     });
     let reconciler = labd::reconciler::spawn(state.clone());
     let router = labd::app(state.clone());

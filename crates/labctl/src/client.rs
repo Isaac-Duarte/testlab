@@ -5,7 +5,8 @@ use std::fmt;
 use std::time::Duration;
 
 use lab_core::{
-    ApiError, CatalogResponse, HostCapacity, Image, Job, Machine, MachineLogin, Snapshot, User,
+    AgentProfile, ApiError, CatalogResponse, HostCapacity, Image, Job, Machine, MachineAgent,
+    MachineLogin, Snapshot, User,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -243,6 +244,56 @@ impl Client {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    pub async fn agent_profiles(&self) -> ClientResult<(Vec<AgentProfile>, Value)> {
+        self.get("/api/agent-profiles").await
+    }
+
+    pub async fn machine_agent(&self, machine: Uuid) -> ClientResult<(MachineAgent, Value)> {
+        self.get(&format!("/api/machines/{machine}/agent")).await
+    }
+
+    /// `POST /api/machines/{id}/agent/{action}` (install, uninstall, check, logs).
+    pub async fn agent_action(
+        &self,
+        machine: Uuid,
+        action: &str,
+        body: Option<Value>,
+    ) -> ClientResult<(Job, Value)> {
+        self.post(&format!("/api/machines/{machine}/agent/{action}"), body)
+            .await
+    }
+
+    /// GET a binary body (e.g. a logs zip) under the API.
+    pub async fn download(&self, path: &str) -> ClientResult<Vec<u8>> {
+        let url = format!("{}{path}", self.base);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| ClientError::Unreachable {
+                url: self.base.clone(),
+                detail: e.to_string(),
+            })?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| ClientError::Unreachable {
+            url: self.base.clone(),
+            detail: format!("reading the download failed: {e}"),
+        })?;
+        if !status.is_success() {
+            let error = serde_json::from_slice::<ApiError>(&bytes).unwrap_or_else(|_| ApiError {
+                code: format!("http_{}", status.as_u16()),
+                message: format!("labd answered HTTP {status}"),
+                hint: None,
+            });
+            return Err(ClientError::Api {
+                status: status.as_u16(),
+                error,
+            });
+        }
+        Ok(bytes.to_vec())
+    }
+
     pub async fn login(&self, machine: Uuid) -> ClientResult<(MachineLogin, Value)> {
         self.get(&format!("/api/machines/{machine}/login")).await
     }
@@ -456,6 +507,8 @@ pub(crate) mod tests {
             },
             agent_profile_id: None,
             agent_installed: false,
+            agent_state: lab_core::AgentState::NotInstalled,
+            agent_version: None,
             ip_address: None,
             notes: String::new(),
             created_at: time::OffsetDateTime::UNIX_EPOCH,

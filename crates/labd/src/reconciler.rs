@@ -194,6 +194,8 @@ async fn import(
         resources: d.resources.clone(),
         agent_profile_id: None,
         agent_installed: false,
+        agent_state: lab_core::AgentState::NotInstalled,
+        agent_version: None,
         ip_address: None,
         notes: if imported { IMPORT_NOTE } else { READOPT_NOTE }.into(),
         shared: false,

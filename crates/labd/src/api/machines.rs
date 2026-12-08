@@ -499,7 +499,13 @@ pub async fn create_machine(
     check_running_quota(&user.0, &user, &owned, None, &resources)?;
     // 3. image: a golden image must exist for this variant (the seed is written in the job)
     st.images.check(&st.db, &req.os, &req.os_variant).await?;
-    // 4. RAM admission
+    // 4. agent choice (ADR-0002 #13): automatic installs run in the create job, after the
+    // clean snapshot; guided ones show their checklist on the Agent tab.
+    let agent_profile = match req.agent_profile_id {
+        Some(pid) => Some(super::agent::check_create_choice(&st, &req.os, pid).await?),
+        None => None,
+    };
+    // 5. RAM admission
     admit(&st, resources.memory_mib, None).await?;
 
     let id = Uuid::new_v4();
@@ -516,6 +522,8 @@ pub async fn create_machine(
         resources: resources.clone(),
         agent_profile_id: req.agent_profile_id,
         agent_installed: false,
+        agent_state: lab_core::AgentState::NotInstalled,
+        agent_version: None,
         ip_address: None,
         notes: String::new(),
         shared: false,
@@ -545,7 +553,18 @@ pub async fn create_machine(
         os_variant: req.os_variant.clone(),
     };
     let clean = req.take_clean_snapshot.then(|| user.0.clone());
-    let steps = create_steps(&req.os, clean.is_some());
+    let auto_agent = agent_profile.filter(|p| {
+        crate::agent::method_for(&p.methods, &req.os).method == lab_core::AgentMethod::Automatic
+    });
+    let mut steps = create_steps_for(
+        &req.os,
+        clean.is_some() || auto_agent.is_some(),
+        clean.is_some(),
+    );
+    if auto_agent.is_some() {
+        steps.extend(crate::agent::jobs::install_steps(clean.is_none()));
+    }
+    let agent = auto_agent.map(|p| (p, user.0.clone()));
     let st2 = st.clone();
     let job = st
         .jobs
@@ -555,7 +574,7 @@ pub async fn create_machine(
             user.0.id,
             format!("Waiting to create {name}"),
             steps,
-            move |ctx| run_create(st2, ctx, new, provider, spec, clean),
+            move |ctx| run_create(st2, ctx, new, provider, spec, clean, agent),
         )
         .await;
     let job = match job {
@@ -585,17 +604,24 @@ pub const CLEAN_SNAPSHOT: &str = "clean";
 pub const CLEAN_DESCRIPTION: &str =
     "Right after Testlab set it up, before the agent and your changes";
 
-/// The steps of a create job, as shown to the user.
-pub fn create_steps(os: &OsFamily, clean: bool) -> Vec<String> {
+/// The steps of a create job, as shown to the user. `wait`: wait for the guest to be
+/// ready (for the clean snapshot and/or the agent install).
+pub fn create_steps(os: &OsFamily, wait: bool) -> Vec<String> {
+    create_steps_for(os, wait, wait)
+}
+
+fn create_steps_for(os: &OsFamily, wait: bool, clean: bool) -> Vec<String> {
     let mut steps = vec![
         "Copying the image".to_owned(),
         "Starting the machine".to_owned(),
     ];
-    if clean {
+    if wait {
         steps.push(match os {
             OsFamily::Windows => "Waiting for Windows to finish setting up".to_owned(),
             _ => "Waiting for the first boot to finish".to_owned(),
         });
+    }
+    if clean {
         steps.push("Taking the clean snapshot".to_owned());
     }
     steps
@@ -605,6 +631,7 @@ pub fn create_steps(os: &OsFamily, clean: bool) -> Vec<String> {
 const READY_POLL: Duration = Duration::from_secs(2);
 
 /// `clean`: take the "clean" snapshot once the machine is ready, on behalf of this user.
+/// `agent`: then install the agent with this profile (so "clean" = before the agent).
 async fn run_create(
     st: AppState,
     ctx: JobCtx,
@@ -612,6 +639,7 @@ async fn run_create(
     provider: Arc<dyn Provider>,
     mut spec: CreateSpec,
     clean: Option<User>,
+    agent: Option<(crate::agent::ProfileRecord, User)>,
 ) -> LabResult<()> {
     let id = new.id;
     let mut prepared: Option<Prepared> = None;
@@ -622,7 +650,7 @@ async fn run_create(
         spec.base_image = p.media.base_image.clone();
         spec.install_media = p.media.install_media.clone();
         if let Some(g) = &p.guest {
-            image_store::insert_guest(&st.db, g).await?;
+            image_store::insert_guest(&st.db, &st.secrets, g).await?;
         }
         prepared = Some(p);
         let backend_ref = provider.create(&spec).await?;
@@ -632,7 +660,7 @@ async fn run_create(
         ctx.step(1, None).await?;
         provider.start(&backend_ref).await?;
         let mut done = "Machine created and started".to_owned();
-        if let Some(by) = &clean {
+        if clean.is_some() || agent.is_some() {
             ctx.step(2, None).await?;
             let limit = Duration::from_secs(st.config.ready_timeout_secs);
             // Made from a golden image: ready once the guest reports its new name (Windows
@@ -648,6 +676,8 @@ async fn run_create(
                 ))
                 .await?;
             }
+        }
+        if let Some(by) = &clean {
             ctx.step(3, None).await?;
             done = match provider
                 .snapshot(&backend_ref, CLEAN_SNAPSHOT, CLEAN_DESCRIPTION)
@@ -687,7 +717,32 @@ async fn run_create(
             .await
             .unwrap_or(MachineState::Running);
         let ip = provider.ip_address(&backend_ref).await.ok().flatten();
-        set_state(&st, id, state, ip.as_deref()).await?;
+        let m = set_state(&st, id, state, ip.as_deref()).await?;
+        if let Some((profile, by)) = &agent {
+            let base = if clean.is_some() { 4 } else { 3 };
+            // The machine is fine either way: an agent failure is reported, not fatal.
+            done = match crate::agent::jobs::install(
+                &st,
+                &ctx,
+                &provider,
+                &m,
+                profile,
+                by,
+                base,
+                clean.is_none(),
+            )
+            .await
+            {
+                Ok(msg) => format!("{done}; {msg}"),
+                Err(e) => {
+                    let line = format!(
+                        "The machine is ready, but installing the agent failed: {e}. See the Agent tab."
+                    );
+                    ctx.log(line.clone()).await?;
+                    line
+                }
+            };
+        }
         ctx.update(done, Some(1.0)).await
     }
     .await;
@@ -1059,7 +1114,10 @@ async fn run_delete(
             return Err(e);
         }
     }
-    let guest = image_store::get_guest(&st.db, m.id).await.ok().flatten();
+    let guest = image_store::get_guest(&st.db, &st.secrets, m.id)
+        .await
+        .ok()
+        .flatten();
     db::delete_machine(&st.db, m.id).await?;
     st.images.release(guest.as_ref()).await;
     st.events.send(Event::MachineDeleted { id: m.id });

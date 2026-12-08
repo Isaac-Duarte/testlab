@@ -32,7 +32,7 @@ pub const BUILD_RESOURCES: Resources = Resources {
 };
 
 const CMD: &str = r"C:\Windows\System32\cmd.exe";
-const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+pub(crate) const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
 const SETUP_DONE: &str = r"C:\Windows\Temp\testlab-setup.done";
 const SETUP_LOG: &str = r"C:\Windows\Temp\testlab-setup.log";
 const KEY_ENTER: u32 = 28;
@@ -169,7 +169,7 @@ fn mins(d: Duration) -> u64 {
     d.as_secs() / 60
 }
 
-fn encoded(script: &str) -> String {
+pub(crate) fn encoded(script: &str) -> String {
     let utf16: Vec<u8> = script
         .encode_utf16()
         .flat_map(|u| u.to_le_bytes())
@@ -177,7 +177,7 @@ fn encoded(script: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(utf16)
 }
 
-async fn ps(
+pub(crate) async fn ps(
     provider: &Arc<dyn Provider>,
     vm: &str,
     script: &str,

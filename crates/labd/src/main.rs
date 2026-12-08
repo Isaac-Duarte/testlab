@@ -10,6 +10,7 @@ use labd::catalog::Catalog;
 use labd::config::{Config, DEFAULT_CONFIG_PATH};
 use labd::images::golden::KeySender;
 use labd::images::{FakeImages, ImageCatalog, ImageLibrary, store as image_store};
+use labd::secrets::{self, KeyOrigin, SecretBox};
 use labd::{AppState, Deps, db, providers, reconciler};
 use tracing_subscriber::EnvFilter;
 
@@ -42,6 +43,25 @@ async fn main() -> anyhow::Result<()> {
     let db = db::open(&db_path)
         .await
         .with_context(|| format!("can't open database {}", db_path.display()))?;
+    // Secrets at rest: the key comes first, so plaintext guest passwords from before WP-11
+    // are sealed before anything can read them.
+    let (secret_box, origin) = SecretBox::load_or_create(&config.key_file)?;
+    match origin {
+        KeyOrigin::Created => tracing::warn!(
+            key_file = %config.key_file.display(),
+            "created a new encryption key for registration codes and guest passwords; back it up with the database (deploy/README.md, \"Backing up the key\")"
+        ),
+        KeyOrigin::Loaded => {
+            tracing::info!(key_file = %config.key_file.display(), "loaded the encryption key")
+        }
+    }
+    let sealed = secrets::seal_plaintext_guest_passwords(&db, &secret_box)
+        .await
+        .context("couldn't encrypt the stored guest passwords")?;
+    if sealed > 0 {
+        tracing::info!(sealed, "encrypted guest passwords stored in plain text");
+    }
+    labd::agent::fail_interrupted_installs(&db).await?;
     let failed = db::fail_interrupted_jobs(&db).await?;
     if failed > 0 {
         tracing::warn!(
@@ -102,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
         auth,
         probe,
         images,
+        secrets: Arc::new(secret_box),
     });
     let reconciler = reconciler::spawn(state.clone());
 

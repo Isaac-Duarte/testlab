@@ -39,7 +39,8 @@ export const JOB_VERBS: Partial<Record<JobKind, string>> = {
 	delete_snapshot: 'Deleting snapshot',
 	install_agent: 'Installing agent',
 	uninstall_agent: 'Removing agent',
-	collect_logs: 'Collecting logs'
+	collect_logs: 'Collecting logs',
+	check_agent: 'Checking agent'
 };
 
 export function isActiveJob(j: Pick<Job, 'state'>): boolean {
@@ -90,6 +91,7 @@ export const JOB_NAMES: Record<JobKind, string> = {
 	install_agent: 'Install ControlUp agent',
 	uninstall_agent: 'Remove ControlUp agent',
 	collect_logs: 'Collect logs',
+	check_agent: 'Check ControlUp agent',
 	snapshot: 'Take snapshot',
 	revert: 'Go back to snapshot',
 	delete_snapshot: 'Delete snapshot'
@@ -103,6 +105,6 @@ export const TRANSIENT_STATES: readonly MachineState[] = ['creating', 'starting'
 export function jobTitle(j: Pick<Job, 'kind' | 'message'>, machineName?: string): string {
 	const verb = JOB_VERBS[j.kind];
 	if (!verb || !machineName) return j.message;
-	const on = ['snapshot', 'revert', 'delete_snapshot', 'install_agent', 'uninstall_agent', 'collect_logs'].includes(j.kind);
+	const on = ['snapshot', 'revert', 'delete_snapshot', 'install_agent', 'uninstall_agent', 'collect_logs', 'check_agent'].includes(j.kind);
 	return `${verb} ${on ? 'on ' : ''}${machineName}`;
 }

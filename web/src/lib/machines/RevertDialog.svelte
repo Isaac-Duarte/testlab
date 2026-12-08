@@ -9,20 +9,35 @@
 	import type { Snapshot } from '#lib/api/types/Snapshot.js';
 	import { revertToSnapshot } from '#lib/data/actions.js';
 	import { dateTime } from '#lib/domain/format.js';
-	import { AGENT_ACTIONS_AVAILABLE, AGENT_LATER } from '#lib/stubs/agent.js';
+	import { agentProfilesQuery, installAgent } from '#lib/data/agent.svelte.js';
+	import { jobs } from '#lib/data/jobs.svelte.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 
 	let { open = $bindable(false), m, snapshot }: { open?: boolean; m: Machine; snapshot: Snapshot } = $props();
 
+	// Reinstalling afterwards needs the machine's profile to install automatically on its system.
+	const profiles = agentProfilesQuery();
+	const profile = $derived(profiles.data?.find((p) => p.id === m.agent_profile_id));
+	const canReinstall = $derived(!!profile && profile.methods[m.os].method === 'automatic');
+
 	let keepNow = $state(true);
-	let reinstall = $state(AGENT_ACTIONS_AVAILABLE);
+	let reinstall = $state(true);
 	$effect(() => {
 		if (open) {
 			keepNow = true;
-			reinstall = AGENT_ACTIONS_AVAILABLE;
+			reinstall = true;
 		}
 	});
+
+	async function go() {
+		open = false;
+		const again = agentGoes && canReinstall && reinstall ? profile : undefined;
+		const job = await revertToSnapshot(m, snapshot.name, keepNow, clean);
+		if (!job || !again) return;
+		const done = await jobs.waitFor(job.id);
+		if (done.state === 'succeeded') void installAgent(m, again.id, again.name);
+	}
 
 	const clean = $derived(snapshot.name === 'clean');
 	const agentGoes = $derived(clean && m.agent_installed);
@@ -42,10 +57,10 @@
 			<span>The ControlUp agent goes too: clean is from before it was installed.</span>
 		</p>
 		<label class="check" for="reinstall-after">
-			<input id="reinstall-after" type="checkbox" bind:checked={reinstall} disabled={!AGENT_ACTIONS_AVAILABLE} />
+			<input id="reinstall-after" type="checkbox" checked={canReinstall && reinstall} onchange={(e) => (reinstall = e.currentTarget.checked)} disabled={!canReinstall} />
 			<span>
-				<span class="label">Install the ControlUp agent again afterwards</span>
-				{#if !AGENT_ACTIONS_AVAILABLE}<span class="help" style="display:block;margin-top:2px">{AGENT_LATER}. Until then, install it inside the machine the usual way.</span>{/if}
+				<span class="label">Install the ControlUp agent again afterwards{profile ? ` (${profile.name})` : ''}</span>
+				{#if !canReinstall}<span class="help" style="display:block;margin-top:2px">Its agent profile doesn’t install automatically on this system, so install it again from the Agent tab.</span>{/if}
 			</span>
 		</label>
 	{/if}
@@ -62,10 +77,7 @@
 		<button
 			type="button"
 			class="btn {keepNow ? 'btn-pri' : 'btn-des'}"
-			onclick={() => {
-				open = false;
-				void revertToSnapshot(m, snapshot.name, keepNow, clean);
-			}}>{button}</button
+			onclick={() => void go()}>{button}</button
 		>
 	{/snippet}
 </Dialog>

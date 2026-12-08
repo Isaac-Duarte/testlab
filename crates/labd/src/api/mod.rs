@@ -12,6 +12,7 @@ use crate::error::ApiJson;
 use crate::state::AppState;
 
 pub mod agent;
+pub mod archive;
 pub mod console;
 pub mod events;
 pub mod host;
@@ -47,6 +48,11 @@ pub mod users;
         machines::stop_machine,
         machines::reboot_machine,
         machines::delete_machine,
+        archive::archive_machine,
+        archive::restore_machine,
+        archive::backup_image,
+        archive::list_backups,
+        archive::restore_image,
         console::open_console,
         console::console_ws,
         snapshots::list_snapshots,
@@ -100,6 +106,12 @@ pub mod users;
         lab_core::JobState,
         lab_core::HostCapacity,
         lab_core::GpuInfo,
+        lab_core::StorageLocation,
+        lab_core::StorageKind,
+        lab_core::MachineArchive,
+        lab_core::RestoreMachineRequest,
+        lab_core::ImageBackup,
+        lab_core::RestoreImageRequest,
         lab_core::Event,
         lab_core::AuditEntry,
         lab_core::Health,
@@ -187,6 +199,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/machines/{id}/start", post(machines::start_machine))
         .route("/machines/{id}/stop", post(machines::stop_machine))
         .route("/machines/{id}/reboot", post(machines::reboot_machine))
+        .route("/machines/{id}/archive", post(archive::archive_machine))
+        .route("/machines/{id}/restore", post(archive::restore_machine))
         .route("/machines/{id}/console", post(console::open_console))
         .route("/console/ws", get(console::console_ws))
         .route(
@@ -211,6 +225,9 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/images/download", post(images::download_image))
         .route("/images/register", post(images::register_image))
         .route("/images/build", post(images::build_image))
+        .route("/images/backups", get(archive::list_backups))
+        .route("/images/restore", post(archive::restore_image))
+        .route("/images/{id}/backup", post(archive::backup_image))
         .route("/images/{id}", axum::routing::delete(images::delete_image))
         .route("/images/logs/{job_id}", get(images::build_log))
         .route("/machines/{id}/login", get(images::machine_login))

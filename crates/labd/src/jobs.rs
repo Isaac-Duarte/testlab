@@ -39,7 +39,8 @@ pub struct JobManager {
     reconcile: Arc<Notify>,
 }
 
-/// Handed to a job's work function to report progress.
+/// Handed to a job's work function to report progress. Cheap to clone (shared state).
+#[derive(Clone)]
 pub struct JobCtx {
     job: Arc<Mutex<Job>>,
     db: Db,

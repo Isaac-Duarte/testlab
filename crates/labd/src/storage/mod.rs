@@ -426,7 +426,11 @@ archive_mount = "/srv/labstore"
         assert!(hint.starts_with("Plug it in, then run `sudo mount /srv/labstore`."));
         let e = s.require(StorageKind::Archive).unwrap_err();
         assert_eq!(e.code(), "conflict");
-        assert!(fs.created().is_empty(), "nothing was created: {:?}", fs.created());
+        assert!(
+            fs.created().is_empty(),
+            "nothing was created: {:?}",
+            fs.created()
+        );
         // Data keeps working.
         assert!(s.status(StorageKind::Data).usable.is_ok());
         assert_eq!(
@@ -443,7 +447,14 @@ archive_mount = "/srv/labstore"
     #[test]
     fn mounted_usb_drive_is_available_and_detected() {
         let fs = Arc::new(base_fs());
-        fs.mount("/srv/labstore", 9, "/dev/sda1", "8:1", 4000 << 30, 3900 << 30);
+        fs.mount(
+            "/srv/labstore",
+            9,
+            "/dev/sda1",
+            "8:1",
+            4000 << 30,
+            3900 << 30,
+        );
         let s = Storage::new(&cfg(), fs.clone());
         let st = s.status(StorageKind::Library);
         assert!(st.usable.is_ok(), "{:?}", st.usable);
@@ -486,8 +497,12 @@ archive_mount = "/srv/labstore"
     #[test]
     fn space_check_says_needed_free_and_where() {
         let fs = Arc::new(base_fs());
-        let s = Storage::new(&Config::from_toml("data_dir = \"/fast/tl\"").unwrap(), fs.clone());
-        s.require_space(StorageKind::Data, 50 << 30, "the build").unwrap();
+        let s = Storage::new(
+            &Config::from_toml("data_dir = \"/fast/tl\"").unwrap(),
+            fs.clone(),
+        );
+        s.require_space(StorageKind::Data, 50 << 30, "the build")
+            .unwrap();
         let e = s
             .require_space(StorageKind::Data, 130 << 30, "the Windows 11 base image")
             .unwrap_err();
@@ -497,9 +512,16 @@ archive_mount = "/srv/labstore"
             msg.contains("the Windows 11 base image needs about 141.7 GB free on /fast/tl (Testlab's data folder), but only 128.8 GB is free there"),
             "{msg}"
         );
-        assert!(e.hint().unwrap().contains("Free up at least 12.9 GB"), "{:?}", e.hint());
+        assert!(
+            e.hint().unwrap().contains("Free up at least 12.9 GB"),
+            "{:?}",
+            e.hint()
+        );
         // The default library is inside the data folder: same disk, same answer.
-        assert!(s.require_space(StorageKind::Library, 130 << 30, "x").is_err());
+        assert!(
+            s.require_space(StorageKind::Library, 130 << 30, "x")
+                .is_err()
+        );
     }
 
     #[test]
@@ -508,14 +530,26 @@ archive_mount = "/srv/labstore"
             &Config::from_toml("data_dir = \"/d\"").unwrap(),
             Arc::new(FakeFs::default()),
         );
-        assert_eq!(s.kind_of(Path::new("/d/images/iso/x.iso")), Some(StorageKind::Library));
-        assert_eq!(s.kind_of(Path::new("/d/archive/m/disk")), Some(StorageKind::Archive));
-        assert_eq!(s.kind_of(Path::new("/d/machines/x")), Some(StorageKind::Data));
+        assert_eq!(
+            s.kind_of(Path::new("/d/images/iso/x.iso")),
+            Some(StorageKind::Library)
+        );
+        assert_eq!(
+            s.kind_of(Path::new("/d/archive/m/disk")),
+            Some(StorageKind::Archive)
+        );
+        assert_eq!(
+            s.kind_of(Path::new("/d/machines/x")),
+            Some(StorageKind::Data)
+        );
         assert_eq!(s.kind_of(Path::new("/elsewhere")), None);
     }
 
     #[test]
     fn estimates() {
-        assert_eq!(golden_build_need(golden_estimate(lab_core::OsFamily::Windows)), 44 << 30);
+        assert_eq!(
+            golden_build_need(golden_estimate(lab_core::OsFamily::Windows)),
+            44 << 30
+        );
     }
 }

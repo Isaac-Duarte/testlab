@@ -221,15 +221,24 @@ pub fn verify_tree(
                     ));
                 }
                 if checksums {
-                    let x = sha256(&a, &mut |_| {}).map_err(|err| format!("{}: {err}", a.display()))?;
+                    let x =
+                        sha256(&a, &mut |_| {}).map_err(|err| format!("{}: {err}", a.display()))?;
                     let y = sha256(&b, &mut *progress)
                         .map_err(|err| format!("{}: {err}", b.display()))?;
                     if x != y {
-                        return Err(format!("{} differs from the original (SHA-256)", b.display()));
+                        return Err(format!(
+                            "{} differs from the original (SHA-256)",
+                            b.display()
+                        ));
                     }
                 }
             }
-            _ => return Err(format!("{} is a different kind of file in the copy", b.display())),
+            _ => {
+                return Err(format!(
+                    "{} is a different kind of file in the copy",
+                    b.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -260,8 +269,17 @@ mod tests {
         std::os::unix::fs::symlink("labd.sqlite", src.join("link")).unwrap();
         let entries = walk(&src, &|_| true).unwrap();
         assert_eq!(
-            entries.iter().map(|e| e.rel().to_string_lossy().into_owned()).collect::<Vec<_>>(),
-            ["labd.sqlite", "link", "machines", "machines/tl-a", "machines/tl-a/disk0.qcow2"]
+            entries
+                .iter()
+                .map(|e| e.rel().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            [
+                "labd.sqlite",
+                "link",
+                "machines",
+                "machines/tl-a",
+                "machines/tl-a/disk0.qcow2"
+            ]
         );
         let dst = t.path().join("dst");
         let mut copied = 0;
@@ -269,7 +287,11 @@ mod tests {
         verify_tree(&src, &dst, &entries, true, &mut |_| {}).unwrap();
         let m = std::fs::metadata(dst.join("machines/tl-a/disk0.qcow2")).unwrap();
         assert_eq!(m.len(), (64 << 20) + 4);
-        assert!(m.blocks() * 512 < 1 << 20, "still sparse: {} bytes", m.blocks() * 512);
+        assert!(
+            m.blocks() * 512 < 1 << 20,
+            "still sparse: {} bytes",
+            m.blocks() * 512
+        );
         assert_eq!(m.mode() & 0o777, 0o444);
         assert!(copied < 1 << 20, "only data was copied: {copied}");
         assert_eq!(

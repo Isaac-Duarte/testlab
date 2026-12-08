@@ -26,8 +26,8 @@ pub use api::*;
 pub use error::{LabError, LabResult};
 pub use images::*;
 pub use model::*;
-pub use storage::*;
 pub use provider::{
     ConsoleEndpoint, ConsoleScope, CreateSpec, DiscoveredMachine, ExecOutput, MachineExport,
     Ownership, ProgressFn, Provider,
 };
+pub use storage::*;

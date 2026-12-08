@@ -53,7 +53,11 @@ impl Fs for RealFs {
         Some((st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize))
     }
     fn writable(&self, p: &Path) -> bool {
-        rustix::fs::access(p, rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK).is_ok()
+        rustix::fs::access(
+            p,
+            rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+        )
+        .is_ok()
     }
     fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
         std::fs::canonicalize(p).ok()
@@ -224,7 +228,13 @@ impl FakeFs {
     }
 
     pub fn set_free(&self, mount_point: &str, free: u64) {
-        if let Some(m) = self.s.lock().unwrap().mounts.get_mut(Path::new(mount_point)) {
+        if let Some(m) = self
+            .s
+            .lock()
+            .unwrap()
+            .mounts
+            .get_mut(Path::new(mount_point))
+        {
             m.3 = free;
         }
     }

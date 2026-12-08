@@ -59,6 +59,10 @@ pub async fn list_snapshots(
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<ApiJson<Vec<Snapshot>>> {
     let m = load_visible(&st, &user, id).await?;
+    if m.state == MachineState::Archived {
+        // Its snapshots were folded into the archive (names are in `machine.archive`).
+        return Ok(ApiJson(vec![]));
+    }
     let provider = provider_for(&st, &m.provider)?;
     let mut list = provider.snapshots(&m.backend_ref).await?;
     let creators = db::snapshot_creators(&st.db, id).await?;
@@ -128,6 +132,7 @@ pub async fn revert_snapshot(
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     validate_snapshot_name(&name)?;
     let m = load_manageable(&st, &user, id, "go back to a snapshot").await?;
+    super::machines::not_archived(&m)?;
     let provider = provider_for(&st, &m.provider)?;
     let (st2, snap, backend_ref) = (st.clone(), name.clone(), m.backend_ref.clone());
     let job = st
@@ -168,6 +173,7 @@ pub async fn delete_snapshot(
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     validate_snapshot_name(&name)?;
     let m = load_manageable(&st, &user, id, "delete snapshots").await?;
+    super::machines::not_archived(&m)?;
     let provider = provider_for(&st, &m.provider)?;
     let (st2, snap, backend_ref) = (st.clone(), name.clone(), m.backend_ref.clone());
     let job = st

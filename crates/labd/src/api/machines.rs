@@ -52,9 +52,23 @@ pub async fn load_visible(st: &AppState, _user: &CurrentUser, id: Uuid) -> LabRe
         .ok_or_else(|| LabError::not_found("That machine"))
 }
 
+/// Refuse an archived machine (its VM and disk are in the archive until restored).
+pub fn not_archived(m: &Machine) -> LabResult<()> {
+    if m.state == MachineState::Archived {
+        return Err(LabError::conflict(
+            format!("{} is archived", m.name),
+            Some(
+                "Restore it first (Archived filter on the Machines page, or `labctl machine restore`).",
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The machine if the user may use it (see [`can_use`]).
 pub async fn load_usable(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
     let m = load_visible(st, user, id).await?;
+    not_archived(&m)?;
     if !can_use(user, &m) {
         return Err(LabError::forbidden(
             format!(
@@ -283,7 +297,13 @@ pub fn check_disk_quota(
     if !quota_applies(owner, actor) {
         return Ok(());
     }
-    let disk: u64 = owned.iter().map(|m| m.resources.disk_gib).sum::<u64>() + new.disk_gib;
+    // Archived machines live in the archive, not on the data disk: they don't count.
+    let disk: u64 = owned
+        .iter()
+        .filter(|m| m.state != MachineState::Archived)
+        .map(|m| m.resources.disk_gib)
+        .sum::<u64>()
+        + new.disk_gib;
     let max = owner.quota.max_disk_gib;
     if disk > max {
         let (who, _) = whose(owner, actor);
@@ -1078,6 +1098,10 @@ pub async fn delete_machine(
     ApiJson(req): ApiJson<DeleteMachineRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     let m = load_manageable(&st, &user, id, "delete this machine").await?;
+    if m.state == MachineState::Archived {
+        // Its archive is removed too: the drive must be there (never guess on an empty mountpoint).
+        st.storage.require(lab_core::StorageKind::Archive)?;
+    }
     if req.confirm_name != m.name {
         return Err(LabError::invalid(
             "The name you typed doesn't match the machine's name",
@@ -1116,7 +1140,12 @@ async fn run_delete(
     set_state(&st, m.id, MachineState::Deleting, None).await?;
     ctx.update(format!("Deleting {} and its disks", m.name), Some(0.2))
         .await?;
-    match provider.delete(&m.backend_ref).await {
+    let r = if m.state == MachineState::Archived {
+        super::archive::discard_archive(&st, &provider, &m).await
+    } else {
+        provider.delete(&m.backend_ref).await
+    };
+    match r {
         Ok(()) | Err(LabError::NotFound { .. }) => {}
         Err(e) => {
             let _ = refresh_state(&st, &provider, &m, MachineState::Error).await;

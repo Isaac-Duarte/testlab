@@ -17,6 +17,7 @@ use crate::reconciler::{self, IMPORT_NOTE};
 use crate::test_support::*;
 
 mod agent;
+mod archive;
 mod console;
 mod images;
 mod instances;

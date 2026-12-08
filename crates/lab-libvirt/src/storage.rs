@@ -56,10 +56,7 @@ pub fn rewrite_paths(xml: &str, map: &[(PathBuf, PathBuf)]) -> String {
         if starts_value && bytes[i] == b'/' {
             let hit = pairs.iter().find(|(o, _)| {
                 xml[i..].starts_with(o.as_str())
-                    && matches!(
-                        bytes.get(i + o.len()),
-                        Some(b'/' | b'"' | b'\'' | b'<')
-                    )
+                    && matches!(bytes.get(i + o.len()), Some(b'/' | b'"' | b'\'' | b'<'))
             });
             if let Some((o, n)) = hit {
                 out.push_str(&xml[last..i]);
@@ -109,12 +106,9 @@ pub fn parse_progress(text: &str) -> Option<f32> {
 // ------------------------------------------------------------ qemu-img ---
 
 fn qemu_img(args: &[&std::ffi::OsStr]) -> LabResult<String> {
-    let out = Command::new("qemu-img")
-        .args(args)
-        .output()
-        .map_err(|e| {
-            LabError::backend(format!("could not run qemu-img: {e}"), Some(QEMU_IMG_HINT))
-        })?;
+    let out = Command::new("qemu-img").args(args).output().map_err(|e| {
+        LabError::backend(format!("could not run qemu-img: {e}"), Some(QEMU_IMG_HINT))
+    })?;
     if !out.status.success() {
         return Err(LabError::backend(
             format!(
@@ -158,17 +152,15 @@ pub fn backing_of(path: &Path) -> LabResult<Option<(String, String)>> {
     ])?;
     let v: serde_json::Value = serde_json::from_str(&out)
         .map_err(|e| LabError::backend(format!("unexpected qemu-img output: {e}"), None))?;
-    Ok(v.get("backing-filename")
-        .and_then(|b| b.as_str())
-        .map(|b| {
-            (
-                b.to_owned(),
-                v.get("backing-filename-format")
-                    .and_then(|f| f.as_str())
-                    .unwrap_or("qcow2")
-                    .to_owned(),
-            )
-        }))
+    Ok(v.get("backing-filename").and_then(|b| b.as_str()).map(|b| {
+        (
+            b.to_owned(),
+            v.get("backing-filename-format")
+                .and_then(|f| f.as_str())
+                .unwrap_or("qcow2")
+                .to_owned(),
+        )
+    }))
 }
 
 /// Point `path`'s backing-file reference at `backing` without touching data
@@ -480,7 +472,9 @@ pub(crate) fn export_plan(
     names.sort();
     names.dedup();
     if names.len() != files.len() {
-        return Err(LabError::unsupported("Archiving a machine whose disks share a file name"));
+        return Err(LabError::unsupported(
+            "Archiving a machine whose disks share a file name",
+        ));
     }
     let base = f.testlab.and_then(|t| t.base);
     Ok((files, base))
@@ -763,7 +757,10 @@ mod tests {
     fn escaped_paths_are_matched_escaped() {
         let xml = "<d><source file='/my &amp; dir/x.qcow2'/></d>";
         let out = rewrite_paths(xml, &map(&[("/my & dir", "/new & <dir>")]));
-        assert_eq!(out, "<d><source file='/new &amp; &lt;dir&gt;/x.qcow2'/></d>");
+        assert_eq!(
+            out,
+            "<d><source file='/new &amp; &lt;dir&gt;/x.qcow2'/></d>"
+        );
     }
 
     #[test]
@@ -800,12 +797,18 @@ mod tests {
         let mdir = PathBuf::from("/data/machines/tl-alice-box-1234");
         let def = rewrite_paths(DOMAIN, &[(mdir.clone(), PathBuf::from(DIR_PLACEHOLDER))]);
         assert!(def.contains("<source file='{{dir}}/disk0.qcow2'/>"));
-        assert_eq!(def.replace(DIR_PLACEHOLDER, "/data/machines/tl-alice-box-1234"), DOMAIN);
+        assert_eq!(
+            def.replace(DIR_PLACEHOLDER, "/data/machines/tl-alice-box-1234"),
+            DOMAIN
+        );
     }
 
     #[test]
     fn progress_lines() {
-        assert_eq!(parse_progress("    (0.00/100%)\r    (12.50/100%)\r"), Some(0.125));
+        assert_eq!(
+            parse_progress("    (0.00/100%)\r    (12.50/100%)\r"),
+            Some(0.125)
+        );
         assert_eq!(parse_progress("nothing"), None);
         assert_eq!(parse_progress("(100.00/100%)"), Some(1.0));
     }
@@ -816,8 +819,7 @@ mod tests {
             name: "tl-x".into(),
             xml: "<domain><source file='/old/a'/></domain>".into(),
             snapshots: vec![(
-                "<domainsnapshot><domain><source file='/old/a'/></domain></domainsnapshot>"
-                    .into(),
+                "<domainsnapshot><domain><source file='/old/a'/></domain></domainsnapshot>".into(),
                 true,
             )],
         };

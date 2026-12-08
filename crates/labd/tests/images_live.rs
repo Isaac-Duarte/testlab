@@ -13,7 +13,7 @@
 //! again. Scratch data goes to `$LAB_TEST_ROOT/work/` (default `/srv/controlup/test-scratch`) and is deleted.
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -96,9 +96,7 @@ async fn start(tag: &str) -> Live {
         .with_test_writer()
         .try_init();
     let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
-    let data_dir = test_root()
-        .join("work")
-        .join(format!("{tag}-{suffix}"));
+    let data_dir = test_root().join("work").join(format!("{tag}-{suffix}"));
     std::fs::create_dir_all(&data_dir).unwrap();
     let config = Config {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),

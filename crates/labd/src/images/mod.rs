@@ -671,10 +671,8 @@ impl ImageLibrary {
             LabError::invalid(format!("{} must list virtio-win under `needs`", o.id), None)
         })?;
         // The installer discs may be on a library drive that's unplugged.
-        st.storage
-            .require_readable(Path::new(&iso.image.path))?;
-        st.storage
-            .require_readable(Path::new(&virtio.image.path))?;
+        st.storage.require_readable(Path::new(&iso.image.path))?;
+        st.storage.require_readable(Path::new(&virtio.image.path))?;
         // Room for the build VM's disk and the golden copy of it, before anything starts:
         // a previous build's real size if there is one, else the estimate.
         let expected = self

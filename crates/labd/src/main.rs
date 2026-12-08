@@ -19,8 +19,36 @@ use tracing_subscriber::EnvFilter;
 #[command(version, about)]
 struct Args {
     /// Config file (TOML). `LABD_*` env vars override it.
-    #[arg(long, short)]
+    #[arg(long, short, global = true)]
     config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Cmd>,
+}
+
+#[derive(clap::Subcommand)]
+enum Cmd {
+    /// Move a storage location to another folder or disk (labd must be stopped; run as
+    /// root). Copies, verifies, re-points VMs and the database, updates labd.toml, and
+    /// keeps the old copy until you remove it. See docs/storage.md.
+    #[command(group(clap::ArgGroup::new("what").required(true).args(["data_dir", "library_dir", "archive_dir"])))]
+    MigrateStorage {
+        /// New folder for data_dir (VM disks, golden images, database). Must stay fast (NVMe/SSD).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// New folder for library_dir (ISOs and downloaded installers).
+        #[arg(long)]
+        library_dir: Option<PathBuf>,
+        /// New folder for archive_dir (machine archives, golden-image backups).
+        #[arg(long)]
+        archive_dir: Option<PathBuf>,
+        /// The removable drive's mountpoint the new folder is on (library/archive only):
+        /// labd then never writes there while the drive is missing.
+        #[arg(long)]
+        mount: Option<PathBuf>,
+        /// Print what would happen; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[tokio::main]
@@ -37,6 +65,30 @@ async fn main() -> anyhow::Result<()> {
         None => (PathBuf::from(DEFAULT_CONFIG_PATH), false),
     };
     let config = Config::load(&path, explicit)?;
+    if let Some(Cmd::MigrateStorage {
+        data_dir,
+        library_dir,
+        archive_dir,
+        mount,
+        dry_run,
+    }) = args.command
+    {
+        use lab_core::StorageKind;
+        let (kind, to) = match (data_dir, library_dir, archive_dir) {
+            (Some(p), _, _) => (StorageKind::Data, p),
+            (_, Some(p), _) => (StorageKind::Library, p),
+            (_, _, Some(p)) => (StorageKind::Archive, p),
+            _ => unreachable!("clap requires one"),
+        };
+        let req = labd::storage::migrate::Request {
+            config_path: path,
+            kind,
+            to,
+            mount,
+            dry_run,
+        };
+        return migrate_storage(req, config).await;
+    }
     tracing::info!(version = env!("CARGO_PKG_VERSION"), listen = %config.listen, data_dir = %config.data_dir.display(), "starting labd");
 
     let db_path = config.db_path();
@@ -172,4 +224,47 @@ async fn wait_for_signal() {
     }
     #[cfg(not(unix))]
     let _ = ctrl_c.await;
+}
+
+/// `labd migrate-storage`: see `labd::storage::migrate`.
+async fn migrate_storage(
+    req: labd::storage::migrate::Request,
+    config: Config,
+) -> anyhow::Result<()> {
+    use labd::storage::migrate::{Domains, LibvirtDomains, NoDomains};
+    if !req.config_path.is_file() {
+        anyhow::bail!(
+            "{} doesn't exist; migrate-storage changes the config file, so pass the one labd uses with --config",
+            req.config_path.display()
+        );
+    }
+    let domains: Box<dyn Domains> = if config.libvirt_uri.is_empty() || config.dev_fake_provider {
+        Box::new(NoDomains)
+    } else {
+        let db = db::open(&config.db_path())
+            .await
+            .with_context(|| format!("can't open database {}", config.db_path().display()))?;
+        let instance = db::instance_id(&db).await?;
+        let known = db::list_machines(&db)
+            .await?
+            .into_iter()
+            .map(|m| m.backend_ref)
+            .collect();
+        db.close().await;
+        Box::new(LibvirtDomains::connect(
+            &config.libvirt_uri,
+            &instance,
+            known,
+        )?)
+    };
+    let mut out = std::io::stdout();
+    labd::storage::migrate::run(
+        &req,
+        &config,
+        &labd::storage::fs::RealFs,
+        &*domains,
+        &mut out,
+    )
+    .await?;
+    Ok(())
 }

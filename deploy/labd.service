@@ -1,6 +1,8 @@
 # Testlab portal daemon. Installed by deploy/install.sh to /etc/systemd/system/labd.service.
 # install.sh also writes labd.service.d/10-install.conf, which sets User=/Group= and
-# ReadWritePaths= from the configured data_dir. Edit that drop-in, not this file.
+# ReadWritePaths= from the configured data_dir (plus library_dir/archive_dir, or their
+# drive's mountpoint, when those are elsewhere: docs/storage.md). Edit that drop-in, not
+# this file; re-run `sudo deploy/install.sh --skip-build` after moving storage.
 #
 # Hardening: every directive below was checked against what labd does at runtime:
 # - connects to unix sockets: qemu:///system (/run/libvirt/libvirt-sock, authorised by polkit

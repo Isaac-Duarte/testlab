@@ -238,7 +238,7 @@ fn to_api(s: &Status, same_disk_as: Vec<StorageKind>) -> StorageLocation {
 }
 
 /// The nearest existing folder at or above `p`.
-fn existing_ancestor(fs: &dyn Fs, p: &Path) -> PathBuf {
+pub(crate) fn existing_ancestor(fs: &dyn Fs, p: &Path) -> PathBuf {
     let mut cur = p;
     loop {
         if fs.is_dir(cur) {

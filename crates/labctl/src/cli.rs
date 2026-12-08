@@ -92,6 +92,26 @@ pub enum Command {
         /// Machine name, id, or id prefix.
         machine: String,
     },
+    /// Archive a machine: stop it, copy it (compressed, self-contained) into the archive
+    /// folder, and remove it from the host. It stays listed as archived until restored.
+    Archive {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Wait for the archive to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Bring an archived machine back onto the host (the archive copy is then removed).
+    Restore {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Start it once it's back.
+        #[arg(long)]
+        start: bool,
+        /// Wait for the restore to finish.
+        #[arg(long)]
+        wait: bool,
+    },
     /// Take a snapshot of a machine.
     Snapshot {
         /// Machine name, id, or id prefix.
@@ -144,6 +164,47 @@ pub enum Command {
     },
     /// List agent profiles (members see names and methods; the tenant is admins only).
     AgentProfiles,
+    /// Move data_dir, library_dir or archive_dir to another folder or disk (runs
+    /// `labd migrate-storage`; stop labd first and run with sudo). Example:
+    /// `sudo labctl migrate-storage --library-dir /srv/labstore/library --mount /srv/labstore --dry-run`.
+    /// See docs/storage.md.
+    #[command(disable_help_flag = true)]
+    MigrateStorage {
+        /// Passed to `labd migrate-storage` (--data-dir, --library-dir, --archive-dir,
+        /// --mount, --dry-run, --config; --help for details).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+/// `labd` next to this labctl, else from PATH.
+fn labd_binary() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("labd")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("labd"))
+}
+
+/// Run `labd migrate-storage ARGS` in place of this process.
+fn exec_migrate(args: &[String], err: &mut dyn Write) -> i32 {
+    use std::os::unix::process::CommandExt;
+    let bin = labd_binary();
+    let has_config = args
+        .iter()
+        .any(|a| a == "--config" || a == "-c" || a.starts_with("--config="));
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("migrate-storage").args(args);
+    if !has_config {
+        cmd.args(["--config", "/etc/labd/labd.toml"]);
+    }
+    let e = cmd.exec();
+    let _ = writeln!(
+        err,
+        "Error: can't run {}: {e}\nHint: install labd (deploy/install.sh) or put it on PATH.",
+        bin.display()
+    );
+    1
 }
 
 #[derive(Debug, Subcommand)]
@@ -223,6 +284,24 @@ pub enum ImageCommand {
         /// Image id or id prefix (as shown by `labctl images`).
         image: String,
     },
+    /// Copy a golden image into the archive folder (admins).
+    Backup {
+        /// Image id or id prefix (as shown by `labctl images`).
+        image: String,
+        /// Wait for the backup to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// List golden-image backups in the archive folder (admins).
+    Backups,
+    /// Put a golden-image backup back into the library, under its old id (admins).
+    Restore {
+        /// The backup's folder (as shown by `labctl image backups`).
+        path: String,
+        /// Wait for the restore to finish.
+        #[arg(long)]
+        wait: bool,
+    },
     /// Print a build job's log.
     Log {
         /// Job id or id prefix (as shown by `labctl jobs`).
@@ -246,6 +325,9 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             tailscale_socket: tailscale_socket.clone(),
         };
         return run_doctor(&opts, cli.json, out).await;
+    }
+    if let Command::MigrateStorage { args } = &cli.command {
+        return exec_migrate(args, err);
     }
     let client = match Client::new(&cli.url) {
         Ok(c) => c,
@@ -355,7 +437,7 @@ async fn run_api(
     out: &mut dyn Write,
 ) -> Result<(), ClientError> {
     match command {
-        Command::Doctor { .. } => unreachable!("handled in run()"),
+        Command::Doctor { .. } | Command::MigrateStorage { .. } => unreachable!("handled in run()"),
         Command::Me => {
             let (u, raw) = client.me().await?;
             emit(out, json, &raw, render::user(&u));
@@ -406,6 +488,29 @@ async fn run_api(
             let (job, raw) = client.snapshot(m.id, &name, &description).await?;
             let what = format!("Snapshot '{name}' of {}", m.name);
             finish_job(client, job, raw, wait, json, &what, out).await?;
+        }
+        Command::Archive { machine, wait } => {
+            let m = client.resolve(&machine).await?;
+            let (job, raw) = client
+                .post(&format!("/api/machines/{}/archive", m.id), None)
+                .await?;
+            let what = format!("Archive of {}", m.name);
+            finish_job_within(client, job, raw, wait, json, &what, out, BUILD_WAIT_TIMEOUT).await?;
+        }
+        Command::Restore {
+            machine,
+            start,
+            wait,
+        } => {
+            let m = client.resolve(&machine).await?;
+            let (job, raw) = client
+                .post(
+                    &format!("/api/machines/{}/restore", m.id),
+                    Some(serde_json::json!({ "start": start })),
+                )
+                .await?;
+            let what = format!("Restore of {}", m.name);
+            finish_job_within(client, job, raw, wait, json, &what, out, BUILD_WAIT_TIMEOUT).await?;
         }
         Command::Revert {
             machine,
@@ -641,6 +746,31 @@ async fn run_image(
                 },
             );
             Ok(())
+        }
+        ImageCommand::Backup { image, wait } => {
+            let (is, _) = client.images().await?;
+            let img = crate::client::resolve_image(&is, &image)?;
+            let (job, raw) = client
+                .post(&format!("/api/images/{}/backup", img.id), None)
+                .await?;
+            let what = format!("Backup of {}", img.name);
+            finish_job_within(client, job, raw, wait, json, &what, out, BUILD_WAIT_TIMEOUT).await
+        }
+        ImageCommand::Backups => {
+            let (bs, raw): (Vec<lab_core::ImageBackup>, _) =
+                client.get("/api/images/backups").await?;
+            emit(out, json, &raw, render::image_backups(&bs));
+            Ok(())
+        }
+        ImageCommand::Restore { path, wait } => {
+            let (job, raw) = client
+                .post(
+                    "/api/images/restore",
+                    Some(serde_json::json!({ "path": path })),
+                )
+                .await?;
+            let what = format!("Restore of {path}");
+            finish_job_within(client, job, raw, wait, json, &what, out, BUILD_WAIT_TIMEOUT).await
         }
         ImageCommand::Log { job } => {
             let (js, _) = client.jobs(None).await?;

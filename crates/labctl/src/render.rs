@@ -154,6 +154,21 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
     if !m.notes.is_empty() {
         out.push_str(&format!("Notes:\n  {}\n", m.notes.replace('\n', "\n  ")));
     }
+    if let Some(a) = &m.archive {
+        out.push_str(&format!(
+            "Archived {} in {} ({}). Bring it back with `labctl restore {}`.\n",
+            when(&a.archived_at),
+            a.path,
+            bytes(Some(a.size_bytes)),
+            m.name
+        ));
+        if !a.snapshots.is_empty() {
+            out.push_str(&format!(
+                "Snapshots it had (folded into the archived disk): {}\n",
+                a.snapshots.join(", ")
+            ));
+        }
+    }
     out.push('\n');
     if snaps.is_empty() {
         out.push_str("No snapshots.\n");
@@ -348,6 +363,26 @@ pub fn bytes(n: Option<u64>) -> String {
         Some(b) => format!("{:.0} MB", b as f64 / 1e6),
         None => "-".into(),
     }
+}
+
+pub fn image_backups(bs: &[lab_core::ImageBackup]) -> String {
+    if bs.is_empty() {
+        return "No golden-image backups yet. Make one with `labctl image backup <image>`.\n"
+            .into();
+    }
+    let rows: Vec<Vec<String>> = bs
+        .iter()
+        .map(|b| {
+            vec![
+                b.name.clone(),
+                b.catalog_id.clone(),
+                bytes(Some(b.size_bytes)),
+                when(&b.created_at),
+                b.path.clone(),
+            ]
+        })
+        .collect();
+    table(&["IMAGE", "CATALOG", "SIZE", "BACKED UP", "PATH"], &rows)
 }
 
 pub fn images(is: &[Image]) -> String {

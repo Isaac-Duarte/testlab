@@ -41,7 +41,9 @@
 		edit: 'M4 20h4L19 9l-4-4L4 16ZM13.5 6.5l4 4',
 		lock: 'M7 11V8a5 5 0 0 1 10 0v3M5.5 11h13v9h-13Z',
 		menu: 'M4 6h16M4 12h16M4 18h16',
-		external: 'M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5'
+		external: 'M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5',
+		archive: 'M3.5 4.5h17v4h-17ZM5 8.5V19a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8.5M10 12.5h4',
+		drive: 'M4 13l2.5-7.5h11L20 13M4 13h16v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1ZM16.5 16h.01'
 	} as const;
 	export type IconName = keyof typeof ICONS;
 </script>

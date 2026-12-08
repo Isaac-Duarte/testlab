@@ -3,7 +3,8 @@
 // Host RAM follows labd's admission control (`admit_memory`): free for machines =
 // MemAvailable - reserved - RAM promised to machines still being created or started.
 // Quotas follow ADR-0002 #1: CPU and RAM count running machines only, disk counts every
-// machine, and admins are exempt (admission control still applies to them).
+// machine except archived ones (they live in the archive, not on the host), and admins are
+// exempt (admission control still applies to them).
 import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { Resources } from '#lib/api/types/Resources.js';
@@ -41,7 +42,7 @@ export interface QuotaUse {
 	vcpus: number;
 	/** RAM of running machines. */
 	memoryMib: number;
-	/** Disk of every machine. */
+	/** Disk of every machine that isn't archived. */
 	diskGib: number;
 	/** Machines that are running (or creating/starting/paused). */
 	running: number;
@@ -54,7 +55,8 @@ export function isActive(m: Pick<Machine, 'state'>): boolean {
 export function quotaUse(owned: Machine[]): QuotaUse {
 	const use: QuotaUse = { vcpus: 0, memoryMib: 0, diskGib: 0, running: 0 };
 	for (const m of owned) {
-		use.diskGib += m.resources.disk_gib;
+		// Archived machines live in the archive, not on the host's disk (labd's check_disk_quota).
+		if (m.state !== 'archived') use.diskGib += m.resources.disk_gib;
 		if (isActive(m)) {
 			use.vcpus += m.resources.vcpus;
 			use.memoryMib += m.resources.memory_mib;

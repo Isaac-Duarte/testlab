@@ -7,12 +7,16 @@
 	import { queryClient, keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { toUiError } from '#lib/api/errors.js';
+	import ArchiveDialog from './ArchiveDialog.svelte';
+	import DeleteDialog from './DeleteDialog.svelte';
+	import RestoreDialog from './RestoreDialog.svelte';
 	import RevertDialog from './RevertDialog.svelte';
 	import type { Job } from '#lib/api/types/Job.js';
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { rebootMachine, startMachine, stopMachine } from '#lib/data/actions.js';
 	import { kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
-	import { firstName, initials, plural, sizeLine, timeLeft } from '#lib/domain/format.js';
+	import { archiveBlocker } from '#lib/domain/archive.js';
+	import { ago, diskSize, firstName, initials, plural, sizeLine, timeLeft } from '#lib/domain/format.js';
 	import { machineStatus, TRANSIENT_STATES } from '#lib/domain/status.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
@@ -34,7 +38,7 @@
 		job: Job | undefined;
 		/** May use it: open, start, stop, restart (owner, admin, or shared with the team). */
 		canAct: boolean;
-		/** May reset it to clean (owner or admin). */
+		/** May reset it to clean, archive, restore or delete it (owner or admin). */
 		canManage?: boolean;
 		ownerName: string;
 		showOwner: boolean;
@@ -48,6 +52,10 @@
 	const terminal = $derived(opensTerminal(m));
 	const pct = $derived(job?.progress != null ? Math.round(job.progress * 100) : null);
 	const href = $derived(`/machines/${m.id}`);
+	const archived = $derived(m.state === 'archived');
+	let archiveOpen = $state(false);
+	let restoreOpen = $state(false);
+	let deleteOpen = $state(false);
 
 	// Reset to clean straight from the card (prototype rev 1): find the clean snapshot, then
 	// open the same dialog as the machine page.
@@ -80,6 +88,7 @@
 			items.push({ label: 'Restart', run: () => void rebootMachine(m) });
 		}
 		if (canManage) items.push({ label: 'Reset to clean…', run: () => void openReset() });
+		if (canManage && !archiveBlocker(m)) items.push({ label: 'Archive…', run: () => (archiveOpen = true) });
 		items.push({ label: 'Snapshots and more', run: () => goto(`${href}?tab=snapshots`) });
 		return items;
 	});
@@ -97,7 +106,7 @@
 			: ''}"
 >
 	<!-- Preview: a sketch of what's on the screen, or the state when there's no screen. -->
-	<div aria-hidden="true" class="pv pv-{busy ? 'busy' : look.tone === 'run' ? `run-${terminal ? 'term' : kind}` : look.tone}">
+	<div aria-hidden="true" class="pv pv-{busy ? 'busy' : archived ? 'arch' : look.tone === 'run' ? `run-${terminal ? 'term' : kind}` : look.tone}">
 		{#if busy}
 			<div class="fill" style:height="{pct ?? 30}%"></div>
 			{#if pct != null}<span class="num pct">{pct}%</span>{/if}
@@ -111,6 +120,8 @@
 			{/if}
 		{:else if look.tone === 'err'}
 			<Icon name="warning" size={24} />
+		{:else if archived}
+			<Icon name="archive" size={24} />
 		{:else}
 			<Icon name="stop" size={22} />
 		{/if}
@@ -150,6 +161,10 @@
 		</div>
 	{:else if look.tone === 'err'}
 		<p style="font-size:13px;line-height:1.45">Something went wrong with this machine. Its details say what happened; starting it again often fixes it.</p>
+	{:else if archived}
+		<p style="font-size:12.5px" class="muted">
+			Archived{m.archive ? ` ${ago(m.archive.archived_at)}, ${diskSize(m.archive.size_bytes)} on the archive drive` : ''}. Not on the host: restore it to use it again.
+		</p>
 	{:else if m.state === 'unknown'}
 		<p style="font-size:12.5px" class="muted">Testlab can’t tell what this machine is doing right now. It checks again every few seconds.</p>
 	{:else if m.state === 'paused'}
@@ -165,7 +180,13 @@
 	{/if}
 
 	<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;align-items:center">
-		{#if !canAct}
+		{#if archived && !busy}
+			{#if canManage}
+				<button type="button" class="btn btn-sec btn-sm" onclick={() => (restoreOpen = true)}><Icon name="undo" />Restore…</button>
+				<button type="button" class="btn btn-gh btn-sm" onclick={() => (deleteOpen = true)}>Delete…</button>
+			{/if}
+			<a class="btn btn-gh btn-sm" {href}>Details</a>
+		{:else if !canAct}
 			<a class="btn btn-gh btn-sm" {href}>View details</a>
 			<span class="xs muted">Only {firstName(ownerName)} or an admin can open it. It isn’t shared with the team.</span>
 		{:else if busy}
@@ -187,6 +208,12 @@
 		{/if}
 	</div>
 	{#if cleanSnap}<RevertDialog bind:open={resetOpen} {m} snapshot={cleanSnap} />{/if}
+	{#if canManage && archived}
+		<RestoreDialog bind:open={restoreOpen} {m} />
+		<DeleteDialog bind:open={deleteOpen} {m} snapshots={undefined} ondeleted={() => {}} />
+	{:else if canManage && archiveOpen}
+		<ArchiveDialog bind:open={archiveOpen} {m} snapshots={undefined} />
+	{/if}
 </article>
 
 <style>
@@ -200,6 +227,9 @@
 		display: grid;
 		place-items: center;
 		color: var(--muted-foreground);
+	}
+	.pv-arch {
+		background: repeating-linear-gradient(135deg, var(--muted) 0 10px, color-mix(in srgb, var(--muted) 70%, var(--card)) 10px 20px);
 	}
 	.pv-err {
 		background: var(--status-error-soft);

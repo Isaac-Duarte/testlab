@@ -148,6 +148,32 @@ pub struct DiskFacts {
 }
 
 /// What `GET <url>/api/health` returned.
+/// One storage location (see docs/storage.md).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageFacts {
+    /// "data", "library" or "archive".
+    pub kind: &'static str,
+    pub path: PathBuf,
+    /// Not set in labd.toml: the default folder inside data_dir.
+    pub default_location: bool,
+    /// The drive mountpoint labd requires (library_mount / archive_mount).
+    pub mount: Option<PathBuf>,
+    /// Whether that mountpoint has a drive mounted (None: no mount required).
+    pub mounted: Option<bool>,
+    pub exists: bool,
+    /// The user labd runs as, if found on this host.
+    pub labd_user: Option<String>,
+    /// Whether that user (else: you) can write the folder, or create it in its nearest
+    /// existing parent. None: couldn't tell.
+    pub writable: Option<bool>,
+    pub free_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    /// Block device (e.g. sda) the folder is on.
+    pub device: Option<String>,
+    pub rotational: Option<bool>,
+    pub usb: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabdProbe {
     Http { status: u16, body: String },
@@ -205,6 +231,8 @@ pub struct Facts {
     pub tailscale_socket: PathBuf,
     pub tailscale_socket_present: bool,
     pub disk: Result<DiskFacts, String>,
+    /// data_dir, library_dir, archive_dir (WP-18).
+    pub storage: Vec<StorageFacts>,
     /// `/proc/mounts`
     pub mounts: Option<String>,
     /// `/proc/meminfo`

@@ -15,7 +15,7 @@ export interface StatusLook {
 
 const TONE_SHAPE: Record<Tone, Shape> = { run: 'circle', stop: 'square', busy: 'ring', err: 'triangle', pause: 'bars' };
 
-const STATES: Record<MachineState, { tone: Tone; label: string }> = {
+const STATES: Record<MachineState, { tone: Tone; label: string; shape?: Shape }> = {
 	running: { tone: 'run', label: 'Running' },
 	stopped: { tone: 'stop', label: 'Stopped' },
 	creating: { tone: 'busy', label: 'Creating' },
@@ -24,7 +24,9 @@ const STATES: Record<MachineState, { tone: Tone; label: string }> = {
 	deleting: { tone: 'busy', label: 'Deleting' },
 	paused: { tone: 'pause', label: 'Paused' },
 	error: { tone: 'err', label: 'Needs attention' },
-	unknown: { tone: 'stop', label: 'Status unknown' }
+	unknown: { tone: 'stop', label: 'Status unknown' },
+	// Only a copy in the archive: no VM, no RAM, no disk quota. A diamond tells it apart from Stopped.
+	archived: { tone: 'stop', label: 'Archived', shape: 'diamond' }
 };
 
 /** What a running job is doing to a machine, as a busy-badge verb. */
@@ -40,7 +42,9 @@ export const JOB_VERBS: Partial<Record<JobKind, string>> = {
 	install_agent: 'Installing agent',
 	uninstall_agent: 'Removing agent',
 	collect_logs: 'Collecting logs',
-	check_agent: 'Checking agent'
+	check_agent: 'Checking agent',
+	archive_machine: 'Archiving',
+	restore_machine: 'Restoring'
 };
 
 export function isActiveJob(j: Pick<Job, 'state'>): boolean {
@@ -61,7 +65,7 @@ export function machineStatus(state: MachineState, job?: Job | null): StatusLook
 		}
 	}
 	const s = STATES[state] ?? STATES.unknown;
-	return { tone: s.tone, shape: TONE_SHAPE[s.tone], label: s.label };
+	return { tone: s.tone, shape: s.shape ?? TONE_SHAPE[s.tone], label: s.label };
 }
 
 export function jobStatus(j: Pick<Job, 'state'>): StatusLook {
@@ -94,7 +98,11 @@ export const JOB_NAMES: Record<JobKind, string> = {
 	check_agent: 'Check ControlUp agent',
 	snapshot: 'Take snapshot',
 	revert: 'Go back to snapshot',
-	delete_snapshot: 'Delete snapshot'
+	delete_snapshot: 'Delete snapshot',
+	archive_machine: 'Archive machine',
+	restore_machine: 'Restore machine',
+	backup_image: 'Back up image',
+	restore_image: 'Restore image from backup'
 };
 
 /** Machine states that hold host RAM and count as "running" for quotas (labd's `is_active`). */

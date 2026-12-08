@@ -117,6 +117,23 @@ pub fn client() -> LabResult<reqwest::Client> {
         .map_err(|e| LabError::backend(format!("can't set up downloads: {e}"), None))
 }
 
+/// The size the server announces for `url` (a quick HEAD request), if it says.
+pub async fn content_length(client: &reqwest::Client, url: &str) -> Option<u64> {
+    let resp = tokio::time::timeout(Duration::from_secs(8), client.head(url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.headers()
+        .get(reqwest::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
 fn net_err(what: &str, e: reqwest::Error) -> LabError {
     LabError::backend(
         format!("downloading {what} failed: {e}"),
@@ -170,7 +187,8 @@ pub fn mismatch(what: &str, expected: &str, got: &str) -> LabError {
 }
 
 /// Download `url` to `dest` (via `dest.part`, resumed if present), verify it, and rename it
-/// into place. Returns (size, sha256).
+/// into place. Returns (size, sha256). `room(bytes still to fetch)` is asked before
+/// anything is written, once the server has said how big the file is.
 pub async fn download(
     ctx: &JobCtx,
     client: &reqwest::Client,
@@ -178,6 +196,7 @@ pub async fn download(
     dest: &Path,
     what: &str,
     expected: Option<&str>,
+    room: &(dyn Fn(u64) -> LabResult<()> + Send + Sync),
 ) -> LabResult<(u64, String)> {
     let part: PathBuf = {
         let mut p = dest.as_os_str().to_owned();
@@ -235,6 +254,9 @@ pub async fn download(
         have = 0;
     }
     let total = resp.content_length().map(|l| l + have);
+    if let Some(rest) = resp.content_length() {
+        room(rest)?;
+    }
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)

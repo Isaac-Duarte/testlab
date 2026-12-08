@@ -1,5 +1,6 @@
 <script lang="ts">
-	// Admins: the host's capacity, people and their quotas (edited inline), and the audit log.
+	// Admins: the host's capacity and storage, people and their quotas (edited inline), and the
+	// audit log.
 	import { createQuery } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import type { AuditEntry } from '#lib/api/types/AuditEntry.js';
@@ -12,6 +13,7 @@
 	import { describeAudit, type AuditGroup } from '#lib/domain/audit.js';
 	import { isActive, quotaUse } from '#lib/domain/capacity.js';
 	import { auditTime, gb, initials, utcTitle } from '#lib/domain/format.js';
+	import StorageSection from '#lib/host/StorageSection.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
 	import Segmented from '#lib/ui/Segmented.svelte';
@@ -192,6 +194,7 @@
 						<span class="sm muted">{c.disk_free_gib} GB free for machines, snapshots and images.</span>
 					</div>
 				</div>
+				<StorageSection storage={c.storage ?? []} />
 			{:else if cap.isPending}
 				<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px 32px" aria-busy="true">{#each [1, 2, 3, 4] as i (i)}<div class="stack" style="gap:9px"><Skeleton w="60%" /><Skeleton h="10px" r="9999px" /><Skeleton w="80%" h="12px" /></div>{/each}</div>
 			{:else}
@@ -203,7 +206,7 @@
 			<div class="pad" style="padding-bottom:12px">
 				<h2 id="people-t" class="sec-title">People and quotas</h2>
 				<p class="sm muted" style="margin-top:2px">
-					Quotas stop one person filling the host by accident. RAM and vCPU count running machines only; disk counts all of a person’s machines. Admins have no quota.
+					Quotas stop one person filling the host by accident. RAM and vCPU count running machines only; disk counts all of a person’s machines except archived ones. Admins have no quota.
 				</p>
 			</div>
 			{#if users.isPending}

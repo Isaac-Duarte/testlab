@@ -6,8 +6,23 @@
 # Where the API listens. Keep it on loopback; Caddy (or `tailscale serve`) fronts it.
 listen = "127.0.0.1:7610"
 
-# Disks, images, ISOs and (by default) the database live here.
+# Hot data: machine disks, golden images, seed discs and (by default) the database. Keep it
+# on a fast SSD/NVMe. To move it later: `sudo labctl migrate-storage --data-dir <new path>`
+# (see docs/storage.md). After changing any location, re-run `sudo deploy/install.sh` so the
+# systemd unit may write there.
 data_dir = "/srv/controlup/testlab-data"
+
+# ISOs and other downloaded installers. Default: <data_dir>/images/iso.
+# Files you register with `labctl image add` stay where they are.
+# library_dir = "/srv/labstore/library"
+# If library_dir is on a drive that can be missing (USB, `nofail` in /etc/fstab), name its
+# mount point: while it isn't mounted, labd marks the library "unavailable" instead of
+# writing into the empty folder underneath.
+# library_mount = "/srv/labstore"
+
+# Machine archives and golden-image backups. Default: <data_dir>/archive.
+# archive_dir = "/srv/labstore/archive"
+# archive_mount = "/srv/labstore"
 
 # SQLite database file. Default: <data_dir>/labd.sqlite
 # db_path = "/srv/controlup/testlab-data/labd.sqlite"

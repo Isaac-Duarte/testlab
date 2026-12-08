@@ -386,6 +386,14 @@ struct MachineRow {
     expires_at: Option<String>,
     state_changed_at: Option<String>,
     disk_used_bytes: Option<i64>,
+    #[sqlx(default)]
+    archive_path: Option<String>,
+    #[sqlx(default)]
+    archive_bytes: Option<i64>,
+    #[sqlx(default)]
+    archived_at: Option<String>,
+    #[sqlx(default)]
+    archive_snapshots: Option<String>,
 }
 
 /// Bytes → GiB, rounded to 0.1.
@@ -424,6 +432,19 @@ impl TryFrom<MachineRow> for Machine {
             created_at: parse_ts(&r.created_at)?,
             expires_at: r.expires_at.as_deref().map(parse_ts).transpose()?,
             disk_used_gib: r.disk_used_bytes.map(bytes_to_gib),
+            archive: match (r.archive_path, r.archived_at) {
+                (Some(path), Some(at)) => Some(lab_core::MachineArchive {
+                    path,
+                    size_bytes: r.archive_bytes.unwrap_or(0).max(0) as u64,
+                    archived_at: parse_ts(&at)?,
+                    snapshots: r
+                        .archive_snapshots
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default(),
+                }),
+                _ => None,
+            },
         })
     }
 }
@@ -478,7 +499,10 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
 
 pub async fn get_machine(db: &Db, id: Uuid) -> LabResult<Option<Machine>> {
     sqlx::query_as::<_, MachineRow>(
-        "SELECT m.*, u.login AS owner_login FROM machines m JOIN users u ON u.id = m.owner_id
+        "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
+                a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
+         FROM machines m JOIN users u ON u.id = m.owner_id
+         LEFT JOIN machine_archives a ON a.machine_id = m.id
          WHERE m.id = ?1",
     )
     .bind(id.to_string())
@@ -504,7 +528,10 @@ pub async fn machine_name_taken(db: &Db, owner: Uuid, name: &str) -> LabResult<b
 pub async fn list_machines(db: &Db) -> LabResult<Vec<Machine>> {
     machines(
         sqlx::query_as::<_, MachineRow>(
-            "SELECT m.*, u.login AS owner_login FROM machines m JOIN users u ON u.id = m.owner_id
+            "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
+                a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
+         FROM machines m JOIN users u ON u.id = m.owner_id
+         LEFT JOIN machine_archives a ON a.machine_id = m.id
              ORDER BY m.created_at",
         )
         .fetch_all(db)
@@ -516,7 +543,10 @@ pub async fn list_machines(db: &Db) -> LabResult<Vec<Machine>> {
 pub async fn list_owned_machines(db: &Db, owner: Uuid) -> LabResult<Vec<Machine>> {
     machines(
         sqlx::query_as::<_, MachineRow>(
-            "SELECT m.*, u.login AS owner_login FROM machines m JOIN users u ON u.id = m.owner_id
+            "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
+                a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
+         FROM machines m JOIN users u ON u.id = m.owner_id
+         LEFT JOIN machine_archives a ON a.machine_id = m.id
              WHERE m.owner_id = ?1 ORDER BY m.created_at",
         )
         .bind(owner.to_string())
@@ -617,6 +647,62 @@ pub async fn delete_machine(db: &Db, id: Uuid) -> LabResult<()> {
         .await
         .db()?;
     Ok(())
+}
+
+// ---------- archives (WP-18) ----------
+
+/// Record that a machine now lives in the archive at `path` (and mark it archived).
+pub async fn set_archive(db: &Db, id: Uuid, a: &lab_core::MachineArchive) -> LabResult<()> {
+    let mut tx = db.begin().await.db()?;
+    sqlx::query(
+        "INSERT INTO machine_archives (machine_id, path, size_bytes, archived_at, snapshots_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(machine_id) DO UPDATE SET path = excluded.path,
+             size_bytes = excluded.size_bytes, archived_at = excluded.archived_at,
+             snapshots_json = excluded.snapshots_json",
+    )
+    .bind(id.to_string())
+    .bind(&a.path)
+    .bind(a.size_bytes as i64)
+    .bind(fmt_ts(a.archived_at))
+    .bind(serde_json::to_string(&a.snapshots).map_err(internal)?)
+    .execute(&mut *tx)
+    .await
+    .db()?;
+    sqlx::query(
+        "UPDATE machines SET state = 'archived', state_changed_at = ?2, ip_address = NULL,
+                             disk_used_bytes = NULL
+         WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .bind(fmt_ts(now()))
+    .execute(&mut *tx)
+    .await
+    .db()?;
+    sqlx::query("DELETE FROM snapshot_meta WHERE machine_id = ?1")
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .db()?;
+    tx.commit().await.db()
+}
+
+/// The machine is back from the archive: forget the archive row and set its state.
+pub async fn clear_archive(db: &Db, id: Uuid, state: &MachineState) -> LabResult<()> {
+    let mut tx = db.begin().await.db()?;
+    sqlx::query("DELETE FROM machine_archives WHERE machine_id = ?1")
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .db()?;
+    sqlx::query("UPDATE machines SET state = ?2, state_changed_at = ?3 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(enc(state))
+        .bind(fmt_ts(now()))
+        .execute(&mut *tx)
+        .await
+        .db()?;
+    tx.commit().await.db()
 }
 
 // ---------- snapshot metadata ----------

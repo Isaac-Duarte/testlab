@@ -163,6 +163,10 @@ async fn update_known(
     m: &Machine,
     d: &DiscoveredMachine,
 ) -> LabResult<bool> {
+    if m.state == MachineState::Archived {
+        // Its VM was removed when it was archived; a domain by that name is not its disk.
+        return Ok(false);
+    }
     // Disk usage changes slowly and constantly: store it quietly, no event.
     db::set_machine_disk_used(&st.db, m.id, d.disk_used_bytes).await?;
     if st.jobs.machine_busy(m.id) {
@@ -236,7 +240,7 @@ async fn handle_missing(st: &AppState, m: &Machine) -> LabResult<bool> {
         }
         // A create that never produced a backend machine.
         MachineState::Creating => set_state(st, m, MachineState::Error).await,
-        MachineState::Unknown | MachineState::Error => Ok(false),
+        MachineState::Unknown | MachineState::Error | MachineState::Archived => Ok(false),
         _ => set_state(st, m, MachineState::Unknown).await,
     }
 }
@@ -299,6 +303,7 @@ async fn import(
         expires_at: None,
         state_changed_at: db::now(),
         disk_used_gib: None,
+        archive: None,
     };
     machine.ip_address = ip_of(provider, &machine, &d.state).await;
     db::insert_machine(&st.db, &machine).await?;

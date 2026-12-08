@@ -85,6 +85,16 @@ describe('applyEvent', () => {
 		expect(inv).toHaveBeenCalledWith({ queryKey: ['audit'] });
 	});
 
+	it('archive job: when it finishes, refreshes the snapshots and the host’s storage, not while it runs', () => {
+		const qc = client();
+		const inv = vi.spyOn(qc, 'invalidateQueries');
+		applyEvent(qc, { type: 'job', data: job({ kind: 'archive_machine', state: 'running' }) });
+		expect(inv).not.toHaveBeenCalledWith({ queryKey: keys.capacity });
+		applyEvent(qc, { type: 'job', data: job({ kind: 'archive_machine', state: 'succeeded' }) });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.capacity });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.snapshots('m1') });
+	});
+
 	it('image job: refreshes the library and the catalog when its state changes, not on every progress tick', () => {
 		const qc = client();
 		const inv = vi.spyOn(qc, 'invalidateQueries');

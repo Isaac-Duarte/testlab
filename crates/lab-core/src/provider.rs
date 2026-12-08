@@ -101,12 +101,81 @@ pub trait Provider: Send + Sync {
         local: &std::path::Path,
     ) -> LabResult<u64>;
 
+    // ---- archiving (WP-18). Defaults: not supported by this backend. ----
+
+    /// Bytes a flattened copy of this (stopped) machine's disks needs at most, before
+    /// compression: what [`export`](Self::export) may write.
+    async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
+        let _ = backend_ref;
+        Err(crate::LabError::unsupported("Archiving"))
+    }
+
+    /// Write a self-contained copy of a **stopped** machine into the empty folder `dest`:
+    /// its disks flattened (no base image needed) and compressed, plus its definition.
+    /// Doesn't change the machine. Reports progress (0..=1) through `progress`.
+    async fn export(
+        &self,
+        backend_ref: &str,
+        dest: &std::path::Path,
+        progress: ProgressFn<'_>,
+    ) -> LabResult<MachineExport> {
+        let _ = (backend_ref, dest, progress);
+        Err(crate::LabError::unsupported("Archiving"))
+    }
+
+    /// Remove a machine that was just exported, keeping host-side state its export needs
+    /// to come back exactly (libvirt: the TPM state). Never touches base images.
+    async fn remove_exported(&self, backend_ref: &str) -> LabResult<()> {
+        self.delete(backend_ref).await
+    }
+
+    /// Re-create a machine from an export in `src` (files are copied, `src` is unchanged).
+    /// `base_image`: a base to link the copy to again (saves space), when it still exists.
+    /// Returns the backend_ref (normally `export`'s original name).
+    async fn import_export(
+        &self,
+        src: &std::path::Path,
+        export: &MachineExport,
+        base_image: Option<&str>,
+        progress: ProgressFn<'_>,
+    ) -> LabResult<String> {
+        let _ = (src, export, base_image, progress);
+        Err(crate::LabError::unsupported("Restoring an archive"))
+    }
+
+    /// Forget host-side state kept by [`remove_exported`](Self::remove_exported) for an
+    /// export that will never be restored (the archive is being deleted). Best effort.
+    async fn discard_export(&self, export: &MachineExport) -> LabResult<()> {
+        let _ = export;
+        Ok(())
+    }
+
     /// Make a [`Ownership::Legacy`] machine this labd's own (e.g. stamp the labd instance id
     /// into its metadata). Called by the reconciler only for legacy machines that labd's
     /// database already has. Backends without instance ownership have nothing to do.
     async fn claim(&self, _backend_ref: &str) -> LabResult<()> {
         Ok(())
     }
+}
+
+/// Progress callback (0.0..=1.0) for long provider operations.
+pub type ProgressFn<'a> = &'a (dyn Fn(f32) + Send + Sync);
+
+/// What [`Provider::export`] wrote; kept in the archive's manifest so
+/// [`Provider::import_export`] can re-create the machine.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MachineExport {
+    /// The backend's name for the machine (libvirt domain name).
+    pub backend_ref: String,
+    /// Backend-specific definition (libvirt: the domain XML, with the paths of the
+    /// machine's own files replaced by `{{dir}}`).
+    pub definition: String,
+    /// Files written into the export folder (names relative to it).
+    pub files: Vec<String>,
+    /// Bytes those files take.
+    pub size_bytes: u64,
+    /// The base image the machine was a linked clone of, if any.
+    pub base_image: Option<String>,
 }
 
 /// Which labd a machine on a backend belongs to. Several labds (production and dev

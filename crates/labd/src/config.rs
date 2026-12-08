@@ -15,8 +15,20 @@ pub const DEFAULT_KEY_FILE: &str = "/etc/labd/key";
 pub struct Config {
     /// Address the HTTP API listens on. Keep it on loopback behind Caddy.
     pub listen: SocketAddr,
-    /// Where disks, images, ISOs and the database live.
+    /// Hot data that must sit on fast storage: machine disks, golden images, seed discs,
+    /// build scratch and (by default) the database.
     pub data_dir: PathBuf,
+    /// ISOs and other downloaded installers. Default: `<data_dir>/images/iso` (where they
+    /// always were). Registered host files stay where they are.
+    pub library_dir: Option<PathBuf>,
+    /// If set, `library_dir` must be on the filesystem mounted here (e.g. a USB drive with
+    /// `nofail`). While it isn't mounted the library is "unavailable", and nothing is
+    /// written into the empty mount-point folder.
+    pub library_mount: Option<PathBuf>,
+    /// Machine archives and golden-image backups. Default: `<data_dir>/archive`.
+    pub archive_dir: Option<PathBuf>,
+    /// Like `library_mount`, for `archive_dir`.
+    pub archive_mount: Option<PathBuf>,
     /// SQLite file. Defaults to `<data_dir>/labd.sqlite`.
     pub db_path: Option<PathBuf>,
     /// RAM (MiB) that admission control always leaves free for non-lab services.
@@ -58,6 +70,10 @@ impl Default for Config {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], 7610)),
             data_dir: PathBuf::from("/srv/controlup/testlab-data"),
+            library_dir: None,
+            library_mount: None,
+            archive_dir: None,
+            archive_mount: None,
             db_path: None,
             memory_reserve_mib: 16384,
             trusted_proxies: vec![IpAddr::from([127, 0, 0, 1]), "::1".parse().unwrap()],
@@ -116,6 +132,22 @@ impl Config {
         }
         if let Some(v) = get("LABD_DATA_DIR") {
             self.data_dir = v.into();
+        }
+        let opt_path = |v: String| {
+            let v = v.trim();
+            (!v.is_empty()).then(|| PathBuf::from(v))
+        };
+        if let Some(v) = get("LABD_LIBRARY_DIR") {
+            self.library_dir = opt_path(v);
+        }
+        if let Some(v) = get("LABD_LIBRARY_MOUNT") {
+            self.library_mount = opt_path(v);
+        }
+        if let Some(v) = get("LABD_ARCHIVE_DIR") {
+            self.archive_dir = opt_path(v);
+        }
+        if let Some(v) = get("LABD_ARCHIVE_MOUNT") {
+            self.archive_mount = opt_path(v);
         }
         if let Some(v) = get("LABD_DB_PATH") {
             self.db_path = Some(v.into());
@@ -191,12 +223,63 @@ impl Config {
                 self.guacd_addr
             ),
         }
+        if !self.data_dir.is_absolute() {
+            bail!(
+                "data_dir must be an absolute path (got {})",
+                self.data_dir.display()
+            );
+        }
+        for (key, dir, mount) in [
+            ("library_dir", &self.library_dir, &self.library_mount),
+            ("archive_dir", &self.archive_dir, &self.archive_mount),
+        ] {
+            if let Some(d) = dir
+                && !d.is_absolute()
+            {
+                bail!("{key} must be an absolute path (got {})", d.display());
+            }
+            if let Some(m) = mount {
+                let Some(loc) = dir else {
+                    bail!(
+                        "{key} isn't set, so its mount point ({}) can't apply: set {key} to a folder on that drive",
+                        m.display()
+                    );
+                };
+                if !m.is_absolute() || m.parent().is_none() {
+                    bail!(
+                        "the mount point for {key} must be an absolute path other than / (got {})",
+                        m.display()
+                    );
+                }
+                if !loc.starts_with(m) {
+                    bail!(
+                        "{key} ({}) must be inside its mount point ({})",
+                        loc.display(),
+                        m.display()
+                    );
+                }
+            }
+        }
         if let Some(u) = &self.dev_user
             && !u.contains('@')
         {
             bail!("dev_user must look like a Tailscale login, e.g. alice@example.com");
         }
         Ok(())
+    }
+
+    /// Where ISOs and downloaded installers go (see `library_dir`).
+    pub fn library_dir(&self) -> PathBuf {
+        self.library_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("images").join("iso"))
+    }
+
+    /// Where machine archives and golden-image backups go (see `archive_dir`).
+    pub fn archive_dir(&self) -> PathBuf {
+        self.archive_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("archive"))
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -250,6 +333,43 @@ mod tests {
         }
         let c = Config::from_toml("guacd_addr = \"localhost:4822\"").unwrap();
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn storage_locations_default_under_data_dir() {
+        let c = Config::from_toml("data_dir = \"/d\"").unwrap();
+        assert_eq!(c.library_dir(), PathBuf::from("/d/images/iso"));
+        assert_eq!(c.archive_dir(), PathBuf::from("/d/archive"));
+        c.validate().unwrap();
+        let mut c = Config::from_toml(
+            "library_dir = \"/srv/labstore/library\"\nlibrary_mount = \"/srv/labstore\"",
+        )
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.library_dir(), PathBuf::from("/srv/labstore/library"));
+        c.apply_env(|k| match k {
+            "LABD_ARCHIVE_DIR" => Some("/srv/labstore/archive".into()),
+            "LABD_ARCHIVE_MOUNT" => Some("/srv/labstore".into()),
+            "LABD_LIBRARY_MOUNT" => Some(String::new()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(c.archive_dir(), PathBuf::from("/srv/labstore/archive"));
+        assert_eq!(c.library_mount, None);
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn storage_mount_must_contain_location() {
+        for bad in [
+            "library_dir = \"/a/lib\"\nlibrary_mount = \"/b\"",
+            "archive_mount = \"/b\"",
+            "library_dir = \"lib\"",
+            "archive_dir = \"/x\"\narchive_mount = \"/\"",
+        ] {
+            let c = Config::from_toml(bad).unwrap();
+            assert!(c.validate().is_err(), "{bad}");
+        }
     }
 
     #[test]

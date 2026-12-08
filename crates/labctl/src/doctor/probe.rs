@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use super::parse::{self, Distro};
-use super::{Bootloader, Cmd, DevAccess, DiskFacts, Facts, LabdProbe};
+use super::{Bootloader, Cmd, DevAccess, DiskFacts, Facts, LabdProbe, StorageFacts};
 
 /// No external command may take longer than this.
 pub const CMD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,6 +39,11 @@ pub const CDI_CANDIDATES: &[&str] = &["/etc/cdi/nvidia.yaml", "/var/run/cdi/nvid
 #[derive(Debug, Clone)]
 pub struct Options {
     pub data_dir: PathBuf,
+    /// labd.toml's library_dir / archive_dir and their drives (None: defaults).
+    pub library_dir: Option<PathBuf>,
+    pub library_mount: Option<PathBuf>,
+    pub archive_dir: Option<PathBuf>,
+    pub archive_mount: Option<PathBuf>,
     pub labd_url: String,
     pub tailscale_socket: PathBuf,
 }
@@ -47,6 +52,10 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             data_dir: DEFAULT_DATA_DIR.into(),
+            library_dir: None,
+            library_mount: None,
+            archive_dir: None,
+            archive_mount: None,
             labd_url: crate::client::DEFAULT_URL.into(),
             tailscale_socket: DEFAULT_TAILSCALE_SOCKET.into(),
         }
@@ -228,6 +237,192 @@ fn who() -> Who {
     }
 }
 
+/// A top-level `key = "value"` of a TOML file (like deploy/install.sh's toml_get: the last
+/// one before the first `[table]`).
+pub fn toml_get(text: &str, key: &str) -> Option<String> {
+    let mut found = None;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with('[') {
+            break;
+        }
+        if let Some(rest) = t.strip_prefix(key)
+            && let Some(v) = rest.trim_start().strip_prefix('=')
+        {
+            let v = v.trim();
+            if let Some(inner) = v.strip_prefix('"')
+                && let Some(end) = inner.find('"')
+            {
+                found = Some(inner[..end].to_owned());
+            }
+        }
+    }
+    found.filter(|v| !v.is_empty())
+}
+
+/// The user labd runs as: install.sh's drop-in `User=`, else `labd`.
+fn labd_user() -> String {
+    read("/etc/systemd/system/labd.service.d/10-install.conf")
+        .and_then(|t| {
+            t.lines()
+                .find_map(|l| l.trim().strip_prefix("User=").map(|u| u.trim().to_owned()))
+        })
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "labd".into())
+}
+
+/// Can `user` (uid/gid/groups) write and enter `dir`, by its mode bits? (Root can.)
+fn writable_by(dir: &Path, uid: u32, gids: &[u32]) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(dir).ok()?;
+    if uid == 0 {
+        return Some(true);
+    }
+    let mode = m.mode();
+    let bits = if m.uid() == uid {
+        mode >> 6
+    } else if gids.contains(&m.gid()) {
+        mode >> 3
+    } else {
+        mode
+    };
+    Some(bits & 0o3 == 0o3)
+}
+
+/// The whole-disk sysfs folder for a block device name (a partition's parent; a
+/// device-mapper device's first underlying disk).
+fn disk_sysfs(name: &str, depth: u8) -> Option<PathBuf> {
+    let p = Path::new("/sys/class/block")
+        .join(name)
+        .canonicalize()
+        .ok()?;
+    if depth < 4
+        && let Some(slave) = std::fs::read_dir(p.join("slaves"))
+            .ok()
+            .and_then(|mut d| d.next())
+            .and_then(|e| e.ok())
+    {
+        return disk_sysfs(&slave.file_name().to_string_lossy(), depth + 1);
+    }
+    if p.join("queue").is_dir() {
+        Some(p)
+    } else {
+        p.parent()
+            .filter(|q| q.join("queue").is_dir())
+            .map(Path::to_path_buf)
+    }
+}
+
+/// `(device name, spinning, USB)` of the disk a mount's source is on.
+fn device_facts(source: &str) -> (Option<String>, Option<bool>, Option<bool>) {
+    let Some(dev) = source.strip_prefix("/dev/") else {
+        return (None, None, None);
+    };
+    let name = Path::new("/dev")
+        .join(dev)
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| dev.to_owned());
+    let Some(sys) = disk_sysfs(&name, 0) else {
+        return (Some(name), None, None);
+    };
+    let rot = read(sys.join("queue/rotational")).map(|r| r.trim() == "1");
+    let usb = Some(sys.to_string_lossy().contains("/usb"));
+    let disk = sys.file_name().map(|n| n.to_string_lossy().into_owned());
+    (disk.or(Some(name)), rot, usb)
+}
+
+/// Facts about data_dir, library_dir and archive_dir.
+pub fn storage(opts: &Options, mounts: Option<&str>) -> Vec<StorageFacts> {
+    let passwd = read("/etc/passwd").unwrap_or_default();
+    let groups = read("/etc/group").unwrap_or_default();
+    let user = labd_user();
+    let ids = parse::passwd_by_name(&passwd, &user).map(|e| {
+        let mut gids = vec![e.gid];
+        for l in groups.lines() {
+            let f: Vec<&str> = l.split(':').collect();
+            if f.len() >= 4
+                && f[3].split(',').any(|m| m == user)
+                && let Ok(g) = f[2].parse()
+            {
+                gids.push(g);
+            }
+        }
+        (e.uid, gids)
+    });
+    let locs = [
+        ("data", opts.data_dir.clone(), false, None::<PathBuf>),
+        (
+            "library",
+            opts.library_dir
+                .clone()
+                .unwrap_or_else(|| opts.data_dir.join("images").join("iso")),
+            opts.library_dir.is_none(),
+            opts.library_mount.clone(),
+        ),
+        (
+            "archive",
+            opts.archive_dir
+                .clone()
+                .unwrap_or_else(|| opts.data_dir.join("archive")),
+            opts.archive_dir.is_none(),
+            opts.archive_mount.clone(),
+        ),
+    ];
+    locs.into_iter()
+        .map(|(kind, path, default_location, mount)| {
+            let mounted = mount.as_ref().map(|m| {
+                let c = m.canonicalize().unwrap_or(m.clone());
+                mounts.is_some_and(|t| parse::mount_for(t, &c).is_some_and(|x| x.mount_point == c))
+            });
+            let exists = path.is_dir();
+            let mut f = StorageFacts {
+                kind,
+                path: path.clone(),
+                default_location,
+                mount,
+                mounted,
+                exists,
+                labd_user: ids.as_ref().map(|_| user.clone()),
+                writable: None,
+                free_bytes: None,
+                total_bytes: None,
+                device: None,
+                rotational: None,
+                usb: None,
+            };
+            if mounted == Some(false) {
+                return f; // never look inside an empty mountpoint
+            }
+            let probe = path
+                .ancestors()
+                .find(|p| p.exists())
+                .unwrap_or(Path::new("/"))
+                .to_path_buf();
+            f.writable = match &ids {
+                Some((uid, gids)) => writable_by(&probe, *uid, gids),
+                None => Some(
+                    rustix::fs::access(
+                        &probe,
+                        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+                    )
+                    .is_ok(),
+                ),
+            };
+            if let Ok(st) = rustix::fs::statvfs(&probe) {
+                f.free_bytes = Some(st.f_bavail * st.f_frsize);
+                f.total_bytes = Some(st.f_blocks * st.f_frsize);
+            }
+            let canon = probe.canonicalize().unwrap_or(probe);
+            if let Some(m) = mounts.and_then(|t| parse::mount_for(t, &canon)) {
+                (f.device, f.rotational, f.usb) = device_facts(&m.device);
+            }
+            f
+        })
+        .collect()
+}
+
 /// Collect every fact doctor needs. Commands run concurrently, each bounded by [`CMD_TIMEOUT`].
 pub async fn gather(opts: &Options) -> Facts {
     let virsh = which("virsh");
@@ -321,6 +516,7 @@ pub async fn gather(opts: &Options) -> Facts {
         tailscale_socket: opts.tailscale_socket.clone(),
         tailscale_socket_present: opts.tailscale_socket.exists(),
         disk: disk(&opts.data_dir),
+        storage: storage(opts, read("/proc/mounts").as_deref()),
         mounts: read("/proc/mounts"),
         meminfo: read("/proc/meminfo"),
         ksm_run: read("/sys/kernel/mm/ksm/run"),

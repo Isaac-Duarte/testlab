@@ -515,6 +515,7 @@ pub(crate) mod tests {
             expires_at: None,
             state_changed_at: time::OffsetDateTime::UNIX_EPOCH,
             disk_used_gib: None,
+            archive: None,
         }
     }
 

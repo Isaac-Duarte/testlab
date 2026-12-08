@@ -96,6 +96,8 @@ pub mod firmware;
 pub mod guard;
 pub mod inspect;
 pub mod plan;
+pub mod storage;
+pub mod testing;
 pub mod xml;
 
 use std::path::{Path, PathBuf};
@@ -657,7 +659,7 @@ fn create_blocking(inner: &Inner, conn: &Connect, spec: &CreateSpec) -> LabResul
     Ok(name.clone())
 }
 
-fn delete_blocking(inner: &Inner, conn: &Connect, name: &str) -> LabResult<()> {
+fn delete_blocking(inner: &Inner, conn: &Connect, name: &str, keep_tpm: bool) -> LabResult<()> {
     let dom = lookup_for(inner, conn, name, Access::Destroy)?;
     let mdir = inner.machine_dir(name);
 
@@ -693,7 +695,13 @@ fn delete_blocking(inner: &Inner, conn: &Connect, name: &str) -> LabResult<()> {
         | sys::VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA
         | sys::VIR_DOMAIN_UNDEFINE_CHECKPOINTS_METADATA
         | sys::VIR_DOMAIN_UNDEFINE_NVRAM
-        | sys::VIR_DOMAIN_UNDEFINE_TPM;
+        // An archived machine keeps its TPM state on this host (BitLocker, Windows Hello
+        // keys), so it comes back exactly as it was; see `storage::discard_blocking`.
+        | if keep_tpm {
+            sys::VIR_DOMAIN_UNDEFINE_KEEP_TPM
+        } else {
+            sys::VIR_DOMAIN_UNDEFINE_TPM
+        };
     dom.undefine_flags(flags)
         .map_err(|e| from_virt(e, &format!("remove '{name}'")))?;
 
@@ -937,7 +945,7 @@ impl Provider for LibvirtProvider {
 
     async fn delete(&self, backend_ref: &str) -> LabResult<()> {
         let name = backend_ref.to_owned();
-        self.blocking(move |inner, conn| delete_blocking(inner, conn, &name))
+        self.blocking(move |inner, conn| delete_blocking(inner, conn, &name, false))
             .await
     }
 
@@ -1142,6 +1150,82 @@ impl Provider for LibvirtProvider {
             }
         })
         .await
+    }
+
+    async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| storage::export_size_blocking(inner, conn, &name))
+            .await
+    }
+
+    async fn export(
+        &self,
+        backend_ref: &str,
+        dest: &Path,
+        progress: lab_core::ProgressFn<'_>,
+    ) -> LabResult<lab_core::MachineExport> {
+        // The callback borrows from the caller, so report through a channel from the
+        // blocking thread instead of moving it there.
+        let (tx, mut rx) = tokio::sync::watch::channel(0f32);
+        let (name, dest) = (backend_ref.to_owned(), dest.to_owned());
+        let work = self.blocking(move |inner, conn| {
+            storage::export_blocking(inner, conn, &name, &dest, &move |p| {
+                let _ = tx.send(p);
+            })
+        });
+        with_progress(work, &mut rx, progress).await
+    }
+
+    async fn remove_exported(&self, backend_ref: &str) -> LabResult<()> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| delete_blocking(inner, conn, &name, true))
+            .await
+    }
+
+    async fn import_export(
+        &self,
+        src: &Path,
+        export: &lab_core::MachineExport,
+        base_image: Option<&str>,
+        progress: lab_core::ProgressFn<'_>,
+    ) -> LabResult<String> {
+        let (tx, mut rx) = tokio::sync::watch::channel(0f32);
+        let (src, export, base) = (
+            src.to_owned(),
+            export.clone(),
+            base_image.map(str::to_owned),
+        );
+        let work = self.blocking(move |inner, conn| {
+            storage::import_blocking(inner, conn, &src, &export, base.as_deref(), &move |p| {
+                let _ = tx.send(p);
+            })
+        });
+        with_progress(work, &mut rx, progress).await
+    }
+
+    async fn discard_export(&self, export: &lab_core::MachineExport) -> LabResult<()> {
+        let export = export.clone();
+        self.blocking(move |inner, conn| storage::discard_blocking(inner, conn, &export))
+            .await
+    }
+}
+
+/// Await `work`, forwarding progress values from `rx` to `progress` as they arrive.
+async fn with_progress<T>(
+    work: impl std::future::Future<Output = LabResult<T>>,
+    rx: &mut tokio::sync::watch::Receiver<f32>,
+    progress: lab_core::ProgressFn<'_>,
+) -> LabResult<T> {
+    tokio::pin!(work);
+    let mut open = true;
+    loop {
+        tokio::select! {
+            r = &mut work => return r,
+            changed = rx.changed(), if open => match changed {
+                Ok(()) => progress(*rx.borrow_and_update()),
+                Err(_) => open = false,
+            },
+        }
     }
 }
 

@@ -19,6 +19,7 @@ pub mod reconciler;
 pub mod secrets;
 pub mod spa;
 pub mod state;
+pub mod storage;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

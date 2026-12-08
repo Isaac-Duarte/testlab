@@ -342,6 +342,37 @@ if [[ -n "$DB_PATH" && "$DB_PATH" != "$DATA_DIR"/* ]]; then
   RW_PATHS+=("$(dirname "$DB_PATH")")
   warn "db_path is outside data_dir; $(dirname "$DB_PATH") is made writable for labd too"
 fi
+# Storage locations outside data_dir (WP-18, docs/storage.md): library_dir (ISOs) and
+# archive_dir (archives, golden backups). One on a removable drive (library_mount /
+# archive_mount) is made writable through its mountpoint, with systemd's "-" prefix: labd
+# starts even while the drive is unplugged (it then reports the location as unavailable),
+# and a drive mounted later shows up writable inside labd's sandbox. Its folder is only
+# created while the drive is mounted: never inside an empty mountpoint.
+for loc in library archive; do
+  loc_dir="$(toml_get "$CFG_SRC" "${loc}_dir")"
+  loc_mnt="$(toml_get "$CFG_SRC" "${loc}_mount")"
+  [[ -n "$loc_dir" ]] || continue
+  [[ "$loc_dir" == "$DATA_DIR" || "$loc_dir" == "$DATA_DIR"/* ]] && continue
+  if [[ -n "$loc_mnt" ]]; then
+    if [[ -z "$DESTDIR" ]] && ! mountpoint -q "$loc_mnt"; then
+      warn "${loc}_dir $loc_dir: $loc_mnt isn't mounted, so it's unavailable until it is (labd starts anyway)"
+    elif [[ ! -d "${DESTDIR}$loc_dir" ]]; then
+      run install -d -m 755 "${DESTDIR}$loc_dir"
+      sys chown "$SVC_USER:$SVC_GROUP" "$loc_dir"
+    else
+      ok "${loc}_dir $loc_dir exists (on $loc_mnt)"
+    fi
+    RW_PATHS+=("-$loc_mnt")
+  else
+    if [[ ! -d "${DESTDIR}$loc_dir" ]]; then
+      run install -d -m 755 "${DESTDIR}$loc_dir"
+      sys chown "$SVC_USER:$SVC_GROUP" "$loc_dir"
+    else
+      ok "${loc}_dir $loc_dir exists"
+    fi
+    RW_PATHS+=("$loc_dir")
+  fi
+done
 
 # ------------------------------------------------------------ 7 firewall ---
 step

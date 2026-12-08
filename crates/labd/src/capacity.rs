@@ -40,6 +40,7 @@ impl HostProbe for SystemProbe {
             disk_free_gib,
             cpu_threads,
             gpu: nvidia_gpu().await,
+            storage: vec![],
         })
     }
 }
@@ -208,6 +209,7 @@ mod tests {
             disk_free_gib: 1,
             cpu_threads: 1,
             gpu: None,
+            storage: vec![],
         };
         assert!(admit_memory(&cap, 4096, 0).is_ok());
         let e = admit_memory(&cap, 8192, 0).unwrap_err();

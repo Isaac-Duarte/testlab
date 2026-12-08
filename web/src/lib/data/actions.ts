@@ -23,7 +23,7 @@ export async function attempt<T>(fn: () => Promise<T>, failed: string, retry?: (
 	}
 }
 
-type M = Pick<Machine, 'id' | 'name'> & Partial<Pick<Machine, 'agent_installed'>>;
+type M = Pick<Machine, 'id' | 'name'> & Partial<Pick<Machine, 'agent_installed' | 'archive'>>;
 
 export async function startMachine(m: M): Promise<Job | undefined> {
 	const failed = `Couldn’t start ${m.name}`;
@@ -57,7 +57,37 @@ export async function rebootMachine(m: M): Promise<Job | undefined> {
 export async function deleteMachine(m: M, confirmName: string): Promise<Job | undefined> {
 	const failed = `Couldn’t delete ${m.name}`;
 	const job = await attempt(() => api.deleteMachine(m.id, { confirm_name: confirmName }), failed);
-	if (job) jobs.track(job, { running: `Deleting ${m.name}`, done: `${m.name} was deleted`, doneBody: 'Its disk and snapshots are gone too.', failed });
+	if (job) jobs.track(job, { running: `Deleting ${m.name}`, done: `${m.name} was deleted`, doneBody: m.archive ? 'Its archived copy is gone too.' : 'Its disk and snapshots are gone too.', failed });
+	return job;
+}
+
+/** Archive: stop it, copy it (compressed) to the archive drive, then remove it from the host. */
+export async function archiveMachine(m: M): Promise<Job | undefined> {
+	const failed = `Couldn’t archive ${m.name}`;
+	const job = await attempt(() => api.archiveMachine(m.id), failed, () => void archiveMachine(m));
+	if (job)
+		jobs.track(job, {
+			running: `Archiving ${m.name}`,
+			done: `${m.name} is archived`,
+			doneBody: 'It no longer takes room on the host or in your disk quota. Find it under Archived on the Machines page.',
+			failed,
+			retry: () => void archiveMachine(m)
+		});
+	return job;
+}
+
+/** Restore an archived machine onto the host; `start` starts it once it's back. */
+export async function restoreMachine(m: M, start = false): Promise<Job | undefined> {
+	const failed = `Couldn’t restore ${m.name}`;
+	const job = await attempt(() => api.restoreMachine(m.id, { start }), failed, () => void restoreMachine(m, start));
+	if (job)
+		jobs.track(job, {
+			running: `Restoring ${m.name}`,
+			done: start ? `${m.name} is back and running` : `${m.name} is back`,
+			doneBody: start ? undefined : 'It’s stopped. Start it when you need it.',
+			failed,
+			retry: () => void restoreMachine(m, start)
+		});
 	return job;
 }
 

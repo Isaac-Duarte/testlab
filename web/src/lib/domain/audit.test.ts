@@ -38,4 +38,11 @@ describe('describeAudit', () => {
 		const s = describeAudit(entry('setting.update', { key: 'team_contact', before: '', after: 'x' }, 'team_contact'));
 		expect(s).toMatchObject({ what: 'Changed help text', on: 'Team contact on Help', group: 'admin' });
 	});
+
+	it('describes archiving, restoring and image backups', () => {
+		expect(describeAudit(entry('machine.archive', { name: 'w10', path: '/mnt/a/machines/w10' }))).toMatchObject({ what: 'Archived machine', on: 'w10', details: 'To /mnt/a/machines/w10', group: 'machines' });
+		expect(describeAudit(entry('machine.restore', { name: 'w10', start: true }))).toMatchObject({ what: 'Restored machine from the archive', details: 'And started it' });
+		expect(describeAudit(entry('machine.restore', { name: 'w10', start: false })).details).toBe('');
+		expect(describeAudit(entry('image.backup', { name: 'Win 11 base', path: '/a/images/x' }, 'img'))).toMatchObject({ what: 'Backed up a base image', on: 'Win 11 base', group: 'admin' });
+	});
 });

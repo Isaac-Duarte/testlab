@@ -34,6 +34,9 @@ pub const CHECK_IDS: &[&str] = &[
     "docker",
     "disk-space",
     "filesystem",
+    "storage-data",
+    "storage-library",
+    "storage-archive",
     "memory",
     "labd",
 ];
@@ -125,7 +128,7 @@ pub fn evaluate(f: &Facts) -> Vec<CheckResult> {
     let libvirt = libvirt(f);
     let libvirt_ok = libvirt.status == Status::Pass;
     let gpu_present = !matches!(f.nvidia_smi, Cmd::NotFound);
-    vec![
+    let mut out = vec![
         cpu_virtualization(f),
         kvm(f),
         libvirt,
@@ -155,9 +158,11 @@ pub fn evaluate(f: &Facts) -> Vec<CheckResult> {
         docker(f),
         disk_space(f),
         filesystem(f),
-        memory(f),
-        labd(f),
-    ]
+    ];
+    out.extend(storage(f));
+    out.push(memory(f));
+    out.push(labd(f));
+    out
 }
 
 pub fn cpu_virtualization(f: &Facts) -> CheckResult {
@@ -1004,6 +1009,143 @@ pub fn filesystem(f: &Facts) -> CheckResult {
     pass(ID, T, detail)
 }
 
+/// Under this much free, a library/archive location warns.
+pub const STORAGE_WARN_BYTES: u64 = 20 * GIB;
+
+/// One check per storage location (data, library, archive): exists, writable by the labd
+/// user, its drive mounted (if it's on one), free space, and for the data folder whether
+/// it's on a spinning or USB disk (VM disks there are painfully slow).
+pub fn storage(f: &Facts) -> Vec<CheckResult> {
+    ["data", "library", "archive"]
+        .iter()
+        .map(|k| match f.storage.iter().find(|s| s.kind == *k) {
+            Some(s) => storage_location(s),
+            None => pass(&format!("storage-{k}"), &storage_title(k), "Not checked."),
+        })
+        .collect()
+}
+
+fn storage_title(kind: &str) -> String {
+    match kind {
+        "data" => "Storage: data folder (VM disks)".into(),
+        "library" => "Storage: library (ISOs)".into(),
+        _ => "Storage: archive".into(),
+    }
+}
+
+fn storage_location(s: &crate::doctor::StorageFacts) -> CheckResult {
+    let id = format!("storage-{}", s.kind);
+    let t = storage_title(s.kind);
+    let dir = s.path.display();
+    let key = format!("{}_dir", s.kind);
+    let who = s.labd_user.clone().unwrap_or_else(|| "you".into());
+    let owner = s.labd_user.as_deref().unwrap_or("labd");
+    if let (Some(m), Some(false)) = (&s.mount, s.mounted) {
+        let detail = format!(
+            "{dir} is on the drive at {}, which isn't mounted: {} can't be used until it is (labd keeps running and says so).",
+            m.display(),
+            if s.kind == "library" {
+                "ISOs there"
+            } else {
+                "archives and backups there"
+            }
+        );
+        let fix = format!(
+            "Plug the drive in and run `sudo mount {0}` (it should be in /etc/fstab with `nofail`). Keep the empty mountpoint immutable so nothing is written there by mistake: `sudo chattr +i {0}` while unmounted (docs/storage.md).",
+            m.display()
+        );
+        return warn(&id, &t, detail, fix);
+    }
+    let mut parts = vec![];
+    if let (Some(free), Some(total)) = (s.free_bytes, s.total_bytes) {
+        parts.push(format!("{} free of {}", fmt_bytes(free), fmt_bytes(total)));
+    }
+    if let Some(d) = &s.device {
+        let mut kind = vec![];
+        if s.usb == Some(true) {
+            kind.push("USB");
+        }
+        match s.rotational {
+            Some(true) => kind.push("spinning disk"),
+            Some(false) => kind.push("SSD/NVMe"),
+            None => {}
+        }
+        parts.push(if kind.is_empty() {
+            format!("on {d}")
+        } else {
+            format!("on {d} ({})", kind.join(", "))
+        });
+    }
+    let facts = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}.", parts.join(", "))
+    };
+    if !s.exists {
+        if s.writable == Some(false) {
+            return fail(
+                &id,
+                &t,
+                format!("{dir} doesn't exist and {who} can't create it.{facts}"),
+                format!("sudo install -d -o {owner} -g {owner} {dir}"),
+            );
+        }
+        if !s.default_location {
+            return warn(
+                &id,
+                &t,
+                format!("{dir} ({key} in labd.toml) doesn't exist yet.{facts}"),
+                format!(
+                    "sudo install -d -o {owner} -g {owner} {dir}, then re-run `sudo deploy/install.sh --skip-build` so labd may write there"
+                ),
+            );
+        }
+        return pass(
+            &id,
+            &t,
+            format!("{dir} will be created when first needed.{facts}"),
+        );
+    }
+    if s.writable == Some(false) {
+        return fail(
+            &id,
+            &t,
+            format!("{dir} isn't writable by {who}.{facts}"),
+            format!("sudo chown {owner}:{owner} {dir}"),
+        );
+    }
+    if s.kind == "data" && (s.rotational == Some(true) || s.usb == Some(true)) {
+        return warn(
+            &id,
+            &t,
+            format!(
+                "{dir} holds VM disks and golden images, but it's on a {} disk.{facts} Machines will be slow.",
+                if s.usb == Some(true) {
+                    "USB"
+                } else {
+                    "spinning"
+                }
+            ),
+            "Move the data folder to an SSD/NVMe: `sudo systemctl stop labd`, then `sudo labctl migrate-storage --data-dir /new/path` (docs/storage.md). ISOs and archives can stay on the slower disk (library_dir, archive_dir).",
+        );
+    }
+    if s.kind != "data"
+        && let Some(free) = s.free_bytes
+        && free < STORAGE_WARN_BYTES
+    {
+        return warn(
+            &id,
+            &t,
+            format!("{dir}: only {} free.{facts}", fmt_bytes(free)),
+            format!(
+                "Free up space there, or move it to a bigger disk: `sudo labctl migrate-storage --{} /new/path` (docs/storage.md)",
+                key.replace('_', "-")
+            ),
+        );
+    }
+    pass(&id, &t, format!("{dir}: writable by {who}.{facts}"))
+}
+
 pub fn memory(f: &Facts) -> CheckResult {
     const ID: &str = "memory";
     const T: &str = "Memory";
@@ -1127,6 +1269,7 @@ mod tests {
                 free_bytes: 500 * GIB,
                 total_bytes: 1000 * GIB,
             }),
+            storage: vec![],
             mounts: Some("/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /srv xfs rw 0 0\n".into()),
             meminfo: Some("MemTotal: 67108864 kB\nMemAvailable: 50331648 kB\n".into()),
             ksm_run: Some("1\n".into()),
@@ -1224,6 +1367,104 @@ mod tests {
 
     fn exit_code_of(rs: &[CheckResult]) -> i32 {
         crate::doctor::exit_code(rs)
+    }
+
+    fn loc(kind: &'static str, path: &str) -> crate::doctor::StorageFacts {
+        crate::doctor::StorageFacts {
+            kind,
+            path: path.into(),
+            default_location: false,
+            mount: None,
+            mounted: None,
+            exists: true,
+            labd_user: Some("labd".into()),
+            writable: Some(true),
+            free_bytes: Some(500 * GIB),
+            total_bytes: Some(1000 * GIB),
+            device: Some("nvme0n1".into()),
+            rotational: Some(false),
+            usb: Some(false),
+        }
+    }
+
+    #[test]
+    fn storage_locations() {
+        let mut f = healthy();
+        f.storage = vec![
+            loc("data", "/srv/data"),
+            loc("library", "/srv/data/images/iso"),
+            loc("archive", "/srv/data/archive"),
+        ];
+        for k in ["storage-data", "storage-library", "storage-archive"] {
+            assert_eq!(one(&f, k).status, Status::Pass, "{:?}", one(&f, k));
+        }
+        assert!(one(&f, "storage-data").detail.contains("SSD/NVMe"));
+
+        // data_dir on a USB spinning disk: warn, with the migrate command.
+        f.storage[0].rotational = Some(true);
+        f.storage[0].usb = Some(true);
+        f.storage[0].device = Some("sda".into());
+        let r = one(&f, "storage-data");
+        assert_eq!(r.status, Status::Warn);
+        assert!(r.detail.contains("USB"), "{r:?}");
+        assert!(r.fix.unwrap().contains("migrate-storage --data-dir"));
+
+        // The archive drive unplugged: warn, mount + chattr hint.
+        f.storage[2] = crate::doctor::StorageFacts {
+            path: "/srv/labstore/archive".into(),
+            mount: Some("/srv/labstore".into()),
+            mounted: Some(false),
+            free_bytes: None,
+            ..loc("archive", "")
+        };
+        let r = one(&f, "storage-archive");
+        assert_eq!(r.status, Status::Warn);
+        assert!(r.detail.contains("isn't mounted"), "{r:?}");
+        let fix = r.fix.unwrap();
+        assert!(
+            fix.contains("sudo mount /srv/labstore") && fix.contains("chattr +i"),
+            "{fix}"
+        );
+
+        // Not writable by labd: fail with a chown.
+        f.storage[1].writable = Some(false);
+        let r = one(&f, "storage-library");
+        assert_eq!(r.status, Status::Fail);
+        assert!(
+            r.fix
+                .unwrap()
+                .contains("chown labd:labd /srv/data/images/iso")
+        );
+
+        // Default library folder not created yet: fine. Configured one missing: warn.
+        f.storage[1] = crate::doctor::StorageFacts {
+            exists: false,
+            default_location: true,
+            ..loc("library", "/srv/data/images/iso")
+        };
+        assert_eq!(one(&f, "storage-library").status, Status::Pass);
+        f.storage[1].default_location = false;
+        assert_eq!(one(&f, "storage-library").status, Status::Warn);
+        // Nearly full archive: warn.
+        f.storage[2] = crate::doctor::StorageFacts {
+            free_bytes: Some(5 * GIB),
+            ..loc("archive", "/x")
+        };
+        assert_eq!(one(&f, "storage-archive").status, Status::Warn);
+    }
+
+    #[test]
+    fn toml_get_reads_top_level_strings() {
+        let t = "data_dir = \"/a\"\n# library_dir = \"/no\"\nlibrary_dir=\"/lib\" # c\n[x]\narchive_dir = \"/no\"\n";
+        assert_eq!(
+            crate::doctor::probe::toml_get(t, "data_dir").as_deref(),
+            Some("/a")
+        );
+        assert_eq!(
+            crate::doctor::probe::toml_get(t, "library_dir").as_deref(),
+            Some("/lib")
+        );
+        assert_eq!(crate::doctor::probe::toml_get(t, "archive_dir"), None);
     }
 
     #[test]

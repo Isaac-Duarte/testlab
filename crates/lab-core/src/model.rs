@@ -12,10 +12,12 @@ api_type! {
     #[serde(rename_all = "snake_case")]
     pub enum ProviderKind { Libvirt, Container, Tart }
 
-    /// Lifecycle state shown on every machine card.
+    /// Lifecycle state shown on every machine card. `Archived`: it only exists as a
+    /// self-contained copy in the archive (no VM, no RAM, not counted in the disk quota);
+    /// restore it to use it again.
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
-    pub enum MachineState { Creating, Stopped, Starting, Running, Paused, Stopping, Deleting, Error, Unknown }
+    pub enum MachineState { Creating, Stopped, Starting, Running, Paused, Stopping, Deleting, Error, Unknown, Archived }
 
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
@@ -105,6 +107,9 @@ api_type! {
         /// what it changed). Best effort: None when the backend can't tell.
         #[serde(default)]
         pub disk_used_gib: Option<f64>,
+        /// Set while it's archived (`state == archived`): where the copy is and how big.
+        #[serde(default)]
+        pub archive: Option<crate::MachineArchive>,
     }
 
     pub struct Snapshot {
@@ -128,6 +133,7 @@ api_type! {
         CreateMachine, DeleteMachine, StartMachine, StopMachine, RebootMachine,
         DownloadImage, BuildGolden, InstallAgent, UninstallAgent, CollectLogs, CheckAgent,
         Snapshot, Revert, DeleteSnapshot,
+        ArchiveMachine, RestoreMachine, BackupImage, RestoreImage,
     }
 
     #[derive(Copy, Eq, Hash)]
@@ -188,6 +194,10 @@ api_type! {
         pub disk_free_gib: u64,
         pub cpu_threads: u32,
         pub gpu: Option<GpuInfo>,
+        /// Where Testlab keeps things (data, library, archive): space, and whether each
+        /// location is usable right now (e.g. its USB drive is plugged in and mounted).
+        #[serde(default)]
+        pub storage: Vec<crate::StorageLocation>,
     }
 
     /// One line of a job's log (`GET /api/jobs/{id}/log`).

@@ -154,6 +154,21 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
     if !m.notes.is_empty() {
         out.push_str(&format!("Notes:\n  {}\n", m.notes.replace('\n', "\n  ")));
     }
+    if let Some(a) = &m.archive {
+        out.push_str(&format!(
+            "Archived {} in {} ({}). Bring it back with `labctl restore {}`.\n",
+            when(&a.archived_at),
+            a.path,
+            bytes(Some(a.size_bytes)),
+            m.name
+        ));
+        if !a.snapshots.is_empty() {
+            out.push_str(&format!(
+                "Snapshots it had (folded into the archived disk): {}\n",
+                a.snapshots.join(", ")
+            ));
+        }
+    }
     out.push('\n');
     if snaps.is_empty() {
         out.push_str("No snapshots.\n");
@@ -267,7 +282,47 @@ pub fn capacity(c: &HostCapacity) -> String {
             None => "none".into(),
         },
     ));
-    kv(&pairs)
+    let mut out = kv(&pairs);
+    if !c.storage.is_empty() {
+        out.push_str("\nStorage:\n");
+        out.push_str(&storage(&c.storage));
+    }
+    out
+}
+
+fn gb(b: u64) -> String {
+    format!("{:.1} GB", b as f64 / 1e9)
+}
+
+/// The storage locations (`Storage:` part of `labctl capacity`).
+pub fn storage(locs: &[lab_core::StorageLocation]) -> String {
+    let rows: Vec<Vec<String>> = locs
+        .iter()
+        .map(|l| {
+            let space = match (l.available, l.free_bytes, l.total_bytes) {
+                (true, Some(f), Some(t)) => format!("{} free of {}", gb(f), gb(t)),
+                (true, _, _) => "?".into(),
+                (false, _, _) => "UNAVAILABLE".into(),
+            };
+            let mut disk = l.device.clone().unwrap_or_else(|| "-".into());
+            match (l.rotational, l.usb) {
+                (_, Some(true)) => disk.push_str(" (USB)"),
+                (Some(true), _) => disk.push_str(" (spinning disk)"),
+                _ => {}
+            }
+            vec![label(&l.kind), l.path.clone(), space, disk]
+        })
+        .collect();
+    let mut out = table(&["LOCATION", "PATH", "SPACE", "DISK"], &rows);
+    for l in locs.iter().filter(|l| !l.available) {
+        out.push_str(&format!(
+            "  {}: {}\n    Fix: {}\n",
+            label(&l.kind),
+            l.reason.as_deref().unwrap_or("unavailable"),
+            l.hint.as_deref().unwrap_or("run `labctl doctor`")
+        ));
+    }
+    out
 }
 
 pub fn catalog(c: &CatalogResponse) -> String {
@@ -308,6 +363,26 @@ pub fn bytes(n: Option<u64>) -> String {
         Some(b) => format!("{:.0} MB", b as f64 / 1e6),
         None => "-".into(),
     }
+}
+
+pub fn image_backups(bs: &[lab_core::ImageBackup]) -> String {
+    if bs.is_empty() {
+        return "No golden-image backups yet. Make one with `labctl image backup <image>`.\n"
+            .into();
+    }
+    let rows: Vec<Vec<String>> = bs
+        .iter()
+        .map(|b| {
+            vec![
+                b.name.clone(),
+                b.catalog_id.clone(),
+                bytes(Some(b.size_bytes)),
+                when(&b.created_at),
+                b.path.clone(),
+            ]
+        })
+        .collect();
+    table(&["IMAGE", "CATALOG", "SIZE", "BACKED UP", "PATH"], &rows)
 }
 
 pub fn images(is: &[Image]) -> String {
@@ -597,6 +672,7 @@ Member since: 1970-01-01 00:00Z
                 utilization_pct: 3,
                 encoder_sessions: 0,
             }),
+            storage: vec![],
         };
         let text = capacity(&c);
         assert!(text.starts_with("Memory:      40 GiB available of 64 GiB (16 GiB kept back for other services, so 24 GiB for new machines)\n"), "{text}");

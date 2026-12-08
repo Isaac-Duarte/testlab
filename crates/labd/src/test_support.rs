@@ -46,6 +46,7 @@ pub fn roomy_host() -> HostCapacity {
         disk_free_gib: 1500,
         cpu_threads: 32,
         gpu: None,
+        storage: vec![],
     }
 }
 

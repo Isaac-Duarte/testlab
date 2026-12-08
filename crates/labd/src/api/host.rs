@@ -23,10 +23,16 @@ pub async fn memory_reserve_mib(st: &AppState) -> LabResult<u64> {
 pub async fn capacity_now(st: &AppState) -> LabResult<HostCapacity> {
     let mut cap = st.probe.capacity().await?;
     cap.memory_reserved_mib = memory_reserve_mib(st).await?;
+    let storage = st.storage.clone();
+    cap.storage = tokio::task::spawn_blocking(move || storage.report())
+        .await
+        .map_err(crate::error::internal)?;
     Ok(cap)
 }
 
-/// RAM, disk (of the data dir), CPU threads, GPU (if `nvidia-smi` is present), host name.
+/// RAM, disk (of the data dir), CPU threads, GPU (if `nvidia-smi` is present), host name,
+/// and each storage location (data, library, archive): free space, whether it's usable
+/// now (e.g. its USB drive is mounted), and what kind of disk it's on.
 #[utoipa::path(get, path = "/api/host/capacity", tag = "host", responses((status = 200, body = HostCapacity)))]
 pub async fn capacity(
     State(st): State<AppState>,

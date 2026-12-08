@@ -23,6 +23,7 @@ import type { ListMachinesQuery } from './types/ListMachinesQuery.js';
 import type { Machine } from './types/Machine.js';
 import type { MachineLogin } from './types/MachineLogin.js';
 import type { RegisterImageRequest } from './types/RegisterImageRequest.js';
+import type { RestoreMachineRequest } from './types/RestoreMachineRequest.js';
 import type { Setting } from './types/Setting.js';
 import type { Snapshot } from './types/Snapshot.js';
 import type { StopRequest } from './types/StopRequest.js';
@@ -172,6 +173,10 @@ export const api = Object.assign(call, {
 	rebootMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/reboot`),
 	deleteMachine: (id: string, req: DeleteMachineRequest) =>
 		request<Job>('DELETE', `/machines/${enc(id)}`, req),
+	/** Stop it, copy it (compressed) to the archive drive, remove it from the host (owner or admin). */
+	archiveMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/archive`),
+	/** Copy an archived machine back onto the host, optionally starting it (owner or admin). */
+	restoreMachine: (id: string, req: RestoreMachineRequest = {}) => request<Job>('POST', `/machines/${enc(id)}/restore`, req),
 
 	snapshots: (id: string) => get<Snapshot[]>(`/machines/${enc(id)}/snapshots`),
 	createSnapshot: (id: string, req: CreateSnapshotRequest) =>

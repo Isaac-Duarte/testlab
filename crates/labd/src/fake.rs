@@ -93,6 +93,10 @@ pub const MUTATING_METHODS: &[&str] = &[
     "exec",
     "push_file",
     "pull_file",
+    "export",
+    "remove_exported",
+    "import_export",
+    "discard_export",
 ];
 
 /// The error the fake (like the libvirt provider) gives for another instance's VM.
@@ -537,5 +541,103 @@ impl Provider for FakeProvider {
                 None,
             )),
         })
+    }
+
+    async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
+        self.record("export_size", backend_ref);
+        self.with_vm(backend_ref, |vm| Ok(vm.resources.disk_gib * (1 << 30) / 5))
+    }
+
+    /// Writes a small `disk0.qcow2` (fake content) and remembers the VM in the definition.
+    async fn export(
+        &self,
+        backend_ref: &str,
+        dest: &std::path::Path,
+        progress: lab_core::ProgressFn<'_>,
+    ) -> LabResult<lab_core::MachineExport> {
+        self.mutate("export", backend_ref)?;
+        let vm = self.with_vm(backend_ref, |vm| {
+            if vm.state != MachineState::Stopped {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is running"),
+                    Some("Stop it first."),
+                ));
+            }
+            Ok(vm.clone())
+        })?;
+        std::fs::create_dir_all(dest).map_err(crate::error::internal)?;
+        let data = format!("fake disk of {backend_ref}");
+        std::fs::write(dest.join("disk0.qcow2"), &data).map_err(crate::error::internal)?;
+        progress(0.5);
+        progress(1.0);
+        Ok(lab_core::MachineExport {
+            backend_ref: backend_ref.to_owned(),
+            definition: serde_json::json!({
+                "resources": vm.resources,
+                "os": vm.os,
+            })
+            .to_string(),
+            files: vec!["disk0.qcow2".into()],
+            size_bytes: data.len() as u64,
+            base_image: None,
+        })
+    }
+
+    async fn remove_exported(&self, backend_ref: &str) -> LabResult<()> {
+        self.mutate("remove_exported", backend_ref)?;
+        self.vms
+            .lock()
+            .unwrap()
+            .remove(backend_ref)
+            .map(|_| ())
+            .ok_or_else(|| LabError::not_found(format!("VM {backend_ref}")))
+    }
+
+    async fn import_export(
+        &self,
+        src: &std::path::Path,
+        export: &lab_core::MachineExport,
+        _base_image: Option<&str>,
+        progress: lab_core::ProgressFn<'_>,
+    ) -> LabResult<String> {
+        let name = &export.backend_ref;
+        self.mutate("import_export", name)?;
+        for f in &export.files {
+            if !src.join(f).is_file() {
+                return Err(LabError::backend(
+                    format!("the archive is missing {f}"),
+                    None,
+                ));
+            }
+        }
+        let def: serde_json::Value =
+            serde_json::from_str(&export.definition).map_err(crate::error::internal)?;
+        let resources: Resources =
+            serde_json::from_value(def["resources"].clone()).map_err(crate::error::internal)?;
+        let mut vms = self.vms.lock().unwrap();
+        if vms.contains_key(name) {
+            return Err(LabError::conflict(
+                format!("a machine called '{name}' already exists on the host"),
+                None,
+            ));
+        }
+        vms.insert(
+            name.clone(),
+            FakeVm {
+                state: MachineState::Stopped,
+                resources,
+                os: serde_json::from_value(def["os"].clone()).unwrap_or(None),
+                snapshots: vec![],
+                ownership: Ownership::Ours,
+                foreign: false,
+            },
+        );
+        progress(1.0);
+        Ok(name.clone())
+    }
+
+    async fn discard_export(&self, export: &lab_core::MachineExport) -> LabResult<()> {
+        self.record("discard_export", &export.backend_ref);
+        Ok(())
     }
 }

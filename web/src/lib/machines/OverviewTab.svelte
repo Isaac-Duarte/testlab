@@ -22,8 +22,18 @@
 		canManage,
 		snapshotCount,
 		ondelete,
+		onarchive,
 		onagent
-	}: { m: Machine; canUse: boolean; canManage: boolean; snapshotCount: number | undefined; ondelete: () => void; onagent: () => void } = $props();
+	}: {
+		m: Machine;
+		canUse: boolean;
+		canManage: boolean;
+		snapshotCount: number | undefined;
+		ondelete: () => void;
+		/** Open the Archive dialog; undefined while archiving isn't possible (imported, busy). */
+		onarchive?: () => void;
+		onagent: () => void;
+	} = $props();
 	const session = getSession();
 	const terminal = $derived(opensTerminal(m));
 	const isOwner = $derived(m.owner_id === session.me.id);
@@ -127,6 +137,18 @@
 				<p class="sm {m.notes ? '' : 'muted'}" style="white-space:pre-wrap">{m.notes || 'No notes.'}</p>
 			{/if}
 		</section>
+
+		{#if canManage && !m.imported}
+			<section class="card pad" aria-labelledby="arch-t" style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap">
+				<div style="flex:1 1 320px">
+					<h2 id="arch-t" class="sec-title">Archive this machine</h2>
+					<p class="sm muted" style="margin-top:2px">
+						Not using it for a while? Archiving moves it, compressed, to the archive drive{m.disk_used_gib != null ? ` and frees ${m.disk_used_gib} GB` : ''} on the host and in your disk quota. Restore it any time, as it was.
+					</p>
+				</div>
+				<button type="button" class="btn btn-sec" disabled={!onarchive} onclick={() => onarchive?.()}><Icon name="archive" />Archive…</button>
+			</section>
+		{/if}
 
 		{#if canManage}
 			<section class="card pad" aria-labelledby="del-t" style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;border-color:color-mix(in srgb, var(--status-error) 35%, var(--border))">

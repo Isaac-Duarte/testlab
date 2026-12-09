@@ -50,6 +50,29 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if let Command::MigrateStorage { args } = &cli.command {
         return commands::host::exec_migrate(args, err);
     }
+    if let Command::Mcp { prefix } = cli.command {
+        let config = match crate::mcp::McpConfig::new(prefix) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = err.write_all(e.render().as_bytes());
+                return 1;
+            }
+        };
+        let client = match Client::new(&cli.url) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = err.write_all(e.render().as_bytes());
+                return 1;
+            }
+        };
+        return match crate::mcp::serve_stdio(client, config).await {
+            Ok(()) => 0,
+            Err(e) => {
+                let _ = writeln!(err, "error: MCP server I/O error: {e}");
+                1
+            }
+        };
+    }
     let client = match Client::new(&cli.url) {
         Ok(c) => c,
         Err(e) => {

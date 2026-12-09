@@ -129,7 +129,9 @@ pub(crate) async fn dispatch_api(
     command: Command,
 ) -> Result<(), ClientError> {
     match command {
-        Command::Doctor { .. } | Command::MigrateStorage { .. } => unreachable!("handled in run()"),
+        Command::Doctor { .. } | Command::MigrateStorage { .. } | Command::Mcp { .. } => {
+            unreachable!("handled in run()")
+        }
         Command::Me => host::me(ctx).await,
         Command::Capacity => host::capacity(ctx).await,
         Command::Catalog => host::catalog(ctx).await,

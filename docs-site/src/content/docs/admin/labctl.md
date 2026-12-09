@@ -38,3 +38,24 @@ Machines are named by name, id or id prefix. `--json` prints raw JSON. Commands 
 `labctl delete win11-test` deletes a machine with its snapshots. Like the web UI, it asks you to type the machine's name; in a script, pass `--yes` instead (without a terminal and without `--yes` it refuses).
 
 Admin-only commands (images, backups) need an admin's identity, like the web UI.
+
+## MCP server (`labctl mcp`)
+
+`labctl mcp` runs a stdio Model Context Protocol (MCP) server so AI coding agents can drive Testlab end to end: inspect capacity and catalog entries, create and manage VMs, take and revert snapshots, make base images, shape network conditions, install/check/collect logs/uninstall the ControlUp agent, run commands inside guests, transfer files, and capture PNG screenshots.
+
+Pass `--prefix` (for example `--prefix e2e-`) to isolate the AI agent to its own machines: `create_machine` refuses names without the prefix, every machine-targeting tool refuses non-prefixed or imported machines, and `list_machines` filters to prefixed machines by default.
+
+Example MCP client configuration (Claude Code, Cursor, etc.):
+
+```json
+{
+  "mcpServers": {
+    "controlup-lab": {
+      "command": "labctl",
+      "args": ["mcp", "--url", "https://testlab.example.ts.net:7610", "--prefix", "e2e-"]
+    }
+  }
+}
+```
+
+Or omit `--url` and set `LABCTL_URL` in the server's `env`. Only JSON-RPC frames are written to stdout; diagnostics go to stderr.

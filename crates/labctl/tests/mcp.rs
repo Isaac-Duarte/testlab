@@ -1,0 +1,829 @@
+//! End-to-end integration tests for `labctl mcp` over `tokio::io::duplex` against a real
+//! in-process `labd` router backed by `FakeProvider`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::extract::Request;
+use axum::http::HeaderValue;
+use axum::middleware::{self, Next};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use clap::Parser;
+use lab_core::{Image, ImageKind, ImageState, MachineState, Resources};
+use labctl::cli::{Cli, run};
+use labctl::client::Client;
+use labctl::mcp::{McpConfig, serve};
+use labd::catalog::Catalog;
+use labd::images::store::{self, ImageRecord};
+use labd::images::{FakeImages, ImageLibrary, seed};
+use labd::test_support::{TEST_USER_HEADER, TestApp, test_app, test_app_custom};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
+use uuid::Uuid;
+
+const ALICE: &str = "alice@example.com";
+
+async fn serve_labd(router: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+async fn wrap_as_alice(app: TestApp) -> (TestApp, String) {
+    let router = app.router.clone().layer(middleware::from_fn(
+        |mut req: Request, next: Next| async move {
+            req.headers_mut()
+                .insert(TEST_USER_HEADER, HeaderValue::from_static(ALICE));
+            next.run(req).await
+        },
+    ));
+    let url = serve_labd(router).await;
+    (app, url)
+}
+
+async fn labd_as_alice() -> (TestApp, String) {
+    wrap_as_alice(test_app().await).await
+}
+
+async fn labd_with_library_as_alice() -> (TestApp, String, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().to_owned();
+    let mut lib = ImageLibrary::new(Catalog::embedded().clone(), data.clone(), None);
+    lib.timeouts.poll = std::time::Duration::from_millis(20);
+    lib.timeouts.heartbeat = std::time::Duration::from_millis(60);
+    let app = test_app_custom(Arc::new(lib), move |c| {
+        c.data_dir = data;
+        c.ready_timeout_secs = 1;
+    })
+    .await;
+    let golden_dir = dir.path().join("images/golden");
+    std::fs::create_dir_all(&golden_dir).unwrap();
+    let golden_path = golden_dir.join("win11-24h2.qcow2");
+    std::fs::write(&golden_path, b"golden").unwrap();
+    store::insert_image(
+        &app.state.db,
+        &ImageRecord {
+            image: Image {
+                id: Uuid::new_v4(),
+                catalog_id: "win11-24h2".into(),
+                kind: ImageKind::Golden,
+                name: "win11-24h2".into(),
+                path: golden_path.to_string_lossy().into(),
+                state: ImageState::Ready,
+                size_bytes: Some(6),
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: labd::db::now(),
+                custom: None,
+            },
+            source_url: None,
+            built_from: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (app, url) = wrap_as_alice(app).await;
+    (app, url, dir)
+}
+
+/// In-process MCP test harness driving `labctl::mcp::serve` over `tokio::io::duplex`.
+struct McpHarness {
+    to_server: DuplexStream,
+    from_server: BufReader<DuplexStream>,
+    next_id: i64,
+    server_task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl McpHarness {
+    fn spawn(url: &str, prefix: Option<&str>) -> Self {
+        let client = Client::new(url).unwrap();
+        let config = McpConfig::new(prefix.map(str::to_owned)).unwrap();
+        let (to_server, server_in) = tokio::io::duplex(256 * 1024);
+        let (server_out, from_server) = tokio::io::duplex(256 * 1024);
+        let server_task =
+            tokio::spawn(serve(client, config, BufReader::new(server_in), server_out));
+        Self {
+            to_server,
+            from_server: BufReader::new(from_server),
+            next_id: 1,
+            server_task,
+        }
+    }
+
+    async fn send_raw(&mut self, line: &str) {
+        self.to_server.write_all(line.as_bytes()).await.unwrap();
+        self.to_server.write_all(b"\n").await.unwrap();
+        self.to_server.flush().await.unwrap();
+    }
+
+    async fn recv_json(&mut self) -> Value {
+        let mut line = String::new();
+        let n = self.from_server.read_line(&mut line).await.unwrap();
+        assert!(n > 0, "unexpected EOF from MCP server");
+        serde_json::from_str(&line).expect("server output must be valid JSON-RPC")
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.send_raw(&msg.to_string()).await;
+        let resp = self.recv_json().await;
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], id);
+        resp
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.send_raw(&msg.to_string()).await;
+    }
+
+    async fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
+        let resp = self
+            .request(
+                "tools/call",
+                json!({ "name": name, "arguments": arguments }),
+            )
+            .await;
+        assert!(
+            resp.get("error").is_none(),
+            "unexpected JSON-RPC error for {name}: {resp}"
+        );
+        resp["result"].clone()
+    }
+
+    async fn call_tool_json(&mut self, name: &str, arguments: Value) -> Value {
+        let result = self.call_tool(name, arguments).await;
+        assert!(
+            !result
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            "tool {name} returned error: {result}"
+        );
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("expected text content");
+        serde_json::from_str(text).expect("expected JSON in tool text content")
+    }
+
+    async fn shutdown(self) {
+        drop(self.to_server);
+        drop(self.from_server);
+        self.server_task.await.unwrap().unwrap();
+    }
+}
+
+/// Configure `FakeProvider` to simulate the ControlUp Windows agent while leaving every other
+/// guest command (sysprep, Linux generalize, `guest_exec`) to `FakeProvider`'s defaults.
+fn install_fake_windows_agent(app: &TestApp) {
+    let installed = Arc::new(AtomicBool::new(false));
+    app.provider.guest_files.lock().unwrap().insert(
+        r"C:\Windows\Temp\testlab-logs\agent-sample.log".to_owned(),
+        b"2026-12-09 INFO ControlUp agent connected to tenant\n".to_vec(),
+    );
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |program, args| {
+        let ok = |s: String| {
+            Some(lab_core::ExecOutput {
+                exit_code: 0,
+                stdout: s,
+                stderr: String::new(),
+            })
+        };
+        if program.ends_with("msiexec.exe") {
+            installed.store(
+                args.first().map(String::as_str) == Some("/i"),
+                Ordering::SeqCst,
+            );
+            return ok(String::new());
+        }
+        let script = labd::fake::decode_powershell(args)?;
+        if script.contains("ConvertTo-Json -Compress -Depth 4") {
+            return ok(if installed.load(Ordering::SeqCst) {
+                r#"{"product":"ControlUp Agent Manager","version":"2.18.1.411","product_code":"{2AE0BDC4-26B3-4352-81EA-F4811B5B9B60}","services":[{"name":"cuAgentManager","display":"ControlUp Agent Manager","status":"Running"}]}"#.into()
+            } else {
+                r#"{"product":null,"services":[]}"#.into()
+            });
+        }
+        if script.contains("$stage = ") {
+            return ok(
+                r#"[{"staged":"C:\\Windows\\Temp\\testlab-logs\\agent-sample.log","source":"C:\\ProgramData\\ControlUp\\agent.log","size":52}]"#.into(),
+            );
+        }
+        // Let FakeProvider handle sysprep, uptime, hostname, and arbitrary guest_exec.
+        None
+    }));
+}
+
+#[tokio::test]
+async fn handshake_protocol_negotiation_and_tool_schemas() {
+    let (_app, url) = labd_as_alice().await;
+    let mut mcp = McpHarness::spawn(&url, None);
+
+    // Supported version is echoed verbatim.
+    let init = mcp
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "1.0" }
+            }),
+        )
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["serverInfo"]["name"], "labctl");
+
+    // Notification MUST produce zero output; the very next response must be `ping`.
+    mcp.notify("notifications/initialized", json!({})).await;
+    let pong = mcp.request("ping", json!({})).await;
+    assert_eq!(pong["result"], json!({}));
+
+    // Unsupported version falls back to 2025-03-26.
+    let fallback = mcp
+        .request("initialize", json!({ "protocolVersion": "1999-01-01" }))
+        .await;
+    assert_eq!(fallback["result"]["protocolVersion"], "2025-03-26");
+
+    // Malformed JSON -> -32700 Parse error.
+    mcp.send_raw("{not valid json").await;
+    let parse_err = mcp.recv_json().await;
+    assert_eq!(parse_err["error"]["code"], -32700);
+
+    // Unknown method -> -32601 Method not found.
+    let unknown_method = mcp.request("nonexistent/method", json!({})).await;
+    assert_eq!(unknown_method["error"]["code"], -32601);
+
+    // Unknown tool -> -32602 Invalid params.
+    let unknown_tool = mcp
+        .request(
+            "tools/call",
+            json!({ "name": "no_such_tool", "arguments": {} }),
+        )
+        .await;
+    assert_eq!(unknown_tool["error"]["code"], -32602);
+
+    // Every tool in tools/list has valid JSON Schema type:"object" and declared required fields.
+    let list = mcp.request("tools/list", json!({})).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 29);
+
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        assert!(!tool["description"].as_str().unwrap().is_empty(), "{name}");
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object", "{name}: {schema}");
+        let props = schema["properties"].as_object().unwrap();
+        if let Some(req) = schema.get("required").and_then(Value::as_array) {
+            for field in req {
+                let key = field.as_str().unwrap();
+                assert!(
+                    props.contains_key(key),
+                    "tool {name} requires undeclared property {key}"
+                );
+            }
+        }
+    }
+
+    mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_e2e_vm_guest_agent_snapshot_network_and_base_image_flow() {
+    let has_xorriso = seed::xorriso_available();
+    let (_lib_dir, app, url) = if has_xorriso {
+        let (app, url, dir) = labd_with_library_as_alice().await;
+        (Some(dir), app, url)
+    } else {
+        let (app, url) = labd_as_alice().await;
+        (None, app, url)
+    };
+    install_fake_windows_agent(&app);
+
+    // Seed an agent profile with a Windows MSI installer via labd's API.
+    let client = Client::new(&url).unwrap();
+    let profile = client
+        .request(
+            reqwest::Method::POST,
+            "/api/agent-profiles",
+            Some(json!({ "name": "E2E-Profile", "tenant": "e2e.example", "code": "secret-code-123" })),
+        )
+        .await
+        .unwrap();
+    let profile_id = profile["id"].as_str().unwrap().to_owned();
+    reqwest::Client::new()
+        .put(format!(
+            "{url}/api/agent-profiles/{profile_id}/installers/windows?file_name=agent.msi"
+        ))
+        .body(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1MSI".to_vec())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut mcp = McpHarness::spawn(&url, None);
+
+    // Discovery tools.
+    let cap = mcp.call_tool_json("host_capacity", json!({})).await;
+    assert!(cap["cpu_threads"].as_u64().unwrap() > 0);
+    let cat = mcp.call_tool_json("list_catalog", json!({})).await;
+    assert!(!cat["os"].as_array().unwrap().is_empty());
+    let profiles = mcp.call_tool_json("list_agent_profiles", json!({})).await;
+    assert_eq!(profiles.as_array().unwrap().len(), 1);
+    let net_opts = mcp.call_tool_json("get_network_options", json!({})).await;
+    assert!(!net_opts["presets"].as_array().unwrap().is_empty());
+
+    // create_machine (wait=true) -> Windows VM for full agent + guest + base image E2E.
+    let created = mcp
+        .call_tool_json(
+            "create_machine",
+            json!({
+                "name": "win-e2e",
+                "os_variant": "win11-24h2",
+                "size": "small",
+                "take_clean_snapshot": true,
+                "wait": true
+            }),
+        )
+        .await;
+    assert_eq!(created["machine"]["name"], "win-e2e");
+    assert_eq!(created["machine"]["state"], "running");
+    assert_eq!(created["job"]["state"], "succeeded");
+    let create_job_id = created["job"]["id"].as_str().unwrap().to_owned();
+
+    // get_machine + get_job + get_job_logs + wait_for_job.
+    let detail = mcp
+        .call_tool_json("get_machine", json!({ "machine": "win-e2e" }))
+        .await;
+    assert_eq!(detail["machine"]["name"], "win-e2e");
+    assert!(
+        detail["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "clean")
+    );
+    assert!(!detail["recent_jobs"].as_array().unwrap().is_empty());
+
+    let job_obj = mcp
+        .call_tool_json("get_job", json!({ "job_id": create_job_id }))
+        .await;
+    assert_eq!(job_obj["state"], "succeeded");
+    let _logs = mcp
+        .call_tool_json(
+            "get_job_logs",
+            json!({ "job_id": create_job_id, "tail": 10 }),
+        )
+        .await;
+    let waited = mcp
+        .call_tool_json("wait_for_job", json!({ "job_id": create_job_id }))
+        .await;
+    assert_eq!(waited["job"]["state"], "succeeded");
+
+    // guest_exec (shell defaults to true).
+    let exec = mcp
+        .call_tool_json(
+            "guest_exec",
+            json!({
+                "machine": "win-e2e",
+                "command": "Write-Output hello-from-mcp"
+            }),
+        )
+        .await;
+    assert_eq!(exec["exit_code"], 0);
+    assert!(!exec["truncated"].as_bool().unwrap());
+
+    // guest_push_file validation: reject neither or both.
+    let neither = mcp
+        .call_tool(
+            "guest_push_file",
+            json!({ "machine": "win-e2e", "path": "C:\\Temp\\bad.txt" }),
+        )
+        .await;
+    assert_eq!(neither["isError"], true);
+    let both = mcp
+        .call_tool(
+            "guest_push_file",
+            json!({
+                "machine": "win-e2e",
+                "path": "C:\\Temp\\bad.txt",
+                "content": "hi",
+                "content_base64": "aGk="
+            }),
+        )
+        .await;
+    assert_eq!(both["isError"], true);
+
+    // guest_push_file (UTF-8) -> guest_pull_file (UTF-8 & base64).
+    let pushed = mcp
+        .call_tool_json(
+            "guest_push_file",
+            json!({
+                "machine": "win-e2e",
+                "path": "C:\\Temp\\probe.txt",
+                "content": "controlup-mcp-ok\n"
+            }),
+        )
+        .await;
+    assert_eq!(pushed["bytes_written"], 17);
+
+    let pulled = mcp
+        .call_tool_json(
+            "guest_pull_file",
+            json!({
+                "machine": "win-e2e",
+                "path": "C:\\Temp\\probe.txt"
+            }),
+        )
+        .await;
+    assert_eq!(pulled["encoding"], "utf-8");
+    assert_eq!(pulled["content"], "controlup-mcp-ok\n");
+    assert_eq!(pulled["truncated"], false);
+
+    let pulled_b64 = mcp
+        .call_tool_json(
+            "guest_pull_file",
+            json!({
+                "machine": "win-e2e",
+                "path": "C:\\Temp\\probe.txt",
+                "as_text": false
+            }),
+        )
+        .await;
+    assert_eq!(pulled_b64["encoding"], "base64");
+    assert_eq!(
+        B64.decode(pulled_b64["content_base64"].as_str().unwrap())
+            .unwrap(),
+        b"controlup-mcp-ok\n"
+    );
+
+    // guest_screenshot -> MCP image content block with PNG magic header + text summary.
+    let shot = mcp
+        .call_tool("guest_screenshot", json!({ "machine": "win-e2e" }))
+        .await;
+    assert!(
+        !shot
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    );
+    let blocks = shot["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["type"], "image");
+    assert_eq!(blocks[0]["mimeType"], "image/png");
+    let png_bytes = B64.decode(blocks[0]["data"].as_str().unwrap()).unwrap();
+    assert!(
+        png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "screenshot must decode to a valid PNG"
+    );
+    assert_eq!(blocks[1]["type"], "text");
+    assert!(blocks[1]["text"].as_str().unwrap().contains("bytes"));
+
+    // ControlUp Agent E2E: install -> check_agent_status -> collect_agent_logs -> uninstall.
+    let installed = mcp
+        .call_tool_json(
+            "install_agent",
+            json!({ "machine": "win-e2e", "profile_id": profile_id }),
+        )
+        .await;
+    assert_eq!(installed["job"]["state"], "succeeded");
+    assert_eq!(installed["agent"]["version"], "2.18.1.411");
+
+    let status = mcp
+        .call_tool_json("check_agent_status", json!({ "machine": "win-e2e" }))
+        .await;
+    assert_eq!(status["job"]["state"], "succeeded");
+    assert_eq!(status["agent"]["state"], "installed");
+
+    let collected = mcp
+        .call_tool_json("collect_agent_logs", json!({ "machine": "win-e2e" }))
+        .await;
+    assert_eq!(collected["job"]["state"], "succeeded");
+    let files = collected["files"].as_array().unwrap();
+    assert!(
+        files
+            .iter()
+            .any(|f| f["name"] == "MANIFEST.txt" && f["content"].is_string()),
+        "expected MANIFEST.txt extracted as readable text: {files:?}"
+    );
+    assert!(
+        files.iter().any(|f| {
+            f["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("ControlUp agent connected to tenant"))
+        }),
+        "expected staged agent log file extracted into readable text: {files:?}"
+    );
+
+    let uninstalled = mcp
+        .call_tool_json("uninstall_agent", json!({ "machine": "win-e2e" }))
+        .await;
+    assert_eq!(uninstalled["job"]["state"], "succeeded");
+
+    // make_base_image -> verify reusable image appears in list_images (requires ImageLibrary + xorriso).
+    if has_xorriso {
+        let base_img = mcp
+            .call_tool_json(
+                "make_base_image",
+                json!({
+                    "machine": "win-e2e",
+                    "name": "Win11 E2E Base",
+                    "description": "Created by MCP test"
+                }),
+            )
+            .await;
+        assert_eq!(base_img["job"]["state"], "succeeded");
+        let imgs = mcp.call_tool_json("list_images", json!({})).await;
+        assert!(
+            imgs.as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["id"] == base_img["image"]["id"] && i["state"] == "ready")
+        );
+    }
+
+    // Network condition: offline -> isolated(group) -> normal, plus validation checks.
+    let net_offline = mcp
+        .call_tool_json(
+            "set_network_condition",
+            json!({ "machine": "win-e2e", "mode": "offline" }),
+        )
+        .await;
+    assert_eq!(net_offline["network_condition"]["mode"], "offline");
+
+    let net_iso = mcp
+        .call_tool_json(
+            "set_network_condition",
+            json!({ "machine": "win-e2e", "mode": "isolated", "group": "lab1" }),
+        )
+        .await;
+    assert_eq!(net_iso["network_condition"]["mode"], "isolated");
+    assert_eq!(net_iso["network_condition"]["group"], "lab1");
+
+    let bad_slow = mcp
+        .call_tool(
+            "set_network_condition",
+            json!({ "machine": "win-e2e", "mode": "slow" }),
+        )
+        .await;
+    assert_eq!(bad_slow["isError"], true);
+
+    let net_normal = mcp
+        .call_tool_json(
+            "set_network_condition",
+            json!({ "machine": "win-e2e", "mode": "normal" }),
+        )
+        .await;
+    assert_eq!(net_normal["network_condition"]["mode"], "normal");
+
+    // Snapshots: create -> revert (with keep_current_as) -> list -> delete.
+    let snap = mcp
+        .call_tool_json(
+            "create_snapshot",
+            json!({
+                "machine": "win-e2e",
+                "name": "checkpoint-1",
+                "description": "before test"
+            }),
+        )
+        .await;
+    assert_eq!(snap["job"]["state"], "succeeded");
+
+    let reverted = mcp
+        .call_tool_json(
+            "revert_snapshot",
+            json!({
+                "machine": "win-e2e",
+                "snapshot": "checkpoint-1",
+                "keep_current_as": "saved-before-revert"
+            }),
+        )
+        .await;
+    assert_eq!(reverted["job"]["state"], "succeeded");
+    assert_eq!(reverted["saved_snapshot"]["name"], "saved-before-revert");
+
+    let snaps = mcp
+        .call_tool_json("list_snapshots", json!({ "machine": "win-e2e" }))
+        .await;
+    let snap_names: Vec<&str> = snaps["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert!(snap_names.contains(&"checkpoint-1"), "{snap_names:?}");
+    assert!(
+        snap_names.contains(&"saved-before-revert"),
+        "{snap_names:?}"
+    );
+
+    let del_snap = mcp
+        .call_tool_json(
+            "delete_snapshot",
+            json!({ "machine": "win-e2e", "snapshot": "saved-before-revert" }),
+        )
+        .await;
+    assert_eq!(del_snap["job"]["state"], "succeeded");
+
+    // Lifecycle: stop -> start -> restart -> delete.
+    let stopped = mcp
+        .call_tool_json(
+            "stop_machine",
+            json!({ "machine": "win-e2e", "force": true }),
+        )
+        .await;
+    assert_eq!(stopped["machine"]["state"], "stopped");
+
+    let started = mcp
+        .call_tool_json("start_machine", json!({ "machine": "win-e2e" }))
+        .await;
+    assert_eq!(started["machine"]["state"], "running");
+
+    let restarted = mcp
+        .call_tool_json("restart_machine", json!({ "machine": "win-e2e" }))
+        .await;
+    assert_eq!(restarted["machine"]["state"], "running");
+
+    let deleted = mcp
+        .call_tool_json("delete_machine", json!({ "machine": "win-e2e" }))
+        .await;
+    assert_eq!(deleted["job"]["state"], "succeeded");
+
+    mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn prefix_isolation_and_imported_machine_refusal() {
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.import_existing_vms = true).await;
+    let (app, url) = wrap_as_alice(app).await;
+
+    // Pre-create a personal (non-prefixed) VM directly via labd API.
+    let client = Client::new(&url).unwrap();
+    let (personal, _) = client
+        .create_machine(&lab_core::CreateMachineRequest {
+            name: "personal-vm".into(),
+            os: lab_core::OsFamily::Linux,
+            os_variant: "ubuntu-24.04-server".into(),
+            size: lab_core::SizePreset::Small,
+            resources: None,
+            agent_profile_id: None,
+            take_clean_snapshot: false,
+            network: None,
+            expires_in_days: None,
+            base_image_id: None,
+            network_condition: None,
+        })
+        .await
+        .unwrap();
+    client
+        .wait_job(personal.job.id, std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    // Adopt an imported VM whose name EVEN starts with `e2e-` to verify imported VMs are always refused.
+    app.provider.add_existing(
+        "e2e-imported",
+        MachineState::Running,
+        Resources {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 24,
+        },
+    );
+    let rec = labd::reconciler::reconcile_once(&app.state).await.unwrap();
+    assert_eq!(rec.imported, 1);
+
+    let mut mcp = McpHarness::spawn(&url, Some("e2e-"));
+
+    // Non-prefixed create_machine is refused.
+    let bad_create = mcp
+        .call_tool(
+            "create_machine",
+            json!({
+                "name": "other-vm",
+                "os_variant": "ubuntu-24.04-server",
+                "take_clean_snapshot": false
+            }),
+        )
+        .await;
+    assert_eq!(bad_create["isError"], true);
+    assert!(
+        bad_create["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("e2e-"),
+        "{bad_create}"
+    );
+
+    // Prefixed create_machine succeeds.
+    let ok_create = mcp
+        .call_tool_json(
+            "create_machine",
+            json!({
+                "name": "e2e-linux-1",
+                "os_variant": "ubuntu-24.04-server",
+                "take_clean_snapshot": false
+            }),
+        )
+        .await;
+    assert_eq!(ok_create["machine"]["name"], "e2e-linux-1");
+
+    // list_machines scopes to --prefix by default (excluding personal-vm and e2e-imported).
+    let scoped = mcp.call_tool_json("list_machines", json!({})).await;
+    let names: Vec<&str> = scoped["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["e2e-linux-1"]);
+
+    // Opting out of in_prefix_only shows all machines read-only.
+    let all = mcp
+        .call_tool_json("list_machines", json!({ "in_prefix_only": false }))
+        .await;
+    assert_eq!(all["count"], 3);
+
+    // Non-prefixed machine is refused on guest_exec, delete_machine, and get_machine.
+    for (tool, args) in [
+        (
+            "guest_exec",
+            json!({ "machine": "personal-vm", "command": "id" }),
+        ),
+        ("delete_machine", json!({ "machine": "personal-vm" })),
+        ("get_machine", json!({ "machine": "personal-vm" })),
+    ] {
+        let res = mcp.call_tool(tool, args).await;
+        assert_eq!(res["isError"], true, "{tool} should refuse non-prefixed VM");
+        assert!(
+            res["content"][0]["text"].as_str().unwrap().contains("e2e-"),
+            "{tool}: {res}"
+        );
+    }
+
+    // Imported VM is refused even though its name matches `e2e-`!
+    for (tool, args) in [
+        (
+            "guest_exec",
+            json!({ "machine": "e2e-imported", "command": "id" }),
+        ),
+        ("delete_machine", json!({ "machine": "e2e-imported" })),
+        ("guest_screenshot", json!({ "machine": "e2e-imported" })),
+    ] {
+        let res = mcp.call_tool(tool, args).await;
+        assert_eq!(res["isError"], true, "{tool} should refuse imported VM");
+        assert!(
+            res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("imported"),
+            "{tool}: {res}"
+        );
+    }
+
+    // Prefixed machine works for guest_exec and delete_machine.
+    let exec = mcp
+        .call_tool_json(
+            "guest_exec",
+            json!({ "machine": "e2e-linux-1", "command": "uname -a" }),
+        )
+        .await;
+    assert_eq!(exec["exit_code"], 0);
+
+    let del = mcp
+        .call_tool_json("delete_machine", json!({ "machine": "e2e-linux-1" }))
+        .await;
+    assert_eq!(del["job"]["state"], "succeeded");
+
+    mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn cli_rejects_empty_prefix() {
+    let cli = Cli::try_parse_from(["labctl", "mcp", "--prefix", "   "]).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(cli, &mut out, &mut err).await;
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "nothing may be written to stdout");
+    let stderr = String::from_utf8(err).unwrap();
+    assert!(stderr.contains("--prefix must not be empty"), "{stderr}");
+}

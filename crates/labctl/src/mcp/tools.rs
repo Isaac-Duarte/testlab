@@ -1,0 +1,1454 @@
+//! MCP tool dispatch, prefix/safety guardrails, job polling, and zip extraction.
+
+use std::io::Read as _;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use lab_core::{
+    CreateMachineRequest, GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest, Job,
+    JobLogLine, JobState, Machine, MachineState, MakeImageRequest, NetShaping, NetworkCondition,
+    NetworkMode, Resources, SizePreset,
+};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::McpConfig;
+use super::protocol::{CallToolResult, ContentBlock};
+use crate::cli::{parse_condition, resolve_profile};
+use crate::client::{Client, ClientError, is_finished, resolve_image};
+use crate::render;
+
+const DEFAULT_WAIT_SECS: u64 = 600;
+const DEFAULT_MAKE_IMAGE_WAIT_SECS: u64 = 1800;
+const MAX_WAIT_SECS: u64 = 3600;
+const POLL_INITIAL_MS: u64 = 500;
+const POLL_MAX_MS: u64 = 2000;
+const RECENT_JOB_LOG_LINES: u32 = 50;
+const RECENT_MACHINE_JOBS_LIMIT: usize = 20;
+
+const DEFAULT_MAX_LOG_FILE_BYTES: usize = 65_536;
+const MAX_LOG_TOTAL_BYTES: usize = 256 * 1024;
+
+/// Result of dispatching `tools/call`: either a normal MCP [`CallToolResult`] or an
+/// unknown-tool error that the JSON-RPC layer reports as `-32602 Invalid params`.
+pub(crate) enum DispatchOutcome {
+    Result(CallToolResult),
+    UnknownTool(String),
+}
+
+/// Dispatch one MCP tool call by name.
+pub(crate) async fn dispatch(
+    client: &Client,
+    config: &McpConfig,
+    name: &str,
+    arguments: Value,
+) -> DispatchOutcome {
+    let args = match arguments {
+        Value::Null => json!({}),
+        Value::Object(_) => arguments,
+        _ => {
+            return DispatchOutcome::Result(CallToolResult::error(
+                "Tool arguments must be a JSON object.",
+            ));
+        }
+    };
+
+    let result = match name {
+        // Discovery & Jobs
+        "host_capacity" => host_capacity(client, args).await,
+        "list_catalog" => list_catalog(client, args).await,
+        "list_images" => list_images(client, args).await,
+        "list_agent_profiles" => list_agent_profiles(client, args).await,
+        "list_machines" => list_machines(client, config, args).await,
+        "get_machine" => get_machine(client, config, args).await,
+        "get_job" => get_job(client, args).await,
+        "get_job_logs" => get_job_logs(client, args).await,
+        "wait_for_job" => wait_for_job(client, args).await,
+        // VM Lifecycle
+        "create_machine" => create_machine(client, config, args).await,
+        "start_machine" => start_machine(client, config, args).await,
+        "stop_machine" => stop_machine(client, config, args).await,
+        "restart_machine" => restart_machine(client, config, args).await,
+        "delete_machine" => delete_machine(client, config, args).await,
+        // Snapshots & Base Images
+        "list_snapshots" => list_snapshots(client, config, args).await,
+        "create_snapshot" => create_snapshot(client, config, args).await,
+        "revert_snapshot" => revert_snapshot(client, config, args).await,
+        "delete_snapshot" => delete_snapshot(client, config, args).await,
+        "make_base_image" => make_base_image(client, config, args).await,
+        // Network Conditions
+        "get_network_options" => get_network_options(client, args).await,
+        "set_network_condition" => set_network_condition(client, config, args).await,
+        // ControlUp Agent E2E
+        "install_agent" => install_agent(client, config, args).await,
+        "check_agent_status" => check_agent_status(client, config, args).await,
+        "collect_agent_logs" => collect_agent_logs(client, config, args).await,
+        "uninstall_agent" => uninstall_agent(client, config, args).await,
+        // Guest Inspection & Assertions
+        "guest_exec" => guest_exec(client, config, args).await,
+        "guest_screenshot" => guest_screenshot(client, config, args).await,
+        "guest_push_file" => guest_push_file(client, config, args).await,
+        "guest_pull_file" => guest_pull_file(client, config, args).await,
+        other => return DispatchOutcome::UnknownTool(other.to_owned()),
+    };
+
+    DispatchOutcome::Result(result)
+}
+
+fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, CallToolResult> {
+    serde_json::from_value(args)
+        .map_err(|e| CallToolResult::error(format!("Invalid arguments: {e}")))
+}
+
+fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, CallToolResult> {
+    raw.trim().parse::<Uuid>().map_err(|_| {
+        CallToolResult::error(format!("Invalid {field}: '{raw}' is not a valid UUID."))
+    })
+}
+
+fn wait_timeout(timeout_secs: Option<u64>, default_secs: u64) -> Result<Duration, CallToolResult> {
+    let secs = timeout_secs.unwrap_or(default_secs);
+    if secs == 0 || secs > MAX_WAIT_SECS {
+        return Err(CallToolResult::error(format!(
+            "timeout_secs must be between 1 and {MAX_WAIT_SECS} (got {secs})."
+        )));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+fn check_create_prefix(config: &McpConfig, name: &str) -> Result<(), CallToolResult> {
+    if let Some(prefix) = config.prefix()
+        && !name.starts_with(prefix)
+    {
+        return Err(CallToolResult::error(format!(
+            "Refused: machine name '{name}' does not start with the required --prefix '{prefix}'."
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve a machine by name, UUID, or UUID prefix and enforce MCP safety guardrails:
+/// imported machines are always refused, and when `--prefix` is set the machine's name
+/// must start with that prefix.
+async fn resolve_target_machine(
+    client: &Client,
+    config: &McpConfig,
+    query: &str,
+) -> Result<Machine, CallToolResult> {
+    let machine = client
+        .resolve(query)
+        .await
+        .map_err(|e| CallToolResult::from_client_error(&e))?;
+    if machine.imported {
+        return Err(CallToolResult::error(format!(
+            "Refused: '{}' ({}) is an imported machine and cannot be targeted through labctl mcp.",
+            machine.name, machine.id
+        )));
+    }
+    if let Some(prefix) = config.prefix()
+        && !machine.name.starts_with(prefix)
+    {
+        return Err(CallToolResult::error(format!(
+            "Refused: machine '{}' ({}) does not start with the configured --prefix '{prefix}'.",
+            machine.name, machine.id
+        )));
+    }
+    Ok(machine)
+}
+
+/// Poll `job_id` with gentle backoff (500 ms -> 2 s) until it reaches a terminal state or
+/// `timeout` elapses, then fetch recent log lines.
+async fn poll_job(
+    client: &Client,
+    job_id: Uuid,
+    timeout: Duration,
+) -> Result<(Job, Vec<JobLogLine>), ClientError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut delay = Duration::from_millis(POLL_INITIAL_MS);
+    loop {
+        let (job, _) = client.job(job_id).await?;
+        if is_finished(&job) {
+            let logs = client
+                .job_log(job_id, Some(RECENT_JOB_LOG_LINES))
+                .await
+                .map(|(l, _)| l)
+                .unwrap_or_default();
+            return Ok((job, logs));
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(ClientError::local(
+                format!(
+                    "job {job_id} is still {} after {}s",
+                    render::label(&job.state),
+                    timeout.as_secs()
+                ),
+                Some("The job is still running in labd; call wait_for_job to continue waiting."),
+            ));
+        }
+        let sleep_for = delay.min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(sleep_for).await;
+        delay = Duration::from_millis((delay.as_millis() as u64 * 3 / 2).min(POLL_MAX_MS));
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachineOnlyArgs {
+    machine: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachineWaitArgs {
+    machine: String,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+}
+
+// ---- Discovery & Jobs ----
+
+async fn host_capacity(client: &Client, args: Value) -> CallToolResult {
+    if let Err(r) = parse_args::<EmptyArgs>(args) {
+        return r;
+    }
+    match client.capacity().await {
+        Ok((cap, _)) => CallToolResult::json(&cap),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+async fn list_catalog(client: &Client, args: Value) -> CallToolResult {
+    if let Err(r) = parse_args::<EmptyArgs>(args) {
+        return r;
+    }
+    match client.catalog().await {
+        Ok((cat, _)) => CallToolResult::json(&cat),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+async fn list_images(client: &Client, args: Value) -> CallToolResult {
+    if let Err(r) = parse_args::<EmptyArgs>(args) {
+        return r;
+    }
+    match client.images().await {
+        Ok((imgs, _)) => CallToolResult::json(&imgs),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+async fn list_agent_profiles(client: &Client, args: Value) -> CallToolResult {
+    if let Err(r) = parse_args::<EmptyArgs>(args) {
+        return r;
+    }
+    match client.agent_profiles().await {
+        Ok((profiles, _)) => CallToolResult::json(&profiles),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListMachinesArgs {
+    state: Option<MachineState>,
+    #[serde(default)]
+    mine_only: bool,
+    #[serde(default = "default_true")]
+    in_prefix_only: bool,
+}
+
+async fn list_machines(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: ListMachinesArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let (mut machines, _) = match client.machines(true).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    if args.mine_only {
+        let (me, _) = match client.me().await {
+            Ok(v) => v,
+            Err(e) => return CallToolResult::from_client_error(&e),
+        };
+        machines.retain(|m| m.owner_id == me.id);
+    }
+    if let Some(prefix) = config.prefix()
+        && args.in_prefix_only
+    {
+        machines.retain(|m| m.name.starts_with(prefix) && !m.imported);
+    }
+    if let Some(state) = args.state {
+        machines.retain(|m| m.state == state);
+    }
+    CallToolResult::json(&json!({
+        "prefix": config.prefix(),
+        "count": machines.len(),
+        "machines": machines,
+    }))
+}
+
+async fn get_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: MachineOnlyArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let (machine, _) = match client.machine(m.id).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    let (snapshots, _) = match client.snapshots(m.id).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    let (mut jobs, _) = match client.jobs(Some(m.id)).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    jobs.truncate(RECENT_MACHINE_JOBS_LIMIT);
+    CallToolResult::json(&json!({
+        "machine": machine,
+        "snapshots": snapshots,
+        "recent_jobs": jobs,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetJobArgs {
+    job_id: String,
+}
+
+async fn get_job(client: &Client, args: Value) -> CallToolResult {
+    let args: GetJobArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let id = match parse_uuid(&args.job_id, "job_id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    match client.job(id).await {
+        Ok((job, _)) => CallToolResult::json(&job),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetJobLogsArgs {
+    job_id: String,
+    tail: Option<u32>,
+}
+
+async fn get_job_logs(client: &Client, args: Value) -> CallToolResult {
+    let args: GetJobLogsArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let id = match parse_uuid(&args.job_id, "job_id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    if let Some(n) = args.tail
+        && !(1..=1000).contains(&n)
+    {
+        return CallToolResult::error(format!("tail must be between 1 and 1000 (got {n})."));
+    }
+    match client.job_log(id, args.tail).await {
+        Ok((logs, _)) => CallToolResult::json(&json!({ "job_id": id, "logs": logs })),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaitForJobArgs {
+    job_id: String,
+    timeout_secs: Option<u64>,
+}
+
+async fn wait_for_job(client: &Client, args: Value) -> CallToolResult {
+    let args: WaitForJobArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let id = match parse_uuid(&args.job_id, "job_id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    match poll_job(client, id, timeout).await {
+        Ok((job, logs)) => {
+            let failed = job.state != JobState::Succeeded;
+            CallToolResult::json_with_error(&json!({ "job": job, "logs": logs }), failed)
+        }
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+// ---- VM Lifecycle ----
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateMachineArgs {
+    name: String,
+    os_variant: Option<String>,
+    base_image_id: Option<String>,
+    size: Option<SizePreset>,
+    vcpus: Option<u32>,
+    memory_mib: Option<u64>,
+    disk_gib: Option<u64>,
+    agent_profile_id: Option<String>,
+    #[serde(default = "default_true")]
+    take_clean_snapshot: bool,
+    expires_in_days: Option<u32>,
+    network_condition: Option<Value>,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+}
+
+fn parse_network_condition_value(v: Value) -> Result<NetworkCondition, CallToolResult> {
+    match v {
+        Value::String(s) => {
+            parse_condition(&s, None, None).map_err(|e| CallToolResult::from_client_error(&e))
+        }
+        other @ Value::Object(_) => serde_json::from_value(other)
+            .map_err(|e| CallToolResult::error(format!("Invalid network_condition object: {e}"))),
+        _ => Err(CallToolResult::error(
+            "network_condition must be a mode/preset string or a NetworkCondition object.",
+        )),
+    }
+}
+
+async fn create_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: CreateMachineArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if let Err(r) = check_create_prefix(config, &args.name) {
+        return r;
+    }
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+
+    let base_image = match &args.base_image_id {
+        Some(q) => {
+            let (images, _) = match client.images().await {
+                Ok(v) => v,
+                Err(e) => return CallToolResult::from_client_error(&e),
+            };
+            match resolve_image(&images, q) {
+                Ok(img) => Some(img.clone()),
+                Err(e) => return CallToolResult::from_client_error(&e),
+            }
+        }
+        None => None,
+    };
+
+    let variant = match (&args.os_variant, &base_image) {
+        (Some(v), _) => v.clone(),
+        (None, Some(img)) => img.catalog_id.clone(),
+        (None, None) => {
+            return CallToolResult::error(
+                "Specify os_variant (see list_catalog) or base_image_id (see list_images).",
+            );
+        }
+    };
+
+    let (catalog, _) = match client.catalog().await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    let Some(entry) = catalog.os.iter().find(|o| o.id == variant) else {
+        return CallToolResult::error(format!(
+            "Unknown os_variant '{variant}'. Call list_catalog to see valid catalog IDs."
+        ));
+    };
+
+    let any_custom = args.vcpus.is_some() || args.memory_mib.is_some() || args.disk_gib.is_some();
+    let (size, resources) = if any_custom {
+        match (args.vcpus, args.memory_mib, args.disk_gib) {
+            (Some(vcpus), Some(memory_mib), Some(disk_gib)) => (
+                SizePreset::Custom,
+                Some(Resources {
+                    vcpus,
+                    memory_mib,
+                    disk_gib,
+                }),
+            ),
+            _ => {
+                return CallToolResult::error(
+                    "Custom resources require all three fields: vcpus, memory_mib, and disk_gib.",
+                );
+            }
+        }
+    } else {
+        let size = args.size.unwrap_or(SizePreset::Small);
+        if size == SizePreset::Custom {
+            return CallToolResult::error(
+                "size='custom' requires vcpus, memory_mib, and disk_gib.",
+            );
+        }
+        (size, None)
+    };
+
+    let agent_profile_id = match &args.agent_profile_id {
+        Some(q) => {
+            let (profiles, _) = match client.agent_profiles().await {
+                Ok(v) => v,
+                Err(e) => return CallToolResult::from_client_error(&e),
+            };
+            match resolve_profile(&profiles, Some(q)) {
+                Ok(p) => Some(p.id),
+                Err(e) => return CallToolResult::from_client_error(&e),
+            }
+        }
+        None => None,
+    };
+
+    let network_condition = match args.network_condition {
+        Some(v) => match parse_network_condition_value(v) {
+            Ok(c) if c.is_normal() => None,
+            Ok(c) => Some(c),
+            Err(r) => return r,
+        },
+        None => None,
+    };
+
+    let req = CreateMachineRequest {
+        name: args.name,
+        os: entry.os,
+        os_variant: variant,
+        size,
+        resources,
+        agent_profile_id,
+        take_clean_snapshot: args.take_clean_snapshot,
+        network: None,
+        expires_in_days: args.expires_in_days,
+        base_image_id: base_image.map(|i| i.id),
+        network_condition,
+    };
+
+    let (created, _) = match client.create_machine(&req).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+
+    if !args.wait {
+        return CallToolResult::json(&created);
+    }
+
+    match poll_job(client, created.job.id, timeout).await {
+        Ok((job, logs)) => {
+            let failed = job.state != JobState::Succeeded;
+            let machine = client
+                .machine(created.machine.id)
+                .await
+                .map(|(m, _)| m)
+                .unwrap_or(created.machine);
+            CallToolResult::json_with_error(
+                &json!({ "machine": machine, "job": job, "logs": logs }),
+                failed,
+            )
+        }
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+async fn finish_machine_job(
+    client: &Client,
+    machine_id: Uuid,
+    job: Job,
+    wait: bool,
+    timeout: Duration,
+    refetch_machine: bool,
+) -> CallToolResult {
+    if !wait {
+        return CallToolResult::json(&json!({ "job": job }));
+    }
+    match poll_job(client, job.id, timeout).await {
+        Ok((job, logs)) => {
+            let failed = job.state != JobState::Succeeded;
+            if refetch_machine
+                && !failed
+                && let Ok((machine, _)) = client.machine(machine_id).await
+            {
+                return CallToolResult::json(&json!({
+                    "machine": machine,
+                    "job": job,
+                    "logs": logs,
+                }));
+            }
+            CallToolResult::json_with_error(&json!({ "job": job, "logs": logs }), failed)
+        }
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+async fn start_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: MachineWaitArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let (job, _) = match client.start(m.id).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    finish_machine_job(client, m.id, job, args.wait, timeout, true).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopMachineArgs {
+    machine: String,
+    #[serde(default)]
+    force: bool,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+}
+
+async fn stop_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: StopMachineArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let (job, _) = match client.stop(m.id, args.force).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    finish_machine_job(client, m.id, job, args.wait, timeout, true).await
+}
+
+async fn restart_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: MachineWaitArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let (job, _) = match client.reboot(m.id).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    finish_machine_job(client, m.id, job, args.wait, timeout, true).await
+}
+
+async fn delete_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: MachineWaitArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let (job, _) = match client.delete_machine(m.id, &m.name).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    finish_machine_job(client, m.id, job, args.wait, timeout, false).await
+}
+
+// ---- Snapshots & Base Images ----
+
+async fn list_snapshots(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: MachineOnlyArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    match client.snapshots(m.id).await {
+        Ok((snaps, _)) => CallToolResult::json(&json!({
+            "machine": m.name,
+            "machine_id": m.id,
+            "snapshots": snaps,
+        })),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateSnapshotArgs {
+    machine: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+}
+
+async fn create_snapshot(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: CreateSnapshotArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let (job, _) = match client.snapshot(m.id, &args.name, &args.description).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    finish_machine_job(client, m.id, job, args.wait, timeout, false).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevertSnapshotArgs {
+    machine: String,
+    snapshot: String,
+    keep_current_as: Option<String>,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+}
+
+async fn revert_snapshot(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: RevertSnapshotArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    let mut saved_snapshot: Option<Value> = None;
+    if let Some(keep_name) = args
+        .keep_current_as
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (snap_job, _) = match client
+            .snapshot(
+                m.id,
+                keep_name,
+                &format!("Saved before reverting to '{}'", args.snapshot),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return CallToolResult::from_client_error(&e),
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match poll_job(client, snap_job.id, remaining.max(Duration::from_secs(1))).await {
+            Ok((job, logs)) if job.state == JobState::Succeeded => {
+                saved_snapshot = Some(json!({ "name": keep_name, "job": job, "logs": logs }));
+            }
+            Ok((job, logs)) => {
+                return CallToolResult::json_with_error(
+                    &json!({
+                        "error": format!("Failed to save current state as '{keep_name}'; revert aborted."),
+                        "job": job,
+                        "logs": logs,
+                    }),
+                    true,
+                );
+            }
+            Err(e) => return CallToolResult::from_client_error(&e),
+        }
+    }
+
+    let (job, _) = match client.revert(m.id, &args.snapshot).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    if !args.wait {
+        return CallToolResult::json(&json!({
+            "saved_snapshot": saved_snapshot,
+            "job": job,
+        }));
+    }
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    match poll_job(client, job.id, remaining.max(Duration::from_secs(1))).await {
+        Ok((job, logs)) => {
+            let failed = job.state != JobState::Succeeded;
+            let machine = client.machine(m.id).await.ok().map(|(x, _)| x);
+            CallToolResult::json_with_error(
+                &json!({
+                    "saved_snapshot": saved_snapshot,
+                    "machine": machine,
+                    "job": job,
+                    "logs": logs,
+                }),
+                failed,
+            )
+        }
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteSnapshotArgs {
+    machine: String,
+    snapshot: String,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+}
+
+async fn delete_snapshot(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: DeleteSnapshotArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let (job, _) = match client.delete_snapshot(m.id, &args.snapshot).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    finish_machine_job(client, m.id, job, args.wait, timeout, false).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MakeBaseImageArgs {
+    machine: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+}
+
+async fn make_base_image(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: MakeBaseImageArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_MAKE_IMAGE_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = MakeImageRequest {
+        name: args.name,
+        description: args.description,
+    };
+    let (resp, _) = match client.make_image(m.id, &req).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    if !args.wait {
+        return CallToolResult::json(&resp);
+    }
+    match poll_job(client, resp.job.id, timeout).await {
+        Ok((job, logs)) => {
+            let failed = job.state != JobState::Succeeded;
+            let image = client
+                .images()
+                .await
+                .ok()
+                .and_then(|(imgs, _)| imgs.into_iter().find(|i| i.id == resp.image.id))
+                .unwrap_or(resp.image);
+            CallToolResult::json_with_error(
+                &json!({ "image": image, "job": job, "logs": logs }),
+                failed,
+            )
+        }
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+// ---- Network Conditions ----
+
+async fn get_network_options(client: &Client, args: Value) -> CallToolResult {
+    if let Err(r) = parse_args::<EmptyArgs>(args) {
+        return r;
+    }
+    match client.network_options().await {
+        Ok((opts, _)) => CallToolResult::json(&opts),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetNetworkConditionArgs {
+    machine: String,
+    mode: NetworkMode,
+    group: Option<String>,
+    preset: Option<String>,
+    latency_ms: Option<u32>,
+    jitter_ms: Option<u32>,
+    loss_pct: Option<f32>,
+    rate_kbit: Option<u32>,
+}
+
+async fn set_network_condition(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: SetNetworkConditionArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+
+    let has_shaping = args.latency_ms.is_some()
+        || args.jitter_ms.is_some()
+        || args.loss_pct.is_some()
+        || args.rate_kbit.is_some();
+
+    if args.group.is_some() && args.mode != NetworkMode::Isolated {
+        return CallToolResult::error("'group' is only valid when mode is 'isolated'.");
+    }
+    if (args.preset.is_some() || has_shaping) && args.mode != NetworkMode::Slow {
+        return CallToolResult::error(
+            "'preset' and shaping parameters (latency_ms, jitter_ms, loss_pct, rate_kbit) are only valid when mode is 'slow'.",
+        );
+    }
+    if args.mode == NetworkMode::Slow {
+        if args.preset.is_some() && has_shaping {
+            return CallToolResult::error(
+                "Specify either 'preset' or custom shaping parameters, not both.",
+            );
+        }
+        if args.preset.is_none() && !has_shaping {
+            return CallToolResult::error(
+                "mode='slow' requires either 'preset' (see get_network_options) or at least one of latency_ms, jitter_ms, loss_pct, rate_kbit.",
+            );
+        }
+    }
+
+    let shaping = has_shaping.then(|| NetShaping {
+        delay_ms: args.latency_ms.unwrap_or(0),
+        jitter_ms: args.jitter_ms.unwrap_or(0),
+        loss_pct: args.loss_pct.unwrap_or(0.0),
+        rate_kbit: args.rate_kbit,
+    });
+
+    let cond = NetworkCondition {
+        mode: args.mode,
+        group: args.group,
+        preset: args.preset,
+        shaping,
+    };
+
+    match client.set_network(m.id, &cond).await {
+        Ok((machine, _)) => CallToolResult::json(&machine),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+// ---- ControlUp Agent E2E ----
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallAgentArgs {
+    machine: String,
+    profile_id: String,
+    #[serde(default)]
+    start_on_first_boot: bool,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+}
+
+async fn install_agent(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: InstallAgentArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let (profiles, _) = match client.agent_profiles().await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    let profile = match resolve_profile(&profiles, Some(&args.profile_id)) {
+        Ok(p) => p,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    let (job, _) = match client
+        .agent_action(
+            m.id,
+            "install",
+            Some(json!({
+                "profile_id": profile.id,
+                "start_on_first_boot": args.start_on_first_boot,
+            })),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    finish_agent_job(client, m.id, job, args.wait, timeout).await
+}
+
+async fn check_agent_status(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: MachineWaitArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let (job, _) = match client.agent_action(m.id, "check", None).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    finish_agent_job(client, m.id, job, args.wait, timeout).await
+}
+
+async fn uninstall_agent(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: MachineWaitArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let (job, _) = match client.agent_action(m.id, "uninstall", None).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    finish_agent_job(client, m.id, job, args.wait, timeout).await
+}
+
+async fn finish_agent_job(
+    client: &Client,
+    machine_id: Uuid,
+    job: Job,
+    wait: bool,
+    timeout: Duration,
+) -> CallToolResult {
+    if !wait {
+        return CallToolResult::json(&json!({ "job": job }));
+    }
+    match poll_job(client, job.id, timeout).await {
+        Ok((job, logs)) => {
+            let failed = job.state != JobState::Succeeded;
+            let agent = client.machine_agent(machine_id).await.ok().map(|(a, _)| a);
+            CallToolResult::json_with_error(
+                &json!({ "job": job, "agent": agent, "logs": logs }),
+                failed,
+            )
+        }
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectAgentLogsArgs {
+    machine: String,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+    max_file_bytes: Option<usize>,
+}
+
+async fn collect_agent_logs(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: CollectAgentLogsArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let max_file_bytes = args.max_file_bytes.unwrap_or(DEFAULT_MAX_LOG_FILE_BYTES);
+    if max_file_bytes == 0 || max_file_bytes > MAX_LOG_TOTAL_BYTES {
+        return CallToolResult::error(format!(
+            "max_file_bytes must be between 1 and {MAX_LOG_TOTAL_BYTES} (got {max_file_bytes})."
+        ));
+    }
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let (job, _) = match client.agent_action(m.id, "logs", None).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    if !args.wait {
+        return CallToolResult::json(&json!({ "job": job }));
+    }
+    let (job, job_logs) = match poll_job(client, job.id, timeout).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    if job.state != JobState::Succeeded {
+        return CallToolResult::json_with_error(&json!({ "job": job, "logs": job_logs }), true);
+    }
+    let zip_bytes = match client.agent_logs_zip(m.id, job.id).await {
+        Ok(b) => b,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    match extract_logs_zip(&zip_bytes, max_file_bytes, MAX_LOG_TOTAL_BYTES) {
+        Ok(extracted) => CallToolResult::json(&json!({
+            "machine": m.name,
+            "job": job,
+            "zip_size_bytes": zip_bytes.len(),
+            "file_count": extracted.files.len(),
+            "total_bytes_returned": extracted.total_bytes,
+            "truncated": extracted.truncated,
+            "files": extracted.files,
+        })),
+        Err(msg) => CallToolResult::error(msg),
+    }
+}
+
+pub(crate) struct ExtractedZip {
+    pub files: Vec<Value>,
+    pub total_bytes: usize,
+    pub truncated: bool,
+}
+
+/// Extract UTF-8 text entries from a collected agent logs zip archive with strict per-file
+/// and total byte caps (using `Read::take` to guard against oversized entries).
+pub(crate) fn extract_logs_zip(
+    zip_bytes: &[u8],
+    max_file_bytes: usize,
+    max_total_bytes: usize,
+) -> Result<ExtractedZip, String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+        .map_err(|e| format!("Failed to open collected agent logs zip: {e}"))?;
+    let mut files = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut any_truncated = false;
+
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed to read zip entry #{i}: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry
+            .name()
+            .map_err(|e| format!("Invalid zip entry name at #{i}: {e}"))?
+            .into_owned();
+        let size_bytes = entry.size();
+        let remaining = max_total_bytes.saturating_sub(total_bytes);
+        if remaining == 0 {
+            any_truncated = true;
+            files.push(json!({
+                "name": name,
+                "size_bytes": size_bytes,
+                "truncated": true,
+                "omitted": "total extracted log size limit reached",
+            }));
+            continue;
+        }
+        let cap = max_file_bytes.min(remaining);
+        let mut buf = Vec::with_capacity(cap.min(16 * 1024));
+        entry
+            .take((cap + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed to extract '{name}' from zip: {e}"))?;
+
+        let mut file_truncated = buf.len() > cap;
+        if file_truncated {
+            buf.truncate(cap);
+            any_truncated = true;
+        }
+
+        match decode_utf8_prefix(&buf, file_truncated) {
+            Some(text) => {
+                total_bytes += text.len();
+                if size_bytes as usize > text.len() {
+                    file_truncated = true;
+                    any_truncated = true;
+                }
+                files.push(json!({
+                    "name": name,
+                    "size_bytes": size_bytes,
+                    "truncated": file_truncated,
+                    "content": text,
+                }));
+            }
+            None => {
+                files.push(json!({
+                    "name": name,
+                    "size_bytes": size_bytes,
+                    "binary": true,
+                }));
+            }
+        }
+    }
+
+    Ok(ExtractedZip {
+        files,
+        total_bytes,
+        truncated: any_truncated,
+    })
+}
+
+/// Decode `bytes` as UTF-8 text when it contains no NUL bytes. If `was_truncated` is true and
+/// the cut landed inside a multi-byte UTF-8 sequence, trims the trailing incomplete bytes.
+fn decode_utf8_prefix(bytes: &[u8], was_truncated: bool) -> Option<String> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Some(s.to_owned()),
+        Err(e) if was_truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()])
+                .ok()
+                .map(str::to_owned)
+        }
+        Err(_) => None,
+    }
+}
+
+// ---- Guest Inspection & Assertions ----
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestExecArgs {
+    machine: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default = "default_true")]
+    shell: bool,
+    timeout_secs: Option<u32>,
+}
+
+async fn guest_exec(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: GuestExecArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = GuestExecRequest {
+        command: args.command,
+        args: args.args,
+        shell: args.shell,
+        timeout_secs: args.timeout_secs,
+    };
+    match client.guest_exec(m.id, &req).await {
+        Ok(resp) => CallToolResult::json(&resp),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+async fn guest_screenshot(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: MachineOnlyArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let png = match client.guest_screenshot(m.id).await {
+        Ok(b) => b,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    let data = B64.encode(&png);
+    CallToolResult::blocks(vec![
+        ContentBlock::Image {
+            data,
+            mime_type: "image/png".to_owned(),
+        },
+        ContentBlock::Text {
+            text: format!(
+                "Captured PNG screenshot of '{}' ({} bytes).",
+                m.name,
+                png.len()
+            ),
+        },
+    ])
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestPushFileArgs {
+    machine: String,
+    path: String,
+    content: Option<String>,
+    content_base64: Option<String>,
+}
+
+async fn guest_push_file(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: GuestPushFileArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let (content_base64, bytes_written) = match (args.content, args.content_base64) {
+        (Some(text), None) => {
+            let len = text.len();
+            (B64.encode(text.as_bytes()), len)
+        }
+        (None, Some(b64)) => match B64.decode(&b64) {
+            Ok(decoded) => (b64, decoded.len()),
+            Err(e) => return CallToolResult::error(format!("Invalid content_base64: {e}")),
+        },
+        (Some(_), Some(_)) => {
+            return CallToolResult::error(
+                "Provide either 'content' or 'content_base64', not both.",
+            );
+        }
+        (None, None) => {
+            return CallToolResult::error(
+                "Provide exactly one of 'content' (UTF-8 text) or 'content_base64'.",
+            );
+        }
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = GuestPushFileRequest {
+        path: args.path.clone(),
+        content_base64,
+    };
+    match client.guest_push_file(m.id, &req).await {
+        Ok(()) => CallToolResult::json(&json!({
+            "machine": m.name,
+            "path": args.path,
+            "bytes_written": bytes_written,
+        })),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestPullFileArgs {
+    machine: String,
+    path: String,
+    #[serde(default = "default_true")]
+    as_text: bool,
+    max_bytes: Option<u32>,
+}
+
+async fn guest_pull_file(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: GuestPullFileArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = GuestPullFileRequest {
+        path: args.path.clone(),
+        max_bytes: args.max_bytes,
+    };
+    let resp = match client.guest_pull_file(m.id, &req).await {
+        Ok(r) => r,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    if args.as_text
+        && let Ok(bytes) = B64.decode(&resp.content_base64)
+        && let Some(text) = decode_utf8_prefix(&bytes, resp.truncated)
+    {
+        return CallToolResult::json(&json!({
+            "path": args.path,
+            "size_bytes": resp.size_bytes,
+            "truncated": resp.truncated,
+            "encoding": "utf-8",
+            "content": text,
+        }));
+    }
+    CallToolResult::json(&json!({
+        "path": args.path,
+        "size_bytes": resp.size_bytes,
+        "truncated": resp.truncated,
+        "encoding": "base64",
+        "content_base64": resp.content_base64,
+    }))
+}

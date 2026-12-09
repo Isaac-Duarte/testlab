@@ -44,6 +44,7 @@ Commands:
   agent            The ControlUp agent on a machine: install, uninstall, status, logs
   agent-profiles   List agent profiles (members see names and methods; the tenant is admins only)
   migrate-storage  Move `data_dir`, `library_dir` or `archive_dir` to another folder or disk (runs `labd migrate-storage`; stop labd first and run with sudo). Example: `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`. See /docs/admin/storage/ on your Testlab
+  mcp              Run a stdio Model Context Protocol (MCP) server for AI-driven VM and agent testing
   help             Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1185,4 +1186,30 @@ Options:
 
       --json
           Print raw JSON instead of tables (for scripts)
+```
+
+## labctl mcp
+
+```text
+Run a stdio Model Context Protocol (MCP) server for AI-driven VM and agent testing.
+
+Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout; diagnostics go to stderr. Pass `--prefix` (for example `--prefix e2e-`) to restrict machine creation and all mutating or guest-accessing tools to machines whose names start with that prefix.
+
+Usage: labctl mcp [OPTIONS]
+
+Options:
+      --prefix <PREFIX>
+          Restrict creation and mutating/guest tools to machines whose names start with this prefix (e.g. `e2e-`). Also filters `list_machines` to matching machines by default
+
+      --url <URL>
+          labd's base URL
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```

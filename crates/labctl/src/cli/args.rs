@@ -295,6 +295,17 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Run a stdio Model Context Protocol (MCP) server for AI-driven VM and agent testing.
+    ///
+    /// Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout; diagnostics go to stderr.
+    /// Pass `--prefix` (for example `--prefix e2e-`) to restrict machine creation and all
+    /// mutating or guest-accessing tools to machines whose names start with that prefix.
+    Mcp {
+        /// Restrict creation and mutating/guest tools to machines whose names start with this
+        /// prefix (e.g. `e2e-`). Also filters `list_machines` to matching machines by default.
+        #[arg(long)]
+        prefix: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

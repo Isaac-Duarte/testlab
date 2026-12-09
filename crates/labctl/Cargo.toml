@@ -15,6 +15,7 @@ name = "labctl"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 lab-core.workspace = true
 clap = { workspace = true, features = ["env"] }
 percent-encoding.workspace = true
@@ -23,9 +24,10 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time", "io-std", "io-util"] }
 uuid.workspace = true
 which.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

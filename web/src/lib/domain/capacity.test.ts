@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { capacity, GIB, machine, user } from '#lib/test-fixtures.js';
-import { hostRam, meterLevel, pendingMib, quotaUse, sizeCost } from './capacity.js';
+import { howManyFit, hostRam, meterLevel, pendingMib, quotaUse, sizeCost } from './capacity.js';
 
 describe('hostRam', () => {
 	it('takes the held-back RAM off the top and clamps free to the pool', () => {
@@ -76,6 +76,21 @@ describe('sizeCost', () => {
 		expect(c.host.known).toBe(false);
 		expect(c.fits).toBe(true);
 		expect(c.line).toBe('Uses 8 GB of RAM.');
+	});
+});
+
+describe('several at once (WP-15)', () => {
+	const small = { vcpus: 2, memory_mib: 4 * GIB, disk_gib: 40 };
+	it('checks them together and says how many fit', () => {
+		// 24 GB free on the host: 6 small machines; quota 3 running.
+		const ctx = { cap: capacity(), me: user(), owned: [] };
+		expect(sizeCost(small, ctx, 3).fits).toBe(true);
+		const four = sizeCost(small, ctx, 4);
+		expect(four.fits).toBe(false);
+		expect(four.problems.map((p) => p.kind)).toContain('quota-running');
+		expect(four.host.addMib).toBe(16 * GIB);
+		expect(howManyFit(small, ctx, 4)).toBe(3);
+		expect(howManyFit(small, { ...ctx, me: user({ role: 'admin' }) }, 10)).toBe(6);
 	});
 });
 

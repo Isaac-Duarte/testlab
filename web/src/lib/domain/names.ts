@@ -60,6 +60,33 @@ export function checkMachineName(raw: string, taken: Iterable<string>): NameChec
 	return { ok: true, message: 'Looks good. This name also appears in ControlUp.' };
 }
 
+/** `base-1` to `base-N` (WP-15's several at once), as labd names them. */
+export function batchNames(base: string, count: number): string[] {
+	return Array.from({ length: count }, (_, i) => `${base.trim()}-${i + 1}`);
+}
+
+/** Check the base name of several machines created at once: each `base-i` must be valid and free. */
+export function checkBatchNames(raw: string, count: number, taken: Iterable<string>): NameCheck {
+	const base = raw.trim();
+	const max = MACHINE_NAME_MAX - `-${count}`.length;
+	if (base.length > max) {
+		const s = slugify(base, max);
+		return { ok: false, message: `Use ${max} characters or fewer, so “-${count}” still fits. Try “${s}”.`, suggestion: s };
+	}
+	const one = checkMachineName(base, []);
+	if (!one.ok) return one;
+	const set = new Set(taken);
+	const clash = batchNames(base, count).filter((n) => set.has(n));
+	if (clash.length) {
+		let i = 2;
+		while (batchNames(`${base}${i}`, count).some((n) => set.has(n))) i++;
+		const s = `${base}${i}`;
+		return { ok: false, message: `You already have ${clash.map((n) => `“${n}”`).join(', ')}. Try “${s}”.`, suggestion: s };
+	}
+	const names = batchNames(base, count);
+	return { ok: true, message: `Creates ${names[0]} to ${names[names.length - 1]}. The names also appear in ControlUp.` };
+}
+
 export function checkSnapshotName(raw: string, taken: Iterable<string> = []): NameCheck {
 	const name = raw.trim();
 	if (!name) return { ok: false, message: 'Enter a name, like before-update.' };

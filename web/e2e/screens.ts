@@ -25,7 +25,7 @@ export const LONG = {
 export interface Screen {
 	/** File-name friendly: the golden is `<name>-<desktop|phone>-linux.png`. */
 	name: string;
-	fixture: 'default' | 'empty' | 'long-values' | 'base-images';
+	fixture: 'default' | 'empty' | 'long-values' | 'base-images' | 'network';
 	who: Who | string | null;
 	/** Open the screen and wait until it shows what it should (data loaded). */
 	open: (page: Page, seeded: Seeded) => Promise<void>;
@@ -234,6 +234,46 @@ export const SCREENS: Screen[] = [
 			await page.getByRole('radio', { name: /^Windows 11/ }).click();
 			await page.getByRole('radiogroup', { name: 'Start from' }).getByRole('radio', { name: /^Win11 with Office/ }).click();
 			await expect(page.getByRole('radiogroup', { name: 'Start from' }).getByRole('radio', { name: /^Win11 with Office/ })).toBeChecked();
+		}
+	},
+	{
+		// WP-15: network condition badges on the cards.
+		name: 'machines-network',
+		fixture: 'network',
+		who: 'member',
+		open: async (page) => {
+			await page.goto('/');
+			await expect(page.getByTestId('net-badge')).toHaveCount(3);
+		}
+	},
+	{
+		// WP-15: the machine page's Network section, changing to custom values.
+		name: 'machine-network-edit',
+		fixture: 'network',
+		who: 'member',
+		open: async (page, seeded) => {
+			await page.goto(`/machines/${seeded.machines['max-slow']}`);
+			await h1(page, 'max-slow');
+			const net = page.getByRole('region', { name: 'Network' });
+			await net.getByRole('button', { name: 'Change network…' }).click();
+			await net.getByLabel('Network condition').selectOption({ label: 'Custom…' });
+			await expect(net.getByLabel('Latency (ms)')).toHaveValue('200');
+		}
+	},
+	{
+		// WP-15: several at once, on Review and name.
+		name: 'wizard-batch',
+		fixture: 'network',
+		who: 'member',
+		open: async (page) => {
+			await page.goto('/machines/new');
+			await page.getByRole('button', { name: 'Next: size' }).click();
+			await page.getByRole('radio', { name: /^Small/ }).click();
+			await page.getByRole('button', { name: 'Next: agent' }).click();
+			await page.getByRole('button', { name: 'Next: review and name' }).click();
+			await page.getByLabel('Machine name').fill('agent');
+			await page.getByLabel('How many').fill('2');
+			await expect(page.getByText('Creates agent-1 to agent-2. The names also appear in ControlUp.')).toBeVisible();
 		}
 	}
 ];

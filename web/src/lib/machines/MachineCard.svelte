@@ -26,6 +26,7 @@
 	import OsIcon from '#lib/ui/OsIcon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
+	import NetBadge from './NetBadge.svelte';
 
 	let {
 		m,
@@ -149,6 +150,7 @@
 		{#if m.imported}<span class="chip">Imported</span>{/if}
 		{#if m.gpu}<span class="chip">Graphics card</span>{/if}
 		{#if m.shared}<span class="chip">Shared</span>{/if}
+		<NetBadge {m} />
 		{#if expiry}<span class="chip warn">{expiry}</span>{/if}
 		{#if idleSoon}<span class="chip warn">{idleSoon}</span>{/if}
 	</div>

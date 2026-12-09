@@ -16,6 +16,7 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import GuestLogin from './GuestLogin.svelte';
 	import LifecycleControls from './LifecycleControls.svelte';
+	import NetworkControl from './NetworkControl.svelte';
 	import { clock } from '#lib/data/clock.svelte.js';
 	import { lifecycleQuery } from '#lib/data/queries.svelte.js';
 	import { expiryDetail, idleDetail } from '#lib/domain/lifecycle.js';
@@ -129,6 +130,8 @@
 				{/if}
 			</div>
 		</section>
+
+		{#if !m.imported && m.state !== 'archived'}<NetworkControl {m} {canUse} />{/if}
 
 		<section class="card pad stack" style="gap:10px" aria-labelledby="notes-t">
 			<h2 id="notes-t" class="sec-title">Notes</h2>

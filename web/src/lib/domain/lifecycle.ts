@@ -11,6 +11,20 @@ export const IDLE_WARN_MS = 60 * 60_000;
 /** Choices for "Deletes itself" on the machine page (days from now). */
 export const EXPIRY_CHOICES = [1, 3, 7, 14, 30, 90] as const;
 
+/** "Stopped after 4 h idle." when labd stopped it for being idle, else "Stopped." (WP-27). */
+export function stoppedText(m: Pick<Machine, 'state' | 'idle_stopped_hours'>): string {
+	return m.state === 'stopped' && m.idle_stopped_hours != null ? `Stopped after ${m.idle_stopped_hours} h idle.` : 'Stopped.';
+}
+
+/** Days from now a machine may be set to delete itself (labd refuses anything else). */
+export const EXPIRY_LIMITS = [1, 365] as const;
+
+/** Why `days` can't be a deletion date, or '' when it can. */
+export function expiryDaysProblem(days: number): string {
+	const [lo, hi] = EXPIRY_LIMITS;
+	return Number.isInteger(days) && days >= lo && days <= hi ? '' : `Pick a whole number of days from ${lo} to ${hi}.`;
+}
+
 const pad = (n: number) => String(n).padStart(2, '0');
 
 /** Whole local calendar days from `now` to `at` (0 = today, 1 = tomorrow). */

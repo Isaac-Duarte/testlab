@@ -620,6 +620,7 @@ pub async fn create_machine(
         keep_running: false,
         last_activity_at: None,
         idle_stop_at: None,
+        idle_stopped_hours: None,
         state_changed_at: db::now(),
         disk_used_gib: None,
         archive: None,
@@ -641,10 +642,17 @@ pub async fn create_machine(
         crate::agent::set_details(
             &st.db,
             id,
-            Some(&format!(
-                "Came with the base image \"{}\". It registers with ControlUp on the machine's first boot.",
-                r.image.name
-            )),
+            Some(&if c.agent_first_boot == Some(false) {
+                format!(
+                    "Came with the base image \"{}\". The agent had already started on {} before the image was made, so it may not register as a new device.",
+                    r.image.name, c.source_machine_name
+                )
+            } else {
+                format!(
+                    "Came with the base image \"{}\". It registers with ControlUp on the machine's first boot.",
+                    r.image.name
+                )
+            }),
             None,
         )
         .await?;

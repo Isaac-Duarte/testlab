@@ -36,8 +36,10 @@ Then **Install method per OS**:
   ```
 
   Testlab adds `-g`, `-p` and `-x` from the profile unless the command has them. Each part goes to the machine as its own argument, without a shell, so shell operators (`|`, `&&`, `;`, `>`, `$(…)`) are refused. For the script, only its options (`-t -d -p -x -g`) are accepted, each with a value; `-t` and `-d` are required. A `.deb` works with e.g. `dpkg -i "{installer}"`.
-- **Guided steps**: steps you write (Markdown), shown as a checklist on the machine's Agent tab. ChromeOS uses this.
-- **Not available**: the profile isn't offered for that system. New profiles start here for Linux (switch it to Automatic) and macOS (no automatic install yet).
+- **Guided steps**: steps you write (Markdown), shown as a checklist on the machine's Agent tab. Use this for ChromeOS.
+- **Off**: the profile isn't offered for that system. New profiles start here for Linux (switch it to Automatic), ChromeOS (pick Guided and add steps) and macOS (no automatic install yet).
+
+**Create profile** stays disabled until the name, tenant and registration code are filled in; the form says which are missing. If Testlab refuses a value when you save, the error is shown on that field (for example the install command), not as a pop-up.
 
 ## The registration code
 

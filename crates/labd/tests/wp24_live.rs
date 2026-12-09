@@ -347,6 +347,7 @@ async fn use_cached_golden(l: &Live, catalog_id: &str, iso: &str) {
                 sha256: None,
                 managed: false,
                 used_by: 0,
+                used_by_names: vec![],
                 job_id: None,
                 error: None,
                 created_at: labd::db::now(),

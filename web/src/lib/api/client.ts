@@ -83,7 +83,7 @@ export async function errorFromResponse(res: Response): Promise<LabApiError> {
 	try {
 		const json = await res.json();
 		if (json && typeof json.message === 'string') {
-			body = { code: String(json.code ?? 'unknown'), message: json.message, hint: json.hint ?? null };
+			body = { code: String(json.code ?? 'unknown'), message: json.message, hint: json.hint ?? null, ...(typeof json.field === 'string' ? { field: json.field } : {}) };
 		}
 	} catch {
 		// not JSON: a proxy error page, or labd isn't running behind the dev proxy

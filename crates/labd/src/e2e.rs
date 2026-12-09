@@ -114,6 +114,10 @@ pub struct FixtureCustomImage {
     /// The ControlUp agent version in it, if any.
     #[serde(default)]
     pub agent_version: Option<String>,
+    /// The agent in it starts on each clone's first boot (`true`), had already started on
+    /// the source machine (`false`), or not known (absent).
+    #[serde(default)]
+    pub agent_first_boot: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -160,6 +164,10 @@ pub struct FixtureImage {
     /// still needs its base image built).
     #[serde(default = "golden")]
     pub kind: ImageKind,
+    /// A failed file (no data) with this error instead of a ready one, e.g. labd's
+    /// "the build was cancelled".
+    #[serde(default)]
+    pub failed: Option<String>,
 }
 
 fn golden() -> ImageKind {
@@ -199,6 +207,22 @@ pub struct FixtureMachine {
     /// and state change are moved back, and so is labd's start (the idle floor).
     #[serde(default)]
     pub idle_for_minutes: Option<u64>,
+    /// The ControlUp agent, as if installed with that fixture profile (fake mode has no
+    /// Windows installer to run).
+    #[serde(default)]
+    pub agent: Option<FixtureAgent>,
+}
+
+/// An installed agent on a fixture machine.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureAgent {
+    /// Name of a fixture agent profile.
+    pub profile: String,
+    pub version: String,
+    /// Installed with Start on first boot and not restarted since.
+    #[serde(default)]
+    pub start_on_first_boot: bool,
 }
 
 fn small() -> SizePreset {
@@ -458,6 +482,7 @@ impl FakeLab {
         Router::new()
             .route("/__test/reset", post(reset_handler))
             .route("/__test/archive-drive", post(drive_handler))
+            .route("/__test/lifecycle-pass", post(lifecycle_handler))
             .fallback(forward)
             .with_state(self.clone())
     }
@@ -498,6 +523,29 @@ async fn reset_handler(State(lab): State<Arc<FakeLab>>, body: axum::body::Bytes)
             )
                 .into_response()
         }
+    }
+}
+
+/// `POST /__test/lifecycle-pass`: run labd's expiry and idle-stop pass now (it otherwise
+/// runs once a minute), e.g. to stop a fixture machine that has been idle for hours.
+async fn lifecycle_handler(State(lab): State<Arc<FakeLab>>) -> Response {
+    let state = lab
+        .current
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.state.clone());
+    let Some(st) = state else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no state yet").into_response();
+    };
+    let now = st.lifecycle.now();
+    match crate::lifecycle::sweep(&st, now).await {
+        Ok(r) => axum::Json(json!({ "report": format!("{r:?}") })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -790,13 +838,18 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
                     kind: img.kind,
                     name: entry.name().to_owned(),
                     path: st.config.data_dir.join(file).to_string_lossy().into_owned(),
-                    state: ImageState::Ready,
-                    size_bytes: Some(4 << 30),
-                    sha256: Some("0".repeat(64)),
+                    state: if img.failed.is_some() {
+                        ImageState::Failed
+                    } else {
+                        ImageState::Ready
+                    },
+                    size_bytes: img.failed.is_none().then_some(4 << 30),
+                    sha256: img.failed.is_none().then(|| "0".repeat(64)),
                     managed: true,
                     used_by: 0,
+                    used_by_names: vec![],
                     job_id: None,
-                    error: None,
+                    error: img.failed.clone(),
                     created_at: db::now(),
                     custom: None,
                 },
@@ -924,6 +977,33 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
                 st.lifecycle.set_idle_floor(floor);
             }
         }
+        if let Some(a) = &m.agent {
+            let mid: Uuid = id.parse()?;
+            let pid = *out.agent_profiles.get(&a.profile).ok_or_else(|| {
+                anyhow::anyhow!("fixture machine {}: unknown agent profile", m.name)
+            })?;
+            db::set_agent_profile(&st.db, mid, Some(pid)).await?;
+            db::set_agent_state(
+                &st.db,
+                mid,
+                lab_core::AgentState::Installed,
+                Some(Some(a.version.as_str())),
+            )
+            .await?;
+            crate::agent::set_start_on_boot(&st.db, mid, a.start_on_first_boot).await?;
+            let msg = if a.start_on_first_boot {
+                format!(
+                    "ControlUp Agent Manager {} installed. Starts and registers on the next restart.",
+                    a.version
+                )
+            } else {
+                format!(
+                    "ControlUp Agent Manager {} installed. The ControlUp Agent is installed and running.",
+                    a.version
+                )
+            };
+            crate::agent::set_details(&st.db, mid, Some(&msg), None).await?;
+        }
         out.machines.insert(m.name.clone(), id.parse()?);
     }
 
@@ -975,6 +1055,7 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
                     sha256: None,
                     managed: true,
                     used_by: 0,
+                    used_by_names: vec![],
                     job_id: None,
                     error: None,
                     created_at: db::now(),
@@ -988,6 +1069,7 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
                         disk_gib: m.resources.disk_gib,
                         agent_profile_id: None,
                         agent_version: c.agent_version.clone(),
+                        agent_first_boot: c.agent_first_boot,
                     }),
                 },
                 source_url: None,

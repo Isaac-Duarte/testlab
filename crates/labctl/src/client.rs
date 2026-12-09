@@ -140,6 +140,7 @@ impl Client {
                 code: format!("http_{}", status.as_u16()),
                 message: format!("labd answered HTTP {status} without an error body"),
                 hint: Some("Check that --url points at labd (not another service).".into()),
+                field: None,
             });
             return Err(ClientError::Api {
                 status: status.as_u16(),
@@ -243,6 +244,7 @@ impl Client {
                 code: format!("http_{}", status.as_u16()),
                 message: format!("labd answered HTTP {status}"),
                 hint: None,
+                field: None,
             });
             return Err(ClientError::Api {
                 status: status.as_u16(),
@@ -293,6 +295,7 @@ impl Client {
                 code: format!("http_{}", status.as_u16()),
                 message: format!("labd answered HTTP {status}"),
                 hint: None,
+                field: None,
             });
             return Err(ClientError::Api {
                 status: status.as_u16(),
@@ -524,6 +527,7 @@ pub(crate) mod tests {
             keep_running: false,
             last_activity_at: None,
             idle_stop_at: None,
+            idle_stopped_hours: None,
             state_changed_at: time::OffsetDateTime::UNIX_EPOCH,
             disk_used_gib: None,
             archive: None,
@@ -565,6 +569,7 @@ pub(crate) mod tests {
                 code: "capacity".into(),
                 message: "not enough capacity: 4 GiB needed".into(),
                 hint: Some("Stop a machine first.".into()),
+                field: None,
             },
         };
         assert_eq!(
@@ -577,6 +582,7 @@ pub(crate) mod tests {
                 code: "unauthenticated".into(),
                 message: "Couldn't identify you".into(),
                 hint: Some("Open Testlab from a device on the tailnet".into()),
+                field: None,
             },
         };
         let r = e.render();

@@ -223,6 +223,13 @@ async fn extend_and_keep_running() {
     let o = labctl(&url, &["extend", "web-2", "400d"]).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("1d to 365d"), "{}", o.stderr);
+    let o = labctl(&url, &["extend", "web-2", "0d"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("isn't between 1d and 365d"),
+        "{}",
+        o.stderr
+    );
 
     let o = labctl(&url, &["keep-running", "web-2", "on"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
@@ -459,4 +466,36 @@ async fn agent_profiles_install_status_logs_uninstall() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     let o = labctl(&url, &["agent", "status", "w1", "--cached"]).await;
     assert!(o.stdout.contains("not installed"), "{}", o.stdout);
+}
+
+#[tokio::test]
+async fn delete_needs_confirmation_or_yes() {
+    let (_app, url) = labd_as_alice().await;
+    create(&url, "web-3").await;
+
+    // No terminal in tests: without --yes it refuses and deletes nothing.
+    let o = labctl(&url, &["delete", "web-3"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("Deleting web-3 needs confirmation"),
+        "{}",
+        o.stderr
+    );
+    assert!(o.stderr.contains("--yes"), "{}", o.stderr);
+    let o = labctl(&url, &["machine", "web-3"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+
+    let o = labctl(&url, &["delete", "web-3", "--yes", "--wait"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "Delete web-3: done.\n");
+    let o = labctl(&url, &["machine", "web-3"]).await;
+    assert_eq!(o.code, 1);
+}
+
+#[test]
+fn typed_confirmation_must_match() {
+    use labctl::cli::check_confirmation;
+    assert!(check_confirmation("web-3", "web-3\n").is_ok());
+    let e = check_confirmation("web-3", "web-33\n").unwrap_err();
+    assert!(e.render().contains("Not deleted"), "{}", e.render());
 }

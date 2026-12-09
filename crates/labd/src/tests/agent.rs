@@ -420,11 +420,28 @@ async fn profiles_crud_permissions_and_reveal() {
     )
     .await;
     assert_eq!(v["code"], "newc0de");
-    for bad in [
-        json!({ "windows": { "method": "automatic", "command": "msiexec /qn" } }),
-        json!({ "windows": { "method": "automatic", "command": "msiexec /i {installer} {tenent}" } }),
-        json!({ "code": "has space" }),
-        json!({ "name": "" }),
+    // WP-27: each refusal names the field it is about, so the UI can mark it.
+    for (bad, field) in [
+        (
+            json!({ "windows": { "method": "automatic", "command": "msiexec /qn" } }),
+            "windows.command",
+        ),
+        (
+            json!({ "windows": { "method": "automatic", "command": "msiexec /i {installer} {tenent}" } }),
+            "windows.command",
+        ),
+        (
+            json!({ "windows": { "method": "automatic", "command": "msiexec /i \"{installer}\" /qn bogus" } }),
+            "windows.command",
+        ),
+        (json!({ "code": "has space" }), "code"),
+        (json!({ "name": "" }), "name"),
+        (json!({ "tenant": "https://x" }), "tenant"),
+        (json!({ "proxy": "nope" }), "proxy"),
+        (
+            json!({ "chrome_os": { "method": "guided", "steps": ["x".repeat(5000)] } }),
+            "chrome_os.steps",
+        ),
     ] {
         let (s, v) = call(
             &app,
@@ -436,7 +453,19 @@ async fn profiles_crud_permissions_and_reveal() {
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
         assert_api_error(&v, "invalid");
+        assert_eq!(v["field"], field, "{bad}: {v}");
     }
+    // Errors about no field in particular don't have one.
+    let (s, v) = call(
+        &app,
+        "PATCH",
+        &format!("/api/agent-profiles/{}", Uuid::new_v4()),
+        Some(ALICE),
+        Some(json!({ "name": "x" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert!(v.get("field").is_none(), "{v}");
     // A malformed body doesn't echo values back.
     let (s, b) = send(
         &app,
@@ -1196,7 +1225,10 @@ async fn download_latest_and_start_on_first_boot() {
     assert_eq!(a["state"], "installed", "{a}");
     assert_eq!(a["starts_on_next_boot"], true, "{a}");
     assert!(
-        a["message"].as_str().unwrap().starts_with("Installed."),
+        a["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("installed. Starts and registers on the next restart."),
         "{a}"
     );
     // The real MSI starts the service anyway: still installed, and the message says when it
@@ -1210,7 +1242,12 @@ async fn download_latest_and_start_on_first_boot() {
     )
     .await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
-    assert!(job.message.contains("ONLYSTARTONBOOT=1"), "{}", job.message);
+    assert!(
+        job.message
+            .contains("Registers on the next restart (Start on first boot)."),
+        "{}",
+        job.message
+    );
     // The fresh download was reused, not fetched again.
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     let execs = app.provider.execs.lock().unwrap().clone();

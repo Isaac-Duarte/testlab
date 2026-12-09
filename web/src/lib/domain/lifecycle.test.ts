@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { machine } from '#lib/test-fixtures.js';
-import { expiryChip, expiryDetail, expirySoon, expiryWhen, idleDetail, idleWarning } from './lifecycle.js';
+import { expiryChip, expiryDaysProblem, expiryDetail, expirySoon, expiryWhen, idleDetail, idleWarning, stoppedText } from './lifecycle.js';
 
 const on = { expiry_enabled: true, idle_stop_hours: 4 };
 // Local time, so the calendar-day wording doesn't depend on the test machine's zone.
@@ -50,5 +50,18 @@ describe('idle stop wording (WP-22)', () => {
 		expect(idleDetail(machine({ keep_running: true }), on, now)).toBe('Never (Keep running is on)');
 		expect(idleDetail(machine(), { ...on, idle_stop_hours: 0 }, now)).toBe('Never (off for everyone)');
 		expect(idleDetail(machine({ imported: true }), on, now)).toBe('Never (imported)');
+	});
+});
+
+describe('WP-27', () => {
+	it('says a machine was stopped for being idle, only while it is stopped', () => {
+		expect(stoppedText(machine({ state: 'stopped', idle_stopped_hours: 4 }))).toBe('Stopped after 4 h idle.');
+		expect(stoppedText(machine({ state: 'stopped', idle_stopped_hours: null }))).toBe('Stopped.');
+		expect(stoppedText(machine({ state: 'running', idle_stopped_hours: 4 }))).toBe('Stopped.');
+	});
+	it('takes 1 to 365 whole days for automatic deletion, like labd', () => {
+		expect(expiryDaysProblem(1)).toBe('');
+		expect(expiryDaysProblem(365)).toBe('');
+		for (const d of [0, 366, 2.5, NaN, -1]) expect(expiryDaysProblem(d)).toMatch(/from 1 to 365/);
 	});
 });

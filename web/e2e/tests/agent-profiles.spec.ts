@@ -30,7 +30,9 @@ test('create a profile, edit it, use it for a new machine; a used profile can’
 	const edit = page.getByRole('region', { name: 'Edit “Field demo”' });
 	await expect(edit).toBeVisible();
 	await expect(tile(page, 'Field demo')).toHaveAttribute('aria-pressed', 'true');
-	await expect(tile(page, 'Field demo')).toContainText('field-demo.example.com, Windows, Linux, ChromeOS');
+	// ChromeOS starts Off (WP-27): a guided method without steps would do nothing.
+	await expect(tile(page, 'Field demo')).toContainText('field-demo.example.com, Windows, Linux');
+	await expect(tile(page, 'Field demo')).not.toContainText('ChromeOS');
 	await expect(tile(page, 'Field demo')).toContainText('Not used yet');
 	// The code is stored and hidden.
 	await expect(edit.getByRole('textbox', { name: 'Registration code, hidden' })).toBeVisible();
@@ -126,7 +128,8 @@ test('bad input says what’s wrong before saving; labd’s refusal is shown too
 	await expect(problem).toHaveText('A proxy test IP needs a proxy too.');
 	await form.getByLabel(/Proxy test IP/).fill('');
 	await form.getByLabel('Profile name').fill('   ');
-	await expect(problem).toHaveText('Give the profile a name.');
+	// A new profile says which required fields are still empty (WP-27).
+	await expect(problem).toHaveText('Needs a name.');
 	// Names are capped at labd's limit (64 characters).
 	await form.getByLabel('Profile name').fill('x'.repeat(80));
 	await expect(form.getByLabel('Profile name')).toHaveValue('x'.repeat(64));
@@ -135,13 +138,16 @@ test('bad input says what’s wrong before saving; labd’s refusal is shown too
 	await expect(form.getByText('Unsaved changes')).toBeVisible();
 	await expect(create).toBeEnabled();
 
-	// Something only labd catches (an underscore isn't valid in a host name): the toast says
-	// what and how to fix it, and nothing is created.
+	// Something only labd catches (an underscore isn't valid in a host name): it's shown on
+	// the Tenant field itself (WP-27), not in a toast over the Save button; nothing is created.
 	await form.getByLabel('Tenant').fill('lab_tenant.example.com');
 	await create.click();
-	await expect(toasts(page).getByText('Couldn’t create the profile')).toBeVisible();
-	await expect(toasts(page).getByText("That tenant doesn't look right.")).toBeVisible();
-	await expect(toasts(page).getByText(/without spaces, quotes or https:\/\//)).toBeVisible();
+	const tenant = form.getByLabel('Tenant');
+	await expect(tenant).toHaveAttribute('aria-invalid', 'true');
+	await expect(tenant).toBeFocused();
+	await expect(form.getByRole('alert')).toContainText("That tenant doesn't look right.");
+	await expect(form.getByRole('alert')).toContainText(/without spaces, quotes or https:\/\//);
+	await expect(toasts(page).getByText('Couldn’t create the profile')).toHaveCount(0);
 	await expect(tile(page, 'Pasted tenant')).toContainText('Not saved yet');
 	await expect(form).toBeVisible();
 	expect(await (await page.request.get('/api/agent-profiles')).text()).not.toContain('Pasted tenant');

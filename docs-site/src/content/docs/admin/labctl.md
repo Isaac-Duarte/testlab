@@ -35,4 +35,6 @@ On the host itself, `http://127.0.0.1:7610` (the default) has no Tailscale ident
 
 Machines are named by name, id or id prefix. `--json` prints raw JSON. Commands that start a job return once it's queued; `--wait` waits for it (up to 30 minutes, 3 hours for base image builds).
 
+`labctl delete win11-test` deletes a machine with its snapshots. Like the web UI, it asks you to type the machine's name; in a script, pass `--yes` instead (without a terminal and without `--yes` it refuses).
+
 Admin-only commands (images, backups) need an admin's identity, like the web UI.

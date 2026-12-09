@@ -64,6 +64,7 @@ pub(super) async fn fake_golden(l: &Lib, catalog_id: &str) -> PathBuf {
                 sha256: None,
                 managed: true,
                 used_by: 0,
+                used_by_names: vec![],
                 job_id: None,
                 error: None,
                 created_at: db::now(),
@@ -439,6 +440,8 @@ async fn clones_get_a_seed_a_login_and_rdp_credentials() {
     let (_, imgs) = get(&l.app, "/api/images", ALICE).await;
     let gid = imgs[0]["id"].as_str().unwrap().to_owned();
     assert_eq!(imgs[0]["used_by"], 1);
+    // WP-27: and by name, so the UI can say which machine.
+    assert_eq!(imgs[0]["used_by_names"], json!(["win-a"]), "{imgs}");
     let (s, v) = call(
         &l.app,
         "DELETE",

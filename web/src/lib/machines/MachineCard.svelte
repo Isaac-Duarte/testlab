@@ -19,7 +19,7 @@
 	import { ago, diskSize, firstName, initials, sizeLine, timeLeft } from '#lib/domain/format.js';
 	import { clock } from '#lib/data/clock.svelte.js';
 	import { lifecycleQuery } from '#lib/data/queries.svelte.js';
-	import { expiryChip, idleWarning } from '#lib/domain/lifecycle.js';
+	import { expiryChip, idleWarning, stoppedText } from '#lib/domain/lifecycle.js';
 	import { machineStatus, TRANSIENT_STATES } from '#lib/domain/status.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
@@ -177,7 +177,7 @@
 	{:else if m.state === 'paused'}
 		<p style="font-size:12.5px" class="muted">Paused. Still holds its RAM.</p>
 	{:else}
-		<p style="font-size:12.5px" class="muted">Stopped. Uses no RAM.</p>
+		<p style="font-size:12.5px" class="muted">{stoppedText(m)} Uses no RAM.</p>
 	{/if}
 
 	{#if showOwner}

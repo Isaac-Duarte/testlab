@@ -1,0 +1,6 @@
+{
+	"users": [
+		{ "login": "admin@example.com", "name": "Ada Admin", "role": "admin" },
+		{ "login": "member@example.com", "name": "Max Member", "role": "member" }
+	]
+}

@@ -1,0 +1,218 @@
+# Browser tests (web/e2e)
+
+Playwright tests that open the real SPA, served by a real labd in **E2E fake mode**:
+the real API, jobs, database and permission checks, with fake machines (no libvirt),
+fake image files and identities taken from a test cookie instead of Tailscale.
+
+They catch what the unit tests (vitest on `src/lib/domain`) can't: layout, wiring
+between components, `$effect`s, dialogs, what each role sees.
+
+## Run them
+
+From `web/`:
+
+```sh
+npm run build                     # the tests serve web/build; rebuild after UI changes
+npm run e2e                       # all tests, headless Chromium
+npm run e2e -- wizard             # files matching "wizard"
+npm run e2e -- -g "reset to clean"   # tests whose title matches
+npm run e2e -- --headed           # watch it
+npm run e2e -- --ui               # Playwright UI mode: time travel, pick tests, watch mode
+npm run e2e -- --debug            # step through with the inspector
+npx playwright show-trace e2e/test-results/<test>/trace.zip   # after a failure
+```
+
+`./ci.sh` runs them after the web build (about 20 s for the suite, plus building
+`labd-e2e`). Skip them for a quick local run with `./ci.sh --no-e2e` or `CI_SKIP_E2E=1`.
+
+First time only, install the browser (no sudo needed; this host already has its system
+libraries):
+
+```sh
+npx playwright install chromium
+```
+
+### What happens when you run them
+
+`e2e/playwright.config.ts` picks a free port, then its `webServer` runs (from the repo root)
+
+```sh
+cargo build -p labd --features e2e --bin labd-e2e
+target/debug/labd-e2e --port <port> --fixtures web/e2e/fixtures --fixture default
+```
+
+`labd-e2e` listens on **127.0.0.1 only**, keeps its state in a new temp folder (removed
+on exit), and serves `web/build` from disk (debug build), so a UI change needs
+`npm run build` but no Rust rebuild.
+
+There is one labd and one state, so tests run one at a time (`workers: 1`), and every
+test starts from a fresh copy of the `default` fixture (the auto fixture in `support.ts`).
+
+Determinism: Chromium only, 1280×800 at scale 1, `en-US`, timezone `UTC`, dark theme
+(the app default), `prefers-reduced-motion: reduce`, no service workers. Every request
+that isn't to labd is aborted, so nothing reaches the internet. The SPA's fonts are
+bundled (`@fontsource-variable/*`, in `web/build/_app`), not loaded from a CDN.
+`labd-e2e` itself points `HTTP(S)_PROXY` at a dead port, so an admin pressing Download
+on the Images page fails fast instead of downloading.
+
+## Writing a flow
+
+```ts
+// e2e/tests/my-flow.spec.ts
+import { expect, loginAs, test } from '../support';
+
+test('a member can stop their machine', async ({ page, seeded }) => {
+	await loginAs(page, 'member');
+	await page.goto(`/machines/${seeded.machines['max-server']}`);
+	await page.getByRole('button', { name: 'Stop', exact: true }).click();
+	await expect(page.getByRole('main').getByText('Status: Stopped', { exact: true })).toBeVisible({ timeout: 10_000 });
+});
+```
+
+- Import `test` and `expect` from `../support`, not from `@playwright/test`: that's what
+  resets the fixture and blocks outside requests.
+- Assert on what a person sees or hears: `getByRole` with the accessible name,
+  `getByLabel`, `getByText`. No CSS classes or test ids. Layout checks (like
+  `layout.spec.ts`) are the exception: they measure elements, so they may select them by class.
+- `seeded` holds the ids the reset created: `seeded.machines['ada-server']`,
+  `seeded.users['member@example.com']`, `seeded.agent_profiles['Lab tenant']`.
+- Some text appears more than once (progress bars in the jobs panel, toasts and the page).
+  Scope with `page.getByRole('main')`, the `Notifications` region (toasts) or a dialog
+  (`page.getByRole('alertdialog', { name: … })`).
+- Copy uses typographic quotes and apostrophes (`’ “ ”`, see docs/voice.md). Copy them
+  from the source; API messages from labd use plain `'`.
+
+### Waiting for jobs
+
+Machine operations are jobs. In fake mode every VM operation (create, start, stop,
+snapshot, revert, delete) takes `job_delay_ms` (700 ms in `default`), so a test can see
+"running" and then "done". A create with a clean snapshot takes about 2 s.
+
+- Prefer waiting for what the person sees: the toast (`"max-server is stopped"`), the
+  status badge, the finished view. Give those a longer timeout (`{ timeout: 10_000 }`).
+- `waitForJobs(request)` polls `/api/jobs` until nothing is queued or running (for
+  setup steps or before checking something that isn't on screen).
+- Need it slower or instant? `await resetFixture(request, 'default', { jobDelayMs: 3000 })`
+  at the start of the test (0 = instant).
+
+## Fixtures
+
+JSON files in `e2e/fixtures/`, loaded by name. `POST /__test/reset`
+`{"fixture": "<name>", "job_delay_ms": <optional>}` throws the whole state away (new
+database, new fake provider) and seeds it again; it answers with the ids it created.
+From a test: `await resetFixture(request, 'empty')`.
+
+Seeding goes through the real API where there is one (machines are created, snapshotted,
+shared and stopped by their owners), so seeded data looks like real data and fills the
+audit log.
+
+```jsonc
+{
+	"job_delay_ms": 700,                       // optional, default 700
+	"users": [                                 // in order; roles are explicit
+		{ "login": "admin@example.com", "name": "Ada Admin", "role": "admin" },
+		{ "login": "member@example.com", "name": "Max Member", "role": "member",
+		  "quota": { "max_vcpus": 16, "max_memory_mib": 32768, "max_disk_gib": 400, "max_running": 3 } }
+	],
+	"images": [                                // ready files in the image library
+		{ "catalog_id": "ubuntu-24.04-server" },          // golden (default): can be created
+		{ "catalog_id": "win11-24h2", "kind": "iso" }     // installer only: Windows needs setup
+	],
+	"agent_profiles": [                        // POST /api/agent-profiles bodies, as the first admin
+		{ "name": "Lab tenant", "tenant": "lab.example.com", "code": "E2E-CODE-0001" }
+	],
+	"machines": [
+		{ "owner": "member@example.com", "name": "max-server",
+		  "os_variant": "ubuntu-24.04-server",     // needs a golden image above
+		  "size": "small",                         // small (default), medium, large
+		  "state": "running",                      // running (default) or stopped
+		  "clean_snapshot": true,                  // the automatic "clean" snapshot
+		  "snapshots": ["before-update"],          // more, in order
+		  "shared": false,
+		  "notes": "Markdown notes" }
+	],
+	"audit": [                                 // extra audit entries
+		{ "actor": "admin@example.com", "action": "settings.update", "target_kind": "setting",
+		  "target": "default_quota", "detail": {} }
+	]
+}
+```
+
+Only catalog entries labd can create are usable as `os_variant`: today that's
+`ubuntu-24.04-server`, and `win11-24h2` if you give it a golden image (the rest are
+"not automated yet" in `crates/labd/catalog.yaml`). Unknown fields are rejected.
+
+### `default`
+
+| Login | Name | Role | Owns |
+|---|---|---|---|
+| admin@example.com | Ada Admin | admin | `ada-server` (medium, running, snapshots `clean` and `before-update`) |
+| member@example.com | Max Member | member | `max-server` (running, `clean`), `max-stopped` (stopped) |
+| olga@example.com | Olga Other | member | `olga-private` (not shared), `olga-shared` (shared, with notes) |
+
+Images: Ubuntu Server ready; Windows 11 has its installer but no base image (so the
+wizard shows "An admin needs to build the Windows 11 base image first."). One agent
+profile, "Lab tenant" (Windows automatic, Linux off).
+
+### `empty`
+
+An admin and a member; no images, profiles or machines (first-run screens).
+
+Add a fixture by adding a file; use it with `resetFixture(request, '<file name>')`.
+Changing `default` changes every test's starting point, so prefer a new file for
+anything special.
+
+## Identity
+
+There is no Tailscale in fake mode. `labd-e2e` takes the login from:
+
+1. the header `X-Testlab-Test-User: member@example.com`, else
+2. the cookie `testlab_test_user=member@example.com`, else
+3. nobody: the API answers 401 and the SPA shows "Couldn’t identify you".
+
+The role and display name come from the fixture (an unknown login becomes a member;
+the very first one an admin if the fixture has no users).
+`loginAs(page, 'admin' | 'member' | 'olga' | '<any login>')` sets the cookie, so every
+request from the page carries it (fetch, the live-updates EventSource, navigations).
+`logout(page)` removes it. For `request` (API) calls, send the header.
+
+Using fake mode for a demo: `cargo run -p labd --features e2e --bin labd-e2e --
+--fixtures web/e2e/fixtures --port 7700`, open http://127.0.0.1:7700 and run
+`document.cookie = 'testlab_test_user=admin@example.com'` in the browser console, then
+reload.
+
+## Why this can't reach production
+
+- Fake mode is the module `labd::e2e` (`crates/labd/src/e2e.rs`), compiled only with the
+  cargo feature `e2e`. The feature is not a default, and nothing in the workspace enables
+  it (only the commands above, explicitly).
+- It's only reachable from a separate binary, `labd-e2e` (`required-features = ["e2e"]`).
+  The `labd` binary never references it: even a build with the feature on serves no
+  `/__test` route and never reads the test header. `deploy/install.sh` builds
+  `cargo build --release -p labd -p labctl`, which has neither.
+- `labd-e2e` binds 127.0.0.1 whatever you pass, uses a temp folder, an in-memory
+  encryption key and no tailscaled, libvirt or production config.
+- `./ci.sh` checks it on every run:
+  - the `labd` binary of the default build contains none of the fake-mode markers
+    (`TESTLAB-E2E-FAKE-MODE`, `x-testlab-test-user`, `testlab_test_user`, `/__test/reset`),
+    and the `labd-e2e` binary does (so the check can't silently pass);
+  - `tests::no_backdoor` (in `cargo test`): the production app, as `main` builds it,
+    answers the test header and cookie with an error and creates no user, and
+    `POST /__test/reset` resets nothing.
+
+## For the next flows: screenshots and accessibility
+
+- **Golden screenshots** (`expect(page).toHaveScreenshot()`): stable already: fonts,
+  viewport, scale, locale, timezone, theme, reduced motion. Still varying between runs:
+  times ("Today 01:05", "just now": labd stamps them with the real clock, so freezing the
+  browser's clock with `page.clock` isn't enough; mask them), machine ids and host names (`tl-admin-ada-server-6ad0`), fake IP
+  addresses (derived from the host name) and image paths (temp folder). Mask those
+  (`mask: [locator]`) or keep them off the screenshot. Snapshots
+  are per platform (`-linux`); generate them on this host.
+- **Accessibility checks**: add `@axe-core/playwright` (`npm i -D @axe-core/playwright`)
+  and run `new AxeBuilder({ page }).analyze()` on each page after it has loaded. The flows
+  here already reach every main page as both roles.
+- **New flows** worth having next: archive and restore, Images admin actions (register a
+  file on the host; downloads are blocked), agent profile create/edit/delete, Team quota
+  edit and its effect in the wizard ("Over your quota"), the console page's states, live
+  updates between two pages (two contexts, two users).

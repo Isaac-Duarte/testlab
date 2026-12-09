@@ -18,6 +18,7 @@ pub mod events;
 pub mod host;
 pub mod images;
 pub mod jobs;
+pub mod lifecycle;
 pub mod machines;
 pub mod settings;
 pub mod snapshots;
@@ -38,6 +39,10 @@ pub mod users;
         users::list_audit,
         host::capacity,
         host::update_host,
+        lifecycle::get_lifecycle,
+        lifecycle::update_lifecycle,
+        lifecycle::set_expiry,
+        lifecycle::set_keep_running,
         settings::get_setting,
         settings::put_setting,
         machines::list_machines,
@@ -138,6 +143,10 @@ pub mod users;
         lab_core::BuildImageRequest,
         lab_core::MachineLogin,
         lab_core::UpdateHostRequest,
+        lab_core::LifecycleSettings,
+        lab_core::UpdateLifecycleRequest,
+        lab_core::SetExpiryRequest,
+        lab_core::KeepRunningRequest,
         lab_core::Setting,
         lab_core::PutSettingRequest,
         lab_core::JobLogLine,
@@ -165,7 +174,7 @@ pub mod users;
         (name = "snapshots", description = "Machine snapshots"),
         (name = "jobs", description = "Long-running operations"),
         (name = "admin", description = "Users and audit log (admins)"),
-        (name = "host", description = "Host capacity and the RAM reserve"),
+        (name = "host", description = "Host capacity, the RAM reserve, expiry and idle stop"),
         (name = "settings", description = "Org settings such as admin-written help text"),
         (name = "events", description = "Live updates (Server-Sent Events)"),
         (name = "images", description = "OS catalog and image library"),
@@ -183,6 +192,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/host", axum::routing::patch(host::update_host))
         .route("/host/capacity", get(host::capacity))
         .route(
+            "/host/lifecycle",
+            get(lifecycle::get_lifecycle).patch(lifecycle::update_lifecycle),
+        )
+        .route(
             "/settings/{key}",
             get(settings::get_setting).put(settings::put_setting),
         )
@@ -199,6 +212,14 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/machines/{id}/start", post(machines::start_machine))
         .route("/machines/{id}/stop", post(machines::stop_machine))
         .route("/machines/{id}/reboot", post(machines::reboot_machine))
+        .route(
+            "/machines/{id}/expiry",
+            axum::routing::put(lifecycle::set_expiry),
+        )
+        .route(
+            "/machines/{id}/keep-running",
+            axum::routing::put(lifecycle::set_keep_running),
+        )
         .route("/machines/{id}/archive", post(archive::archive_machine))
         .route("/machines/{id}/restore", post(archive::restore_machine))
         .route("/machines/{id}/console", post(console::open_console))
@@ -268,6 +289,11 @@ pub fn router(state: AppState) -> Router<AppState> {
             "/machines/{id}/agent/guided-complete",
             post(agent::guided_complete),
         )
+        // Inside require_user: only signed-in, successful actions count as activity.
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            crate::lifecycle::track_activity,
+        ))
         .route_layer(from_fn_with_state(state, crate::auth::require_user));
 
     Router::new()

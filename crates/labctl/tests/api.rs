@@ -197,6 +197,48 @@ async fn machines_table_detail_and_lifecycle() {
 }
 
 #[tokio::test]
+async fn extend_and_keep_running() {
+    let (_app, url) = labd_as_alice().await;
+    create(&url, "web-2").await;
+
+    let o = labctl(&url, &["machine", "web-2"]).await;
+    assert!(o.stdout.contains("Expires:    never\n"), "{}", o.stdout);
+    assert!(o.stdout.contains(" if idle\n"), "{}", o.stdout);
+
+    let o = labctl(&url, &["extend", "web-2", "7d"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.starts_with("web-2 deletes itself at "),
+        "{}",
+        o.stdout
+    );
+    let o = labctl(&url, &["--json", "machine", "web-2"]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert!(v["expires_at"].is_string());
+
+    let o = labctl(&url, &["extend", "web-2", "never"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "web-2 no longer deletes itself.\n");
+
+    let o = labctl(&url, &["extend", "web-2", "400d"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("1d to 365d"), "{}", o.stderr);
+
+    let o = labctl(&url, &["keep-running", "web-2", "on"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "web-2 keeps running when idle.\n");
+    let o = labctl(&url, &["machine", "web-2"]).await;
+    assert!(
+        o.stdout
+            .contains("Idle stop:  never (keep running is on)\n"),
+        "{}",
+        o.stdout
+    );
+    let o = labctl(&url, &["keep-running", "web-2", "off"]).await;
+    assert_eq!(o.stdout, "web-2 stops when idle.\n");
+}
+
+#[tokio::test]
 async fn api_errors_show_message_and_hint() {
     let (_app, url) = labd_as_alice().await;
     create(&url, "web-1").await;

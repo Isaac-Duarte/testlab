@@ -92,6 +92,9 @@ pub async fn test_app_custom(
         images,
         secrets: std::sync::Arc::new(crate::secrets::SecretBox::ephemeral()),
     });
+    crate::lifecycle::init(&state)
+        .await
+        .expect("lifecycle settings");
     TestApp {
         router: crate::app(state.clone()),
         state,

@@ -83,6 +83,9 @@ pub struct Fixture {
     /// Extra audit entries (machines and profiles above add their own).
     #[serde(default)]
     pub audit: Vec<FixtureAudit>,
+    /// `PATCH /api/host/lifecycle` body (as the first admin), e.g. `{"idle_stop_hours": 4}`.
+    #[serde(default)]
+    pub lifecycle: Option<Value>,
 }
 
 fn default_delay() -> u64 {
@@ -139,6 +142,16 @@ pub struct FixtureMachine {
     pub snapshots: Vec<String>,
     #[serde(default)]
     pub notes: Option<String>,
+    /// Deletes itself this many days after the reset (`expires_in_days` of the create).
+    #[serde(default)]
+    pub expires_in_days: Option<u32>,
+    /// "Keep running" on (never stopped for being idle).
+    #[serde(default)]
+    pub keep_running: bool,
+    /// Pretend it has been idle this long already (WP-22; fake mode only): its last activity
+    /// and state change are moved back, and so is labd's start (the idle floor).
+    #[serde(default)]
+    pub idle_for_minutes: Option<u64>,
 }
 
 fn small() -> SizePreset {
@@ -284,6 +297,7 @@ struct Current {
     state: AppState,
     router: Router,
     reconciler: tokio::task::JoinHandle<()>,
+    lifecycle: tokio::task::JoinHandle<()>,
 }
 
 pub struct FakeLab {
@@ -344,16 +358,19 @@ impl FakeLab {
         *provider.create_delay.lock().unwrap() = delay;
         *provider.op_delay.lock().unwrap() = delay;
         let reconciler = crate::reconciler::spawn(state.clone());
+        let lifecycle = crate::lifecycle::spawn(state.clone());
         let old = self.current.write().unwrap().replace(Current {
             state,
             router,
             reconciler,
+            lifecycle,
         });
         if let Some(old) = old {
             // Ends its SSE streams (browsers reconnect to the new state), reconciler and jobs.
             old.state.shutdown.cancel();
             old.state.jobs.cancel_all();
             old.reconciler.abort();
+            old.lifecycle.abort();
         }
         tracing::info!(fixture = name, "{FAKE_MODE_MARKER}: state reset");
         Ok(seeded)
@@ -365,6 +382,7 @@ impl FakeLab {
             c.state.shutdown.cancel();
             c.state.jobs.cancel_all();
             c.reconciler.abort();
+            c.lifecycle.abort();
         }
     }
 
@@ -454,6 +472,7 @@ async fn build_state(
         images: Arc::new(images),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
     });
+    crate::lifecycle::init(&state).await?;
     Ok((state, provider))
 }
 
@@ -627,6 +646,7 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
                 "size": m.size,
                 "gpu": false,
                 "take_clean_snapshot": m.clean_snapshot,
+                "expires_in_days": m.expires_in_days,
             })),
         )
         .await?;
@@ -681,7 +701,45 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
                 m.name
             ),
         }
+        if m.keep_running {
+            ok(
+                router,
+                "PUT",
+                &format!("/api/machines/{id}/keep-running"),
+                &owner,
+                Some(json!({ "keep_running": true })),
+            )
+            .await?;
+        }
+        if let Some(minutes) = m.idle_for_minutes {
+            let since = db::now() - time::Duration::minutes(minutes as i64);
+            sqlx::query(
+                "UPDATE machines SET last_activity_at = ?2, state_changed_at = ?2 WHERE id = ?1",
+            )
+            .bind(&id)
+            .bind(db::fmt_ts(since))
+            .execute(&st.db)
+            .await?;
+            let floor = since - time::Duration::days(1);
+            if st.lifecycle.idle_floor() > floor {
+                st.lifecycle.set_idle_floor(floor);
+            }
+        }
         out.machines.insert(m.name.clone(), id.parse()?);
+    }
+
+    if let Some(body) = &f.lifecycle {
+        let who = admin
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("fixture lifecycle settings need an admin user"))?;
+        ok(
+            router,
+            "PATCH",
+            "/api/host/lifecycle",
+            who,
+            Some(body.clone()),
+        )
+        .await?;
     }
 
     // Extra audit entries.

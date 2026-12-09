@@ -426,7 +426,12 @@ async fn run_tunnel(
         tracing::warn!(error = %e, "console: audit failed");
     }
 
+    // WP-22: an open console keeps the machine from counting as idle; closing it is activity.
+    let open = st.lifecycle.console_opened(m.id);
+    crate::lifecycle::touch(&st, m.id).await;
     let stats = lab_guac::relay(session, rx, tx, &cfg, st.shutdown.clone().cancelled_owned()).await;
+    drop(open);
+    crate::lifecycle::touch(&st, m.id).await;
 
     let secs = (stats.duration.as_secs_f64() * 1000.0).round() / 1000.0;
     tracing::info!(machine = %m.name, user = %user.0.login, %tunnel_id, end = stats.end.as_str(), duration_secs = secs, "console closed");
@@ -482,6 +487,9 @@ mod tests {
             imported: false,
             created_at: db::now(),
             expires_at: None,
+            keep_running: false,
+            last_activity_at: None,
+            idle_stop_at: None,
             state_changed_at: db::now(),
             disk_used_gib: None,
             archive: None,

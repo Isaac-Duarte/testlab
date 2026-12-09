@@ -394,6 +394,10 @@ struct MachineRow {
     archived_at: Option<String>,
     #[sqlx(default)]
     archive_snapshots: Option<String>,
+    #[sqlx(default)]
+    keep_running: bool,
+    #[sqlx(default)]
+    last_activity_at: Option<String>,
 }
 
 /// Bytes → GiB, rounded to 0.1.
@@ -431,6 +435,9 @@ impl TryFrom<MachineRow> for Machine {
             state_changed_at: parse_ts(r.state_changed_at.as_deref().unwrap_or(&r.created_at))?,
             created_at: parse_ts(&r.created_at)?,
             expires_at: r.expires_at.as_deref().map(parse_ts).transpose()?,
+            keep_running: r.keep_running,
+            last_activity_at: r.last_activity_at.as_deref().map(parse_ts).transpose()?,
+            idle_stop_at: None,
             disk_used_gib: r.disk_used_bytes.map(bytes_to_gib),
             archive: match (r.archive_path, r.archived_at) {
                 (Some(path), Some(at)) => Some(lab_core::MachineArchive {
@@ -459,8 +466,10 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
         "INSERT INTO machines (id, name, owner_id, os, os_variant, provider, backend_ref, state,
                                vcpus, memory_mib, disk_gib, gpu, agent_profile_id, agent_installed,
                                ip_address, notes, shared, imported, created_at, expires_at,
-                               state_changed_at, agent_state, agent_version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                               state_changed_at, agent_state, agent_version, keep_running,
+                               last_activity_at, expires_set_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+                 ?24, ?25, CASE WHEN ?20 IS NULL THEN NULL ELSE ?19 END)",
     )
     .bind(m.id.to_string())
     .bind(&m.name)
@@ -485,6 +494,8 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
     .bind(fmt_ts(m.state_changed_at))
     .bind(enc(&m.agent_state))
     .bind(&m.agent_version)
+    .bind(m.keep_running)
+    .bind(m.last_activity_at.map(fmt_ts))
     .execute(db)
     .await;
     match res {
@@ -591,13 +602,94 @@ pub async fn set_machine_disk_used(db: &Db, id: Uuid, bytes: Option<u64>) -> Lab
     Ok(res.rows_affected() > 0)
 }
 
+/// Set (or clear) when a machine deletes itself. Restarts the expiry safety clock
+/// (`expires_set_at`) and allows a new warning.
 pub async fn set_machine_expiry(db: &Db, id: Uuid, at: Option<OffsetDateTime>) -> LabResult<()> {
-    sqlx::query("UPDATE machines SET expires_at = ?2 WHERE id = ?1")
+    sqlx::query(
+        "UPDATE machines SET expires_at = ?2, expires_set_at = ?3, expiry_warned_at = NULL
+         WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .bind(at.map(fmt_ts))
+    .bind(at.map(|_| fmt_ts(now())))
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+/// Expiry bookkeeping of one machine (WP-22): `(expires_set_at, expiry_warned_at)`.
+/// Rows from before WP-22 count as set when they were created.
+pub async fn machine_expiry_meta(
+    db: &Db,
+    id: Uuid,
+) -> LabResult<(Option<OffsetDateTime>, Option<OffsetDateTime>)> {
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT COALESCE(expires_set_at, created_at), expiry_warned_at FROM machines WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .fetch_optional(db)
+    .await
+    .db()?;
+    let (set, warned) = row.unwrap_or_default();
+    Ok((
+        set.as_deref().map(parse_ts).transpose()?,
+        warned.as_deref().map(parse_ts).transpose()?,
+    ))
+}
+
+/// Record that the owner was warned about the coming deletion.
+pub async fn set_expiry_warned(db: &Db, id: Uuid, at: OffsetDateTime) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET expiry_warned_at = ?2 WHERE id = ?1")
         .bind(id.to_string())
-        .bind(at.map(fmt_ts))
+        .bind(fmt_ts(at))
         .execute(db)
         .await
         .db()?;
+    Ok(())
+}
+
+pub async fn set_keep_running(db: &Db, id: Uuid, on: bool) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET keep_running = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(on)
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// Note activity on a machine (restarts its idle clock). `false` if there's no such machine.
+pub async fn touch_machine(db: &Db, id: Uuid, at: OffsetDateTime) -> LabResult<bool> {
+    let res = sqlx::query("UPDATE machines SET last_activity_at = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(fmt_ts(at))
+        .execute(db)
+        .await
+        .db()?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Audit entry for something labd did on its own (expiry, idle stop): actor `system`.
+pub async fn audit_system(
+    db: &Db,
+    action: &str,
+    target_kind: &str,
+    target_id: Option<String>,
+    detail: serde_json::Value,
+) -> LabResult<()> {
+    sqlx::query(
+        "INSERT INTO audit_log (at, user_id, user_login, action, target_kind, target_id, detail_json)
+         VALUES (?1, NULL, 'system', ?2, ?3, ?4, ?5)",
+    )
+    .bind(fmt_ts(now()))
+    .bind(action)
+    .bind(target_kind)
+    .bind(target_id)
+    .bind(detail.to_string())
+    .execute(db)
+    .await
+    .db()?;
     Ok(())
 }
 

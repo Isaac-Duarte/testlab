@@ -333,7 +333,7 @@ impl ImageLibrary {
             return Err(LabError::invalid(
                 format!("{} can't be downloaded automatically", entry.name()),
                 Some(src.hint.as_deref().unwrap_or(
-                    "Download it yourself, copy it to the host and register it with `labctl image add`.",
+                    "Download it manually, copy it to the host and register it with `labctl image add`.",
                 )),
             ));
         };
@@ -489,7 +489,7 @@ impl ImageLibrary {
         if !p.is_absolute() {
             return Err(LabError::invalid(
                 format!("\"{path}\" isn't an absolute path"),
-                Some("Give the full path on the host, e.g. /srv/iso/Win11.iso."),
+                Some("Use the full path on the host, like /srv/iso/Win11.iso."),
             ));
         }
         let canon = std::fs::canonicalize(p).map_err(|e| {
@@ -781,9 +781,7 @@ impl ImageLibrary {
         if goldens > 0 {
             return Err(LabError::conflict(
                 format!("{} was used to build {goldens} golden image(s)", img.name),
-                Some(
-                    "Delete those golden images first if you really want to remove the installer.",
-                ),
+                Some("Delete those golden images first."),
             ));
         }
         if img.managed && !img.path.is_empty() {

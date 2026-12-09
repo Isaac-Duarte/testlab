@@ -161,8 +161,8 @@
 					</div>
 					<span class="psub">
 						{phase === 'reconnecting'
-							? `The connection dropped, which can happen while the machine restarts or changes resolution. Try ${session?.attempt ?? 1} of ${MAX_RECONNECTS}.`
-							: 'Usually takes a few seconds.'}
+							? `Connection dropped, often during a restart or resolution change. Attempt ${session?.attempt ?? 1} of ${MAX_RECONNECTS}.`
+							: 'Usually a few seconds.'}
 					</span>
 					<div class="stack" style="gap:8px;font-size:13px">
 						<span style="display:flex;gap:8px;align-items:center"><span style="color:{phase === 'requesting' ? '#F2B035' : '#3CCB7F'}" aria-hidden="true">{phase === 'requesting' ? '•' : '✓'}</span>Reaching the host</span>
@@ -191,7 +191,7 @@
 				<div class="panel" role="alertdialog" aria-labelledby="dc-t" aria-describedby="dc-d">
 					<h1 id="dc-t" class="ptitle" style="font-size:18px;line-height:26px">Disconnected. The machine is still running.</h1>
 					<p id="dc-d" style="font-size:14px;color:#99A2B8">
-						{phase === 'closed' ? 'You closed the console. Nothing on the machine changed.' : `${session?.lostReason ?? ''} Reconnect to carry on where you left off.`}
+						{phase === 'closed' ? 'You closed the console.' : `${session?.lostReason ?? ''} Reconnect to continue.`}
 					</p>
 					<div class="row" style="padding-top:4px">
 						<button type="button" class="btn btn-pri" onclick={() => session?.reconnect()}>Reconnect</button>

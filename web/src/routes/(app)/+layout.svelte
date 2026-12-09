@@ -30,9 +30,9 @@
 	<main style="max-width:560px;margin:12vh auto;padding:0 16px;display:flex;flex-direction:column;gap:20px">
 		<div style="display:flex;gap:8px;align-items:center"><Logo /></div>
 		{#if signedOut}
-			<h1 style="font-size:var(--text-3xl);line-height:40px">Testlab doesn’t know who you are yet</h1>
+			<h1 style="font-size:var(--text-3xl);line-height:40px">Couldn’t identify you</h1>
 			<p style="font-size:16px;line-height:24px" class="muted">
-				Testlab signs you in through Tailscale, the private network your team uses, so there’s no password. Open Testlab from a computer that’s connected to Tailscale, using the address your admin gave you.
+				Open Testlab from a device on the tailnet, using the address your admin gave you.
 			</p>
 			<div class="row"><button type="button" class="btn btn-pri" onclick={() => me.refetch()}>Try again</button></div>
 		{:else}

@@ -129,7 +129,7 @@ pub fn ensure_access(name: &str, class: &DomainClass, access: Access) -> LabResu
         (DomainClass::PreExisting, Access::Read | Access::Use) => Ok(()),
         (DomainClass::PreExisting, Access::Destroy) => Err(LabError::invalid(
             format!("'{name}' was not created by Testlab, so Testlab won't delete or rebuild it"),
-            Some("Remove VMs made outside Testlab yourself with virt-manager or `virsh undefine`."),
+            Some("Remove VMs made outside Testlab with virt-manager or `virsh undefine`."),
         )),
     }
 }
@@ -138,7 +138,7 @@ pub fn validate_snapshot_name(name: &str) -> LabResult<()> {
     if !name_chars_ok(name) {
         return Err(LabError::invalid(
             format!("'{name}' is not a valid snapshot name"),
-            Some("Use 1-63 letters, digits, '-', '_' or '.', e.g. 'clean' or 'before-agent'."),
+            Some("Use 1-63 letters, digits, '-', '_' or '.', like 'clean' or 'before-agent'."),
         ));
     }
     Ok(())

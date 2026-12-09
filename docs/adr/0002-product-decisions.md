@@ -37,3 +37,7 @@ Approved by the product owner ("do what you recommend").
 A shared machine still belongs to its owner: it counts against the owner's quota, whoever starts it (#1). Admins are exempt from quotas both for machines they own and when they start someone else's machine; RAM admission control still applies to everyone.
 
 **Why:** the point of sharing is "use my test machine", e.g. to reproduce a bug on it. Destructive or ownership-level changes stay with the owner so a teammate can't lose the owner's work. Per-person sharing (share with Alice only) isn't built; if it's needed later, the same rules apply per person.
+
+## UI copy (2026-12-08)
+
+All user-facing copy follows [docs/voice.md](../voice.md): concise product voice for engineers; no "teammate"; infrastructure (Tailscale, labd) named only where the user must act on it.

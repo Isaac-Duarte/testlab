@@ -144,7 +144,7 @@ pub fn validate_profile_name(raw: &str) -> LabResult<String> {
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
         return Err(LabError::invalid(
             "A profile name needs 1 to 64 characters",
-            Some("e.g. \"Lab tenant\" or \"Verbose logging\"."),
+            Some("Like \"Lab tenant\" or \"Verbose logging\"."),
         ));
     }
     Ok(name.to_owned())
@@ -233,7 +233,7 @@ pub fn validate_proxy(raw: Option<&str>) -> LabResult<Option<Option<String>>> {
         if !ok {
             return Err(LabError::invalid(
                 format!("\"{p}\" isn't a proxy Testlab can use"),
-                Some("Write it as host:port, e.g. proxy.example.com:8080 (no http://)."),
+                Some("Use host:port, like proxy.example.com:8080 (no http://)."),
             ));
         }
     }
@@ -276,7 +276,7 @@ pub fn validate_download_url(os: &OsFamily, raw: &str) -> LabResult<String> {
     if !ok {
         return Err(LabError::invalid(
             format!("The {} download address isn't a web address", os_label(os)),
-            Some(&format!("e.g. {WINDOWS_DOWNLOAD_URL}")),
+            Some(&format!("Example: {WINDOWS_DOWNLOAD_URL}")),
         ));
     }
     Ok(v.to_owned())
@@ -290,14 +290,14 @@ fn validate_command(os: &OsFamily, cmd: &str) -> LabResult<String> {
             format!(
                 "The {label} install command must be one line of up to {MAX_COMMAND_LEN} characters"
             ),
-            Some(&format!("e.g. {WINDOWS_DEFAULT_COMMAND}")),
+            Some(&format!("Example: {WINDOWS_DEFAULT_COMMAND}")),
         ));
     }
     if !cmd.contains("{installer}") {
         return Err(LabError::invalid(
             format!("The {label} install command doesn't use {{installer}}"),
             Some(
-                "Put {installer} where the installer file goes, e.g. msiexec /i \"{installer}\" /qn ...",
+                "Put {installer} where the installer path goes: msiexec /i \"{installer}\" /qn ...",
             ),
         ));
     }
@@ -424,7 +424,7 @@ pub fn tokenize(cmd: &str) -> LabResult<Vec<String>> {
     if quoted {
         return Err(LabError::invalid(
             "The install command has an unmatched quote (\")",
-            Some("Close every quote, e.g. msiexec /i \"{installer}\" ..."),
+            Some("Close every quote: msiexec /i \"{installer}\" ..."),
         ));
     }
     if in_word {
@@ -517,7 +517,7 @@ pub fn validate_file_name(raw: &str) -> LabResult<String> {
         return Err(LabError::invalid(
             format!("\"{n}\" isn't a usable installer file name"),
             Some(
-                "Rename the file to letters, numbers, dots, dashes and underscores only, e.g. agentmanagersetup.msi.",
+                "Rename the file to letters, numbers, dots, dashes and underscores only, like agentmanagersetup.msi.",
             ),
         ));
     }

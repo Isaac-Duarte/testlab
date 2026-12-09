@@ -113,7 +113,7 @@
 			return items;
 		}
 		if (clean) items.push({ label: 'Reset to clean…', run: () => (resetOpen = true) });
-		items.push({ label: m.shared ? 'Stop sharing with team' : 'Share with team', aside: m.shared ? 'shared now' : undefined, run: () => void setShared(m, !m.shared) });
+		items.push({ label: m.shared ? 'Stop sharing' : 'Share', aside: m.shared ? 'shared now' : undefined, run: () => void setShared(m, !m.shared) });
 		if (!archiveBlocker(m)) items.push({ label: 'Archive…', aside: 'frees disk space', sep: true, run: () => (archiveOpen = true) });
 		if (m.imported) items.push({ label: 'Can’t delete: not created by Testlab', sep: true, disabled: true, run: () => {} });
 		else items.push({ label: 'Delete machine…', red: true, sep: true, run: () => (deleteOpen = true) });
@@ -128,7 +128,7 @@
 		<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a></nav>
 		<section class="card pad stack" style="gap:12px;align-items:flex-start">
 			<h1 style="font-size:var(--text-xl)">This machine was deleted</h1>
-			<p class="muted">{m ? `${m.name} and its disk and snapshots are gone.` : 'It and its disk and snapshots are gone.'} Nothing else changed.</p>
+			<p class="muted">{m ? `${m.name} and its disk and snapshots are gone.` : 'It and its disk and snapshots are gone.'}</p>
 			<a class="btn btn-pri" href="/">Back to machines</a>
 		</section>
 	{:else if m && look}
@@ -143,7 +143,7 @@
 							<StatusBadge {look} />
 							<span class="sm muted">{osLabel(m)}, {sizeLine(m.resources)}.</span>
 							{#if m.imported}<span class="chip">Imported</span>{/if}
-							{#if m.shared}<span class="chip">Shared with the team</span>{/if}
+							{#if m.shared}<span class="chip">Shared</span>{/if}
 						</div>
 					</div>
 				</div>
@@ -172,28 +172,28 @@
 					</div>
 				{:else}
 					<p class="sm muted" style="max-width:320px">
-						Only {ownerFirst} (the owner) and admins can open or use this machine. Ask {ownerFirst} to share it with the team.
+						Not shared. Only {ownerFirst} and admins can open or use it.
 					</p>
 				{/if}
 			</div>
 			{#if m.shared && canUse && !canManage}
 				<div class="note info" role="note">
 					<Icon name="info" />
-					<span>{ownerFirst} shared this machine with the team: you can open it, start and stop it, and take snapshots. Deleting it, going back to a snapshot and sharing stay with {ownerFirst} and admins.</span>
+					<span>Shared by {ownerFirst}. You can open, start, stop and snapshot it. Deleting, going back to a snapshot and sharing are limited to {ownerFirst} and admins.</span>
 				</div>
 			{/if}
 			{#if busy && !creating}
 				<div class="card" style="padding:12px 16px;display:flex;flex-direction:column;gap:8px" role="status">
 					<div class="sm" style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
 						<span>{job?.message ?? `${look.label}…`}</span>
-						<span class="muted">{job?.eta_seconds != null ? timeLeft(job.eta_seconds) + '. ' : ''}You can leave this page; it carries on on the server.</span>
+						<span class="muted">{job?.eta_seconds != null ? timeLeft(job.eta_seconds) + '. ' : ''}Safe to leave this page.</span>
 					</div>
 					<Progress value={job && job.state !== 'queued' ? job.progress : null} label={look.label} />
 				</div>
 			{:else if m.state === 'error'}
 				<div class="note bad" role="status">
 					<Icon name="warning" />
-					<span>Something went wrong with this machine. The Activity tab shows the last thing that happened to it. Starting it again often fixes it; if it doesn’t, ask an admin.</span>
+					<span>Something went wrong. See the Activity tab for the last event. Starting it again often fixes it; if not, ask an admin.</span>
 				</div>
 			{/if}
 		</div>

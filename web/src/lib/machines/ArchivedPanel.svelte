@@ -24,7 +24,7 @@
 			<div class="stack" style="gap:4px">
 				<h2 id="arch-t" class="sec-title">This machine is archived</h2>
 				<p class="sm muted">
-					It only exists as a compressed copy on the archive drive: it isn’t on the host, uses no RAM and doesn’t count toward {m.owner_id === session.me.id ? 'your' : `${firstName(owner)}’s`} disk quota. Restore it to start or open it again.
+					Stored compressed on the archive drive. Uses no RAM and doesn’t count toward {m.owner_id === session.me.id ? 'your' : `${firstName(owner)}’s`} disk quota. Restore it to use it.
 				</p>
 			</div>
 		</div>
@@ -39,7 +39,7 @@
 					<dd>
 						{#if a.snapshots.length}
 							<span class="row" style="gap:6px">{#each a.snapshots as s (s)}<span class="chip mono">{s}</span>{/each}</span>
-							<span class="xs muted" style="display:block;margin-top:6px">Folded into the archived disk: it’s kept as it was when archived. The names are kept so you know what it had.</span>
+							<span class="xs muted" style="display:block;margin-top:6px">Folded into the archived disk. Names kept for reference.</span>
 						{:else}
 							<span class="muted">None</span>
 						{/if}
@@ -47,13 +47,13 @@
 				</div>
 			</dl>
 		{:else}
-			<p class="sm muted">Testlab doesn’t know where its archive copy is. Ask an admin.</p>
+			<p class="sm muted">Archive location unknown. Ask an admin.</p>
 		{/if}
 
 		{#if where && !where.available}
 			<div class="note warn" role="status">
 				<Icon name="warning" />
-				<span><strong>{unavailableText(where).reason}</strong> {unavailableText(where).hint} Restoring works again once it is.</span>
+				<span><strong>{unavailableText(where).reason}</strong> {unavailableText(where).hint}</span>
 			</div>
 		{/if}
 

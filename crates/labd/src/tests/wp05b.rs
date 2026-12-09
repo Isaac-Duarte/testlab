@@ -75,10 +75,10 @@ async fn create_takes_the_clean_snapshot_server_side_with_steps() {
         snaps[0]["description"]
             .as_str()
             .unwrap()
-            .contains("Testlab set it up")
+            .contains("Right after setup")
     );
 
-    // The log tells the story, readable by any teammate.
+    // The log tells the story, readable by anyone.
     let log = log_of(&app, &job, CAROL).await;
     for want in [
         "Waiting to create fresh",

@@ -71,11 +71,11 @@
 		<div style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap">
 			<div>
 				<h2 id="snaps-t" class="sec-title">Snapshots</h2>
-				<p class="sm muted" style="margin-top:2px">Newest first. Take one before a risky change, then go back to it in one click.</p>
+				<p class="sm muted" style="margin-top:2px">Newest first.</p>
 			</div>
 			{#if canUse && !formOpen}
 				{#if blocked}
-					<Tip text="You can take snapshots once the machine has finished being set up.">
+					<Tip text="Available once setup finishes.">
 						<button type="button" class="btn btn-sec" disabled><Icon name="snapshot" />Take snapshot</button>
 					</Tip>
 				{:else}
@@ -92,12 +92,12 @@
 					<span id="snap-name-help" class="help {touched && !check.ok ? 'err' : ''}">
 						{#if touched && !check.ok}<Icon name="warning" size={14} />{check.message}
 							{#if check.suggestion}<button type="button" class="link-btn" onclick={() => (name = check.suggestion ?? name)}>Use it</button>{/if}
-						{:else}Letters, numbers, dots and dashes, e.g. before-update.{/if}
+						{:else}Letters, numbers, dots and dashes.{/if}
 					</span>
 				</div>
 				<div class="field">
 					<label class="label" for="snap-desc">What’s about to change <span class="opt">(optional)</span></label>
-					<input id="snap-desc" class="input" bind:value={desc} placeholder="e.g. Before the agent upgrade" maxlength="500" />
+					<input id="snap-desc" class="input" bind:value={desc} placeholder="Before the agent upgrade" maxlength="500" />
 				</div>
 				<div class="row" style="grid-column:1 / -1">
 					<button type="submit" class="btn btn-pri">Save snapshot</button>
@@ -120,7 +120,7 @@
 					<div class="body">
 						<div class="stack" style="gap:3px;flex:1 1 260px">
 							<span style="font-weight:600">Now</span>
-							<span class="sm">{current ? `Started from “${current.name}”. Changes since then aren’t saved in any snapshot.` : list.length ? 'Not saved in any snapshot.' : 'The machine as it is right now.'}</span>
+							<span class="sm">{current ? `Started from “${current.name}”. Later changes aren’t in any snapshot.` : list.length ? 'Not saved in any snapshot.' : 'The machine as it is right now.'}</span>
 							<span class="xs muted">The machine as it is right now</span>
 						</div>
 					</div>
@@ -153,28 +153,28 @@
 				{/each}
 			</ol>
 			{#if list.length === 0}
-				<p class="sm muted">No snapshots yet. Take one before a risky change, then go back to it in one click.</p>
+				<p class="sm muted">No snapshots yet. Take one before a risky change.</p>
 			{/if}
-			{#if working && canManage}<p class="xs muted">Something is running on this machine. Going back and deleting are available again when it finishes.</p>{/if}
+			{#if working && canManage}<p class="xs muted">A job is running. Going back and deleting are available when it finishes.</p>{/if}
 		{/if}
 		{#if !canUse}
-			<p class="sm muted">Only the owner and admins can take, go back to or delete this machine’s snapshots, because it isn’t shared with the team.</p>
+			<p class="sm muted">Not shared. Only the owner and admins can manage its snapshots.</p>
 		{:else if !canManage}
-			<p class="sm muted">You can take snapshots of this shared machine. Going back to one or deleting one stays with the owner and admins.</p>
+			<p class="sm muted">You can take snapshots. Going back and deleting are limited to the owner and admins.</p>
 		{/if}
 	</section>
 
 	<aside class="card pad side-col stack" style="gap:12px" aria-labelledby="goback-t">
 		<h2 id="goback-t" class="sec-title">What “go back” does</h2>
 		<ul class="plain stack" style="gap:12px;font-size:13.5px">
-			<li style="display:flex;gap:10px"><span style="color:var(--primary);flex:none;margin-top:2px"><Icon name="undo" size={14} stroke={2.4} /></span><span>The machine’s disk and memory return to the moment of the snapshot, like an undo for the whole computer.</span></li>
-			<li style="display:flex;gap:10px"><span style="color:var(--status-busy);flex:none;margin-top:2px"><Icon name="warning" size={14} stroke={2.4} /></span><span>Anything you did after it is lost. We offer to snapshot the current state first, so you can come back.</span></li>
-			<li style="display:flex;gap:10px"><span style="color:var(--status-running);flex:none;margin-top:2px"><Icon name="check" size={14} stroke={2.6} /></span><span>Your other snapshots stay. Going back never deletes one.</span></li>
+			<li style="display:flex;gap:10px"><span style="color:var(--primary);flex:none;margin-top:2px"><Icon name="undo" size={14} stroke={2.4} /></span><span>Disk and memory return to the moment of the snapshot.</span></li>
+			<li style="display:flex;gap:10px"><span style="color:var(--status-busy);flex:none;margin-top:2px"><Icon name="warning" size={14} stroke={2.4} /></span><span>Later changes are lost, unless you snapshot the current state first (offered in the dialog).</span></li>
+			<li style="display:flex;gap:10px"><span style="color:var(--status-running);flex:none;margin-top:2px"><Icon name="check" size={14} stroke={2.6} /></span><span>Other snapshots are kept.</span></li>
 		</ul>
 		<div class="note"><span>{CLEAN_MEANS} <b style="font-weight:600">Reset to clean</b> goes back to it.</span></div>
 		{#if agentSnap && canManage}
 			<div class="note info" style="flex-direction:column;gap:8px">
-				<span>Want a fresh machine that still has the agent? Go back to <b class="mono" style="font-weight:600">agent-installed</b>.</span>
+				<span>For a fresh machine with the agent, go back to <b class="mono" style="font-weight:600">agent-installed</b>.</span>
 				<button type="button" class="btn btn-sec btn-sm" style="align-self:flex-start" disabled={working} onclick={() => ((revertTo = agentSnap ?? null), (revertOpen = true))}>Go back to agent-installed</button>
 			</div>
 		{/if}
@@ -187,7 +187,7 @@
 
 {#if deleting}
 	{@const s = deleting}
-	<Dialog bind:open={deleteOpen} alert title="Delete snapshot “{s.name}”?" description="You won’t be able to go back to it afterwards. The machine itself doesn’t change, and your other snapshots stay.">
+	<Dialog bind:open={deleteOpen} alert title="Delete snapshot “{s.name}”?" description="You can’t go back to it afterwards. The machine and other snapshots are unchanged.">
 		{#snippet actions()}
 			<button type="button" class="btn btn-gh" onclick={() => (deleteOpen = false)}>Keep snapshot</button>
 			<button

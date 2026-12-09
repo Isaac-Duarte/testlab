@@ -195,7 +195,7 @@ pub async fn machine_login(
         return Err(LabError::conflict(
             format!("{}'s password can't be decrypted with this server's key", m.name),
             Some(&format!(
-                "The key file ({}) was replaced. Restore the original key from backup; otherwise sign in to the machine another way (e.g. the VNC display) and reset the password.",
+                "The key file ({}) was replaced. Restore the original key from backup; otherwise sign in to the machine another way (such as the VNC display) and reset the password.",
                 st.secrets.path().display()
             )),
         )

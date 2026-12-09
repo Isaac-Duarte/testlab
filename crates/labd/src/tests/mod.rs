@@ -140,7 +140,7 @@ async fn unauthenticated_gets_401_with_hint() {
     let (s, v) = call(&app, "GET", "/api/me", None, None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     assert_api_error(&v, "unauthenticated");
-    assert_eq!(v["hint"], "Open Testlab through Tailscale");
+    assert_eq!(v["hint"], "Open Testlab from a device on the tailnet");
     // Health and the OpenAPI document are public.
     let (s, _) = call(&app, "GET", "/api/health", None, None).await;
     assert_eq!(s, StatusCode::OK);
@@ -958,7 +958,12 @@ async fn imported_vs_managed_and_imported_cannot_be_deleted() {
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert_api_error(&v, "forbidden");
-    assert!(v["hint"].as_str().unwrap().contains("outside Testlab"));
+    assert!(
+        v["hint"]
+            .as_str()
+            .unwrap()
+            .contains("on the host with virt-manager")
+    );
     assert!(
         app.provider.calls().is_empty(),
         "{:?}",

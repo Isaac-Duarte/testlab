@@ -21,7 +21,7 @@ const DEFAULT_HINTS: Record<string, string> = {
 	network: NETWORK_ERROR.hint!,
 	internal: 'Try again. If it keeps happening, ask an admin to check the labd logs.',
 	backend: 'Try again in a minute. If it keeps happening, ask an admin.',
-	unauthenticated: 'Open Testlab through Tailscale.',
+	unauthenticated: 'Open Testlab from a device on the tailnet.',
 	forbidden: 'Ask the owner or an admin.',
 	not_found: 'It may have been deleted. Refresh the page.',
 	conflict: 'Wait a moment, then try again.',
@@ -65,7 +65,7 @@ export function toUiError(err: unknown, context?: string): UiError {
 	}
 	const detail = err instanceof Error && err.message ? sentence(err.message) : '';
 	return {
-		title: context ?? 'Something went wrong in this page',
+		title: context ?? 'Something went wrong on this page',
 		detail,
 		hint: 'Reload the page and try again.',
 		code: 'client',

@@ -57,7 +57,7 @@
 	}
 </script>
 
-<Dialog bind:open alert title="Delete {m.name}?" description="This removes the machine for good. You can’t undo it." initialFocus={() => input}>
+<Dialog bind:open alert title="Delete {m.name}?" description="This permanently removes the machine. You can’t undo it." initialFocus={() => input}>
 	<ul class="loss">
 		{#if m.archive}
 			<li>The archived copy of the machine ({diskSize(m.archive.size_bytes)} on the archive drive)</li>
@@ -65,7 +65,7 @@
 			<li>The machine and its {m.resources.disk_gib} GB disk</li>
 		{/if}
 		{#if snapLine}<li>{snapLine}</li>{/if}
-		{#if m.agent_installed}<li>Its ControlUp agent registration. It stops reporting to its tenant.</li>{/if}
+		{#if m.agent_installed}<li>Its ControlUp agent registration; it stops reporting to its tenant.</li>{/if}
 	</ul>
 	<form
 		class="field"
@@ -85,9 +85,9 @@
 			aria-describedby="confirm-help"
 		/>
 		<span id="confirm-help" class="help {match ? 'ok' : partial ? '' : 'err'}" aria-live="polite">
-			{#if match}<Icon name="check" size={14} />Name matches. Delete machine is now available.
+			{#if match}<Icon name="check" size={14} />Name matches.
 			{:else if partial}Type the name exactly as shown.
-			{:else}<Icon name="warning" size={14} />That doesn’t match the machine name yet.{/if}
+			{:else}<Icon name="warning" size={14} />Doesn’t match the machine name.{/if}
 		</span>
 	</form>
 	{#snippet actions()}

@@ -834,7 +834,7 @@ pub fn tailscale(f: &Facts) -> CheckResult {
     let up = "sudo tailscale up";
     match c {
         Cmd::NotFound => fail(ID, T,
-            "Tailscale isn't installed. Teammates reach the portal over it, and labd uses it to know who each person is.",
+            "Tailscale isn't installed. The portal is reached over it, and labd uses it to identify users.",
             match f.distro {
                 Distro::Arch => "sudo pacman -S --needed tailscale && sudo systemctl enable --now tailscaled && sudo tailscale up".to_owned(),
                 _ => "curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up".to_owned(),

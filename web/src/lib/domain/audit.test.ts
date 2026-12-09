@@ -29,7 +29,7 @@ describe('describeAudit', () => {
 	});
 
 	it('marks the automatic clean snapshot', () => {
-		expect(describeAudit(entry('snapshot.create', { name: 'w', snapshot: 'clean', automatic: true })).details).toContain('automatically');
+		expect(describeAudit(entry('snapshot.create', { name: 'w', snapshot: 'clean', automatic: true })).details).toContain('(automatic, at creation)');
 	});
 
 	it('describes host and setting changes as admin entries', () => {

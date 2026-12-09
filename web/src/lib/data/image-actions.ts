@@ -25,7 +25,7 @@ export async function downloadImage(catalogId: string, name: string): Promise<Jo
 			running: `Downloading ${name}`,
 			runningActions: watch(catalogId),
 			done: `${name} is downloaded`,
-			doneBody: 'Its checksum was checked.',
+			doneBody: 'Checksum verified.',
 			failed,
 			retry: () => void downloadImage(catalogId, name)
 		});
@@ -41,7 +41,7 @@ export async function registerImage(catalogId: string, name: string, path: strin
 	jobs.track(job, {
 		running: `Checking ${name}`,
 		done: `${name} is in the library`,
-		doneBody: 'Testlab checked the file and will read it from where it is.',
+		doneBody: 'Verified. It’s read in place on the host.',
 		failed: `Couldn’t add ${name}`
 	});
 	return job;
@@ -57,7 +57,7 @@ export async function buildImage(catalogId: string, name: string): Promise<Job |
 			running: `Building the ${name} base image`,
 			runningActions: watch(catalogId),
 			done: `The ${name} base image is ready`,
-			doneBody: `Anyone on the team can now create ${name} machines.`,
+			doneBody: `${name} machines can now be created.`,
 			failed,
 			retry: () => void buildImage(catalogId, name)
 		});

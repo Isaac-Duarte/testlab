@@ -22,7 +22,7 @@
 		} catch (e) {
 			problem =
 				e instanceof LabApiError && e.status === 404
-					? 'Testlab didn’t set up an account on this machine, so there’s nothing to show.'
+					? 'No Testlab-created account on this machine.'
 					: (() => {
 							const u = toUiError(e, 'Couldn’t show the sign-in details');
 							return `${u.title}. ${u.detail} ${u.hint}`.trim();
@@ -53,9 +53,9 @@
 						</div>
 					</div>
 				{/each}
-				<span class="xs muted">“Type it” types into the machine where its cursor is. Showing these was recorded in the audit log.</span>
+				<span class="xs muted">“Type it” types at the machine’s cursor. Recorded in the audit log.</span>
 			{:else}
-				<span class="sm muted">The user name and password of the account Testlab made in this machine. Showing them is recorded in the audit log.</span>
+				<span class="sm muted">The account Testlab created on this machine. Showing it is recorded in the audit log.</span>
 				<button type="button" class="btn btn-pri btn-sm" style="align-self:flex-start" disabled={busy} onclick={reveal}>{busy ? 'Getting it…' : 'Show sign-in details'}</button>
 			{/if}
 			{#if problem}<span class="sm" role="alert">{problem}</span>{/if}

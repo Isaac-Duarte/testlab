@@ -164,7 +164,7 @@ gateway address instead of the person.
 
 | Symptom | Fix |
 |---|---|
-| "We couldn't tell who you are" | You're not on the tailnet, or you opened `http://127.0.0.1:7610` on the host (loopback has no tailnet identity). Use the `https://…ts.net:7610` URL. Tagged devices (no human owner) can't sign in. |
+| "Couldn't identify you" | You're not on the tailnet, or you opened `http://127.0.0.1:7610` on the host (loopback has no tailnet identity). Use the `https://…ts.net:7610` URL. Tagged devices (no human owner) can't sign in. |
 | "Couldn't ask Tailscale who you are" | tailscaled is down: `sudo systemctl restart tailscaled`. |
 | Portal URL doesn't load | `tailscale serve status` should list `:7610 → http://127.0.0.1:7610`. HTTPS certificates must be enabled for the tailnet (admin console → DNS). `curl http://127.0.0.1:7610/api/health` on the host checks labd itself. |
 | labd won't start | `journalctl -u labd -n 50`. Usually a config error (it names the key) or a data_dir it can't write: `sudo chown -R labd: <data_dir>` (only while no VM is running). |

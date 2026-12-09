@@ -96,7 +96,7 @@ pub async fn cancel_job(
         };
     if !allowed {
         return Err(LabError::forbidden(
-            "Only whoever started this job, the machine's owner or an admin can cancel it",
+            "Only the person who started this job, the machine's owner or an admin can cancel it",
             None,
         )
         .into());

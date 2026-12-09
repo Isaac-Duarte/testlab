@@ -343,7 +343,7 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
         ) => r,
         _ = token.cancelled() => Err(LabError::conflict(
             "the build was cancelled",
-            Some("Start the build again when you're ready."),
+            Some("Start the build again."),
         )),
     };
     let _ = tokio::fs::remove_dir_all(&work).await;

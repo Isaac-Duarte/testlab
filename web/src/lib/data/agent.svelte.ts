@@ -38,7 +38,7 @@ export async function installAgent(m: M, profileId: string, profileName: string,
 	if (job)
 		jobs.track(job, {
 			running: `Installing the agent on ${m.name}`,
-			done: `The agent is on ${m.name}`,
+			done: `Agent installed on ${m.name}`,
 			doneBody: `With ${profileName}. The “before-agent” snapshot lets you go back to how it was.`,
 			failed,
 			retry: again,
@@ -54,7 +54,7 @@ export async function uninstallAgent(m: M): Promise<Job | undefined> {
 	if (job)
 		jobs.track(job, {
 			running: `Removing the agent from ${m.name}`,
-			done: `The agent is off ${m.name}`,
+			done: `Agent removed from ${m.name}`,
 			doneBody: 'It no longer reports to ControlUp.',
 			failed,
 			retry: () => void uninstallAgent(m),

@@ -113,7 +113,7 @@ class Jobs {
 		if (job.state === 'succeeded') {
 			if (t.done) toasts.success(t.done, t.doneBody);
 		} else if (job.state === 'cancelled') {
-			toasts.push({ kind: 'info', title: `${t.failed.replace(/^Couldn’t /, 'Cancelled: ')}`, body: 'Nothing else was changed.' });
+			toasts.push({ kind: 'info', title: `${t.failed.replace(/^Couldn’t /, 'Cancelled: ')}`, body: 'Nothing else changed.' });
 		} else {
 			const e = toUiError(job.error ?? { code: 'internal', message: job.message, hint: null }, t.failed);
 			const actions: ToastAction[] = [...(t.failActions?.(job) ?? [])];

@@ -88,12 +88,12 @@ const lc = (s: string) => s.charAt(0).toLowerCase() + s.slice(1);
 
 /** One line under the OS name: where it stands, in plain words. */
 export function setupSummary(s: OsSetup): string {
-	if (s.ready) return 'Ready. Anyone on the team can create machines from it.';
+	if (s.ready) return 'Ready. Anyone can create machines from it.';
 	if (s.manual) return s.os.reason ?? 'Not automated yet.';
 	const working = s.items.find((i) => i.state === 'working');
 	if (working) return working.kind === 'golden' && s.os.setup === 'build' ? 'Building the base image…' : `Getting the ${lc(working.label)} ready…`;
 	const failed = s.items.find((i) => i.state === 'failed');
-	if (failed) return `The ${lc(failed.label)} didn’t work out. Try again, or see why below.`;
+	if (failed) return `The ${lc(failed.label)} failed. See below, then try again.`;
 	const done = s.items.filter((i) => i.state === 'ready').length;
 	return `${done} of ${s.items.length} steps done.`;
 }
@@ -115,10 +115,10 @@ export function fileSize(bytes: number | null | undefined): string {
 
 /** Why a delete would be refused, before asking the server (it re-checks). */
 export function deleteBlocker(img: Pick<Image, 'state' | 'kind' | 'used_by' | 'name'>): string | undefined {
-	if (img.state === 'pending') return 'It’s still being downloaded, checked or built. Cancel that first, or wait for it to finish.';
+	if (img.state === 'pending') return 'It’s still being downloaded, verified or built. Cancel or wait for it to finish.';
 	if (img.used_by > 0) {
 		return img.kind === 'golden'
-			? `Machines are built on top of it and keep reading from it. Delete ${img.used_by === 1 ? 'that machine' : `those ${img.used_by} machines`} first.`
+			? `Machines are linked to it. Delete ${img.used_by === 1 ? 'that machine' : `those ${img.used_by} machines`} first.`
 			: `A base image was built from it. Delete that base image first.`;
 	}
 	return undefined;
@@ -127,15 +127,15 @@ export function deleteBlocker(img: Pick<Image, 'state' | 'kind' | 'used_by' | 'n
 /** What deleting does to the file on the host. */
 export function deleteEffect(img: Pick<Image, 'managed' | 'path'>): string {
 	return img.managed
-		? 'Testlab downloaded or built this file, so it’s deleted from the host’s disk too.'
-		: `Testlab only forgets it. The file stays where it is on the host (${img.path}).`;
+		? 'Testlab created this file, so it’s deleted from the host too.'
+		: `Removed from Testlab only. The file stays on the host (${img.path}).`;
 }
 
 /** A host path the register form accepts: absolute, and not a folder. */
 export function checkHostPath(path: string): string | undefined {
 	const p = path.trim();
 	if (!p) return 'Enter the full path of the file on the Testlab host.';
-	if (!p.startsWith('/')) return 'Use the full path, starting with /, e.g. /srv/iso/Win11.iso.';
-	if (p.endsWith('/')) return 'That’s a folder. Point at the file itself.';
+	if (!p.startsWith('/')) return 'Use the full path, starting with /, like /srv/iso/Win11.iso.';
+	if (p.endsWith('/')) return 'That’s a folder. Enter the file’s path.';
 	return undefined;
 }

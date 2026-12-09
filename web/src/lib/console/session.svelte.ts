@@ -223,7 +223,7 @@ export class ConsoleSession {
 		this.attempt += 1;
 		const wait = reconnectDelay(this.attempt);
 		if (wait == null) {
-			this.lostReason = `${closeReason(code)} Testlab tried ${MAX_RECONNECTS} times to reconnect.`;
+			this.lostReason = `${closeReason(code)} Gave up after ${MAX_RECONNECTS} reconnect attempts.`;
 			this.phase = 'lost';
 			this.attempt = 0;
 			return;

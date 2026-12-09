@@ -16,26 +16,26 @@
 <section class="card" aria-labelledby="welcome-t" style="padding:40px clamp(20px,5vw,56px);display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:40px;align-items:center">
 	<div class="stack" style="gap:18px">
 		<span class="chip accent" style="align-self:flex-start;height:auto;min-height:22px;white-space:normal;padding:3px 10px"
-			>Welcome, {name}. You’re signed in through Tailscale, so there’s no password.</span
+			>Welcome, {name}</span
 		>
-		<h2 id="welcome-t" style="font-size:var(--text-3xl);line-height:40px">You don’t have any machines yet</h2>
+		<h2 id="welcome-t" style="font-size:var(--text-3xl);line-height:40px">No machines yet</h2>
 		<p style="font-size:16px;line-height:24px;color:var(--muted-foreground);max-width:460px">
-			A machine is a fresh computer you can break on purpose. It runs on the team’s shared host, and creating one takes {quickest && quickest.minutes <= 1 ? 'under a minute' : 'a few minutes'}.
+			A machine is a disposable VM on the shared host. Creating one takes {quickest && quickest.minutes <= 1 ? 'under a minute' : 'a few minutes'}.
 		</p>
 		{#if nothingYet}
 			<div class="note info" role="note" style="max-width:520px">
 				<Icon name="info" />
 				<span>
 					{#if session.isAdmin}
-						<b style="font-weight:600">First, one setup step.</b> Every machine is a copy of a base image, and Testlab doesn’t have one yet. On Images, download Ubuntu Server (a few minutes) or build Windows 11 (about 15 minutes).
+						<b style="font-weight:600">No base image yet.</b> Every machine is a copy of one. On Images, download Ubuntu Server (a few minutes) or build Windows 11 (about 15 minutes).
 					{:else}
-						<b style="font-weight:600">Not quite ready.</b> An admin still needs to prepare the first base image. Ask an admin; once they have, you can create machines here.
+						<b style="font-weight:600">No base image yet.</b> An admin needs to prepare one before machines can be created.
 					{/if}
 				</span>
 			</div>
 		{/if}
 		<ol class="plain stack" style="gap:12px">
-			{#each ['Pick an operating system, like Windows 11', 'Pick a size that fits the host', 'Open its desktop here in the browser'] as step, i (step)}
+			{#each ['Pick an operating system', 'Pick a size', 'Open its desktop in the browser'] as step, i (step)}
 				<li style="display:flex;gap:12px;align-items:center">
 					<span class="avatar" style="width:28px;height:28px;font-size:13px" aria-hidden="true">{i + 1}</span>{step}
 				</li>
@@ -47,12 +47,12 @@
 			{:else}
 				<a class="btn btn-pri btn-lg" href="/machines/new">Create your first machine</a>
 			{/if}
-			<a class="btn btn-gh btn-lg" href="/help">How do test machines work?</a>
+			<a class="btn btn-gh btn-lg" href="/help">How machines work</a>
 		</div>
 		{#if teamCount > 0}
 			<p class="sm muted">
-				Your team already has {teamCount === 1 ? '1 machine' : `${teamCount} machines`} you can see. Look at them under
-				<button type="button" class="link-btn" onclick={onteam}>Team</button>; only their owners and admins can change them.
+				{teamCount === 1 ? '1 machine' : `${teamCount} machines`} on the host belong to others. See them under
+				<button type="button" class="link-btn" onclick={onteam}>Team</button>.
 			</p>
 		{/if}
 	</div>

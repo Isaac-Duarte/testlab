@@ -181,11 +181,7 @@ pub async fn archive_machine(
         .into());
     }
     if m.imported {
-        return Err(LabError::forbidden(
-            "Testlab didn't create this machine, so it won't archive it",
-            None,
-        )
-        .into());
+        return Err(LabError::forbidden("Imported machines can't be archived", None).into());
     }
     if matches!(m.state, MachineState::Creating | MachineState::Deleting) {
         return Err(LabError::conflict(
@@ -511,7 +507,7 @@ async fn run_restore(
     let root = st.storage.path(StorageKind::Archive).to_owned();
     if let Err(e) = remove_inside(&root, &dir).await {
         ctx.log(format!(
-            "The archive copy couldn't be removed ({e}); delete {} by hand.",
+            "The archive copy couldn't be removed ({e}); delete {} manually.",
             dir.display()
         ))
         .await?;

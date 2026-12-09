@@ -68,8 +68,8 @@
 			if (!clean) {
 				toasts.error(
 					`Couldn’t reset ${m.name} to clean`,
-					'It has no snapshot called clean. Testlab takes one when it creates a machine; machines from before that, or imported ones, may not have it.',
-					'Take a snapshot called clean from its Snapshots tab if you want one.'
+					'It has no snapshot named clean. Older and imported machines may not have one.',
+					'Take a snapshot named clean on its Snapshots tab.'
 				);
 				return;
 			}
@@ -160,17 +160,17 @@
 			<span style="text-align:right">{m.os === 'chrome_os' && !m.agent_installed ? 'Agent: not supported on ChromeOS yet' : `Agent: ${m.agent_installed ? 'installed' : 'not installed'}`}</span>
 		</div>
 	{:else if look.tone === 'err'}
-		<p style="font-size:13px;line-height:1.45">Something went wrong with this machine. Its details say what happened; starting it again often fixes it.</p>
+		<p style="font-size:13px;line-height:1.45">Something went wrong. See details; starting it again often fixes it.</p>
 	{:else if archived}
 		<p style="font-size:12.5px" class="muted">
-			Archived{m.archive ? ` ${ago(m.archive.archived_at)}, ${diskSize(m.archive.size_bytes)} on the archive drive` : ''}. Not on the host: restore it to use it again.
+			Archived{m.archive ? ` ${ago(m.archive.archived_at)}, ${diskSize(m.archive.size_bytes)} on the archive drive` : ''}. Restore it to use it again.
 		</p>
 	{:else if m.state === 'unknown'}
-		<p style="font-size:12.5px" class="muted">Testlab can’t tell what this machine is doing right now. It checks again every few seconds.</p>
+		<p style="font-size:12.5px" class="muted">State unknown. Checking again every few seconds.</p>
 	{:else if m.state === 'paused'}
-		<p style="font-size:12.5px" class="muted">Paused: frozen in memory. It still holds its RAM.</p>
+		<p style="font-size:12.5px" class="muted">Paused. Still holds its RAM.</p>
 	{:else}
-		<p style="font-size:12.5px" class="muted">Stopped. Uses no RAM while stopped.</p>
+		<p style="font-size:12.5px" class="muted">Stopped. Uses no RAM.</p>
 	{/if}
 
 	{#if showOwner}
@@ -188,7 +188,7 @@
 			<a class="btn btn-gh btn-sm" {href}>Details</a>
 		{:else if !canAct}
 			<a class="btn btn-gh btn-sm" {href}>View details</a>
-			<span class="xs muted">Only {firstName(ownerName)} or an admin can open it. It isn’t shared with the team.</span>
+			<span class="xs muted">Not shared. Only {firstName(ownerName)} and admins can open it.</span>
 		{:else if busy}
 			<a class="btn btn-sec btn-sm" {href}>Watch progress</a>
 		{:else if look.tone === 'run'}

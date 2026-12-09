@@ -80,7 +80,7 @@
 
 	function pick(id: string) {
 		if (id === selId || (id !== 'new' && id === cur?.id && !isNew)) return;
-		if (dirty && !confirm('Discard the changes you haven’t saved?')) return;
+		if (dirty && !confirm('Discard unsaved changes?')) return;
 		selId = id;
 	}
 
@@ -122,7 +122,7 @@
 		selId = saved.id;
 		codeEdit = false;
 		revealed = null;
-		toasts.success(`Profile “${saved.name}” saved`, 'New agent installs use it from now on.');
+		toasts.success(`Profile “${saved.name}” saved`, 'Applies to new installs.');
 	}
 
 	let deleteOpen = $state(false);
@@ -163,7 +163,7 @@
 			await navigator.clipboard.writeText(revealed);
 			toasts.success('Code copied');
 		} catch {
-			toasts.error('Couldn’t copy the code', 'The browser didn’t allow it.', 'Select the code and copy it by hand.');
+			toasts.error('Couldn’t copy the code', 'The browser didn’t allow it.', 'Select the code and copy it manually.');
 		}
 	}
 
@@ -178,7 +178,7 @@
 		try {
 			const saved = await uploadInstaller(p.id, os, file, (f) => (uploads[os] = f));
 			putInCache(saved);
-			toasts.success(`${file.name} uploaded`, 'New installs with this profile use it.');
+			toasts.success(`${file.name} uploaded`, 'Applies to new installs with this profile.');
 		} catch (e) {
 			const u = toUiError(e, `Couldn’t upload ${file.name}`);
 			toasts.error(u.title, u.detail, u.hint);
@@ -214,7 +214,7 @@
 	<div class="ph">
 		<div>
 			<h1>Agent profiles</h1>
-			<p class="lead">A profile is a ControlUp tenant plus its registration code. Teammates pick a profile when they create a machine and Testlab installs the agent for them. Only admins can see the codes.</p>
+			<p class="lead">A ControlUp tenant, registration code and install method per OS. Chosen when creating a machine. Codes are visible to admins only.</p>
 		</div>
 		{#if session.isAdmin}<button type="button" class="btn btn-sec" onclick={() => pick('new')}><Icon name="plus" />New profile</button>{/if}
 	</div>
@@ -225,7 +225,7 @@
 		<ErrorNote error={profiles.error} context="Couldn’t load the agent profiles" onretry={() => profiles.refetch()} />
 	{:else if !session.isAdmin}
 		{#if list.length === 0}
-			<p class="muted">No agent profiles yet. An admin sets them up; until then machines are created without the agent.</p>
+			<p class="muted">No agent profiles yet. Machines are created without the agent until an admin adds one.</p>
 		{:else}
 			<ul class="stack" style="gap:10px;max-width:720px;list-style:none;padding:0;margin:0" aria-label="Profiles">
 				{#each list as p (p.id)}
@@ -239,7 +239,7 @@
 					</li>
 				{/each}
 			</ul>
-			<p class="sm muted" style="margin-top:12px">Pick one in the New machine wizard or on a machine’s Agent tab. Admins manage the tenants and codes.</p>
+			<p class="sm muted" style="margin-top:12px">Choose one when creating a machine or on its Agent tab.</p>
 		{/if}
 	{:else}
 		<div class="split">
@@ -248,15 +248,15 @@
 					<button type="button" class="tile" aria-pressed={!isNew && p.id === cur?.id} onclick={() => pick(p.id)} style="gap:4px">
 						<span style="font-weight:600;font-size:15px">{p.name}</span>
 						<span class="sm muted">{p.tenant ? `${p.tenant}, ` : ''}{tileLine(p)}</span>
-						<span class="xs muted">{p.machines ? `Used by ${plural(p.machines, 'machine')}` : 'Not used by any machine yet'}</span>
+						<span class="xs muted">{p.machines ? `Used by ${plural(p.machines, 'machine')}` : 'Not used yet'}</span>
 					</button>
 				{:else}
-					{#if !isNew}<p class="sm muted">No profiles yet. Create one so teammates can get the agent installed for them.</p>{/if}
+					{#if !isNew}<p class="sm muted">No profiles yet. Create one to install the agent on new machines.</p>{/if}
 				{/each}
 				{#if isNew}
 					<button type="button" class="tile" aria-pressed="true" style="gap:4px"><span style="font-weight:600;font-size:15px">{draft.name.trim() || 'New profile'}</span><span class="xs muted">Not saved yet</span></button>
 				{/if}
-				<div class="note"><span>Changing a profile only affects new installs. Machines that already have the agent keep reporting where they did; use Reinstall on a machine to move it.</span></div>
+				<div class="note"><span>Changes apply to new installs only. To move an existing machine, use Reinstall on its Agent tab.</span></div>
 			</section>
 
 			{#if isNew || cur}
@@ -266,13 +266,13 @@
 						{#if cur && !isNew}<span class="xs muted" title={utcTitle(cur.updated_at)}>Changed {dateTime(cur.updated_at)}{cur.updated_by ? ` by ${session.nameOf(cur.updated_by, cur.updated_by)}` : ''}</span>{/if}
 					</div>
 					<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px">
-						<div class="field"><label class="label" for="pname">Profile name</label><input id="pname" class="input" bind:value={draft.name} maxlength="80" /><span class="help">Shown to teammates in the New machine wizard.</span></div>
-						<div class="field"><label class="label" for="ptenant">Tenant</label><input id="ptenant" class="input" bind:value={draft.tenant} maxlength="120" /><span class="help">Copy it from the ControlUp console.</span></div>
+						<div class="field"><label class="label" for="pname">Profile name</label><input id="pname" class="input" bind:value={draft.name} maxlength="80" /><span class="help">Shown when creating a machine.</span></div>
+						<div class="field"><label class="label" for="ptenant">Tenant</label><input id="ptenant" class="input" bind:value={draft.tenant} maxlength="120" /><span class="help">From the ControlUp console.</span></div>
 					</div>
 					<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px">
-						<div class="field"><label class="label" for="pgroup">Device group <span class="opt">(optional)</span></label><input id="pgroup" class="input" bind:value={draft.group} maxlength="128" /><span class="help">Devices join this ControlUp group (GROUP=). On Linux it can’t be changed later.</span></div>
-						<div class="field"><label class="label" for="pproxy">Proxy <span class="opt">(optional)</span></label><input id="pproxy" class="input mono" bind:value={draft.proxy} placeholder="proxy.example.com:8080" spellcheck="false" /><span class="help">host:port, if devices reach ControlUp through a proxy (PROXY=).</span></div>
-						<div class="field"><label class="label" for="pproxyip">Proxy test IP <span class="opt">(Linux, optional)</span></label><input id="pproxyip" class="input mono" bind:value={draft.proxy_test_ip} placeholder="192.0.2.10" spellcheck="false" /><span class="help">Linux installs only (-x); needs a proxy.</span></div>
+						<div class="field"><label class="label" for="pgroup">Device group <span class="opt">(optional)</span></label><input id="pgroup" class="input" bind:value={draft.group} maxlength="128" /><span class="help">GROUP=. Can’t be changed later on Linux.</span></div>
+						<div class="field"><label class="label" for="pproxy">Proxy <span class="opt">(optional)</span></label><input id="pproxy" class="input mono" bind:value={draft.proxy} placeholder="proxy.example.com:8080" spellcheck="false" /><span class="help">host:port (PROXY=).</span></div>
+						<div class="field"><label class="label" for="pproxyip">Proxy test IP <span class="opt">(Linux, optional)</span></label><input id="pproxyip" class="input mono" bind:value={draft.proxy_test_ip} placeholder="192.0.2.10" spellcheck="false" /><span class="help">Linux only (-x). Requires a proxy.</span></div>
 					</div>
 
 					<div class="field">
@@ -282,7 +282,7 @@
 								<input id="pcode" class="input mono" type="text" bind:value={draft.code} placeholder="Paste the registration code" spellcheck="false" autocomplete="off" aria-describedby="pcode-help" style="flex:1 1 260px" />
 								{#if codeEdit}<button type="button" class="btn btn-gh" onclick={() => ((codeEdit = false), (draft.code = ''))}>Keep the current code</button>{/if}
 							</div>
-							<span id="pcode-help" class="help">{isNew ? 'Paste the code from your ControlUp console.' : 'Replaces the stored code when you save.'} It’s stored encrypted and only admins can show it.</span>
+							<span id="pcode-help" class="help">{isNew ? 'From the ControlUp console.' : 'Replaces the stored code on save.'} Stored encrypted; only admins can show it.</span>
 						{:else if cur}
 							<div class="row">
 								<!-- Never a password input: hidden is read-only masked text; Show swaps in the real value. -->
@@ -306,8 +306,8 @@
 							</div>
 							<span id="pcode-help" class="help">
 								{revealed != null
-									? 'Visible to you only. Showing it was written to the audit log. It hides again when you leave this page.'
-									: 'Hidden. Only admins can show it, and each time goes in the audit log.'}
+									? 'Visible to you until you leave this page. Recorded in the audit log.'
+									: 'Hidden. Showing it is recorded in the audit log.'}
 							</span>
 						{/if}
 					</div>
@@ -318,7 +318,7 @@
 					</details>
 
 					<fieldset class="stack" style="gap:12px;border:0;padding:0;margin:0">
-						<legend class="label" style="margin-bottom:8px">How the agent goes on, per system</legend>
+						<legend class="label" style="margin-bottom:8px">Install method per OS</legend>
 						{#each AGENT_OSES as o (o.key)}
 							{@const m = draft.methods[o.key]}
 							{@const installer = cur && !isNew ? cur.methods[o.key].installer : null}
@@ -345,11 +345,11 @@
 											<div class="field">
 												<label class="label" for="dl-{o.key}">Download address</label>
 												<input id="dl-{o.key}" class="input mono" bind:value={m.download_url} spellcheck="false" />
-												<span class="help">Each install uses the latest: Testlab downloads it, checks it’s {o.format === '.msi' ? 'an MSI' : 'the right kind of file'}, and keeps it for a day.</span>
+												<span class="help">Latest version, checked to be {o.format === '.msi' ? 'an MSI' : 'the right file type'} and cached for a day.</span>
 											</div>
 										{/if}
 										{#if isNew}
-											<p class="sm muted">{m.source === 'download' ? 'Testlab downloads it at the first install.' : 'Create the profile first, then upload the installer here.'}</p>
+											<p class="sm muted">{m.source === 'download' ? 'Downloaded on first install.' : 'Create the profile, then upload the installer.'}</p>
 										{:else if m.source === 'download'}
 											<div class="row" style="gap:12px;justify-content:space-between">
 												{#if installer}
@@ -360,7 +360,7 @@
 														</span>
 													</div>
 												{:else}
-													<span class="xs muted">Not downloaded yet: the first install fetches it.</span>
+													<span class="xs muted">Not downloaded yet; fetched on first install.</span>
 												{/if}
 												{#if dirty}
 													<Tip text="Save the profile first"><button type="button" class="btn btn-sm btn-sec" disabled><Icon name="download" size={15} />Download now</button></Tip>
@@ -397,13 +397,13 @@
 										<label class="label" for="cmd-{o.key}">Silent-install command</label>
 										<textarea id="cmd-{o.key}" class="input mono" rows="2" spellcheck="false" bind:value={m.command} aria-describedby="cmd-{o.key}-help"></textarea>
 										<span id="cmd-{o.key}-help" class="help" style="display:block">
-											Testlab copies the installer into the machine and runs this. Fill-ins:
+											Runs inside the machine after the installer is copied in. Placeholders:
 											{#each COMMAND_PLACEHOLDERS as [ph, what], i (ph)}<code class="mono">{ph}</code> {what}{i < COMMAND_PLACEHOLDERS.length - 1 ? '; ' : '.'}{/each}
 										</span>
 									</div>
 								{:else if m.method === 'guided'}
 									<div class="row" style="justify-content:space-between">
-										<span class="xs muted" style="flex:1 1 260px">Teammates see these steps as a checklist on the machine’s Agent tab. When every step is ticked, Testlab records the agent as installed.</span>
+										<span class="xs muted" style="flex:1 1 260px">Shown as a checklist on the machine’s Agent tab. The agent is marked installed when every step is ticked.</span>
 										<div class="seg" role="group" aria-label="Edit or preview the {o.name} steps">
 											<button type="button" aria-pressed={!preview[o.key]} onclick={() => (preview[o.key] = false)}>Write</button>
 											<button type="button" aria-pressed={!!preview[o.key]} onclick={() => (preview[o.key] = true)}>Preview</button>
@@ -467,7 +467,7 @@
 </div>
 
 {#if cur && !isNew}
-	<Dialog bind:open={deleteOpen} alert title="Delete “{cur.name}”?" description="Its tenant, registration code, installers and steps are removed for good. Machines already set up keep their agent.">
+	<Dialog bind:open={deleteOpen} alert title="Delete “{cur.name}”?" description="Its tenant, registration code, installers and steps are permanently removed. Existing agents keep running.">
 		{#snippet actions()}
 			<button type="button" class="btn btn-gh" onclick={() => (deleteOpen = false)}>Keep it</button>
 			<button type="button" class="btn btn-des" onclick={() => void remove()}>Delete profile</button>

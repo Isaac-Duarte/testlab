@@ -18,8 +18,8 @@
 	{:else}
 		<main style="max-width:560px;margin:12vh auto;padding:0 16px;display:flex;flex-direction:column;gap:16px">
 			{#if signedOut}
-				<h1 style="font-size:var(--text-2xl)">Testlab doesn’t know who you are yet</h1>
-				<p class="muted">Open Testlab from a computer that’s connected to Tailscale, using the address your admin gave you.</p>
+				<h1 style="font-size:var(--text-2xl)">Couldn’t identify you</h1>
+				<p class="muted">Open Testlab from a device on the tailnet, using the address your admin gave you.</p>
 				<div class="row"><button type="button" class="btn btn-pri" onclick={() => me.refetch()}>Try again</button><a class="btn btn-gh" href="/">Back to machines</a></div>
 			{:else}
 				<ErrorNote error={me.error} context="Couldn’t open Testlab" onretry={() => me.refetch()} />

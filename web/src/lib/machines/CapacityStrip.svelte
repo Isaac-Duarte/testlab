@@ -31,7 +31,7 @@
 				segments={[{ value: ram.usedMib, kind: lvl(meterLevel(ram.usedMib, ram.poolMib)) }]}
 			/>
 			<span class="xs {ram.freeMib < 2048 ? 'err-text' : 'muted'}"
-				>{gb(ram.freeMib)} free. The host has {gb(ram.poolMib)} for machines: {gb(c.memory_total_mib)} minus {gb(ram.reservedMib)} held back for other services.</span
+				>{gb(ram.freeMib)} free ({gb(c.memory_total_mib)} total, {gb(ram.reservedMib)} held back for other services).</span
 			>
 		</div>
 		<div class="stack" style="gap:7px">
@@ -70,7 +70,7 @@
 	{:else}
 		<p class="sm" style="grid-column:1/-1">
 			<span class="err-text">Couldn’t load the host’s capacity.</span>
-			<span class="muted">Machines still work; the numbers come back when the host answers.</span>
+			<span class="muted">Machines are unaffected.</span>
 			<button type="button" class="link-btn" onclick={() => cap.refetch()}>Try again</button>
 		</p>
 	{/if}

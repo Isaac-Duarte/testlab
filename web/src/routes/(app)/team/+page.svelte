@@ -47,7 +47,7 @@
 		reserveSaving = false;
 		if (r) {
 			reserveEditing = false;
-			toasts.success(`${gb(r.memory_reserved_mib)} of RAM is now held back`, 'Machines get the rest. Running machines aren’t affected.');
+			toasts.success(`${gb(r.memory_reserved_mib)} of RAM is now held back`, 'Running machines aren’t affected.');
 			void refresh(keys.capacity);
 			void refresh(['audit']);
 		}
@@ -121,12 +121,12 @@
 	<div class="ph">
 		<div>
 			<h1>Team and capacity</h1>
-			<p class="lead">Who uses the host, how much each person may take, and what has happened. People sign in through Tailscale and show up here on their first visit.</p>
+			<p class="lead">Host capacity, quotas and the audit log. People appear here after their first visit.</p>
 		</div>
 	</div>
 
 	{#if !session.isAdmin}
-		<div class="note info"><span>This page is for admins. Ask an admin if you need more room or a different role.</span></div>
+		<div class="note info"><span>Admins only. Ask an admin for more quota or a different role.</span></div>
 	{:else}
 		<section class="card pad stack" aria-labelledby="host-t" style="gap:18px">
 			<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
@@ -166,7 +166,7 @@
 								</div>
 								<button type="submit" class="btn btn-pri btn-sm" disabled={reserveSaving || !!reserveProblem || Math.round(reserveGb * 1024) === c.memory_reserved_mib}>{reserveSaving ? 'Saving…' : 'Save'}</button>
 								<button type="button" class="btn btn-gh btn-sm" onclick={() => (reserveEditing = false)}>Cancel</button>
-								<span id="reserve-help" class="xs {reserveProblem ? 'err-text' : 'muted'}" style="flex-basis:100%">{reserveProblem || 'Testlab never gives machines this RAM. New starts are refused if they’d eat into it; running machines aren’t touched.'}</span>
+								<span id="reserve-help" class="xs {reserveProblem ? 'err-text' : 'muted'}" style="flex-basis:100%">{reserveProblem || 'Never given to machines. Starts that would use it are refused; running machines aren’t affected.'}</span>
 							</form>
 						{:else}
 							<div class="row sm" style="gap:8px">
@@ -206,7 +206,7 @@
 			<div class="pad" style="padding-bottom:12px">
 				<h2 id="people-t" class="sec-title">People and quotas</h2>
 				<p class="sm muted" style="margin-top:2px">
-					Quotas stop one person filling the host by accident. RAM and vCPU count running machines only; disk counts all of a person’s machines except archived ones. Admins have no quota.
+					RAM and vCPU count running machines; disk counts all machines except archived ones. Admins have no quota.
 				</p>
 			</div>
 			{#if users.isPending}
@@ -259,7 +259,7 @@
 						{/each}
 					</div>
 				</div>
-				{#if editing === session.me.id}<p class="xs muted" style="padding:10px 20px 14px">You can’t change your own role. Ask another admin, so the team always keeps one.</p>
+				{#if editing === session.me.id}<p class="xs muted" style="padding:10px 20px 14px">You can’t change your own role. Ask another admin.</p>
 				{:else if editing && draft.role === 'admin'}<p class="xs muted" style="padding:10px 20px 14px">Admins have no quota. Make this person a member to set limits.</p>{/if}
 			{/if}
 		</section>
@@ -268,7 +268,7 @@
 			<div class="pad" style="padding-bottom:12px;display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap">
 				<div>
 					<h2 id="audit-t" class="sec-title">Audit log</h2>
-					<p class="sm muted" style="margin-top:2px">Every change anyone made, newest first. Times are your local time; hover one for UTC. Kept for 1 year.</p>
+					<p class="sm muted" style="margin-top:2px">Newest first, in local time (hover for UTC). Kept for 1 year.</p>
 				</div>
 				<div class="row">
 					<Segmented

@@ -327,7 +327,7 @@ pub async fn reveal_code(
     if !user.is_admin() {
         return Err(LabError::forbidden(
             "Only admins can see a registration code",
-            Some("Ask an admin. Installing the agent doesn't need it: Testlab fills it in."),
+            Some("Installs don't need it. Ask an admin if you do."),
         )
         .into());
     }

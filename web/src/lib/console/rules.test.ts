@@ -24,7 +24,7 @@ describe('consoleProblem', () => {
 	});
 	it('422 unsupported: says so plainly with the server’s hint, no retry', () => {
 		const p = consoleProblem(new LabApiError(422, { code: 'unsupported', message: 'this machine only has a SPICE display', hint: 'switch its display to VNC' }), 'win11');
-		expect(p).toMatchObject({ title: 'Testlab can’t show win11 in the browser yet', hint: 'Switch its display to VNC.', retryable: false, canStart: false });
+		expect(p).toMatchObject({ title: 'win11’s display type isn’t supported in the browser', hint: 'Switch its display to VNC.', retryable: false, canStart: false });
 	});
 	it('403 keeps the server’s message (it names the owner)', () => {
 		const p = consoleProblem(new LabApiError(403, { code: 'forbidden', message: 'only Dana Kim or an admin can open this machine', hint: null }), 'win11');

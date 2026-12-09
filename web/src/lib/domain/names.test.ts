@@ -7,7 +7,7 @@ describe('machine names (labd validate_name)', () => {
 		expect(checkMachineName('  ubuntu.srv_01  ', [])).toMatchObject({ ok: true });
 	});
 	it('asks for a name when empty', () => {
-		expect(checkMachineName('   ', [])).toEqual({ ok: false, message: 'Give the machine a name.' });
+		expect(checkMachineName('   ', [])).toEqual({ ok: false, message: 'Enter a name.' });
 	});
 	it('suggests a fix for bad characters or a bad start', () => {
 		const r = checkMachineName('My Machine!', []);
@@ -23,7 +23,7 @@ describe('machine names (labd validate_name)', () => {
 	});
 	it('must be unique among your machines, and offers the next free one', () => {
 		const r = checkMachineName('win11-dana', ['win11-dana', 'win11-dana-2']);
-		expect(r).toEqual({ ok: false, message: 'You already have a machine called “win11-dana”. Try “win11-dana-3”.', suggestion: 'win11-dana-3' });
+		expect(r).toEqual({ ok: false, message: 'You already have a machine named “win11-dana”. Try “win11-dana-3”.', suggestion: 'win11-dana-3' });
 	});
 });
 

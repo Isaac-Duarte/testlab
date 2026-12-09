@@ -41,7 +41,7 @@
 		['Size', `${gb(m.resources.memory_mib)} RAM, ${m.resources.vcpus} vCPU, disk up to ${m.resources.disk_gib} GB`],
 		['Graphics card', m.gpu ? 'Shared graphics card' : 'Not used'],
 		['Owner', session.nameOf(m.owner_id, m.owner_login)],
-		['Deletes itself', m.expires_at ? `On ${new Date(m.expires_at).toLocaleDateString(undefined, { dateStyle: 'medium' })} (automatic deletion is coming soon; until then it stays)` : 'Never. Stays until you delete it.']
+		['Deletes itself', m.expires_at ? `On ${new Date(m.expires_at).toLocaleDateString(undefined, { dateStyle: 'medium' })} (automatic deletion not enabled yet)` : 'Never']
 	]);
 </script>
 
@@ -49,7 +49,7 @@
 	<section class="card pad grow stack" style="gap:18px" aria-labelledby="setup-t">
 		<div style="display:flex;justify-content:space-between;gap:12px;align-items:baseline;flex-wrap:wrap">
 			<h2 id="setup-t" class="sec-title">Setting up the machine</h2>
-			<span class="sm muted">{job?.state === 'queued' ? 'Waiting for the host to start it' : eta}</span>
+			<span class="sm muted">{job?.state === 'queued' ? 'Queued' : eta}</span>
 		</div>
 		<Progress value={job && job.state !== 'queued' ? job.progress : null} label="Creating {m.name}" size="thick" />
 		<ol class="plain stack" style="gap:14px">
@@ -76,12 +76,12 @@
 		<div class="stack" style="gap:8px">
 			<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline;flex-wrap:wrap">
 				<h3 class="sm" style="font-family:var(--font-sans);letter-spacing:0;font-weight:600">Live log</h3>
-				<span class="xs muted">What the server reported, as it works</span>
+				<span class="xs muted">Server progress</span>
 			</div>
 			<div class="cmd" role="log" aria-live="polite" aria-label="Creation log" style="white-space:pre-wrap;max-height:180px;overflow:auto">
 				{#each lines as l, i (i)}<div style="display:flex;gap:14px"><span style="opacity:0.6;flex:none">{clock(l.at)}</span><span>{l.message}</span></div>{:else}<span style="opacity:0.6">Waiting for the first update…</span>{/each}
 			</div>
-			<span class="xs muted">These are the server’s steps. A log from inside the machine (setup screens, installers) arrives in a later release.</span>
+			<span class="xs muted">Server-side steps only. In-guest logs are not available yet.</span>
 		</div>
 	</section>
 	<aside class="card pad side-col stack" style="gap:14px" aria-labelledby="wait-t">
@@ -89,10 +89,10 @@
 		{#if windows}
 			<div class="note info" role="note" style="margin:0">
 				<Icon name="clock" />
-				<span>Windows takes about {choice.minutes ?? 8} minutes, including <b style="font-weight:600">one automatic restart</b>. The progress can stand still for a few minutes while Windows sets itself up: it hasn’t hung.</span>
+				<span>Windows takes about {choice.minutes ?? 8} minutes, including <b style="font-weight:600">one automatic restart</b>. Progress can stall for several minutes; that’s normal.</span>
 			</div>
 		{/if}
-		<p class="sm">You can close this tab. {m.name} keeps building on the server, and its card on Machines shows the progress.</p>
+		<p class="sm">You can close this tab. Progress shows on the machine’s card.</p>
 		<dl class="stack" style="gap:8px;font-size:13px;margin:0">
 			{#each specs as [k, v], i (k)}
 				<div style="display:flex;justify-content:space-between;gap:16px;padding-top:8px;{i ? 'border-top:1px solid var(--border)' : ''}">
@@ -101,12 +101,12 @@
 				</div>
 			{/each}
 		</dl>
-		<div class="note"><span>When it’s ready, <b style="font-weight:600">{openLabel}</b> appears here and on its card.</span></div>
+		<div class="note"><span><b style="font-weight:600">{openLabel}</b> appears here and on its card when it’s ready.</span></div>
 	</aside>
 </div>
 
 {#if canAct && job}
-	<Dialog bind:open={cancelOpen} alert title="Stop creating {m.name}?" description="The half-built machine is deleted. The RAM and disk it was holding go back to the team. You can create it again any time.">
+	<Dialog bind:open={cancelOpen} alert title="Stop creating {m.name}?" description="The partly built machine is deleted and its RAM and disk are freed.">
 		{#snippet actions()}
 			<button type="button" class="btn btn-gh" onclick={() => (cancelOpen = false)}>Keep creating</button>
 			<button

@@ -25,7 +25,7 @@ fn validate_snapshot_name(name: &str) -> LabResult<()> {
     {
         return Err(LabError::invalid(
             format!("\"{name}\" isn't a valid snapshot name"),
-            Some("Use up to 64 letters, numbers, dots, dashes or underscores, e.g. before-update."),
+            Some("Use up to 64 letters, numbers, dots, dashes or underscores, like before-update."),
         ));
     }
     Ok(())

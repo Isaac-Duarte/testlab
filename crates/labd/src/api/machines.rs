@@ -72,11 +72,11 @@ pub async fn load_usable(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResu
     if !can_use(user, &m) {
         return Err(LabError::forbidden(
             format!(
-                "Only {} (the owner) or an admin can use {}, because it isn't shared with the team",
+                "Only {} (the owner) or an admin can use {}; it isn't shared",
                 m.owner_login, m.name
             ),
             Some(&format!(
-                "Ask {} to share it with the team, or create your own machine.",
+                "Ask {} to share it, or create your own machine.",
                 m.owner_login
             )),
         ));
@@ -201,7 +201,7 @@ pub fn validate_name(raw: &str) -> LabResult<String> {
         return Err(LabError::invalid(
             format!("\"{name}\" isn't a valid machine name"),
             Some(
-                "Use up to 48 letters, numbers, dots, dashes or underscores, starting with a letter or number, e.g. win11-test.",
+                "Use up to 48 letters, numbers, dots, dashes or underscores, starting with a letter or number, like win11-test.",
             ),
         ));
     }
@@ -627,8 +627,7 @@ pub async fn create_machine(
 
 /// Name and description of the snapshot a create job takes when asked to.
 pub const CLEAN_SNAPSHOT: &str = "clean";
-pub const CLEAN_DESCRIPTION: &str =
-    "Right after Testlab set it up, before the agent and your changes";
+pub const CLEAN_DESCRIPTION: &str = "Right after setup, before the agent and your changes";
 
 /// The steps of a create job, as shown to the user. `wait`: wait for the guest to be
 /// ready (for the clean snapshot and/or the agent install).
@@ -731,7 +730,7 @@ async fn run_create(
                 // The machine itself is fine: say so, and how to get the snapshot.
                 Err(e) => {
                     let line = format!(
-                        "The machine is ready, but the clean snapshot failed: {e}. Take one yourself on its Snapshots tab."
+                        "The machine is ready, but the clean snapshot failed: {e}. Take one on its Snapshots tab."
                     );
                     ctx.log(line.clone()).await?;
                     line
@@ -1111,8 +1110,8 @@ pub async fn delete_machine(
     }
     if m.imported {
         return Err(LabError::forbidden(
-            "Testlab didn't create this machine, so it won't delete it",
-            Some("Delete it outside Testlab (virt-manager or virsh) if you really mean to."),
+            "Imported machines can't be deleted from Testlab",
+            Some("Delete it on the host with virt-manager or virsh."),
         )
         .into());
     }

@@ -51,7 +51,7 @@ describe('storage locations (WP-18)', () => {
 	it('turns labd’s reason and hint into full sentences for the warning', () => {
 		const off = storage({ kind: 'archive', available: false, reason: 'the drive at /srv/labstore isn’t connected', hint: 'Plug it in, then mount it' });
 		expect(unavailableText(off)).toEqual({ reason: 'The drive at /srv/labstore isn’t connected.', hint: 'Plug it in, then mount it.' });
-		expect(unavailableText(storage({ reason: null, hint: null }))).toEqual({ reason: 'Testlab can’t use this folder right now.', hint: '' });
+		expect(unavailableText(storage({ reason: null, hint: null }))).toEqual({ reason: 'This folder isn’t usable right now.', hint: '' });
 	});
 
 	it('formats disk sizes in GB and TB', () => {

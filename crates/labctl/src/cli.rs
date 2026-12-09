@@ -79,6 +79,80 @@ pub enum Command {
         /// Machine name, id, or id prefix (as shown by `labctl machines`).
         machine: String,
     },
+    /// Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota
+    /// and host RAM are checked for all of them first). Example:
+    /// `labctl create agent-test --os ubuntu-24.04-server --count 3 --net offline --wait`.
+    Create {
+        /// Machine name (with --count: the base of the names).
+        name: String,
+        /// Catalog id of the OS, e.g. ubuntu-24.04-server or win11-24h2 (see `labctl
+        /// catalog`). Optional with --image.
+        #[arg(long)]
+        os: Option<String>,
+        /// small, medium or large (see `labctl catalog`).
+        #[arg(long, default_value = "small", value_parser = ["small", "medium", "large"])]
+        size: String,
+        /// Custom size: vCPUs (with --memory-gib and --disk-gib; overrides --size).
+        #[arg(long, requires_all = ["memory_gib", "disk_gib"])]
+        cpus: Option<u32>,
+        /// Custom size: memory in GiB.
+        #[arg(long, requires = "cpus")]
+        memory_gib: Option<u64>,
+        /// Custom size: disk in GiB.
+        #[arg(long, requires = "cpus")]
+        disk_gib: Option<u64>,
+        /// A base image made from a machine (name or id, see `labctl images`).
+        #[arg(long)]
+        image: Option<String>,
+        /// Install the ControlUp agent with this profile (name or id) after setup.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Don't take the "clean" snapshot after setup.
+        #[arg(long)]
+        no_clean_snapshot: bool,
+        /// Delete it automatically after this many days, e.g. 7d.
+        #[arg(long)]
+        expires: Option<String>,
+        /// Network condition once it's set up: normal, offline, isolated, or a slow preset
+        /// (slow_wan, lossy, satellite, mobile_3g; see `labctl net-conditions`).
+        #[arg(long, default_value = "normal")]
+        net: String,
+        /// How many to create (2-10).
+        #[arg(long)]
+        count: Option<u32>,
+        /// Wait until they're ready.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Show or change a machine's network condition, live (no restart). Examples:
+    /// `labctl net web-1 offline`, `labctl net web-1 slow_wan`,
+    /// `labctl net web-1 slow --delay 200 --loss 2 --rate 1000`,
+    /// `labctl net web-1 isolated --group lab1`, `labctl net web-1 normal`.
+    Net {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// normal, offline, isolated, slow (with --delay/--jitter/--loss/--rate), or a slow
+        /// preset (see `labctl net-conditions`). Leave out to show the current one.
+        condition: Option<String>,
+        /// isolated: machines with the same group reach each other (default: your other
+        /// isolated machines without a group).
+        #[arg(long)]
+        group: Option<String>,
+        /// slow: added round-trip latency in ms.
+        #[arg(long)]
+        delay: Option<u32>,
+        /// slow: latency variation in ms.
+        #[arg(long)]
+        jitter: Option<u32>,
+        /// slow: packet loss in percent.
+        #[arg(long)]
+        loss: Option<f32>,
+        /// slow: bandwidth cap each way in kbit/s.
+        #[arg(long)]
+        rate: Option<u32>,
+    },
+    /// The slow-network presets, the bounds of custom values, and what this host supports.
+    NetConditions,
     /// Start a machine.
     Start {
         /// Machine name, id, or id prefix.
@@ -376,6 +450,53 @@ pub enum ImageCommand {
     },
 }
 
+/// The condition `labctl net` / `create --net` asks for: a mode, or a preset id (slow).
+pub fn parse_condition(
+    word: &str,
+    group: Option<String>,
+    shaping: Option<lab_core::NetShaping>,
+) -> Result<lab_core::NetworkCondition, ClientError> {
+    use lab_core::{NetworkCondition, NetworkMode};
+    let w = word.trim().to_ascii_lowercase().replace('-', "_");
+    let mut c = match w.as_str() {
+        "normal" => NetworkCondition::of(NetworkMode::Normal),
+        "offline" => NetworkCondition::of(NetworkMode::Offline),
+        "isolated" => NetworkCondition::of(NetworkMode::Isolated),
+        "slow" | "custom" => NetworkCondition::of(NetworkMode::Slow),
+        id => NetworkCondition {
+            preset: Some(id.to_owned()),
+            ..NetworkCondition::of(NetworkMode::Slow)
+        },
+    };
+    if group.is_some() && c.mode != NetworkMode::Isolated {
+        return Err(ClientError::local(
+            "--group only goes with isolated",
+            Some("Use `labctl net MACHINE isolated --group NAME`."),
+        ));
+    }
+    if shaping.is_some() && c.mode != NetworkMode::Slow {
+        return Err(ClientError::local(
+            "--delay, --jitter, --loss and --rate only go with slow",
+            Some("Use `labctl net MACHINE slow --delay 200 --loss 2`."),
+        ));
+    }
+    c.group = group;
+    if c.mode == NetworkMode::Slow && c.preset.is_none() {
+        c.shaping = Some(shaping.ok_or_else(|| {
+            ClientError::local(
+                "slow needs a preset or custom values",
+                Some("Name a preset (`labctl net-conditions`), or add --delay, --loss or --rate."),
+            )
+        })?);
+    } else if shaping.is_some() {
+        return Err(ClientError::local(
+            "a preset has its own values",
+            Some("Use `slow --delay ...` for custom values."),
+        ));
+    }
+    Ok(c)
+}
+
 /// `labctl extend`'s argument: `7d` / `7` → Some(7), `never` → None.
 pub fn parse_days(s: &str) -> Result<Option<u32>, ClientError> {
     let s = s.trim().to_ascii_lowercase();
@@ -582,6 +703,175 @@ async fn run_api(
                 o.insert("snapshots".into(), raw_snaps);
             }
             emit(out, json, &raw, render::machine(&m, &snaps));
+        }
+        Command::Create {
+            name,
+            os,
+            size,
+            cpus,
+            memory_gib,
+            disk_gib,
+            image,
+            agent,
+            no_clean_snapshot,
+            expires,
+            net,
+            count,
+            wait,
+        } => {
+            let (catalog, _) = client.catalog().await?;
+            let base_image = match &image {
+                Some(q) => {
+                    let (is, _) = client.images().await?;
+                    Some(crate::client::resolve_image(&is, q)?.clone())
+                }
+                None => None,
+            };
+            let variant = match (&os, &base_image) {
+                (Some(v), _) => v.clone(),
+                (None, Some(i)) => i.catalog_id.clone(),
+                (None, None) => {
+                    return Err(ClientError::local(
+                        "say which OS with --os",
+                        Some("See `labctl catalog` for the ids, e.g. --os ubuntu-24.04-server."),
+                    ));
+                }
+            };
+            let entry = catalog.os.iter().find(|o| o.id == variant).ok_or_else(|| {
+                ClientError::local(
+                    format!("there's no OS \"{variant}\" in the catalog"),
+                    Some("See `labctl catalog` for the ids."),
+                )
+            })?;
+            let profile_id = match &agent {
+                Some(q) => {
+                    let (ps, _) = client.agent_profiles().await?;
+                    Some(resolve_profile(&ps, Some(q))?.id)
+                }
+                None => None,
+            };
+            let expires_in_days = match &expires {
+                Some(e) => parse_days(e)?,
+                None => None,
+            };
+            let condition = parse_condition(&net, None, None)?;
+            let mut body = serde_json::json!({
+                "name": name,
+                "os": entry.os,
+                "os_variant": variant,
+                "size": if cpus.is_some() { "custom" } else { size.as_str() },
+                "take_clean_snapshot": !no_clean_snapshot,
+            });
+            if let (Some(c), Some(m), Some(d)) = (cpus, memory_gib, disk_gib) {
+                body["resources"] =
+                    serde_json::json!({ "vcpus": c, "memory_mib": m * 1024, "disk_gib": d });
+            }
+            if let Some(i) = &base_image {
+                body["base_image_id"] = serde_json::json!(i.id);
+            }
+            if let Some(p) = profile_id {
+                body["agent_profile_id"] = serde_json::json!(p);
+            }
+            if let Some(d) = expires_in_days {
+                body["expires_in_days"] = serde_json::json!(d);
+            }
+            if !condition.is_normal() {
+                body["network_condition"] = serde_json::to_value(&condition).unwrap_or_default();
+            }
+            let created: Vec<lab_core::CreateMachineResponse> = match count {
+                None | Some(1) => {
+                    let (c, _): (lab_core::CreateMachineResponse, Value) =
+                        client.post("/api/machines", Some(body)).await?;
+                    vec![c]
+                }
+                Some(n) => {
+                    let (r, _): (lab_core::CreateMachinesResponse, Value) = client
+                        .post(
+                            "/api/machines/batch",
+                            Some(serde_json::json!({ "machine": body, "count": n })),
+                        )
+                        .await?;
+                    r.machines
+                }
+            };
+            let names: Vec<&str> = created.iter().map(|c| c.machine.name.as_str()).collect();
+            let raw = serde_json::to_value(&created).unwrap_or(Value::Null);
+            if !wait {
+                emit(
+                    out,
+                    json,
+                    &raw,
+                    format!(
+                        "Creating {}: queued. Follow it with `labctl jobs`, or pass --wait.\n",
+                        names.join(", ")
+                    ),
+                );
+                return Ok(());
+            }
+            let mut failed = Vec::new();
+            for c in &created {
+                let job = client.wait_job(c.job.id, BUILD_WAIT_TIMEOUT).await?;
+                if job.state == JobState::Succeeded {
+                    if !json {
+                        let _ = writeln!(out, "{}: ready.", c.machine.name);
+                    }
+                } else {
+                    let why = job
+                        .error
+                        .as_ref()
+                        .map(|e| e.message.clone())
+                        .unwrap_or_else(|| render::label(&job.state));
+                    if !json {
+                        let _ = writeln!(out, "{}: failed: {why}", c.machine.name);
+                    }
+                    failed.push(c.machine.name.clone());
+                }
+            }
+            if json {
+                emit(out, true, &raw, String::new());
+            }
+            if !failed.is_empty() {
+                return Err(ClientError::local(
+                    format!("{} of {} didn't get created: {}", failed.len(), created.len(), failed.join(", ")),
+                    Some("See `labctl jobs` for what happened."),
+                ));
+            }
+        }
+        Command::Net {
+            machine,
+            condition,
+            group,
+            delay,
+            jitter,
+            loss,
+            rate,
+        } => {
+            let m = client.resolve(&machine).await?;
+            let Some(word) = condition else {
+                let (m, raw) = client.machine(m.id).await?;
+                emit(out, json, &raw, render::network(&m));
+                return Ok(());
+            };
+            let custom = (delay.is_some() || jitter.is_some() || loss.is_some() || rate.is_some())
+                .then(|| lab_core::NetShaping {
+                    delay_ms: delay.unwrap_or(0),
+                    jitter_ms: jitter.unwrap_or(0),
+                    loss_pct: loss.unwrap_or(0.0),
+                    rate_kbit: rate,
+                });
+            let c = parse_condition(&word, group, custom)?;
+            let (m, raw): (lab_core::Machine, Value) = client
+                .put(
+                    &format!("/api/machines/{}/network", m.id),
+                    serde_json::to_value(&c).unwrap_or_default(),
+                )
+                .await?;
+            emit(out, json, &raw, render::network(&m));
+        }
+        Command::NetConditions => {
+            let (o, raw): (lab_core::NetworkOptions, Value) =
+                client.get("/api/network-conditions").await?;
+            emit(out, json, &raw, render::network_options(&o));
         }
         Command::Start { machine } => {
             let m = client.resolve(&machine).await?;
@@ -1003,6 +1293,28 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn net_conditions_parse() {
+        use lab_core::NetworkMode;
+        assert_eq!(parse_condition("offline", None, None).unwrap().mode, NetworkMode::Offline);
+        let c = parse_condition("slow-wan", None, None).unwrap();
+        assert_eq!((c.mode, c.preset.as_deref()), (NetworkMode::Slow, Some("slow_wan")));
+        let s = lab_core::NetShaping {
+            delay_ms: 200,
+            jitter_ms: 0,
+            loss_pct: 2.0,
+            rate_kbit: None,
+        };
+        let c = parse_condition("slow", None, Some(s.clone())).unwrap();
+        assert_eq!(c.shaping, Some(s.clone()));
+        let c = parse_condition("isolated", Some("lab1".into()), None).unwrap();
+        assert_eq!(c.group.as_deref(), Some("lab1"));
+        assert!(parse_condition("slow", None, None).is_err());
+        assert!(parse_condition("offline", Some("g".into()), None).is_err());
+        assert!(parse_condition("offline", None, Some(s.clone())).is_err());
+        assert!(parse_condition("lossy", None, Some(s)).is_err());
     }
 
     #[test]

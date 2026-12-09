@@ -499,3 +499,71 @@ fn typed_confirmation_must_match() {
     let e = check_confirmation("web-3", "web-33\n").unwrap_err();
     assert!(e.render().contains("Not deleted"), "{}", e.render());
 }
+
+/// WP-15: `labctl create --count` and `labctl net`.
+#[tokio::test]
+async fn create_count_and_net() {
+    let (_app, url) = labd_as_alice().await;
+    let o = labctl(
+        &url,
+        &[
+            "create",
+            "agent",
+            "--os",
+            "ubuntu-24.04-server",
+            "--count",
+            "3",
+            "--net",
+            "offline",
+            "--no-clean-snapshot",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(
+        o.stdout,
+        "agent-1: ready.\nagent-2: ready.\nagent-3: ready.\n"
+    );
+    let o = labctl(&url, &["machines"]).await;
+    assert_eq!(o.stdout.matches("offline").count(), 3, "{}", o.stdout);
+
+    // Show, then change it live.
+    let o = labctl(&url, &["net", "agent-2"]).await;
+    assert_eq!(o.stdout, "agent-2: network Offline\n");
+    let o = labctl(&url, &["net", "agent-2", "isolated", "--group", "lab1"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "agent-2: network Isolated (lab1)\n");
+    let o = labctl(&url, &["machine", "agent-2"]).await;
+    assert!(o.stdout.contains("Isolated (lab1)"), "{}", o.stdout);
+    let o = labctl(&url, &["net", "agent-2", "normal", "--json"]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["network_condition"]["mode"], "normal");
+
+    // Bad input is caught before labd; labd's refusals come with its hint.
+    let o = labctl(&url, &["net", "agent-1", "slow"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("needs a preset or custom values"),
+        "{}",
+        o.stderr
+    );
+    let o = labctl(&url, &["net", "agent-1", "slow", "--delay", "9000"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("Latency must be 0 to 5000 ms"), "{}", o.stderr);
+    let o = labctl(&url, &["net-conditions"]).await;
+    assert!(
+        o.stdout.contains("slow_wan") && o.stdout.contains("Satellite"),
+        "{}",
+        o.stdout
+    );
+
+    // A taken name refuses the whole batch.
+    let o = labctl(
+        &url,
+        &["create", "agent", "--os", "ubuntu-24.04-server", "--count", "2"],
+    )
+    .await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("agent-1, agent-2"), "{}", o.stderr);
+}

@@ -104,14 +104,60 @@ pub fn machines(ms: &[Machine]) -> String {
                 mib(m.resources.memory_mib),
                 format!("{} GiB", m.resources.disk_gib),
                 or_dash(m.ip_address.as_deref()),
+                net_short(&m.network_condition),
                 short_id(&m.id),
             ]
         })
         .collect();
     table(
-        &["NAME", "STATE", "OS", "CPUS", "RAM", "DISK", "IP", "ID"],
+        &["NAME", "STATE", "OS", "CPUS", "RAM", "DISK", "IP", "NET", "ID"],
         &rows,
     )
+}
+
+/// A network condition in one word for tables ("-" when normal).
+pub fn net_short(c: &lab_core::NetworkCondition) -> String {
+    match c.mode {
+        lab_core::NetworkMode::Normal => "-".into(),
+        lab_core::NetworkMode::Offline => "offline".into(),
+        lab_core::NetworkMode::Isolated => "isolated".into(),
+        lab_core::NetworkMode::Slow => c.preset.clone().unwrap_or_else(|| "slow".into()),
+    }
+}
+
+/// `labctl net`'s answer: the condition, and why it isn't in effect if it isn't.
+pub fn network(m: &Machine) -> String {
+    let mut out = format!("{}: network {}\n", m.name, m.network_condition.label());
+    if let Some(e) = &m.network_error {
+        out.push_str(&format!("Not in effect: {e}\n"));
+    } else if m.state != lab_core::MachineState::Running && !m.network_condition.is_normal() {
+        out.push_str("Takes effect when it starts.\n");
+    }
+    out
+}
+
+/// `labctl net-conditions`: the presets and what this host can do.
+pub fn network_options(o: &lab_core::NetworkOptions) -> String {
+    let rows: Vec<Vec<String>> = o
+        .presets
+        .iter()
+        .map(|p| vec![p.id.clone(), p.label.clone(), p.summary.clone()])
+        .collect();
+    let mut out = table(&["PRESET", "NAME", "VALUES"], &rows);
+    let l = &o.limits;
+    out.push_str(&format!(
+        "\nCustom slow values: --delay 0-{} ms, --jitter 0-{} ms, --loss 0-{}%, --rate {}-{} kbit/s.\n",
+        l.max_delay_ms, l.max_jitter_ms, l.max_loss_pct, l.min_rate_kbit, l.max_rate_kbit
+    ));
+    for (name, a) in [("offline", &o.offline), ("isolated", &o.isolated), ("slow", &o.slow)] {
+        if !a.available {
+            out.push_str(&format!(
+                "Not available here: {name}. {}\n",
+                a.reason.as_deref().unwrap_or_default()
+            ));
+        }
+    }
+    out
 }
 
 /// The "Idle stop" line: when it stops if nobody uses it, or why it won't.
@@ -156,6 +202,13 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
             ),
         ),
         ("IP address", or_dash(m.ip_address.as_deref())),
+        (
+            "Network",
+            match &m.network_error {
+                Some(e) => format!("{} (not in effect: {e})", m.network_condition.label()),
+                None => m.network_condition.label(),
+            },
+        ),
         (
             "Backend",
             format!("{} {}", label(&m.provider), m.backend_ref),
@@ -594,12 +647,13 @@ mod tests {
         win.os_variant = "win11-24h2".into();
         win.resources.memory_mib = 8192;
         win.resources.disk_gib = 80;
+        win.network_condition = lab_core::NetworkCondition::of(lab_core::NetworkMode::Offline);
         assert_eq!(
             machines(&[web, win]),
             "\
-NAME   STATE    OS                    CPUS  RAM    DISK    IP              ID
-web-1  running  ubuntu-24.04-desktop  2     2 GiB  24 GiB  192.168.122.15  3f2a1b4c
-win11  stopped  win11-24h2            2     8 GiB  80 GiB  -               9c0d2e11
+NAME   STATE    OS                    CPUS  RAM    DISK    IP              NET      ID
+web-1  running  ubuntu-24.04-desktop  2     2 GiB  24 GiB  192.168.122.15  -        3f2a1b4c
+win11  stopped  win11-24h2            2     8 GiB  80 GiB  -               offline  9c0d2e11
 "
         );
         assert_eq!(

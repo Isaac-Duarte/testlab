@@ -643,24 +643,66 @@ fn encode_segment(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, SEGMENT).to_string()
 }
 
-/// Resolve an [`Image`] by exact id or unique id prefix.
+/// Resolve an [`Image`] by exact id, exact or case-insensitive name, or unique id prefix.
+///
+/// Mirrors [`resolve_machine`] so `labctl create --image`, `labctl image delete/backup`, and
+/// `labctl mcp` all accept image names as advertised in `--help` while keeping UUID and unique
+/// prefix lookups working.
 pub fn resolve_image<'a>(images: &'a [Image], query: &str) -> ClientResult<&'a Image> {
-    let q = query.to_lowercase();
-    let found: Vec<&Image> = images
-        .iter()
-        .filter(|i| i.id.to_string().starts_with(&q))
-        .collect();
-    match found.as_slice() {
-        [one] => Ok(one),
-        [] => Err(ClientError::local(
-            format!("no image has an id starting with \"{query}\""),
-            Some("Run `labctl images` to see the ids."),
-        )),
-        _ => Err(ClientError::local(
-            format!("\"{query}\" matches more than one image"),
-            Some("Type more of the id."),
-        )),
+    if let Ok(id) = query.parse::<Uuid>()
+        && let Some(img) = images.iter().find(|i| i.id == id)
+    {
+        return Ok(img);
     }
+    let by_name: Vec<&Image> = images.iter().filter(|i| i.name == query).collect();
+    match by_name.len() {
+        1 => return Ok(by_name[0]),
+        n if n > 1 => {
+            let ids: Vec<String> = by_name.iter().map(|i| i.id.to_string()).collect();
+            return Err(ClientError::local(
+                format!("{n} images are called '{query}'"),
+                Some(&format!("Use the id instead: {}", ids.join(", "))),
+            ));
+        }
+        _ => {}
+    }
+    let q_lower = query.to_lowercase();
+    let by_ci_name: Vec<&Image> = images
+        .iter()
+        .filter(|i| i.name.to_lowercase() == q_lower)
+        .collect();
+    match by_ci_name.len() {
+        1 => return Ok(by_ci_name[0]),
+        n if n > 1 => {
+            let ids: Vec<String> = by_ci_name.iter().map(|i| i.id.to_string()).collect();
+            return Err(ClientError::local(
+                format!("{n} images match the name '{query}'"),
+                Some(&format!("Use the id instead: {}", ids.join(", "))),
+            ));
+        }
+        _ => {}
+    }
+    let q_hex = query.to_ascii_lowercase();
+    if !q_hex.is_empty() && q_hex.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        let by_id: Vec<&Image> = images
+            .iter()
+            .filter(|i| i.id.to_string().starts_with(&q_hex))
+            .collect();
+        match by_id.len() {
+            1 => return Ok(by_id[0]),
+            n if n > 1 => {
+                return Err(ClientError::local(
+                    format!("'{query}' matches {n} image ids"),
+                    Some("Type more of the id."),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Err(ClientError::local(
+        format!("There's no image called '{query}'"),
+        Some("Run `labctl images` to list names and ids."),
+    ))
 }
 
 /// Resolve a [`Machine`] by exact name or unique id prefix (at least 4 hex characters).
@@ -769,6 +811,102 @@ pub(crate) mod tests {
             e.hint().as_deref(),
             Some("Run `labctl machines` to list names and ids.")
         );
+    }
+
+    fn image(name: &str, id: &str) -> Image {
+        Image {
+            id: id.parse().unwrap(),
+            catalog_id: "ubuntu-24.04-server".into(),
+            kind: lab_core::ImageKind::Golden,
+            name: name.into(),
+            path: format!("/srv/images/{name}.qcow2"),
+            state: lab_core::ImageState::Ready,
+            size_bytes: Some(1024),
+            sha256: None,
+            managed: true,
+            used_by: 0,
+            used_by_names: vec![],
+            job_id: None,
+            error: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            custom: None,
+        }
+    }
+
+    #[test]
+    fn resolve_image_by_uuid_name_prefix_and_ambiguity() {
+        let imgs = vec![
+            image("ifd-lin-agent-base", "3f2a0000-0000-4000-8000-000000000001"),
+            image("Win11 + Office", "3f2b0000-0000-4000-8000-000000000002"),
+            image("dup-img", "aaaa0000-0000-4000-8000-000000000003"),
+            image("dup-img", "bbbb0000-0000-4000-8000-000000000004"),
+            image("CaseA", "cccc0000-0000-4000-8000-000000000005"),
+            image("casea", "dddd0000-0000-4000-8000-000000000006"),
+        ];
+        // 1. Exact UUID match.
+        assert_eq!(
+            resolve_image(&imgs, "3f2a0000-0000-4000-8000-000000000001")
+                .unwrap()
+                .name,
+            "ifd-lin-agent-base"
+        );
+        // 2. Exact name match (and exact casing wins when both casings exist).
+        assert_eq!(
+            resolve_image(&imgs, "ifd-lin-agent-base").unwrap().id,
+            "3f2a0000-0000-4000-8000-000000000001"
+                .parse::<Uuid>()
+                .unwrap()
+        );
+        assert_eq!(
+            resolve_image(&imgs, "CaseA").unwrap().id,
+            "cccc0000-0000-4000-8000-000000000005"
+                .parse::<Uuid>()
+                .unwrap()
+        );
+        // 3. Case-insensitive name match when there's no exact match.
+        assert_eq!(
+            resolve_image(&imgs, "win11 + office").unwrap().name,
+            "Win11 + Office"
+        );
+        // 4. Ambiguous exact name lists candidate IDs.
+        let e = resolve_image(&imgs, "dup-img").unwrap_err();
+        assert_eq!(e.message(), "2 images are called 'dup-img'");
+        let hint = e.hint().unwrap();
+        assert!(
+            hint.contains("aaaa0000-0000-4000-8000-000000000003"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("bbbb0000-0000-4000-8000-000000000004"),
+            "{hint}"
+        );
+        // 5. Ambiguous case-insensitive name lists candidate IDs.
+        let e = resolve_image(&imgs, "CASEA").unwrap_err();
+        assert_eq!(e.message(), "2 images match the name 'CASEA'");
+        let hint = e.hint().unwrap();
+        assert!(
+            hint.contains("cccc0000-0000-4000-8000-000000000005"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("dddd0000-0000-4000-8000-000000000006"),
+            "{hint}"
+        );
+        // 6. Unique UUID prefix match (case-insensitive hex).
+        assert_eq!(resolve_image(&imgs, "3F2B").unwrap().name, "Win11 + Office");
+        // 7. Ambiguous UUID prefix.
+        let e = resolve_image(&imgs, "3f2").unwrap_err();
+        assert_eq!(e.message(), "'3f2' matches 2 image ids");
+        assert_eq!(e.hint().as_deref(), Some("Type more of the id."));
+        // 8. Missing image (and empty query).
+        let e = resolve_image(&imgs, "no-such-image").unwrap_err();
+        assert_eq!(e.message(), "There's no image called 'no-such-image'");
+        assert_eq!(
+            e.hint().as_deref(),
+            Some("Run `labctl images` to list names and ids.")
+        );
+        let e = resolve_image(&imgs, "").unwrap_err();
+        assert_eq!(e.message(), "There's no image called ''");
     }
 
     #[test]

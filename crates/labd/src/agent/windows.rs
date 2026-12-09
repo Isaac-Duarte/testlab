@@ -284,7 +284,8 @@ pub fn status_script() -> String {
 $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
 $all = @(Get-ItemProperty $keys | Where-Object {{ $_.DisplayName -like '{PRODUCT_PATTERN}' }})
-$p = $all | Select-Object -First 1
+$p = $all | Where-Object {{ $_.DisplayName -notlike '*Manager*' }} | Select-Object -First 1
+if (-not $p) {{ $p = $all | Select-Object -First 1 }}
 $pr = @($all | ForEach-Object {{ [ordered]@{{ name = $_.DisplayName; version = $_.DisplayVersion; code = $_.PSChildName }} }})
 $s = @(Get-Service | Where-Object {{ $_.Name -like '*ControlUp*' -or $_.DisplayName -like '*ControlUp*' }} |
   ForEach-Object {{ [ordered]@{{ name = $_.Name; display = $_.DisplayName; status = "$($_.Status)" }} }})
@@ -363,7 +364,42 @@ impl Status {
             .lines()
             .rev()
             .find(|l| l.trim_start().starts_with('{'))?;
-        serde_json::from_str(line.trim()).ok()
+        let mut s: Self = serde_json::from_str(line.trim()).ok()?;
+        // Normalize primary product/version/code from `products` so the actual agent (e.g.
+        // "ControlUp Edge DX - SIP Agent") is reported ahead of "ControlUp Agent Manager"
+        // regardless of registry enumeration order.
+        if let Some(p) = s.primary_product().cloned() {
+            let same_product = p.name == s.product;
+            s.product = p.name;
+            s.version = p
+                .version
+                .filter(|v| !v.is_empty())
+                .or_else(|| same_product.then_some(s.version).flatten());
+            s.product_code = p
+                .code
+                .or_else(|| same_product.then_some(s.product_code).flatten());
+        }
+        Some(s)
+    }
+
+    fn is_manager_product(p: &Product) -> bool {
+        p.name
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("manager"))
+    }
+
+    /// Primary ControlUp product to report in status: prefer the non-manager agent product
+    /// (e.g. "ControlUp Edge DX - SIP Agent") when installed, falling back to Agent Manager
+    /// only when no agent product is present yet.
+    pub fn primary_product(&self) -> Option<&Product> {
+        let named = || {
+            self.products
+                .iter()
+                .filter(|p| p.name.as_deref().is_some_and(|n| !n.is_empty()))
+        };
+        named()
+            .find(|p| !Self::is_manager_product(p))
+            .or_else(|| named().next())
     }
 
     pub fn installed(&self) -> bool {
@@ -682,6 +718,61 @@ mod tests {
         assert_eq!(legacy.uninstall_order().len(), 1);
         let bad = Status::parse(r#"{"products":[{"name":"x","code":"{x}; calc"}]}"#).unwrap();
         assert!(bad.uninstall_order().is_empty());
+    }
+
+    #[test]
+    fn primary_product_prefers_agent_over_manager_in_any_order() {
+        // Registry order 1: Agent Manager listed before SIP Agent (what caused `2.18.1.411`
+        // to hide SIP Agent `2.18.2.10071`).
+        let manager_first = Status::parse(
+            r#"{"product":"ControlUp Agent Manager","version":"2.18.1.411","product_code":"{2AE0BDC4-26B3-4352-81EA-F4811B5B9B60}","products":[{"name":"ControlUp Agent Manager","version":"2.18.1.411","code":"{2AE0BDC4-26B3-4352-81EA-F4811B5B9B60}"},{"name":"ControlUp Edge DX - SIP Agent","version":"2.18.2.10071","code":"{0EE8541E-2D9F-4382-820F-DE7B93F7ED53}"}],"services":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            manager_first.product.as_deref(),
+            Some("ControlUp Edge DX - SIP Agent")
+        );
+        assert_eq!(manager_first.version.as_deref(), Some("2.18.2.10071"));
+        assert_eq!(
+            manager_first.msi_product_code(),
+            Some("{0EE8541E-2D9F-4382-820F-DE7B93F7ED53}")
+        );
+        // Uninstall order must still remove Agent Manager first!
+        let order: Vec<_> = manager_first
+            .uninstall_order()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            order,
+            ["ControlUp Agent Manager", "ControlUp Edge DX - SIP Agent"]
+        );
+
+        // Registry order 2: SIP Agent listed before Agent Manager.
+        let agent_first = Status::parse(
+            r#"{"product":"ControlUp Edge DX - SIP Agent","version":"2.18.2.10071","product_code":"{0EE8541E-2D9F-4382-820F-DE7B93F7ED53}","products":[{"name":"ControlUp Edge DX - SIP Agent","version":"2.18.2.10071","code":"{0EE8541E-2D9F-4382-820F-DE7B93F7ED53}"},{"name":"ControlUp Agent Manager","version":"2.18.1.411","code":"{2AE0BDC4-26B3-4352-81EA-F4811B5B9B60}"}],"services":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            agent_first.product.as_deref(),
+            Some("ControlUp Edge DX - SIP Agent")
+        );
+        assert_eq!(agent_first.version.as_deref(), Some("2.18.2.10071"));
+
+        // Agent Manager alone (before SIP Agent is downloaded): reports Manager version.
+        let manager_only = Status::parse(
+            r#"{"product":"ControlUp Agent Manager","version":"2.18.1.411","product_code":"{2AE0BDC4-26B3-4352-81EA-F4811B5B9B60}","products":{"name":"ControlUp Agent Manager","version":"2.18.1.411","code":"{2AE0BDC4-26B3-4352-81EA-F4811B5B9B60}"},"services":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            manager_only.product.as_deref(),
+            Some("ControlUp Agent Manager")
+        );
+        assert_eq!(manager_only.version.as_deref(), Some("2.18.1.411"));
+
+        // PowerShell status script also prefers non-manager product when choosing `$p`.
+        let script = status_script();
+        assert!(script.contains("-notlike '*Manager*'"), "{script}");
     }
 
     #[test]

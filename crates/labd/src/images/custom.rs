@@ -227,9 +227,10 @@ pub async fn start(
     let first_boot = match agent {
         Some(()) => Some(match m.os {
             // Linux generalization scrubs the ControlUp agent's persisted device identity
-            // (DeviceAccessToken.txt, uid.txt, settings.json device_id) while leaving
-            // avaceesip enabled with tenant + registration code, so clones always register
-            // as fresh devices on first boot (whether the source was running or stopped).
+            // and runtime caches (cachefiles/*, Scheduler/*, settings.json device_id) while
+            // leaving avaceesip enabled with tenant + registration code, so clones always
+            // register as fresh devices on first boot (whether the source was running or
+            // stopped).
             OsFamily::Linux => true,
             // Windows: installed with Start on first boot and not restarted since: clones
             // register as their own devices. Otherwise the agent already started
@@ -906,20 +907,23 @@ fn linux_setup_finished(status_out: &str) -> bool {
 /// while keeping installed packages, files and settings, then flushes disks and powers off
 /// cleanly.
 pub fn linux_generalize_script() -> String {
+    let guest_dir = crate::agent::linux::GUEST_DIR;
+    let stage_dir = crate::agent::linux::STAGE_DIR;
     format!(
         r#"{LINUX_GENERALIZE_MARKER}
 set -e
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 systemctl stop unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
-# Scrub ControlUp Linux agent device identity if installed, without disabling avaceesip,
-# so clones start the service automatically and register as fresh devices on first boot.
+# Scrub ControlUp Linux agent device identity and runtime caches if installed, without
+# disabling avaceesip, so clones start the service automatically and register as fresh
+# devices on first boot with no stale source-VM cache files.
 if [ -d /usr/local/avacee/sip_agent ]; then
     systemctl stop avaceesip 2>/dev/null || service avaceesip stop 2>/dev/null || true
     pkill -x sipagent 2>/dev/null || true
-    rm -f /usr/local/avacee/sip_agent/cachefiles/DeviceAccessToken.txt \
-        /usr/local/avacee/sip_agent/cachefiles/uid.txt \
-        /usr/local/avacee/sip_agent/cachefiles/device_group.txt \
-        /usr/local/ControlUp/EdgeDx/device_group.txt
+    rm -rf /usr/local/avacee/sip_agent/cachefiles/*
+    rm -f /usr/local/ControlUp/EdgeDx/device_group.txt \
+        /usr/local/ControlUp/EdgeDx/device_tags.txt
+    rm -rf /usr/local/ControlUp/EdgeDx/Scheduler/*
     rm -rf /var/log/avacee/*
     if [ -f /usr/local/avacee/sip_agent/settings.json ] && [ -s /usr/local/avacee/sip_agent/settings.json ]; then
         python3 - <<'PY'
@@ -938,6 +942,8 @@ with open(p, "r+", encoding="utf-8") as f:
 PY
     fi
 fi
+# Remove Testlab agent staging artifacts (installer script, install-output.log, log stage).
+rm -rf {guest_dir} {stage_dir}
 # Reset cloud-init so every clone runs fresh from its own NoCloud seed ISO
 # (new instance-id, hostname, password, and SSH authorized keys).
 cloud-init clean --logs --seed
@@ -1096,13 +1102,14 @@ mod tests {
             "if [ -d /usr/local/avacee/sip_agent ]; then",
             "systemctl stop avaceesip 2>/dev/null || service avaceesip stop 2>/dev/null || true",
             "pkill -x sipagent 2>/dev/null || true",
-            "/usr/local/avacee/sip_agent/cachefiles/DeviceAccessToken.txt",
-            "/usr/local/avacee/sip_agent/cachefiles/uid.txt",
-            "/usr/local/avacee/sip_agent/cachefiles/device_group.txt",
+            "rm -rf /usr/local/avacee/sip_agent/cachefiles/*",
             "/usr/local/ControlUp/EdgeDx/device_group.txt",
+            "/usr/local/ControlUp/EdgeDx/device_tags.txt",
+            "rm -rf /usr/local/ControlUp/EdgeDx/Scheduler/*",
             "rm -rf /var/log/avacee/*",
             "/usr/local/avacee/sip_agent/settings.json",
             "del data[\"device_id\"]",
+            "rm -rf /var/tmp/testlab-agent /var/tmp/testlab-logs",
             "cloud-init clean --logs --seed",
             ": > /etc/machine-id",
             "[ -f /var/lib/dbus/machine-id ] && [ ! -L /var/lib/dbus/machine-id ]",
@@ -1113,6 +1120,11 @@ mod tests {
         ] {
             assert!(s.contains(want), "missing {want:?} in:\n{s}");
         }
+        assert!(
+            !s.contains("rm -f /usr/local/avacee/sip_agent/settings.json")
+                && !s.contains("rm -rf /usr/local/avacee/sip_agent/settings.json"),
+            "must preserve settings.json (tenant / registration code) while stripping device_id:\n{s}"
+        );
         assert!(
             !s.contains("systemctl start avaceesip") && !s.contains("systemctl restart avaceesip"),
             "must not restart avaceesip before shutdown:\n{s}"

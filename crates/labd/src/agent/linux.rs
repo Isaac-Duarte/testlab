@@ -235,12 +235,30 @@ if command -v systemctl >/dev/null 2>&1; then
   done
 fi
 if [ -e '__AGENT__' ]; then printf 'file\t%s\n' '__AGENT__'; fi
+if [ -e '__AGENT__' ] || [ -e '/etc/systemd/system/__UNIT__' ]; then
+  v=''
+  if [ -r '__SLOG__/siplog.log' ]; then
+    v=$({ head -c 262144 '__SLOG__/siplog.log'; echo; tail -c 1048576 '__SLOG__/siplog.log'; } 2>/dev/null |
+      sed -n \
+        -e 's/.*Worker StartAsync Version: *\([0-9][0-9.]*\).*/\1/p' \
+        -e 's/.*Agent version: *\([0-9][0-9.]*\), *Agent build: *\([0-9][0-9]*\).*/\1.\2/p' |
+      tail -n 1)
+  fi
+  if [ -z "$v" ] && command -v journalctl >/dev/null 2>&1; then
+    v=$(journalctl -u '__UNIT__' --no-pager -n 200 2>/dev/null |
+      sed -n 's/.*\[ControlUp Edge DX Agent \([0-9][0-9.]*\)\].*/\1/p' |
+      tail -n 1)
+  fi
+  if [ -n "$v" ]; then printf 'version\t%s\n' "$v"; fi
+fi
 printf 'end\n'
 "#;
     S.replace("__MARKER__", STATUS_MARKER)
         .replace("__PATH__", PATH)
         .replace("__MATCH__", MATCH)
         .replace("__AGENT__", SCRIPT_AGENT)
+        .replace("__SLOG__", SCRIPT_LOG_DIR)
+        .replace("__UNIT__", SCRIPT_UNIT)
 }
 
 /// Removes the agent: the packages given as arguments with the package manager (purge),
@@ -407,6 +425,9 @@ pub struct LinuxStatus {
     pub units: Vec<Unit>,
     /// The install script's agent binary is there.
     pub script_agent: bool,
+    /// Version reported by the script-installed agent (from `/var/log/avacee/siplog.log` or
+    /// `avaceesip.service`'s journal), used when no deb/rpm package provides one.
+    pub script_version: Option<String>,
 }
 
 /// Package names we'll pass to the package manager (as arguments, never in a script).
@@ -416,6 +437,15 @@ pub fn is_package_name(n: &str) -> bool {
         && n.starts_with(|c: char| c.is_ascii_alphanumeric())
         && n.chars()
             .all(|c| c.is_ascii_alphanumeric() || "+.-_".contains(c))
+}
+
+/// Sanity check for a version parsed from agent logs (e.g. `2.17.6.6940`).
+fn is_version_string(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 64
+        && v.starts_with(|c: char| c.is_ascii_digit())
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_+".contains(c))
 }
 
 impl LinuxStatus {
@@ -462,6 +492,12 @@ impl LinuxStatus {
                     }
                 }
                 Some("file") if f.len() >= 2 && f[1] == SCRIPT_AGENT => s.script_agent = true,
+                Some("version") if f.len() >= 2 => {
+                    let v = f[1].trim();
+                    if is_version_string(v) {
+                        s.script_version = Some(v.to_owned());
+                    }
+                }
                 _ => {}
             }
         }
@@ -494,7 +530,14 @@ impl LinuxStatus {
             .find(|p| p.name.to_ascii_lowercase().contains("manager"))
             .or(self.packages.first());
         let (product, version) = match first {
-            Some(p) => (Some(p.name.clone()), Some(p.version.clone())),
+            Some(p) => (
+                Some(p.name.clone()),
+                if p.version.is_empty() {
+                    self.script_version.clone()
+                } else {
+                    Some(p.version.clone())
+                },
+            ),
             None if self.installed() => {
                 let name = self
                     .units
@@ -504,7 +547,7 @@ impl LinuxStatus {
                     .map(|u| u.description.clone())
                     .filter(|d| !d.is_empty() && !self.script_install())
                     .unwrap_or_else(|| SCRIPT_PRODUCT.to_owned());
-                (Some(name), None)
+                (Some(name), self.script_version.clone())
             }
             None => (None, None),
         };
@@ -718,6 +761,55 @@ mod tests {
         let none = LinuxStatus::parse("os\tUbuntu\nend\n").unwrap();
         assert!(!none.installed() && !none.to_status().installed());
         assert!(LinuxStatus::parse("os\tUbuntu\n").is_none());
+    }
+
+    #[test]
+    fn status_of_script_install_reports_version_and_prefers_package_version() {
+        // Real-world script install: no deb/rpm package, version emitted from siplog.log.
+        let out = "os\tUbuntu 24.04.5 LTS\n\
+            unit\tId=avaceesip.service\tDescription=ControlUp Edge DX Service\tLoadState=loaded\tActiveState=active\tSubState=running\tUnitFileState=enabled\n\
+            file\t/usr/local/avacee/sipagent\n\
+            version\t2.17.6.6940\n\
+            end\n";
+        let s = LinuxStatus::parse(out).unwrap();
+        assert_eq!(s.script_version.as_deref(), Some("2.17.6.6940"));
+        let st = s.to_status();
+        assert_eq!(st.product.as_deref(), Some(SCRIPT_PRODUCT));
+        assert_eq!(st.version.as_deref(), Some("2.17.6.6940"));
+
+        // When a deb/rpm package is also present, the package version takes precedence.
+        let pkg_out = "pkg\tdeb\tcontrolup-agent\t3.1.0-1\tControlUp agent\n\
+            unit\tId=avaceesip.service\tDescription=ControlUp Edge DX Service\tLoadState=loaded\tActiveState=active\tSubState=running\n\
+            file\t/usr/local/avacee/sipagent\n\
+            version\t2.17.6.6940\n\
+            end\n";
+        let s = LinuxStatus::parse(pkg_out).unwrap();
+        let st = s.to_status();
+        assert_eq!(st.product.as_deref(), Some("controlup-agent"));
+        assert_eq!(st.version.as_deref(), Some("3.1.0-1"));
+
+        // Invalid/garbage version lines are ignored, and version alone never implies installed.
+        let bad = LinuxStatus::parse(
+            "file\t/usr/local/avacee/sipagent\nversion\tnot-a-version;rm\nend\n",
+        )
+        .unwrap();
+        assert_eq!(bad.script_version, None);
+        assert_eq!(bad.to_status().version, None);
+
+        let stray = LinuxStatus::parse("os\tUbuntu\nversion\t2.17.6.6940\nend\n").unwrap();
+        assert!(!stray.installed());
+        assert_eq!(stray.to_status().version, None);
+
+        // Status script uses bounded reads on siplog.log with journalctl fallback.
+        let script = status_script();
+        assert!(script.contains("/var/log/avacee/siplog.log"), "{script}");
+        assert!(script.contains("head -c 262144"), "{script}");
+        assert!(script.contains("tail -c 1048576"), "{script}");
+        assert!(script.contains("Worker StartAsync Version:"), "{script}");
+        assert!(
+            script.contains("journalctl -u 'avaceesip.service'"),
+            "{script}"
+        );
     }
 
     #[test]

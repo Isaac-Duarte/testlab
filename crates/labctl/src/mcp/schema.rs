@@ -169,7 +169,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "base_image_id": {
                         "type": "string",
-                        "description": "Optional custom base image UUID (or unique prefix) to clone instead of the catalog image."
+                        "description": "Optional custom base image name, UUID, or unique id prefix to clone instead of the catalog image."
                     },
                     "size": {
                         "type": "string",

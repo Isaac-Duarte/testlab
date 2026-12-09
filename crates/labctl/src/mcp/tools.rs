@@ -130,6 +130,15 @@ fn check_create_prefix(config: &McpConfig, name: &str) -> Result<(), CallToolRes
     Ok(())
 }
 
+/// True when `query` looks like a full UUID or a hex UUID prefix (at least 4 hex/dash
+/// characters, matching `client::resolve_machine`).
+fn looks_like_uuid_query(query: &str) -> bool {
+    if query.parse::<Uuid>().is_ok() {
+        return true;
+    }
+    query.len() >= 4 && query.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
 /// Resolve a machine by name, UUID, or UUID prefix and enforce MCP safety guardrails:
 /// imported machines are always refused, and when `--prefix` is set the machine's name
 /// must start with that prefix.
@@ -138,10 +147,34 @@ async fn resolve_target_machine(
     config: &McpConfig,
     query: &str,
 ) -> Result<Machine, CallToolResult> {
-    let machine = client
-        .resolve(query)
-        .await
-        .map_err(|e| CallToolResult::from_client_error(&e))?;
+    // When `--prefix` is active and the caller passes a plain name (not a UUID/hex prefix)
+    // that doesn't start with the prefix, refuse immediately before querying `labd`. This
+    // avoids returning a confusing generic "no machine called ..." error for out-of-scope
+    // names and avoids leaking whether non-prefixed machines exist.
+    if let Some(prefix) = config.prefix()
+        && !query.starts_with(prefix)
+        && !looks_like_uuid_query(query)
+    {
+        return Err(CallToolResult::error(format!(
+            "Refused: machine name '{query}' is outside the allowed --prefix '{prefix}' \
+             (this MCP server only operates on '{prefix}*' machines)."
+        )));
+    }
+    let machine = client.resolve(query).await.map_err(|e| {
+        if let Some(prefix) = config.prefix()
+            && !query.starts_with(prefix)
+            && matches!(
+                e,
+                ClientError::Local { .. } | ClientError::Api { status: 404, .. }
+            )
+        {
+            return CallToolResult::error(format!(
+                "{} (Note: this MCP server is scoped to --prefix '{prefix}' and only operates on '{prefix}*' machines.)",
+                e.message()
+            ));
+        }
+        CallToolResult::from_client_error(&e)
+    })?;
     if machine.imported {
         return Err(CallToolResult::error(format!(
             "Refused: '{}' ({}) is an imported machine and cannot be targeted through labctl mcp.",
@@ -152,8 +185,8 @@ async fn resolve_target_machine(
         && !machine.name.starts_with(prefix)
     {
         return Err(CallToolResult::error(format!(
-            "Refused: machine '{}' ({}) does not start with the configured --prefix '{prefix}'.",
-            machine.name, machine.id
+            "Refused: target '{query}' is outside the allowed --prefix '{prefix}' \
+             (this MCP server only operates on '{prefix}*' machines)."
         )));
     }
     Ok(machine)

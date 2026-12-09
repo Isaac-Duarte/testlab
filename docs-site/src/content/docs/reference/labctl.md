@@ -866,7 +866,7 @@ Usage: labctl image delete [OPTIONS] <IMAGE>
 
 Arguments:
   <IMAGE>
-          Image id or id prefix (as shown by `labctl images`)
+          Image name, id, or id prefix (as shown by `labctl images`)
 
 Options:
       --url <URL>
@@ -891,7 +891,7 @@ Usage: labctl image backup [OPTIONS] <IMAGE>
 
 Arguments:
   <IMAGE>
-          Image id or id prefix (as shown by `labctl images`)
+          Image name, id, or id prefix (as shown by `labctl images`)
 
 Options:
       --url <URL>

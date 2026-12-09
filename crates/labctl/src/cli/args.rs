@@ -453,12 +453,12 @@ pub enum ImageCommand {
     },
     /// Delete an image (refused while machines or golden images depend on it).
     Delete {
-        /// Image id or id prefix (as shown by `labctl images`).
+        /// Image name, id, or id prefix (as shown by `labctl images`).
         image: String,
     },
     /// Copy a golden image into the archive folder (admins).
     Backup {
-        /// Image id or id prefix (as shown by `labctl images`).
+        /// Image name, id, or id prefix (as shown by `labctl images`).
         image: String,
         /// Wait for the backup to finish.
         #[arg(long)]

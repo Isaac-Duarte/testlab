@@ -763,7 +763,9 @@ async fn prefix_isolation_and_imported_machine_refusal() {
         .await;
     assert_eq!(all["count"], 3);
 
-    // Non-prefixed machine is refused on guest_exec, delete_machine, and get_machine.
+    // Non-prefixed machine is refused on guest_exec, delete_machine, and get_machine
+    // (both by existing name, by nonexistent non-prefixed name, and by UUID).
+    let personal_uuid = personal.machine.id.to_string();
     for (tool, args) in [
         (
             "guest_exec",
@@ -771,14 +773,40 @@ async fn prefix_isolation_and_imported_machine_refusal() {
         ),
         ("delete_machine", json!({ "machine": "personal-vm" })),
         ("get_machine", json!({ "machine": "personal-vm" })),
+        ("get_machine", json!({ "machine": "prod-vm" })),
+        ("get_machine", json!({ "machine": personal_uuid })),
     ] {
         let res = mcp.call_tool(tool, args).await;
         assert_eq!(res["isError"], true, "{tool} should refuse non-prefixed VM");
+        let text = res["content"][0]["text"].as_str().unwrap();
         assert!(
-            res["content"][0]["text"].as_str().unwrap().contains("e2e-"),
-            "{tool}: {res}"
+            text.contains("outside the allowed --prefix 'e2e-'")
+                && text.contains("'e2e-*' machines"),
+            "{tool}: {text}"
         );
     }
+
+    // A nonexistent UUID still reminds the caller that the server is scoped to `e2e-*`.
+    let missing_uuid = mcp
+        .call_tool(
+            "get_machine",
+            json!({ "machine": "00000000-0000-4000-8000-000000000000" }),
+        )
+        .await;
+    assert_eq!(missing_uuid["isError"], true);
+    let text = missing_uuid["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("--prefix 'e2e-'"), "{text}");
+
+    // A nonexistent name within the prefix reports normal not-found.
+    let missing_in_prefix = mcp
+        .call_tool("get_machine", json!({ "machine": "e2e-does-not-exist" }))
+        .await;
+    assert_eq!(missing_in_prefix["isError"], true);
+    let text = missing_in_prefix["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("no machine called 'e2e-does-not-exist'"),
+        "{text}"
+    );
 
     // Imported VM is refused even though its name matches `e2e-`!
     for (tool, args) in [

@@ -1075,3 +1075,164 @@ async fn guest_cp_push_pull_roundtrip_json_truncation_and_errors() {
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("can't read"), "{}", o.stderr);
 }
+
+#[tokio::test]
+async fn create_with_image_name_prefix_ambiguity_and_missing() {
+    use std::sync::Arc;
+
+    use lab_core::{CustomImageInfo, Image, ImageKind, ImageState, OsFamily};
+    use labd::catalog::Catalog;
+    use labd::images::ImageLibrary;
+    use labd::images::store::{self, ImageRecord};
+    use labd::test_support::test_app_custom;
+    use uuid::Uuid;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().to_owned();
+    let lib = ImageLibrary::new(Catalog::embedded().clone(), data.clone(), None);
+    let app = test_app_custom(Arc::new(lib), move |c| {
+        c.data_dir = data;
+        c.ready_timeout_secs = 0;
+    })
+    .await;
+    let router = app.router.clone().layer(middleware::from_fn(
+        |mut req: Request, next: Next| async move {
+            req.headers_mut()
+                .insert(TEST_USER_HEADER, HeaderValue::from_static(ALICE));
+            next.run(req).await
+        },
+    ));
+    let url = serve(router).await;
+
+    let golden_dir = dir.path().join("images/golden");
+    std::fs::create_dir_all(&golden_dir).unwrap();
+    let insert_custom = |id: Uuid, name: &str| {
+        let p = golden_dir.join(format!("custom-{id}.qcow2"));
+        std::fs::write(&p, b"qcow2").unwrap();
+        ImageRecord {
+            image: Image {
+                id,
+                catalog_id: "ubuntu-24.04-server".into(),
+                kind: ImageKind::Golden,
+                name: name.into(),
+                path: p.to_string_lossy().into_owned(),
+                state: ImageState::Ready,
+                size_bytes: Some(5),
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: labd::db::now(),
+                custom: Some(CustomImageInfo {
+                    description: "test custom base image".into(),
+                    os: OsFamily::Linux,
+                    created_by: Uuid::nil(),
+                    created_by_login: ALICE.into(),
+                    source_machine_id: Uuid::nil(),
+                    source_machine_name: "src-vm".into(),
+                    disk_gib: 24,
+                    agent_profile_id: None,
+                    agent_version: None,
+                    agent_first_boot: None,
+                }),
+            },
+            source_url: None,
+            built_from: None,
+        }
+    };
+
+    let base_id: Uuid = "11223344-0000-4000-8000-000000000001".parse().unwrap();
+    let dup1_id: Uuid = "aaaa0000-0000-4000-8000-000000000002".parse().unwrap();
+    let dup2_id: Uuid = "bbbb0000-0000-4000-8000-000000000003".parse().unwrap();
+    let del_id: Uuid = "cccc0000-0000-4000-8000-000000000004".parse().unwrap();
+    store::insert_image(&app.state.db, &insert_custom(base_id, "ifd-lin-agent-base"))
+        .await
+        .unwrap();
+    store::insert_image(&app.state.db, &insert_custom(dup1_id, "ambig-base"))
+        .await
+        .unwrap();
+    store::insert_image(&app.state.db, &insert_custom(dup2_id, "ambig-base"))
+        .await
+        .unwrap();
+    store::insert_image(&app.state.db, &insert_custom(del_id, "deletable-base"))
+        .await
+        .unwrap();
+
+    // 1. Create using exact image name (no --os needed: inferred from base image).
+    let o = labctl(
+        &url,
+        &[
+            "create",
+            "clone-by-name",
+            "--image",
+            "ifd-lin-agent-base",
+            "--no-clean-snapshot",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "clone-by-name: ready.\n");
+
+    // 2. Create using case-insensitive image name.
+    let o = labctl(
+        &url,
+        &[
+            "create",
+            "clone-by-ci-name",
+            "--image",
+            "IFD-LIN-AGENT-BASE",
+            "--no-clean-snapshot",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "clone-by-ci-name: ready.\n");
+
+    // 3. Create using unambiguous UUID prefix.
+    let o = labctl(
+        &url,
+        &[
+            "create",
+            "clone-by-prefix",
+            "--image",
+            "11223344",
+            "--no-clean-snapshot",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "clone-by-prefix: ready.\n");
+
+    // 4. Ambiguous name fails with candidate IDs in hint.
+    let o = labctl(&url, &["create", "clone-ambig", "--image", "ambig-base"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("2 images are called 'ambig-base'"),
+        "{}",
+        o.stderr
+    );
+    assert!(o.stderr.contains(&dup1_id.to_string()), "{}", o.stderr);
+    assert!(o.stderr.contains(&dup2_id.to_string()), "{}", o.stderr);
+
+    // 5. Missing image fails with clear message and hint.
+    let o = labctl(
+        &url,
+        &["create", "clone-missing", "--image", "no-such-base"],
+    )
+    .await;
+    assert_eq!(o.code, 1);
+    assert_eq!(
+        o.stderr,
+        "error: There's no image called 'no-such-base'\n  hint: Run `labctl images` to list names and ids.\n"
+    );
+
+    // 6. `labctl image delete <name>` also resolves by name.
+    let o = labctl(&url, &["image", "delete", "deletable-base"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("Deleted deletable-base"), "{}", o.stdout);
+}

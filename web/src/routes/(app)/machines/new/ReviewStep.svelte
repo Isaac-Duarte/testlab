@@ -27,7 +27,6 @@
 		diskGib,
 		netChoice,
 		netText,
-		gpu,
 		expiryDays,
 		keptText,
 		agentSummary,
@@ -54,7 +53,6 @@
 		diskGib: number;
 		netChoice: NetChoice;
 		netText: string;
-		gpu: boolean;
 		expiryDays: number | null;
 		keptText: string;
 		agentSummary: string;
@@ -81,7 +79,7 @@
 		},
 		{
 			k: 'Options',
-			v: `${netChoice === 'normal' ? 'Normal network' : `Network: ${netText}`}, graphics card ${gpu ? 'on' : 'off'}, ${expiryDays === null ? 'kept until you delete it' : keptText}`,
+			v: `${netChoice === 'normal' ? 'Normal network' : `Network: ${netText}`}, ${expiryDays === null ? 'kept until you delete it' : keptText}`,
 			step: 2
 		},
 		{ k: 'ControlUp agent', v: agentSummary, step: 3 },

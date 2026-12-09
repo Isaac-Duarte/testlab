@@ -27,7 +27,7 @@
 	const cat = catalogQuery();
 	const entry = $derived(cat.data?.os.find((o) => o.id === m.os_variant));
 	const choice = $derived(
-		entry ? choiceFrom(entry) : { kind: kindOf(m.os, m.gpu), name: osLabel(m), minutes: null }
+		entry ? choiceFrom(entry) : { kind: kindOf(m.os), name: osLabel(m), minutes: null }
 	);
 	const windows = $derived(m.os === 'windows');
 	const plan = $derived(createPlan(choice, true, job));
@@ -64,7 +64,6 @@
 			'Size',
 			`${gb(m.resources.memory_mib)} RAM, ${m.resources.vcpus} vCPU, disk up to ${m.resources.disk_gib} GB`
 		],
-		['Graphics card', m.gpu ? 'Shared graphics card' : 'Not used'],
 		['Owner', session.nameOf(m.owner_id, m.owner_login)],
 		[
 			'Deletes itself',

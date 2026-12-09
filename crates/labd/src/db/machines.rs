@@ -23,7 +23,6 @@ struct MachineRow {
     vcpus: i64,
     memory_mib: i64,
     disk_gib: i64,
-    gpu: bool,
     agent_profile_id: Option<String>,
     agent_installed: bool,
     agent_state: String,
@@ -86,7 +85,6 @@ impl TryFrom<MachineRow> for Machine {
             ip_address: r.ip_address,
             notes: r.notes,
             shared: r.shared,
-            gpu: r.gpu,
             imported: r.imported,
             state_changed_at: parse_ts(r.state_changed_at.as_deref().unwrap_or(&r.created_at))?,
             created_at: parse_ts(&r.created_at)?,
@@ -137,12 +135,12 @@ fn enc_json<T: Serialize>(v: &T) -> String {
 pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
     let res = sqlx::query(
         "INSERT INTO machines (id, name, owner_id, os, os_variant, provider, backend_ref, state,
-                               vcpus, memory_mib, disk_gib, gpu, agent_profile_id, agent_installed,
+                               vcpus, memory_mib, disk_gib, agent_profile_id, agent_installed,
                                ip_address, notes, shared, imported, created_at, expires_at,
                                state_changed_at, agent_state, agent_version, keep_running,
                                last_activity_at, expires_set_at, network_condition)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
-                 ?24, ?25, CASE WHEN ?20 IS NULL THEN NULL ELSE ?19 END, ?26)",
+                 ?24, CASE WHEN ?19 IS NULL THEN NULL ELSE ?18 END, ?25)",
     )
     .bind(m.id.to_string())
     .bind(&m.name)
@@ -155,7 +153,6 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
     .bind(i64::from(m.resources.vcpus))
     .bind(m.resources.memory_mib as i64)
     .bind(m.resources.disk_gib as i64)
-    .bind(m.gpu)
     .bind(m.agent_profile_id.map(|u| u.to_string()))
     .bind(m.agent_installed)
     .bind(&m.ip_address)

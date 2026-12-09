@@ -488,7 +488,6 @@ mod tests {
             ip_address: None,
             notes: String::new(),
             shared: false,
-            gpu: false,
             imported: false,
             created_at: db::now(),
             expires_at: None,

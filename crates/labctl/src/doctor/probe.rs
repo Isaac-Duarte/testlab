@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use super::parse::{self, Distro};
-use super::{Bootloader, Cmd, DevAccess, DiskFacts, Facts, LabdProbe, StorageFacts};
+use super::{Cmd, DevAccess, DiskFacts, Facts, LabdProbe, StorageFacts};
 
 /// No external command may take longer than this.
 pub const CMD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -78,8 +78,6 @@ pub fn secure_boot_vars(data_dir: &Path) -> super::SecureBootVars {
         made,
     )
 }
-
-pub const CDI_CANDIDATES: &[&str] = &["/etc/cdi/nvidia.yaml", "/var/run/cdi/nvidia.yaml"];
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -178,22 +176,6 @@ fn kvm_access() -> DevAccess {
             std::io::ErrorKind::PermissionDenied => DevAccess::Denied,
             _ => DevAccess::Other(e.to_string()),
         },
-    }
-}
-
-fn dir_has_entries(p: &str) -> bool {
-    std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some())
-}
-
-fn bootloader() -> Bootloader {
-    if Path::new("/etc/default/grub").exists() {
-        Bootloader::Grub
-    } else if Path::new("/boot/loader/entries").is_dir()
-        || Path::new("/efi/loader/entries").is_dir()
-    {
-        Bootloader::SystemdBoot
-    } else {
-        Bootloader::Unknown
     }
 }
 
@@ -471,7 +453,6 @@ pub async fn gather(opts: &Options) -> Facts {
     let swtpm = which("swtpm");
     let docker_bin = which("docker");
     let iptables = which("iptables");
-    let nvidia_smi = which("nvidia-smi");
     let tailscale = which("tailscale");
     let ldd = which("ldd");
 
@@ -493,7 +474,6 @@ pub async fn gather(opts: &Options) -> Facts {
         docker_info,
         iptables_docker_user,
         iptables_forward,
-        nvidia_smi_out,
         tailscale_status,
         labd,
     ) = tokio::join!(
@@ -509,7 +489,6 @@ pub async fn gather(opts: &Options) -> Facts {
         run_tool(docker_bin.as_deref(), &docker_fmt),
         run_tool(iptables.as_deref(), &["-S", "DOCKER-USER"]),
         run_tool(iptables.as_deref(), &["-S", "FORWARD"]),
-        run_tool(nvidia_smi.as_deref(), &["-q"]),
         run_tool(tailscale.as_deref(), &["status", "--json"]),
         labd_health(&opts.labd_url),
     );
@@ -545,16 +524,6 @@ pub async fn gather(opts: &Options) -> Facts {
         iptables_docker_user,
         iptables_forward,
         libvirt_hook: read(LIBVIRT_HOOK),
-        iommu_active: dir_has_entries("/sys/kernel/iommu_groups")
-            || dir_has_entries("/sys/class/iommu"),
-        bootloader: bootloader(),
-        nvidia_smi: nvidia_smi_out,
-        nvidia_ctk: which("nvidia-ctk"),
-        cdi_specs: CDI_CANDIDATES
-            .iter()
-            .map(PathBuf::from)
-            .filter(|p| p.exists())
-            .collect(),
         tailscale_status,
         tailscale_socket: opts.tailscale_socket.clone(),
         tailscale_socket_present: opts.tailscale_socket.exists(),

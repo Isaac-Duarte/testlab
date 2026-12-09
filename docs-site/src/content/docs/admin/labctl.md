@@ -15,7 +15,7 @@ labctl --json doctor   # for scripts
 
 Exit code: 0 all passed, 1 warnings only, 2 at least one failure. `deploy/install.sh` runs it first and stops on failures.
 
-It checks: CPU virtualization and `/dev/kvm`; libvirt, the `libvirt` group and the default VM network; swtpm and UEFI firmware (Secure Boot); `qemu-img` and `xorriso`; the firewall rules that let machines reach the internet with Docker installed; IOMMU and NVIDIA GPU support (warnings only); Tailscale and Docker; free disk space and each storage location; host memory; and whether labd answers.
+It checks: CPU virtualization and `/dev/kvm`; libvirt, the `libvirt` group and the default VM network; swtpm and UEFI firmware (Secure Boot); `qemu-img` and `xorriso`; the firewall rules that let machines reach the internet with Docker installed; Tailscale and Docker; free disk space and each storage location; host memory; and whether labd answers.
 
 It reads `data_dir`, `library_dir` and `archive_dir` from `/etc/labd/labd.toml` (`--config` for another file).
 

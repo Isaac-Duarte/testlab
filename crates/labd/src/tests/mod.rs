@@ -101,7 +101,7 @@ async fn act(app: &TestApp, uri: &str, user: &str, body: Value) -> Job {
 }
 
 fn linux(name: &str) -> Value {
-    json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-server", "size": "small", "gpu": false, "take_clean_snapshot": false })
+    json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-server", "size": "small", "take_clean_snapshot": false })
 }
 
 /// Create a machine and wait for its job; returns the machine JSON (running).
@@ -357,11 +357,6 @@ async fn custom_size_and_validation() {
     let (s, v) = post(&app, "/api/machines", ALICE, req).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
     assert_eq!(v["machine"]["resources"]["vcpus"], 3);
-    let mut gpu_win = linux("g");
-    gpu_win["os"] = json!("windows");
-    gpu_win["gpu"] = json!(true);
-    let (s, _) = post(&app, "/api/machines", ALICE, gpu_win).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
     // No Tart backend registered on this "host".
     let mut mac = linux("m");
     mac["os"] = json!("mac_os");
@@ -727,7 +722,6 @@ async fn host_capacity() {
     let (s, v) = get(&app, "/api/host/capacity", ALICE).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["memory_reserved_mib"], 16384);
-    assert!(v["gpu"].is_null());
 }
 
 #[tokio::test]
@@ -974,8 +968,8 @@ async fn start_stop_reboot_are_jobs() {
     let id = m["id"].as_str().unwrap();
     assert_eq!(m["owner_login"], ALICE);
     assert_eq!(
-        (m["shared"].clone(), m["gpu"].clone(), m["imported"].clone()),
-        (json!(false), json!(false), json!(false))
+        (m["shared"].clone(), m["imported"].clone()),
+        (json!(false), json!(false))
     );
 
     let j = act(
@@ -1093,7 +1087,6 @@ async fn imported_vs_managed_and_imported_cannot_be_deleted() {
         base_image: None,
         install_media: vec![],
         network: "default".into(),
-        gpu: false,
     };
     app.provider.create(&spec).await.unwrap();
 

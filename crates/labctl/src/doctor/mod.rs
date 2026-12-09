@@ -128,13 +128,6 @@ pub enum DevAccess {
     Other(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Bootloader {
-    SystemdBoot,
-    Grub,
-    Unknown,
-}
-
 /// Free space where Testlab keeps its disks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskFacts {
@@ -236,13 +229,6 @@ pub struct Facts {
     pub iptables_forward: Cmd,
     /// Contents of `/etc/libvirt/hooks/network`, if present.
     pub libvirt_hook: Option<String>,
-    pub iommu_active: bool,
-    pub bootloader: Bootloader,
-    /// `nvidia-smi -q`
-    pub nvidia_smi: Cmd,
-    pub nvidia_ctk: Option<PathBuf>,
-    /// NVIDIA CDI specs that exist (`/etc/cdi/nvidia.yaml`, `/var/run/cdi/nvidia.yaml`).
-    pub cdi_specs: Vec<PathBuf>,
     /// `tailscale status --json`
     pub tailscale_status: Cmd,
     pub tailscale_socket: PathBuf,

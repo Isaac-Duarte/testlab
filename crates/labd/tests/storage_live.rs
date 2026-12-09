@@ -161,7 +161,6 @@ async fn linked_clone_archive_restore_and_migrate_data_dir() {
         base_image: Some(golden.to_string_lossy().into_owned()),
         install_media: vec![],
         network: String::new(),
-        gpu: false,
     })
     .await
     .unwrap();

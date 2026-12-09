@@ -15,8 +15,7 @@
 //!     pre-enrolled VARS template), TPM 2.0 `tpm-crb` emulator, host-passthrough CPU,
 //!     Hyper-V enlightenments, virtio disk (`cache=none`, `discard=unmap`) and NIC, VNC on
 //!     127.0.0.1, virtio video, and guest-agent channel.
-//!   * Linux: q35, UEFI without Secure Boot, virtio, guest-agent channel, VNC; with
-//!     `gpu`: virtio-vga + `accel3d` and `egl-headless` GL with SPICE on 127.0.0.1.
+//!   * Linux: q35, UEFI without Secure Boot, virtio, guest-agent channel, VNC.
 //!   * macOS: returns [`lab_core::LabError::Unsupported`] (macOS runs on the Tart node).
 //!
 //!   Testlab domains carry a `<testlab:machine xmlns:testlab="https://testlab.local/schema/1">`
@@ -95,7 +94,7 @@ pub mod storage;
 pub mod testing;
 pub mod xml;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 pub use error::CONNECT_HINT;
@@ -112,8 +111,6 @@ pub struct LibvirtConfig {
     pub default_network: String,
     /// Prefix of every domain Testlab creates; only domains with this prefix can be deleted.
     pub name_prefix: String,
-    /// DRM render node for `egl-headless` GL (`None` lets libvirt choose).
-    pub render_node: Option<String>,
     /// Maximum time `exec` waits for a guest command to finish.
     pub exec_timeout: Duration,
     /// Maximum time a graceful `stop` waits for the guest to power off.
@@ -133,16 +130,13 @@ pub struct LibvirtConfig {
 }
 
 impl LibvirtConfig {
-    /// Defaults: network `"default"`, prefix `"tl-"`, render node `/dev/dri/renderD128` if
-    /// present. `instance_id` is left empty and must be set before
-    /// [`LibvirtProvider::connect`].
+    /// Defaults: network `"default"`, prefix `"tl-"`. `instance_id` is left empty and must be
+    /// set before [`LibvirtProvider::connect`].
     pub fn new(machines_dir: impl Into<PathBuf>) -> Self {
-        let rn = "/dev/dri/renderD128";
         Self {
             machines_dir: machines_dir.into(),
             default_network: "default".into(),
             name_prefix: "tl-".into(),
-            render_node: Path::new(rn).exists().then(|| rn.to_owned()),
             exec_timeout: Duration::from_secs(600),
             shutdown_timeout: Duration::from_secs(180),
             agent_timeout: Duration::from_secs(30),

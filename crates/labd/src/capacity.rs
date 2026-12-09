@@ -1,17 +1,16 @@
-//! Host capacity (RAM, disk, CPU, GPU) for the capacity meter and RAM admission control.
+//! Host capacity (RAM, disk, CPU) for the capacity meter and RAM admission control.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use async_trait::async_trait;
-use lab_core::{GpuInfo, HostCapacity, LabError, LabResult};
+use lab_core::{HostCapacity, LabError, LabResult};
 
 #[async_trait]
 pub trait HostProbe: Send + Sync {
     async fn capacity(&self) -> LabResult<HostCapacity>;
 }
 
-/// Reads the real host: `/proc/meminfo`, `statvfs(data_dir)`, `nvidia-smi`.
+/// Reads the real host: `/proc/meminfo`, `statvfs(data_dir)`.
 pub struct SystemProbe {
     pub data_dir: PathBuf,
     pub memory_reserve_mib: u64,
@@ -37,7 +36,6 @@ impl HostProbe for SystemProbe {
             disk_total_gib,
             disk_free_gib,
             cpu_threads,
-            gpu: nvidia_gpu().await,
             storage: vec![],
         })
     }
@@ -71,46 +69,6 @@ fn disk_usage(dir: &Path) -> LabResult<(u64, u64)> {
     let frag = st.f_frsize;
     let gib = 1024 * 1024 * 1024;
     Ok((st.f_blocks * frag / gib, st.f_bavail * frag / gib))
-}
-
-const NVIDIA_QUERY: &[&str] = &[
-    "--query-gpu=name,memory.total,memory.used,utilization.gpu,encoder.stats.sessionCount",
-    "--format=csv,noheader,nounits",
-];
-
-/// First GPU reported by `nvidia-smi`, or None if it's missing or fails.
-async fn nvidia_gpu() -> Option<GpuInfo> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new("nvidia-smi")
-            .args(NVIDIA_QUERY)
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout))
-}
-
-pub fn parse_nvidia_smi(csv: &str) -> Option<GpuInfo> {
-    let line = csv.lines().find(|l| !l.trim().is_empty())?;
-    let cols: Vec<&str> = line.split(',').map(str::trim).collect();
-    if cols.len() < 5 {
-        return None;
-    }
-    // "[N/A]" (or "[Not Supported]") → 0
-    let num = |s: &str| s.parse::<f64>().map_or(0, |v| v as u64);
-    Some(GpuInfo {
-        name: cols[0].to_owned(),
-        memory_total_mib: num(cols[1]),
-        memory_used_mib: num(cols[2]),
-        utilization_pct: num(cols[3]) as u32,
-        encoder_sessions: num(cols[4]) as u32,
-    })
 }
 
 /// RAM admission control: may a machine needing `need_mib` start now?
@@ -180,17 +138,6 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_csv() {
-        let g = parse_nvidia_smi("NVIDIA RTX A6000, 49140, 1234, 7, [N/A]\n").unwrap();
-        assert_eq!(g.name, "NVIDIA RTX A6000");
-        assert_eq!(g.memory_total_mib, 49140);
-        assert_eq!(g.memory_used_mib, 1234);
-        assert_eq!(g.utilization_pct, 7);
-        assert_eq!(g.encoder_sessions, 0);
-        assert!(parse_nvidia_smi("").is_none());
-    }
-
-    #[test]
     fn admission_hint_names_amount() {
         let cap = HostCapacity {
             hostname: "h".into(),
@@ -200,7 +147,6 @@ mod tests {
             disk_total_gib: 1,
             disk_free_gib: 1,
             cpu_threads: 1,
-            gpu: None,
             storage: vec![],
         };
         assert!(admit_memory(&cap, 4096, 0).is_ok());

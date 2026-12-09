@@ -255,7 +255,6 @@ async fn build(run: &BuildRun<'_>, steps: &mut Steps<'_>, created: &mut bool) ->
         base_image: Some(b.base.image.path.clone()),
         install_media: vec![seed_iso.to_string_lossy().into_owned()],
         network: st.config.network.clone(),
-        gpu: false,
     };
     provider.create(&spec).await?;
     *created = true;

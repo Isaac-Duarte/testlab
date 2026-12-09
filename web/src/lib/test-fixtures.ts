@@ -26,7 +26,6 @@ export function machine(p: Partial<Machine> = {}): Machine {
 		ip_address: null,
 		notes: '',
 		shared: false,
-		gpu: false,
 		imported: false,
 		created_at: '2026-12-01T10:00:00Z',
 		expires_at: null,
@@ -85,7 +84,6 @@ export function capacity(p: Partial<HostCapacity> = {}): HostCapacity {
 		disk_total_gib: 229,
 		disk_free_gib: 98,
 		cpu_threads: 24,
-		gpu: null,
 		storage: [],
 		...p
 	};

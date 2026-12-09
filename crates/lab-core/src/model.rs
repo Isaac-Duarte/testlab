@@ -92,8 +92,6 @@ api_type! {
         /// changing sharing stay restricted to the owner and admins. Every member can
         /// *see* every machine either way.
         pub shared: bool,
-        /// Asked for GPU acceleration.
-        pub gpu: bool,
         /// Adopted from a pre-existing backend machine Testlab didn't create
         /// (labd won't delete these).
         pub imported: bool,
@@ -238,7 +236,6 @@ api_type! {
         pub disk_total_gib: u64,
         pub disk_free_gib: u64,
         pub cpu_threads: u32,
-        pub gpu: Option<GpuInfo>,
         /// Where Testlab keeps things (data, library, archive): space, and whether each
         /// location is usable right now (e.g. its USB drive is plugged in and mounted).
         #[serde(default)]
@@ -251,14 +248,6 @@ api_type! {
         #[serde(with = "time::serde::rfc3339")]
         pub at: OffsetDateTime,
         pub message: String,
-    }
-
-    pub struct GpuInfo {
-        pub name: String,
-        pub memory_total_mib: u64,
-        pub memory_used_mib: u64,
-        pub utilization_pct: u32,
-        pub encoder_sessions: u32,
     }
 }
 

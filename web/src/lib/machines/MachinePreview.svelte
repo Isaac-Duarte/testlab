@@ -95,10 +95,6 @@
 		background: var(--os-macos-soft);
 		--tint: var(--os-macos);
 	}
-	.pv-run-gpu {
-		background: #0c1407;
-		--tint: #a8e05a;
-	}
 	.pv-run-term {
 		background: var(--console-background);
 	}

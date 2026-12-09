@@ -285,7 +285,6 @@ test('an image in use names the machines that use it', async ({ page, request })
 			os: 'windows',
 			os_variant: 'win11-24h2',
 			size: 'medium',
-			gpu: false,
 			base_image_id: win11FirstBoot,
 			take_clean_snapshot: false
 		}

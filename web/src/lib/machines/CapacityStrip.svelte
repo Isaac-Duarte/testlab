@@ -1,5 +1,5 @@
 <script lang="ts">
-	// The host's capacity at a glance: RAM (what machines can still take), disk, GPU memory.
+	// The host's capacity at a glance: RAM (what machines can still take) and disk.
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { capacityQuery } from '#lib/data/queries.svelte.js';
 	import { hostRam, meterLevel, pendingMib } from '#lib/domain/capacity.js';
@@ -7,8 +7,7 @@
 	import Meter from '#lib/ui/Meter.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 
-	// Members don't see the graphics card strip (keeps member screens free of GPU jargon).
-	let { machines, admin = false }: { machines: Machine[] | undefined; admin?: boolean } = $props();
+	let { machines }: { machines: Machine[] | undefined } = $props();
 	const cap = capacityQuery();
 
 	const ram = $derived(cap.data ? hostRam(cap.data, pendingMib(machines ?? [])) : null);
@@ -54,36 +53,8 @@
 				{c.disk_free_gib} GB free for machines, snapshots and images.
 			</span>
 		</div>
-		{#if c.gpu && admin}
-			{@const g = c.gpu}
-			<div class="stack" style="gap:7px">
-				<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
-					<span style="font-weight:600">Graphics card memory</span>
-					<span class="sm num">
-						{gb(g.memory_used_mib).replace(' GB', '')} of {gb(g.memory_total_mib)} used
-					</span>
-				</div>
-				<Meter
-					label="Graphics card memory"
-					total={g.memory_total_mib}
-					valueText="{gb(g.memory_used_mib)} of {gb(g.memory_total_mib)} used"
-					segments={[
-						{
-							value: g.memory_used_mib,
-							kind: lvl(meterLevel(g.memory_used_mib, g.memory_total_mib))
-						}
-					]}
-				/>
-				<span class="xs muted">
-					{gb(g.memory_total_mib - g.memory_used_mib)} free on the {g.name.replace(
-						/^NVIDIA\s+/,
-						''
-					)}.
-				</span>
-			</div>
-		{/if}
 	{:else if cap.isPending}
-		{#each [1, 2, 3] as i (i)}
+		{#each [1, 2] as i (i)}
 			<div class="stack" style="gap:9px">
 				<Skeleton w="60%" /><Skeleton h="10px" r="9999px" /><Skeleton w="80%" h="12px" />
 			</div>

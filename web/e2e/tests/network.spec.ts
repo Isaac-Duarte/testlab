@@ -146,7 +146,7 @@ test('create several at once: names, network, quota, and the batch on the machin
 	await expect(
 		page.getByText('Creates agent-1 to agent-3. The names also appear in ControlUp.')
 	).toBeVisible();
-	await expect(page.getByText(/Network: Offline, graphics card off/)).toBeVisible();
+	await expect(page.getByText(/Network: Offline, kept until you delete it/)).toBeVisible();
 	// 3 running + 3 is over Max's 5: it says how many fit, and offers that.
 	const over = page.getByRole('alert');
 	await expect(over).toContainText('Only 2 of 3 fit.');

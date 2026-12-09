@@ -313,7 +313,6 @@ async fn import(
         ip_address: None,
         notes: if imported { IMPORT_NOTE } else { READOPT_NOTE }.into(),
         shared: false,
-        gpu: false,
         imported,
         created_at: db::now(),
         expires_at: None,

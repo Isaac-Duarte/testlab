@@ -24,8 +24,6 @@ api_type! {
         #[ts(optional)]
         pub resources: Option<Resources>,
         #[serde(default)]
-        pub gpu: bool,
-        #[serde(default)]
         #[ts(optional)]
         pub agent_profile_id: Option<Uuid>,
         /// Take a snapshot called "clean" once the new machine is ready (default true).

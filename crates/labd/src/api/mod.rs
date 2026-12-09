@@ -126,7 +126,6 @@ pub mod users;
         lab_core::JobKind,
         lab_core::JobState,
         lab_core::HostCapacity,
-        lab_core::GpuInfo,
         lab_core::StorageLocation,
         lab_core::StorageKind,
         lab_core::MachineArchive,

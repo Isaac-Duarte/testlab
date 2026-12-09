@@ -40,10 +40,6 @@ agent_version: string | null, ip_address: string | null, notes: string,
  */
 shared: boolean, 
 /**
- * Asked for GPU acceleration.
- */
-gpu: boolean, 
-/**
  * Adopted from a pre-existing backend machine Testlab didn't create
  * (labd won't delete these).
  */

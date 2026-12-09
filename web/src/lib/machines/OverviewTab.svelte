@@ -73,7 +73,6 @@
 			m.ip_address ?? (m.state === 'running' ? 'Getting an address…' : 'Only while running'),
 			m.ip_address ? 'mono' : ''
 		],
-		['Graphics card', m.gpu ? 'Shared graphics card' : 'Not used'],
 		['Owner', `${session.nameOf(m.owner_id, m.owner_login)}${isOwner ? ' (you)' : ''}`],
 		['Created', dateTime(m.created_at), '', utcTitle(m.created_at)],
 		['Came from', m.imported ? 'Found on the host (made outside Testlab)' : 'Created in Testlab'],

@@ -83,7 +83,7 @@
 		{/if}
 	</div>
 
-	<CapacityStrip machines={machines.data} admin={session.isAdmin} />
+	<CapacityStrip machines={machines.data} />
 
 	{#if batchIds.length && machines.data}<BatchProgress
 			ids={batchIds}

@@ -103,7 +103,6 @@ pub(crate) async fn submit_create(
         ip_address: None,
         notes: String::new(),
         shared: false,
-        gpu: req.gpu,
         imported: false,
         created_at: db::now(),
         expires_at: checked.expires_at,
@@ -157,7 +156,6 @@ pub(crate) async fn submit_create(
         base_image: None,
         install_media: vec![],
         network: checked.network.clone(),
-        gpu: req.gpu,
     };
     let new = NewMachine {
         id,

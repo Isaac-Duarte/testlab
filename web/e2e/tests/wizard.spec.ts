@@ -27,7 +27,7 @@ test('only available systems are shown; unavailable systems and empty groups are
 	// Empty OS group headings are hidden too.
 	await expect(page.getByRole('heading', { name: 'Linux', exact: true })).toBeVisible();
 	await expect(page.getByRole('heading', { name: 'Windows', exact: true })).toHaveCount(0);
-	await expect(page.getByRole('heading', { name: 'Graphics and Mac', exact: true })).toHaveCount(0);
+	await expect(page.getByRole('heading', { name: 'Mac', exact: true })).toHaveCount(0);
 	await expect(page.getByRole('button', { name: 'Next: size' })).toBeEnabled();
 });
 

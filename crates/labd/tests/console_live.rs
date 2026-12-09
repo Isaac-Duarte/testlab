@@ -140,7 +140,6 @@ async fn vnc_console_through_real_guacd() {
         base_image: Some(base.to_string_lossy().into_owned()),
         install_media: vec![],
         network: String::new(),
-        gpu: false,
     })
     .await
     .unwrap();

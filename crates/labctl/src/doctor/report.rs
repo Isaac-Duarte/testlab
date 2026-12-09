@@ -180,14 +180,14 @@ mod tests {
     fn json_schema_is_stable() {
         let v = serde_json::to_value([
             r("kvm", Status::Pass, None),
-            r("iommu", Status::Warn, Some("reboot")),
+            r("memory", Status::Warn, Some("add RAM")),
         ])
         .unwrap();
         assert_eq!(
             v,
             serde_json::json!([
                 {"id": "kvm", "title": "KVM", "status": "pass", "detail": "kvm detail", "fix": null},
-                {"id": "iommu", "title": "IOMMU", "status": "warn", "detail": "iommu detail", "fix": "reboot"}
+                {"id": "memory", "title": "MEMORY", "status": "warn", "detail": "memory detail", "fix": "add RAM"}
             ])
         );
     }

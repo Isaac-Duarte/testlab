@@ -47,7 +47,7 @@
 		fresh?: boolean;
 	} = $props();
 
-	const kind = $derived(kindOf(m.os, m.gpu));
+	const kind = $derived(kindOf(m.os));
 	const look = $derived(machineStatus(m.state, job));
 	const busy = $derived(look.tone === 'busy' || TRANSIENT_STATES.includes(m.state));
 	const terminal = $derived(opensTerminal(m));
@@ -110,7 +110,6 @@
 		<StatusBadge {look} />
 		{#if fresh}<span class="chip accent">New</span>{/if}
 		{#if m.imported}<span class="chip">Imported</span>{/if}
-		{#if m.gpu}<span class="chip">Graphics card</span>{/if}
 		{#if m.shared}<span class="chip">Shared</span>{/if}
 		<NetBadge {m} />
 		{#if expiry}<span class="chip warn">{expiry}</span>{/if}

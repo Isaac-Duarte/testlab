@@ -1,11 +1,11 @@
 //! Virtualization readiness checks: CPU extensions, KVM, libvirt, TPM, UEFI/Secure Boot,
-//! required VM tooling, and IOMMU.
+//! and required VM tooling.
 
 use std::path::Path;
 
 use super::{fail, install, pass, relogin, warn};
 use crate::doctor::parse::{self, CpuVendor, Distro};
-use crate::doctor::{Bootloader, CheckResult, Cmd, DevAccess, Facts, SecureBootVars};
+use crate::doctor::{CheckResult, Cmd, DevAccess, Facts, SecureBootVars};
 
 /// Does this firmware file support Secure Boot (needed by Windows 11)?
 pub fn is_secure_boot_firmware(p: &Path) -> bool {
@@ -382,42 +382,6 @@ pub(super) fn tool(
     }
 }
 
-pub fn iommu(f: &Facts) -> CheckResult {
-    const ID: &str = "iommu";
-    const T: &str = "IOMMU";
-    if f.iommu_active {
-        return pass(
-            ID,
-            T,
-            "IOMMU is on, so PCI devices can be passed through to VMs if you ever need it.",
-        );
-    }
-    let amd = matches!(
-        f.cpuinfo.as_deref().map(parse::cpu_vendor),
-        Some(CpuVendor::Amd)
-    );
-    let param = if amd {
-        "amd_iommu=on iommu=pt"
-    } else {
-        "intel_iommu=on iommu=pt"
-    };
-    let fix = match f.bootloader {
-        Bootloader::SystemdBoot => format!(
-            "Add `{param}` to the `options` line of your boot entry in /boot/loader/entries/, then reboot"
-        ),
-        Bootloader::Grub => format!(
-            "Add `{param}` to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, run `sudo grub-mkconfig -o /boot/grub/grub.cfg`, then reboot"
-        ),
-        Bootloader::Unknown => format!("Add `{param}` to the kernel command line, then reboot"),
-    };
-    warn(
-        ID,
-        T,
-        "IOMMU is off. That's fine unless you want to pass a physical PCI device (GPU, USB controller) straight into a VM.",
-        fix,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -541,22 +505,5 @@ mod tests {
         let r = one(&f, "secure-boot-keys");
         assert_eq!(r.status, Status::Warn);
         assert_eq!(r.fix.as_deref(), Some("sudo pacman -S --needed edk2-ovmf"));
-    }
-
-    #[test]
-    fn iommu_fix_depends_on_bootloader() {
-        let mut f = healthy();
-        f.iommu_active = false;
-        let r = one(&f, "iommu");
-        assert_eq!(r.status, Status::Warn);
-        assert!(
-            r.fix
-                .as_deref()
-                .unwrap()
-                .contains("intel_iommu=on iommu=pt")
-        );
-        assert!(r.fix.as_deref().unwrap().contains("/boot/loader/entries/"));
-        f.bootloader = Bootloader::Grub;
-        assert!(one(&f, "iommu").fix.unwrap().contains("grub-mkconfig"));
     }
 }

@@ -111,7 +111,7 @@ describe('catalog choices', () => {
 			prefix: 'debian-13',
 			unavailable: 'Not available right now.'
 		});
-		expect(choiceFrom(entry({ id: 'x', os: 'mac_os' })).group).toBe('Graphics and Mac');
+		expect(choiceFrom(entry({ id: 'x', os: 'mac_os' })).group).toBe('Mac');
 	});
 
 	it('starts on the requested choice if usable, else the first usable one', () => {

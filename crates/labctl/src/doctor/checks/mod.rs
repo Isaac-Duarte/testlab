@@ -1,10 +1,10 @@
 //! Pure host readiness evaluators: [`Facts`] → [`CheckResult`]s with no I/O.
 //!
 //! Checks are organized by domain:
-//! - [`virtualization`]: CPU extensions, KVM, libvirt, swtpm, UEFI/Secure Boot, host tools, and IOMMU.
+//! - [`virtualization`]: CPU extensions, KVM, libvirt, swtpm, UEFI/Secure Boot, and host tools.
 //! - [`network`]: libvirt default NAT network, Docker `DOCKER-USER` forwarding, and Tailscale.
 //! - [`mod@storage`]: data directory free space, filesystem reflink support, and storage locations.
-//! - [`host`]: NVIDIA GPU/container toolkit, Docker daemon, host RAM/KSM, and `labd` health.
+//! - [`host`]: Docker daemon, host RAM/KSM, and `labd` health.
 
 pub mod host;
 pub mod network;
@@ -12,14 +12,14 @@ pub mod storage;
 pub mod virtualization;
 
 use super::parse::Distro;
-use super::{CheckResult, Cmd, Facts, Status};
+use super::{CheckResult, Facts, Status};
 
-pub use host::{docker, labd, memory, memory_status, nvidia_container_toolkit, nvidia_gpu};
+pub use host::{docker, labd, memory, memory_status};
 pub use network::{docker_forward, libvirt_network, tailscale};
 pub use storage::{disk_space, disk_status, filesystem, storage};
 pub use virtualization::{
-    cpu_virtualization, iommu, is_secure_boot_firmware, kvm, libvirt, libvirt_group,
-    secure_boot_keys, swtpm, uefi_firmware,
+    cpu_virtualization, is_secure_boot_firmware, kvm, libvirt, libvirt_group, secure_boot_keys,
+    swtpm, uefi_firmware,
 };
 
 pub const GIB: u64 = 1 << 30;
@@ -47,9 +47,6 @@ pub const CHECK_IDS: &[&str] = &[
     "qemu-img",
     "xorriso",
     "docker-forward",
-    "iommu",
-    "nvidia-gpu",
-    "nvidia-container-toolkit",
     "tailscale",
     "docker",
     "disk-space",
@@ -132,7 +129,6 @@ pub fn fmt_bytes(b: u64) -> String {
 pub fn evaluate(f: &Facts) -> Vec<CheckResult> {
     let libvirt = libvirt(f);
     let libvirt_ok = libvirt.status == Status::Pass;
-    let gpu_present = !matches!(f.nvidia_smi, Cmd::NotFound);
     let mut out = vec![
         cpu_virtualization(f),
         kvm(f),
@@ -157,9 +153,6 @@ pub fn evaluate(f: &Facts) -> Vec<CheckResult> {
             ("xorriso", "xorriso", "xorriso"),
         ),
         docker_forward(f),
-        iommu(f),
-        nvidia_gpu(f),
-        nvidia_container_toolkit(f, gpu_present),
         tailscale(f),
         docker(f),
         disk_space(f),
@@ -174,7 +167,7 @@ pub fn evaluate(f: &Facts) -> Vec<CheckResult> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::doctor::{Bootloader, DevAccess, DiskFacts, LabdProbe, SecureBootVars};
+    use crate::doctor::{Cmd, DevAccess, DiskFacts, LabdProbe, SecureBootVars};
 
     /// A healthy host, built from fixture strings. Tests break one thing at a time.
     pub(crate) fn healthy() -> Facts {
@@ -206,11 +199,6 @@ pub(super) mod tests {
             ),
             iptables_forward: Cmd::ok("-P FORWARD DROP\n"),
             libvirt_hook: Some("iptables -I DOCKER-USER $dir virbr0 -j ACCEPT".into()),
-            iommu_active: true,
-            bootloader: Bootloader::SystemdBoot,
-            nvidia_smi: Cmd::ok(crate::doctor::fixtures::NVIDIA_SMI_Q),
-            nvidia_ctk: Some("/usr/bin/nvidia-ctk".into()),
-            cdi_specs: vec!["/var/run/cdi/nvidia.yaml".into()],
             tailscale_status: Cmd::ok(crate::doctor::fixtures::TAILSCALE_RUNNING),
             tailscale_socket: "/var/run/tailscale/tailscaled.sock".into(),
             tailscale_socket_present: true,
@@ -259,11 +247,6 @@ pub(super) mod tests {
         }
         assert!(get(&rs, "filesystem").detail.starts_with("XFS on /srv"));
         assert!(
-            get(&rs, "nvidia-gpu")
-                .detail
-                .contains("NVIDIA RTX A6000, driver 620.73.04")
-        );
-        assert!(
             get(&rs, "tailscale")
                 .detail
                 .contains("tumbleweed (100.72.124.41)")
@@ -286,9 +269,6 @@ pub(super) mod tests {
         f.iptables_docker_user = Cmd::err(1, "Permission denied (you must be root)");
         f.iptables_forward = Cmd::err(1, "Permission denied (you must be root)");
         f.libvirt_hook = None;
-        f.iommu_active = false;
-        f.nvidia_smi = Cmd::NotFound;
-        f.nvidia_ctk = None;
         f.docker_bin = None;
         f.tailscale_status = Cmd::NotFound;
         f.disk = Ok(DiskFacts {
@@ -312,13 +292,6 @@ pub(super) mod tests {
                 .contains("apt install qemu-utils")
         );
         assert!(get(&rs, "kvm").fix.as_deref().unwrap().contains("kvm_amd"));
-        assert!(
-            get(&rs, "iommu")
-                .fix
-                .as_deref()
-                .unwrap()
-                .contains("amd_iommu=on")
-        );
     }
 
     #[test]

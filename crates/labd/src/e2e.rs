@@ -918,7 +918,6 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
                 "os": entry.os,
                 "os_variant": m.os_variant,
                 "size": m.size,
-                "gpu": false,
                 "take_clean_snapshot": m.clean_snapshot,
                 "expires_in_days": m.expires_in_days,
             })),

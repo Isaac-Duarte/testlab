@@ -35,7 +35,7 @@ pub async fn capacity_for(st: &AppState, admin: bool) -> LabResult<HostCapacity>
     Ok(cap)
 }
 
-/// RAM, disk (of the data dir), CPU threads, GPU (if `nvidia-smi` is present), host name,
+/// RAM, disk (of the data dir), CPU threads, host name,
 /// and each storage location (data, library, archive): free space, whether it's usable
 /// now (e.g. its USB drive is mounted), and what kind of disk it's on. Members get the
 /// locations without paths, devices or commands (an unusable one says to ask an admin).

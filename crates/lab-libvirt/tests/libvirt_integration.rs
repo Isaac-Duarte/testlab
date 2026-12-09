@@ -112,7 +112,7 @@ impl Drop for TestDomain {
     }
 }
 
-fn spec(name: &str, os: OsFamily, base: Option<&Path>, gpu: bool) -> CreateSpec {
+fn spec(name: &str, os: OsFamily, base: Option<&Path>) -> CreateSpec {
     CreateSpec {
         backend_name: name.to_owned(),
         os,
@@ -125,7 +125,6 @@ fn spec(name: &str, os: OsFamily, base: Option<&Path>, gpu: bool) -> CreateSpec 
         base_image: base.map(|b| b.to_string_lossy().into_owned()),
         install_media: vec![],
         network: String::new(),
-        gpu,
     }
 }
 
@@ -205,7 +204,7 @@ async fn linked_clone_lifecycle_with_snapshots() {
 
     // create: linked clone from the Alpine image
     let r = p
-        .create(&spec(name, OsFamily::Linux, Some(&base), false))
+        .create(&spec(name, OsFamily::Linux, Some(&base)))
         .await
         .unwrap();
     assert_eq!(r, name);
@@ -229,7 +228,7 @@ async fn linked_clone_lifecycle_with_snapshots() {
 
     // creating it twice is refused
     let dup = p
-        .create(&spec(name, OsFamily::Linux, Some(&base), false))
+        .create(&spec(name, OsFamily::Linux, Some(&base)))
         .await
         .unwrap_err();
     assert_eq!(dup.code(), "invalid");
@@ -372,7 +371,7 @@ async fn windows_template_secure_boot_tpm_snapshot_revert() {
     let name = t.name.as_str();
     // Blank 1 GiB disk, no media: firmware runs (no OS) which is enough to exercise
     // SB + SMM + TPM + Hyper-V config and running/stopped snapshots.
-    p.create(&spec(name, OsFamily::Windows, None, false))
+    p.create(&spec(name, OsFamily::Windows, None))
         .await
         .unwrap();
     let listed = p.list().await.unwrap();
@@ -392,39 +391,6 @@ async fn windows_template_secure_boot_tpm_snapshot_revert() {
     p.stop(name, true).await.unwrap();
     p.delete(name).await.unwrap();
     assert!(!machines_dir().join(name).exists());
-}
-
-#[tokio::test]
-#[ignore = "needs libvirt on the host"]
-async fn gpu_templates_define_and_boot() {
-    let base = alpine_base();
-    let p = provider().await;
-
-    // Linux + gpu flag: boots with egl-headless + SPICE.
-    let t = TestDomain::new("gpu");
-    let name = t.name.as_str();
-    p.create(&spec(name, OsFamily::Linux, Some(&base), true))
-        .await
-        .unwrap();
-    p.start(name).await.unwrap();
-    wait_state(&p, name, MachineState::Running).await;
-    let consoles = p.consoles(name).await.unwrap();
-    assert!(
-        consoles
-            .iter()
-            .any(|c| c.protocol == ConsoleProtocol::Spice),
-        "{consoles:?}"
-    );
-    p.stop(name, true).await.unwrap();
-    p.delete(name).await.unwrap();
-
-    // macOS is not a KVM thing.
-    let t3 = TestDomain::new("mac");
-    let e = p
-        .create(&spec(&t3.name, OsFamily::MacOs, None, false))
-        .await
-        .unwrap_err();
-    assert_eq!(e.code(), "unsupported");
 }
 
 /// NoCloud seed ISO that makes the Alpine image install + start qemu-guest-agent.
@@ -466,7 +432,7 @@ async fn guest_agent_exec_and_file_copy() {
     let p = provider().await;
     let t = TestDomain::new("qga");
     let name = t.name.as_str();
-    let mut s = spec(name, OsFamily::Linux, Some(&base), false);
+    let mut s = spec(name, OsFamily::Linux, Some(&base));
     s.install_media = vec![seed.to_string_lossy().into_owned()];
     p.create(&s).await.unwrap();
     p.start(name).await.unwrap();
@@ -681,10 +647,10 @@ async fn two_instances_never_see_or_touch_each_others_domains() {
     let ta = TestDomain::new("inst-a");
     let tb = TestDomain::new("inst-b");
     let tl = TestDomain::new("legacy");
-    a.create(&spec(&ta.name, OsFamily::Linux, None, false))
+    a.create(&spec(&ta.name, OsFamily::Linux, None))
         .await
         .unwrap();
-    b.create(&spec(&tb.name, OsFamily::Linux, None, false))
+    b.create(&spec(&tb.name, OsFamily::Linux, None))
         .await
         .unwrap();
     eprintln!("instance A = {ia} defined {}", ta.name);
@@ -802,9 +768,7 @@ async fn network_conditions_on_a_running_domain() {
     let p = LibvirtProvider::connect(URI, cfg).await.unwrap();
     let t = TestDomain::new("net");
     let name = t.name.as_str();
-    p.create(&spec(name, OsFamily::Linux, None, false))
-        .await
-        .unwrap();
+    p.create(&spec(name, OsFamily::Linux, None)).await.unwrap();
     let virsh = |args: &[&str]| {
         let o = std::process::Command::new("virsh")
             .args(["-c", URI])

@@ -155,9 +155,8 @@ instead of the caller.
   membership is root-equivalent, as it is for anything that manages system VMs.
 - **Hardened unit.** `ProtectSystem=strict` (only data_dir, and library/archive folders outside it, are writable), `NoNewPrivileges`,
   `PrivateTmp`, one capability, `@system-service` syscalls, and more. Each directive was
-  checked against what labd does: socket connects, `qemu-img`, `xorriso`, `nvidia-smi`, `tc`,
-  `/proc/meminfo`, `/dev/dri`. `PrivateUsers`, `PrivateDevices` and `ProcSubset=pid` would
-  break it; `labd.service` says why.
+  checked against what labd does: socket connects, `qemu-img`, `xorriso`, `tc`,
+  `/proc/meminfo`. `PrivateUsers` and `ProcSubset=pid` would break it; `labd.service` says why.
 - **`CAP_NET_ADMIN`, nothing else.** Slow networks run `tc` on the host-side
   device (`vnetN`) of labd's own running machines. The unit grants exactly that capability
   (`CapabilityBoundingSet=` and `AmbientCapabilities=CAP_NET_ADMIN`, so the `tc` labd runs

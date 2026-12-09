@@ -17,7 +17,7 @@ Testlab command-line tool: check the host (`doctor`) and drive labd's API
 Usage: labctl [OPTIONS] <COMMAND>
 
 Commands:
-  doctor           Check that this host is ready for Testlab (KVM, libvirt, TPM, GPU, Tailscale, disk...), with a "Fix:" line for anything that isn't
+  doctor           Check that this host is ready for Testlab (KVM, libvirt, TPM, Tailscale, disk...), with a "Fix:" line for anything that isn't
   me               Who labd thinks you are, and your quota
   machines         List the team's machines (everyone sees every machine)
   machine          Show one machine and its snapshots
@@ -36,7 +36,7 @@ Commands:
   snapshot         Take a snapshot of a machine
   revert           Revert a machine to a snapshot
   jobs             Recent jobs (newest first)
-  capacity         Host capacity: memory, disk, CPU, GPU
+  capacity         Host capacity: memory, disk, CPU
   catalog          What can be created right now (and why not), with the size presets
   images           The image library: installer discs and golden images
   image            Manage the image library (admins): add, download, build, delete
@@ -84,7 +84,7 @@ Exit codes: 0 = OK. doctor: 1 = warnings only, 2 = at least one failure.
 ## labctl doctor
 
 ```text
-Check that this host is ready for Testlab (KVM, libvirt, TPM, GPU, Tailscale, disk...), with a "Fix:" line for anything that isn't.
+Check that this host is ready for Testlab (KVM, libvirt, TPM, Tailscale, disk...), with a "Fix:" line for anything that isn't.
 
 Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run it with sudo to also verify Docker's firewall rules.
 
@@ -670,7 +670,7 @@ Options:
 ## labctl capacity
 
 ```text
-Host capacity: memory, disk, CPU, GPU
+Host capacity: memory, disk, CPU
 
 Usage: labctl capacity [OPTIONS]
 

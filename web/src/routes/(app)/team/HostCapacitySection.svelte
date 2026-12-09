@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Host capacity section on the Team page: RAM (with inline reserve editor), GPU,
+	// Host capacity section on the Team page: RAM (with inline reserve editor),
 	// CPU threads, disk meters, and storage locations.
 	import { capacityQuery, getSession, machinesQuery } from '#lib/data/queries.svelte.js';
 	import { updateHostMemoryReserve } from '#lib/data/team-actions.js';
@@ -56,9 +56,7 @@
 			{#if c}<span class="badge s-run"><StatusShape shape="circle" />Answering</span>{/if}
 		</div>
 		{#if c}<span class="xs muted">
-				{gb(c.memory_total_mib)} RAM, {c.cpu_threads} CPU threads, {c.disk_total_gib} GB disk{c.gpu
-					? `, ${c.gpu.name.replace(/^NVIDIA\s+/, '')}`
-					: ''}
+				{gb(c.memory_total_mib)} RAM, {c.cpu_threads} CPU threads, {c.disk_total_gib} GB disk
 			</span>{/if}
 	</div>
 
@@ -151,28 +149,6 @@
 				{/if}
 			</div>
 
-			{#if c.gpu}
-				{@const g = c.gpu}
-				<div class="stack meter-col">
-					<div class="between-sm">
-						<span class="semi">Graphics card memory</span><span class="sm num">
-							{gb(g.memory_used_mib).replace(' GB', '')} of {gb(g.memory_total_mib)}
-						</span>
-					</div>
-					<Meter
-						label="Graphics card memory"
-						total={g.memory_total_mib}
-						valueText="{gb(g.memory_used_mib)} used"
-						segments={[{ value: g.memory_used_mib, kind: 'used' }]}
-					/>
-					<span class="sm muted">
-						{g.name}. Busy {g.utilization_pct}%. {g.encoder_sessions === 1
-							? '1 video stream'
-							: `${g.encoder_sessions} video streams`} running.
-					</span>
-				</div>
-			{/if}
-
 			<div class="stack meter-col">
 				<div class="between-sm">
 					<span class="semi">CPU threads</span><span class="sm num">
@@ -212,7 +188,7 @@
 		<StorageSection storage={c.storage ?? []} />
 	{:else if cap.isPending}
 		<div class="cap-grid" aria-busy="true">
-			{#each [1, 2, 3, 4] as i (i)}<div class="stack skel-col">
+			{#each [1, 2, 3] as i (i)}<div class="stack skel-col">
 					<Skeleton w="60%" /><Skeleton h="10px" r="9999px" /><Skeleton w="80%" h="12px" />
 				</div>{/each}
 		</div>

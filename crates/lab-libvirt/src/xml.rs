@@ -39,14 +39,6 @@ pub enum DiskBus {
     Sata,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Graphics {
-    /// VNC on 127.0.0.1 with autoport + virtio video.
-    Vnc,
-    /// SPICE on 127.0.0.1 + `egl-headless` GL + virtio-vga with 3D accel (virgl).
-    SpiceGl { render_node: Option<String> },
-}
-
 /// Testlab-owned facts stored in `<metadata>` so a domain can be recognised later.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestlabMeta {
@@ -54,7 +46,6 @@ pub struct TestlabMeta {
     pub variant: String,
     pub base: Option<String>,
     pub created: String,
-    pub gpu: bool,
     /// The `labd` instance that defined the domain; only that instance adopts or acts on it.
     pub instance: String,
 }
@@ -76,7 +67,6 @@ pub struct DomainPlan {
     pub network: String,
     pub firmware: Firmware,
     pub nvram_path: PathBuf,
-    pub graphics: Graphics,
     pub tpm: bool,
     pub hyperv: bool,
     pub console_password: String,
@@ -148,12 +138,11 @@ pub fn render_domain(d: &DomainPlan) -> String {
     let _ = writeln!(w, "  <metadata>");
     let _ = write!(
         w,
-        "    <testlab:machine xmlns:testlab='{}' os='{}' variant='{}' created='{}' gpu='{}' instance='{}'",
+        "    <testlab:machine xmlns:testlab='{}' os='{}' variant='{}' created='{}' instance='{}'",
         TESTLAB_NS,
         os_slug(&m.os),
         esc(&m.variant),
         esc(&m.created),
-        if m.gpu { "yes" } else { "no" },
         esc(&m.instance),
     );
     if let Some(base) = &m.base {
@@ -330,49 +319,16 @@ pub fn render_domain(d: &DomainPlan) -> String {
         );
     }
     let pw = esc(&d.console_password);
-    match &d.graphics {
-        Graphics::Vnc => {
-            let _ = writeln!(
-                w,
-                "    <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1' passwd='{pw}'>
+    let _ = writeln!(
+        w,
+        "    <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1' passwd='{pw}'>
       <listen type='address' address='127.0.0.1'/>
     </graphics>
     <audio id='1' type='none'/>
     <video>
       <model type='virtio' heads='1' primary='yes'/>
     </video>"
-            );
-        }
-        Graphics::SpiceGl { render_node } => {
-            let gl = match render_node {
-                Some(n) => format!("<gl rendernode='{}'/>", esc(n)),
-                None => "<gl/>".to_owned(),
-            };
-            let _ = writeln!(
-                w,
-                "    <channel type='spicevmc'>
-      <target type='virtio' name='com.redhat.spice.0'/>
-    </channel>
-    <graphics type='spice' port='-1' autoport='yes' listen='127.0.0.1' passwd='{pw}'>
-      <listen type='address' address='127.0.0.1'/>
-      <image compression='auto_glz'/>
-      <jpeg compression='auto'/>
-      <zlib compression='auto'/>
-      <streaming mode='filter'/>
-    </graphics>
-    <graphics type='egl-headless'>
-      {gl}
-    </graphics>
-    <sound model='ich9'/>
-    <audio id='1' type='spice'/>
-    <video>
-      <model type='virtio' heads='1' primary='yes'>
-        <acceleration accel3d='yes'/>
-      </model>
-    </video>"
-            );
-        }
-    }
+    );
     let _ = writeln!(w, "    <memballoon model='virtio'/>");
     let _ = writeln!(
         w,
@@ -570,7 +526,7 @@ mod tests {
         // A legacy Testlab domain: metadata without an instance id.
         let old = format!(
             "<domain><name>tl-old</name><metadata><testlab:machine xmlns:testlab='{TESTLAB_NS}' \
-             os='windows' variant='win11-24h2' created='2026-01-01T00:00:00Z' gpu='no' \
+             os='windows' variant='win11-24h2' created='2026-01-01T00:00:00Z' \
              base='/img/a&amp;b.qcow2'/></metadata></domain>"
         );
         let f = parse_domain(&old).unwrap();

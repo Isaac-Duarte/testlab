@@ -61,7 +61,6 @@
 						bind:preset={w.preset}
 						bind:custom={w.custom}
 						bind:advOpen={w.advOpen}
-						bind:gpuWanted={w.gpuWanted}
 						bind:netChoice={w.netChoice}
 						bind:netGroup={w.netGroup}
 						bind:netShaping={w.netShaping}
@@ -75,8 +74,6 @@
 						onretryCapacity={() => void w.cap.refetch()}
 						netOptions={w.netOpts.data}
 						netText={w.netText}
-						gpu={w.gpu}
-						gpuAllowed={w.gpuAllowed}
 						customProblem={w.customProblem}
 						minimum={w.minimum}
 						expiryDays={w.expiryDays}
@@ -116,7 +113,6 @@
 						diskGib={w.diskGib}
 						netChoice={w.netChoice}
 						netText={w.netText}
-						gpu={w.gpu}
 						expiryDays={w.expiryDays}
 						keptText={w.keptText}
 						agentSummary={w.agentSummary}

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use lab_core::{CreateSpec, LabError, LabResult, OsFamily};
 
 use crate::firmware::{Firmware, FirmwareSet};
-use crate::xml::{DiskBus, DomainPlan, Graphics, TestlabMeta};
+use crate::xml::{DiskBus, DomainPlan, TestlabMeta};
 
 pub const DISK_FILE: &str = "disk0.qcow2";
 pub const NVRAM_FILE: &str = "VARS.qcow2";
@@ -15,7 +15,6 @@ pub struct PlanInputs<'a> {
     pub network: String,
     pub firmware: &'a FirmwareSet,
     pub machine_dir: &'a Path,
-    pub render_node: Option<String>,
     pub created: String,
     pub uuid: uuid::Uuid,
     pub console_password: String,
@@ -57,31 +56,21 @@ pub fn plan(i: PlanInputs<'_>) -> LabResult<DomainPlan> {
             Some("Pick a size preset or enter a disk size."),
         ));
     }
-    let gpu_graphics = Graphics::SpiceGl {
-        render_node: i.render_node.clone(),
-    };
-    let (firmware, tpm, hyperv, disk_bus, graphics) = match spec.os {
+    let (firmware, tpm, hyperv, disk_bus) = match spec.os {
         OsFamily::Windows => (
             need(i.firmware.secure.as_ref(), "Secure Boot")?,
             true,
             true,
             DiskBus::Virtio,
-            Graphics::Vnc,
         ),
         OsFamily::Linux => (
             need(i.firmware.uefi.as_ref(), "plain")?,
             false,
             false,
             DiskBus::Virtio,
-            if spec.gpu {
-                gpu_graphics
-            } else {
-                Graphics::Vnc
-            },
         ),
         OsFamily::MacOs => return Err(macos_unsupported()),
     };
-    let gpu = matches!(graphics, Graphics::SpiceGl { .. });
     Ok(DomainPlan {
         name: spec.backend_name.clone(),
         uuid: i.uuid,
@@ -99,7 +88,6 @@ pub fn plan(i: PlanInputs<'_>) -> LabResult<DomainPlan> {
         network: i.network,
         firmware,
         nvram_path: i.machine_dir.join(NVRAM_FILE),
-        graphics,
         tpm,
         hyperv,
         console_password: i.console_password,
@@ -108,7 +96,6 @@ pub fn plan(i: PlanInputs<'_>) -> LabResult<DomainPlan> {
             variant: spec.os_variant.clone(),
             base: i.base_image.map(|b| b.to_string_lossy().into_owned()),
             created: i.created,
-            gpu,
             instance: i.instance,
         },
     })
@@ -145,7 +132,7 @@ mod tests {
         }
     }
 
-    fn spec(os: OsFamily, gpu: bool, base: bool) -> CreateSpec {
+    fn spec(os: OsFamily, base: bool) -> CreateSpec {
         CreateSpec {
             backend_name: "tl-alice-box-3f2a".into(),
             os,
@@ -158,7 +145,6 @@ mod tests {
             base_image: base.then(|| "/golden/base.qcow2".into()),
             install_media: vec!["/iso/os.iso".into(), "/iso/virtio-win.iso".into()],
             network: "default".into(),
-            gpu,
         }
     }
 
@@ -168,7 +154,6 @@ mod tests {
             network: "default".into(),
             firmware: &fwset(),
             machine_dir: Path::new("/m/tl-alice-box-3f2a"),
-            render_node: Some("/dev/dri/renderD128".into()),
             created: "2026-12-08T00:00:00Z".into(),
             uuid: uuid::Uuid::nil(),
             console_password: "pw<&>".into(),
@@ -199,13 +184,12 @@ mod tests {
             s.generated_keys = true;
             s.vars_template = "/data/firmware/OVMF_VARS.testlab-ms-v1.x.fd".into();
         }
-        let s = spec(OsFamily::Windows, false, false);
+        let s = spec(OsFamily::Windows, false);
         let p = plan(PlanInputs {
             spec: &s,
             network: "default".into(),
             firmware: &fw,
             machine_dir: Path::new("/m/tl-alice-box-3f2a"),
-            render_node: None,
             created: "2026-12-08T00:00:00Z".into(),
             uuid: uuid::Uuid::nil(),
             console_password: "pw".into(),
@@ -228,7 +212,7 @@ mod tests {
 
     #[test]
     fn windows_template() {
-        let xml = render(&spec(OsFamily::Windows, false, false));
+        let xml = render(&spec(OsFamily::Windows, false));
         let doc = Document::parse(&xml).expect("well-formed");
         let os = find(&doc, &["os"]).unwrap();
         assert_eq!(os.attribute("firmware"), Some("efi"));
@@ -337,8 +321,8 @@ mod tests {
     }
 
     #[test]
-    fn linux_template_without_gpu() {
-        let xml = render(&spec(OsFamily::Linux, false, true));
+    fn linux_template() {
+        let xml = render(&spec(OsFamily::Linux, true));
         let doc = Document::parse(&xml).unwrap();
         let feats: Vec<_> = all(&doc, "feature")
             .iter()
@@ -383,59 +367,14 @@ mod tests {
         );
     }
 
-    fn assert_gpu_graphics(doc: &Document) {
-        let g = all(doc, "graphics");
-        let spice = g
-            .iter()
-            .find(|n| n.attribute("type") == Some("spice"))
-            .unwrap();
-        assert_eq!(spice.attribute("listen"), Some("127.0.0.1"));
-        assert_eq!(spice.attribute("autoport"), Some("yes"));
-        let egl = g
-            .iter()
-            .find(|n| n.attribute("type") == Some("egl-headless"))
-            .unwrap();
-        let gl = egl.children().find(|c| c.has_tag_name("gl")).unwrap();
-        assert_eq!(gl.attribute("rendernode"), Some("/dev/dri/renderD128"));
-        let model = find(doc, &["devices", "video", "model"]).unwrap();
-        assert_eq!(model.attribute("type"), Some("virtio"));
-        assert_eq!(
-            model
-                .children()
-                .find(|c| c.has_tag_name("acceleration"))
-                .unwrap()
-                .attribute("accel3d"),
-            Some("yes")
-        );
-        assert!(
-            all(doc, "target")
-                .iter()
-                .any(|t| t.attribute("name") == Some("com.redhat.spice.0"))
-        );
-        assert!(
-            all(doc, "target")
-                .iter()
-                .any(|t| t.attribute("name") == Some("org.qemu.guest_agent.0"))
-        );
-    }
-
-    #[test]
-    fn linux_gpu_template() {
-        let xml = render(&spec(OsFamily::Linux, true, true));
-        let doc = Document::parse(&xml).unwrap();
-        assert_gpu_graphics(&doc);
-        assert!(xml.contains("gpu='yes'"));
-    }
-
     #[test]
     fn macos_is_unsupported() {
-        let s = spec(OsFamily::MacOs, false, false);
+        let s = spec(OsFamily::MacOs, false);
         let e = plan(PlanInputs {
             spec: &s,
             network: "default".into(),
             firmware: &fwset(),
             machine_dir: Path::new("/m/x"),
-            render_node: None,
             created: String::new(),
             uuid: uuid::Uuid::nil(),
             console_password: String::new(),
@@ -449,13 +388,12 @@ mod tests {
 
     #[test]
     fn missing_firmware_has_hint() {
-        let s = spec(OsFamily::Windows, false, false);
+        let s = spec(OsFamily::Windows, false);
         let e = plan(PlanInputs {
             spec: &s,
             network: "default".into(),
             firmware: &FirmwareSet::default(),
             machine_dir: Path::new("/m/x"),
-            render_node: None,
             created: String::new(),
             uuid: uuid::Uuid::nil(),
             console_password: String::new(),
@@ -469,7 +407,7 @@ mod tests {
 
     #[test]
     fn hostile_values_are_escaped() {
-        let mut s = spec(OsFamily::Linux, false, false);
+        let mut s = spec(OsFamily::Linux, false);
         s.os_variant = "x'/><evil a='".into();
         s.install_media = vec!["/iso/a&b<c>.iso".into()];
         let xml = render(&s);

@@ -14,9 +14,9 @@ import type { Resources } from '#lib/api/types/Resources.js';
 import type { SizePreset } from '#lib/api/types/SizePreset.js';
 
 /** Visual family: drives the icon and its colour. */
-export type OsKind = 'win' | 'linux' | 'mac' | 'gpu';
+export type OsKind = 'win' | 'linux' | 'mac';
 
-export const OS_GROUPS = ['Windows', 'Linux', 'Graphics and Mac'] as const;
+export const OS_GROUPS = ['Windows', 'Linux', 'Mac'] as const;
 export type OsGroup = (typeof OS_GROUPS)[number];
 
 export interface OsChoice {
@@ -34,7 +34,6 @@ export interface OsChoice {
 	fromCatalog?: boolean;
 	/** Opens in a terminal rather than a desktop. */
 	terminal?: boolean;
-	gpu?: boolean;
 	/** Short prefix for suggested names, e.g. "win11". */
 	prefix: string;
 	/** Can't be created right now, with the reason in plain words (from labd). */
@@ -46,10 +45,7 @@ export interface OsChoice {
 }
 
 /** Presentation for the catalog ids we know; anything else gets sensible defaults. */
-const KNOWN: Record<
-	string,
-	{ name: string; kind: OsKind; prefix: string; terminal?: boolean; gpu?: boolean }
-> = {
+const KNOWN: Record<string, { name: string; kind: OsKind; prefix: string; terminal?: boolean }> = {
 	'win11-24h2': { name: 'Windows 11', kind: 'win', prefix: 'win11' },
 	'win10-22h2': { name: 'Windows 10', kind: 'win', prefix: 'win10' },
 	'winsrv-2025': { name: 'Windows Server 2025', kind: 'win', prefix: 'srv2025' },
@@ -62,12 +58,6 @@ const KNOWN: Record<
 		terminal: true
 	},
 	'fedora-45-workstation': { name: 'Fedora 45 Workstation', kind: 'linux', prefix: 'fedora' },
-	'gpu-desktop-ubuntu-24.04': {
-		name: 'GPU Linux desktop',
-		kind: 'gpu',
-		prefix: 'gpu-desktop',
-		gpu: true
-	},
 	'macos-15': { name: 'macOS 15', kind: 'mac', prefix: 'macos' }
 };
 
@@ -77,13 +67,12 @@ const FAMILY_NAMES: Record<OsFamily, string> = {
 	mac_os: 'macOS'
 };
 
-export function kindOf(os: OsFamily, gpu = false): OsKind {
-	if (gpu && os === 'linux') return 'gpu';
+export function kindOf(os: OsFamily): OsKind {
 	return os === 'windows' ? 'win' : os === 'linux' ? 'linux' : 'mac';
 }
 
 export function groupOf(kind: OsKind): OsGroup {
-	return kind === 'win' ? 'Windows' : kind === 'linux' ? 'Linux' : 'Graphics and Mac';
+	return kind === 'win' ? 'Windows' : kind === 'linux' ? 'Linux' : 'Mac';
 }
 
 /** "ubuntu-24.04-server" → "ubuntu-24" style prefix for unknown ids (letters, digits, '-'). */
@@ -111,7 +100,6 @@ export function choiceFrom(c: CatalogOs): OsChoice {
 		minutes: estimateMinutes(c.ready, c.minutes),
 		fromCatalog: c.ready?.source !== 'history',
 		terminal: k?.terminal,
-		gpu: k?.gpu,
 		prefix: k?.prefix ?? prefixFor(c.id),
 		unavailable: c.available ? undefined : (c.reason ?? 'Not available right now.'),
 		setup: c.setup ?? 'manual',

@@ -341,7 +341,7 @@ pub fn user(u: &User) -> String {
 
 pub fn capacity(c: &HostCapacity) -> String {
     let usable = c.memory_available_mib.saturating_sub(c.memory_reserved_mib);
-    let mut pairs = vec![
+    let pairs = vec![
         (
             "Memory",
             format!(
@@ -358,20 +358,6 @@ pub fn capacity(c: &HostCapacity) -> String {
         ),
         ("CPU threads", c.cpu_threads.to_string()),
     ];
-    pairs.push((
-        "GPU",
-        match &c.gpu {
-            Some(g) => format!(
-                "{}: {} of {} used, {}% busy, {} encoder sessions",
-                g.name,
-                mib(g.memory_used_mib),
-                mib(g.memory_total_mib),
-                g.utilization_pct,
-                g.encoder_sessions
-            ),
-            None => "none".into(),
-        },
-    ));
     let mut out = kv(&pairs);
     if !c.storage.is_empty() {
         out.push_str("\nStorage:\n");
@@ -631,7 +617,7 @@ pub fn login(m: &Machine, l: &MachineLogin) -> String {
 mod tests {
     use super::*;
     use crate::client::tests::machine as m;
-    use lab_core::{ApiError, GpuInfo, JobKind, JobState, MachineState, Quota, Role};
+    use lab_core::{ApiError, JobKind, JobState, MachineState, Quota, Role};
     use uuid::Uuid;
 
     #[test]
@@ -765,20 +751,11 @@ Member since: 1970-01-01 00:00Z
             disk_total_gib: 228,
             disk_free_gib: 155,
             cpu_threads: 48,
-            gpu: Some(GpuInfo {
-                name: "NVIDIA RTX A6000".into(),
-                memory_total_mib: 49140,
-                memory_used_mib: 512,
-                utilization_pct: 3,
-                encoder_sessions: 0,
-            }),
             storage: vec![],
         };
         let text = capacity(&c);
         assert!(text.starts_with("Memory:      40 GiB available of 64 GiB (16 GiB kept back for other services, so 24 GiB for new machines)\n"), "{text}");
-        assert!(text.contains(
-            "GPU:         NVIDIA RTX A6000: 512 MiB of 48.0 GiB used, 3% busy, 0 encoder sessions\n"
-        ));
+        assert!(text.contains("CPU threads: 48\n"));
     }
 
     #[test]

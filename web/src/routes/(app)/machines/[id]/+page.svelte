@@ -211,7 +211,7 @@
 			</nav>
 			<div class="ph" style="align-items:center">
 				<div style="display:flex;gap:16px;align-items:center;min-width:0">
-					<OsIcon kind={kindOf(m.os, m.gpu)} size="lg" />
+					<OsIcon kind={kindOf(m.os)} size="lg" />
 					<div class="stack" style="gap:6px;min-width:0">
 						<h1 style="overflow-wrap:anywhere">{m.name}</h1>
 						<div class="row">

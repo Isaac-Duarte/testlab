@@ -580,10 +580,6 @@ html {
 	background: var(--os-macos-soft);
 	color: var(--os-macos);
 }
-.k-gpu {
-	background: var(--os-gpu-soft);
-	color: var(--os-gpu);
-}
 .avatar {
 	width: 32px;
 	height: 32px;

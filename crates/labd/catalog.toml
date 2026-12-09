@@ -181,17 +181,6 @@ minutes = 4
 unavailable = "Fedora isn't in the image library yet."
 
 [[os]]
-id = "gpu-desktop-ubuntu-24.04"
-os = "linux"
-name = "GPU Linux desktop"
-variant = "Ubuntu 24.04"
-description = "Linux desktop with the shared graphics card, for 3D and video tests."
-install = "manual"
-min = { vcpus = 2, memory_mib = 4096, disk_gib = 25 }
-minutes = 2
-unavailable = "GPU desktops arrive in a later release."
-
-[[os]]
 id = "macos-15"
 os = "mac_os"
 name = "macOS 15"

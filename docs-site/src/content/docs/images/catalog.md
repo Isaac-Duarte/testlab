@@ -15,7 +15,7 @@ Every machine is a linked copy of a **base image** (golden image) for its system
 | **Windows 10** Pro 22H2 | You provide the ISO, as for Windows 11 | **Build base image…**, about 20 minutes |
 | **Windows Server 2025** and **2022** Datacenter (Desktop Experience) | You provide Microsoft's **evaluation** ISO | **Build base image…**, about 20 minutes |
 
-Other systems (Fedora, GPU desktops, macOS) are listed on **Images** with the reason they can't be used yet; they stay hidden in **New machine**.
+Other systems (Fedora, macOS) are listed on **Images** with the reason they can't be used yet; they stay hidden in **New machine**.
 
 `labctl catalog` shows the same, with what's missing for each system.
 
@@ -56,7 +56,7 @@ Once the Ubuntu Server image is downloaded, press **Build base image…** on Ubu
 3. clears its identity (cloud-init, machine-id, SSH host keys), so each machine made from it gets its own host name, machine-id and SSH keys on its first boot;
 4. saves the result as the base image and removes the build machine.
 
-About 30 minutes, most of it installing the desktop's packages: the build machine needs internet access to the Ubuntu archive. The base image is about 5.5 GB. Machines need at least 4 GB of RAM (the Medium size). They open on the GNOME desktop in the browser console (VNC); the password is under **Show login**, for SSH, sudo or after signing out. The desktop's graphics aren't GPU-accelerated.
+About 30 minutes, most of it installing the desktop's packages: the build machine needs internet access to the Ubuntu archive. The base image is about 5.5 GB. Machines need at least 4 GB of RAM (the Medium size). They open on the GNOME desktop in the browser console (VNC); the password is under **Show login**, for SSH, sudo or after signing out.
 
 ## Downloads
 

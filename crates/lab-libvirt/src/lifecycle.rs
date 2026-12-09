@@ -101,7 +101,6 @@ pub(crate) fn create_blocking(
         network,
         firmware: &inner.firmware,
         machine_dir: &mdir,
-        render_node: cfg.render_node.clone(),
         created: now_rfc3339(),
         uuid: uuid::Uuid::new_v4(),
         console_password: random_password(),

@@ -408,8 +408,8 @@ mod tests {
   </devices>
 </domain>"#;
 
-    const LINUX_GPU: &str = r#"<domain type='kvm' id='6'>
-  <name>linux-gpu-box</name>
+    const LINUX_LINKED: &str = r#"<domain type='kvm' id='6'>
+  <name>linux-box</name>
   <metadata xmlns:ns0="http://libosinfo.org/xmlns/libvirt/domain/1.0">
     <ns0:libosinfo><ns0:os id="http://libosinfo.org/linux/2022"/></ns0:libosinfo>
   </metadata>
@@ -429,7 +429,6 @@ mod tests {
     <graphics type='spice' port='5901' autoport='yes' listen='127.0.0.1'>
       <listen type='address' address='127.0.0.1'/>
     </graphics>
-    <graphics type='egl-headless'><gl rendernode='/dev/dri/renderD128'/></graphics>
   </devices>
 </domain>"#;
 
@@ -460,15 +459,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_linux_gpu_and_backing_chain() {
-        let f = parse_domain(LINUX_GPU).unwrap();
+    fn parses_linux_and_backing_chain() {
+        let f = parse_domain(LINUX_LINKED).unwrap();
         assert_eq!(f.os_hint(), OsFamily::Linux);
         assert_eq!(f.memory_mib, 8192);
         assert_eq!(
             f.disks[0].backing,
             vec![PathBuf::from("/golden/base.qcow2")]
         );
-        // egl-headless has no port -> not a console
         let c = graphics_endpoints(&f);
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].protocol, ConsoleProtocol::Spice);

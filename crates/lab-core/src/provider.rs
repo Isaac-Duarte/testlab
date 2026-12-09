@@ -27,8 +27,6 @@ pub struct CreateSpec {
     pub install_media: Vec<String>,
     /// libvirt network / docker network name.
     pub network: String,
-    /// Ask for GPU acceleration (virgl for VMs, --gpus for containers).
-    pub gpu: bool,
 }
 
 /// From where a [`ConsoleEndpoint`] is reachable.
@@ -41,7 +39,7 @@ pub enum ConsoleScope {
     GuestNetwork,
 }
 
-/// Where and how to reach a machine's console. labd turns this into a guacd/Selkies session.
+/// Where and how to reach a machine's console. labd turns this into a guacd session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConsoleEndpoint {
     pub protocol: ConsoleProtocol,

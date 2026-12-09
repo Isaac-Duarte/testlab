@@ -295,7 +295,6 @@ async fn capacity_view() {
 Memory:      96 GiB available of 128 GiB (16 GiB kept back for other services, so 80 GiB for new machines)
 Disk:        1500 GiB free of 2000 GiB
 CPU threads: 32
-GPU:         none
 
 Storage:
 LOCATION  PATH"

@@ -19,7 +19,7 @@ os_variant: string, size: SizePreset,
 /**
  * Required when `size` is `custom`; overrides the preset otherwise.
  */
-resources?: Resources, gpu: boolean, agent_profile_id?: string, 
+resources?: Resources, agent_profile_id?: string, 
 /**
  * Take a snapshot called "clean" once the new machine is ready (default true).
  * labd takes it as part of the create job, so it happens even if you close the tab.

@@ -347,12 +347,6 @@ pub async fn check_create(
     validate_variant(&req.os_variant)?;
     let resources = resolve_resources(req)?;
     check_minimum(&req.os_variant, &resources)?;
-    if req.gpu && req.os != OsFamily::Linux {
-        return Err(LabError::invalid(
-            "GPU acceleration is only available for Linux machines",
-            Some("Turn off GPU, or pick a Linux OS."),
-        ));
-    }
     let kind = provider_kind_for(req.os);
     let provider = provider_for(st, &kind)?;
     let mut taken = Vec::new();

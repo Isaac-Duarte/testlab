@@ -71,7 +71,6 @@ export class MachineWizard {
 	preset = $state<SizePreset>('medium');
 	custom = $state({ vcpus: 4, memoryGb: 8, diskGb: 80 });
 	advOpen = $state(false);
-	gpuWanted = $state(false);
 	expiry = $state<'never' | '1' | '7' | '30' | 'custom'>('never');
 	expiryCustom = $state(14);
 	cleanSnap = $state(true);
@@ -156,8 +155,6 @@ export class MachineWizard {
 			: `Create 1 to ${BATCH_MAX} at once.`
 	);
 
-	gpuAllowed = $derived(this.os.os === 'linux');
-	gpu = $derived(!!this.os.gpu || (this.gpuAllowed && this.gpuWanted));
 	customRes = $derived<Resources>({
 		vcpus: this.custom.vcpus,
 		memory_mib: Math.round(this.custom.memoryGb * 1024),
@@ -332,7 +329,6 @@ export class MachineWizard {
 			os_variant: this.os.id,
 			size: this.preset,
 			resources: this.preset === 'custom' ? this.resources : undefined,
-			gpu: this.gpu,
 			take_clean_snapshot: this.cleanSnap,
 			network: 'lab',
 			agent_profile_id: this.agentProfile?.id,

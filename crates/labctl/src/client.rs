@@ -506,7 +506,6 @@ pub(crate) mod tests {
             owner_id: Uuid::nil(),
             owner_login: "alice@example.com".into(),
             shared: false,
-            gpu: false,
             imported: false,
             os: OsFamily::Linux,
             os_variant: "ubuntu-24.04-desktop".into(),

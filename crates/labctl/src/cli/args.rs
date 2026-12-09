@@ -45,7 +45,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Check that this host is ready for Testlab (KVM, libvirt, TPM, GPU, Tailscale, disk...),
+    /// Check that this host is ready for Testlab (KVM, libvirt, TPM, Tailscale, disk...),
     /// with a "Fix:" line for anything that isn't.
     ///
     /// Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run it with sudo
@@ -261,7 +261,7 @@ pub enum Command {
         #[arg(long)]
         machine: Option<String>,
     },
-    /// Host capacity: memory, disk, CPU, GPU.
+    /// Host capacity: memory, disk, CPU.
     Capacity,
     /// What can be created right now (and why not), with the size presets.
     Catalog,

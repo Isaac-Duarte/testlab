@@ -8,7 +8,6 @@
 	import type { SizePreset } from '#lib/api/types/SizePreset.js';
 	import type { Cost } from '#lib/domain/capacity.js';
 	import { CUSTOM_LIMITS, PRESETS, presetBlurb, type OsChoice } from '#lib/domain/catalog.js';
-	import { gb } from '#lib/domain/format.js';
 	import { EXPIRY_LIMITS } from '#lib/domain/lifecycle.js';
 	import type { NetChoice } from '#lib/domain/network.js';
 	import NetPicker from '#lib/machines/NetPicker.svelte';
@@ -24,7 +23,6 @@
 		preset = $bindable(),
 		custom = $bindable(),
 		advOpen = $bindable(),
-		gpuWanted = $bindable(),
 		netChoice = $bindable(),
 		netGroup = $bindable(),
 		netShaping = $bindable(),
@@ -38,8 +36,6 @@
 		onretryCapacity,
 		netOptions,
 		netText,
-		gpu,
-		gpuAllowed,
 		customProblem,
 		minimum,
 		expiryDays,
@@ -49,7 +45,6 @@
 		preset: SizePreset;
 		custom: { vcpus: number; memoryGb: number; diskGb: number };
 		advOpen: boolean;
-		gpuWanted: boolean;
 		netChoice: NetChoice;
 		netGroup: string;
 		netShaping: NetShaping;
@@ -63,8 +58,6 @@
 		onretryCapacity: () => void;
 		netOptions: NetworkOptions | undefined;
 		netText: string;
-		gpu: boolean;
-		gpuAllowed: boolean;
 		customProblem: string;
 		minimum: string | null;
 		expiryDays: number | null;
@@ -130,7 +123,7 @@
 		<span class="sm muted adv-summary">
 			{preset === 'custom' ? 'Custom size, ' : ''}{netChoice === 'normal'
 				? 'Normal network'
-				: `Network: ${netText}`}, graphics card {gpu ? 'on' : 'off'}, {keptText}
+				: `Network: ${netText}`}, {keptText}
 		</span>
 	</button>
 	{#if advOpen}
@@ -185,27 +178,6 @@
 							.join(' ')}
 				</p>
 			</fieldset>
-			<div class="field">
-				<label class="check" for="gpu">
-					<input
-						id="gpu"
-						type="checkbox"
-						checked={gpu}
-						disabled={!!os.gpu || !gpuAllowed}
-						onchange={(e) => (gpuWanted = e.currentTarget.checked)}
-					/>
-					<span>
-						<span class="label">Use the shared graphics card</span>
-						<span class="help help-block">
-							{#if os.gpu}Always on for GPU desktops.
-							{:else if !gpuAllowed}Only Linux machines can use it for now.
-							{:else}Smoother 3D and video.{/if}
-							{#if capacity?.gpu}{gb(capacity.gpu.memory_total_mib - capacity.gpu.memory_used_mib)} of
-								its memory is free.{:else if capacity}This host has no graphics card.{/if}
-						</span>
-					</span>
-				</label>
-			</div>
 			<div class="span-full">
 				<NetPicker
 					id="net"
@@ -306,10 +278,6 @@
 		display: grid;
 		grid-template-columns: repeat(3, minmax(0, 1fr));
 		gap: 12px;
-	}
-	.help-block {
-		display: block;
-		margin-top: 2px;
 	}
 	.span-full {
 		grid-column: 1 / -1;

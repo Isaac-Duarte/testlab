@@ -514,7 +514,6 @@ async fn build_steps(
             seed_iso.to_string_lossy().into_owned(),
         ],
         network: st.config.network.clone(),
-        gpu: false,
     };
     provider.create(&spec).await?;
     *created = true;

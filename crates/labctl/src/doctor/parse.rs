@@ -117,91 +117,6 @@ pub fn virsh_version(output: &str) -> (Option<String>, Option<String>) {
     (lib, get("Running hypervisor"))
 }
 
-// ---------- nvidia-smi ----------
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct NvidiaInfo {
-    pub driver_version: Option<String>,
-    pub gpus: Vec<NvidiaGpu>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct NvidiaGpu {
-    pub name: String,
-    /// `Some(true)` when the GPU reports an NVENC encoder, `Some(false)` when it reports the
-    /// encoder as N/A / not supported, `None` when the output doesn't say.
-    pub nvenc: Option<bool>,
-}
-
-fn kv(line: &str) -> Option<(&str, &str)> {
-    line.split_once(" : ")
-        .or_else(|| line.split_once(':'))
-        .map(|(k, v)| (k.trim(), v.trim()))
-}
-
-fn na(v: &str) -> bool {
-    let v = v
-        .trim_matches(|c| c == '[' || c == ']')
-        .to_ascii_lowercase();
-    v == "n/a" || v.contains("not supported") || v.contains("unsupported")
-}
-
-/// Parse `nvidia-smi -q`. The driver version may carry a trailing note
-/// (`620.73.04 [Deprecated; ...]`); we keep only the version.
-pub fn nvidia_smi_q(output: &str) -> NvidiaInfo {
-    let mut info = NvidiaInfo::default();
-    let mut kmd: Option<String> = None;
-    // Section we're in, by indentation level: 4 = GPU-level section, 8 = sub-key.
-    let mut section = String::new();
-    for line in output.lines() {
-        let indent = line.len() - line.trim_start().len();
-        let Some((k, v)) = kv(line) else {
-            // A header line without a colon, e.g. "    Encoder Stats".
-            let t = line.trim();
-            if indent == 4 && !t.is_empty() {
-                t.clone_into(&mut section);
-            }
-            if indent == 0 && t.starts_with("GPU ") {
-                info.gpus.push(NvidiaGpu::default());
-                section.clear();
-            }
-            continue;
-        };
-        let first_word = |s: &str| s.split_whitespace().next().unwrap_or("").to_owned();
-        match (indent, k) {
-            (0, "Driver Version") => info.driver_version = Some(first_word(v)),
-            (0, "KMD Version") => kmd = Some(first_word(v)),
-            (0, _) if k.starts_with("GPU ") => {
-                info.gpus.push(NvidiaGpu::default());
-                section.clear();
-            }
-            (4, "Product Name") => {
-                if let Some(g) = info.gpus.last_mut() {
-                    v.clone_into(&mut g.name);
-                }
-            }
-            (4, _) if v.is_empty() => k.clone_into(&mut section),
-            (8, key) => {
-                let Some(g) = info.gpus.last_mut() else {
-                    continue;
-                };
-                let about_encoder = (section == "Encoder Stats" && key == "Active Sessions")
-                    || (section == "Utilization" && key == "Encoder");
-                if about_encoder {
-                    let has = !na(v);
-                    // Any "N/A" wins over a numeric value from the other section.
-                    g.nvenc = Some(g.nvenc.unwrap_or(true) && has);
-                }
-            }
-            _ => {}
-        }
-    }
-    if info.driver_version.as_deref().is_none_or(str::is_empty) {
-        info.driver_version = kmd;
-    }
-    info
-}
-
 // ---------- tailscale ----------
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -495,7 +410,7 @@ pub fn secure_boot_vars<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doctor::fixtures::{NVIDIA_SMI_Q, TAILSCALE_RUNNING};
+    use crate::doctor::fixtures::TAILSCALE_RUNNING;
 
     const CPUINFO_INTEL: &str = "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr vmx smx est tm2 ssse3\nbugs\t\t: spectre_v1\n\nprocessor\t: 1\nvendor_id\t: GenuineIntel\nflags\t\t: fpu vmx\n";
     const CPUINFO_AMD: &str =
@@ -555,52 +470,6 @@ mod tests {
             (Some("12.10.0".into()), Some("QEMU 11.1.3".into()))
         );
         assert_eq!(virsh_version(""), (None, None));
-    }
-
-    const NVIDIA_SMI_Q_NO_NVENC: &str = "
-Driver Version                            : 550.54.15
-CUDA Version                              : 12.4
-
-Attached GPUs                             : 2
-GPU 00000000:3B:00.0
-    Product Name                          : NVIDIA A100-PCIE-40GB
-    Utilization
-        Gpu                               : 0 %
-        Encoder                           : N/A
-    Encoder Stats
-        Active Sessions                   : N/A
-        Average FPS                       : N/A
-GPU 00000000:5E:00.0
-    Product Name                          : NVIDIA GeForce RTX 3090
-    Utilization
-        Encoder                           : 3 %
-    Encoder Stats
-        Active Sessions                   : 1
-";
-
-    #[test]
-    fn nvidia_smi_parsing() {
-        let i = nvidia_smi_q(NVIDIA_SMI_Q);
-        assert_eq!(i.driver_version.as_deref(), Some("620.73.04"));
-        assert_eq!(
-            i.gpus,
-            vec![NvidiaGpu {
-                name: "NVIDIA RTX A6000".into(),
-                nvenc: Some(true)
-            }]
-        );
-
-        let i = nvidia_smi_q(NVIDIA_SMI_Q_NO_NVENC);
-        assert_eq!(i.driver_version.as_deref(), Some("550.54.15"));
-        assert_eq!(i.gpus.len(), 2);
-        assert_eq!(i.gpus[0].name, "NVIDIA A100-PCIE-40GB");
-        assert_eq!(i.gpus[0].nvenc, Some(false));
-        assert_eq!(i.gpus[1].nvenc, Some(true));
-
-        // Only KMD version given: fall back to it. No encoder info: unknown.
-        let i = nvidia_smi_q("KMD Version : 700.1.2\nGPU 00000000:01:00.0\n    Product Name : X\n");
-        assert_eq!(i.driver_version.as_deref(), Some("700.1.2"));
-        assert_eq!(i.gpus[0].nvenc, None);
     }
 
     #[test]
@@ -702,14 +571,10 @@ GPU 00000000:5E:00.0
     #[test]
     fn docker_info_parsing() {
         assert_eq!(
-            docker_info("29.10.1|io.containerd.runc.v2,nvidia,runc,\n"),
+            docker_info("29.10.1|io.containerd.runc.v2,runc,\n"),
             Some(DockerInfo {
                 server_version: "29.10.1".into(),
-                runtimes: vec![
-                    "io.containerd.runc.v2".into(),
-                    "nvidia".into(),
-                    "runc".into()
-                ]
+                runtimes: vec!["io.containerd.runc.v2".into(), "runc".into()]
             })
         );
         assert_eq!(docker_info("|\n"), None);

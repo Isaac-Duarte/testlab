@@ -57,8 +57,6 @@
 	--os-linux-soft: #fdeadb;
 	--os-macos: #b8336f;
 	--os-macos-soft: #fbe5ef;
-	--os-gpu: #5a8500;
-	--os-gpu-soft: #edf5da;
 
 	/* Capacity meters: track, existing use, then --primary (striped) for "this machine" */
 	--meter-track: #e3e7ef;
@@ -207,8 +205,6 @@
 	--os-linux-soft: #2e1d10;
 	--os-macos: #ff7fb8;
 	--os-macos-soft: #301726;
-	--os-gpu: #a8e05a;
-	--os-gpu-soft: #1e2810;
 
 	--meter-track: #222838;
 	--meter-used: #7a84a0;

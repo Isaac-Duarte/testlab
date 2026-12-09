@@ -1,8 +1,5 @@
 //! Fixture strings captured from real hosts, shared by the doctor unit tests.
 
-/// `nvidia-smi -q` from an RTX A6000, driver 620 (serials/UUIDs removed).
-pub(super) const NVIDIA_SMI_Q: &str = include_str!("../../fixtures/nvidia-smi-q-a6000.txt");
-
 /// `tailscale status --json` (trimmed).
 pub(super) const TAILSCALE_RUNNING: &str = r#"{
   "Version": "1.104.7",

@@ -1222,3 +1222,109 @@ async fn download_latest_and_start_on_first_boot() {
     let log = job_log_text(&app, job.id).await;
     assert!(log.contains("Downloading the latest installer"), "{log}");
 }
+
+/// WP-23: a custom msiexec command msiexec can't read makes it show its help dialog and wait
+/// (until the 20-minute job timeout). Such commands are refused when saved, and a profile
+/// saved before that check fails at once, without running msiexec.
+#[tokio::test]
+async fn malformed_custom_msiexec_command_fails_fast() {
+    let app = test_app().await;
+    windows_guest(&app);
+    let pid = profile(&app, json!({})).await;
+    let bad = r#"msiexec /i "{installer}" /qn /silent TENANT="{tenant}" DEVREGCODE="{code}""#;
+    let (s, v) = patch(
+        &app,
+        &format!("/api/agent-profiles/{pid}"),
+        ALICE,
+        json!({ "windows": { "method": "automatic", "command": bad } }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(
+        v["message"],
+        "The Windows install command won't work with msiexec: msiexec has no /silent option"
+    );
+    assert!(v["hint"].as_str().unwrap().contains("help dialog"), "{v}");
+    // No quiet switch: the installer's own UI would wait for a click.
+    let (s, v) = patch(
+        &app,
+        &format!("/api/agent-profiles/{pid}"),
+        ALICE,
+        json!({ "windows": { "method": "automatic", "command": r#"msiexec /i "{installer}" TENANT="{tenant}""# } }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+
+    // A profile stored before the check, with such a command.
+    let id: Uuid = pid.parse().unwrap();
+    let mut p = crate::agent::get_profile(&app.state.db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    p.methods.windows.command = bad.to_owned();
+    crate::agent::update_profile(&app.state.db, &p)
+        .await
+        .unwrap();
+
+    let (m, _) = create_windows(&app, ALICE, windows_vm("w")).await;
+    let mid = m["id"].as_str().unwrap();
+    app.provider.execs.lock().unwrap().clear();
+    let job = act(
+        &app,
+        &format!("/api/machines/{mid}/agent/install"),
+        ALICE,
+        json!({ "profile_id": pid }),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Failed, "{job:?}");
+    let err = job.error.as_ref().unwrap();
+    assert!(
+        err.message.contains(
+            "Windows install command won't work with msiexec: msiexec has no /silent option"
+        ),
+        "{err:?}"
+    );
+    let ran_msiexec = app
+        .provider
+        .execs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, prog, _)| prog == windows::MSIEXEC);
+    assert!(
+        !ran_msiexec,
+        "msiexec must not run with a command it can't read"
+    );
+    let (_, m) = get(&app, &format!("/api/machines/{mid}"), ALICE).await;
+    assert_eq!(m["agent_state"], "failed");
+}
+
+/// A valid custom command without a log gets one, so a stuck msiexec is noticed.
+#[tokio::test]
+async fn custom_msiexec_command_gets_a_log_for_the_watchdog() {
+    let app = test_app().await;
+    windows_guest(&app);
+    let pid = profile(
+        &app,
+        json!({ "windows": { "method": "automatic", "source": "upload", "command": r#"msiexec /i "{installer}" /quiet TENANT="{tenant}" DEVREGCODE="{code}""# } }),
+    )
+    .await;
+    let (m, _) = create_windows(&app, ALICE, windows_vm("w")).await;
+    let mid = m["id"].as_str().unwrap();
+    app.provider.execs.lock().unwrap().clear();
+    let job = act(
+        &app,
+        &format!("/api/machines/{mid}/agent/install"),
+        ALICE,
+        json!({ "profile_id": pid }),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    let execs = app.provider.execs.lock().unwrap().clone();
+    let (_, _, args) = execs
+        .iter()
+        .find(|(_, prog, _)| prog == windows::MSIEXEC)
+        .expect("msiexec ran");
+    let n = args.len();
+    assert_eq!(&args[n - 2..], ["/l*v", windows::INSTALL_LOG], "{args:?}");
+}

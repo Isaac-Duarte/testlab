@@ -415,7 +415,9 @@ async fn busy_database_is_a_503_with_a_retry_hint() {
     let resp = crate::error::AppError::from(err).into_response();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(resp.headers()["retry-after"], "30");
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_api_error(&v, "db_busy");
     assert!(v["hint"].as_str().unwrap().contains("Try again"), "{v}");

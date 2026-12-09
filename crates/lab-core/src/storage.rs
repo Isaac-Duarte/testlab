@@ -1,5 +1,8 @@
-//! Storage locations, machine archives and golden-image backups (WP-18). Additive to the
-//! v1 contract.
+//! Storage locations, machine archives, and golden-image backups.
+//!
+//! Testlab separates fast VM disks ([`StorageKind::Data`]), install media
+//! ([`StorageKind::Library`]), and long-term exports ([`StorageKind::Archive`]) so slower or
+//! removable drives can hold media and archives without slowing down running VMs.
 
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -38,7 +41,8 @@ api_type! {
         pub mount_point: Option<String>,
         /// The block device, e.g. "nvme0n1p2" or "sdb1", when known.
         pub device: Option<String>,
-        /// A spinning disk (from /sys/block/<dev>/queue/rotational), when known.
+        /// Whether the backing disk is rotational (from `/sys/block/<dev>/queue/rotational`),
+        /// when known.
         pub rotational: Option<bool>,
         /// Attached over USB, when known.
         pub usb: Option<bool>,

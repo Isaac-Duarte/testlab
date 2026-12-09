@@ -1,6 +1,12 @@
+//! Typed domain errors shared across all Testlab crates.
+//!
+//! Every [`LabError`] carries a stable machine-readable code ([`LabError::code`]), a user-facing
+//! message, and an optional actionable hint ([`LabError::hint`]) so `labd` can render consistent
+//! [`crate::ApiError`] responses and the web UI can guide users on how to recover.
+
 use thiserror::Error;
 
-/// Errors carry a human message *and* a hint so the UI can always say "what to do".
+/// Domain error with a human-readable message, optional recovery hint, and stable API code.
 #[derive(Debug, Error)]
 pub enum LabError {
     #[error("{what} was not found")]

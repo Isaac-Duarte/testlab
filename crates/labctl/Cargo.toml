@@ -15,17 +15,19 @@ path = "src/main.rs"
 
 [dependencies]
 lab-core.workspace = true
-anyhow.workspace = true
 clap = { workspace = true, features = ["env"] }
+percent-encoding.workspace = true
 rustix = { workspace = true, features = ["process"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time"] }
 uuid.workspace = true
+which.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
 labd = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["net"] }

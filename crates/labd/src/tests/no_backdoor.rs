@@ -53,7 +53,9 @@ async fn send(router: &axum::Router, req: Request<Body>) -> (StatusCode, String,
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     (status, ctype, String::from_utf8_lossy(&body).into_owned())
 }
 

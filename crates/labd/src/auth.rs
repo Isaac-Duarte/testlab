@@ -20,13 +20,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use axum::body::Bytes;
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::{HeaderMap, StatusCode, request::Parts};
 use axum::middleware::Next;
 use axum::response::Response;
-use http_body_util::{BodyExt, Empty};
-use hyper_util::rt::TokioIo;
 use lab_core::{LabError, LabResult, Role, User};
 use serde::Deserialize;
 
@@ -99,44 +96,25 @@ impl TailscaleIdentity {
                 Some("Check that tailscaled is running on the host (`tailscale status`)."),
             )
         };
-        let fut = async {
-            let stream = tokio::net::UnixStream::connect(&self.socket)
-                .await
-                .map_err(|e| unreachable(&e))?;
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                .await
-                .map_err(|e| unreachable(&e))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let req = axum::http::Request::get(format!(
-                "/localapi/v0/whois?addr={}",
-                percent_encode(addr)
-            ))
-            .header(axum::http::header::HOST, "local-tailscaled.sock")
-            .body(Empty::<Bytes>::new())
+        let client = reqwest::Client::builder()
+            .unix_socket(self.socket.clone())
+            .timeout(Duration::from_secs(3))
+            .build()
             .map_err(|e| unreachable(&e))?;
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(|e| unreachable(&e))?;
-            let status = resp.status();
-            let body = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|e| unreachable(&e))?
-                .to_bytes();
-            if status != StatusCode::OK {
-                // 404 etc: not a tailnet peer (or tailscaled doesn't know it).
-                tracing::debug!(%status, addr, "whois: no identity");
-                return Ok(None);
-            }
-            parse_whois(&body).map_err(|e| unreachable(&e))
-        };
-        tokio::time::timeout(Duration::from_secs(3), fut)
+        let resp = client
+            .get("http://local-tailscaled.sock/localapi/v0/whois")
+            .query(&[("addr", addr)])
+            .send()
             .await
-            .map_err(|e| unreachable(&e))?
+            .map_err(|e| unreachable(&e))?;
+        let status = resp.status();
+        let body = resp.bytes().await.map_err(|e| unreachable(&e))?;
+        if status != StatusCode::OK {
+            // 404 etc: not a tailnet peer (or tailscaled doesn't know it).
+            tracing::debug!(%status, addr, "whois: no identity");
+            return Ok(None);
+        }
+        parse_whois(&body).map_err(|e| unreachable(&e))
     }
 }
 
@@ -231,15 +209,6 @@ pub fn client_addr(
         }
     }
     (peer_ip, Some(peer.port()))
-}
-
-fn percent_encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' => (b as char).to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
 }
 
 /// The authenticated user, put in request extensions by [`require_user`].
@@ -368,9 +337,49 @@ mod tests {
         assert!(ip.is_loopback());
     }
 
-    #[test]
-    fn encodes_ipv6_addr() {
-        assert_eq!(percent_encode("[fd7a::1]:80"), "%5Bfd7a%3A%3A1%5D%3A80");
+    #[tokio::test]
+    async fn whois_over_unix_socket_encodes_ipv6_addr() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("tailscaled.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"UserProfile":{"LoginName":"alice@example.com","DisplayName":"Alice"}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+        let t = TailscaleIdentity::new(sock, vec![]);
+        let id = t
+            .identify(Some("[fd7a::1]:80".parse().unwrap()), &HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            id,
+            Some(Identity {
+                login: "alice@example.com".into(),
+                display_name: "Alice".into(),
+            })
+        );
+        let req = srv.await.unwrap();
+        assert!(
+            req.starts_with("GET /localapi/v0/whois?addr=%5Bfd7a%3A%3A1%5D%3A80 HTTP/1.1\r\n"),
+            "{req}"
+        );
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("host: local-tailscaled.sock\r\n"),
+            "{req}"
+        );
     }
 
     #[tokio::test]

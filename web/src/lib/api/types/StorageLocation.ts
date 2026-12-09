@@ -42,7 +42,8 @@ mount_point: string | null,
  */
 device: string | null, 
 /**
- * A spinning disk (from /sys/block/<dev>/queue/rotational), when known.
+ * Whether the backing disk is rotational (from `/sys/block/<dev>/queue/rotational`),
+ * when known.
  */
 rotational: boolean | null, 
 /**

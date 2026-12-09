@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::Request;
-use http_body_util::BodyExt;
 use lab_core::{Image, ImageKind, ImageState, Provider, ProviderKind};
 use labd::auth::DevIdentity;
 use labd::capacity::SystemProbe;
@@ -146,7 +145,9 @@ async fn call(router: &axum::Router, method: &str, uri: &str, body: Option<Value
         .unwrap();
     let resp = router.clone().oneshot(req).await.unwrap();
     let status = resp.status().as_u16();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     (
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),

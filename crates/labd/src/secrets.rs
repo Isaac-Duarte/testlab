@@ -18,9 +18,10 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
+use chacha20poly1305::aead::{Aead, Generate, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use lab_core::{LabError, LabResult};
+use zeroize::Zeroizing;
 
 use crate::db::Db;
 use crate::error::internal;
@@ -55,16 +56,15 @@ pub enum KeyOrigin {
 impl SecretBox {
     /// A box with a random key that lives only in memory (tests).
     pub fn ephemeral() -> Self {
-        Self {
-            cipher: ChaCha20Poly1305::new(&ChaCha20Poly1305::generate_key(&mut OsRng)),
-            path: PathBuf::from("(in memory)"),
-        }
+        let key = Zeroizing::new(<[u8; 32]>::from(Key::generate()));
+        Self::from_key(key, Path::new("(in memory)"))
     }
 
     /// Read the key file, or create it (32 random bytes, hex, mode 0600) if it's missing.
     pub fn load_or_create(path: &Path) -> anyhow::Result<(Self, KeyOrigin)> {
         match std::fs::read_to_string(path) {
             Ok(text) => {
+                let text = Zeroizing::new(text);
                 warn_if_readable_by_others(path);
                 let key = parse_key(&text).map_err(|e| {
                     anyhow::anyhow!(
@@ -75,9 +75,9 @@ impl SecretBox {
                 Ok((Self::from_key(key, path), KeyOrigin::Loaded))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let key = ChaCha20Poly1305::generate_key(&mut OsRng);
-                write_new_key(path, &key)?;
-                Ok((Self::from_key(key.into(), path), KeyOrigin::Created))
+                let key = Zeroizing::new(<[u8; 32]>::from(Key::generate()));
+                write_new_key(path, &key[..])?;
+                Ok((Self::from_key(key, path), KeyOrigin::Created))
             }
             Err(e) => Err(anyhow::anyhow!(
                 "can't read the key file {}: {e}. labd needs it to read registration codes and guest passwords; check it's readable by the labd user.",
@@ -86,9 +86,9 @@ impl SecretBox {
         }
     }
 
-    fn from_key(key: [u8; 32], path: &Path) -> Self {
+    fn from_key(key: Zeroizing<[u8; 32]>, path: &Path) -> Self {
         Self {
-            cipher: ChaCha20Poly1305::new(&Key::from(key)),
+            cipher: ChaCha20Poly1305::new((&*key).into()),
             path: path.to_owned(),
         }
     }
@@ -99,7 +99,7 @@ impl SecretBox {
 
     /// Seal `plaintext` for `purpose` (e.g. `agent_code:<profile id>`).
     pub fn seal(&self, purpose: &str, plaintext: &str) -> LabResult<String> {
-        let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let nonce = Nonce::generate();
         let ct = self
             .cipher
             .encrypt(
@@ -148,11 +148,11 @@ pub fn is_sealed(v: &str) -> bool {
     v.starts_with(PREFIX)
 }
 
-fn parse_key(text: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(text.trim()).map_err(|_| "it isn't hex".to_owned())?;
-    bytes
-        .try_into()
-        .map_err(|b: Vec<u8>| format!("it holds {} bytes instead of 32", b.len()))
+fn parse_key(text: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+    let bytes = Zeroizing::new(hex::decode(text.trim()).map_err(|_| "it isn't hex".to_owned())?);
+    <[u8; 32]>::try_from(bytes.as_slice())
+        .map(Zeroizing::new)
+        .map_err(|_| format!("it holds {} bytes instead of 32", bytes.len()))
 }
 
 fn write_new_key(path: &Path, key: &[u8]) -> anyhow::Result<()> {
@@ -179,7 +179,8 @@ fn write_new_key(path: &Path, key: &[u8]) -> anyhow::Result<()> {
             path.display()
         )
     })?;
-    writeln!(f, "{}", hex::encode(key))?;
+    let encoded = Zeroizing::new(hex::encode(key));
+    writeln!(f, "{}", *encoded)?;
     f.sync_all()?;
     Ok(())
 }

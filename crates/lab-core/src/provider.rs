@@ -1,3 +1,11 @@
+//! Backend [`Provider`] abstraction and transfer records for machine lifecycle operations.
+//!
+//! Each virtualization backend (libvirt, containers, Tart) implements [`Provider`].
+//! Implementations must be safe to share behind `Arc<dyn Provider>` and handle concurrent
+//! calls. Optional capabilities (archiving, disk flattening, network conditions, and instance
+//! ownership claiming) provide sensible defaults that return [`crate::LabError::Unsupported`]
+//! or no-op where a backend does not implement them.
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -101,7 +109,7 @@ pub trait Provider: Send + Sync {
         local: &std::path::Path,
     ) -> LabResult<u64>;
 
-    // ---- archiving (WP-18). Defaults: not supported by this backend. ----
+    // ---- archiving. Defaults: not supported by this backend. ----
 
     /// Bytes a flattened copy of this (stopped) machine's disks needs at most, before
     /// compression: what [`export`](Self::export) may write.
@@ -150,7 +158,7 @@ pub trait Provider: Send + Sync {
         Ok(())
     }
 
-    // ---- base images from machines (WP-21, ADR-0004). Default: not supported. ----
+    // ---- base images from machines. Default: not supported by this backend. ----
 
     /// Write a **stopped** machine's system disk to `dest` (which must not exist) as one
     /// self-contained qcow2: the backing chain flattened, uncompressed, no snapshots.
@@ -167,7 +175,7 @@ pub trait Provider: Send + Sync {
         ))
     }
 
-    // ---- network conditions (WP-15, ADR-0005). Default: not supported. ----
+    // ---- network conditions. Default: not supported by this backend. ----
 
     /// The machine's network card: MAC address and, while it runs, the host-side device.
     async fn nic(&self, backend_ref: &str) -> LabResult<NicInfo> {
@@ -240,7 +248,8 @@ pub struct DiscoveredMachine {
     /// Created by Testlab (has the provider's name prefix / Testlab metadata), as opposed
     /// to a pre-existing machine labd merely adopts.
     pub managed: bool,
-    /// Whose machine this is (WP-17). `managed` = `Ours` or `Legacy`.
+    /// Multi-instance ownership classification. `managed` is true for [`Ownership::Ours`] and
+    /// [`Ownership::Legacy`].
     #[serde(default)]
     pub ownership: Ownership,
     /// Bytes of host storage the machine's own disks take (a linked clone's overlay, not

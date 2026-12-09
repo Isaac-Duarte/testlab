@@ -26,22 +26,22 @@ resources?: Resources, gpu: boolean, agent_profile_id?: string,
  */
 take_clean_snapshot?: boolean, 
 /**
- * Network to attach it to. Only `"lab"` (the private lab network) for now;
- * omit for the default.
+ * Network to attach it to (e.g. `"lab"` for the private lab network); omit for
+ * the default network.
  */
 network?: string, 
 /**
  * Delete automatically after this many days (1-365). Stored as the machine's
- * `expires_at`; labd deletes it then (WP-22), after a warning a day before.
+ * `expires_at`; labd deletes it after a warning a day ahead.
  */
 expires_in_days?: number, 
 /**
- * A base image made from a machine (WP-21, `Image::custom` set) to clone instead
- * of the catalog image; it must be based on `os_variant`.
+ * A custom base image ([`crate::Image::custom`] set) to clone instead of the
+ * catalog image; it must be based on `os_variant`.
  */
 base_image_id?: string, 
 /**
- * Network condition (WP-15); omit for normal. It takes effect once the machine is
- * set up (after the clean snapshot and an automatic agent install).
+ * Network condition; omit for normal. Applied once initial machine setup
+ * (clean snapshot and automatic agent install) completes.
  */
 network_condition?: NetworkCondition, };

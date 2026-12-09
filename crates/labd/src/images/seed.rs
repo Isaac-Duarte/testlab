@@ -188,8 +188,8 @@ pub fn desktop_build_user_data(hostname: &str, user: &str) -> String {
         ],
         "final_message": "Testlab: desktop build cloud-init finished after $UPTIME seconds",
     });
-    let yaml = serde_yaml_ng::to_string(&doc).expect("plain JSON values serialize");
-    format!("#cloud-config\n{yaml}")
+    let json = serde_json::to_string_pretty(&doc).expect("plain JSON values serialize");
+    format!("#cloud-config\n{json}\n")
 }
 
 pub fn cloud_init_meta_data(instance_id: Uuid, hostname: &str) -> String {
@@ -269,8 +269,7 @@ fn io_err(e: std::io::Error) -> LabError {
 
 /// Is `xorriso` on PATH?
 pub fn xorriso_available() -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join("xorriso").is_file()))
+    which::which("xorriso").is_ok()
 }
 
 /// A password for a guest's local account: 16 characters from upper, lower and digits
@@ -480,31 +479,32 @@ mod tests {
             &["ssh-ed25519 AAA a@b".into()],
         );
         assert!(u.starts_with("#cloud-config\n"));
-        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&u).unwrap();
-        assert_eq!(v["hostname"].as_str(), Some("box-1a2b"));
-        assert_eq!(
-            v["users"][0]["plain_text_passwd"].as_str(),
-            Some("pw: \"x\"")
+        assert!(u.contains("hostname: \"box-1a2b\"\n"), "{u}");
+        assert!(u.contains("plain_text_passwd: \"pw: \\\"x\\\"\"\n"), "{u}");
+        assert!(
+            u.contains("ssh_authorized_keys: [\"ssh-ed25519 AAA a@b\"]\n"),
+            "{u}"
         );
-        assert_eq!(
-            v["users"][0]["ssh_authorized_keys"][0].as_str(),
-            Some("ssh-ed25519 AAA a@b")
-        );
-        assert_eq!(v["packages"][0].as_str(), Some("qemu-guest-agent"));
+        assert!(u.contains("packages: [qemu-guest-agent]\n"), "{u}");
         let none = cloud_init_user_data("h", "u", "p", &[]);
         assert!(!none.contains("ssh_authorized_keys"));
-        let m: serde_yaml_ng::Value =
-            serde_yaml_ng::from_str(&cloud_init_meta_data(Uuid::nil(), "h")).unwrap();
-        assert_eq!(m["local-hostname"].as_str(), Some("h"));
+        let m = cloud_init_meta_data(Uuid::nil(), "h");
+        assert!(
+            m.contains("instance-id: \"00000000-0000-0000-0000-000000000000\"\n"),
+            "{m}"
+        );
+        assert!(m.contains("local-hostname: \"h\"\n"), "{m}");
     }
 
     #[test]
     fn desktop_build_seed() {
         let u = desktop_build_user_data("tl-golden", "labadmin");
-        assert!(u.starts_with("#cloud-config\n"));
-        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&u).unwrap();
+        let body = u
+            .strip_prefix("#cloud-config\n")
+            .expect("#cloud-config header");
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(v["hostname"].as_str(), Some("tl-golden"));
-        assert_eq!(v["users"].as_sequence().map(|s| s.len()), Some(0));
+        assert_eq!(v["users"].as_array().map(Vec::len), Some(0));
         assert_eq!(v["packages"][0].as_str(), Some("qemu-guest-agent"));
         let script = v["write_files"][0]["content"].as_str().unwrap();
         assert!(script.starts_with("#!/bin/bash\n"));

@@ -58,29 +58,29 @@ source_page: string | null,
  */
 build_minutes: number | null, 
 /**
- * The smallest machine labd accepts for it (WP-23; `min` in catalog.yaml).
+ * Minimum machine resources labd accepts for this OS (`min` in `catalog.toml`).
  */
 min?: Resources, 
 /**
- * `build` only: the catalog id of the (downloaded) cloud image the base image is
- * built on, instead of an installer ISO (WP-12: Ubuntu Desktop on Ubuntu Server).
+ * `build` only: catalog id of the downloaded cloud image the base image is built on
+ * instead of an installer ISO (e.g. Ubuntu Desktop built on Ubuntu Server).
  */
 build_from?: string, 
 /**
- * WP-26: from "Create" to a usable machine on this host (`minutes` until it has
- * history).
+ * Estimated time from "Create" to a usable machine on this host (`minutes` until it
+ * has run history).
  */
 ready: Estimate, 
 /**
- * WP-26: building or downloading its base image (`build_minutes` until it has
- * history; None when nobody can make it here).
+ * Estimated time to build or download this entry's base image (`build_minutes` until
+ * it has run history; `None` when it cannot be built or downloaded here).
  */
 build: Estimate | null, 
 /**
- * WP-26: taking a snapshot of one of its machines.
+ * Estimated time to take a snapshot of one of its machines.
  */
 snapshot: Estimate, 
 /**
- * WP-26: making a base image from one of its machines (Windows only).
+ * Estimated time to make a custom base image from one of its machines (Windows only).
  */
 make_image: Estimate | null, };

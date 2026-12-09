@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
 use lab_core::{Job, JobState, MachineState, Resources};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -58,7 +57,9 @@ async fn call(
     .unwrap();
     let resp = app.router.clone().oneshot(req).await.unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let v = if bytes.is_empty() {
         Value::Null
     } else {
@@ -207,7 +208,8 @@ async fn create_job_and_sse_flow() {
     let resp = app.router.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()["content-type"], "text/event-stream");
-    let mut body = resp.into_body();
+    use futures_util::StreamExt as _;
+    let mut body = resp.into_body().into_data_stream();
 
     let (s, created) = post(&app, "/api/machines", ALICE, linux("web-1")).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{created}");
@@ -222,14 +224,11 @@ async fn create_job_and_sse_flow() {
     let (mut job_done, mut machine_running) = (false, false);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !(job_done && machine_running) {
-        let frame = tokio::time::timeout_at(deadline, body.frame())
+        let data = tokio::time::timeout_at(deadline, body.next())
             .await
             .expect("timed out waiting for SSE events")
             .unwrap()
             .unwrap();
-        let Ok(data) = frame.into_data() else {
-            continue;
-        };
         buf.push_str(std::str::from_utf8(&data).unwrap());
         while let Some(end) = buf.find("\n\n") {
             let msg: String = buf.drain(..end + 2).collect();
@@ -810,7 +809,9 @@ async fn spa_fallback_and_placeholder() {
             .oneshot(Request::get("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert!(String::from_utf8_lossy(&body).contains("UI not built yet"));
     }
 }
@@ -954,17 +955,14 @@ async fn docs_are_served_under_docs() {
         let resp = req("/docs/quick-start/").await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers()["cache-control"], "no-cache");
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert!(String::from_utf8_lossy(&body).contains("/docs/_astro/"));
     } else {
-        let body = req("/docs/")
+        let body = axum::body::to_bytes(req("/docs/").await.unwrap().into_body(), usize::MAX)
             .await
-            .unwrap()
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes();
+            .unwrap();
         assert!(String::from_utf8_lossy(&body).contains("docs weren't built"));
     }
 }
@@ -1246,7 +1244,9 @@ async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
     let resp = router.clone().oneshot(req("/api/me")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let resp = router.clone().oneshot(req("/api/machines")).await.unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let list: Vec<lab_core::Machine> = serde_json::from_slice(&body).unwrap();
     for name in ["win11-controlup", "chromeos-flex"] {
         let Some(m) = list.iter().find(|m| m.backend_ref == name) else {

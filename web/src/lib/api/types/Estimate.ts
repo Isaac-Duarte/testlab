@@ -2,7 +2,7 @@
 import type { EstimateSource } from "./EstimateSource.js";
 
 /**
- * How long something usually takes on this host (WP-26).
+ * How long an operation usually takes on this host.
  */
 export type Estimate = { seconds: number, source: EstimateSource, 
 /**

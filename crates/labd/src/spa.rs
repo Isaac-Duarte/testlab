@@ -63,13 +63,11 @@ pub(crate) fn respond(path: &str, f: rust_embed::EmbeddedFile, immutable: bool) 
         f.data.into_owned(),
     )
         .into_response();
-    if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", hex(&f.metadata.sha256_hash()[..8])))
-    {
+    if let Ok(etag) = HeaderValue::from_str(&format!(
+        "\"{}\"",
+        hex::encode(&f.metadata.sha256_hash()[..8])
+    )) {
         r.headers_mut().insert(header::ETAG, etag);
     }
     r
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }

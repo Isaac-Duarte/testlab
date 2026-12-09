@@ -25,7 +25,7 @@ use crate::protocol::{Instruction, LengthUnit, Parser};
 pub struct ProtocolVersion(pub u8, pub u8, pub u8);
 
 impl ProtocolVersion {
-    /// guacd from before version negotiation existed.
+    /// Baseline protocol version without version negotiation.
     pub const V1_0_0: Self = Self(1, 0, 0);
     /// Adds `timezone` to the handshake.
     pub const V1_1_0: Self = Self(1, 1, 0);

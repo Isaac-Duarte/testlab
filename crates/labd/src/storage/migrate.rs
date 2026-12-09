@@ -611,49 +611,54 @@ pub fn rewrite_manifests(root: &Path, map: &[(PathBuf, PathBuf)]) -> anyhow::Res
     Ok(n)
 }
 
-/// Set (or with `None` remove) top-level keys of a TOML file, line by line, keeping every
-/// other line and comment as it is.
+/// Set (or with `None` remove) top-level keys of a TOML file, keeping comments, formatting
+/// and every other table/key intact.
 pub fn edit_toml(text: &str, changes: &[(String, Option<String>)]) -> String {
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let first_table = lines
-        .iter()
-        .position(|l| l.trim_start().starts_with('['))
-        .unwrap_or(lines.len());
-    let is_key = |l: &str, k: &str| {
-        let t = l.trim_start();
-        t.strip_prefix(k)
-            .is_some_and(|r| r.trim_start().starts_with('='))
+    let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return text.to_owned();
     };
-    let quote = |v: &str| format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""));
-    let mut insert_at = first_table;
-    let mut added = Vec::new();
+    let table = doc.as_table_mut();
+    let mut added: Vec<(&str, &str)> = Vec::new();
     for (k, v) in changes {
-        let found = lines[..insert_at.min(lines.len())]
-            .iter()
-            .position(|l| is_key(l, k));
-        match (found, v) {
-            (Some(i), Some(v)) => lines[i] = format!("{k} = {}", quote(v)),
-            (Some(i), None) => {
-                lines.remove(i);
-                insert_at -= 1;
+        if let Some(existing) = table.get_mut(k.as_str()) {
+            match v {
+                Some(val) => {
+                    let decor = existing
+                        .as_value()
+                        .map(|v| v.decor().clone())
+                        .unwrap_or_default();
+                    let mut new_val = toml_edit::Value::from(val.as_str());
+                    *new_val.decor_mut() = decor;
+                    *existing = toml_edit::Item::Value(new_val);
+                }
+                None => {
+                    table.remove(k.as_str());
+                }
             }
-            (None, Some(v)) => added.push(format!("{k} = {}", quote(v))),
-            (None, None) => {}
+        } else if let Some(val) = v {
+            added.push((k.as_str(), val.as_str()));
         }
     }
     if !added.is_empty() {
-        let mut block = vec!["# Set by `labd migrate-storage`.".to_owned()];
-        block.extend(added);
-        // Keep a blank line between the block and a following table.
-        if insert_at < lines.len() {
-            block.push(String::new());
-        }
-        for (j, l) in block.into_iter().enumerate() {
-            lines.insert(insert_at + j, l);
+        let has_top_level_values = table.iter().any(|(_, item)| !item.is_table_like());
+        let prefix = if has_top_level_values {
+            "\n# Set by `labd migrate-storage`.\n"
+        } else {
+            "# Set by `labd migrate-storage`.\n"
+        };
+        for (idx, (k, val)) in added.into_iter().enumerate() {
+            table.insert(k, toml_edit::value(val));
+            if idx == 0
+                && let Some(mut key) = table.key_mut(k)
+            {
+                key.leaf_decor_mut().set_prefix(prefix);
+            }
         }
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
+    let mut out = doc.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
     out
 }
 
@@ -902,7 +907,7 @@ mod tests {
         );
         assert_eq!(
             out,
-            "# my config\nlisten = \"127.0.0.1:7610\"\ndata_dir = \"/new\"\n\n# Set by `labd migrate-storage`.\narchive_dir = \"/x/archive\"\n\n[auth]\ndata_dir = \"not me\"\n"
+            "# my config\nlisten = \"127.0.0.1:7610\"\ndata_dir = \"/new\" # here\n\n# Set by `labd migrate-storage`.\narchive_dir = \"/x/archive\"\n\n[auth]\ndata_dir = \"not me\"\n"
         );
         let out = edit_toml(
             &out,
@@ -916,6 +921,31 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("[auth]\ndata_dir = \"not me\""));
+    }
+
+    #[test]
+    fn toml_edits_handle_multiline_strings_and_escaping() {
+        let text = "note = \"\"\"\n[not_a_table]\n\"\"\"\ndata_dir = \"/old\"\n\n[auth]\ndata_dir = \"keep\"\n";
+        let out = edit_toml(
+            text,
+            &[
+                ("data_dir".into(), Some("/new/with \"quotes\"\\dir".into())),
+                ("library_dir".into(), Some("/lib".into())),
+            ],
+        );
+        let parsed: toml::Value = toml::from_str(&out).expect("valid TOML");
+        assert_eq!(parsed["note"].as_str(), Some("[not_a_table]\n"));
+        assert_eq!(
+            parsed["data_dir"].as_str(),
+            Some("/new/with \"quotes\"\\dir")
+        );
+        assert_eq!(parsed["library_dir"].as_str(), Some("/lib"));
+        assert_eq!(parsed["auth"]["data_dir"].as_str(), Some("keep"));
+
+        // Empty config file gets the new key cleanly.
+        let empty = edit_toml("", &[("data_dir".into(), Some("/data".into()))]);
+        let parsed_empty: toml::Value = toml::from_str(&empty).expect("valid TOML");
+        assert_eq!(parsed_empty["data_dir"].as_str(), Some("/data"));
     }
 
     #[test]

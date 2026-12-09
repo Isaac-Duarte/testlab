@@ -5,6 +5,6 @@
  */
 export type ListMachinesQuery = { 
 /**
- * Ignored: everyone sees every machine (ADR-0002 #2). Kept so older clients work.
+ * Ignored: every member sees every machine. Accepted for backwards compatibility.
  */
 all: boolean, };

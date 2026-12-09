@@ -140,10 +140,7 @@ fn testlab_keys(fw: &Firmware, dir: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("can't read {}: {e}", fw.vars_template.display()))?;
     let enrolled = crate::secureboot::enroll_microsoft_keys(&template)
         .map_err(|e| format!("{}: {e}", fw.vars_template.display()))?;
-    let hash: String = sha2::Sha256::digest(&template)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hash = hex::encode(sha2::Sha256::digest(&template));
     let path = dir.join(crate::secureboot::generated_name(&hash));
     if std::fs::read(&path).is_ok_and(|b| b == enrolled) {
         return Ok(path);

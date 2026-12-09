@@ -27,7 +27,6 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use http_body_util::BodyExt;
 use lab_core::{
     CatalogResponse, CustomImageInfo, Image, ImageKind, ImageState, JobState, LabResult, OsFamily,
     Quota, Role, SizePreset,
@@ -773,11 +772,8 @@ async fn call(
     .expect("request");
     let resp = router.clone().oneshot(req).await.expect("infallible");
     let status = resp.status();
-    let bytes = resp
-        .into_body()
-        .collect()
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
-        .map(|b| b.to_bytes())
         .unwrap_or_default();
     (
         status,

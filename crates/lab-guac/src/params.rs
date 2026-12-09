@@ -1,4 +1,8 @@
-//! lab-core [`ConsoleEndpoint`] → guacd protocol + parameters.
+//! Translation from a `lab-core` [`ConsoleEndpoint`] into a `guacd` [`ConnectionConfig`].
+//!
+//! VNC, RDP, and SSH are mapped to their `guacd` protocol plugin parameters. Protocols that
+//! do not flow through `guacd` (SPICE and WebRTC) are rejected upfront with
+//! [`GuacError::Unsupported`] and an actionable hint.
 
 use lab_core::{ConsoleEndpoint, ConsoleProtocol};
 

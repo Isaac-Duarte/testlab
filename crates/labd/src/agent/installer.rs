@@ -78,24 +78,8 @@ pub fn file_name_from_url(url: &str, os: &OsFamily) -> String {
         .ok()
         .and_then(|u| u.path_segments()?.next_back().map(str::to_owned))
         .unwrap_or_default();
-    let mut bytes = Vec::new();
-    let raw = last.as_bytes();
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == b'%'
-            && i + 2 < raw.len()
-            && let Some(b) = std::str::from_utf8(&raw[i + 1..i + 3])
-                .ok()
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            bytes.push(b);
-            i += 3;
-            continue;
-        }
-        bytes.push(raw[i]);
-        i += 1;
-    }
-    let name: String = String::from_utf8_lossy(&bytes)
+    let name: String = percent_encoding::percent_decode_str(&last)
+        .decode_utf8_lossy()
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || "._-".contains(c) {

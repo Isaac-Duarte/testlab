@@ -1,12 +1,16 @@
-//! Network conditions (WP-15, ADR-0005): how a machine's network behaves, so people can see
-//! what the ControlUp agent does on a bad or missing network.
+//! Machine network conditions: normal NAT, link-down offline, peer-group isolation, and
+//! host-side traffic shaping.
 //!
-//! * `normal`: NAT, as every machine had before.
+//! * `normal`: standard NAT networking.
 //! * `offline`: the virtual cable is unplugged (link down). Console and guest agent still
-//!   work: they don't use the network.
+//!   work because they do not use the guest network.
 //! * `isolated`: reaches the other isolated machines of its group (DHCP still works), but
-//!   not the internet, the LAN or the host.
-//! * `slow`: added latency, jitter, packet loss and a bandwidth cap (host-side `tc`).
+//!   not the internet, the LAN, or the host.
+//! * `slow`: added latency, jitter, packet loss, and an optional bandwidth cap via host `tc`.
+//!
+//! [`normalize`] is the canonical validator: it resolves presets, strips fields that do not
+//! apply to the chosen [`NetworkMode`], trims group names, and returns field-tagged
+//! [`LabError::Invalid`] errors on out-of-range inputs.
 
 use crate::{LabError, LabResult};
 

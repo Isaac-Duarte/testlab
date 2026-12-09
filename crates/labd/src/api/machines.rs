@@ -309,7 +309,7 @@ fn resolve_resources(req: &CreateMachineRequest) -> LabResult<Resources> {
     Ok(r)
 }
 
-/// The catalog's minimum size for the OS (`min` in catalog.yaml), presets included.
+/// The catalog's minimum size for the OS (`min` in catalog.toml), presets included.
 pub fn check_minimum(os_variant: &str, r: &Resources) -> LabResult<()> {
     let Some(entry) = crate::catalog::Catalog::embedded().os_entry(os_variant) else {
         return Ok(());

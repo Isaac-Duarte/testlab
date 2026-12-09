@@ -583,18 +583,19 @@ async fn serve(dir: &Path) -> String {
 
 fn download_catalog(base: &str) -> Catalog {
     Catalog::parse(&format!(
-        "os:
-  - id: tiny-linux
-    os: linux
-    name: Tiny Linux
-    install: cloud_init
-    source: {{ url: '{base}/tiny.img', file: tiny.img, sha256_url: '{base}/SUMS' }}
-    min: {{ vcpus: 1, memory_mib: 512, disk_gib: 8 }}
-    minutes: 1
-media:
-  - id: drivers
-    name: Driver disc
-    source: {{ url: '{base}/drivers.iso', file: drivers.iso, sha256: '{bad}' }}
+        "[[os]]
+id = \"tiny-linux\"
+os = \"linux\"
+name = \"Tiny Linux\"
+install = \"cloud_init\"
+source = {{ url = \"{base}/tiny.img\", file = \"tiny.img\", sha256_url = \"{base}/SUMS\" }}
+min = {{ vcpus = 1, memory_mib = 512, disk_gib = 8 }}
+minutes = 1
+
+[[media]]
+id = \"drivers\"
+name = \"Driver disc\"
+source = {{ url = \"{base}/drivers.iso\", file = \"drivers.iso\", sha256 = \"{bad}\" }}
 ",
         bad = "0".repeat(64)
     ))

@@ -1,10 +1,19 @@
-//! Testlab core: the domain model shared by every crate, and the [`Provider`] trait
-//! that each machine backend (libvirt, containers, Tart/macOS) implements.
+//! Core Testlab domain contracts shared across every workspace crate.
 //!
-//! Types deriving `TS` are exported to `web/src/lib/api/types/` by `cargo test -p lab-core`
-//! (ts-rs writes bindings during tests), so the SvelteKit UI shares these exact shapes.
+//! This crate is a leaf dependency with no HTTP, database, or hypervisor runtime crates. It
+//! defines:
+//! - Domain models ([`model`]), HTTP API payloads ([`api`]), image catalog schemas ([`images`]),
+//!   agent profile schemas ([`agent`]), network condition validation ([`network`]), and storage
+//!   records ([`storage`]).
+//! - The [`Provider`] trait implemented by machine backends (libvirt, containers, Tart).
+//! - Actionable typed errors ([`LabError`], [`LabResult`]).
+//! - Pure `&str` Linux `/proc` parsers ([`procfs`]) shared by `labd` and `labctl`.
+//!
+//! Every API type derives `ts_rs::TS` and `utoipa::ToSchema` via the crate-internal `api_type!`
+//! macro. Running `cargo test -p lab-core` exports TypeScript bindings into
+//! `web/src/lib/api/types/` so the SvelteKit UI stays in lockstep with the Rust API contract.
 
-/// Derives for every type the API exposes, and ts-rs export to the web UI.
+/// Derives serialization, OpenAPI schema, and `ts-rs` TypeScript export for public API types.
 macro_rules! api_type {
     ($($item:item)*) => {$(
         #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ts_rs::TS, utoipa::ToSchema, PartialEq)]
@@ -19,6 +28,7 @@ pub mod error;
 pub mod images;
 pub mod model;
 pub mod network;
+pub mod procfs;
 pub mod provider;
 pub mod storage;
 

@@ -16,7 +16,7 @@ lab-guac = { path = "crates/lab-guac" }
 anyhow = "1"
 thiserror = "2"
 async-trait = "0.1"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -24,28 +24,34 @@ time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 axum = { version = "0.8", features = ["macros", "ws"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "uuid", "time", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
 utoipa = { version = "6", features = ["axum_extras", "uuid", "time"] }
 ts-rs = { version = "12", features = ["uuid-impl", "serde-json-impl"] }
 clap = { version = "4", features = ["derive"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rust-embed = "8"
 mime_guess = "2"
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
+futures-channel = { version = "0.3", features = ["sink"] }
 futures-util = "0.3"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["trace"] }
 toml = "1"
+toml_edit = "0.25"
 rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
 tokio-tungstenite = "0.29"
-serde_yaml_ng = "0.10"
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
+base64 = "0.23"
+roxmltree = "0.21"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+zeroize = "1"
+percent-encoding = "2"
+which = "8"
+virt = { version = "0.5", features = ["qemu"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [profile.release]
 lto = "thin"

@@ -20,7 +20,6 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::Request;
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::BodyExt;
 use lab_core::{CreateSpec, OsFamily, Provider, Resources};
 use lab_guac::{Instruction, LengthUnit};
 use lab_libvirt::{LibvirtConfig, LibvirtProvider};
@@ -77,7 +76,9 @@ async fn api(router: &axum::Router, method: &str, uri: &str, body: Option<Value>
         .unwrap();
     let resp = router.clone().oneshot(req).await.unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     assert!(status.is_success(), "{method} {uri}: {status} {v}");
     v

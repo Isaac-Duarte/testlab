@@ -2,7 +2,7 @@
 import type { OsFamily } from "./OsFamily.js";
 
 /**
- * What a base image made from a machine adds to [`Image`] (WP-21).
+ * Extra metadata carried by a custom base [`Image`] made from a machine.
  */
 export type CustomImageInfo = { description: string, os: OsFamily, created_by: string, created_by_login: string, 
 /**
@@ -18,9 +18,9 @@ disk_gib: number,
  */
 agent_profile_id: string | null, agent_version: string | null, 
 /**
- * The agent was installed with Start on first boot and the source machine wasn't
- * restarted before the image was made: each machine made from it registers as its
- * own device on its first boot. `false`: the agent had already started (and
- * registered) on the source machine. None: not known (images made before WP-27).
+ * Whether the agent was installed with "Start on first boot" and the source machine
+ * remained unbooted before capture so each clone registers as its own device.
+ * `false` means the agent already registered on the source machine; `None` means
+ * unknown.
  */
 agent_first_boot: boolean | null, };

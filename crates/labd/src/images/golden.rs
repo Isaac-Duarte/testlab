@@ -539,7 +539,7 @@ async fn build_steps(
                     mins(b.timeouts.install)
                 ),
                 Some(
-                    "Open the build VM's console (keep it with keep_vm_on_failure) to see where it stopped; check that the ISO is the x64 ISO this catalog entry expects (an evaluation ISO for Windows Server), with the edition named in catalog.yaml.",
+                    "Open the build VM's console (keep it with keep_vm_on_failure) to see where it stopped; check that the ISO is the x64 ISO this catalog entry expects (an evaluation ISO for Windows Server), with the edition named in catalog.toml.",
                 ),
             ));
         }

@@ -168,7 +168,7 @@ pub async fn expected_sha256(
     find_checksum(&list, file).map(Some).ok_or_else(|| {
         LabError::backend(
             format!("the checksum list at {url} has no entry for {file}"),
-            Some("The publisher may have renamed the file. Ask an admin to update catalog.yaml."),
+            Some("The publisher may have renamed the file. Ask an admin to update catalog.toml."),
         )
     })
 }
@@ -181,7 +181,7 @@ pub fn mismatch(what: &str, expected: &str, got: &str) -> LabError {
         ),
         Some(
             "Start the download again (the damaged file was removed). If it fails the same way, \
-             the publisher has probably released a new version: ask an admin to update catalog.yaml.",
+             the publisher has probably released a new version: ask an admin to update catalog.toml.",
         ),
     )
 }

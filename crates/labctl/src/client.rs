@@ -423,16 +423,16 @@ pub fn is_finished(job: &Job) -> bool {
     matches!(job.state, Succeeded | Failed | Cancelled)
 }
 
+/// RFC 3986 unreserved characters left unencoded in a path segment.
+const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
 /// Percent-encode a path segment (snapshot names are restricted, but be safe).
 fn encode_segment(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
+    percent_encoding::utf8_percent_encode(s, SEGMENT).to_string()
 }
 
 /// Pick the machine `query` names: exact name, else a unique id prefix (4+ chars).

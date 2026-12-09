@@ -37,7 +37,7 @@ used_by_names: Array<string>,
  */
 job_id: string | null, error: string | null, created_at: string, 
 /**
- * Set for a base image made from a machine (WP-21); absent for catalog images.
- * Its `catalog_id` is the catalog OS it is based on, `kind` is `golden`.
+ * Present for a custom base image made from a machine; absent for catalog images.
+ * Its `catalog_id` is the catalog OS it is based on, and `kind` is `golden`.
  */
 custom?: CustomImageInfo, };

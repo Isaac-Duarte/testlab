@@ -1,9 +1,10 @@
-//! ControlUp agent profiles and per-machine agent state (WP-11, ADR-0002 #5, #6, #12, #13).
+//! ControlUp agent profiles and per-machine agent state.
 //!
-//! A profile holds the tenant, the registration code (stored encrypted, never returned
-//! except by the admin-only, audited `POST /api/agent-profiles/{id}/reveal-code`) and, per
-//! OS, how the agent goes on: `automatic` (an uploaded installer + a silent-install
-//! command), `guided` (admin-written Markdown steps the user ticks off) or `off`.
+//! An [`AgentProfile`] holds the tenant, an encrypted registration code (never returned in
+//! profile reads; only admins can fetch it via the audited
+//! `POST /api/agent-profiles/{id}/reveal-code` endpoint), and per-OS [`AgentMethod`] settings:
+//! `automatic` (an installer file plus a silent-install command), `guided` (admin-written
+//! Markdown checklist), or `off`.
 
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -11,7 +12,7 @@ use uuid::Uuid;
 use crate::OsFamily;
 
 api_type! {
-    /// How a profile puts the agent on one OS (ADR-0002 #13).
+    /// How a profile installs the agent on a given [`OsFamily`].
     #[derive(Copy, Eq, Hash, Default)]
     #[serde(rename_all = "snake_case")]
     pub enum AgentMethod {

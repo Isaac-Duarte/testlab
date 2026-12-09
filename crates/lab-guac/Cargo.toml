@@ -10,9 +10,9 @@ publish.workspace = true
 lab-core.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "macros"] }
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-futures-channel = { version = "0.3", features = ["sink"] }
+futures-channel.workspace = true

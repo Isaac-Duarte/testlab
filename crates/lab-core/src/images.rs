@@ -1,4 +1,7 @@
-//! Catalog, image library and guest logins (WP-08/WP-09). Additive to the v1 contract.
+//! OS catalog definitions, image library records, duration [`Estimate`]s, and guest logins.
+//!
+//! Catalog entries describe which operating systems can be provisioned on this host, how their
+//! base disks are prepared ([`ImageSetup`]), and observed vs. default operation durations.
 
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -29,7 +32,7 @@ api_type! {
         Manual,
     }
 
-    /// Where an [`Estimate`] comes from (WP-26).
+    /// Where an [`Estimate`] comes from.
     #[derive(Copy, Eq, Hash, Default)]
     #[serde(rename_all = "snake_case")]
     pub enum EstimateSource {
@@ -40,7 +43,7 @@ api_type! {
         Catalog,
     }
 
-    /// How long something usually takes on this host (WP-26).
+    /// How long an operation usually takes on this host.
     #[derive(Default)]
     pub struct Estimate {
         pub seconds: u64,
@@ -94,27 +97,27 @@ api_type! {
         /// Rough minutes to build its base image (`build` entries).
         #[serde(default)]
         pub build_minutes: Option<u32>,
-        /// The smallest machine labd accepts for it (WP-23; `min` in catalog.yaml).
+        /// Minimum machine resources labd accepts for this OS (`min` in `catalog.toml`).
         #[serde(default)]
         #[ts(optional)]
         pub min: Option<Resources>,
-        /// `build` only: the catalog id of the (downloaded) cloud image the base image is
-        /// built on, instead of an installer ISO (WP-12: Ubuntu Desktop on Ubuntu Server).
+        /// `build` only: catalog id of the downloaded cloud image the base image is built on
+        /// instead of an installer ISO (e.g. Ubuntu Desktop built on Ubuntu Server).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub build_from: Option<String>,
-        /// WP-26: from "Create" to a usable machine on this host (`minutes` until it has
-        /// history).
+        /// Estimated time from "Create" to a usable machine on this host (`minutes` until it
+        /// has run history).
         #[serde(default)]
         pub ready: Estimate,
-        /// WP-26: building or downloading its base image (`build_minutes` until it has
-        /// history; None when nobody can make it here).
+        /// Estimated time to build or download this entry's base image (`build_minutes` until
+        /// it has run history; `None` when it cannot be built or downloaded here).
         #[serde(default)]
         pub build: Option<Estimate>,
-        /// WP-26: taking a snapshot of one of its machines.
+        /// Estimated time to take a snapshot of one of its machines.
         #[serde(default)]
         pub snapshot: Estimate,
-        /// WP-26: making a base image from one of its machines (Windows only).
+        /// Estimated time to make a custom base image from one of its machines (Windows only).
         #[serde(default)]
         pub make_image: Option<Estimate>,
     }
@@ -174,14 +177,14 @@ api_type! {
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
-        /// Set for a base image made from a machine (WP-21); absent for catalog images.
-        /// Its `catalog_id` is the catalog OS it is based on, `kind` is `golden`.
+        /// Present for a custom base image made from a machine; absent for catalog images.
+        /// Its `catalog_id` is the catalog OS it is based on, and `kind` is `golden`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub custom: Option<CustomImageInfo>,
     }
 
-    /// What a base image made from a machine adds to [`Image`] (WP-21).
+    /// Extra metadata carried by a custom base [`Image`] made from a machine.
     pub struct CustomImageInfo {
         pub description: String,
         pub os: OsFamily,
@@ -197,10 +200,10 @@ api_type! {
         pub agent_profile_id: Option<Uuid>,
         #[serde(default)]
         pub agent_version: Option<String>,
-        /// The agent was installed with Start on first boot and the source machine wasn't
-        /// restarted before the image was made: each machine made from it registers as its
-        /// own device on its first boot. `false`: the agent had already started (and
-        /// registered) on the source machine. None: not known (images made before WP-27).
+        /// Whether the agent was installed with "Start on first boot" and the source machine
+        /// remained unbooted before capture so each clone registers as its own device.
+        /// `false` means the agent already registered on the source machine; `None` means
+        /// unknown.
         #[serde(default)]
         pub agent_first_boot: Option<bool>,
     }

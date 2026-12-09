@@ -5,7 +5,7 @@
  */
 export type Health = { status: string, version: string, 
 /**
- * This labd's instance id (stamped into every VM it defines). Absent from labds
- * older than WP-17.
+ * This labd's instance id (stamped into every VM it defines), or `None` when
+ * unavailable.
  */
 instance_id: string | null, };

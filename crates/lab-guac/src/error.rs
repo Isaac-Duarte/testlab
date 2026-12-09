@@ -1,5 +1,12 @@
+//! Typed errors returned during `guacd` connection, handshake, and instruction parsing.
+//!
+//! Every [`GuacError`] exposes an actionable UI recovery line through [`GuacError::hint`] so
+//! `labd` can surface clear next steps when a browser console fails to open.
+
 use crate::protocol::ParseError;
 
+/// Error returned while mapping console endpoints, connecting to `guacd`, or running its
+/// handshake.
 #[derive(Debug, thiserror::Error)]
 pub enum GuacError {
     /// guacd isn't listening (not started, wrong `guacd_addr`).

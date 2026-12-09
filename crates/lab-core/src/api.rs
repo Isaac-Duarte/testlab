@@ -1,5 +1,8 @@
-//! HTTP API request/response bodies, query strings, the SSE event and the audit entry.
-//! labd serves these; the web UI gets them as TypeScript via ts-rs.
+//! HTTP API request and response payloads, query parameters, SSE [`Event`] frames, and
+//! [`AuditEntry`] records.
+//!
+//! `labd` serves these shapes over JSON and OpenAPI; `ts-rs` exports the matching TypeScript
+//! types to `web/src/lib/api/types/`.
 
 use time::OffsetDateTime;
 use utoipa::IntoParams;
@@ -30,23 +33,23 @@ api_type! {
         #[serde(default = "default_true")]
         #[ts(as = "Option<bool>", optional)]
         pub take_clean_snapshot: bool,
-        /// Network to attach it to. Only `"lab"` (the private lab network) for now;
-        /// omit for the default.
+        /// Network to attach it to (e.g. `"lab"` for the private lab network); omit for
+        /// the default network.
         #[serde(default)]
         #[ts(optional)]
         pub network: Option<String>,
         /// Delete automatically after this many days (1-365). Stored as the machine's
-        /// `expires_at`; labd deletes it then (WP-22), after a warning a day before.
+        /// `expires_at`; labd deletes it after a warning a day ahead.
         #[serde(default)]
         #[ts(optional)]
         pub expires_in_days: Option<u32>,
-        /// A base image made from a machine (WP-21, `Image::custom` set) to clone instead
-        /// of the catalog image; it must be based on `os_variant`.
+        /// A custom base image ([`crate::Image::custom`] set) to clone instead of the
+        /// catalog image; it must be based on `os_variant`.
         #[serde(default)]
         #[ts(optional)]
         pub base_image_id: Option<Uuid>,
-        /// Network condition (WP-15); omit for normal. It takes effect once the machine is
-        /// set up (after the clean snapshot and an automatic agent install).
+        /// Network condition; omit for normal. Applied once initial machine setup
+        /// (clean snapshot and automatic agent install) completes.
         #[serde(default)]
         #[ts(optional)]
         pub network_condition: Option<crate::NetworkCondition>,
@@ -156,11 +159,49 @@ api_type! {
         pub quota: Option<Quota>,
     }
 
+    /// `GET /api/team/settings` (everyone) and the response of `PATCH` (admins).
+    pub struct TeamSettings {
+        /// The quota a person gets on their first visit. Changing it doesn't change anyone
+        /// who already has one (edit them on the Team page).
+        pub default_quota: Quota,
+        /// Audit entries older than this many days are deleted (30 to 3650; default 365).
+        pub audit_retention_days: u32,
+    }
+
+    /// `PATCH /api/team/settings` (admins); omitted fields are unchanged.
+    #[derive(Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct UpdateTeamSettingsRequest {
+        #[serde(default)]
+        #[ts(optional)]
+        pub default_quota: Option<Quota>,
+        #[serde(default)]
+        #[ts(optional)]
+        pub audit_retention_days: Option<u32>,
+    }
+
+    /// The signed-in person's tour state.
+    #[derive(Eq)]
+    pub struct TourState {
+        /// Finished or skipped it: don't show it on its own again.
+        pub seen: bool,
+        /// When (RFC 3339), if seen.
+        pub seen_at: Option<String>,
+    }
+
+    /// Body of `PUT /api/me/tour`.
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct SetTourRequest {
+        /// `true` after finishing or skipping it; `false` to see it again on the next page load.
+        pub seen: bool,
+    }
+
     /// Query of `GET /api/machines`.
     #[derive(Default, IntoParams)]
     #[into_params(parameter_in = Query)]
     pub struct ListMachinesQuery {
-        /// Ignored: everyone sees every machine (ADR-0002 #2). Kept so older clients work.
+        /// Ignored: every member sees every machine. Accepted for backwards compatibility.
         #[serde(default)]
         pub all: bool,
     }
@@ -174,9 +215,8 @@ api_type! {
         pub memory_reserve_mib: Option<u64>,
     }
 
-    /// `GET /api/host/lifecycle` (everyone) and the response of `PATCH` (admins): what
-    /// labd does on its own with expired and idle machines (WP-22). Only machines labd
-    /// created are ever touched.
+    /// `GET /api/host/lifecycle` (everyone) and the response of `PATCH` (admins): automatic
+    /// handling of expired and idle machines. Only machines labd created are ever touched.
     pub struct LifecycleSettings {
         /// Delete machines whose `expires_at` has passed (default on). Off: nothing is
         /// deleted, labd only logs what it would delete.
@@ -290,8 +330,10 @@ api_type! {
     }
 
     /// One Server-Sent Event on `GET /api/events`: `{"type": "job", "data": {...}}`.
-    // A machine is the biggest event, and the most common one: boxing it buys nothing.
-    #[allow(clippy::large_enum_variant)]
+    #[expect(
+        clippy::large_enum_variant,
+        reason = "Machine is the most frequent event variant; boxing adds heap allocation on the hot path"
+    )]
     #[serde(tag = "type", content = "data", rename_all = "snake_case")]
     pub enum Event {
         /// A job was created or changed (state, message, progress).
@@ -308,8 +350,8 @@ api_type! {
     pub struct Health {
         pub status: String,
         pub version: String,
-        /// This labd's instance id (stamped into every VM it defines). Absent from labds
-        /// older than WP-17.
+        /// This labd's instance id (stamped into every VM it defines), or `None` when
+        /// unavailable.
         #[serde(default)]
         pub instance_id: Option<String>,
     }

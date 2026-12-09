@@ -26,7 +26,6 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::Request;
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::BodyExt;
 use lab_core::{Provider, ProviderKind};
 use lab_guac::{Instruction, LengthUnit};
 use labd::auth::DevIdentity;
@@ -230,7 +229,9 @@ async fn raw(
         .unwrap();
     let resp = router.clone().oneshot(req).await.unwrap();
     let status = resp.status().as_u16();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     (status, bytes.to_vec())
 }
 

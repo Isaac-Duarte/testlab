@@ -1,7 +1,6 @@
 //! The IO half of doctor: read files, run commands (each with a timeout), probe labd.
 //! Everything runs concurrently, so a full run takes about as long as the slowest probe.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -103,28 +102,20 @@ fn read(path: impl AsRef<Path>) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-fn is_executable(p: &Path) -> bool {
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
 /// Find `name` on `$PATH`, plus the sbin dirs (non-root PATHs often lack them).
 pub fn which(name: &str) -> Option<PathBuf> {
+    const EXTRA: &[&str] = &[
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ];
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .chain(
-            [
-                "/usr/local/sbin",
-                "/usr/local/bin",
-                "/usr/sbin",
-                "/usr/bin",
-                "/sbin",
-                "/bin",
-            ]
-            .into_iter()
-            .map(PathBuf::from),
-        )
-        .map(|d| d.join(name))
-        .find(|p| is_executable(p))
+    let dirs = std::env::split_paths(&path).chain(EXTRA.iter().map(PathBuf::from));
+    let search = std::env::join_paths(dirs).ok()?;
+    which::which_in(name, Some(search), ".").ok()
 }
 
 /// Run a program with no stdin, English output and a hard [`CMD_TIMEOUT`].

@@ -1,3 +1,8 @@
+//! Core Testlab domain entities shared across `labd`, `labctl`, providers, and the web UI.
+//!
+//! Every struct and enum exported here derives `serde`, `utoipa::ToSchema`, and `ts_rs::TS`
+//! via `api_type!`, keeping OpenAPI and generated TypeScript contracts aligned with Rust.
+
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -72,9 +77,9 @@ api_type! {
         pub state: MachineState,
         pub resources: Resources,
         pub agent_profile_id: Option<Uuid>,
-        /// Same as `agent_state == installed` (kept for older clients).
+        /// Same as `agent_state == installed` (retained for client compatibility).
         pub agent_installed: bool,
-        /// Where the agent stands on it (WP-11).
+        /// Current ControlUp agent state on this machine.
         #[serde(default)]
         pub agent_state: crate::AgentState,
         /// The installed agent's version, when known.
@@ -83,8 +88,8 @@ api_type! {
         pub ip_address: Option<String>,
         pub notes: String,
         /// Shared with the whole team: every member can open and use it (start, stop,
-        /// restart, console, take snapshots). Deleting it, going back to a snapshot and
-        /// changing sharing stay with the owner and admins (ADR-0002 #2). Every member can
+        /// restart, console, take snapshots). Deleting it, reverting to a snapshot, and
+        /// changing sharing stay restricted to the owner and admins. Every member can
         /// *see* every machine either way.
         pub shared: bool,
         /// Asked for GPU acceleration.
@@ -95,14 +100,14 @@ api_type! {
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
-        /// When labd deletes it automatically (WP-22), unless the owner or an admin extends
-        /// or clears the date (`PUT /api/machines/{id}/expiry`). Only machines labd created
-        /// ever delete themselves, and only while automatic deletion is on
+        /// When labd deletes it automatically, unless the owner or an admin extends or
+        /// clears the date (`PUT /api/machines/{id}/expiry`). Only machines labd created
+        /// ever delete themselves, and only while automatic deletion is enabled
         /// (`GET /api/host/lifecycle`).
         #[ts(type = "string | null")]
         #[serde(with = "time::serde::rfc3339::option")]
         pub expires_at: Option<OffsetDateTime>,
-        /// Never stopped for being idle (WP-22), e.g. for long-running tests. Owner or admin
+        /// Never stopped for being idle, e.g. for long-running tests. Owner or admin
         /// (`PUT /api/machines/{id}/keep-running`).
         #[serde(default)]
         pub keep_running: bool,
@@ -112,15 +117,15 @@ api_type! {
         #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub last_activity_at: Option<OffsetDateTime>,
-        /// When labd stops it for being idle if nothing happens before then (WP-22). None
-        /// when that can't happen now: idle stop is off, Keep running is on, it isn't
+        /// When labd stops it for being idle if nothing happens before then. None when
+        /// idle stop cannot trigger: idle stop is off, Keep running is on, it isn't
         /// running, labd didn't create it, or a console is open or a job is running on it.
         #[ts(type = "string | null")]
         #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub idle_stop_at: Option<OffsetDateTime>,
-        /// Set while it's stopped because labd stopped it for being idle this many hours
-        /// (WP-22); None otherwise (stopped by someone, never stopped, running again).
+        /// Set while stopped because labd automatically stopped it after this many idle
+        /// hours; `None` otherwise (manually stopped, never stopped, or running again).
         #[serde(default)]
         pub idle_stopped_hours: Option<u32>,
         /// When `state` last changed (e.g. "running since").
@@ -134,8 +139,8 @@ api_type! {
         /// Set while it's archived (`state == archived`): where the copy is and how big.
         #[serde(default)]
         pub archive: Option<crate::MachineArchive>,
-        /// Its network condition (WP-15): normal, offline, isolated or slow. Kept while
-        /// it's stopped and applied again whenever it starts, restarts or goes back to a
+        /// Active network condition: normal, offline, isolated, or slow. Persisted across
+        /// stops and reapplied whenever the machine starts, restarts, or reverts to a
         /// snapshot.
         #[serde(default)]
         pub network_condition: crate::NetworkCondition,
@@ -167,7 +172,7 @@ api_type! {
         DownloadImage, BuildGolden, InstallAgent, UninstallAgent, CollectLogs, CheckAgent,
         Snapshot, Revert, DeleteSnapshot,
         ArchiveMachine, RestoreMachine, BackupImage, RestoreImage,
-        /// WP-21: make a base image from a machine.
+        /// Generalize a machine into a reusable custom base image.
         MakeImage,
     }
 

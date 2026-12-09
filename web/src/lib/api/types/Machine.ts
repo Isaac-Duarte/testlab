@@ -21,11 +21,11 @@ os_variant: string, provider: ProviderKind,
  */
 backend_ref: string, state: MachineState, resources: Resources, agent_profile_id: string | null, 
 /**
- * Same as `agent_state == installed` (kept for older clients).
+ * Same as `agent_state == installed` (retained for client compatibility).
  */
 agent_installed: boolean, 
 /**
- * Where the agent stands on it (WP-11).
+ * Current ControlUp agent state on this machine.
  */
 agent_state: AgentState, 
 /**
@@ -34,8 +34,8 @@ agent_state: AgentState,
 agent_version: string | null, ip_address: string | null, notes: string, 
 /**
  * Shared with the whole team: every member can open and use it (start, stop,
- * restart, console, take snapshots). Deleting it, going back to a snapshot and
- * changing sharing stay with the owner and admins (ADR-0002 #2). Every member can
+ * restart, console, take snapshots). Deleting it, reverting to a snapshot, and
+ * changing sharing stay restricted to the owner and admins. Every member can
  * *see* every machine either way.
  */
 shared: boolean, 
@@ -49,14 +49,14 @@ gpu: boolean,
  */
 imported: boolean, created_at: string, 
 /**
- * When labd deletes it automatically (WP-22), unless the owner or an admin extends
- * or clears the date (`PUT /api/machines/{id}/expiry`). Only machines labd created
- * ever delete themselves, and only while automatic deletion is on
+ * When labd deletes it automatically, unless the owner or an admin extends or
+ * clears the date (`PUT /api/machines/{id}/expiry`). Only machines labd created
+ * ever delete themselves, and only while automatic deletion is enabled
  * (`GET /api/host/lifecycle`).
  */
 expires_at: string | null, 
 /**
- * Never stopped for being idle (WP-22), e.g. for long-running tests. Owner or admin
+ * Never stopped for being idle, e.g. for long-running tests. Owner or admin
  * (`PUT /api/machines/{id}/keep-running`).
  */
 keep_running: boolean, 
@@ -66,14 +66,14 @@ keep_running: boolean,
  */
 last_activity_at: string | null, 
 /**
- * When labd stops it for being idle if nothing happens before then (WP-22). None
- * when that can't happen now: idle stop is off, Keep running is on, it isn't
+ * When labd stops it for being idle if nothing happens before then. None when
+ * idle stop cannot trigger: idle stop is off, Keep running is on, it isn't
  * running, labd didn't create it, or a console is open or a job is running on it.
  */
 idle_stop_at: string | null, 
 /**
- * Set while it's stopped because labd stopped it for being idle this many hours
- * (WP-22); None otherwise (stopped by someone, never stopped, running again).
+ * Set while stopped because labd automatically stopped it after this many idle
+ * hours; `None` otherwise (manually stopped, never stopped, or running again).
  */
 idle_stopped_hours: number | null, 
 /**
@@ -90,8 +90,8 @@ disk_used_gib: number | null,
  */
 archive: MachineArchive | null, 
 /**
- * Its network condition (WP-15): normal, offline, isolated or slow. Kept while
- * it's stopped and applied again whenever it starts, restarts or goes back to a
+ * Active network condition: normal, offline, isolated, or slow. Persisted across
+ * stops and reapplied whenever the machine starts, restarts, or reverts to a
  * snapshot.
  */
 network_condition: NetworkCondition, 

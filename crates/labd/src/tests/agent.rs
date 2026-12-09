@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
 use lab_core::{AgentState, ExecOutput, JobState};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -122,11 +121,9 @@ pub(super) async fn send(
     let s = resp.status();
     (
         s,
-        resp.into_body()
-            .collect()
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap()
-            .to_bytes()
             .to_vec(),
     )
 }

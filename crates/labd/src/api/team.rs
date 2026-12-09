@@ -4,9 +4,7 @@
 //! deletes audit entries older than the retention ([`prune_audit`]).
 
 use axum::extract::State;
-use lab_core::{LabError, LabResult, Quota};
-use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use lab_core::{LabError, LabResult, Quota, TeamSettings, UpdateTeamSettingsRequest};
 
 use crate::auth::CurrentUser;
 use crate::db;
@@ -21,30 +19,6 @@ pub const AUDIT_RETENTION_KEY: &str = "audit_retention_days";
 pub const DEFAULT_AUDIT_RETENTION_DAYS: u32 = 365;
 pub const MIN_AUDIT_RETENTION_DAYS: u32 = 30;
 pub const MAX_AUDIT_RETENTION_DAYS: u32 = 3650;
-
-/// `GET /api/team/settings` (everyone) and the response of `PATCH` (admins).
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, ts_rs::TS, PartialEq)]
-#[ts(export, export_to = "../../../web/src/lib/api/types/")]
-pub struct TeamSettings {
-    /// The quota a person gets on their first visit. Changing it doesn't change anyone
-    /// who already has one (edit them on the Team page).
-    pub default_quota: Quota,
-    /// Audit entries older than this many days are deleted (30 to 3650; default 365).
-    pub audit_retention_days: u32,
-}
-
-/// `PATCH /api/team/settings` (admins); omitted fields are unchanged.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema, ts_rs::TS)]
-#[ts(export, export_to = "../../../web/src/lib/api/types/")]
-#[serde(deny_unknown_fields)]
-pub struct UpdateTeamSettingsRequest {
-    #[serde(default)]
-    #[ts(optional)]
-    pub default_quota: Option<Quota>,
-    #[serde(default)]
-    #[ts(optional)]
-    pub audit_retention_days: Option<u32>,
-}
 
 pub async fn audit_retention_days(db: &db::Db) -> LabResult<u32> {
     Ok(db::get_setting::<u32>(db, AUDIT_RETENTION_KEY)

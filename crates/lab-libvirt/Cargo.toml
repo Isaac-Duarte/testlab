@@ -9,16 +9,14 @@ publish.workspace = true
 [dependencies]
 lab-core.workspace = true
 async-trait.workspace = true
-tokio.workspace = true
+base64.workspace = true
+hex.workspace = true
+roxmltree.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 time.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true
 uuid.workspace = true
 # `qemu` enables virDomainQemuAgentCommand (links libvirt-qemu).
-virt = { version = "0.5", features = ["qemu"] }
-roxmltree = "0.20"
-base64 = "0.22"
-sha2.workspace = true
-
-[dev-dependencies]
-tokio.workspace = true
+virt.workspace = true

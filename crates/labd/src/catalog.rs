@@ -1,4 +1,4 @@
-//! The OS catalog (`catalog.yaml`, embedded at build time): what can be created, where its
+//! The OS catalog (`catalog.toml`, embedded at build time): what can be created, where its
 //! installer or image comes from, and how it is installed.
 
 use std::sync::OnceLock;
@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use lab_core::{LabError, LabResult, OsFamily, Resources};
 use serde::Deserialize;
 
-pub const CATALOG_YAML: &str = include_str!("../catalog.yaml");
+pub const CATALOG_TOML: &str = include_str!("../catalog.toml");
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,11 +168,11 @@ impl<'a> Entry<'a> {
 }
 
 impl Catalog {
-    pub fn parse(yaml: &str) -> LabResult<Catalog> {
-        let c: Catalog = serde_yaml_ng::from_str(yaml).map_err(|e| {
+    pub fn parse(toml_str: &str) -> LabResult<Catalog> {
+        let c: Catalog = toml::from_str(toml_str).map_err(|e| {
             LabError::invalid(
                 format!("the OS catalog is not valid: {e}"),
-                Some("Fix catalog.yaml (see the comments at its top) and rebuild labd."),
+                Some("Fix catalog.toml (see the comments at its top) and rebuild labd."),
             )
         })?;
         c.validate()?;
@@ -182,7 +182,7 @@ impl Catalog {
     /// The catalog built into this labd.
     pub fn embedded() -> &'static Catalog {
         static C: OnceLock<Catalog> = OnceLock::new();
-        C.get_or_init(|| Catalog::parse(CATALOG_YAML).expect("embedded catalog.yaml is valid"))
+        C.get_or_init(|| Catalog::parse(CATALOG_TOML).expect("embedded catalog.toml is valid"))
     }
 
     fn validate(&self) -> LabResult<()> {
@@ -380,27 +380,71 @@ mod tests {
     fn windows_settings_are_checked() {
         let entry = |w: &str| {
             format!(
-                "os:\n  - {{id: w, os: windows, name: W, install: autounattend, windows: {w}, min: {{vcpus: 1, memory_mib: 512, disk_gib: 8}}, minutes: 1}}\n"
+                "[[os]]\nid = \"w\"\nos = \"windows\"\nname = \"W\"\ninstall = \"autounattend\"\nwindows = {w}\nmin = {{ vcpus = 1, memory_mib = 512, disk_gib = 8 }}\nminutes = 1\n"
             )
         };
-        assert!(Catalog::parse(&entry("{image_name: Windows 10 Pro}")).is_ok());
-        let ok = "{image_name: Windows 10 Pro, product_key: VK7JG-NPHTM-C97JM-9MPGT-3V66T, drivers: w10}";
+        assert!(Catalog::parse(&entry("{ image_name = \"Windows 10 Pro\" }")).is_ok());
+        let ok = "{ image_name = \"Windows 10 Pro\", product_key = \"VK7JG-NPHTM-C97JM-9MPGT-3V66T\", drivers = \"w10\" }";
         assert!(Catalog::parse(&entry(ok)).is_ok());
-        assert!(Catalog::parse(&entry("{image_name: X, product_key: ABC}")).is_err());
-        assert!(Catalog::parse(&entry("{image_name: X, drivers: ../w11}")).is_err());
-        assert!(Catalog::parse(&entry("{image_name: ' '}")).is_err());
+        assert!(Catalog::parse(&entry("{ image_name = \"X\", product_key = \"ABC\" }")).is_err());
+        assert!(Catalog::parse(&entry("{ image_name = \"X\", drivers = \"../w11\" }")).is_err());
+        assert!(Catalog::parse(&entry("{ image_name = \" \" }")).is_err());
     }
 
     #[test]
     fn rejects_bad_catalogs() {
-        let dup = "os:\n  - {id: a, os: linux, name: A, install: manual, min: {vcpus: 1, memory_mib: 512, disk_gib: 8}, minutes: 1}\n  - {id: a, os: linux, name: B, install: manual, min: {vcpus: 1, memory_mib: 512, disk_gib: 8}, minutes: 1}\n";
+        let dup = "\
+[[os]]
+id = \"a\"
+os = \"linux\"
+name = \"A\"
+install = \"manual\"
+min = { vcpus = 1, memory_mib = 512, disk_gib = 8 }
+minutes = 1
+
+[[os]]
+id = \"a\"
+os = \"linux\"
+name = \"B\"
+install = \"manual\"
+min = { vcpus = 1, memory_mib = 512, disk_gib = 8 }
+minutes = 1
+";
         assert!(Catalog::parse(dup).is_err());
-        let needs = "os:\n  - {id: a, os: linux, name: A, install: manual, needs: [nope], min: {vcpus: 1, memory_mib: 512, disk_gib: 8}, minutes: 1}\n";
+        let needs = "\
+[[os]]
+id = \"a\"
+os = \"linux\"
+name = \"A\"
+install = \"manual\"
+needs = [\"nope\"]
+min = { vcpus = 1, memory_mib = 512, disk_gib = 8 }
+minutes = 1
+";
         assert!(Catalog::parse(needs).is_err());
         // cloud_build needs exactly one cloud_init entry to build on, and what to build.
-        let srv = "  - {id: s, os: linux, name: S, install: cloud_init, source: {url: 'https://x/s.img', file: s.img}, min: {vcpus: 1, memory_mib: 512, disk_gib: 8}, minutes: 1}\n";
+        let srv = "\
+[[os]]
+id = \"s\"
+os = \"linux\"
+name = \"S\"
+install = \"cloud_init\"
+source = { url = \"https://x/s.img\", file = \"s.img\" }
+min = { vcpus = 1, memory_mib = 512, disk_gib = 8 }
+minutes = 1
+";
         let ok = format!(
-            "os:\n{srv}  - {{id: d, os: linux, name: D, install: cloud_build, build: desktop, needs: [s], min: {{vcpus: 1, memory_mib: 512, disk_gib: 8}}, minutes: 1}}\n"
+            "{srv}
+[[os]]
+id = \"d\"
+os = \"linux\"
+name = \"D\"
+install = \"cloud_build\"
+build = \"desktop\"
+needs = [\"s\"]
+min = {{ vcpus = 1, memory_mib = 512, disk_gib = 8 }}
+minutes = 1
+"
         );
         assert!(
             Catalog::parse(&ok).is_ok(),
@@ -408,15 +452,21 @@ mod tests {
             Catalog::parse(&ok).err()
         );
         for bad in [
-            ok.replace("needs: [s]", "needs: []"),
-            ok.replace(", build: desktop", ""),
-            ok.replace("needs: [s]", "needs: [d]"),
+            ok.replace("needs = [\"s\"]", "needs = []"),
+            ok.replace("build = \"desktop\"\n", ""),
+            ok.replace("needs = [\"s\"]", "needs = [\"d\"]"),
         ] {
             assert!(Catalog::parse(&bad).is_err(), "{bad}");
         }
-        let path = "os: []\nmedia:\n  - {id: m, name: M, source: {url: 'https://x/y', file: '../etc/passwd'}}\n";
+        let path = "\
+os = []
+[[media]]
+id = \"m\"
+name = \"M\"
+source = { url = \"https://x/y\", file = \"../etc/passwd\" }
+";
         assert!(Catalog::parse(path).is_err());
-        assert!(Catalog::parse("os: [").is_err());
+        assert!(Catalog::parse("os = [").is_err());
     }
 
     #[test]

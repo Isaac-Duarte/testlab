@@ -1,0 +1,752 @@
+//! Direct guest-interaction commands (`labctl exec`, `labctl screenshot`, `labctl cp`).
+//!
+//! These wrap `labd`'s `/api/machines/{id}/exec`, `/screenshot`, `/files/push`, and `/files/pull`
+//! endpoints for humans and scripts.
+
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use lab_core::{GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest};
+use serde_json::json;
+
+use super::Context;
+use crate::client::ClientError;
+
+/// Maximum decoded file size accepted by `labd` for guest file push and pull (16 MiB).
+pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum decoded file size as `u32` (for `clap` range validation on `--max-bytes`).
+pub const MAX_FILE_BYTES_U32: u32 = 16 * 1024 * 1024;
+
+/// One side of a `labctl cp` transfer: either a local filesystem path (or `-`) or `<machine>:<path>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CpEndpoint {
+    /// A local path on this machine, or `-` for stdin/stdout.
+    Local(PathBuf),
+    /// A file inside a guest machine.
+    Remote {
+        /// Machine name, UUID, or unique ID prefix.
+        machine: String,
+        /// Absolute path inside the guest (Linux `/...` or Windows `C:\...`).
+        path: String,
+    },
+}
+
+/// Direction and endpoints for a validated `labctl cp` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CpPlan {
+    /// Push a local file (or stdin) into a guest machine.
+    Push {
+        local: PathBuf,
+        machine: String,
+        guest_path: String,
+    },
+    /// Pull a file from a guest machine to a local file (or stdout).
+    Pull {
+        machine: String,
+        guest_path: String,
+        local: PathBuf,
+    },
+}
+
+/// Map a guest process exit code onto a POSIX process exit status (`0..=255`).
+///
+/// Zero stays `0`, `1..=255` passes through unchanged, values above `255` clamp to `255`,
+/// and negative exit codes (such as Windows NTSTATUS codes represented as signed `i32`)
+/// map to `1` so scripts never mistake a failure for success.
+pub fn map_guest_exit_code(code: i32) -> i32 {
+    if code < 0 {
+        1
+    } else if code > 255 {
+        255
+    } else {
+        code
+    }
+}
+
+/// Parse one endpoint of `labctl cp` into either a local path or `<machine>:<guest_path>`.
+///
+/// Rules:
+/// - `-` is always local (stdin/stdout).
+/// - Strings without `:` are local paths.
+/// - Strings whose prefix before the first `:` contains `/` or `\` (for example `./a:b`)
+///   are local paths.
+/// - Strings matching a single ASCII drive letter followed by `:\` or `:/` (for example
+///   `C:\Temp\file.txt`) are local Windows paths.
+/// - Everything else with `:` is parsed as `<machine>:<guest_path>`, preserving any
+///   subsequent colons in `<guest_path>` (so `myvm:C:\Temp\file.ps1` parses cleanly).
+pub fn parse_cp_endpoint(raw: &str) -> Result<CpEndpoint, ClientError> {
+    if raw == "-" {
+        return Ok(CpEndpoint::Local(PathBuf::from("-")));
+    }
+    let Some((head, tail)) = raw.split_once(':') else {
+        return Ok(CpEndpoint::Local(PathBuf::from(raw)));
+    };
+    if head.contains('/') || head.contains('\\') {
+        return Ok(CpEndpoint::Local(PathBuf::from(raw)));
+    }
+    if head.len() == 1
+        && head.as_bytes()[0].is_ascii_alphabetic()
+        && (tail.starts_with('\\') || tail.starts_with('/'))
+    {
+        return Ok(CpEndpoint::Local(PathBuf::from(raw)));
+    }
+    if head.trim().is_empty() {
+        return Err(ClientError::local(
+            format!("missing machine name before ':' in \"{raw}\""),
+            Some("Use <machine>:<path>, or prefix local files containing ':' with './'."),
+        ));
+    }
+    if tail.trim().is_empty() {
+        return Err(ClientError::local(
+            format!("missing guest path after ':' in \"{raw}\""),
+            Some(
+                "Provide a full file path inside the guest, e.g. myvm:/tmp/file.txt or myvm:C:\\Temp\\file.txt.",
+            ),
+        ));
+    }
+    Ok(CpEndpoint::Remote {
+        machine: head.to_owned(),
+        path: tail.to_owned(),
+    })
+}
+
+/// Validate `src` and `dst` for `labctl cp`, allowing only local->guest or guest->local.
+pub fn plan_cp(src: &str, dst: &str) -> Result<CpPlan, ClientError> {
+    match (parse_cp_endpoint(src)?, parse_cp_endpoint(dst)?) {
+        (CpEndpoint::Local(local), CpEndpoint::Remote { machine, path }) => Ok(CpPlan::Push {
+            local,
+            machine,
+            guest_path: path,
+        }),
+        (CpEndpoint::Remote { machine, path }, CpEndpoint::Local(local)) => Ok(CpPlan::Pull {
+            machine,
+            guest_path: path,
+            local,
+        }),
+        (CpEndpoint::Local(_), CpEndpoint::Local(_)) => Err(ClientError::local(
+            "both source and destination are local paths",
+            Some(
+                "Specify one guest side as <machine>:<path>, e.g. `labctl cp ./script.sh myvm:/tmp/script.sh` or `labctl cp myvm:C:\\Temp\\out.txt ./out.txt`.",
+            ),
+        )),
+        (CpEndpoint::Remote { .. }, CpEndpoint::Remote { .. }) => Err(ClientError::local(
+            "copying directly between two machines is not supported",
+            Some(
+                "Pull to a local file first, then push to the second machine (e.g. `labctl cp vm1:/tmp/a ./a && labctl cp ./a vm2:/tmp/b`).",
+            ),
+        )),
+    }
+}
+
+/// Sanitize a machine name into a safe single filename `<machine>-screenshot.png`.
+pub fn default_screenshot_filename(machine_name: &str) -> String {
+    let cleaned: String = machine_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.');
+    let stem = if trimmed.is_empty() {
+        "machine"
+    } else {
+        trimmed
+    };
+    format!("{stem}-screenshot.png")
+}
+
+/// Extract the final path component from a Linux or Windows guest file path.
+fn guest_basename(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let name = trimmed.rsplit(['/', '\\']).next()?;
+    if name.is_empty() || name == "." || name == ".." || name.ends_with(':') {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Write `bytes` to `path` cleanly via a sibling temp file + atomic rename when possible.
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ClientError> {
+    // Non-regular existing targets (like `/dev/null` or a FIFO) cannot be replaced via rename.
+    if let Ok(meta) = std::fs::metadata(path)
+        && !meta.is_file()
+    {
+        return std::fs::write(path, bytes)
+            .map_err(|e| ClientError::local(format!("can't write {}: {e}", path.display()), None));
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let tmp_name = format!(
+        ".{stem}.labctl-{}-{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ClientError::local(
+            format!("can't write {}: {e}", path.display()),
+            None,
+        ));
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ClientError::local(
+            format!("can't write {}: {e}", path.display()),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// Run a command inside a running guest (`labctl exec`).
+pub(crate) async fn exec(
+    ctx: &mut Context<'_>,
+    machine: &str,
+    shell: bool,
+    timeout: Option<u32>,
+    command: Vec<String>,
+) -> Result<i32, ClientError> {
+    let (cmd, args) = if shell {
+        (command.join(" "), Vec::new())
+    } else {
+        let mut iter = command.into_iter();
+        let Some(program) = iter.next() else {
+            return Err(ClientError::local(
+                "command must not be empty",
+                Some("Pass a command after `--`, e.g. `labctl exec myvm -- uname -a`."),
+            ));
+        };
+        (program, iter.collect())
+    };
+    if cmd.trim().is_empty() {
+        return Err(ClientError::local(
+            "command must not be empty",
+            Some("Pass a command after `--`, e.g. `labctl exec myvm -- uname -a`."),
+        ));
+    }
+
+    let m = ctx.client.resolve(machine).await?;
+    let req = GuestExecRequest {
+        command: cmd,
+        args,
+        shell,
+        timeout_secs: timeout,
+    };
+    let resp = ctx.client.guest_exec(m.id, &req).await?;
+    let exit_code = map_guest_exit_code(resp.exit_code);
+
+    if ctx.json {
+        let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+        ctx.emit(&raw, String::new());
+    } else {
+        ctx.out
+            .write_all(resp.stdout.as_bytes())
+            .map_err(|e| ClientError::local(format!("couldn't write stdout: {e}"), None))?;
+        ctx.err
+            .write_all(resp.stderr.as_bytes())
+            .map_err(|e| ClientError::local(format!("couldn't write stderr: {e}"), None))?;
+        if resp.truncated {
+            if !resp.stderr.is_empty() && !resp.stderr.ends_with('\n') {
+                let _ = ctx.err.write_all(b"\n");
+            }
+            let _ = ctx
+                .err
+                .write_all(b"warning: command output was truncated by labd or the guest agent\n");
+        }
+    }
+
+    Ok(exit_code)
+}
+
+/// Capture a PNG screenshot of a running guest (`labctl screenshot`).
+pub(crate) async fn screenshot(
+    ctx: &mut Context<'_>,
+    machine: &str,
+    output: Option<PathBuf>,
+) -> Result<(), ClientError> {
+    let m = ctx.client.resolve(machine).await?;
+    let png = ctx.client.guest_screenshot(m.id).await?;
+
+    if output.as_deref() == Some(Path::new("-")) {
+        ctx.out
+            .write_all(&png)
+            .map_err(|e| ClientError::local(format!("couldn't write PNG to stdout: {e}"), None))?;
+        return Ok(());
+    }
+
+    let default_name = default_screenshot_filename(&m.name);
+    let path = match output {
+        Some(dir) if dir.is_dir() => dir.join(default_name),
+        Some(file) => file,
+        None => PathBuf::from(default_name),
+    };
+    write_file_atomic(&path, &png)?;
+    ctx.emit(
+        &json!({ "path": path.to_string_lossy(), "bytes": png.len() }),
+        format!("Saved {} ({} bytes)\n", path.display(), png.len()),
+    );
+    Ok(())
+}
+
+/// Copy a file to or from a running guest (`labctl cp`).
+pub(crate) async fn cp(
+    ctx: &mut Context<'_>,
+    src: &str,
+    dst: &str,
+    max_bytes: Option<u32>,
+) -> Result<(), ClientError> {
+    match plan_cp(src, dst)? {
+        CpPlan::Push {
+            local,
+            machine,
+            guest_path,
+        } => {
+            if max_bytes.is_some() {
+                return Err(ClientError::local(
+                    "--max-bytes only applies when pulling a file from a machine",
+                    Some("Remove --max-bytes when pushing a local file into a guest."),
+                ));
+            }
+            let (bytes, src_label) = read_local_for_push(&local)?;
+            let m = ctx.client.resolve(&machine).await?;
+            let content_base64 = B64.encode(&bytes);
+            ctx.client
+                .guest_push_file(
+                    m.id,
+                    &GuestPushFileRequest {
+                        path: guest_path.clone(),
+                        content_base64,
+                    },
+                )
+                .await?;
+            ctx.emit(
+                &json!({
+                    "direction": "push",
+                    "machine": m.name,
+                    "machine_id": m.id,
+                    "src": src_label,
+                    "dst": guest_path,
+                    "bytes": bytes.len(),
+                }),
+                format!(
+                    "Copied {src_label} -> {}:{guest_path} ({} bytes)\n",
+                    m.name,
+                    bytes.len()
+                ),
+            );
+            Ok(())
+        }
+        CpPlan::Pull {
+            machine,
+            guest_path,
+            local,
+        } => {
+            let m = ctx.client.resolve(&machine).await?;
+            let resp = ctx
+                .client
+                .guest_pull_file(
+                    m.id,
+                    &GuestPullFileRequest {
+                        path: guest_path.clone(),
+                        max_bytes,
+                    },
+                )
+                .await?;
+            let bytes = B64.decode(&resp.content_base64).map_err(|e| {
+                ClientError::local(
+                    format!("labd returned invalid base64 for {guest_path}: {e}"),
+                    Some("labctl and labd may be different versions."),
+                )
+            })?;
+
+            if local == Path::new("-") {
+                ctx.out.write_all(&bytes).map_err(|e| {
+                    ClientError::local(format!("couldn't write file to stdout: {e}"), None)
+                })?;
+                if resp.truncated {
+                    let _ = writeln!(
+                        ctx.err,
+                        "warning: {}:{guest_path} was truncated ({} of {} bytes transferred; pass --max-bytes up to {MAX_FILE_BYTES} to pull more)",
+                        m.name,
+                        bytes.len(),
+                        resp.size_bytes
+                    );
+                }
+                return Ok(());
+            }
+
+            let dest = if local.is_dir() {
+                let Some(name) = guest_basename(&guest_path) else {
+                    return Err(ClientError::local(
+                        format!(
+                            "can't infer a filename from guest path \"{guest_path}\" for directory {}",
+                            local.display()
+                        ),
+                        Some("Provide an explicit destination file path."),
+                    ));
+                };
+                local.join(name)
+            } else {
+                local
+            };
+            write_file_atomic(&dest, &bytes)?;
+            if resp.truncated && !ctx.json {
+                let _ = writeln!(
+                    ctx.err,
+                    "warning: {}:{guest_path} was truncated ({} of {} bytes transferred; pass --max-bytes up to {MAX_FILE_BYTES} to pull more)",
+                    m.name,
+                    bytes.len(),
+                    resp.size_bytes
+                );
+            }
+            ctx.emit(
+                &json!({
+                    "direction": "pull",
+                    "machine": m.name,
+                    "machine_id": m.id,
+                    "src": guest_path,
+                    "dst": dest.to_string_lossy(),
+                    "bytes": bytes.len(),
+                    "size_bytes": resp.size_bytes,
+                    "truncated": resp.truncated,
+                }),
+                format!(
+                    "Copied {}:{guest_path} -> {} ({} bytes)\n",
+                    m.name,
+                    dest.display(),
+                    bytes.len()
+                ),
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Read a local file (or stdin when `local == "-"`) while enforcing [`MAX_FILE_BYTES`].
+fn read_local_for_push(local: &Path) -> Result<(Vec<u8>, String), ClientError> {
+    if local == Path::new("-") {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .take(MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| ClientError::local(format!("can't read stdin: {e}"), None))?;
+        if buf.len() > MAX_FILE_BYTES {
+            return Err(ClientError::local(
+                format!(
+                    "stdin exceeds the {} MiB guest file transfer limit",
+                    MAX_FILE_BYTES >> 20
+                ),
+                Some("Guest file transfers are capped at 16 MiB."),
+            ));
+        }
+        return Ok((buf, "-".to_owned()));
+    }
+
+    let meta = std::fs::metadata(local)
+        .map_err(|e| ClientError::local(format!("can't read {}: {e}", local.display()), None))?;
+    if meta.is_dir() {
+        return Err(ClientError::local(
+            format!("{} is a directory, not a file", local.display()),
+            Some(
+                "`labctl cp` transfers single files; archive a directory first (e.g. tar or zip).",
+            ),
+        ));
+    }
+    if meta.len() > MAX_FILE_BYTES as u64 {
+        return Err(ClientError::local(
+            format!(
+                "{} is {} bytes, which exceeds the {} MiB limit",
+                local.display(),
+                meta.len(),
+                MAX_FILE_BYTES >> 20
+            ),
+            Some("Guest file transfers are capped at 16 MiB."),
+        ));
+    }
+    let bytes = std::fs::read(local)
+        .map_err(|e| ClientError::local(format!("can't read {}: {e}", local.display()), None))?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(ClientError::local(
+            format!(
+                "{} is {} bytes, which exceeds the {} MiB limit",
+                local.display(),
+                bytes.len(),
+                MAX_FILE_BYTES >> 20
+            ),
+            Some("Guest file transfers are capped at 16 MiB."),
+        ));
+    }
+    Ok((bytes, local.display().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Cli, Command};
+    use clap::Parser;
+
+    #[test]
+    fn cp_endpoint_parsing_linux_windows_and_edge_cases() {
+        assert_eq!(
+            parse_cp_endpoint("myvm:/tmp/script.sh").unwrap(),
+            CpEndpoint::Remote {
+                machine: "myvm".into(),
+                path: "/tmp/script.sh".into(),
+            }
+        );
+        assert_eq!(
+            parse_cp_endpoint(r"myvm:C:\Temp\file.ps1").unwrap(),
+            CpEndpoint::Remote {
+                machine: "myvm".into(),
+                path: r"C:\Temp\file.ps1".into(),
+            }
+        );
+        assert_eq!(
+            parse_cp_endpoint("myvm:C:/Temp/file.ps1").unwrap(),
+            CpEndpoint::Remote {
+                machine: "myvm".into(),
+                path: "C:/Temp/file.ps1".into(),
+            }
+        );
+        assert_eq!(
+            parse_cp_endpoint("3f2a0000-0000-4000-8000-000000000001:/etc/hosts").unwrap(),
+            CpEndpoint::Remote {
+                machine: "3f2a0000-0000-4000-8000-000000000001".into(),
+                path: "/etc/hosts".into(),
+            }
+        );
+        assert_eq!(
+            parse_cp_endpoint("./file.ps1").unwrap(),
+            CpEndpoint::Local(PathBuf::from("./file.ps1"))
+        );
+        assert_eq!(
+            parse_cp_endpoint("-").unwrap(),
+            CpEndpoint::Local(PathBuf::from("-"))
+        );
+        // Local paths containing a colon after a path separator or Windows drive letter stay local.
+        assert_eq!(
+            parse_cp_endpoint("./dir:1/file.txt").unwrap(),
+            CpEndpoint::Local(PathBuf::from("./dir:1/file.txt"))
+        );
+        assert_eq!(
+            parse_cp_endpoint("/tmp/foo:bar").unwrap(),
+            CpEndpoint::Local(PathBuf::from("/tmp/foo:bar"))
+        );
+        assert_eq!(
+            parse_cp_endpoint(r"C:\Temp\local.txt").unwrap(),
+            CpEndpoint::Local(PathBuf::from(r"C:\Temp\local.txt"))
+        );
+        assert_eq!(
+            parse_cp_endpoint("D:/local/file.txt").unwrap(),
+            CpEndpoint::Local(PathBuf::from("D:/local/file.txt"))
+        );
+
+        // Empty guest path or empty machine name is rejected with a hint.
+        let err = parse_cp_endpoint("myvm:").unwrap_err();
+        assert!(err.message().contains("missing guest path"), "{err}");
+        assert!(err.hint().is_some());
+
+        let err = parse_cp_endpoint("myvm:   ").unwrap_err();
+        assert!(err.message().contains("missing guest path"), "{err}");
+
+        let err = parse_cp_endpoint(":/tmp/foo").unwrap_err();
+        assert!(err.message().contains("missing machine name"), "{err}");
+        assert!(err.hint().is_some());
+    }
+
+    #[test]
+    fn cp_plan_directions_and_invalid_combinations() {
+        assert_eq!(
+            plan_cp("./script.sh", "myvm:/tmp/script.sh").unwrap(),
+            CpPlan::Push {
+                local: PathBuf::from("./script.sh"),
+                machine: "myvm".into(),
+                guest_path: "/tmp/script.sh".into(),
+            }
+        );
+        assert_eq!(
+            plan_cp("./file.ps1", r"myvm:C:\Temp\file.ps1").unwrap(),
+            CpPlan::Push {
+                local: PathBuf::from("./file.ps1"),
+                machine: "myvm".into(),
+                guest_path: r"C:\Temp\file.ps1".into(),
+            }
+        );
+        assert_eq!(
+            plan_cp(r"myvm:C:\Temp\out.txt", "./out.txt").unwrap(),
+            CpPlan::Pull {
+                machine: "myvm".into(),
+                guest_path: r"C:\Temp\out.txt".into(),
+                local: PathBuf::from("./out.txt"),
+            }
+        );
+        assert_eq!(
+            plan_cp("-", "myvm:/tmp/in.txt").unwrap(),
+            CpPlan::Push {
+                local: PathBuf::from("-"),
+                machine: "myvm".into(),
+                guest_path: "/tmp/in.txt".into(),
+            }
+        );
+        assert_eq!(
+            plan_cp("myvm:/var/log/syslog", "-").unwrap(),
+            CpPlan::Pull {
+                machine: "myvm".into(),
+                guest_path: "/var/log/syslog".into(),
+                local: PathBuf::from("-"),
+            }
+        );
+
+        let err = plan_cp("./a.txt", "./b.txt").unwrap_err();
+        assert!(
+            err.message()
+                .contains("both source and destination are local")
+        );
+        assert!(err.hint().unwrap().contains("labctl cp"));
+
+        let err = plan_cp("vm1:/tmp/a", "vm2:/tmp/b").unwrap_err();
+        assert!(err.message().contains("between two machines"));
+        assert!(err.hint().unwrap().contains("labctl cp"));
+    }
+
+    #[test]
+    fn exit_code_mapping_clamps_and_keeps_errors_nonzero() {
+        assert_eq!(map_guest_exit_code(0), 0);
+        assert_eq!(map_guest_exit_code(1), 1);
+        assert_eq!(map_guest_exit_code(42), 42);
+        assert_eq!(map_guest_exit_code(137), 137);
+        assert_eq!(map_guest_exit_code(255), 255);
+        assert_eq!(map_guest_exit_code(256), 255);
+        assert_eq!(map_guest_exit_code(1000), 255);
+        assert_eq!(map_guest_exit_code(i32::MAX), 255);
+        assert_eq!(map_guest_exit_code(-1), 1);
+        assert_eq!(map_guest_exit_code(-1_073_741_510), 1);
+        assert_eq!(map_guest_exit_code(i32::MIN), 1);
+    }
+
+    #[test]
+    fn screenshot_filename_sanitization_and_guest_basename() {
+        assert_eq!(default_screenshot_filename("web-1"), "web-1-screenshot.png");
+        assert_eq!(
+            default_screenshot_filename("win11_test.01"),
+            "win11_test.01-screenshot.png"
+        );
+        assert_eq!(
+            default_screenshot_filename("../weird/name:1"),
+            "_weird_name_1-screenshot.png"
+        );
+        assert_eq!(default_screenshot_filename("..."), "machine-screenshot.png");
+
+        assert_eq!(guest_basename("/var/log/syslog"), Some("syslog"));
+        assert_eq!(guest_basename(r"C:\Temp\out.txt"), Some("out.txt"));
+        assert_eq!(guest_basename("C:/Temp/out.txt"), Some("out.txt"));
+        assert_eq!(guest_basename("C:\\"), None);
+    }
+
+    #[test]
+    fn clap_parses_guest_commands_and_rejects_invalid_ranges() {
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "exec",
+            "web-1",
+            "-s",
+            "--timeout",
+            "120",
+            "--",
+            "ls",
+            "-la",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Exec {
+                machine,
+                shell,
+                timeout,
+                command,
+            } => {
+                assert_eq!(machine, "web-1");
+                assert!(shell);
+                assert_eq!(timeout, Some(120));
+                assert_eq!(command, vec!["ls", "-la"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Trailing command flags (even `--json` or `-s`) belong to the guest command.
+        let cli =
+            Cli::try_parse_from(["labctl", "exec", "web-1", "ip", "--json", "-s", "addr"]).unwrap();
+        assert!(!cli.json);
+        match cli.command {
+            Command::Exec { shell, command, .. } => {
+                assert!(!shell);
+                assert_eq!(command, vec!["ip", "--json", "-s", "addr"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Timeout bounds 1..=600 enforced by clap.
+        assert!(
+            Cli::try_parse_from(["labctl", "exec", "web-1", "--timeout", "0", "--", "id"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["labctl", "exec", "web-1", "--timeout", "601", "--", "id"])
+                .is_err()
+        );
+
+        // Screenshot `-o -` parses cleanly.
+        let cli = Cli::try_parse_from(["labctl", "screenshot", "web-1", "-o", "-"]).unwrap();
+        match cli.command {
+            Command::Screenshot { machine, output } => {
+                assert_eq!(machine, "web-1");
+                assert_eq!(output, Some(PathBuf::from("-")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // `cp --max-bytes` bounds 1..=16 MiB enforced by clap.
+        assert!(Cli::try_parse_from(["labctl", "cp", "vm:/a", "./a", "--max-bytes", "0"]).is_err());
+        assert!(
+            Cli::try_parse_from(["labctl", "cp", "vm:/a", "./a", "--max-bytes", "16777217"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn push_rejects_files_larger_than_16_mib_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("too-big.bin");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_FILE_BYTES as u64 + 1).unwrap();
+        drop(f);
+
+        let err = read_local_for_push(&big).unwrap_err();
+        assert!(err.message().contains("exceeds the 16 MiB limit"), "{err}");
+    }
+}

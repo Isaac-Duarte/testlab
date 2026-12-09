@@ -14,6 +14,10 @@ use std::path::PathBuf;
 
 pub use args::{AgentCommand, Cli, Command, ImageCommand};
 pub use commands::agent::resolve_profile;
+pub use commands::guest::{
+    CpEndpoint, CpPlan, default_screenshot_filename, map_guest_exit_code, parse_cp_endpoint,
+    plan_cp,
+};
 pub use commands::host::migrate_root_problem;
 pub use commands::machines::{check_confirmation, parse_days};
 pub use commands::network::parse_condition;
@@ -84,11 +88,12 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         client: &client,
         json: cli.json,
         out,
+        err,
     };
     match commands::dispatch_api(&mut ctx, cli.command).await {
-        Ok(()) => 0,
+        Ok(code) => code,
         Err(e) => {
-            let _ = err.write_all(e.render().as_bytes());
+            let _ = ctx.err.write_all(e.render().as_bytes());
             1
         }
     }

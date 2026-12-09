@@ -39,6 +39,54 @@ Machines are named by name, id or id prefix. `--json` prints raw JSON. Commands 
 
 Admin-only commands (images, backups) need an admin's identity, like the web UI.
 
+## Guest commands (`exec`, `screenshot`, `cp`)
+
+On any running Testlab-created machine with the guest agent ready, you can run commands, capture the screen, and copy files directly from the CLI (all command executions and file transfers are audited).
+
+### Run commands (`labctl exec`)
+
+Without `--shell`, the first token after `--` is the executable and the rest are passed verbatim as arguments. With `-s` / `--shell`, the command is run through `/bin/sh -lc` on Linux or `powershell.exe -NoProfile -NonInteractive -Command` on Windows. `labctl exec` writes guest stdout/stderr verbatim and exits with the guest command's exit code, so shell scripts can branch on it directly:
+
+```sh
+# Linux (direct exec and shell pipeline)
+labctl exec ubuntu-1 -- uname -a
+labctl exec ubuntu-1 -s -- "systemctl is-active ssh && uptime"
+
+# Windows (PowerShell via --shell)
+labctl exec win11-1 -s -- "Get-Service cuAgentManager | Select-Object Status"
+
+# Custom timeout (1..=600 seconds) and JSON output
+labctl exec ubuntu-1 --timeout 120 -s -- "apt-get update"
+labctl --json exec ubuntu-1 -- /bin/hostname
+```
+
+### Capture a screenshot (`labctl screenshot`)
+
+Saves a PNG of the guest's display to `<machine>-screenshot.png` in the current directory, to `-o <path>`, or streams raw PNG bytes to stdout with `-o -`:
+
+```sh
+labctl screenshot win11-1                        # saves ./win11-1-screenshot.png
+labctl screenshot win11-1 -o /tmp/desktop.png    # saves to explicit path
+labctl screenshot ubuntu-1 -o - | file -         # raw PNG bytes on stdout
+```
+
+### Copy files (`labctl cp`)
+
+Copies a single file (up to 16 MiB) between your machine and a guest using `scp`-style `<machine>:<path>` syntax. Use `-` as the local path to push from stdin or pull to stdout:
+
+```sh
+# Push local file into Linux or Windows guest
+labctl cp ./setup.sh ubuntu-1:/tmp/setup.sh
+labctl cp ./configure.ps1 'win11-1:C:\Temp\configure.ps1'
+
+# Pull file from Linux or Windows guest
+labctl cp ubuntu-1:/var/log/syslog ./syslog
+labctl cp 'win11-1:C:\Temp\out.txt' ./out.txt
+
+# Cap bytes pulled (default 4 MiB, max 16 MiB) or stream to stdout
+labctl cp ubuntu-1:/var/log/syslog - --max-bytes 65536
+```
+
 ## MCP server (`labctl mcp`)
 
 `labctl mcp` runs a stdio Model Context Protocol (MCP) server so AI coding agents can drive Testlab end to end: inspect capacity and catalog entries, create and manage VMs, take and revert snapshots, make base images, shape network conditions, install/check/collect logs/uninstall the ControlUp agent, run commands inside guests, transfer files, and capture PNG screenshots.

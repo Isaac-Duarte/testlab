@@ -41,17 +41,32 @@ struct Out {
     stderr: String,
 }
 
-async fn labctl(url: &str, args: &[&str]) -> Out {
+struct RawOut {
+    code: i32,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+async fn labctl_raw(url: &str, args: &[&str]) -> RawOut {
     let argv = ["labctl", "--url", url]
         .into_iter()
         .chain(args.iter().copied());
     let cli = Cli::try_parse_from(argv).expect("args parse");
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(cli, &mut out, &mut err).await;
-    Out {
+    RawOut {
         code,
-        stdout: String::from_utf8(out).unwrap(),
+        stdout: out,
         stderr: String::from_utf8(err).unwrap(),
+    }
+}
+
+async fn labctl(url: &str, args: &[&str]) -> Out {
+    let raw = labctl_raw(url, args).await;
+    Out {
+        code: raw.code,
+        stdout: String::from_utf8(raw.stdout).unwrap(),
+        stderr: raw.stderr,
     }
 }
 
@@ -716,4 +731,347 @@ async fn client_guest_ops_and_extended_methods() {
         .await
         .unwrap();
     assert_eq!(del_job.state, lab_core::JobState::Succeeded);
+}
+
+#[tokio::test]
+async fn guest_exec_direct_shell_json_exit_code_and_stderr() {
+    use std::sync::Arc;
+
+    let (app, url) = labd_as_alice().await;
+    create(&url, "box-1").await;
+
+    // Direct exec (shell: false).
+    let o = labctl(
+        &url,
+        &["exec", "box-1", "--", "/bin/echo", "hello", "world"],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "/bin/echo hello world");
+    assert_eq!(o.stderr, "");
+
+    // Shell exec (-s / --shell) joins tokens and runs through `/bin/sh -lc` on Linux.
+    let o = labctl(
+        &url,
+        &[
+            "exec",
+            "box-1",
+            "-s",
+            "--timeout",
+            "30",
+            "--",
+            "echo",
+            "hello",
+            "&&",
+            "echo",
+            "world",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "/bin/sh -lc echo hello && echo world");
+    assert_eq!(o.stderr, "");
+
+    // --json prints the GuestExecResponse JSON.
+    let o = labctl(&url, &["--json", "exec", "box-1", "--", "/bin/echo", "hi"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["exit_code"], 0);
+    assert_eq!(v["stdout"], "/bin/echo hi");
+    assert_eq!(v["stderr"], "");
+    assert_eq!(v["truncated"], false);
+
+    // Custom guest handler: non-zero exit code, separate stdout/stderr, negative/large exit codes, truncation.
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(|program, _args| match program {
+        "fail42" => Some(lab_core::ExecOutput {
+            exit_code: 42,
+            stdout: "out-line\n".into(),
+            stderr: "err-line\n".into(),
+        }),
+        "neg" => Some(lab_core::ExecOutput {
+            exit_code: -9,
+            stdout: String::new(),
+            stderr: "crashed\n".into(),
+        }),
+        "big" => Some(lab_core::ExecOutput {
+            exit_code: 300,
+            stdout: String::new(),
+            stderr: String::new(),
+        }),
+        "trunc" => Some(lab_core::ExecOutput {
+            exit_code: 0,
+            stdout: "partial[output truncated by the guest agent]".into(),
+            stderr: "err-without-newline".into(),
+        }),
+        _ => None,
+    }));
+
+    // Non-zero exit code propagates and stdout/stderr stay separated.
+    let o = labctl(&url, &["exec", "box-1", "--", "fail42"]).await;
+    assert_eq!(o.code, 42);
+    assert_eq!(o.stdout, "out-line\n");
+    assert_eq!(o.stderr, "err-line\n");
+
+    // --json also propagates exit code while putting full GuestExecResponse on stdout.
+    let o = labctl(&url, &["--json", "exec", "box-1", "--", "fail42"]).await;
+    assert_eq!(o.code, 42);
+    assert_eq!(o.stderr, "");
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["exit_code"], 42);
+    assert_eq!(v["stdout"], "out-line\n");
+    assert_eq!(v["stderr"], "err-line\n");
+    assert_eq!(v["truncated"], false);
+
+    // Negative exit code maps to 1; > 255 clamps to 255.
+    let o = labctl(&url, &["exec", "box-1", "--", "neg"]).await;
+    assert_eq!(o.code, 1);
+    assert_eq!(o.stderr, "crashed\n");
+    let o = labctl(&url, &["--json", "exec", "box-1", "--", "neg"]).await;
+    assert_eq!(o.code, 1);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["exit_code"], -9);
+
+    let o = labctl(&url, &["exec", "box-1", "--", "big"]).await;
+    assert_eq!(o.code, 255);
+
+    // Truncation appends a clear warning line on stderr in plain mode.
+    let o = labctl(&url, &["exec", "box-1", "--", "trunc"]).await;
+    assert_eq!(o.code, 0);
+    assert!(o.stdout.starts_with("partial"));
+    assert!(
+        o.stderr
+            .contains("err-without-newline\nwarning: command output was truncated"),
+        "{}",
+        o.stderr
+    );
+    let o = labctl(&url, &["--json", "exec", "box-1", "--", "trunc"]).await;
+    assert_eq!(o.code, 0);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["truncated"], true);
+}
+
+#[tokio::test]
+async fn guest_screenshot_file_stdout_and_json() {
+    let (_app, url) = labd_as_alice().await;
+    create(&url, "shot-vm").await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // Save to explicit file path.
+    let shot_path = dir.path().join("screen.png");
+    let o = labctl(
+        &url,
+        &["screenshot", "shot-vm", "-o", shot_path.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let png = std::fs::read(&shot_path).unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(
+        o.stdout,
+        format!("Saved {} ({} bytes)\n", shot_path.display(), png.len())
+    );
+
+    // Save into a directory uses `<machine>-screenshot.png`.
+    let o = labctl(
+        &url,
+        &["screenshot", "shot-vm", "-o", dir.path().to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let default_shot = dir.path().join("shot-vm-screenshot.png");
+    assert_eq!(std::fs::read(&default_shot).unwrap(), png);
+
+    // --json reports path and byte count.
+    let json_path = dir.path().join("screen-json.png");
+    let o = labctl(
+        &url,
+        &[
+            "--json",
+            "screenshot",
+            "shot-vm",
+            "-o",
+            json_path.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["path"], json_path.to_string_lossy().as_ref());
+    assert_eq!(v["bytes"], png.len());
+    assert_eq!(std::fs::read(&json_path).unwrap(), png);
+
+    // `-o -` writes raw PNG bytes directly to stdout with no status text.
+    let raw = labctl_raw(&url, &["screenshot", "shot-vm", "-o", "-"]).await;
+    assert_eq!(raw.code, 0, "{}", raw.stderr);
+    assert_eq!(raw.stderr, "");
+    assert!(raw.stdout.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(raw.stdout, png);
+}
+
+#[tokio::test]
+async fn guest_cp_push_pull_roundtrip_json_truncation_and_errors() {
+    let (_app, url) = labd_as_alice().await;
+    create(&url, "cp-vm").await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // Push binary + UTF-8 bytes and pull back: exact byte round-trip.
+    let payload = b"\x00\x01hello guest\xff\nline two\n";
+    let src_file = dir.path().join("src.bin");
+    let dst_file = dir.path().join("dst.bin");
+    std::fs::write(&src_file, payload).unwrap();
+
+    let o = labctl(
+        &url,
+        &["cp", src_file.to_str().unwrap(), "cp-vm:/tmp/roundtrip.bin"],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.contains(&format!(
+            "cp-vm:/tmp/roundtrip.bin ({} bytes)",
+            payload.len()
+        )),
+        "{}",
+        o.stdout
+    );
+
+    let o = labctl(
+        &url,
+        &["cp", "cp-vm:/tmp/roundtrip.bin", dst_file.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(std::fs::read(&dst_file).unwrap(), payload);
+
+    // Windows-style guest path (`cp-vm:C:\Temp\out.txt`) round-trip with --json.
+    let win_out = dir.path().join("win-out.bin");
+    let o = labctl(
+        &url,
+        &[
+            "--json",
+            "cp",
+            src_file.to_str().unwrap(),
+            r"cp-vm:C:\Temp\out.txt",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["direction"], "push");
+    assert_eq!(v["machine"], "cp-vm");
+    assert_eq!(v["dst"], r"C:\Temp\out.txt");
+    assert_eq!(v["bytes"], payload.len());
+
+    let o = labctl(
+        &url,
+        &[
+            "--json",
+            "cp",
+            r"cp-vm:C:\Temp\out.txt",
+            win_out.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["direction"], "pull");
+    assert_eq!(v["machine"], "cp-vm");
+    assert_eq!(v["src"], r"C:\Temp\out.txt");
+    assert_eq!(v["bytes"], payload.len());
+    assert_eq!(v["size_bytes"], payload.len());
+    assert_eq!(v["truncated"], false);
+    assert_eq!(std::fs::read(&win_out).unwrap(), payload);
+
+    // Pull with --max-bytes truncates and warns on stderr (plain) / reports truncated (json).
+    let trunc_file = dir.path().join("trunc.bin");
+    let o = labctl(
+        &url,
+        &[
+            "cp",
+            "cp-vm:/tmp/roundtrip.bin",
+            trunc_file.to_str().unwrap(),
+            "--max-bytes",
+            "7",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(std::fs::read(&trunc_file).unwrap(), &payload[..7]);
+    assert!(o.stderr.contains("warning:"), "{}", o.stderr);
+    assert!(o.stderr.contains("truncated"), "{}", o.stderr);
+
+    let o = labctl(
+        &url,
+        &[
+            "--json",
+            "cp",
+            "cp-vm:/tmp/roundtrip.bin",
+            trunc_file.to_str().unwrap(),
+            "--max-bytes",
+            "7",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["bytes"], 7);
+    assert_eq!(v["size_bytes"], payload.len());
+
+    // Pull to `-` streams raw bytes to stdout.
+    let raw = labctl_raw(&url, &["cp", "cp-vm:/tmp/roundtrip.bin", "-"]).await;
+    assert_eq!(raw.code, 0, "{}", raw.stderr);
+    assert_eq!(raw.stderr, "");
+    assert_eq!(raw.stdout, payload);
+
+    // Pull into an existing directory uses the guest file's basename.
+    let sub = dir.path().join("into-dir");
+    std::fs::create_dir(&sub).unwrap();
+    let o = labctl(
+        &url,
+        &["cp", "cp-vm:/tmp/roundtrip.bin", sub.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(std::fs::read(sub.join("roundtrip.bin")).unwrap(), payload);
+
+    // Invalid invocations fail with exit 1 and helpful hints.
+    let o = labctl(&url, &["cp", "./a.txt", "./b.txt"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("both source and destination are local"),
+        "{}",
+        o.stderr
+    );
+
+    let o = labctl(&url, &["cp", "cp-vm:/tmp/a", "cp-vm:/tmp/b"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("between two machines"), "{}", o.stderr);
+
+    let o = labctl(&url, &["cp", src_file.to_str().unwrap(), "cp-vm:"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("missing guest path"), "{}", o.stderr);
+
+    let o = labctl(
+        &url,
+        &[
+            "cp",
+            src_file.to_str().unwrap(),
+            "cp-vm:/tmp/x",
+            "--max-bytes",
+            "10",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("--max-bytes"), "{}", o.stderr);
+
+    let o = labctl(&url, &["cp", dir.path().to_str().unwrap(), "cp-vm:/tmp/x"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("is a directory"), "{}", o.stderr);
+
+    let missing = dir.path().join("does-not-exist.bin");
+    let o = labctl(&url, &["cp", missing.to_str().unwrap(), "cp-vm:/tmp/x"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("can't read"), "{}", o.stderr);
 }

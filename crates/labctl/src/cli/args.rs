@@ -27,6 +27,7 @@ Authentication:
   `labctl doctor` needs none of this: it checks the host directly (labd is optional).
 
 Exit codes: 0 = OK. doctor: 1 = warnings only, 2 = at least one failure.
+            exec: propagates the guest command's exit code (1 if the request failed).
             Other commands: 1 = the request failed (the error and a hint are printed).";
 
 /// Testlab command-line tool: check the host (`doctor`) and drive labd's API.
@@ -276,6 +277,71 @@ pub enum Command {
     Login {
         /// Machine name, id, or id prefix.
         machine: String,
+    },
+    /// Run a command inside a running machine via the guest agent.
+    ///
+    /// Without `--shell`, the first token is the executable and the rest are its arguments.
+    /// With `--shell` (`-s`), tokens are joined with spaces and run via `/bin/sh -lc` on Linux
+    /// or `powershell.exe -NoProfile -NonInteractive -Command` on Windows.
+    /// Exits with the guest command's exit code so scripts can branch on it directly.
+    ///
+    /// Examples:
+    ///   `labctl exec web-1 -- uname -a`
+    ///   `labctl exec web-1 -s -- "systemctl status nginx | head -n 5"`
+    ///   `labctl exec win11-1 -s -- Get-Service cuAgentManager`
+    Exec {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Run the command through the guest OS shell (`/bin/sh -lc` on Linux, PowerShell on Windows).
+        #[arg(short, long)]
+        shell: bool,
+        /// Maximum seconds to wait for the command to finish (1..=600, default 60).
+        #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u32).range(1..=600))]
+        timeout: Option<u32>,
+        /// Command and arguments to run inside the guest (separate from labctl options with `--`).
+        #[arg(required = true, trailing_var_arg = true, num_args = 1..)]
+        command: Vec<String>,
+    },
+    /// Capture a PNG screenshot of a running machine's display.
+    ///
+    /// Writes `<machine>-screenshot.png` in the current directory by default, or raw PNG bytes
+    /// to stdout when `-o -` is passed.
+    Screenshot {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        // Use `help = "..."` instead of a doc comment so `<machine>` is rendered verbatim in
+        // `--help` without triggering `rustdoc::invalid_html_tags`.
+        #[arg(
+            short,
+            long,
+            value_name = "PATH",
+            help = "Where to save the PNG (file, directory, or `-` for raw PNG bytes on stdout; default: <machine>-screenshot.png)"
+        )]
+        output: Option<PathBuf>,
+    },
+    /// Copy a single file between this computer and a running machine (up to 16 MiB).
+    ///
+    /// Prefix either the source or destination with `<machine>:` (like `scp` / `docker cp`).
+    /// Use `-` as the local path to push from stdin or pull to stdout.
+    ///
+    /// Examples:
+    ///   `labctl cp ./script.sh web-1:/tmp/script.sh`
+    ///   `labctl cp ./install.ps1 win11-1:C:\Temp\install.ps1`
+    ///   `labctl cp web-1:/var/log/syslog ./syslog`
+    ///   `labctl cp win11-1:C:\Temp\out.txt ./out.txt`
+    Cp {
+        // Use `help = "..."` so `<machine>:<path>` renders verbatim without rustdoc HTML warnings.
+        #[arg(help = "Source: local path (or `-` for stdin) or <machine>:<guest_path>")]
+        src: String,
+        #[arg(help = "Destination: local path (or `-` for stdout) or <machine>:<guest_path>")]
+        dst: String,
+        /// Maximum bytes to pull from the guest (pull only; 1..=16777216, default 4 MiB).
+        #[arg(
+            long,
+            value_name = "BYTES",
+            value_parser = clap::value_parser!(u32).range(1..=16_777_216)
+        )]
+        max_bytes: Option<u32>,
     },
     /// The ControlUp agent on a machine: install, uninstall, status, logs.
     Agent {

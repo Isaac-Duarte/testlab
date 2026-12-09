@@ -5,8 +5,10 @@
 //! - [`network`]: live network condition management and preset listing.
 //! - [`images`]: image library management and build logs.
 //! - [`agent`]: ControlUp agent profile listing and per-machine agent operations.
+//! - [`guest`]: direct guest operations (`exec`, `screenshot`, `cp`).
 
 pub mod agent;
+pub mod guest;
 pub mod host;
 pub mod images;
 pub mod machines;
@@ -28,11 +30,12 @@ pub const WAIT_TIMEOUT: Duration = Duration::from_mins(30);
 /// Extended wait limit for long-running image builds, downloads, archives, and restores.
 pub const BUILD_WAIT_TIMEOUT: Duration = Duration::from_hours(3);
 
-/// Shared API client, output format flag, and writer sink threaded through command handlers.
+/// Shared API client, output format flag, and stdout/stderr sinks threaded through command handlers.
 pub(crate) struct Context<'a> {
     pub client: &'a Client,
     pub json: bool,
     pub out: &'a mut dyn Write,
+    pub err: &'a mut dyn Write,
 }
 
 /// Parameters describing how to report or await a newly queued `labd` [`lab_core::Job`].
@@ -123,21 +126,21 @@ impl Context<'_> {
     }
 }
 
-/// Dispatch any API-backed [`Command`] to its domain handler.
+/// Dispatch any API-backed [`Command`] to its domain handler and return its exit code.
 pub(crate) async fn dispatch_api(
     ctx: &mut Context<'_>,
     command: Command,
-) -> Result<(), ClientError> {
+) -> Result<i32, ClientError> {
     match command {
         Command::Doctor { .. } | Command::MigrateStorage { .. } | Command::Mcp { .. } => {
             unreachable!("handled in run()")
         }
-        Command::Me => host::me(ctx).await,
-        Command::Capacity => host::capacity(ctx).await,
-        Command::Catalog => host::catalog(ctx).await,
-        Command::Jobs { machine } => host::jobs(ctx, machine).await,
-        Command::Machines { all } => machines::list(ctx, all).await,
-        Command::Machine { machine } => machines::show(ctx, &machine).await,
+        Command::Me => host::me(ctx).await?,
+        Command::Capacity => host::capacity(ctx).await?,
+        Command::Catalog => host::catalog(ctx).await?,
+        Command::Jobs { machine } => host::jobs(ctx, machine).await?,
+        Command::Machines { all } => machines::list(ctx, all).await?,
+        Command::Machine { machine } => machines::show(ctx, &machine).await?,
         Command::Create {
             name,
             os,
@@ -171,40 +174,54 @@ pub(crate) async fn dispatch_api(
                     wait,
                 },
             )
-            .await
+            .await?;
         }
-        Command::Start { machine } => machines::start(ctx, &machine).await,
-        Command::Stop { machine, force } => machines::stop(ctx, &machine, force).await,
-        Command::Reboot { machine } => machines::reboot(ctx, &machine).await,
+        Command::Start { machine } => machines::start(ctx, &machine).await?,
+        Command::Stop { machine, force } => machines::stop(ctx, &machine, force).await?,
+        Command::Reboot { machine } => machines::reboot(ctx, &machine).await?,
         Command::Snapshot {
             machine,
             name,
             description,
             wait,
-        } => machines::snapshot(ctx, &machine, &name, &description, wait).await,
+        } => machines::snapshot(ctx, &machine, &name, &description, wait).await?,
         Command::MakeImage {
             machine,
             name,
             description,
             wait,
-        } => machines::make_image(ctx, &machine, &name, &description, wait).await,
-        Command::Archive { machine, wait } => machines::archive(ctx, &machine, wait).await,
+        } => machines::make_image(ctx, &machine, &name, &description, wait).await?,
+        Command::Archive { machine, wait } => machines::archive(ctx, &machine, wait).await?,
         Command::Restore {
             machine,
             start,
             wait,
-        } => machines::restore(ctx, &machine, start, wait).await,
+        } => machines::restore(ctx, &machine, start, wait).await?,
         Command::Revert {
             machine,
             name,
             wait,
-        } => machines::revert(ctx, &machine, &name, wait).await,
-        Command::Delete { machine, yes, wait } => machines::delete(ctx, &machine, yes, wait).await,
-        Command::Extend { machine, when } => machines::extend(ctx, &machine, &when).await,
-        Command::KeepRunning { machine, state } => {
-            machines::keep_running(ctx, &machine, &state).await
+        } => machines::revert(ctx, &machine, &name, wait).await?,
+        Command::Delete { machine, yes, wait } => {
+            machines::delete(ctx, &machine, yes, wait).await?;
         }
-        Command::Login { machine } => machines::login(ctx, &machine).await,
+        Command::Extend { machine, when } => machines::extend(ctx, &machine, &when).await?,
+        Command::KeepRunning { machine, state } => {
+            machines::keep_running(ctx, &machine, &state).await?;
+        }
+        Command::Login { machine } => machines::login(ctx, &machine).await?,
+        Command::Exec {
+            machine,
+            shell,
+            timeout,
+            command,
+        } => return guest::exec(ctx, &machine, shell, timeout, command).await,
+        Command::Screenshot { machine, output } => guest::screenshot(ctx, &machine, output).await?,
+        Command::Cp {
+            src,
+            dst,
+            max_bytes,
+        } => guest::cp(ctx, &src, &dst, max_bytes).await?,
         Command::Net {
             machine,
             condition,
@@ -226,12 +243,13 @@ pub(crate) async fn dispatch_api(
                     rate,
                 },
             )
-            .await
+            .await?;
         }
-        Command::NetConditions => network::net_conditions(ctx).await,
-        Command::Images => images::list(ctx).await,
-        Command::Image { command } => images::run(ctx, command).await,
-        Command::Agent { command } => agent::run(ctx, command).await,
-        Command::AgentProfiles => agent::profiles(ctx).await,
+        Command::NetConditions => network::net_conditions(ctx).await?,
+        Command::Images => images::list(ctx).await?,
+        Command::Image { command } => images::run(ctx, command).await?,
+        Command::Agent { command } => agent::run(ctx, command).await?,
+        Command::AgentProfiles => agent::profiles(ctx).await?,
     }
+    Ok(0)
 }

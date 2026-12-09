@@ -19,6 +19,7 @@ import type { Job } from './types/Job.js';
 import type { JobLogLine } from './types/JobLogLine.js';
 import type { JobLogQuery } from './types/JobLogQuery.js';
 import type { JobsQuery } from './types/JobsQuery.js';
+import type { LifecycleSettings } from './types/LifecycleSettings.js';
 import type { ListMachinesQuery } from './types/ListMachinesQuery.js';
 import type { Machine } from './types/Machine.js';
 import type { MachineLogin } from './types/MachineLogin.js';
@@ -28,6 +29,7 @@ import type { Setting } from './types/Setting.js';
 import type { Snapshot } from './types/Snapshot.js';
 import type { StopRequest } from './types/StopRequest.js';
 import type { UpdateHostRequest } from './types/UpdateHostRequest.js';
+import type { UpdateLifecycleRequest } from './types/UpdateLifecycleRequest.js';
 import type { UpdateMachineRequest } from './types/UpdateMachineRequest.js';
 import type { UpdateUserRequest } from './types/UpdateUserRequest.js';
 import type { User } from './types/User.js';
@@ -158,6 +160,9 @@ export const api = Object.assign(call, {
 
 	capacity: () => get<HostCapacity>('/host/capacity'),
 	updateHost: (req: UpdateHostRequest) => request<HostCapacity>('PATCH', '/host', req),
+	/** Expiry and idle auto-stop: everyone reads, admins change. */
+	lifecycle: () => get<LifecycleSettings>('/host/lifecycle'),
+	updateLifecycle: (req: UpdateLifecycleRequest) => request<LifecycleSettings>('PATCH', '/host/lifecycle', req),
 
 	setting: (key: string) => get<Setting>(`/settings/${enc(key)}`),
 	putSetting: (key: string, value: string) => request<Setting>('PUT', `/settings/${enc(key)}`, { value }),
@@ -171,6 +176,10 @@ export const api = Object.assign(call, {
 	startMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/start`),
 	stopMachine: (id: string, req: StopRequest) => request<Job>('POST', `/machines/${enc(id)}/stop`, req),
 	rebootMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/reboot`),
+	/** Deletes itself this many days from now; null = never (owner or admin). */
+	setExpiry: (id: string, days: number | null) => request<Machine>('PUT', `/machines/${enc(id)}/expiry`, { expires_in_days: days }),
+	/** Never stop it for being idle (owner or admin). */
+	setKeepRunning: (id: string, on: boolean) => request<Machine>('PUT', `/machines/${enc(id)}/keep-running`, { keep_running: on }),
 	deleteMachine: (id: string, req: DeleteMachineRequest) =>
 		request<Job>('DELETE', `/machines/${enc(id)}`, req),
 	/** Stop it, copy it (compressed) to the archive drive, remove it from the host (owner or admin). */

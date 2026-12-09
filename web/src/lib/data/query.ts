@@ -6,6 +6,8 @@ export const keys = {
 	me: ['me'] as const,
 	users: ['users'] as const,
 	capacity: ['capacity'] as const,
+	/** `GET /api/host/lifecycle`: expiry on/off, idle stop hours. */
+	lifecycle: ['lifecycle'] as const,
 	/** The machines this user can see (admins: every machine). */
 	machines: ['machines'] as const,
 	machine: (id: string) => ['machine', id] as const,

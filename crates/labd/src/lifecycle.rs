@@ -14,8 +14,9 @@
 //!
 //! ## Expiry
 //!
-//! * A warning a day before ([`EXPIRY_WARN`]): `machine.expiry_warning` in the audit log /
-//!   Activity tab, once per date. The UI shows "Deletes itself tomorrow" from `expires_at`.
+//! * A warning a day before ([`EXPIRY_WARN`]): `machine.expiry_warning` in the audit log
+//!   (admins see it on the machine's Activity tab), once per date. Owners see "Deletes
+//!   itself tomorrow" on the card and machine page, from `expires_at`.
 //! * Deleted only once the date has passed **and** labd has seen it expired for
 //!   [`EXPIRY_GRACE`] of monotonic time (so a wall-clock jump, or a restart, never deletes
 //!   anything at once) **and** the date was set at least [`EXPIRY_GRACE`] ago.

@@ -13,6 +13,7 @@
 	import { describeAudit, type AuditGroup } from '#lib/domain/audit.js';
 	import { isActive, quotaUse } from '#lib/domain/capacity.js';
 	import { auditTime, gb, initials, utcTitle } from '#lib/domain/format.js';
+	import LifecycleSettings from '#lib/host/LifecycleSettings.svelte';
 	import StorageSection from '#lib/host/StorageSection.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
@@ -201,6 +202,8 @@
 				<ErrorNote error={cap.error} context="Couldn’t load the host’s capacity" onretry={() => cap.refetch()} />
 			{/if}
 		</section>
+
+		<LifecycleSettings />
 
 		<section class="card" style="overflow:hidden" aria-labelledby="people-t">
 			<div class="pad" style="padding-bottom:12px">

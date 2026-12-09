@@ -45,17 +45,26 @@ async fn settle(app: &TestApp, machine: Uuid) -> Vec<Job> {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let jobs = db::list_jobs(&app.state.db, Some(machine), 50)
-        .await
-        .unwrap();
-    for j in &jobs {
-        assert!(
-            !matches!(j.state, JobState::Queued | JobState::Running),
-            "a job was left {:?} with nothing working on it: {j:?}",
-            j.state
-        );
+    // The runner frees the machine just before it records the final state (so a client
+    // that sees "succeeded" can act at once): give that last write a moment, within the
+    // same limit, before calling a job abandoned.
+    loop {
+        let jobs = db::list_jobs(&app.state.db, Some(machine), 50)
+            .await
+            .unwrap();
+        let open = jobs
+            .iter()
+            .find(|j| matches!(j.state, JobState::Queued | JobState::Running));
+        match open {
+            None => return jobs,
+            Some(j) => assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "a job was left {:?} with nothing working on it: {j:?}",
+                j.state
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    jobs
 }
 
 fn counting_work(

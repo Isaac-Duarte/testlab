@@ -114,6 +114,12 @@ pub(crate) fn convert_to_qcow2(src: &Path, src_format: &str, dest: &Path) -> Lab
     .map(|_| ())
 }
 
+/// Grow a stopped machine's qcow2 virtual disk to `gib` GiB (never shrinks).
+pub(crate) fn resize(path: &Path, gib: u64) -> LabResult<()> {
+    let size = format!("{gib}G");
+    run(&["resize".as_ref(), path.as_os_str(), size.as_ref()]).map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

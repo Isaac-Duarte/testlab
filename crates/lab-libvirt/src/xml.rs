@@ -432,6 +432,77 @@ pub fn render_external_snapshot(
     x
 }
 
+/// Rewrite `<memory>`, `<currentMemory>`, `<vcpu>`, and `<cpu><topology .../></cpu>` in an
+/// existing inactive libvirt domain XML document while preserving every other element verbatim.
+pub fn rewrite_resources(xml: &str, vcpus: u32, memory_mib: u64) -> lab_core::LabResult<String> {
+    if vcpus == 0 || memory_mib < 256 {
+        return Err(lab_core::LabError::invalid(
+            "a machine needs at least 1 vCPU and 256 MiB of memory",
+            Some("Raise the CPU or memory values."),
+        ));
+    }
+    let doc = roxmltree::Document::parse(xml).map_err(|e| {
+        lab_core::LabError::backend(format!("could not parse domain XML for resize: {e}"), None)
+    })?;
+    let root = doc.root_element();
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut saw_memory = false;
+    let mut saw_vcpu = false;
+
+    for child in root.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "memory" => {
+                saw_memory = true;
+                edits.push((
+                    child.range(),
+                    format!("<memory unit='MiB'>{memory_mib}</memory>"),
+                ));
+            }
+            "currentMemory" => {
+                edits.push((
+                    child.range(),
+                    format!("<currentMemory unit='MiB'>{memory_mib}</currentMemory>"),
+                ));
+            }
+            "vcpu" => {
+                saw_vcpu = true;
+                edits.push((
+                    child.range(),
+                    format!("<vcpu placement='static'>{vcpus}</vcpu>"),
+                ));
+            }
+            "cpu" => {
+                if let Some(topo) = child
+                    .children()
+                    .find(|n| n.is_element() && n.has_tag_name("topology"))
+                {
+                    edits.push((
+                        topo.range(),
+                        format!(
+                            "<topology sockets='1' dies='1' clusters='1' cores='{vcpus}' threads='1'/>"
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_memory || !saw_vcpu {
+        return Err(lab_core::LabError::backend(
+            "domain XML is missing <memory> or <vcpu> elements",
+            None,
+        ));
+    }
+
+    edits.sort_by(|a, b| b.0.start.cmp(&a.0.start));
+    let mut out = xml.to_owned();
+    for (range, replacement) in edits {
+        out.replace_range(range, &replacement);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,5 +633,45 @@ mod tests {
             .unwrap();
         assert_eq!(t4.os, Some(OsFamily::Linux));
         assert_eq!(t4.instance.as_deref(), Some("inst-1"));
+    }
+
+    #[test]
+    fn rewrite_resources_updates_memory_vcpu_and_topology() {
+        use crate::inspect::parse_domain;
+        let sample = "<domain type='kvm'>\n  <name>tl-a</name>\n  <memory unit='KiB'>4194304</memory>\n  <currentMemory unit='KiB'>4194304</currentMemory>\n  <vcpu placement='static'>2</vcpu>\n  <cpu mode='host-passthrough' check='none'>\n    <topology sockets='1' dies='1' clusters='1' cores='2' threads='1'/>\n  </cpu>\n</domain>";
+        let updated = rewrite_resources(sample, 6, 12288).unwrap();
+        let parsed = parse_domain(&updated).unwrap();
+        assert_eq!(parsed.vcpus, 6);
+        assert_eq!(parsed.memory_mib, 12288);
+        assert!(updated.contains("<currentMemory unit='MiB'>12288</currentMemory>"));
+        assert!(
+            updated.contains(
+                "<topology sockets='1' dies='1' clusters='1' cores='6' threads='1'/>"
+            ),
+            "{updated}"
+        );
+        // Preserves unrelated attributes.
+        assert!(updated.contains("mode='host-passthrough'"));
+    }
+
+    #[test]
+    fn rewrite_resources_rejects_invalid_values_and_missing_tags() {
+        assert!(rewrite_resources("<domain/>", 2, 1024).is_err());
+        assert!(
+            rewrite_resources(
+                "<domain><memory unit='MiB'>1024</memory><vcpu>1</vcpu></domain>",
+                0,
+                1024
+            )
+            .is_err()
+        );
+        assert!(
+            rewrite_resources(
+                "<domain><memory unit='MiB'>1024</memory><vcpu>1</vcpu></domain>",
+                1,
+                128
+            )
+            .is_err()
+        );
     }
 }

@@ -189,6 +189,8 @@ api_type! {
         ArchiveMachine, RestoreMachine, BackupImage, RestoreImage,
         /// Generalize a machine into a reusable custom base image.
         MakeImage,
+        /// Change a machine's CPU, memory, and/or disk allocation.
+        ResizeMachine,
     }
 
     #[derive(Copy, Eq, Hash)]

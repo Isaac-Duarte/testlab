@@ -225,6 +225,12 @@ pub trait Provider: Send + Sync {
     async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
         Ok(HashMap::new())
     }
+
+    /// Update a **stopped** machine's vCPU, memory, and (grow-only) virtual disk size.
+    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
+        let _ = (backend_ref, resources);
+        Err(crate::LabError::unsupported("Resizing a machine"))
+    }
 }
 
 /// Progress callback (0.0..=1.0) for long provider operations.

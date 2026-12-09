@@ -590,6 +590,13 @@ impl Provider for LibvirtProvider {
     async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
         self.blocking(stats::collect_blocking).await
     }
+
+    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
+        let name = backend_ref.to_owned();
+        let resources = resources.clone();
+        self.blocking(move |inner, conn| lifecycle::resize_blocking(inner, conn, &name, &resources))
+            .await
+    }
 }
 
 /// Await `work`, forwarding progress values from `rx` to `progress` as they arrive.

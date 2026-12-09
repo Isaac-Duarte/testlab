@@ -104,6 +104,28 @@ api_type! {
         pub shared: Option<bool>,
     }
 
+    /// `POST /api/machines/{id}/resize`; omitted fields keep the machine's current value.
+    #[derive(Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct ResizeMachineRequest {
+        /// New virtual CPU count (1-64).
+        #[serde(default)]
+        #[ts(optional)]
+        pub vcpus: Option<u32>,
+        /// New memory allocation in MiB (512-262144).
+        #[serde(default)]
+        #[ts(optional)]
+        pub memory_mib: Option<u64>,
+        /// New virtual disk size in GiB (grow-only; shrinking is refused).
+        #[serde(default)]
+        #[ts(optional)]
+        pub disk_gib: Option<u64>,
+        /// If the machine is running, stop it first, apply the new size, and start it again.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pub restart: bool,
+    }
+
     /// `POST /api/machines/{id}/snapshots`
     pub struct CreateSnapshotRequest {
         /// Letters, digits, `.`, `_`, `-` (max 64), e.g. "before-agent-install".

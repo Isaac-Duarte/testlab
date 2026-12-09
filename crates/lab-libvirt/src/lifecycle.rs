@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use lab_core::{CreateSpec, LabError, LabResult, OsFamily};
+use lab_core::{CreateSpec, LabError, LabResult, OsFamily, Resources};
 use virt::connect::Connect;
 use virt::sys;
 
@@ -252,6 +252,77 @@ pub(crate) fn delete_blocking(
         tracing::warn!(dir = %mdir.display(), "machine directory not empty after delete: {e}");
     }
     tracing::info!(%name, "deleted machine");
+    Ok(())
+}
+
+/// Update a stopped Testlab-owned domain's vCPU, memory, and (grow-only) system disk.
+pub(crate) fn resize_blocking(
+    inner: &Inner,
+    conn: &Connect,
+    name: &str,
+    resources: &Resources,
+) -> LabResult<()> {
+    let dom = lookup_for(inner, conn, name, Access::Destroy)?;
+    if is_active(&dom, name)? {
+        return Err(LabError::conflict(
+            format!("'{name}' is running"),
+            Some("Stop the machine before resizing it, or choose Stop, resize & start."),
+        ));
+    }
+
+    let xml = dom
+        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE)
+        .map_err(|e| from_virt(&e, &format!("read XML of '{name}'")))?;
+    let f = inspect::parse_domain(&xml)?;
+
+    // Grow the system disk if requested (shrinking is refused; growing a file outside the
+    // machine's own directory is refused so base images are never altered).
+    if resources.disk_gib > 0
+        && let Some(disk_path) = f
+            .disks
+            .iter()
+            .find(|d| d.device == "disk")
+            .and_then(|d| d.source.as_ref())
+    {
+        let info = disk::info(disk_path)?;
+        let want_bytes = resources.disk_gib.saturating_mul(1 << 30);
+        if want_bytes < info.virtual_size {
+            let cur_gib = info.virtual_size.div_ceil(1 << 30);
+            return Err(LabError::invalid(
+                format!(
+                    "Disk size can only grow (currently {cur_gib} GiB, asked for {} GiB)",
+                    resources.disk_gib
+                ),
+                Some("Keep the disk at its current size or make it larger."),
+            )
+            .on_field("disk_gib"));
+        }
+        if want_bytes > info.virtual_size {
+            let mdir = inner.machine_dir(name);
+            let mdir_canon = mdir.canonicalize().unwrap_or(mdir);
+            let disk_canon = disk_path
+                .canonicalize()
+                .unwrap_or_else(|_| disk_path.clone());
+            if !disk_canon.starts_with(&mdir_canon) {
+                return Err(LabError::invalid(
+                    format!("'{name}' disk is outside its machine folder and won't be resized"),
+                    None,
+                ));
+            }
+            disk::resize(&disk_canon, resources.disk_gib)?;
+        }
+    }
+
+    let updated = xml::rewrite_resources(&xml, resources.vcpus, resources.memory_mib)?;
+    conn.define_domain_xml_flags(&updated, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+        .map_err(|e| from_virt(&e, &format!("resize '{name}'")))?;
+    tracing::info!(
+        %name,
+        vcpus = resources.vcpus,
+        memory_mib = resources.memory_mib,
+        disk_gib = resources.disk_gib,
+        "resized machine"
+    );
     Ok(())
 }
 

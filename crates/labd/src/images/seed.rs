@@ -18,6 +18,15 @@ pub const WIN_SPECIALIZE_BOOTSTRAP: &str = include_str!("templates/win-specializ
 /// On every Windows clone's seed disc as `testlab\specialize.ps1`.
 pub const WIN_CLONE_SPECIALIZE: &str = include_str!("templates/win-clone-specialize.ps1");
 
+/// Linux desktop build (WP-12): installs the desktop on the cloud image, run by cloud-init.
+pub const LINUX_DESKTOP_SETUP: &str = include_str!("templates/linux-desktop-setup.sh");
+/// Run by labd in a Linux build machine before it becomes a golden image.
+pub const LINUX_GENERALIZE: &str = include_str!("templates/linux-generalize.sh");
+/// Where the desktop setup script goes in the build machine, and its log and exit code.
+pub const LINUX_SETUP_PATH: &str = "/usr/local/sbin/testlab-desktop-setup";
+pub const LINUX_SETUP_LOG: &str = "/var/log/testlab-setup.log";
+pub const LINUX_SETUP_DONE: &str = "/var/lib/testlab-setup.done";
+
 /// Local account created in every clone.
 pub const GUEST_USER: &str = "labadmin";
 
@@ -124,6 +133,35 @@ final_message: \"Testlab: cloud-init finished after $UPTIME seconds\"
         u = q(user),
         p = q(password),
     )
+}
+
+/// cloud-init `user-data` for a Linux desktop build machine (WP-12): no account (nobody
+/// signs in; labd talks to it through the guest agent), the guest agent, then the desktop
+/// setup script, whose exit code ends up in [`LINUX_SETUP_DONE`].
+pub fn desktop_build_user_data(hostname: &str, user: &str) -> String {
+    let script = LINUX_DESKTOP_SETUP.replace("{{USER}}", user);
+    let doc = serde_json::json!({
+        "hostname": hostname,
+        "users": [],
+        "ssh_pwauth": false,
+        "package_update": true,
+        "packages": ["qemu-guest-agent"],
+        "write_files": [{
+            "path": LINUX_SETUP_PATH,
+            "permissions": "0755",
+            "owner": "root:root",
+            "content": script,
+        }],
+        "runcmd": [
+            ["systemctl", "enable", "--now", "qemu-guest-agent"],
+            ["sh", "-c", format!(
+                "{LINUX_SETUP_PATH} > {LINUX_SETUP_LOG} 2>&1; echo $? > {LINUX_SETUP_DONE}"
+            )],
+        ],
+        "final_message": "Testlab: desktop build cloud-init finished after $UPTIME seconds",
+    });
+    let yaml = serde_yaml_ng::to_string(&doc).expect("plain JSON values serialize");
+    format!("#cloud-config\n{yaml}")
 }
 
 pub fn cloud_init_meta_data(instance_id: Uuid, hostname: &str) -> String {
@@ -329,6 +367,33 @@ mod tests {
         let m: serde_yaml_ng::Value =
             serde_yaml_ng::from_str(&cloud_init_meta_data(Uuid::nil(), "h")).unwrap();
         assert_eq!(m["local-hostname"].as_str(), Some("h"));
+    }
+
+    #[test]
+    fn desktop_build_seed() {
+        let u = desktop_build_user_data("tl-golden", "labadmin");
+        assert!(u.starts_with("#cloud-config\n"));
+        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&u).unwrap();
+        assert_eq!(v["hostname"].as_str(), Some("tl-golden"));
+        assert_eq!(v["users"].as_sequence().map(|s| s.len()), Some(0));
+        assert_eq!(v["packages"][0].as_str(), Some("qemu-guest-agent"));
+        let script = v["write_files"][0]["content"].as_str().unwrap();
+        assert!(script.starts_with("#!/bin/bash\n"));
+        assert!(script.contains("apt install -y ubuntu-desktop-minimal"));
+        assert!(script.contains("AutomaticLogin=labadmin"));
+        assert!(!script.contains("{{"));
+        assert_eq!(v["write_files"][0]["path"].as_str(), Some(LINUX_SETUP_PATH));
+        let run = v["runcmd"][1][2].as_str().unwrap();
+        assert!(run.contains(LINUX_SETUP_DONE) && run.contains(LINUX_SETUP_LOG));
+        // The generalize script makes each clone its own machine.
+        for want in [
+            "cloud-init clean",
+            "truncate -s 0 /etc/machine-id",
+            "rm -f /etc/ssh/ssh_host_*",
+            "poweroff",
+        ] {
+            assert!(LINUX_GENERALIZE.contains(want), "{want}");
+        }
     }
 
     #[test]

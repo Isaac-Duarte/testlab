@@ -19,7 +19,11 @@
 	let { setup, isAdmin, hostname, primary: isPrimaryCard = false }: { setup: OsSetup; isAdmin: boolean; hostname?: string; /** This card holds the page's one primary button. */ primary?: boolean } = $props();
 	const os: CatalogOs = $derived(setup.os);
 	const choice = $derived(choiceFrom(os));
-	const nameOf = (it: SetupItem) => (it.kind === 'golden' ? `${os.name} base image` : it.label === 'Installer ISO' ? `${os.name} installer ISO` : it.label);
+	/** This OS's own base image (not the cloud image a `build_from` entry is built on). */
+	const own = (it: SetupItem) => it.kind === 'golden' && it.catalogId === os.id;
+	/** The base image that a build makes. */
+	const built = (it: SetupItem) => own(it) && os.setup === 'build';
+	const nameOf = (it: SetupItem) => (own(it) ? `${os.name} base image` : it.kind === 'golden' || it.label !== 'Installer ISO' ? it.label : `${os.name} installer ISO`);
 
 	let registerFor = $state<SetupItem | null>(null);
 	let registerOpen = $state(false);
@@ -28,7 +32,7 @@
 
 	/** "Building" / "Checking" (a file added from the host) / "Downloading". */
 	function workingLabel(it: SetupItem): string {
-		if (it.kind === 'golden' && os.setup === 'build') return 'Building';
+		if (built(it)) return 'Building';
 		const job = it.image?.job_id ? jobs.byId[it.image.job_id] : undefined;
 		if (it.image && !it.image.managed) return 'Checking';
 		return job && /check/i.test(job.message) && !/download/i.test(job.message) ? 'Checking' : 'Downloading';
@@ -52,7 +56,8 @@
 	function detail(it: SetupItem, img: Image | undefined): string {
 		if (it.state === 'blocked') return `Can be built once ${it.waitingFor} ${it.waitingFor?.includes(' and ') ? 'are' : 'is'} ready.`;
 		if (it.state === 'missing') {
-			if (it.kind === 'golden' && os.setup === 'build') return `Unattended install, about ${os.build_minutes ?? 15} minutes.`;
+			if (built(it) && os.build_from) return `Installs the desktop on it, about ${os.build_minutes ?? 15} minutes. Needs the Ubuntu archive.`;
+			if (built(it)) return `Unattended install, about ${os.build_minutes ?? 15} minutes.`;
 			if (it.kind === 'golden') return 'Official cloud image, downloaded and verified. A few minutes.';
 			if (it.downloadable) return 'Download it, or use a copy already on the host.';
 			return 'Download it manually (the link expires), copy it to the host and add it here.';
@@ -121,7 +126,7 @@
 						{#if isAdmin}
 							<div class="row" style="gap:6px">
 								{#if it.state === 'missing' || it.state === 'failed'}
-									{#if it.kind === 'golden' && os.setup === 'build'}
+									{#if built(it)}
 										<button type="button" class="btn {primary ? 'btn-pri' : 'btn-sec'} btn-sm" onclick={() => (buildOpen = true)}>{it.state === 'failed' ? 'Build again…' : 'Build base image…'}</button>
 									{:else if it.downloadable}
 										<button
@@ -143,8 +148,8 @@
 						<div style="padding-left:32px">
 							<JobProgress
 								jobId={img.job_id}
-								what={it.kind === 'golden' && os.setup === 'build' ? `Building the ${os.name} base image` : `Getting ${nameOf(it)}`}
-								minutes={it.kind === 'golden' && os.setup === 'build' ? os.build_minutes : null}
+								what={built(it) ? `Building the ${os.name} base image` : `Getting ${nameOf(it)}`}
+								minutes={built(it) ? os.build_minutes : null}
 								canCancel={isAdmin}
 							/>
 						</div>
@@ -165,10 +170,15 @@
 {#if isAdmin && os.setup === 'build'}
 	<Dialog bind:open={buildOpen} title="Build the {os.name} base image?">
 		<div class="stack body sm" style="gap:10px">
-			<p>Installs {os.name} from the ISO in a temporary machine, adds drivers and Remote Desktop, and saves the result as the base image for every {os.name} machine.</p>
+			{#if os.build_from}
+				<p>Installs the desktop on the {setup.items[0]?.label ?? 'cloud image'} in a temporary machine, and saves the result as the base image for every {os.name} machine.</p>
+			{:else}
+				<p>Installs {os.name} from the ISO in a temporary machine, adds drivers and Remote Desktop, and saves the result as the base image for every {os.name} machine.</p>
+			{/if}
 			<ul class="stack" style="gap:4px;padding-left:18px;margin:0">
 				<li>It takes about <b style="font-weight:600">{os.build_minutes ?? 15} minutes</b>, sometimes longer. Unattended.</li>
-				<li>Uses 8 GB of host RAM while it runs.</li>
+				<li>Uses {os.build_from ? 4 : 8} GB of host RAM while it runs.</li>
+				{#if os.build_from}<li>Downloads the desktop’s packages from the Ubuntu archive.</li>{/if}
 				<li>You can close this tab; it continues on the server.</li>
 			</ul>
 		</div>

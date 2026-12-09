@@ -19,8 +19,8 @@ use crate::agent::windows;
 use crate::fake::decode_powershell;
 use crate::images::store;
 
-const TENANT: &str = "tenant-7f3a.example-lab";
-const CODE: &str = "c0de9b1e5ec2e7value0042";
+pub(super) const TENANT: &str = "tenant-7f3a.example-lab";
+pub(super) const CODE: &str = "c0de9b1e5ec2e7value0042";
 
 /// Bytes that pass for an .msi (the OLE compound-file header).
 fn fake_msi() -> Vec<u8> {
@@ -103,7 +103,7 @@ fn windows_guest(app: &TestApp) -> Arc<Guest> {
     g
 }
 
-async fn send(
+pub(super) async fn send(
     app: &TestApp,
     method: &str,
     uri: &str,
@@ -131,7 +131,12 @@ async fn send(
     )
 }
 
-async fn patch(app: &TestApp, uri: &str, user: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn patch(
+    app: &TestApp,
+    uri: &str,
+    user: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     call(app, "PATCH", uri, Some(user), Some(body)).await
 }
 
@@ -200,7 +205,7 @@ async fn create_windows(app: &TestApp, user: &str, body: Value) -> (Value, Job) 
     (m, job)
 }
 
-async fn job_log_text(app: &TestApp, job: Uuid) -> String {
+pub(super) async fn job_log_text(app: &TestApp, job: Uuid) -> String {
     db::job_log(&app.state.db, job, 1000)
         .await
         .unwrap()
@@ -210,7 +215,7 @@ async fn job_log_text(app: &TestApp, job: Uuid) -> String {
         .join("\n")
 }
 
-fn assert_no_secret(what: &str, text: &str) {
+pub(super) fn assert_no_secret(what: &str, text: &str) {
     assert!(
         !text.contains(CODE),
         "{what} leaks the registration code:\n{text}"
@@ -486,7 +491,7 @@ async fn profiles_crud_permissions_and_reveal() {
 
 /// A tracing writer that keeps everything in memory.
 #[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Captured(pub(super) Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Captured {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -498,7 +503,7 @@ impl std::io::Write for Captured {
     }
 }
 
-fn capture_all_logs() -> Captured {
+pub(super) fn capture_all_logs() -> Captured {
     static CAPTURED: std::sync::OnceLock<Captured> = std::sync::OnceLock::new();
     CAPTURED
         .get_or_init(|| {

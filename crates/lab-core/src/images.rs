@@ -78,6 +78,11 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub min: Option<Resources>,
+        /// `build` only: the catalog id of the (downloaded) cloud image the base image is
+        /// built on, instead of an installer ISO (WP-12: Ubuntu Desktop on Ubuntu Server).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub build_from: Option<String>,
     }
 
     pub struct CatalogPreset {

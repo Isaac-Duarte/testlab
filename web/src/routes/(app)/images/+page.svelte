@@ -37,7 +37,7 @@
 	let toEdit = $state<Image | null>(null);
 	let editOpen = $state(false);
 	const loadError = $derived(cat.error ?? imgs.error);
-	const setups = $derived(catalog && library ? catalog.os.map((o) => osSetup(o, library, catalog.media)) : []);
+	const setups = $derived(catalog && library ? catalog.os.map((o) => osSetup(o, library, catalog.media, catalog.os)) : []);
 	const automated = $derived(setups.filter((s) => !s.manual));
 	const manual = $derived(setups.filter((s) => s.manual));
 	// The page's one primary button: the quickest thing not done yet (a download beats a build).

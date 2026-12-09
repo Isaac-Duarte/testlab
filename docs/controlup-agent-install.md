@@ -98,7 +98,9 @@ In Testlab:
 
   The tenant and code are scrubbed from every file. Big files keep only their last 20 MiB.
 
-## Linux (WP-12, not built yet)
+## Linux (automatic in Testlab, WP-12)
+
+ControlUp's instructions:
 
 ```
 curl -fsSLO https://downloads.sip.controlup.com/sip-install-v2.sh
@@ -106,12 +108,71 @@ chmod +x sip-install-v2.sh
 sudo ./sip-install-v2.sh -t <tenant> -d <code> [-p <proxy host:port>] [-x <proxy test IP>] [-g <group>]
 ```
 
-- `-x` needs `-p`.
-- The group can't be changed after the install.
-- Agent binary: `https://downloads.sip.controlup.com/avaceesipagent-linux` (the script fetches
-  it).
-- Agent profiles already store the group, the proxy and the proxy test IP, and a Linux download
-  address that defaults to the script above, so WP-12 needs no schema change.
+- `-x` needs `-p`. The group can't be changed after the install.
+- What the script does (read from `sip-install-v2.sh`, December 2026; it is a plain
+  `/bin/sh` script): checks its options (`-t` and `-d` required), downloads
+  `https://downloads.sip.controlup.com/avaceesipagent-linux.tar` with wget or curl,
+  unpacks it into `/usr/local/avacee/` (`sipagent` and helpers; `libedgesdk.so` is
+  symlinked into `/usr/lib` and `/lib`), stores the tenant and code with
+  `sipagent ... store_settings_only=1`, writes `/etc/systemd/system/avaceesip.service`
+  ("ControlUp Edge DX Service"), enables and starts it, and checks `pidof sipagent`. The
+  agent logs to `/var/log/avacee/`. Exit codes: 2 = wget failed, 3 = curl failed, 1 =
+  anything else. There is no package, no Agent Manager and no uninstaller on Linux.
+- `-t` is "the first part of the domain" in the script's help (`acme` for
+  `acme.sip.controlup.com`). Testlab passes the profile's tenant as it is, so enter it the
+  way ControlUp shows it for Linux.
+
+**How Testlab runs it** (the profile's Linux method set to Automatic; everything goes through
+the QEMU guest agent as root, nothing over SSH):
+
+1. A `before-agent` snapshot, as on Windows.
+2. The installer (uploaded to the profile, or downloaded on the host from the profile's
+   address, default the script above) is copied to `/var/tmp/testlab-agent/` in the guest.
+3. The profile's command is run there, default
+   `/bin/sh "{installer}" -t "{tenant}" -d "{code}"`. Testlab adds `-g`, `-p` and `-x` from the
+   profile unless the command has them. Each part is one argument (no shell in between), so
+   spaces and quotes in the values are safe. The script's output, colours removed and the
+   tenant and code replaced with `<redacted>`, ends up in the job log (last 2,000
+   characters) and in `/var/tmp/testlab-agent/install-output.log` in the guest.
+4. A status check (below). The job fails with the script's own reason (exit 2/3: "couldn't
+   download the agent from ControlUp", with a hint about the machine's internet access).
+
+Commands are checked when the profile is saved and again before an install: no shell
+operators (`|`, `&&`, `;`, `>`, `$(`, backticks), and for `sip-install-v2.sh` only its options,
+each with a value, `-t` and `-d` present, `-x` only with `-p`. Other commands work too (for
+example `dpkg -i "{installer}"` for a `.deb`), as long as they use `{installer}`.
+
+**Check status** reads, without changing anything:
+
+- packages whose name contains `controlup` or `avacee` (dpkg, or rpm), with their version;
+- systemd units whose name or description matches (`systemctl list-units` /
+  `list-unit-files`), with their state (`systemctl show`);
+- whether the script's agent (`/usr/local/avacee/sipagent`) is there.
+
+Installed and running: "ControlUp Edge DX agent is installed and its service is running."
+The version is shown only for a package (Testlab doesn't run the agent binary to ask it).
+
+**Collect logs** zips, with the tenant and code scrubbed from every file (big files keep their
+last 20 MiB): the install and uninstall logs in `/var/tmp/testlab-agent/`, files under
+`/var/log/avacee/`, `*.log`/`*.txt`/`*.json`/`*.xml`/`*.config` files whose path contains
+`controlup` or `avacee` under `/var/log`, `/usr/local` and `/opt`, and `journalctl -u` of each
+matching unit.
+
+**Uninstall** removes a package with the package manager (`apt-get purge`, `dnf`, `zypper` or
+`rpm`), and the script's install the way the script made it: `systemctl disable --now
+avaceesip`, stop `sipagent`, delete the unit file, the `libedgesdk.so` links that point into
+`/usr/local/avacee`, `/usr/local/avacee` and `/var/log/avacee`, then `daemon-reload`. A status
+check afterwards must find nothing. Reverting to `before-agent` also works.
+
+**Assumptions** (tested with a stand-in script that copies the real one's options and layout,
+not with ControlUp's installer, which needs a real tenant):
+
+- The script's options and layout stay as above. If ControlUp renames the unit or the folder,
+  status still finds anything named `controlup`/`avacee`, but uninstall only knows
+  `avaceesip.service` and `/usr/local/avacee`.
+- The agent stores the tenant and code in its settings in a form Testlab doesn't read; if a
+  log the agent writes contains the code encoded (not as typed), scrubbing can't catch it.
+- Start on first boot (an agent baked into a base image) is Windows-only for now.
 
 ## macOS 13.7.2+ (WP-14, not built yet)
 

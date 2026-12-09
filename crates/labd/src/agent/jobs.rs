@@ -1,17 +1,20 @@
-//! The agent jobs on a Windows machine: install (before-agent snapshot → copy the installer
-//! in → run the silent-install command → check the service), uninstall, check status.
+//! The agent jobs on a Windows or Linux machine: install (before-agent snapshot → copy the
+//! installer in → run the silent-install command → check the service), uninstall, check
+//! status. The OS specifics are in [`windows`] and [`linux`].
 //!
 //! Secrets: the registration code is opened only here, substituted into the command right
 //! before it runs, and every line these jobs log or fail with goes through [`Scrub`].
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use lab_core::{
-    AgentMethod, AgentState, InstallerSource, LabError, LabResult, Machine, MachineState, OsFamily,
-    Provider, User,
+    AgentMethod, AgentOsMethod, AgentState, InstallerFile, InstallerSource, LabError, LabResult,
+    Machine, MachineState, OsFamily, Provider, User,
 };
 
+use super::linux::{self, LinuxStatus};
 use super::windows::{self, Status};
 use super::{
     BEFORE_AGENT_DESCRIPTION, BEFORE_AGENT_SNAPSHOT, ProfileRecord, TemplateValues,
@@ -111,19 +114,31 @@ pub fn check_steps() -> Vec<String> {
 
 /// Checks before queueing an agent job on `m` (plain-English errors).
 pub fn check_can_run(m: &Machine) -> LabResult<()> {
-    if m.os != OsFamily::Windows {
+    if !matches!(m.os, OsFamily::Windows | OsFamily::Linux) {
         return Err(LabError::unsupported_with_hint(
             format!("Installing the agent automatically on {}", os_label(&m.os)),
-            "Automatic installs support Windows only for now. For other systems, set the profile's method to Guided and follow the steps on the Agent tab.",
+            "Automatic installs support Windows and Linux for now. For other systems, set the profile's method to Guided and follow the steps on the Agent tab.",
         ));
     }
     if m.state != MachineState::Running {
         return Err(LabError::conflict(
             format!("{} isn't running", m.name),
-            Some("Start it, wait until Windows is up, and try again."),
+            Some(&format!(
+                "Start it, wait until {} is up, and try again.",
+                os_label(&m.os)
+            )),
         ));
     }
     Ok(())
+}
+
+/// The installer an admin uploads for `os`, for hints.
+fn installer_example(os: &OsFamily) -> &'static str {
+    match os {
+        OsFamily::Linux => "sip-install-v2.sh",
+        OsFamily::MacOs => "ControlUp Agent Manager.pkg",
+        _ => "agentmanagersetup.msi",
+    }
 }
 
 /// The profile's method for `m` must be automatic, with an installer uploaded.
@@ -159,17 +174,60 @@ pub fn check_profile(p: &ProfileRecord, m: &Machine) -> LabResult<()> {
                 p.name,
                 os_label(&m.os)
             ),
-            Some("An admin can upload it (agentmanagersetup.msi) on the Agent profiles page."),
+            Some(&format!(
+                "An admin can upload it ({}) on the Agent profiles page.",
+                installer_example(&m.os)
+            )),
         ));
     }
     Ok(())
 }
 
-async fn query_status(
+fn status_unreadable(m: &Machine, out: &lab_core::ExecOutput, scrub: &Scrub) -> LabError {
+    let detail: String = scrub
+        .text(format!("{} {}", out.stdout.trim(), out.stderr.trim()).trim())
+        .chars()
+        .take(300)
+        .collect();
+    LabError::backend(
+        format!(
+            "Couldn't read the agent's status from {} ({detail})",
+            m.name
+        ),
+        Some(match m.os {
+            OsFamily::Linux => {
+                "Check the machine is fully started (its guest agent answers), then use Check status."
+            }
+            _ => "Check the machine is fully started (signed-in desktop), then use Check status.",
+        }),
+    )
+}
+
+/// A Linux guest's packages and services (see [`linux::status_script`]).
+async fn query_linux(
+    provider: &Arc<dyn Provider>,
+    m: &Machine,
+    scrub: &Scrub,
+) -> LabResult<LinuxStatus> {
+    let out = sh(
+        provider,
+        &m.backend_ref,
+        &linux::status_script(),
+        &[],
+        SCRIPT_TIMEOUT,
+    )
+    .await?;
+    LinuxStatus::parse(&out.stdout).ok_or_else(|| status_unreadable(m, &out, scrub))
+}
+
+pub(crate) async fn query_status(
     provider: &Arc<dyn Provider>,
     m: &Machine,
     scrub: &Scrub,
 ) -> LabResult<Status> {
+    if m.os == OsFamily::Linux {
+        return Ok(query_linux(provider, m, scrub).await?.to_status());
+    }
     let out = ps(
         provider,
         &m.backend_ref,
@@ -177,20 +235,7 @@ async fn query_status(
         SCRIPT_TIMEOUT,
     )
     .await?;
-    Status::parse(&out.stdout).ok_or_else(|| {
-        let detail: String = scrub
-            .text(format!("{} {}", out.stdout.trim(), out.stderr.trim()).trim())
-            .chars()
-            .take(300)
-            .collect();
-        LabError::backend(
-            format!(
-                "Couldn't read the agent's status from {} ({detail})",
-                m.name
-            ),
-            Some("Check the machine is fully started (signed-in desktop), then use Check status."),
-        )
-    })
+    Status::parse(&out.stdout).ok_or_else(|| status_unreadable(m, &out, scrub))
 }
 
 /// Store what a status says about the agent; returns the plain-words summary.
@@ -208,7 +253,13 @@ async fn record_status(
     )
     .trim()
     .to_owned();
+    let linux = m.os == OsFamily::Linux;
     let (state, mut msg) = match (s.installed(), s.running()) {
+        // Linux has no Agent Manager: the service is the agent itself.
+        (true, true) if linux => (
+            AgentState::Installed,
+            format!("{product} is installed and its service is running."),
+        ),
         (true, true) => (
             AgentState::Installed,
             format!(
@@ -225,10 +276,16 @@ async fn record_status(
         (true, false) => (
             AgentState::Failed,
             match s.service_line() {
+                Some(l) if linux => format!(
+                    "The agent is installed, but its service isn't running ({l}). Use Collect logs to see why."
+                ),
                 Some(l) => format!(
                     "The agent is installed, but its service isn't running ({l}). If it was installed to start on first boot, restart the machine; otherwise use Collect logs to see why."
                 ),
-                None => "The agent is installed, but Windows has no ControlUp service. Use Collect logs to see why.".to_owned(),
+                None => format!(
+                    "The agent is installed, but {} has no ControlUp service. Use Collect logs to see why.",
+                    os_label(&m.os)
+                ),
             },
         ),
         (false, _) => (
@@ -425,6 +482,93 @@ async fn install_inner(
             Some("Upload it again (or download the latest) on the Agent profiles page."),
         ));
     }
+    let note = match m.os {
+        OsFamily::Linux => {
+            run_linux(
+                ctx, provider, m, profile, &method, &installer, &local, code, scrub, &mut i,
+            )
+            .await?
+        }
+        _ => {
+            run_windows(
+                ctx, provider, m, profile, &method, &installer, &local, code, scrub, opts, &mut i,
+            )
+            .await?
+        }
+    };
+
+    // Checking the agent service
+    ctx.step(i, None).await?;
+    let started = tokio::time::Instant::now();
+    let status = loop {
+        let s = query_status(provider, m, scrub).await?;
+        if (s.installed() && s.running()) || started.elapsed() >= SERVICE_WAIT {
+            break s;
+        }
+        // Not meant to start until the next boot: once the service exists, that's it.
+        if opts.start_on_first_boot && s.installed() && !s.services.is_empty() {
+            break s;
+        }
+        if !s.installed() && started.elapsed() >= SERVICE_POLL * 2 {
+            break s;
+        }
+        tokio::time::sleep(SERVICE_POLL).await;
+    };
+    if let Some(l) = status.service_line() {
+        ctx.log(format!("Service: {l}")).await?;
+    }
+    // ONLYSTARTONBOOT=1 goes into the agent's settings; the Agent Manager 2.18 MSI still
+    // starts its service, which then waits for the next boot to register.
+    let boot_note = (opts.start_on_first_boot && status.running()).then_some(
+        "Installed with ONLYSTARTONBOOT=1: it registers with the tenant on the machine's next boot, so this machine (or copies of it) connect then.",
+    );
+    let note = match (note, boot_note) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b).map(str::to_owned),
+    };
+    let (state, msg) =
+        record_status(st, m, &status, note.as_deref(), opts.start_on_first_boot).await?;
+    crate::agent::set_start_on_boot(
+        &st.db,
+        m.id,
+        opts.start_on_first_boot && state == AgentState::Installed,
+    )
+    .await?;
+    match state {
+        AgentState::Installed => Ok(msg),
+        AgentState::NotInstalled if m.os == OsFamily::Linux => Err(LabError::backend(
+            "The installer finished, but the machine has no ControlUp agent or service",
+            Some("Use Collect logs and read install-output.log for the reason."),
+        )),
+        AgentState::NotInstalled => Err(LabError::backend(
+            "The installer finished, but Windows doesn't list the agent as installed",
+            Some("Use Collect logs and read install.log for the reason."),
+        )),
+        _ => Err(LabError::backend(
+            msg,
+            Some(
+                "Collect logs from the Agent tab; go back to the before-agent snapshot to try again.",
+            ),
+        )),
+    }
+}
+
+/// Windows: copy the MSI in and run the command (msiexec from PowerShell with an exact
+/// command line). Returns a note about the outcome (e.g. a restart is needed).
+#[allow(clippy::too_many_arguments)]
+async fn run_windows(
+    ctx: &JobCtx,
+    provider: &Arc<dyn Provider>,
+    m: &Machine,
+    profile: &ProfileRecord,
+    method: &AgentOsMethod,
+    installer: &InstallerFile,
+    local: &Path,
+    code: &str,
+    scrub: &Scrub,
+    opts: InstallOpts,
+    i: &mut usize,
+) -> LabResult<Option<&'static str>> {
     let prep = ps(
         provider,
         &m.backend_ref,
@@ -444,7 +588,7 @@ async fn install_inner(
     }
     let guest_installer = format!("{}\\{}", windows::GUEST_DIR, installer.file_name);
     let bytes = provider
-        .push_file(&m.backend_ref, &local, &guest_installer)
+        .push_file(&m.backend_ref, local, &guest_installer)
         .await?;
     ctx.log(format!(
         "Copied {} ({:.1} MB) to {guest_installer}",
@@ -452,10 +596,10 @@ async fn install_inner(
         bytes as f64 / 1e6
     ))
     .await?;
-    i += 1;
+    *i += 1;
 
     // Running the installer
-    ctx.step(i, None).await?;
+    ctx.step(*i, None).await?;
     let (program, mut args) = render(
         &method.command,
         &TemplateValues {
@@ -526,61 +670,132 @@ async fn install_inner(
         Ok(n) => n,
         Err((msg, hint)) => return Err(LabError::backend(msg, Some(hint))),
     };
-    i += 1;
-
-    // Checking the agent service
-    ctx.step(i, None).await?;
-    let started = tokio::time::Instant::now();
-    let status = loop {
-        let s = query_status(provider, m, scrub).await?;
-        if (s.installed() && s.running()) || started.elapsed() >= SERVICE_WAIT {
-            break s;
-        }
-        // Not meant to start until the next boot: once the service exists, that's it.
-        if opts.start_on_first_boot && s.installed() && !s.services.is_empty() {
-            break s;
-        }
-        if !s.installed() && started.elapsed() >= SERVICE_POLL * 2 {
-            break s;
-        }
-        tokio::time::sleep(SERVICE_POLL).await;
-    };
-    if let Some(l) = status.service_line() {
-        ctx.log(format!("Service: {l}")).await?;
-    }
-    // ONLYSTARTONBOOT=1 goes into the agent's settings; the Agent Manager 2.18 MSI still
-    // starts its service, which then waits for the next boot to register.
-    let boot_note = (opts.start_on_first_boot && status.running()).then_some(
-        "Installed with ONLYSTARTONBOOT=1: it registers with the tenant on the machine's next boot, so this machine (or copies of it) connect then.",
-    );
-    let note = match (note, boot_note) {
-        (Some(a), Some(b)) => Some(format!("{a} {b}")),
-        (a, b) => a.or(b).map(str::to_owned),
-    };
-    let (state, msg) =
-        record_status(st, m, &status, note.as_deref(), opts.start_on_first_boot).await?;
-    crate::agent::set_start_on_boot(
-        &st.db,
-        m.id,
-        opts.start_on_first_boot && state == AgentState::Installed,
-    )
-    .await?;
-    match state {
-        AgentState::Installed => Ok(msg),
-        AgentState::NotInstalled => Err(LabError::backend(
-            "The installer finished, but Windows doesn't list the agent as installed",
-            Some("Use Collect logs and read install.log for the reason."),
-        )),
-        _ => Err(LabError::backend(
-            msg,
-            Some(
-                "Collect logs from the Agent tab; go back to the before-agent snapshot to try again.",
-            ),
-        )),
-    }
+    *i += 1;
+    Ok(note)
 }
 
-/// Uninstall the agent (msiexec /x with the installed product's code).
+/// Linux (WP-12): copy the installer in and run the command through `/bin/sh` (no shell
+/// parsing of the command itself: every word is one argument). The install script gets the
+/// profile's group and proxy as -g, -p and -x.
+#[allow(clippy::too_many_arguments)]
+async fn run_linux(
+    ctx: &JobCtx,
+    provider: &Arc<dyn Provider>,
+    m: &Machine,
+    profile: &ProfileRecord,
+    method: &AgentOsMethod,
+    installer: &InstallerFile,
+    local: &Path,
+    code: &str,
+    scrub: &Scrub,
+    i: &mut usize,
+) -> LabResult<Option<&'static str>> {
+    // Profiles saved before the check existed: fail now with the reason.
+    let template = super::tokenize(&method.command)?;
+    super::check_linux_template(&m.os, &template).map_err(|e| {
+        LabError::invalid(
+            format!("Profile \"{}\": {e}", profile.name),
+            Some("An admin can fix the command on the Agent profiles page (or reset it to the default)."),
+        )
+    })?;
+    let prep = sh(
+        provider,
+        &m.backend_ref,
+        &linux::prepare_script(),
+        &[],
+        SCRIPT_TIMEOUT,
+    )
+    .await?;
+    if prep.exit_code != 0 {
+        return Err(LabError::backend(
+            format!(
+                "Couldn't create {} in the machine: {}",
+                linux::GUEST_DIR,
+                scrub.text(format!("{} {}", prep.stdout.trim(), prep.stderr.trim()).trim())
+            ),
+            Some("Check the machine has finished starting, then try again."),
+        ));
+    }
+    let guest_installer = format!("{}/{}", linux::GUEST_DIR, installer.file_name);
+    let bytes = provider
+        .push_file(&m.backend_ref, local, &guest_installer)
+        .await?;
+    ctx.log(format!(
+        "Copied {} ({:.1} MB) to {guest_installer}",
+        installer.file_name,
+        bytes as f64 / 1e6
+    ))
+    .await?;
+    *i += 1;
+
+    // Running the installer
+    ctx.step(*i, None).await?;
+    let (program, mut args) = render(
+        &method.command,
+        &TemplateValues {
+            installer: &guest_installer,
+            tenant: &profile.tenant,
+            code,
+            log: linux::INSTALL_LOG,
+        },
+    )?;
+    let script = linux::runs_script(&template).is_some();
+    if script {
+        let extras = linux::script_extras(
+            &args,
+            profile.group.as_deref(),
+            profile.proxy.as_deref(),
+            profile.proxy_test_ip.as_deref(),
+        );
+        args.extend(extras);
+    }
+    ctx.log(format!(
+        "Running: {}",
+        scrub.text(&display_command(&program, &args))
+    ))
+    .await?;
+    let mut run = vec![guest_installer.clone(), program];
+    run.extend(args);
+    let out = sh(
+        provider,
+        &m.backend_ref,
+        &linux::run_script(),
+        &run,
+        INSTALL_TIMEOUT,
+    )
+    .await?;
+    ctx.log(format!("The installer exited with code {}", out.exit_code))
+        .await?;
+    for (what, text) in [("output", &out.stdout), ("errors", &out.stderr)] {
+        let t = linux::strip_ansi(text.trim());
+        let t = t.trim();
+        if !t.is_empty() {
+            let t: String = scrub.text(t).chars().take(2000).collect();
+            ctx.log(format!("Installer {what}: {t}")).await?;
+        }
+    }
+    if let Err((msg, hint)) = linux::install_exit(out.exit_code, script) {
+        return Err(LabError::backend(msg, Some(hint)));
+    }
+    *i += 1;
+    Ok(None)
+}
+
+/// Run a shell script in a Linux guest (`/bin/sh -c`), `args` as `$1...`.
+pub(crate) async fn sh(
+    provider: &Arc<dyn Provider>,
+    vm: &str,
+    script: &str,
+    args: &[String],
+    timeout: Duration,
+) -> LabResult<lab_core::ExecOutput> {
+    provider
+        .exec(vm, linux::SH, &linux::sh_args(script, args), Some(timeout))
+        .await
+}
+
+/// Uninstall the agent (Windows: msiexec /x with the installed products' codes; Linux: the
+/// package manager, and the install script's files and service).
 pub async fn uninstall(
     st: &AppState,
     ctx: &JobCtx,
@@ -588,6 +803,11 @@ pub async fn uninstall(
     m: &Machine,
 ) -> LabResult<String> {
     let scrub = all_secrets(st, Some(m.id)).await;
+    if m.os == OsFamily::Linux {
+        return uninstall_linux(st, ctx, provider, m, &scrub)
+            .await
+            .map_err(|e| scrub.err(e));
+    }
     let r = async {
         ctx.step(0, None).await?;
         let s = query_status(provider, m, &scrub).await?;
@@ -692,6 +912,111 @@ pub async fn uninstall(
     }
     .await;
     r.map_err(|e| scrub.err(e))
+}
+
+async fn uninstall_linux(
+    st: &AppState,
+    ctx: &JobCtx,
+    provider: &Arc<dyn Provider>,
+    m: &Machine,
+    scrub: &Scrub,
+) -> LabResult<String> {
+    ctx.step(0, None).await?;
+    let ls = query_linux(provider, m, scrub).await?;
+    if !ls.installed() {
+        let (_, msg) = record_status(st, m, &ls.to_status(), None, false).await?;
+        ctx.log("The agent isn't installed: nothing to uninstall.")
+            .await?;
+        return Ok(msg);
+    }
+    let packages = ls.packages_to_remove();
+    for p in &ls.packages {
+        ctx.log(format!("Found the package {} {}", p.name, p.version))
+            .await?;
+    }
+    if ls.script_install() {
+        ctx.log(format!(
+            "Found the agent installed by the install script ({}, {})",
+            linux::SCRIPT_DIR,
+            linux::SCRIPT_UNIT
+        ))
+        .await?;
+    }
+    for u in &ls.units {
+        ctx.log(format!("Found the service {} ({})", u.id, u.description))
+            .await?;
+    }
+    if packages.is_empty() && !ls.script_install() {
+        return Err(LabError::backend(
+            "The agent's service is there, but no package or install-script files to remove",
+            Some(
+                "It was installed some other way. Go back to the before-agent snapshot, or remove it inside the machine.",
+            ),
+        ));
+    }
+    ctx.step(1, None).await?;
+    if !packages.is_empty() {
+        ctx.log(format!("Removing: {}", packages.join(" "))).await?;
+    }
+    let out = sh(
+        provider,
+        &m.backend_ref,
+        &linux::uninstall_script(),
+        &packages,
+        INSTALL_TIMEOUT,
+    )
+    .await?;
+    ctx.log(format!("The uninstall exited with code {}", out.exit_code))
+        .await?;
+    let tail = scrub.text(out.stdout.trim());
+    if !tail.is_empty() {
+        let t: String = tail
+            .chars()
+            .rev()
+            .take(2000)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        ctx.log(format!("Uninstall output: {t}")).await?;
+    }
+    if out.exit_code != 0 {
+        let msg = format!(
+            "The package manager couldn't remove the agent (exit code {})",
+            out.exit_code
+        );
+        set_details(
+            &st.db,
+            m.id,
+            Some(&format!("Uninstall failed: {msg}")),
+            None,
+        )
+        .await?;
+        return Err(LabError::backend(
+            msg,
+            Some("Use Collect logs and read uninstall.log for the reason."),
+        ));
+    }
+    ctx.step(2, None).await?;
+    let ls = query_linux(provider, m, scrub).await?;
+    let (state, _) = record_status(st, m, &ls.to_status(), None, false).await?;
+    if state != AgentState::NotInstalled {
+        let mut left: Vec<String> = ls.packages.iter().map(|p| p.name.clone()).collect();
+        left.extend(ls.units.iter().map(|u| u.id.clone()));
+        if ls.script_agent {
+            left.push(linux::SCRIPT_AGENT.to_owned());
+        }
+        return Err(LabError::backend(
+            format!(
+                "The uninstall finished, but this is still there: {}",
+                left.join(", ")
+            ),
+            Some("Use Collect logs and read uninstall.log; restart the machine and try again."),
+        ));
+    }
+    crate::agent::clear_steps(&st.db, m.id).await?;
+    crate::agent::set_start_on_boot(&st.db, m.id, false).await?;
+    Ok("The agent was uninstalled.".to_owned())
 }
 
 /// "Check status": read the agent's state from the machine and record it.

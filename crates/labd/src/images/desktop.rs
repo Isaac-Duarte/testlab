@@ -1,0 +1,401 @@
+//! Golden images built on a Linux cloud image (WP-12, catalog `install: cloud_build`):
+//! Ubuntu Desktop 24.04 is the Ubuntu Server cloud image plus `ubuntu-desktop-minimal`.
+//!
+//! A `tl-golden-*` build VM (the normal Linux template: UEFI, virtio, VNC) is a linked clone
+//! of the cloud image with a cloud-init seed that installs the guest agent and runs
+//! `templates/linux-desktop-setup.sh` (the desktop, automatic sign-in for the machine's
+//! account, no screen lock). labd waits for the script's exit code through the guest agent,
+//! runs `templates/linux-generalize.sh` (cloud-init clean, empty machine-id, no SSH host
+//! keys; it powers the VM off), then flattens the disk into `<data_dir>/images/golden/`
+//! (read-only) and deletes the VM. Clones get the usual NoCloud seed (host name, account,
+//! password), so cloud-init gives each its own identity.
+//!
+//! Why the cloud image and not the Desktop ISO's autoinstall: it reuses the download Testlab
+//! already verifies (SHA256SUMS) and the clone path Ubuntu Server uses, needs no 6 GB ISO
+//! and no installer that asks for confirmation on the console. The cost: the build needs
+//! the Ubuntu archive (the desktop's packages; the golden image is about 5.4 GB).
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lab_core::{
+    CreateSpec, ImageState, LabError, LabResult, MachineState, OsFamily, Provider, ProviderKind,
+    Resources,
+};
+use uuid::Uuid;
+
+use super::golden::{BuildLog, BuildTimeouts, build_vm_name_with, save_golden};
+use super::seed;
+use super::store::{self, ImageRecord};
+use crate::catalog::OsEntry;
+use crate::jobs::JobCtx;
+use crate::state::AppState;
+
+/// The steps of a cloud-image build, as shown on the job.
+pub const STEPS: [&str; 6] = [
+    "Writing the setup seed",
+    "Creating the build machine",
+    "Installing the desktop",
+    "Preparing the image for clones",
+    "Saving the golden image",
+    "Removing the build machine",
+];
+
+pub fn steps_plan() -> Vec<String> {
+    STEPS.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// The build VM: enough memory for apt and GNOME's first start. The disk is the entry's
+/// minimum, so every allowed machine size fits on the golden.
+pub fn build_resources(o: &OsEntry) -> Resources {
+    Resources {
+        vcpus: 4,
+        memory_mib: 4096,
+        disk_gib: o.min.disk_gib.max(16),
+    }
+}
+
+/// Usual length of the setup step, for the progress bar.
+const EXPECT_SETUP: Duration = Duration::from_secs(25 * 60);
+const CAT: &str = "/bin/cat";
+const SH: &str = "/bin/sh";
+
+pub struct CloudBuild {
+    pub entry: OsEntry,
+    /// The cloud image it's built on (a ready golden of the `needs` entry).
+    pub base: ImageRecord,
+    /// The pending golden image row to fill in.
+    pub golden_id: Uuid,
+    pub keep_vm_on_failure: bool,
+    pub timeouts: BuildTimeouts,
+    pub vm_prefix: String,
+}
+
+struct Steps<'a> {
+    ctx: &'a JobCtx,
+    log: &'a BuildLog<'a>,
+    index: usize,
+}
+
+impl Steps<'_> {
+    async fn begin(&mut self, title: &str) -> LabResult<()> {
+        let i = STEPS
+            .iter()
+            .position(|s| *s == title)
+            .expect("a step from STEPS");
+        self.index = i;
+        self.log
+            .file(format!("== Step {} of {}: {title}", i + 1, STEPS.len()))
+            .await;
+        self.ctx.step(i, None).await
+    }
+
+    async fn within(&self, frac: f32, detail: Option<&str>) -> LabResult<()> {
+        let n = STEPS.len() as f32;
+        let overall = (self.index as f32 + frac.clamp(0.0, 0.99)) / n;
+        let title = STEPS[self.index];
+        let msg = match detail {
+            Some(d) => format!("{title} ({d})"),
+            None => title.to_owned(),
+        };
+        self.ctx.update(msg, Some(overall)).await
+    }
+}
+
+/// Runs in its own task, like the Windows build: a cancelled job still cleans up.
+pub async fn run(st: AppState, ctx: JobCtx, b: CloudBuild) -> LabResult<()> {
+    tokio::spawn(task(st, ctx, b))
+        .await
+        .map_err(|e| LabError::backend(format!("the build task stopped unexpectedly: {e}"), None))?
+}
+
+async fn task(st: AppState, ctx: JobCtx, b: CloudBuild) -> LabResult<()> {
+    let token = ctx.cancellation().clone();
+    let images = st.config.data_dir.join("images");
+    let log = BuildLog::new(images.join("logs").join(format!("{}.log", ctx.id())), &ctx);
+    let vm = build_vm_name_with(&b.vm_prefix, &b.entry.id);
+    let work = images.join("build").join(&vm);
+    let provider = st
+        .providers
+        .get(&ProviderKind::Libvirt)
+        .cloned()
+        .ok_or_else(|| {
+            LabError::backend(
+                "the libvirt backend isn't available, so images can't be built",
+                Some("Run `labctl doctor` on the host and fix what it reports, then restart labd."),
+            )
+        })?;
+    log.line(format!(
+        "Building the golden image for {} ({}) on {} in VM {vm}",
+        b.entry.name, b.entry.id, b.base.image.name
+    ))
+    .await;
+    let mut steps = Steps {
+        ctx: &ctx,
+        log: &log,
+        index: 0,
+    };
+    let mut created = false;
+    let result = tokio::select! {
+        r = build(&st, &provider, &b, &vm, &work, &log, &mut steps, &mut created) => r,
+        _ = token.cancelled() => Err(LabError::conflict(
+            "the build was cancelled",
+            Some("Start the build again."),
+        )),
+    };
+    let _ = tokio::fs::remove_dir_all(&work).await;
+    match &result {
+        Ok(()) => log.line("Build finished").await,
+        Err(e) => {
+            log.line(format!("BUILD FAILED: {e}")).await;
+            if let Some(h) = e.hint() {
+                log.line(format!("Hint: {h}")).await;
+            }
+            store::set_image_result(
+                &st.db,
+                b.golden_id,
+                ImageState::Failed,
+                None,
+                None,
+                Some(&e.to_string()),
+            )
+            .await
+            .ok();
+            if created {
+                if b.keep_vm_on_failure {
+                    let _ = provider.stop(&vm, true).await;
+                    log.line(format!("Kept the stopped build VM {vm} for inspection (delete it with `virsh undefine` when done)")).await;
+                } else {
+                    let _ = provider.stop(&vm, true).await;
+                    let _ = provider.delete(&vm).await;
+                    log.line(format!("Deleted the build VM {vm}")).await;
+                }
+            }
+        }
+    }
+    result
+}
+
+/// A file's contents in the guest (`None` until the guest agent answers or if it's missing).
+async fn guest_file(provider: &Arc<dyn Provider>, vm: &str, path: &str) -> Option<String> {
+    let out = provider
+        .exec(vm, CAT, &[path.to_owned()], Some(Duration::from_secs(30)))
+        .await
+        .ok()?;
+    (out.exit_code == 0).then_some(out.stdout)
+}
+
+async fn setup_log_tail(provider: &Arc<dyn Provider>, vm: &str) -> Option<String> {
+    let out = provider
+        .exec(
+            vm,
+            "/usr/bin/tail",
+            &["-n".into(), "80".into(), seed::LINUX_SETUP_LOG.into()],
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .ok()?;
+    (out.exit_code == 0).then_some(out.stdout)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build(
+    st: &AppState,
+    provider: &Arc<dyn Provider>,
+    b: &CloudBuild,
+    vm: &str,
+    work: &Path,
+    log: &BuildLog<'_>,
+    steps: &mut Steps<'_>,
+    created: &mut bool,
+) -> LabResult<()> {
+    // 1. The seed: the setup script and the guest agent, run by cloud-init.
+    steps.begin("Writing the setup seed").await?;
+    let seed_iso = work.join("seed.iso");
+    seed::write_iso(
+        &seed_iso,
+        "cidata",
+        &[
+            (
+                "user-data",
+                seed::desktop_build_user_data("tl-golden", seed::GUEST_USER),
+            ),
+            (
+                "meta-data",
+                seed::cloud_init_meta_data(Uuid::new_v4(), "tl-golden"),
+            ),
+        ],
+    )
+    .await?;
+
+    // 2. The build VM: a linked clone of the cloud image.
+    steps.begin("Creating the build machine").await?;
+    let resources = build_resources(&b.entry);
+    let spec = CreateSpec {
+        backend_name: vm.to_owned(),
+        os: OsFamily::Linux,
+        os_variant: b.entry.id.clone(),
+        resources: resources.clone(),
+        base_image: Some(b.base.image.path.clone()),
+        install_media: vec![seed_iso.to_string_lossy().into_owned()],
+        network: st.config.network.clone(),
+        gpu: false,
+    };
+    provider.create(&spec).await?;
+    *created = true;
+    log.line(format!(
+        "Created {vm}: {} vCPUs, {} GB memory, {} GB disk, on {}",
+        resources.vcpus,
+        resources.memory_mib / 1024,
+        resources.disk_gib,
+        b.base.image.path
+    ))
+    .await;
+    provider.start(vm).await?;
+
+    // 3. cloud-init installs the guest agent, then the setup script runs.
+    steps.begin("Installing the desktop").await?;
+    let started = Instant::now();
+    let code = loop {
+        if started.elapsed() > b.timeouts.install {
+            if let Some(l) = setup_log_tail(provider, vm).await {
+                log.line(format!("--- testlab-setup.log (last lines) ---\n{l}"))
+                    .await;
+            }
+            return Err(LabError::backend(
+                format!(
+                    "the desktop install didn't finish within {} minutes",
+                    b.timeouts.install.as_secs() / 60
+                ),
+                Some(
+                    "Build again with keep_vm_on_failure and look at /var/log/testlab-setup.log in the build VM; it needs the Ubuntu archive (archive.ubuntu.com) reachable.",
+                ),
+            ));
+        }
+        if provider.state(vm).await? == MachineState::Stopped {
+            return Err(LabError::backend(
+                "the build VM switched itself off during the desktop install",
+                Some("Build again with keep_vm_on_failure and look at its console."),
+            ));
+        }
+        if let Some(c) = guest_file(provider, vm, seed::LINUX_SETUP_DONE).await
+            && !c.trim().is_empty()
+        {
+            break c.trim().to_owned();
+        }
+        let frac = started.elapsed().as_secs_f32() / EXPECT_SETUP.as_secs_f32();
+        steps
+            .within(
+                frac.min(0.95),
+                Some(&format!(
+                    "{} min so far, usually about {}",
+                    started.elapsed().as_secs() / 60,
+                    EXPECT_SETUP.as_secs() / 60
+                )),
+            )
+            .await?;
+        tokio::time::sleep(b.timeouts.poll).await;
+    };
+    let tail = setup_log_tail(provider, vm).await.unwrap_or_default();
+    log.file(format!("--- testlab-setup.log (last lines) ---\n{tail}"))
+        .await;
+    log.line(format!(
+        "The desktop setup finished after {} min with exit code {code}",
+        started.elapsed().as_secs() / 60
+    ))
+    .await;
+    if code != "0" {
+        log.line(format!("--- testlab-setup.log (last lines) ---\n{tail}"))
+            .await;
+        return Err(LabError::backend(
+            format!("the desktop setup script failed (exit code {code})"),
+            Some(
+                "See the build log for the script's last lines. Usually the Ubuntu archive wasn't reachable; build again.",
+            ),
+        ));
+    }
+
+    // 4. A clean identity for clones; the script powers the VM off.
+    steps.begin("Preparing the image for clones").await?;
+    let out = provider
+        .exec(
+            vm,
+            SH,
+            &["-c".into(), seed::LINUX_GENERALIZE.into()],
+            Some(Duration::from_secs(300)),
+        )
+        .await?;
+    log.line(format!(
+        "generalize: exit {} {}",
+        out.exit_code,
+        out.stdout.trim()
+    ))
+    .await;
+    if out.exit_code != 0 {
+        return Err(LabError::backend(
+            format!(
+                "preparing the build VM for clones failed: {}",
+                out.stderr.trim()
+            ),
+            Some("Build again; keep the VM (keep_vm_on_failure) to look at it."),
+        ));
+    }
+    let started = Instant::now();
+    while provider.state(vm).await? != MachineState::Stopped {
+        if started.elapsed() > b.timeouts.sysprep {
+            return Err(LabError::backend(
+                "the build VM didn't power off after it was prepared",
+                Some("Build again; keep the VM (keep_vm_on_failure) to look at its console."),
+            ));
+        }
+        steps
+            .within((started.elapsed().as_secs_f32() / 60.0).min(0.95), None)
+            .await?;
+        tokio::time::sleep(b.timeouts.poll.min(Duration::from_secs(3))).await;
+    }
+
+    // 5. Flatten the disk (overlay + cloud image) into an independent golden image.
+    steps.begin("Saving the golden image").await?;
+    let src = st
+        .config
+        .data_dir
+        .join("machines")
+        .join(vm)
+        .join(lab_libvirt::plan::DISK_FILE);
+    let stamp = crate::db::fmt_ts(crate::db::now())[..16]
+        .replace([':', '-'], "")
+        .replace('T', "-");
+    let dest = st
+        .config
+        .data_dir
+        .join("images")
+        .join("golden")
+        .join(format!("{}-{stamp}.qcow2", b.entry.id));
+    let (size, sha) = save_golden(&src, &dest).await?;
+    store::set_image_path(&st.db, b.golden_id, &dest.to_string_lossy()).await?;
+    log.line(format!(
+        "Saved {} ({} bytes, sha256 {sha})",
+        dest.display(),
+        size
+    ))
+    .await;
+
+    // 6. Remove the build VM.
+    steps.begin("Removing the build machine").await?;
+    provider.delete(vm).await?;
+    *created = false;
+    store::set_image_result(
+        &st.db,
+        b.golden_id,
+        ImageState::Ready,
+        Some(size),
+        Some(&sha),
+        None,
+    )
+    .await?;
+    steps
+        .ctx
+        .update(format!("{} golden image is ready", b.entry.name), Some(1.0))
+        .await
+}

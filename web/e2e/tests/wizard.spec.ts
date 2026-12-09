@@ -21,7 +21,7 @@ test('unavailable systems are shown, disabled, with the reason', async ({ page }
 	await expect(windows).toHaveAccessibleDescription('An admin needs to build the Windows 11 base image first.');
 	const desktop = page.getByRole('radio', { name: /^Ubuntu Desktop/ });
 	await expect(desktop).toBeDisabled();
-	await expect(desktop).toHaveAccessibleDescription(/isn’t automated yet|isn't automated yet/);
+	await expect(desktop).toHaveAccessibleDescription('An admin needs to build the Ubuntu Desktop 24.04 base image first.');
 	// The one ready system is picked, and Next is on.
 	await expect(page.getByRole('radio', { name: /^Ubuntu Server/ })).toBeChecked();
 	await expect(page.getByRole('button', { name: 'Next: size' })).toBeEnabled();

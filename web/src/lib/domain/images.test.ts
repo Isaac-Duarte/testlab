@@ -92,6 +92,23 @@ describe('osSetup (download, manual)', () => {
 		expect(setupSummary(failed)).toMatch(/failed\. See below, then try again/);
 	});
 
+	it('a desktop built on the cloud image: download that image, then build', () => {
+		const ubu = os({ id: 'ubuntu-24.04-server', os: 'linux', setup: 'download', needs: [], downloadable: true, name: 'Ubuntu Server 24.04' });
+		const desk = os({ id: 'ubuntu-24.04-desktop', os: 'linux', setup: 'build', needs: [ubu.id], build_from: ubu.id, name: 'Ubuntu Desktop 24.04' });
+		const s = osSetup(desk, [], MEDIA, [ubu, desk]);
+		expect(s.items.map((i) => [i.label, i.catalogId, i.state])).toEqual([
+			['Ubuntu Server 24.04 image', ubu.id, 'missing'],
+			['Base image', desk.id, 'blocked']
+		]);
+		expect(s.items[0].downloadable).toBe(true);
+		expect(s.items[1].waitingFor).toBe('the Ubuntu Server 24.04 image');
+		expect(s.next?.catalogId).toBe(ubu.id);
+		const half = osSetup(desk, [img({ catalog_id: ubu.id, kind: 'golden' })], MEDIA, [ubu, desk]);
+		expect(half.items[1].state).toBe('missing');
+		expect(half.next?.catalogId).toBe(desk.id);
+		expect(setupSummary(half)).toBe('1 of 2 steps done.');
+	});
+
 	it('manual entries have no steps and say why', () => {
 		const s = osSetup(os({ setup: 'manual', reason: 'Not available yet: the Mac node arrives in a later release.' }), [], MEDIA);
 		expect(s.items).toEqual([]);

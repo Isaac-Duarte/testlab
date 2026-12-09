@@ -10,9 +10,10 @@ Every machine is a linked copy of a **base image** (golden image) for its system
 | System | How Testlab gets it | Base image |
 |---|---|---|
 | **Ubuntu Server 24.04** | **Download** (Ubuntu's cloud image, checked against its published SHA-256) | ready in a few minutes; no build |
+| **Ubuntu Desktop 24.04** | Built on the Ubuntu Server 24.04 image: **Download** that first | **Build base image…**, about 30 minutes, unattended; needs the Ubuntu archive |
 | **Windows 11** Pro | You provide the ISO (Microsoft's download links expire): [add the file](/docs/images/register-iso/). It also needs the **virtio-win** driver disc: **Download** | **Build base image…**, about 15 minutes, unattended |
 
-Other systems (Ubuntu Desktop, Windows Server, Fedora, ChromeOS Flex, GPU desktops, macOS) are listed with the reason they can't be used yet.
+Other systems (Windows Server, Fedora, ChromeOS Flex, GPU desktops, macOS) are listed with the reason they can't be used yet.
 
 `labctl catalog` shows the same, with what's missing for each system.
 
@@ -28,6 +29,17 @@ When the ISO and virtio-win are both in the library, press **Build base image…
 It takes about 15 minutes, sometimes longer, and runs on the server: you can close the tab. It needs 8 GB of free host RAM while it runs, and free space in the data folder for about twice the image's size. Windows is installed with Microsoft's generic key, so it isn't activated.
 
 If a build fails, its log is on the Images page (and `labctl image log <job>`). **Build again…** starts over. `labctl image build win11-24h2 --keep-vm-on-failure` keeps the failed build machine to look at.
+
+## First build (Ubuntu Desktop)
+
+Once the Ubuntu Server image is downloaded, press **Build base image…** on Ubuntu Desktop 24.04. Testlab:
+
+1. creates a build machine (4 vCPU, 4 GB RAM, 25 GB disk) from the Ubuntu Server image;
+2. installs Ubuntu's desktop (`ubuntu-desktop-minimal`: GNOME, Firefox) from the Ubuntu archive, sets the machine's account to sign in automatically, and turns off the screen lock and sleep;
+3. clears its identity (cloud-init, machine-id, SSH host keys), so each machine made from it gets its own host name, machine-id and SSH keys on its first boot;
+4. saves the result as the base image and removes the build machine.
+
+About 30 minutes, most of it installing the desktop's packages: the build machine needs internet access to the Ubuntu archive. The base image is about 5.5 GB. Machines need at least 4 GB of RAM (the Medium size). They open on the GNOME desktop in the browser console (VNC); the password is under **Show login**, for SSH, sudo or after signing out. The desktop's graphics aren't GPU-accelerated.
 
 ## Downloads
 

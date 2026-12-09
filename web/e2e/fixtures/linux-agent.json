@@ -1,0 +1,13 @@
+{
+	"job_delay_ms": 300,
+	"users": [
+		{ "login": "admin@example.com", "name": "Ada Admin", "role": "admin" },
+		{ "login": "member@example.com", "name": "Max Member", "role": "member" }
+	],
+	"images": [{ "catalog_id": "ubuntu-24.04-server" }],
+	"agent_profiles": [
+		{ "name": "Linux tenant", "tenant": "linux.example.com", "code": "E2E-CODE-0101", "linux": { "method": "automatic", "source": "upload" } },
+		{ "name": "Linux download", "tenant": "linux.example.com", "code": "E2E-CODE-0102", "linux": { "method": "automatic", "source": "download", "download_url": "http://127.0.0.1:9/sip-install-v2.sh" } }
+	],
+	"machines": [{ "owner": "member@example.com", "name": "max-ubuntu", "os_variant": "ubuntu-24.04-server" }]
+}

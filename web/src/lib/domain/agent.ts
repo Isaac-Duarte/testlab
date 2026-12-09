@@ -12,7 +12,7 @@ import type { OsKind } from './catalog.js';
 
 export const AGENT_OSES: { key: OsFamily; name: string; kind: OsKind; format: string }[] = [
 	{ key: 'windows', name: 'Windows', kind: 'win', format: '.msi' },
-	{ key: 'linux', name: 'Linux', kind: 'linux', format: '.deb' },
+	{ key: 'linux', name: 'Linux', kind: 'linux', format: 'install script or .deb' },
 	{ key: 'chrome_os', name: 'ChromeOS', kind: 'cros', format: 'no installer yet' },
 	{ key: 'mac_os', name: 'macOS', kind: 'mac', format: '.pkg' }
 ];
@@ -91,6 +91,22 @@ export const COMMAND_PLACEHOLDERS: [string, string][] = [
 ];
 
 export const DEFAULT_WINDOWS_COMMAND = 'msiexec /i "{installer}" /qn DEVREGCODE="{code}" TENANT="{tenant}" ALLUSERS=1 /l*v "{log}"';
+
+/** ControlUp's Linux install script, run as root (WP-12). */
+export const DEFAULT_LINUX_COMMAND = '/bin/sh "{installer}" -t "{tenant}" -d "{code}"';
+
+/** What a method switched to Automatic starts with, per OS ('' = none). */
+export const DEFAULT_COMMANDS: Record<OsFamily, string> = {
+	windows: DEFAULT_WINDOWS_COMMAND,
+	linux: DEFAULT_LINUX_COMMAND,
+	chrome_os: '',
+	mac_os: ''
+};
+
+/** What "Collect logs" gathers, per OS. */
+export function logsBlurb(os: OsFamily): string {
+	return os === 'linux' ? 'Zips the agent’s log files and its systemd journal for download.' : 'Zips the agent’s log folders and its Windows Event Log entries for download.';
+}
 
 /** ControlUp's official downloads ("download latest"), as labd defaults them. */
 export const DEFAULT_DOWNLOAD_URLS: Record<OsFamily, string> = {

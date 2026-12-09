@@ -18,11 +18,13 @@ labctl make-image win11-test "Win11 + Office" -d "Office 2024 and the test docum
 Testlab then:
 
 1. takes a safety snapshot of the machine (`before-base-image`), with its memory if it's running;
-2. starts it if it was stopped, waits for Windows, signs everyone out, removes Store apps installed for one user only (sysprep refuses them), and generalizes Windows with sysprep;
+2. starts it if it was stopped, waits for Windows, signs everyone out, removes Store apps installed or updated for one user only (sysprep refuses them), and generalizes Windows with sysprep;
 3. saves the disk as a new, independent base image (it doesn't depend on the catalog image the machine came from);
 4. goes back to the safety snapshot and deletes it, so the machine is exactly as it was: running if it was running.
 
 It takes about 15 minutes. The machine can't be used meanwhile, and open consoles disconnect. The image takes up to the machine's disk size on the host (usually much less), plus the machine's memory size while the job runs.
+
+Store apps that the Store updated after setup count as installed for one user, so Notepad, Calculator, Photos, Terminal and the Store itself are usually missing on machines made from the image (the source machine keeps them). Desktop apps (installed with an .exe or .msi) aren't affected.
 
 If anything fails or you cancel, the machine is put back the same way and no image is kept. The job log has sysprep's own error, for example a Store app it couldn't remove, or updates waiting for a restart (restart the machine, let them finish, then try again).
 

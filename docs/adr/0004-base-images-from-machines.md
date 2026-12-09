@@ -55,6 +55,8 @@ machine-wide settings come along. A clone gets at least the source machine's dis
 image remembers the agent profile/version if the agent was installed, and clones start with
 the agent marked installed.
 
+**Store apps (seen live).** sysprep refuses any Store app package installed for a user but not provisioned for all users, and the Store's own updates of inbox apps count (on a fresh Win11 clone: Notepad, Calculator, Terminal, Photos, the Store, about 35 packages). The job signs everyone out (removal stays "pending" for a signed-in user) and removes those packages for all users, so clones of the image lack them; the source machine gets them back with the snapshot. Open: re-provision the updated versions instead (needs the package files), or block Store auto-updates on machines meant to become images.
+
 **Linux** is refused for now ("Linux machines can't become base images yet"). The same
 snapshot-revert scheme would work with `cloud-init clean` + machine-id reset instead of
 sysprep; left for later.

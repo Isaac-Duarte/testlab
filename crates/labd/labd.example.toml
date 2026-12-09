@@ -74,7 +74,7 @@ import_existing_vms = false
 # their firmware settings either way.
 secure_boot_keys = true
 
-# How labd runs tc for slow networks (WP-15): the program, then arguments put before tc's
+# How labd runs tc for slow networks: the program, then arguments put before tc's
 # own. labd needs CAP_NET_ADMIN for it; deploy/labd.service grants exactly that.
 tc_command = ["tc"]
 

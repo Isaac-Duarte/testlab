@@ -1,5 +1,4 @@
--- WP-22: machine expiry and idle auto-stop. (Numbered 0008, not 0007: another work package
--- adds a 0007 migration for base images; the two don't depend on each other.)
+-- Machine expiry and idle auto-stop tracking columns.
 --
 -- keep_running:      the owner's/admin's opt-out of idle auto-stop.
 -- last_activity_at:  last API action on it, console session end, or job end (idle clock).

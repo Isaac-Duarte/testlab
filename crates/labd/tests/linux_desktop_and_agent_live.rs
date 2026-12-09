@@ -1,5 +1,5 @@
-//! WP-12 live checks against the host's libvirt. Ignored by default:
-//! `LAB_TEST_ROOT=/srv/controlup/test-scratch/wp12 cargo test -p labd --test wp12_live -- --ignored --nocapture --test-threads=1`
+//! Live Linux desktop and agent checks against the host's libvirt. Ignored by default:
+//! `LAB_TEST_ROOT=/srv/controlup/test-scratch/linux-desktop cargo test -p labd --test linux_desktop_and_agent_live -- --ignored --nocapture --test-threads=1`
 //!
 //! * `ubuntu_desktop_golden_and_clones`: downloads (or reuses `$LAB_TEST_ROOT/cache/`) the
 //!   Ubuntu Server cloud image, builds the Ubuntu Desktop golden image (needs the Ubuntu
@@ -141,8 +141,8 @@ struct Live {
 async fn start(tag: &str) -> Live {
     let root = test_root();
     assert!(
-        root.ends_with("wp12"),
-        "set LAB_TEST_ROOT=/srv/controlup/test-scratch/wp12 (got {})",
+        root.ends_with("linux-desktop"),
+        "set LAB_TEST_ROOT=/srv/controlup/test-scratch/linux-desktop (got {})",
         root.display()
     );
     let _ = tracing_subscriber::fmt()

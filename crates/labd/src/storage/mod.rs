@@ -1,4 +1,4 @@
-//! Where Testlab keeps things (WP-18, docs/storage.md):
+//! Where Testlab keeps things (see `docs/storage.md`):
 //!
 //! * **data** (`data_dir`): machine disks, golden images, seed discs, build scratch, the
 //!   database. Always needed; must be fast.
@@ -68,7 +68,7 @@ pub struct Status {
 }
 
 /// What members are told when a location can't be used: no host paths or commands, only
-/// that an admin can fix it (WP-23). Admins get the full reason and fix.
+/// that an admin can fix it. Admins get the full reason and fix.
 pub fn member_text(kind: StorageKind, drive_missing: bool) -> (String, String) {
     if drive_missing {
         (
@@ -438,7 +438,7 @@ fn capitalize(s: &str) -> String {
 
 // ---------------------------------------------------- size estimates ---
 
-/// Expected size of a finished golden image when nothing better is known (WP-09 builds).
+/// Expected size of a finished golden image when nothing better is known.
 /// A sysprepped Windows 11 24H2 golden takes about 14–20 GB on disk (its 64 GB disk is
 /// mostly empty); the build VM's disk peaks a little higher than the golden itself.
 pub fn golden_estimate(os: lab_core::OsFamily) -> u64 {

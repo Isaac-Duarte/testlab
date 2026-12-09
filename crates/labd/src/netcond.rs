@@ -1,4 +1,4 @@
-//! Network conditions (WP-15, ADR-0005): store a machine's condition, turn it into a
+//! Network conditions (ADR-0005): store a machine's condition, turn it into a
 //! [`NetworkPlan`] for its provider, and keep it applied.
 //!
 //! * Changing it (`PUT /api/machines/{id}/network`, [`set`]) applies it at once, running

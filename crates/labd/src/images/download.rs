@@ -25,7 +25,7 @@ pub fn human_bytes(n: u64) -> String {
     }
 }
 
-/// Reports "<verb> <what> (x of y)" with progress and ETA, throttled.
+/// Reports "`<verb> <what> (x of y)`" with progress and ETA, throttled.
 struct Reporter<'a> {
     ctx: &'a JobCtx,
     verb: &'a str,
@@ -79,7 +79,7 @@ impl<'a> Reporter<'a> {
     }
 }
 
-/// SHA-256 of a file, reporting progress as "Checking <what>".
+/// SHA-256 of a file, reporting progress as `"Checking <what>"`.
 pub async fn hash_file(ctx: Option<&JobCtx>, path: &Path, what: &str) -> LabResult<(u64, String)> {
     let mut f = tokio::fs::File::open(path).await.map_err(|e| {
         LabError::invalid(

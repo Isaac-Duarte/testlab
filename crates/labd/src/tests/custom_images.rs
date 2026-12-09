@@ -1,4 +1,4 @@
-//! WP-21: base images made from machines, against a real `ImageLibrary` on a temp folder
+//! Custom base images made from machines, against a real `ImageLibrary` on a temp folder
 //! with the FakeProvider (sysprep = the fake VM switches itself off). Clones need seed discs,
 //! so these tests skip without `xorriso`.
 
@@ -160,7 +160,7 @@ async fn owner_makes_an_image_everyone_uses_it_and_it_outlives_its_parent() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-    // The system's minimum size applies as for a fresh install (WP-23).
+    // The system's minimum size applies as for a fresh install.
     let (s, v) = post(
         &l.app,
         "/api/machines",

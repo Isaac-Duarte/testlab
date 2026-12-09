@@ -1,4 +1,4 @@
-//! WP-22 endpoints: the host's expiry / idle auto-stop settings, and per machine its expiry
+//! Lifecycle endpoints: the host's expiry / idle auto-stop settings, and per-machine expiry
 //! date and "Keep running". See [`crate::lifecycle`] for what labd does with them.
 
 use axum::extract::State;

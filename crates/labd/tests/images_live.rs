@@ -1,4 +1,4 @@
-//! Live image-library checks against the host's libvirt (WP-08/WP-09). Ignored by default:
+//! Live image-library checks against the host's libvirt. Ignored by default:
 //! `cargo test -p labd --test images_live -- --ignored --nocapture --test-threads=1`
 //!
 //! * `ubuntu_clone_boots_and_ssh_works`: downloads (or reuses a cached copy of) the Ubuntu

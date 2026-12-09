@@ -1,6 +1,6 @@
 //! "Collect logs": the installer's and the agent's logs from a Windows or Linux machine, as
 //! one zip the user downloads (`<data_dir>/agent/logs/<machine>/<job>.zip`, newest only).
-//! Linux (WP-12): the agent's log files and the systemd journal of its services
+//! Linux: the agent's log files and the systemd journal of its services
 //! (`journalctl -u`), staged by a shell script ([`linux::stage_logs_script`]).
 //!
 //! Like `/srv/controlup/scripts/vm-copy.py`, files move through the guest agent in chunks

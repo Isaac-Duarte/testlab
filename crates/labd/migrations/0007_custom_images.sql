@@ -1,4 +1,4 @@
--- WP-21: base images made from machines ("custom" images, ADR-0004), and agents installed
+-- Base images made from machines ("custom" images, ADR-0004), and agents installed
 -- to start on the machine's next boot.
 
 -- A custom image is an `images` row with kind 'golden' and custom = 1. `catalog_id` is the

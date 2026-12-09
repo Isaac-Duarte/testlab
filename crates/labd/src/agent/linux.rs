@@ -1,4 +1,4 @@
-//! Linux specifics (WP-12): where things go in the guest, the shell scripts that read the
+//! Linux guest specifics: where things go in the guest, the shell scripts that read the
 //! agent's state, collect its logs and remove it, and what the install script's exit codes
 //! mean. Everything runs through the guest agent (`guest-exec` of `/bin/sh -c <script>`),
 //! as root, without a terminal.

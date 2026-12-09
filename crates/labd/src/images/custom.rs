@@ -1,4 +1,4 @@
-//! WP-21: base images made from machines ("custom" images, ADR-0004).
+//! Base images made from machines ("custom" images, ADR-0004).
 //!
 //! A Windows machine becomes a base image in one job, and survives it:
 //!
@@ -595,7 +595,7 @@ async fn put_back(
     provider.delete_snapshot(vm, SAFETY_SNAPSHOT).await?;
     db::forget_snapshot(&st.db, p.m.id, SAFETY_SNAPSHOT).await?;
     let m = refresh_state(st, provider, &p.m, MachineState::Unknown).await?;
-    // WP-15: the safety snapshot's definition has the network it was taken with.
+    // The safety snapshot's definition carries the network it was taken with; reapply.
     crate::netcond::after_boot(st, p.m.id, Some(ctx), true).await;
     let _ = ctx
         .log(format!(

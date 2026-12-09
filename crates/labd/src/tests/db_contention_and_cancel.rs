@@ -1,5 +1,4 @@
-//! WP-25: job submit cancel-safety and SQLite contention. Each test here failed before its
-//! fix (see docs/BACKLOG.md, WP-25).
+//! Job submission cancel-safety and SQLite write-lock contention regression tests.
 
 use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicUsize, Ordering};

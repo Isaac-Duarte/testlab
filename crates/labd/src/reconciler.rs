@@ -6,7 +6,7 @@
 //! unknown backend machines (owned by the first admin). It never starts, stops, creates or
 //! deletes anything on a backend.
 //!
-//! ## Several labds on one host (WP-17)
+//! ## Several labds on one host
 //!
 //! Providers never list another labd instance's machines. What they do list is handled by
 //! [`Ownership`]:
@@ -69,7 +69,7 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
         let every = Duration::from_secs(state.config.reconcile_interval_secs);
         let mut backoff = BusyBackoff::new("reconcile", every, Duration::from_secs(300));
         loop {
-            // A job that nothing works on any more mustn't keep its machine busy (WP-25).
+            // A job that nothing works on any more mustn't keep its machine busy.
             state.jobs.reap_orphans().await;
             let wait = match reconcile_once(&state).await {
                 Err(e) if is_db_busy(&e) => backoff.busy(&e),

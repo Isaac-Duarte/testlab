@@ -1,5 +1,5 @@
 # testlab: generalize a Linux build machine
-# Run by labd in the build machine (WP-12) right before it becomes a golden image: every
+# Run by labd in the build machine right before it becomes a golden image: every
 # clone must get its own identity. cloud-init runs again on each clone (new instance id from
 # its seed disc): host name, the machine's account, fresh SSH host keys, the network.
 set -e

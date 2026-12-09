@@ -21,7 +21,7 @@ pub struct Catalog {
 pub enum InstallMethod {
     Autounattend,
     CloudInit,
-    /// A golden built by booting another entry's cloud image with a build seed (WP-12).
+    /// A golden built by booting another entry's cloud image with a build seed.
     CloudBuild,
     Manual,
 }
@@ -339,7 +339,7 @@ mod tests {
         assert!(ubu.download_is_golden());
         assert!(ubu.source.sha256_url.is_some());
         assert!(matches!(c.entry("virtio-win"), Some(Entry::Media(_))));
-        // Ubuntu Desktop is built on the Ubuntu Server cloud image (WP-12).
+        // Ubuntu Desktop is built on the Ubuntu Server cloud image.
         let desk = c.os_entry("ubuntu-24.04-desktop").unwrap();
         assert_eq!(desk.install, InstallMethod::CloudBuild);
         assert_eq!(desk.build, Some(CloudBuildKind::Desktop));
@@ -350,7 +350,7 @@ mod tests {
         for id in ["chromeos-flex", "macos-15"] {
             assert!(c.os_entry(id).unwrap().unavailable.is_some(), "{id}");
         }
-        // WP-24: more Windows versions, built like Windows 11.
+        // Additional Windows editions built with the same autounattend flow as Windows 11.
         for (id, drivers, key, server) in [
             ("win11-24h2", "w11", true, false),
             ("win10-22h2", "w10", true, false),

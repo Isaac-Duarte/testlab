@@ -87,7 +87,7 @@ Host capacity, the RAM reserve, expiry and idle stop.
 
 | Method | Path | |
 |---|---|---|
-| `GET` | `/api/health` | Liveness check (no auth). Also names this labd's instance id (WP-17), for telling several labds on one host apart. |
+| `GET` | `/api/health` | Liveness check (no auth). Also names this labd's instance id, for telling several labds on one host apart. |
 | `PATCH` | `/api/host` | Admins: change how much RAM is always left free for non-lab services. Kept in the database (survives restarts) and wins over `memory_reserve_mib` in labd's config. |
 | `GET` | `/api/host/capacity` | RAM, disk (of the data dir), CPU threads, GPU (if `nvidia-smi` is present), host name, and each storage location (data, library, archive): free space, whether it's usable now (e.g. its USB drive is mounted), and what kind of disk it's on. Members get the locations without paths, devices or commands (an unusable one says to ask an admin). |
 | `GET` | `/api/host/lifecycle` | What labd does on its own with expired and idle machines. Everyone can read it. |
@@ -127,7 +127,7 @@ OS catalog and image library.
 | `PATCH` | `/api/images/{id}` | Rename a custom image or change its description (its creator or an admin). |
 | `DELETE` | `/api/images/{id}` | Delete an image: admins any, members a custom image they made. Refused while a machine is cloned from it or a golden image was built from it (ADR-0002 #9). Registered host files are only forgotten, never deleted. |
 | `POST` | `/api/images/{id}/backup` | Admins: copy a ready golden image into the archive (`labctl image backup`). |
-| `POST` | `/api/machines/{id}/make-image` | Make a base image from a Windows machine (its owner or an admin; WP-21). The machine is generalized with sysprep under a safety snapshot and put back as it was afterwards; the image is independent of the image the machine came from. 202 + the image (pending) and the job, about 15 minutes. |
+| `POST` | `/api/machines/{id}/make-image` | Make a base image from a Windows machine (its owner or an admin). The machine is generalized with sysprep under a safety snapshot and put back as it was afterwards; the image is independent of the image the machine came from. 202 + the image (pending) and the job, about 15 minutes. |
 
 ## agent
 

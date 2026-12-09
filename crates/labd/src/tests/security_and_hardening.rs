@@ -1,4 +1,4 @@
-//! WP-23: hardening. Each test here failed before its fix.
+//! Security and hardening regression tests.
 
 use super::*;
 
@@ -334,7 +334,7 @@ async fn admins_change_the_default_quota_for_new_members() {
 // ---------- 9. every audit action labd writes has words in the UI ----------
 
 /// The action of every `audit(` call in labd's source (and of `audited_job(` and
-/// `audit_submitted(`, WP-26): the first string literal after it that looks like
+/// `audit_submitted(`): the first string literal after it that looks like
 /// `thing.verb`.
 fn audit_actions_in(dir: &std::path::Path, out: &mut std::collections::BTreeSet<String>) {
     for e in std::fs::read_dir(dir).unwrap() {

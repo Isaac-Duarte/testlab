@@ -1,4 +1,4 @@
-//! WP-26: job, build and status fixes found by QA on real libvirt.
+//! Job duration estimates, build heartbeats, guest-agent readiness waits, and status recovery.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;

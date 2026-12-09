@@ -1,4 +1,4 @@
-//! WP-23: team-wide defaults admins change on the Team page: the quota new members get, and
+//! Team-wide defaults admins change on the Team page: the quota new members get, and
 //! how long the audit log is kept (ADR-0002 #10: a year by default). Both live in labd's
 //! internal settings (not `/api/settings`, which is admin-written text). The lifecycle pass
 //! deletes audit entries older than the retention ([`prune_audit`]).

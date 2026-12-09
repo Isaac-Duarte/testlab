@@ -4,7 +4,7 @@
   windowsPE: wipe disk 0 (GPT), load the virtio storage + network drivers, install
   "{{IMAGE_NAME}}"{{KEY_NOTE}}. specialize: no automatic device encryption (clones get a
   fresh TPM), no automatic Store app updates (sysprep refuses Store apps updated for one
-  user; WP-24), no Server Manager at sign-in on Windows Server. oobeSystem: boot into
+  user), no Server Manager at sign-in on Windows Server. oobeSystem: boot into
   AUDIT MODE, where the built-in Administrator is logged on automatically and auditUser runs \testlab\setup.ps1 from the
   seed disc. labd then runs sysprep /generalize /oobe /shutdown through the guest agent.
 -->

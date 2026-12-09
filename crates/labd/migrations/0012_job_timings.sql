@@ -1,4 +1,4 @@
--- WP-26: how long jobs really took on this host, for estimates (median of recent runs).
+-- Recorded job durations on this host for median-based progress estimates.
 CREATE TABLE job_timings (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     kind        TEXT NOT NULL,  -- what was timed: create, build, snapshot, make_image

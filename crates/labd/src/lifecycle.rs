@@ -1,4 +1,4 @@
-//! WP-22: machines that delete themselves (expiry) and idle machines that stop themselves.
+//! Machine lifecycle automation: automatic expiry ("Deletes itself") and idle auto-stop.
 //!
 //! A background pass ([`sweep`], every [`SWEEP_EVERY`]) looks at every machine. Everything it
 //! does goes through the normal jobs (delete, stop), so the UI shows it live, and is
@@ -7,7 +7,7 @@
 //! ## What it never touches
 //!
 //! Only machines that are *ours* (ADR-0003): rows labd created (not imported or re-adopted,
-//! see [`reconciler::was_adopted`]) whose backend lists them as [`Ownership::Ours`] in this
+//! see [`crate::reconciler::was_adopted`]) whose backend lists them as [`Ownership::Ours`] in this
 //! pass. Legacy, foreign and pre-existing VMs, and every machine of a backend whose listing
 //! failed, are left alone. Machines with a job queued or running are skipped too (and the
 //! job manager refuses a second job on a machine anyway).
@@ -118,7 +118,7 @@ pub struct Report {
     pub stopped: Vec<Uuid>,
     /// A wall-clock jump was detected in this pass.
     pub clock_jump: bool,
-    /// Audit entries deleted for being older than the retention (WP-23).
+    /// Audit entries deleted for being older than the configured retention period.
     pub audit_pruned: u64,
 }
 

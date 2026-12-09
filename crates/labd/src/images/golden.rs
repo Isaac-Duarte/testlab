@@ -315,7 +315,7 @@ pub struct WindowsBuild {
 /// After a restart that interrupted builds: delete the build VMs still running (nothing builds
 /// while labd starts). Stopped ones are kept: a failed build left them on purpose
 /// (`keep_vm_on_failure`). Only this labd's own build VMs: another labd on the same host may
-/// be building right now (WP-17). Returns the names deleted.
+/// be building right now. Returns the names deleted.
 pub async fn remove_interrupted_builds(
     provider: &Arc<dyn Provider>,
     data_dir: &Path,

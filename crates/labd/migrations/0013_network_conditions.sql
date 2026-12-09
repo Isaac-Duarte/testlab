@@ -1,4 +1,4 @@
--- WP-15: network conditions per machine (ADR-0005).
+-- Per-machine network conditions and error state (ADR-0005).
 --
 -- machines.network_condition: the condition as JSON (lab_core::NetworkCondition); NULL =
 --   normal. Applied again by labd whenever the machine starts, restarts, goes back to a

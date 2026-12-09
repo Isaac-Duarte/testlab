@@ -79,10 +79,9 @@ pub fn api_error(e: &LabError) -> ApiError {
 pub const DB_BUSY_RETRY_SECS: u64 = 30;
 const DB_BUSY_HINT: &str = "The host's disk is overloaded (often VMs or image builds writing heavily). Try again in a minute.";
 
-/// SQLite couldn't get its lock within the busy timeout (SQLITE_BUSY or SQLITE_LOCKED, any
+/// SQLite couldn't get its lock within the busy timeout (`SQLITE_BUSY` or `SQLITE_LOCKED`, any
 /// extended code), or no database connection came free in time: the disk is overloaded,
-/// nothing is broken. Answered with 503 and a retry hint; background passes back off on
-/// it (WP-25).
+/// nothing is broken. Answered with 503 and a retry hint; background passes back off on it.
 pub fn is_db_busy(e: &LabError) -> bool {
     let LabError::Other(inner) = e else {
         return false;

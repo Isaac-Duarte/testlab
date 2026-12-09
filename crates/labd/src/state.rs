@@ -39,9 +39,9 @@ pub struct Inner {
     pub consoles: ConsoleTickets,
     /// Storage locations (data, library, archive): availability and free space.
     pub storage: Arc<Storage>,
-    /// Expiry and idle auto-stop (WP-22): settings, console sessions, clocks.
+    /// Expiry and idle auto-stop: settings, console sessions, clocks.
     pub lifecycle: crate::lifecycle::Lifecycle,
-    /// Network conditions (WP-15): what was applied, one apply at a time per machine.
+    /// Network conditions: what was applied, one apply at a time per machine.
     pub net: crate::netcond::NetState,
 }
 

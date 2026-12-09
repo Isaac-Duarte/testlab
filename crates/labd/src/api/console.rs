@@ -236,7 +236,7 @@ pub async fn open_console(
     }
     let provider = provider_for(&st, &m.provider)?;
     let mut endpoints = provider.consoles(&m.backend_ref).await?;
-    // WP-15: offline or isolated, the host can't reach the guest's own RDP/SSH: only the
+    // When offline or isolated, the host can't reach the guest's own RDP/SSH: only the
     // screen console (a host-side display) works.
     if matches!(
         m.network_condition.mode,
@@ -435,7 +435,7 @@ async fn run_tunnel(
         tracing::warn!(error = %e, "console: audit failed");
     }
 
-    // WP-22: an open console keeps the machine from counting as idle; closing it is activity.
+    // An open console keeps the machine from counting as idle; closing it counts as activity.
     let open = st.lifecycle.console_opened(m.id);
     crate::lifecycle::touch(&st, m.id).await;
     let stats = lab_guac::relay(session, rx, tx, &cfg, st.shutdown.clone().cancelled_owned()).await;

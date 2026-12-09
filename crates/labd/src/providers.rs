@@ -21,7 +21,7 @@ pub fn register(registry: &mut Registry, provider: Arc<dyn Provider>) {
 /// starts and the UI can explain what's wrong instead of the service crash-looping.
 ///
 /// `instance_id` is this labd's id ([`crate::db::instance_id`]): backends stamp it into the
-/// machines they define and leave machines with another id alone (WP-17).
+/// machines they define and leave machines with another id alone.
 pub async fn build_registry(config: &Config, instance_id: &str) -> anyhow::Result<Registry> {
     Ok(build(config, instance_id).await?.0)
 }

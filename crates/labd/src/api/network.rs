@@ -1,4 +1,4 @@
-//! Network conditions (WP-15): what the host offers, and changing a machine's condition.
+//! Network conditions: what the host offers, and changing a machine's condition.
 
 use axum::extract::State;
 use lab_core::{LabError, Machine, MachineState, NetworkCondition, NetworkOptions};

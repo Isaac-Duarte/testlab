@@ -1,5 +1,5 @@
 //! Where a new machine's disk comes from: the OS catalog, the image library (ISOs, golden
-//! images, downloads, builds) and per-machine first-boot seeds (WP-08/WP-09).
+//! images, downloads, builds) and per-machine first-boot seeds.
 //!
 //! Downloaded discs go to the library (`library_dir`, default `<data_dir>/images/iso/`;
 //! may be a removable drive, see docs/storage.md). Everything else lives under
@@ -58,7 +58,7 @@ pub struct NewMachine {
     pub backend_ref: String,
     pub os: OsFamily,
     pub os_variant: String,
-    /// A custom base image (WP-21) to clone instead of the catalog image.
+    /// A custom base image to clone instead of the catalog image.
     pub base_image: Option<Uuid>,
 }
 
@@ -68,7 +68,7 @@ pub const NO_IMAGE_HINT: &str = "Ask an admin to add it on the Images page (`lab
 pub trait ImageCatalog: Send + Sync {
     /// Ok if a machine of this variant can be created now, else an error saying why.
     async fn check(&self, db: &Db, os: &OsFamily, os_variant: &str) -> LabResult<()>;
-    /// Like [`check`](Self::check) for a custom base image (WP-21): it exists, is ready and
+    /// Like [`check`](Self::check) for a custom base image: it exists, is ready and
     /// is based on `os_variant`. Returns it. The catalog image itself isn't needed.
     async fn check_custom(
         &self,
@@ -463,7 +463,7 @@ impl ImageLibrary {
         };
         store::insert_image(&st.db, &rec).await?;
         let (st2, name) = (st.clone(), entry.name().to_owned());
-        // A downloaded base image: its download time is its "build" estimate (WP-26).
+        // A downloaded base image: its download time serves as its "build" estimate.
         let timed = golden.then(|| entry.id().to_owned());
         let job = st
             .jobs
@@ -835,7 +835,7 @@ impl ImageLibrary {
         Ok(job)
     }
 
-    /// Build a golden image on another entry's cloud image (`cloud_build`, WP-12).
+    /// Build a golden image on another entry's cloud image (`cloud_build`).
     async fn start_cloud_build(
         &self,
         st: &AppState,
@@ -1056,7 +1056,7 @@ impl ImageLibrary {
                 )
                 .await?;
             }
-            // Desktop clones too: the golden has no identity of its own (WP-12).
+            // Desktop clones too: the golden image has no identity of its own.
             InstallMethod::CloudInit | InstallMethod::CloudBuild => {
                 let ud = seed::cloud_init_user_data(
                     &hostname,

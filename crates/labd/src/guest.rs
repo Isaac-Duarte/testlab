@@ -1,4 +1,4 @@
-//! WP-26: is the guest up? Start and Restart wait for the QEMU guest agent to answer before
+//! Guest readiness probes: Start and Restart wait for the QEMU guest agent to answer before
 //! they succeed (so Check status right after works), and a guest agent that doesn't answer
 //! right after a boot is explained as "still starting", not "install the guest agent".
 

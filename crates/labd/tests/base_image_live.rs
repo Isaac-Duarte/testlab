@@ -1,4 +1,4 @@
-//! Live WP-21 check against the host's libvirt: make a base image from a Windows machine.
+//! Live check against the host's libvirt: make a custom base image from a Windows machine.
 //!
 //! `cargo test -p labd --test base_image_live -- --ignored --nocapture --test-threads=1`
 //!
@@ -388,8 +388,8 @@ async fn wait_desktop(l: &Live, vm: &str, user: &str) {
     }
 }
 
-const MARKER_FILE: &str = r"C:\testlab-wp21-marker.txt";
-const MARKER_KEY: &str = r"HKLM:\SOFTWARE\TestlabWP21";
+const MARKER_FILE: &str = r"C:\testlab-base-image-marker.txt";
+const MARKER_KEY: &str = r"HKLM:\SOFTWARE\TestlabBaseImage";
 
 #[tokio::test]
 #[ignore = "needs libvirt, 16 GB free RAM, the cached test golden (or the ISOs); ~1 hour"]
@@ -487,7 +487,7 @@ async fn windows_machine_to_base_image() {
         &l.router,
         "POST",
         &format!("/api/machines/{sid}/make-image"),
-        Some(json!({ "name": "WP-21 live", "description": "marker file + key" })),
+        Some(json!({ "name": "base-image live", "description": "marker file + key" })),
     )
     .await;
     let iid = v["image"]["id"].as_str().unwrap().to_owned();

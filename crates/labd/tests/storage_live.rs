@@ -1,4 +1,4 @@
-//! WP-18 against the host's real libvirt: a `tl-test-*` linked clone is archived
+//! Live storage and archiving test against the host's real libvirt: a `tl-test-*` linked clone is archived
 //! (flattened + compressed), removed, restored (linked to its golden image again), and then
 //! its whole data folder is moved with `migrate-storage` between two scratch folders; after
 //! each step `qemu-img check` passes and the domain is defined and boots.
@@ -18,7 +18,7 @@ use labd::config::Config;
 use labd::storage::migrate::{self, LibvirtDomains, Request};
 
 const URI: &str = "qemu:///system";
-const INSTANCE: &str = "wp18-storage-live-test";
+const INSTANCE: &str = "storage-live-test";
 const ALPINE_URL: &str =
     "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/cloud/alpine-3.25.0-x86_64-tiny-r0.qcow2";
 const ALPINE_FILE: &str = "alpine-3.25.0-x86_64-tiny-r0.qcow2";

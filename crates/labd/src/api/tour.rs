@@ -1,4 +1,4 @@
-//! WP-16: whether the signed-in person has seen the first-login tour (shown once per person,
+//! First-login tour state: whether the signed-in person has seen the tour (shown once per person,
 //! restartable from Help). Kept server-side so it follows them across browsers. The
 //! queries live here, not in `db.rs`: nothing else reads the `user_tours` table.
 

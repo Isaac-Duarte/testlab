@@ -1,4 +1,4 @@
-//! WP-17: several labds share one host; each only adopts and acts on its own machines.
+//! Multi-instance isolation: several labds share one host; each only adopts and acts on its own machines.
 //! The fake provider models the libvirt classes: ours, foreign (another instance's, never
 //! listed), legacy (made before instance ids) and pre-existing.
 
@@ -59,7 +59,7 @@ async fn foreign_machines_are_never_imported_or_touched() {
     let app = test_app_custom(Arc::new(FakeImages), |c| c.import_existing_vms = true).await;
     get(&app, "/api/me", ALICE).await;
     app.provider
-        .add_foreign("tl-pilot-wp11-win-f8e7", MachineState::Running, res());
+        .add_foreign("tl-pilot-dev-win-f8e7", MachineState::Running, res());
     app.provider.clear_calls();
     let r = reconciler::reconcile_once(&app.state).await.unwrap();
     assert_eq!(r, reconciler::Report::default());
@@ -67,14 +67,14 @@ async fn foreign_machines_are_never_imported_or_touched() {
     assert_read_only(&app);
     // Nothing on the provider will act on it.
     let p = &app.provider;
-    let e = p.delete("tl-pilot-wp11-win-f8e7").await.unwrap_err();
+    let e = p.delete("tl-pilot-dev-win-f8e7").await.unwrap_err();
     assert!(e.to_string().contains(FOREIGN_ERROR), "{e}");
-    assert!(p.start("tl-pilot-wp11-win-f8e7").await.is_err());
-    assert!(p.stop("tl-pilot-wp11-win-f8e7", true).await.is_err());
-    assert!(p.claim("tl-pilot-wp11-win-f8e7").await.is_err());
-    assert!(p.state("tl-pilot-wp11-win-f8e7").await.is_err());
+    assert!(p.start("tl-pilot-dev-win-f8e7").await.is_err());
+    assert!(p.stop("tl-pilot-dev-win-f8e7", true).await.is_err());
+    assert!(p.claim("tl-pilot-dev-win-f8e7").await.is_err());
+    assert!(p.state("tl-pilot-dev-win-f8e7").await.is_err());
     assert_eq!(
-        p.vm("tl-pilot-wp11-win-f8e7").unwrap().state,
+        p.vm("tl-pilot-dev-win-f8e7").unwrap().state,
         MachineState::Running
     );
 }
@@ -140,22 +140,22 @@ async fn legacy_machine_without_a_row_is_another_instances() {
     }
 }
 
-/// The WP-17 bug: production adopted a dev instance's clone ("re-adopted" as a Testlab
+/// Regression: production must not adopt a dev instance's clone ("re-adopted" as a Testlab
 /// machine missing from its DB). After the upgrade that ghost row is removed, and the clone
 /// is not claimed (it isn't production's).
 #[tokio::test]
 async fn ghost_row_of_another_instances_legacy_machine_is_forgotten() {
     let app = test_app().await;
     get(&app, "/api/me", ALICE).await;
-    // Before WP-17 every tl- domain looked like this labd's: re-adopted.
+    // Legacy untagged `tl-` domains belong to pre-instance-id installs and can be re-adopted.
     app.provider
-        .add_ours("tl-pilot-wp11-win-f8e7", MachineState::Running, res());
+        .add_ours("tl-pilot-dev-win-f8e7", MachineState::Running, res());
     reconciler::reconcile_once(&app.state).await.unwrap();
     let ghost = all_machines(&app).await[0].clone();
     assert_eq!(ghost["notes"], reconciler::READOPT_NOTE);
     // Seen through the upgraded labd: it's a legacy domain this labd never created.
     app.provider
-        .set_ownership("tl-pilot-wp11-win-f8e7", Ownership::Legacy, false);
+        .set_ownership("tl-pilot-dev-win-f8e7", Ownership::Legacy, false);
     app.provider.clear_calls();
 
     let r = reconciler::reconcile_once(&app.state).await.unwrap();
@@ -164,7 +164,7 @@ async fn ghost_row_of_another_instances_legacy_machine_is_forgotten() {
     assert!(all_machines(&app).await.is_empty());
     assert!(!app.provider.calls().iter().any(|c| c.starts_with("claim")));
     assert_read_only(&app);
-    let vm = app.provider.vm("tl-pilot-wp11-win-f8e7").unwrap();
+    let vm = app.provider.vm("tl-pilot-dev-win-f8e7").unwrap();
     assert_eq!(vm.ownership, Ownership::Legacy);
     assert_eq!(vm.state, MachineState::Running);
     let (_, audit) = get(&app, "/api/audit", ALICE).await;

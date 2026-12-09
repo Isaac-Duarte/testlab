@@ -158,13 +158,13 @@ os = "linux"
 name = "Ubuntu Desktop 24.04"
 variant = "LTS"
 description = "GNOME desktop in the browser."
-# The Ubuntu Server cloud image plus ubuntu-desktop-minimal (WP-12): reuses the verified
+# The Ubuntu Server cloud image plus ubuntu-desktop-minimal: reuses the verified
 # cloud image and the cloud-init clone path; the build needs the Ubuntu archive.
 install = "cloud_build"
 build = "desktop"
 needs = ["ubuntu-24.04-server"]
 min = { vcpus = 2, memory_mib = 4096, disk_gib = 25 }
-# Measured on the reference host (WP-12 live test, with Windows builds running alongside):
+# Measured on the reference host (live test with Windows builds running alongside):
 # desktop install 26 min, whole build 28 min; a clone is ready in about 2.5 min.
 minutes = 3
 build_minutes = 30

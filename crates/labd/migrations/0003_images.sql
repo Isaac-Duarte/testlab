@@ -1,5 +1,4 @@
--- WP-08/WP-09: image library and per-machine guest details.
--- (Numbered 0003 so it can't collide with a parallel 0002 migration.)
+-- Image library and per-machine guest credentials/seed details.
 
 CREATE TABLE images (
     id          TEXT PRIMARY KEY NOT NULL,

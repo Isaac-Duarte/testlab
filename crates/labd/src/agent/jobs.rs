@@ -256,7 +256,7 @@ async fn record_status(
     let linux = m.os == OsFamily::Linux;
     let (state, mut msg) = match (s.installed(), s.running()) {
         // Linux has no Agent Manager: the service is the agent itself.
-        // Short on purpose (WP-27): what's installed, then what happens next.
+        // Intentionally concise: what's installed, then what happens next.
         (true, true) if linux => (
             AgentState::Installed,
             format!("{product} installed and running."),

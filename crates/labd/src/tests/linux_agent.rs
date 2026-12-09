@@ -1,4 +1,4 @@
-//! WP-12: the ControlUp agent on Linux machines, with a scripted fake Ubuntu guest
+//! ControlUp agent on Linux machines, with a scripted fake Ubuntu guest
 //! ([`crate::fake::FakeLinuxAgent`]): install with ControlUp's install script (and the
 //! profile's group and proxy as options), check status, collect logs (files + journal),
 //! uninstall (the script's files, or a package), command checks, and a grep of everything

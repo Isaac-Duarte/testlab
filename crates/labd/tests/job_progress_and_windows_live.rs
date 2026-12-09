@@ -1,8 +1,8 @@
-//! Live WP-26 checks against the host's libvirt: job heartbeats, restart waiting for the
-//! guest agent, Make base image (untested live since WP-24) and its job log, the clean
+//! Live checks against the host's libvirt: job heartbeats, restart waiting for the
+//! guest agent, Make base image and its job log, the clean
 //! snapshot of a clone of it, and Secure Boot in new clones.
 //!
-//! `LAB_TEST_ROOT=/srv/controlup/test-scratch/wp26 cargo test -p labd --test wp26_live -- --ignored --nocapture --test-threads=1`
+//! `LAB_TEST_ROOT=/srv/controlup/test-scratch/job-progress cargo test -p labd --test job_progress_and_windows_live -- --ignored --nocapture --test-threads=1`
 //!
 //! * `w26_golden`: builds `$LAB_TEST_ROOT/cache/w26-win11-24h2-golden.qcow2` (once) with this
 //!   labd's templates from `LAB_WIN_ISO` / `LAB_VIRTIO_ISO` (defaults: the ISOs in
@@ -364,7 +364,7 @@ async fn build_golden_into_cache(catalog_id: &str, iso: &str) {
     assert_eq!(job["state"], "succeeded", "{job}");
     eprintln!("GOLDEN {catalog_id} built in {}", mins(t));
     eprintln!("final message: {}", job["message"]);
-    // WP-26: long guest steps say they are still working; no host paths for users.
+    // Long guest steps emit heartbeats and never leak host paths to users.
     assert!(job_log.contains("Still "), "no heartbeat lines: {job_log}");
     assert!(
         !job_log.contains(&l.cleanup.dir.to_string_lossy().to_string()),
@@ -568,7 +568,7 @@ async fn assert_secure_boot(l: &Live, vm: &str) {
     }
 }
 
-/// The machine policies WP-24 sets on every clone.
+/// The Windows machine policies configured on every clone.
 async fn assert_policies(l: &Live, vm: &str) -> String {
     let p = guest_ps(
         l,
@@ -646,14 +646,14 @@ async fn per_user_store_apps(l: &Live, vm: &str) -> String {
 async fn make_image(l: &Live, m: &Value, name: &str) -> (String, String) {
     let t = Instant::now();
     // The flattened image is about the size of the golden plus what the machine added
-    // (12.3 GB for Win11 in WP-21); the safety snapshot is internal and small.
+    // (around 12 GB for Windows 11); the safety snapshot is internal and small.
     check_disk(15 * GIB);
     let id = m["id"].as_str().unwrap();
     let v = api(
         &l.router,
         "POST",
         &format!("/api/machines/{id}/make-image"),
-        Some(json!({ "name": name, "description": "WP-26 live test" })),
+        Some(json!({ "name": name, "description": "Windows live test" })),
     )
     .await;
     let iid = v["image"]["id"].as_str().unwrap().to_owned();
@@ -764,7 +764,7 @@ fn vnc_of(vm: &str) -> (u16, String) {
 /// Fix 2 on Linux (Restart and Start wait for the guest agent; Check status right after),
 /// fix 6 (a clone's real time), and fix 7: what the guest gets for keysyms sent over VNC
 /// the way guacd sends them, with `LAB_RFB_KEYS` = a small RFB client script
-/// (`<script> HOST PORT PASSWORD bare|shift`; see the WP-26 report).
+/// (`<script> HOST PORT PASSWORD bare|shift`).
 /// Uses `$LAB_TEST_ROOT/cache/ubuntu-24.04-server-cloudimg-amd64.img` (Ubuntu's cloud image).
 #[tokio::test]
 #[ignore = "needs libvirt and a cached Ubuntu Server cloud image; ~15 minutes"]
@@ -910,7 +910,7 @@ async fn catalog_os(l: &Live, id: &str) -> Value {
         .clone()
 }
 
-/// Fixes 2-4 and 6 and WP-24's Make base image, on the cached golden (`w26_golden`).
+/// End-to-end checks for Secure Boot, restart wait, and Make base image on the cached golden (`w26_golden`).
 #[tokio::test]
 #[ignore = "needs libvirt, 16 GB free RAM and the cached Windows 11 golden; ~1.5 hours"]
 async fn w26_win11() {
@@ -1005,10 +1005,10 @@ async fn w26_win11() {
     .await
     .unwrap();
 
-    // Make base image (WP-24, never run live before): fix 4's log.
+    // Make base image: verify progress reporting and scrubbed log output.
     let per_user = per_user_store_apps(&l, &svm).await;
     eprintln!("Store apps for one user only (removed by the job): {per_user:?}");
-    let (iid, log) = make_image(&l, &src, "WP-26 live").await;
+    let (iid, log) = make_image(&l, &src, "Windows live").await;
     evidence("make-image-job-log.json", &log);
     let data = l.cleanup.dir.to_string_lossy().to_string();
     assert!(!log.contains(&data), "a host path in the job log");

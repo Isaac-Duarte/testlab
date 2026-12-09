@@ -1,4 +1,4 @@
-//! WP-26: estimates from this host's history. Successful jobs record how long they ran
+//! Duration estimates from this host's history. Successful jobs record how long they ran
 //! (`JobCtx::time_as`), per kind of work and OS variant; an estimate is the median of the
 //! last [`RUNS`] of them, or the catalog's typical figure until there are any. The catalog
 //! API returns them with each OS (`CatalogOs::ready`, `build`, `snapshot`, `make_image`).
@@ -24,7 +24,7 @@ pub const SNAPSHOT_SECS: u64 = 20;
 pub const MAKE_IMAGE_SECS: u64 = crate::images::custom::TYPICAL_MINUTES as u64 * 60;
 const BUILD_DEFAULT_MIN: u64 = 15;
 
-/// Record a successful run (and forget all but the last [`KEEP`] of its kind and key).
+/// Record a successful run (and retain only the most recent 20 runs of its kind and key).
 pub async fn record(db: &Db, kind: &str, key: &str, seconds: u64) -> LabResult<()> {
     sqlx::query(
         "INSERT INTO job_timings (kind, key, seconds, finished_at) VALUES (?1, ?2, ?3, ?4)",

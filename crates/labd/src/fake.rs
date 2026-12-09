@@ -21,12 +21,12 @@ pub struct FakeVm {
     /// Names of the snapshots taken while it ran: going back to one of them leaves it
     /// running (with its memory), to any other leaves it shut off, as with libvirt.
     pub running_snapshots: Vec<String>,
-    /// Whose VM it is, like the libvirt provider's classes (WP-17): `create()` makes `Ours`,
+    /// Whose VM it is, mirroring the libvirt provider's classes: `create()` makes `Ours`,
     /// `add_existing` `Unmanaged`, `add_legacy` `Legacy`.
     pub ownership: Ownership,
     /// Another labd instance's VM (see `add_foreign`): never listed, every call refused.
     pub foreign: bool,
-    /// What `apply_network` last set (WP-15); kept across stop/start like libvirt's
+    /// What `apply_network` last set; kept across stop/start like libvirt's
     /// definition (shaping only means something while it runs).
     pub net: lab_core::NetworkPlan,
     /// Bumped by every start: the host-side device ("tap") of a new boot is a new one.
@@ -550,7 +550,7 @@ impl Provider for FakeProvider {
         {
             return Ok(out);
         }
-        // sysprep for a base image (WP-21): Windows shuts itself down.
+        // sysprep for a base image: Windows shuts itself down.
         if decode_powershell(args)
             .is_some_and(|s| s.starts_with(crate::images::custom::SYSPREP_MARKER))
         {
@@ -561,7 +561,7 @@ impl Provider for FakeProvider {
                 stderr: String::new(),
             });
         }
-        // Seconds since boot (WP-26: Start and Restart wait for the guest agent): a guest
+        // Seconds since boot (Start and Restart wait for the guest agent): a guest
         // that booted moments ago.
         if (program == "/bin/cat" && args.first().map(String::as_str) == Some("/proc/uptime"))
             || args.iter().any(|a| a.contains("LastBootUpTime"))
@@ -804,7 +804,7 @@ impl Provider for FakeProvider {
     }
 }
 
-/// A scripted ControlUp agent in fake Linux guests (WP-12), per VM: answers the Linux agent
+/// A scripted ControlUp agent in fake Linux guests, per VM: answers the Linux agent
 /// scripts (`crate::agent::linux`) the way a real Ubuntu guest with ControlUp's install
 /// script would. Tests flip its switches; e2e fake mode attaches one to every provider.
 #[derive(Debug)]

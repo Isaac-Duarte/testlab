@@ -2,7 +2,7 @@
 # pass of the clone's first boot by the golden image's bootstrap script.
 #  * sets the computer name (from the clone's answer file next to it),
 #  * notes when the answer file's local account already exists (an image made from a machine,
-#    WP-21): Windows Setup then keeps the account and its profile and sets its password from
+#    custom image): Windows Setup then keeps the account and its profile and sets its password from
 #    the answer file in the oobeSystem pass (seen live). Changing it here doesn't work: the
 #    Workstation service isn't running yet in this pass,
 #  * sets machine policies: no automatic Store app updates, no Server Manager at sign-in,
@@ -54,7 +54,7 @@ if ($x) {
     } catch { Log "Couldn't look up the local account: $_" }
 }
 
-# Machine policies (WP-24), also for clones of images made before they were in the golden
+# Machine policies, also applied to clones of older images that predate them in the golden
 # build: no automatic Store app updates (sysprep refuses Store apps updated for one user, so
 # "Make base image" would have to remove them), no suggested Store apps, no Server Manager
 # at sign-in on Windows Server. To let the Store update apps on one machine, delete the

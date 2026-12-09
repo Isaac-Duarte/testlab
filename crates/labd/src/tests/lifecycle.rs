@@ -1,4 +1,4 @@
-//! WP-22: expiry ("Deletes itself") and idle auto-stop. The clock is injected: the sweep
+//! Lifecycle automation: expiry ("Deletes itself") and idle auto-stop. The clock is injected: the sweep
 //! takes a [`Now`], and idle machines are made by moving their timestamps back, so nothing
 //! here sleeps for hours.
 
@@ -498,7 +498,7 @@ async fn idle_stop_after_the_set_hours() {
     assert_eq!(stop["user_login"], "system");
     assert_eq!(stop["detail"]["reason"], "idle");
     assert_eq!(stop["detail"]["idle_hours"], 4);
-    // WP-27: the machine says why it's stopped, until its state changes again; a machine
+    // The machine records why it was stopped until its state changes again; a machine
     // someone stopped doesn't.
     let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;
     assert_eq!(v["idle_stopped_hours"], 4, "{v}");

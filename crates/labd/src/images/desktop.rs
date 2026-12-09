@@ -1,4 +1,4 @@
-//! Golden images built on a Linux cloud image (WP-12, catalog `install: cloud_build`):
+//! Golden images built on a Linux cloud image (catalog `install: cloud_build`):
 //! Ubuntu Desktop 24.04 is the Ubuntu Server cloud image plus `ubuntu-desktop-minimal`.
 //!
 //! A `tl-golden-*` build VM (the normal Linux template: UEFI, virtio, VNC) is a linked clone

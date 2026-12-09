@@ -1,4 +1,4 @@
--- WP-18: archived machines. A machine with a row here has state 'archived': its VM and
+-- Archived machines. A machine with a row here has state 'archived': its VM and
 -- disk are gone, and `path` (inside archive_dir) holds the flattened copy and its
 -- manifest.json.
 

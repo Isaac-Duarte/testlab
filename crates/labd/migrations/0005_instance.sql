@@ -1,4 +1,4 @@
--- WP-17: each labd has a stable instance id, stamped into the Testlab metadata of every
+-- Each labd has a stable instance id, stamped into the Testlab metadata of every
 -- libvirt domain it defines, so several labds sharing one host (production and dev
 -- instances) only adopt and act on their own machines. One row, created on first start
 -- (db::instance_id) and never changed.

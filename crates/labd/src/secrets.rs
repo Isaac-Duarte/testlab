@@ -1,4 +1,4 @@
-//! Secrets at rest (WP-11): agent registration codes and guest passwords are sealed with
+//! Secrets at rest: agent registration codes and guest passwords are sealed with
 //! ChaCha20-Poly1305 under a 32-byte key kept in a file outside the database
 //! (`key_file`, default `/etc/labd/key`; created with mode 0600 on first start).
 //!
@@ -283,14 +283,14 @@ fn replace_all(data: &mut Vec<u8>, needle: &[u8], with: &[u8]) -> usize {
     n
 }
 
-// ---------- guest passwords (WP-09 rows written before WP-11) ----------
+// ---------- legacy plaintext guest password migration ----------
 
 pub fn guest_password_purpose(machine_id: &str) -> String {
     format!("guest_password:{machine_id}")
 }
 
-/// Seal guest passwords still stored in plain text (rows written before WP-11; migration
-/// 0004 added the `password_sealed` flag). Runs at every start; returns how many it sealed.
+/// Seal any legacy guest passwords still stored in plain text (migration 0004 added the
+/// `password_sealed` flag). Runs at every start and returns how many rows were sealed.
 pub async fn seal_plaintext_guest_passwords(db: &Db, sb: &SecretBox) -> LabResult<u64> {
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT machine_id, password FROM machine_guest WHERE password_sealed = 0")

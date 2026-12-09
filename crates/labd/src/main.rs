@@ -1,3 +1,6 @@
+//! `labd` binary entrypoint: loads configuration, initializes SQLite and encryption keys,
+//! starts background reconciler/lifecycle/network tasks, and serves the HTTP API and embedded UI.
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -95,8 +98,8 @@ async fn main() -> anyhow::Result<()> {
     let db = db::open(&db_path)
         .await
         .with_context(|| format!("can't open database {}", db_path.display()))?;
-    // Secrets at rest: the key comes first, so plaintext guest passwords from before WP-11
-    // are sealed before anything can read them.
+    // Secrets at rest: load or create the encryption key first so any legacy plaintext
+    // guest passwords are sealed before anything reads them.
     let (secret_box, origin) = SecretBox::load_or_create(&config.key_file)?;
     match origin {
         KeyOrigin::Created => tracing::warn!(
@@ -147,7 +150,7 @@ async fn main() -> anyhow::Result<()> {
         data_dir: config.data_dir.clone(),
         memory_reserve_mib: config.memory_reserve_mib,
     });
-    // WP-17: several labds may share this libvirt host; this id marks our machines.
+    // Several labds may share this libvirt host; this id marks our machines.
     let instance_id = db::instance_id(&db).await?;
     tracing::info!(%instance_id, "labd instance");
     let (registry, libvirt) = providers::build(&config, &instance_id).await?;

@@ -90,14 +90,14 @@ pub struct Fixture {
     /// is a plain folder in the data dir). Change it later with `POST /__test/archive-drive`.
     #[serde(default)]
     pub archive_drive: Option<DriveState>,
-    /// Whether the fixture's users have already seen the first-login tour (WP-16). Default
+    /// Whether the fixture's users have already seen the first-login tour. Default
     /// true, so it doesn't cover the screens other tests look at; `false` shows it.
     #[serde(default = "default_true")]
     pub tour_seen: bool,
-    /// Base images made from machines (WP-21), ready; added after `machines`.
+    /// Base images made from machines, ready; added after `machines`.
     #[serde(default)]
     pub custom_images: Vec<FixtureCustomImage>,
-    /// Slow networks can be applied (WP-15; default true). false = as on a host where labd
+    /// Slow networks can be applied (default true). false = as on a host where labd
     /// lacks CAP_NET_ADMIN: the Slow options show as unavailable.
     #[serde(default = "default_true")]
     pub net_shaping: bool,
@@ -206,7 +206,7 @@ pub struct FixtureMachine {
     /// "Keep running" on (never stopped for being idle).
     #[serde(default)]
     pub keep_running: bool,
-    /// Pretend it has been idle this long already (WP-22; fake mode only): its last activity
+    /// Pretend it has been idle this long already (fake mode only): its last activity
     /// and state change are moved back, and so is labd's start (the idle floor).
     #[serde(default)]
     pub idle_for_minutes: Option<u64>,
@@ -214,7 +214,7 @@ pub struct FixtureMachine {
     /// Windows installer to run).
     #[serde(default)]
     pub agent: Option<FixtureAgent>,
-    /// Its network condition (WP-15), a `PUT /api/machines/{id}/network` body, e.g.
+    /// Its network condition, a `PUT /api/machines/{id}/network` body, e.g.
     /// `{"mode": "offline"}` or `{"mode": "slow", "preset": "slow_wan"}`.
     #[serde(default)]
     pub network: Option<Value>,
@@ -452,7 +452,7 @@ impl FakeLab {
         let router = crate::app(state.clone());
         let mut seeded = seed(&state, &router, &fixture).await?;
         seeded.fixture = name.to_owned();
-        // Seeding's instant fake jobs aren't durations to estimate from (WP-26): the screens
+        // Seeding's instant fake jobs aren't durations to estimate from: the screens
         // start with the catalog's figures.
         sqlx::query("DELETE FROM job_timings")
             .execute(&state.db)
@@ -466,7 +466,7 @@ impl FakeLab {
         *provider.op_delay.lock().unwrap() = delay;
         let reconciler = crate::reconciler::spawn(state.clone());
         let lifecycle = crate::lifecycle::spawn(state.clone());
-        // Network conditions (WP-15): ends with the state's shutdown token.
+        // Network conditions loop: ends with the state's shutdown token.
         drop(crate::netcond::spawn(state.clone()));
         let old = self.current.write().unwrap().replace(Current {
             state,
@@ -702,7 +702,7 @@ async fn build_state(
         // which on a lab host can be a real VM's screen. A dead port: consoles fail fast.
         guacd_addr: "127.0.0.1:9".into(),
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
-        // WP-15: the fake provider never runs tc; a non-default command marks slow networks
+        // The fake provider never runs tc; a non-default command marks slow networks
         // as available (the default `tc` needs CAP_NET_ADMIN, which labd-e2e doesn't have).
         tc_command: if net_shaping {
             vec!["true".into()]
@@ -713,7 +713,7 @@ async fn build_state(
     };
     let db = db::open(&config.db_path()).await?;
     let provider = Arc::new(FakeProvider::new());
-    // Linux guests answer the agent's scripts (WP-12): install, status, logs, uninstall.
+    // Linux guests answer the agent's scripts: install, status, logs, uninstall.
     crate::fake::FakeLinuxAgent::attach(&provider);
     let mut providers = Registry::new();
     crate::providers::register(&mut providers, provider.clone());

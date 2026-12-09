@@ -75,7 +75,7 @@ pub struct JobCtx {
     db: Db,
     events: EventBus,
     token: CancellationToken,
-    /// WP-26: what to record this run's duration as, if it succeeds (see [`Self::time_as`]).
+    /// What to record this run's duration as, if it succeeds (see [`Self::time_as`]).
     timing: Arc<Mutex<Option<(&'static str, String)>>>,
 }
 
@@ -356,9 +356,9 @@ impl JobManager {
             .map_err(|_| LabError::Other("the job ended before it was queued".into()))?
     }
 
-    /// Free jobs that nothing will ever finish (see [`Active::orphaned`]): mark them failed
-    /// and make their machine actionable again. The reconciler loop runs this every pass.
-    /// Returns the jobs freed.
+    /// Free jobs whose backing task ended unexpectedly: mark them failed and make their
+    /// machine actionable again. The reconciler loop runs this every pass and returns the
+    /// job IDs freed.
     pub async fn reap_orphans(&self) -> Vec<Uuid> {
         let orphans: Vec<(Uuid, Active)> = {
             let mut active = crate::lock_unpoison(&self.active);
@@ -543,7 +543,7 @@ impl JobManager {
         {
             tracing::warn!(job = %done.id, error = %e, "couldn't record the job's duration");
         }
-        // WP-22: a job on a machine is activity on it (its idle clock restarts now).
+        // Any job on a machine counts as activity and restarts its idle clock.
         if let Some(mid) = done.machine_id {
             match db::touch_machine(&self.db, mid, done.updated_at).await {
                 Ok(true) => {

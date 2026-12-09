@@ -1,7 +1,7 @@
-//! Live WP-24 checks against the host's libvirt: Secure Boot with Microsoft's keys, no
+//! Live Windows Secure Boot and Server checks against the host's libvirt: Secure Boot with Microsoft's keys, no
 //! automatic Store updates, base images keeping the inbox apps, and Windows Server.
 //!
-//! `LAB_TEST_ROOT=/srv/controlup/test-scratch/wp24 cargo test -p labd --test wp24_live -- --ignored --nocapture --test-threads=1`
+//! `LAB_TEST_ROOT=/srv/controlup/test-scratch/windows-secure-boot cargo test -p labd --test windows_secure_boot_live -- --ignored --nocapture --test-threads=1`
 //!
 //! * `w24_win11`: builds (or reuses `$LAB_TEST_ROOT/cache/w24-win11-24h2-golden.qcow2`) a
 //!   Windows 11 golden image with this labd's templates, from `LAB_WIN_ISO` / `LAB_VIRTIO_ISO`
@@ -502,7 +502,7 @@ async fn assert_secure_boot(l: &Live, vm: &str) {
     }
 }
 
-/// The machine policies WP-24 sets on every clone.
+/// The Windows machine policies configured on every clone.
 async fn assert_policies(l: &Live, vm: &str) -> String {
     let p = guest_ps(
         l,
@@ -578,14 +578,14 @@ async fn per_user_store_apps(l: &Live, vm: &str) -> String {
 async fn make_image(l: &Live, m: &Value, name: &str) -> (String, String) {
     let t = Instant::now();
     // The flattened image is about the size of the golden plus what the machine added
-    // (12.3 GB for Win11 in WP-21); the safety snapshot is internal and small.
+    // (around 12 GB for Windows 11); the safety snapshot is internal and small.
     check_disk(15 * GIB);
     let id = m["id"].as_str().unwrap();
     let v = api(
         &l.router,
         "POST",
         &format!("/api/machines/{id}/make-image"),
-        Some(json!({ "name": name, "description": "WP-24 live test" })),
+        Some(json!({ "name": name, "description": "Windows Secure Boot live test" })),
     )
     .await;
     let iid = v["image"]["id"].as_str().unwrap().to_owned();
@@ -649,7 +649,7 @@ async fn w24_win11() {
         "Store apps installed for one user only (sysprep would refuse): {}\n{per_user}",
         per_user.lines().filter(|l| !l.trim().is_empty()).count()
     );
-    let (iid, log) = make_image(&l, &src, "WP-24 live").await;
+    let (iid, log) = make_image(&l, &src, "Windows Secure Boot live").await;
     let removed: Vec<&str> = log
         .split("Removed Store app ")
         .skip(1)
@@ -765,11 +765,11 @@ async fn w24_server() {
         guest_ps(
             &l,
             &vm,
-            r"Set-Content -Path C:\testlab-wp24-marker.txt -Value 'made on the server'; 'ok'",
+            r"Set-Content -Path C:\testlab-server-marker.txt -Value 'made on the server'; 'ok'",
             Duration::from_secs(60),
         )
         .await;
-        let (iid, _log) = make_image(&l, &m, "WP-24 server live").await;
+        let (iid, _log) = make_image(&l, &m, "Windows Server live").await;
         stop_machine(&l, &m).await;
         let (c, secs) = create(
             &l,
@@ -793,7 +793,7 @@ async fn w24_server() {
         let marker = guest_ps(
             &l,
             &cvm,
-            r"Get-Content C:\testlab-wp24-marker.txt",
+            r"Get-Content C:\testlab-server-marker.txt",
             Duration::from_secs(120),
         )
         .await;

@@ -20,18 +20,18 @@ mod api_reference;
 mod archive;
 mod console;
 mod custom_images;
+mod db_contention_and_cancel;
 mod desktop_image;
+mod estimates_and_job_recovery;
 mod images;
 mod instances;
+mod job_steps_and_metadata;
 mod lifecycle;
 mod linux_agent;
+mod network_conditions_and_batch;
 mod no_backdoor;
+mod security_and_hardening;
 mod sharing_quotas;
-mod wp05b;
-mod wp15;
-mod wp23;
-mod wp25;
-mod wp26;
 
 const ALICE: &str = "alice@example.com";
 const BOB: &str = "bob@example.com";
@@ -122,7 +122,7 @@ fn assert_api_error(v: &Value, code: &str) {
     let obj = v
         .as_object()
         .unwrap_or_else(|| panic!("not an object: {v}"));
-    // code/message/hint, plus `field` on validation errors about one field (WP-27).
+    // code/message/hint, plus `field` on validation errors targeting a specific field.
     let extra = usize::from(obj.get("field").is_some_and(Value::is_string));
     assert_eq!(
         obj.len(),
@@ -871,7 +871,7 @@ async fn tour_is_seen_once_per_person() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
-/// WP-27: every non-API, non-docs path without a file extension is the SPA (its own
+/// Every non-API, non-docs path without a file extension serves the SPA (its own
 /// not-found page handles unknown routes); /api and /docs keep real 404s.
 #[tokio::test]
 async fn unknown_paths_get_the_spa_but_api_and_docs_404() {

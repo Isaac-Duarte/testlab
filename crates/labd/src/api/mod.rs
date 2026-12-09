@@ -348,7 +348,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .layer(axum::middleware::from_fn(run_to_completion))
 }
 
-/// Middleware (WP-25): a request that changes something runs to the end even if the client
+/// Mutation cancel-safety middleware: a request that changes state runs to completion even if the client
 /// goes away. Axum drops a handler's future when its connection closes (a browser tab
 /// closed, a proxy timing out on a slow request); a handler dropped halfway could leave
 /// half its work done (a job row with no job, an action without its audit entry). So
@@ -373,7 +373,7 @@ async fn run_to_completion(
     }
 }
 
-/// Liveness check (no auth). Also names this labd's instance id (WP-17), for telling
+/// Liveness check (no auth). Also names this labd's instance id, for telling
 /// several labds on one host apart.
 #[utoipa::path(get, path = "/api/health", tag = "host", responses((status = 200, body = Health)))]
 pub async fn health(axum::extract::State(st): axum::extract::State<AppState>) -> ApiJson<Health> {

@@ -113,7 +113,7 @@ async fn vnc_console_through_real_guacd() {
     let guard = TestDomain(format!("tl-test-console-{suffix}"));
     let name = guard.0.clone();
     // labd's scratch data dir and database come first: the VM is created with labd's
-    // instance id, so that labd re-adopts it as its own (WP-17).
+    // instance id, so that labd re-adopts it as its own.
     let data_dir: PathBuf = test_root()
         .join("work")
         .join(format!("console-live-{suffix}"));

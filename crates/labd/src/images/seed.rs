@@ -18,7 +18,7 @@ pub const WIN_SPECIALIZE_BOOTSTRAP: &str = include_str!("templates/win-specializ
 /// On every Windows clone's seed disc as `testlab\specialize.ps1`.
 pub const WIN_CLONE_SPECIALIZE: &str = include_str!("templates/win-clone-specialize.ps1");
 
-/// Linux desktop build (WP-12): installs the desktop on the cloud image, run by cloud-init.
+/// Linux desktop build: installs the desktop on the cloud image, run by cloud-init.
 pub const LINUX_DESKTOP_SETUP: &str = include_str!("templates/linux-desktop-setup.sh");
 /// Run by labd in a Linux build machine before it becomes a golden image.
 pub const LINUX_GENERALIZE: &str = include_str!("templates/linux-generalize.sh");
@@ -163,7 +163,7 @@ final_message: \"Testlab: cloud-init finished after $UPTIME seconds\"
     )
 }
 
-/// cloud-init `user-data` for a Linux desktop build machine (WP-12): no account (nobody
+/// cloud-init `user-data` for a Linux desktop build machine: no account (nobody
 /// signs in; labd talks to it through the guest agent), the guest agent, then the desktop
 /// setup script, whose exit code ends up in [`LINUX_SETUP_DONE`].
 pub fn desktop_build_user_data(hostname: &str, user: &str) -> String {
@@ -361,7 +361,7 @@ mod tests {
             text(&doc, "Key"),
             ["/IMAGE/NAME", "VK7JG-NPHTM-C97JM-9MPGT-3V66T"]
         );
-        // WP-24: no automatic Store updates (policy + the Store's own setting), no
+        // Disable automatic Store updates (policy + the Store's own setting), no
         // suggested apps, no Server Manager at sign-in.
         let cmds = text(&doc, "Path").join("\n");
         for want in [

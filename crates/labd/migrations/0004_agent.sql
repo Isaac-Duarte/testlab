@@ -1,4 +1,4 @@
--- WP-11: ControlUp agent profiles, per-machine agent state, secrets at rest.
+-- ControlUp agent profiles, per-machine agent state, and encrypted secrets at rest.
 
 -- Agent profiles (ADR-0002 #5, #6, #13). `code_sealed` is the registration code encrypted
 -- with labd's key file (see src/secrets.rs); it is never stored or returned in plain text.
@@ -49,6 +49,6 @@ CREATE TABLE machine_agent_steps (
 -- The agent state when a snapshot was taken, so going back to it restores the state.
 ALTER TABLE snapshot_meta ADD COLUMN agent_state TEXT;
 
--- Guest passwords (WP-09) are now encrypted too. Rows written before this migration hold
+-- Guest passwords are encrypted at rest. Legacy rows written before encryption hold
 -- plain text (password_sealed = 0); labd seals them at startup, before serving requests.
 ALTER TABLE machine_guest ADD COLUMN password_sealed INTEGER NOT NULL DEFAULT 0;

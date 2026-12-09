@@ -1,4 +1,4 @@
-//! ControlUp agent (WP-11, WP-12): profiles (tenant, sealed registration code, per-OS
+//! ControlUp agent management: profiles (tenant, sealed registration code, per-OS
 //! install method), the per-machine agent state and guided checklists, and the Windows and
 //! Linux install/uninstall/check/collect-logs jobs (see [`jobs`], [`windows`], [`linux`]).
 //!
@@ -101,7 +101,7 @@ pub fn default_method(os: &OsFamily) -> AgentOsMethod {
     let (method, command) = match os {
         OsFamily::Windows => (AgentMethod::Automatic, WINDOWS_DEFAULT_COMMAND.to_owned()),
         OsFamily::ChromeOs => (AgentMethod::Guided, String::new()),
-        // Linux: automatic is supported (WP-12) but stays opt-in until it has been tried with
+        // Linux: automatic is supported but stays opt-in until it has been tried with
         // a real tenant; turning it on fills in [`LINUX_DEFAULT_COMMAND`]. macOS: no
         // installer yet.
         OsFamily::Linux | OsFamily::MacOs => (AgentMethod::Off, String::new()),
@@ -350,7 +350,7 @@ fn validate_command(os: &OsFamily, cmd: &str) -> LabResult<String> {
 }
 
 /// A Linux command runs without a shell; one that runs ControlUp's install script must pass
-/// the tenant and code with options the script knows (WP-12).
+/// the tenant and code with options the script knows.
 pub fn check_linux_template(os: &OsFamily, words: &[String]) -> LabResult<()> {
     if *os != OsFamily::Linux {
         return Ok(());
@@ -364,7 +364,7 @@ pub fn check_linux_template(os: &OsFamily, words: &[String]) -> LabResult<()> {
 }
 
 /// A Windows command that runs msiexec must be one msiexec can read; otherwise it shows its
-/// help dialog and the install hangs until the job's timeout (WP-23).
+/// help dialog and the install hangs until the job's timeout.
 pub fn check_msiexec_template(os: &OsFamily, words: &[String]) -> LabResult<()> {
     if *os != OsFamily::Windows || words.is_empty() {
         return Ok(());

@@ -1,4 +1,4 @@
--- WP-05b: machine/snapshot/job metadata, job logs, who changed a setting.
+-- Machine, snapshot, and job metadata, job logs, and setting author tracking.
 
 -- When `state` last changed. Existing rows start from their creation time.
 ALTER TABLE machines ADD COLUMN state_changed_at TEXT;

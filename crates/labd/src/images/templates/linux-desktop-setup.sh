@@ -1,5 +1,5 @@
 #!/bin/bash
-# Testlab: turns the Ubuntu Server cloud image into an Ubuntu Desktop base image (WP-12).
+# Testlab: turns the Ubuntu Server cloud image into an Ubuntu Desktop base image.
 # Run once by cloud-init in the build machine; its exit code goes to
 # /var/lib/testlab-setup.done and its output to /var/log/testlab-setup.log.
 set -euxo pipefail

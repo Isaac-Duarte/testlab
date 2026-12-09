@@ -1,4 +1,4 @@
-//! WP-11: agent profiles, secrets at rest, Windows install/uninstall/check/logs with a
+//! ControlUp agent profiles, secrets at rest, Windows install/uninstall/check/logs with a
 //! scripted fake Windows guest, guided installs, and a grep of every captured log for the
 //! secrets.
 
@@ -417,7 +417,7 @@ async fn profiles_crud_permissions_and_reveal() {
     )
     .await;
     assert_eq!(v["code"], "newc0de");
-    // WP-27: each refusal names the field it is about, so the UI can mark it.
+    // Each validation refusal names the field it is about so the UI can highlight it.
     for (bad, field) in [
         (
             json!({ "windows": { "method": "automatic", "command": "msiexec /qn" } }),
@@ -1037,7 +1037,7 @@ async fn plaintext_guest_passwords_are_sealed_at_startup() {
     let app = test_app().await;
     let m = create_ready(&app, ALICE, "old").await;
     let mid = m["id"].as_str().unwrap();
-    // A WP-09-era row: plain text, not flagged as sealed.
+    // A legacy pre-encryption row: plain text, not flagged as sealed.
     sqlx::query(
         "INSERT INTO machine_guest (machine_id, hostname, username, password, created_at)
          VALUES (?1, 'h', 'labuser', 'Plain9Password', '2026-01-01T00:00:00.000000Z')",
@@ -1207,7 +1207,7 @@ async fn download_latest_and_start_on_first_boot() {
     .await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
     assert!(job.message.contains("next restart"), "{}", job.message);
-    // WP-21: "Check status" later still says it starts on the next restart (not Failed).
+    // "Check status" later still says it starts on the next restart (not Failed).
     let (_, a) = get(&app, &format!("/api/machines/{mid}/agent"), ALICE).await;
     assert_eq!(a["starts_on_next_boot"], true, "{a}");
     let job = act(
@@ -1292,7 +1292,7 @@ async fn download_latest_and_start_on_first_boot() {
     assert!(log.contains("Downloading the latest installer"), "{log}");
 }
 
-/// WP-23: a custom msiexec command msiexec can't read makes it show its help dialog and wait
+/// A custom msiexec command msiexec can't read makes it show its help dialog and wait
 /// (until the 20-minute job timeout). Such commands are refused when saved, and a profile
 /// saved before that check fails at once, without running msiexec.
 #[tokio::test]

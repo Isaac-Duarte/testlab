@@ -1,4 +1,4 @@
-//! WP-15: network conditions per machine, and bulk create (fake provider).
+//! Per-machine network conditions and bulk machine creation (fake provider).
 
 use super::*;
 use lab_core::NetworkPlan;

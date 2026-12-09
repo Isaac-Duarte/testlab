@@ -1,6 +1,6 @@
-//! WP-15 live check against the host's libvirt. Ignored by default:
-//! `LAB_TEST_ROOT=/srv/controlup/test-scratch/wp15 LAB_TC_COMMAND=$PWD/crates/labd/tests/tc-via-docker
-//!  cargo test -p labd --test wp15_live -- --ignored --nocapture --test-threads=1`
+//! Live network-conditions check against the host's libvirt. Ignored by default:
+//! `LAB_TEST_ROOT=/srv/controlup/test-scratch/netcond LAB_TC_COMMAND=$PWD/crates/labd/tests/tc-via-docker
+//!  cargo test -p labd --test network_conditions_live -- --ignored --nocapture --test-threads=1`
 //!
 //! `network_conditions_on_ubuntu`: one Ubuntu Server clone (`tl-test-n15-*`), its network
 //! changed through the API while it runs, checked from inside through the guest agent:
@@ -123,8 +123,8 @@ struct Live {
 async fn start() -> Live {
     let root = test_root();
     assert!(
-        root.ends_with("wp15"),
-        "set LAB_TEST_ROOT=/srv/controlup/test-scratch/wp15 (got {})",
+        root.ends_with("netcond"),
+        "set LAB_TEST_ROOT=/srv/controlup/test-scratch/netcond (got {})",
         root.display()
     );
     let _ = tracing_subscriber::fmt()

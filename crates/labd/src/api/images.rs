@@ -134,7 +134,7 @@ pub async fn build_image(
 }
 
 /// The image if `user` may change or delete it: admins any; members only a custom image
-/// they made (WP-21).
+/// they made.
 async fn load_changeable(
     st: &AppState,
     user: &CurrentUser,
@@ -244,7 +244,7 @@ pub async fn update_image(
     Ok(ApiJson(img))
 }
 
-/// Make a base image from a Windows machine (its owner or an admin; WP-21). The machine is
+/// Make a base image from a Windows machine (its owner or an admin). The machine is
 /// generalized with sysprep under a safety snapshot and put back as it was afterwards; the
 /// image is independent of the image the machine came from. 202 + the image (pending) and
 /// the job, about 15 minutes.

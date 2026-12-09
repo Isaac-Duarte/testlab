@@ -1,4 +1,4 @@
-//! WP-05b: server-side clean snapshot, job steps and logs, create options, machine and
+//! Server-side clean snapshot, job steps and logs, create options, machine and
 //! snapshot metadata, host reserve, settings, audit details.
 
 use std::sync::atomic::Ordering;

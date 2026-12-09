@@ -54,8 +54,8 @@ pub struct Config {
     pub import_existing_vms: bool,
     /// New Windows machines and base-image builds get Secure Boot with Microsoft's keys
     /// enrolled. If the host's firmware package has no such NVRAM template (Arch), labd
-    /// makes one in `<data_dir>/firmware`. Off: Secure Boot in setup mode (no keys), as
-    /// before WP-24. Machines that exist keep their firmware settings either way.
+    /// makes one in `<data_dir>/firmware`. Off: Secure Boot in setup mode (no keys).
+    /// Existing machines keep their firmware settings either way.
     pub secure_boot_keys: bool,
     /// How long a graceful stop may take before it fails with "Use Force stop".
     pub stop_timeout_secs: u64,
@@ -68,7 +68,7 @@ pub struct Config {
     /// Key that encrypts registration codes and guest passwords in the database. Created
     /// (mode 0600) on first start if missing; back it up with the database.
     pub key_file: PathBuf,
-    /// How labd runs `tc` for slow networks (WP-15): the program, then arguments put before
+    /// How labd runs `tc` for slow networks: the program, then arguments put before
     /// tc's own. labd needs `CAP_NET_ADMIN` for it (deploy/labd.service grants it).
     pub tc_command: Vec<String>,
 }

@@ -1,4 +1,4 @@
-//! WP-18: archiving and restoring machines, storage locations and space checks (fake
+//! Archiving and restoring machines, storage locations and space checks (fake
 //! provider; real files in a temp dir).
 
 use std::path::{Path, PathBuf};
@@ -294,7 +294,7 @@ async fn new_machine_needs_room_on_the_data_disk() {
     );
 }
 
-/// WP-23: members never see host paths or `sudo` fixes for storage; they're told to ask an
+/// Members never see host paths or `sudo` fixes for storage; they're told to ask an
 /// admin. Admins still get the path and the exact command.
 #[tokio::test]
 async fn storage_problems_are_worded_for_members_without_host_paths() {

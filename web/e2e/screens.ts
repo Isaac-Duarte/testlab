@@ -1,0 +1,262 @@
+// The key screens, shared by the golden screenshots (tests/screenshots.spec.ts) and the
+// accessibility checks (tests/a11y.spec.ts). See README.md, "Screenshots and accessibility".
+import type { Locator, Page } from '@playwright/test';
+import { expect, loginAs, logout, type Seeded, type Who } from './support';
+
+export const WIDTHS = [
+	{ name: 'desktop', width: 1280, height: 800 },
+	{ name: 'phone', width: 390, height: 844 }
+] as const;
+
+/** Logins in fixtures/long-values.json. */
+export const LONG = {
+	/** Member; owns the two long-named machines (one shared, one stopped). */
+	owner: 'maximiliane.alexandra.von-hohenzollern-sigmaringen@engineering.subsidiary-holdings.example.com',
+	/** Admin; owns a private machine. */
+	admin: 'bartholomew.okonkwo-fitzgerald.contractor@external-partners.example.com',
+	/** Member who owns nothing: sees the shared machine read-only (notes as text). */
+	viewer: 'priyanka.venkataraghavan-subramanian@qa-automation.example.com',
+	/** Machine names: with dashes, and one long word with nowhere to break. */
+	shared: 'ubuntu-2404-controlup-agent-proxy-regression-01',
+	unbroken: 'ubuntuserver2404controlupagentregressionsuite01',
+	profile: 'Customer escalation repro: EMEA production tenant with proxy (2)'
+} as const;
+
+export interface Screen {
+	/** File-name friendly: the golden is `<name>-<desktop|phone>-linux.png`. */
+	name: string;
+	fixture: 'default' | 'empty' | 'long-values';
+	who: Who | string | null;
+	/** Open the screen and wait until it shows what it should (data loaded). */
+	open: (page: Page, seeded: Seeded) => Promise<void>;
+	/** Parts that change between runs and can't be normalised as text (real disk usage). */
+	mask?: (page: Page) => Locator[];
+}
+
+const h1 = (page: Page, name: string | RegExp) => expect(page.getByRole('heading', { level: 1, name })).toBeVisible();
+/** Storage meters on Team show the real free space of the temp folder's disk. */
+const storageMeters = (page: Page) => [page.getByRole('meter', { name: /: space used$/ })];
+
+export const SCREENS: Screen[] = [
+	{
+		name: 'machines-team',
+		fixture: 'default',
+		who: 'member',
+		// Running, stopped, shared and someone else's unshared machine.
+		open: async (page) => {
+			await page.goto('/?view=team');
+			await expect(page.getByRole('article')).toHaveCount(5);
+		}
+	},
+	{
+		name: 'machines-empty',
+		fixture: 'empty',
+		who: 'member',
+		open: async (page) => {
+			await page.goto('/');
+			await expect(page.getByRole('heading', { name: 'No machines yet' })).toBeVisible();
+		}
+	},
+	{
+		name: 'wizard-os',
+		fixture: 'default',
+		who: 'member',
+		open: async (page) => {
+			await page.goto('/machines/new');
+			await expect(page.getByRole('radio', { name: /^Ubuntu Server/ })).toBeChecked();
+			await expect(page.getByText('Your RAM quota')).toBeVisible();
+		}
+	},
+	{
+		name: 'wizard-size',
+		fixture: 'default',
+		who: 'member',
+		open: async (page) => {
+			await page.goto('/machines/new');
+			await expect(page.getByRole('radio', { name: /^Ubuntu Server/ })).toBeChecked();
+			await page.getByRole('button', { name: 'Next: size' }).click();
+			await expect(page.getByRole('heading', { name: 'Choose a size' })).toBeVisible();
+			await expect(page.getByRole('radio', { name: /^Medium/ })).toBeChecked();
+		}
+	},
+	{
+		name: 'machine-detail',
+		fixture: 'default',
+		who: 'member',
+		open: async (page, seeded) => {
+			await page.goto(`/machines/${seeded.machines['max-server']}`);
+			await h1(page, 'max-server');
+			await expect(page.getByText('Created in Testlab')).toBeVisible();
+		}
+	},
+	{
+		name: 'images',
+		fixture: 'default',
+		who: 'admin',
+		open: async (page) => {
+			await page.goto('/images');
+			await h1(page, 'Images');
+			await expect(page.getByRole('heading', { name: 'Files in the library' })).toBeVisible();
+		}
+	},
+	{
+		name: 'agent-profiles',
+		fixture: 'default',
+		who: 'member',
+		open: async (page) => {
+			await page.goto('/agents');
+			await h1(page, 'Agent profiles');
+			await expect(page.getByText('Lab tenant')).toBeVisible();
+		}
+	},
+	{
+		name: 'agent-profile-form',
+		fixture: 'default',
+		who: 'admin',
+		open: async (page) => {
+			await page.goto('/agents');
+			await page.getByRole('button', { name: /Lab tenant/ }).click();
+			await expect(page.getByRole('region', { name: 'Edit “Lab tenant”' }).getByLabel('Tenant')).toHaveValue('lab.example.com');
+		}
+	},
+	{
+		name: 'team',
+		fixture: 'default',
+		who: 'admin',
+		open: async (page) => {
+			await page.goto('/team');
+			await h1(page, 'Team and capacity');
+			await expect(page.getByRole('table', { name: 'Audit log' })).toBeVisible();
+			await expect(page.getByRole('meter', { name: /: space used$/ })).toHaveCount(3);
+		},
+		mask: storageMeters
+	},
+	{
+		name: 'help',
+		fixture: 'default',
+		who: 'member',
+		open: async (page) => {
+			await page.goto('/help');
+			await h1(page, 'Help');
+		}
+	},
+	{
+		name: 'signed-out',
+		fixture: 'default',
+		who: null,
+		open: async (page) => {
+			await page.goto('/');
+			await h1(page, 'Couldn’t identify you');
+		}
+	},
+
+	// Long, realistic values in every user-entered field (fixtures/long-values.json).
+	{
+		name: 'long-machines-team',
+		fixture: 'long-values',
+		who: LONG.owner,
+		open: async (page) => {
+			await page.goto('/?view=team');
+			await expect(page.getByRole('article')).toHaveCount(3);
+		}
+	},
+	{
+		name: 'long-machine-detail',
+		fixture: 'long-values',
+		who: LONG.viewer,
+		open: async (page, seeded) => {
+			await page.goto(`/machines/${seeded.machines[LONG.shared]}`);
+			await h1(page, LONG.shared);
+			await expect(page.getByText(/^Repro for the proxy regression/)).toBeVisible();
+		}
+	},
+	{
+		name: 'long-machine-detail-unbroken',
+		fixture: 'long-values',
+		who: LONG.owner,
+		open: async (page, seeded) => {
+			await page.goto(`/machines/${seeded.machines[LONG.unbroken]}`);
+			await h1(page, LONG.unbroken);
+			await expect(page.getByText('Created in Testlab')).toBeVisible();
+		}
+	},
+	{
+		name: 'long-agent-profile-form',
+		fixture: 'long-values',
+		who: LONG.admin,
+		open: async (page) => {
+			await page.goto('/agents');
+			await page.getByRole('button', { name: /^Customer escalation repro/ }).click();
+			await expect(page.getByRole('region', { name: `Edit “${LONG.profile}”` }).getByRole('textbox', { name: /^Proxy \(optional\)/ })).toHaveValue(/^proxy-egress-01/);
+		}
+	},
+	{
+		name: 'long-team',
+		fixture: 'long-values',
+		who: LONG.admin,
+		open: async (page) => {
+			await page.goto('/team');
+			await h1(page, 'Team and capacity');
+			await expect(page.getByRole('table', { name: 'Audit log' })).toBeVisible();
+			await expect(page.getByRole('meter', { name: /: space used$/ })).toHaveCount(3);
+		},
+		mask: storageMeters
+	}
+];
+
+/** Sign in as the screen's user (or nobody) before opening it. */
+export async function signIn(page: Page, who: Screen['who']): Promise<void> {
+	if (who) await loginAs(page, who);
+	else await logout(page);
+}
+
+/**
+ * Replace text that differs between runs with fixed text of the same shape, in the page and
+ * in everything the app renders later (a MutationObserver keeps doing it). Call before the
+ * first navigation. Times: labd stamps with the real clock. Host names and IPs: a random
+ * suffix (the IP is derived from the host name). Paths: labd-e2e's temp folder. Free space:
+ * the real disk under that folder.
+ */
+export async function normaliseVaryingText(page: Page): Promise<void> {
+	await page.addInitScript(() => {
+		const rules: [RegExp, string | ((...m: string[]) => string)][] = [
+			// "Today 01:24", "Yesterday 23:59", "7 Dec 2026, 17:40", "Today 01:24:26", "7 Dec 17:40:22"
+			[/\b(?:Today|Yesterday|\d{1,2} [A-Z][a-z]{2}(?: \d{4})?,?) \d{2}:\d{2}(:\d{2})?/g, (_m: string, sec?: string) => (sec ? 'Today 12:00:00' : 'Today 12:00')],
+			[/\b(?:just now|\d+ min ago|\d+ hours? ago|\d+ days? ago)/g, 'just now'],
+			[/\b192\.168\.\d{1,3}\.\d{1,3}\b/g, '192.168.122.10'],
+			// tl-<user>-<name>-<4 hex from the id>; keep the length so wrapping doesn't change.
+			[/(\btl-[a-z0-9-]+-)[0-9a-f]{4}\b/g, (_m: string, head: string) => `${head}0000`],
+			[/\S*labd-e2e-[^/\s]+\/state-\d+/g, '/tmp/labd-e2e-XXXXXX/state-1'],
+			[/\b\d+(?:\.\d+)? [KMGT]?B free of \d+(?:\.\d+)? [KMGT]?B\b/g, '20 GB free of 40 GB']
+		];
+		const fix = (node: Node) => {
+			const t = node.nodeValue;
+			if (!t) return;
+			let out = t;
+			for (const [re, to] of rules) out = typeof to === 'string' ? out.replace(re, to) : out.replace(re, to);
+			if (out !== t) node.nodeValue = out;
+		};
+		const walk = (root: Node) => {
+			if (root.nodeType === Node.TEXT_NODE) return fix(root);
+			const it = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+			for (let n = it.nextNode(); n; n = it.nextNode()) fix(n);
+		};
+		new MutationObserver((records) => {
+			for (const r of records) {
+				if (r.type === 'characterData') fix(r.target);
+				else r.addedNodes.forEach(walk);
+			}
+		}).observe(document, { subtree: true, childList: true, characterData: true });
+	});
+}
+
+/** Use the light theme from the first paint (the app remembers the choice in localStorage). */
+export async function useLightTheme(page: Page): Promise<void> {
+	await page.addInitScript(() => localStorage.setItem('testlab-theme', 'light'));
+}
+
+/** Fonts loaded, nothing busy: ready for a screenshot or an axe run. */
+export async function settled(page: Page): Promise<void> {
+	await page.evaluate(() => document.fonts.ready.then(() => undefined));
+	await expect(page.locator('[aria-busy="true"]')).toHaveCount(0);
+}

@@ -39,7 +39,9 @@
 	{:else if jobsQ.data.length === 0}
 		<p class="pad sm muted" style="padding-top:0">No activity yet.</p>
 	{:else}
-		<div class="scroll">
+		<!-- Focusable so keyboard users can scroll it sideways on narrow screens (it has no controls). -->
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+		<div class="scroll" tabindex="0" role="region" aria-label="Activity, scrolls sideways">
 			<div role="table" aria-label="Activity" style="min-width:720px">
 				<div role="row" class="trow head" style={cols}>
 					<span role="columnheader">When</span><span role="columnheader">Who</span><span role="columnheader">What</span><span role="columnheader">Result</span>
@@ -74,7 +76,8 @@
 		{:else if auditQ.data.length === 0}
 			<p class="pad sm muted" style="padding-top:0">No audit entries for this machine.</p>
 		{:else}
-			<div class="scroll">
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div class="scroll" tabindex="0" role="region" aria-label="Audit log for {m.name}, scrolls sideways">
 				<div role="table" aria-label="Audit log for {m.name}" style="min-width:720px">
 					<div role="row" class="trow head" style={cols}>
 						<span role="columnheader">When</span><span role="columnheader">Who</span><span role="columnheader">What</span><span role="columnheader">Details</span>

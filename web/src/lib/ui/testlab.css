@@ -42,7 +42,9 @@ html { scrollbar-gutter: stable; }
 .ph { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
 .ph h1 { font-size: var(--text-2xl); line-height: 34px; }
 .lead { font-size: 14px; color: var(--muted-foreground); max-width: 640px; margin-top: 6px; }
-.crumb { font-size: 13px; color: var(--muted-foreground); display: flex; gap: 6px; align-items: center; }
+.crumb { font-size: 13px; color: var(--muted-foreground); display: flex; gap: 6px; align-items: center; min-width: 0; }
+/* A long machine name ends in an ellipsis here (the full name is the h1 below), never widens the page. */
+.crumb [aria-current] { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .crumb a { color: var(--muted-foreground); text-decoration: none; }
 .crumb a:hover { color: var(--foreground); text-decoration: underline; }
 
@@ -184,6 +186,8 @@ textarea.input { height: auto; padding: 8px 12px; resize: vertical; }
 /* Tables (grid rows, like the prototype) */
 /* position: relative keeps absolutely placed bits (sr-only labels) inside the scroller on phones. */
 .scroll { overflow-x: auto; position: relative; }
+/* Sideways-scrolling tables are focusable; keep the focus ring inside cards that clip. */
+.scroll:focus-visible { outline-offset: -2px; }
 fieldset { min-width: 0; }
 .trow { display: grid; gap: 12px; align-items: center; padding: 8px 16px; min-height: 44px; border-top: 1px solid var(--border); font-size: 13px; }
 .trow.head { background: var(--muted); min-height: 34px; height: 34px; padding-top: 0; padding-bottom: 0; border-top: 0; }
@@ -247,6 +251,8 @@ code.mono { font-size: 0.92em; padding: 1px 5px; border-radius: 4px; background:
 }
 
 @media (max-width: 760px) {
+	/* The top bar keeps its own height on short pages (wrapped flex lines would share the spare height). */
+	.app { align-content: flex-start; }
 	.side-rail { flex-basis: 100%; max-width: none; border-right: 0; border-bottom: 1px solid var(--sidebar-border); }
 	.side { height: auto; position: static; flex-direction: row; flex-wrap: wrap; align-items: center; padding: 10px 12px; gap: 6px; }
 	.tab { padding: 0 10px; }

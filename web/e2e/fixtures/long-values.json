@@ -1,0 +1,56 @@
+{
+	"job_delay_ms": 0,
+	"users": [
+		{ "login": "admin@example.com", "name": "Ada Admin", "role": "admin" },
+		{
+			"login": "maximiliane.alexandra.von-hohenzollern-sigmaringen@engineering.subsidiary-holdings.example.com",
+			"name": "Maximiliane Alexandra Theodora von Hohenzollern-Sigmaringen",
+			"role": "member"
+		},
+		{
+			"login": "bartholomew.okonkwo-fitzgerald.contractor@external-partners.example.com",
+			"name": "Bartholomew Chukwuemeka Okonkwo-Fitzgerald",
+			"role": "admin"
+		},
+		{
+			"login": "priyanka.venkataraghavan-subramanian@qa-automation.example.com",
+			"name": "Priyanka Venkataraghavan-Subramanian",
+			"role": "member"
+		}
+	],
+	"images": [{ "catalog_id": "ubuntu-24.04-server" }, { "catalog_id": "win11-24h2", "kind": "iso" }],
+	"agent_profiles": [
+		{
+			"name": "Customer escalation repro: EMEA production tenant with proxy (2)",
+			"tenant": "dex-0123456789abcdef0123456789abcdef.sip.customer-escalations-emea-production.example.com",
+			"code": "E2E-FAKE-CODE-0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+			"group": "Testlab / EMEA / Customer escalations / Windows 11 Intune and GPO regression machines (keep until fixed)",
+			"proxy": "proxy-egress-01.emea-datacenter-frankfurt.corp.example.com:3128",
+			"proxy_test_ip": "192.0.2.254"
+		},
+		{ "name": "Lab", "tenant": "lab.example.com", "code": "E2E-CODE-0002" }
+	],
+	"machines": [
+		{
+			"owner": "maximiliane.alexandra.von-hohenzollern-sigmaringen@engineering.subsidiary-holdings.example.com",
+			"name": "ubuntu-2404-controlup-agent-proxy-regression-01",
+			"os_variant": "ubuntu-24.04-server",
+			"size": "large",
+			"clean_snapshot": true,
+			"snapshots": ["before-installing-controlup-agent-25-12-with-proxy-and-devicegrp"],
+			"shared": true,
+			"notes": "Repro for the proxy regression. Steps: https://wiki.example.com/engineering/escalations/emea/2026/agent-proxy-regression-with-very-long-path-segments-and-query?ticket=ESC-0123456789&tab=steps\n\n- Install the agent with **PROXY=proxy-egress-01.emea-datacenter-frankfurt.corp.example.com:3128**\n- Check `/var/log/controlup/agentmanager-installation-and-registration-with-proxy.log`"
+		},
+		{
+			"owner": "maximiliane.alexandra.von-hohenzollern-sigmaringen@engineering.subsidiary-holdings.example.com",
+			"name": "ubuntuserver2404controlupagentregressionsuite01",
+			"os_variant": "ubuntu-24.04-server",
+			"state": "stopped"
+		},
+		{
+			"owner": "bartholomew.okonkwo-fitzgerald.contractor@external-partners.example.com",
+			"name": "contractor-private-sandbox-for-escalation-esc-0",
+			"os_variant": "ubuntu-24.04-server"
+		}
+	]
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Gate for every merge.
-#   ./ci.sh                  everything, including the browser tests (web/e2e, ~1 min)
+#   ./ci.sh                  everything, including the browser tests (web/e2e, ~2 min)
 #   ./ci.sh --no-e2e         skip the browser tests (or CI_SKIP_E2E=1) for a quick local run
 #   ./ci.sh --integration    also the tests that need real libvirt
 set -euo pipefail

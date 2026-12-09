@@ -35,8 +35,14 @@ pub async fn events(
     let stream = BroadcastStream::new(rx)
         .then(move |item| {
             let user = user.clone();
+            let st = st.clone();
             async move {
                 match item {
+                    // Derived fields (idle countdown) as of now, like GET /api/machines.
+                    Ok(Event::Machine(mut m)) => {
+                        crate::lifecycle::decorate(&st, &mut m);
+                        Some(Event::Machine(m))
+                    }
                     Ok(e) if visible(&user, &e) => Some(e),
                     Ok(_) => None,
                     Err(BroadcastStreamRecvError::Lagged(_)) => Some(Event::Resync),

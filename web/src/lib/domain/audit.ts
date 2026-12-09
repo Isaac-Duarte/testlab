@@ -1,6 +1,6 @@
 // Audit rows in plain words. Actions are labd's `machine.create`, `snapshot.revert`, ...
 import type { AuditEntry } from '#lib/api/types/AuditEntry.js';
-import { gb } from './format.js';
+import { dateOnly, gb } from './format.js';
 
 export type AuditGroup = 'machines' | 'admin';
 
@@ -40,11 +40,35 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 		case 'machine.start':
 			return { what: 'Started machine', on: name, details: '', group: 'machines', tone: 'ok' };
 		case 'machine.stop':
-			return { what: d.force ? 'Force stopped machine' : 'Stopped machine', on: name, details: '', group: 'machines', tone: 'neutral' };
+			return {
+				what: d.force ? 'Force stopped machine' : 'Stopped machine',
+				on: name,
+				details: d.reason === 'idle' ? `Idle for ${str(d.idle_hours)} h` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'machine.reboot':
 			return { what: 'Restarted machine', on: name, details: '', group: 'machines', tone: 'neutral' };
 		case 'machine.delete':
-			return { what: 'Deleted machine', on: name, details: 'With its disk and snapshots', group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Deleted machine',
+				on: name,
+				details: d.reason === 'expired' ? 'Its date to delete itself passed' : 'With its disk and snapshots',
+				group: 'machines',
+				tone: 'neutral'
+			};
+		case 'machine.expiry':
+			return {
+				what: d.after ? 'Set when it deletes itself' : 'Turned off deleting itself',
+				on: name,
+				details: d.after ? `On ${dateOnly(str(d.after))}` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
+		case 'machine.expiry_warning':
+			return { what: 'Warned: deletes itself soon', on: name, details: d.expires_at ? `On ${dateOnly(str(d.expires_at))}` : '', group: 'machines', tone: 'admin' };
+		case 'machine.keep_running':
+			return { what: d.keep_running ? 'Turned on Keep running' : 'Turned off Keep running', on: name, details: '', group: 'machines', tone: 'neutral' };
 		case 'machine.update': {
 			const parts: string[] = [];
 			if (d.name !== undefined && d.name !== name) parts.push(`renamed to ${str(d.name)}`);
@@ -87,6 +111,14 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				group: 'admin',
 				tone: 'admin'
 			};
+		}
+		case 'host.lifecycle': {
+			const e = d.expiry_enabled as { before?: boolean; after?: boolean } | undefined;
+			const h = d.idle_stop_hours as { before?: number; after?: number } | undefined;
+			const parts: string[] = [];
+			if (e && e.before !== e.after) parts.push(`automatic deletion ${e.after ? 'on' : 'off'}`);
+			if (h && h.before !== h.after) parts.push(h.after ? `idle stop after ${h.after} h` : 'idle stop off');
+			return { what: 'Changed expiry and idle stop', on: 'The host', details: parts.join(', '), group: 'admin', tone: 'admin' };
 		}
 		case 'setting.update':
 			return { what: 'Changed help text', on: SETTING_NAMES[str(d.key)] ?? str(d.key), details: '', group: 'admin', tone: 'admin' };

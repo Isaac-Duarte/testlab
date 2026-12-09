@@ -11,10 +11,14 @@
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { osLabel, opensTerminal } from '#lib/domain/catalog.js';
 	import { SHARE_HELP } from '#lib/domain/sharing.js';
-	import { ago, dateOnly, dateTime, gb, plural, utcTitle } from '#lib/domain/format.js';
+	import { ago, dateTime, gb, plural, utcTitle } from '#lib/domain/format.js';
 	import { machineStatus } from '#lib/domain/status.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import GuestLogin from './GuestLogin.svelte';
+	import LifecycleControls from './LifecycleControls.svelte';
+	import { clock } from '#lib/data/clock.svelte.js';
+	import { lifecycleQuery } from '#lib/data/queries.svelte.js';
+	import { expiryDetail, idleDetail } from '#lib/domain/lifecycle.js';
 
 	let {
 		m,
@@ -35,6 +39,7 @@
 		onagent: () => void;
 	} = $props();
 	const session = getSession();
+	const lifecycle = lifecycleQuery();
 	const terminal = $derived(opensTerminal(m));
 	const isOwner = $derived(m.owner_id === session.me.id);
 	const profiles = agentProfilesQuery();
@@ -52,7 +57,8 @@
 			['Owner', `${session.nameOf(m.owner_id, m.owner_login)}${isOwner ? ' (you)' : ''}`],
 			['Created', dateTime(m.created_at), '', utcTitle(m.created_at)],
 			['Came from', m.imported ? 'Found on the host (made outside Testlab)' : 'Created in Testlab'],
-			['Deletes itself', m.expires_at ? `Set for ${dateOnly(m.expires_at)} (automatic deletion not enabled yet)` : 'Never', '', m.expires_at ? utcTitle(m.expires_at) : undefined],
+			['Deletes itself', expiryDetail(m, lifecycle.data, clock.now), '', m.expires_at ? utcTitle(m.expires_at) : undefined],
+			['Stops when idle', idleDetail(m, lifecycle.data, clock.now), '', m.idle_stop_at ? utcTitle(m.idle_stop_at) : undefined],
 			['Shared', m.shared ? 'Yes: anyone can open and use it' : 'No: only the owner and admins'],
 			...(session.isAdmin ? [['Name on the host', m.backend_ref, 'mono']] : [])
 		] as [string, string, string?, string?][]
@@ -186,6 +192,7 @@
 				<input type="checkbox" checked={m.shared} onchange={(e) => void setShared(m, e.currentTarget.checked)} />
 				<span><span class="label">Share</span><span class="help" style="display:block;margin-top:2px">{SHARE_HELP}</span></span>
 			</label>
+			{#if !m.imported}<LifecycleControls {m} settings={lifecycle.data} />{/if}
 		{/if}
 	</section>
 </div>

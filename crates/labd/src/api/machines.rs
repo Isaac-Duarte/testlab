@@ -445,7 +445,10 @@ pub async fn list_machines(
     _user: CurrentUser,
     ApiQuery(_q): ApiQuery<ListMachinesQuery>,
 ) -> AppResult<ApiJson<Vec<Machine>>> {
-    Ok(ApiJson(db::list_machines(&st.db).await?))
+    let mut ms = db::list_machines(&st.db).await?;
+    ms.iter_mut()
+        .for_each(|m| crate::lifecycle::decorate(&st, m));
+    Ok(ApiJson(ms))
 }
 
 #[utoipa::path(get, path = "/api/machines/{id}", tag = "machines",
@@ -456,7 +459,9 @@ pub async fn get_machine(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<ApiJson<Machine>> {
-    Ok(ApiJson(load_visible(&st, &user, id).await?))
+    let mut m = load_visible(&st, &user, id).await?;
+    crate::lifecycle::decorate(&st, &mut m);
+    Ok(ApiJson(m))
 }
 
 /// Create a machine. Validates, checks quota and RAM, then returns 202 with a job.
@@ -556,6 +561,9 @@ pub async fn create_machine(
         imported: false,
         created_at: db::now(),
         expires_at,
+        keep_running: false,
+        last_activity_at: None,
+        idle_stop_at: None,
         state_changed_at: db::now(),
         disk_used_gib: None,
         archive: None,
@@ -884,7 +892,9 @@ pub async fn update_machine(
         serde_json::to_value(&req).unwrap_or_default(),
     )
     .await?;
-    Ok(ApiJson(emit_machine(&st, id).await?))
+    let mut m = emit_machine(&st, id).await?;
+    crate::lifecycle::decorate(&st, &mut m);
+    Ok(ApiJson(m))
 }
 
 /// Start a stopped machine (subject to your running-machine limit and free host RAM).
@@ -1007,7 +1017,7 @@ pub async fn stop_machine(
     .await
 }
 
-async fn run_stop(
+pub(crate) async fn run_stop(
     st: AppState,
     ctx: JobCtx,
     provider: Arc<dyn Provider>,
@@ -1130,7 +1140,7 @@ pub async fn delete_machine(
     Ok(res)
 }
 
-async fn run_delete(
+pub(crate) async fn run_delete(
     st: AppState,
     ctx: JobCtx,
     m: Machine,

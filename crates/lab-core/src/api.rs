@@ -36,7 +36,7 @@ api_type! {
         #[ts(optional)]
         pub network: Option<String>,
         /// Delete automatically after this many days (1-365). Stored as the machine's
-        /// `expires_at`; Testlab doesn't act on it yet.
+        /// `expires_at`; labd deletes it then (WP-22), after a warning a day before.
         #[serde(default)]
         #[ts(optional)]
         pub expires_in_days: Option<u32>,
@@ -147,6 +147,42 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub memory_reserve_mib: Option<u64>,
+    }
+
+    /// `GET /api/host/lifecycle` (everyone) and the response of `PATCH` (admins): what
+    /// labd does on its own with expired and idle machines (WP-22). Only machines labd
+    /// created are ever touched.
+    pub struct LifecycleSettings {
+        /// Delete machines whose `expires_at` has passed (default on). Off: nothing is
+        /// deleted, labd only logs what it would delete.
+        pub expiry_enabled: bool,
+        /// Stop running machines after this many hours without activity (no open console,
+        /// no job, no API action on it). 0 = off. Default 4.
+        pub idle_stop_hours: u32,
+    }
+
+    /// `PATCH /api/host/lifecycle` (admins); omitted fields are unchanged.
+    #[derive(Default)]
+    pub struct UpdateLifecycleRequest {
+        #[serde(default)]
+        #[ts(optional)]
+        pub expiry_enabled: Option<bool>,
+        /// 0 (off) to 720.
+        #[serde(default)]
+        #[ts(optional)]
+        pub idle_stop_hours: Option<u32>,
+    }
+
+    /// `PUT /api/machines/{id}/expiry` (owner or admin).
+    pub struct SetExpiryRequest {
+        /// Delete it this many days from now (1-365); null = never.
+        pub expires_in_days: Option<u32>,
+    }
+
+    /// `PUT /api/machines/{id}/keep-running` (owner or admin).
+    pub struct KeepRunningRequest {
+        /// true = never stop it for being idle.
+        pub keep_running: bool,
     }
 
     /// An org setting (`GET`/`PUT /api/settings/{key}`), e.g. admin-written help text.

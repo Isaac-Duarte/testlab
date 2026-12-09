@@ -186,6 +186,14 @@ impl Client {
         self.call(reqwest::Method::POST, path, body).await
     }
 
+    pub async fn put<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Value,
+    ) -> ClientResult<(T, Value)> {
+        self.call(reqwest::Method::PUT, path, Some(body)).await
+    }
+
     pub async fn catalog(&self) -> ClientResult<(CatalogResponse, Value)> {
         self.get("/api/catalog").await
     }
@@ -513,6 +521,9 @@ pub(crate) mod tests {
             notes: String::new(),
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             expires_at: None,
+            keep_running: false,
+            last_activity_at: None,
+            idle_stop_at: None,
             state_changed_at: time::OffsetDateTime::UNIX_EPOCH,
             disk_used_gib: None,
             archive: None,

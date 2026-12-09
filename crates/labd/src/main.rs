@@ -180,6 +180,8 @@ async fn main() -> anyhow::Result<()> {
         secrets: Arc::new(secret_box),
     });
     let reconciler = reconciler::spawn(state.clone());
+    labd::lifecycle::init(&state).await?;
+    let lifecycle = labd::lifecycle::spawn(state.clone());
 
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -200,6 +202,7 @@ async fn main() -> anyhow::Result<()> {
     .await?;
 
     let _ = reconciler.await;
+    let _ = lifecycle.await;
     // Jobs still running are marked failed (with a "try again" hint) on next startup.
     if state.jobs.active_count() > 0 {
         tracing::warn!(

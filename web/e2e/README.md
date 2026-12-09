@@ -129,8 +129,12 @@ audit log.
 		  "clean_snapshot": true,                  // the automatic "clean" snapshot
 		  "snapshots": ["before-update"],          // more, in order
 		  "shared": false,
-		  "notes": "Markdown notes" }
+		  "notes": "Markdown notes",
+		  "expires_in_days": 1,                    // deletes itself (WP-22)
+		  "keep_running": false,                   // never stopped for being idle
+		  "idle_for_minutes": 215 }                // fake mode only: idle that long already
 	],
+	"lifecycle": { "expiry_enabled": true, "idle_stop_hours": 4 },  // PATCH /api/host/lifecycle
 	"audit": [                                 // extra audit entries
 		{ "actor": "admin@example.com", "action": "settings.update", "target_kind": "setting",
 		  "target": "default_quota", "detail": {} }
@@ -157,6 +161,15 @@ profile, "Lab tenant" (Windows automatic, Linux off).
 ### `empty`
 
 An admin and a member; no images, profiles or machines (first-run screens).
+
+### `lifecycle`
+
+Expiry and idle auto-stop (WP-22), used by `tests/lifecycle.spec.ts`. Same three people as
+`default`. Max owns `max-expiring` (deletes itself tomorrow), `max-idle` (idle for 3 h 35 min:
+"Stops in 25 min if idle" with the default 4 h) and `max-long-test` (Keep running on, idle
+longer); Olga owns `olga-shared` (shared, deletes itself in 7 days). `idle_for_minutes` moves
+the machine's last activity and labd's start back, so nothing waits for hours; labd's
+background pass runs every minute but has nothing to stop that soon.
 
 ### `long-values`
 

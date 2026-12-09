@@ -14,6 +14,7 @@ pub mod events;
 pub mod fake;
 pub mod images;
 pub mod jobs;
+pub mod lifecycle;
 pub mod providers;
 pub mod reconciler;
 pub mod secrets;

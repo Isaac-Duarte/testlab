@@ -83,7 +83,7 @@
 	</div>
 
 	{#if !session.isAdmin}
-		<div class="note info" role="note"><Icon name="info" /><span>Only admins can add, build or delete catalog images. Make your own base image from a Windows machine of yours: Make base image… on its page.</span></div>
+		<div class="note info" role="note"><Icon name="info" /><span>Only admins can add, build or delete images. Base images you make from your Windows machines (Make base image… on the machine’s page) are yours to rename or delete.</span></div>
 	{:else if nothingReady}
 		<div class="note info" role="note">
 			<Icon name="info" />

@@ -517,8 +517,26 @@ pub async fn create_machine(
     let owned = db::list_owned_machines(&st.db, user.0.id).await?;
     check_disk_quota(&user.0, &user, &owned, &resources)?;
     check_running_quota(&user.0, &user, &owned, None, &resources)?;
-    // 3. image: a golden image must exist for this variant (the seed is written in the job)
-    st.images.check(&st.db, &req.os, &req.os_variant).await?;
+    // 3. image: a golden image must exist for this variant (the seed is written in the job),
+    // or the custom base image asked for (WP-21), which sets the smallest disk.
+    let custom = match req.base_image_id {
+        Some(id) => Some(
+            st.images
+                .check_custom(&st.db, &req.os, &req.os_variant, id)
+                .await?,
+        ),
+        None => {
+            st.images.check(&st.db, &req.os, &req.os_variant).await?;
+            None
+        }
+    };
+    let mut resources = resources;
+    if let Some(c) = custom.as_ref().and_then(|r| r.image.custom.as_ref())
+        && resources.disk_gib < c.disk_gib
+    {
+        resources.disk_gib = c.disk_gib;
+        check_disk_quota(&user.0, &user, &owned, &resources)?;
+    }
     // 4. agent choice (ADR-0002 #13): automatic installs run in the create job, after the
     // clean snapshot; guided ones show their checklist on the Agent tab.
     let agent_profile = match req.agent_profile_id {
@@ -561,6 +579,30 @@ pub async fn create_machine(
         archive: None,
     };
     db::insert_machine(&st.db, &machine).await?;
+    // The ControlUp agent in a custom image comes with it: it registers on first boot.
+    if let Some(r) = &custom
+        && let Some(c) = &r.image.custom
+        && let Some(p) = c.agent_profile_id
+    {
+        db::set_agent_profile(&st.db, id, Some(p)).await?;
+        db::set_agent_state(
+            &st.db,
+            id,
+            lab_core::AgentState::Installed,
+            Some(c.agent_version.as_deref()),
+        )
+        .await?;
+        crate::agent::set_details(
+            &st.db,
+            id,
+            Some(&format!(
+                "Came with the base image \"{}\". It registers with ControlUp on the machine's first boot.",
+                r.image.name
+            )),
+            None,
+        )
+        .await?;
+    }
     let spec = CreateSpec {
         backend_name: machine.backend_ref.clone(),
         os: req.os,
@@ -577,6 +619,7 @@ pub async fn create_machine(
         backend_ref: machine.backend_ref.clone(),
         os: req.os,
         os_variant: req.os_variant.clone(),
+        base_image: req.base_image_id,
     };
     let clean = req.take_clean_snapshot.then(|| user.0.clone());
     let auto_agent = agent_profile.filter(|p| {
@@ -938,6 +981,8 @@ pub async fn start_machine(
                 return Err(e);
             }
             refresh_state(&st2, &provider, &m2, MachineState::Running).await?;
+            // A boot: an agent installed to start on the next boot has started now.
+            crate::agent::set_start_on_boot(&st2.db, m2.id, false).await?;
             ctx.update(format!("{} is running", m2.name), Some(1.0))
                 .await
         },
@@ -1066,6 +1111,7 @@ pub async fn reboot_machine(
     let provider = provider_for(&st, &m.provider)?;
     audit(&st, &user, "machine.reboot", &m, serde_json::json!({})).await?;
     let m2 = m.clone();
+    let st2 = st.clone();
     machine_job(
         &st,
         &user,
@@ -1076,6 +1122,7 @@ pub async fn reboot_machine(
             ctx.update(format!("Rebooting {}", m2.name), Some(0.3))
                 .await?;
             provider.reboot(&m2.backend_ref).await?;
+            crate::agent::set_start_on_boot(&st2.db, m2.id, false).await?;
             ctx.update(format!("{} is rebooting", m2.name), Some(1.0))
                 .await
         },

@@ -23,6 +23,8 @@ pub struct FakeVm {
     pub ownership: Ownership,
     /// Another labd instance's VM (see `add_foreign`): never listed, every call refused.
     pub foreign: bool,
+    /// The power state each snapshot was taken in (`revert` restores it, like libvirt).
+    pub snapshot_states: HashMap<String, MachineState>,
 }
 
 pub struct FakeProvider {
@@ -100,6 +102,7 @@ pub const MUTATING_METHODS: &[&str] = &[
     "remove_exported",
     "import_export",
     "discard_export",
+    "flatten_disk",
 ];
 
 /// The error the fake (like the libvirt provider) gives for another instance's VM.
@@ -167,6 +170,7 @@ impl FakeProvider {
                 snapshots: vec![],
                 ownership,
                 foreign,
+                snapshot_states: HashMap::new(),
             },
         );
     }
@@ -329,6 +333,7 @@ impl Provider for FakeProvider {
                 snapshots: vec![],
                 ownership: Ownership::Ours,
                 foreign: false,
+                snapshot_states: HashMap::new(),
             },
         );
         Ok(spec.backend_name.clone())
@@ -399,6 +404,7 @@ impl Provider for FakeProvider {
             for s in &mut vm.snapshots {
                 s.is_current = false;
             }
+            vm.snapshot_states.insert(name.to_owned(), vm.state);
             vm.snapshots.push(Snapshot {
                 name: name.to_owned(),
                 description: description.to_owned(),
@@ -420,6 +426,9 @@ impl Provider for FakeProvider {
             }
             for s in &mut vm.snapshots {
                 s.is_current = s.name == name;
+            }
+            if let Some(st) = vm.snapshot_states.get(name) {
+                vm.state = *st;
             }
             Ok(())
         })
@@ -497,6 +506,17 @@ impl Provider for FakeProvider {
             && let Some(out) = h(program, args)
         {
             return Ok(out);
+        }
+        // sysprep for a base image (WP-21): Windows shuts itself down.
+        if decode_powershell(args)
+            .is_some_and(|s| s.starts_with(crate::images::custom::SYSPREP_MARKER))
+        {
+            self.set_state(backend_ref, MachineState::Stopped);
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "sysprep started".into(),
+                stderr: String::new(),
+            });
         }
         if program.ends_with("hostname") || program.ends_with("hostname.exe") {
             let name = self.hostnames.lock().unwrap().get(backend_ref).cloned();
@@ -602,6 +622,40 @@ impl Provider for FakeProvider {
         })
     }
 
+    /// Writes a small fake qcow2 (refused while the VM runs, like libvirt).
+    async fn flatten_disk(
+        &self,
+        backend_ref: &str,
+        dest: &std::path::Path,
+        progress: lab_core::ProgressFn<'_>,
+    ) -> LabResult<u64> {
+        self.mutate("flatten_disk", backend_ref)?;
+        self.pause().await;
+        self.with_vm(backend_ref, |vm| {
+            if vm.state != MachineState::Stopped {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is running"),
+                    Some("Stop it first."),
+                ));
+            }
+            Ok(())
+        })?;
+        if dest.exists() {
+            return Err(LabError::backend(
+                format!("{} already exists", dest.display()),
+                None,
+            ));
+        }
+        if let Some(d) = dest.parent() {
+            std::fs::create_dir_all(d).map_err(crate::error::internal)?;
+        }
+        let data = format!("fake flattened disk of {backend_ref}");
+        std::fs::write(dest, &data).map_err(crate::error::internal)?;
+        progress(0.5);
+        progress(1.0);
+        Ok(data.len() as u64)
+    }
+
     async fn remove_exported(&self, backend_ref: &str) -> LabResult<()> {
         self.mutate("remove_exported", backend_ref)?;
         self.vms
@@ -649,6 +703,7 @@ impl Provider for FakeProvider {
                 snapshots: vec![],
                 ownership: Ownership::Ours,
                 foreign: false,
+                snapshot_states: HashMap::new(),
             },
         );
         progress(1.0);

@@ -117,6 +117,21 @@ pub enum Command {
         #[arg(long)]
         wait: bool,
     },
+    /// Make a base image from a Windows machine (its owner or an admin; about 15 minutes).
+    /// The machine is generalized with sysprep under a safety snapshot and put back as it
+    /// was; the new image shows up in `labctl images` and the New machine wizard.
+    MakeImage {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// The image's name, e.g. "Win11 + Office".
+        name: String,
+        /// Optional description.
+        #[arg(long, short, default_value = "")]
+        description: String,
+        /// Wait for the image to be ready.
+        #[arg(long)]
+        wait: bool,
+    },
     /// Take a snapshot of a machine.
     Snapshot {
         /// Machine name, id, or id prefix.
@@ -503,6 +518,33 @@ async fn run_api(
             let (job, raw) = client.snapshot(m.id, &name, &description).await?;
             let what = format!("Snapshot '{name}' of {}", m.name);
             finish_job(client, job, raw, wait, json, &what, out).await?;
+        }
+        Command::MakeImage {
+            machine,
+            name,
+            description,
+            wait,
+        } => {
+            let m = client.resolve(&machine).await?;
+            let (resp, raw): (lab_core::MakeImageResponse, Value) = client
+                .post(
+                    &format!("/api/machines/{}/make-image", m.id),
+                    Some(serde_json::json!({ "name": name, "description": description })),
+                )
+                .await?;
+            let job_raw = raw.get("job").cloned().unwrap_or(Value::Null);
+            let what = format!("Base image \"{name}\" from {}", m.name);
+            finish_job_within(
+                client,
+                resp.job,
+                job_raw,
+                wait,
+                json,
+                &what,
+                out,
+                BUILD_WAIT_TIMEOUT,
+            )
+            .await?;
         }
         Command::Archive { machine, wait } => {
             let m = client.resolve(&machine).await?;

@@ -11,6 +11,7 @@
 //! [`ImageCatalog`] is what the machine-create flow needs; [`ImageLibrary`] is the real one.
 //! [`NoImages`] / [`FakeImages`] are for tests and `dev_fake_provider`.
 
+pub mod custom;
 pub mod download;
 pub mod golden;
 pub mod seed;
@@ -56,6 +57,8 @@ pub struct NewMachine {
     pub backend_ref: String,
     pub os: OsFamily,
     pub os_variant: String,
+    /// A custom base image (WP-21) to clone instead of the catalog image.
+    pub base_image: Option<Uuid>,
 }
 
 pub const NO_IMAGE_HINT: &str = "Ask an admin to add it on the Images page (`labctl images`).";
@@ -64,6 +67,41 @@ pub const NO_IMAGE_HINT: &str = "Ask an admin to add it on the Images page (`lab
 pub trait ImageCatalog: Send + Sync {
     /// Ok if a machine of this variant can be created now, else an error saying why.
     async fn check(&self, db: &Db, os: &OsFamily, os_variant: &str) -> LabResult<()>;
+    /// Like [`check`](Self::check) for a custom base image (WP-21): it exists, is ready and
+    /// is based on `os_variant`. Returns it. The catalog image itself isn't needed.
+    async fn check_custom(
+        &self,
+        db: &Db,
+        os: &OsFamily,
+        os_variant: &str,
+        image: Uuid,
+    ) -> LabResult<ImageRecord> {
+        let r = store::get_image(db, image)
+            .await?
+            .filter(|r| r.image.custom.is_some())
+            .ok_or_else(|| LabError::not_found("That base image"))?;
+        let c = r.image.custom.as_ref().expect("custom");
+        if r.image.catalog_id != os_variant || c.os != *os {
+            return Err(LabError::invalid(
+                format!(
+                    "{} is based on \"{}\", not \"{os_variant}\"",
+                    r.image.name, r.image.catalog_id
+                ),
+                Some("Pick the operating system the image is based on."),
+            ));
+        }
+        match r.image.state {
+            ImageState::Ready => Ok(r),
+            ImageState::Pending => Err(LabError::invalid(
+                format!("{} is still being made", r.image.name),
+                Some("Wait for its job to finish (Images page)."),
+            )),
+            ImageState::Failed => Err(LabError::invalid(
+                format!("{} failed", r.image.name),
+                Some("Pick another image."),
+            )),
+        }
+    }
     /// Resolve the base image and write the machine's first-boot seed (runs in the job).
     async fn prepare(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared>;
     /// Remove what `prepare` wrote (the machine is gone, or creating it failed).
@@ -193,6 +231,9 @@ pub struct ImageLibrary {
     pub timeouts: BuildTimeouts,
     /// SSH public keys added to every Linux clone (admin convenience; optional).
     pub ssh_keys: Vec<String>,
+    /// Name prefix of golden-build VMs (default [`golden::GOLDEN_PREFIX`]). The reconciler
+    /// never adopts domains with this prefix.
+    pub build_prefix: String,
 }
 
 /// What a busy catalog id is doing.
@@ -230,6 +271,7 @@ impl ImageLibrary {
             busy: Mutex::default(),
             timeouts: BuildTimeouts::default(),
             ssh_keys: vec![],
+            build_prefix: golden::GOLDEN_PREFIX.to_owned(),
         }
     }
 
@@ -386,6 +428,7 @@ impl ImageLibrary {
                 job_id: None,
                 error: None,
                 created_at: crate::db::now(),
+                custom: None,
             },
             source_url: Some(url.clone()),
             built_from: None,
@@ -544,6 +587,7 @@ impl ImageLibrary {
                 job_id: None,
                 error: None,
                 created_at: crate::db::now(),
+                custom: None,
             },
             source_url: None,
             built_from: None,
@@ -707,6 +751,7 @@ impl ImageLibrary {
                 job_id: None,
                 error: None,
                 created_at: crate::db::now(),
+                custom: None,
             },
             source_url: None,
             built_from: Some(iso.image.id),
@@ -720,6 +765,7 @@ impl ImageLibrary {
             keep_vm_on_failure,
             keys: self.keys.clone(),
             timeouts: self.timeouts.clone(),
+            vm_prefix: self.build_prefix.clone(),
         };
         let st2 = st.clone();
         let job = st
@@ -919,6 +965,15 @@ impl ImageCatalog for ImageLibrary {
     }
 
     async fn prepare(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared> {
+        if let Some(id) = m.base_image {
+            let golden = self.check_custom(db, &m.os, &m.os_variant, id).await?;
+            let o = self
+                .catalog
+                .os_entry(&m.os_variant)
+                .cloned()
+                .ok_or_else(|| no_image(&m.os_variant))?;
+            return self.prepare_clone(db, &o, golden, m).await;
+        }
         let (o, golden) = self.os_and_golden(db, &m.os, &m.os_variant).await?;
         let o = o.clone();
         self.prepare_clone(db, &o, golden, m).await

@@ -257,7 +257,12 @@ impl ImageCatalog for FixtureImages {
         self.0.check(db, os, os_variant).await
     }
     async fn prepare(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared> {
-        self.0.check(db, &m.os, &m.os_variant).await?;
+        match m.base_image {
+            Some(id) => {
+                self.0.check_custom(db, &m.os, &m.os_variant, id).await?;
+            }
+            None => self.0.check(db, &m.os, &m.os_variant).await?,
+        }
         FakeImages.prepare(db, m).await
     }
     async fn release(&self, _: Option<&GuestRecord>) {}
@@ -581,6 +586,7 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
                     job_id: None,
                     error: None,
                     created_at: db::now(),
+                    custom: None,
                 },
                 source_url: None,
                 built_from: None,

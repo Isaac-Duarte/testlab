@@ -70,6 +70,8 @@ pub mod users;
         images::register_image,
         images::build_image,
         images::delete_image,
+        images::update_image,
+        images::make_image,
         images::build_log,
         images::machine_login,
         agent::list_profiles,
@@ -136,6 +138,10 @@ pub mod users;
         lab_core::DownloadImageRequest,
         lab_core::RegisterImageRequest,
         lab_core::BuildImageRequest,
+        lab_core::CustomImageInfo,
+        lab_core::MakeImageRequest,
+        lab_core::MakeImageResponse,
+        lab_core::UpdateImageRequest,
         lab_core::MachineLogin,
         lab_core::UpdateHostRequest,
         lab_core::Setting,
@@ -228,7 +234,11 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/images/backups", get(archive::list_backups))
         .route("/images/restore", post(archive::restore_image))
         .route("/images/{id}/backup", post(archive::backup_image))
-        .route("/images/{id}", axum::routing::delete(images::delete_image))
+        .route(
+            "/images/{id}",
+            axum::routing::delete(images::delete_image).patch(images::update_image),
+        )
+        .route("/machines/{id}/make-image", post(images::make_image))
         .route("/images/logs/{job_id}", get(images::build_log))
         .route("/machines/{id}/login", get(images::machine_login))
         .route(

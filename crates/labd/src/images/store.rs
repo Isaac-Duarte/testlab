@@ -3,7 +3,7 @@
 
 use std::str::FromStr;
 
-use lab_core::{Image, ImageKind, ImageState, LabError, LabResult};
+use lab_core::{CustomImageInfo, Image, ImageKind, ImageState, LabError, LabResult, OsFamily};
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -45,6 +45,16 @@ struct ImageRow {
     error: Option<String>,
     created_at: String,
     used_by: i64,
+    custom: bool,
+    description: Option<String>,
+    os: Option<String>,
+    created_by: Option<String>,
+    created_by_login: Option<String>,
+    source_machine_id: Option<String>,
+    source_machine_name: Option<String>,
+    disk_gib: Option<i64>,
+    agent_profile_id: Option<String>,
+    agent_version: Option<String>,
 }
 
 /// `SELECT` of every image column plus `used_by`, followed by `$rest` (static SQL).
@@ -52,6 +62,7 @@ macro_rules! select {
     ($rest:literal) => {
         concat!(
             "SELECT i.*,
+                (SELECT u.login FROM users u WHERE u.id = i.created_by) AS created_by_login,
                 (SELECT COUNT(*) FROM machine_guest g WHERE g.image_id = i.id)
               + (SELECT COUNT(*) FROM images x WHERE x.built_from = i.id) AS used_by
              FROM images i ",
@@ -61,7 +72,40 @@ macro_rules! select {
 }
 
 impl ImageRow {
+    fn custom_info(&self) -> LabResult<Option<CustomImageInfo>> {
+        if !self.custom {
+            return Ok(None);
+        }
+        Ok(Some(CustomImageInfo {
+            description: self.description.clone().unwrap_or_default(),
+            os: self
+                .os
+                .as_deref()
+                .map(dec)
+                .transpose()?
+                .unwrap_or(OsFamily::Windows),
+            created_by: self
+                .created_by
+                .as_deref()
+                .map(uuid)
+                .transpose()?
+                .unwrap_or_default(),
+            created_by_login: self.created_by_login.clone().unwrap_or_default(),
+            source_machine_id: self
+                .source_machine_id
+                .as_deref()
+                .map(uuid)
+                .transpose()?
+                .unwrap_or_default(),
+            source_machine_name: self.source_machine_name.clone().unwrap_or_default(),
+            disk_gib: self.disk_gib.unwrap_or(0).max(0) as u64,
+            agent_profile_id: self.agent_profile_id.as_deref().map(uuid).transpose()?,
+            agent_version: self.agent_version.clone(),
+        }))
+    }
+
     fn into_record(self) -> LabResult<ImageRecord> {
+        let custom = self.custom_info()?;
         Ok(ImageRecord {
             image: Image {
                 id: uuid(&self.id)?,
@@ -77,6 +121,7 @@ impl ImageRow {
                 job_id: self.job_id.as_deref().map(uuid).transpose()?,
                 error: self.error,
                 created_at: parse_ts(&self.created_at)?,
+                custom,
             },
             source_url: self.source_url,
             built_from: self.built_from.as_deref().map(uuid).transpose()?,
@@ -86,10 +131,14 @@ impl ImageRow {
 
 pub async fn insert_image(db: &Db, r: &ImageRecord) -> LabResult<()> {
     let i = &r.image;
+    let c = i.custom.as_ref();
     sqlx::query(
         "INSERT INTO images (id, catalog_id, kind, name, path, managed, state, size_bytes, sha256,
-                             source_url, built_from, job_id, error, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                             source_url, built_from, job_id, error, created_at,
+                             custom, description, os, created_by, source_machine_id,
+                             source_machine_name, disk_gib, agent_profile_id, agent_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
     )
     .bind(i.id.to_string())
     .bind(&i.catalog_id)
@@ -105,10 +154,52 @@ pub async fn insert_image(db: &Db, r: &ImageRecord) -> LabResult<()> {
     .bind(i.job_id.map(|j| j.to_string()))
     .bind(&i.error)
     .bind(fmt_ts(i.created_at))
+    .bind(c.is_some())
+    .bind(c.map(|c| c.description.clone()))
+    .bind(c.map(|c| enc(&c.os)))
+    .bind(c.map(|c| c.created_by.to_string()))
+    .bind(c.map(|c| c.source_machine_id.to_string()))
+    .bind(c.map(|c| c.source_machine_name.clone()))
+    .bind(c.map(|c| c.disk_gib as i64))
+    .bind(c.and_then(|c| c.agent_profile_id.map(|p| p.to_string())))
+    .bind(c.and_then(|c| c.agent_version.clone()))
     .execute(db)
     .await
     .map_err(internal)?;
     Ok(())
+}
+
+/// Rename a custom image and/or change its description.
+pub async fn update_custom_image(
+    db: &Db,
+    id: Uuid,
+    name: Option<&str>,
+    description: Option<&str>,
+) -> LabResult<()> {
+    sqlx::query(
+        "UPDATE images SET name = COALESCE(?2, name), description = COALESCE(?3, description)
+         WHERE id = ?1 AND custom = 1",
+    )
+    .bind(id.to_string())
+    .bind(name)
+    .bind(description)
+    .execute(db)
+    .await
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// A custom image (any state) with this name, case-insensitively, other than `except`.
+pub async fn custom_name_taken(db: &Db, name: &str, except: Option<Uuid>) -> LabResult<bool> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM images WHERE custom = 1 AND name = ?1 COLLATE NOCASE AND id != ?2",
+    )
+    .bind(name)
+    .bind(except.map(|e| e.to_string()).unwrap_or_default())
+    .fetch_one(db)
+    .await
+    .map_err(internal)?;
+    Ok(n > 0)
 }
 
 pub async fn list_images(db: &Db) -> LabResult<Vec<ImageRecord>> {
@@ -136,7 +227,7 @@ pub async fn find_image(
     state: ImageState,
 ) -> LabResult<Option<ImageRecord>> {
     let row: Option<ImageRow> = sqlx::query_as(select!(
-        "WHERE i.catalog_id = ?1 AND i.kind = ?2 AND i.state = ?3
+        "WHERE i.catalog_id = ?1 AND i.kind = ?2 AND i.state = ?3 AND i.custom = 0
          ORDER BY i.created_at DESC LIMIT 1"
     ))
     .bind(catalog_id)

@@ -136,7 +136,11 @@ async fn remove_inside(root: &Path, dir: &Path) -> LabResult<()> {
 
 /// 0..1 progress of step `step` (of `count`) from a provider callback to the job, as
 /// overall progress, throttled to about once a second.
-fn reporter(ctx: &JobCtx, step: usize, count: usize) -> impl Fn(f32) + Send + Sync + 'static {
+pub(crate) fn reporter(
+    ctx: &JobCtx,
+    step: usize,
+    count: usize,
+) -> impl Fn(f32) + Send + Sync + 'static {
     let (tx, mut rx) = tokio::sync::watch::channel(0f32);
     let ctx = ctx.clone();
     tokio::spawn(async move {

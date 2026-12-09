@@ -19,6 +19,7 @@ use crate::test_support::*;
 mod agent;
 mod archive;
 mod console;
+mod custom_images;
 mod images;
 mod instances;
 mod no_backdoor;

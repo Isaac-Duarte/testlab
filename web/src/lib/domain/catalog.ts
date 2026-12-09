@@ -6,6 +6,7 @@
 // machine cards a label for their `os_variant` without loading the catalog.
 import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
 import type { CatalogPreset } from '#lib/api/types/CatalogPreset.js';
+import type { Estimate } from '#lib/api/types/Estimate.js';
 import type { ImageSetup } from '#lib/api/types/ImageSetup.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { OsFamily } from '#lib/api/types/OsFamily.js';
@@ -27,8 +28,10 @@ export interface OsChoice {
 	/** What it's good for (second line on the tile). */
 	desc: string;
 	group: OsGroup;
-	/** Rough minutes to ready, for "Ready in about 6 min". */
+	/** Minutes to ready, for "Ready in about 6 min": this host's recent runs, else the catalog's. */
 	minutes: number;
+	/** `minutes` is the catalog's figure (no runs on this host yet): a busy host takes longer. */
+	fromCatalog?: boolean;
 	/** Opens in a terminal rather than a desktop. */
 	terminal?: boolean;
 	gpu?: boolean;
@@ -89,7 +92,8 @@ export function choiceFrom(c: CatalogOs): OsChoice {
 		name: c.name,
 		desc: c.description,
 		group: groupOf(kind),
-		minutes: c.minutes,
+		minutes: estimateMinutes(c.ready, c.minutes),
+		fromCatalog: c.ready?.source !== 'history',
 		terminal: k?.terminal,
 		gpu: k?.gpu,
 		prefix: k?.prefix ?? prefixFor(c.id),
@@ -118,9 +122,32 @@ export function fixLabel(c: Pick<OsChoice, 'name' | 'setup' | 'unavailable'>): s
 	return undefined;
 }
 
-/** "Ready in about 8 min" / "Ready in under a minute". */
-export function readyIn(minutes: number): string {
-	return minutes <= 1 ? 'Ready in under a minute' : `Ready in about ${minutes} min`;
+/** "Ready in about 8 min" / "Ready in under a minute"; `fromCatalog` adds the busy-host caveat. */
+export function readyIn(minutes: number, fromCatalog = false): string {
+	return (minutes <= 1 ? 'Ready in under a minute' : `Ready in about ${minutes} min`) + (fromCatalog ? BUSY : '');
+}
+
+/** Added to estimates that come from the catalog, not from runs on this host. */
+export const BUSY = ', longer on a busy host';
+
+/** "about 20 s", "about a minute", "about 6 min", "about 1.5 h". */
+export function about(seconds: number): string {
+	if (seconds < 45) return `about ${Math.max(5, Math.round(seconds / 5) * 5)} s`;
+	if (seconds < 90) return 'about a minute';
+	const min = Math.round(seconds / 60);
+	if (min < 100) return `about ${min} min`;
+	return `about ${Math.round((seconds / 3600) * 2) / 2} h`;
+}
+
+/** An estimate in words, with the busy-host caveat when it is the catalog's figure. */
+export function estimateText(e: Estimate | null | undefined, fallbackSeconds: number): string {
+	if (!e || e.seconds <= 0) return about(fallbackSeconds) + BUSY;
+	return about(e.seconds) + (e.source === 'history' ? '' : BUSY);
+}
+
+/** Whole minutes of an estimate (at least 1), or `fallback` without one. */
+export function estimateMinutes(e: Estimate | null | undefined, fallback: number): number {
+	return e && e.seconds > 0 ? Math.max(1, Math.round(e.seconds / 60)) : fallback;
 }
 
 /** "Windows 11" for a known variant; otherwise the family plus the raw variant id. */

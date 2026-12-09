@@ -358,6 +358,7 @@ async fn make(
     };
 
     // 0. The machine is still as it was when the job was asked for.
+    ctx.time_as(crate::estimates::MAKE_IMAGE, p.m.os_variant.clone());
     ctx.step(0, None).await?;
     let state = provider.state(vm).await?;
     if state != MachineState::Running && state != MachineState::Stopped {
@@ -554,9 +555,10 @@ async fn make(
         .await
         .map_err(|e| LabError::backend(format!("can't move the image into place: {e}"), None))?;
     golden::make_read_only(&p.dest).await?;
+    // The host path goes to the journal only: the job log is for people.
+    tracing::info!(image = %p.image_id, path = %p.dest.display(), bytes = size, "base image saved");
     ctx.log(format!(
-        "Saved {} ({:.1} GB)",
-        p.dest.display(),
+        "Saved the base image ({:.1} GB)",
         size as f64 / 1e9
     ))
     .await?;

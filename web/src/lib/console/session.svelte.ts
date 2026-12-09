@@ -3,7 +3,7 @@
 import { api } from '#lib/api/client.js';
 import type { ConsoleProtocol } from '#lib/api/types/ConsoleProtocol.js';
 import Guacamole, { KEYSYM, type Client, type Mouse } from './guacamole.js';
-import { closeReason, consoleProblem, MAX_RECONNECTS, reconnectDelay, shouldRetry, textToKeysyms, type ConsoleProblem } from './rules.js';
+import { closeReason, consoleProblem, MAX_RECONNECTS, reconnectDelay, shouldRetry, textToKeyEvents, type ConsoleProblem } from './rules.js';
 
 export type ConsolePhase = 'requesting' | 'connecting' | 'connected' | 'reconnecting' | 'lost' | 'failed' | 'closed';
 
@@ -80,10 +80,7 @@ export class ConsoleSession {
 	typeText(text: string) {
 		const c = this.#client;
 		if (!c) return;
-		for (const k of textToKeysyms(text)) {
-			c.sendKeyEvent(1, k);
-			c.sendKeyEvent(0, k);
-		}
+		for (const [pressed, k] of textToKeyEvents(text)) c.sendKeyEvent(pressed, k);
 		this.#host?.focus();
 	}
 

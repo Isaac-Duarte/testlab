@@ -31,7 +31,7 @@ About a minute; the machine keeps running. When you create a machine with a prof
 
 ## Check status
 
-**Check status** reads the agent's services and version from the machine. Use it after installing by hand, too: it detects the agent. On Linux it looks for packages and systemd services named `controlup` or `avacee`, and for the script's `/usr/local/avacee/sipagent`. The version is shown when the agent came as a package.
+**Check status** reads the agent's services and version from the machine, through the QEMU guest agent. **Start** and **Restart** finish once the guest agent answers, so Check status works right after them. If Windows (or Linux) is still starting, Check status says so: try again in a minute. Use it after installing by hand, too: it detects the agent. On Linux it looks for packages and systemd services named `controlup` or `avacee`, and for the script's `/usr/local/avacee/sipagent`. The version is shown when the agent came as a package.
 
 ## Collect logs
 

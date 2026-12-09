@@ -440,7 +440,7 @@
 						<input id="snap" type="checkbox" bind:checked={cleanSnap} />
 						<span>
 							<span class="label">Take the clean snapshot</span>
-							<span class="help" style="display:block;margin-top:2px">The machine right after setup, before the agent and your changes. Reset to clean returns to it.</span>
+							<span class="help" style="display:block;margin-top:2px">{baseAgent ? 'The machine right after setup, with the agent from the base image, before your changes.' : 'The machine right after setup, before the agent and your changes.'} Reset to clean returns to it.</span>
 						</span>
 					</label>
 				{:else if step === 4}
@@ -486,7 +486,7 @@
 							</div>
 						{/each}
 					</dl>
-					<div class="note"><span><b style="font-weight:600">What happens next:</b> Testlab {said}. {readyIn(os.minutes)}{os.os === 'windows' ? ', including one automatic restart' : ''}; you can close this tab.</span></div>
+					<div class="note"><span><b style="font-weight:600">What happens next:</b> Testlab {said}. {readyIn(os.minutes, os.fromCatalog)}{os.os === 'windows' ? ', including one automatic restart' : ''}; you can close this tab.</span></div>
 					{#if !cost.fits}
 						<div class="note bad" role="alert"><Icon name="warning" /><span>{cost.line}</span></div>
 					{/if}

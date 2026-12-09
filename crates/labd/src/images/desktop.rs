@@ -244,12 +244,13 @@ async fn build(
     };
     provider.create(&spec).await?;
     *created = true;
+    log.file(format!("Base disk: {}", b.base.image.path)).await;
     log.line(format!(
-        "Created {vm}: {} vCPUs, {} GB memory, {} GB disk, on {}",
+        "Created {vm}: {} vCPUs, {} GB memory, {} GB disk, on the {} image",
         resources.vcpus,
         resources.memory_mib / 1024,
         resources.disk_gib,
-        b.base.image.path
+        b.base.image.name
     ))
     .await;
     provider.start(vm).await?;
@@ -374,10 +375,11 @@ async fn build(
         .join(format!("{}-{stamp}.qcow2", b.entry.id));
     let (size, sha) = save_golden(&src, &dest).await?;
     store::set_image_path(&st.db, b.golden_id, &dest.to_string_lossy()).await?;
+    // Host paths stay out of the job log (people see it); the build's log file has it.
+    log.file(format!("Saved {}", dest.display())).await;
     log.line(format!(
-        "Saved {} ({} bytes, sha256 {sha})",
-        dest.display(),
-        size
+        "Saved the golden image ({:.1} GB, sha256 {sha})",
+        size as f64 / 1e9
     ))
     .await;
 

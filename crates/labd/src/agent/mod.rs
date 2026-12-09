@@ -1065,6 +1065,9 @@ pub async fn machine_agent(db: &Db, m: &Machine) -> LabResult<MachineAgent> {
         checked_at: d.checked_at.as_deref().map(parse_ts).transpose()?,
         logs,
         starts_on_next_boot: d.start_on_boot && m.agent_state == AgentState::Installed,
+        clean_has_agent: db::snapshot_agent_state(db, m.id, crate::api::machines::CLEAN_SNAPSHOT)
+            .await?
+            == Some(AgentState::Installed),
     })
 }
 

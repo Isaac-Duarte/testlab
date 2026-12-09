@@ -6,7 +6,7 @@
 	import { joinSentences, sentence } from '#lib/api/errors.js';
 	import { buildImage, downloadImage, retryImage } from '#lib/data/image-actions.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { choiceFrom } from '#lib/domain/catalog.js';
+	import { choiceFrom, estimateMinutes, estimateText } from '#lib/domain/catalog.js';
 	import { fileSize, setupSummary, usedByLine, wasCancelled, type OsSetup, type SetupItem } from '#lib/domain/images.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -19,6 +19,8 @@
 	let { setup, isAdmin, hostname, primary: isPrimaryCard = false }: { setup: OsSetup; isAdmin: boolean; hostname?: string; /** This card holds the page's one primary button. */ primary?: boolean } = $props();
 	const os: CatalogOs = $derived(setup.os);
 	const choice = $derived(choiceFrom(os));
+	// This host's recent builds, else the catalog's figure (with the busy-host caveat).
+	const buildTakes = $derived(estimateText(os.build, (os.build_minutes ?? 15) * 60));
 	/** This OS's own base image (not the cloud image a `build_from` entry is built on). */
 	const own = (it: SetupItem) => it.kind === 'golden' && it.catalogId === os.id;
 	/** The base image that a build makes. */
@@ -60,8 +62,8 @@
 	function detail(it: SetupItem, img: Image | undefined): string {
 		if (it.state === 'blocked') return `Can be built once ${it.waitingFor} ${it.waitingFor?.includes(' and ') ? 'are' : 'is'} ready.`;
 		if (it.state === 'missing') {
-			if (built(it) && os.build_from) return `Installs the desktop on it, about ${os.build_minutes ?? 15} minutes. Needs the Ubuntu archive.`;
-			if (built(it)) return `Unattended install, about ${os.build_minutes ?? 15} minutes.`;
+			if (built(it) && os.build_from) return `Installs the desktop on it, ${buildTakes}. Needs the Ubuntu archive.`;
+			if (built(it)) return `Unattended install, ${buildTakes}.`;
 			if (it.kind === 'golden') return 'Official cloud image, downloaded and verified. A few minutes.';
 			if (it.downloadable) return 'Download it, or use a copy already on the host.';
 			return 'Download it manually (the link expires), copy it to the host and add it here.';
@@ -154,7 +156,7 @@
 							<JobProgress
 								jobId={img.job_id}
 								what={built(it) ? `Building the ${os.name} base image` : `Getting ${nameOf(it)}`}
-								minutes={built(it) ? os.build_minutes : null}
+								minutes={built(it) ? estimateMinutes(os.build, os.build_minutes ?? 15) : null}
 								canCancel={isAdmin}
 							/>
 						</div>
@@ -181,7 +183,7 @@
 				<p>Installs {os.name} from the ISO in a temporary machine, adds drivers and Remote Desktop, and saves the result as the base image for every {os.name} machine.</p>
 			{/if}
 			<ul class="stack" style="gap:4px;padding-left:18px;margin:0">
-				<li>It takes about <b style="font-weight:600">{os.build_minutes ?? 15} minutes</b>, sometimes longer. Unattended.</li>
+				<li>Takes {buildTakes}. Unattended.</li>
 				<li>Uses {os.build_from ? 4 : 8} GB of host RAM while it runs.</li>
 				{#if os.build_from}<li>Downloads the desktop’s packages from the Ubuntu archive.</li>{/if}
 				<li>You can close this tab; it continues on the server.</li>

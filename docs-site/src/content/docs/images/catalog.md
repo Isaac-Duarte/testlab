@@ -24,17 +24,19 @@ Other systems (Fedora, ChromeOS Flex, GPU desktops, macOS) are listed with the r
 When the ISO and virtio-win are both in the library, press **Build base image…**. Testlab:
 
 1. writes an answer file and creates a build machine (4 vCPU, 8 GB RAM);
-2. installs Windows unattended, then drivers, the guest agent, Remote Desktop and OpenSSH;
+2. installs Windows unattended, then drivers, the guest agent, Remote Desktop and OpenSSH (last, see below);
 3. generalizes Windows with sysprep;
 4. saves the result as the base image and removes the build machine.
 
-It takes about 15 minutes, sometimes longer, and runs on the server: you can close the tab. It needs 8 GB of free host RAM while it runs, and free space in the data folder for about twice the image's size. Windows 10 and 11 are installed with Microsoft's generic key, so they aren't activated. Windows Server is installed from the evaluation ISO without a key and runs for 180 days; to keep a machine longer, convert it with `DISM /Online /Set-Edition:ServerDatacenter /ProductKey:<your key> /AcceptEula`.
+It takes about 15 minutes on a quiet host and up to an hour on a busy one, and runs on the server: you can close the tab. Once a system has been built here, **Images** shows how long builds took on this host. While a slow step runs, the build log says every minute what it is waiting for, for example "Still installing OpenSSH Server (Windows downloads it from Microsoft): 12 min". It needs 8 GB of free host RAM while it runs, and free space in the data folder for about twice the image's size. Windows 10 and 11 are installed with Microsoft's generic key, so they aren't activated. Windows Server is installed from the evaluation ISO without a key and runs for 180 days; to keep a machine longer, convert it with `DISM /Online /Set-Edition:ServerDatacenter /ProductKey:<your key> /AcceptEula`.
 
 Every Windows base image and machine has:
 
 - **Secure Boot on**, with Microsoft's keys (`Confirm-SecureBootUEFI` is True), and a TPM 2.0. See [Secure Boot](#secure-boot).
 - **No automatic Store app updates**, so [base images made from machines](/docs/images/from-machine/) keep Notepad, Calculator, Terminal and the other Store apps.
 - Remote Desktop, OpenSSH Server and the QEMU guest agent; on Windows Server, Server Manager doesn't open at sign-in.
+
+  Windows downloads OpenSSH Server from Microsoft during the build. If that doesn't finish within 30 minutes or fails, the build carries on without it: the job ends with "…is ready, without OpenSSH Server" and a warning in its log. Testlab needs Remote Desktop and the guest agent, not SSH. To add it to a machine: **Settings → System → Optional features → OpenSSH Server**.
 - A local administrator `labadmin` with its own password per machine (**Show login**). On Windows Server the built-in `Administrator` gets the same password.
 
 ## Secure Boot

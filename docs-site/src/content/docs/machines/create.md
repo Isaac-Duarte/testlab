@@ -9,10 +9,12 @@ On **Machines**, press **New machine**. The wizard has four steps: **System**, *
 
 Every machine is a linked copy of a **base image** (golden image), so a system can be used once an admin has prepared its base image on **Images**. Systems that aren't ready say why: "An admin needs to build the Windows 11 base image first", or "not automated yet" for systems Testlab can't install on its own yet.
 
-| System | Ready in | Opens as |
+| System | Ready in (typical) | Opens as |
 |---|---|---|
 | Ubuntu Server 24.04 | about 1 minute | terminal |
 | Windows 11 | about 8 minutes, one restart | desktop |
+
+The wizard's **Ready in** is how long recent machines of that system took on this host (the median of the last ten). Until a system has some, it shows the typical figure above and adds "longer on a busy host": when the host's disk is busy, a clone can take several times as long.
 
 ## Sizes
 
@@ -37,7 +39,7 @@ Pick an [agent profile](/docs/agent/profiles/) to install the ControlUp agent, o
 
 Names are up to 48 letters, numbers, dots, dashes or underscores, starting with a letter or number, like `win11-test`. Your own machines need different names.
 
-**Take the clean snapshot** is on by default. It saves the machine right after setup, before the agent and your changes, so **Reset to clean** can return to it. See [snapshots](/docs/machines/snapshots/).
+**Take the clean snapshot** is on by default. It saves the machine right after setup, before the agent and your changes, so **Reset to clean** can return to it. If the [base image already has the agent](/docs/images/from-machine/#the-controlup-agent-in-an-image), clean has it too. See [snapshots](/docs/machines/snapshots/).
 
 Press **Create machine**. You can leave the page: creating continues on the server, and the machine appears on **Machines**.
 

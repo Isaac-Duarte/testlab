@@ -1,5 +1,7 @@
 <script lang="ts" module>
 	export const CLEAN_MEANS = 'Clean is the machine right after setup (or import), before the agent and your changes.';
+	/** For machines whose base image carries the agent: clean has it, and Reset to clean keeps it. */
+	export const CLEAN_MEANS_WITH_AGENT = 'Clean is the machine right after setup, with the ControlUp agent from its base image, before your changes.';
 </script>
 
 <script lang="ts">
@@ -9,7 +11,7 @@
 	import type { Snapshot } from '#lib/api/types/Snapshot.js';
 	import { revertToSnapshot } from '#lib/data/actions.js';
 	import { dateTime } from '#lib/domain/format.js';
-	import { agentProfilesQuery, installAgent } from '#lib/data/agent.svelte.js';
+	import { agentProfilesQuery, installAgent, machineAgentQuery } from '#lib/data/agent.svelte.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -18,6 +20,11 @@
 
 	// Reinstalling afterwards needs the machine's profile to install automatically on its system.
 	const profiles = agentProfilesQuery();
+	const agent = machineAgentQuery(
+		() => m.id,
+		() => open && m.agent_installed
+	);
+	const cleanHasAgent = $derived(!!agent.data?.clean_has_agent);
 	const profile = $derived(profiles.data?.find((p) => p.id === m.agent_profile_id));
 	const canReinstall = $derived(!!profile && profile.methods[m.os].method === 'automatic');
 
@@ -40,11 +47,11 @@
 	}
 
 	const clean = $derived(snapshot.name === 'clean');
-	const agentGoes = $derived(clean && m.agent_installed);
+	const agentGoes = $derived(clean && m.agent_installed && !cleanHasAgent);
 	const title = $derived(clean ? `Reset ${m.name} to clean?` : `Go back to “${snapshot.name}”?`);
 	const body = $derived(
 		clean
-			? `${CLEAN_MEANS} Later changes are lost unless you snapshot them first. Other snapshots are kept.`
+			? `${cleanHasAgent ? CLEAN_MEANS_WITH_AGENT : CLEAN_MEANS} Later changes are lost unless you snapshot them first. Other snapshots are kept.`
 			: `${m.name} returns to ${dateTime(snapshot.created_at)}. Later changes are lost unless you snapshot them first. Other snapshots are kept.`
 	);
 	const button = $derived(keepNow ? (clean ? 'Reset to clean' : 'Go back to snapshot') : clean ? 'Reset and lose changes' : 'Go back and lose changes');

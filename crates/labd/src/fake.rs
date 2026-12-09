@@ -539,6 +539,17 @@ impl Provider for FakeProvider {
                 stderr: String::new(),
             });
         }
+        // Seconds since boot (WP-26: Start and Restart wait for the guest agent): a guest
+        // that booted moments ago.
+        if (program == "/bin/cat" && args.first().map(String::as_str) == Some("/proc/uptime"))
+            || args.iter().any(|a| a.contains("LastBootUpTime"))
+        {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "5.00 4.00\n".into(),
+                stderr: String::new(),
+            });
+        }
         if program.ends_with("hostname") || program.ends_with("hostname.exe") {
             let name = self.hostnames.lock().unwrap().get(backend_ref).cloned();
             return Ok(ExecOutput {

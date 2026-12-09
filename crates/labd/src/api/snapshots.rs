@@ -5,9 +5,7 @@
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use lab_core::{
-    CreateSnapshotRequest, Job, JobKind, LabError, LabResult, Machine, MachineState, Snapshot,
-};
+use lab_core::{CreateSnapshotRequest, Job, JobKind, LabError, LabResult, MachineState, Snapshot};
 use uuid::Uuid;
 
 use super::machines::{emit_machine, load_manageable, load_usable, load_visible, provider_for};
@@ -44,25 +42,6 @@ fn refuse_clean(name: &str) -> LabResult<()> {
         ));
     }
     Ok(())
-}
-
-/// Audit a snapshot action; the detail carries the machine's name (as machine entries do).
-async fn audit(
-    st: &AppState,
-    user: &CurrentUser,
-    action: &str,
-    m: &Machine,
-    snapshot: &str,
-) -> LabResult<()> {
-    db::audit(
-        &st.db,
-        Some(&user.0),
-        action,
-        "machine",
-        Some(m.id.to_string()),
-        serde_json::json!({ "name": m.name, "snapshot": snapshot }),
-    )
-    .await
 }
 
 #[utoipa::path(get, path = "/api/machines/{id}/snapshots", tag = "snapshots",
@@ -114,25 +93,27 @@ pub async fn create_snapshot(
         req.description.clone(),
         m.backend_ref.clone(),
     );
-    let (st2, login) = (st.clone(), user.0.login.clone());
-    let job = st
-        .jobs
-        .submit(
-            JobKind::Snapshot,
-            Some(id),
-            user.0.id,
-            format!("Waiting to snapshot {}", m.name),
-            move |ctx| async move {
-                ctx.update(format!("Taking snapshot \"{name}\""), Some(0.2))
-                    .await?;
-                provider.snapshot(&backend_ref, &name, &desc).await?;
-                db::record_snapshot(&st2.db, id, &name, &login).await?;
-                ctx.update(format!("Snapshot \"{name}\" taken"), Some(1.0))
-                    .await
-            },
-        )
-        .await?;
-    audit(&st, &user, "snapshot.create", &m, &req.name).await?;
+    let (st2, login, variant) = (st.clone(), user.0.login.clone(), m.os_variant.clone());
+    let job = super::machines::audited_job(
+        &st,
+        &user,
+        JobKind::Snapshot,
+        &m,
+        format!("Waiting to snapshot {}", m.name),
+        vec![],
+        "snapshot.create",
+        serde_json::json!({ "snapshot": &req.name }),
+        move |ctx| async move {
+            ctx.time_as(crate::estimates::SNAPSHOT, variant);
+            ctx.update(format!("Taking snapshot \"{name}\""), Some(0.2))
+                .await?;
+            provider.snapshot(&backend_ref, &name, &desc).await?;
+            db::record_snapshot(&st2.db, id, &name, &login).await?;
+            ctx.update(format!("Snapshot \"{name}\" taken"), Some(1.0))
+                .await
+        },
+    )
+    .await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
@@ -157,31 +138,32 @@ pub async fn revert_snapshot(
     }
     let provider = provider_for(&st, &m.provider)?;
     let (st2, snap, backend_ref) = (st.clone(), name.clone(), m.backend_ref.clone());
-    let job = st
-        .jobs
-        .submit(
-            JobKind::Revert,
-            Some(id),
-            user.0.id,
-            format!("Waiting to revert {}", m.name),
-            move |ctx| async move {
-                ctx.update(format!("Reverting to \"{snap}\""), Some(0.2))
-                    .await?;
-                provider.revert(&backend_ref, &snap).await?;
-                // The agent is back to how it was when the snapshot was taken.
-                crate::agent::after_revert(&st2.db, id, &snap).await?;
-                // Reverting can change power state (snapshots of running machines resume running).
-                if let Ok(state) = provider.state(&backend_ref).await {
-                    let ip = provider.ip_address(&backend_ref).await.ok().flatten();
-                    db::set_machine_state(&st2.db, id, &state, ip.as_deref()).await?;
-                    emit_machine(&st2, id).await?;
-                }
-                ctx.update(format!("Reverted to \"{snap}\""), Some(1.0))
-                    .await
-            },
-        )
-        .await?;
-    audit(&st, &user, "snapshot.revert", &m, &name).await?;
+    let job = super::machines::audited_job(
+        &st,
+        &user,
+        JobKind::Revert,
+        &m,
+        format!("Waiting to revert {}", m.name),
+        vec![],
+        "snapshot.revert",
+        serde_json::json!({ "snapshot": &name }),
+        move |ctx| async move {
+            ctx.update(format!("Reverting to \"{snap}\""), Some(0.2))
+                .await?;
+            provider.revert(&backend_ref, &snap).await?;
+            // The agent is back to how it was when the snapshot was taken.
+            crate::agent::after_revert(&st2.db, id, &snap).await?;
+            // Reverting can change power state (snapshots of running machines resume running).
+            if let Ok(state) = provider.state(&backend_ref).await {
+                let ip = provider.ip_address(&backend_ref).await.ok().flatten();
+                db::set_machine_state(&st2.db, id, &state, ip.as_deref()).await?;
+                emit_machine(&st2, id).await?;
+            }
+            ctx.update(format!("Reverted to \"{snap}\""), Some(1.0))
+                .await
+        },
+    )
+    .await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
@@ -199,23 +181,24 @@ pub async fn delete_snapshot(
     refuse_clean(&name)?;
     let provider = provider_for(&st, &m.provider)?;
     let (st2, snap, backend_ref) = (st.clone(), name.clone(), m.backend_ref.clone());
-    let job = st
-        .jobs
-        .submit(
-            JobKind::DeleteSnapshot,
-            Some(id),
-            user.0.id,
-            format!("Waiting to delete snapshot \"{name}\""),
-            move |ctx| async move {
-                ctx.update(format!("Deleting snapshot \"{snap}\""), Some(0.2))
-                    .await?;
-                provider.delete_snapshot(&backend_ref, &snap).await?;
-                db::forget_snapshot(&st2.db, id, &snap).await?;
-                ctx.update(format!("Snapshot \"{snap}\" deleted"), Some(1.0))
-                    .await
-            },
-        )
-        .await?;
-    audit(&st, &user, "snapshot.delete", &m, &name).await?;
+    let job = super::machines::audited_job(
+        &st,
+        &user,
+        JobKind::DeleteSnapshot,
+        &m,
+        format!("Waiting to delete snapshot \"{name}\""),
+        vec![],
+        "snapshot.delete",
+        serde_json::json!({ "snapshot": &name }),
+        move |ctx| async move {
+            ctx.update(format!("Deleting snapshot \"{snap}\""), Some(0.2))
+                .await?;
+            provider.delete_snapshot(&backend_ref, &snap).await?;
+            db::forget_snapshot(&st2.db, id, &snap).await?;
+            ctx.update(format!("Snapshot \"{snap}\" deleted"), Some(1.0))
+                .await
+        },
+    )
+    .await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }

@@ -29,6 +29,26 @@ api_type! {
         Manual,
     }
 
+    /// Where an [`Estimate`] comes from (WP-26).
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum EstimateSource {
+        /// The median of the last successful runs on this host.
+        History,
+        /// The catalog's typical figure: no runs on this host yet. A busy host takes longer.
+        #[default]
+        Catalog,
+    }
+
+    /// How long something usually takes on this host (WP-26).
+    #[derive(Default)]
+    pub struct Estimate {
+        pub seconds: u64,
+        pub source: EstimateSource,
+        /// Successful runs the estimate is the median of (0 for `catalog`).
+        pub runs: u32,
+    }
+
     /// A supporting disc in the catalog (`CatalogResponse::media`).
     pub struct CatalogMedia {
         pub id: String,
@@ -83,6 +103,20 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub build_from: Option<String>,
+        /// WP-26: from "Create" to a usable machine on this host (`minutes` until it has
+        /// history).
+        #[serde(default)]
+        pub ready: Estimate,
+        /// WP-26: building or downloading its base image (`build_minutes` until it has
+        /// history; None when nobody can make it here).
+        #[serde(default)]
+        pub build: Option<Estimate>,
+        /// WP-26: taking a snapshot of one of its machines.
+        #[serde(default)]
+        pub snapshot: Estimate,
+        /// WP-26: making a base image from one of its machines (Windows only).
+        #[serde(default)]
+        pub make_image: Option<Estimate>,
     }
 
     pub struct CatalogPreset {

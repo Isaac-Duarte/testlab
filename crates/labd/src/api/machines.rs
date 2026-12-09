@@ -174,6 +174,64 @@ pub async fn audit(
     .await
 }
 
+/// Submit a job on `m`, then write its audit entry (WP-26). The entry is only written once
+/// the job exists, so a request that fails (e.g. the database is locked) never leaves one.
+/// Once the job is submitted the request succeeds: an audit write that fails then is logged
+/// (journal) instead of turning into an error for a job that runs anyway. The job waits for
+/// the entry, so the audit log reads in order (the action, then what the job records).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn audited_job<F, Fut>(
+    st: &AppState,
+    user: &CurrentUser,
+    kind: JobKind,
+    m: &Machine,
+    message: String,
+    steps: Vec<String>,
+    action: &str,
+    detail: serde_json::Value,
+    work: F,
+) -> LabResult<Job>
+where
+    F: FnOnce(JobCtx) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = LabResult<()>> + Send + 'static,
+{
+    let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
+    let job = st
+        .jobs
+        .submit_with_steps(kind, Some(m.id), user.0.id, message, steps, move |ctx| {
+            async move {
+                // Dropped sender (the request went away): go ahead anyway.
+                let _ = audited_rx.await;
+                work(ctx).await
+            }
+        })
+        .await?;
+    audit_submitted(st, user, action, m, detail, job.id).await;
+    let _ = audited_tx.send(());
+    Ok(job)
+}
+
+/// The audit entry of a job that is already submitted: a failure is logged, not returned.
+pub(crate) async fn audit_submitted(
+    st: &AppState,
+    user: &CurrentUser,
+    action: &str,
+    m: &Machine,
+    detail: serde_json::Value,
+    job: Uuid,
+) {
+    if let Err(e) = audit(st, user, action, m, detail).await {
+        tracing::error!(
+            %job,
+            action,
+            machine = %m.id,
+            user = %user.0.login,
+            error = %e,
+            "couldn't write the audit entry of a submitted job; the job runs anyway"
+        );
+    }
+}
+
 fn not_while_transient(m: &Machine) -> LabResult<()> {
     if matches!(m.state, MachineState::Creating | MachineState::Deleting) {
         return Err(LabError::conflict(
@@ -714,16 +772,16 @@ pub async fn create_machine(
             return Err(e.into());
         }
     };
-    let audit = audit(
+    audit_submitted(
         &st,
         &user,
         "machine.create",
         &machine,
         serde_json::to_value(&req).unwrap_or_default(),
+        job.id,
     )
     .await;
     let _ = audited_tx.send(());
-    audit?;
     st.events.send(Event::Machine(machine.clone()));
     Ok((
         StatusCode::ACCEPTED,
@@ -734,6 +792,10 @@ pub async fn create_machine(
 /// Name and description of the snapshot a create job takes when asked to.
 pub const CLEAN_SNAPSHOT: &str = "clean";
 pub const CLEAN_DESCRIPTION: &str = "Right after setup, before the agent and your changes";
+/// For a machine whose base image carries the ControlUp agent: clean has it too, so Reset to
+/// clean keeps it.
+pub const CLEAN_DESCRIPTION_WITH_AGENT: &str =
+    "Right after setup, with the ControlUp agent from the base image, before your changes";
 
 /// The steps of a create job, as shown to the user. `wait`: wait for the guest to be
 /// ready (for the clean snapshot and/or the agent install).
@@ -792,6 +854,8 @@ async fn run_create(
         provider.start(&backend_ref).await?;
         let mut done = "Machine created and started".to_owned();
         if clean.is_some() || agent.is_some() {
+            // It waits until the machine is ready: that's "Ready in" (WP-26 estimates).
+            ctx.time_as(crate::estimates::CREATE, new.os_variant.clone());
             ctx.step(2, None).await?;
             let limit = Duration::from_secs(st.config.ready_timeout_secs);
             // Made from a golden image: ready once the guest reports its new name (Windows
@@ -810,8 +874,17 @@ async fn run_create(
         }
         if let Some(by) = &clean {
             ctx.step(3, None).await?;
+            // The agent is already in when it came with the base image (WP-21).
+            let with_agent = db::get_machine(&st.db, id)
+                .await?
+                .is_some_and(|m| m.agent_state == lab_core::AgentState::Installed);
+            let description = if with_agent {
+                CLEAN_DESCRIPTION_WITH_AGENT
+            } else {
+                CLEAN_DESCRIPTION
+            };
             done = match provider
-                .snapshot(&backend_ref, CLEAN_SNAPSHOT, CLEAN_DESCRIPTION)
+                .snapshot(&backend_ref, CLEAN_SNAPSHOT, description)
                 .await
             {
                 Ok(()) => {
@@ -1021,18 +1094,20 @@ pub async fn start_machine(
     }
     check_can_run(&st, &user, &m).await?;
 
-    audit(&st, &user, "machine.start", &m, serde_json::json!({})).await?;
     // Mark it starting before queueing, so concurrent admissions count its RAM.
     let previous = m.state;
     set_state(&st, id, MachineState::Starting, None).await?;
     let st2 = st.clone();
     let m2 = m.clone();
-    let res = machine_job(
+    let res = audited_job(
         &st,
         &user,
         JobKind::StartMachine,
         &m,
         format!("Waiting to start {}", m.name),
+        vec![],
+        "machine.start",
+        serde_json::json!({}),
         move |ctx| async move {
             ctx.update(format!("Starting {}", m2.name), Some(0.3))
                 .await?;
@@ -1043,15 +1118,31 @@ pub async fn start_machine(
             refresh_state(&st2, &provider, &m2, MachineState::Running).await?;
             // A boot: an agent installed to start on the next boot has started now.
             crate::agent::set_start_on_boot(&st2.db, m2.id, false).await?;
+            // WP-26: done once the guest agent answers (agent actions work right away).
+            // Machines Testlab doesn't know to have one are done now.
+            let limit = Duration::from_secs(st2.config.ready_timeout_secs);
+            if !limit.is_zero() && crate::guest::expects_agent(&st2, &m2).await {
+                let took = crate::guest::wait_up(&ctx, &provider, &m2, limit, None, 0.6).await?;
+                let _ = refresh_state(&st2, &provider, &m2, MachineState::Running).await;
+                ctx.log(format!(
+                    "{} answered after {} s",
+                    crate::guest::os_word(m2.os),
+                    took.as_secs()
+                ))
+                .await?;
+            }
             ctx.update(format!("{} is running", m2.name), Some(1.0))
                 .await
         },
     )
     .await;
-    if res.is_err() {
-        set_state(&st, id, previous, m.ip_address.as_deref()).await?;
+    match res {
+        Ok(job) => Ok((StatusCode::ACCEPTED, ApiJson(job))),
+        Err(e) => {
+            set_state(&st, id, previous, m.ip_address.as_deref()).await?;
+            Err(e.into())
+        }
     }
-    res
 }
 
 /// Shut down (`force: true` = power off). Body is optional. A graceful stop that takes
@@ -1091,25 +1182,21 @@ pub async fn stop_machine(
         )
         .await;
     }
-    audit(
-        &st,
-        &user,
-        "machine.stop",
-        &m,
-        serde_json::json!({ "force": req.force }),
-    )
-    .await?;
     let (st2, m2, force) = (st.clone(), m.clone(), req.force);
     let limit = Duration::from_secs(st.config.stop_timeout_secs);
-    machine_job(
+    let job = audited_job(
         &st,
         &user,
         JobKind::StopMachine,
         &m,
         format!("Waiting to stop {}", m.name),
+        vec![],
+        "machine.stop",
+        serde_json::json!({ "force": req.force }),
         move |ctx| async move { run_stop(st2, ctx, provider, m2, force, limit).await },
     )
-    .await
+    .await?;
+    Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
 pub(crate) async fn run_stop(
@@ -1169,23 +1256,56 @@ pub async fn reboot_machine(
         );
     }
     let provider = provider_for(&st, &m.provider)?;
-    audit(&st, &user, "machine.reboot", &m, serde_json::json!({})).await?;
     let m2 = m.clone();
     let st2 = st.clone();
-    machine_job(
+    let job = audited_job(
         &st,
         &user,
         JobKind::RebootMachine,
         &m,
         format!("Waiting to reboot {}", m.name),
-        move |ctx| async move {
-            ctx.update(format!("Rebooting {}", m2.name), Some(0.3))
-                .await?;
-            provider.reboot(&m2.backend_ref).await?;
-            crate::agent::set_start_on_boot(&st2.db, m2.id, false).await?;
-            ctx.update(format!("{} is rebooting", m2.name), Some(1.0))
-                .await
-        },
+        vec![],
+        "machine.reboot",
+        serde_json::json!({}),
+        move |ctx| run_reboot(st2, ctx, provider, m2),
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, ApiJson(job)))
+}
+
+/// Restart, then (WP-26) wait until the guest agent answers from the new boot, so Check
+/// status and the other agent actions work once the job is done. A guest whose agent
+/// doesn't answer before the restart (none installed) is done right after it.
+pub(crate) async fn run_reboot(
+    st: AppState,
+    ctx: JobCtx,
+    provider: Arc<dyn Provider>,
+    m: Machine,
+) -> LabResult<()> {
+    ctx.update(format!("Rebooting {}", m.name), Some(0.2))
+        .await?;
+    let has_agent = crate::guest::uptime(&provider, &m.backend_ref, m.os)
+        .await
+        .is_some();
+    let asked = std::time::Instant::now();
+    provider.reboot(&m.backend_ref).await?;
+    crate::agent::set_start_on_boot(&st.db, m.id, false).await?;
+    let limit = Duration::from_secs(st.config.ready_timeout_secs);
+    if !has_agent || limit.is_zero() {
+        return ctx
+            .update(format!("{} is rebooting", m.name), Some(1.0))
+            .await;
+    }
+    let took = crate::guest::wait_up(&ctx, &provider, &m, limit, Some(asked), 0.5).await?;
+    let _ = refresh_state(&st, &provider, &m, MachineState::Running).await;
+    ctx.update(
+        format!(
+            "{} restarted ({} answered after {} s)",
+            m.name,
+            crate::guest::os_word(m.os),
+            took.as_secs()
+        ),
+        Some(1.0),
     )
     .await
 }
@@ -1224,17 +1344,19 @@ pub async fn delete_machine(
     }
     let provider = provider_for(&st, &m.provider)?;
     let (st2, m2) = (st.clone(), m.clone());
-    let res = machine_job(
+    let job = audited_job(
         &st,
         &user,
         JobKind::DeleteMachine,
         &m,
         format!("Waiting to delete {}", m.name),
+        vec![],
+        "machine.delete",
+        serde_json::json!({}),
         move |ctx| run_delete(st2, ctx, m2, provider),
     )
     .await?;
-    audit(&st, &user, "machine.delete", &m, serde_json::json!({})).await?;
-    Ok(res)
+    Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
 pub(crate) async fn run_delete(

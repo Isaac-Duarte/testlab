@@ -65,6 +65,8 @@ pub struct JobCtx {
     db: Db,
     events: EventBus,
     token: CancellationToken,
+    /// WP-26: what to record this run's duration as, if it succeeds (see [`Self::time_as`]).
+    timing: Arc<Mutex<Option<(&'static str, String)>>>,
 }
 
 impl JobCtx {
@@ -112,6 +114,36 @@ impl JobCtx {
         self.persist(snapshot, true).await
     }
 
+    /// Like [`update`](Self::update), without adding the message to the job's log: for
+    /// progress that changes every second ("Saving the base image (42%)").
+    pub async fn update_quiet(
+        &self,
+        message: impl Into<String>,
+        progress: Option<f32>,
+    ) -> LabResult<()> {
+        let snapshot = {
+            let mut j = self.job.lock().unwrap();
+            j.message = message.into();
+            if progress.is_some() {
+                j.progress = progress.map(|p| p.clamp(0.0, 1.0));
+            }
+            j.updated_at = db::now();
+            j.clone()
+        };
+        self.persist(snapshot, false).await
+    }
+
+    /// Label of step `index` of the plan given at submit time.
+    pub fn step_label(&self, index: usize) -> String {
+        self.job
+            .lock()
+            .unwrap()
+            .steps
+            .get(index)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Add a line to the job's log without changing its message.
     pub async fn log(&self, line: impl Into<String>) -> LabResult<()> {
         db::append_job_log(&self.db, self.id(), db::now(), &line.into()).await
@@ -133,6 +165,12 @@ impl JobCtx {
     ) -> LabResult<()> {
         self.job.lock().unwrap().eta_seconds = eta_seconds;
         self.update(message, progress).await
+    }
+
+    /// Record how long this job ran, if it succeeds, as a run of `kind` for `key` (an OS
+    /// variant): what estimates are made from (`crate::estimates`).
+    pub fn time_as(&self, kind: &'static str, key: impl Into<String>) {
+        *self.timing.lock().unwrap() = Some((kind, key.into()));
     }
 
     /// For work that wants to stop cleanly at its own checkpoints.
@@ -348,12 +386,15 @@ impl JobManager {
         Fut: Future<Output = LabResult<()>> + Send + 'static,
     {
         let shared = Arc::new(Mutex::new(job));
+        let timing: Arc<Mutex<Option<(&'static str, String)>>> = Arc::default();
         let ctx = JobCtx {
             job: shared.clone(),
             db: self.db.clone(),
             events: self.events.clone(),
             token: token.clone(),
+            timing: timing.clone(),
         };
+        let mut ran_for = Duration::ZERO;
         let permit = tokio::select! {
             p = self.workers.clone().acquire_owned() => p.ok(),
             _ = token.cancelled() => None,
@@ -371,13 +412,16 @@ impl JobManager {
                     tracing::error!(error = %e, "couldn't mark job running");
                 }
                 self.events.send(Event::Job(running));
-                tokio::select! {
+                let started = Instant::now();
+                let outcome = tokio::select! {
                     r = work(ctx) => match r {
                         Ok(()) => Outcome::Succeeded,
                         Err(e) => Outcome::Failed(e),
                     },
                     _ = token.cancelled() => Outcome::Cancelled,
-                }
+                };
+                ran_for = started.elapsed();
+                outcome
             }
         };
         let done = {
@@ -439,6 +483,13 @@ impl JobManager {
                     break;
                 }
             }
+        }
+        // WP-26: how long it took, for estimates.
+        let timed = timing.lock().unwrap().take();
+        if let (JobState::Succeeded, Some((kind, key))) = (&done.state, timed)
+            && let Err(e) = crate::estimates::record(&self.db, kind, &key, ran_for.as_secs()).await
+        {
+            tracing::warn!(job = %done.id, error = %e, "couldn't record the job's duration");
         }
         // WP-22: a job on a machine is activity on it (its idle clock restarts now).
         if let Some(mid) = done.machine_id {

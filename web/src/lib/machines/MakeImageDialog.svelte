@@ -4,12 +4,17 @@
 	// and its refusals show here.
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { makeImage } from '#lib/data/actions.js';
+	import { catalogQuery } from '#lib/data/queries.svelte.js';
+	import { estimateText } from '#lib/domain/catalog.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import LearnMore from '#lib/ui/LearnMore.svelte';
 
 	let { open = $bindable(false), m }: { open?: boolean; m: Machine } = $props();
+	// This host's recent runs for this system, else the typical 15 minutes.
+	const cat = catalogQuery();
+	const takes = $derived(estimateText(cat.data?.os.find((o) => o.id === m.os_variant)?.make_image, 15 * 60));
 
 	let name = $state('');
 	let description = $state('');
@@ -62,7 +67,7 @@
 			</ol>
 		</div>
 		<p class="muted" style="margin:0">
-			About 15 minutes. {m.name} can’t be used meanwhile and open consoles disconnect. The image takes up to {m.resources.disk_gib} GB on the host
+			Takes {takes}. {m.name} can’t be used meanwhile and open consoles disconnect. The image takes up to {m.resources.disk_gib} GB on the host
 			(usually much less){running ? `, plus ${Math.ceil(m.resources.memory_mib / 1024)} GB while the job runs` : ''}. Everyone can create machines from it. <LearnMore page="fromMachine" about="base images from machines" />
 		</p>
 		{#if agentOnBoot}

@@ -39,7 +39,9 @@ pub async fn catalog(
     State(st): State<AppState>,
     _user: CurrentUser,
 ) -> AppResult<ApiJson<CatalogResponse>> {
-    Ok(ApiJson(st.images.catalog(&st.db).await?))
+    let mut resp = st.images.catalog(&st.db).await?;
+    crate::estimates::fill(&st.db, &mut resp).await?;
+    Ok(ApiJson(resp))
 }
 
 /// Every installer disc and golden image in the library.

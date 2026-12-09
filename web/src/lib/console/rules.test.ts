@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { LabApiError } from '#lib/api/client.js';
-import { consoleProblem, keysymFor, MAX_RECONNECTS, reconnectDelay, shouldRetry, textToKeysyms } from './rules.js';
+import { consoleProblem, keysymFor, MAX_RECONNECTS, reconnectDelay, shouldRetry, textToKeyEvents, textToKeysyms } from './rules.js';
 
 describe('reconnecting', () => {
 	it('backs off 1, 2, 4 s and stops after the last try', () => {
@@ -44,5 +44,28 @@ describe('typing text as keystrokes', () => {
 		expect(keysymFor('\n')).toBe(0xff0d);
 		expect(keysymFor('€')).toBe(0x010020ac);
 		expect(textToKeysyms('a\r\nb')).toEqual([0x61, 0xff0d, 0x62]);
+	});
+	it('holds Shift for shifted characters (QEMU’s VNC server doesn’t add it: `_` arrived as `-`)', () => {
+		const SHIFT = 0xffe1;
+		expect(textToKeyEvents('a_')).toEqual([
+			[1, 0x61],
+			[0, 0x61],
+			[1, SHIFT],
+			[1, 0x5f],
+			[0, 0x5f],
+			[0, SHIFT]
+		]);
+		expect(textToKeyEvents('A')).toEqual([
+			[1, SHIFT],
+			[1, 0x41],
+			[0, 0x41],
+			[0, SHIFT]
+		]);
+		expect(textToKeyEvents('-\n')).toEqual([
+			[1, 0x2d],
+			[0, 0x2d],
+			[1, 0xff0d],
+			[0, 0xff0d]
+		]);
 	});
 });

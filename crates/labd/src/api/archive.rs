@@ -147,7 +147,10 @@ pub(crate) fn reporter(
     let (tx, mut rx) = tokio::sync::watch::channel(0f32);
     let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
     let ctx = ctx.clone();
+    let label = ctx.step_label(step);
     let task = tokio::spawn(async move {
+        // The message shows the percentage each second; the log gets a line per 10%.
+        let mut logged = 0u32;
         loop {
             tokio::select! {
                 biased;
@@ -159,8 +162,16 @@ pub(crate) fn reporter(
                 },
             }
             let p = *rx.borrow_and_update();
-            let overall = (step as f32 + p.clamp(0.0, 1.0)) / count.max(1) as f32;
-            let _ = ctx.step(step, Some(overall)).await;
+            let p = p.clamp(0.0, 1.0);
+            let overall = (step as f32 + p) / count.max(1) as f32;
+            let pct = (p * 100.0).floor() as u32;
+            let _ = ctx
+                .update_quiet(format!("{label} ({pct}%)"), Some(overall))
+                .await;
+            if pct / 10 > logged / 10 {
+                logged = pct;
+                let _ = ctx.log(format!("{label}: {pct}%")).await;
+            }
             tokio::select! {
                 _ = &mut stopped => return,
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}

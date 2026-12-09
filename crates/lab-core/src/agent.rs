@@ -301,5 +301,9 @@ api_type! {
         /// hasn't restarted since: the agent registers with ControlUp on the next boot.
         #[serde(default)]
         pub starts_on_next_boot: bool,
+        /// The "clean" snapshot has the agent already (it came with the machine's base
+        /// image), so Reset to clean keeps it.
+        #[serde(default)]
+        pub clean_has_agent: bool,
     }
 }

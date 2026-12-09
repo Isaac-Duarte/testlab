@@ -38,6 +38,12 @@ A shared machine still belongs to its owner: it counts against the owner's quota
 
 **Why:** the point of sharing is "use my test machine", e.g. to reproduce a bug on it. Destructive or ownership-level changes stay with the owner so a teammate can't lose the owner's work. Per-person sharing (share with Alice only) isn't built; if it's needed later, the same rules apply per person.
 
+## Amendment to #3: expiry and idle stop (2026-12-08, WP-22)
+
+**Decision:** a machine with a date (set when creating it, on its page, or with `labctl extend`) is deleted with its snapshots when the date passes, through the normal delete job. No stop-and-keep-7-days step: archive the machine instead if it should be kept. Machines still have no date unless someone sets one. Owners see "Deletes itself tomorrow" from a day before (the audit log gets `machine.expiry_warning`); the owner or an admin can change or clear the date. Admins can switch automatic deletion off on the Team page (default on); labd then only logs what it would delete. Running machines idle for `idle_stop_hours` (default 4; 0 = off) are stopped: no open console, no job and no API action on them, never counted from before labd started. "Keep running" on a machine opts it out. Only machines this labd created (ADR-0003 "ours") are ever deleted or stopped this way.
+
+**Why:** RAM is the host's real limit (about 5-6 Windows machines), and forgotten machines hold it. A direct delete is what people expect from "Deletes itself"; archiving covers "keep it, but off the host".
+
 ## UI copy (2026-12-08)
 
 All user-facing copy follows [docs/voice.md](../voice.md): concise product voice for engineers; no "teammate"; infrastructure (Tailscale, labd) named only where the user must act on it.

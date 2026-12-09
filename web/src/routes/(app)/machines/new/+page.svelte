@@ -66,6 +66,12 @@
 	}
 	const resources = $derived(preset === 'custom' ? customResources() : (presetResources(preset, os.os, cat.data?.presets) as Resources));
 	const cost = $derived(sizeCost(resources, ctx));
+	// The Advanced fields always show the current size, so editing them starts from the chosen preset.
+	$effect(() => {
+		if (preset === 'custom') return;
+		const r = presetResources(preset, os.os, cat.data?.presets) as Resources;
+		custom = { vcpus: r.vcpus, memoryGb: r.memory_mib / 1024, diskGb: r.disk_gib };
+	});
 	const presetCosts = $derived(PRESETS.map((p) => ({ p, cost: sizeCost(presetResources(p.id, os.os, cat.data?.presets) as Resources, ctx) })));
 
 	// When the OS changes, keep the chosen preset if it still fits, else fall back to the first that does.

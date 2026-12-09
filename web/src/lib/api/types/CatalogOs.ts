@@ -59,4 +59,9 @@ build_minutes: number | null,
 /**
  * The smallest machine labd accepts for it (WP-23; `min` in catalog.yaml).
  */
-min?: Resources, };
+min?: Resources, 
+/**
+ * `build` only: the catalog id of the (downloaded) cloud image the base image is
+ * built on, instead of an installer ISO (WP-12: Ubuntu Desktop on Ubuntu Server).
+ */
+build_from?: string, };

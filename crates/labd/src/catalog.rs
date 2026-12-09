@@ -21,7 +21,17 @@ pub struct Catalog {
 pub enum InstallMethod {
     Autounattend,
     CloudInit,
+    /// A golden built by booting another entry's cloud image with a build seed (WP-12).
+    CloudBuild,
     Manual,
+}
+
+/// What a `cloud_build` installs on the cloud image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudBuildKind {
+    /// Ubuntu's GNOME desktop (`ubuntu-desktop-minimal`), signed in automatically.
+    Desktop,
 }
 
 /// Where the installer/image file comes from.
@@ -90,6 +100,9 @@ pub struct OsEntry {
     pub build_minutes: Option<u32>,
     #[serde(default)]
     pub unavailable: Option<String>,
+    /// `cloud_build` only: what the build installs.
+    #[serde(default)]
+    pub build: Option<CloudBuildKind>,
 }
 
 impl OsEntry {
@@ -193,6 +206,23 @@ impl Catalog {
                     None,
                 ));
             }
+            if o.install == InstallMethod::CloudBuild {
+                let base: Vec<&OsEntry> = o
+                    .needs
+                    .iter()
+                    .filter_map(|n| self.os_entry(n))
+                    .filter(|b| b.install == InstallMethod::CloudInit && b.os == o.os)
+                    .collect();
+                if base.len() != 1 || o.needs.len() != 1 || o.build.is_none() {
+                    return Err(LabError::invalid(
+                        format!(
+                            "catalog entry {} (cloud_build) needs exactly one cloud_init entry of the same OS under `needs`, and `build:`",
+                            o.id
+                        ),
+                        None,
+                    ));
+                }
+            }
             if o.install == InstallMethod::CloudInit && !o.source.downloadable() {
                 return Err(LabError::invalid(
                     format!("catalog entry {} (cloud_init) has no download url", o.id),
@@ -271,13 +301,15 @@ mod tests {
         assert!(ubu.download_is_golden());
         assert!(ubu.source.sha256_url.is_some());
         assert!(matches!(c.entry("virtio-win"), Some(Entry::Media(_))));
+        // Ubuntu Desktop is built on the Ubuntu Server cloud image (WP-12).
+        let desk = c.os_entry("ubuntu-24.04-desktop").unwrap();
+        assert_eq!(desk.install, InstallMethod::CloudBuild);
+        assert_eq!(desk.build, Some(CloudBuildKind::Desktop));
+        assert_eq!(desk.needs, vec!["ubuntu-24.04-server".to_owned()]);
+        assert!(desk.unavailable.is_none());
+        assert!(desk.min.memory_mib >= 4096);
         // Same ids the web UI's static list uses.
-        for id in [
-            "ubuntu-24.04-desktop",
-            "winsrv-2025",
-            "chromeos-flex",
-            "macos-15",
-        ] {
+        for id in ["winsrv-2025", "chromeos-flex", "macos-15"] {
             assert!(c.os_entry(id).unwrap().unavailable.is_some(), "{id}");
         }
     }
@@ -288,6 +320,23 @@ mod tests {
         assert!(Catalog::parse(dup).is_err());
         let needs = "os:\n  - {id: a, os: linux, name: A, install: manual, needs: [nope], min: {vcpus: 1, memory_mib: 512, disk_gib: 8}, minutes: 1}\n";
         assert!(Catalog::parse(needs).is_err());
+        // cloud_build needs exactly one cloud_init entry to build on, and what to build.
+        let srv = "  - {id: s, os: linux, name: S, install: cloud_init, source: {url: 'https://x/s.img', file: s.img}, min: {vcpus: 1, memory_mib: 512, disk_gib: 8}, minutes: 1}\n";
+        let ok = format!(
+            "os:\n{srv}  - {{id: d, os: linux, name: D, install: cloud_build, build: desktop, needs: [s], min: {{vcpus: 1, memory_mib: 512, disk_gib: 8}}, minutes: 1}}\n"
+        );
+        assert!(
+            Catalog::parse(&ok).is_ok(),
+            "{:?}",
+            Catalog::parse(&ok).err()
+        );
+        for bad in [
+            ok.replace("needs: [s]", "needs: []"),
+            ok.replace(", build: desktop", ""),
+            ok.replace("needs: [s]", "needs: [d]"),
+        ] {
+            assert!(Catalog::parse(&bad).is_err(), "{bad}");
+        }
         let path = "os: []\nmedia:\n  - {id: m, name: M, source: {url: 'https://x/y', file: '../etc/passwd'}}\n";
         assert!(Catalog::parse(path).is_err());
         assert!(Catalog::parse("os: [").is_err());

@@ -5,6 +5,8 @@
 //   build (Windows 11):        1. Installer ISO: an admin adds it (a file on the host)
 //                              2. Driver disc (virtio-win): download it or add a copy
 //                              3. Base image: build it (an unattended install, 15-20 min)
+//   build on a cloud image     1. Ubuntu Server 24.04 image: download it (build_from)
+//   (Ubuntu Desktop):          2. Base image: build it (installs the desktop, ~15 min)
 import type { CatalogMedia } from '#lib/api/types/CatalogMedia.js';
 import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
 import type { Image } from '#lib/api/types/Image.js';
@@ -59,10 +61,21 @@ function item(images: Image[], label: string, catalogId: string, kind: ImageKind
 	return { label, catalogId, kind, state: stateOf(image), image, downloadable };
 }
 
-export function osSetup(os: CatalogOs, images: Image[], media: CatalogMedia[]): OsSetup {
+/** `allOs`: the whole catalog, for entries built on another entry's image (`build_from`). */
+export function osSetup(os: CatalogOs, images: Image[], media: CatalogMedia[], allOs: CatalogOs[] = []): OsSetup {
 	const items: SetupItem[] = [];
 	if (os.setup === 'download') {
 		items.push(item(images, 'Base image', os.id, 'golden', true));
+	} else if (os.setup === 'build' && os.build_from) {
+		const from = os.build_from;
+		const name = allOs.find((o) => o.id === from)?.name ?? from;
+		const cloud = item(images, `${name} image`, from, 'golden', true);
+		const base = item(images, 'Base image', os.id, 'golden', false);
+		if (base.state === 'missing' && cloud.state !== 'ready') {
+			base.state = 'blocked';
+			base.waitingFor = `the ${name} image`;
+		}
+		items.push(cloud, base);
 	} else if (os.setup === 'build') {
 		items.push(item(images, 'Installer ISO', os.id, 'iso', os.downloadable));
 		for (const need of os.needs) {

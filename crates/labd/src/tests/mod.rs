@@ -21,6 +21,7 @@ mod api_reference;
 mod archive;
 mod console;
 mod custom_images;
+mod desktop_image;
 mod images;
 mod instances;
 mod lifecycle;

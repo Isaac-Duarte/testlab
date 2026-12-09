@@ -144,8 +144,9 @@ audit log.
 ```
 
 Only catalog entries labd can create are usable as `os_variant`: today that's
-`ubuntu-24.04-server`, and `win11-24h2` if you give it a golden image (the rest are
-"not automated yet" in `crates/labd/catalog.yaml`). Unknown fields are rejected.
+`ubuntu-24.04-server`, and `win11-24h2` or `ubuntu-24.04-desktop` if you give it a golden
+image (the rest are "not automated yet" in `crates/labd/catalog.yaml`). Unknown fields are
+rejected.
 
 ### `default`
 
@@ -189,6 +190,15 @@ Like a small `default` (Max: `max-server` running with `clean`, `max-stopped`; O
 `setArchiveDrive(request, 'unplugged' | 'full' | 'connected')`: unplugged gives labd's
 "isn't connected" refusal and warnings, full leaves 1 GB free (archiving is refused with
 the space it needs). The field works in any fixture.
+
+### `linux-agent`
+
+The ControlUp agent on Linux (WP-12), used by `tests/linux-agent.spec.ts`. An admin and Max
+(member); the Ubuntu Server base image; Max owns `max-ubuntu` (running). Two agent profiles
+with fake tenants and codes, Linux automatic: "Linux tenant" (uploaded installer; the test
+uploads a stand-in script first) and "Linux download" (its download address is a closed
+local port, so the install fails the same way every time). labd-e2e answers the Linux
+agent's commands in the guest with a fake (`FakeLinuxAgent` in `crates/labd/src/fake.rs`).
 
 Add a fixture by adding a file; use it with `resetFixture(request, '<file name>')`.
 Changing `default` changes every test's starting point, so prefer a new file for

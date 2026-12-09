@@ -31,6 +31,18 @@ test('the three states: ready, installer but no base image, not automated', asyn
 	await expect(base).toContainText(`Can be built once the ${VIRTIO} are ready.`);
 	await expect(base.getByRole('button')).toHaveCount(0);
 
+	// Ubuntu Desktop (WP-12) is built on the Ubuntu Server image, which is ready.
+	const desk = card(page, 'Ubuntu Desktop 24.04');
+	await expect(desk.getByText('1 of 2 steps done.')).toBeVisible();
+	await expect(step(page, 'Ubuntu Desktop 24.04', 'Ubuntu Server 24.04 image')).toContainText('Ready');
+	const deskBase = step(page, 'Ubuntu Desktop 24.04', 'Base image');
+	await expect(deskBase).toContainText('Installs the desktop on it, about 30 minutes. Needs the Ubuntu archive.');
+	await deskBase.getByRole('button', { name: 'Build base image…' }).click();
+	const dialog = page.getByRole('dialog', { name: 'Build the Ubuntu Desktop 24.04 base image?' });
+	await expect(dialog).toContainText('Installs the desktop on the Ubuntu Server 24.04 image in a temporary machine');
+	await expect(dialog).toContainText('Uses 4 GB of host RAM while it runs.');
+	await dialog.getByRole('button', { name: 'Not now' }).click();
+
 	// Not automated: listed with the reason, no actions.
 	const later = page.getByRole('region', { name: 'Not automated yet' });
 	await expect(later.getByText('macOS 15')).toBeVisible();

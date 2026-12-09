@@ -12,6 +12,7 @@
 //! [`NoImages`] / [`FakeImages`] are for tests and `dev_fake_provider`.
 
 pub mod custom;
+pub mod desktop;
 pub mod download;
 pub mod golden;
 pub mod seed;
@@ -146,13 +147,16 @@ fn catalog_os(o: &OsEntry, reason: Option<String>) -> CatalogOs {
         setup: match (o.unavailable.is_some(), o.install) {
             (true, _) | (_, InstallMethod::Manual) => ImageSetup::Manual,
             (_, InstallMethod::CloudInit) => ImageSetup::Download,
-            (_, InstallMethod::Autounattend) => ImageSetup::Build,
+            (_, InstallMethod::Autounattend | InstallMethod::CloudBuild) => ImageSetup::Build,
         },
         needs: o.needs.clone(),
         downloadable: o.source.downloadable(),
         source_page: o.source.page.clone(),
         build_minutes: o.build_minutes,
         min: Some(o.min.clone()),
+        build_from: (o.install == InstallMethod::CloudBuild)
+            .then(|| o.needs.first().cloned())
+            .flatten(),
     }
 }
 
@@ -350,6 +354,23 @@ impl ImageLibrary {
                 "The {} installer is being added. An admin then needs to build the base image.",
                 o.name
             ),
+            (InstallMethod::CloudBuild, Some(_)) => format!(
+                "The {} base image is being built (about {} minutes). Try again later.",
+                o.name,
+                o.build_minutes.unwrap_or(15)
+            ),
+            (InstallMethod::CloudBuild, None) => {
+                let base = o.needs.first().and_then(|n| self.catalog.os_entry(n));
+                match base {
+                    Some(b) if self.ready(db, &b.id, ImageKind::Golden).await?.is_none() => {
+                        format!(
+                            "An admin needs to download the {} image and build the {} base image first.",
+                            b.name, o.name
+                        )
+                    }
+                    _ => format!("An admin needs to build the {} base image first.", o.name),
+                }
+            }
             (InstallMethod::Autounattend, None) => {
                 if self.ready(db, &o.id, ImageKind::Iso).await?.is_some() {
                     format!("An admin needs to build the {} base image first.", o.name)
@@ -674,6 +695,12 @@ impl ImageLibrary {
         }
         match o.install {
             InstallMethod::CloudInit => return self.start_download(st, user, catalog_id).await,
+            InstallMethod::CloudBuild => {
+                let o = o.clone();
+                return self
+                    .start_cloud_build(st, user, &o, keep_vm_on_failure)
+                    .await;
+            }
             InstallMethod::Manual => {
                 return Err(LabError::invalid(
                     format!("{} can't be built automatically yet", o.name),
@@ -794,6 +821,113 @@ impl ImageLibrary {
         Ok(job)
     }
 
+    /// Build a golden image on another entry's cloud image (`cloud_build`, WP-12).
+    async fn start_cloud_build(
+        &self,
+        st: &AppState,
+        user: Uuid,
+        o: &OsEntry,
+        keep_vm_on_failure: bool,
+    ) -> LabResult<Job> {
+        if !seed::xorriso_available() {
+            return Err(LabError::backend(
+                "xorriso is not installed on the host",
+                Some(seed::XORRISO_HINT),
+            ));
+        }
+        let base_entry = o
+            .needs
+            .first()
+            .and_then(|n| self.catalog.os_entry(n))
+            .ok_or_else(|| {
+                LabError::invalid(format!("{} has no cloud image under `needs`", o.id), None)
+            })?;
+        let base = self
+            .ready(&st.db, &base_entry.id, ImageKind::Golden)
+            .await?
+            .ok_or_else(|| {
+                LabError::invalid(
+                    format!(
+                        "Building {} needs the {} image, which isn't downloaded yet",
+                        o.name, base_entry.name
+                    ),
+                    Some(&format!(
+                        "Download it first on the Images page (`labctl image download {}`).",
+                        base_entry.id
+                    )),
+                )
+            })?;
+        st.storage.require_readable(Path::new(&base.image.path))?;
+        let expected = self
+            .ready(&st.db, &o.id, ImageKind::Golden)
+            .await?
+            .and_then(|g| g.image.size_bytes)
+            .unwrap_or(10 << 30)
+            .max(8 << 30);
+        st.storage.require_space(
+            StorageKind::Data,
+            crate::storage::golden_build_need(expected),
+            &format!("Building the {} base image", o.name),
+        )?;
+        let resources = desktop::build_resources(o);
+        crate::api::machines::admit(st, resources.memory_mib, None).await?;
+        let guard = self.claim(st, &o.id, Activity::Building)?;
+        let id = Uuid::new_v4();
+        let rec = ImageRecord {
+            image: Image {
+                id,
+                catalog_id: o.id.clone(),
+                kind: ImageKind::Golden,
+                name: format!("{} base image", o.name),
+                path: String::new(),
+                state: ImageState::Pending,
+                size_bytes: None,
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                job_id: None,
+                error: None,
+                created_at: crate::db::now(),
+                custom: None,
+            },
+            source_url: None,
+            built_from: Some(base.image.id),
+        };
+        store::insert_image(&st.db, &rec).await?;
+        let build = desktop::CloudBuild {
+            entry: o.clone(),
+            base,
+            golden_id: id,
+            keep_vm_on_failure,
+            timeouts: self.timeouts.clone(),
+            vm_prefix: self.build_prefix.clone(),
+        };
+        let st2 = st.clone();
+        let job = st
+            .jobs
+            .submit_with_steps(
+                JobKind::BuildGolden,
+                None,
+                user,
+                format!("Waiting to build the {} base image", o.name),
+                desktop::steps_plan(),
+                move |ctx| async move {
+                    let _guard = guard;
+                    desktop::run(st2, ctx, build).await
+                },
+            )
+            .await;
+        let job = match job {
+            Ok(j) => j,
+            Err(e) => {
+                store::delete_image(&st.db, id).await?;
+                return Err(e);
+            }
+        };
+        store::set_image_job(&st.db, id, job.id).await?;
+        Ok(job)
+    }
+
     /// Delete an image (ADR-0002 #9: refused while anything depends on it).
     pub async fn delete(&self, st: &AppState, id: Uuid) -> LabResult<Image> {
         let rec = store::get_image(&st.db, id)
@@ -893,7 +1027,8 @@ impl ImageLibrary {
                 )
                 .await?;
             }
-            InstallMethod::CloudInit => {
+            // Desktop clones too: the golden has no identity of its own (WP-12).
+            InstallMethod::CloudInit | InstallMethod::CloudBuild => {
                 let ud = seed::cloud_init_user_data(
                     &hostname,
                     seed::GUEST_USER,

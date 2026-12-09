@@ -326,6 +326,32 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/health", get(health))
         .route("/openapi.json", get(openapi_json))
         .fallback(not_found)
+        .layer(axum::middleware::from_fn(run_to_completion))
+}
+
+/// Middleware (WP-25): a request that changes something runs to the end even if the client
+/// goes away. Axum drops a handler's future when its connection closes (a browser tab
+/// closed, a proxy timing out on a slow request); a handler dropped halfway could leave
+/// half its work done (a job row with no job, an action without its audit entry). So
+/// mutating requests run in a task of their own: dropping the response's future doesn't
+/// cancel a task. Reads (GET, HEAD, OPTIONS: also event streams and console upgrades)
+/// keep the default and stop with their client.
+async fn run_to_completion(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::Method;
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return next.run(req).await;
+    }
+    match tokio::spawn(next.run(req)).await {
+        Ok(resp) => resp,
+        Err(e) => {
+            tracing::error!(error = %e, "request handler panicked");
+            crate::error::AppError::from(lab_core::LabError::Other(e.to_string().into()))
+                .into_response()
+        }
+    }
 }
 
 /// Liveness check (no auth). Also names this labd's instance id (WP-17), for telling

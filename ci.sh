@@ -28,11 +28,14 @@ if [[ "$integration" == 1 ]]; then
   cargo test --workspace -- --ignored --test-threads=1
 fi
 
+# Where cargo puts binaries (honours CARGO_TARGET_DIR, e.g. a target dir on another disk).
+target_dir="${CARGO_TARGET_DIR:-target}"
+
 # The default build (what deploy/install.sh ships) must not contain fake mode.
 cargo build --quiet -p labd --bin labd
 for m in "${FAKE_MODE_MARKERS[@]}"; do
-  if grep -aqF -- "$m" target/debug/labd; then
-    echo "ci.sh: target/debug/labd contains \"$m\": E2E fake mode leaked into the default build" >&2
+  if grep -aqF -- "$m" "$target_dir/debug/labd"; then
+    echo "ci.sh: $target_dir/debug/labd contains \"$m\": E2E fake mode leaked into the default build" >&2
     exit 1
   fi
 done
@@ -58,7 +61,7 @@ if [[ "$e2e" == 1 && -f web/e2e/playwright.config.ts ]]; then
   cargo build --quiet -p labd --features e2e --bin labd-e2e
   # Sanity check for the grep above: the fake-mode binary does have the markers.
   for m in "${FAKE_MODE_MARKERS[@]}"; do
-    grep -aqF -- "$m" target/debug/labd-e2e || { echo "ci.sh: marker \"$m\" not found in labd-e2e; update FAKE_MODE_MARKERS" >&2; exit 1; }
+    grep -aqF -- "$m" "$target_dir/debug/labd-e2e" || { echo "ci.sh: marker \"$m\" not found in labd-e2e; update FAKE_MODE_MARKERS" >&2; exit 1; }
   done
   (cd web && npm run e2e)
 fi

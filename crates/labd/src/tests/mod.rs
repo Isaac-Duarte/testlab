@@ -28,6 +28,7 @@ mod no_backdoor;
 mod sharing_quotas;
 mod wp05b;
 mod wp23;
+mod wp25;
 
 const ALICE: &str = "alice@example.com";
 const BOB: &str = "bob@example.com";

@@ -38,7 +38,7 @@ npx playwright install chromium
 
 ```sh
 cargo build -p labd --features e2e --bin labd-e2e
-target/debug/labd-e2e --port <port> --fixtures web/e2e/fixtures --fixture default
+"${CARGO_TARGET_DIR:-target}/debug/labd-e2e" --port <port> --fixtures web/e2e/fixtures --fixture default
 ```
 
 `labd-e2e` listens on **127.0.0.1 only**, keeps its state in a new temp folder (removed

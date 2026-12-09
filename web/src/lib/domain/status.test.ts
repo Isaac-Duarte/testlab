@@ -1,0 +1,23 @@
+import { describe, expect, it } from 'vitest';
+import { activeJobsSummary, waitingLabel } from './status.js';
+
+describe('activeJobsSummary', () => {
+	it('counts running and waiting jobs separately', () => {
+		expect(activeJobsSummary([{ state: 'running' }, { state: 'running' }])).toBe('2 running');
+		expect(activeJobsSummary([{ state: 'running' }, { state: 'queued' }])).toBe('1 running, 1 waiting');
+		expect(activeJobsSummary([{ state: 'queued' }])).toBe('1 waiting');
+	});
+});
+
+describe('waitingLabel', () => {
+	const at = '2026-12-09T05:56:25Z';
+	const t = new Date(at).getTime();
+	it('says how long a queued job has waited once it is a minute', () => {
+		expect(waitingLabel({ created_at: at }, t + 30_000)).toBe('Waiting');
+		expect(waitingLabel({ created_at: at }, t + 4 * 60_000 + 5_000)).toBe('Waiting 4 min');
+		expect(waitingLabel({ created_at: at }, t + 125 * 60_000)).toBe('Waiting 2 h');
+	});
+	it('falls back to plain Waiting on a bad timestamp', () => {
+		expect(waitingLabel({ created_at: 'nope' }, t)).toBe('Waiting');
+	});
+});

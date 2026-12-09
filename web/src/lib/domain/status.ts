@@ -52,6 +52,20 @@ export function isActiveJob(j: Pick<Job, 'state'>): boolean {
 	return j.state === 'queued' || j.state === 'running';
 }
 
+/** Header of the jobs panel: "2 running", "1 running, 1 waiting", "1 waiting". */
+export function activeJobsSummary(jobs: Pick<Job, 'state'>[]): string {
+	const waiting = jobs.filter((j) => j.state === 'queued').length;
+	const running = jobs.length - waiting;
+	return [running ? `${running} running` : '', waiting ? `${waiting} waiting` : ''].filter(Boolean).join(', ');
+}
+
+/** A queued job's label: "Waiting", then how long once it has waited a minute ("Waiting 4 min"). */
+export function waitingLabel(j: Pick<Job, 'created_at'>, now = Date.now()): string {
+	const min = Math.floor((now - new Date(j.created_at).getTime()) / 60_000);
+	if (!(min >= 1)) return 'Waiting';
+	return min < 60 ? `Waiting ${min} min` : `Waiting ${Math.floor(min / 60)} h`;
+}
+
 /**
  * Badge for a machine. A running job on it wins (its verb is more precise than the state),
  * and a known progress is appended: "Creating 62%".

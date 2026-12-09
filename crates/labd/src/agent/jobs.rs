@@ -473,6 +473,24 @@ async fn install_inner(
     ));
     let program = windows::resolve_program(&program);
     let out = if program == windows::MSIEXEC {
+        // Profiles saved before this check existed: fail now, not after the timeout.
+        if let Err(why) = windows::check_msiexec_args(&args) {
+            return Err(LabError::invalid(
+                format!(
+                    "Profile \"{}\"'s Windows install command won't work with msiexec: {why}",
+                    profile.name
+                ),
+                Some(
+                    "msiexec would show its help dialog and wait. An admin can fix the command on the Agent profiles page (or reset it to the default).",
+                ),
+            ));
+        }
+        // A log lets the run notice msiexec stuck on its help dialog (and Collect logs
+        // needs one anyway).
+        if windows::msiexec_log(&args).is_none() {
+            args.extend(["/l*v".to_owned(), windows::INSTALL_LOG.to_owned()]);
+        }
+        let log = windows::msiexec_log(&args).map(str::to_owned);
         // msiexec parses its own command line (PROP="a b"), which guest-exec's per-argument
         // quoting can't produce: start it from PowerShell with the exact line instead.
         let line = windows::msi_command_line(&args);
@@ -481,7 +499,7 @@ async fn install_inner(
         ps(
             provider,
             &m.backend_ref,
-            &windows::run_script(&program, &line),
+            &windows::run_script(&program, &line, log.as_deref()),
             INSTALL_TIMEOUT,
         )
         .await?

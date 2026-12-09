@@ -8,6 +8,8 @@ export const keys = {
 	capacity: ['capacity'] as const,
 	/** `GET /api/host/lifecycle`: expiry on/off, idle stop hours. */
 	lifecycle: ['lifecycle'] as const,
+	/** `GET /api/team/settings`: default quota for new members, audit log retention. */
+	teamSettings: ['team-settings'] as const,
 	/** The machines this user can see (admins: every machine). */
 	machines: ['machines'] as const,
 	machine: (id: string) => ['machine', id] as const,

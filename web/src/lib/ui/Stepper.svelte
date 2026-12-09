@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Wizard header. Completed steps are links back; steps ahead aren't clickable until the
-	// current one is valid.
+	// current one is valid. On a phone it's one row: numbered dots, and only the current
+	// step's label with "Step n of N" (the other labels stay for screen readers).
 	import Icon from './Icon.svelte';
 
 	let { steps, current, ongo }: { steps: { label: string; sub: string }[]; current: number; ongo: (n: number) => void } = $props();
@@ -15,9 +16,10 @@
 			{#if i > 0}<span aria-hidden="true" class="line" style:background={n <= current ? 'var(--primary)' : 'var(--border)'}></span>{/if}
 			<button type="button" disabled={!done} onclick={() => ongo(n)} class="step {done ? 'done' : cur ? 'cur' : ''}">
 				<span class="dot">{#if done}<Icon name="check" size={15} stroke={2.6} /><span class="sr-only">Done:</span>{:else}{n}{/if}</span>
-				<span class="stack" style="line-height:1.3">
+				<span class="stack step-text" style="line-height:1.3">
 					<span style="font-weight:600;font-size:14px;color:{n <= current ? 'var(--foreground)' : 'var(--muted-foreground)'}">{s.label}</span>
-					<span class="xs muted">{done ? s.sub : cur ? 'In progress' : 'Not started'}</span>
+					<span class="xs muted wide">{done ? s.sub : cur ? 'In progress' : 'Not started'}</span>
+					{#if cur}<span class="xs muted narrow">Step {n} of {steps.length}</span>{/if}
 				</span>
 			</button>
 		</li>
@@ -83,5 +85,40 @@
 		color: var(--primary);
 		border: 2px solid var(--primary);
 		box-shadow: 0 0 0 4px var(--accent);
+	}
+	.narrow {
+		display: none;
+	}
+	@media (max-width: 640px) {
+		.stepper {
+			flex-wrap: nowrap;
+			gap: 6px;
+		}
+		li {
+			flex: none;
+			gap: 6px;
+		}
+		li[aria-current='step'] {
+			flex: 1 1 auto;
+			min-width: 0;
+		}
+		.line {
+			flex: 0 0 14px;
+		}
+		.wide {
+			display: none;
+		}
+		.narrow {
+			display: inline;
+		}
+		/* Other steps: the dot only (the label stays for screen readers). */
+		li:not([aria-current="step"]) .step-text {
+			position: absolute;
+			width: 1px;
+			height: 1px;
+			overflow: hidden;
+			clip: rect(0 0 0 0);
+			white-space: nowrap;
+		}
 	}
 </style>

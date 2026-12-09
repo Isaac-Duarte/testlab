@@ -26,6 +26,7 @@ mod lifecycle;
 mod no_backdoor;
 mod sharing_quotas;
 mod wp05b;
+mod wp23;
 
 const ALICE: &str = "alice@example.com";
 const BOB: &str = "bob@example.com";
@@ -92,7 +93,7 @@ async fn act(app: &TestApp, uri: &str, user: &str, body: Value) -> Job {
 }
 
 fn linux(name: &str) -> Value {
-    json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-desktop", "size": "small", "gpu": false, "take_clean_snapshot": false })
+    json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-server", "size": "small", "gpu": false, "take_clean_snapshot": false })
 }
 
 /// Create a machine and wait for its job; returns the machine JSON (running).
@@ -607,7 +608,7 @@ async fn snapshot_revert_delete() {
         &app,
         &base,
         ALICE,
-        json!({"name": "clean", "description": "fresh install"}),
+        json!({"name": "fresh", "description": "fresh install"}),
     )
     .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{j}");
@@ -617,14 +618,14 @@ async fn snapshot_revert_delete() {
         JobState::Succeeded
     );
     let (_, list) = get(&app, &base, ALICE).await;
-    assert_eq!(list[0]["name"], "clean");
-    let (s, j) = post(&app, &format!("{base}/clean/revert"), ALICE, json!({})).await;
+    assert_eq!(list[0]["name"], "fresh");
+    let (s, j) = post(&app, &format!("{base}/fresh/revert"), ALICE, json!({})).await;
     assert_eq!(s, StatusCode::ACCEPTED);
     assert_eq!(
         wait_job(&app, j["id"].as_str().unwrap()).await.state,
         JobState::Succeeded
     );
-    let (s, j) = call(&app, "DELETE", &format!("{base}/clean"), Some(ALICE), None).await;
+    let (s, j) = call(&app, "DELETE", &format!("{base}/fresh"), Some(ALICE), None).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{j}");
     assert_eq!(j["kind"], "delete_snapshot");
     assert_eq!(

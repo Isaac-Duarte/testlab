@@ -111,3 +111,9 @@ export function diskSize(bytes: number): string {
 	if (tib >= 1) return `${tib >= 10 ? Math.round(tib) : tib.toFixed(1)} TB`;
 	return gb(bytes / 1024 ** 2);
 }
+
+/** "1 year", "2 years", "180 days": how long the audit log is kept. */
+export function retentionText(days: number): string {
+	if (days % 365 === 0) return days === 365 ? '1 year' : `${days / 365} years`;
+	return days === 1 ? '1 day' : `${days} days`;
+}

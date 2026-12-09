@@ -22,6 +22,7 @@ pub mod lifecycle;
 pub mod machines;
 pub mod settings;
 pub mod snapshots;
+pub mod team;
 pub mod tour;
 pub mod users;
 
@@ -40,6 +41,8 @@ pub mod users;
         users::list_users,
         users::update_user,
         users::list_audit,
+        team::get_team_settings,
+        team::update_team_settings,
         host::capacity,
         host::update_host,
         lifecycle::get_lifecycle,
@@ -102,6 +105,8 @@ pub mod users;
         lab_core::User,
         tour::TourState,
         tour::SetTourRequest,
+        team::TeamSettings,
+        team::UpdateTeamSettingsRequest,
         lab_core::Role,
         lab_core::Quota,
         lab_core::Machine,
@@ -178,7 +183,7 @@ pub mod users;
         (name = "machines", description = "Test machines"),
         (name = "snapshots", description = "Machine snapshots"),
         (name = "jobs", description = "Long-running operations"),
-        (name = "admin", description = "Users and audit log (admins)"),
+        (name = "admin", description = "Users, team defaults and the audit log (admins)"),
         (name = "host", description = "Host capacity, the RAM reserve, expiry and idle stop"),
         (name = "settings", description = "Org settings such as admin-written help text"),
         (name = "events", description = "Live updates (Server-Sent Events)"),
@@ -195,6 +200,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/users", get(users::list_users))
         .route("/users/{id}", axum::routing::patch(users::update_user))
         .route("/audit", get(users::list_audit))
+        .route(
+            "/team/settings",
+            get(team::get_team_settings).patch(team::update_team_settings),
+        )
         .route("/host", axum::routing::patch(host::update_host))
         .route("/host/capacity", get(host::capacity))
         .route(

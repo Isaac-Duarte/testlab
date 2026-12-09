@@ -23,6 +23,8 @@ Every machine is a linked copy of a **base image** (golden image), so a system c
 | Large | 8 vCPU, 16 GB RAM, 128 GB disk | 8 vCPU, 16 GB RAM, 80 GB disk |
 | Custom | 1–64 vCPU, 512 MB–256 GB RAM, 8 GB–4 TB disk (under **Advanced options**) | same |
 
+Each system also has a minimum (Ubuntu Server: 1 vCPU, 1 GB RAM, 8 GB disk; Windows 11: 2 vCPU, 4 GB RAM, 64 GB disk). **Advanced options** shows it, and a smaller custom size is refused.
+
 The disk size is a maximum. A new machine only stores its changes against the base image, so it starts small.
 
 Each size card shows what it would take from the host's RAM and from your quota. If the size you picked doesn't fit, you can't go on to the next step.
@@ -41,7 +43,7 @@ Press **Create machine**. You can leave the page: creating continues on the serv
 
 ## Quotas
 
-Each member has a quota. New members get 16 vCPU, 32 GB RAM, 400 GB disk and 3 running machines; admins can change anyone's quota on **Team and capacity**.
+Each member has a quota. New members get 16 vCPU, 32 GB RAM, 400 GB disk and 3 running machines unless an admin changed the **Team defaults**; admins can change anyone's quota on **Team and capacity**.
 
 - **vCPU, RAM and running machines** count running machines only (also starting and being created). Stop a machine to free them.
 - **Disk** counts all your machines, running or stopped, except archived ones.

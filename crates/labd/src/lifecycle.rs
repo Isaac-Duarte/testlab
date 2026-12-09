@@ -117,6 +117,8 @@ pub struct Report {
     pub stopped: Vec<Uuid>,
     /// A wall-clock jump was detected in this pass.
     pub clock_jump: bool,
+    /// Audit entries deleted for being older than the retention (WP-23).
+    pub audit_pruned: u64,
 }
 
 struct Clocks {
@@ -380,6 +382,11 @@ pub async fn sweep(st: &AppState, now: Now) -> LabResult<Report> {
         if let Err(e) = idle(st, &m, is_ours, &settings, now, &mut report).await {
             tracing::warn!(machine = %m.name, error = %e, "lifecycle: idle check failed");
         }
+    }
+    // The audit log is kept for the retention set on the Team page (ADR-0002 #10).
+    match crate::api::team::prune_audit(&st.db, now.wall).await {
+        Ok(n) => report.audit_pruned = n,
+        Err(e) => tracing::warn!(error = %e, "lifecycle: pruning the audit log failed"),
     }
     // Forget machines that are gone.
     {

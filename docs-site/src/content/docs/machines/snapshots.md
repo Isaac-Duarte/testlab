@@ -18,7 +18,8 @@ When a machine is created, Testlab takes a snapshot called **clean**: the machin
 ## Reset to clean, Go back to this
 
 - **More actions → Reset to clean…** returns the machine to **clean**.
-- **Go back to this**, next to any other snapshot, returns to that one.
+- **Go back to this**, next to any other snapshot, returns to that one. Going back to a snapshot taken while the machine was running starts it, so it needs the same room as **Start**: your running quota and free RAM on the host.
+- After an agent install, **Go back to before-agent** returns to the snapshot taken right before it, to test the install again.
 
 The dialog has **Snapshot the current state first** ticked: the current state is saved as `before-reset-<date>-<time>` before going back, so you can return to it. Untick it and the button says **Reset and lose changes**: that can't be undone.
 
@@ -30,7 +31,7 @@ Only the owner and admins can go back to a snapshot or delete one.
 
 ## Delete a snapshot
 
-Delete snapshots you no longer need from the **Snapshots** tab (owner and admins). **clean** can't be deleted in the app: Reset to clean needs it.
+Delete snapshots you no longer need from the **Snapshots** tab (owner and admins). **clean** can't be deleted, by anyone: Reset to clean needs it. It goes when the machine is deleted.
 
 ## From the command line
 

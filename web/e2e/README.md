@@ -137,8 +137,8 @@ audit log.
 	"lifecycle": { "expiry_enabled": true, "idle_stop_hours": 4 },  // PATCH /api/host/lifecycle
 	"tour_seen": true,                         // default: the users above have seen the first-login tour
 	"audit": [                                 // extra audit entries
-		{ "actor": "admin@example.com", "action": "settings.update", "target_kind": "setting",
-		  "target": "default_quota", "detail": {} }
+		{ "actor": "admin@example.com", "action": "team.settings", "target_kind": "team",
+		  "detail": { "audit_retention_days": { "before": 365, "after": 180 } } }
 	]
 }
 ```

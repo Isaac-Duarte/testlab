@@ -49,16 +49,7 @@ pub async fn update_user(
         )
         .into());
     }
-    if quota.max_vcpus > 1024
-        || quota.max_memory_mib > 16 * 1024 * 1024
-        || quota.max_disk_gib > 1024 * 1024
-    {
-        return Err(LabError::invalid(
-            "That quota is unrealistically large",
-            Some("Check the units: memory is in MiB, disk in GiB."),
-        )
-        .into());
-    }
+    super::team::check_quota(&quota)?;
     db::update_user(&st.db, id, &role, &quota).await?;
     db::audit(
         &st.db,

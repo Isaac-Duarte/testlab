@@ -1,4 +1,6 @@
 // Audit rows in plain words. Actions are labd's `machine.create`, `snapshot.revert`, ...
+// Every action labd writes has a case here (labd's `audit_actions_all_have_words` test
+// checks its source against this file), so none is shown raw.
 import type { AuditEntry } from '#lib/api/types/AuditEntry.js';
 import { dateOnly, gb } from './format.js';
 
@@ -33,6 +35,22 @@ function methodsText(d: Record<string, unknown>): string {
 }
 
 const str = (v: unknown) => (typeof v === 'string' ? v : v == null ? '' : String(v));
+
+/** "40 s", "5 min", "1 h 5 min" from seconds. */
+function duration(secs: unknown): string {
+	const s = typeof secs === 'number' ? Math.round(secs) : NaN;
+	if (!Number.isFinite(s)) return '';
+	if (s < 60) return `${s} s`;
+	const m = Math.round(s / 60);
+	if (m < 60) return `${m} min`;
+	return `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`;
+}
+
+/** "settings.update" → "Settings update": the last resort for an action this file doesn't know. */
+function humanize(action: string): string {
+	const t = action.replace(/[._]+/g, ' ').trim();
+	return t.charAt(0).toUpperCase() + t.slice(1);
+}
 
 function quotaText(q: unknown): string {
 	if (!q || typeof q !== 'object') return '';
@@ -96,6 +114,14 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 			return { what: 'Restored machine from the archive', on: name, details: d.start ? 'And started it' : '', group: 'machines', tone: 'ok' };
 		case 'machine.import':
 			return { what: 'Found an existing machine', on: name, details: 'Imported; Testlab won’t delete it', group: 'machines', tone: 'admin' };
+		case 'machine.claim':
+			return { what: 'Took over a machine from an older Testlab', on: name, details: str(d.backend_ref), group: 'machines', tone: 'admin' };
+		case 'machine.forget':
+			return { what: 'Removed a machine that’s gone from the host', on: name, details: str(d.owner) ? `Was ${str(d.owner)}’s` : '', group: 'machines', tone: 'admin' };
+		case 'console.open':
+			return { what: 'Opened the console', on: name, details: str(d.protocol).toUpperCase(), group: 'machines', tone: 'neutral' };
+		case 'console.close':
+			return { what: 'Closed the console', on: name, details: duration(d.duration_secs) ? `After ${duration(d.duration_secs)}` : '', group: 'machines', tone: 'neutral' };
 		case 'snapshot.create':
 			return { what: 'Took snapshot', on: name, details: d.automatic ? `${snap} (automatic, at creation)` : snap, group: 'machines', tone: 'ok' };
 		case 'snapshot.revert':
@@ -133,6 +159,14 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 			if (e && e.before !== e.after) parts.push(`automatic deletion ${e.after ? 'on' : 'off'}`);
 			if (h && h.before !== h.after) parts.push(h.after ? `idle stop after ${h.after} h` : 'idle stop off');
 			return { what: 'Changed expiry and idle stop', on: 'The host', details: parts.join(', '), group: 'admin', tone: 'admin' };
+		}
+		case 'team.settings': {
+			const q = d.default_quota as { after?: unknown } | undefined;
+			const r = d.audit_retention_days as { after?: number } | undefined;
+			const parts: string[] = [];
+			if (q?.after) parts.push(`new members get ${quotaText(q.after)}`);
+			if (r?.after != null) parts.push(`audit log kept ${r.after} days`);
+			return { what: 'Changed team defaults', on: 'The team', details: parts.join('; '), group: 'admin', tone: 'admin' };
 		}
 		case 'setting.update':
 			return { what: 'Changed help text', on: SETTING_NAMES[str(d.key)] ?? str(d.key), details: '', group: 'admin', tone: 'admin' };
@@ -184,7 +218,7 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 			return { what: 'Finished the guided agent steps', on: name, details: '', group: 'machines', tone: 'ok' };
 		default:
 			return {
-				what: a.action,
+				what: humanize(a.action),
 				on: name,
 				details: Object.keys(d).length ? JSON.stringify(d) : '',
 				group: a.target_kind === 'user' ? 'admin' : 'machines',

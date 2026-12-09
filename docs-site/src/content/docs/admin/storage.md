@@ -28,7 +28,9 @@ archive_mount = "/mnt/labstore"
 
 Before every use, labd checks that something is mounted there and that it can write. While the drive is missing, the location shows as **unavailable**, labd keeps running, and anything that needs it is refused up front:
 
-> The storage drive at /mnt/labstore isn't connected, so the archive can't be used. Plug it in, then run `sudo mount /mnt/labstore`.
+> The storage drive at /mnt/labstore isn't connected, so the archive can't be used. Plug it in, then run `sudo mount /mnt/labstore`. Testlab won't write into the empty folder while the drive is missing.
+
+That's what admins see. Members don't see host paths or commands: they get "The drive for the archive isn't connected. Ask an admin to connect it."
 
 labd never writes into the empty mountpoint (that would fill the system disk, then vanish behind the drive). No restart is needed after plugging it in.
 

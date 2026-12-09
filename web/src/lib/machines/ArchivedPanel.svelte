@@ -32,7 +32,7 @@
 		{#if a}
 			<dl class="kv">
 				<div><dt>Archived</dt><dd title={utcTitle(a.archived_at)}>{dateTime(a.archived_at)} ({ago(a.archived_at)})</dd></div>
-				<div><dt>Where</dt><dd class="mono" style="overflow-wrap:anywhere">{a.path}</dd></div>
+				{#if session.isAdmin}<div><dt>Where</dt><dd class="mono" style="overflow-wrap:anywhere">{a.path}</dd></div>{/if}
 				<div><dt>Size of the copy</dt><dd>{diskSize(a.size_bytes)} <span class="muted">(compressed; up to {m.resources.disk_gib} GB once restored)</span></dd></div>
 				<div>
 					<dt>Snapshots it had</dt>

@@ -188,8 +188,8 @@ pub enum Command {
     AgentProfiles,
     /// Move data_dir, library_dir or archive_dir to another folder or disk (runs
     /// `labd migrate-storage`; stop labd first and run with sudo). Example:
-    /// `sudo labctl migrate-storage --library-dir /srv/labstore/library --mount /srv/labstore --dry-run`.
-    /// See docs/storage.md.
+    /// `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`.
+    /// See /docs/admin/storage/ on your Testlab.
     #[command(disable_help_flag = true)]
     MigrateStorage {
         /// Passed to `labd migrate-storage` (--data-dir, --library-dir, --archive-dir,
@@ -208,9 +208,27 @@ fn labd_binary() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("labd"))
 }
 
+/// Why `migrate-storage` can't run as this user, if it can't: it copies files owned by labd
+/// and qemu, writes labd.toml and redefines VMs, so it must run as root (`--help` needn't).
+pub fn migrate_root_problem(euid_is_root: bool, args: &[String]) -> Option<String> {
+    let help = args.iter().any(|a| a == "--help" || a == "-h");
+    if euid_is_root || help {
+        return None;
+    }
+    Some(
+        "Error: labctl migrate-storage must run as root (it copies files owned by labd and qemu, and changes labd.toml)\n\
+         Hint: stop labd (`sudo systemctl stop labd`), then run it with sudo: `sudo labctl migrate-storage ...`. Add --dry-run to see the plan first.\n"
+            .to_owned(),
+    )
+}
+
 /// Run `labd migrate-storage ARGS` in place of this process.
 fn exec_migrate(args: &[String], err: &mut dyn Write) -> i32 {
     use std::os::unix::process::CommandExt;
+    if let Some(msg) = migrate_root_problem(rustix::process::geteuid().is_root(), args) {
+        let _ = err.write_all(msg.as_bytes());
+        return 1;
+    }
     let bin = labd_binary();
     let has_config = args
         .iter()
@@ -871,5 +889,53 @@ async fn run_image(
             let _ = out.write_all(text.as_bytes());
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn migrate_storage_refuses_non_root_with_the_fix() {
+        let msg = migrate_root_problem(false, &args(&["--data-dir", "/mnt/fast", "--dry-run"]))
+            .expect("refused without root");
+        assert!(
+            msg.starts_with("Error: labctl migrate-storage must run as root"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("Hint: stop labd") && msg.contains("sudo labctl migrate-storage"),
+            "{msg}"
+        );
+        assert_eq!(
+            migrate_root_problem(true, &args(&["--data-dir", "/mnt/fast"])),
+            None
+        );
+        // Reading the help needs no root.
+        assert_eq!(migrate_root_problem(false, &args(&["--help"])), None);
+    }
+
+    #[test]
+    fn migrate_storage_help_has_no_host_paths() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd
+            .find_subcommand_mut("migrate-storage")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(
+            help.contains("/mnt/labstore") && help.contains("/docs/admin/storage/"),
+            "{help}"
+        );
+        assert!(
+            !help.contains("/srv/labstore") && !help.contains("docs/storage.md"),
+            "{help}"
+        );
     }
 }

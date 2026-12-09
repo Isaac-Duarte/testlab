@@ -293,3 +293,83 @@ async fn new_machine_needs_room_on_the_data_disk() {
         "{v}"
     );
 }
+
+/// WP-23: members never see host paths or `sudo` fixes for storage; they're told to ask an
+/// admin. Admins still get the path and the exact command.
+#[tokio::test]
+async fn storage_problems_are_worded_for_members_without_host_paths() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mnt = scratch.path().join("labstore");
+    std::fs::create_dir(&mnt).unwrap();
+    let (mnt2, arch) = (mnt.clone(), mnt.join("archive"));
+    let app = test_app_custom(Arc::new(FakeImages), move |c| {
+        c.archive_dir = Some(arch);
+        c.archive_mount = Some(mnt2);
+    })
+    .await;
+    get(&app, "/api/me", ALICE).await;
+    get(&app, "/api/me", BOB).await;
+    let m = create_ready(&app, BOB, "box").await;
+    let id = m["id"].as_str().unwrap().to_owned();
+    let shown = mnt.display().to_string();
+
+    // Archiving, as the member who owns it.
+    let (s, v) = post(&app, &format!("/api/machines/{id}/archive"), BOB, json!({})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["message"], "The drive for the archive isn't connected");
+    assert_eq!(v["hint"], "Ask an admin to connect it.");
+    // The same for an admin: the path and the command.
+    let (_, v) = post(
+        &app,
+        &format!("/api/machines/{id}/archive"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    let admin_msg = format!("{} {}", v["message"], v["hint"]);
+    assert!(
+        admin_msg.contains(&shown) && admin_msg.contains("sudo mount"),
+        "{admin_msg}"
+    );
+
+    // The capacity report: no paths, devices or commands for members.
+    let archive = |cap: &Value| {
+        cap["storage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["kind"] == "archive")
+            .unwrap()
+            .clone()
+    };
+    let (_, cap) = get(&app, "/api/host/capacity", BOB).await;
+    let text = cap["storage"].to_string();
+    assert!(!text.contains(&shown) && !text.contains("sudo"), "{text}");
+    let a = archive(&cap);
+    assert_eq!(a["path"], "");
+    assert_eq!(a["available"], false);
+    assert_eq!(a["hint"], "Ask an admin to connect it.");
+    let (_, cap) = get(&app, "/api/host/capacity", ALICE).await;
+    let a = archive(&cap);
+    assert!(a["path"].as_str().unwrap().starts_with(&shown), "{a}");
+    assert!(a["hint"].as_str().unwrap().contains("sudo mount"), "{a}");
+
+    // A full disk: how much, but not where.
+    let app = test_app().await;
+    app.state.storage.replace_fs(Arc::new(TightFs(TIB)));
+    get(&app, "/api/me", ALICE).await;
+    get(&app, "/api/me", BOB).await;
+    let m = create_ready(&app, BOB, "box").await;
+    app.state.storage.replace_fs(Arc::new(TightFs(1 << 30)));
+    let id = m["id"].as_str().unwrap().to_owned();
+    let (s, v) = post(&app, &format!("/api/machines/{id}/archive"), BOB, json!({})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let msg = v["message"].as_str().unwrap();
+    assert!(
+        msg.contains("Archiving box needs about")
+            && msg.ends_with("free on the archive, but only 1.1 GB is free there"),
+        "{msg}"
+    );
+    assert!(!msg.contains('/'), "{msg}");
+    assert_eq!(v["hint"], "Ask an admin to free up space there.");
+}

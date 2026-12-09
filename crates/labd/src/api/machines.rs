@@ -250,6 +250,33 @@ fn resolve_resources(req: &CreateMachineRequest) -> LabResult<Resources> {
     Ok(r)
 }
 
+/// The catalog's minimum size for the OS (`min` in catalog.yaml), presets included.
+pub fn check_minimum(os_variant: &str, r: &Resources) -> LabResult<()> {
+    let Some(entry) = crate::catalog::Catalog::embedded().os_entry(os_variant) else {
+        return Ok(());
+    };
+    let min = &entry.min;
+    if r.vcpus >= min.vcpus && r.memory_mib >= min.memory_mib && r.disk_gib >= min.disk_gib {
+        return Ok(());
+    }
+    let plural = |n: u32| if n == 1 { "" } else { "s" };
+    Err(LabError::invalid(
+        format!(
+            "{} needs at least {} vCPU{}, {} of memory and {} GiB of disk (asked for {} vCPU{}, {} and {} GiB)",
+            entry.name,
+            min.vcpus,
+            plural(min.vcpus),
+            gib(min.memory_mib),
+            min.disk_gib,
+            r.vcpus,
+            plural(r.vcpus),
+            gib(r.memory_mib),
+            r.disk_gib
+        ),
+        Some("Pick a bigger size, or raise the custom size to at least the minimum."),
+    ))
+}
+
 /// Which backend runs a machine of this OS (containers for GPU desktops arrive with WP-13).
 fn provider_kind_for(os: &OsFamily) -> ProviderKind {
     match os {
@@ -259,7 +286,7 @@ fn provider_kind_for(os: &OsFamily) -> ProviderKind {
 }
 
 /// States that hold (or are about to hold) host RAM and count against `max_running`.
-fn is_active(s: &MachineState) -> bool {
+pub fn is_active(s: &MachineState) -> bool {
     matches!(
         s,
         MachineState::Running
@@ -381,6 +408,17 @@ pub fn check_running_quota(
     Ok(())
 }
 
+/// What Start checks before a stopped machine runs (also going back to a snapshot taken
+/// while it was running, which starts it): the owner's running quotas and free host RAM.
+pub async fn check_can_run(st: &AppState, user: &CurrentUser, m: &Machine) -> LabResult<()> {
+    let owner = db::get_user(&st.db, m.owner_id)
+        .await?
+        .ok_or_else(|| LabError::not_found("The machine's owner"))?;
+    let owned = db::list_owned_machines(&st.db, owner.id).await?;
+    check_running_quota(&owner, user, &owned, Some(m.id), &m.resources)?;
+    admit(st, m.resources.memory_mib, Some(m.id)).await
+}
+
 /// RAM admission control at start time.
 pub async fn admit(st: &AppState, need_mib: u64, except: Option<Uuid>) -> LabResult<()> {
     let cap = super::host::capacity_now(st).await?;
@@ -479,6 +517,7 @@ pub async fn create_machine(
     let name = validate_name(&req.name)?;
     validate_variant(&req.os_variant)?;
     let resources = resolve_resources(&req)?;
+    check_minimum(&req.os_variant, &resources)?;
     if req.gpu && req.os != OsFamily::Linux {
         return Err(LabError::invalid(
             "GPU acceleration is only available for Linux machines",
@@ -498,9 +537,9 @@ pub async fn create_machine(
     let network = match req.network.as_deref().map(str::trim) {
         None | Some("") | Some("lab") => st.config.network.clone(),
         Some(other) => {
-            return Err(LabError::unsupported_with_hint(
-                format!("The \"{other}\" network"),
-                "Use the \"lab\" network (the private lab network). Other networks, like the office LAN, arrive in a later release.",
+            return Err(LabError::invalid(
+                format!("There's no \"{other}\" network; machines can only use the \"lab\" network for now"),
+                Some("Use \"lab\" (the private lab network), or leave the network out. Other networks, like the office LAN, come in a later release."),
             )
             .into());
         }
@@ -529,10 +568,11 @@ pub async fn create_machine(
         None => None,
     };
     // 5. room on the data disk for the new linked clone, and RAM admission
-    st.storage.require_space(
+    st.storage.require_space_as(
         lab_core::StorageKind::Data,
         crate::storage::CLONE_NEED_BYTES,
         &format!("A new machine ({name})"),
+        user.is_admin(),
     )?;
     admit(&st, resources.memory_mib, None).await?;
 
@@ -919,12 +959,7 @@ pub async fn start_machine(
         )
         .await;
     }
-    let owner = db::get_user(&st.db, m.owner_id)
-        .await?
-        .ok_or_else(|| LabError::not_found("The machine's owner"))?;
-    let owned = db::list_owned_machines(&st.db, owner.id).await?;
-    check_running_quota(&owner, &user, &owned, Some(id), &m.resources)?;
-    admit(&st, m.resources.memory_mib, Some(id)).await?;
+    check_can_run(&st, &user, &m).await?;
 
     audit(&st, &user, "machine.start", &m, serde_json::json!({})).await?;
     // Mark it starting before queueing, so concurrent admissions count its RAM.

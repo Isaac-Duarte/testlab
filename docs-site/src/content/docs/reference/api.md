@@ -68,11 +68,13 @@ Long-running operations.
 
 ## admin
 
-Users and audit log (admins).
+Users, team defaults and the audit log (admins).
 
 | Method | Path | |
 |---|---|---|
 | `GET` | `/api/audit` | Admins: who did what. |
+| `GET` | `/api/team/settings` | The quota new members get and how long the audit log is kept. |
+| `PATCH` | `/api/team/settings` | Admins: change the default quota for new members and the audit log's retention. Audited (`team.settings`). |
 | `GET` | `/api/users` | Everyone who has used Testlab. |
 | `PATCH` | `/api/users/{id}` | Admins: change someone's role or quota. |
 
@@ -84,7 +86,7 @@ Host capacity, the RAM reserve, expiry and idle stop.
 |---|---|---|
 | `GET` | `/api/health` | Liveness check (no auth). Also names this labd's instance id (WP-17), for telling several labds on one host apart. |
 | `PATCH` | `/api/host` | Admins: change how much RAM is always left free for non-lab services. Kept in the database (survives restarts) and wins over `memory_reserve_mib` in labd's config. |
-| `GET` | `/api/host/capacity` | RAM, disk (of the data dir), CPU threads, GPU (if `nvidia-smi` is present), host name, and each storage location (data, library, archive): free space, whether it's usable now (e.g. its USB drive is mounted), and what kind of disk it's on. |
+| `GET` | `/api/host/capacity` | RAM, disk (of the data dir), CPU threads, GPU (if `nvidia-smi` is present), host name, and each storage location (data, library, archive): free space, whether it's usable now (e.g. its USB drive is mounted), and what kind of disk it's on. Members get the locations without paths, devices or commands (an unusable one says to ask an admin). |
 | `GET` | `/api/host/lifecycle` | What labd does on its own with expired and idle machines. Everyone can read it. |
 | `PATCH` | `/api/host/lifecycle` | Admins: switch automatic deletion of expired machines on or off, and set after how many idle hours running machines are stopped (0 = never). Kept in the database; audited. |
 

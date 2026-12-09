@@ -315,8 +315,28 @@ fn validate_command(os: &OsFamily, cmd: &str) -> LabResult<String> {
         }
         rest = &after[end..];
     }
-    tokenize(cmd)?;
+    let words = tokenize(cmd)?;
+    check_msiexec_template(os, &words)?;
     Ok(cmd.to_owned())
+}
+
+/// A Windows command that runs msiexec must be one msiexec can read; otherwise it shows its
+/// help dialog and the install hangs until the job's timeout (WP-23).
+pub fn check_msiexec_template(os: &OsFamily, words: &[String]) -> LabResult<()> {
+    if *os != OsFamily::Windows || words.is_empty() {
+        return Ok(());
+    }
+    if windows::resolve_program(&words[0]) != windows::MSIEXEC {
+        return Ok(());
+    }
+    windows::check_msiexec_args(&words[1..]).map_err(|why| {
+        LabError::invalid(
+            format!("The Windows install command won't work with msiexec: {why}"),
+            Some(&format!(
+                "msiexec shows its help dialog and waits when it can't read its command line, so the install would hang. The default is: {WINDOWS_DEFAULT_COMMAND}"
+            )),
+        )
+    })
 }
 
 fn validate_steps(os: &OsFamily, steps: &[String]) -> LabResult<Vec<String>> {

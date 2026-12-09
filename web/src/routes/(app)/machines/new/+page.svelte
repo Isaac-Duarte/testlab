@@ -304,7 +304,7 @@
 					</div>
 
 					<div class="stack" style="border-top:1px solid var(--border);padding-top:16px;gap:16px">
-						<button type="button" class="btn btn-gh" aria-expanded={advOpen} aria-controls="adv" onclick={() => (advOpen = !advOpen)} style="align-self:flex-start;padding-left:8px">
+						<button type="button" class="btn btn-gh" aria-expanded={advOpen} aria-controls="adv" onclick={() => (advOpen = !advOpen)} style="align-self:flex-start;padding-left:8px;flex-wrap:wrap;justify-content:flex-start;white-space:normal;height:auto;min-height:var(--control-height);padding-block:6px;text-align:left;line-height:1.3;max-width:100%">
 							<Icon name={advOpen ? 'chevronLeft' : 'chevronRight'} size={15} />Advanced options
 							<span class="sm muted" style="font-weight:400">{preset === 'custom' ? 'Custom size, ' : ''}Lab network, graphics card {gpu ? 'on' : 'off'}, kept until deleted</span>
 						</button>
@@ -439,9 +439,9 @@
 					</div>
 					<dl style="margin:0;border:1px solid var(--border);border-radius:10px;overflow:hidden">
 						{#each [{ k: 'Operating system', v: base ? `${os.name}, from the base image ${base.name}` : os.name, n: 1 }, { k: 'Size', v: `${gb(resources.memory_mib)} RAM, ${resources.vcpus} vCPU, disk up to ${diskGib} GB`, n: 2 }, { k: 'Options', v: `Lab network, graphics card ${gpu ? 'on' : 'off'}, kept until you delete it`, n: 2 }, { k: 'ControlUp agent', v: agentSummary, n: 3 }, { k: 'Clean snapshot', v: cleanSnap ? (agentMethod === 'automatic' ? 'Before the agent is installed' : 'When it’s ready') : 'Not taken', n: 3 }] as r, i (r.k)}
-							<div style="display:grid;grid-template-columns:160px minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px 16px;{i ? 'border-top:1px solid var(--border)' : ''}">
+							<div class="review-row" style={i ? 'border-top:1px solid var(--border)' : ''}>
 								<dt class="sm muted">{r.k}</dt>
-								<dd style="margin:0">{r.v}</dd>
+								<dd style="margin:0;overflow-wrap:anywhere">{r.v}</dd>
 								<button type="button" class="btn btn-gh btn-sm" onclick={() => go(r.n)} aria-label="Change {r.k.toLowerCase()}">Change</button>
 							</div>
 						{/each}
@@ -585,6 +585,24 @@
 </div>
 
 <style>
+	.review-row {
+		display: grid;
+		grid-template-columns: 160px minmax(0, 1fr) auto;
+		gap: 12px;
+		align-items: center;
+		padding: 12px 16px;
+	}
+	/* Phones: the value goes under its label and Change, instead of a sliver between them. */
+	@media (max-width: 640px) {
+		.review-row {
+			grid-template-columns: minmax(0, 1fr) auto;
+			gap: 4px 12px;
+		}
+		.review-row dd {
+			grid-column: 1 / -1;
+			grid-row: 2;
+		}
+	}
 	.monitor {
 		position: relative;
 		aspect-ratio: 16 / 11;

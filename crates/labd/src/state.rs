@@ -39,6 +39,8 @@ pub struct Inner {
     pub consoles: ConsoleTickets,
     /// Storage locations (data, library, archive): availability and free space.
     pub storage: Arc<Storage>,
+    /// Expiry and idle auto-stop (WP-22): settings, console sessions, clocks.
+    pub lifecycle: crate::lifecycle::Lifecycle,
 }
 
 #[derive(Clone)]
@@ -88,6 +90,7 @@ impl AppState {
             reconcile_lock: tokio::sync::Mutex::new(()),
             shutdown: CancellationToken::new(),
             consoles: ConsoleTickets::default(),
+            lifecycle: crate::lifecycle::Lifecycle::new(),
         }))
     }
 }

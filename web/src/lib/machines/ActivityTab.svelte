@@ -25,6 +25,8 @@
 	}));
 
 	const cols = 'grid-template-columns:150px 120px minmax(200px,2fr) minmax(200px,1.6fr)';
+	// The columns' minimum widths, gaps and padding: narrower and the last column sticks out.
+	const minWidth = 150 + 120 + 200 + 200 + 3 * 12 + 2 * 16;
 </script>
 
 <section class="card" style="overflow:hidden" aria-labelledby="act-t">
@@ -42,7 +44,7 @@
 		<!-- Focusable so keyboard users can scroll it sideways on narrow screens (it has no controls). -->
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 		<div class="scroll" tabindex="0" role="region" aria-label="Activity, scrolls sideways">
-			<div role="table" aria-label="Activity" style="min-width:720px">
+			<div role="table" aria-label="Activity" style="min-width:{minWidth}px">
 				<div role="row" class="trow head" style={cols}>
 					<span role="columnheader">When</span><span role="columnheader">Who</span><span role="columnheader">What</span><span role="columnheader">Result</span>
 				</div>
@@ -78,7 +80,7 @@
 		{:else}
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 			<div class="scroll" tabindex="0" role="region" aria-label="Audit log for {m.name}, scrolls sideways">
-				<div role="table" aria-label="Audit log for {m.name}" style="min-width:720px">
+				<div role="table" aria-label="Audit log for {m.name}" style="min-width:{minWidth}px">
 					<div role="row" class="trow head" style={cols}>
 						<span role="columnheader">When</span><span role="columnheader">Who</span><span role="columnheader">What</span><span role="columnheader">Details</span>
 					</div>

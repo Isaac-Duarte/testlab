@@ -132,6 +132,23 @@ pub enum Command {
         #[arg(long)]
         wait: bool,
     },
+    /// Set when a machine deletes itself: `7d` (7 days from now, 1d-365d), or `never`.
+    /// Owner or admin. Example: `labctl extend win11-test 7d`.
+    Extend {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Days from now, like `7d` or `7`, or `never` to clear the date.
+        when: String,
+    },
+    /// Keep a machine running even when idle (for long-running tests), or allow idle stop
+    /// again. Owner or admin. Example: `labctl keep-running win11-test on`.
+    KeepRunning {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// `on` or `off`.
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     /// Take a snapshot of a machine.
     Snapshot {
         /// Machine name, id, or id prefix.
@@ -327,6 +344,26 @@ pub enum ImageCommand {
         /// Job id or id prefix (as shown by `labctl jobs`).
         job: String,
     },
+}
+
+/// `labctl extend`'s argument: `7d` / `7` → Some(7), `never` → None.
+pub fn parse_days(s: &str) -> Result<Option<u32>, ClientError> {
+    let s = s.trim().to_ascii_lowercase();
+    if matches!(s.as_str(), "never" | "none" | "off") {
+        return Ok(None);
+    }
+    s.strip_suffix('d')
+        .unwrap_or(&s)
+        .parse::<u32>()
+        .ok()
+        .filter(|d| (1..=365).contains(d))
+        .map(Some)
+        .ok_or_else(|| {
+            ClientError::local(
+                format!("\"{s}\" isn't a number of days"),
+                Some("Use 1d to 365d (e.g. 7d), or never."),
+            )
+        })
 }
 
 /// How long `--wait` waits for a job.
@@ -598,6 +635,27 @@ async fn run_api(
         Command::Images => {
             let (is, raw) = client.images().await?;
             emit(out, json, &raw, render::images(&is));
+        }
+        Command::Extend { machine, when } => {
+            let days = parse_days(&when)?;
+            let m = client.resolve(&machine).await?;
+            let (m, raw) = client
+                .put(
+                    &format!("/api/machines/{}/expiry", m.id),
+                    serde_json::json!({ "expires_in_days": days }),
+                )
+                .await?;
+            emit(out, json, &raw, render::expiry(&m));
+        }
+        Command::KeepRunning { machine, state } => {
+            let m = client.resolve(&machine).await?;
+            let (m, raw) = client
+                .put(
+                    &format!("/api/machines/{}/keep-running", m.id),
+                    serde_json::json!({ "keep_running": state == "on" }),
+                )
+                .await?;
+            emit(out, json, &raw, render::keep_running(&m));
         }
         Command::Login { machine } => {
             let m = client.resolve(&machine).await?;

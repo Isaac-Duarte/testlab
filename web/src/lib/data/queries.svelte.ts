@@ -19,6 +19,11 @@ export function capacityQuery() {
 	return createQuery(() => ({ queryKey: keys.capacity, queryFn: api.capacity, refetchInterval: 15_000 }));
 }
 
+/** Expiry and idle auto-stop settings (rarely change; a change resyncs every client). */
+export function lifecycleQuery() {
+	return createQuery(() => ({ queryKey: keys.lifecycle, queryFn: api.lifecycle, staleTime: 5 * 60_000 }));
+}
+
 /** What can be created and why not. Image jobs refresh it (apply-event); this is the backup. */
 export function catalogQuery() {
 	return createQuery(() => ({ queryKey: keys.catalog, queryFn: api.catalog, staleTime: 60_000 }));

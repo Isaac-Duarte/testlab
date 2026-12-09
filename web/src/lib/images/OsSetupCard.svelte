@@ -3,6 +3,7 @@
 	// (installer, driver disc, base image), with the one next action for admins.
 	import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
 	import type { Image } from '#lib/api/types/Image.js';
+	import { sentence } from '#lib/api/errors.js';
 	import { buildImage, downloadImage, retryImage } from '#lib/data/image-actions.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { choiceFrom } from '#lib/domain/catalog.js';
@@ -57,7 +58,12 @@
 			return 'Download it manually (the link expires), copy it to the host and add it here.';
 		}
 		if (!img) return '';
-		if (it.state === 'failed') return img.error ?? 'Failed. Try again.';
+		if (it.state === 'failed') {
+			// labd's error reads like a log line ("backend error: …"); say it as a sentence, with
+			// what to do when the job still knows.
+			const hint = img.job_id ? jobs.byId[img.job_id]?.error?.hint : null;
+			return img.error ? [sentence(img.error), hint ? sentence(hint) : ''].filter(Boolean).join(' ') : 'Failed. Try again.';
+		}
 		return [fileSize(img.size_bytes), it.state === 'ready' ? usedByLine(img) : ''].filter(Boolean).join(' · ');
 	}
 

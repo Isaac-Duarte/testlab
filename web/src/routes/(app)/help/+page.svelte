@@ -2,7 +2,7 @@
 	// Help: quick start, every machine button in plain words, who the admins are (plus the
 	// admin-written team contact, ADR-0002 #11), and a FAQ. Everything else is static.
 	// (In-app help lives at /help; the Starlight docs will live at /docs, WP-16.)
-	import { capacityQuery, getSession, usersQuery } from '#lib/data/queries.svelte.js';
+	import { capacityQuery, getSession, lifecycleQuery, usersQuery } from '#lib/data/queries.svelte.js';
 	import { SHARE_HELP } from '#lib/domain/sharing.js';
 	import SettingText from '#lib/ui/SettingText.svelte';
 	import { gb, initials } from '#lib/domain/format.js';
@@ -14,6 +14,7 @@
 	const session = getSession();
 	const users = usersQuery();
 	const cap = capacityQuery();
+	const lifecycle = lifecycleQuery();
 	let q = $state('');
 
 	type Safety = 'ok' | 'mid' | 'care';
@@ -36,13 +37,19 @@
 		const ramAnswer = c
 			? `The host has ${gb(c.memory_total_mib)}, of which ${gb(c.memory_reserved_mib)} is held back for other services, leaving ${gb(c.memory_total_mib - c.memory_reserved_mib)} for machines. The bar on Machines shows current use.`
 			: 'Part of the host’s RAM is held back for other services; the rest is for machines. The bar on Machines shows current use.';
+		const h = lifecycle.data?.idle_stop_hours;
+		const idleAnswer =
+			h === 0
+				? 'Testlab doesn’t stop idle machines on this host right now. Check its Activity tab for who stopped it.'
+				: `Running machines stop after ${h ?? 'a few'} h without use (no console open, no job and no action on them) to free RAM for others. The card warns an hour before. For long tests, turn on Keep running on the machine page.`;
 		return [
 			{ q: 'Why can’t I start my machine?', a: 'The host is short of RAM, or you’ve hit your quota; the error says which. Quotas count running machines only, so stop one you aren’t using, pick a smaller size, or ask an admin for more.' },
 			{ q: 'How much RAM is there?', a: ramAnswer },
 			{ q: 'Who can see and use my machines?', a: 'Everyone can see every machine and its activity. Only you and admins can open, start or stop yours, unless you share it; then anyone can open and use it. Deleting, going back to a snapshot and sharing stay with you and admins. Shared machines still count against your quota.' },
 			{ q: 'Snapshot or reset to clean?', a: 'A snapshot is a point you chose to save. Clean is the snapshot taken right after setup, before the agent and your changes; Reset to clean returns to it.' },
 			{ q: 'Does every machine need the ControlUp agent?', a: 'No. Pick an agent profile when creating a machine, or later on its Agent tab. Windows installs automatically (after a before-agent snapshot); other systems use guided steps written by an admin.' },
-			{ q: 'What happens when a machine deletes itself?', a: 'Not yet: machines stay until deleted. When automatic deletion ships, owners get a reminder the day before, then the machine is stopped and kept 7 days before it and its snapshots are deleted.' },
+			{ q: 'What happens when a machine deletes itself?', a: 'On its date, it and its snapshots are deleted. From a day before, its card says “Deletes itself tomorrow”. The owner or an admin can change or clear the date on the machine page (or with labctl extend). Machines without a date are kept until someone deletes them.' },
+			{ q: 'Why did my machine stop?', a: idleAnswer },
 			{ q: 'Why can’t I open a machine’s screen?', a: 'It must be running. If the console says the display type isn’t supported, ask an admin to switch it.' }
 		];
 	});

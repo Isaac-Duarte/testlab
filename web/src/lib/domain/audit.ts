@@ -1,6 +1,6 @@
 // Audit rows in plain words. Actions are labd's `machine.create`, `snapshot.revert`, ...
 import type { AuditEntry } from '#lib/api/types/AuditEntry.js';
-import { gb } from './format.js';
+import { dateOnly, gb } from './format.js';
 
 export type AuditGroup = 'machines' | 'admin';
 
@@ -17,6 +17,20 @@ const SETTING_NAMES: Record<string, string> = {
 	agent_code_help: '“Where do I find the registration code?”',
 	team_contact: 'Team contact on Help'
 };
+
+const OS_NAMES: Record<string, string> = { windows: 'Windows', linux: 'Linux', chrome_os: 'ChromeOS', mac_os: 'macOS' };
+const METHOD_WORDS: Record<string, string> = { automatic: 'automatic', guided: 'guided steps', off: 'off' };
+
+/** "Windows automatic, Linux guided steps" from an agent profile entry's per-OS methods. */
+function methodsText(d: Record<string, unknown>): string {
+	return Object.entries(OS_NAMES)
+		.map(([k, label]) => {
+			const m = d[k] as { method?: string } | null | undefined;
+			return m?.method ? `${label} ${METHOD_WORDS[m.method] ?? m.method}` : '';
+		})
+		.filter(Boolean)
+		.join(', ');
+}
 
 const str = (v: unknown) => (typeof v === 'string' ? v : v == null ? '' : String(v));
 
@@ -40,11 +54,35 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 		case 'machine.start':
 			return { what: 'Started machine', on: name, details: '', group: 'machines', tone: 'ok' };
 		case 'machine.stop':
-			return { what: d.force ? 'Force stopped machine' : 'Stopped machine', on: name, details: '', group: 'machines', tone: 'neutral' };
+			return {
+				what: d.force ? 'Force stopped machine' : 'Stopped machine',
+				on: name,
+				details: d.reason === 'idle' ? `Idle for ${str(d.idle_hours)} h` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'machine.reboot':
 			return { what: 'Restarted machine', on: name, details: '', group: 'machines', tone: 'neutral' };
 		case 'machine.delete':
-			return { what: 'Deleted machine', on: name, details: 'With its disk and snapshots', group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Deleted machine',
+				on: name,
+				details: d.reason === 'expired' ? 'Its date to delete itself passed' : 'With its disk and snapshots',
+				group: 'machines',
+				tone: 'neutral'
+			};
+		case 'machine.expiry':
+			return {
+				what: d.after ? 'Set when it deletes itself' : 'Turned off deleting itself',
+				on: name,
+				details: d.after ? `On ${dateOnly(str(d.after))}` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
+		case 'machine.expiry_warning':
+			return { what: 'Warned: deletes itself soon', on: name, details: d.expires_at ? `On ${dateOnly(str(d.expires_at))}` : '', group: 'machines', tone: 'admin' };
+		case 'machine.keep_running':
+			return { what: d.keep_running ? 'Turned on Keep running' : 'Turned off Keep running', on: name, details: '', group: 'machines', tone: 'neutral' };
 		case 'machine.update': {
 			const parts: string[] = [];
 			if (d.name !== undefined && d.name !== name) parts.push(`renamed to ${str(d.name)}`);
@@ -88,6 +126,14 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				tone: 'admin'
 			};
 		}
+		case 'host.lifecycle': {
+			const e = d.expiry_enabled as { before?: boolean; after?: boolean } | undefined;
+			const h = d.idle_stop_hours as { before?: number; after?: number } | undefined;
+			const parts: string[] = [];
+			if (e && e.before !== e.after) parts.push(`automatic deletion ${e.after ? 'on' : 'off'}`);
+			if (h && h.before !== h.after) parts.push(h.after ? `idle stop after ${h.after} h` : 'idle stop off');
+			return { what: 'Changed expiry and idle stop', on: 'The host', details: parts.join(', '), group: 'admin', tone: 'admin' };
+		}
 		case 'setting.update':
 			return { what: 'Changed help text', on: SETTING_NAMES[str(d.key)] ?? str(d.key), details: '', group: 'admin', tone: 'admin' };
 		case 'job.cancel':
@@ -100,6 +146,42 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 			if (JSON.stringify(before?.quota) !== JSON.stringify(after?.quota)) parts.push(`quota now ${quotaText(after?.quota)}`);
 			return { what: 'Changed role or quota', on: str(d.login), details: parts.join('; '), group: 'admin', tone: 'admin' };
 		}
+		case 'agent_profile.create':
+			return { what: 'Created agent profile', on: str(d.name), details: methodsText(d), group: 'admin', tone: 'admin' };
+		case 'agent_profile.update': {
+			const parts: string[] = [];
+			if (d.renamed) parts.push('renamed');
+			if (d.tenant_changed) parts.push('tenant changed');
+			if (d.code_changed) parts.push('registration code changed');
+			if (d.group != null) parts.push('device group changed');
+			if (d.proxy != null || d.proxy_test_ip != null) parts.push('proxy changed');
+			const methods = methodsText(d);
+			if (methods) parts.push(methods);
+			return { what: 'Changed agent profile', on: str(d.name), details: parts.join(', '), group: 'admin', tone: 'admin' };
+		}
+		case 'agent_profile.delete':
+			return { what: 'Deleted agent profile', on: str(d.name), details: '', group: 'admin', tone: 'admin' };
+		case 'agent_profile.reveal_code':
+			return { what: 'Showed a registration code', on: str(d.name), details: '', group: 'admin', tone: 'admin' };
+		case 'agent_profile.upload_installer':
+		case 'agent_profile.download_installer':
+			return {
+				what: a.action === 'agent_profile.upload_installer' ? 'Uploaded an agent installer' : 'Downloaded the latest agent installer',
+				on: str(d.name),
+				details: [str(d.file_name), OS_NAMES[str(d.os)] ? `for ${OS_NAMES[str(d.os)]}` : ''].filter(Boolean).join(' '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'agent.install':
+			return { what: 'Started installing the agent', on: name, details: d.start_on_first_boot ? 'Starts on first boot' : '', group: 'machines', tone: 'ok' };
+		case 'agent.uninstall':
+			return { what: 'Removed the agent', on: name, details: '', group: 'machines', tone: 'neutral' };
+		case 'agent.check':
+			return { what: 'Checked the agent', on: name, details: '', group: 'machines', tone: 'neutral' };
+		case 'agent.collect_logs':
+			return { what: 'Collected agent logs', on: name, details: '', group: 'machines', tone: 'neutral' };
+		case 'agent.guided_complete':
+			return { what: 'Finished the guided agent steps', on: name, details: '', group: 'machines', tone: 'ok' };
 		default:
 			return {
 				what: a.action,

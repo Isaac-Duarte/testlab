@@ -13,6 +13,7 @@
 	import { describeAudit, type AuditGroup } from '#lib/domain/audit.js';
 	import { isActive, quotaUse } from '#lib/domain/capacity.js';
 	import { auditTime, gb, initials, utcTitle } from '#lib/domain/format.js';
+	import LifecycleSettings from '#lib/host/LifecycleSettings.svelte';
 	import StorageSection from '#lib/host/StorageSection.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
@@ -95,6 +96,9 @@
 	const usage = (u: User) => quotaUse((machines.data ?? []).filter((m) => m.owner_id === u.id));
 	const isNew = (u: User) => Date.now() - Date.parse(u.created_at) < 7 * 86_400_000;
 	const cols = 'grid-template-columns:minmax(220px,2fr) 130px repeat(4,minmax(84px,1fr)) 150px';
+	// The columns' minimum widths plus gaps (6 × 12) and padding (2 × 16): narrower and the
+	// last column (Edit) sticks out of its row.
+	const peopleMinWidth = 220 + 130 + 4 * 84 + 150 + 6 * 12 + 2 * 16;
 
 	// ---- Audit ----
 	let filter = $state<'all' | AuditGroup>('all');
@@ -202,6 +206,8 @@
 			{/if}
 		</section>
 
+		<LifecycleSettings />
+
 		<section class="card" style="overflow:hidden" aria-labelledby="people-t">
 			<div class="pad" style="padding-bottom:12px">
 				<h2 id="people-t" class="sec-title">People and quotas</h2>
@@ -215,7 +221,7 @@
 				<div class="pad" style="padding-top:0"><ErrorNote error={users.error} context="Couldn’t load the people" onretry={() => users.refetch()} /></div>
 			{:else}
 				<div class="scroll">
-					<div role="table" aria-label="People and quotas" style="min-width:900px">
+					<div role="table" aria-label="People and quotas" style="min-width:{peopleMinWidth}px">
 						<div role="row" class="trow head" style={cols}>
 							<span role="columnheader">Person</span><span role="columnheader">Role</span><span role="columnheader" class="r">vCPU</span><span role="columnheader" class="r">RAM</span><span role="columnheader" class="r">Disk</span><span role="columnheader" class="r">Running</span><span role="columnheader"><span class="sr-only">Actions</span></span>
 						</div>

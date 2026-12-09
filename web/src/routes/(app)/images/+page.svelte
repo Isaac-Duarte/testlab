@@ -3,6 +3,7 @@
 	// machines can be created from it). Bottom: every file in the library, with delete.
 	// Admins manage it; members see the same page read-only.
 	import { page } from '$app/state';
+	import { sentence } from '#lib/api/errors.js';
 	import type { Image } from '#lib/api/types/Image.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { capacityQuery, catalogQuery, getSession, imagesQuery, machinesQuery } from '#lib/data/queries.svelte.js';
@@ -203,7 +204,7 @@
 									<Progress size="hair" value={j.state === 'queued' ? null : j.progress} label="{i.name}: {j.message}" />
 									<span class="xs muted" style="overflow-wrap:anywhere">{j.message}</span>
 								{:else if i.state === 'failed' && i.error}
-									<span class="xs err-text" style="overflow-wrap:anywhere">{i.error}</span>
+									<span class="xs err-text" style="overflow-wrap:anywhere">{sentence(i.error)}</span>
 								{:else if i.state === 'ready'}
 									<span class="xs muted">{i.sha256 ? 'Checksum recorded' : ''}</span>
 								{/if}

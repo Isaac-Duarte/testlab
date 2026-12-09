@@ -519,8 +519,10 @@ async fn make(
     ctx.step(4, None).await?;
     let part = part_path(&p.dest);
     let _ = tokio::fs::remove_file(&part).await;
-    let report = crate::api::archive::reporter(ctx, 4, MAKE_STEPS.len());
-    let size = provider.flatten_disk(vm, &part, &report).await?;
+    let (report, reporting) = crate::api::archive::reporter(ctx, 4, MAKE_STEPS.len());
+    let flattened = provider.flatten_disk(vm, &part, &report).await;
+    reporting.finish().await;
+    let size = flattened?;
     tokio::fs::rename(&part, &p.dest)
         .await
         .map_err(|e| LabError::backend(format!("can't move the image into place: {e}"), None))?;

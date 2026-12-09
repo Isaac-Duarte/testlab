@@ -95,10 +95,30 @@ api_type! {
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
-        /// When it should be deleted automatically (ADR-0002 #3). Stored, not yet acted on.
+        /// When labd deletes it automatically (WP-22), unless the owner or an admin extends
+        /// or clears the date (`PUT /api/machines/{id}/expiry`). Only machines labd created
+        /// ever delete themselves, and only while automatic deletion is on
+        /// (`GET /api/host/lifecycle`).
         #[ts(type = "string | null")]
         #[serde(with = "time::serde::rfc3339::option")]
         pub expires_at: Option<OffsetDateTime>,
+        /// Never stopped for being idle (WP-22), e.g. for long-running tests. Owner or admin
+        /// (`PUT /api/machines/{id}/keep-running`).
+        #[serde(default)]
+        pub keep_running: bool,
+        /// Last time someone did something with it through Testlab (an API action, a
+        /// console session ending, a job finishing). None until then.
+        #[ts(type = "string | null")]
+        #[schema(value_type = Option<String>)]
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub last_activity_at: Option<OffsetDateTime>,
+        /// When labd stops it for being idle if nothing happens before then (WP-22). None
+        /// when that can't happen now: idle stop is off, Keep running is on, it isn't
+        /// running, labd didn't create it, or a console is open or a job is running on it.
+        #[ts(type = "string | null")]
+        #[schema(value_type = Option<String>)]
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub idle_stop_at: Option<OffsetDateTime>,
         /// When `state` last changed (e.g. "running since").
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]

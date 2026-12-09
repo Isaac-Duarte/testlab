@@ -362,6 +362,18 @@ impl JobManager {
         if let Err(e) = db::append_job_log(&self.db, done.id, done.updated_at, &last_line).await {
             tracing::warn!(error = %e, "couldn't write the job log");
         }
+        // WP-22: a job on a machine is activity on it (its idle clock restarts now).
+        if let Some(mid) = done.machine_id {
+            match db::touch_machine(&self.db, mid, done.updated_at).await {
+                Ok(true) => {
+                    if let Ok(Some(m)) = db::get_machine(&self.db, mid).await {
+                        self.events.send(Event::Machine(m));
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(error = %e, "couldn't record activity"),
+            }
+        }
         self.events.send(Event::Job(done));
         self.reconcile.notify_one();
     }

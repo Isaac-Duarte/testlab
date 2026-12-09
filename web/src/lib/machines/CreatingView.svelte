@@ -41,7 +41,7 @@
 		['Size', `${gb(m.resources.memory_mib)} RAM, ${m.resources.vcpus} vCPU, disk up to ${m.resources.disk_gib} GB`],
 		['Graphics card', m.gpu ? 'Shared graphics card' : 'Not used'],
 		['Owner', session.nameOf(m.owner_id, m.owner_login)],
-		['Deletes itself', m.expires_at ? `On ${new Date(m.expires_at).toLocaleDateString(undefined, { dateStyle: 'medium' })} (automatic deletion not enabled yet)` : 'Never']
+		['Deletes itself', m.expires_at ? `On ${new Date(m.expires_at).toLocaleDateString(undefined, { dateStyle: 'medium' })}` : 'Never']
 	]);
 </script>
 

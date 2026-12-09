@@ -179,6 +179,9 @@ export function methodInput(d: MethodDraft): AgentOsMethodInput {
 export function draftProblem(d: ProfileDraft, isNew: boolean): string {
 	if (!d.name.trim()) return 'Give the profile a name.';
 	if (!d.tenant.trim()) return 'Enter the tenant.';
+	// It goes into a command line as a host name: catch what labd would refuse (a pasted URL,
+	// spaces, quotes) while it's typed, not after Save.
+	if (/:\/\/|[\s/"'`]/.test(d.tenant.trim())) return 'Enter the tenant as the ControlUp console shows it, without https://, slashes or spaces.';
 	if (isNew && !d.code.trim()) return 'Paste the registration code.';
 	if (d.proxy.trim() && !/^[^\s:/]+(:[^\s:/]+)*:\d{1,5}$/.test(d.proxy.trim())) return 'Use host:port for the proxy, like proxy.example.com:8080.';
 	if (d.proxy_test_ip.trim() && !d.proxy.trim()) return 'A proxy test IP needs a proxy too.';

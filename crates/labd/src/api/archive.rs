@@ -135,24 +135,55 @@ async fn remove_inside(root: &Path, dir: &Path) -> LabResult<()> {
 }
 
 /// 0..1 progress of step `step` (of `count`) from a provider callback to the job, as
-/// overall progress, throttled to about once a second.
+/// overall progress, throttled to about once a second. Call [`Reporting::finish`] once the
+/// provider call returns, before the job moves on: a progress write still pending (it
+/// waits up to a second) would otherwise land later and put the job back on this step, or
+/// mark a finished job running again.
 pub(crate) fn reporter(
     ctx: &JobCtx,
     step: usize,
     count: usize,
-) -> impl Fn(f32) + Send + Sync + 'static {
+) -> (impl Fn(f32) + Send + Sync + 'static, Reporting) {
     let (tx, mut rx) = tokio::sync::watch::channel(0f32);
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
     let ctx = ctx.clone();
-    tokio::spawn(async move {
-        while rx.changed().await.is_ok() {
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stopped => return,
+                r = rx.changed() => if r.is_err() {
+                    // The callback is gone; wait to be told to stop.
+                    let _ = (&mut stopped).await;
+                    return;
+                },
+            }
             let p = *rx.borrow_and_update();
             let overall = (step as f32 + p.clamp(0.0, 1.0)) / count.max(1) as f32;
             let _ = ctx.step(step, Some(overall)).await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::select! {
+                _ = &mut stopped => return,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
         }
     });
-    move |p| {
+    let report = move |p| {
         let _ = tx.send(p);
+    };
+    (report, Reporting { stop, task })
+}
+
+/// The progress writer of a [`reporter`].
+pub(crate) struct Reporting {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Reporting {
+    /// Stop writing progress, and wait until a write in flight is done.
+    pub(crate) async fn finish(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
     }
 }
 
@@ -267,8 +298,10 @@ async fn run_archive(
     // 2. Copy (into `<dir>.part`, renamed when complete).
     ctx.step(1, None).await?;
     let part = dir.with_extension("part");
-    let report = reporter(&ctx, 1, ARCHIVE_STEPS.len());
-    let export = match provider.export(&m.backend_ref, &part, &report).await {
+    let (report, reporting) = reporter(&ctx, 1, ARCHIVE_STEPS.len());
+    let exported = provider.export(&m.backend_ref, &part, &report).await;
+    reporting.finish().await;
+    let export = match exported {
         Ok(e) => e,
         Err(e) => {
             let _ = tokio::fs::remove_dir_all(&part).await;
@@ -480,10 +513,12 @@ async fn run_restore(
         )
         .await?;
     }
-    let report = reporter(&ctx, 0, if start { 3 } else { 2 });
-    let backend_ref = provider
+    let (report, reporting) = reporter(&ctx, 0, if start { 3 } else { 2 });
+    let imported = provider
         .import_export(&dir, &manifest.export, golden.as_deref(), &report)
-        .await?;
+        .await;
+    reporting.finish().await;
+    let backend_ref = imported?;
     ctx.step(1, None).await?;
     if backend_ref != m.backend_ref {
         db::set_machine_backend_ref(&st.db, m.id, &backend_ref).await?;
@@ -651,16 +686,18 @@ async fn copy_and_check(
             .map_err(|e| io_err("create", d, e))?;
     }
     ctx.step(0, Some(0.0)).await?;
-    let report = reporter(ctx, 0, 2);
+    let (report, reporting) = reporter(ctx, 0, 2);
     let (s, d) = (src.to_owned(), dest.to_owned());
-    tokio::task::spawn_blocking(move || {
+    let copied = tokio::task::spawn_blocking(move || {
         crate::storage::copy::copy_sparse(&s, &d, &mut |n| {
             report(n as f32 / size.max(1) as f32);
         })
     })
-    .await
-    .map_err(crate::error::internal)?
-    .map_err(|e| io_err("copy to", dest, e))?;
+    .await;
+    reporting.finish().await;
+    copied
+        .map_err(crate::error::internal)?
+        .map_err(|e| io_err("copy to", dest, e))?;
     ctx.step(1, Some(0.5)).await?;
     let (_, got) = crate::images::download::hash_file(Some(ctx), dest, "the copy").await?;
     if let Some(exp) = expected

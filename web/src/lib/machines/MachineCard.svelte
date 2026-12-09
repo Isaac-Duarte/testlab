@@ -16,7 +16,10 @@
 	import { rebootMachine, startMachine, stopMachine } from '#lib/data/actions.js';
 	import { kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
 	import { archiveBlocker } from '#lib/domain/archive.js';
-	import { ago, diskSize, firstName, initials, plural, sizeLine, timeLeft } from '#lib/domain/format.js';
+	import { ago, diskSize, firstName, initials, sizeLine, timeLeft } from '#lib/domain/format.js';
+	import { clock } from '#lib/data/clock.svelte.js';
+	import { lifecycleQuery } from '#lib/data/queries.svelte.js';
+	import { expiryChip, idleWarning } from '#lib/domain/lifecycle.js';
 	import { machineStatus, TRANSIENT_STATES } from '#lib/domain/status.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
@@ -93,7 +96,10 @@
 		return items;
 	});
 	const hasMenu = $derived(canAct && !busy && (m.state === 'running' || m.state === 'stopped'));
-	const daysLeft = $derived(m.expires_at ? Math.max(0, Math.ceil((Date.parse(m.expires_at) - Date.now()) / 86_400_000)) : null);
+	// WP-22: when it deletes itself, and the last hour before an idle stop.
+	const lifecycle = lifecycleQuery();
+	const expiry = $derived(expiryChip(m, lifecycle.data, clock.now));
+	const idleSoon = $derived(busy ? null : idleWarning(m, clock.now));
 </script>
 
 <article
@@ -143,7 +149,8 @@
 		{#if m.imported}<span class="chip">Imported</span>{/if}
 		{#if m.gpu}<span class="chip">Graphics card</span>{/if}
 		{#if m.shared}<span class="chip">Shared</span>{/if}
-		{#if daysLeft != null}<span class="chip warn">{daysLeft === 0 ? 'Deletes itself today' : `Deletes itself in ${plural(daysLeft, 'day')}`}</span>{/if}
+		{#if expiry}<span class="chip warn">{expiry}</span>{/if}
+		{#if idleSoon}<span class="chip warn">{idleSoon}</span>{/if}
 	</div>
 
 	{#if busy}

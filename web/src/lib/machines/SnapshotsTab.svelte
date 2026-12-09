@@ -137,7 +137,7 @@
 									{#if clean}<span class="chip ok">Clean</span>{/if}
 									{#if justSaved(s) && !clean}<span class="chip accent">Just saved</span>{/if}
 								</div>
-								{#if s.description}<span class="sm">{s.description}</span>{/if}
+								{#if s.description}<span class="sm" style="overflow-wrap:anywhere">{s.description}</span>{/if}
 								<span class="xs muted"><span title={utcTitle(s.created_at)}>{dateTime(s.created_at)}</span>{#if meta(s)}<span>, {meta(s)}</span>{/if}</span>
 							</div>
 							{#if canManage}

@@ -31,7 +31,7 @@ take_clean_snapshot?: boolean,
 network?: string, 
 /**
  * Delete automatically after this many days (1-365). Stored as the machine's
- * `expires_at`; Testlab doesn't act on it yet.
+ * `expires_at`; labd deletes it then (WP-22), after a warning a day before.
  */
 expires_in_days?: number, 
 /**

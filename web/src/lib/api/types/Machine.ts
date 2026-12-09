@@ -48,9 +48,28 @@ gpu: boolean,
  */
 imported: boolean, created_at: string, 
 /**
- * When it should be deleted automatically (ADR-0002 #3). Stored, not yet acted on.
+ * When labd deletes it automatically (WP-22), unless the owner or an admin extends
+ * or clears the date (`PUT /api/machines/{id}/expiry`). Only machines labd created
+ * ever delete themselves, and only while automatic deletion is on
+ * (`GET /api/host/lifecycle`).
  */
 expires_at: string | null, 
+/**
+ * Never stopped for being idle (WP-22), e.g. for long-running tests. Owner or admin
+ * (`PUT /api/machines/{id}/keep-running`).
+ */
+keep_running: boolean, 
+/**
+ * Last time someone did something with it through Testlab (an API action, a
+ * console session ending, a job finishing). None until then.
+ */
+last_activity_at: string | null, 
+/**
+ * When labd stops it for being idle if nothing happens before then (WP-22). None
+ * when that can't happen now: idle stop is off, Keep running is on, it isn't
+ * running, labd didn't create it, or a console is open or a job is running on it.
+ */
+idle_stop_at: string | null, 
 /**
  * When `state` last changed (e.g. "running since").
  */

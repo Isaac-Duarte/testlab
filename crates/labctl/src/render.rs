@@ -114,6 +114,32 @@ pub fn machines(ms: &[Machine]) -> String {
     )
 }
 
+/// The "Idle stop" line: when it stops if nobody uses it, or why it won't.
+fn idle_stop(m: &Machine) -> String {
+    match (&m.idle_stop_at, m.keep_running) {
+        (_, true) => "never (keep running is on)".into(),
+        (Some(at), false) => format!("{} if idle", when(at)),
+        (None, false) => "-".into(),
+    }
+}
+
+/// After `labctl extend`.
+pub fn expiry(m: &Machine) -> String {
+    match &m.expires_at {
+        Some(at) => format!("{} deletes itself at {}.\n", m.name, when(at)),
+        None => format!("{} no longer deletes itself.\n", m.name),
+    }
+}
+
+/// After `labctl keep-running`.
+pub fn keep_running(m: &Machine) -> String {
+    if m.keep_running {
+        format!("{} keeps running when idle.\n", m.name)
+    } else {
+        format!("{} stops when idle.\n", m.name)
+    }
+}
+
 pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
     let mut out = kv(&[
         ("Name", m.name.clone()),
@@ -150,6 +176,7 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
                 .map(when)
                 .unwrap_or_else(|| "never".into()),
         ),
+        ("Idle stop", idle_stop(m)),
     ]);
     if !m.notes.is_empty() {
         out.push_str(&format!("Notes:\n  {}\n", m.notes.replace('\n', "\n  ")));

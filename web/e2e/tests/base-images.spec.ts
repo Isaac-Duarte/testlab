@@ -1,7 +1,7 @@
 // Base images made from machines (WP-21): Make base image… on the machine page, the
 // "Made from machines" section on Images, and starting from one in New machine.
 import type { Page } from '@playwright/test';
-import { expect, loginAs, resetFixture, test, type Seeded } from '../support';
+import { expect, expectNoOverflow, loginAs, resetFixture, test, WIDTHS, type Seeded } from '../support';
 
 const toast = (page: Page, title: string) => page.getByRole('region', { name: 'Notifications' }).getByText(title, { exact: true });
 
@@ -133,3 +133,35 @@ test('New machine from it opens the wizard with the image picked', async ({ page
 	await expect(page.getByRole('radio', { name: /^Windows 11/ })).toBeChecked();
 	await expect(page.getByRole('radiogroup', { name: 'Start from' }).getByRole('radio', { name: /^Win11 dev tools/ })).toBeChecked();
 });
+
+for (const width of WIDTHS) {
+	test(`nothing overflows at ${width}px: Images, Make base image dialog, New machine with a base image`, async ({ page }) => {
+		await page.setViewportSize({ width, height: 900 });
+		await loginAs(page, 'member');
+		await page.goto('/images');
+		await expect(page.getByRole('region', { name: 'Made from machines' }).getByText('Win11 with Office', { exact: true })).toBeVisible();
+		await expectNoOverflow(page, page.getByRole('main'));
+
+		await open(page, ids, 'max-win');
+		await page.getByRole('button', { name: 'More actions' }).click();
+		await page.getByRole('menuitem', { name: /Make base image…/ }).click();
+		const dialog = page.getByRole('dialog', { name: 'Make a base image from max-win' });
+		await expect(dialog).toBeVisible();
+		await expectNoOverflow(page, dialog);
+		await dialog.getByRole('button', { name: 'Cancel' }).click();
+
+		await page.goto(`/machines/${ids.machines['max-win']}?tab=agent`);
+		await expect(page.getByRole('group', { name: 'For a base image' })).toBeVisible();
+		await expectNoOverflow(page, page.getByRole('main'));
+
+		await page.goto('/machines/new');
+		await page.getByRole('radio', { name: /^Windows 11/ }).click();
+		await page.getByRole('radiogroup', { name: 'Start from' }).getByRole('radio', { name: /^Win11 with Office/ }).click();
+		await expectNoOverflow(page, page.getByRole('main'));
+		await page.getByRole('button', { name: 'Next: size' }).click();
+		await page.getByRole('button', { name: 'Next: agent' }).click();
+		await page.getByRole('button', { name: 'Next: review and name' }).click();
+		await expect(page.getByText('Windows 11, from the base image Win11 with Office').first()).toBeVisible();
+		await expectNoOverflow(page, page.getByRole('main'));
+	});
+}

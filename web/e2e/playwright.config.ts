@@ -73,7 +73,7 @@ export default defineConfig({
 		// API on a loopback port with a temp data dir.
 		command: [
 			'cargo build --quiet -p labd --features e2e --bin labd-e2e',
-			`exec target/debug/labd-e2e --port ${port} --fixtures web/e2e/fixtures --fixture default`
+			`exec "\${CARGO_TARGET_DIR:-target}/debug/labd-e2e" --port ${port} --fixtures web/e2e/fixtures --fixture default`
 		].join(' && '),
 		cwd: repo,
 		url: `${baseURL}/api/health`,

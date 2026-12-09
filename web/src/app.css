@@ -55,8 +55,6 @@
   --os-windows-soft: #E3EFFD;
   --os-linux: #C9530E;
   --os-linux-soft: #FDEADB;
-  --os-chromeos: #0B8574;
-  --os-chromeos-soft: #DCF4EF;
   --os-macos: #B8336F;
   --os-macos-soft: #FBE5EF;
   --os-gpu: #5A8500;
@@ -201,8 +199,6 @@
   --os-windows-soft: #12233A;
   --os-linux: #FF9A4D;
   --os-linux-soft: #2E1D10;
-  --os-chromeos: #3FD3BD;
-  --os-chromeos-soft: #0F2926;
   --os-macos: #FF7FB8;
   --os-macos-soft: #301726;
   --os-gpu: #A8E05A;

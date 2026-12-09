@@ -66,7 +66,7 @@ pub async fn get_profile(
 }
 
 /// Admins: a new profile. Omitted OSes get the defaults (Windows automatic msiexec, Linux
-/// off, ChromeOS guided without steps, macOS off). The code is stored encrypted.
+/// off, macOS off). The code is stored encrypted.
 #[utoipa::path(post, path = "/api/agent-profiles", tag = "agent",
     request_body = CreateAgentProfileRequest,
     responses((status = 201, body = AgentProfile), (status = 400, body = lab_core::ApiError),
@@ -129,7 +129,7 @@ pub async fn reveal_code(
 /// earlier installer for that OS.
 #[utoipa::path(put, path = "/api/agent-profiles/{id}/installers/{os}", tag = "agent",
     params(("id" = Uuid, Path, description = "Profile id"),
-        ("os" = String, Path, description = "windows, linux, chrome_os or mac_os"),
+        ("os" = String, Path, description = "windows, linux or mac_os"),
         UploadInstallerQuery),
     request_body(content = Vec<u8>, content_type = "application/octet-stream"),
     responses((status = 200, body = AgentProfile), (status = 400, body = lab_core::ApiError),

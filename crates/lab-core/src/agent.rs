@@ -92,7 +92,6 @@ api_type! {
     pub struct AgentOsMethods {
         pub windows: AgentOsMethod,
         pub linux: AgentOsMethod,
-        pub chrome_os: AgentOsMethod,
         pub mac_os: AgentOsMethod,
     }
 
@@ -147,7 +146,7 @@ api_type! {
     }
 
     /// `POST /api/agent-profiles` (admins). Omitted OSes get the defaults: Windows
-    /// automatic (msiexec), Linux off, ChromeOS guided (no steps yet), macOS off.
+    /// automatic (msiexec), Linux off, macOS off.
     pub struct CreateAgentProfileRequest {
         pub name: String,
         pub tenant: String,
@@ -168,9 +167,6 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub linux: Option<AgentOsMethodInput>,
-        #[serde(default)]
-        #[ts(optional)]
-        pub chrome_os: Option<AgentOsMethodInput>,
         #[serde(default)]
         #[ts(optional)]
         pub mac_os: Option<AgentOsMethodInput>,
@@ -205,9 +201,6 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub linux: Option<AgentOsMethodInput>,
-        #[serde(default)]
-        #[ts(optional)]
-        pub chrome_os: Option<AgentOsMethodInput>,
         #[serde(default)]
         #[ts(optional)]
         pub mac_os: Option<AgentOsMethodInput>,

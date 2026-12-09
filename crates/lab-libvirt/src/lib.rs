@@ -17,8 +17,6 @@
 //!     127.0.0.1, virtio video, and guest-agent channel.
 //!   * Linux: q35, UEFI without Secure Boot, virtio, guest-agent channel, VNC; with
 //!     `gpu`: virtio-vga + `accel3d` and `egl-headless` GL with SPICE on 127.0.0.1.
-//!   * ChromeOS Flex: the GPU Linux template, with a SATA system disk and a TPM 2.0
-//!     emulator.
 //!   * macOS: returns [`lab_core::LabError::Unsupported`] (macOS runs on the Tart node).
 //!
 //!   Testlab domains carry a `<testlab:machine xmlns:testlab="https://testlab.local/schema/1">`

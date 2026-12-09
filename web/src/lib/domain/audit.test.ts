@@ -47,7 +47,7 @@ describe('describeAudit', () => {
 	});
 
 	it('describes agent profile changes in words, never as raw JSON', () => {
-		const created = describeAudit(entry('agent_profile.create', { name: 'Lab tenant', group: null, proxy: null, windows: null, linux: { method: 'guided', steps: 2 }, chrome_os: null, mac_os: null }, 'p-1'));
+		const created = describeAudit(entry('agent_profile.create', { name: 'Lab tenant', group: null, proxy: null, windows: null, linux: { method: 'guided', steps: 2 }, mac_os: null }, 'p-1'));
 		expect(created).toMatchObject({ what: 'Created agent profile', on: 'Lab tenant', details: 'Linux guided steps', group: 'admin' });
 		const updated = describeAudit(entry('agent_profile.update', { name: 'Lab', renamed: false, tenant_changed: true, code_changed: true, group: null, proxy: 'p:1', windows: { method: 'automatic' } }, 'p-1'));
 		expect(updated.details).toBe('tenant changed, registration code changed, proxy changed, Windows automatic');

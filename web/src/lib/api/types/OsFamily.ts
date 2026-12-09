@@ -3,4 +3,4 @@
 /**
  * Operating-system family — drives icons, templates and agent install method.
  */
-export type OsFamily = "windows" | "linux" | "chrome_os" | "mac_os";
+export type OsFamily = "windows" | "linux" | "mac_os";

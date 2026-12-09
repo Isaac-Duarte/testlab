@@ -192,8 +192,3 @@ not with ControlUp's installer, which needs a real tenant):
 The package is at `https://downloads.sip.controlup.com/ControlUp%20Agent%20Manager.pkg` (the
 profile's macOS download address defaults to it). The JSON file holds the code: write it with
 mode 0600 and delete it after the install.
-
-## ChromeOS
-
-There is no installer. A profile's ChromeOS method is "guided": steps an admin writes, which
-users tick off on the machine's Agent tab.

@@ -402,7 +402,7 @@ async fn agent_profiles_install_status_logs_uninstall() {
         .request(
             reqwest::Method::POST,
             "/api/agent-profiles",
-            Some(json!({ "name": "Lab", "tenant": "ten.example", "code": "c0de42" })),
+            Some(json!({ "name": "Lab", "tenant": "ten.example", "code": "c0de42", "mac_os": { "method": "guided" } })),
         )
         .await
         .unwrap();

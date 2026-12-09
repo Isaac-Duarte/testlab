@@ -30,9 +30,7 @@ test('create a profile, edit it, use it for a new machine; a used profile can’
 	const edit = page.getByRole('region', { name: 'Edit “Field demo”' });
 	await expect(edit).toBeVisible();
 	await expect(tile(page, 'Field demo')).toHaveAttribute('aria-pressed', 'true');
-	// ChromeOS starts Off (WP-27): a guided method without steps would do nothing.
 	await expect(tile(page, 'Field demo')).toContainText('field-demo.example.com, Windows, Linux');
-	await expect(tile(page, 'Field demo')).not.toContainText('ChromeOS');
 	await expect(tile(page, 'Field demo')).toContainText('Not used yet');
 	// The code is stored and hidden.
 	await expect(edit.getByRole('textbox', { name: 'Registration code, hidden' })).toBeVisible();

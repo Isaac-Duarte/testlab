@@ -13,27 +13,24 @@ import type { OsKind } from './catalog.js';
 export const AGENT_OSES: { key: OsFamily; name: string; kind: OsKind; format: string }[] = [
 	{ key: 'windows', name: 'Windows', kind: 'win', format: '.msi' },
 	{ key: 'linux', name: 'Linux', kind: 'linux', format: 'install script or .deb' },
-	// ChromeOS is left out for now (dropped 2026-12-09): its stored method stays as it is.
 	{ key: 'mac_os', name: 'macOS', kind: 'mac', format: '.pkg' }
 ];
 
-const OS_NAMES: Record<OsFamily, string> = { windows: 'Windows', linux: 'Linux', chrome_os: 'ChromeOS', mac_os: 'macOS' };
+const OS_NAMES: Record<OsFamily, string> = { windows: 'Windows', linux: 'Linux', mac_os: 'macOS' };
 
 export function osName(os: OsFamily): string {
 	return OS_NAMES[os] ?? os;
 }
 
 export const NO_GUIDED_STEPS = {
-	chrome_os: 'No ChromeOS steps yet. An admin can add them under Agent profiles.',
 	other: 'No steps for this system yet. An admin can add them under Agent profiles.',
 	/** In the profile editor itself, where pointing at Agent profiles makes no sense. */
 	editor: 'No steps yet. Add at least one, or pick Off.'
 };
 
 /** `editor`: shown in the Agent profiles editor (no "go to Agent profiles"). */
-export function noStepsText(os: OsFamily, where: 'machine' | 'editor' = 'machine'): string {
-	if (where === 'editor') return NO_GUIDED_STEPS.editor;
-	return os === 'chrome_os' ? NO_GUIDED_STEPS.chrome_os : NO_GUIDED_STEPS.other;
+export function noStepsText(where: 'machine' | 'editor' = 'machine'): string {
+	return where === 'editor' ? NO_GUIDED_STEPS.editor : NO_GUIDED_STEPS.other;
 }
 
 export function methodFor(p: Pick<AgentProfile, 'methods'>, os: OsFamily): AgentOsMethod {
@@ -105,7 +102,6 @@ export const DEFAULT_LINUX_COMMAND = '/bin/sh "{installer}" -t "{tenant}" -d "{c
 export const DEFAULT_COMMANDS: Record<OsFamily, string> = {
 	windows: DEFAULT_WINDOWS_COMMAND,
 	linux: DEFAULT_LINUX_COMMAND,
-	chrome_os: '',
 	mac_os: ''
 };
 
@@ -118,7 +114,6 @@ export function logsBlurb(os: OsFamily): string {
 export const DEFAULT_DOWNLOAD_URLS: Record<OsFamily, string> = {
 	windows: 'https://downloads.sip.controlup.com/agentmanagersetup.msi',
 	linux: 'https://downloads.sip.controlup.com/sip-install-v2.sh',
-	chrome_os: '',
 	mac_os: 'https://downloads.sip.controlup.com/ControlUp%20Agent%20Manager.pkg'
 };
 
@@ -169,8 +164,6 @@ export function newDraft(): ProfileDraft {
 		methods: {
 			windows: { method: 'automatic', ...dl('windows'), command: DEFAULT_WINDOWS_COMMAND, steps: [] },
 			linux: { method: 'off', ...dl('linux'), command: '', steps: [] },
-			// Off until an admin writes the steps: a guided method with none does nothing.
-			chrome_os: { method: 'off', source: 'upload', download_url: '', command: '', steps: [] },
 			mac_os: { method: 'off', ...dl('mac_os'), command: '', steps: [] }
 		}
 	};
@@ -188,7 +181,7 @@ export function draftOf(p: AgentProfile): ProfileDraft {
 		group: p.group ?? '',
 		proxy: p.proxy ?? '',
 		proxy_test_ip: p.proxy_test_ip ?? '',
-		methods: { windows: m('windows'), linux: m('linux'), chrome_os: m('chrome_os'), mac_os: m('mac_os') }
+		methods: { windows: m('windows'), linux: m('linux'), mac_os: m('mac_os') }
 	};
 }
 

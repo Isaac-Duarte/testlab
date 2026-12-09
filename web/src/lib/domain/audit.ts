@@ -20,7 +20,7 @@ const SETTING_NAMES: Record<string, string> = {
 	team_contact: 'Team contact on Help'
 };
 
-const OS_NAMES: Record<string, string> = { windows: 'Windows', linux: 'Linux', chrome_os: 'ChromeOS', mac_os: 'macOS' };
+const OS_NAMES: Record<string, string> = { windows: 'Windows', linux: 'Linux', mac_os: 'macOS' };
 const METHOD_WORDS: Record<string, string> = { automatic: 'automatic', guided: 'guided steps', off: 'off' };
 
 /** "Windows automatic, Linux guided steps" from an agent profile entry's per-OS methods. */

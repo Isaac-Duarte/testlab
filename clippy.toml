@@ -14,7 +14,6 @@ doc-valid-idents = [
     "AppDX",
     "BitLocker",
     "ChaCha20",
-    "ChromeOS",
     "CloudInit",
     "ControlUp",
     "ETag",

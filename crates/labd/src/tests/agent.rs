@@ -318,8 +318,7 @@ async fn profiles_crud_permissions_and_reveal() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(String::from_utf8_lossy(&b).contains("web page"));
-    assert_eq!(v["methods"]["chrome_os"]["method"], "guided");
-    assert_eq!(v["methods"]["chrome_os"]["steps"], json!([]));
+    assert_eq!(v["methods"]["linux"]["method"], "off");
     assert_eq!(v["methods"]["mac_os"]["method"], "off");
     assert_no_secret("admin GET", &v.to_string().replace(TENANT, ""));
 
@@ -399,13 +398,13 @@ async fn profiles_crud_permissions_and_reveal() {
         "PATCH",
         &format!("/api/agent-profiles/{id}"),
         Some(ALICE),
-        Some(json!({ "code": "newc0de", "chrome_os": { "method": "guided", "steps": ["Open the app", " Sign in "] },
+        Some(json!({ "code": "newc0de", "mac_os": { "method": "guided", "steps": ["Open the app", " Sign in "] },
                      "linux": { "method": "automatic", "command": "dpkg -i {installer}" } })),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
-        v["methods"]["chrome_os"]["steps"],
+        v["methods"]["mac_os"]["steps"],
         json!(["Open the app", "Sign in"])
     );
     let (_, v) = call(
@@ -436,8 +435,8 @@ async fn profiles_crud_permissions_and_reveal() {
         (json!({ "tenant": "https://x" }), "tenant"),
         (json!({ "proxy": "nope" }), "proxy"),
         (
-            json!({ "chrome_os": { "method": "guided", "steps": ["x".repeat(5000)] } }),
-            "chrome_os.steps",
+            json!({ "mac_os": { "method": "guided", "steps": ["x".repeat(5000)] } }),
+            "mac_os.steps",
         ),
     ] {
         let (s, v) = call(
@@ -961,10 +960,14 @@ async fn create_with_agent_installs_after_the_clean_snapshot() {
 #[tokio::test]
 async fn guided_checklist() {
     let app = test_app().await;
-    let pid = profile(&app, json!({})).await;
+    let pid = profile(
+        &app,
+        json!({ "linux": { "method": "guided", "steps": [] } }),
+    )
+    .await;
     get(&app, "/api/me", BOB).await;
-    let cros = json!({ "name": "cros", "os": "chrome_os", "os_variant": "chromeos-flex", "size": "medium", "take_clean_snapshot": false, "agent_profile_id": pid });
-    let (m, job) = create_windows(&app, ALICE, cros).await;
+    let lnx = json!({ "name": "lnx", "os": "linux", "os_variant": "ubuntu-24.04-server", "size": "medium", "take_clean_snapshot": false, "agent_profile_id": pid });
+    let (m, job) = create_windows(&app, ALICE, lnx).await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
     let base = format!("/api/machines/{}/agent", m["id"].as_str().unwrap());
     let (_, a) = get(&app, &base, ALICE).await;
@@ -982,14 +985,20 @@ async fn guided_checklist() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(
         v["message"],
-        "An admin hasn't written the ChromeOS steps yet."
+        "An admin hasn't written the steps for this system yet."
     );
 
-    call(&app, "PATCH", &format!("/api/agent-profiles/{pid}"), Some(ALICE),
-        Some(json!({ "chrome_os": { "method": "guided", "steps": ["Open **Edge DX**", "Sign in"] } }))).await;
+    call(
+        &app,
+        "PATCH",
+        &format!("/api/agent-profiles/{pid}"),
+        Some(ALICE),
+        Some(json!({ "linux": { "method": "guided", "steps": ["Open **Edge DX**", "Sign in"] } })),
+    )
+    .await;
     // Members see the steps (not the tenant).
     let (_, list) = get(&app, "/api/agent-profiles", BOB).await;
-    assert_eq!(list[0]["methods"]["chrome_os"]["steps"][1], "Sign in");
+    assert_eq!(list[0]["methods"]["linux"]["steps"][1], "Sign in");
 
     let step = |i: u32, done: bool| json!({ "profile_id": pid, "index": i, "done": done });
     let (s, a) = post(&app, &format!("{base}/guided-step"), ALICE, step(0, true)).await;
@@ -1021,7 +1030,7 @@ async fn guided_checklist() {
     )
     .await;
     assert_eq!(mm["agent_installed"], true);
-    // Automatic install isn't offered on ChromeOS.
+    // Automatic install isn't offered when the profile uses guided steps.
     let (s, _) = post(
         &app,
         &format!("{base}/install"),

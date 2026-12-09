@@ -3,10 +3,10 @@ import type { AgentOsMethodInput } from "./AgentOsMethodInput.js";
 
 /**
  * `POST /api/agent-profiles` (admins). Omitted OSes get the defaults: Windows
- * automatic (msiexec), Linux off, ChromeOS guided (no steps yet), macOS off.
+ * automatic (msiexec), Linux off, macOS off.
  */
 export type CreateAgentProfileRequest = { name: string, tenant: string, 
 /**
  * The registration code (stored encrypted).
  */
-code: string, group?: string, proxy?: string, proxy_test_ip?: string, windows?: AgentOsMethodInput, linux?: AgentOsMethodInput, chrome_os?: AgentOsMethodInput, mac_os?: AgentOsMethodInput, };
+code: string, group?: string, proxy?: string, proxy_test_ip?: string, windows?: AgentOsMethodInput, linux?: AgentOsMethodInput, mac_os?: AgentOsMethodInput, };

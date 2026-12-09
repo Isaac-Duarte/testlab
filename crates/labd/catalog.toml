@@ -4,7 +4,7 @@
 #
 # Fields of an `os` entry:
 #   id            catalog id, sent by the UI as `os_variant` (letters, digits, . _ -)
-#   os            windows | linux | chrome_os | mac_os
+#   os            windows | linux | mac_os
 #   name          display name; `variant` and `description` are shown under it
 #   install       autounattend (Windows: unattended install -> sysprep'd golden image)
 #                 cloud_init   (Linux cloud image + per-machine NoCloud seed)
@@ -179,17 +179,6 @@ install = "manual"
 min = { vcpus = 2, memory_mib = 4096, disk_gib = 25 }
 minutes = 4
 unavailable = "Fedora isn't in the image library yet."
-
-[[os]]
-id = "chromeos-flex"
-os = "chrome_os"
-name = "ChromeOS Flex"
-variant = "Stable"
-description = "Managed-device and kiosk testing."
-install = "manual"
-min = { vcpus = 2, memory_mib = 4096, disk_gib = 32 }
-minutes = 5
-unavailable = "ChromeOS Flex needs a hands-on install; it isn't automated yet."
 
 [[os]]
 id = "gpu-desktop-ubuntu-24.04"

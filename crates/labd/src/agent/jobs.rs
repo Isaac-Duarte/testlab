@@ -135,9 +135,9 @@ pub fn check_can_run(m: &Machine) -> LabResult<()> {
 /// The installer an admin uploads for `os`, for hints.
 fn installer_example(os: OsFamily) -> &'static str {
     match os {
+        OsFamily::Windows => "agentmanagersetup.msi",
         OsFamily::Linux => "sip-install-v2.sh",
         OsFamily::MacOs => "ControlUp Agent Manager.pkg",
-        _ => "agentmanagersetup.msi",
     }
 }
 

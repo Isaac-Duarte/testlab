@@ -134,7 +134,6 @@
 		const methods = {
 			windows: methodInput(d.methods.windows),
 			linux: methodInput(d.methods.linux),
-			chrome_os: methodInput(d.methods.chrome_os),
 			mac_os: methodInput(d.methods.mac_os)
 		};
 		const base = { name: d.name.trim(), tenant: d.tenant.trim(), group: d.group.trim(), proxy: d.proxy.trim(), proxy_test_ip: d.proxy_test_ip.trim(), ...methods };
@@ -243,7 +242,7 @@
 		toasts.success(`Downloaded ${f?.file_name ?? 'the installer'}`, f ? `${fileSize(f.size_bytes)}, SHA-256 ${shortSha(f.sha256)}…` : undefined);
 	}
 
-	const ACCEPT: Record<OsFamily, string> = { windows: '.msi,.exe', linux: '.sh,.deb,.rpm', chrome_os: '', mac_os: '.pkg' };
+	const ACCEPT: Record<OsFamily, string> = { windows: '.msi,.exe', linux: '.sh,.deb,.rpm', mac_os: '.pkg' };
 	const tileLine = (p: AgentProfile) =>
 		AGENT_OSES.filter((o) => p.methods[o.key].method !== 'off')
 			.map((o) => o.name)
@@ -462,7 +461,7 @@
 									</div>
 									{#if preview[o.key]}
 										{#if m.steps.filter((s) => s.trim()).length === 0}
-											<p class="sm" style="color:var(--status-busy-text)">{noStepsText(o.key, 'editor')}</p>
+											<p class="sm" style="color:var(--status-busy-text)">{noStepsText('editor')}</p>
 										{:else}
 											<ol class="steps">
 												{#each m.steps.filter((s) => s.trim()) as s, i (i)}<li><Markdown text={s} /></li>{/each}
@@ -483,7 +482,7 @@
 											{/each}
 										</ol>
 										{#if fieldError(`${o.key}.steps`)}<span id="steps-{o.key}-err" class="help err" role="alert">{fieldError(`${o.key}.steps`)}</span>{/if}
-										{#if m.steps.length === 0}<p class="sm" style="color:var(--status-busy-text)">{noStepsText(o.key, 'editor')}</p>{/if}
+										{#if m.steps.length === 0}<p class="sm" style="color:var(--status-busy-text)">{noStepsText('editor')}</p>{/if}
 										<div><button type="button" class="btn btn-sec btn-sm" onclick={() => (m.steps = [...m.steps, ''])}><Icon name="plus" size={15} />Add step</button></div>
 										<span class="help">Markdown: **bold**, *italic*, `code`, [links](https://…), and lists starting with “- ”.</span>
 									{/if}

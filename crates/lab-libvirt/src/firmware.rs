@@ -30,7 +30,7 @@ pub struct Firmware {
 /// The two flavours Testlab needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FirmwareSet {
-    /// Plain UEFI (Linux, ChromeOS Flex).
+    /// Plain UEFI (Linux).
     pub uefi: Option<Firmware>,
     /// UEFI with Secure Boot + SMM (Windows 11).
     pub secure: Option<Firmware>,

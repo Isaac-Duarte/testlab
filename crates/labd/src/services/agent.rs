@@ -117,7 +117,6 @@ pub async fn create_profile(
     for (os, input) in [
         (OsFamily::Windows, &req.windows),
         (OsFamily::Linux, &req.linux),
-        (OsFamily::ChromeOs, &req.chrome_os),
         (OsFamily::MacOs, &req.mac_os),
     ] {
         if let Some(i) = input {
@@ -152,7 +151,6 @@ pub async fn create_profile(
             "proxy_test_ip": p.proxy_test_ip,
             "windows": method_audit(req.windows.as_ref()),
             "linux": method_audit(req.linux.as_ref()),
-            "chrome_os": method_audit(req.chrome_os.as_ref()),
             "mac_os": method_audit(req.mac_os.as_ref()),
         }),
     )
@@ -195,7 +193,6 @@ pub async fn update_profile(
     for (os, input) in [
         (OsFamily::Windows, &req.windows),
         (OsFamily::Linux, &req.linux),
-        (OsFamily::ChromeOs, &req.chrome_os),
         (OsFamily::MacOs, &req.mac_os),
     ] {
         if let Some(i) = input {
@@ -220,7 +217,6 @@ pub async fn update_profile(
             "proxy_test_ip": req.proxy_test_ip,
             "windows": method_audit(req.windows.as_ref()),
             "linux": method_audit(req.linux.as_ref()),
-            "chrome_os": method_audit(req.chrome_os.as_ref()),
             "mac_os": method_audit(req.mac_os.as_ref()),
         }),
     )
@@ -627,11 +623,7 @@ async fn guided_profile(
     }
     if method.steps.is_empty() {
         return Err(LabError::invalid(
-            if m.os == OsFamily::ChromeOs {
-                agent::NO_CHROMEOS_STEPS
-            } else {
-                agent::NO_STEPS
-            },
+            agent::NO_STEPS,
             Some("Ask an admin to write them on the Agent profiles page."),
         ));
     }

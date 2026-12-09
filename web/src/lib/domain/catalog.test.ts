@@ -61,7 +61,7 @@ describe('catalog choices', () => {
 	it('handles ids it has never seen', () => {
 		const c = choiceFrom(entry({ id: 'debian-13', name: 'Debian 13', available: false, reason: undefined }));
 		expect(c).toMatchObject({ kind: 'linux', prefix: 'debian-13', unavailable: 'Not available right now.' });
-		expect(choiceFrom(entry({ id: 'x', os: 'chrome_os' })).group).toBe('ChromeOS, graphics and Mac');
+		expect(choiceFrom(entry({ id: 'x', os: 'mac_os' })).group).toBe('Graphics and Mac');
 	});
 
 	it('starts on the requested choice if usable, else the first usable one', () => {
@@ -102,7 +102,7 @@ describe('machine labels', () => {
 describe('presetResources', () => {
 	it('uses labd’s presets when given, Windows vs everything else', () => {
 		const presets = [{ id: 'medium' as const, os: 'linux' as const, vcpus: 3, memory_mib: 3072, disk_gib: 30 }];
-		expect(presetResources('medium', 'chrome_os', presets)).toEqual({ vcpus: 3, memory_mib: 3072, disk_gib: 30 });
+		expect(presetResources('medium', 'mac_os', presets)).toEqual({ vcpus: 3, memory_mib: 3072, disk_gib: 30 });
 		expect(presetResources('medium', 'windows', presets)).toEqual({ vcpus: 4, memory_mib: 8192, disk_gib: 80 });
 		expect(presetResources('custom', 'linux', presets)).toBeNull();
 	});

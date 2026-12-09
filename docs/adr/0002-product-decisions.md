@@ -6,7 +6,7 @@ Approved by the product owner ("do what you recommend").
 2. **Visibility:** everyone can *see* every machine. Only the owner, users the owner shares with, and admins can *open the console* or *change* a machine.
 3. **Expiry:** off by default. Reminder 1 day before expiry, then the machine is stopped and kept 7 days (restorable), then deleted with its snapshots.
 4. **Bridged "Office LAN" network:** available, admin-only (puts test VMs on the real LAN).
-5. **Agent support:** Windows (.msi) and Linux (.deb) first. ChromeOS, Fedora/RHEL (.rpm) and macOS (.pkg) are shown as "installer needed" until the owner supplies installers and steps.
+5. **Agent support:** Windows (.msi) and Linux (.deb) first. Fedora/RHEL (.rpm) and macOS (.pkg) are shown as "installer needed" until the owner supplies installers and steps. *(Note: ChromeOS support was later dropped completely.)*
 6. **Registration code:** reveal is admin-only and every reveal is audit-logged. Real "where to find it" steps come from the owner.
 7. **Docker FORWARD fix:** applied once by the installer via the libvirt network hook (persists across reboots); the app only checks it and shows the fix.
 8. **Storage move:** a guided `labctl migrate-storage` command, not a UI button.
@@ -14,7 +14,7 @@ Approved by the product owner ("do what you recommend").
 10. **Audit log:** shown in local time, with UTC on hover; kept for 1 year by default (WP-23: admins change it under Team defaults; the lifecycle pass deletes older entries).
 11. **Help contact:** "Ask an admin", with admin names listed automatically; an optional team channel goes in settings.
 12. **Admin-written help text:** the "Where do I find the registration code?" text is a setting an admin edits (Markdown) on the Agent profiles screen, not hard-coded. The same mechanism is used for other org-specific help (team channel, house rules).
-13. **Agent install methods per OS:** each OS in an agent profile uses either an *automatic* method (installer file + silent-install command: .msi, .deb, later .rpm/.pkg) or a *guided* method (admin-written step list that the user ticks off on the machine page; Testlab records it as installed when every step is ticked). ChromeOS starts as guided until its real flow is defined with the owner.
+13. **Agent install methods per OS:** each OS in an agent profile uses either an *automatic* method (installer file + silent-install command: .msi, .deb, later .rpm/.pkg) or a *guided* method (admin-written step list that the user ticks off on the machine page; Testlab records it as installed when every step is ticked). *(Note: ChromeOS was originally planned as guided, later dropped completely.)*
 
 ## 14. Pre-existing VMs are left alone (2026-12-08)
 

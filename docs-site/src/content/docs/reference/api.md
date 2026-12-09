@@ -136,7 +136,7 @@ ControlUp agent profiles and per-machine agent.
 | Method | Path | |
 |---|---|---|
 | `GET` | `/api/agent-profiles` | Every agent profile. Members get names and per-OS methods only. |
-| `POST` | `/api/agent-profiles` | Admins: a new profile. Omitted OSes get the defaults (Windows automatic msiexec, Linux off, ChromeOS guided without steps, macOS off). The code is stored encrypted. |
+| `POST` | `/api/agent-profiles` | Admins: a new profile. Omitted OSes get the defaults (Windows automatic msiexec, Linux off, macOS off). The code is stored encrypted. |
 | `GET` | `/api/agent-profiles/{id}` |  |
 | `PATCH` | `/api/agent-profiles/{id}` | Admins: change a profile. A new `code` replaces the stored one. |
 | `DELETE` | `/api/agent-profiles/{id}` | Admins: delete a profile and its installers. Machines that used it keep their agent; they just no longer point at a profile. |

@@ -46,7 +46,7 @@ pub fn default_command(os: &OsFamily) -> &'static str {
     match os {
         OsFamily::Windows => WINDOWS_DEFAULT_COMMAND,
         OsFamily::Linux => LINUX_DEFAULT_COMMAND,
-        OsFamily::ChromeOs | OsFamily::MacOs => "",
+        OsFamily::MacOs => "",
     }
 }
 
@@ -58,7 +58,6 @@ pub const MAC_DOWNLOAD_URL: &str =
 
 pub const PLACEHOLDERS: &[&str] = &["{installer}", "{tenant}", "{code}", "{log}"];
 
-pub const NO_CHROMEOS_STEPS: &str = "An admin hasn't written the ChromeOS steps yet.";
 pub const NO_STEPS: &str = "An admin hasn't written the steps for this system yet.";
 
 const MAX_STEPS: usize = 50;
@@ -69,7 +68,6 @@ pub fn os_key(os: &OsFamily) -> &'static str {
     match os {
         OsFamily::Windows => "windows",
         OsFamily::Linux => "linux",
-        OsFamily::ChromeOs => "chrome_os",
         OsFamily::MacOs => "mac_os",
     }
 }
@@ -78,7 +76,6 @@ pub fn os_label(os: &OsFamily) -> &'static str {
     match os {
         OsFamily::Windows => "Windows",
         OsFamily::Linux => "Linux",
-        OsFamily::ChromeOs => "ChromeOS",
         OsFamily::MacOs => "macOS",
     }
 }
@@ -87,11 +84,10 @@ pub fn parse_os(s: &str) -> LabResult<OsFamily> {
     match s {
         "windows" => Ok(OsFamily::Windows),
         "linux" => Ok(OsFamily::Linux),
-        "chrome_os" => Ok(OsFamily::ChromeOs),
         "mac_os" => Ok(OsFamily::MacOs),
         _ => Err(LabError::invalid(
             format!("\"{s}\" isn't an operating system Testlab knows"),
-            Some("Use windows, linux, chrome_os or mac_os."),
+            Some("Use windows, linux or mac_os."),
         )),
     }
 }
@@ -100,7 +96,6 @@ pub fn parse_os(s: &str) -> LabResult<OsFamily> {
 pub fn default_method(os: &OsFamily) -> AgentOsMethod {
     let (method, command) = match os {
         OsFamily::Windows => (AgentMethod::Automatic, WINDOWS_DEFAULT_COMMAND.to_owned()),
-        OsFamily::ChromeOs => (AgentMethod::Guided, String::new()),
         // Linux: automatic is supported but stays opt-in until it has been tried with
         // a real tenant; turning it on fills in [`LINUX_DEFAULT_COMMAND`]. macOS: no
         // installer yet.
@@ -110,15 +105,10 @@ pub fn default_method(os: &OsFamily) -> AgentOsMethod {
         OsFamily::Windows => WINDOWS_DOWNLOAD_URL,
         OsFamily::Linux => LINUX_DOWNLOAD_URL,
         OsFamily::MacOs => MAC_DOWNLOAD_URL,
-        OsFamily::ChromeOs => "",
     };
     AgentOsMethod {
         method,
-        source: if download_url.is_empty() {
-            InstallerSource::Upload
-        } else {
-            InstallerSource::Download
-        },
+        source: InstallerSource::Download,
         download_url: download_url.to_owned(),
         installer: None,
         command,
@@ -130,7 +120,6 @@ pub fn default_methods() -> AgentOsMethods {
     AgentOsMethods {
         windows: default_method(&OsFamily::Windows),
         linux: default_method(&OsFamily::Linux),
-        chrome_os: default_method(&OsFamily::ChromeOs),
         mac_os: default_method(&OsFamily::MacOs),
     }
 }
@@ -139,7 +128,6 @@ pub fn method_for<'a>(m: &'a AgentOsMethods, os: &OsFamily) -> &'a AgentOsMethod
     match os {
         OsFamily::Windows => &m.windows,
         OsFamily::Linux => &m.linux,
-        OsFamily::ChromeOs => &m.chrome_os,
         OsFamily::MacOs => &m.mac_os,
     }
 }
@@ -148,7 +136,6 @@ pub fn method_for_mut<'a>(m: &'a mut AgentOsMethods, os: &OsFamily) -> &'a mut A
     match os {
         OsFamily::Windows => &mut m.windows,
         OsFamily::Linux => &mut m.linux,
-        OsFamily::ChromeOs => &mut m.chrome_os,
         OsFamily::MacOs => &mut m.mac_os,
     }
 }
@@ -299,9 +286,9 @@ pub fn validate_download_url(os: &OsFamily, raw: &str) -> LabResult<String> {
             Some(&format!(
                 "Example: {}",
                 match os {
+                    OsFamily::Windows => WINDOWS_DOWNLOAD_URL,
                     OsFamily::Linux => LINUX_DOWNLOAD_URL,
                     OsFamily::MacOs => MAC_DOWNLOAD_URL,
-                    _ => WINDOWS_DOWNLOAD_URL,
                 }
             )),
         ));
@@ -681,7 +668,6 @@ impl ProfileRecord {
                 AgentOsMethods {
                     windows: strip(&self.methods.windows),
                     linux: strip(&self.methods.linux),
-                    chrome_os: strip(&self.methods.chrome_os),
                     mac_os: strip(&self.methods.mac_os),
                 }
             },
@@ -1222,8 +1208,6 @@ mod tests {
         assert_eq!(d.windows.method, AgentMethod::Automatic);
         assert!(d.windows.command.contains("{installer}"));
         assert_eq!(d.linux.method, AgentMethod::Off);
-        assert_eq!(d.chrome_os.method, AgentMethod::Guided);
-        assert!(d.chrome_os.steps.is_empty());
         assert_eq!(d.mac_os.method, AgentMethod::Off);
     }
 }

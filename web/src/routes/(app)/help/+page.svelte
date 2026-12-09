@@ -89,7 +89,7 @@
 		</div>
 		<ol class="plain" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px">
 			<li class="card stack" style="padding:18px;gap:12px">
-				<div aria-hidden="true" class="art" style="background:var(--muted)"><OsIcon kind="win" /><OsIcon kind="linux" /><OsIcon kind="cros" /></div>
+				<div aria-hidden="true" class="art" style="background:var(--muted)"><OsIcon kind="win" /><OsIcon kind="linux" /><OsIcon kind="mac" /></div>
 				<div class="row" style="gap:10px"><span class="num-dot">1</span><h3 style="font-size:18px">Create a machine</h3></div>
 				<p class="sm muted">On Machines, press New machine. Pick Windows 11, keep Medium, and press Create machine. Ready in about 8 minutes, including one restart. If no base image exists yet, an admin prepares one on Images.</p>
 			</li>

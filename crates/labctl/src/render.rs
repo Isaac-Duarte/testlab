@@ -557,7 +557,6 @@ pub fn agent_profiles(ps: &[AgentProfile]) -> String {
                 p.tenant.clone().unwrap_or_else(|| "(admins only)".into()),
                 method_cell(&p.methods.windows),
                 method_cell(&p.methods.linux),
-                method_cell(&p.methods.chrome_os),
                 method_cell(&p.methods.mac_os),
                 p.machines.to_string(),
             ]
@@ -565,7 +564,7 @@ pub fn agent_profiles(ps: &[AgentProfile]) -> String {
         .collect();
     table(
         &[
-            "ID", "NAME", "TENANT", "WINDOWS", "LINUX", "CHROMEOS", "MACOS", "MACHINES",
+            "ID", "NAME", "TENANT", "WINDOWS", "LINUX", "MACOS", "MACHINES",
         ],
         &rows,
     )

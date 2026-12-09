@@ -1168,12 +1168,7 @@ mod tests {
         let e = plan(&base, &s.cfg, &RealFs, &doms).unwrap_err().to_string();
         assert!(e.contains("tl-a is running"), "{e}");
 
-        let (d2, x2) = dom(
-            "chromeos-flex",
-            false,
-            false,
-            &data.join("images/iso/x.iso"),
-        );
+        let (d2, x2) = dom("custom-vm", false, false, &data.join("images/iso/x.iso"));
         let doms = FakeDomains {
             doms: vec![d2],
             defs: Mutex::new(vec![x2]),

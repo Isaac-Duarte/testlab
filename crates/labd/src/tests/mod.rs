@@ -1247,21 +1247,20 @@ async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
         .await
         .unwrap();
     let list: Vec<lab_core::Machine> = serde_json::from_slice(&body).unwrap();
-    for name in ["win11-controlup", "chromeos-flex"] {
-        let Some(m) = list.iter().find(|m| m.backend_ref == name) else {
-            assert_ne!(name, "win11-controlup", "win11-controlup wasn't imported");
-            continue;
-        };
-        assert!(m.imported, "{name}");
-        assert_eq!(m.notes, IMPORT_NOTE);
-        assert_eq!(m.owner_login, ALICE);
-    }
+    let m = list
+        .iter()
+        .find(|m| m.backend_ref == "win11-controlup")
+        .expect("win11-controlup wasn't imported");
+    assert!(m.imported);
+    assert_eq!(m.notes, IMPORT_NOTE);
+    assert_eq!(m.owner_login, ALICE);
     // Nothing changed on the host.
     let after = libvirt.list().await.unwrap();
     let state_of = |v: &[lab_core::DiscoveredMachine], n: &str| {
         v.iter().find(|d| d.backend_ref == n).map(|d| d.state)
     };
-    for name in ["win11-controlup", "chromeos-flex"] {
-        assert_eq!(state_of(&before, name), state_of(&after, name), "{name}");
-    }
+    assert_eq!(
+        state_of(&before, "win11-controlup"),
+        state_of(&after, "win11-controlup")
+    );
 }

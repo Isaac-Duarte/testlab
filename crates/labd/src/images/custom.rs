@@ -266,7 +266,6 @@ fn os_name(os: OsFamily) -> &'static str {
     match os {
         OsFamily::Windows => "Windows",
         OsFamily::Linux => "Linux",
-        OsFamily::ChromeOs => "ChromeOS",
         OsFamily::MacOs => "macOS",
     }
 }

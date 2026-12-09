@@ -166,7 +166,7 @@
 	{:else if look.tone === 'run'}
 		<div style="font-size:12.5px;color:var(--muted-foreground);display:flex;justify-content:space-between;gap:8px">
 			<span class="mono">{m.ip_address ?? 'Getting an address…'}</span>
-			<span style="text-align:right">{m.os === 'chrome_os' && !m.agent_installed ? 'Agent: not supported on ChromeOS yet' : `Agent: ${m.agent_installed ? 'installed' : 'not installed'}`}</span>
+			<span style="text-align:right">Agent: {m.agent_installed ? 'installed' : 'not installed'}</span>
 		</div>
 	{:else if look.tone === 'err'}
 		<p style="font-size:13px;line-height:1.45">Something went wrong. See details; starting it again often fixes it.</p>
@@ -246,7 +246,6 @@
 	}
 	.pv-run-win { background: var(--os-windows-soft); --tint: var(--os-windows); }
 	.pv-run-linux { background: var(--os-linux-soft); --tint: var(--os-linux); }
-	.pv-run-cros { background: var(--os-chromeos-soft); --tint: var(--os-chromeos); }
 	.pv-run-mac { background: var(--os-macos-soft); --tint: var(--os-macos); }
 	.pv-run-gpu { background: #0c1407; --tint: #a8e05a; }
 	.pv-run-term { background: var(--console-background); }

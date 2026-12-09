@@ -10,7 +10,7 @@ api_type! {
     /// Operating-system family — drives icons, templates and agent install method.
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
-    pub enum OsFamily { Windows, Linux, ChromeOs, MacOs }
+    pub enum OsFamily { Windows, Linux, MacOs }
 
     /// Which backend runs a machine.
     #[derive(Copy, Eq, Hash)]

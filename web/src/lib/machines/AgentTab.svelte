@@ -168,7 +168,7 @@
 			{#if guided}
 				<hr class="rule" />
 				{#if a.steps.length === 0}
-					<div class="note warn"><Icon name="warning" /><span>{noStepsText(m.os)}</span></div>
+					<div class="note warn"><Icon name="warning" /><span>{noStepsText()}</span></div>
 				{:else}
 					<fieldset class="stack" style="gap:12px;border:1px solid var(--border);border-radius:10px;padding:14px 16px;margin:0" disabled={!canAct || saving}>
 						<legend class="label" style="padding:0 6px">Do these inside the machine and tick each one</legend>
@@ -228,7 +228,7 @@
 					{:else if pickedMethod?.method === 'guided' && picked}
 						<p class="sm muted">This profile uses guided steps: install the agent inside the machine and tick each step here.</p>
 						{#if session.isAdmin && pickedMethod.steps.length === 0}
-							<div class="note warn"><Icon name="warning" /><span>{noStepsText(m.os)}</span></div>
+							<div class="note warn"><Icon name="warning" /><span>{noStepsText()}</span></div>
 						{:else}
 							<div class="row">
 								<button type="button" class="btn btn-pri" disabled={!canAct || saving} onclick={startGuided}>Show the steps</button>

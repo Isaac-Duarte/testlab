@@ -232,8 +232,7 @@ pub fn parse_domain(xml: &str) -> LabResult<DomainFacts> {
 }
 
 /// Infer the OS family of a domain. Order: Testlab metadata, libosinfo id, then name/feature
-/// heuristics for hand-made domains (the pre-existing `chromeos-flex` declares generic
-/// `linux/2022`, so a "chrome" name wins over a generic Linux id).
+/// heuristics for hand-made domains.
 pub fn infer_os(
     name: &str,
     libosinfo_id: Option<&str>,
@@ -250,16 +249,6 @@ pub fn infer_os(
     }
     if id.contains("apple.com") {
         return OsFamily::MacOs;
-    }
-    if id.contains("chromeos") || id.contains("chromium") {
-        return OsFamily::ChromeOs;
-    }
-    let generic = id.is_empty()
-        || id.contains("/unknown")
-        || id.ends_with("/linux")
-        || id.contains("libosinfo.org/linux");
-    if generic && lname.contains("chrome") {
-        return OsFamily::ChromeOs;
     }
     if id.is_empty() && (hyperv || lname.contains("win")) {
         return OsFamily::Windows;
@@ -301,7 +290,7 @@ pub fn network_endpoints(os: &OsFamily, ip: Option<&str>) -> Vec<ConsoleEndpoint
     let (protocol, port) = match os {
         OsFamily::Windows => (ConsoleProtocol::Rdp, 3389),
         OsFamily::Linux => (ConsoleProtocol::Ssh, 22),
-        _ => return vec![],
+        OsFamily::MacOs => return vec![],
     };
     vec![ConsoleEndpoint {
         protocol,
@@ -419,8 +408,8 @@ mod tests {
   </devices>
 </domain>"#;
 
-    const CHROME: &str = r#"<domain type='kvm' id='6'>
-  <name>chromeos-flex</name>
+    const LINUX_GPU: &str = r#"<domain type='kvm' id='6'>
+  <name>linux-gpu-box</name>
   <metadata xmlns:ns0="http://libosinfo.org/xmlns/libvirt/domain/1.0">
     <ns0:libosinfo><ns0:os id="http://libosinfo.org/linux/2022"/></ns0:libosinfo>
   </metadata>
@@ -471,9 +460,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_chromeos_and_backing_chain() {
-        let f = parse_domain(CHROME).unwrap();
-        assert_eq!(f.os_hint(), OsFamily::ChromeOs);
+    fn parses_linux_gpu_and_backing_chain() {
+        let f = parse_domain(LINUX_GPU).unwrap();
+        assert_eq!(f.os_hint(), OsFamily::Linux);
         assert_eq!(f.memory_mib, 8192);
         assert_eq!(
             f.disks[0].backing,
@@ -499,36 +488,8 @@ mod tests {
             Linux
         );
         assert_eq!(
-            infer_os(
-                "my-Chrome-box",
-                Some("http://libosinfo.org/unknown"),
-                None,
-                false
-            ),
-            ChromeOs
-        );
-        assert_eq!(infer_os("chromeos-flex", None, None, false), ChromeOs);
-        assert_eq!(
-            infer_os(
-                "chromeos-flex",
-                Some("http://libosinfo.org/linux/2022"),
-                None,
-                false
-            ),
-            ChromeOs
-        );
-        assert_eq!(
-            infer_os(
-                "chrome-test",
-                Some("http://ubuntu.com/ubuntu/24.04"),
-                None,
-                false
-            ),
+            infer_os("x", Some("http://ubuntu.com/ubuntu/24.04"), None, false),
             Linux
-        );
-        assert_eq!(
-            infer_os("x", Some("http://google.com/chromeos/flex"), None, false),
-            ChromeOs
         );
         assert_eq!(
             infer_os("x", Some("http://apple.com/macos/14"), None, false),
@@ -538,7 +499,7 @@ mod tests {
         assert_eq!(infer_os("legacy", None, None, true), Windows);
         assert_eq!(infer_os("win10-old", None, None, false), Windows);
         // Testlab's own metadata always wins
-        assert_eq!(infer_os("chrome", w, Some(Linux), false), Linux);
+        assert_eq!(infer_os("win11", w, Some(Linux), false), Linux);
     }
 
     #[test]
@@ -563,7 +524,7 @@ mod tests {
         let ssh = network_endpoints(&OsFamily::Linux, Some("192.168.122.6"));
         assert_eq!(ssh[0].protocol, ConsoleProtocol::Ssh);
         assert_eq!(ssh[0].port, 22);
-        assert!(network_endpoints(&OsFamily::ChromeOs, Some("1.2.3.4")).is_empty());
+        assert!(network_endpoints(&OsFamily::MacOs, Some("1.2.3.4")).is_empty());
         assert!(network_endpoints(&OsFamily::Windows, None).is_empty());
     }
 

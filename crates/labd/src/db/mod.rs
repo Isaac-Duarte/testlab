@@ -154,7 +154,7 @@ mod tests {
         ] {
             assert_eq!(dec::<MachineState>(&enc(&s).unwrap()).unwrap(), s);
         }
-        assert_eq!(enc(&OsFamily::ChromeOs).unwrap(), "chrome_os");
+        assert_eq!(enc(&OsFamily::MacOs).unwrap(), "mac_os");
         assert_eq!(enc(&ProviderKind::Libvirt).unwrap(), "libvirt");
         assert_eq!(enc(&JobKind::CreateMachine).unwrap(), "create_machine");
         assert_eq!(enc(&JobState::Running).unwrap(), "running");

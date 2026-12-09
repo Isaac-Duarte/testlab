@@ -44,7 +44,6 @@ pub fn check_kind(os: &OsFamily, file_name: &str, head: &[u8]) -> LabResult<()> 
             head.starts_with(b"xar!"),
             "a macOS installer package (.pkg)",
         ),
-        OsFamily::ChromeOs => (true, ""),
     };
     if ok {
         return Ok(());
@@ -72,7 +71,6 @@ pub fn file_name_from_url(url: &str, os: &OsFamily) -> String {
         OsFamily::Windows => "agentmanagersetup.msi",
         OsFamily::Linux => "sip-install-v2.sh",
         OsFamily::MacOs => "ControlUp-Agent-Manager.pkg",
-        OsFamily::ChromeOs => "installer",
     };
     let last = reqwest::Url::parse(url)
         .ok()

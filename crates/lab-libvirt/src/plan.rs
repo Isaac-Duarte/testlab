@@ -79,15 +79,6 @@ pub fn plan(i: PlanInputs<'_>) -> LabResult<DomainPlan> {
                 Graphics::Vnc
             },
         ),
-        // Same as the GPU Linux template; SATA disk + TPM mirror the working
-        // hand-built `chromeos-flex` domain on the reference host.
-        OsFamily::ChromeOs => (
-            need(i.firmware.uefi.as_ref(), "plain")?,
-            true,
-            false,
-            DiskBus::Sata,
-            gpu_graphics,
-        ),
         OsFamily::MacOs => return Err(macos_unsupported()),
     };
     let gpu = matches!(graphics, Graphics::SpiceGl { .. });
@@ -434,26 +425,6 @@ mod tests {
         let doc = Document::parse(&xml).unwrap();
         assert_gpu_graphics(&doc);
         assert!(xml.contains("gpu='yes'"));
-    }
-
-    #[test]
-    fn chromeos_template_is_gpu_even_without_flag() {
-        let xml = render(&spec(OsFamily::ChromeOs, false, false));
-        let doc = Document::parse(&xml).unwrap();
-        assert_gpu_graphics(&doc);
-        let disk_target = all(&doc, "disk")[0]
-            .children()
-            .find(|c| c.has_tag_name("target"))
-            .unwrap();
-        assert_eq!(disk_target.attribute("bus"), Some("sata"));
-        // ISOs follow the SATA system disk.
-        let cd_target = all(&doc, "disk")[1]
-            .children()
-            .find(|c| c.has_tag_name("target"))
-            .unwrap();
-        assert_eq!(cd_target.attribute("dev"), Some("sdb"));
-        assert!(find(&doc, &["devices", "tpm"]).is_some());
-        assert_eq!(parse_domain(&xml).unwrap().os_hint(), OsFamily::ChromeOs);
     }
 
     #[test]

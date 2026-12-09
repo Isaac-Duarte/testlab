@@ -4,4 +4,4 @@ import type { AgentOsMethod } from "./AgentOsMethod.js";
 /**
  * A profile's method for every OS.
  */
-export type AgentOsMethods = { windows: AgentOsMethod, linux: AgentOsMethod, chrome_os: AgentOsMethod, mac_os: AgentOsMethod, };
+export type AgentOsMethods = { windows: AgentOsMethod, linux: AgentOsMethod, mac_os: AgentOsMethod, };

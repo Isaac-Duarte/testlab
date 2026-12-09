@@ -44,7 +44,6 @@ pub enum Graphics {
     /// VNC on 127.0.0.1 with autoport + virtio video.
     Vnc,
     /// SPICE on 127.0.0.1 + `egl-headless` GL + virtio-vga with 3D accel (virgl).
-    /// Mirrors the hand-built `chromeos-flex` domain on the reference host.
     SpiceGl { render_node: Option<String> },
 }
 
@@ -88,7 +87,6 @@ pub fn os_slug(os: &OsFamily) -> &'static str {
     match os {
         OsFamily::Windows => "windows",
         OsFamily::Linux => "linux",
-        OsFamily::ChromeOs => "chrome_os",
         OsFamily::MacOs => "mac_os",
     }
 }
@@ -97,7 +95,6 @@ pub fn os_from_slug(s: &str) -> Option<OsFamily> {
     Some(match s {
         "windows" => OsFamily::Windows,
         "linux" => OsFamily::Linux,
-        "chrome_os" => OsFamily::ChromeOs,
         "mac_os" => OsFamily::MacOs,
         _ => return None,
     })
@@ -413,7 +410,7 @@ fn libosinfo_id(os: OsFamily, variant: &str) -> Option<&'static str> {
         OsFamily::Windows if v.contains("2022") => "http://microsoft.com/win/2k22",
         OsFamily::Windows if v.contains("2025") => "http://microsoft.com/win/2k25",
         OsFamily::Windows => "http://microsoft.com/win/11",
-        OsFamily::Linux | OsFamily::ChromeOs => "http://libosinfo.org/linux/2022",
+        OsFamily::Linux => "http://libosinfo.org/linux/2022",
         OsFamily::MacOs => return None,
     })
 }
@@ -497,12 +494,7 @@ mod tests {
 
     #[test]
     fn os_slug_roundtrip() {
-        for os in [
-            OsFamily::Windows,
-            OsFamily::Linux,
-            OsFamily::ChromeOs,
-            OsFamily::MacOs,
-        ] {
+        for os in [OsFamily::Windows, OsFamily::Linux, OsFamily::MacOs] {
             assert_eq!(os_from_slug(os_slug(&os)), Some(os));
         }
         assert_eq!(os_from_slug("beos"), None);

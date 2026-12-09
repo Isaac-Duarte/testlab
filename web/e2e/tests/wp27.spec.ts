@@ -187,7 +187,7 @@ test('Agent profiles: labd’s refusal marks the field, with one full stop per s
 	await expect(err).toHaveCount(0);
 });
 
-test('Agent profiles: a new profile says what it still needs; ChromeOS isn’t offered; no “go to Agent profiles” hint here', async ({ page }) => {
+test('Agent profiles: a new profile says what it still needs; no “go to Agent profiles” hint here', async ({ page }) => {
 	await loginAs(page, 'admin');
 	await page.goto('/agents');
 	await page.getByRole('button', { name: 'New profile' }).click();
@@ -197,7 +197,6 @@ test('Agent profiles: a new profile says what it still needs; ChromeOS isn’t o
 	await expect(form.getByText('Needs a name, the tenant and the registration code.')).toBeVisible();
 	await form.getByLabel('Profile name').fill('Demo');
 	await expect(form.getByText('Needs the tenant and the registration code.')).toBeVisible();
-	await expect(page.getByRole('group', { name: 'Install method for ChromeOS' })).toHaveCount(0);
 	await page.getByRole('group', { name: 'Install method for macOS' }).getByRole('button', { name: 'Guided' }).click();
 	await expect(form).toContainText('No steps yet. Add at least one, or pick Off.');
 	await expect(form).not.toContainText('An admin can add them under Agent profiles');

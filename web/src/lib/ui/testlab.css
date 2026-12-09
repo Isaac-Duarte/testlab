@@ -108,7 +108,6 @@ html { scrollbar-gutter: stable; }
 .os svg { display: block; }
 .k-win { background: var(--os-windows-soft); color: var(--os-windows); }
 .k-linux { background: var(--os-linux-soft); color: var(--os-linux); }
-.k-cros { background: var(--os-chromeos-soft); color: var(--os-chromeos); }
 .k-mac { background: var(--os-macos-soft); color: var(--os-macos); }
 .k-gpu { background: var(--os-gpu-soft); color: var(--os-gpu); }
 .avatar { width: 32px; height: 32px; border-radius: 9999px; background: var(--accent); color: var(--accent-foreground); display: grid; place-items: center; font-size: 12px; font-weight: 700; flex: none; }

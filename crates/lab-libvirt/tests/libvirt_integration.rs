@@ -5,7 +5,7 @@
 //! Rules: every domain is named `tl-test-*`, all data lives under
 //! `$LAB_TEST_ROOT` (default `/srv/controlup/test-scratch`; a root inside production
 //! data is refused), and a Drop guard removes domain + files even
-//! when an assertion fails. Pre-existing VMs (`win11-controlup`, `chromeos-flex`) are only
+//! when an assertion fails. Pre-existing VMs (`win11-controlup`) are only
 //! listed.
 
 #![expect(
@@ -400,10 +400,10 @@ async fn gpu_templates_define_and_boot() {
     let base = alpine_base();
     let p = provider().await;
 
-    // ChromeOS template (always GPU): boots with egl-headless + SPICE.
-    let t = TestDomain::new("chrome");
+    // Linux + gpu flag: boots with egl-headless + SPICE.
+    let t = TestDomain::new("gpu");
     let name = t.name.as_str();
-    p.create(&spec(name, OsFamily::ChromeOs, Some(&base), false))
+    p.create(&spec(name, OsFamily::Linux, Some(&base), true))
         .await
         .unwrap();
     p.start(name).await.unwrap();
@@ -417,13 +417,6 @@ async fn gpu_templates_define_and_boot() {
     );
     p.stop(name, true).await.unwrap();
     p.delete(name).await.unwrap();
-
-    // Linux + gpu flag: defines with the same graphics stack.
-    let t2 = TestDomain::new("gpu");
-    p.create(&spec(&t2.name, OsFamily::Linux, Some(&base), true))
-        .await
-        .unwrap();
-    p.delete(&t2.name).await.unwrap();
 
     // macOS is not a KVM thing.
     let t3 = TestDomain::new("mac");
@@ -637,9 +630,6 @@ async fn list_includes_existing_vms_read_only() {
     assert!(!win.managed, "pre-existing VMs are not Testlab-managed");
     assert!(win.resources.vcpus > 0 && win.resources.memory_mib > 0);
     assert!(win.resources.disk_gib > 0, "{:?}", win.resources);
-    if let Some(cros) = all.iter().find(|m| m.backend_ref == "chromeos-flex") {
-        assert_eq!(cros.os_hint, Some(OsFamily::ChromeOs));
-    }
     // Read-only peeks are fine.
     let _ = p.state("win11-controlup").await.unwrap();
     let _ = p.snapshots("win11-controlup").await.unwrap();
@@ -650,7 +640,7 @@ async fn list_includes_existing_vms_read_only() {
 async fn delete_refuses_foreign_domains() {
     let p = provider().await;
     // The prefix guard runs before any libvirt call, so these never touch the VMs.
-    for name in ["win11-controlup", "chromeos-flex"] {
+    for name in ["win11-controlup", "custom-vm"] {
         let e = p.delete(name).await.unwrap_err();
         assert_eq!(e.code(), "invalid");
         assert!(e.hint().unwrap().contains("tl-"));

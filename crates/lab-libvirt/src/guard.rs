@@ -1,6 +1,6 @@
 //! Safety guards: which domains Testlab may destroy, and which files it may delete.
 //!
-//! The host also runs people's hand-made VMs (e.g. `win11-controlup`, `chromeos-flex`).
+//! The host also runs people's hand-made VMs (e.g. `win11-controlup`).
 //! Testlab may *list* and *use* them, but destructive operations are limited to domains
 //! named with the configured prefix, and file deletion is limited to the machine's own
 //! directory `<machines_dir>/<domain name>/`. Base images are never deleted.
@@ -212,7 +212,7 @@ mod tests {
         let e = ensure_managed("win11-controlup", "tl-").unwrap_err();
         assert_eq!(e.code(), "invalid");
         assert!(e.hint().unwrap().contains("tl-"));
-        assert!(ensure_managed("chromeos-flex", "tl-").is_err());
+        assert!(ensure_managed("custom-vm", "tl-").is_err());
         assert!(ensure_managed("tl-test-x", "tl-").is_ok());
         // An empty prefix would match everything: refuse.
         assert!(ensure_managed("anything", "").is_err());

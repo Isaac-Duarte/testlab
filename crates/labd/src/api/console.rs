@@ -131,9 +131,7 @@ pub fn pick_endpoint(
                 ConsoleProtocol::Spice,
                 ConsoleProtocol::Ssh,
             ],
-            OsFamily::Windows | OsFamily::ChromeOs | OsFamily::MacOs => {
-                &[ConsoleProtocol::Vnc, ConsoleProtocol::Spice]
-            }
+            OsFamily::Windows | OsFamily::MacOs => &[ConsoleProtocol::Vnc, ConsoleProtocol::Spice],
         };
         let rdp = rdp.filter(|_| m.os == OsFamily::Windows);
         rdp.or_else(|| order.iter().find_map(|p| find(*p)))
@@ -544,17 +542,13 @@ mod tests {
     }
 
     #[test]
-    fn linux_and_chromeos_get_the_display() {
+    fn linux_and_macos_get_the_display() {
         let l = OsFamily::Linux;
         assert_eq!(pick(l, &[ep(Ssh, false), ep(Vnc, false)], None), Vnc);
         assert_eq!(pick(l, &[ep(Ssh, false), ep(Vnc, false)], Some(Ssh)), Ssh);
         assert_eq!(pick(l, &[ep(Ssh, false)], None), Ssh, "headless server");
         assert_eq!(
-            pick(
-                OsFamily::ChromeOs,
-                &[ep(Spice, false), ep(Vnc, false)],
-                None
-            ),
+            pick(OsFamily::MacOs, &[ep(Spice, false), ep(Vnc, false)], None),
             Vnc
         );
         // RDP credentials don't matter for non-Windows machines.
@@ -563,7 +557,7 @@ mod tests {
 
     #[test]
     fn spice_only_is_unsupported_with_hint() {
-        match pick_endpoint(&machine(OsFamily::ChromeOs), &[ep(Spice, false)], None) {
+        match pick_endpoint(&machine(OsFamily::Linux), &[ep(Spice, false)], None) {
             Err(ConsoleError::Unsupported { hint, message }) => {
                 assert_eq!(hint, lab_guac::SPICE_HINT);
                 assert!(message.contains("SPICE"));

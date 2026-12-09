@@ -36,7 +36,7 @@ function profile(p: Partial<AgentProfile> = {}): AgentProfile {
 		group: null,
 		proxy: null,
 		proxy_test_ip: null,
-		methods: { windows: om('automatic', { command: 'msiexec /i "{installer}"' }), linux: om('off'), chrome_os: om('guided', { steps: ['Open the app'] }), mac_os: om('off') },
+		methods: { windows: om('automatic', { command: 'msiexec /i "{installer}"' }), linux: om('off'), mac_os: om('guided', { steps: ['Open the app'] }) },
 		machines: 0,
 		created_at: '2026-12-01T10:00:00Z',
 		updated_at: '2026-12-01T10:00:00Z',
@@ -56,17 +56,16 @@ describe('agent helpers', () => {
 	});
 
 	it('says who has to write missing guided steps', () => {
-		expect(noStepsText('chrome_os')).toBe('No ChromeOS steps yet. An admin can add them under Agent profiles.');
-		expect(noStepsText('mac_os')).toBe('No steps for this system yet. An admin can add them under Agent profiles.');
+		expect(noStepsText()).toBe('No steps for this system yet. An admin can add them under Agent profiles.');
 		// On Agent profiles itself, no pointer to Agent profiles.
-		expect(noStepsText('chrome_os', 'editor')).not.toContain('Agent profiles');
+		expect(noStepsText('editor')).not.toContain('Agent profiles');
 	});
 
 	it('offers only profiles that are on for the OS', () => {
 		const ps = [profile(), profile({ id: 'p2', methods: { ...profile().methods, windows: om('off') } })];
 		expect(usableProfiles(ps, 'windows').map((p) => p.id)).toEqual(['p1']);
 		expect(usableProfiles(ps, 'linux')).toEqual([]);
-		expect(usableProfiles(ps, 'chrome_os')).toHaveLength(2);
+		expect(usableProfiles(ps, 'mac_os')).toHaveLength(2);
 		expect(usableProfiles(undefined, 'windows')).toEqual([]);
 	});
 
@@ -103,10 +102,6 @@ describe('agent helpers', () => {
 		expect(missingText(missingFields(d, false))).toBe('');
 	});
 
-	it('starts a new profile with ChromeOS off (guided needs steps first)', () => {
-		expect(newDraft().methods.chrome_os.method).toBe('off');
-	});
-
 	it('defaults Windows to downloading the latest installer from ControlUp', () => {
 		const d = newDraft();
 		expect(d.methods.windows.source).toBe('download');
@@ -118,8 +113,8 @@ describe('agent helpers', () => {
 	it('round-trips a profile into a draft and request input, dropping blank steps', () => {
 		const d = draftOf(profile());
 		expect(d.code).toBe('');
-		d.methods.chrome_os.steps.push('  ');
-		expect(methodInput(d.methods.chrome_os)).toEqual({ method: 'guided', source: 'upload', command: '', steps: ['Open the app'] });
+		d.methods.mac_os.steps.push('  ');
+		expect(methodInput(d.methods.mac_os)).toEqual({ method: 'guided', source: 'upload', command: '', steps: ['Open the app'] });
 	});
 
 	it('moves steps and leaves the ends alone', () => {

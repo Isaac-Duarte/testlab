@@ -14,9 +14,9 @@ import type { Resources } from '#lib/api/types/Resources.js';
 import type { SizePreset } from '#lib/api/types/SizePreset.js';
 
 /** Visual family: drives the icon and its colour. */
-export type OsKind = 'win' | 'linux' | 'cros' | 'mac' | 'gpu';
+export type OsKind = 'win' | 'linux' | 'mac' | 'gpu';
 
-export const OS_GROUPS = ['Windows', 'Linux', 'ChromeOS, graphics and Mac'] as const;
+export const OS_GROUPS = ['Windows', 'Linux', 'Graphics and Mac'] as const;
 export type OsGroup = (typeof OS_GROUPS)[number];
 
 export interface OsChoice {
@@ -54,7 +54,6 @@ const KNOWN: Record<string, { name: string; kind: OsKind; prefix: string; termin
 	'ubuntu-24.04-desktop': { name: 'Ubuntu Desktop 24.04', kind: 'linux', prefix: 'ubuntu-desk' },
 	'ubuntu-24.04-server': { name: 'Ubuntu Server 24.04', kind: 'linux', prefix: 'ubuntu-srv', terminal: true },
 	'fedora-45-workstation': { name: 'Fedora 45 Workstation', kind: 'linux', prefix: 'fedora' },
-	'chromeos-flex': { name: 'ChromeOS Flex', kind: 'cros', prefix: 'chromeos' },
 	'gpu-desktop-ubuntu-24.04': { name: 'GPU Linux desktop', kind: 'gpu', prefix: 'gpu-desktop', gpu: true },
 	'macos-15': { name: 'macOS 15', kind: 'mac', prefix: 'macos' }
 };
@@ -62,17 +61,16 @@ const KNOWN: Record<string, { name: string; kind: OsKind; prefix: string; termin
 const FAMILY_NAMES: Record<OsFamily, string> = {
 	windows: 'Windows',
 	linux: 'Linux',
-	chrome_os: 'ChromeOS',
 	mac_os: 'macOS'
 };
 
 export function kindOf(os: OsFamily, gpu = false): OsKind {
 	if (gpu && os === 'linux') return 'gpu';
-	return os === 'windows' ? 'win' : os === 'linux' ? 'linux' : os === 'chrome_os' ? 'cros' : 'mac';
+	return os === 'windows' ? 'win' : os === 'linux' ? 'linux' : 'mac';
 }
 
 export function groupOf(kind: OsKind): OsGroup {
-	return kind === 'win' ? 'Windows' : kind === 'linux' ? 'Linux' : 'ChromeOS, graphics and Mac';
+	return kind === 'win' ? 'Windows' : kind === 'linux' ? 'Linux' : 'Graphics and Mac';
 }
 
 /** "ubuntu-24.04-server" → "ubuntu-24" style prefix for unknown ids (letters, digits, '-'). */

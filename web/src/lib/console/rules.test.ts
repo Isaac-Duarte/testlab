@@ -22,6 +22,10 @@ describe('consoleProblem', () => {
 		const p = consoleProblem(new LabApiError(409, { code: 'conflict', message: 'the machine isn’t running', hint: 'wait until it has started' }), 'win11');
 		expect(p).toMatchObject({ title: 'win11 isn’t running', hint: 'Wait until it has started.', canStart: true, retryable: true });
 	});
+	it('409: doesn’t repeat labd’s “isn’t running” under the title', () => {
+		const p = consoleProblem(new LabApiError(409, { code: 'conflict', message: "max-stopped isn't running", hint: 'Start it first.' }), 'max-stopped');
+		expect(p).toMatchObject({ title: 'max-stopped isn’t running', detail: '', hint: 'Start it first.' });
+	});
 	it('422 unsupported: says so plainly with the server’s hint, no retry', () => {
 		const p = consoleProblem(new LabApiError(422, { code: 'unsupported', message: 'this machine only has a SPICE display', hint: 'switch its display to VNC' }), 'win11');
 		expect(p).toMatchObject({ title: 'win11’s display type isn’t supported in the browser', hint: 'Switch its display to VNC.', retryable: false, canStart: false });

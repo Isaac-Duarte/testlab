@@ -328,6 +328,8 @@
 	.ptitle {
 		font-size: 16px;
 		font-weight: 600;
+		/* Machine names can be one long word. */
+		overflow-wrap: anywhere;
 		color: #e6e9f2;
 		font-family: var(--font-sans);
 		letter-spacing: 0;

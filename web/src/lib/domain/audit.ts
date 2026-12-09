@@ -18,6 +18,20 @@ const SETTING_NAMES: Record<string, string> = {
 	team_contact: 'Team contact on Help'
 };
 
+const OS_NAMES: Record<string, string> = { windows: 'Windows', linux: 'Linux', chrome_os: 'ChromeOS', mac_os: 'macOS' };
+const METHOD_WORDS: Record<string, string> = { automatic: 'automatic', guided: 'guided steps', off: 'off' };
+
+/** "Windows automatic, Linux guided steps" from an agent profile entry's per-OS methods. */
+function methodsText(d: Record<string, unknown>): string {
+	return Object.entries(OS_NAMES)
+		.map(([k, label]) => {
+			const m = d[k] as { method?: string } | null | undefined;
+			return m?.method ? `${label} ${METHOD_WORDS[m.method] ?? m.method}` : '';
+		})
+		.filter(Boolean)
+		.join(', ');
+}
+
 const str = (v: unknown) => (typeof v === 'string' ? v : v == null ? '' : String(v));
 
 function quotaText(q: unknown): string {
@@ -132,6 +146,42 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 			if (JSON.stringify(before?.quota) !== JSON.stringify(after?.quota)) parts.push(`quota now ${quotaText(after?.quota)}`);
 			return { what: 'Changed role or quota', on: str(d.login), details: parts.join('; '), group: 'admin', tone: 'admin' };
 		}
+		case 'agent_profile.create':
+			return { what: 'Created agent profile', on: str(d.name), details: methodsText(d), group: 'admin', tone: 'admin' };
+		case 'agent_profile.update': {
+			const parts: string[] = [];
+			if (d.renamed) parts.push('renamed');
+			if (d.tenant_changed) parts.push('tenant changed');
+			if (d.code_changed) parts.push('registration code changed');
+			if (d.group != null) parts.push('device group changed');
+			if (d.proxy != null || d.proxy_test_ip != null) parts.push('proxy changed');
+			const methods = methodsText(d);
+			if (methods) parts.push(methods);
+			return { what: 'Changed agent profile', on: str(d.name), details: parts.join(', '), group: 'admin', tone: 'admin' };
+		}
+		case 'agent_profile.delete':
+			return { what: 'Deleted agent profile', on: str(d.name), details: '', group: 'admin', tone: 'admin' };
+		case 'agent_profile.reveal_code':
+			return { what: 'Showed a registration code', on: str(d.name), details: '', group: 'admin', tone: 'admin' };
+		case 'agent_profile.upload_installer':
+		case 'agent_profile.download_installer':
+			return {
+				what: a.action === 'agent_profile.upload_installer' ? 'Uploaded an agent installer' : 'Downloaded the latest agent installer',
+				on: str(d.name),
+				details: [str(d.file_name), OS_NAMES[str(d.os)] ? `for ${OS_NAMES[str(d.os)]}` : ''].filter(Boolean).join(' '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'agent.install':
+			return { what: 'Started installing the agent', on: name, details: d.start_on_first_boot ? 'Starts on first boot' : '', group: 'machines', tone: 'ok' };
+		case 'agent.uninstall':
+			return { what: 'Removed the agent', on: name, details: '', group: 'machines', tone: 'neutral' };
+		case 'agent.check':
+			return { what: 'Checked the agent', on: name, details: '', group: 'machines', tone: 'neutral' };
+		case 'agent.collect_logs':
+			return { what: 'Collected agent logs', on: name, details: '', group: 'machines', tone: 'neutral' };
+		case 'agent.guided_complete':
+			return { what: 'Finished the guided agent steps', on: name, details: '', group: 'machines', tone: 'ok' };
 		default:
 			return {
 				what: a.action,

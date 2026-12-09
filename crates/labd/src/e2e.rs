@@ -47,6 +47,7 @@ use crate::images::store::{self, GuestRecord, ImageRecord};
 use crate::images::{FakeImages, ImageCatalog, ImageLibrary, NewMachine, Prepared};
 use crate::providers::Registry;
 use crate::state::{AppState, Deps};
+use crate::storage::{Fs, MountEntry, RealFs};
 
 /// Header naming who a request is from (fake mode only). Value: a login, e.g.
 /// `admin@example.com`; its role comes from the fixture.
@@ -86,7 +87,26 @@ pub struct Fixture {
     /// `PATCH /api/host/lifecycle` body (as the first admin), e.g. `{"idle_stop_hours": 4}`.
     #[serde(default)]
     pub lifecycle: Option<Value>,
+    /// Put the archive on a simulated removable drive in this state (default: the archive
+    /// is a plain folder in the data dir). Change it later with `POST /__test/archive-drive`.
+    #[serde(default)]
+    pub archive_drive: Option<DriveState>,
 }
+
+/// A simulated removable archive drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveState {
+    /// Mounted, with plenty of room.
+    Connected,
+    /// Not mounted: the archive "isn't connected".
+    Unplugged,
+    /// Mounted, but only [`FULL_DRIVE_FREE`] free.
+    Full,
+}
+
+/// Free space on a `full` drive (less than any machine archive needs).
+pub const FULL_DRIVE_FREE: u64 = 1 << 30;
 
 fn default_delay() -> u64 {
     700
@@ -298,6 +318,8 @@ struct Current {
     router: Router,
     reconciler: tokio::task::JoinHandle<()>,
     lifecycle: tokio::task::JoinHandle<()>,
+    /// The simulated archive drive's state, when the fixture has one.
+    drive: Option<Arc<RwLock<DriveState>>>,
 }
 
 pub struct FakeLab {
@@ -334,7 +356,8 @@ impl FakeLab {
         let fixture = Fixture::load(&self.opts.fixtures_dir, name)?;
         let dir = self.opts.data_dir.join(format!("state-{n}"));
         std::fs::create_dir_all(&dir)?;
-        let (state, provider) = build_state(&dir, self.names.clone()).await?;
+        let (state, provider, drive) =
+            build_state(&dir, self.names.clone(), fixture.archive_drive).await?;
         *self.names.write().unwrap() = fixture
             .users
             .iter()
@@ -364,6 +387,7 @@ impl FakeLab {
             router,
             reconciler,
             lifecycle,
+            drive,
         });
         if let Some(old) = old {
             // Ends its SSE streams (browsers reconnect to the new state), reconciler and jobs.
@@ -390,6 +414,7 @@ impl FakeLab {
     pub fn app(self: &Arc<Self>) -> Router {
         Router::new()
             .route("/__test/reset", post(reset_handler))
+            .route("/__test/archive-drive", post(drive_handler))
             .fallback(forward)
             .with_state(self.clone())
     }
@@ -433,6 +458,39 @@ async fn reset_handler(State(lab): State<Arc<FakeLab>>, body: axum::body::Bytes)
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DriveRequest {
+    state: DriveState,
+}
+
+/// `POST /__test/archive-drive {"state": "unplugged"}`: plug, unplug or fill the simulated
+/// archive drive (the fixture must have `archive_drive`).
+async fn drive_handler(State(lab): State<Arc<FakeLab>>, body: axum::body::Bytes) -> Response {
+    let req: DriveRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let cur = lab.current.read().unwrap();
+    match cur.as_ref().and_then(|c| c.drive.as_ref()) {
+        Some(d) => {
+            *d.write().unwrap() = req.state;
+            axum::Json(json!({ "state": req.state })).into_response()
+        }
+        None => (
+            StatusCode::CONFLICT,
+            axum::Json(json!({ "error": "this fixture has no archive_drive" })),
+        )
+            .into_response(),
+    }
+}
+
 async fn forward(State(lab): State<Arc<FakeLab>>, req: Request) -> Response {
     match lab.router() {
         Some(r) => r.oneshot(req).await.into_response(),
@@ -440,17 +498,98 @@ async fn forward(State(lab): State<Arc<FakeLab>>, req: Request) -> Response {
     }
 }
 
+/// The real filesystem, plus a simulated removable drive at `mount` (the archive's): listed
+/// as mounted unless unplugged, on its own device, and nearly full when `Full`.
+struct DriveFs {
+    mount: PathBuf,
+    state: Arc<RwLock<DriveState>>,
+}
+
+impl DriveFs {
+    fn on_drive(&self, p: &Path) -> bool {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_owned())
+            .starts_with(&self.mount)
+    }
+}
+
+impl Fs for DriveFs {
+    fn is_dir(&self, p: &Path) -> bool {
+        RealFs.is_dir(p)
+    }
+    fn exists(&self, p: &Path) -> bool {
+        RealFs.exists(p)
+    }
+    fn dev(&self, p: &Path) -> Option<u64> {
+        if self.on_drive(p) && *self.state.read().unwrap() != DriveState::Unplugged {
+            return Some(0xE2E);
+        }
+        RealFs.dev(p)
+    }
+    fn statvfs(&self, p: &Path) -> Option<(u64, u64)> {
+        if self.on_drive(p) {
+            match *self.state.read().unwrap() {
+                DriveState::Connected => return Some((2 << 40, 1 << 40)),
+                DriveState::Full => return Some((2 << 40, FULL_DRIVE_FREE)),
+                DriveState::Unplugged => {}
+            }
+        }
+        RealFs.statvfs(p)
+    }
+    fn writable(&self, p: &Path) -> bool {
+        RealFs.writable(p)
+    }
+    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
+        RealFs.canonicalize(p)
+    }
+    fn mounts(&self) -> Option<Vec<MountEntry>> {
+        let mut m = RealFs.mounts().unwrap_or_default();
+        if *self.state.read().unwrap() != DriveState::Unplugged {
+            m.push(MountEntry {
+                mount_point: self.mount.clone(),
+                majmin: "0:3634".into(),
+                fstype: "ext4".into(),
+                source: "/dev/e2e-archive-drive".into(),
+            });
+        }
+        Some(m)
+    }
+    fn read_to_string(&self, p: &Path) -> Option<String> {
+        RealFs.read_to_string(p)
+    }
+    fn read_dir_names(&self, p: &Path) -> Vec<String> {
+        RealFs.read_dir_names(p)
+    }
+    fn create_dir_all(&self, p: &Path) -> std::io::Result<()> {
+        RealFs.create_dir_all(p)
+    }
+}
+
 /// A full labd over `dir`: temp SQLite, FakeProvider, fixture images, test identities.
 async fn build_state(
     dir: &Path,
     names: Arc<RwLock<HashMap<String, String>>>,
-) -> anyhow::Result<(AppState, Arc<FakeProvider>)> {
+    drive: Option<DriveState>,
+) -> anyhow::Result<(AppState, Arc<FakeProvider>, Option<Arc<RwLock<DriveState>>>)> {
+    // The simulated drive's mount point: a folder in the temp dir.
+    let drive_dir = drive
+        .map(|_| -> anyhow::Result<PathBuf> {
+            let d = dir.join("archive-drive");
+            std::fs::create_dir_all(&d)?;
+            Ok(d.canonicalize()?)
+        })
+        .transpose()?;
     let config = Config {
+        archive_dir: drive_dir.as_ref().map(|d| d.join("testlab-archive")),
+        archive_mount: drive_dir.clone(),
         data_dir: dir.to_owned(),
         // Never the production key or tailscaled: nothing here is read.
         key_file: dir.join("key"),
         tailscale_socket: dir.join("no-tailscaled.sock"),
         libvirt_uri: String::new(),
+        // Never the host's guacd: it would open the fake console endpoint (127.0.0.1:5900),
+        // which on a lab host can be a real VM's screen. A dead port: consoles fail fast.
+        guacd_addr: "127.0.0.1:9".into(),
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         ..Config::default()
     };
@@ -473,7 +612,18 @@ async fn build_state(
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
     });
     crate::lifecycle::init(&state).await?;
-    Ok((state, provider))
+    let drive = match (drive, drive_dir) {
+        (Some(d), Some(mount)) => {
+            let shared = Arc::new(RwLock::new(d));
+            state.storage.replace_fs(Arc::new(DriveFs {
+                mount,
+                state: shared.clone(),
+            }));
+            Some(shared)
+        }
+        _ => None,
+    };
+    Ok((state, provider, drive))
 }
 
 // ---------------------------------------------------------------------------------------

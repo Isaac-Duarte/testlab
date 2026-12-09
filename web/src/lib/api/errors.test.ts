@@ -13,6 +13,12 @@ describe('sentence', () => {
 		expect(sentence('Already fine!')).toBe('Already fine!');
 		expect(sentence('  ')).toBe('');
 	});
+	it('keeps a leading machine name, path or address as it is', () => {
+		expect(sentence("max-stopped isn't running")).toBe("max-stopped isn't running.");
+		expect(sentence('/srv/iso/x.iso: not found')).toBe('/srv/iso/x.iso: not found.');
+		expect(sentence('win11 is busy')).toBe('win11 is busy.');
+		expect(sentence('the machine is busy')).toBe('The machine is busy.');
+	});
 });
 
 describe('errorFromResponse', () => {

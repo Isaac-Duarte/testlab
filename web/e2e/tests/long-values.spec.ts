@@ -3,12 +3,12 @@
 // Layout checks measure elements, so some select by class (see README.md).
 import type { Page } from '@playwright/test';
 import { LONG, SCREENS, WIDTHS, signIn } from '../screens';
-import { expect, loginAs, resetFixture, test } from '../support';
+import { expect, findOverflow, loginAs, resetFixture, test } from '../support';
 
 /** How far the page scrolls sideways (0 = not at all). */
 const sideScroll = (page: Page) => page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth));
 
-test('long values: no screen scrolls sideways, desktop or phone', async ({ page, request }) => {
+test('long values: nothing overflows on any long-values screen, desktop or phone', async ({ page, request }) => {
 	test.setTimeout(90_000);
 	const seeded = await resetFixture(request, 'long-values');
 	for (const w of WIDTHS) {
@@ -16,7 +16,7 @@ test('long values: no screen scrolls sideways, desktop or phone', async ({ page,
 		for (const s of SCREENS.filter((x) => x.fixture === 'long-values')) {
 			await signIn(page, s.who);
 			await s.open(page, seeded);
-			expect(await sideScroll(page), `${s.name} at ${w.width}px`).toBe(0);
+			expect(await findOverflow(page), `${s.name} at ${w.width}px`).toEqual([]);
 		}
 	}
 });

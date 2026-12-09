@@ -180,6 +180,15 @@ and path, and an agent profile with a 64-character name, long tenant, code, devi
 and proxy. Logins and names are in `LONG` in `e2e/screens.ts`. Used by
 `tests/long-values.spec.ts` and the `long-*` screenshots.
 
+### `archive-drive`
+
+Like a small `default` (Max: `max-server` running with `clean`, `max-stopped`; Olga:
+`olga-shared`) with the archive on a **simulated removable drive**
+(`"archive_drive": "connected"`). Change it during a test with
+`setArchiveDrive(request, 'unplugged' | 'full' | 'connected')`: unplugged gives labd's
+"isn't connected" refusal and warnings, full leaves 1 GB free (archiving is refused with
+the space it needs). The field works in any fixture.
+
 Add a fixture by adding a file; use it with `resetFixture(request, '<file name>')`.
 Changing `default` changes every test's starting point, so prefer a new file for
 anything special.
@@ -274,15 +283,36 @@ regions (`scrollable-region-focusable`), so keyboard users can scroll them on ph
 
 ### Long values
 
-`tests/long-values.spec.ts` checks with measurements, not pictures: no `long-values`
-screen scrolls sideways at either width, and one test per fix (breadcrumb ellipsis for a
+`tests/long-values.spec.ts` checks with measurements, not pictures: nothing overflows
+(`findOverflow`, below) on any `long-values` screen at either width, and one test per fix (breadcrumb ellipsis for a
 long unbroken machine name, read-only notes wrapping long URLs, one-line sidebar name with
 the full name and login on hover, Team storage text not squeezed on phones, phone top bar
-height on short pages).
+height on short pages). `tests/long-pages.spec.ts` goes further with the same fixture:
+every tab of the machine page (with a long snapshot description), each wizard step, the
+agent profile editor with the code shown, Team with a quota being edited, Images, Help and
+the console toolbar, all through `expectNoOverflow` at 1280 and 390 px.
 
-## Next
+## Helpers for layout and second users (support.ts)
 
-- **New flows** worth having next: archive and restore, Images admin actions (register a
-  file on the host; downloads are blocked), agent profile create/edit/delete, Team quota
-  edit and its effect in the wizard ("Over your quota"), the console page's states, live
-  updates between two pages (two contexts, two users).
+- `expectNoOverflow(page, root?, { ignore? })`: fails with a list of what overflows under
+  `root` (default the whole page): text wider than its own box (unless it scrolls sideways
+  or ends in an ellipsis on purpose), any text-bearing element sticking out of an ancestor
+  (a card, row, button or badge; checking stops at an ancestor that scrolls sideways, like
+  a wide table in its card), and the page scrolling sideways. `findOverflow` returns the
+  list instead. Run it at `WIDTHS` (1280 and 390 px) after `page.setViewportSize`:
+
+  ```ts
+  for (const width of WIDTHS) test(`fits at ${width}px`, async ({ page }) => {
+  	await page.setViewportSize({ width, height: 900 });
+  	await loginAs(page, 'admin');
+  	await page.goto('/team');
+  	await expectNoOverflow(page);
+  });
+  ```
+- `pageAs('olga')`: a second browser (own context and cookies, same settings), signed in
+  as someone else, for live updates between people (`live-updates.spec.ts`).
+- `setArchiveDrive(request, state)`: see the `archive-drive` fixture.
+
+Fake mode never reaches the host's guacd (its address is a dead port), so the console page
+can be tested up to "Connecting…", reconnects and the final "isn't reachable" message, but
+never shows a screen. `page.clock` skips the reconnect back-off (`console.spec.ts`).

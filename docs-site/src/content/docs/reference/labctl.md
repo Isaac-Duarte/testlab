@@ -38,7 +38,7 @@ Commands:
   login            Show the local account inside a machine (anyone who can use it: owner, admins, everyone if shared; the reveal is audited)
   agent            The ControlUp agent on a machine: install, uninstall, status, logs
   agent-profiles   List agent profiles (members see names and methods; the tenant is admins only)
-  migrate-storage  Move data_dir, library_dir or archive_dir to another folder or disk (runs `labd migrate-storage`; stop labd first and run with sudo). Example: `sudo labctl migrate-storage --library-dir /srv/labstore/library --mount /srv/labstore --dry-run`. See docs/storage.md
+  migrate-storage  Move data_dir, library_dir or archive_dir to another folder or disk (runs `labd migrate-storage`; stop labd first and run with sudo). Example: `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`. See /docs/admin/storage/ on your Testlab
   help             Print this message or the help of the given subcommand(s)
 
 Options:
@@ -966,7 +966,7 @@ Options:
 ## labctl migrate-storage
 
 ```text
-Move data_dir, library_dir or archive_dir to another folder or disk (runs `labd migrate-storage`; stop labd first and run with sudo). Example: `sudo labctl migrate-storage --library-dir /srv/labstore/library --mount /srv/labstore --dry-run`. See docs/storage.md
+Move data_dir, library_dir or archive_dir to another folder or disk (runs `labd migrate-storage`; stop labd first and run with sudo). Example: `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`. See /docs/admin/storage/ on your Testlab
 
 Usage: labctl migrate-storage [OPTIONS] [ARGS]...
 

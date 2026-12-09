@@ -4,7 +4,8 @@
 	import type { Snapshot } from '#lib/api/types/Snapshot.js';
 	import { deleteSnapshot, takeSnapshot } from '#lib/data/actions.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { dateTime, gb, utcTitle } from '#lib/domain/format.js';
+	import { dateTime, utcTitle } from '#lib/domain/format.js';
+	import { BEFORE_AGENT, nowLines, snapshotMeta } from '#lib/domain/snapshots.js';
 	import { getSession } from '#lib/data/queries.svelte.js';
 	import { checkSnapshotName, firstFree } from '#lib/domain/names.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
@@ -23,18 +24,15 @@
 	}: { m: Machine; canUse: boolean; canManage: boolean; query: CreateQueryResult<Snapshot[]>; formOpen?: boolean } = $props();
 	const session = getSession();
 	/** "by Dana Kim, 1.2 GB" from the snapshot's metadata (each part only when known). */
-	function meta(s: Snapshot): string {
-		const by = s.created_by ? `by ${s.created_by === session.me.login ? 'you' : s.created_by}` : '';
-		const size = s.size_bytes != null ? gb(Math.max(1, Math.round(s.size_bytes / 1048576))) : '';
-		return [by, size].filter(Boolean).join(', ');
-	}
+	const meta = (s: Snapshot) => snapshotMeta(s, session.me.login, (l) => session.nameOfLogin(l));
 
 	const list = $derived([...(query.data ?? [])].sort((a, b) => b.created_at.localeCompare(a.created_at)));
 	const names = $derived(list.map((s) => s.name));
 	const current = $derived(list.find((s) => s.is_current));
 	const blocked = $derived(m.state === 'creating' || m.state === 'deleting');
 	const working = $derived(!!jobs.activeFor(m.id));
-	const agentSnap = $derived(list.find((s) => s.name === 'agent-installed'));
+	const agentSnap = $derived(list.find((s) => s.name === BEFORE_AGENT));
+	const now = $derived(nowLines(current, list.length));
 	const justSaved = (s: Snapshot) => Date.now() - Date.parse(s.created_at) < 10 * 60_000;
 
 	let name = $state('');
@@ -120,8 +118,8 @@
 					<div class="body">
 						<div class="stack" style="gap:3px;flex:1 1 260px">
 							<span style="font-weight:600">Now</span>
-							<span class="sm">{current ? `Started from “${current.name}”. Later changes aren’t in any snapshot.` : list.length ? 'Not saved in any snapshot.' : 'The machine as it is right now.'}</span>
-							<span class="xs muted">The machine as it is right now</span>
+							{#if now.line}<span class="sm">{now.line}</span>{/if}
+							<span class="xs muted">{now.sub}</span>
 						</div>
 					</div>
 				</li>
@@ -174,8 +172,8 @@
 		<div class="note"><span>{CLEAN_MEANS} <b style="font-weight:600">Reset to clean</b> goes back to it.</span></div>
 		{#if agentSnap && canManage}
 			<div class="note info" style="flex-direction:column;gap:8px">
-				<span>For a fresh machine with the agent, go back to <b class="mono" style="font-weight:600">agent-installed</b>.</span>
-				<button type="button" class="btn btn-sec btn-sm" style="align-self:flex-start" disabled={working} onclick={() => ((revertTo = agentSnap ?? null), (revertOpen = true))}>Go back to agent-installed</button>
+				<span>To test the agent install again, go back to <b class="mono" style="font-weight:600">{BEFORE_AGENT}</b>, taken right before it.</span>
+				<button type="button" class="btn btn-sec btn-sm" style="align-self:flex-start" disabled={working} onclick={() => ((revertTo = agentSnap ?? null), (revertOpen = true))}>Go back to {BEFORE_AGENT}</button>
 			</div>
 		{/if}
 	</aside>

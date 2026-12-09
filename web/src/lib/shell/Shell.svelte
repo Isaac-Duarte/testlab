@@ -14,6 +14,7 @@
 
 	const users = usersQuery();
 	const byId = $derived(new Map((users.data ?? []).map((u) => [u.id, u])));
+	const byLogin = $derived(new Map((users.data ?? []).map((u) => [u.login, u])));
 
 	const session: Session = {
 		get me() {
@@ -26,6 +27,10 @@
 			if (!id) return fallback ?? 'Testlab';
 			if (id === me.id) return me.display_name;
 			return byId.get(id)?.display_name ?? fallback ?? 'Someone';
+		},
+		nameOfLogin(login) {
+			if (login === me.login) return me.display_name;
+			return byLogin.get(login)?.display_name ?? login;
 		},
 		mine(list: Machine[] | undefined) {
 			return (list ?? []).filter((m) => m.owner_id === me.id);

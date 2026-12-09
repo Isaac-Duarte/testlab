@@ -58,6 +58,8 @@ export interface Session {
 	readonly isAdmin: boolean;
 	/** "Dana Kim" for a user id, falling back to the login. */
 	nameOf(userId: string | null | undefined, fallback?: string): string;
+	/** "Dana Kim" for a login, falling back to the login itself. */
+	nameOfLogin(login: string): string;
 	/** The user's own machines out of a list. */
 	mine(list: Machine[] | undefined): Machine[];
 	/** May this user open and use it: console, start, stop, restart, snapshot (owner, admin, or shared)? */

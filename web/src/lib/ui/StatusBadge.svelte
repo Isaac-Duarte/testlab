@@ -7,5 +7,5 @@
 </script>
 
 <span class="{dense ? 'dense xs' : 'badge'} s-{look.tone} {cls}"
-	><StatusShape shape={look.shape} /><span class="sr-only">Status: </span>{look.label}</span
+	><StatusShape shape={look.shape} /><span class="sr-only">{'Status: '}</span>{look.label}</span
 >

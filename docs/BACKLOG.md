@@ -45,4 +45,6 @@ Status: ☐ todo · ◐ in progress · ☑ done (verified by PM on host)
 Also: flaky `linked_clone_lifecycle_with_snapshots`; console inactivity; ChromeOS dropped for now (user, 2026-12-09); Friday: USB HDD (storage.md).
 
 ## Parked ideas (not planned)
+
+- **macOS via reims-vgpu (user, 2026-12-09, curiosity only):** QEMU fork with a Vulkan-backed macOS GPU; runs on the user's MacBook under Linux, no 2-VM cap. Checked by the user: console via guest Screen Sharing (VNC :5900 forwarded per VM; QEMU runs `-display none`), commands via SSH (no guest agent), snapshots are reflinks of raw disks, stopped VMs only. Outside Apple's licence (host isn't running macOS): user's decision. Would be a `lab-mac-agent` wrapping `reims-ctl` instead of Tart.
 - **ControlUp environment scenario** (AD domain + Monitor + Real-Time DX agents + Scoutbees hive), modelled on github.com/IsaiahDuarte/cu-lab (Hyper-V/AutomatedLab). User said 2026-12-08: not needed now; the team tests only the DEX agent. Would need a Windows Server base image and encrypted DEX API / Scoutbees keys.

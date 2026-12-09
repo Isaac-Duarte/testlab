@@ -711,9 +711,17 @@ foreach ($line in @(query session 2>$null)) {{
 }}
 Start-Sleep -Seconds 10
 # Store apps installed or updated for one user but not provisioned for all make sysprep fail.
-$prov = @(Get-AppxProvisionedPackage -Online | ForEach-Object {{ $_.PackageName }})
+# Get-AppxProvisionedPackage names bundles (..._neutral_~_..., with a bundle version such as
+# Calculator 2021.x for package 11.x), which never equal an installed package's full name:
+# comparing those flagged ~40 inbox apps (Notepad, Calculator, Terminal...) and removed them.
+# AppxProvisioning.xml lists the provisioned packages' own full names.
+$prov = @{{}}
+$x = "$env:ProgramData\Microsoft\Windows\AppxProvisioning.xml"
+if (Test-Path $x) {{ foreach ($p in ([xml](Get-Content -Raw $x)).AppxProvisionList.Provisioned.Package) {{ $prov[$p.FullName] = 1 }} }}
+Get-AppxProvisionedPackage -Online | ForEach-Object {{ $prov["$($_.DisplayName)_$($_.Version)"] = 1 }}
 Get-AppxPackage -AllUsers | Where-Object {{
-    -not $_.NonRemovable -and -not $_.IsFramework -and $_.SignatureKind -eq 'Store' -and $prov -notcontains $_.PackageFullName
+    -not $_.NonRemovable -and -not $_.IsFramework -and $_.SignatureKind -eq 'Store' -and
+    -not $prov.ContainsKey($_.PackageFullName) -and -not $prov.ContainsKey("$($_.Name)_$($_.Version)")
 }} | ForEach-Object {{
     try {{
         Remove-AppxPackage -Package $_.PackageFullName -AllUsers -ErrorAction Stop

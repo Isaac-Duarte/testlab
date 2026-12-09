@@ -69,6 +69,9 @@
 			return 'Download it manually (the link expires), copy it to the host and add it here.';
 		}
 		if (!img) return '';
+		if (it.state === 'ready' && it.kind === 'golden' && it.catalogId !== os.id) {
+			return `Same download as ${it.label.replace(/ image$/, '')}: one copy serves both.`;
+		}
 		if (it.state === 'failed' && cancelled(it)) return built(it) ? 'Build cancelled. Nothing was kept.' : 'Cancelled. Nothing was kept.';
 		if (it.state === 'failed') {
 			// labd's error reads like a log line ("backend error: …"); say it as a sentence, with

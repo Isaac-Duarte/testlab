@@ -23,7 +23,7 @@ About a minute; the machine keeps running. When you create a machine with a prof
 
 ### Start on first boot
 
-**Start on first boot (for a base image)** installs the agent so that it registers on the **next boot** of this machine, or of a copy made from it, instead of now (the installer's `ONLYSTARTONBOOT=1`). Use it on a machine you'll turn into a base image: each copy then registers as its own device. Restart the machine to make it connect now.
+**Start on first boot** (under **For a base image**) installs the agent without registering it: it registers on the **next boot** of this machine, or of each machine made from its base image, instead of now (the installer's `ONLYSTARTONBOOT=1`). The Agent tab then says **Installed. Starts on the next restart**, with **Restart now**. To give every new machine its own registration, [make a base image](/docs/images/from-machine/) from this machine while it's still running, without restarting it. Restart the machine to make it connect now.
 
 ## Check status
 
@@ -31,7 +31,7 @@ About a minute; the machine keeps running. When you create a machine with a prof
 
 ## Collect logs
 
-**Collect logs** zips the installer's and uninstaller's logs (`install.log`, `uninstall.log`) and the log, text and config files in the ControlUp and Smart-X folders under Program Files and ProgramData, newest first, with the tenant and registration code scrubbed out. Then **Download the newest logs**. Large files keep their last 20 MB. With labctl: `labctl agent logs win11-test -o ./logs`.
+**Collect logs** zips the installer's and uninstaller's logs (`install.log`, `uninstall.log`) and the log, text and config files in the ControlUp and Smart-X folders under Program Files and ProgramData, newest first, plus the Windows Event Log entries of the ControlUp agent (sources SIP Agent, ControlUp SIP Agent and ControlUp Agent Manager, and its installer events) as text, with the tenant and registration code scrubbed out. Then **Download the newest logs**. Large files keep their last 20 MB. With labctl: `labctl agent logs win11-test -o ./logs`.
 
 ## Uninstall
 

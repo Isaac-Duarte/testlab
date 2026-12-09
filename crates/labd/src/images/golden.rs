@@ -240,6 +240,8 @@ pub struct WindowsBuild {
     pub keep_vm_on_failure: bool,
     pub keys: Option<Arc<dyn KeySender>>,
     pub timeouts: BuildTimeouts,
+    /// Name prefix of the build VM (see [`build_vm_name_with`]).
+    pub vm_prefix: String,
 }
 
 /// After a restart that interrupted builds: delete the build VMs still running (nothing builds
@@ -279,6 +281,12 @@ pub async fn remove_interrupted_builds(
 }
 
 pub fn build_vm_name(catalog_id: &str) -> String {
+    build_vm_name_with(GOLDEN_PREFIX, catalog_id)
+}
+
+/// Like [`build_vm_name`] with another prefix ([`super::ImageLibrary::build_prefix`]; live
+/// tests use `tl-test-golden-` so they only ever create `tl-test-*` domains).
+pub fn build_vm_name_with(prefix: &str, catalog_id: &str) -> String {
     let clean: String = catalog_id
         .to_ascii_lowercase()
         .chars()
@@ -286,7 +294,7 @@ pub fn build_vm_name(catalog_id: &str) -> String {
         .take(24)
         .collect();
     format!(
-        "{GOLDEN_PREFIX}{}-{}",
+        "{prefix}{}-{}",
         clean.trim_matches('-'),
         &Uuid::new_v4().simple().to_string()[..4]
     )
@@ -307,7 +315,7 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
     let token = ctx.cancellation().clone();
     let images = st.config.data_dir.join("images");
     let log = BuildLog::new(images.join("logs").join(format!("{}.log", ctx.id())), &ctx);
-    let vm = build_vm_name(&b.entry.id);
+    let vm = build_vm_name_with(&b.vm_prefix, &b.entry.id);
     let work = images.join("build").join(&vm);
     let provider = st
         .providers

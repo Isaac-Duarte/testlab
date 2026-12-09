@@ -20,6 +20,7 @@ mod agent;
 mod api_reference;
 mod archive;
 mod console;
+mod custom_images;
 mod images;
 mod instances;
 mod lifecycle;

@@ -25,7 +25,7 @@ export const LONG = {
 export interface Screen {
 	/** File-name friendly: the golden is `<name>-<desktop|phone>-linux.png`. */
 	name: string;
-	fixture: 'default' | 'empty' | 'long-values';
+	fixture: 'default' | 'empty' | 'long-values' | 'base-images';
 	who: Who | string | null;
 	/** Open the screen and wait until it shows what it should (data loaded). */
 	open: (page: Page, seeded: Seeded) => Promise<void>;
@@ -201,6 +201,40 @@ export const SCREENS: Screen[] = [
 			await expect(page.getByRole('meter', { name: /: space used$/ })).toHaveCount(3);
 		},
 		mask: storageMeters
+	},
+	// WP-21: base images made from machines (fixtures/base-images.json).
+	{
+		name: 'images-custom',
+		fixture: 'base-images',
+		who: 'member',
+		open: async (page) => {
+			await page.goto('/images');
+			await h1(page, 'Images');
+			await expect(page.getByRole('region', { name: 'Made from machines' }).getByText('Win11 with Office', { exact: true })).toBeVisible();
+		}
+	},
+	{
+		name: 'make-image-dialog',
+		fixture: 'base-images',
+		who: 'member',
+		open: async (page, seeded) => {
+			await page.goto(`/machines/${seeded.machines['max-win']}`);
+			await h1(page, 'max-win');
+			await page.getByRole('button', { name: 'More actions' }).click();
+			await page.getByRole('menuitem', { name: /Make base image…/ }).click();
+			await expect(page.getByRole('dialog', { name: 'Make a base image from max-win' }).getByLabel('Image name')).toHaveValue('max-win image');
+		}
+	},
+	{
+		name: 'wizard-base-image',
+		fixture: 'base-images',
+		who: 'olga',
+		open: async (page) => {
+			await page.goto('/machines/new');
+			await page.getByRole('radio', { name: /^Windows 11/ }).click();
+			await page.getByRole('radiogroup', { name: 'Start from' }).getByRole('radio', { name: /^Win11 with Office/ }).click();
+			await expect(page.getByRole('radiogroup', { name: 'Start from' }).getByRole('radio', { name: /^Win11 with Office/ })).toBeChecked();
+		}
 	}
 ];
 

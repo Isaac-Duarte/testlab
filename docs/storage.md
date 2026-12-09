@@ -110,6 +110,7 @@ free, and where:
 |---|---|---|
 | Golden image build | data | Twice the expected golden size (the build VM's disk, then the copy). The expected size is the last build's real size if there was one, else about 22 GiB (Windows) / 6 GiB (Linux). These are the allocated sizes, not the 64 GB virtual disk |
 | ISO / cloud image download | library (ISOs) or data (cloud goldens) | The download's size (`Content-Length`, checked again when the download starts) |
+| Make a base image from a machine (WP-21) | data | The machine's disk, flattened (its full allocated size), plus its memory size if it is running (the safety snapshot). The image is an independent file under `images/golden/custom-<id>.qcow2`; `labctl make-image <machine> <name>` does the same as the page |
 | New machine (linked clone) | data | 4 GiB |
 | Archive a machine | archive | Its disks flattened (`qemu-img measure`). The compressed copy is usually smaller |
 | Restore a machine | data | Its own changes (if its golden image still exists), else the whole flattened disk |

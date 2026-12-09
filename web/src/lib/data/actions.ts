@@ -61,6 +61,19 @@ export async function deleteMachine(m: M, confirmName: string): Promise<Job | un
 	return job;
 }
 
+/** Make a base image from a Windows machine (WP-21). Throws so the dialog can show why not. */
+export async function makeImage(m: M, name: string, description: string): Promise<Job> {
+	const res = await api.makeImage(m.id, { name, description });
+	void queryClient.invalidateQueries({ queryKey: keys.images });
+	jobs.track(res.job, {
+		running: `Making the base image “${name}”`,
+		done: `Base image “${name}” is ready`,
+		doneBody: `${m.name} is back as it was. Pick the image in New machine.`,
+		failed: `Couldn’t make the base image “${name}”`
+	});
+	return res.job;
+}
+
 /** Archive: stop it, copy it (compressed) to the archive drive, then remove it from the host. */
 export async function archiveMachine(m: M): Promise<Job | undefined> {
 	const failed = `Couldn’t archive ${m.name}`;

@@ -258,8 +258,10 @@ async fn import(
     provider: &Arc<dyn Provider>,
     d: &DiscoveredMachine,
 ) -> LabResult<bool> {
+    let build_prefix = st.images.library().map(|l| l.build_prefix.as_str());
     if d.backend_ref
         .starts_with(crate::images::golden::GOLDEN_PREFIX)
+        || build_prefix.is_some_and(|p| d.backend_ref.starts_with(p))
     {
         // A golden-image build VM: owned by its build job, never a machine.
         return Ok(false);

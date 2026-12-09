@@ -9,7 +9,7 @@
 	import type { Resources } from '#lib/api/types/Resources.js';
 	import type { SizePreset } from '#lib/api/types/SizePreset.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { capacityQuery, catalogQuery, getSession, machinesQuery } from '#lib/data/queries.svelte.js';
+	import { capacityQuery, catalogQuery, getSession, imagesQuery, machinesQuery } from '#lib/data/queries.svelte.js';
 	import { OS_GROUPS, PRESETS, CUSTOM_LIMITS, belowMinimum, choicesFrom, firstUsable, fixLabel, minimumText, presetResources, readyIn, type OsChoice } from '#lib/domain/catalog.js';
 	import { hostRam, pendingMib, sizeCost } from '#lib/domain/capacity.js';
 	import { gb, timeLeft } from '#lib/domain/format.js';
@@ -55,6 +55,18 @@
 	// Until something is picked (or nothing can be), a placeholder keeps the summary readable.
 	const NONE: OsChoice = { id: '', os: 'linux', kind: 'linux', name: 'Nothing picked yet', desc: '', group: 'Linux', minutes: 1, prefix: 'machine', setup: 'manual', unavailable: 'Pick an operating system.' };
 	const os = $derived(choices.find((c) => c.id === osId) ?? NONE);
+	// Base images made from machines (WP-21) for the chosen system: start from one instead of a
+	// fresh install. `?base=<id>` (from the Images page) picks one.
+	const imgs = imagesQuery();
+	const bases = $derived((imgs.data ?? []).filter((i) => i.custom && i.state === 'ready' && i.catalog_id === osId));
+	let basePick = $state(page.url.searchParams.get('base') ?? '');
+	$effect(() => {
+		const want = page.url.searchParams.get('base');
+		const img = want ? imgs.data?.find((i) => i.id === want && i.custom) : undefined;
+		if (img && osId !== img.catalog_id && choices.some((c) => c.id === img.catalog_id)) osId = img.catalog_id;
+	});
+	const base = $derived(bases.find((i) => i.id === basePick));
+	const baseAgent = $derived(!!base?.custom?.agent_version);
 	const owned = $derived(session.mine(machines.data));
 	const takenNames = $derived(owned.map((m) => m.name));
 	const pending = $derived(pendingMib(machines.data ?? []));
@@ -101,7 +113,10 @@
 	const agentProfiles = agentProfilesQuery();
 	const usable = $derived(usableProfiles(agentProfiles.data, os.os));
 	let agentPick = $state<string | null>(null);
-	const agentChoice = $derived(agentPick === 'none' || usable.some((p) => p.id === agentPick) ? (agentPick as string) : (usable[0]?.id ?? 'none'));
+	// A base image with the agent in it already brings it: default to no (second) install.
+	const agentChoice = $derived(
+		agentPick === 'none' || usable.some((p) => p.id === agentPick) ? (agentPick as string) : baseAgent ? 'none' : (usable[0]?.id ?? 'none')
+	);
 	const agentProfile = $derived(usable.find((p) => p.id === agentChoice));
 	const agentMethod = $derived(agentProfile?.methods[os.os].method);
 	const agentSummary = $derived(
@@ -111,11 +126,15 @@
 				: `${agentProfile.name}: guided steps on the Agent tab`
 			: usable.length === 0 && !agentProfiles.isPending
 				? `No agent profile for ${os.name} yet`
-				: 'No agent'
+				: baseAgent
+					? `Comes with the base image (${base?.custom?.agent_version})`
+					: 'No agent'
 	);
+	/** The disk is at least the base image's. */
+	const diskGib = $derived(Math.max(resources.disk_gib, base?.custom?.disk_gib ?? 0));
 
 	const STEPS = $derived([
-		{ label: 'System', sub: os.name },
+		{ label: 'System', sub: base ? base.name : os.name },
 		{ label: 'Size', sub: preset === 'custom' ? `Custom, ${gb(resources.memory_mib)}` : `${PRESETS.find((p) => p.id === preset)?.name}, ${gb(resources.memory_mib)}` },
 		{ label: 'Agent', sub: agentProfile?.name ?? 'No agent' },
 		{ label: 'Review and name', sub: finalName }
@@ -150,7 +169,8 @@
 				// labd takes it in the create job, so it happens even if this tab closes.
 				take_clean_snapshot: cleanSnap,
 				network: 'lab',
-				agent_profile_id: agentProfile?.id
+				agent_profile_id: agentProfile?.id,
+				base_image_id: base?.id
 			});
 			const m = res.machine;
 			jobs.track(res.job, {
@@ -244,6 +264,25 @@
 								{/if}
 							{/each}
 						</RadioGroup.Root>
+						{#if bases.length && !os.unavailable}
+							<div class="stack" style="gap:10px;border-top:1px solid var(--border);padding-top:16px">
+								<h3 id="base-t" class="sm" style="font-family:var(--font-sans);letter-spacing:0;color:var(--muted-foreground)">Start from</h3>
+								<RadioGroup.Root bind:value={basePick} aria-labelledby="base-t" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px">
+									<RadioGroup.Item value="" class="tile">
+										<span style="display:flex;justify-content:space-between;width:100%;gap:8px"><span style="font-weight:600;font-size:15px">Fresh {os.name}</span><span class="radio"><span></span></span></span>
+										<span class="sm muted">The catalog base image: a new install, nothing added.</span>
+									</RadioGroup.Item>
+									{#each bases as b (b.id)}
+										<RadioGroup.Item value={b.id} class="tile">
+											<span style="display:flex;justify-content:space-between;width:100%;gap:8px"><span style="font-weight:600;font-size:15px;overflow-wrap:anywhere">{b.name}</span><span class="radio"><span></span></span></span>
+											{#if b.custom?.description}<span class="sm" style="overflow-wrap:anywhere">{b.custom.description}</span>{/if}
+											<span class="xs muted" style="overflow-wrap:anywhere">Made from {b.custom?.source_machine_name} by {session.nameOf(b.custom?.created_by, b.custom?.created_by_login)}.{b.custom?.agent_version ? ' Has the ControlUp agent.' : ''}</span>
+										</RadioGroup.Item>
+									{/each}
+								</RadioGroup.Root>
+								<span class="help">Base images made from machines keep their apps, files and settings. Each new machine still gets its own name and password.</span>
+							</div>
+						{/if}
 					{/if}
 				{:else if step === 2}
 					<div>
@@ -329,7 +368,10 @@
 					</div>
 					{#if agentProfiles.isError}
 						<ErrorNote error={agentProfiles.error} context="Couldn’t load the agent profiles" onretry={() => agentProfiles.refetch()} />
-					{:else if !agentProfiles.isPending && usable.length === 0}
+					{/if}
+					{#if baseAgent}
+						<div class="note info" role="note"><Icon name="info" /><span>The base image {base?.name} already has the ControlUp agent. It registers on this machine’s first boot; no need to install it again.</span></div>
+					{:else if !agentProfiles.isError && !agentProfiles.isPending && usable.length === 0}
 						<div class="note info"><Icon name="info" /><span>No agent profile supports {os.name} yet. An admin can add one under Agent profiles.</span></div>
 					{/if}
 					<RadioGroup.Root bind:value={() => agentChoice, (v) => (agentPick = v)} aria-label="ControlUp agent" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">
@@ -399,7 +441,7 @@
 						</span>
 					</div>
 					<dl style="margin:0;border:1px solid var(--border);border-radius:10px;overflow:hidden">
-						{#each [{ k: 'Operating system', v: os.name, n: 1 }, { k: 'Size', v: `${gb(resources.memory_mib)} RAM, ${resources.vcpus} vCPU, disk up to ${resources.disk_gib} GB`, n: 2 }, { k: 'Options', v: `Lab network, graphics card ${gpu ? 'on' : 'off'}, kept until you delete it`, n: 2 }, { k: 'ControlUp agent', v: agentSummary, n: 3 }, { k: 'Clean snapshot', v: cleanSnap ? (agentMethod === 'automatic' ? 'Before the agent is installed' : 'When it’s ready') : 'Not taken', n: 3 }] as r, i (r.k)}
+						{#each [{ k: 'Operating system', v: base ? `${os.name}, from the base image ${base.name}` : os.name, n: 1 }, { k: 'Size', v: `${gb(resources.memory_mib)} RAM, ${resources.vcpus} vCPU, disk up to ${diskGib} GB`, n: 2 }, { k: 'Options', v: `Lab network, graphics card ${gpu ? 'on' : 'off'}, kept until you delete it`, n: 2 }, { k: 'ControlUp agent', v: agentSummary, n: 3 }, { k: 'Clean snapshot', v: cleanSnap ? (agentMethod === 'automatic' ? 'Before the agent is installed' : 'When it’s ready') : 'Not taken', n: 3 }] as r, i (r.k)}
 							<div class="review-row" style={i ? 'border-top:1px solid var(--border)' : ''}>
 								<dt class="sm muted">{r.k}</dt>
 								<dd style="margin:0;overflow-wrap:anywhere">{r.v}</dd>
@@ -434,10 +476,10 @@
 				<h2 class="sec-title">Your machine</h2>
 				<div style="display:flex;gap:12px;align-items:center">
 					<OsIcon kind={os.kind} />
-					<div style="min-width:0"><div class="mono" style="font-weight:600;overflow-wrap:anywhere">{finalName || '…'}</div><div class="sm muted">{os.name}</div></div>
+					<div style="min-width:0"><div class="mono" style="font-weight:600;overflow-wrap:anywhere">{finalName || '…'}</div><div class="sm muted" style="overflow-wrap:anywhere">{base ? `${os.name}, from ${base.name}` : os.name}</div></div>
 				</div>
 				<div class="stack" style="gap:8px;font-size:13px">
-					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Size</span><span class="num" style="text-align:right">{gb(resources.memory_mib)}, {resources.vcpus} vCPU, {resources.disk_gib} GB disk</span></div>
+					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Size</span><span class="num" style="text-align:right">{gb(resources.memory_mib)}, {resources.vcpus} vCPU, {diskGib} GB disk</span></div>
 					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Agent</span><span style="text-align:right">{agentProfile?.name ?? (usable.length === 0 && !agentProfiles.isPending ? 'Not available' : 'No agent')}</span></div>
 					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Ready in</span><span style="text-align:right">{os.minutes <= 1 ? 'under a minute' : `about ${os.minutes} min`}</span></div>
 				</div>

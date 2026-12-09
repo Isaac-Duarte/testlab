@@ -40,6 +40,11 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub expires_in_days: Option<u32>,
+        /// A base image made from a machine (WP-21, `Image::custom` set) to clone instead
+        /// of the catalog image; it must be based on `os_variant`.
+        #[serde(default)]
+        #[ts(optional)]
+        pub base_image_id: Option<Uuid>,
     }
 
     /// 202 response of `POST /api/machines`.

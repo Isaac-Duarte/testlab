@@ -426,12 +426,22 @@ pub fn images(is: &[Image]) -> String {
                     Some(j) => format!("in progress (job {})", short_id(&j)),
                     None => "in progress".into(),
                 },
-                _ => i.path.clone(),
+                _ => match &i.custom {
+                    Some(c) => format!(
+                        "\"{}\" by {} from {}",
+                        i.name, c.created_by_login, c.source_machine_name
+                    ),
+                    None => i.path.clone(),
+                },
             };
             vec![
                 short_id(&i.id),
                 i.catalog_id.clone(),
-                label(&i.kind),
+                if i.custom.is_some() {
+                    "custom".to_owned()
+                } else {
+                    label(&i.kind)
+                },
                 label(&i.state),
                 bytes(i.size_bytes),
                 i.used_by.to_string(),

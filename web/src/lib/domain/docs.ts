@@ -13,6 +13,7 @@ export const DOCS = {
 	archive: 'machines/archive/',
 	images: 'images/catalog/',
 	registerIso: 'images/register-iso/',
+	fromMachine: 'images/from-machine/',
 	agentInstall: 'agent/install/',
 	agentProfiles: 'agent/profiles/',
 	capacity: 'admin/capacity/',

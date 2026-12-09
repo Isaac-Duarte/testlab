@@ -139,7 +139,7 @@ async fn remove_inside(root: &Path, dir: &Path) -> LabResult<()> {
 /// provider call returns, before the job moves on: a progress write still pending (it
 /// waits up to a second) would otherwise land later and put the job back on this step, or
 /// mark a finished job running again.
-fn reporter(
+pub(crate) fn reporter(
     ctx: &JobCtx,
     step: usize,
     count: usize,
@@ -174,14 +174,14 @@ fn reporter(
 }
 
 /// The progress writer of a [`reporter`].
-struct Reporting {
+pub(crate) struct Reporting {
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Reporting {
     /// Stop writing progress, and wait until a write in flight is done.
-    async fn finish(self) {
+    pub(crate) async fn finish(self) {
         let _ = self.stop.send(());
         let _ = self.task.await;
     }

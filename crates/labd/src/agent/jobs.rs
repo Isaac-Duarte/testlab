@@ -219,7 +219,7 @@ async fn record_status(
         (true, false) if expect_stopped && !s.services.is_empty() => (
             AgentState::Installed,
             format!(
-                "{product} is installed and set to start on the machine's next boot (ONLYSTARTONBOOT=1): it registers with the tenant then. Use this machine as a base image, or restart it to connect now."
+                "Installed. {product} starts on the next restart (Start on first boot, ONLYSTARTONBOOT=1) and registers with ControlUp then. Make a base image from this machine now, or restart it to connect."
             ),
         ),
         (true, false) => (
@@ -559,6 +559,12 @@ async fn install_inner(
     };
     let (state, msg) =
         record_status(st, m, &status, note.as_deref(), opts.start_on_first_boot).await?;
+    crate::agent::set_start_on_boot(
+        &st.db,
+        m.id,
+        opts.start_on_first_boot && state == AgentState::Installed,
+    )
+    .await?;
     match state {
         AgentState::Installed => Ok(msg),
         AgentState::NotInstalled => Err(LabError::backend(
@@ -681,6 +687,7 @@ pub async fn uninstall(
             ));
         }
         crate::agent::clear_steps(&st.db, m.id).await?;
+        crate::agent::set_start_on_boot(&st.db, m.id, false).await?;
         Ok("The agent was uninstalled.".to_owned())
     }
     .await;
@@ -701,7 +708,21 @@ pub async fn check(
         if let Some(l) = s.service_line() {
             ctx.log(format!("Service: {l}")).await?;
         }
-        let (_, msg) = record_status(st, m, &s, None, false).await?;
+        let mut on_boot = crate::agent::start_on_boot(&st.db, m.id).await?;
+        // The ControlUp Agent itself running means it registered: the first boot happened.
+        if on_boot
+            && s.agent_services()
+                .iter()
+                .any(|a| a.status.eq_ignore_ascii_case("running"))
+        {
+            on_boot = false;
+        }
+        let note = (on_boot && s.running()).then_some(
+            "Installed with Start on first boot: it registers with ControlUp on the next restart.",
+        );
+        let (state, msg) = record_status(st, m, &s, note, on_boot).await?;
+        crate::agent::set_start_on_boot(&st.db, m.id, on_boot && state == AgentState::Installed)
+            .await?;
         ctx.log(msg.clone()).await?;
         Ok(msg)
     }

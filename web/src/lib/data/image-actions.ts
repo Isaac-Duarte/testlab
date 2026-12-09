@@ -72,6 +72,13 @@ export async function deleteImage(img: Pick<Image, 'id' | 'name'>): Promise<void
 	toasts.success(`${img.name} was removed from the library`);
 }
 
+/** Rename a custom base image or change its description. Throws so the dialog can show why not. */
+export async function updateImage(img: Pick<Image, 'id'>, name: string, description: string): Promise<void> {
+	await api.updateImage(img.id, { name, description });
+	refreshLibrary();
+	toasts.success('Saved');
+}
+
 /** Start over after a failure: forget the failed file, then try again. */
 export async function retryImage(failedImage: Image | undefined, again: () => Promise<unknown>): Promise<void> {
 	if (failedImage?.state === 'failed') {

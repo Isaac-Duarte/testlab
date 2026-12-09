@@ -1,6 +1,10 @@
 # Testlab: on a clone's seed disc as testlab\specialize.ps1; run as SYSTEM in the specialize
 # pass of the clone's first boot by the golden image's bootstrap script.
 #  * sets the computer name (from the clone's answer file next to it),
+#  * notes when the answer file's local account already exists (an image made from a machine,
+#    WP-21): Windows Setup then keeps the account and its profile and sets its password from
+#    the answer file in the oobeSystem pass (seen live). Changing it here doesn't work: the
+#    Workstation service isn't running yet in this pass,
 #  * puts that answer file where Windows Setup looks for the oobeSystem pass (skip the setup
 #    screens, create the local account, sign it in once). Setup rewrites
 #    C:\Windows\Panther\unattend.xml at the end of this pass, so the file goes to
@@ -15,22 +19,39 @@ $src = Join-Path $Seed 'autounattend.xml'
 if (-not (Test-Path $src)) { Log "No answer file on $Seed"; exit 0 }
 Log "Seed disc: $Seed"
 
-try {
-    [xml]$x = Get-Content -Path $src -Raw
-    $name = $x.unattend.settings |
-        Where-Object { $_.pass -eq 'specialize' } |
-        ForEach-Object { $_.component } |
-        ForEach-Object { $_.ComputerName } |
-        Where-Object { $_ } |
-        Select-Object -First 1
-    if ($name) {
-        $cn = 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName'
-        Set-ItemProperty -Path "$cn\ComputerName" -Name ComputerName -Value $name
-        $tcp = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'
-        Set-ItemProperty -Path $tcp -Name 'NV Hostname' -Value $name
-        Log "Computer name: $name"
-    }
-} catch { Log "Couldn't read the computer name: $_" }
+$x = $null
+try { [xml]$x = Get-Content -Path $src -Raw } catch { Log "Couldn't read the answer file: $_" }
+
+if ($x) {
+    try {
+        $name = $x.unattend.settings |
+            Where-Object { $_.pass -eq 'specialize' } |
+            ForEach-Object { $_.component } |
+            ForEach-Object { $_.ComputerName } |
+            Where-Object { $_ } |
+            Select-Object -First 1
+        if ($name) {
+            $cn = 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName'
+            Set-ItemProperty -Path "$cn\ComputerName" -Name ComputerName -Value $name
+            $tcp = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'
+            Set-ItemProperty -Path $tcp -Name 'NV Hostname' -Value $name
+            Log "Computer name: $name"
+        }
+    } catch { Log "Couldn't set the computer name: $_" }
+}
+
+if ($x) {
+    try {
+        $acct = @($x.GetElementsByTagName('LocalAccount'))[0]
+        if ($acct) {
+            $user = @($acct.GetElementsByTagName('Name'))[0].InnerText
+            & net.exe user $user *> $null
+            if ($user -and $LASTEXITCODE -eq 0) {
+                Log "Account $user exists already (image made from a machine); setup sets its password"
+            }
+        }
+    } catch { Log "Couldn't look up the local account: $_" }
+}
 
 $dir = 'C:\Windows\Panther\Unattend'
 New-Item -Path $dir -ItemType Directory -Force | Out-Null

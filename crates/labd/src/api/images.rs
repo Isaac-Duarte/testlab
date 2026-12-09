@@ -5,11 +5,11 @@ use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use lab_core::{
     BuildImageRequest, CatalogResponse, DownloadImageRequest, Image, Job, LabError, LabResult,
-    MachineLogin, RegisterImageRequest,
+    MachineLogin, MakeImageRequest, MakeImageResponse, RegisterImageRequest, UpdateImageRequest,
 };
 use uuid::Uuid;
 
-use crate::api::machines::load_usable;
+use crate::api::machines::{load_manageable, load_usable};
 use crate::auth::CurrentUser;
 use crate::db;
 use crate::error::{ApiJson, ApiPath, AppResult};
@@ -131,17 +131,50 @@ pub async fn build_image(
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
-/// Admins: delete an image. Refused while a machine is cloned from it or a golden image
-/// was built from it (ADR-0002 #9). Registered host files are only forgotten, never deleted.
+/// The image if `user` may change or delete it: admins any; members only a custom image
+/// they made (WP-21).
+async fn load_changeable(
+    st: &AppState,
+    user: &CurrentUser,
+    id: Uuid,
+    what: &str,
+) -> LabResult<Image> {
+    let img = store::get_image(&st.db, id)
+        .await?
+        .ok_or_else(|| LabError::not_found("That image"))?
+        .image;
+    if user.is_admin() {
+        return Ok(img);
+    }
+    match &img.custom {
+        Some(c) if c.created_by == user.0.id => Ok(img),
+        Some(c) => Err(LabError::forbidden(
+            format!(
+                "Only {} (who made it) or an admin can {what} {}",
+                c.created_by_login, img.name
+            ),
+            Some(&format!("Ask {} or an admin.", c.created_by_login)),
+        )),
+        None => Err(LabError::forbidden(
+            format!("Only admins can {what} catalog images"),
+            Some("Ask an admin."),
+        )),
+    }
+}
+
+/// Delete an image: admins any, members a custom image they made. Refused while a machine
+/// is cloned from it or a golden image was built from it (ADR-0002 #9). Registered host
+/// files are only forgotten, never deleted.
 #[utoipa::path(delete, path = "/api/images/{id}", tag = "images",
     params(("id" = Uuid, Path, description = "Image id")),
-    responses((status = 204), (status = 409, body = lab_core::ApiError, description = "In use")))]
+    responses((status = 204), (status = 403, body = lab_core::ApiError),
+        (status = 409, body = lab_core::ApiError, description = "In use")))]
 pub async fn delete_image(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<StatusCode> {
-    user.require_admin()?;
+    load_changeable(&st, &user, id, "delete").await?;
     let img = library(&st)?.delete(&st, id).await?;
     audit_image(
         &st,
@@ -152,6 +185,94 @@ pub async fn delete_image(
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Rename a custom image or change its description (its creator or an admin).
+#[utoipa::path(patch, path = "/api/images/{id}", tag = "images",
+    params(("id" = Uuid, Path, description = "Image id")),
+    request_body = UpdateImageRequest,
+    responses((status = 200, body = Image), (status = 400, body = lab_core::ApiError),
+        (status = 403, body = lab_core::ApiError)))]
+pub async fn update_image(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateImageRequest>,
+) -> AppResult<ApiJson<Image>> {
+    let img = load_changeable(&st, &user, id, "change").await?;
+    if img.custom.is_none() {
+        return Err(LabError::invalid(
+            "Catalog images can't be renamed",
+            Some("Only base images made from a machine have a name and description to edit."),
+        )
+        .into());
+    }
+    let name = req
+        .name
+        .as_deref()
+        .map(crate::images::custom::validate_name)
+        .transpose()?;
+    let description = req
+        .description
+        .as_deref()
+        .map(crate::images::custom::validate_description)
+        .transpose()?;
+    if let Some(n) = &name
+        && store::custom_name_taken(&st.db, n, Some(id)).await?
+    {
+        return Err(LabError::invalid(
+            format!("There's already a base image called \"{n}\""),
+            Some("Pick a different name."),
+        )
+        .into());
+    }
+    store::update_custom_image(&st.db, id, name.as_deref(), description.as_deref()).await?;
+    audit_image(
+        &st,
+        &user,
+        "image.update",
+        Some(id.to_string()),
+        serde_json::json!({ "name": name, "description": description, "was": img.name }),
+    )
+    .await?;
+    let img = store::get_image(&st.db, id)
+        .await?
+        .ok_or_else(|| LabError::not_found("That image"))?
+        .image;
+    Ok(ApiJson(img))
+}
+
+/// Make a base image from a Windows machine (its owner or an admin; WP-21). The machine is
+/// generalized with sysprep under a safety snapshot and put back as it was afterwards; the
+/// image is independent of the image the machine came from. 202 + the image (pending) and
+/// the job, about 15 minutes.
+#[utoipa::path(post, path = "/api/machines/{id}/make-image", tag = "images",
+    params(("id" = Uuid, Path, description = "Machine id")),
+    request_body = MakeImageRequest,
+    responses((status = 202, body = MakeImageResponse),
+        (status = 400, body = lab_core::ApiError, description = "Not a Windows machine made by Testlab, or a bad name"),
+        (status = 403, body = lab_core::ApiError),
+        (status = 409, body = lab_core::ApiError, description = "Busy, not running or stopped, or not enough disk space")))]
+pub async fn make_image(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<MakeImageRequest>,
+) -> AppResult<(StatusCode, ApiJson<MakeImageResponse>)> {
+    let m = load_manageable(&st, &user, id, "make a base image from it").await?;
+    let (image, job) = crate::images::custom::start(&st, &user.0, m.clone(), &req).await?;
+    crate::api::machines::audit(
+        &st,
+        &user,
+        "image.create_from_machine",
+        &m,
+        serde_json::json!({ "image": image.id, "image_name": image.name, "job": job.id }),
+    )
+    .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        ApiJson(MakeImageResponse { image, job }),
+    ))
 }
 
 /// Admins: the log of a golden-image build job (plain text).

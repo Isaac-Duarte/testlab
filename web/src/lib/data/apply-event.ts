@@ -29,11 +29,11 @@ export function isNewerJob(incoming: Job, existing: Job | undefined): boolean {
 	return !existing || incoming.updated_at >= existing.updated_at;
 }
 
-const SNAPSHOT_JOBS = new Set<Job['kind']>(['snapshot', 'revert', 'delete_snapshot', 'archive_machine', 'restore_machine']);
+const SNAPSHOT_JOBS = new Set<Job['kind']>(['snapshot', 'revert', 'delete_snapshot', 'archive_machine', 'restore_machine', 'make_image']);
 /** Jobs that move files between the host's disks (WP-18): the Storage section's free space changes. */
-const STORAGE_JOBS = new Set<Job['kind']>(['archive_machine', 'restore_machine', 'backup_image', 'restore_image']);
+const STORAGE_JOBS = new Set<Job['kind']>(['archive_machine', 'restore_machine', 'backup_image', 'restore_image', 'make_image']);
 /** Jobs that change the image library, and so what can be created. */
-export const IMAGE_JOBS = new Set<Job['kind']>(['download_image', 'build_golden', 'backup_image', 'restore_image']);
+export const IMAGE_JOBS = new Set<Job['kind']>(['download_image', 'build_golden', 'backup_image', 'restore_image', 'make_image']);
 const TERMINAL = new Set<Job['state']>(['succeeded', 'failed', 'cancelled']);
 
 export interface EventSinks {

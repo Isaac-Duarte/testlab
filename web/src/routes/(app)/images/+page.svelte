@@ -10,6 +10,8 @@
 	import { osSetup, fileSize, usedByLine, deleteBlocker } from '#lib/domain/images.js';
 	import { tick } from 'svelte';
 	import DeleteImageDialog from '#lib/images/DeleteImageDialog.svelte';
+	import EditImageDialog from '#lib/images/EditImageDialog.svelte';
+	import { dateTime } from '#lib/domain/format.js';
 	import OsSetupCard from '#lib/images/OsSetupCard.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -27,7 +29,13 @@
 	const machines = machinesQuery(session);
 
 	const catalog = $derived(cat.data);
-	const library = $derived(imgs.data);
+	// Base images made from machines (WP-21) have their own section; the table lists the rest.
+	const library = $derived(imgs.data?.filter((i) => !i.custom));
+	const customs = $derived(imgs.data?.filter((i) => i.custom) ?? []);
+	/** Its creator or an admin may rename or delete a custom image. */
+	const mayChange = (i: Image) => session.isAdmin || i.custom?.created_by === session.me.id;
+	let toEdit = $state<Image | null>(null);
+	let editOpen = $state(false);
 	const loadError = $derived(cat.error ?? imgs.error);
 	const setups = $derived(catalog && library ? catalog.os.map((o) => osSetup(o, library, catalog.media)) : []);
 	const automated = $derived(setups.filter((s) => !s.manual));
@@ -52,7 +60,7 @@
 	let toDelete = $state<Image | null>(null);
 	let deleteOpen = $state(false);
 	const users = $derived(
-		toDelete?.kind === 'golden' ? (machines.data ?? []).filter((m) => m.os_variant === toDelete?.catalog_id).map((m) => m.name) : []
+		toDelete?.kind === 'golden' && !toDelete.custom ? (machines.data ?? []).filter((m) => m.os_variant === toDelete?.catalog_id).map((m) => m.name) : []
 	);
 
 	// Arriving from the wizard ("Build the Windows 11 base image first"): scroll to that OS.
@@ -77,7 +85,7 @@
 	</div>
 
 	{#if !session.isAdmin}
-		<div class="note info" role="note"><Icon name="info" /><span>Only admins can add, build or delete images.</span></div>
+		<div class="note info" role="note"><Icon name="info" /><span>Only admins can add, build or delete images. Base images you make from your Windows machines (Make base image… on the machine’s page) are yours to rename or delete.</span></div>
 	{:else if nothingReady}
 		<div class="note info" role="note">
 			<Icon name="info" />
@@ -96,6 +104,57 @@
 				<OsSetupCard setup={s} isAdmin={session.isAdmin} hostname={cap.data?.hostname} primary={s.os.id === primaryOs} />
 			{/each}
 		</div>
+
+		<section class="card pad stack" style="gap:12px" aria-labelledby="custom-t">
+			<div class="stack" style="gap:4px">
+				<h2 id="custom-t" class="sec-title">Made from machines</h2>
+				<p class="sm muted">Base images made from a Windows machine with Make base image… on its page. Anyone can create machines from them in New machine. <LearnMore page="fromMachine" about="base images from machines" /></p>
+			</div>
+			{#if customs.length === 0}
+				<p class="sm muted">None yet.</p>
+			{:else}
+				<ul class="plain stack" style="gap:0">
+					{#each customs as i (i.id)}
+						{@const c = i.custom!}
+						{@const j = i.job_id ? jobs.byId[i.job_id] : undefined}
+						<li class="custom-row">
+							<div class="stack" style="gap:3px;min-width:0;flex:1">
+								<div class="row" style="gap:8px"><span style="font-weight:600;overflow-wrap:anywhere">{i.name}</span><StatusBadge look={look(i)} dense /></div>
+								{#if c.description}<span class="sm" style="overflow-wrap:anywhere">{c.description}</span>{/if}
+								<span class="xs muted" style="overflow-wrap:anywhere">
+									{catalogName(i.catalog_id)}, from {c.source_machine_name}, by {session.nameOf(c.created_by, c.created_by_login)}, {dateTime(i.created_at)}.
+									{c.disk_gib} GB disk{c.agent_version ? `, ControlUp agent ${c.agent_version} (starts on first boot)` : ''}.
+								</span>
+								{#if i.state === 'pending' && j}
+									<Progress size="hair" value={j.state === 'queued' ? null : j.progress} label="{i.name}: {j.message}" />
+									<span class="xs muted" style="overflow-wrap:anywhere">{j.message}</span>
+								{:else if i.state === 'failed' && i.error}
+									<span class="xs err-text" style="overflow-wrap:anywhere">{i.error}</span>
+								{:else if i.state === 'ready'}
+									<a class="sm" href="/machines/new?base={i.id}" style="align-self:flex-start">New machine from it</a>
+								{/if}
+							</div>
+							<div class="stack r" style="gap:2px;flex:none">
+								<span class="sm num">{fileSize(i.size_bytes) || '–'}</span>
+								<span class="xs muted">{usedByLine(i)}</span>
+							</div>
+							{#if mayChange(i)}
+								<div class="row" style="gap:2px;flex:none">
+									<button type="button" class="btn btn-gh btn-icon btn-sm" aria-label="Edit {i.name}" title="Rename or describe" disabled={i.state === 'pending'} onclick={() => ((toEdit = i), (editOpen = true))}><Icon name="edit" /></button>
+									<button
+										type="button"
+										class="btn btn-gh btn-icon btn-sm"
+										aria-label="Delete {i.name}{deleteBlocker(i) ? ' (can’t yet)' : ''}"
+										title={deleteBlocker(i) ?? 'Delete'}
+										onclick={() => ((toDelete = i), (deleteOpen = true))}><Icon name="trash" /></button
+									>
+								</div>
+							{/if}
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		</section>
 
 		{#if manual.length}
 			<section class="card pad stack" style="gap:10px" aria-labelledby="later-t">
@@ -120,7 +179,9 @@
 			{/if}
 		</section>
 
-		<section class="card scroll" aria-labelledby="files-t">
+		<!-- Focusable so keyboard users can scroll the table sideways on narrow screens (axe: scrollable-region-focusable). -->
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+		<section class="card scroll" aria-labelledby="files-t" tabindex="0">
 			<div style="padding:16px 20px 4px"><h2 id="files-t" class="sec-title">Files in the library</h2></div>
 			{#if library.length === 0}
 				<p class="sm muted" style="padding:8px 20px 18px">No files yet.</p>
@@ -174,4 +235,28 @@
 	{/if}
 </div>
 
-{#if toDelete && session.isAdmin}<DeleteImageDialog bind:open={deleteOpen} img={toDelete} {users} />{/if}
+{#if toDelete && mayChange(toDelete)}<DeleteImageDialog bind:open={deleteOpen} img={toDelete} {users} />{/if}
+{#if toEdit && mayChange(toEdit)}<EditImageDialog bind:open={editOpen} img={toEdit} />{/if}
+
+<style>
+	.custom-row {
+		display: flex;
+		gap: 16px;
+		align-items: flex-start;
+		padding: 12px 0;
+		border-top: 1px solid var(--border);
+	}
+	.custom-row:first-child {
+		border-top: 0;
+		padding-top: 0;
+	}
+	.r {
+		text-align: right;
+		align-items: flex-end;
+	}
+	@media (max-width: 640px) {
+		.custom-row {
+			flex-wrap: wrap;
+		}
+	}
+</style>

@@ -103,6 +103,7 @@ pub const MUTATING_METHODS: &[&str] = &[
     "remove_exported",
     "import_export",
     "discard_export",
+    "flatten_disk",
 ];
 
 /// The error the fake (like the libvirt provider) gives for another instance's VM.
@@ -512,6 +513,17 @@ impl Provider for FakeProvider {
         {
             return Ok(out);
         }
+        // sysprep for a base image (WP-21): Windows shuts itself down.
+        if decode_powershell(args)
+            .is_some_and(|s| s.starts_with(crate::images::custom::SYSPREP_MARKER))
+        {
+            self.set_state(backend_ref, MachineState::Stopped);
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "sysprep started".into(),
+                stderr: String::new(),
+            });
+        }
         if program.ends_with("hostname") || program.ends_with("hostname.exe") {
             let name = self.hostnames.lock().unwrap().get(backend_ref).cloned();
             return Ok(ExecOutput {
@@ -614,6 +626,40 @@ impl Provider for FakeProvider {
             size_bytes: data.len() as u64,
             base_image: None,
         })
+    }
+
+    /// Writes a small fake qcow2 (refused while the VM runs, like libvirt).
+    async fn flatten_disk(
+        &self,
+        backend_ref: &str,
+        dest: &std::path::Path,
+        progress: lab_core::ProgressFn<'_>,
+    ) -> LabResult<u64> {
+        self.mutate("flatten_disk", backend_ref)?;
+        self.pause().await;
+        self.with_vm(backend_ref, |vm| {
+            if vm.state != MachineState::Stopped {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is running"),
+                    Some("Stop it first."),
+                ));
+            }
+            Ok(())
+        })?;
+        if dest.exists() {
+            return Err(LabError::backend(
+                format!("{} already exists", dest.display()),
+                None,
+            ));
+        }
+        if let Some(d) = dest.parent() {
+            std::fs::create_dir_all(d).map_err(crate::error::internal)?;
+        }
+        let data = format!("fake flattened disk of {backend_ref}");
+        std::fs::write(dest, &data).map_err(crate::error::internal)?;
+        progress(0.5);
+        progress(1.0);
+        Ok(data.len() as u64)
     }
 
     async fn remove_exported(&self, backend_ref: &str) -> LabResult<()> {

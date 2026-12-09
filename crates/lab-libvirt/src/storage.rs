@@ -539,6 +539,48 @@ pub(crate) fn export_blocking(
     })
 }
 
+/// The system disk (first `disk` device, inside the machine's folder) of a domain XML.
+pub(crate) fn system_disk(xml: &str, machine_dir: &Path) -> LabResult<PathBuf> {
+    let f = crate::inspect::parse_domain(xml)?;
+    f.disks
+        .iter()
+        .filter(|d| d.device == "disk")
+        .find_map(|d| d.source.clone())
+        .filter(|s| s.starts_with(machine_dir))
+        .ok_or_else(|| {
+            LabError::unsupported_with_hint(
+                "Making a base image from a machine whose disk is outside its own folder",
+                "Only machines Testlab created can become base images.",
+            )
+        })
+}
+
+/// [`crate::LibvirtProvider`]'s `flatten_disk` (WP-21): the stopped domain's system disk,
+/// backing chain flattened into one uncompressed qcow2 at `dest`.
+pub(crate) fn flatten_disk_blocking(
+    inner: &crate::Inner,
+    conn: &Connect,
+    name: &str,
+    dest: &Path,
+    progress: &(dyn Fn(f32) + Send + Sync),
+) -> LabResult<u64> {
+    let dom = crate::lookup_for(inner, conn, name, crate::guard::Access::Use)?;
+    if crate::is_active(&dom, name)? {
+        return Err(LabError::conflict(
+            format!("'{name}' is running"),
+            Some("Stop it first."),
+        ));
+    }
+    let def = read_definition(conn, name)?;
+    let src = system_disk(&def.xml, &inner.machine_dir(name))?;
+    if let Some(d) = dest.parent() {
+        std::fs::create_dir_all(d)
+            .map_err(|e| LabError::backend(format!("can't create {}: {e}", d.display()), None))?;
+    }
+    convert(&src, dest, &ConvertOpts::default(), progress)?;
+    Ok(allocated_bytes(dest))
+}
+
 pub(crate) fn export_size_blocking(
     inner: &crate::Inner,
     conn: &Connect,

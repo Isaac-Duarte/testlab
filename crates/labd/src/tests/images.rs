@@ -16,9 +16,9 @@ use crate::catalog::Catalog;
 use crate::images::store::{self, ImageRecord};
 use crate::images::{ImageLibrary, seed};
 
-struct Lib {
-    app: TestApp,
-    dir: tempfile::TempDir,
+pub(super) struct Lib {
+    pub(super) app: TestApp,
+    pub(super) dir: tempfile::TempDir,
 }
 
 async fn lib_app_with(catalog: Catalog) -> Lib {
@@ -31,7 +31,7 @@ async fn lib_app_with(catalog: Catalog) -> Lib {
     Lib { app, dir }
 }
 
-async fn lib_app() -> Lib {
+pub(super) async fn lib_app() -> Lib {
     lib_app_with(Catalog::embedded().clone()).await
 }
 
@@ -45,7 +45,7 @@ fn os_entry<'a>(cat: &'a Value, id: &str) -> &'a Value {
 }
 
 /// Pretend a golden image for `catalog_id` is ready (a small file standing in for the qcow2).
-async fn fake_golden(l: &Lib, catalog_id: &str) -> PathBuf {
+pub(super) async fn fake_golden(l: &Lib, catalog_id: &str) -> PathBuf {
     let dir = l.dir.path().join("images/golden");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{catalog_id}.qcow2"));
@@ -67,6 +67,7 @@ async fn fake_golden(l: &Lib, catalog_id: &str) -> PathBuf {
                 job_id: None,
                 error: None,
                 created_at: db::now(),
+                custom: None,
             },
             source_url: None,
             built_from: None,
@@ -296,7 +297,7 @@ async fn build_needs_iso_and_drivers_and_explains() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
 }
 
-async fn create(l: &Lib, user: &str, body: Value) -> (Value, Job) {
+pub(super) async fn create(l: &Lib, user: &str, body: Value) -> (Value, Job) {
     let (s, v) = post(&l.app, "/api/machines", user, body).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
     // The create job waits (for the clean snapshot) until the guest reports its new name.

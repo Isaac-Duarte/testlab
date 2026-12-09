@@ -13,6 +13,8 @@
 		setGuidedStep,
 		uninstallAgent
 	} from '#lib/data/agent.svelte.js';
+	import { rebootMachine } from '#lib/data/actions.js';
+	import LearnMore from '#lib/ui/LearnMore.svelte';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { getSession } from '#lib/data/queries.svelte.js';
 	import { AGENT_JOB_KINDS, fileSize, methodLabel, noStepsText, osName, usableProfiles } from '#lib/domain/agent.js';
@@ -25,7 +27,16 @@
 	import Tip from '#lib/ui/Tip.svelte';
 	import AgentBadge from './AgentBadge.svelte';
 
-	let { m, canAct }: { m: Machine; canAct: boolean } = $props();
+	let {
+		m,
+		canAct,
+		onmakeimage
+	}: {
+		m: Machine;
+		canAct: boolean;
+		/** Open "Make base image…" (only when the user may make one from this machine). */
+		onmakeimage?: () => void;
+	} = $props();
 	const session = getSession();
 
 	const agent = machineAgentQuery(() => m.id);
@@ -128,7 +139,18 @@
 		{:else if agent.isError}
 			<ErrorNote error={agent.error} context="Couldn’t load the agent’s status" onretry={() => agent.refetch()} />
 		{:else if a}
-			{#if a.message}
+			{#if a.starts_on_next_boot}
+				<div class="note info" role="status" style="margin:0">
+					<Icon name="info" />
+					<div class="stack" style="gap:8px;min-width:0">
+						<span><strong>Installed. Starts on the next restart.</strong> It was installed with Start on first boot, so it registers with ControlUp when this machine{onmakeimage ? ', or each machine made from its base image,' : ''} next boots.</span>
+						<div class="row" style="gap:8px">
+							{@render action('Restart now', 'btn-sec', () => void rebootMachine(m))}
+							{#if onmakeimage}<button type="button" class="btn btn-gh" onclick={onmakeimage}>Make base image…</button>{/if}
+						</div>
+					</div>
+				</div>
+			{:else if a.message}
 				<p class="sm {agentState === 'failed' ? '' : 'muted'}" style={agentState === 'failed' ? 'color:var(--status-error-text)' : ''} role="status">{a.message}</p>
 			{/if}
 			<dl class="facts">
@@ -180,10 +202,18 @@
 					{#if pickedMethod?.method === 'automatic' && picked}
 						<div class="note info"><Icon name="snapshot" /><span>Takes a <b class="mono" style="font-weight:600">before-agent</b> snapshot first, then installs. About a minute; the machine keeps running.</span></div>
 						{#if m.os === 'windows'}
-							<label class="row sm" style="gap:8px;align-items:flex-start">
-								<input type="checkbox" bind:checked={firstBoot} disabled={!canAct} style="margin-top:3px" />
-								<span>Start on first boot <span class="muted">(for a base image)</span><br /><span class="xs muted">Registers on the next boot of this machine or a copy (ONLYSTARTONBOOT=1).</span></span>
-							</label>
+							<fieldset class="stack base-image" disabled={!canAct}>
+								<legend class="label">For a base image</legend>
+								<label class="row sm" style="gap:8px;align-items:flex-start">
+									<input type="checkbox" bind:checked={firstBoot} style="margin-top:3px" />
+									<span>Start on first boot<br /><span class="xs muted">Installs without registering. Each machine made from this one’s base image registers as its own device on its first boot (ONLYSTARTONBOOT=1). Then make the base image while this machine runs, without restarting it.</span></span>
+								</label>
+								{#if onmakeimage}
+									<span class="xs muted">Next: <button type="button" class="linkish" onclick={onmakeimage}>Make base image…</button> <LearnMore page="fromMachine" about="the agent in a base image" /></span>
+								{:else}
+									<span class="xs muted"><LearnMore page="fromMachine" about="the agent in a base image" /></span>
+								{/if}
+							</fieldset>
 						{/if}
 						<div class="row">{@render action(agentState === 'failed' ? 'Try installing again' : 'Install agent', 'btn-pri', () => void installAgent(m, picked.id, picked.name, m.os === 'windows' && firstBoot))}</div>
 					{:else if pickedMethod?.method === 'guided' && picked}
@@ -231,7 +261,7 @@
 
 	<aside class="card pad side-col stack" style="gap:12px" aria-labelledby="logs-t">
 		<h2 id="logs-t" class="sec-title">Agent logs</h2>
-		<p class="sm muted">Zips the agent’s log folders for download.</p>
+		<p class="sm muted">Zips the agent’s log folders and its Windows Event Log entries for download.</p>
 		{#if a?.logs}
 			<div class="stack" style="gap:4px;padding:12px;border-radius:10px;background:var(--muted)">
 				<a class="row" href={a.logs.download_url} download style="font-weight:600"><Icon name="download" size={16} />Download the newest logs</a>
@@ -265,6 +295,22 @@
 		gap: 14px 24px;
 		font-size: 13px;
 		margin: 0;
+	}
+	.base-image {
+		gap: 8px;
+		border: 1px solid var(--border);
+		border-radius: 10px;
+		padding: 12px 14px;
+		margin: 0;
+	}
+	.linkish {
+		background: none;
+		border: 0;
+		padding: 0;
+		font: inherit;
+		color: var(--primary);
+		text-decoration: underline;
+		cursor: pointer;
 	}
 	.facts dd {
 		margin: 0;

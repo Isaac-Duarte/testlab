@@ -15,6 +15,11 @@ pub const INSTALL_LOG: &str = r"C:\Windows\Temp\testlab-agent\install.log";
 pub const UNINSTALL_LOG: &str = r"C:\Windows\Temp\testlab-agent\uninstall.log";
 /// Where "Collect logs" stages copies before pulling them.
 pub const STAGE_DIR: &str = r"C:\Windows\Temp\testlab-logs";
+/// Collect logs writes the agent's Windows Event Log entries here (inside [`GUEST_DIR`], so
+/// they are staged like the other logs), then removes it.
+pub const EVENTS_DIR: &str = r"C:\Windows\Temp\testlab-agent\Event Log";
+/// Event Log sources of the ControlUp agent (Agent Manager + "ControlUp Edge DX - SIP Agent").
+pub const EVENT_SOURCES: &str = "'SIP Agent', 'ControlUp SIP Agent', 'ControlUp Agent Manager'";
 pub const MSIEXEC: &str = r"C:\Windows\System32\msiexec.exe";
 /// Registry DisplayName pattern of the agent's MSI product.
 pub const PRODUCT_PATTERN: &str = "ControlUp*";
@@ -526,6 +531,25 @@ pub fn stage_logs_script(tail_bytes: u64, max_files: usize, max_total: u64) -> S
 $stage = '{STAGE_DIR}'
 Remove-Item -Recurse -Force $stage
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
+# Windows Event Log: the agent's own sources, plus Windows Installer events about ControlUp
+# products, as text (so secrets can be scrubbed), newest first.
+$evdir = '{EVENTS_DIR}'
+Remove-Item -Recurse -Force $evdir
+New-Item -ItemType Directory -Force -Path $evdir | Out-Null
+$sources = @({EVENT_SOURCES})
+$ev = @()
+foreach ($src in $sources) {{
+  $ev += @(Get-WinEvent -FilterHashtable @{{ ProviderName = $src }} -MaxEvents 2000 -ErrorAction SilentlyContinue)
+}}
+foreach ($l in @(Get-WinEvent -ListLog '*ControlUp*', '*SIP*' -ErrorAction SilentlyContinue | Where-Object {{ $_.RecordCount }})) {{
+  $ev += @(Get-WinEvent -LogName $l.LogName -MaxEvents 2000 -ErrorAction SilentlyContinue)
+}}
+$ev += @(Get-WinEvent -FilterHashtable @{{ LogName = 'Application'; ProviderName = 'MsiInstaller' }} -MaxEvents 3000 -ErrorAction SilentlyContinue |
+  Where-Object {{ $_.Message -match 'ControlUp|SIP Agent|Agent Manager' }})
+$ev = @($ev | Sort-Object RecordId, LogName -Unique | Sort-Object TimeCreated -Descending)
+$text = "Windows Event Log: sources $($sources -join ', '), logs named *ControlUp* or *SIP*, and MsiInstaller events about ControlUp. $($ev.Count) event(s), newest first.`r`n`r`n"
+$text += ($ev | Format-List TimeCreated, LogName, ProviderName, Id, LevelDisplayName, Message | Out-String -Width 4096)
+Set-Content -LiteralPath (Join-Path $evdir 'ControlUp events.txt') -Value $text -Encoding UTF8
 $roots = @('{GUEST_DIR}', "$env:ProgramFiles\ControlUp", "${{env:ProgramFiles(x86)}}\ControlUp",
            "$env:ProgramData\ControlUp", "$env:ProgramFiles\Smart-X", "$env:ProgramData\Smart-X")
 $files = foreach ($r in $roots) {{
@@ -586,7 +610,9 @@ pub fn parse_staged(stdout: &str) -> Option<Vec<StagedFile>> {
 }
 
 pub fn cleanup_stage_script() -> String {
-    format!("Remove-Item -Recurse -Force -ErrorAction SilentlyContinue '{STAGE_DIR}'\n'ok'\n")
+    format!(
+        "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue '{STAGE_DIR}', '{EVENTS_DIR}'\n'ok'\n"
+    )
 }
 
 /// `C:\Program Files\ControlUp\x.log` → `C/Program Files/ControlUp/x.log` (zip entry name).

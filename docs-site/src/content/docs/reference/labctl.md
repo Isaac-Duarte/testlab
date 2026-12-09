@@ -26,6 +26,7 @@ Commands:
   reboot           Reboot a running machine
   archive          Archive a machine: stop it, copy it (compressed, self-contained) into the archive folder, and remove it from the host. It stays listed as archived until restored
   restore          Bring an archived machine back onto the host (the archive copy is then removed)
+  make-image       Make a base image from a Windows machine (its owner or an admin; about 15 minutes). The machine is generalized with sysprep under a safety snapshot and put back as it was; the new image shows up in `labctl images` and the New machine wizard
   extend           Set when a machine deletes itself: `7d` (7 days from now, 1d-365d), or `never`. Owner or admin. Example: `labctl extend win11-test 7d`
   keep-running     Keep a machine running even when idle (for long-running tests), or allow idle stop again. Owner or admin. Example: `labctl keep-running win11-test on`
   snapshot         Take a snapshot of a machine
@@ -311,6 +312,42 @@ Options:
 
       --wait
           Wait for the restore to finish
+
+  -h, --help
+          Print help
+```
+
+## labctl make-image
+
+```text
+Make a base image from a Windows machine (its owner or an admin; about 15 minutes). The machine is generalized with sysprep under a safety snapshot and put back as it was; the new image shows up in `labctl images` and the New machine wizard
+
+Usage: labctl make-image [OPTIONS] <MACHINE> <NAME>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+  <NAME>
+          The image's name, e.g. "Win11 + Office"
+
+Options:
+  -d, --description <DESCRIPTION>
+          Optional description
+          
+          [default: ""]
+
+      --url <URL>
+          labd's base URL
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+      --wait
+          Wait for the image to be ready
 
   -h, --help
           Print help

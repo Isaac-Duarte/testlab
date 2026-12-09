@@ -1,10 +1,14 @@
 # Clippy configuration for the controlup-lab workspace.
-# Note: disallowed-methods will be enabled alongside [workspace.lints] once
-# legitimate blocking/startup call sites carry #[expect] annotations.
 
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "blocks a Tokio worker thread; use `tokio::time::sleep` in async code or add `#[expect(clippy::disallowed_methods, reason = \"...\")]` on blocking worker/test threads" },
+    { path = "std::env::set_var", reason = "unsound in multithreaded processes; pass configuration explicitly or guard single-threaded startup with `#[expect(clippy::disallowed_methods, reason = \"...\")]`" },
+    { path = "std::env::remove_var", reason = "unsound in multithreaded processes; pass configuration explicitly or guard single-threaded startup with `#[expect(clippy::disallowed_methods, reason = \"...\")]`" },
+]
 
 doc-valid-idents = [
     "AppDX",

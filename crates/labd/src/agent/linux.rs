@@ -86,7 +86,7 @@ pub fn runs_script(words: &[String]) -> Option<usize> {
         .map(|w| w.rsplit('/').next().unwrap_or(w))
         .filter(|w| *w != "sudo" && *w != "env")
         .collect();
-    let shell = matches!(before.as_slice(), [] | ["sh"] | ["bash"] | ["dash"]);
+    let shell = matches!(before.as_slice(), [] | ["sh" | "bash" | "dash"]);
     shell.then_some(pos)
 }
 
@@ -419,11 +419,11 @@ pub fn is_package_name(n: &str) -> bool {
 }
 
 impl LinuxStatus {
-    pub fn parse(stdout: &str) -> Option<LinuxStatus> {
+    pub fn parse(stdout: &str) -> Option<Self> {
         if !stdout.lines().any(|l| l.trim_end() == "end") {
             return None;
         }
-        let mut s = LinuxStatus::default();
+        let mut s = Self::default();
         for line in stdout.lines() {
             let f: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
             match f.first().copied() {
@@ -534,7 +534,7 @@ impl LinuxStatus {
     }
 }
 
-/// systemd's ActiveState in the words Windows uses ("Running" is what counts as running).
+/// systemd's `ActiveState` in the words Windows uses ("Running" is what counts as running).
 fn service_status(u: &Unit) -> String {
     match u.active.as_str() {
         "active" if u.sub == "exited" => "Exited".to_owned(),
@@ -631,8 +631,8 @@ mod tests {
         let ok = [
             DEFAULT_COMMAND,
             r#"sudo /bin/sh "{installer}" -t "{tenant}" -d "{code}" -g "Lab Group""#,
-            r#"{installer} -t {tenant} -d {code} -p proxy.example:8080 -x 192.0.2.1"#,
-            r#"bash {installer} -d {code} -t {tenant}"#,
+            "{installer} -t {tenant} -d {code} -p proxy.example:8080 -x 192.0.2.1",
+            "bash {installer} -d {code} -t {tenant}",
             "dpkg -i {installer}",
             "apt-get install -y {installer}",
         ];
@@ -640,30 +640,30 @@ mod tests {
             assert_eq!(check_command(&words(c)), Ok(()), "{c}");
         }
         let bad = [
-            (r#"/bin/sh {installer} -t {tenant}"#, "registration code"),
-            (r#"/bin/sh {installer} -d {code}"#, "tenant"),
-            (r#"/bin/sh {installer} -t {tenant} -d"#, "-d needs a value"),
+            ("/bin/sh {installer} -t {tenant}", "registration code"),
+            ("/bin/sh {installer} -d {code}", "tenant"),
+            ("/bin/sh {installer} -t {tenant} -d", "-d needs a value"),
             (
-                r#"/bin/sh {installer} -t {tenant} -d {code} -s"#,
+                "/bin/sh {installer} -t {tenant} -d {code} -s",
                 "no -s option",
             ),
             (
-                r#"/bin/sh {installer} -t {tenant} -d {code} -x 1.2.3.4"#,
+                "/bin/sh {installer} -t {tenant} -d {code} -x 1.2.3.4",
                 "needs -p",
             ),
             (
-                r#"/bin/sh {installer} -t {tenant} -d {code} extra"#,
+                "/bin/sh {installer} -t {tenant} -d {code} extra",
                 "isn't an option",
             ),
             (
-                r#"/bin/sh {installer} -t {tenant} -d {code} > {log}"#,
+                "/bin/sh {installer} -t {tenant} -d {code} > {log}",
                 "without a shell",
             ),
             (
-                r#"dpkg -i {installer} && systemctl start x"#,
+                "dpkg -i {installer} && systemctl start x",
                 "without a shell",
             ),
-            (r#"dpkg -i {installer}; reboot"#, "without a shell"),
+            ("dpkg -i {installer}; reboot", "without a shell"),
         ];
         for (c, why) in bad {
             let e = check_command(&words(c)).unwrap_err();
@@ -673,7 +673,7 @@ mod tests {
 
     #[test]
     fn extras() {
-        let a: Vec<String> = words(r#"{installer} -t T -d C"#);
+        let a: Vec<String> = words("{installer} -t T -d C");
         assert_eq!(
             script_extras(
                 &a,
@@ -683,7 +683,7 @@ mod tests {
             ),
             ["-g", "Lab Group", "-p", "p.example:3128", "-x", "192.0.2.9"]
         );
-        let a: Vec<String> = words(r#"{installer} -t T -d C -g Mine"#);
+        let a: Vec<String> = words("{installer} -t T -d C -g Mine");
         assert_eq!(
             script_extras(&a, Some("Lab Group"), None, Some("1.2.3.4")),
             Vec::<String>::new()
@@ -753,7 +753,7 @@ mod tests {
             end\n";
         let v = parse_staged(out).unwrap();
         assert_eq!(v.len(), 2);
-        assert!(v[0].truncated && v[0].error.is_none() && v[0].copied == 20971520);
+        assert!(v[0].truncated && v[0].error.is_none() && v[0].copied == 20_971_520);
         assert_eq!(v[1].error.as_deref(), Some("couldn't read it"));
         assert!(parse_staged("staged\ta\tb\t1\t1\t0\t\n").is_none());
         assert_eq!(

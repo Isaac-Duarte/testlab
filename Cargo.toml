@@ -5,6 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.94"
 license = "UNLICENSED"
 publish = false
 
@@ -52,6 +53,45 @@ percent-encoding = "2"
 which = "8"
 virt = { version = "0.5", features = ["qemu"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.rustdoc]
+unescaped_backticks = "warn"
+private_intra_doc_links = "allow"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -2 }
+# Pragmatic allows for genuinely noisy pedantic lints
+assert_is_empty = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+if_not_else = "allow"
+many_single_char_names = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+# High-signal restriction & nursery lints
+dbg_macro = "warn"
+exit = "warn"
+get_unwrap = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+redundant_clone = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+use_self = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.release]
 lto = "thin"

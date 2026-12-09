@@ -205,6 +205,10 @@ pub fn validate_tenant(raw: &str) -> LabResult<String> {
 }
 
 /// Optional profile fields: `None` = not given; `Some("")` = clear.
+#[expect(
+    clippy::option_option,
+    reason = "tri-state PATCH semantics: absent (None), clear (Some(None)), or set (Some(Some(val)))"
+)]
 fn optional(raw: Option<&str>) -> Option<Option<String>> {
     raw.map(|v| {
         let v = v.trim();
@@ -305,9 +309,9 @@ pub fn validate_download_url(os: &OsFamily, raw: &str) -> LabResult<String> {
     Ok(v.to_owned())
 }
 
-fn validate_command(os: &OsFamily, cmd: &str) -> LabResult<String> {
+fn validate_command(os: OsFamily, cmd: &str) -> LabResult<String> {
     let cmd = cmd.trim();
-    let label = os_label(os);
+    let label = os_label(&os);
     let example = match os {
         OsFamily::Linux => LINUX_DEFAULT_COMMAND,
         _ => WINDOWS_DEFAULT_COMMAND,
@@ -333,7 +337,7 @@ fn validate_command(os: &OsFamily, cmd: &str) -> LabResult<String> {
     let mut rest = cmd;
     while let Some(i) = rest.find('{') {
         let after = &rest[i..];
-        let end = after.find('}').map(|j| j + 1).unwrap_or(after.len());
+        let end = after.find('}').map_or(after.len(), |j| j + 1);
         let ph = &after[..end];
         if !PLACEHOLDERS.contains(&ph) {
             return Err(LabError::invalid(
@@ -344,8 +348,8 @@ fn validate_command(os: &OsFamily, cmd: &str) -> LabResult<String> {
         rest = &after[end..];
     }
     let words = tokenize(cmd)?;
-    check_msiexec_template(os, &words)?;
-    check_linux_template(os, &words)?;
+    check_msiexec_template(&os, &words)?;
+    check_linux_template(&os, &words)?;
     Ok(cmd.to_owned())
 }
 
@@ -382,7 +386,7 @@ pub fn check_msiexec_template(os: &OsFamily, words: &[String]) -> LabResult<()> 
     })
 }
 
-fn validate_steps(os: &OsFamily, steps: &[String]) -> LabResult<Vec<String>> {
+fn validate_steps(os: OsFamily, steps: &[String]) -> LabResult<Vec<String>> {
     if steps.len() > MAX_STEPS {
         return Err(LabError::invalid(
             format!(
@@ -399,7 +403,7 @@ fn validate_steps(os: &OsFamily, steps: &[String]) -> LabResult<Vec<String>> {
             return Err(LabError::invalid(
                 format!(
                     "{} step {} must have between 1 and {MAX_STEP_LEN} characters",
-                    os_label(os),
+                    os_label(&os),
                     i + 1
                 ),
                 Some("Remove empty steps, or shorten long ones."),
@@ -417,7 +421,7 @@ pub fn apply_input(
     input: &AgentOsMethodInput,
 ) -> LabResult<AgentOsMethod> {
     let prefix = crate::db::enc(os)?;
-    apply_input_checked(current, os, input).map_err(|e| {
+    apply_input_checked(current, *os, input).map_err(|e| {
         let field = e.field().map(str::to_owned);
         e.on_field(&format!(
             "{prefix}.{}",
@@ -429,7 +433,7 @@ pub fn apply_input(
 /// [`apply_input`]; validation errors name the method's field (`command`, `steps`, ...).
 fn apply_input_checked(
     current: &AgentOsMethod,
-    os: &OsFamily,
+    os: OsFamily,
     input: &AgentOsMethodInput,
 ) -> LabResult<AgentOsMethod> {
     let mut m = current.clone();
@@ -438,31 +442,31 @@ fn apply_input_checked(
         m.source = src;
     }
     if let Some(u) = &input.download_url {
-        m.download_url = u.clone();
+        m.download_url.clone_from(u);
     }
     if m.source == InstallerSource::Download {
         if m.download_url.trim().is_empty() {
-            m.download_url = default_method(os).download_url;
+            m.download_url = default_method(&os).download_url;
         }
         if m.download_url.trim().is_empty() {
             return Err(LabError::invalid(
-                format!("{} has no download address", os_label(os)),
+                format!("{} has no download address", os_label(&os)),
                 Some("Fill in where to download the installer, or upload one instead."),
             )
             .on_field("download_url"));
         }
         m.download_url =
-            validate_download_url(os, &m.download_url).map_err(|e| e.on_field("download_url"))?;
+            validate_download_url(&os, &m.download_url).map_err(|e| e.on_field("download_url"))?;
     }
     if let Some(c) = &input.command {
-        m.command = c.clone();
+        m.command.clone_from(c);
     }
     if let Some(s) = &input.steps {
         m.steps = validate_steps(os, s).map_err(|e| e.on_field("steps"))?;
     }
     if m.method == AgentMethod::Automatic {
         if m.command.trim().is_empty() {
-            m.command = default_command(os).to_owned();
+            default_command(&os).clone_into(&mut m.command);
         }
         m.command = validate_command(os, &m.command).map_err(|e| e.on_field("command"))?;
     } else if !m.command.trim().is_empty() {
@@ -707,7 +711,7 @@ struct ProfileRow {
 impl TryFrom<ProfileRow> for ProfileRecord {
     type Error = LabError;
     fn try_from(r: ProfileRow) -> LabResult<Self> {
-        Ok(ProfileRecord {
+        Ok(Self {
             id: Uuid::from_str(&r.id).map_err(internal)?,
             name: r.name,
             tenant: r.tenant,
@@ -983,7 +987,7 @@ pub async fn set_step(db: &Db, machine: Uuid, index: u32, done: Option<&str>) ->
              VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
             )
             .bind(machine.to_string())
-            .bind(index as i64)
+            .bind(i64::from(index))
             .bind(by)
             .bind(fmt_ts(now()))
             .execute(db)
@@ -992,7 +996,7 @@ pub async fn set_step(db: &Db, machine: Uuid, index: u32, done: Option<&str>) ->
         None => {
             sqlx::query("DELETE FROM machine_agent_steps WHERE machine_id = ?1 AND step_index = ?2")
                 .bind(machine.to_string())
-                .bind(index as i64)
+                .bind(i64::from(index))
                 .execute(db)
                 .await
         }
@@ -1160,23 +1164,23 @@ mod tests {
     #[test]
     fn command_validation() {
         let w = OsFamily::Windows;
-        validate_command(&w, WINDOWS_DEFAULT_COMMAND).unwrap();
+        validate_command(w, WINDOWS_DEFAULT_COMMAND).unwrap();
         assert!(
-            validate_command(&w, "msiexec /qn").is_err(),
+            validate_command(w, "msiexec /qn").is_err(),
             "needs {{installer}}"
         );
-        let e = validate_command(&w, "msiexec /i {installer} {tenent}").unwrap_err();
+        let e = validate_command(w, "msiexec /i {installer} {tenent}").unwrap_err();
         assert!(e.to_string().contains("{tenent}"));
-        assert!(validate_command(&w, "msiexec /i {installer}\nx").is_err());
+        assert!(validate_command(w, "msiexec /i {installer}\nx").is_err());
         let l = OsFamily::Linux;
-        validate_command(&l, LINUX_DEFAULT_COMMAND).unwrap();
-        validate_command(&l, "dpkg -i {installer}").unwrap();
-        let e = validate_command(&l, "/bin/sh {installer} -t {tenant}").unwrap_err();
+        validate_command(l, LINUX_DEFAULT_COMMAND).unwrap();
+        validate_command(l, "dpkg -i {installer}").unwrap();
+        let e = validate_command(l, "/bin/sh {installer} -t {tenant}").unwrap_err();
         assert!(e.to_string().contains("registration code"), "{e}");
         assert!(e.hint().unwrap().contains(LINUX_DEFAULT_COMMAND));
-        assert!(validate_command(&l, "dpkg -i {installer} && reboot").is_err());
+        assert!(validate_command(l, "dpkg -i {installer} && reboot").is_err());
         // The msiexec check is Windows-only, the script check Linux-only.
-        validate_command(&w, "/bin/sh {installer} -t {tenant}").unwrap();
+        validate_command(w, "/bin/sh {installer} -t {tenant}").unwrap();
     }
 
     #[test]

@@ -1,19 +1,19 @@
 //! `labd migrate-storage` (also `sudo labctl migrate-storage`): move one storage location
-//! (data_dir, library_dir or archive_dir) to another folder or disk. See docs/storage.md.
+//! (`data_dir`, `library_dir` or `archive_dir`) to another folder or disk. See docs/storage.md.
 //!
-//! **Why offline, as root, and not a labd job.** Moving data_dir moves labd's own database
+//! **Why offline, as root, and not a labd job.** Moving `data_dir` moves labd's own database
 //! and every disk of every machine, and the systemd sandbox only lets labd write where
 //! `install.sh` allowed when labd started. So labd must be stopped, the copy may need root
 //! (new disk, files owned by labd and by qemu), and afterwards `install.sh` must run again to
 //! allow the new folder. A job inside the running labd could do none of that safely.
 //!
 //! What it does, in order (anything failing before step 7 undoes what was done):
-//! 1. Checks: labd isn't running (nothing listens on its address); for data_dir every
-//!    Testlab machine is shut off (library_dir: those using a moved ISO); no machine that
+//! 1. Checks: labd isn't running (nothing listens on its address); for `data_dir` every
+//!    Testlab machine is shut off (`library_dir`: those using a moved ISO); no machine that
 //!    isn't this Testlab's uses a file that would move; the new folder is empty (or
 //!    missing), on a mounted drive if `--mount` is given, and has room for everything
 //!    (allocated size, so sparse disks count as what they really take) plus a margin; for
-//!    data_dir, qemu can reach it (every parent folder lets others in: `o+x`).
+//!    `data_dir`, qemu can reach it (every parent folder lets others in: `o+x`).
 //! 2. Copies the tree like `rsync -aS` (holes, owner, mode, times kept), then compares
 //!    every file's size and SHA-256 with the original.
 //! 3. `qemu-img rebase -u`: overlays in the copy that point at a base image under the old
@@ -25,7 +25,7 @@
 //!    instance id included) stays byte for byte, and snapshot metadata is redefined too.
 //! 6. Points labd.toml at the new folder (a backup of it is kept).
 //! 7. Prints what's left: re-run `sudo deploy/install.sh --skip-build` (systemd's
-//!    ReadWritePaths), start labd, run `labctl doctor`, and the command that removes the
+//!    `ReadWritePaths`), start labd, run `labctl doctor`, and the command that removes the
 //!    old copy, which is kept until you've checked everything.
 
 use std::collections::HashSet;
@@ -90,7 +90,7 @@ pub struct LibvirtDomains {
     host: lab_libvirt::storage::Host,
     prefix: String,
     instance: String,
-    /// backend_refs in labd's database (legacy domains without an instance id are ours
+    /// `backend_refs` in labd's database (legacy domains without an instance id are ours
     /// only if listed here).
     known: HashSet<String>,
 }
@@ -98,7 +98,7 @@ pub struct LibvirtDomains {
 impl LibvirtDomains {
     pub fn connect(uri: &str, instance: &str, known: HashSet<String>) -> anyhow::Result<Self> {
         let host = lab_libvirt::storage::Host::connect(uri).map_err(|e| anyhow!("{e}"))?;
-        Ok(LibvirtDomains {
+        Ok(Self {
             host,
             prefix: lab_libvirt::LibvirtConfig::new(PathBuf::new()).name_prefix,
             instance: instance.to_owned(),
@@ -440,36 +440,53 @@ pub fn describe(p: &Plan) -> String {
             "  - point overlays in the copy at the copied base images (qemu-img rebase -u)\n",
         );
     }
-    s.push_str(&format!(
-        "  - update paths in the database ({}{})\n",
-        p.db_path.display(),
-        if p.db_moves {
-            ", which moves with the copy"
-        } else {
-            ", backed up first"
-        }
-    ));
+    let _ = std::fmt::Write::write_fmt(
+        &mut s,
+        format_args!(
+            "  - update paths in the database ({}{})\n",
+            p.db_path.display(),
+            if p.db_moves {
+                ", which moves with the copy"
+            } else {
+                ", backed up first"
+            }
+        ),
+    );
     if p.domains.is_empty() {
         s.push_str("  - no virtual machine uses files there\n");
     } else {
-        s.push_str(&format!(
-            "  - define {} machine(s) again with the new paths: {}\n",
-            p.domains.len(),
-            p.domains.join(", ")
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut s,
+            format_args!(
+                "  - define {} machine(s) again with the new paths: {}\n",
+                p.domains.len(),
+                p.domains.join(", ")
+            ),
+        );
     }
     for (k, v) in &p.config {
         match v {
-            Some(v) => s.push_str(&format!("  - labd.toml: {k} = \"{v}\"\n")),
-            None => s.push_str(&format!("  - labd.toml: remove {k}\n")),
+            Some(v) => {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut s,
+                    format_args!("  - labd.toml: {k} = \"{v}\"\n"),
+                );
+            }
+            None => {
+                let _ =
+                    std::fmt::Write::write_fmt(&mut s, format_args!("  - labd.toml: remove {k}\n"));
+            }
         }
     }
-    s.push_str(&format!(
-        "  - keep the old copy in {} until you remove it\n",
-        p.from.display()
-    ));
+    let _ = std::fmt::Write::write_fmt(
+        &mut s,
+        format_args!(
+            "  - keep the old copy in {} until you remove it\n",
+            p.from.display()
+        ),
+    );
     for w in &p.warnings {
-        s.push_str(&format!("Note: {w}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut s, format_args!("Note: {w}\n"));
     }
     s
 }
@@ -517,7 +534,6 @@ pub fn rebase_copies(p: &Plan) -> anyhow::Result<usize> {
 
 /// Rewrite every stored path under `from` in labd's database.
 pub async fn rewrite_db(db: &crate::db::Db, from: &Path, to: &Path) -> anyhow::Result<u64> {
-    let mut n = 0;
     // (select, update) per column holding a path. Literal SQL only.
     const COLUMNS: [(&str, &str); 3] = [
         (
@@ -533,6 +549,7 @@ pub async fn rewrite_db(db: &crate::db::Db, from: &Path, to: &Path) -> anyhow::R
             "UPDATE machine_archives SET path = ? WHERE machine_id = ?",
         ),
     ];
+    let mut n = 0;
     for (select, update) in COLUMNS {
         let rows: Vec<(String, Option<String>)> = sqlx::query_as(select).fetch_all(db).await?;
         for (id, path) in rows {
@@ -744,7 +761,7 @@ pub async fn run(
     let r = if p.from.is_dir() {
         let mut buf = Vec::new();
         let r = copy::copy_tree(&p.from, &p.to, &p.entries, &mut |d| {
-            tick(d, "copied", &mut buf)
+            tick(d, "copied", &mut buf);
         });
         out.write_all(&buf)?;
         r

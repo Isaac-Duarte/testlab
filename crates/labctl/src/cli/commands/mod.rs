@@ -23,10 +23,10 @@ use crate::client::{Client, ClientError};
 use crate::render;
 
 /// Default wait limit for `--wait` on standard machine and agent jobs.
-pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub const WAIT_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// Extended wait limit for long-running image builds, downloads, archives, and restores.
-pub const BUILD_WAIT_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
+pub const BUILD_WAIT_TIMEOUT: Duration = Duration::from_hours(3);
 
 /// Shared API client, output format flag, and writer sink threaded through command handlers.
 pub(crate) struct Context<'a> {
@@ -46,7 +46,7 @@ pub(crate) struct PendingJob<'a> {
 
 impl<'a> PendingJob<'a> {
     /// Construct a [`PendingJob`] using the standard [`WAIT_TIMEOUT`].
-    pub fn new(job: lab_core::Job, raw: Value, what: &'a str, wait: bool) -> Self {
+    pub(crate) fn new(job: lab_core::Job, raw: Value, what: &'a str, wait: bool) -> Self {
         Self {
             job,
             raw,
@@ -57,7 +57,7 @@ impl<'a> PendingJob<'a> {
     }
 
     /// Construct a [`PendingJob`] using the extended [`BUILD_WAIT_TIMEOUT`].
-    pub fn long(job: lab_core::Job, raw: Value, what: &'a str, wait: bool) -> Self {
+    pub(crate) fn long(job: lab_core::Job, raw: Value, what: &'a str, wait: bool) -> Self {
         Self {
             job,
             raw,
@@ -70,7 +70,7 @@ impl<'a> PendingJob<'a> {
 
 impl Context<'_> {
     /// Write either pretty-printed raw JSON (when `--json` is set) or rendered human text.
-    pub fn emit(&mut self, raw: &Value, text: String) {
+    pub(crate) fn emit(&mut self, raw: &Value, text: String) {
         let s = if self.json {
             serde_json::to_string_pretty(raw).unwrap_or_default() + "\n"
         } else {
@@ -83,7 +83,7 @@ impl Context<'_> {
     ///
     /// A failed or cancelled job returns [`ClientError::Local`] carrying the server's error
     /// message and hint.
-    pub async fn finish_job(&mut self, pending: PendingJob<'_>) -> Result<(), ClientError> {
+    pub(crate) async fn finish_job(&mut self, pending: PendingJob<'_>) -> Result<(), ClientError> {
         let PendingJob {
             job,
             raw,
@@ -101,27 +101,24 @@ impl Context<'_> {
         }
         let job = self.client.wait_job(job.id, timeout).await?;
         let raw = serde_json::to_value(&job).unwrap_or(Value::Null);
-        match job.state {
-            JobState::Succeeded => {
-                self.emit(&raw, format!("{what}: done.\n"));
-                Ok(())
+        if job.state == JobState::Succeeded {
+            self.emit(&raw, format!("{what}: done.\n"));
+            Ok(())
+        } else {
+            if self.json {
+                self.emit(&raw, String::new());
             }
-            _ => {
-                if self.json {
-                    self.emit(&raw, String::new());
-                }
-                let (message, hint) = match &job.error {
-                    Some(e) => (e.message.clone(), e.hint.clone()),
-                    None => (
-                        format!("the job ended as {}", render::label(&job.state)),
-                        None,
-                    ),
-                };
-                Err(ClientError::Local {
-                    message: format!("{what} failed: {message}"),
-                    hint,
-                })
-            }
+            let (message, hint) = match &job.error {
+                Some(e) => (e.message.clone(), e.hint.clone()),
+                None => (
+                    format!("the job ended as {}", render::label(&job.state)),
+                    None,
+                ),
+            };
+            Err(ClientError::Local {
+                message: format!("{what} failed: {message}"),
+                hint,
+            })
         }
     }
 }

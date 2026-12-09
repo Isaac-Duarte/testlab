@@ -3,7 +3,7 @@
 use super::*;
 use lab_core::NetworkPlan;
 
-/// A test labd that can apply slow networks (a configured tc stands in for CAP_NET_ADMIN).
+/// A test labd that can apply slow networks (a configured tc stands in for `CAP_NET_ADMIN`).
 async fn app() -> TestApp {
     let app = test_app_custom(Arc::new(FakeImages), |c| {
         c.tc_command = vec!["/bin/true".into()];
@@ -86,7 +86,13 @@ async fn slow_needs_cap_net_admin_with_the_default_tc() {
         .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
         .unwrap_or(0);
     if caps & (1 << 12) != 0 {
-        eprintln!("this test runs with CAP_NET_ADMIN: nothing to check");
+        #[expect(
+            clippy::print_stderr,
+            reason = "test diagnostic explaining why the unprivileged assertion is skipped"
+        )]
+        {
+            eprintln!("this test runs with CAP_NET_ADMIN: nothing to check");
+        }
         return;
     }
     assert_eq!(o["slow"]["available"], false, "{o}");
@@ -243,10 +249,11 @@ async fn reapplied_after_revert_and_when_the_device_changes() {
     assert!(!net(&app, &m).link_up);
 
     // Started outside Testlab (new device): the background pass applies it again, once.
-    use lab_core::Provider;
     let b = backend(&m);
-    app.provider.stop(&b, true).await.unwrap();
-    app.provider.start(&b).await.unwrap();
+    lab_core::Provider::stop(&*app.provider, &b, true)
+        .await
+        .unwrap();
+    lab_core::Provider::start(&*app.provider, &b).await.unwrap();
     let before = applies(&app, &m);
     assert_eq!(
         crate::netcond::reapply_drifted(&app.state).await.unwrap(),

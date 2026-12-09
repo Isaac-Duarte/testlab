@@ -3,6 +3,7 @@ name = "labctl"
 description = "Testlab CLI and host doctor"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
@@ -31,3 +32,6 @@ axum.workspace = true
 labd = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net"] }
+
+[lints]
+workspace = true

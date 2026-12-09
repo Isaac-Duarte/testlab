@@ -104,8 +104,8 @@ pub fn pick_endpoint(
     requested: Option<ConsoleProtocol>,
 ) -> Result<ConsoleEndpoint, ConsoleError> {
     let find = |p: ConsoleProtocol| endpoints.iter().find(|e| e.protocol == p);
-    let picked = match requested {
-        Some(p) => find(p).ok_or_else(|| {
+    let picked = if let Some(p) = requested {
+        find(p).ok_or_else(|| {
             let available: Vec<_> = endpoints
                 .iter()
                 .filter(|e| lab_guac::supported(e.protocol))
@@ -120,31 +120,29 @@ pub fn pick_endpoint(
                 message: format!("{} has no {} console right now", m.name, label(p)),
                 hint: Some(hint),
             }
-        })?,
-        None => {
-            let rdp = endpoints
-                .iter()
-                .find(|e| e.protocol == ConsoleProtocol::Rdp && has_rdp_credentials(e));
-            let order: &[ConsoleProtocol] = match m.os {
-                OsFamily::Windows => &[ConsoleProtocol::Vnc, ConsoleProtocol::Spice],
-                OsFamily::Linux => &[
-                    ConsoleProtocol::Vnc,
-                    ConsoleProtocol::Spice,
-                    ConsoleProtocol::Ssh,
-                ],
-                OsFamily::ChromeOs | OsFamily::MacOs => {
-                    &[ConsoleProtocol::Vnc, ConsoleProtocol::Spice]
-                }
-            };
-            let rdp = rdp.filter(|_| m.os == OsFamily::Windows);
-            rdp.or_else(|| order.iter().find_map(|p| find(*p)))
-                .ok_or_else(|| {
-                    LabError::conflict(
-                        format!("{} has no console that can be shown right now", m.name),
-                        Some("Wait until it has finished starting, then try again."),
-                    )
-                })?
-        }
+        })?
+    } else {
+        let rdp = endpoints
+            .iter()
+            .find(|e| e.protocol == ConsoleProtocol::Rdp && has_rdp_credentials(e));
+        let order: &[ConsoleProtocol] = match m.os {
+            OsFamily::Linux => &[
+                ConsoleProtocol::Vnc,
+                ConsoleProtocol::Spice,
+                ConsoleProtocol::Ssh,
+            ],
+            OsFamily::Windows | OsFamily::ChromeOs | OsFamily::MacOs => {
+                &[ConsoleProtocol::Vnc, ConsoleProtocol::Spice]
+            }
+        };
+        let rdp = rdp.filter(|_| m.os == OsFamily::Windows);
+        rdp.or_else(|| order.iter().find_map(|p| find(*p)))
+            .ok_or_else(|| {
+                LabError::conflict(
+                    format!("{} has no console that can be shown right now", m.name),
+                    Some("Wait until it has finished starting, then try again."),
+                )
+            })?
     };
     // Rejects what guacd can't show (SPICE, WebRTC), with a specific hint.
     if let Err(e @ GuacError::Unsupported { .. }) = lab_guac::connection_config(picked) {
@@ -503,7 +501,7 @@ mod tests {
             state_changed_at: db::now(),
             disk_used_gib: None,
             archive: None,
-            network_condition: Default::default(),
+            network_condition: lab_core::NetworkCondition::default(),
             network_error: None,
         }
     }

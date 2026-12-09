@@ -24,15 +24,15 @@
 
 use uuid::{Uuid, uuid};
 
-/// EFI_GLOBAL_VARIABLE (PK, KEK).
+/// `EFI_GLOBAL_VARIABLE` (PK, KEK).
 const GLOBAL: Uuid = uuid!("8be4df61-93ca-11d2-aa0d-00e098032b8c");
-/// EFI_IMAGE_SECURITY_DATABASE_GUID (db, dbx).
+/// `EFI_IMAGE_SECURITY_DATABASE_GUID` (db, dbx).
 const IMAGE_SECURITY_DB: Uuid = uuid!("d719b2cb-3d3a-4596-a3bc-dad00e67656f");
-/// EDK2's SecureBootEnable switch.
+/// EDK2's `SecureBootEnable` switch.
 const SECURE_BOOT_ENABLE: Uuid = uuid!("f0a30bc7-af08-4556-99c4-001009c93a44");
-/// EDK2's CustomMode switch.
+/// EDK2's `CustomMode` switch.
 const CUSTOM_MODE: Uuid = uuid!("c076ec0c-7028-4399-a072-71ee5c448b9f");
-/// EFI_CERT_X509_GUID.
+/// `EFI_CERT_X509_GUID`.
 const CERT_X509: Uuid = uuid!("a5c059a1-94e4-4aa7-87b5-ab155c2bf072");
 /// Owner of Microsoft's KEK and db entries (as in Microsoft's own signed updates).
 const MICROSOFT_OWNER: Uuid = uuid!("77fa9abd-0359-4d32-bd60-28f4e78f784b");
@@ -342,7 +342,13 @@ mod tests {
 
     fn sha1_hex(der: &[u8]) -> String {
         // Tiny SHA-1, only for the thumbprint checks below.
-        let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+        let mut h: [u32; 5] = [
+            0x6745_2301,
+            0xEFCD_AB89,
+            0x98BA_DCFE,
+            0x1032_5476,
+            0xC3D2_E1F0,
+        ];
         let mut msg = der.to_vec();
         let bits = (der.len() as u64) * 8;
         msg.push(0x80);
@@ -361,10 +367,10 @@ mod tests {
             let [mut a, mut b, mut c, mut d, mut e] = h;
             for (i, wi) in w.iter().enumerate() {
                 let (f, k) = match i {
-                    0..=19 => ((b & c) | (!b & d), 0x5A827999),
-                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
-                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
-                    _ => (b ^ c ^ d, 0xCA62C1D6),
+                    0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6),
                 };
                 let t = a
                     .rotate_left(5)
@@ -382,7 +388,11 @@ mod tests {
                 *x = x.wrapping_add(y);
             }
         }
-        h.iter().map(|x| format!("{x:08x}")).collect()
+        let mut out = String::with_capacity(40);
+        for word in h {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{word:08x}"));
+        }
+        out
     }
 
     #[test]

@@ -12,7 +12,7 @@ pub const CONNECT_HINT: &str = "Make sure libvirt is running (`systemctl status 
 const GENERIC_HINT: &str = "See `journalctl -u libvirtd` on the host for details, or ask an admin.";
 
 /// Convert a libvirt error. `what` describes the attempted action, e.g. "start tl-x".
-pub fn from_virt(e: VirtError, what: &str) -> LabError {
+pub(crate) fn from_virt(e: &VirtError, what: &str) -> LabError {
     let msg = format!("could not {what}: {}", e.message());
     let Enum::Known(code) = e.code() else {
         return LabError::backend(msg, Some(GENERIC_HINT));

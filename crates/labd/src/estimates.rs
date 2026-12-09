@@ -56,7 +56,7 @@ pub async fn from_history(db: &Db, kind: &str, key: &str) -> LabResult<Option<Es
     )
     .bind(kind)
     .bind(key)
-    .bind(RUNS as i64)
+    .bind(i64::from(RUNS))
     .fetch_all(db)
     .await
     .map_err(internal)?;
@@ -68,7 +68,7 @@ pub async fn from_history(db: &Db, kind: &str, key: &str) -> LabResult<Option<Es
     let median = if n % 2 == 1 {
         secs[n / 2]
     } else {
-        (secs[n / 2 - 1] + secs[n / 2]) / 2
+        i64::midpoint(secs[n / 2 - 1], secs[n / 2])
     };
     Ok(Some(Estimate {
         seconds: median.max(0) as u64,
@@ -94,7 +94,7 @@ async fn or_catalog(db: &Db, kind: &str, key: &str, seconds: u64) -> LabResult<E
 /// Fill in every OS's estimates.
 pub async fn fill(db: &Db, resp: &mut CatalogResponse) -> LabResult<()> {
     for o in &mut resp.os {
-        o.ready = or_catalog(db, CREATE, &o.id, o.minutes as u64 * 60).await?;
+        o.ready = or_catalog(db, CREATE, &o.id, u64::from(o.minutes) * 60).await?;
         o.snapshot = or_catalog(db, SNAPSHOT, &o.id, SNAPSHOT_SECS).await?;
         o.build = match o.setup {
             ImageSetup::Build => Some(

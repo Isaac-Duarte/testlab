@@ -106,7 +106,9 @@ pub enum Access {
 /// * our own: everything.
 pub fn ensure_access(name: &str, class: &DomainClass, access: Access) -> LabResult<()> {
     match (class, access) {
-        (DomainClass::Ours, _) => Ok(()),
+        (DomainClass::Ours, _)
+        | (DomainClass::Legacy, Access::Read)
+        | (DomainClass::PreExisting, Access::Read | Access::Use) => Ok(()),
         (DomainClass::Foreign { instance }, _) => Err(LabError::invalid(
             format!(
                 "'{name}' belongs to another Testlab instance (labd {instance}), so this one won't touch it"
@@ -116,7 +118,6 @@ pub fn ensure_access(name: &str, class: &DomainClass, access: Access) -> LabResu
                  created it.",
             ),
         )),
-        (DomainClass::Legacy, Access::Read) => Ok(()),
         (DomainClass::Legacy, _) => Err(LabError::invalid(
             format!(
                 "'{name}' was made by an older Testlab and this labd hasn't adopted it, so it won't touch it"
@@ -126,7 +127,6 @@ pub fn ensure_access(name: &str, class: &DomainClass, access: Access) -> LabResu
                  persists, the machine belongs to another Testlab instance on this host.",
             ),
         )),
-        (DomainClass::PreExisting, Access::Read | Access::Use) => Ok(()),
         (DomainClass::PreExisting, Access::Destroy) => Err(LabError::invalid(
             format!("'{name}' was not created by Testlab, so Testlab won't delete or rebuild it"),
             Some("Remove VMs made outside Testlab with virt-manager or `virsh undefine`."),
@@ -300,15 +300,15 @@ mod tests {
             disk.clone(),
             nvram.clone(),
             base.clone(),
-            other_disk.clone(),
-            link.clone(),
+            other_disk,
+            link,
             base_in_mine.clone(),
             mine.join("../tl-b/disk0.qcow2"),
             PathBuf::from("relative.qcow2"),
             mine.join("missing.qcow2"),
             mine.clone(),
         ];
-        let got = deletable_files(&candidates, &mine, &[base_in_mine.clone(), base.clone()]);
+        let got = deletable_files(&candidates, &mine, &[base_in_mine, base]);
         let canon = |p: &PathBuf| p.canonicalize().unwrap();
         assert_eq!(got, {
             let mut v = vec![canon(&disk), canon(&nvram)];

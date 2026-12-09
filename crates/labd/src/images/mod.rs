@@ -158,9 +158,9 @@ fn catalog_os(o: &OsEntry, reason: Option<String>) -> CatalogOs {
             .then(|| o.needs.first().cloned())
             .flatten(),
         // Filled in from this host's history by the catalog API (crate::estimates).
-        ready: Default::default(),
+        ready: lab_core::Estimate::default(),
         build: None,
-        snapshot: Default::default(),
+        snapshot: lab_core::Estimate::default(),
         make_image: None,
     }
 }
@@ -274,7 +274,7 @@ impl ImageLibrary {
         data_dir: impl Into<PathBuf>,
         keys: Option<Arc<dyn KeySender>>,
     ) -> Self {
-        ImageLibrary {
+        Self {
             catalog,
             data_dir: data_dir.into(),
             keys,
@@ -350,7 +350,8 @@ impl ImageLibrary {
             (InstallMethod::CloudInit, None) => {
                 format!("An admin needs to download the {} image first.", o.name)
             }
-            (InstallMethod::Autounattend, Some(Activity::Building)) => format!(
+            (InstallMethod::Autounattend, Some(Activity::Building))
+            | (InstallMethod::CloudBuild, Some(_)) => format!(
                 "The {} base image is being built (about {} minutes). Try again later.",
                 o.name,
                 o.build_minutes.unwrap_or(15)
@@ -358,11 +359,6 @@ impl ImageLibrary {
             (InstallMethod::Autounattend, Some(_)) => format!(
                 "The {} installer is being added. An admin then needs to build the base image.",
                 o.name
-            ),
-            (InstallMethod::CloudBuild, Some(_)) => format!(
-                "The {} base image is being built (about {} minutes). Try again later.",
-                o.name,
-                o.build_minutes.unwrap_or(15)
             ),
             (InstallMethod::CloudBuild, None) => {
                 let base = o.needs.first().and_then(|n| self.catalog.os_entry(n));
@@ -744,7 +740,7 @@ impl ImageLibrary {
         let mut virtio = None;
         for need in &o.needs {
             let r = self.ready(&st.db, need, ImageKind::Iso).await?.ok_or_else(|| {
-                let name = self.catalog.entry(need).map(|e| e.name()).unwrap_or(need);
+                let name = self.catalog.entry(need).map_or(need.as_str(), |e| e.name());
                 LabError::invalid(
                     format!("Building {} needs the {name} disc, which isn't in the library yet", o.name),
                     Some(&format!("Run `labctl image download {need}`, or register a copy you have with `labctl image add {need} /path/to/file.iso`.")),
@@ -1030,11 +1026,7 @@ impl ImageLibrary {
         let seed_path = self.seeds_dir().join(format!("{}.iso", m.backend_ref));
         match o.install {
             InstallMethod::Autounattend => {
-                let locale = o
-                    .windows
-                    .as_ref()
-                    .map(|w| w.locale.as_str())
-                    .unwrap_or("en-US");
+                let locale = o.windows.as_ref().map_or("en-US", |w| w.locale.as_str());
                 let server = o.windows.as_ref().is_some_and(|w| w.server);
                 let xml = seed::windows_clone_unattend(
                     locale,

@@ -70,10 +70,13 @@ fn page() -> String {
         if rows.is_empty() {
             continue;
         }
-        out.push_str(&format!(
-            "## {tag}\n\n{about}.\n\n| Method | Path | |\n|---|---|---|\n{}\n\n",
-            rows.join("\n")
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "## {tag}\n\n{about}.\n\n| Method | Path | |\n|---|---|---|\n{}\n\n",
+                rows.join("\n")
+            ),
+        );
     }
     out.trim_end().to_owned() + "\n"
 }

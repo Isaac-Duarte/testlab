@@ -35,7 +35,7 @@ pub async fn audit(
     )
     .bind(fmt_ts(now()))
     .bind(user.map(|u| u.id.to_string()))
-    .bind(user.map(|u| u.login.as_str()).unwrap_or("labd"))
+    .bind(user.map_or("labd", |u| u.login.as_str()))
     .bind(action)
     .bind(target_kind)
     .bind(target_id)
@@ -104,7 +104,7 @@ pub async fn list_audit(
         "SELECT * FROM audit_log WHERE (?1 IS NULL OR target_id = ?1) ORDER BY id DESC LIMIT ?2",
     )
     .bind(target_id)
-    .bind(limit as i64)
+    .bind(i64::from(limit))
     .fetch_all(db)
     .await
     .db()?

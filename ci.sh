@@ -20,10 +20,17 @@ done
 # Markers of E2E fake mode (crates/labd/src/e2e.rs). The production binary must have none.
 FAKE_MODE_MARKERS=(TESTLAB-E2E-FAKE-MODE x-testlab-test-user testlab_test_user /__test/reset)
 
+export CARGO_BUILD_WARNINGS=deny
+
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p labd --features e2e --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --workspace
 cargo test --workspace
+cargo test --doc --workspace
+if command -v cargo-deny >/dev/null 2>&1; then
+  cargo deny check bans sources
+fi
 if [[ "$integration" == 1 ]]; then
   cargo test --workspace -- --ignored --test-threads=1
 fi

@@ -11,7 +11,7 @@ use lab_core::{LabError, LabResult};
 const QEMU_IMG_HINT: &str = "Install qemu-img on the host (Arch: `pacman -S qemu-img`).";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImageInfo {
+pub(crate) struct ImageInfo {
     pub format: String,
     pub virtual_size: u64,
 }
@@ -33,7 +33,7 @@ fn run(args: &[&std::ffi::OsStr]) -> LabResult<String> {
 }
 
 /// `qemu-img info` (with `-U`, so images in use by a running VM can be inspected).
-pub fn info(path: &Path) -> LabResult<ImageInfo> {
+pub(crate) fn info(path: &Path) -> LabResult<ImageInfo> {
     let out = run(&[
         "info".as_ref(),
         "-U".as_ref(),
@@ -43,7 +43,7 @@ pub fn info(path: &Path) -> LabResult<ImageInfo> {
     parse_info(&out)
 }
 
-pub fn parse_info(json: &str) -> LabResult<ImageInfo> {
+pub(crate) fn parse_info(json: &str) -> LabResult<ImageInfo> {
     let v: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| LabError::backend(format!("unexpected qemu-img output: {e}"), None))?;
     Ok(ImageInfo {
@@ -52,13 +52,16 @@ pub fn parse_info(json: &str) -> LabResult<ImageInfo> {
             .and_then(|f| f.as_str())
             .unwrap_or("raw")
             .to_owned(),
-        virtual_size: v.get("virtual-size").and_then(|f| f.as_u64()).unwrap_or(0),
+        virtual_size: v
+            .get("virtual-size")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
     })
 }
 
 /// Linked clone: `qemu-img create -f qcow2 -F <fmt> -b <base> <overlay> [size]`.
 /// `size` grows the guest disk beyond the base (never shrinks).
-pub fn create_overlay(
+pub(crate) fn create_overlay(
     base: &Path,
     base_format: &str,
     overlay: &Path,
@@ -83,7 +86,7 @@ pub fn create_overlay(
 }
 
 /// Blank, sparse qcow2 of `gib` GiB.
-pub fn create_blank(path: &Path, gib: u64) -> LabResult<()> {
+pub(crate) fn create_blank(path: &Path, gib: u64) -> LabResult<()> {
     let size = format!("{gib}G");
     run(&[
         "create".as_ref(),
@@ -97,7 +100,7 @@ pub fn create_blank(path: &Path, gib: u64) -> LabResult<()> {
 }
 
 /// Copy a (raw) UEFI VARS template into a per-machine qcow2 NVRAM file.
-pub fn convert_to_qcow2(src: &Path, src_format: &str, dest: &Path) -> LabResult<()> {
+pub(crate) fn convert_to_qcow2(src: &Path, src_format: &str, dest: &Path) -> LabResult<()> {
     run(&[
         "convert".as_ref(),
         "-q".as_ref(),
@@ -123,7 +126,7 @@ mod tests {
             i,
             ImageInfo {
                 format: "qcow2".into(),
-                virtual_size: 402653184
+                virtual_size: 402_653_184
             }
         );
         assert!(parse_info("nope").is_err());

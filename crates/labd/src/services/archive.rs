@@ -86,7 +86,7 @@ fn stamp() -> String {
         .replace('T', "-")
 }
 
-fn io_err(what: &str, path: &Path, e: std::io::Error) -> LabError {
+fn io_err(what: &str, path: &Path, e: &std::io::Error) -> LabError {
     LabError::backend(format!("can't {what} {}: {e}", path.display()), None)
 }
 
@@ -95,18 +95,17 @@ async fn write_json<T: Serialize>(path: &Path, v: &T) -> LabResult<()> {
     let tmp = path.with_extension("json.tmp");
     tokio::fs::write(&tmp, text)
         .await
-        .map_err(|e| io_err("write", &tmp, e))?;
+        .map_err(|e| io_err("write", &tmp, &e))?;
     tokio::fs::rename(&tmp, path)
         .await
-        .map_err(|e| io_err("write", path, e))
+        .map_err(|e| io_err("write", path, &e))
 }
 
 async fn dir_size(dir: &Path) -> u64 {
     let dir = dir.to_owned();
     tokio::task::spawn_blocking(move || {
         crate::storage::copy::walk(&dir, &|_| true)
-            .map(|e| crate::storage::copy::allocated(&e))
-            .unwrap_or(0)
+            .map_or(0, |e| crate::storage::copy::allocated(&e))
     })
     .await
     .unwrap_or(0)
@@ -123,7 +122,7 @@ async fn remove_inside(root: &Path, dir: &Path) -> LabResult<()> {
     }
     tokio::fs::remove_dir_all(&d)
         .await
-        .map_err(|e| io_err("remove", &d, e))
+        .map_err(|e| io_err("remove", &d, &e))
 }
 
 /// Forward `0..=1` progress of step `step` (of `count`) from a synchronous provider callback
@@ -164,7 +163,7 @@ pub(crate) fn reporter(
             }
             tokio::select! {
                 _ = &mut stopped => return,
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
         }
     });
@@ -328,7 +327,7 @@ async fn run_archive(
         write_json(&part.join(MANIFEST), &manifest).await?;
         tokio::fs::rename(&part, &dir)
             .await
-            .map_err(|e| io_err("finish", &dir, e))
+            .map_err(|e| io_err("finish", &dir, &e))
     };
     if let Err(e) = finish.await {
         let _ = tokio::fs::remove_dir_all(&part).await;
@@ -579,7 +578,7 @@ pub async fn backup_image(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRes
     let root = st.storage.require(StorageKind::Archive)?;
     let size = tokio::fs::metadata(&src)
         .await
-        .map_err(|e| io_err("read", &src, e))?
+        .map_err(|e| io_err("read", &src, &e))?
         .len();
     st.storage.require_space(
         StorageKind::Archive,
@@ -606,10 +605,10 @@ pub async fn backup_image(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRes
             format!("Waiting to back up {}", img.name),
             vec!["Copying the image".into(), "Checking the copy".into()],
             move |ctx| async move {
-                let file = src
-                    .file_name()
-                    .map(|f| f.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "golden.qcow2".into());
+                let file = src.file_name().map_or_else(
+                    || "golden.qcow2".into(),
+                    |f| f.to_string_lossy().into_owned(),
+                );
                 let part = dir.with_extension("part");
                 let r = copy_and_check(&ctx, &src, &part.join(&file), img.sha256.as_deref(), size)
                     .await;
@@ -634,7 +633,7 @@ pub async fn backup_image(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRes
                 let r = match r {
                     Ok(()) => tokio::fs::rename(&part, &dir)
                         .await
-                        .map_err(|e| io_err("finish", &dir, e)),
+                        .map_err(|e| io_err("finish", &dir, &e)),
                     Err(e) => Err(e),
                 };
                 if r.is_err() {
@@ -661,7 +660,7 @@ async fn copy_and_check(
     if let Some(d) = dest.parent() {
         tokio::fs::create_dir_all(d)
             .await
-            .map_err(|e| io_err("create", d, e))?;
+            .map_err(|e| io_err("create", d, &e))?;
     }
     ctx.step(0, Some(0.0)).await?;
     let (report, reporting) = reporter(ctx, 0, 2);
@@ -675,7 +674,7 @@ async fn copy_and_check(
     reporting.finish().await;
     copied
         .map_err(crate::error::internal)?
-        .map_err(|e| io_err("copy to", dest, e))?;
+        .map_err(|e| io_err("copy to", dest, &e))?;
     ctx.step(1, Some(0.5)).await?;
     let (_, got) = crate::images::download::hash_file(Some(ctx), dest, "the copy").await?;
     if let Some(exp) = expected
@@ -784,7 +783,7 @@ pub async fn restore_image(
     }
     let size = tokio::fs::metadata(&src)
         .await
-        .map_err(|e| io_err("read", &src, e))?
+        .map_err(|e| io_err("read", &src, &e))?
         .len();
     st.storage.require_space(
         StorageKind::Data,
@@ -814,7 +813,7 @@ pub async fn restore_image(
                 copy_and_check(&ctx, &src, &part, man.image.sha256.as_deref(), size).await?;
                 tokio::fs::rename(&part, &dest)
                     .await
-                    .map_err(|e| io_err("finish", &dest, e))?;
+                    .map_err(|e| io_err("finish", &dest, &e))?;
                 crate::images::golden::make_read_only(&dest).await?;
                 let mut image = man.image.clone();
                 image.path = dest.to_string_lossy().into_owned();

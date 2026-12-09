@@ -281,11 +281,14 @@ async fn snapshot_metadata_and_audit_names() {
     let base = format!("/api/machines/{id}/snapshots");
     act(&app, &base, BOB, json!({"name": "s1"})).await;
     // Taken outside Testlab: no creator.
-    use lab_core::Provider;
-    app.provider
-        .snapshot(m["backend_ref"].as_str().unwrap(), "by-hand", "")
-        .await
-        .unwrap();
+    lab_core::Provider::snapshot(
+        &*app.provider,
+        m["backend_ref"].as_str().unwrap(),
+        "by-hand",
+        "",
+    )
+    .await
+    .unwrap();
     let (_, list) = get(&app, &base, CAROL).await;
     let by = |n: &str| {
         list.as_array()

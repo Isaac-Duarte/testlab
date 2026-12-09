@@ -1219,6 +1219,7 @@ dependencies = [
  "base64 0.23.1",
  "hex",
  "lab-core",
+ "lab-libvirt",
  "roxmltree",
  "serde_json",
  "sha2",

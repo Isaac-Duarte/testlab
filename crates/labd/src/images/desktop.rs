@@ -57,7 +57,7 @@ pub fn build_resources(o: &OsEntry) -> Resources {
 }
 
 /// Usual length of the setup step, for the progress bar.
-const EXPECT_SETUP: Duration = Duration::from_secs(25 * 60);
+const EXPECT_SETUP: Duration = Duration::from_mins(25);
 const CAT: &str = "/bin/cat";
 const SH: &str = "/bin/sh";
 
@@ -147,7 +147,7 @@ async fn task(st: AppState, ctx: JobCtx, b: CloudBuild) -> LabResult<()> {
     };
     let result = tokio::select! {
         r = build(&run, &mut steps, &mut created) => r,
-        _ = token.cancelled() => Err(LabError::conflict(
+        () = token.cancelled() => Err(LabError::conflict(
             "the build was cancelled",
             Some("Start the build again."),
         )),

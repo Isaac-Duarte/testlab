@@ -255,7 +255,7 @@ pub(super) mod tests {
         for r in &rs {
             assert_eq!(r.status, Status::Pass, "{r:?}");
             assert!(r.fix.is_none());
-            assert!(!r.detail.is_empty());
+            assert_ne!(r.detail, "");
         }
         assert!(get(&rs, "filesystem").detail.starts_with("XFS on /srv"));
         assert!(

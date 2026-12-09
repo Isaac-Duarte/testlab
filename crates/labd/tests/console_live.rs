@@ -11,6 +11,11 @@
 //! Only the `tl-test-*` domain it creates is ever started, stopped or deleted. The
 //! reconciler lists the host's other VMs (read-only) into the scratch database.
 
+#![expect(
+    clippy::print_stderr,
+    reason = "live integration tests log step progress to stderr"
+)]
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -185,7 +190,7 @@ async fn vnc_console_through_real_guacd() {
             r2.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await
-        .unwrap()
+        .unwrap();
     });
     eprintln!(
         "labd (dev mode) on http://{addr}, data in {}",
@@ -303,7 +308,7 @@ async fn vnc_console_through_real_guacd() {
         let mut keepalive = tokio::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
-                _ = tokio::time::sleep_until(until) => break,
+                () = tokio::time::sleep_until(until) => break,
                 _ = keepalive.tick() => {
                     ws.send(Message::text("3.nop;")).await.expect("tunnel still open");
                 }

@@ -32,7 +32,7 @@ impl agent::AgentTransport for DomainAgent<'_> {
                         Some(agent::AGENT_HINT),
                     )
                 } else {
-                    from_virt(e, &format!("run {execute} in the guest"))
+                    from_virt(&e, &format!("run {execute} in the guest"))
                 }
             })?;
         agent::parse_reply(execute, &reply)

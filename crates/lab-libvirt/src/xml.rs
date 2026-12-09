@@ -163,7 +163,7 @@ pub fn render_domain(d: &DomainPlan) -> String {
         let _ = write!(w, " base='{}'", esc(base));
     }
     let _ = writeln!(w, "/>");
-    if let Some(id) = libosinfo_id(&m.os, &m.variant) {
+    if let Some(id) = libosinfo_id(m.os, &m.variant) {
         let _ = writeln!(
             w,
             "    <libosinfo:libosinfo xmlns:libosinfo='http://libosinfo.org/xmlns/libvirt/domain/1.0'>\n      <libosinfo:os id='{}'/>\n    </libosinfo:libosinfo>",
@@ -292,7 +292,7 @@ pub fn render_domain(d: &DomainPlan) -> String {
         }
     );
     // SATA cdroms in order. If the system disk is SATA it holds sda, so start after it.
-    let first = if d.disk_bus == DiskBus::Sata { 1 } else { 0 };
+    let first = usize::from(d.disk_bus == DiskBus::Sata);
     for (i, iso) in d.cdroms.iter().enumerate() {
         let boot = if d.boot_from_cdrom && i == 0 {
             "\n      <boot order='1'/>"
@@ -406,7 +406,7 @@ pub fn sata_dev(i: usize) -> String {
 }
 
 /// Best-effort libosinfo id so virt-manager shows the right icon/defaults.
-fn libosinfo_id(os: &OsFamily, variant: &str) -> Option<&'static str> {
+fn libosinfo_id(os: OsFamily, variant: &str) -> Option<&'static str> {
     let v = variant.to_ascii_lowercase();
     Some(match os {
         OsFamily::Windows if v.contains("10") && !v.contains("11") => "http://microsoft.com/win/10",

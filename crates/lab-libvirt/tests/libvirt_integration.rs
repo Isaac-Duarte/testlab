@@ -8,6 +8,11 @@
 //! when an assertion fails. Pre-existing VMs (`win11-controlup`, `chromeos-flex`) are only
 //! listed.
 
+#![expect(
+    clippy::print_stderr,
+    reason = "live libvirt integration tests log step progress to stderr"
+)]
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -75,7 +80,7 @@ impl TestDomain {
         let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
         let name = format!("tl-test-{kind}-{suffix}");
         assert!(name.starts_with("tl-test-"));
-        TestDomain { name }
+        Self { name }
     }
 }
 
@@ -294,7 +299,10 @@ async fn linked_clone_lifecycle_with_snapshots() {
     // stop(force) -> Stopped; offline snapshot; revert across states
     p.stop(name, true).await.unwrap();
     assert_eq!(p.state(name).await.unwrap(), MachineState::Stopped);
-    assert!(p.consoles(name).await.unwrap().is_empty());
+    assert_eq!(
+        p.consoles(name).await.unwrap(),
+        [] as [lab_core::ConsoleEndpoint; 0]
+    );
     assert_eq!(p.ip_address(name).await.unwrap(), None);
     p.snapshot(name, "offline", "stopped state").await.unwrap();
     // Both snapshots live inside the overlay and the qcow2 NVRAM (internal snapshots).
@@ -611,7 +619,7 @@ async fn external_snapshot_fallback_for_raw_nvram_domains() {
     assert!(
         !dir.exists(),
         "leftovers: {:?}",
-        std::fs::read_dir(&dir).map(|d| d.count())
+        std::fs::read_dir(&dir).map(std::iter::Iterator::count)
     );
     assert!(base.is_file());
 }
@@ -664,6 +672,15 @@ async fn delete_refuses_foreign_domains() {
 #[ignore = "needs libvirt on the host"]
 async fn two_instances_never_see_or_touch_each_others_domains() {
     use lab_core::Ownership;
+    async fn listing(p: &LibvirtProvider) -> Vec<(String, lab_core::Ownership)> {
+        p.list()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.backend_ref.starts_with("tl-test-"))
+            .map(|m| (m.backend_ref, m.ownership))
+            .collect()
+    }
     let run = &uuid::Uuid::new_v4().simple().to_string()[..6];
     let (ia, ib) = (
         format!("test-instance-a-{run}"),
@@ -682,16 +699,6 @@ async fn two_instances_never_see_or_touch_each_others_domains() {
         .unwrap();
     eprintln!("instance A = {ia} defined {}", ta.name);
     eprintln!("instance B = {ib} defined {}", tb.name);
-
-    async fn listing(p: &LibvirtProvider) -> Vec<(String, lab_core::Ownership)> {
-        p.list()
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|m| m.backend_ref.starts_with("tl-test-"))
-            .map(|m| (m.backend_ref, m.ownership))
-            .collect()
-    }
     let la = listing(&a).await;
     let lb = listing(&b).await;
     eprintln!("A lists: {la:?}");
@@ -776,7 +783,7 @@ async fn two_instances_never_see_or_touch_each_others_domains() {
 }
 
 /// `tc` for the network test: `$LAB_TC_COMMAND` (e.g. labd's tests/tc-via-docker when the
-/// build user has no CAP_NET_ADMIN), else plain `tc`.
+/// build user has no `CAP_NET_ADMIN`), else plain `tc`.
 fn tc_command() -> Vec<String> {
     match std::env::var("LAB_TC_COMMAND") {
         Ok(c) if !c.trim().is_empty() => c.split_whitespace().map(str::to_owned).collect(),

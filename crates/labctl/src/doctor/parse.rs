@@ -159,7 +159,7 @@ pub fn nvidia_smi_q(output: &str) -> NvidiaInfo {
             // A header line without a colon, e.g. "    Encoder Stats".
             let t = line.trim();
             if indent == 4 && !t.is_empty() {
-                section = t.to_owned();
+                t.clone_into(&mut section);
             }
             if indent == 0 && t.starts_with("GPU ") {
                 info.gpus.push(NvidiaGpu::default());
@@ -177,10 +177,10 @@ pub fn nvidia_smi_q(output: &str) -> NvidiaInfo {
             }
             (4, "Product Name") => {
                 if let Some(g) = info.gpus.last_mut() {
-                    g.name = v.to_owned();
+                    v.clone_into(&mut g.name);
                 }
             }
-            (4, _) if v.is_empty() => section = k.to_owned(),
+            (4, _) if v.is_empty() => k.clone_into(&mut section),
             (8, key) => {
                 let Some(g) = info.gpus.last_mut() else {
                     continue;
@@ -423,7 +423,7 @@ pub fn labd_health(json: &str) -> Option<Health> {
 
 /// Pick the Secure Boot NVRAM template from QEMU firmware descriptors (in priority order):
 /// one with Microsoft's keys enrolled if any, else the first empty one (labd enrolls a copy,
-/// `made` if it exists). Only x86_64 q35 flash builds with a separate template count.
+/// `made` if it exists). Only `x86_64` q35 flash builds with a separate template count.
 pub fn secure_boot_vars<'a>(
     docs: impl IntoIterator<Item = &'a str>,
     exists: impl Fn(&Path) -> bool,
@@ -519,7 +519,7 @@ mod tests {
 
     #[test]
     fn ldd_output() {
-        assert!(ldd_missing(LDD_OK).is_empty());
+        assert_eq!(ldd_missing(LDD_OK), [] as [std::string::String; 0]);
         assert_eq!(
             ldd_missing(LDD_BROKEN),
             vec!["libcrypto.so.4", "libjson-glib-1.0.so.0"]

@@ -218,9 +218,9 @@ pub async fn write_iso(iso: &Path, label: &str, files: &[(&str, String)]) -> Lab
         for (rel, body) in files {
             let p = stage.join(rel);
             if let Some(d) = p.parent() {
-                tokio::fs::create_dir_all(d).await.map_err(io_err)?;
+                tokio::fs::create_dir_all(d).await.map_err(|e| io_err(&e))?;
             }
-            tokio::fs::write(&p, body).await.map_err(io_err)?;
+            tokio::fs::write(&p, body).await.map_err(|e| io_err(&e))?;
         }
         let tmp: PathBuf = iso.with_extension("iso.part");
         let out = tokio::process::Command::new("xorriso")
@@ -256,14 +256,14 @@ pub async fn write_iso(iso: &Path, label: &str, files: &[(&str, String)]) -> Lab
                 Some("Check free disk space in Testlab's data folder."),
             ));
         }
-        tokio::fs::rename(&tmp, iso).await.map_err(io_err)
+        tokio::fs::rename(&tmp, iso).await.map_err(|e| io_err(&e))
     }
     .await;
     let _ = tokio::fs::remove_dir_all(&stage).await;
     result
 }
 
-fn io_err(e: std::io::Error) -> LabError {
+fn io_err(e: &std::io::Error) -> LabError {
     LabError::backend(format!("couldn't write the seed disc: {e}"), None)
 }
 
@@ -449,7 +449,7 @@ mod tests {
             .parent()
             .unwrap()
             .children()
-            .filter(|n| n.is_element())
+            .filter(roxmltree::Node::is_element)
             .map(|n| n.tag_name().name())
             .collect();
         assert_eq!(names, ["AdministratorPassword", "LocalAccounts"]);

@@ -263,20 +263,20 @@ api_type! {
 }
 
 impl Resources {
-    pub fn preset(p: &SizePreset, os: &OsFamily) -> Option<Resources> {
+    pub fn preset(p: &SizePreset, os: &OsFamily) -> Option<Self> {
         let win = matches!(os, OsFamily::Windows);
         Some(match p {
-            SizePreset::Small => Resources {
+            SizePreset::Small => Self {
                 vcpus: 2,
                 memory_mib: if win { 4096 } else { 2048 },
                 disk_gib: if win { 64 } else { 24 },
             },
-            SizePreset::Medium => Resources {
+            SizePreset::Medium => Self {
                 vcpus: 4,
                 memory_mib: if win { 8192 } else { 4096 },
                 disk_gib: if win { 80 } else { 40 },
             },
-            SizePreset::Large => Resources {
+            SizePreset::Large => Self {
                 vcpus: 8,
                 memory_mib: 16384,
                 disk_gib: if win { 128 } else { 80 },
@@ -288,7 +288,7 @@ impl Resources {
 
 impl From<&crate::LabError> for ApiError {
     fn from(e: &crate::LabError) -> Self {
-        ApiError {
+        Self {
             code: e.code().to_owned(),
             message: e.to_string(),
             hint: e.hint().map(str::to_owned),

@@ -41,7 +41,7 @@ pub const DESCRIPTOR_DIRS: &[&str] = &["/usr/share/qemu/firmware", "/etc/qemu/fi
 impl FirmwareSet {
     /// Scan the standard descriptor directories. Later directories override files with the
     /// same name (same rule QEMU/libvirt use); files are considered in name order.
-    pub fn detect() -> FirmwareSet {
+    pub fn detect() -> Self {
         let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
         for dir in DESCRIPTOR_DIRS {
             let Ok(rd) = std::fs::read_dir(dir) else {
@@ -58,15 +58,15 @@ impl FirmwareSet {
             .values()
             .filter_map(|p| std::fs::read_to_string(p).ok())
             .collect();
-        Self::from_descriptors(docs.iter().map(String::as_str), |p| p.exists())
+        Self::from_descriptors(docs.iter().map(String::as_str), std::path::Path::exists)
     }
 
     /// Pure selection logic over descriptor JSON documents (in priority order).
     pub fn from_descriptors<'a>(
         docs: impl IntoIterator<Item = &'a str>,
         exists: impl Fn(&Path) -> bool,
-    ) -> FirmwareSet {
-        let mut set = FirmwareSet::default();
+    ) -> Self {
+        let mut set = Self::default();
         let mut secure_without_keys: Option<Firmware> = None;
         for doc in docs {
             let Some(fw) = parse_descriptor(doc) else {
@@ -97,7 +97,7 @@ impl FirmwareSet {
     /// keys enrolled ([`crate::secureboot`]), made once in `dir` (named after the template's
     /// hash, so a firmware update makes a new one). Existing machines keep their own NVRAM.
     /// On error the set is unchanged and the error explains why.
-    pub fn with_testlab_keys(self, dir: &Path) -> (FirmwareSet, Option<String>) {
+    pub fn with_testlab_keys(self, dir: &Path) -> (Self, Option<String>) {
         let Some(sec) = self.secure.clone() else {
             return (self, None);
         };
@@ -114,7 +114,7 @@ impl FirmwareSet {
                     ..sec
                 };
                 (
-                    FirmwareSet {
+                    Self {
                         secure: Some(secure),
                         ..self
                     },
@@ -156,7 +156,7 @@ fn testlab_keys(fw: &Firmware, dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Parse one descriptor. Returns None unless it is a plain x86_64 q35 UEFI flash build
+/// Parse one descriptor. Returns None unless it is a plain `x86_64` q35 UEFI flash build
 /// with a separate NVRAM template (no SEV/TDX/stateless builds).
 fn parse_descriptor(doc: &str) -> Option<Firmware> {
     let v: Value = serde_json::from_str(doc).ok()?;
@@ -326,7 +326,7 @@ mod tests {
         assert_eq!((same, err), (set, None));
         // Unreadable template: unchanged, with the reason.
         let set = FirmwareSet::from_descriptors([ARCH_SECURE], |_| true);
-        let mut odd = set.clone();
+        let mut odd = set;
         if let Some(s) = odd.secure.as_mut() {
             s.vars_template = "/nonexistent/VARS.fd".into();
         }

@@ -63,7 +63,7 @@ pub struct Status {
     pub device: Option<String>,
     pub rotational: Option<bool>,
     pub usb: Option<bool>,
-    /// st_dev of the folder (or its nearest existing parent).
+    /// `st_dev` of the folder (or its nearest existing parent).
     pub dev: Option<u64>,
 }
 
@@ -99,7 +99,7 @@ pub struct Storage {
 
 impl Storage {
     pub fn new(config: &Config, fs: Arc<dyn Fs>) -> Self {
-        Storage {
+        Self {
             locations: vec![
                 Location {
                     kind: StorageKind::Data,
@@ -504,7 +504,7 @@ archive_mount = "/srv/labstore"
         let fs = Arc::new(base_fs());
         let s = Storage::new(&cfg(), fs.clone());
         let st = s.status(StorageKind::Archive);
-        let (reason, hint) = st.usable.clone().unwrap_err();
+        let (reason, hint) = st.usable.unwrap_err();
         assert_eq!(
             reason,
             "The storage drive at /srv/labstore isn't connected, so the archive can't be used"
@@ -583,10 +583,7 @@ archive_mount = "/srv/labstore"
     #[test]
     fn space_check_says_needed_free_and_where() {
         let fs = Arc::new(base_fs());
-        let s = Storage::new(
-            &Config::from_toml("data_dir = \"/fast/tl\"").unwrap(),
-            fs.clone(),
-        );
+        let s = Storage::new(&Config::from_toml("data_dir = \"/fast/tl\"").unwrap(), fs);
         s.require_space(StorageKind::Data, 50 << 30, "the build")
             .unwrap();
         let e = s

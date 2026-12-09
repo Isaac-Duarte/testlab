@@ -37,7 +37,7 @@ pub struct FakeProvider {
     kind: ProviderKind,
     vms: Mutex<HashMap<String, FakeVm>>,
     calls: Mutex<Vec<String>>,
-    /// Artificial latency for create(), to test progress and cancellation.
+    /// Artificial latency for `create()`, to test progress and cancellation.
     pub create_delay: Mutex<Duration>,
     /// Artificial latency for every other call that changes a VM (start, stop, reboot,
     /// delete, snapshot, revert), so jobs are visibly "running" for a moment (e2e fake mode).
@@ -54,22 +54,20 @@ pub struct FakeProvider {
     pub consoles: Mutex<Option<Vec<ConsoleEndpoint>>>,
     /// What `hostname` run through `exec` prints, per VM (default: "fake-guest").
     pub hostnames: Mutex<HashMap<String, String>>,
-    /// Every `exec` call: (backend_ref, program, args).
+    /// Every `exec` call: (`backend_ref`, program, args).
     pub execs: Mutex<Vec<(String, String, Vec<String>)>>,
-    /// Every `push_file` call: (backend_ref, guest path, bytes).
+    /// Every `push_file` call: (`backend_ref`, guest path, bytes).
     pub pushes: Mutex<Vec<(String, String, u64)>>,
     /// Answers `exec` calls (program, args) before the defaults; None = use the default.
-    #[allow(clippy::type_complexity)]
     pub exec_handler: Mutex<Option<ExecHandler>>,
-    /// Like `exec_handler`, but also told which VM (backend_ref) runs the program; asked
+    /// Like `exec_handler`, but also told which VM (`backend_ref`) runs the program; asked
     /// first. See [`FakeLinuxAgent`].
-    #[allow(clippy::type_complexity)]
     pub guest_handler: Mutex<Option<GuestHandler>>,
     /// What `pull_file` writes for a guest path (default: empty).
     pub guest_files: Mutex<HashMap<String, Vec<u8>>>,
 }
 
-/// See [`FakeProvider::guest_handler`]: (backend_ref, program, args).
+/// See [`FakeProvider::guest_handler`]: (`backend_ref`, program, args).
 pub type GuestHandler =
     std::sync::Arc<dyn Fn(&str, &str, &[String]) -> Option<ExecOutput> + Send + Sync>;
 
@@ -137,8 +135,8 @@ impl FakeProvider {
             op_delay: Mutex::new(Duration::ZERO),
             fail_next: Mutex::new(None),
             fail_method: Mutex::new(None),
-            no_ip: Default::default(),
-            ignore_shutdown: Default::default(),
+            no_ip: std::sync::atomic::AtomicBool::default(),
+            ignore_shutdown: std::sync::atomic::AtomicBool::default(),
             consoles: Mutex::new(None),
             hostnames: Mutex::default(),
             execs: Mutex::default(),
@@ -294,7 +292,7 @@ impl FakeProvider {
     pub fn fake_mac(backend_ref: &str) -> String {
         let n = backend_ref
             .bytes()
-            .fold(11u32, |a, b| a.wrapping_mul(131).wrapping_add(b as u32));
+            .fold(11u32, |a, b| a.wrapping_mul(131).wrapping_add(u32::from(b)));
         let b = n.to_be_bytes();
         format!("52:54:00:{:02x}:{:02x}:{:02x}", b[1], b[2], b[3])
     }
@@ -302,7 +300,7 @@ impl FakeProvider {
     fn fake_ip(backend_ref: &str) -> String {
         let n = backend_ref
             .bytes()
-            .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+            .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
         format!("192.168.122.{}", 10 + n % 200)
     }
 }
@@ -594,7 +592,7 @@ impl Provider for FakeProvider {
         guest_path: &str,
     ) -> LabResult<u64> {
         self.mutate("push_file", backend_ref)?;
-        let n = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+        let n = std::fs::metadata(local).map_or(0, |m| m.len());
         self.pushes
             .lock()
             .unwrap()
@@ -809,7 +807,7 @@ impl Provider for FakeProvider {
 /// script would. Tests flip its switches; e2e fake mode attaches one to every provider.
 #[derive(Debug)]
 pub struct FakeLinuxAgent {
-    /// VMs (backend_ref) that have the agent.
+    /// VMs (`backend_ref`) that have the agent.
     pub installed: Mutex<std::collections::HashSet<String>>,
     /// The agent's service runs (else it's "failed").
     pub running: std::sync::atomic::AtomicBool,
@@ -817,7 +815,7 @@ pub struct FakeLinuxAgent {
     pub install_exit: std::sync::atomic::AtomicI32,
     /// Install as a package (`controlup-agent`, a .deb) instead of the install script's files.
     pub as_package: std::sync::atomic::AtomicBool,
-    /// Every install command run: (backend_ref, program, args).
+    /// Every install command run: (`backend_ref`, program, args).
     pub runs: Mutex<Vec<(String, String, Vec<String>)>>,
     /// Packages the uninstall script was asked to remove.
     pub removed: Mutex<Vec<String>>,
@@ -827,8 +825,8 @@ pub struct FakeLinuxAgent {
 pub const FAKE_LINUX_LOG: &str = "2026-12-08T10:00:00 sipagent: started\n";
 
 impl FakeLinuxAgent {
-    pub fn attach(provider: &FakeProvider) -> std::sync::Arc<FakeLinuxAgent> {
-        let g = std::sync::Arc::new(FakeLinuxAgent {
+    pub fn attach(provider: &FakeProvider) -> std::sync::Arc<Self> {
+        let g = std::sync::Arc::new(Self {
             installed: Mutex::default(),
             running: std::sync::atomic::AtomicBool::new(true),
             install_exit: std::sync::atomic::AtomicI32::new(0),
@@ -905,10 +903,24 @@ impl FakeLinuxAgent {
                         s.push_str(
                             "pkg\tdeb\tcontrolup-agent\t1.2.3-1\tControlUp agent (test package)\n",
                         );
-                        s.push_str(&format!("unit\tId=controlup-agent.service\tDescription=ControlUp Agent\tLoadState=loaded\t{active}\tUnitFileState=enabled\n"));
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut s,
+                            format_args!(
+                                "unit\tId=controlup-agent.service\tDescription=ControlUp Agent\tLoadState=loaded\t{active}\tUnitFileState=enabled\n"
+                            ),
+                        );
                     } else {
-                        s.push_str(&format!("unit\tId={}\tDescription=ControlUp Edge DX Service\tLoadState=loaded\t{active}\tUnitFileState=enabled\n", linux::SCRIPT_UNIT));
-                        s.push_str(&format!("file\t{}\n", linux::SCRIPT_AGENT));
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut s,
+                            format_args!(
+                                "unit\tId={}\tDescription=ControlUp Edge DX Service\tLoadState=loaded\t{active}\tUnitFileState=enabled\n",
+                                linux::SCRIPT_UNIT
+                            ),
+                        );
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut s,
+                            format_args!("file\t{}\n", linux::SCRIPT_AGENT),
+                        );
                     }
                 }
                 s.push_str("end\n");
@@ -926,14 +938,20 @@ impl FakeLinuxAgent {
                     linux::INSTALL_OUTPUT
                 );
                 if self.has(vm) {
-                    s.push_str(&format!(
-                        "staged\t/var/log/avacee/sipagent.log\t{d}/0002.bin\t99999999\t40\t1\t\n"
-                    ));
-                    s.push_str(&format!(
-                        "staged\t{}/{}.txt\t{d}/0003.bin\t80\t80\t0\t\n",
-                        linux::JOURNAL_DIR,
-                        linux::SCRIPT_UNIT
-                    ));
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut s,
+                        format_args!(
+                            "staged\t/var/log/avacee/sipagent.log\t{d}/0002.bin\t99999999\t40\t1\t\n"
+                        ),
+                    );
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut s,
+                        format_args!(
+                            "staged\t{}/{}.txt\t{d}/0003.bin\t80\t80\t0\t\n",
+                            linux::JOURNAL_DIR,
+                            linux::SCRIPT_UNIT
+                        ),
+                    );
                 }
                 s.push_str("end\n");
                 out(0, s)

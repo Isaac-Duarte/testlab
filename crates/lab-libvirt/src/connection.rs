@@ -43,7 +43,10 @@ pub(crate) fn open(uri: &str) -> LabResult<Connect> {
 impl Inner {
     /// Return a live libvirt connection, reconnecting if libvirtd restarted or dropped it.
     pub(crate) fn conn(&self) -> LabResult<Connect> {
-        let mut slot = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(c) = slot.as_ref()
             && c.is_alive().unwrap_or(false)
         {
@@ -67,7 +70,7 @@ pub(crate) fn lookup(conn: &Connect, name: &str) -> LabResult<Domain> {
         if e.code() == Enum::Known(ErrorNumber::NoDomain) {
             LabError::not_found(format!("machine '{name}'"))
         } else {
-            from_virt(e, &format!("look up '{name}'"))
+            from_virt(&e, &format!("look up '{name}'"))
         }
     })
 }
@@ -80,7 +83,7 @@ pub(crate) fn facts(
 ) -> LabResult<DomainFacts> {
     let xml = dom
         .xml_desc(flags)
-        .map_err(|e| from_virt(e, &format!("read the definition of '{name}'")))?;
+        .map_err(|e| from_virt(&e, &format!("read the definition of '{name}'")))?;
     inspect::parse_domain(&xml)
 }
 
@@ -134,13 +137,13 @@ pub(crate) fn stamp(inner: &Inner, dom: &Domain, name: &str) -> LabResult<()> {
         Some(xml::TESTLAB_NS),
         flags,
     )
-    .map_err(|e| from_virt(e, &format!("mark '{name}' as this labd's machine")))
+    .map_err(|e| from_virt(&e, &format!("mark '{name}' as this labd's machine")))
 }
 
 /// Whether `dom` is currently running.
 pub(crate) fn is_active(dom: &Domain, name: &str) -> LabResult<bool> {
     dom.is_active()
-        .map_err(|e| from_virt(e, &format!("check whether '{name}' is running")))
+        .map_err(|e| from_virt(&e, &format!("check whether '{name}' is running")))
 }
 
 /// Standard error when an operation requires a running domain.
@@ -152,7 +155,7 @@ pub(crate) fn not_running(name: &str) -> LabError {
 }
 
 /// Map a blocking-pool join failure into a backend [`LabError`].
-pub(crate) fn join_err(e: tokio::task::JoinError) -> LabError {
+pub(crate) fn join_err(e: &tokio::task::JoinError) -> LabError {
     LabError::backend(format!("libvirt worker thread failed: {e}"), None)
 }
 
@@ -164,12 +167,20 @@ pub(crate) fn join_err(e: tokio::task::JoinError) -> LabError {
 pub(crate) fn block_info(dom: &Domain, target: &str) -> Option<(u64, u64)> {
     let c = std::ffi::CString::new(target).ok()?;
     let mut info = std::mem::MaybeUninit::<sys::virDomainBlockInfo>::zeroed();
+    #[expect(
+        unsafe_code,
+        reason = "virt 0.5 Domain::block_info ignores return codes; FFI call required"
+    )]
     // SAFETY: `dom` keeps the domain pointer alive for this call; `info` is a plain C
     // struct we own, zero-initialised, written by libvirt only on success.
     let rc = unsafe { sys::virDomainGetBlockInfo(dom.as_ptr(), c.as_ptr(), info.as_mut_ptr(), 0) };
     if rc < 0 {
         return None;
     }
+    #[expect(
+        unsafe_code,
+        reason = "virDomainGetBlockInfo succeeded and populated the POD struct"
+    )]
     // SAFETY: zero-initialised POD, filled in by libvirt on success.
     let info = unsafe { info.assume_init() };
     Some((info.capacity, info.allocation))

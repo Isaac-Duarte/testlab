@@ -235,7 +235,7 @@ proc /proc proc rw,nosuid 0 0
         assert_eq!(m.mount_point, PathBuf::from("/srv/controlup"));
         assert_eq!(m.fstype, "ext4");
         assert_eq!(m.source, "/dev/nvme2n1p1");
-        assert!(m.majmin.is_empty());
+        assert_eq!(m.majmin, "");
 
         let m = mount_for(&entries, Path::new("/srv/controlupx/a")).unwrap();
         assert_eq!(m.fstype, "btrfs");

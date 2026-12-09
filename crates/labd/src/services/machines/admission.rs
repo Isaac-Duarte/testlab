@@ -107,7 +107,7 @@ pub fn check_minimum(os_variant: &str, r: &Resources) -> LabResult<()> {
 }
 
 /// Backend provider kind for a given OS family.
-fn provider_kind_for(os: &OsFamily) -> ProviderKind {
+fn provider_kind_for(os: OsFamily) -> ProviderKind {
     match os {
         OsFamily::MacOs => ProviderKind::Tart,
         _ => ProviderKind::Libvirt,
@@ -237,10 +237,13 @@ pub fn check_running_quota_n(
             hint: Some(stop_hint.clone()),
         });
     }
-    let n = n as u64;
-    let cpu: u64 =
-        active.iter().map(|m| m.resources.vcpus as u64).sum::<u64>() + need.vcpus as u64 * n;
-    if cpu > q.max_vcpus as u64 {
+    let n = u64::from(n);
+    let cpu: u64 = active
+        .iter()
+        .map(|m| u64::from(m.resources.vcpus))
+        .sum::<u64>()
+        + u64::from(need.vcpus) * n;
+    if cpu > u64::from(q.max_vcpus) {
         return Err(over(format!(
             "{cpu} vCPUs running of {} allowed",
             q.max_vcpus
@@ -350,7 +353,7 @@ pub async fn check_create(
             Some("Turn off GPU, or pick a Linux OS."),
         ));
     }
-    let kind = provider_kind_for(&req.os);
+    let kind = provider_kind_for(req.os);
     let provider = provider_for(st, &kind)?;
     let mut taken = Vec::new();
     for name in names {
@@ -376,7 +379,7 @@ pub async fn check_create(
         }
     }
     let network = match req.network.as_deref().map(str::trim) {
-        None | Some("") | Some("lab") => st.config.network.clone(),
+        None | Some("" | "lab") => st.config.network.clone(),
         Some(other) => {
             return Err(LabError::invalid(
                 format!(
@@ -408,16 +411,15 @@ pub async fn check_create(
             c
         }
     };
-    let custom = match req.base_image_id {
-        Some(id) => Some(
+    let custom = if let Some(id) = req.base_image_id {
+        Some(
             st.images
                 .check_custom(&st.db, &req.os, &req.os_variant, id)
                 .await?,
-        ),
-        None => {
-            st.images.check(&st.db, &req.os, &req.os_variant).await?;
-            None
-        }
+        )
+    } else {
+        st.images.check(&st.db, &req.os, &req.os_variant).await?;
+        None
     };
     let mut resources = resources;
     if let Some(c) = custom.as_ref().and_then(|r| r.image.custom.as_ref())
@@ -429,12 +431,12 @@ pub async fn check_create(
     let owned = db::list_owned_machines(&st.db, user.0.id).await?;
     let fits = async |n: u32| -> LabResult<()> {
         let disk = Resources {
-            disk_gib: resources.disk_gib * n as u64,
+            disk_gib: resources.disk_gib * u64::from(n),
             ..resources.clone()
         };
         check_disk_quota(&user.0, user, &owned, &disk)?;
         check_running_quota_n(&user.0, user, &owned, None, &resources, n)?;
-        admit(st, resources.memory_mib * n as u64, None).await
+        admit(st, resources.memory_mib * u64::from(n), None).await
     };
     if let Err(e) = fits(count).await {
         if count == 1 || !matches!(e, LabError::Capacity { .. }) {
@@ -467,7 +469,7 @@ pub async fn check_create(
     };
     st.storage.require_space_as(
         lab_core::StorageKind::Data,
-        crate::storage::CLONE_NEED_BYTES * count as u64,
+        crate::storage::CLONE_NEED_BYTES * u64::from(count),
         &what,
         user.is_admin(),
     )?;

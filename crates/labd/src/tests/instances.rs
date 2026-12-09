@@ -122,7 +122,7 @@ async fn legacy_machine_labd_created_is_claimed_and_keeps_working() {
 async fn legacy_machine_without_a_row_is_another_instances() {
     for import_existing in [false, true] {
         let app = test_app_custom(Arc::new(FakeImages), |c| {
-            c.import_existing_vms = import_existing
+            c.import_existing_vms = import_existing;
         })
         .await;
         get(&app, "/api/me", ALICE).await;

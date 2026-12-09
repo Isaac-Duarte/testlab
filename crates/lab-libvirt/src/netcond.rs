@@ -79,13 +79,13 @@ pub struct NicFacts {
     pub xml: String,
 }
 
-fn xml_err(e: roxmltree::Error) -> LabError {
+fn xml_err(e: &roxmltree::Error) -> LabError {
     LabError::backend(format!("could not parse libvirt XML: {e}"), None)
 }
 
 /// The domain's `<interface>` elements, in order.
 pub fn nics(domain_xml: &str) -> LabResult<Vec<NicFacts>> {
-    let doc = Document::parse(domain_xml).map_err(xml_err)?;
+    let doc = Document::parse(domain_xml).map_err(|e| xml_err(&e))?;
     let Some(devices) = doc
         .root_element()
         .children()
@@ -142,13 +142,13 @@ pub fn rewrite_interface(
     link_up: bool,
     peers: Option<&[String]>,
 ) -> LabResult<String> {
-    let doc = Document::parse(interface_xml).map_err(xml_err)?;
+    let doc = Document::parse(interface_xml).map_err(|e| xml_err(&e))?;
     let root = doc.root_element();
     if !root.has_tag_name("interface") {
         return Err(LabError::backend("not an <interface> element", None));
     }
     let mut cut: Vec<std::ops::Range<usize>> = Vec::new();
-    for c in root.children().filter(|c| c.is_element()) {
+    for c in root.children().filter(roxmltree::Node::is_element) {
         if c.has_tag_name("link") {
             cut.push(c.range());
         } else if c.has_tag_name("filterref") {
@@ -181,7 +181,10 @@ pub fn rewrite_interface(
         if link_up { "up" } else { "down" }
     );
     if let Some(peers) = peers {
-        add.push_str(&format!("\n  <filterref filter='{ISOLATED_FILTER}'>"));
+        let _ = std::fmt::Write::write_fmt(
+            &mut add,
+            format_args!("\n  <filterref filter='{ISOLATED_FILTER}'>"),
+        );
         for p in peers {
             if !valid_mac(p) {
                 return Err(LabError::backend(
@@ -189,10 +192,13 @@ pub fn rewrite_interface(
                     None,
                 ));
             }
-            add.push_str(&format!(
-                "\n    <parameter name='{PEERS_PARAM}' value='{}'/>",
-                p.to_ascii_lowercase()
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut add,
+                format_args!(
+                    "\n    <parameter name='{PEERS_PARAM}' value='{}'/>",
+                    p.to_ascii_lowercase()
+                ),
+            );
         }
         add.push_str("\n  </filterref>");
     }
@@ -209,7 +215,7 @@ pub struct TcCmd {
 
 fn tc(args: &[&str], may_fail: bool) -> TcCmd {
     TcCmd {
-        args: args.iter().map(|s| s.to_string()).collect(),
+        args: args.iter().map(std::string::ToString::to_string).collect(),
         may_fail,
     }
 }
@@ -217,7 +223,7 @@ fn tc(args: &[&str], may_fail: bool) -> TcCmd {
 /// Bytes a token bucket for `rate_kbit` may send at once: `ms` milliseconds of traffic,
 /// at least `min` bytes (a few full-size packets).
 fn burst_bytes(rate_kbit: u32, ms: u64, min: u64) -> u64 {
-    (rate_kbit as u64 * 1000 / 8 * ms / 1000).max(min)
+    (u64::from(rate_kbit) * 1000 / 8 * ms / 1000).max(min)
 }
 
 fn fmt_loss(p: f32) -> String {
@@ -250,7 +256,7 @@ pub fn tc_commands(dev: &str, shaping: Option<&NetShaping>) -> LabResult<Vec<TcC
         "qdisc", "add", "dev", dev, "root", "handle", "1:", "netem", "limit", "10000",
     ]
     .iter()
-    .map(|a| a.to_string())
+    .map(std::string::ToString::to_string)
     .collect();
     if s.delay_ms > 0 {
         netem.push("delay".into());
@@ -386,7 +392,7 @@ fn ensure_isolated_filter(conn: &Connect) -> LabResult<()> {
     let want = isolated_filter_xml();
     let existing = conn
         .list_all_nw_filters(0)
-        .map_err(|e| from_virt(e, "list the network filters"))?
+        .map_err(|e| from_virt(&e, "list the network filters"))?
         .into_iter()
         .find(|f| f.name().ok().as_deref() == Some(ISOLATED_FILTER));
     if let Some(f) = existing {
@@ -406,6 +412,10 @@ fn ensure_isolated_filter(conn: &Connect) -> LabResult<()> {
     }
     let c = std::ffi::CString::new(want)
         .map_err(|_| LabError::backend("the network filter has a NUL byte", None))?;
+    #[expect(
+        unsafe_code,
+        reason = "virt 0.5 does not wrap virNWFilterDefineXML; FFI call required"
+    )]
     // SAFETY: the connection pointer is valid for this call; libvirt copies the XML. The
     // returned filter object is freed right away (dropping the wrapper unrefs it).
     let ptr = unsafe { sys::virNWFilterDefineXML(conn.as_ptr(), c.as_ptr()) };
@@ -419,6 +429,10 @@ fn ensure_isolated_filter(conn: &Connect) -> LabResult<()> {
             Some("Isolated machines need libvirt's network filter driver (nwfilter) on the host."),
         ));
     }
+    #[expect(
+        unsafe_code,
+        reason = "transfers ownership of non-null virNWFilterPtr returned by libvirt for RAII drop"
+    )]
     // SAFETY: `ptr` is a new reference returned by libvirt; the wrapper frees it on drop.
     drop(unsafe { virt::nwfilter::NWFilter::from_ptr(ptr) });
     Ok(())
@@ -441,7 +455,7 @@ pub(crate) fn apply_network_blocking(
     }
     let read = |flags| {
         dom.xml_desc(flags)
-            .map_err(|e| from_virt(e, &format!("read the definition of '{name}'")))
+            .map_err(|e| from_virt(&e, &format!("read the definition of '{name}'")))
     };
     let inactive = read(sys::VIR_DOMAIN_XML_INACTIVE)?;
     let active = is_active(&dom, name)?;
@@ -455,7 +469,7 @@ pub(crate) fn apply_network_blocking(
     let peers = plan.isolate_peers.as_deref();
     let update = |xml: &str, flags: u32, what: &str| {
         dom.update_device_flags(xml, flags)
-            .map_err(|e| from_virt(e, &format!("change the network of '{name}' ({what})")))
+            .map_err(|e| from_virt(&e, &format!("change the network of '{name}' ({what})")))
     };
     // Update the persistent definition first so the next boot inherits it, then the live VM.
     let new_config = rewrite_interface(&config_nic.xml, plan.link_up, peers)?;
@@ -463,7 +477,7 @@ pub(crate) fn apply_network_blocking(
         update(&new_config, sys::VIR_DOMAIN_AFFECT_CONFIG, "definition")?;
     }
     let mut info = lab_core::NicInfo {
-        mac: config_nic.mac.clone(),
+        mac: config_nic.mac,
         tap: None,
     };
     if !active {
@@ -482,9 +496,7 @@ pub(crate) fn apply_network_blocking(
         // When clearing shaping, skip running `tc` if the tap has no shaping qdiscs
         // (a fresh tap after boot has none, and reading qdiscs needs no privilege).
         let clear_needed = plan.shaping.is_some()
-            || show_qdiscs(&inner.cfg.tc_command, &tap)
-                .map(|q| has_shaping(&q))
-                .unwrap_or(true);
+            || show_qdiscs(&inner.cfg.tc_command, &tap).map_or(true, |q| has_shaping(&q));
         if clear_needed {
             let cmds = tc_commands(&tap, plan.shaping.as_ref())?;
             run_tc(&inner.cfg.tc_command, &cmds)?;
@@ -599,7 +611,7 @@ mod tests {
             .collect();
         // Only mac/ip (ebtables) matches: no tcp/udp/all elements, which would be iptables.
         for r in &rules {
-            for m in r.children().filter(|n| n.is_element()) {
+            for m in r.children().filter(roxmltree::Node::is_element) {
                 assert!(
                     ["mac", "ip"].contains(&m.tag_name().name()),
                     "{}",

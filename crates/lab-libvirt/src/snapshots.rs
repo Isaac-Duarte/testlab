@@ -26,12 +26,12 @@ pub(crate) fn list_blocking(inner: &Inner, conn: &Connect, name: &str) -> LabRes
     let dom = lookup_for(inner, conn, name, Access::Read)?;
     let snaps = dom
         .list_all_snapshots(0)
-        .map_err(|e| from_virt(e, &format!("list snapshots of '{name}'")))?;
+        .map_err(|e| from_virt(&e, &format!("list snapshots of '{name}'")))?;
     let mut out = Vec::with_capacity(snaps.len());
     for s in snaps {
         let xml = s
             .xml_desc(0)
-            .map_err(|e| from_virt(e, &format!("read a snapshot of '{name}'")))?;
+            .map_err(|e| from_virt(&e, &format!("read a snapshot of '{name}'")))?;
         let f = inspect::parse_snapshot(&xml)?;
         // External snapshots have their own files; internal ones live inside the
         // qcow2 and libvirt cannot report their individual size.
@@ -78,7 +78,7 @@ pub(crate) fn create_blocking(
     if f.supports_internal_snapshots() {
         let xml = xml::render_internal_snapshot(snap, description);
         dom.create_snapshot_xml(&xml, 0)
-            .map_err(|e| from_virt(e, &what))?;
+            .map_err(|e| from_virt(&e, &what))?;
         return Ok(());
     }
     // External fallback for imported domains with raw NVRAM or non-qcow2 disks.
@@ -109,7 +109,7 @@ pub(crate) fn create_blocking(
         flags |= sys::VIR_DOMAIN_SNAPSHOT_CREATE_DISK_ONLY;
     }
     dom.create_snapshot_xml(&xml, flags)
-        .map_err(|e| from_virt(e, &what))?;
+        .map_err(|e| from_virt(&e, &what))?;
     Ok(())
 }
 
@@ -141,9 +141,13 @@ pub(crate) fn revert_blocking(
                     && e.message().contains("already exists") =>
             {
                 collisions += 1;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "runs on a spawn_blocking worker thread waiting past libvirt 1s external snapshot overlay timestamp"
+                )]
                 std::thread::sleep(Duration::from_millis(1100));
             }
-            Err(e) => return Err(from_virt(e, &what)),
+            Err(e) => return Err(from_virt(&e, &what)),
         }
     }
     // A snapshot taken before this instance claimed the machine restores a
@@ -164,7 +168,7 @@ pub(crate) fn delete_blocking(
     let dom = lookup_for(inner, conn, dname, Access::Use)?;
     find_snapshot(&dom, dname, snap)?
         .delete(0)
-        .map_err(|e| from_virt(e, &format!("delete snapshot '{snap}' of '{dname}'")))
+        .map_err(|e| from_virt(&e, &format!("delete snapshot '{snap}' of '{dname}'")))
 }
 
 fn find_snapshot(dom: &Domain, dname: &str, snap: &str) -> LabResult<DomainSnapshot> {
@@ -172,7 +176,7 @@ fn find_snapshot(dom: &Domain, dname: &str, snap: &str) -> LabResult<DomainSnaps
         if e.code() == Enum::Known(ErrorNumber::NoDomainSnapshot) {
             LabError::not_found(format!("snapshot '{snap}' of '{dname}'"))
         } else {
-            from_virt(e, &format!("find snapshot '{snap}' of '{dname}'"))
+            from_virt(&e, &format!("find snapshot '{snap}' of '{dname}'"))
         }
     })
 }

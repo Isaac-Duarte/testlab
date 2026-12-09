@@ -11,7 +11,7 @@ pub trait HostProbe: Send + Sync {
     async fn capacity(&self) -> LabResult<HostCapacity>;
 }
 
-/// Reads the real host: `/proc/meminfo`, statvfs(data_dir), `nvidia-smi`.
+/// Reads the real host: `/proc/meminfo`, `statvfs(data_dir)`, `nvidia-smi`.
 pub struct SystemProbe {
     pub data_dir: PathBuf,
     pub memory_reserve_mib: u64,
@@ -28,9 +28,7 @@ impl HostProbe for SystemProbe {
                 LabError::Other("couldn't parse MemTotal/MemAvailable from /proc/meminfo".into())
             })?;
         let (disk_total_gib, disk_free_gib) = disk_usage(&self.data_dir)?;
-        let cpu_threads = std::thread::available_parallelism()
-            .map(|n| n.get() as u32)
-            .unwrap_or(1);
+        let cpu_threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
         Ok(HostCapacity {
             hostname: hostname().await,
             memory_total_mib,
@@ -105,7 +103,7 @@ pub fn parse_nvidia_smi(csv: &str) -> Option<GpuInfo> {
         return None;
     }
     // "[N/A]" (or "[Not Supported]") → 0
-    let num = |s: &str| s.parse::<f64>().map(|v| v as u64).unwrap_or(0);
+    let num = |s: &str| s.parse::<f64>().map_or(0, |v| v as u64);
     Some(GpuInfo {
         name: cols[0].to_owned(),
         memory_total_mib: num(cols[1]),
@@ -177,7 +175,7 @@ mod tests {
     #[test]
     fn meminfo() {
         let t = "MemTotal:       131072000 kB\nMemFree:  1 kB\nMemAvailable:   65536000 kB\n";
-        assert_eq!(parse_meminfo(t), Some((128000, 64000)));
+        assert_eq!(parse_meminfo(t), Some((128_000, 64_000)));
         assert_eq!(parse_meminfo("MemTotal: 1 kB\n"), None);
     }
 

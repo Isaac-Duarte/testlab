@@ -15,7 +15,7 @@ use super::*;
 use crate::images::FakeImages;
 use crate::lifecycle::{self, EXPIRY_GRACE, Now};
 
-const DAY: Duration = Duration::from_secs(24 * 3600);
+const DAY: Duration = Duration::from_hours(24);
 const MIN: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -660,7 +660,7 @@ async fn restart_does_not_stop_everything_at_once() {
     let r = lifecycle::sweep(&app.state, t.after(4 * HOUR + MIN))
         .await
         .unwrap();
-    let mut stopped = r.stopped.clone();
+    let mut stopped = r.stopped;
     stopped.sort();
     let mut want = vec![a, b];
     want.sort();

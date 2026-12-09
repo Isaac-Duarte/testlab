@@ -70,7 +70,7 @@ pub trait Provider: Send + Sync {
     async fn list(&self) -> LabResult<Vec<DiscoveredMachine>>;
     async fn state(&self, backend_ref: &str) -> LabResult<MachineState>;
 
-    /// Create (but don't necessarily start) a machine; returns its backend_ref.
+    /// Create (but don't necessarily start) a machine; returns its `backend_ref`.
     async fn create(&self, spec: &CreateSpec) -> LabResult<String>;
     async fn start(&self, backend_ref: &str) -> LabResult<()>;
     /// Graceful shutdown; `force` = power off.
@@ -139,7 +139,7 @@ pub trait Provider: Send + Sync {
 
     /// Re-create a machine from an export in `src` (files are copied, `src` is unchanged).
     /// `base_image`: a base to link the copy to again (saves space), when it still exists.
-    /// Returns the backend_ref (normally `export`'s original name).
+    /// Returns the `backend_ref` (normally `export`'s original name).
     async fn import_export(
         &self,
         src: &std::path::Path,
@@ -273,7 +273,7 @@ pub struct NetworkPlan {
 
 impl NetworkPlan {
     pub fn normal() -> Self {
-        NetworkPlan {
+        Self {
             link_up: true,
             isolate_peers: None,
             shaping: None,

@@ -8,6 +8,11 @@
 //! Everything lives under `$LAB_TEST_ROOT/storage/` and is removed at the end, as is the
 //! domain, even when an assertion fails.
 
+#![expect(
+    clippy::print_stderr,
+    reason = "live integration tests log step progress to stderr"
+)]
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

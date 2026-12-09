@@ -57,7 +57,7 @@ impl SecretBox {
     /// A box with a random key that lives only in memory (tests).
     pub fn ephemeral() -> Self {
         let key = Zeroizing::new(<[u8; 32]>::from(Key::generate()));
-        Self::from_key(key, Path::new("(in memory)"))
+        Self::from_key(&key, Path::new("(in memory)"))
     }
 
     /// Read the key file, or create it (32 random bytes, hex, mode 0600) if it's missing.
@@ -72,12 +72,12 @@ impl SecretBox {
                         path.display()
                     )
                 })?;
-                Ok((Self::from_key(key, path), KeyOrigin::Loaded))
+                Ok((Self::from_key(&key, path), KeyOrigin::Loaded))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let key = Zeroizing::new(<[u8; 32]>::from(Key::generate()));
                 write_new_key(path, &key[..])?;
-                Ok((Self::from_key(key, path), KeyOrigin::Created))
+                Ok((Self::from_key(&key, path), KeyOrigin::Created))
             }
             Err(e) => Err(anyhow::anyhow!(
                 "can't read the key file {}: {e}. labd needs it to read registration codes and guest passwords; check it's readable by the labd user.",
@@ -86,9 +86,9 @@ impl SecretBox {
         }
     }
 
-    fn from_key(key: Zeroizing<[u8; 32]>, path: &Path) -> Self {
+    fn from_key(key: &Zeroizing<[u8; 32]>, path: &Path) -> Self {
         Self {
-            cipher: ChaCha20Poly1305::new((&*key).into()),
+            cipher: ChaCha20Poly1305::new((&**key).into()),
             path: path.to_owned(),
         }
     }
@@ -333,7 +333,7 @@ mod tests {
         // Another purpose, another key, or a tampered value don't open.
         assert!(b.open("agent_code:2", &s).is_err());
         assert!(SecretBox::ephemeral().open("agent_code:1", &s).is_err());
-        let mut bad = s.clone();
+        let mut bad = s;
         bad.pop();
         bad.push('A');
         assert!(b.open("agent_code:1", &bad).is_err());

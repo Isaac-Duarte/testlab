@@ -2,7 +2,7 @@
 
 Self-hosted portal for test machines: people create Windows and Linux VMs from base images, use them in the browser, snapshot and reset them, and install the ControlUp agent from agent profiles. One host, reached over Tailscale.
 
-> Status: under construction. See [docs/BACKLOG.md](docs/BACKLOG.md). User and admin docs: `/docs/` on any Testlab (source in `docs-site/`).
+> System design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). User and admin docs: `/docs/` on any Testlab (source in `docs-site/`).
 
 ## Quick start (host admin)
 ```sh

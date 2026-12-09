@@ -51,6 +51,6 @@ rotational: boolean | null,
  */
 usb: boolean | null, 
 /**
- * Other kinds on the very same folder (defaults share data_dir's disk).
+ * Other kinds on the very same folder (defaults share `data_dir`'s disk).
  */
 same_disk_as: Array<StorageKind>, };

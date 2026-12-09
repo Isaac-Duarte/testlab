@@ -168,8 +168,8 @@ impl<'a> Entry<'a> {
 }
 
 impl Catalog {
-    pub fn parse(toml_str: &str) -> LabResult<Catalog> {
-        let c: Catalog = toml::from_str(toml_str).map_err(|e| {
+    pub fn parse(toml_str: &str) -> LabResult<Self> {
+        let c: Self = toml::from_str(toml_str).map_err(|e| {
             LabError::invalid(
                 format!("the OS catalog is not valid: {e}"),
                 Some("Fix catalog.toml (see the comments at its top) and rebuild labd."),
@@ -180,9 +180,9 @@ impl Catalog {
     }
 
     /// The catalog built into this labd.
-    pub fn embedded() -> &'static Catalog {
+    pub fn embedded() -> &'static Self {
         static C: OnceLock<Catalog> = OnceLock::new();
-        C.get_or_init(|| Catalog::parse(CATALOG_TOML).expect("embedded catalog.toml is valid"))
+        C.get_or_init(|| Self::parse(CATALOG_TOML).expect("embedded catalog.toml is valid"))
     }
 
     fn validate(&self) -> LabResult<()> {

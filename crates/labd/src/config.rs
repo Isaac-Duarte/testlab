@@ -205,7 +205,7 @@ impl Config {
             self.ready_timeout_secs = parse("LABD_READY_TIMEOUT_SECS", &v)?;
         }
         if let Some(v) = get("LABD_GUACD_ADDR") {
-            self.guacd_addr = v.trim().to_owned();
+            v.trim().clone_into(&mut self.guacd_addr);
         }
         if let Some(v) = get("LABD_IMPORT_EXISTING_VMS") {
             self.import_existing_vms = parse("LABD_IMPORT_EXISTING_VMS", &v)?;
@@ -217,7 +217,7 @@ impl Config {
             self.key_file = v.trim().into();
         }
         if let Some(v) = get("LABD_LIBVIRT_URI") {
-            self.libvirt_uri = v.trim().to_owned();
+            v.trim().clone_into(&mut self.libvirt_uri);
         }
         if let Some(v) = get("LABD_TC_COMMAND") {
             self.tc_command = v.split_whitespace().map(str::to_owned).collect();

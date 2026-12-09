@@ -161,7 +161,7 @@ async fn peers(st: &AppState, m: &Machine) -> LabResult<Vec<String>> {
             Ok(n) => macs.extend(n.mac),
             // A member whose VM isn't there (yet): it gets the list when it starts.
             Err(e) => {
-                tracing::debug!(machine = %other.name, error = %e, "no MAC for an isolated peer")
+                tracing::debug!(machine = %other.name, error = %e, "no MAC for an isolated peer");
             }
         }
     }
@@ -381,8 +381,8 @@ pub fn spawn(st: AppState) -> tokio::task::JoinHandle<()> {
                 tracing::debug!(error = %e, "network condition pass failed");
             }
             tokio::select! {
-                _ = tokio::time::sleep(every) => {}
-                _ = st.shutdown.cancelled() => break,
+                () = tokio::time::sleep(every) => {}
+                () = st.shutdown.cancelled() => break,
             }
         }
     })

@@ -24,30 +24,29 @@ pub fn cpu_virtualization(f: &Facts) -> CheckResult {
             "Run labctl doctor on the Linux host itself, not in a container.",
         );
     };
-    match parse::cpu_virt_flag(text) {
-        Some(flag) => pass(
+    if let Some(flag) = parse::cpu_virt_flag(text) {
+        pass(
             ID,
             T,
             format!(
                 "{} is available, so VMs run at near-native speed.",
                 flag.describe()
             ),
-        ),
-        None => {
-            let what = match parse::cpu_vendor(text) {
-                CpuVendor::Amd => "SVM Mode (AMD-V)",
-                CpuVendor::Intel => "Intel Virtualization Technology (VT-x)",
-                CpuVendor::Other => "hardware virtualization (VT-x / AMD-V)",
-            };
-            fail(
-                ID,
-                T,
-                "The CPU doesn't offer hardware virtualization (no vmx/svm flag), so VMs can't use KVM.",
-                format!(
-                    "Reboot into the UEFI/BIOS setup and enable {what}. If this host is itself a VM, turn on nested virtualization in its hypervisor."
-                ),
-            )
-        }
+        )
+    } else {
+        let what = match parse::cpu_vendor(text) {
+            CpuVendor::Amd => "SVM Mode (AMD-V)",
+            CpuVendor::Intel => "Intel Virtualization Technology (VT-x)",
+            CpuVendor::Other => "hardware virtualization (VT-x / AMD-V)",
+        };
+        fail(
+            ID,
+            T,
+            "The CPU doesn't offer hardware virtualization (no vmx/svm flag), so VMs can't use KVM.",
+            format!(
+                "Reboot into the UEFI/BIOS setup and enable {what}. If this host is itself a VM, turn on nested virtualization in its hypervisor."
+            ),
+        )
     }
 }
 

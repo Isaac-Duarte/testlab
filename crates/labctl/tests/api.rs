@@ -1,4 +1,4 @@
-//! labctl against a real labd router (labd's `test-support`: FakeProvider, temp SQLite),
+//! labctl against a real labd router (labd's `test-support`: `FakeProvider`, temp SQLite),
 //! served on a random loopback port. Commands run end to end through `labctl::cli::run`.
 
 use axum::extract::Request;
@@ -347,7 +347,7 @@ async fn doctor_json_against_this_host_is_well_formed() {
     for c in &v {
         let obj = c.as_object().unwrap();
         let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-        keys.sort();
+        keys.sort_unstable();
         assert_eq!(keys, ["detail", "fix", "id", "status", "title"]);
         assert!(["pass", "warn", "fail"].contains(&c["status"].as_str().unwrap()));
     }

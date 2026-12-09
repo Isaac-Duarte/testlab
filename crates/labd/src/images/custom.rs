@@ -436,13 +436,7 @@ async fn make(
 
     // 3. sysprep.
     ctx.step(3, None).await?;
-    let out = ps(
-        provider,
-        vm,
-        &sysprep_script(),
-        Duration::from_secs(10 * 60),
-    )
-    .await?;
+    let out = ps(provider, vm, &sysprep_script(), Duration::from_mins(10)).await?;
     for l in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
         ctx.log(l.to_owned()).await?;
     }
@@ -498,7 +492,7 @@ async fn make(
                     if o.exit_code == 0
                         && !o.stdout.to_ascii_lowercase().contains("sysprep.exe") =>
                 {
-                    gone += 1
+                    gone += 1;
                 }
                 _ => gone = 0,
             }

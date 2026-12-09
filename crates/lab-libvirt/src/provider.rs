@@ -101,7 +101,7 @@ impl LibvirtProvider {
                     "UEFI firmware incomplete; some templates will fail"
                 );
             }
-            Ok(LibvirtProvider {
+            Ok(Self {
                 inner: Arc::new(Inner {
                     uri,
                     cfg,
@@ -111,7 +111,7 @@ impl LibvirtProvider {
             })
         })
         .await
-        .map_err(join_err)?
+        .map_err(|e| join_err(&e))?
     }
 
     /// Return the configuration this provider was created with.
@@ -137,7 +137,7 @@ impl LibvirtProvider {
                 codes.len() as i32,
                 0,
             )
-            .map_err(|e| from_virt(e, "press a key in the machine"))
+            .map_err(|e| from_virt(&e, "press a key in the machine"))
         })
         .await
     }
@@ -158,7 +158,7 @@ impl LibvirtProvider {
             f(&inner, &conn)
         })
         .await
-        .map_err(join_err)?
+        .map_err(|e| join_err(&e))?
     }
 
     /// Run `f` on a running domain after verifying `access`.
@@ -189,7 +189,7 @@ impl Provider for LibvirtProvider {
         self.blocking(|inner, conn| {
             let doms = conn
                 .list_all_domains(0)
-                .map_err(|e| from_virt(e, "list machines"))?;
+                .map_err(|e| from_virt(&e, "list machines"))?;
             let mut out = Vec::with_capacity(doms.len());
             for dom in doms {
                 let Ok(name) = dom.name() else { continue };
@@ -262,7 +262,7 @@ impl Provider for LibvirtProvider {
             if is_active(&dom, &name)? {
                 return Ok(());
             }
-            dom.create().map(|_| ()).map_err(|e| {
+            dom.create().map_err(|e| {
                 let m = e.message().to_owned();
                 if m.contains("Cannot allocate memory") || m.contains("cannot set up guest memory")
                 {
@@ -271,7 +271,7 @@ impl Provider for LibvirtProvider {
                         hint: Some("Stop another machine or pick a smaller size.".into()),
                     }
                 } else {
-                    from_virt(e, &format!("start '{name}'"))
+                    from_virt(&e, &format!("start '{name}'"))
                 }
             })
         })
@@ -290,11 +290,11 @@ impl Provider for LibvirtProvider {
                     }
                     if force {
                         dom.destroy()
-                            .map_err(|e| from_virt(e, &format!("power off '{name}'")))?;
+                            .map_err(|e| from_virt(&e, &format!("power off '{name}'")))?;
                         return Ok(false);
                     }
                     dom.shutdown()
-                        .map_err(|e| from_virt(e, &format!("shut down '{name}'")))?;
+                        .map_err(|e| from_virt(&e, &format!("shut down '{name}'")))?;
                     Ok(true)
                 }
             })
@@ -331,7 +331,7 @@ impl Provider for LibvirtProvider {
         let name = backend_ref.to_owned();
         self.on_running(backend_ref, Access::Use, move |_, dom| {
             dom.reboot(0)
-                .map_err(|e| from_virt(e, &format!("reboot '{name}'")))
+                .map_err(|e| from_virt(&e, &format!("reboot '{name}'")))
         })
         .await
     }
@@ -452,7 +452,7 @@ impl Provider for LibvirtProvider {
             let dom = lookup_for(inner, conn, &name, Access::Read)?;
             let xml = dom
                 .xml_desc(0)
-                .map_err(|e| from_virt(e, &format!("read the definition of '{name}'")))?;
+                .map_err(|e| from_virt(&e, &format!("read the definition of '{name}'")))?;
             let active = is_active(&dom, &name)?;
             Ok(netcond::nics(&xml)?
                 .into_iter()

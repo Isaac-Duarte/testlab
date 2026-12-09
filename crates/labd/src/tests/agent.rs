@@ -89,7 +89,7 @@ fn windows_guest(app: &TestApp) -> Arc<Guest> {
                   "staged": r"C:\Windows\Temp\testlab-logs\0001.bin", "size": 10, "copied": 10,
                   "truncated": false, "error": null },
                 { "source": r"C:\ProgramData\ControlUp\agent.log",
-                  "staged": r"C:\Windows\Temp\testlab-logs\0002.bin", "size": 99999999, "copied": 20,
+                  "staged": r"C:\Windows\Temp\testlab-logs\0002.bin", "size": 99_999_999, "copied": 20,
                   "truncated": true, "error": null },
                 { "source": r"C:\ProgramData\ControlUp\locked.log",
                   "staged": r"C:\Windows\Temp\testlab-logs\0003.bin", "size": 1, "copied": 0,
@@ -1184,10 +1184,9 @@ async fn download_latest_and_start_on_first_boot() {
     assert_eq!(inst["file_name"], "agentmanagersetup.msi");
     assert_eq!(inst["size_bytes"], fake_msi().len());
     assert_eq!(inst["source_url"], url.as_str());
-    use sha2::Digest;
     assert_eq!(
         inst["sha256"],
-        hex::encode(sha2::Sha256::digest(fake_msi()))
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(fake_msi()))
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 

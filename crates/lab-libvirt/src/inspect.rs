@@ -80,7 +80,7 @@ impl DomainFacts {
     }
 }
 
-fn xml_err(e: roxmltree::Error) -> LabError {
+fn xml_err(e: &roxmltree::Error) -> LabError {
     LabError::backend(
         format!("could not parse libvirt XML: {e}"),
         Some("This is a bug in Testlab or an unusual domain definition; check `virsh dumpxml`."),
@@ -94,22 +94,22 @@ fn child<'a, 'i>(n: Node<'a, 'i>, tag: &str) -> Option<Node<'a, 'i>> {
 
 fn unit_to_mib(value: u64, unit: &str) -> u64 {
     let bytes: u128 = match unit {
-        "b" | "bytes" => value as u128,
-        "KB" => value as u128 * 1000,
-        "k" | "KiB" => value as u128 * 1024,
-        "MB" => value as u128 * 1_000_000,
-        "M" | "MiB" => value as u128 * 1024 * 1024,
-        "GB" => value as u128 * 1_000_000_000,
-        "G" | "GiB" => value as u128 * 1024 * 1024 * 1024,
-        "TB" => value as u128 * 1_000_000_000_000,
-        "T" | "TiB" => value as u128 * 1024 * 1024 * 1024 * 1024,
-        _ => value as u128 * 1024,
+        "b" | "bytes" => u128::from(value),
+        "KB" => u128::from(value) * 1000,
+        "MB" => u128::from(value) * 1_000_000,
+        "M" | "MiB" => u128::from(value) * 1024 * 1024,
+        "GB" => u128::from(value) * 1_000_000_000,
+        "G" | "GiB" => u128::from(value) * 1024 * 1024 * 1024,
+        "TB" => u128::from(value) * 1_000_000_000_000,
+        "T" | "TiB" => u128::from(value) * 1024 * 1024 * 1024 * 1024,
+        // "k", "KiB", and libvirt's default unit are all KiB.
+        _ => u128::from(value) * 1024,
     };
     (bytes / (1024 * 1024)) as u64
 }
 
 pub fn parse_domain(xml: &str) -> LabResult<DomainFacts> {
-    let doc = Document::parse(xml).map_err(xml_err)?;
+    let doc = Document::parse(xml).map_err(|e| xml_err(&e))?;
     let root = doc.root_element();
     let mut f = DomainFacts {
         name: child(root, "name")
@@ -133,7 +133,7 @@ pub fn parse_domain(xml: &str) -> LabResult<DomainFacts> {
     }
 
     if let Some(meta) = child(root, "metadata") {
-        for n in meta.descendants().filter(|n| n.is_element()) {
+        for n in meta.descendants().filter(roxmltree::Node::is_element) {
             let tag = n.tag_name();
             if tag.namespace() == Some(LIBOSINFO_NS) && tag.name() == "os" {
                 f.libosinfo_id = n.attribute("id").map(str::to_owned);
@@ -193,7 +193,7 @@ pub fn parse_domain(xml: &str) -> LabResult<DomainFacts> {
                 port: g
                     .attribute("port")
                     .and_then(|p| p.parse::<i32>().ok())
-                    .filter(|p| *p > 0 && *p <= u16::MAX as i32)
+                    .filter(|p| *p > 0 && *p <= i32::from(u16::MAX))
                     .map(|p| p as u16),
                 listen: g.attribute("listen").or(listen_child).map(str::to_owned),
                 password: g.attribute("passwd").map(str::to_owned),
@@ -280,7 +280,7 @@ pub fn graphics_endpoints(f: &DomainFacts) -> Vec<ConsoleEndpoint> {
             };
             let port = g.port?;
             let host = match g.listen.as_deref() {
-                None | Some("") | Some("0.0.0.0") | Some("::") => "127.0.0.1".to_owned(),
+                None | Some("" | "0.0.0.0" | "::") => "127.0.0.1".to_owned(),
                 Some(h) => h.to_owned(),
             };
             Some(ConsoleEndpoint {
@@ -324,7 +324,7 @@ pub struct SnapshotFacts {
 }
 
 pub fn parse_snapshot(xml: &str) -> LabResult<SnapshotFacts> {
-    let doc = Document::parse(xml).map_err(xml_err)?;
+    let doc = Document::parse(xml).map_err(|e| xml_err(&e))?;
     let root = doc.root_element();
     let text = |tag: &str| {
         child(root, tag)
@@ -543,11 +543,11 @@ mod tests {
 
     #[test]
     fn wildcard_listen_is_loopback_and_unassigned_port_skipped() {
-        let xml = r#"<domain><name>a</name><devices>
+        let xml = "<domain><name>a</name><devices>
             <graphics type='vnc' port='-1' autoport='yes' listen='0.0.0.0'/>
             <graphics type='spice' port='5930' listen='0.0.0.0' passwd=''/>
             <graphics type='vnc' port='5999'><listen type='socket' socket='/x'/></graphics>
-        </devices></domain>"#;
+        </devices></domain>";
         let f = parse_domain(xml).unwrap();
         let c = graphics_endpoints(&f);
         assert_eq!(c.len(), 1);
@@ -586,20 +586,20 @@ mod tests {
 
     #[test]
     fn snapshot_parsing() {
-        let xml = r#"<domainsnapshot><name>clean</name><description>fresh</description>
+        let xml = "<domainsnapshot><name>clean</name><description>fresh</description>
             <state>running</state><creationTime>1796753876</creationTime>
             <memory snapshot='external' file='/m/tl-a/snapshots/clean.mem'/>
             <disks><disk name='vda' snapshot='external'><source file='/m/tl-a/snapshots/clean-vda.qcow2'/></disk>
-            <disk name='sda' snapshot='no'/></disks></domainsnapshot>"#;
+            <disk name='sda' snapshot='no'/></disks></domainsnapshot>";
         let s = parse_snapshot(xml).unwrap();
         assert_eq!(s.name, "clean");
-        assert_eq!(s.creation_time, 1796753876);
+        assert_eq!(s.creation_time, 1_796_753_876);
         assert_eq!(s.files.len(), 2);
     }
 
     #[test]
     fn memory_units() {
-        assert_eq!(unit_to_mib(8388608, "KiB"), 8192);
+        assert_eq!(unit_to_mib(8_388_608, "KiB"), 8192);
         assert_eq!(unit_to_mib(4, "GiB"), 4096);
         assert_eq!(unit_to_mib(512, "MiB"), 512);
     }

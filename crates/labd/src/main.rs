@@ -35,13 +35,13 @@ enum Cmd {
     /// keeps the old copy until you remove it. See /docs/admin/storage/ on your Testlab.
     #[command(group(clap::ArgGroup::new("what").required(true).args(["data_dir", "library_dir", "archive_dir"])))]
     MigrateStorage {
-        /// New folder for data_dir (VM disks, golden images, database). Must stay fast (NVMe/SSD).
+        /// New folder for `data_dir` (VM disks, golden images, database). Must stay fast (NVMe/SSD).
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// New folder for library_dir (ISOs and downloaded installers).
+        /// New folder for `library_dir` (ISOs and downloaded installers).
         #[arg(long)]
         library_dir: Option<PathBuf>,
-        /// New folder for archive_dir (machine archives, golden-image backups).
+        /// New folder for `archive_dir` (machine archives, golden-image backups).
         #[arg(long)]
         archive_dir: Option<PathBuf>,
         /// The removable drive's mountpoint the new folder is on (library/archive only):
@@ -107,7 +107,7 @@ async fn main() -> anyhow::Result<()> {
             "created a new encryption key for registration codes and guest passwords; back it up with the database (deploy/README.md, \"Backing up the key\")"
         ),
         KeyOrigin::Loaded => {
-            tracing::info!(key_file = %config.key_file.display(), "loaded the encryption key")
+            tracing::info!(key_file = %config.key_file.display(), "loaded the encryption key");
         }
     }
     let sealed = secrets::seal_plaintext_guest_passwords(&db, &secret_box)

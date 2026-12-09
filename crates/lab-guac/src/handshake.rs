@@ -99,6 +99,7 @@ impl ConnectionConfig {
         }
     }
 
+    #[must_use]
     pub fn set(mut self, key: &str, value: impl Into<String>) -> Self {
         self.params.insert(key.to_owned(), value.into());
         self
@@ -292,7 +293,11 @@ pub(crate) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
     /// Read from `s` until `want` instructions have arrived.
-    pub async fn expect_n(s: &mut DuplexStream, p: &mut Parser, want: usize) -> Vec<Instruction> {
+    pub(crate) async fn expect_n(
+        s: &mut DuplexStream,
+        p: &mut Parser,
+        want: usize,
+    ) -> Vec<Instruction> {
         let mut got = vec![];
         while got.len() < want {
             match read_instruction(s, p).await.unwrap() {
@@ -308,29 +313,33 @@ pub(crate) mod tests {
 
     /// A scripted guacd: answers `select` with `args`, checks the handshake, sends `ready`
     /// (split across writes) plus a first display update in the same write.
-    pub async fn fake_guacd(s: &mut DuplexStream, args: &'static str) -> Vec<Instruction> {
-        let mut p = Parser::new(LengthUnit::CodePoints);
-        let select = expect_n(s, &mut p, 1).await;
+    pub(crate) async fn fake_guacd(
+        stream: &mut DuplexStream,
+        args: &'static str,
+    ) -> Vec<Instruction> {
+        let mut parser = Parser::new(LengthUnit::CodePoints);
+        let select = expect_n(stream, &mut parser, 1).await;
         assert_eq!(select[0], Instruction::new("select", ["vnc"]));
         // Deliver `args` in two pieces, split inside an element.
-        let (a, b) = args.split_at(10);
-        s.write_all(a.as_bytes()).await.unwrap();
-        s.flush().await.unwrap();
+        let (head, tail) = args.split_at(10);
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
         tokio::task::yield_now().await;
-        s.write_all(b.as_bytes()).await.unwrap();
+        stream.write_all(tail.as_bytes()).await.unwrap();
         let mut seen = vec![];
         loop {
-            let i = expect_n(s, &mut p, 1).await.remove(0);
-            let done = i.opcode == "connect";
-            seen.push(i);
+            let instr = expect_n(stream, &mut parser, 1).await.remove(0);
+            let done = instr.opcode == "connect";
+            seen.push(instr);
             if done {
                 break;
             }
         }
-        s.write_all(b"5.ready,37.$1b0e0b6c-1bd2-4bd9-9f67-0a7bb4b1c3a1;4.size,1.0,4.1024,3.768;")
+        stream
+            .write_all(b"5.ready,37.$1b0e0b6c-1bd2-4bd9-9f67-0a7bb4b1c3a1;4.size,1.0,4.1024,3.768;")
             .await
             .unwrap();
-        s.write_all(b"4.sync,4.1234,1.0;").await.unwrap();
+        stream.write_all(b"4.sync,4.1234,1.0;").await.unwrap();
         seen
     }
 
@@ -376,7 +385,7 @@ pub(crate) mod tests {
         );
         assert_eq!(seen[0].args, ["1280", "800", "120"]);
         assert_eq!(seen[1].args, ["audio/L8", "audio/L16"]);
-        assert!(seen[2].args.is_empty());
+        assert_eq!(seen[2].args, [] as [std::string::String; 0]);
         assert_eq!(seen[4].args, ["Europe/Berlin"]);
         assert_eq!(seen[5].args, ["alice@example.com"]);
         // Values in the order guacd listed the names; unknown names get "".

@@ -46,7 +46,7 @@ api_type! {
         pub rotational: Option<bool>,
         /// Attached over USB, when known.
         pub usb: Option<bool>,
-        /// Other kinds on the very same folder (defaults share data_dir's disk).
+        /// Other kinds on the very same folder (defaults share `data_dir`'s disk).
         pub same_disk_as: Vec<StorageKind>,
     }
 

@@ -64,7 +64,7 @@ fn bytes_to_gib(b: i64) -> f64 {
 impl TryFrom<MachineRow> for Machine {
     type Error = LabError;
     fn try_from(r: MachineRow) -> LabResult<Self> {
-        Ok(Machine {
+        Ok(Self {
             id: uuid(&r.id)?,
             name: r.name,
             owner_id: uuid(&r.owner_id)?,
@@ -152,7 +152,7 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
     .bind(enc(&m.provider)?)
     .bind(&m.backend_ref)
     .bind(enc(&m.state)?)
-    .bind(m.resources.vcpus as i64)
+    .bind(i64::from(m.resources.vcpus))
     .bind(m.resources.memory_mib as i64)
     .bind(m.resources.disk_gib as i64)
     .bind(m.gpu)

@@ -31,9 +31,9 @@ struct JobRow {
 
 impl TryFrom<JobRow> for Job {
     type Error = LabError;
-    fn try_from(r: JobRow) -> LabResult<Job> {
+    fn try_from(r: JobRow) -> LabResult<Self> {
         let steps: Vec<String> = serde_json::from_str(&r.steps_json).unwrap_or_default();
-        Ok(Job {
+        Ok(Self {
             id: uuid(&r.id)?,
             kind: dec(&r.kind)?,
             state: dec(&r.state)?,
@@ -174,7 +174,7 @@ pub async fn job_log(db: &Db, job_id: Uuid, limit: u32) -> LabResult<Vec<JobLogL
          ) ORDER BY id",
     )
     .bind(job_id.to_string())
-    .bind(limit as i64)
+    .bind(i64::from(limit))
     .fetch_all(db)
     .await
     .db()?;
@@ -205,7 +205,7 @@ pub async fn list_jobs(db: &Db, machine_id: Option<Uuid>, limit: u32) -> LabResu
          ORDER BY created_at DESC LIMIT ?2",
     )
     .bind(machine_id.map(|u| u.to_string()))
-    .bind(limit as i64)
+    .bind(i64::from(limit))
     .fetch_all(db)
     .await
     .db()?
@@ -230,7 +230,7 @@ pub async fn list_jobs_visible(
     )
     .bind(machine_id.map(|u| u.to_string()))
     .bind(user.to_string())
-    .bind(limit as i64)
+    .bind(i64::from(limit))
     .fetch_all(db)
     .await
     .db()?

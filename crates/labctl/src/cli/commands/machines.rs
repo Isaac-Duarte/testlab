@@ -61,7 +61,13 @@ fn confirm_name(name: &str) -> Result<(), ClientError> {
             Some("Pass --yes to delete without a prompt (scripts), or run it in a terminal."),
         ));
     }
-    eprint!("This deletes {name} with its disks and snapshots. Type its name to confirm: ");
+    #[expect(
+        clippy::print_stderr,
+        reason = "interactive CLI confirmation prompt writes to stderr"
+    )]
+    {
+        eprint!("This deletes {name} with its disks and snapshots. Type its name to confirm: ");
+    }
     let mut line = String::new();
     stdin
         .read_line(&mut line)
@@ -214,8 +220,7 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
             let why = job
                 .error
                 .as_ref()
-                .map(|e| e.message.clone())
-                .unwrap_or_else(|| render::label(&job.state));
+                .map_or_else(|| render::label(&job.state), |e| e.message.clone());
             if !ctx.json {
                 let _ = writeln!(ctx.out, "{}: failed: {why}", c.machine.name);
             }

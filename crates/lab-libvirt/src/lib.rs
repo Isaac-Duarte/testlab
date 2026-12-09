@@ -93,6 +93,7 @@ pub mod secureboot;
 mod snapshots;
 mod state;
 pub mod storage;
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod xml;
 
@@ -139,7 +140,7 @@ impl LibvirtConfig {
     /// [`LibvirtProvider::connect`].
     pub fn new(machines_dir: impl Into<PathBuf>) -> Self {
         let rn = "/dev/dri/renderD128";
-        LibvirtConfig {
+        Self {
             machines_dir: machines_dir.into(),
             default_network: "default".into(),
             name_prefix: "tl-".into(),

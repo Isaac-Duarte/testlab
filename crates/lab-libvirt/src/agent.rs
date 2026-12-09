@@ -127,6 +127,10 @@ pub fn exec(
                 ),
             ));
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "runs on a spawn_blocking worker thread polling synchronous libvirt QGA calls"
+        )]
         std::thread::sleep(wait);
         wait = (wait * 2).min(Duration::from_secs(1));
     }
@@ -265,7 +269,7 @@ pub fn pull(t: &impl AgentTransport, guest_path: &str, local: &Path) -> LabResul
         Ok(total)
     })();
     let closed = close_handle(t, handle);
-    match result.and_then(|n| closed.map(|_| n)) {
+    match result.and_then(|n| closed.map(|()| n)) {
         Ok(n) => {
             std::fs::rename(&part, &target).map_err(|e| {
                 LabError::backend(format!("renaming to {}: {e}", target.display()), None)

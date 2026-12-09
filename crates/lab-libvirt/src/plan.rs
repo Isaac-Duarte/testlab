@@ -29,8 +29,8 @@ pub struct PlanInputs<'a> {
 const FIRMWARE_HINT: &str = "Install the UEFI firmware package (Arch: `pacman -S edk2-ovmf`, \
     Debian/Ubuntu: `apt install ovmf`) and restart labd.";
 
-fn need(fw: &Option<Firmware>, what: &str) -> LabResult<Firmware> {
-    fw.clone().ok_or_else(|| {
+fn need(fw: Option<&Firmware>, what: &str) -> LabResult<Firmware> {
+    fw.cloned().ok_or_else(|| {
         LabError::backend(
             format!("no {what} UEFI firmware found in /usr/share/qemu/firmware"),
             Some(FIRMWARE_HINT),
@@ -62,14 +62,14 @@ pub fn plan(i: PlanInputs<'_>) -> LabResult<DomainPlan> {
     };
     let (firmware, tpm, hyperv, disk_bus, graphics) = match spec.os {
         OsFamily::Windows => (
-            need(&i.firmware.secure, "Secure Boot")?,
+            need(i.firmware.secure.as_ref(), "Secure Boot")?,
             true,
             true,
             DiskBus::Virtio,
             Graphics::Vnc,
         ),
         OsFamily::Linux => (
-            need(&i.firmware.uefi, "plain")?,
+            need(i.firmware.uefi.as_ref(), "plain")?,
             false,
             false,
             DiskBus::Virtio,
@@ -82,7 +82,7 @@ pub fn plan(i: PlanInputs<'_>) -> LabResult<DomainPlan> {
         // Same as the GPU Linux template; SATA disk + TPM mirror the working
         // hand-built `chromeos-flex` domain on the reference host.
         OsFamily::ChromeOs => (
-            need(&i.firmware.uefi, "plain")?,
+            need(i.firmware.uefi.as_ref(), "plain")?,
             true,
             false,
             DiskBus::Sata,

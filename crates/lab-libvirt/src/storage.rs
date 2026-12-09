@@ -138,9 +138,11 @@ pub fn measure_required(path: &Path) -> LabResult<u64> {
     ])?;
     let v: serde_json::Value = serde_json::from_str(&out)
         .map_err(|e| LabError::backend(format!("unexpected qemu-img output: {e}"), None))?;
-    v.get("required").and_then(|r| r.as_u64()).ok_or_else(|| {
-        LabError::backend("qemu-img measure didn't say how much space is needed", None)
-    })
+    v.get("required")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            LabError::backend("qemu-img measure didn't say how much space is needed", None)
+        })
 }
 
 /// `(backing file, its format)` of a qcow2 image, if it has one.
@@ -266,9 +268,7 @@ pub fn convert(
 /// Host bytes a file takes (allocated blocks, so sparse files count what they use).
 pub fn allocated_bytes(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path)
-        .map(|m| m.blocks() * 512)
-        .unwrap_or(0)
+    std::fs::metadata(path).map_or(0, |m| m.blocks() * 512)
 }
 
 // -------------------------------------------------------- definitions ---
@@ -285,8 +285,9 @@ pub struct SavedDefinition {
 
 impl SavedDefinition {
     /// The same definition with paths moved (see [`rewrite_paths`]).
-    pub fn rewritten(&self, map: &[(PathBuf, PathBuf)]) -> SavedDefinition {
-        SavedDefinition {
+    #[must_use]
+    pub fn rewritten(&self, map: &[(PathBuf, PathBuf)]) -> Self {
+        Self {
             name: self.name.clone(),
             xml: rewrite_paths(&self.xml, map),
             snapshots: self
@@ -315,15 +316,15 @@ pub(crate) fn read_definition(conn: &Connect, name: &str) -> LabResult<SavedDefi
     let dom = lookup(conn, name)?;
     let xml = dom
         .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE)
-        .map_err(|e| from_virt(e, &format!("read the definition of '{name}'")))?;
+        .map_err(|e| from_virt(&e, &format!("read the definition of '{name}'")))?;
     let mut snapshots = Vec::new();
     for s in dom
         .list_all_snapshots(0)
-        .map_err(|e| from_virt(e, &format!("list the snapshots of '{name}'")))?
+        .map_err(|e| from_virt(&e, &format!("list the snapshots of '{name}'")))?
     {
         let x = s
             .xml_desc(sys::VIR_DOMAIN_SNAPSHOT_XML_SECURE)
-            .map_err(|e| from_virt(e, &format!("read a snapshot of '{name}'")))?;
+            .map_err(|e| from_virt(&e, &format!("read a snapshot of '{name}'")))?;
         let current = s.is_current(0).unwrap_or(false);
         snapshots.push((x, current));
     }
@@ -341,7 +342,7 @@ pub(crate) fn apply_definition(conn: &Connect, def: &SavedDefinition) -> LabResu
     let name = &def.name;
     let dom = conn
         .define_domain_xml_flags(&def.xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
-        .map_err(|e| from_virt(e, &format!("define '{name}' with its new paths")))?;
+        .map_err(|e| from_virt(&e, &format!("define '{name}' with its new paths")))?;
     let mut snaps: Vec<&(String, bool)> = def.snapshots.iter().collect();
     snaps.sort_by_key(|(_, current)| *current);
     for (x, current) in snaps {
@@ -350,7 +351,7 @@ pub(crate) fn apply_definition(conn: &Connect, def: &SavedDefinition) -> LabResu
             flags |= sys::VIR_DOMAIN_SNAPSHOT_CREATE_CURRENT;
         }
         dom.create_snapshot_xml(x, flags)
-            .map_err(|e| from_virt(e, &format!("update a snapshot of '{name}'")))?;
+            .map_err(|e| from_virt(&e, &format!("update a snapshot of '{name}'")))?;
     }
     Ok(())
 }
@@ -373,9 +374,9 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn connect(uri: &str) -> LabResult<Host> {
+    pub fn connect(uri: &str) -> LabResult<Self> {
         virt::error::clear_error_callback();
-        Ok(Host { conn: open(uri)? })
+        Ok(Self { conn: open(uri)? })
     }
 
     /// Every domain: `(name, running or paused)`.
@@ -383,7 +384,7 @@ impl Host {
         let doms = self
             .conn
             .list_all_domains(0)
-            .map_err(|e| from_virt(e, "list the virtual machines"))?;
+            .map_err(|e| from_virt(&e, "list the virtual machines"))?;
         let mut out = Vec::new();
         for d in doms {
             let name = d.name().unwrap_or_default();
@@ -434,8 +435,7 @@ impl Host {
 fn export_name(source: &Path) -> String {
     source
         .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "disk.qcow2".into())
+        .map_or_else(|| "disk.qcow2".into(), |f| f.to_string_lossy().into_owned())
 }
 
 /// `(source, file name in the export)` pairs, and the base image the disks were linked to.
@@ -516,7 +516,7 @@ pub(crate) fn export_blocking(
                 compress: true,
                 backing: None,
             },
-            &|p| progress((before as f64 + p as f64 * *size as f64) as f32 / total as f32),
+            &|p| progress((before as f64 + f64::from(p) * *size as f64) as f32 / total as f32),
         );
         if let Err(e) = r {
             for f in &written {
@@ -527,7 +527,7 @@ pub(crate) fn export_blocking(
         written.push(file.clone());
         done += size;
     }
-    let map = [(mdir.clone(), PathBuf::from(DIR_PLACEHOLDER))];
+    let map = [(mdir, PathBuf::from(DIR_PLACEHOLDER))];
     let size_bytes = written.iter().map(|f| allocated_bytes(&dest.join(f))).sum();
     Ok(MachineExport {
         backend_ref: name.to_owned(),
@@ -659,15 +659,15 @@ pub(crate) fn import_blocking(
                     compress: false,
                     backing,
                 },
-                &|p| progress((before as f64 + p as f64 * *size as f64) as f32 / total as f32),
+                &|p| progress((before as f64 + f64::from(p) * *size as f64) as f32 / total as f32),
             )?;
             done += size;
         }
         let dir = esc(&mdir.to_string_lossy());
         let xml = export.definition.replace(DIR_PLACEHOLDER, &dir);
-        let xml = strip_missing_media(&xml, |p| p.exists())?;
+        let xml = strip_missing_media(&xml, std::path::Path::exists)?;
         conn.define_domain_xml_flags(&xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
-            .map_err(|e| from_virt(e, &format!("define '{name}'")))?;
+            .map_err(|e| from_virt(&e, &format!("define '{name}'")))?;
         Ok(())
     };
     if let Err(e) = build() {
@@ -710,13 +710,13 @@ pub(crate) fn discard_blocking(
         .replace(DIR_PLACEHOLDER, &esc(&gone.to_string_lossy()));
     let dom: Domain = conn
         .define_domain_xml_flags(&xml, 0)
-        .map_err(|e| from_virt(e, &format!("clean up after '{name}'")))?;
+        .map_err(|e| from_virt(&e, &format!("clean up after '{name}'")))?;
     dom.undefine_flags(
         sys::VIR_DOMAIN_UNDEFINE_TPM
             | sys::VIR_DOMAIN_UNDEFINE_KEEP_NVRAM
             | sys::VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA,
     )
-    .map_err(|e| from_virt(e, &format!("clean up after '{name}'")))?;
+    .map_err(|e| from_virt(&e, &format!("clean up after '{name}'")))?;
     Ok(())
 }
 
@@ -832,7 +832,7 @@ mod tests {
     #[test]
     fn placeholder_round_trip() {
         let mdir = PathBuf::from("/data/machines/tl-alice-box-1234");
-        let def = rewrite_paths(DOMAIN, &[(mdir.clone(), PathBuf::from(DIR_PLACEHOLDER))]);
+        let def = rewrite_paths(DOMAIN, &[(mdir, PathBuf::from(DIR_PLACEHOLDER))]);
         assert!(def.contains("<source file='{{dir}}/disk0.qcow2'/>"));
         assert_eq!(
             def.replace(DIR_PLACEHOLDER, "/data/machines/tl-alice-box-1234"),

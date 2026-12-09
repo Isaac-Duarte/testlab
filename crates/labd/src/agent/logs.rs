@@ -33,7 +33,7 @@ pub const TAIL_BYTES: u64 = 20 << 20;
 /// Whole collection.
 pub const MAX_TOTAL: u64 = 300 << 20;
 pub const MAX_FILES: usize = 200;
-const STAGE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const STAGE_TIMEOUT: Duration = Duration::from_mins(10);
 
 pub fn steps() -> Vec<String> {
     vec![
@@ -89,28 +89,25 @@ async fn collect_inner(
 ) -> LabResult<String> {
     ctx.step(0, None).await?;
     let status = query_status(provider, m, scrub).await.ok();
-    let files = match m.os {
-        OsFamily::Linux => {
-            let out = sh(
-                provider,
-                &m.backend_ref,
-                &linux::stage_logs_script(TAIL_BYTES, MAX_FILES, MAX_TOTAL),
-                &[],
-                STAGE_TIMEOUT,
-            )
-            .await?;
-            linux::parse_staged(&out.stdout)
-        }
-        _ => {
-            let out = ps(
-                provider,
-                &m.backend_ref,
-                &windows::stage_logs_script(TAIL_BYTES, MAX_FILES, MAX_TOTAL),
-                STAGE_TIMEOUT,
-            )
-            .await?;
-            windows::parse_staged(&out.stdout)
-        }
+    let files = if m.os == OsFamily::Linux {
+        let out = sh(
+            provider,
+            &m.backend_ref,
+            &linux::stage_logs_script(TAIL_BYTES, MAX_FILES, MAX_TOTAL),
+            &[],
+            STAGE_TIMEOUT,
+        )
+        .await?;
+        linux::parse_staged(&out.stdout)
+    } else {
+        let out = ps(
+            provider,
+            &m.backend_ref,
+            &windows::stage_logs_script(TAIL_BYTES, MAX_FILES, MAX_TOTAL),
+            STAGE_TIMEOUT,
+        )
+        .await?;
+        windows::parse_staged(&out.stdout)
     };
     let files = files.ok_or_else(|| {
         LabError::backend(
@@ -134,15 +131,21 @@ async fn collect_inner(
          Known secrets (tenant, registration code, guest password) are replaced by <redacted>.\n\
          Big files hold only their last 20 MiB.\n\n",
     );
-    manifest.push_str(&format!("Machine: {} ({})\n", m.name, m.backend_ref));
-    manifest.push_str(&format!(
-        "Collected: {}\n\n",
-        crate::db::fmt_ts(crate::db::now())
-    ));
+    let _ = std::fmt::Write::write_fmt(
+        &mut manifest,
+        format_args!("Machine: {} ({})\n", m.name, m.backend_ref),
+    );
+    let _ = std::fmt::Write::write_fmt(
+        &mut manifest,
+        format_args!("Collected: {}\n\n", crate::db::fmt_ts(crate::db::now())),
+    );
     for (n, f) in files.iter().enumerate() {
         let source = scrub.text(&f.source);
         if let Some(e) = &f.error {
-            manifest.push_str(&format!("SKIPPED {source}: {}\n", scrub.text(e)));
+            let _ = std::fmt::Write::write_fmt(
+                &mut manifest,
+                format_args!("SKIPPED {source}: {}\n", scrub.text(e)),
+            );
             continue;
         }
         if ctx.cancellation().is_cancelled() {
@@ -151,37 +154,46 @@ async fn collect_inner(
         let local = tmp.join(format!("{n:04}.bin"));
         match provider.pull_file(&m.backend_ref, &f.staged, &local).await {
             Ok(bytes) => {
-                manifest.push_str(&format!(
-                    "{source}  ({} bytes{})\n",
-                    f.size,
-                    if f.truncated {
-                        format!(", last {bytes} kept")
-                    } else {
-                        String::new()
-                    }
-                ));
+                let _ = std::fmt::Write::write_fmt(
+                    &mut manifest,
+                    format_args!(
+                        "{source}  ({} bytes{})\n",
+                        f.size,
+                        if f.truncated {
+                            format!(", last {bytes} kept")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                );
                 pulled.push((windows::zip_name(&source), local));
             }
             Err(e) => {
                 let e = scrub.text(&e.to_string());
                 ctx.log(format!("Couldn't copy {source}: {e}")).await?;
-                manifest.push_str(&format!("FAILED {source}: {e}\n"));
+                let _ = std::fmt::Write::write_fmt(
+                    &mut manifest,
+                    format_args!("FAILED {source}: {e}\n"),
+                );
             }
         }
     }
     if let Some(s) = &status {
-        manifest.push_str(&format!(
-            "\nAgent: {} {}\n{}: {}\nServices: {}\n",
-            s.product.as_deref().unwrap_or("not installed"),
-            s.version.as_deref().unwrap_or(""),
-            if m.os == OsFamily::Linux {
-                "Package"
-            } else {
-                "Product code"
-            },
-            s.product_code.as_deref().unwrap_or("-"),
-            s.service_line().unwrap_or_else(|| "none".into()),
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut manifest,
+            format_args!(
+                "\nAgent: {} {}\n{}: {}\nServices: {}\n",
+                s.product.as_deref().unwrap_or("not installed"),
+                s.version.as_deref().unwrap_or(""),
+                if m.os == OsFamily::Linux {
+                    "Package"
+                } else {
+                    "Product code"
+                },
+                s.product_code.as_deref().unwrap_or("-"),
+                s.service_line().unwrap_or_else(|| "none".into()),
+            ),
+        );
     }
 
     ctx.step(2, None).await?;

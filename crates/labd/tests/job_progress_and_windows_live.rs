@@ -22,6 +22,11 @@
 //! and it checks 30 GB stay free on the test root's disk. Scratch data goes to
 //! `$LAB_TEST_ROOT/work/` and is deleted unless `LAB_LIVE_KEEP` is set.
 
+#![expect(
+    clippy::print_stderr,
+    reason = "live integration tests log step progress to stderr"
+)]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -161,7 +166,7 @@ async fn start(tag: &str) -> Live {
         router,
         state,
         cleanup: Cleanup {
-            domains: Default::default(),
+            domains: std::sync::Mutex::default(),
             dir: data_dir,
         },
     }
@@ -289,7 +294,7 @@ async fn wait_for_ram() {
             return;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(1800),
+            start.elapsed() < Duration::from_mins(30),
             "less than 16 GB RAM available for 30 minutes"
         );
         eprintln!(
@@ -337,7 +342,7 @@ async fn build_golden_into_cache(catalog_id: &str, iso: &str) {
         let job = wait_job(
             &l.router,
             job["id"].as_str().unwrap(),
-            Duration::from_secs(1800),
+            Duration::from_mins(30),
         )
         .await;
         assert_eq!(job["state"], "succeeded", "{job}");
@@ -353,7 +358,7 @@ async fn build_golden_into_cache(catalog_id: &str, iso: &str) {
     )
     .await;
     let job_id = job["id"].as_str().unwrap().to_owned();
-    let job = wait_job(&l.router, &job_id, Duration::from_secs(3 * 3600)).await;
+    let job = wait_job(&l.router, &job_id, Duration::from_hours(3)).await;
     let log = std::fs::read_to_string(l.cleanup.dir.join(format!("images/logs/{job_id}.log")))
         .unwrap_or_default();
     eprintln!("--- build log ---\n{log}");
@@ -442,7 +447,7 @@ async fn guest_ps(l: &Live, vm: &str, script: &str, limit: Duration) -> String {
         script,
     ]
     .iter()
-    .map(|s| s.to_string())
+    .map(std::string::ToString::to_string)
     .collect();
     loop {
         match p.exec(vm, PS, &args, Some(Duration::from_secs(120))).await {
@@ -471,7 +476,7 @@ async fn create(l: &Live, body: Value) -> (Value, f64) {
     let job = wait_job(
         &l.router,
         v["job"]["id"].as_str().unwrap(),
-        Duration::from_secs(45 * 60),
+        Duration::from_mins(45),
     )
     .await;
     assert_eq!(job["state"], "succeeded", "{job}");
@@ -523,7 +528,7 @@ async fn wait_desktop(l: &Live, vm: &str, user: &str) {
             l,
             vm,
             "(Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Select-Object -First 1).UserName",
-            Duration::from_secs(900),
+            Duration::from_mins(15),
         )
         .await;
         if who
@@ -534,7 +539,7 @@ async fn wait_desktop(l: &Live, vm: &str, user: &str) {
             return;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(1200),
+            start.elapsed() < Duration::from_mins(20),
             "no signed-in desktop: {who:?}"
         );
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -658,7 +663,7 @@ async fn make_image(l: &Live, m: &Value, name: &str) -> (String, String) {
     .await;
     let iid = v["image"]["id"].as_str().unwrap().to_owned();
     let job_id = v["job"]["id"].as_str().unwrap().to_owned();
-    let job = wait_job(&l.router, &job_id, Duration::from_secs(90 * 60)).await;
+    let job = wait_job(&l.router, &job_id, Duration::from_mins(90)).await;
     let log = api(&l.router, "GET", &format!("/api/jobs/{job_id}/log"), None).await;
     let log = log.to_string();
     eprintln!("--- make-image log ---\n{log}");
@@ -685,7 +690,7 @@ async fn make_image(l: &Live, m: &Value, name: &str) -> (String, String) {
         let job = wait_job(
             &l.router,
             job["id"].as_str().unwrap(),
-            Duration::from_secs(1800),
+            Duration::from_mins(30),
         )
         .await;
         assert_eq!(job["state"], "succeeded", "{job}");
@@ -820,7 +825,7 @@ async fn w26_ubuntu() {
         &l,
         &format!("/api/machines/{id}/reboot"),
         json!({}),
-        Duration::from_secs(900),
+        Duration::from_mins(15),
     )
     .await;
     eprintln!("RESTART job: {secs:.0} s: {}", job["message"]);
@@ -844,7 +849,7 @@ async fn w26_ubuntu() {
         &l,
         &format!("/api/machines/{id}/start"),
         json!({}),
-        Duration::from_secs(900),
+        Duration::from_mins(15),
     )
     .await;
     eprintln!("START job: {secs:.0} s: {}", job["message"]);
@@ -953,7 +958,7 @@ async fn w26_win11() {
         &l,
         &format!("/api/machines/{sid}/reboot"),
         json!({}),
-        Duration::from_secs(20 * 60),
+        Duration::from_mins(20),
     )
     .await;
     eprintln!("RESTART job: {:.0} s: {}", secs, job["message"]);
@@ -981,11 +986,11 @@ async fn w26_win11() {
         &l,
         &format!("/api/machines/{sid}/snapshots"),
         json!({ "name": "w26-snap", "description": "" }),
-        Duration::from_secs(1800),
+        Duration::from_mins(30),
     )
     .await;
     assert_eq!(job["state"], "succeeded", "{job}");
-    eprintln!("SNAPSHOT took {:.0} s", secs);
+    eprintln!("SNAPSHOT took {secs:.0} s");
     let est = catalog_os(&l, WIN11).await;
     eprintln!("snapshot estimate now: {}", est["snapshot"]);
     assert_eq!(est["snapshot"]["source"], "history");

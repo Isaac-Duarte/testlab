@@ -1,5 +1,5 @@
 //! Catalog, image library, clone seeds and guest logins, against a real `ImageLibrary` on a
-//! temp folder with the FakeProvider. Seed discs need `xorriso`; those tests skip without it.
+//! temp folder with the `FakeProvider`. Seed discs need `xorriso`; those tests skip without it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -644,9 +644,9 @@ async fn downloads_verify_resume_and_explain_mismatches() {
     assert!(job.message.contains("checksum matches"), "{}", job.message);
     let path = golden_dir.join("tiny.img");
     assert_eq!(std::fs::read(&path).unwrap(), body);
-    use std::os::unix::fs::PermissionsExt;
     assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions())
+            & 0o777,
         0o444,
         "golden is read-only"
     );

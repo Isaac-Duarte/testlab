@@ -65,6 +65,7 @@ impl LabError {
     }
     /// Tie a validation error to a request field (`"tenant"`, `"windows.command"`), so the
     /// UI can mark that field. Other errors are returned unchanged.
+    #[must_use]
     pub fn on_field(self, name: &str) -> Self {
         match self {
             Self::Invalid { message, hint, .. } => Self::Invalid {

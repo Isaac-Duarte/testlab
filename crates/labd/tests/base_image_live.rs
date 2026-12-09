@@ -16,6 +16,11 @@
 //! `$LAB_TEST_ROOT/work/` (default `/srv/controlup/test-scratch`) and is deleted unless
 //! `LAB_LIVE_KEEP` is set. The cached golden stays until you delete `$LAB_TEST_ROOT/cache`.
 
+#![expect(
+    clippy::print_stderr,
+    reason = "live integration tests log step progress to stderr"
+)]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -130,7 +135,7 @@ async fn start(tag: &str) -> Live {
         router,
         state,
         cleanup: Cleanup {
-            domains: Default::default(),
+            domains: std::sync::Mutex::default(),
             dir: data_dir,
         },
     }
@@ -203,7 +208,7 @@ async fn build_golden_into_cache() {
         let job = wait_job(
             &l.router,
             job["id"].as_str().unwrap(),
-            Duration::from_secs(1800),
+            Duration::from_mins(30),
         )
         .await;
         assert_eq!(job["state"], "succeeded", "{job}");
@@ -217,7 +222,7 @@ async fn build_golden_into_cache() {
     )
     .await;
     let job_id = job["id"].as_str().unwrap().to_owned();
-    let job = wait_job(&l.router, &job_id, Duration::from_secs(3 * 3600)).await;
+    let job = wait_job(&l.router, &job_id, Duration::from_hours(3)).await;
     let log = std::fs::read_to_string(l.cleanup.dir.join(format!("images/logs/{job_id}.log")))
         .unwrap_or_default();
     eprintln!("--- build log ---\n{log}");
@@ -309,7 +314,7 @@ async fn guest_ps(l: &Live, vm: &str, script: &str, limit: Duration) -> String {
         script,
     ]
     .iter()
-    .map(|s| s.to_string())
+    .map(std::string::ToString::to_string)
     .collect();
     loop {
         match p.exec(vm, PS, &args, Some(Duration::from_secs(60))).await {
@@ -335,7 +340,7 @@ async fn create(l: &Live, body: Value) -> (Value, f64) {
     let job = wait_job(
         &l.router,
         v["job"]["id"].as_str().unwrap(),
-        Duration::from_secs(45 * 60),
+        Duration::from_mins(45),
     )
     .await;
     assert_eq!(job["state"], "succeeded", "{job}");
@@ -381,7 +386,7 @@ async fn wait_desktop(l: &Live, vm: &str, user: &str) {
             return;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(900),
+            start.elapsed() < Duration::from_mins(15),
             "no signed-in desktop: {who:?}"
         );
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -397,9 +402,7 @@ async fn windows_machine_to_base_image() {
     let t0 = Instant::now();
     let l = start("base-image").await;
     use_cached_golden(&l).await;
-    let with_agent = std::env::var("LAB_LIVE_AGENT")
-        .map(|v| v != "0")
-        .unwrap_or(true);
+    let with_agent = std::env::var("LAB_LIVE_AGENT").map_or(true, |v| v != "0");
 
     // 1. A Windows machine, changed in visible ways.
     let (src, secs) = create(
@@ -460,7 +463,7 @@ async fn windows_machine_to_base_image() {
         let job = wait_job(
             &l.router,
             job["id"].as_str().unwrap(),
-            Duration::from_secs(1800),
+            Duration::from_mins(30),
         )
         .await;
         eprintln!(
@@ -494,7 +497,7 @@ async fn windows_machine_to_base_image() {
     let job = wait_job(
         &l.router,
         v["job"]["id"].as_str().unwrap(),
-        Duration::from_secs(90 * 60),
+        Duration::from_mins(90),
     )
     .await;
     let log = api(

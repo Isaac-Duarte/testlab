@@ -3,8 +3,13 @@ name = "lab-libvirt"
 description = "libvirt/KVM provider for Testlab"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[features]
+# Exposes test fixtures (fake QGA/domain helpers) to downstream integration tests.
+testing = []
 
 [dependencies]
 lab-core.workspace = true
@@ -20,3 +25,9 @@ tracing.workspace = true
 uuid.workspace = true
 # `qemu` enables virDomainQemuAgentCommand (links libvirt-qemu).
 virt.workspace = true
+
+[dev-dependencies]
+lab-libvirt = { path = ".", features = ["testing"] }
+
+[lints]
+workspace = true

@@ -67,7 +67,7 @@ impl Fs for RealFs {
     fn read_dir_names(&self, p: &Path) -> Vec<String> {
         std::fs::read_dir(p)
             .map(|d| {
-                d.filter_map(|e| e.ok())
+                d.filter_map(std::result::Result::ok)
                     .map(|e| e.file_name().to_string_lossy().into_owned())
                     .collect()
             })
@@ -85,7 +85,7 @@ pub fn block_device(fs: &dyn Fs, m: &MountEntry) -> (Option<String>, Option<bool
     if dir.is_none() && m.source.starts_with("/dev/") {
         dir = fs
             .canonicalize(Path::new(&m.source))
-            .and_then(|d| d.file_name().map(|n| n.to_owned()))
+            .and_then(|d| d.file_name().map(std::borrow::ToOwned::to_owned))
             .and_then(|n| fs.canonicalize(&Path::new("/sys/class/block").join(n)));
     }
     let Some(dir) = dir else {
@@ -204,7 +204,7 @@ impl FakeFs {
             s.files.insert(p.join("partition"), "1".into());
             parent
         } else {
-            p.clone()
+            p
         };
         s.files.insert(
             disk.join("queue").join("rotational"),

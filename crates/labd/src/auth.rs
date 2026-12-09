@@ -233,10 +233,14 @@ impl CurrentUser {
 
 impl<S: Send + Sync> FromRequestParts<S> for CurrentUser {
     type Rejection = AppError;
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "FromRequestParts trait requires an async signature"
+    )]
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, AppError> {
         parts
             .extensions
-            .get::<CurrentUser>()
+            .get::<Self>()
             .cloned()
             .ok_or_else(AppError::unauthenticated)
     }

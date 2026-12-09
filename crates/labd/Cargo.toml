@@ -3,6 +3,7 @@ name = "labd"
 description = "Testlab daemon: API + embedded web UI"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
@@ -66,7 +67,11 @@ zeroize.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+lab-libvirt = { path = "../lab-libvirt", features = ["testing"] }
 roxmltree.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 tokio-tungstenite.workspace = true
+
+[lints]
+workspace = true

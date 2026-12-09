@@ -98,7 +98,7 @@ pub struct Fixture {
     #[serde(default)]
     pub custom_images: Vec<FixtureCustomImage>,
     /// Slow networks can be applied (default true). false = as on a host where labd
-    /// lacks CAP_NET_ADMIN: the Slow options show as unavailable.
+    /// lacks `CAP_NET_ADMIN`: the Slow options show as unavailable.
     #[serde(default = "default_true")]
     pub net_shaping: bool,
 }
@@ -675,7 +675,7 @@ impl Fs for DriveFs {
     }
 }
 
-/// A full labd over `dir`: temp SQLite, FakeProvider, fixture images, test identities.
+/// A full labd over `dir`: temp SQLite, `FakeProvider`, fixture images, test identities.
 async fn build_state(
     dir: &Path,
     names: Arc<RwLock<HashMap<String, String>>>,
@@ -760,14 +760,12 @@ async fn call(
         .method(method)
         .uri(uri)
         .header(TEST_USER_HEADER, user);
-    let req = match body {
-        Some(b) => req
-            .header("content-type", "application/json")
-            .body(Body::from(b.to_string())),
-        None => {
-            req = req.header("content-length", "0");
-            req.body(Body::empty())
-        }
+    let req = if let Some(b) = body {
+        req.header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+    } else {
+        req = req.header("content-length", "0");
+        req.body(Body::empty())
     }
     .expect("request");
     let resp = router.clone().oneshot(req).await.expect("infallible");
@@ -1122,8 +1120,7 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
         let target = a.target.as_ref().map(|t| {
             out.machines
                 .get(t)
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| t.clone())
+                .map_or_else(|| t.clone(), std::string::ToString::to_string)
         });
         db::audit(
             &st.db,

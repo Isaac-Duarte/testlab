@@ -81,15 +81,21 @@ pub fn render_text(results: &[CheckResult], color: bool) -> String {
     let mut out = String::new();
     for r in results {
         let pad = " ".repeat(width - r.title.chars().count());
-        out.push_str(&format!(
-            "{} {}{pad}  {}\n",
-            paint.status(r.status),
-            paint.wrap("1", &r.title),
-            r.detail
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "{} {}{pad}  {}\n",
+                paint.status(r.status),
+                paint.wrap("1", &r.title),
+                r.detail
+            ),
+        );
         if let Some(fix) = &r.fix {
             let indent = " ".repeat(width + 4);
-            out.push_str(&format!("{indent}{} {fix}\n", paint.wrap("1;36", "Fix:")));
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("{indent}{} {fix}\n", paint.wrap("1;36", "Fix:")),
+            );
         }
     }
     out.push('\n');

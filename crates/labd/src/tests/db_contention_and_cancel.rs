@@ -24,7 +24,7 @@ impl WriteLock {
         let opts = db::connect_options(&app.state.config.db_path());
         let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
         conn.execute("BEGIN IMMEDIATE").await.unwrap();
-        WriteLock(conn)
+        Self(conn)
     }
 
     async fn release(mut self) {
@@ -285,7 +285,7 @@ async fn database_runs_wal_normal_sync_and_a_long_busy_timeout() {
     assert_eq!(busy, db::BUSY_TIMEOUT.as_millis() as i64);
 }
 
-/// Production: a CreateMachine job failed with "database is locked" because another write
+/// Production: a `CreateMachine` job failed with "database is locked" because another write
 /// held the lock (in a slow fsync) for more than the 5 s busy timeout. Now it waits.
 #[tokio::test]
 async fn a_job_waits_out_a_slow_writer_instead_of_failing() {

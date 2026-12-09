@@ -19,7 +19,7 @@ use crate::error::internal;
 pub const MAX_INSTALLER_BYTES: u64 = 2 << 30;
 
 /// A downloaded installer older than this is fetched again before an install.
-pub const REFRESH_AFTER: Duration = Duration::from_secs(24 * 3600);
+pub const REFRESH_AFTER: Duration = Duration::from_hours(24);
 
 /// Who "uploaded" an installer that an install downloaded by itself.
 pub const DOWNLOADED_BY: &str = "testlab";
@@ -136,10 +136,10 @@ pub async fn download(
     let res = async {
         let mut resp = client
             .get(url)
-            .timeout(Duration::from_secs(30 * 60))
+            .timeout(Duration::from_mins(30))
             .send()
             .await
-            .and_then(|r| r.error_for_status())
+            .and_then(reqwest::Response::error_for_status)
             .map_err(|e| net_err(url, e))?;
         if resp
             .content_length()

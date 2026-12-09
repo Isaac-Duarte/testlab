@@ -1,5 +1,7 @@
 //! Human-friendly text for API objects: aligned tables and key/value blocks.
 
+use std::fmt::Write as _;
+
 use lab_core::{
     AgentMethod, AgentOsMethod, AgentProfile, CatalogResponse, HostCapacity, Image, ImageState,
     InstallerSource, Job, Machine, MachineAgent, MachineLogin, Snapshot, User,
@@ -53,10 +55,11 @@ pub fn kv(pairs: &[(&str, String)]) -> String {
         .map(|(k, _)| k.chars().count())
         .max()
         .unwrap_or(0);
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{k}:{} {v}\n", " ".repeat(w - k.chars().count())))
-        .collect()
+    let mut out = String::new();
+    for (k, v) in pairs {
+        let _ = writeln!(out, "{k}:{} {v}", " ".repeat(w - k.chars().count()));
+    }
+    out
 }
 
 pub fn short_id(id: &uuid::Uuid) -> String {
@@ -131,7 +134,7 @@ pub fn net_short(c: &lab_core::NetworkCondition) -> String {
 pub fn network(m: &Machine) -> String {
     let mut out = format!("{}: network {}\n", m.name, m.network_condition.label());
     if let Some(e) = &m.network_error {
-        out.push_str(&format!("Not in effect: {e}\n"));
+        let _ = writeln!(out, "Not in effect: {e}");
     } else if m.state != lab_core::MachineState::Running && !m.network_condition.is_normal() {
         out.push_str("Takes effect when it starts.\n");
     }
@@ -147,20 +150,22 @@ pub fn network_options(o: &lab_core::NetworkOptions) -> String {
         .collect();
     let mut out = table(&["PRESET", "NAME", "VALUES"], &rows);
     let l = &o.limits;
-    out.push_str(&format!(
-        "\nCustom slow values: --delay 0-{} ms, --jitter 0-{} ms, --loss 0-{}%, --rate {}-{} kbit/s.\n",
+    let _ = writeln!(
+        out,
+        "\nCustom slow values: --delay 0-{} ms, --jitter 0-{} ms, --loss 0-{}%, --rate {}-{} kbit/s.",
         l.max_delay_ms, l.max_jitter_ms, l.max_loss_pct, l.min_rate_kbit, l.max_rate_kbit
-    ));
+    );
     for (name, a) in [
         ("offline", &o.offline),
         ("isolated", &o.isolated),
         ("slow", &o.slow),
     ] {
         if !a.available {
-            out.push_str(&format!(
-                "Not available here: {name}. {}\n",
+            let _ = writeln!(
+                out,
+                "Not available here: {name}. {}",
                 a.reason.as_deref().unwrap_or_default()
-            ));
+            );
         }
     }
     out
@@ -230,29 +235,28 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
         ("Created", when(&m.created_at)),
         (
             "Expires",
-            m.expires_at
-                .as_ref()
-                .map(when)
-                .unwrap_or_else(|| "never".into()),
+            m.expires_at.as_ref().map_or_else(|| "never".into(), when),
         ),
         ("Idle stop", idle_stop(m)),
     ]);
     if !m.notes.is_empty() {
-        out.push_str(&format!("Notes:\n  {}\n", m.notes.replace('\n', "\n  ")));
+        let _ = writeln!(out, "Notes:\n  {}", m.notes.replace('\n', "\n  "));
     }
     if let Some(a) = &m.archive {
-        out.push_str(&format!(
-            "Archived {} in {} ({}). Bring it back with `labctl restore {}`.\n",
+        let _ = writeln!(
+            out,
+            "Archived {} in {} ({}). Bring it back with `labctl restore {}`.",
             when(&a.archived_at),
             a.path,
             bytes(Some(a.size_bytes)),
             m.name
-        ));
+        );
         if !a.snapshots.is_empty() {
-            out.push_str(&format!(
-                "Snapshots it had (folded into the archived disk): {}\n",
+            let _ = writeln!(
+                out,
+                "Snapshots it had (folded into the archived disk): {}",
                 a.snapshots.join(", ")
-            ));
+            );
         }
     }
     out.push('\n');
@@ -401,12 +405,13 @@ pub fn storage(locs: &[lab_core::StorageLocation]) -> String {
         .collect();
     let mut out = table(&["LOCATION", "PATH", "SPACE", "DISK"], &rows);
     for l in locs.iter().filter(|l| !l.available) {
-        out.push_str(&format!(
-            "  {}: {}\n    Fix: {}\n",
+        let _ = writeln!(
+            out,
+            "  {}: {}\n    Fix: {}",
             label(&l.kind),
             l.reason.as_deref().unwrap_or("unavailable"),
             l.hint.as_deref().unwrap_or("run `labctl doctor`")
-        ));
+        );
     }
     out
 }
@@ -580,10 +585,7 @@ pub fn machine_agent(m: &Machine, a: &MachineAgent) -> String {
         ("Service", a.service.clone().unwrap_or_else(|| "-".into())),
         (
             "Checked",
-            a.checked_at
-                .as_ref()
-                .map(when)
-                .unwrap_or_else(|| "never".into()),
+            a.checked_at.as_ref().map_or_else(|| "never".into(), when),
         ),
     ];
     if let Some(msg) = &a.message {
@@ -602,12 +604,13 @@ pub fn machine_agent(m: &Machine, a: &MachineAgent) -> String {
     }
     let mut out = kv(&pairs);
     for (i, s) in a.steps.iter().enumerate() {
-        out.push_str(&format!(
-            "  [{}] {}. {}\n",
+        let _ = writeln!(
+            out,
+            "  [{}] {}. {}",
             if s.done { "x" } else { " " },
             i + 1,
             s.text.lines().next().unwrap_or("")
-        ));
+        );
     }
     out
 }
@@ -620,7 +623,7 @@ pub fn login(m: &Machine, l: &MachineLogin) -> String {
         ("Password", l.password.clone()),
     ]);
     if let Some(ip) = &m.ip_address {
-        out.push_str(&format!("Address:   {ip}\n"));
+        let _ = writeln!(out, "Address:   {ip}");
     }
     out
 }
@@ -637,7 +640,7 @@ mod tests {
         let t = table(
             &["A", "LONGER", "C"],
             &[
-                vec!["xxxx".into(), "y".into(), "".into()],
+                vec!["xxxx".into(), "y".into(), String::new()],
                 vec!["z".into(), "wwwwwww".into(), "end".into()],
             ],
         );
@@ -674,7 +677,7 @@ win11  stopped  win11-24h2            2     8 GiB  80 GiB  -               offli
         x.notes = "for the demo".into();
         let snaps = vec![Snapshot {
             name: "clean".into(),
-            description: "".into(),
+            description: String::new(),
             created_at: OffsetDateTime::UNIX_EPOCH,
             is_current: true,
             created_by: None,

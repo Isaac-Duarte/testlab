@@ -21,7 +21,7 @@ pub enum Entry {
 impl Entry {
     pub fn rel(&self) -> &Path {
         match self {
-            Entry::Dir(r) | Entry::File { rel: r, .. } | Entry::Symlink { rel: r, .. } => r,
+            Self::Dir(r) | Self::File { rel: r, .. } | Self::Symlink { rel: r, .. } => r,
         }
     }
 }

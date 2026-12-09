@@ -75,8 +75,7 @@ pub fn production_dirs() -> Vec<PathBuf> {
 /// clear message if it overlaps production data.
 pub fn live_test_root() -> PathBuf {
     let root = std::env::var_os("LAB_TEST_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_TEST_ROOT));
+        .map_or_else(|| PathBuf::from(DEFAULT_TEST_ROOT), PathBuf::from);
     if let Err(e) = check_test_root(&root, &production_dirs()) {
         panic!("{e}");
     }

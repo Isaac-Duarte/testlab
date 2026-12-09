@@ -2,6 +2,8 @@
 //! generated from labctl's own `--help`, so it can't drift: this test renders it and fails
 //! if the committed page differs, after writing the new one. Run it again, then commit.
 
+use std::fmt::Write as _;
+
 use clap::CommandFactory;
 use labctl::cli::Cli;
 
@@ -17,10 +19,7 @@ fn render(cmd: &mut clap::Command, path: &str, out: &mut String) {
         format!("{path} {}", cmd.get_name())
     };
     let help = cmd.render_long_help().to_string();
-    out.push_str(&format!(
-        "## {name}\n\n```text\n{}\n```\n\n",
-        help.trim_end()
-    ));
+    let _ = write!(out, "## {name}\n\n```text\n{}\n```\n\n", help.trim_end());
     let mut subs: Vec<clap::Command> = cmd
         .get_subcommands()
         .filter(|s| !s.is_hide_set() && s.get_name() != "help")

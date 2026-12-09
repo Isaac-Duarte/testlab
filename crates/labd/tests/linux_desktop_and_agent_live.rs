@@ -17,6 +17,11 @@
 //! build VM uses the `tl-test-l12-golden-` prefix); cleanup refuses any other name. Each run
 //! uses `$LAB_TEST_ROOT/work/<tag>-<random>/` and deletes it unless `LAB_LIVE_KEEP` is set.
 
+#![expect(
+    clippy::print_stderr,
+    reason = "live integration tests log step progress to stderr"
+)]
+
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -196,7 +201,7 @@ async fn start(tag: &str) -> Live {
             r2.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await
-        .unwrap()
+        .unwrap();
     });
     eprintln!(
         "labd (dev mode) on http://{addr}, data in {}",
@@ -208,7 +213,7 @@ async fn start(tag: &str) -> Live {
         state,
         addr,
         cleanup: Cleanup {
-            domains: Default::default(),
+            domains: std::sync::Mutex::default(),
             dir: data_dir,
         },
     }
@@ -289,7 +294,7 @@ async fn server_image(l: &Live) -> f64 {
     let job = wait_job(
         &l.router,
         job["id"].as_str().unwrap(),
-        Duration::from_secs(1800),
+        Duration::from_mins(30),
     )
     .await;
     assert_eq!(job["state"], "succeeded", "{job}");
@@ -311,7 +316,7 @@ async fn create(l: &Live, body: Value) -> (Value, f64) {
     let job = wait_job(
         &l.router,
         v["job"]["id"].as_str().unwrap(),
-        Duration::from_secs(900),
+        Duration::from_mins(15),
     )
     .await;
     assert_eq!(job["state"], "succeeded", "{job}");
@@ -326,7 +331,7 @@ fn provider(l: &Live) -> Arc<dyn Provider> {
 async fn guest(l: &Live, vm: &str, prog: &str, args: &[&str], limit: Duration) -> String {
     let p = provider(l);
     let start = Instant::now();
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
     loop {
         match p.exec(vm, prog, &args, Some(Duration::from_secs(60))).await {
             Ok(o) if o.exit_code == 0 => return o.stdout,
@@ -472,7 +477,7 @@ async fn ubuntu_desktop_golden_and_clones() {
         )
         .await;
         let job_id = job["id"].as_str().unwrap().to_owned();
-        let job = wait_job(&l.router, &job_id, Duration::from_secs(5400)).await;
+        let job = wait_job(&l.router, &job_id, Duration::from_mins(90)).await;
         let log = std::fs::read_to_string(l.cleanup.dir.join(format!("images/logs/{job_id}.log")))
             .unwrap_or_default();
         eprintln!("--- build log ---\n{log}");
@@ -511,7 +516,7 @@ async fn ubuntu_desktop_golden_and_clones() {
         let id = m["id"].as_str().unwrap();
         let vm = m["backend_ref"].as_str().unwrap();
         let login = api(&l.router, "GET", &format!("/api/machines/{id}/login"), None).await;
-        let host = guest(&l, vm, "/usr/bin/hostname", &[], Duration::from_secs(900)).await;
+        let host = guest(&l, vm, "/usr/bin/hostname", &[], Duration::from_mins(15)).await;
         eprintln!(
             "TIMING {vm} guest agent up: {:.0}s",
             t.elapsed().as_secs_f64()

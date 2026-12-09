@@ -58,7 +58,7 @@ pub struct TestApp {
     _dir: tempfile::TempDir,
 }
 
-/// A full labd (temp SQLite, FakeProvider for libvirt, header identities, fixed host).
+/// A full labd (temp SQLite, `FakeProvider` for libvirt, header identities, fixed host).
 pub async fn test_app() -> TestApp {
     test_app_with(Arc::new(FakeImages)).await
 }

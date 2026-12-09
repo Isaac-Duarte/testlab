@@ -1,5 +1,5 @@
 //! Ubuntu Desktop 24.04 base image built on the Ubuntu Server cloud image
-//! (`install: cloud_build`), against a real `ImageLibrary` with the FakeProvider standing in
+//! (`install: cloud_build`), against a real `ImageLibrary` with the `FakeProvider` standing in
 //! for the build VM. Needs `xorriso` and `qemu-img` on the host; skips without them.
 
 use std::sync::Arc;

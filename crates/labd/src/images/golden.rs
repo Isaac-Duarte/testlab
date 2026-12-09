@@ -52,10 +52,10 @@ pub struct BuildTimeouts {
 
 impl Default for BuildTimeouts {
     fn default() -> Self {
-        BuildTimeouts {
-            install: Duration::from_secs(90 * 60),
-            setup: Duration::from_secs(60 * 60),
-            sysprep: Duration::from_secs(30 * 60),
+        Self {
+            install: Duration::from_mins(90),
+            setup: Duration::from_hours(1),
+            sysprep: Duration::from_mins(30),
             poll: Duration::from_secs(10),
             heartbeat: Duration::from_secs(60),
         }
@@ -74,7 +74,7 @@ pub(crate) struct Heartbeat {
 
 impl Heartbeat {
     pub(crate) fn new(every: Duration) -> Self {
-        Heartbeat {
+        Self {
             every,
             last: Instant::now(),
         }
@@ -180,7 +180,7 @@ impl<'a> BuildLog<'a> {
         let ts = crate::db::fmt_ts(crate::db::now());
         let mut text = String::new();
         for l in msg.as_ref().lines() {
-            text.push_str(&format!("{ts} {l}\n"));
+            let _ = std::fmt::Write::write_fmt(&mut text, format_args!("{ts} {l}\n"));
         }
         if let Some(d) = self.path.parent() {
             let _ = tokio::fs::create_dir_all(d).await;
@@ -203,7 +203,7 @@ struct Steps<'a> {
     index: usize,
 }
 
-impl<'a> Steps<'a> {
+impl Steps<'_> {
     async fn begin(&mut self, title: &str) -> LabResult<()> {
         let i = BUILD_STEPS
             .iter()
@@ -238,10 +238,7 @@ fn mins(d: Duration) -> u64 {
 }
 
 pub(crate) fn encoded(script: &str) -> String {
-    let utf16: Vec<u8> = script
-        .encode_utf16()
-        .flat_map(|u| u.to_le_bytes())
-        .collect();
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     base64::engine::general_purpose::STANDARD.encode(utf16)
 }
 
@@ -341,7 +338,7 @@ pub async fn remove_interrupted_builds(
                 removed.push(m.backend_ref);
             }
             Err(e) => {
-                tracing::warn!(vm = %m.backend_ref, error = %e, "couldn't delete an interrupted build VM")
+                tracing::warn!(vm = %m.backend_ref, error = %e, "couldn't delete an interrupted build VM");
             }
         }
     }
@@ -416,7 +413,7 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
     };
     let result = tokio::select! {
         r = build_steps(&run, &mut steps, &mut created) => r,
-        _ = token.cancelled() => Err(LabError::conflict(
+        () = token.cancelled() => Err(LabError::conflict(
             "the build was cancelled",
             Some("Start the build again."),
         )),
@@ -539,7 +536,7 @@ async fn build_steps(
 
     // 4. Windows Setup until the guest agent (installed by our setup script) answers.
     steps.begin("Installing Windows").await?;
-    let expect = Duration::from_secs(20 * 60);
+    let expect = Duration::from_mins(20);
     let started = Instant::now();
     loop {
         if started.elapsed() > b.timeouts.install {

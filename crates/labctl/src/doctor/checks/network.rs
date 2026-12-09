@@ -315,7 +315,7 @@ mod tests {
         // Not root, hook installed → pass (unverified).
         let mut f = healthy();
         f.iptables_docker_user = root.clone();
-        f.iptables_forward = root.clone();
+        f.iptables_forward = root;
         let r = one(&f, "docker-forward");
         assert_eq!(r.status, Status::Pass);
         assert!(r.detail.contains("sudo labctl doctor"));

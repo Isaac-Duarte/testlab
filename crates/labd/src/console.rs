@@ -125,6 +125,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous unit test verifying short Instant TTL expiration"
+    )]
     fn expires() {
         let store = ConsoleTickets::with_ttl(Duration::from_millis(20));
         let a = store.issue(ticket());

@@ -10,6 +10,6 @@ export type UpdateAgentProfileRequest = { name?: string, tenant?: string,
  */
 code?: string, 
 /**
- * group / proxy / proxy_test_ip: an empty string clears it.
+ * group / proxy / `proxy_test_ip`: an empty string clears it.
  */
 group?: string, proxy?: string, proxy_test_ip?: string, windows?: AgentOsMethodInput, linux?: AgentOsMethodInput, chrome_os?: AgentOsMethodInput, mac_os?: AgentOsMethodInput, };

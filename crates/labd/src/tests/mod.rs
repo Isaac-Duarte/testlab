@@ -1,11 +1,12 @@
-//! API tests: FakeProvider + injected identities (`x-test-user`), driven with tower `oneshot`.
+//! API tests: `FakeProvider` + injected identities (`x-test-user`), driven with tower `oneshot`.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use lab_core::{Job, JobState, MachineState, Resources};
+use futures_util::StreamExt as _;
+use lab_core::{Job, JobState, MachineState, Provider, Resources};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -208,7 +209,6 @@ async fn create_job_and_sse_flow() {
     let resp = app.router.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()["content-type"], "text/event-stream");
-    use futures_util::StreamExt as _;
     let mut body = resp.into_body().into_data_stream();
 
     let (s, created) = post(&app, "/api/machines", ALICE, linux("web-1")).await;
@@ -519,7 +519,6 @@ async fn reconciler_marks_vanished_machines_unknown() {
     get(&app, "/api/me", ALICE).await;
     let m = create_ready(&app, ALICE, "gone").await;
     // Removed behind labd's back.
-    use lab_core::Provider;
     app.provider
         .delete(m["backend_ref"].as_str().unwrap())
         .await
@@ -1039,7 +1038,7 @@ async fn start_stop_reboot_are_jobs() {
 #[tokio::test]
 async fn graceful_stop_timeout_says_use_force_stop() {
     let app = test_app_custom(std::sync::Arc::new(crate::images::FakeImages), |c| {
-        c.stop_timeout_secs = 1
+        c.stop_timeout_secs = 1;
     })
     .await;
     get(&app, "/api/me", ALICE).await;

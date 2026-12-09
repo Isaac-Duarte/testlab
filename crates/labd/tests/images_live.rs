@@ -12,6 +12,11 @@
 //! Only `tl-test-*` (clones) and `tl-golden-*` (build) domains are created, and removed
 //! again. Scratch data goes to `$LAB_TEST_ROOT/work/` (default `/srv/controlup/test-scratch`) and is deleted.
 
+#![expect(
+    clippy::print_stderr,
+    reason = "live integration tests log step progress to stderr"
+)]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -137,7 +142,7 @@ async fn start(tag: &str) -> Live {
             r2.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await
-        .unwrap()
+        .unwrap();
     });
     eprintln!(
         "labd (dev mode) on http://{addr}, data in {}",
@@ -149,7 +154,7 @@ async fn start(tag: &str) -> Live {
         state,
         addr,
         cleanup: Cleanup {
-            domains: Default::default(),
+            domains: std::sync::Mutex::default(),
             dir: data_dir,
         },
     }
@@ -218,7 +223,7 @@ fn provider(l: &Live) -> Arc<dyn Provider> {
 async fn agent_exec(l: &Live, vm: &str, prog: &str, args: &[&str], limit: Duration) -> String {
     let p = provider(l);
     let start = Instant::now();
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
     loop {
         match p.exec(vm, prog, &args, Some(Duration::from_secs(30))).await {
             Ok(o) if o.exit_code == 0 => {
@@ -252,9 +257,7 @@ async fn delete_machine(l: &Live, m: &Value) {
     .await;
     assert_eq!(job["state"], "succeeded", "{job}");
     assert!(
-        std::fs::read_dir(l.cleanup.dir.join("seeds"))
-            .map(|d| d.count() == 0)
-            .unwrap_or(true),
+        std::fs::read_dir(l.cleanup.dir.join("seeds")).map_or(true, |d| d.count() == 0),
         "seed removed with the machine"
     );
 }
@@ -280,7 +283,7 @@ async fn ubuntu_clone_boots_and_ssh_works() {
     let job = wait_job(
         &l.router,
         job["id"].as_str().unwrap(),
-        Duration::from_secs(1800),
+        Duration::from_mins(30),
     )
     .await;
     assert_eq!(job["state"], "succeeded", "{job}");
@@ -317,8 +320,11 @@ async fn ubuntu_clone_boots_and_ssh_works() {
         ),
     )
     .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &askpass,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
     let out = tokio::process::Command::new("setsid")
         .args([
             "ssh",
@@ -429,7 +435,7 @@ async fn windows_golden_build_and_rdp_console() {
         let job = wait_job(
             &l.router,
             job["id"].as_str().unwrap(),
-            Duration::from_secs(1800),
+            Duration::from_mins(30),
         )
         .await;
         assert_eq!(job["state"], "succeeded", "{job}");
@@ -442,7 +448,7 @@ async fn windows_golden_build_and_rdp_console() {
     )
     .await;
     let job_id = job["id"].as_str().unwrap().to_owned();
-    let job = wait_job(&l.router, &job_id, Duration::from_secs(3 * 3600)).await;
+    let job = wait_job(&l.router, &job_id, Duration::from_hours(3)).await;
     let log = std::fs::read_to_string(l.cleanup.dir.join(format!("images/logs/{job_id}.log")))
         .unwrap_or_default();
     eprintln!("--- build log ---\n{log}");
@@ -462,7 +468,7 @@ async fn windows_golden_build_and_rdp_console() {
         vm,
         r"C:\Windows\System32\cmd.exe",
         &["/c", "hostname"],
-        Duration::from_secs(1200),
+        Duration::from_mins(20),
     )
     .await;
     assert_eq!(

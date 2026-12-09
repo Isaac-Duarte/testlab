@@ -65,7 +65,7 @@ use crate::state::AppState;
 pub const SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// An expired machine is deleted only after labd has seen it expired for this long
 /// (monotonic time), and only if its date was set at least this long ago.
-pub const EXPIRY_GRACE: Duration = Duration::from_secs(10 * 60);
+pub const EXPIRY_GRACE: Duration = Duration::from_mins(10);
 /// The owner is warned this long before the machine deletes itself.
 pub const EXPIRY_WARN: time::Duration = time::Duration::hours(24);
 /// Wall clock and monotonic clock disagreeing by more than this between two passes = the
@@ -97,6 +97,7 @@ pub struct Now {
 
 impl Now {
     /// `d` later on both clocks (tests).
+    #[must_use]
     pub fn after(self, d: Duration) -> Self {
         Self {
             wall: self.wall + d,
@@ -319,8 +320,8 @@ pub fn spawn(st: AppState) -> tokio::task::JoinHandle<()> {
         let mut wait = SWEEP_EVERY;
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = st.shutdown.cancelled() => break,
+                () = tokio::time::sleep(wait) => {}
+                () = st.shutdown.cancelled() => break,
             }
             let now = st.lifecycle.now();
             wait = match sweep(&st, now).await {
@@ -345,7 +346,7 @@ pub fn spawn(st: AppState) -> tokio::task::JoinHandle<()> {
 /// listing fails contributes nothing: none of its machines is touched in this pass.
 async fn ours(st: &AppState) -> HashSet<(ProviderKind, String)> {
     let mut out = HashSet::new();
-    for (kind, provider) in st.providers.iter() {
+    for (kind, provider) in &st.providers {
         match provider.list().await {
             Ok(list) => out.extend(
                 list.into_iter()
@@ -353,7 +354,7 @@ async fn ours(st: &AppState) -> HashSet<(ProviderKind, String)> {
                     .map(|d| (*kind, d.backend_ref)),
             ),
             Err(e) => {
-                tracing::warn!(?kind, error = %e, "lifecycle: listing failed; leaving its machines alone")
+                tracing::warn!(?kind, error = %e, "lifecycle: listing failed; leaving its machines alone");
             }
         }
     }

@@ -20,7 +20,7 @@ async fn set_running_quota(app: &TestApp, login: &str, running: u32) {
         "PATCH",
         &format!("/api/users/{id}"),
         Some(ALICE),
-        Some(json!({"quota": {"max_vcpus": 64, "max_memory_mib": 262144, "max_disk_gib": 4000, "max_running": running}})),
+        Some(json!({"quota": {"max_vcpus": 64, "max_memory_mib": 262_144, "max_disk_gib": 4000, "max_running": running}})),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");

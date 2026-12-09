@@ -87,9 +87,9 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
             // While backing off, a finished job's poke doesn't cut the wait short.
             let backing_off = backoff.streak() > 0;
             tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = state.reconcile.notified(), if !backing_off => {}
-                _ = state.shutdown.cancelled() => break,
+                () = tokio::time::sleep(wait) => {}
+                () = state.reconcile.notified(), if !backing_off => {}
+                () = state.shutdown.cancelled() => break,
             }
         }
         tracing::debug!("reconciler stopped");
@@ -100,7 +100,7 @@ pub async fn reconcile_once(st: &AppState) -> LabResult<Report> {
     let _guard = st.reconcile_lock.lock().await;
     let mut report = Report::default();
     let known = db::list_machines(&st.db).await?;
-    for (kind, provider) in st.providers.iter() {
+    for (kind, provider) in &st.providers {
         let discovered = match provider.list().await {
             Ok(d) => d,
             Err(e) => {
@@ -324,7 +324,7 @@ async fn import(
         state_changed_at: db::now(),
         disk_used_gib: None,
         archive: None,
-        network_condition: Default::default(),
+        network_condition: lab_core::NetworkCondition::default(),
         network_error: None,
     };
     machine.ip_address = ip_of(provider, &machine, &d.state).await;

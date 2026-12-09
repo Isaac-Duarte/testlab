@@ -29,7 +29,7 @@ use crate::services::machines::emit_machine;
 use crate::state::AppState;
 
 /// How long the silent install may run.
-pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+pub const INSTALL_TIMEOUT: Duration = Duration::from_mins(20);
 /// How long to wait for the agent's service to report Running after msiexec finishes.
 pub const SERVICE_WAIT: Duration = Duration::from_secs(90);
 const SERVICE_POLL: Duration = Duration::from_secs(5);
@@ -133,7 +133,7 @@ pub fn check_can_run(m: &Machine) -> LabResult<()> {
 }
 
 /// The installer an admin uploads for `os`, for hints.
-fn installer_example(os: &OsFamily) -> &'static str {
+fn installer_example(os: OsFamily) -> &'static str {
     match os {
         OsFamily::Linux => "sip-install-v2.sh",
         OsFamily::MacOs => "ControlUp Agent Manager.pkg",
@@ -176,7 +176,7 @@ pub fn check_profile(p: &ProfileRecord, m: &Machine) -> LabResult<()> {
             ),
             Some(&format!(
                 "An admin can upload it ({}) on the Agent profiles page.",
-                installer_example(&m.os)
+                installer_example(m.os)
             )),
         ));
     }
@@ -853,7 +853,7 @@ pub async fn uninstall(
                 windows::UNINSTALL_LOG,
             ]
             .iter()
-            .map(|s| s.to_string())
+            .map(std::string::ToString::to_string)
             .collect();
             ctx.log(format!(
                 "Removing {name}: {}",

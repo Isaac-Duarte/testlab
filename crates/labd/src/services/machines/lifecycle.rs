@@ -27,8 +27,9 @@ pub const BATCH_MAX: u32 = 10;
 
 pub async fn list_machines(st: &AppState) -> LabResult<Vec<Machine>> {
     let mut ms = db::list_machines(&st.db).await?;
-    ms.iter_mut()
-        .for_each(|m| crate::lifecycle::decorate(st, m));
+    for m in &mut ms {
+        crate::lifecycle::decorate(st, m);
+    }
     Ok(ms)
 }
 

@@ -38,7 +38,7 @@ pub const FIRMWARE_CANDIDATES: &[&str] = &[
 /// QEMU firmware descriptor folders (later ones override files with the same name).
 pub const FIRMWARE_DESCRIPTOR_DIRS: &[&str] = &["/usr/share/qemu/firmware", "/etc/qemu/firmware"];
 
-/// Where new Windows machines' Secure Boot keys come from: a descriptor listing an x86_64
+/// Where new Windows machines' Secure Boot keys come from: a descriptor listing an `x86_64`
 /// Secure Boot template with keys enrolled, else the empty template labd enrolls itself
 /// (and its copy in `<data_dir>/firmware` if made). Same choice as lab-libvirt's.
 pub fn secure_boot_vars(data_dir: &Path) -> super::SecureBootVars {
@@ -64,12 +64,19 @@ pub fn secure_boot_vars(data_dir: &Path) -> super::SecureBootVars {
                 .map(|e| e.path())
                 .filter(|p| {
                     p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                        n.starts_with("OVMF_VARS.testlab-ms-") && n.ends_with(".fd")
+                        n.starts_with("OVMF_VARS.testlab-ms-")
+                            && std::path::Path::new(n)
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("fd"))
                     })
                 })
                 .max()
         });
-    parse::secure_boot_vars(docs.iter().map(String::as_str), |p| p.exists(), made)
+    parse::secure_boot_vars(
+        docs.iter().map(String::as_str),
+        std::path::Path::exists,
+        made,
+    )
 }
 
 pub const CDI_CANDIDATES: &[&str] = &["/etc/cdi/nvidia.yaml", "/var/run/cdi/nvidia.yaml"];
@@ -77,7 +84,7 @@ pub const CDI_CANDIDATES: &[&str] = &["/etc/cdi/nvidia.yaml", "/var/run/cdi/nvid
 #[derive(Debug, Clone)]
 pub struct Options {
     pub data_dir: PathBuf,
-    /// labd.toml's library_dir / archive_dir and their drives (None: defaults).
+    /// labd.toml's `library_dir` / `archive_dir` and their drives (None: defaults).
     pub library_dir: Option<PathBuf>,
     pub library_mount: Option<PathBuf>,
     pub archive_dir: Option<PathBuf>,
@@ -241,9 +248,8 @@ struct Who {
 }
 
 fn who() -> Who {
-    let (uid, process_gids) = read("/proc/self/status")
-        .map(|s| parse::proc_status_ids(&s))
-        .unwrap_or((None, Vec::new()));
+    let (uid, process_gids) =
+        read("/proc/self/status").map_or((None, Vec::new()), |s| parse::proc_status_ids(&s));
     let uid = uid.unwrap_or(u32::MAX);
     let passwd = read("/etc/passwd").unwrap_or_default();
     let sudo_user = std::env::var("SUDO_USER")
@@ -267,7 +273,7 @@ fn who() -> Who {
     }
 }
 
-/// A top-level `key = "value"` of a TOML file (like deploy/install.sh's toml_get: the last
+/// A top-level `key = "value"` of a TOML file (like deploy/install.sh's `toml_get`: the last
 /// one before the first `[table]`).
 pub fn toml_get(text: &str, key: &str) -> Option<String> {
     let mut found = None;
@@ -330,7 +336,7 @@ fn disk_sysfs(name: &str, depth: u8) -> Option<PathBuf> {
         && let Some(slave) = std::fs::read_dir(p.join("slaves"))
             .ok()
             .and_then(|mut d| d.next())
-            .and_then(|e| e.ok())
+            .and_then(std::result::Result::ok)
     {
         return disk_sysfs(&slave.file_name().to_string_lossy(), depth + 1);
     }
@@ -363,7 +369,7 @@ fn device_facts(source: &str) -> (Option<String>, Option<bool>, Option<bool>) {
     (disk.or(Some(name)), rot, usb)
 }
 
-/// Facts about data_dir, library_dir and archive_dir.
+/// Facts about `data_dir`, `library_dir` and `archive_dir`.
 pub fn storage(opts: &Options, mounts: Option<&str>) -> Vec<StorageFacts> {
     let passwd = read("/etc/passwd").unwrap_or_default();
     let groups = read("/etc/group").unwrap_or_default();
@@ -512,9 +518,7 @@ pub async fn gather(opts: &Options) -> Facts {
     let mounts = read("/proc/mounts");
     let storage = storage(opts, mounts.as_deref());
     Facts {
-        distro: read("/etc/os-release")
-            .map(|s| parse::distro(&s))
-            .unwrap_or(Distro::Other),
+        distro: read("/etc/os-release").map_or(Distro::Other, |s| parse::distro(&s)),
         user: who.user,
         uid: who.uid,
         via_sudo: who.via_sudo,

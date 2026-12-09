@@ -123,10 +123,9 @@ impl EndReason {
             Self::ClientClosed | Self::ClientDisconnected | Self::GuacdClosed => Status::Success,
             Self::ClientIdle => Status::ClientTimeout,
             Self::GuacdIdle => Status::UpstreamTimeout,
-            Self::Stopped => Status::ServerError,
+            Self::Stopped | Self::ClientIo(_) => Status::ServerError,
             Self::ClientProtocol(_) => Status::ClientBadRequest,
             Self::GuacdProtocol(_) | Self::GuacdIo(_) => Status::UpstreamError,
-            Self::ClientIo(_) => Status::ServerError,
         }
     }
 }
@@ -208,9 +207,9 @@ where
         tokio::pin!(client_deadline, guacd_deadline);
         loop {
             tokio::select! {
-                _ = &mut stop => break 'relay EndReason::Stopped,
-                _ = &mut client_deadline => break 'relay EndReason::ClientIdle,
-                _ = &mut guacd_deadline => break 'relay EndReason::GuacdIdle,
+                () = &mut stop => break 'relay EndReason::Stopped,
+                () = &mut client_deadline => break 'relay EndReason::ClientIdle,
+                () = &mut guacd_deadline => break 'relay EndReason::GuacdIdle,
                 read = guacd.read(&mut buf) => {
                     let n = match read {
                         Ok(0) => break 'relay EndReason::GuacdClosed,

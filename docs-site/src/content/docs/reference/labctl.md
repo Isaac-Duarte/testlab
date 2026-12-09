@@ -43,7 +43,7 @@ Commands:
   login            Show the local account inside a machine (anyone who can use it: owner, admins, everyone if shared; the reveal is audited)
   agent            The ControlUp agent on a machine: install, uninstall, status, logs
   agent-profiles   List agent profiles (members see names and methods; the tenant is admins only)
-  migrate-storage  Move data_dir, library_dir or archive_dir to another folder or disk (runs `labd migrate-storage`; stop labd first and run with sudo). Example: `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`. See /docs/admin/storage/ on your Testlab
+  migrate-storage  Move `data_dir`, `library_dir` or `archive_dir` to another folder or disk (runs `labd migrate-storage`; stop labd first and run with sudo). Example: `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`. See /docs/admin/storage/ on your Testlab
   help             Print this message or the help of the given subcommand(s)
 
 Options:
@@ -92,7 +92,7 @@ Usage: labctl doctor [OPTIONS]
 
 Options:
       --data-dir <DATA_DIR>
-          Where Testlab keeps VM disks and images (labd's data_dir). Default: data_dir from --config, else /srv/controlup/testlab-data
+          Where Testlab keeps VM disks and images (labd's `data_dir`). Default: `data_dir` from --config, else /srv/controlup/testlab-data
 
       --url <URL>
           labd's base URL
@@ -101,7 +101,7 @@ Options:
           [default: http://127.0.0.1:7610]
 
       --config <CONFIG>
-          labd's config, read (if readable) for data_dir, library_dir, archive_dir and their drives
+          labd's config, read (if readable) for `data_dir`, `library_dir`, `archive_dir` and their drives
           
           [default: /etc/labd/labd.toml]
 
@@ -109,7 +109,7 @@ Options:
           Print raw JSON instead of tables (for scripts)
 
       --tailscale-socket <TAILSCALE_SOCKET>
-          tailscaled's LocalAPI socket (labd's tailscale_socket)
+          tailscaled's LocalAPI socket (labd's `tailscale_socket`)
           
           [default: /var/run/tailscale/tailscaled.sock]
 
@@ -236,7 +236,7 @@ Options:
           Delete it automatically after this many days, e.g. 7d
 
       --net <NET>
-          Network condition once it's set up: normal, offline, isolated, or a slow preset (slow_wan, lossy, satellite, mobile_3g; see `labctl net-conditions`)
+          Network condition once it's set up: normal, offline, isolated, or a slow preset (`slow_wan`, lossy, satellite, `mobile_3g`; see `labctl net-conditions`)
           
           [default: normal]
 
@@ -1168,7 +1168,7 @@ Options:
 ## labctl migrate-storage
 
 ```text
-Move data_dir, library_dir or archive_dir to another folder or disk (runs `labd migrate-storage`; stop labd first and run with sudo). Example: `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`. See /docs/admin/storage/ on your Testlab
+Move `data_dir`, `library_dir` or `archive_dir` to another folder or disk (runs `labd migrate-storage`; stop labd first and run with sudo). Example: `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`. See /docs/admin/storage/ on your Testlab
 
 Usage: labctl migrate-storage [OPTIONS] [ARGS]...
 

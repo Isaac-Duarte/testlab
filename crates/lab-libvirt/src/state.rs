@@ -12,9 +12,7 @@ use crate::error::from_virt;
 /// Map a libvirt domain state and reason pair to the provider-agnostic [`MachineState`].
 pub fn map_state(state: DomainStateEnum, reason: DomainStateReasonEnum) -> MachineState {
     match state {
-        Enum::Known(DomainState::Running) | Enum::Known(DomainState::Blocked) => {
-            MachineState::Running
-        }
+        Enum::Known(DomainState::Running | DomainState::Blocked) => MachineState::Running,
         Enum::Known(DomainState::Paused) => match reason {
             Enum::Known(DomainStateReason::Paused(Enum::Known(DomainPausedReason::StartingUp))) => {
                 MachineState::Starting
@@ -36,7 +34,7 @@ pub fn map_state(state: DomainStateEnum, reason: DomainStateReasonEnum) -> Machi
 pub(crate) fn domain_state(dom: &Domain, name: &str) -> LabResult<MachineState> {
     let (s, r) = dom
         .state()
-        .map_err(|e| from_virt(e, &format!("read the state of '{name}'")))?;
+        .map_err(|e| from_virt(&e, &format!("read the state of '{name}'")))?;
     Ok(map_state(s, r))
 }
 

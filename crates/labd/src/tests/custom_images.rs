@@ -1,5 +1,5 @@
 //! Custom base images made from machines, against a real `ImageLibrary` on a temp folder
-//! with the FakeProvider (sysprep = the fake VM switches itself off). Clones need seed discs,
+//! with the `FakeProvider` (sysprep = the fake VM switches itself off). Clones need seed discs,
 //! so these tests skip without `xorriso`.
 
 use axum::http::StatusCode;
@@ -310,10 +310,7 @@ async fn refusals_explain_themselves() {
 
     // A leftover safety snapshot (from an interrupted attempt) must be dealt with first.
     let vm = w["backend_ref"].as_str().unwrap();
-    use lab_core::Provider as _;
-    l.app
-        .provider
-        .snapshot(vm, SAFETY_SNAPSHOT, "left over")
+    lab_core::Provider::snapshot(&*l.app.provider, vm, SAFETY_SNAPSHOT, "left over")
         .await
         .unwrap();
     let (s, v) = make(&l, BOB, mid, "Other").await;
@@ -375,7 +372,7 @@ async fn a_failure_puts_the_machine_back_and_leaves_no_image() {
     let golden_dir = l.dir.path().join("images/golden");
     let left: Vec<_> = std::fs::read_dir(&golden_dir)
         .unwrap()
-        .filter_map(|e| e.ok())
+        .filter_map(Result::ok)
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("custom-"))
         .collect();

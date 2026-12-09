@@ -15,7 +15,7 @@ use crate::state::AppState;
 pub const POLL: Duration = Duration::from_secs(3);
 /// A boot this recent (a Start, Restart or create job, or the machine's state changing) means
 /// a guest agent that doesn't answer is most likely still starting.
-pub const RECENT_BOOT: Duration = Duration::from_secs(5 * 60);
+pub const RECENT_BOOT: Duration = Duration::from_mins(5);
 
 /// The command that prints seconds since the guest booted (also how tests recognise it).
 pub fn uptime_command(os: OsFamily) -> (&'static str, Vec<String>) {

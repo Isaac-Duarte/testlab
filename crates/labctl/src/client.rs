@@ -64,7 +64,7 @@ impl ClientError {
     pub fn render(&self) -> String {
         let mut out = format!("error: {}\n", self.message());
         if let Some(h) = self.hint() {
-            out.push_str(&format!("  hint: {h}\n"));
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("  hint: {h}\n"));
         }
         if matches!(self, Self::Api { status: 401, .. }) {
             out.push_str(
@@ -421,7 +421,7 @@ impl Client {
 }
 
 pub fn is_finished(job: &Job) -> bool {
-    use lab_core::JobState::*;
+    use lab_core::JobState::{Cancelled, Failed, Succeeded};
     matches!(job.state, Succeeded | Failed | Cancelled)
 }
 
@@ -499,7 +499,7 @@ pub(crate) mod tests {
     use super::*;
     use lab_core::{MachineState, OsFamily, ProviderKind, Resources};
 
-    pub fn machine(name: &str, id: &str) -> Machine {
+    pub(crate) fn machine(name: &str, id: &str) -> Machine {
         Machine {
             id: id.parse().unwrap(),
             name: name.into(),
@@ -533,7 +533,7 @@ pub(crate) mod tests {
             state_changed_at: time::OffsetDateTime::UNIX_EPOCH,
             disk_used_gib: None,
             archive: None,
-            network_condition: Default::default(),
+            network_condition: lab_core::NetworkCondition::default(),
             network_error: None,
         }
     }

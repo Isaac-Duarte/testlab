@@ -34,6 +34,11 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     // No network to the outside: anything labd would download (images, agent installers)
     // goes to a proxy that isn't there and fails fast. Set before any thread starts.
+    #[expect(
+        unsafe_code,
+        clippy::disallowed_methods,
+        reason = "single-threaded startup before tokio runtime starts; blocks outbound network in E2E fake mode"
+    )]
     // SAFETY: single-threaded here; the runtime is built below.
     unsafe {
         for k in [
@@ -68,15 +73,12 @@ async fn run() -> anyhow::Result<()> {
     );
 
     let temp;
-    let data_dir = match args.data_dir {
-        Some(d) => {
-            std::fs::create_dir_all(&d)?;
-            d
-        }
-        None => {
-            temp = tempfile::Builder::new().prefix("labd-e2e-").tempdir()?;
-            temp.path().to_owned()
-        }
+    let data_dir = if let Some(d) = args.data_dir {
+        std::fs::create_dir_all(&d)?;
+        d
+    } else {
+        temp = tempfile::Builder::new().prefix("labd-e2e-").tempdir()?;
+        temp.path().to_owned()
     };
     let lab = FakeLab::new(Options {
         data_dir,
@@ -93,7 +95,13 @@ async fn run() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("can't listen on {addr}"))?;
     let addr = listener.local_addr()?;
-    println!("labd-e2e listening on http://{addr}");
+    #[expect(
+        clippy::print_stdout,
+        reason = "Playwright webServer / CLI launcher reads the bound address from stdout"
+    )]
+    {
+        println!("labd-e2e listening on http://{addr}");
+    }
     axum::serve(
         listener,
         lab.app()

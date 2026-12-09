@@ -22,8 +22,8 @@ struct UserRow {
 
 impl TryFrom<UserRow> for User {
     type Error = LabError;
-    fn try_from(r: UserRow) -> LabResult<User> {
-        Ok(User {
+    fn try_from(r: UserRow) -> LabResult<Self> {
+        Ok(Self {
             id: uuid(&r.id)?,
             login: r.login,
             display_name: r.display_name,
@@ -102,10 +102,10 @@ pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<
     .bind(Uuid::new_v4().to_string())
     .bind(&login)
     .bind(&display)
-    .bind(q.max_vcpus as i64)
+    .bind(i64::from(q.max_vcpus))
     .bind(q.max_memory_mib as i64)
     .bind(q.max_disk_gib as i64)
-    .bind(q.max_running as i64)
+    .bind(i64::from(q.max_running))
     .bind(ts)
     .execute(db)
     .await
@@ -133,10 +133,10 @@ pub async fn update_user(db: &Db, id: Uuid, role: &Role, quota: &Quota) -> LabRe
     )
     .bind(id.to_string())
     .bind(enc(role)?)
-    .bind(quota.max_vcpus as i64)
+    .bind(i64::from(quota.max_vcpus))
     .bind(quota.max_memory_mib as i64)
     .bind(quota.max_disk_gib as i64)
-    .bind(quota.max_running as i64)
+    .bind(i64::from(quota.max_running))
     .execute(db)
     .await
     .db()?;

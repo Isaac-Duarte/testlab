@@ -3,6 +3,7 @@ name = "lab-core"
 description = "Shared domain model, Provider trait and errors for Testlab"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
@@ -15,3 +16,6 @@ uuid.workspace = true
 time.workspace = true
 ts-rs.workspace = true
 utoipa.workspace = true
+
+[lints]
+workspace = true

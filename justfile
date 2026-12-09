@@ -45,4 +45,3 @@ ci-fast:
 # Regenerate TypeScript API bindings in web/src/lib/api/types/
 gen-types:
     cargo test -p lab-core export_bindings
-    cargo test -p labd --lib export_bindings

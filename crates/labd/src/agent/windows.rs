@@ -21,7 +21,7 @@ pub const EVENTS_DIR: &str = r"C:\Windows\Temp\testlab-agent\Event Log";
 /// Event Log sources of the ControlUp agent (Agent Manager + "ControlUp Edge DX - SIP Agent").
 pub const EVENT_SOURCES: &str = "'SIP Agent', 'ControlUp SIP Agent', 'ControlUp Agent Manager'";
 pub const MSIEXEC: &str = r"C:\Windows\System32\msiexec.exe";
-/// Registry DisplayName pattern of the agent's MSI product.
+/// Registry `DisplayName` pattern of the agent's MSI product.
 pub const PRODUCT_PATTERN: &str = "ControlUp*";
 
 /// MSI properties from the profile and install options, added to the command unless it
@@ -89,7 +89,7 @@ pub const USAGE_DIALOG_WAIT_SECS: u32 = 90;
 ///
 /// `log`: the log file the command line makes msiexec write. If it hasn't been written
 /// [`USAGE_DIALOG_WAIT_SECS`] after the start, msiexec is stuck on its help dialog: the
-/// script stops it and exits with 1639 (ERROR_INVALID_COMMAND_LINE) instead of waiting for
+/// script stops it and exits with 1639 (`ERROR_INVALID_COMMAND_LINE`) instead of waiting for
 /// the job's timeout.
 pub fn run_script(program: &str, command_line: &str, log: Option<&str>) -> String {
     let q = |s: &str| s.replace('\'', "''");
@@ -358,7 +358,7 @@ where
 }
 
 impl Status {
-    pub fn parse(stdout: &str) -> Option<Status> {
+    pub fn parse(stdout: &str) -> Option<Self> {
         let line = stdout
             .lines()
             .rev()
@@ -775,9 +775,9 @@ mod tests {
             (r#"/i "{installer}" TENANT=x"#, "no quiet switch"),
             (r#"/i "{installer}" /qn+"#, "waits for a click"),
             (r#"/i "{installer}" /qb"#, "waits for a click"),
-            (r#"/qn TENANT=x"#, "no /i"),
-            (r#"/i"#, "/i needs a file"),
-            (r#"/i a.msi /i b.msi /qn"#, "more than one package"),
+            ("/qn TENANT=x", "no /i"),
+            ("/i", "/i needs a file"),
+            ("/i a.msi /i b.msi /qn", "more than one package"),
             (r#"/x "{installer}" /qn"#, "isn't an install"),
             (
                 r#"/i "{installer}" /qn /forcerestart"#,

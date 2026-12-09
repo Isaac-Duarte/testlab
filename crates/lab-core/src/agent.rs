@@ -189,7 +189,7 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub code: Option<String>,
-        /// group / proxy / proxy_test_ip: an empty string clears it.
+        /// group / proxy / `proxy_test_ip`: an empty string clears it.
         #[serde(default)]
         #[ts(optional)]
         pub group: Option<String>,

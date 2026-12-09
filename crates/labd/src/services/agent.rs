@@ -58,7 +58,7 @@ async fn view(st: &AppState, user: &CurrentUser, p: &ProfileRecord) -> LabResult
 }
 
 /// Audit summary for per-OS method changes (never includes tenant or registration code).
-fn method_audit(input: &Option<AgentOsMethodInput>) -> serde_json::Value {
+fn method_audit(input: Option<&AgentOsMethodInput>) -> serde_json::Value {
     match input {
         None => serde_json::Value::Null,
         Some(i) => serde_json::json!({
@@ -150,10 +150,10 @@ pub async fn create_profile(
             "group": p.group,
             "proxy": p.proxy,
             "proxy_test_ip": p.proxy_test_ip,
-            "windows": method_audit(&req.windows),
-            "linux": method_audit(&req.linux),
-            "chrome_os": method_audit(&req.chrome_os),
-            "mac_os": method_audit(&req.mac_os),
+            "windows": method_audit(req.windows.as_ref()),
+            "linux": method_audit(req.linux.as_ref()),
+            "chrome_os": method_audit(req.chrome_os.as_ref()),
+            "mac_os": method_audit(req.mac_os.as_ref()),
         }),
     )
     .await?;
@@ -218,10 +218,10 @@ pub async fn update_profile(
             "group": req.group,
             "proxy": req.proxy,
             "proxy_test_ip": req.proxy_test_ip,
-            "windows": method_audit(&req.windows),
-            "linux": method_audit(&req.linux),
-            "chrome_os": method_audit(&req.chrome_os),
-            "mac_os": method_audit(&req.mac_os),
+            "windows": method_audit(req.windows.as_ref()),
+            "linux": method_audit(req.linux.as_ref()),
+            "chrome_os": method_audit(req.chrome_os.as_ref()),
+            "mac_os": method_audit(req.mac_os.as_ref()),
         }),
     )
     .await?;
@@ -392,7 +392,9 @@ pub async fn download_installer(
     let (mut p2, file) =
         agent::installer::download(&st.db, &st.config.data_dir, id, &os, &url, &user.0.login)
             .await?;
-    agent::method_for_mut(&mut p2.methods, &os).download_url = url.clone();
+    agent::method_for_mut(&mut p2.methods, &os)
+        .download_url
+        .clone_from(&url);
     p2.updated_at = db::now();
     p2.updated_by = Some(user.0.login.clone());
     agent::update_profile(&st.db, &p2).await?;

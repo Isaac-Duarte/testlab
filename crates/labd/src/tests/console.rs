@@ -244,7 +244,7 @@ async fn next(ws: &mut Ws) -> Result<String, (u16, String)> {
             Message::Text(t) => return Ok(t.as_str().to_owned()),
             Message::Close(Some(f)) => return Err((f.code.into(), f.reason.as_str().to_owned())),
             Message::Close(None) => return Err((0, String::new())),
-            _ => continue,
+            _ => {}
         }
     }
 }

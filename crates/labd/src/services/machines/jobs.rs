@@ -50,10 +50,10 @@ fn backend_name(login: &str, name: &str, id: Uuid) -> String {
 
 /// Step labels for a create job. `wait` waits for guest readiness (clean snapshot and/or agent).
 pub fn create_steps(os: &OsFamily, wait: bool) -> Vec<String> {
-    create_steps_for(os, wait, wait)
+    create_steps_for(*os, wait, wait)
 }
 
-fn create_steps_for(os: &OsFamily, wait: bool, clean: bool) -> Vec<String> {
+fn create_steps_for(os: OsFamily, wait: bool, clean: bool) -> Vec<String> {
     let mut steps = vec![
         "Copying the image".to_owned(),
         "Starting the machine".to_owned(),
@@ -172,7 +172,7 @@ pub(crate) async fn submit_create(
         crate::agent::method_for(&p.methods, &req.os).method == lab_core::AgentMethod::Automatic
     });
     let mut steps = create_steps_for(
-        &req.os,
+        req.os,
         clean.is_some() || auto_agent.is_some(),
         clean.is_some(),
     );
@@ -235,8 +235,8 @@ async fn run_create(
     let result = async {
         ctx.step(0, Some(0.05)).await?;
         let p = st.images.prepare(&st.db, &new).await?;
-        spec.base_image = p.media.base_image.clone();
-        spec.install_media = p.media.install_media.clone();
+        spec.base_image.clone_from(&p.media.base_image);
+        spec.install_media.clone_from(&p.media.install_media);
         if let Some(g) = &p.guest {
             image_store::insert_guest(&st.db, &st.secrets, g).await?;
         }
@@ -394,8 +394,8 @@ async fn wait_ready(
                 .await?;
         }
         tokio::select! {
-            _ = tokio::time::sleep(READY_POLL) => {}
-            _ = ctx.cancellation().cancelled() => return Ok(false),
+            () = tokio::time::sleep(READY_POLL) => {}
+            () = ctx.cancellation().cancelled() => return Ok(false),
         }
     }
 }

@@ -134,7 +134,7 @@ pub async fn content_length(client: &reqwest::Client, url: &str) -> Option<u64> 
         .ok()
 }
 
-fn net_err(what: &str, e: reqwest::Error) -> LabError {
+fn net_err(what: &str, e: &reqwest::Error) -> LabError {
     LabError::backend(
         format!("downloading {what} failed: {e}"),
         Some(
@@ -160,11 +160,11 @@ pub async fn expected_sha256(
         .get(url)
         .send()
         .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| net_err("the checksum list", e))?
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| net_err("the checksum list", &e))?
         .text()
         .await
-        .map_err(|e| net_err("the checksum list", e))?;
+        .map_err(|e| net_err("the checksum list", &e))?;
     find_checksum(&list, file).map(Some).ok_or_else(|| {
         LabError::backend(
             format!("the checksum list at {url} has no entry for {file}"),
@@ -228,7 +228,7 @@ pub async fn download(
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
     }
-    let resp = req.send().await.map_err(|e| net_err(what, e))?;
+    let resp = req.send().await.map_err(|e| net_err(what, &e))?;
     let status = resp.status();
     let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT && have > 0;
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
@@ -248,7 +248,7 @@ pub async fn download(
             Some("Start the download again; it will begin from scratch."),
         ));
     }
-    let resp = resp.error_for_status().map_err(|e| net_err(what, e))?;
+    let resp = resp.error_for_status().map_err(|e| net_err(what, &e))?;
     if !resumed {
         hasher = Sha256::new();
         have = 0;
@@ -269,7 +269,7 @@ pub async fn download(
     let mut stream = resp.bytes_stream();
     let mut done = have;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| net_err(what, e))?;
+        let chunk = chunk.map_err(|e| net_err(what, &e))?;
         file.write_all(&chunk).await.map_err(|e| {
             LabError::backend(
                 format!("can't write {}: {e}", part.display()),

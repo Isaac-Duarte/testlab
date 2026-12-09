@@ -9,11 +9,16 @@
 //! shows netem/tbf), the slow condition survives a restart and a stop/start (new tap), and
 //! normal clears the tap's qdiscs.
 //!
-//! `LAB_TC_COMMAND` runs tc another way when the test user lacks CAP_NET_ADMIN (the
+//! `LAB_TC_COMMAND` runs tc another way when the test user lacks `CAP_NET_ADMIN` (the
 //! `tc-via-docker` wrapper next to this file runs the host's tc in a container with only
-//! NET_ADMIN). tc only ever runs on this test's own tap, checked to belong to its domain.
+//! `NET_ADMIN`). tc only ever runs on this test's own tap, checked to belong to its domain.
 //! Only `tl-test-n15-*` domains are created and removed; cleanup refuses any other name.
 //! Pauses (suspends its own domain) while the host's I/O pressure is high.
+
+#![expect(
+    clippy::print_stderr,
+    reason = "live integration tests log step progress to stderr"
+)]
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -52,10 +57,10 @@ fn virsh(args: &[&str]) -> std::process::Output {
 }
 
 fn tc_command() -> Vec<String> {
-    std::env::var("LAB_TC_COMMAND")
-        .ok()
-        .map(|s| s.split_whitespace().map(str::to_owned).collect())
-        .unwrap_or_else(|| vec!["tc".into()])
+    std::env::var("LAB_TC_COMMAND").ok().map_or_else(
+        || vec!["tc".into()],
+        |s| s.split_whitespace().map(str::to_owned).collect(),
+    )
 }
 
 /// `some avg10` of /proc/pressure/io.
@@ -83,7 +88,7 @@ async fn mind_io(vm: &str) {
     eprintln!("io pressure {p}: suspending {vm}");
     let _ = virsh(&["suspend", vm]);
     let start = Instant::now();
-    while io_pressure() >= 10.0 && start.elapsed() < Duration::from_secs(1800) {
+    while io_pressure() >= 10.0 && start.elapsed() < Duration::from_mins(30) {
         tokio::time::sleep(Duration::from_secs(15)).await;
     }
     eprintln!("io pressure {}: resuming {vm}", io_pressure());
@@ -172,7 +177,7 @@ async fn start() -> Live {
         router,
         state,
         cleanup: Cleanup {
-            domains: Default::default(),
+            domains: std::sync::Mutex::default(),
             dir: data_dir,
         },
     }
@@ -239,7 +244,7 @@ async fn server_image(l: &Live) {
         Some(json!({ "catalog_id": "ubuntu-24.04-server" })),
     )
     .await;
-    job_ok(l, &job, Duration::from_secs(1800)).await;
+    job_ok(l, &job, Duration::from_mins(30)).await;
 }
 
 fn provider(l: &Live) -> Arc<dyn Provider> {
@@ -366,7 +371,7 @@ async fn network_conditions_on_ubuntu() {
     assert!(vm.starts_with(OURS), "{vm}");
     l.cleanup.domains.lock().unwrap().push(vm.clone());
     let id = v["machine"]["id"].as_str().unwrap().to_owned();
-    job_ok(&l, &v["job"], Duration::from_secs(900)).await;
+    job_ok(&l, &v["job"], Duration::from_mins(15)).await;
     eprintln!("ready after {:.0} s", t0.elapsed().as_secs_f64());
 
     // Normal: the gateway and the internet answer.

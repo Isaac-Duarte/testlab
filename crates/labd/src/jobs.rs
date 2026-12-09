@@ -345,7 +345,7 @@ impl JobManager {
             }
             this.events.send(Event::Job(job.clone()));
             let _ = queued_tx.send(Ok(job.clone()));
-            this.run(job, token, gate, work).await
+            this.run(job, token, gate, work).await;
         });
         // No await between inserting the entry and this, so nothing can drop us in between.
         if let Some(a) = crate::lock_unpoison(&self.active).get_mut(&id) {
@@ -441,40 +441,39 @@ impl JobManager {
             None => Some(None),
             Some(g) => tokio::select! {
                 p = g.acquire_owned() => p.ok().map(Some),
-                _ = token.cancelled() => None,
+                () = token.cancelled() => None,
             },
         };
         let permit = match gated {
             None => None,
             Some(gate_permit) => tokio::select! {
                 p = self.workers.clone().acquire_owned() => p.ok().map(|p| (p, gate_permit)),
-                _ = token.cancelled() => None,
+                () = token.cancelled() => None,
             },
         };
-        let outcome = match permit {
-            None => Outcome::Cancelled,
-            Some(_) => {
-                let running = {
-                    let mut j = crate::lock_unpoison(&shared);
-                    j.state = JobState::Running;
-                    j.updated_at = db::now();
-                    j.clone()
-                };
-                if let Err(e) = db::update_job(&self.db, &running).await {
-                    tracing::error!(error = %e, "couldn't mark job running");
-                }
-                self.events.send(Event::Job(running));
-                let started = Instant::now();
-                let outcome = tokio::select! {
-                    r = work(ctx) => match r {
-                        Ok(()) => Outcome::Succeeded,
-                        Err(e) => Outcome::Failed(e),
-                    },
-                    _ = token.cancelled() => Outcome::Cancelled,
-                };
-                ran_for = started.elapsed();
-                outcome
+        let outcome = if permit.is_none() {
+            Outcome::Cancelled
+        } else {
+            let running = {
+                let mut j = crate::lock_unpoison(&shared);
+                j.state = JobState::Running;
+                j.updated_at = db::now();
+                j.clone()
+            };
+            if let Err(e) = db::update_job(&self.db, &running).await {
+                tracing::error!(error = %e, "couldn't mark job running");
             }
+            self.events.send(Event::Job(running));
+            let started = Instant::now();
+            let outcome = tokio::select! {
+                r = work(ctx) => match r {
+                    Ok(()) => Outcome::Succeeded,
+                    Err(e) => Outcome::Failed(e),
+                },
+                () = token.cancelled() => Outcome::Cancelled,
+            };
+            ran_for = started.elapsed();
+            outcome
         };
         let done = {
             let mut j = crate::lock_unpoison(&shared);
@@ -504,10 +503,10 @@ impl JobManager {
         };
         match &outcome {
             Outcome::Failed(e) => {
-                tracing::warn!(job = %done.id, kind = ?done.kind, error = %e, "job failed")
+                tracing::warn!(job = %done.id, kind = ?done.kind, error = %e, "job failed");
             }
             _ => {
-                tracing::info!(job = %done.id, kind = ?done.kind, state = ?done.state, "job finished")
+                tracing::info!(job = %done.id, kind = ?done.kind, state = ?done.state, "job finished");
             }
         }
         let last_line = match &done.state {

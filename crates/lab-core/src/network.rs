@@ -114,7 +114,7 @@ impl NetworkCondition {
     }
 
     pub fn of(mode: NetworkMode) -> Self {
-        NetworkCondition {
+        Self {
             mode,
             preset: None,
             shaping: None,
@@ -140,8 +140,7 @@ impl NetworkCondition {
                     .preset
                     .as_deref()
                     .and_then(preset)
-                    .map(|p| p.label)
-                    .unwrap_or_else(|| "Custom".into());
+                    .map_or_else(|| "Custom".into(), |p| p.label);
                 match &self.shaping {
                     Some(s) => format!("{preset} ({})", s.summary()),
                     None => preset,
@@ -227,7 +226,7 @@ pub fn preset(id: &str) -> Option<NetPreset> {
 
 fn fmt_rate(kbit: u32) -> String {
     if kbit >= 1000 && kbit.is_multiple_of(100) {
-        let m = kbit as f64 / 1000.0;
+        let m = f64::from(kbit) / 1000.0;
         if m.fract() == 0.0 {
             format!("{m:.0} Mbit/s")
         } else {
@@ -272,7 +271,7 @@ impl NetShaping {
     }
 
     /// Check the bounds; `loss_pct` is rounded to 0.1.
-    pub fn validated(&self) -> LabResult<NetShaping> {
+    pub fn validated(&self) -> LabResult<Self> {
         let bad = |m: String, field: &str| {
             LabError::invalid(m, None).on_field(&format!("shaping.{field}"))
         };
@@ -305,7 +304,7 @@ impl NetShaping {
                 "rate_kbit",
             ));
         }
-        let s = NetShaping {
+        let s = Self {
             loss_pct: (self.loss_pct * 10.0).round() / 10.0,
             ..self.clone()
         };

@@ -162,7 +162,7 @@ pub(crate) fn create_blocking(
         let xml = xml::render_domain(&p);
         tracing::debug!(%name, "defining domain:\n{xml}");
         conn.define_domain_xml_flags(&xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
-            .map_err(|e| from_virt(e, &format!("define '{name}'")))?;
+            .map_err(|e| from_virt(&e, &format!("define '{name}'")))?;
         Ok(())
     };
     if let Err(e) = build() {
@@ -217,7 +217,7 @@ pub(crate) fn delete_blocking(
 
     if is_active(&dom, name)? {
         dom.destroy()
-            .map_err(|e| from_virt(e, &format!("power off '{name}'")))?;
+            .map_err(|e| from_virt(&e, &format!("power off '{name}'")))?;
     }
     let flags = sys::VIR_DOMAIN_UNDEFINE_MANAGED_SAVE
         | sys::VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA
@@ -229,7 +229,7 @@ pub(crate) fn delete_blocking(
             sys::VIR_DOMAIN_UNDEFINE_TPM
         };
     dom.undefine_flags(flags)
-        .map_err(|e| from_virt(e, &format!("remove '{name}'")))?;
+        .map_err(|e| from_virt(&e, &format!("remove '{name}'")))?;
 
     for f in guard::deletable_files(&candidates, &mdir, &protected) {
         match std::fs::remove_file(&f) {

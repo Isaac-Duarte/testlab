@@ -153,9 +153,9 @@ pub struct StorageFacts {
     /// "data", "library" or "archive".
     pub kind: &'static str,
     pub path: PathBuf,
-    /// Not set in labd.toml: the default folder inside data_dir.
+    /// Not set in labd.toml: the default folder inside `data_dir`.
     pub default_location: bool,
-    /// The drive mountpoint labd requires (library_mount / archive_mount).
+    /// The drive mountpoint labd requires (`library_mount` / `archive_mount`).
     pub mount: Option<PathBuf>,
     /// Whether that mountpoint has a drive mounted (None: no mount required).
     pub mounted: Option<bool>,

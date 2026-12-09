@@ -51,15 +51,15 @@ pub enum Command {
     /// Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run it with sudo
     /// to also verify Docker's firewall rules.
     Doctor {
-        /// Where Testlab keeps VM disks and images (labd's data_dir). Default: data_dir from
+        /// Where Testlab keeps VM disks and images (labd's `data_dir`). Default: `data_dir` from
         /// --config, else /srv/controlup/testlab-data.
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// labd's config, read (if readable) for data_dir, library_dir, archive_dir and their
+        /// labd's config, read (if readable) for `data_dir`, `library_dir`, `archive_dir` and their
         /// drives.
         #[arg(long, default_value = "/etc/labd/labd.toml")]
         config: PathBuf,
-        /// tailscaled's LocalAPI socket (labd's tailscale_socket).
+        /// tailscaled's LocalAPI socket (labd's `tailscale_socket`).
         #[arg(long, default_value = probe::DEFAULT_TAILSCALE_SOCKET)]
         tailscale_socket: PathBuf,
     },
@@ -111,7 +111,7 @@ pub enum Command {
         #[arg(long)]
         expires: Option<String>,
         /// Network condition once it's set up: normal, offline, isolated, or a slow preset
-        /// (slow_wan, lossy, satellite, mobile_3g; see `labctl net-conditions`).
+        /// (`slow_wan`, lossy, satellite, `mobile_3g`; see `labctl net-conditions`).
         #[arg(long, default_value = "normal")]
         net: String,
         /// How many to create (2-10).
@@ -284,7 +284,7 @@ pub enum Command {
     },
     /// List agent profiles (members see names and methods; the tenant is admins only).
     AgentProfiles,
-    /// Move data_dir, library_dir or archive_dir to another folder or disk (runs
+    /// Move `data_dir`, `library_dir` or `archive_dir` to another folder or disk (runs
     /// `labd migrate-storage`; stop labd first and run with sudo). Example:
     /// `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`.
     /// See /docs/admin/storage/ on your Testlab.

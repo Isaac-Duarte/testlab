@@ -52,6 +52,11 @@ pub struct Config {
     /// Show VMs that already existed on the host (not made by Testlab) in the portal,
     /// read-only, owned by the first admin. Off by default: Testlab leaves them alone.
     pub import_existing_vms: bool,
+    /// New Windows machines and base-image builds get Secure Boot with Microsoft's keys
+    /// enrolled. If the host's firmware package has no such NVRAM template (Arch), labd
+    /// makes one in `<data_dir>/firmware`. Off: Secure Boot in setup mode (no keys), as
+    /// before WP-24. Machines that exist keep their firmware settings either way.
+    pub secure_boot_keys: bool,
     /// How long a graceful stop may take before it fails with "Use Force stop".
     pub stop_timeout_secs: u64,
     /// How long a new machine may take to report a network address (its sign of being
@@ -85,6 +90,7 @@ impl Default for Config {
             network: "default".into(),
             libvirt_uri: "qemu:///system".into(),
             import_existing_vms: false,
+            secure_boot_keys: true,
             stop_timeout_secs: 180,
             ready_timeout_secs: 900,
             guacd_addr: "127.0.0.1:4822".into(),
@@ -196,6 +202,9 @@ impl Config {
         }
         if let Some(v) = get("LABD_IMPORT_EXISTING_VMS") {
             self.import_existing_vms = parse("LABD_IMPORT_EXISTING_VMS", &v)?;
+        }
+        if let Some(v) = get("LABD_SECURE_BOOT_KEYS") {
+            self.secure_boot_keys = parse("LABD_SECURE_BOOT_KEYS", &v)?;
         }
         if let Some(v) = get("LABD_KEY_FILE") {
             self.key_file = v.trim().into();

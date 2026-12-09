@@ -96,6 +96,7 @@ pub mod firmware;
 pub mod guard;
 pub mod inspect;
 pub mod plan;
+pub mod secureboot;
 pub mod storage;
 pub mod testing;
 pub mod xml;
@@ -146,6 +147,10 @@ pub struct LibvirtConfig {
     /// This labd's instance id (stored in its database). Stamped into every domain it
     /// defines; domains with another id are never listed or touched. Must not be empty.
     pub instance_id: String,
+    /// Where to keep a Secure Boot VARS template with Microsoft's keys enrolled when the
+    /// host's firmware package has none ([`FirmwareSet::with_testlab_keys`]). None: use the
+    /// host's templates as they are (no keys: Secure Boot in setup mode).
+    pub secure_boot_keys_dir: Option<PathBuf>,
 }
 
 impl LibvirtConfig {
@@ -162,6 +167,7 @@ impl LibvirtConfig {
             shutdown_timeout: Duration::from_secs(180),
             agent_timeout: Duration::from_secs(30),
             instance_id: String::new(),
+            secure_boot_keys_dir: None,
         }
     }
 }
@@ -431,7 +437,25 @@ impl LibvirtProvider {
                 )
             })?;
             let conn = open(&uri)?;
-            let firmware = FirmwareSet::detect();
+            let mut firmware = FirmwareSet::detect();
+            if let Some(dir) = &cfg.secure_boot_keys_dir {
+                let (fw, err) = firmware.with_testlab_keys(dir);
+                firmware = fw;
+                if let Some(e) = err {
+                    tracing::warn!(
+                        error = %e,
+                        "couldn't make a Secure Boot template with Microsoft's keys; new Windows machines boot in Secure Boot setup mode"
+                    );
+                }
+            }
+            if let Some(s) = &firmware.secure {
+                tracing::info!(
+                    vars = %s.vars_template.display(),
+                    microsoft_keys = s.enrolled_keys,
+                    made_by_testlab = s.generated_keys,
+                    "Secure Boot firmware"
+                );
+            }
             if firmware.uefi.is_none() || firmware.secure.is_none() {
                 tracing::warn!(
                     ?firmware,

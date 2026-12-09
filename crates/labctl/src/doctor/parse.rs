@@ -482,6 +482,79 @@ pub fn labd_health(json: &str) -> Option<Health> {
     serde_json::from_str(json).ok()
 }
 
+// ---------- QEMU firmware descriptors (Secure Boot keys, WP-24) ----------
+
+/// Pick the Secure Boot NVRAM template from QEMU firmware descriptors (in priority order):
+/// one with Microsoft's keys enrolled if any, else the first empty one (labd enrolls a copy,
+/// `made` if it exists). Only x86_64 q35 flash builds with a separate template count.
+pub fn secure_boot_vars<'a>(
+    docs: impl IntoIterator<Item = &'a str>,
+    exists: impl Fn(&Path) -> bool,
+    made: Option<PathBuf>,
+) -> super::SecureBootVars {
+    let mut empty: Option<PathBuf> = None;
+    for doc in docs {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(doc) else {
+            continue;
+        };
+        let strs = |key: &str| -> Vec<String> {
+            v.get(key)
+                .and_then(|a| a.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let features = strs("features");
+        let has = |f: &str| features.iter().any(|x| x == f);
+        if !strs("interface-types").iter().any(|s| s == "uefi")
+            || !has("secure-boot")
+            || has("amd-sev-es")
+            || has("amd-sev-snp")
+            || has("intel-tdx")
+        {
+            continue;
+        }
+        let q35 = v
+            .get("targets")
+            .and_then(|t| t.as_array())
+            .is_some_and(|t| {
+                t.iter().any(|t| {
+                    t.get("architecture").and_then(|a| a.as_str()) == Some("x86_64")
+                        && t.get("machines")
+                            .and_then(|m| m.as_array())
+                            .is_some_and(|m| {
+                                m.iter()
+                                    .filter_map(|g| g.as_str())
+                                    .any(|g| g.starts_with("pc-q35") || g == "q35")
+                            })
+                })
+            });
+        let Some(vars) = v
+            .pointer("/mapping/nvram-template/filename")
+            .and_then(|f| f.as_str())
+            .map(PathBuf::from)
+        else {
+            continue;
+        };
+        if !q35 || !exists(&vars) {
+            continue;
+        }
+        if has("enrolled-keys") {
+            return super::SecureBootVars::Distro(vars);
+        }
+        if empty.is_none() {
+            empty = Some(vars);
+        }
+    }
+    match empty {
+        Some(template) => super::SecureBootVars::Testlab { template, made },
+        None => super::SecureBootVars::Missing,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,6 +789,46 @@ GPU 00000000:5E:00.0
             Distro::Fedora
         );
         assert_eq!(distro("ID=nixos\n"), Distro::Other);
+    }
+
+    #[test]
+    fn secure_boot_templates() {
+        use crate::doctor::SecureBootVars;
+        // Arch's edk2-ovmf: a Secure Boot build with an empty template only.
+        let arch = r#"{"interface-types": ["uefi"],
+            "mapping": {"device": "flash",
+                "executable": {"filename": "/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd"},
+                "nvram-template": {"filename": "/usr/share/edk2/x64/OVMF_VARS.4m.fd"}},
+            "targets": [{"architecture": "x86_64", "machines": ["pc-q35-*"]}],
+            "features": ["requires-smm", "secure-boot"]}"#;
+        let plain = r#"{"interface-types": ["uefi"],
+            "mapping": {"device": "flash",
+                "executable": {"filename": "/fw/OVMF_CODE.4m.fd"},
+                "nvram-template": {"filename": "/fw/OVMF_VARS.4m.fd"}},
+            "targets": [{"architecture": "x86_64", "machines": ["pc-q35-*"]}],
+            "features": []}"#;
+        let ms = r#"{"interface-types": ["uefi"],
+            "mapping": {"device": "flash",
+                "executable": {"filename": "/usr/share/OVMF/OVMF_CODE_4M.ms.fd"},
+                "nvram-template": {"filename": "/usr/share/OVMF/OVMF_VARS_4M.ms.fd"}},
+            "targets": [{"architecture": "x86_64", "machines": ["pc-q35-*"]}],
+            "features": ["enrolled-keys", "requires-smm", "secure-boot"]}"#;
+        assert_eq!(
+            secure_boot_vars([plain, arch], |_| true, None),
+            SecureBootVars::Testlab {
+                template: "/usr/share/edk2/x64/OVMF_VARS.4m.fd".into(),
+                made: None
+            }
+        );
+        assert_eq!(
+            secure_boot_vars([arch, "junk", ms], |_| true, None),
+            SecureBootVars::Distro("/usr/share/OVMF/OVMF_VARS_4M.ms.fd".into())
+        );
+        // Files that don't exist don't count.
+        assert_eq!(
+            secure_boot_vars([ms, plain], |_| false, None),
+            SecureBootVars::Missing
+        );
     }
 
     #[test]

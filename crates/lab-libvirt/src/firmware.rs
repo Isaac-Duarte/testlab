@@ -21,6 +21,10 @@ pub struct Firmware {
     pub secure_boot: bool,
     /// The VARS template has Microsoft keys enrolled (Secure Boot actually enforced).
     pub enrolled_keys: bool,
+    /// The keys were enrolled by Testlab ([`FirmwareSet::with_testlab_keys`]), not by the
+    /// distro: no firmware descriptor lists this template, so the domain XML must not ask
+    /// libvirt for `enrolled-keys` (it would find no matching firmware).
+    pub generated_keys: bool,
 }
 
 /// The two flavours Testlab needs.
@@ -88,6 +92,71 @@ impl FirmwareSet {
         }
         set
     }
+
+    /// If the Secure Boot firmware's VARS template has no keys, use a copy with Microsoft's
+    /// keys enrolled (`crate::secureboot`), made once in `dir` (named after the template's
+    /// hash, so a firmware update makes a new one). Machines that exist keep their own NVRAM.
+    /// On error the set is unchanged and the error says why.
+    pub fn with_testlab_keys(self, dir: &Path) -> (FirmwareSet, Option<String>) {
+        let Some(sec) = self.secure.clone() else {
+            return (self, None);
+        };
+        if sec.enrolled_keys {
+            return (self, None);
+        }
+        match testlab_keys(&sec, dir) {
+            Ok(path) => {
+                let secure = Firmware {
+                    vars_template: path,
+                    vars_format: "raw".into(),
+                    enrolled_keys: true,
+                    generated_keys: true,
+                    ..sec
+                };
+                (
+                    FirmwareSet {
+                        secure: Some(secure),
+                        ..self
+                    },
+                    None,
+                )
+            }
+            Err(e) => (self, Some(e)),
+        }
+    }
+}
+
+/// Write (or reuse) the enrolled copy of `fw`'s VARS template in `dir`; its path.
+fn testlab_keys(fw: &Firmware, dir: &Path) -> Result<PathBuf, String> {
+    use sha2::Digest;
+    if fw.vars_format != "raw" {
+        return Err(format!(
+            "the Secure Boot VARS template {} is {}, not raw",
+            fw.vars_template.display(),
+            fw.vars_format
+        ));
+    }
+    let template = std::fs::read(&fw.vars_template)
+        .map_err(|e| format!("can't read {}: {e}", fw.vars_template.display()))?;
+    let enrolled = crate::secureboot::enroll_microsoft_keys(&template)
+        .map_err(|e| format!("{}: {e}", fw.vars_template.display()))?;
+    let hash: String = sha2::Sha256::digest(&template)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let path = dir.join(crate::secureboot::generated_name(&hash));
+    if std::fs::read(&path).is_ok_and(|b| b == enrolled) {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let part = path.with_extension("fd.part");
+    std::fs::write(&part, &enrolled)
+        .and_then(|()| std::fs::rename(&part, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            format!("can't write {}: {e}", path.display())
+        })?;
+    Ok(path)
 }
 
 /// Parse one descriptor. Returns None unless it is a plain x86_64 q35 UEFI flash build
@@ -155,6 +224,7 @@ fn parse_descriptor(doc: &str) -> Option<Firmware> {
             .to_owned(),
         secure_boot,
         enrolled_keys: secure_boot && has("enrolled-keys"),
+        generated_keys: false,
     })
 }
 
@@ -218,6 +288,54 @@ mod tests {
         assert!(sec.enrolled_keys);
         assert_eq!(sec.vars_template, Path::new("/fw/VARS.ms.fd"));
         assert!(set.uefi.is_none());
+    }
+
+    #[test]
+    fn testlab_keys_when_the_host_has_none() {
+        // Only where the reference host's empty template exists.
+        let code = Path::new("/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd");
+        let vars = Path::new("/usr/share/edk2/x64/OVMF_VARS.4m.fd");
+        if !vars.exists() {
+            return;
+        }
+        let doc = ARCH_SECURE.to_owned();
+        let set = FirmwareSet::from_descriptors([doc.as_str(), ARCH_PLAIN], |_| true);
+        let dir = std::env::temp_dir().join(format!("tl-fw-{}", uuid::Uuid::new_v4().simple()));
+        let (set2, err) = set.clone().with_testlab_keys(&dir);
+        assert_eq!(err, None);
+        let sec = set2.secure.clone().unwrap();
+        assert!(sec.enrolled_keys && sec.generated_keys);
+        assert_eq!(sec.code, code);
+        assert!(sec.vars_template.starts_with(&dir));
+        let made = std::fs::read(&sec.vars_template).unwrap();
+        let names: Vec<String> = crate::secureboot::read_variables(&made)
+            .unwrap()
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        assert!(names.contains(&"PK".to_owned()), "{names:?}");
+        // Plain UEFI unchanged; a second start reuses the file.
+        assert_eq!(set2.uefi, set.uefi);
+        let (set3, _) = set.with_testlab_keys(&dir);
+        assert_eq!(set3.secure.unwrap().vars_template, sec.vars_template);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distro_keys_are_kept() {
+        let set = FirmwareSet::from_descriptors([ENROLLED], |_| true);
+        let (same, err) = set.clone().with_testlab_keys(Path::new("/nonexistent"));
+        assert_eq!((same, err), (set, None));
+        // Unreadable template: unchanged, with the reason.
+        let set = FirmwareSet::from_descriptors([ARCH_SECURE], |_| true);
+        let mut odd = set.clone();
+        if let Some(s) = odd.secure.as_mut() {
+            s.vars_template = "/nonexistent/VARS.fd".into();
+        }
+        let (same, err) = odd.clone().with_testlab_keys(Path::new("/nonexistent"));
+        assert_eq!(same, odd);
+        assert!(err.unwrap().contains("/nonexistent/VARS.fd"));
     }
 
     #[test]

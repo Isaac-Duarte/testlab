@@ -68,6 +68,12 @@ key_file = "/etc/labd/key"
 # admin). Off by default: Testlab only shows and manages machines it created.
 import_existing_vms = false
 
+# New Windows machines boot with Secure Boot enforced (Microsoft's keys enrolled). When the
+# firmware package has no such template (Arch's edk2-ovmf), labd makes one in
+# <data_dir>/firmware. false: Secure Boot in setup mode (no keys). Existing machines keep
+# their firmware settings either way.
+secure_boot_keys = true
+
 # ---- DEV ONLY -------------------------------------------------------------
 # Every request is this user (no Tailscale needed). labd logs a loud warning.
 # dev_user = "alice@example.com"

@@ -34,6 +34,43 @@ pub const FIRMWARE_CANDIDATES: &[&str] = &[
     "/usr/share/edk2/ovmf/OVMF_CODE.fd",
 ];
 
+/// QEMU firmware descriptor folders (later ones override files with the same name).
+pub const FIRMWARE_DESCRIPTOR_DIRS: &[&str] = &["/usr/share/qemu/firmware", "/etc/qemu/firmware"];
+
+/// Where new Windows machines' Secure Boot keys come from: a descriptor listing an x86_64
+/// Secure Boot template with keys enrolled, else the empty template labd enrolls itself
+/// (and its copy in `<data_dir>/firmware` if made). Same choice as lab-libvirt's.
+pub fn secure_boot_vars(data_dir: &Path) -> super::SecureBootVars {
+    use std::collections::BTreeMap;
+    let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for dir in FIRMWARE_DESCRIPTOR_DIRS {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                if e.path().extension().and_then(|s| s.to_str()) == Some("json") {
+                    files.insert(e.file_name().to_string_lossy().into_owned(), e.path());
+                }
+            }
+        }
+    }
+    let docs: Vec<String> = files
+        .values()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .collect();
+    let made = std::fs::read_dir(data_dir.join("firmware"))
+        .ok()
+        .and_then(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.starts_with("OVMF_VARS.testlab-ms-") && n.ends_with(".fd")
+                    })
+                })
+                .max()
+        });
+    parse::secure_boot_vars(docs.iter().map(String::as_str), |p| p.exists(), made)
+}
+
 pub const CDI_CANDIDATES: &[&str] = &["/etc/cdi/nvidia.yaml", "/var/run/cdi/nvidia.yaml"];
 
 #[derive(Debug, Clone)]
@@ -495,6 +532,7 @@ pub async fn gather(opts: &Options) -> Facts {
             .map(PathBuf::from)
             .filter(|p| p.exists())
             .collect(),
+        secure_boot_vars: secure_boot_vars(&opts.data_dir),
         qemu_img: which("qemu-img"),
         xorriso: which("xorriso"),
         docker_bin,

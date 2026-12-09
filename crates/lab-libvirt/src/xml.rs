@@ -189,7 +189,10 @@ pub fn render_domain(d: &DomainPlan) -> String {
     let _ = writeln!(
         w,
         "      <feature enabled='{}' name='enrolled-keys'/>",
-        yn(fw.secure_boot && fw.enrolled_keys)
+        // A template Testlab enrolled itself isn't in any firmware descriptor: libvirt would
+        // find no firmware "with enrolled keys" and refuse the domain. The NVRAM is named
+        // explicitly anyway, so its keys are what the machine gets.
+        yn(fw.secure_boot && fw.enrolled_keys && !fw.generated_keys)
     );
     let _ = writeln!(
         w,

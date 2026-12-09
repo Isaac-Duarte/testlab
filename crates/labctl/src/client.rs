@@ -7,8 +7,11 @@ use std::fmt;
 use std::time::Duration;
 
 use lab_core::{
-    AgentProfile, ApiError, CatalogResponse, HostCapacity, Image, Job, Machine, MachineAgent,
-    MachineLogin, Snapshot, User,
+    AgentProfile, ApiError, CatalogResponse, CreateMachineRequest, CreateMachineResponse,
+    GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
+    GuestPushFileRequest, HostCapacity, Image, Job, JobLogLine, Machine, MachineAgent,
+    MachineLogin, MakeImageRequest, MakeImageResponse, NetworkCondition, NetworkOptions, Snapshot,
+    UpdateMachineRequest, User,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -117,8 +120,21 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> ClientResult<Value> {
+        self.request_with_timeout(method, path, body, None).await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> ClientResult<Value> {
         let url = format!("{}{path}", self.base);
         let mut req = self.http.request(method, &url);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -166,7 +182,19 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> ClientResult<(T, Value)> {
-        let raw = self.request(method, path, body).await?;
+        self.call_with_timeout(method, path, body, None).await
+    }
+
+    async fn call_with_timeout<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> ClientResult<(T, Value)> {
+        let raw = self
+            .request_with_timeout(method, path, body, timeout)
+            .await?;
         let typed = serde_json::from_value(raw.clone()).map_err(|e| {
             ClientError::local(
                 format!("labd sent a response labctl doesn't understand: {e}"),
@@ -195,6 +223,22 @@ impl Client {
         body: Value,
     ) -> ClientResult<(T, Value)> {
         self.call(reqwest::Method::PUT, path, Some(body)).await
+    }
+
+    pub async fn patch<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Value,
+    ) -> ClientResult<(T, Value)> {
+        self.call(reqwest::Method::PATCH, path, Some(body)).await
+    }
+
+    pub async fn delete<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<Value>,
+    ) -> ClientResult<(T, Value)> {
+        self.call(reqwest::Method::DELETE, path, body).await
     }
 
     pub async fn catalog(&self) -> ClientResult<(CatalogResponse, Value)> {
@@ -277,16 +321,23 @@ impl Client {
 
     /// GET a binary body (e.g. a logs zip) under the API.
     pub async fn download(&self, path: &str) -> ClientResult<Vec<u8>> {
+        self.download_with_timeout(path, None).await
+    }
+
+    async fn download_with_timeout(
+        &self,
+        path: &str,
+        timeout: Option<Duration>,
+    ) -> ClientResult<Vec<u8>> {
         let url = format!("{}{path}", self.base);
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| ClientError::Unreachable {
-                url: self.base.clone(),
-                detail: e.to_string(),
-            })?;
+        let mut req = self.http.get(&url);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let resp = req.send().await.map_err(|e| ClientError::Unreachable {
+            url: self.base.clone(),
+            detail: e.to_string(),
+        })?;
         let status = resp.status();
         let bytes = resp.bytes().await.map_err(|e| ClientError::Unreachable {
             url: self.base.clone(),
@@ -305,6 +356,15 @@ impl Client {
             });
         }
         Ok(bytes.to_vec())
+    }
+
+    /// Download a machine's collected agent logs zip (`GET /api/machines/{id}/agent/logs/{job_id}`).
+    pub async fn agent_logs_zip(&self, machine: Uuid, job: Uuid) -> ClientResult<Vec<u8>> {
+        self.download_with_timeout(
+            &format!("/api/machines/{machine}/agent/logs/{job}"),
+            Some(Duration::from_secs(120)),
+        )
+        .await
     }
 
     pub async fn login(&self, machine: Uuid) -> ClientResult<(MachineLogin, Value)> {
@@ -326,6 +386,58 @@ impl Client {
 
     pub async fn machine(&self, id: Uuid) -> ClientResult<(Machine, Value)> {
         self.get(&format!("/api/machines/{id}")).await
+    }
+
+    pub async fn create_machine(
+        &self,
+        req: &CreateMachineRequest,
+    ) -> ClientResult<(CreateMachineResponse, Value)> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.post("/api/machines", Some(body)).await
+    }
+
+    pub async fn update_machine(
+        &self,
+        id: Uuid,
+        req: &UpdateMachineRequest,
+    ) -> ClientResult<(Machine, Value)> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.patch(&format!("/api/machines/{id}"), body).await
+    }
+
+    pub async fn delete_machine(&self, id: Uuid, confirm_name: &str) -> ClientResult<(Job, Value)> {
+        self.delete(
+            &format!("/api/machines/{id}"),
+            Some(json!({ "confirm_name": confirm_name })),
+        )
+        .await
+    }
+
+    pub async fn make_image(
+        &self,
+        id: Uuid,
+        req: &MakeImageRequest,
+    ) -> ClientResult<(MakeImageResponse, Value)> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.post(&format!("/api/machines/{id}/make-image"), Some(body))
+            .await
+    }
+
+    pub async fn network_options(&self) -> ClientResult<(NetworkOptions, Value)> {
+        self.get("/api/network-conditions").await
+    }
+
+    pub async fn set_network(
+        &self,
+        id: Uuid,
+        cond: &NetworkCondition,
+    ) -> ClientResult<(Machine, Value)> {
+        let body = serde_json::to_value(cond)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.put(&format!("/api/machines/{id}/network"), body).await
     }
 
     pub async fn snapshots(&self, id: Uuid) -> ClientResult<(Vec<Snapshot>, Value)> {
@@ -372,6 +484,85 @@ impl Client {
         .await
     }
 
+    pub async fn delete_snapshot(&self, id: Uuid, name: &str) -> ClientResult<(Job, Value)> {
+        self.delete(
+            &format!("/api/machines/{id}/snapshots/{}", encode_segment(name)),
+            None,
+        )
+        .await
+    }
+
+    /// Run a command inside a running guest (`POST /api/machines/{id}/exec`).
+    pub async fn guest_exec(
+        &self,
+        id: impl fmt::Display,
+        req: &GuestExecRequest,
+    ) -> ClientResult<GuestExecResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let http_timeout =
+            Duration::from_secs(u64::from(req.timeout_secs.unwrap_or(60)).clamp(1, 600) + 30);
+        let id_seg = encode_segment(&id.to_string());
+        let (resp, _) = self
+            .call_with_timeout(
+                reqwest::Method::POST,
+                &format!("/api/machines/{id_seg}/exec"),
+                Some(body),
+                Some(http_timeout),
+            )
+            .await?;
+        Ok(resp)
+    }
+
+    /// Capture a PNG screenshot of a running guest (`GET /api/machines/{id}/screenshot`).
+    pub async fn guest_screenshot(&self, id: impl fmt::Display) -> ClientResult<Vec<u8>> {
+        let id_seg = encode_segment(&id.to_string());
+        self.download_with_timeout(
+            &format!("/api/machines/{id_seg}/screenshot"),
+            Some(Duration::from_secs(60)),
+        )
+        .await
+    }
+
+    /// Write a base64-encoded file into a running guest (`POST /api/machines/{id}/files/push`).
+    pub async fn guest_push_file(
+        &self,
+        id: impl fmt::Display,
+        req: &GuestPushFileRequest,
+    ) -> ClientResult<()> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let id_seg = encode_segment(&id.to_string());
+        self.request_with_timeout(
+            reqwest::Method::POST,
+            &format!("/api/machines/{id_seg}/files/push"),
+            Some(body),
+            Some(Duration::from_secs(120)),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Read a file from a running guest (`POST /api/machines/{id}/files/pull`).
+    pub async fn guest_pull_file(
+        &self,
+        id: impl fmt::Display,
+        req: &GuestPullFileRequest,
+    ) -> ClientResult<GuestPullFileResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let id_seg = encode_segment(&id.to_string());
+        let (resp, _) = self
+            .call_with_timeout(
+                reqwest::Method::POST,
+                &format!("/api/machines/{id_seg}/files/pull"),
+                Some(body),
+                Some(Duration::from_secs(120)),
+            )
+            .await?;
+        Ok(resp)
+    }
+
     pub async fn jobs(&self, machine: Option<Uuid>) -> ClientResult<(Vec<Job>, Value)> {
         match machine {
             Some(m) => self.get(&format!("/api/jobs?machine_id={m}")).await,
@@ -381,6 +572,21 @@ impl Client {
 
     pub async fn job(&self, id: Uuid) -> ClientResult<(Job, Value)> {
         self.get(&format!("/api/jobs/{id}")).await
+    }
+
+    pub async fn job_log(
+        &self,
+        id: Uuid,
+        limit: Option<u32>,
+    ) -> ClientResult<(Vec<JobLogLine>, Value)> {
+        match limit {
+            Some(n) => self.get(&format!("/api/jobs/{id}/log?limit={n}")).await,
+            None => self.get(&format!("/api/jobs/{id}/log")).await,
+        }
+    }
+
+    pub async fn cancel_job(&self, id: Uuid) -> ClientResult<(Job, Value)> {
+        self.post(&format!("/api/jobs/{id}/cancel"), None).await
     }
 
     pub async fn capacity(&self) -> ClientResult<(HostCapacity, Value)> {

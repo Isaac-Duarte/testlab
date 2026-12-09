@@ -344,6 +344,65 @@ api_type! {
         Resync,
     }
 
+    /// `POST /api/machines/{id}/exec`: run a command inside a running guest via the guest agent.
+    pub struct GuestExecRequest {
+        /// Executable path when `shell` is `false`, or the shell command string when `shell` is `true`.
+        pub command: String,
+        /// Arguments passed directly to `command` when `shell` is `false`.
+        #[serde(default)]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        pub args: Vec<String>,
+        /// When `true`, run `command` through the guest OS shell (`sh -lc` on Linux,
+        /// `powershell.exe -NoProfile -NonInteractive -Command` on Windows).
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pub shell: bool,
+        /// Maximum seconds to wait for the command to exit (default 60, range 1..=600).
+        #[serde(default)]
+        #[ts(optional)]
+        pub timeout_secs: Option<u32>,
+    }
+
+    /// Response of `POST /api/machines/{id}/exec`.
+    pub struct GuestExecResponse {
+        /// Process exit code (or `128 + signal` if killed by a signal).
+        pub exit_code: i32,
+        /// Captured standard output (UTF-8 lossy, capped at 256 KiB).
+        pub stdout: String,
+        /// Captured standard error (UTF-8 lossy, capped at 256 KiB).
+        pub stderr: String,
+        /// `true` if `stdout` or `stderr` was truncated by `labd` or the guest agent.
+        pub truncated: bool,
+    }
+
+    /// `POST /api/machines/{id}/files/push`: write a file inside a running guest.
+    pub struct GuestPushFileRequest {
+        /// Absolute file path inside the guest.
+        pub path: String,
+        /// Standard base64-encoded file contents (decoded size at most 16 MiB).
+        pub content_base64: String,
+    }
+
+    /// `POST /api/machines/{id}/files/pull`: read a file from a running guest.
+    pub struct GuestPullFileRequest {
+        /// Absolute file path inside the guest.
+        pub path: String,
+        /// Maximum bytes to return (default 4 MiB, maximum 16 MiB).
+        #[serde(default)]
+        #[ts(optional)]
+        pub max_bytes: Option<u32>,
+    }
+
+    /// Response of `POST /api/machines/{id}/files/pull`.
+    pub struct GuestPullFileResponse {
+        /// Standard base64-encoded file contents (up to `max_bytes`).
+        pub content_base64: String,
+        /// Total size of the file in the guest in bytes (before any truncation).
+        pub size_bytes: u64,
+        /// `true` if the file exceeded `max_bytes` and `content_base64` contains only the prefix.
+        pub truncated: bool,
+    }
+
     /// `GET /api/health`
     pub struct Health {
         pub status: String,

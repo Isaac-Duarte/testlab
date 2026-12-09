@@ -577,3 +577,143 @@ async fn create_count_and_net() {
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("agent-1, agent-2"), "{}", o.stderr);
 }
+
+#[tokio::test]
+async fn client_guest_ops_and_extended_methods() {
+    use lab_core::{
+        CreateMachineRequest, GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest,
+        NetworkCondition, NetworkMode, OsFamily, SizePreset, UpdateMachineRequest,
+    };
+
+    let (_app, url) = labd_as_alice().await;
+    let c = Client::new(&url).unwrap();
+
+    // Typed create_machine + wait_job + job_log
+    let (created, _) = c
+        .create_machine(&CreateMachineRequest {
+            name: "mcp-box".into(),
+            os: OsFamily::Linux,
+            os_variant: "ubuntu-24.04-server".into(),
+            size: SizePreset::Small,
+            resources: None,
+            agent_profile_id: None,
+            take_clean_snapshot: false,
+            network: None,
+            expires_in_days: None,
+            base_image_id: None,
+            network_condition: None,
+        })
+        .await
+        .unwrap();
+    let job = c
+        .wait_job(created.job.id, std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(job.state, lab_core::JobState::Succeeded);
+    let (_logs, _) = c.job_log(created.job.id, Some(50)).await.unwrap();
+
+    let id = created.machine.id;
+    let id_str = id.to_string();
+
+    // guest_exec works with both Uuid and &str
+    let exec_res = c
+        .guest_exec(
+            &id_str,
+            &GuestExecRequest {
+                command: "echo hello-mcp".into(),
+                args: vec![],
+                shell: true,
+                timeout_secs: Some(30),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec_res.exit_code, 0);
+    assert!(exec_res.stdout.contains("echo hello-mcp"), "{exec_res:?}");
+    assert!(!exec_res.truncated);
+
+    let exec_res2 = c
+        .guest_exec(
+            id,
+            &GuestExecRequest {
+                command: "/bin/true".into(),
+                args: vec![],
+                shell: false,
+                timeout_secs: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec_res2.exit_code, 0);
+
+    // guest_screenshot returns valid PNG
+    let png = c.guest_screenshot(&id_str).await.unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // guest_push_file + guest_pull_file roundtrip
+    c.guest_push_file(
+        id,
+        &GuestPushFileRequest {
+            path: "/tmp/mcp-test.txt".into(),
+            content_base64: "aGVsbG8td29ybGQ=".into(), // "hello-world"
+        },
+    )
+    .await
+    .unwrap();
+    let pulled = c
+        .guest_pull_file(
+            &id_str,
+            &GuestPullFileRequest {
+                path: "/tmp/mcp-test.txt".into(),
+                max_bytes: Some(5),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pulled.size_bytes, 11);
+    assert!(pulled.truncated);
+    assert_eq!(pulled.content_base64, "aGVsbG8="); // "hello"
+
+    // update_machine + network_options + set_network
+    let (updated, _) = c
+        .update_machine(
+            id,
+            &UpdateMachineRequest {
+                notes: Some("created by mcp test".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.notes, "created by mcp test");
+
+    let (opts, _) = c.network_options().await.unwrap();
+    assert!(!opts.presets.is_empty());
+    let (net_m, _) = c
+        .set_network(
+            id,
+            &NetworkCondition {
+                mode: NetworkMode::Offline,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(net_m.network_condition.mode, NetworkMode::Offline);
+
+    // snapshot + delete_snapshot + delete_machine
+    let (snap_job, _) = c.snapshot(id, "s1", "test").await.unwrap();
+    c.wait_job(snap_job.id, std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let (del_snap_job, _) = c.delete_snapshot(id, "s1").await.unwrap();
+    c.wait_job(del_snap_job.id, std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let (del_job, _) = c.delete_machine(id, "mcp-box").await.unwrap();
+    let del_job = c
+        .wait_job(del_job.id, std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(del_job.state, lab_core::JobState::Succeeded);
+}

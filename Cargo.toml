@@ -53,6 +53,8 @@ percent-encoding = "2"
 which = "8"
 virt = { version = "0.5", features = ["qemu"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+crc32fast = "1"
 
 [workspace.lints.rust]
 unsafe_code = "warn"

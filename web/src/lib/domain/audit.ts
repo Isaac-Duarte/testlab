@@ -216,6 +216,35 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				group: 'machines',
 				tone: 'neutral'
 			};
+		case 'machine.exec':
+			return {
+				what: 'Ran a guest command',
+				on: name,
+				details: [
+					str(d.command),
+					typeof d.exit_code === 'number' ? `exit ${String(d.exit_code)}` : ''
+				]
+					.filter(Boolean)
+					.join(' — '),
+				group: 'machines',
+				tone: typeof d.exit_code === 'number' && d.exit_code !== 0 ? 'err' : 'neutral'
+			};
+		case 'machine.file_push':
+			return {
+				what: 'Pushed a file into the guest',
+				on: name,
+				details: str(d.path),
+				group: 'machines',
+				tone: 'neutral'
+			};
+		case 'machine.file_pull':
+			return {
+				what: 'Pulled a file from the guest',
+				on: name,
+				details: str(d.path),
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'snapshot.create':
 			return {
 				what: 'Took snapshot',

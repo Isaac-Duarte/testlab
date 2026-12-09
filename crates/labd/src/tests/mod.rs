@@ -24,6 +24,7 @@ mod custom_images;
 mod db_contention_and_cancel;
 mod desktop_image;
 mod estimates_and_job_recovery;
+mod guest_ops;
 mod images;
 mod instances;
 mod job_steps_and_metadata;

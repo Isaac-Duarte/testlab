@@ -86,6 +86,7 @@ pub mod netcond;
 pub mod plan;
 mod provider;
 mod qga;
+pub mod screenshot;
 pub mod secureboot;
 mod snapshots;
 mod state;

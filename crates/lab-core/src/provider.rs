@@ -107,6 +107,12 @@ pub trait Provider: Send + Sync {
         local: &std::path::Path,
     ) -> LabResult<u64>;
 
+    /// Capture the machine's graphical display as raw PNG bytes.
+    async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
+        let _ = backend_ref;
+        Err(crate::LabError::unsupported("Screenshots"))
+    }
+
     // ---- archiving. Defaults: not supported by this backend. ----
 
     /// Bytes a flattened copy of this (stopped) machine's disks needs at most, before

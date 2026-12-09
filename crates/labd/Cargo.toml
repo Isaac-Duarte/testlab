@@ -23,7 +23,7 @@ required-features = ["e2e"]
 
 [features]
 # Exposes `labd::test_support` (FakeProvider, injectable identity) to other crates' tests.
-test-support = ["dep:tempfile"]
+test-support = []
 # E2E FAKE MODE (`labd::e2e`, the `labd-e2e` binary). Tests and demos only; must never be
 # enabled for a production build. ./ci.sh checks the default build doesn't contain it.
 e2e = ["test-support", "dep:tower"]
@@ -49,7 +49,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
-tempfile = { workspace = true, optional = true }
+tempfile.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "process", "signal", "sync", "time"] }
 tokio-stream.workspace = true

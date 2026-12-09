@@ -31,6 +31,7 @@ use crate::inspect;
 use crate::lifecycle;
 use crate::netcond;
 use crate::qga::DomainAgent;
+use crate::screenshot;
 use crate::snapshots;
 use crate::state::domain_state;
 use crate::storage;
@@ -444,6 +445,12 @@ impl Provider for LibvirtProvider {
             agent::pull(&t, &guest_path, &local)
         })
         .await
+    }
+
+    async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| screenshot::capture_blocking(inner, conn, &name))
+            .await
     }
 
     async fn nic(&self, backend_ref: &str) -> LabResult<lab_core::NicInfo> {

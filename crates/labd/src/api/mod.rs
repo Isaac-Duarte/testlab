@@ -15,6 +15,7 @@ pub mod agent;
 pub mod archive;
 pub mod console;
 pub mod events;
+pub mod guest;
 pub mod host;
 pub mod images;
 pub mod jobs;
@@ -70,6 +71,10 @@ pub mod users;
         archive::restore_image,
         console::open_console,
         console::console_ws,
+        guest::exec_command,
+        guest::screenshot,
+        guest::push_file,
+        guest::pull_file,
         snapshots::list_snapshots,
         snapshots::create_snapshot,
         snapshots::revert_snapshot,
@@ -154,6 +159,11 @@ pub mod users;
         lab_core::ConsoleProtocol,
         lab_core::OpenConsoleRequest,
         lab_core::OpenConsoleResponse,
+        lab_core::GuestExecRequest,
+        lab_core::GuestExecResponse,
+        lab_core::GuestPushFileRequest,
+        lab_core::GuestPullFileRequest,
+        lab_core::GuestPullFileResponse,
         lab_core::CatalogResponse,
         lab_core::CatalogOs,
         lab_core::CatalogPreset,
@@ -263,6 +273,15 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/machines/{id}/restore", post(archive::restore_machine))
         .route("/machines/{id}/console", post(console::open_console))
         .route("/console/ws", get(console::console_ws))
+        .route("/machines/{id}/exec", post(guest::exec_command))
+        .route("/machines/{id}/screenshot", get(guest::screenshot))
+        .route(
+            "/machines/{id}/files/push",
+            post(guest::push_file).layer(axum::extract::DefaultBodyLimit::max(
+                guest::PUSH_BODY_LIMIT_BYTES,
+            )),
+        )
+        .route("/machines/{id}/files/pull", post(guest::pull_file))
         .route(
             "/machines/{id}/snapshots",
             get(snapshots::list_snapshots).post(snapshots::create_snapshot),

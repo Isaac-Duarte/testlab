@@ -37,12 +37,16 @@ Test machines.
 | `DELETE` | `/api/machines/{id}` | Delete a machine and its disks. `confirm_name` must equal the machine's name. Imported machines (ones Testlab didn't create) can't be deleted here. |
 | `POST` | `/api/machines/{id}/archive` | Archive a machine: stop it, copy it into the archive (self-contained, compressed), then remove its VM and disk. It stays listed as archived until restored or deleted. |
 | `POST` | `/api/machines/{id}/console` | Get a single-use token (valid 60 s) to open a machine's console in the browser. |
+| `POST` | `/api/machines/{id}/exec` | Run a command inside a running machine via the guest agent. |
 | `PUT` | `/api/machines/{id}/expiry` | Owner or admin: when the machine deletes itself, as days from now (1-365), or `null` for never. Only machines Testlab created can delete themselves. Audited (`machine.expiry`). |
+| `POST` | `/api/machines/{id}/files/pull` | Read a file from a running machine via the guest agent, returning base64 contents. |
+| `POST` | `/api/machines/{id}/files/push` | Write a base64-encoded file into a running machine via the guest agent (max 16 MiB decoded). |
 | `PUT` | `/api/machines/{id}/keep-running` | Owner or admin: never stop this machine for being idle (for long-running tests), or allow it again. Audited (`machine.keep_running`). |
 | `GET` | `/api/machines/{id}/login` | The local account inside the machine, for anyone who may use it (owner, admins, and everyone when it is shared). Every reveal is audited; the password is never logged. |
 | `PUT` | `/api/machines/{id}/network` | Change a machine's network condition: normal, offline (cable unplugged), isolated (reaches its group only) or slow (latency, loss, bandwidth). Takes effect at once, no restart; a stopped machine gets it when it starts. Anyone who can use the machine. |
 | `POST` | `/api/machines/{id}/reboot` |  |
 | `POST` | `/api/machines/{id}/restore` | Put an archived machine back: copy it to the data disk, define it, and start it if asked. The archive copy is removed once it's back. |
+| `GET` | `/api/machines/{id}/screenshot` | Capture a PNG screenshot of a running machine's graphical display. |
 | `POST` | `/api/machines/{id}/start` | Start a stopped machine (subject to your running-machine limit and free host RAM). |
 | `POST` | `/api/machines/{id}/stop` | Shut down (`force: true` = power off). Body is optional. A graceful stop that takes longer than `stop_timeout_secs` fails with the hint "Use Force stop." |
 | `GET` | `/api/network-conditions` | Presets, bounds of custom values, and which conditions this host can apply. |

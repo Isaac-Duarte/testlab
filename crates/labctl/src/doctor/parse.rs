@@ -1,8 +1,12 @@
-//! Pure parsers for the text that doctor reads from `/proc`, `/etc` and external commands.
-//! No IO here: every function takes the raw text and is unit-tested with fixture strings.
+//! Pure parsers for text that [`super::checks`] evaluates from `/proc`, `/etc`, and external commands.
+//!
+//! No I/O occurs here: every function takes raw text so host inspection remains deterministic and
+//! unit-testable with fixtures. `/proc/meminfo` and `/proc/mounts` parsing delegates to
+//! [`lab_core::procfs`].
 
 use std::path::{Path, PathBuf};
 
+pub use lab_core::procfs::{MemInfo, MountEntry, parse_meminfo as meminfo};
 use serde::Deserialize;
 
 // ---------- /proc/cpuinfo ----------
@@ -223,82 +227,15 @@ pub fn tailscale_status(json: &str) -> Option<TailscaleStatus> {
     serde_json::from_str(json).ok()
 }
 
-// ---------- /proc/meminfo ----------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MemInfo {
-    pub total_kib: u64,
-    pub available_kib: u64,
-}
-
-pub fn meminfo(text: &str) -> Option<MemInfo> {
-    let get = |key: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
-            .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
-    };
-    Some(MemInfo {
-        total_kib: get("MemTotal")?,
-        available_kib: get("MemAvailable")?,
-    })
-}
-
 // ---------- /proc/mounts ----------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mount {
-    pub device: String,
-    pub mount_point: PathBuf,
-    pub fstype: String,
-}
-
-/// `/proc/mounts` escapes spaces etc. as octal (`\040`).
-fn unescape_mount(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let octal = b
-            .get(i + 1..i + 4)
-            .filter(|d| d.iter().all(u8::is_ascii_digit));
-        if b[i] == b'\\'
-            && let Some(d) = octal
-            && let Ok(n) = u8::from_str_radix(std::str::from_utf8(d).unwrap_or(""), 8)
-        {
-            out.push(n);
-            i += 4;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// The mount that contains `path` (longest matching mount point; later mounts win ties).
-pub fn mount_for(mounts: &str, path: &Path) -> Option<Mount> {
-    let mut best: Option<Mount> = None;
-    for line in mounts.lines() {
-        let mut f = line.split_whitespace();
-        let (Some(dev), Some(mp), Some(fs)) = (f.next(), f.next(), f.next()) else {
-            continue;
-        };
-        let mp = PathBuf::from(unescape_mount(mp));
-        if !path.starts_with(&mp) {
-            continue;
-        }
-        let longer = best
-            .as_ref()
-            .is_none_or(|b| mp.as_os_str().len() >= b.mount_point.as_os_str().len());
-        if longer {
-            best = Some(Mount {
-                device: unescape_mount(dev),
-                mount_point: mp,
-                fstype: fs.to_owned(),
-            });
-        }
-    }
-    best
+/// Find the deepest mount entry in `/proc/mounts` text containing `path`.
+///
+/// Delegates parsing and component-wise matching to [`lab_core::procfs::parse_mounts`] and
+/// [`lab_core::procfs::mount_for`].
+pub fn mount_for(mounts: &str, path: &Path) -> Option<MountEntry> {
+    let entries = lab_core::procfs::parse_mounts(mounts);
+    lab_core::procfs::mount_for(&entries, path).cloned()
 }
 
 // ---------- users and groups ----------
@@ -482,7 +419,7 @@ pub fn labd_health(json: &str) -> Option<Health> {
     serde_json::from_str(json).ok()
 }
 
-// ---------- QEMU firmware descriptors (Secure Boot keys, WP-24) ----------
+// ---------- QEMU firmware descriptors (Secure Boot keys) ----------
 
 /// Pick the Secure Boot NVRAM template from QEMU firmware descriptors (in priority order):
 /// one with Microsoft's keys enrolled if any, else the first empty one (labd enrolls a copy,
@@ -704,7 +641,7 @@ GPU 00000000:5E:00.0
         let m = mount_for(MOUNTS, Path::new("/srv/controlup/testlab-data")).unwrap();
         assert_eq!(m.mount_point, PathBuf::from("/srv/controlup"));
         assert_eq!(m.fstype, "ext4");
-        assert_eq!(m.device, "/dev/nvme2n1p1");
+        assert_eq!(m.source, "/dev/nvme2n1p1");
         // Component-wise prefix: /srv/controlupx doesn't contain /srv/controlup/...
         let m = mount_for(MOUNTS, Path::new("/srv/controlupx/a")).unwrap();
         assert_eq!(m.fstype, "btrfs");

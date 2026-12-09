@@ -1,3 +1,5 @@
+//! Entry point for the `labctl` binary; parses arguments and delegates to [`labctl::cli::run`].
+
 use clap::Parser;
 use labctl::cli::{Cli, run};
 

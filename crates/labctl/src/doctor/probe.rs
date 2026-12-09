@@ -1,5 +1,7 @@
-//! The IO half of doctor: read files, run commands (each with a timeout), probe labd.
-//! Everything runs concurrently, so a full run takes about as long as the slowest probe.
+//! Host fact-gathering (I/O) layer for `labctl doctor`.
+//!
+//! Reads `/proc`, `/etc`, and `/sys` files, runs external diagnostic commands with bounded
+//! timeouts, and probes `labd`'s health endpoint concurrently to produce a raw [`Facts`] snapshot.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -149,7 +151,7 @@ pub async fn run_with_timeout(program: &Path, args: &[&str], timeout: Duration) 
     }
 }
 
-/// [`run`] a program looked up with [`which`]; `NotFound` if it isn't installed.
+/// [`run`] a program looked up with [`which()`]; `NotFound` if it isn't installed.
 async fn run_tool(bin: Option<&Path>, args: &[&str]) -> Cmd {
     match bin {
         Some(b) => run(b, args).await,
@@ -379,6 +381,7 @@ pub fn storage(opts: &Options, mounts: Option<&str>) -> Vec<StorageFacts> {
         }
         (e.uid, gids)
     });
+    let parsed_mounts = mounts.map(lab_core::procfs::parse_mounts);
     let locs = [
         ("data", opts.data_dir.clone(), false, None::<PathBuf>),
         (
@@ -402,7 +405,9 @@ pub fn storage(opts: &Options, mounts: Option<&str>) -> Vec<StorageFacts> {
         .map(|(kind, path, default_location, mount)| {
             let mounted = mount.as_ref().map(|m| {
                 let c = m.canonicalize().unwrap_or(m.clone());
-                mounts.is_some_and(|t| parse::mount_for(t, &c).is_some_and(|x| x.mount_point == c))
+                parsed_mounts.as_deref().is_some_and(|entries| {
+                    lab_core::procfs::mount_for(entries, &c).is_some_and(|x| x.mount_point == c)
+                })
             });
             let exists = path.is_dir();
             let mut f = StorageFacts {
@@ -443,8 +448,11 @@ pub fn storage(opts: &Options, mounts: Option<&str>) -> Vec<StorageFacts> {
                 f.total_bytes = Some(st.f_blocks * st.f_frsize);
             }
             let canon = probe.canonicalize().unwrap_or(probe);
-            if let Some(m) = mounts.and_then(|t| parse::mount_for(t, &canon)) {
-                (f.device, f.rotational, f.usb) = device_facts(&m.device);
+            if let Some(m) = parsed_mounts
+                .as_deref()
+                .and_then(|entries| lab_core::procfs::mount_for(entries, &canon))
+            {
+                (f.device, f.rotational, f.usb) = device_facts(&m.source);
             }
             f
         })
@@ -501,6 +509,8 @@ pub async fn gather(opts: &Options) -> Facts {
     );
 
     let who = who();
+    let mounts = read("/proc/mounts");
+    let storage = storage(opts, mounts.as_deref());
     Facts {
         distro: read("/etc/os-release")
             .map(|s| parse::distro(&s))
@@ -545,8 +555,8 @@ pub async fn gather(opts: &Options) -> Facts {
         tailscale_socket: opts.tailscale_socket.clone(),
         tailscale_socket_present: opts.tailscale_socket.exists(),
         disk: disk(&opts.data_dir),
-        storage: storage(opts, read("/proc/mounts").as_deref()),
-        mounts: read("/proc/mounts"),
+        storage,
+        mounts,
         meminfo: read("/proc/meminfo"),
         ksm_run: read("/sys/kernel/mm/ksm/run"),
         labd_url: opts.labd_url.clone(),

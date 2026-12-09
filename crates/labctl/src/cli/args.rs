@@ -1,0 +1,429 @@
+//! `clap` argument, subcommand, and help text definitions for `labctl`.
+//!
+//! The `--help` output generated from these types is verified against the published reference
+//! page by `tests/help_reference.rs`.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+use crate::client::DEFAULT_URL;
+use crate::doctor::probe;
+
+const AUTH_HELP: &str = "\
+Authentication:
+  labd has no passwords or tokens: it identifies every caller by Tailscale identity
+  (it asks tailscaled who owns the connecting address). So:
+  - From your own computer on the tailnet, point --url at the portal's tailnet address,
+    e.g. --url https://testlab.<your-tailnet>.ts.net (or wherever Caddy/`tailscale serve`
+    exposes labd).
+  - On the host itself, requests to 127.0.0.1 carry no Tailscale identity and get
+    \"Couldn't identify you\". Either use the host's tailnet address (as above), or
+    run labd in dev mode (`dev_user = \"you@example.com\"` in labd.toml, or
+    LABD_DEV_USER=you@example.com), which treats every request as that user. Never use
+    dev mode in production.
+  Set LABCTL_URL once instead of passing --url every time.
+
+  `labctl doctor` needs none of this: it checks the host directly (labd is optional).
+
+Exit codes: 0 = OK. doctor: 1 = warnings only, 2 = at least one failure.
+            Other commands: 1 = the request failed (the error and a hint are printed).";
+
+/// Testlab command-line tool: check the host (`doctor`) and drive labd's API.
+#[derive(Debug, Parser)]
+#[command(name = "labctl", version, after_long_help = AUTH_HELP)]
+pub struct Cli {
+    /// labd's base URL.
+    #[arg(long, global = true, env = "LABCTL_URL", default_value = DEFAULT_URL)]
+    pub url: String,
+    /// Print raw JSON instead of tables (for scripts).
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Check that this host is ready for Testlab (KVM, libvirt, TPM, GPU, Tailscale, disk...),
+    /// with a "Fix:" line for anything that isn't.
+    ///
+    /// Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run it with sudo
+    /// to also verify Docker's firewall rules.
+    Doctor {
+        /// Where Testlab keeps VM disks and images (labd's data_dir). Default: data_dir from
+        /// --config, else /srv/controlup/testlab-data.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// labd's config, read (if readable) for data_dir, library_dir, archive_dir and their
+        /// drives.
+        #[arg(long, default_value = "/etc/labd/labd.toml")]
+        config: PathBuf,
+        /// tailscaled's LocalAPI socket (labd's tailscale_socket).
+        #[arg(long, default_value = probe::DEFAULT_TAILSCALE_SOCKET)]
+        tailscale_socket: PathBuf,
+    },
+    /// Who labd thinks you are, and your quota.
+    Me,
+    /// List the team's machines (everyone sees every machine).
+    Machines {
+        /// No effect any more: every machine is listed. Kept so scripts keep working.
+        #[arg(long, hide = true)]
+        all: bool,
+    },
+    /// Show one machine and its snapshots.
+    Machine {
+        /// Machine name, id, or id prefix (as shown by `labctl machines`).
+        machine: String,
+    },
+    /// Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota
+    /// and host RAM are checked for all of them first). Example:
+    /// `labctl create agent-test --os ubuntu-24.04-server --count 3 --net offline --wait`.
+    Create {
+        /// Machine name (with --count: the base of the names).
+        name: String,
+        /// Catalog id of the OS, e.g. ubuntu-24.04-server or win11-24h2 (see `labctl
+        /// catalog`). Optional with --image.
+        #[arg(long)]
+        os: Option<String>,
+        /// small, medium or large (see `labctl catalog`).
+        #[arg(long, default_value = "small", value_parser = ["small", "medium", "large"])]
+        size: String,
+        /// Custom size: vCPUs (with --memory-gib and --disk-gib; overrides --size).
+        #[arg(long, requires_all = ["memory_gib", "disk_gib"])]
+        cpus: Option<u32>,
+        /// Custom size: memory in GiB.
+        #[arg(long, requires = "cpus")]
+        memory_gib: Option<u64>,
+        /// Custom size: disk in GiB.
+        #[arg(long, requires = "cpus")]
+        disk_gib: Option<u64>,
+        /// A base image made from a machine (name or id, see `labctl images`).
+        #[arg(long)]
+        image: Option<String>,
+        /// Install the ControlUp agent with this profile (name or id) after setup.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Don't take the "clean" snapshot after setup.
+        #[arg(long)]
+        no_clean_snapshot: bool,
+        /// Delete it automatically after this many days, e.g. 7d.
+        #[arg(long)]
+        expires: Option<String>,
+        /// Network condition once it's set up: normal, offline, isolated, or a slow preset
+        /// (slow_wan, lossy, satellite, mobile_3g; see `labctl net-conditions`).
+        #[arg(long, default_value = "normal")]
+        net: String,
+        /// How many to create (2-10).
+        #[arg(long)]
+        count: Option<u32>,
+        /// Wait until they're ready.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Show or change a machine's network condition, live (no restart). Examples:
+    /// `labctl net web-1 offline`, `labctl net web-1 slow_wan`,
+    /// `labctl net web-1 slow --delay 200 --loss 2 --rate 1000`,
+    /// `labctl net web-1 isolated --group lab1`, `labctl net web-1 normal`.
+    Net {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// normal, offline, isolated, slow (with --delay/--jitter/--loss/--rate), or a slow
+        /// preset (see `labctl net-conditions`). Leave out to show the current one.
+        condition: Option<String>,
+        /// isolated: machines with the same group reach each other (default: your other
+        /// isolated machines without a group).
+        #[arg(long)]
+        group: Option<String>,
+        /// slow: added round-trip latency in ms.
+        #[arg(long)]
+        delay: Option<u32>,
+        /// slow: latency variation in ms.
+        #[arg(long)]
+        jitter: Option<u32>,
+        /// slow: packet loss in percent.
+        #[arg(long)]
+        loss: Option<f32>,
+        /// slow: bandwidth cap each way in kbit/s.
+        #[arg(long)]
+        rate: Option<u32>,
+    },
+    /// The slow-network presets, the bounds of custom values, and what this host supports.
+    NetConditions,
+    /// Start a machine.
+    Start {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// Shut a machine down (asks the guest OS; --force powers it off).
+    Stop {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Power off immediately instead of a graceful shutdown.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Reboot a running machine.
+    Reboot {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// Archive a machine: stop it, copy it (compressed, self-contained) into the archive
+    /// folder, and remove it from the host. It stays listed as archived until restored.
+    Archive {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Wait for the archive to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Bring an archived machine back onto the host (the archive copy is then removed).
+    Restore {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Start it once it's back.
+        #[arg(long)]
+        start: bool,
+        /// Wait for the restore to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Make a base image from a Windows machine (its owner or an admin; about 15 minutes).
+    /// The machine is generalized with sysprep under a safety snapshot and put back as it
+    /// was; the new image shows up in `labctl images` and the New machine wizard.
+    MakeImage {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// The image's name, e.g. "Win11 + Office".
+        name: String,
+        /// Optional description.
+        #[arg(long, short, default_value = "")]
+        description: String,
+        /// Wait for the image to be ready.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Delete a machine with its disks and snapshots (owner or admin). Asks you to type the
+    /// machine's name unless --yes is given; without a terminal, --yes is required.
+    Delete {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Don't ask for confirmation.
+        #[arg(long, short)]
+        yes: bool,
+        /// Wait for the delete to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Set when a machine deletes itself: `7d` (7 days from now, 1d-365d), or `never`.
+    /// Owner or admin. Example: `labctl extend win11-test 7d`.
+    Extend {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Days from now, like `7d` or `7`, or `never` to clear the date.
+        when: String,
+    },
+    /// Keep a machine running even when idle (for long-running tests), or allow idle stop
+    /// again. Owner or admin. Example: `labctl keep-running win11-test on`.
+    KeepRunning {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// `on` or `off`.
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Take a snapshot of a machine.
+    Snapshot {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Snapshot name: letters, digits, `.`, `_`, `-` (e.g. before-agent-install).
+        name: String,
+        /// Optional description.
+        #[arg(long, short, default_value = "")]
+        description: String,
+        /// Wait for the snapshot to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Revert a machine to a snapshot.
+    Revert {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Snapshot name.
+        name: String,
+        /// Wait for the revert to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Recent jobs (newest first).
+    Jobs {
+        /// Only jobs for this machine (name, id, or id prefix).
+        #[arg(long)]
+        machine: Option<String>,
+    },
+    /// Host capacity: memory, disk, CPU, GPU.
+    Capacity,
+    /// What can be created right now (and why not), with the size presets.
+    Catalog,
+    /// The image library: installer discs and golden images.
+    Images,
+    /// Manage the image library (admins): add, download, build, delete.
+    Image {
+        #[command(subcommand)]
+        command: ImageCommand,
+    },
+    /// Show the local account inside a machine (anyone who can use it: owner, admins, everyone if shared; the reveal is audited).
+    Login {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// The ControlUp agent on a machine: install, uninstall, status, logs.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+    /// List agent profiles (members see names and methods; the tenant is admins only).
+    AgentProfiles,
+    /// Move data_dir, library_dir or archive_dir to another folder or disk (runs
+    /// `labd migrate-storage`; stop labd first and run with sudo). Example:
+    /// `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`.
+    /// See /docs/admin/storage/ on your Testlab.
+    #[command(disable_help_flag = true)]
+    MigrateStorage {
+        /// Passed to `labd migrate-storage` (--data-dir, --library-dir, --archive-dir,
+        /// --mount, --dry-run, --config; --help for details).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentCommand {
+    /// Install the agent (Windows). Takes a "before-agent" snapshot first, so you can go
+    /// back and install again. Waits for it to finish.
+    Install {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Agent profile name, id or id prefix (default: the only profile, if there's one).
+        #[arg(long)]
+        profile: Option<String>,
+        /// ONLYSTARTONBOOT=1: the agent registers on the machine's next boot rather than
+        /// now. For a machine you'll use as a base image.
+        #[arg(long)]
+        start_on_first_boot: bool,
+    },
+    /// Uninstall the agent (msiexec /x). Waits for it to finish.
+    Uninstall {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// Check the agent in the machine (installed? version? service running?) and show it.
+    Status {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Show what Testlab last recorded, without asking the machine.
+        #[arg(long)]
+        cached: bool,
+    },
+    /// Collect the installer's and the agent's logs into a zip (secrets scrubbed) and
+    /// download it.
+    Logs {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        // Use `help = "..."` instead of a doc comment so `<machine>` is rendered verbatim in
+        // `--help` without triggering `rustdoc::invalid_html_tags`.
+        #[arg(
+            long,
+            short,
+            help = "Where to save the zip: a file, or a folder to save agent-logs-<machine>.zip in (default: here)"
+        )]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ImageCommand {
+    /// Register a file that's already on the host, e.g. a Windows ISO you downloaded
+    /// (never moved, modified or deleted by Testlab).
+    Add {
+        /// Catalog id (see `labctl catalog`), e.g. win11-24h2 or virtio-win.
+        catalog_id: String,
+        /// Absolute path on the host.
+        path: String,
+        /// Wait for the checksum to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Download a catalog entry's file (checked against its published SHA-256).
+    Download {
+        /// Catalog id, e.g. ubuntu-24.04-server or virtio-win.
+        catalog_id: String,
+        /// Wait for the download to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Build the golden image machines are cloned from (Windows: about 15 minutes,
+    /// fully unattended; cloud images: the download).
+    Build {
+        /// Catalog id, e.g. win11-24h2.
+        catalog_id: String,
+        /// Wait for the build to finish (up to 3 hours).
+        #[arg(long)]
+        wait: bool,
+        /// If the build fails, keep the stopped build VM to look at.
+        #[arg(long)]
+        keep_vm_on_failure: bool,
+    },
+    /// Delete an image (refused while machines or golden images depend on it).
+    Delete {
+        /// Image id or id prefix (as shown by `labctl images`).
+        image: String,
+    },
+    /// Copy a golden image into the archive folder (admins).
+    Backup {
+        /// Image id or id prefix (as shown by `labctl images`).
+        image: String,
+        /// Wait for the backup to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// List golden-image backups in the archive folder (admins).
+    Backups,
+    /// Put a golden-image backup back into the library, under its old id (admins).
+    Restore {
+        /// The backup's folder (as shown by `labctl image backups`).
+        path: String,
+        /// Wait for the restore to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Print a build job's log.
+    Log {
+        /// Job id or id prefix (as shown by `labctl jobs`).
+        job: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_storage_help_has_no_host_paths() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd
+            .find_subcommand_mut("migrate-storage")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(
+            help.contains("/mnt/labstore") && help.contains("/docs/admin/storage/"),
+            "{help}"
+        );
+        assert!(
+            !help.contains("/srv/labstore") && !help.contains("docs/storage.md"),
+            "{help}"
+        );
+    }
+}

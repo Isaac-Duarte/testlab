@@ -147,8 +147,7 @@ pub struct DiskFacts {
     pub total_bytes: u64,
 }
 
-/// What `GET <url>/api/health` returned.
-/// One storage location (see docs/storage.md).
+/// One storage location (see `docs/storage.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageFacts {
     /// "data", "library" or "archive".
@@ -174,13 +173,14 @@ pub struct StorageFacts {
     pub usb: Option<bool>,
 }
 
+/// Outcome of probing `GET <url>/api/health` on `labd`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabdProbe {
     Http { status: u16, body: String },
     Unreachable(String),
 }
 
-/// The Secure Boot NVRAM template new Windows machines start from (WP-24).
+/// The Secure Boot NVRAM template new Windows machines start from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecureBootVars {
     /// A firmware descriptor lists a template with Microsoft's keys enrolled.
@@ -223,7 +223,7 @@ pub struct Facts {
     pub swtpm_ldd: Cmd,
     /// Candidate OVMF firmware files that exist, in preference order.
     pub firmware: Vec<PathBuf>,
-    /// Where new Windows machines' Secure Boot keys come from (WP-24).
+    /// Where new Windows machines' Secure Boot keys come from.
     pub secure_boot_vars: SecureBootVars,
     pub qemu_img: Option<PathBuf>,
     pub xorriso: Option<PathBuf>,
@@ -248,7 +248,7 @@ pub struct Facts {
     pub tailscale_socket: PathBuf,
     pub tailscale_socket_present: bool,
     pub disk: Result<DiskFacts, String>,
-    /// data_dir, library_dir, archive_dir (WP-18).
+    /// Configured `data_dir`, `library_dir`, and `archive_dir` storage locations.
     pub storage: Vec<StorageFacts>,
     /// `/proc/mounts`
     pub mounts: Option<String>,

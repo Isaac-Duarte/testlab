@@ -1,5 +1,7 @@
-//! A thin client for labd's JSON API (`/api/*`). Every non-2xx answer becomes a
-//! [`ClientError::Api`] carrying labd's `ApiError` (message + hint) verbatim.
+//! Thin HTTP client for `labd`'s JSON API (`/api/*`).
+//!
+//! Every non-2xx response is decoded into [`ClientError::Api`] carrying `labd`'s [`ApiError`]
+//! message and hint verbatim, while transport failures become [`ClientError::Unreachable`].
 
 use std::fmt;
 use std::time::Duration;
@@ -435,8 +437,7 @@ fn encode_segment(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, SEGMENT).to_string()
 }
 
-/// Pick the machine `query` names: exact name, else a unique id prefix (4+ chars).
-/// An image by id or id prefix.
+/// Resolve an [`Image`] by exact id or unique id prefix.
 pub fn resolve_image<'a>(images: &'a [Image], query: &str) -> ClientResult<&'a Image> {
     let q = query.to_lowercase();
     let found: Vec<&Image> = images
@@ -456,6 +457,7 @@ pub fn resolve_image<'a>(images: &'a [Image], query: &str) -> ClientResult<&'a I
     }
 }
 
+/// Resolve a [`Machine`] by exact name or unique id prefix (at least 4 hex characters).
 pub fn resolve_machine<'a>(machines: &'a [Machine], query: &str) -> ClientResult<&'a Machine> {
     let by_name: Vec<&Machine> = machines.iter().filter(|m| m.name == query).collect();
     match by_name.len() {

@@ -500,7 +500,7 @@ fn typed_confirmation_must_match() {
     assert!(e.render().contains("Not deleted"), "{}", e.render());
 }
 
-/// WP-15: `labctl create --count` and `labctl net`.
+/// Batch machine creation (`--count`) and live network condition updates (`labctl net`).
 #[tokio::test]
 async fn create_count_and_net() {
     let (_app, url) = labd_as_alice().await;

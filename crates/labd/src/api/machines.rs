@@ -681,6 +681,10 @@ pub async fn create_machine(
     }
     let agent = auto_agent.map(|p| (p, user.0.clone()));
     let st2 = st.clone();
+    // The job starts once "machine.create" is in the audit log, so the log reads in order
+    // (created, then the job's own entries such as the clean snapshot). If the signal never
+    // comes (the request failed after submitting), the job goes ahead anyway.
+    let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
     let job = st
         .jobs
         .submit_with_steps(
@@ -689,7 +693,10 @@ pub async fn create_machine(
             user.0.id,
             format!("Waiting to create {name}"),
             steps,
-            move |ctx| run_create(st2, ctx, new, provider, spec, clean, agent),
+            move |ctx| async move {
+                let _ = audited_rx.await;
+                run_create(st2, ctx, new, provider, spec, clean, agent).await
+            },
         )
         .await;
     let job = match job {
@@ -699,14 +706,16 @@ pub async fn create_machine(
             return Err(e.into());
         }
     };
-    audit(
+    let audit = audit(
         &st,
         &user,
         "machine.create",
         &machine,
         serde_json::to_value(&req).unwrap_or_default(),
     )
-    .await?;
+    .await;
+    let _ = audited_tx.send(());
+    audit?;
     st.events.send(Event::Machine(machine.clone()));
     Ok((
         StatusCode::ACCEPTED,

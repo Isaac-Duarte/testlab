@@ -723,12 +723,14 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
     // Custom base images, made from fixture machines.
     for c in &f.custom_images {
         let creator = c.creator.trim().to_lowercase();
-        let created_by = *out.users.get(&creator).ok_or_else(|| {
-            anyhow::anyhow!("fixture custom image {}: unknown creator", c.name)
-        })?;
-        let source = *out.machines.get(&c.machine).ok_or_else(|| {
-            anyhow::anyhow!("fixture custom image {}: unknown machine", c.name)
-        })?;
+        let created_by = *out
+            .users
+            .get(&creator)
+            .ok_or_else(|| anyhow::anyhow!("fixture custom image {}: unknown creator", c.name))?;
+        let source = *out
+            .machines
+            .get(&c.machine)
+            .ok_or_else(|| anyhow::anyhow!("fixture custom image {}: unknown machine", c.name))?;
         let m = db::get_machine(&st.db, source)
             .await?
             .ok_or_else(|| anyhow::anyhow!("fixture custom image {}: machine gone", c.name))?;

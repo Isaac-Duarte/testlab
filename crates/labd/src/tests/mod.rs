@@ -802,6 +802,61 @@ async fn spa_fallback_and_placeholder() {
 }
 
 #[tokio::test]
+async fn tour_is_seen_once_per_person() {
+    let app = test_app().await;
+    let (s, v) = get(&app, "/api/me/tour", ALICE).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, json!({ "seen": false, "seen_at": null }));
+    let (s, v) = call(
+        &app,
+        "PUT",
+        "/api/me/tour",
+        Some(ALICE),
+        Some(json!({ "seen": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["seen"], true);
+    let first = v["seen_at"].as_str().unwrap().to_owned();
+    // Idempotent: the first time it was seen is kept.
+    let (_, v) = call(
+        &app,
+        "PUT",
+        "/api/me/tour",
+        Some(ALICE),
+        Some(json!({ "seen": true })),
+    )
+    .await;
+    assert_eq!(v["seen_at"], first.as_str());
+    // Per person.
+    assert_eq!(get(&app, "/api/me/tour", BOB).await.1["seen"], false);
+    // "Restart the tour".
+    let (_, v) = call(
+        &app,
+        "PUT",
+        "/api/me/tour",
+        Some(ALICE),
+        Some(json!({ "seen": false })),
+    )
+    .await;
+    assert_eq!(v, json!({ "seen": false, "seen_at": null }));
+    // Signed out, and bad bodies.
+    assert_eq!(
+        call(&app, "GET", "/api/me/tour", None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (s, _) = call(
+        &app,
+        "PUT",
+        "/api/me/tour",
+        Some(ALICE),
+        Some(json!({ "seen": "yes" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn start_stop_reboot_are_jobs() {
     let app = test_app().await;
     get(&app, "/api/me", ALICE).await;

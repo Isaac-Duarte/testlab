@@ -13,6 +13,7 @@
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
+	import Spinner from '#lib/ui/Spinner.svelte';
 	import { createPlan, planIndex } from '#lib/domain/create-plan.js';
 
 	let {
@@ -105,28 +106,9 @@
 						style:color={done ? 'var(--status-running)' : 'var(--status-busy)'}
 						style:border={i > at ? '1.5px solid var(--input)' : '0'}
 					>
-						{#if done}<Icon name="check" size={13} stroke={3} />{:else if now}<svg
-								class="spin"
-								width="14"
-								height="14"
-								viewBox="0 0 16 16"
-								fill="none"
-								aria-hidden="true"
-							>
-								<circle
-									cx="8"
-									cy="8"
-									r="6"
-									stroke="currentColor"
-									stroke-opacity="0.3"
-									stroke-width="2"
-								/><path
-									d="M14 8a6 6 0 0 0-6-6"
-									stroke="currentColor"
-									stroke-width="2"
-									stroke-linecap="round"
-								/>
-							</svg>{/if}
+						{#if done}<Icon name="check" size={13} stroke={3} />{:else if now}<Spinner
+								size={14}
+							/>{/if}
 					</span>
 					<span class="stack" style="gap:2px">
 						<span

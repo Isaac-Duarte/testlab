@@ -1,14 +1,10 @@
 <script lang="ts">
 	// OS picker tile: a radio item rendered as a card (inside a Bits UI RadioGroup.Root).
-	// Unavailable tiles stay visible, dimmed, and say why (labd's plain-English reason). For
-	// admins, `fix` adds a link to the Images screen under the tile (a link can't sit inside
-	// the radio itself).
 	import { RadioGroup } from 'bits-ui';
 	import { readyIn, type OsChoice } from '#lib/domain/catalog.js';
-	import Icon from './Icon.svelte';
 	import OsIcon from './OsIcon.svelte';
 
-	let { choice, fix }: { choice: OsChoice; fix?: string } = $props();
+	let { choice }: { choice: OsChoice } = $props();
 </script>
 
 <div class="stack" style="gap:6px">
@@ -41,13 +37,4 @@
 			{choice.unavailable ?? readyIn(choice.minutes)}
 		</span>
 	</RadioGroup.Item>
-	{#if fix}
-		<a
-			class="xs"
-			href="/images#setup-{choice.id}"
-			style="display:inline-flex;gap:4px;align-items:center;padding-left:4px"
-		>
-			<Icon name="chevronRight" size={12} />{fix}
-		</a>
-	{/if}
 </div>

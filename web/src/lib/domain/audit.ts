@@ -59,8 +59,9 @@ function humanize(action: string): string {
 
 function quotaText(q: unknown): string {
 	if (!q || typeof q !== 'object') return '';
-	const o = q as Record<string, number>;
-	return `${o.max_vcpus} vCPU, ${gb(o.max_memory_mib)} RAM, ${o.max_disk_gib} GB disk, ${o.max_running} running`;
+	const o = q as Record<string, unknown>;
+	const mem = typeof o.max_memory_mib === 'number' ? gb(o.max_memory_mib) : '?';
+	return `${String(o.max_vcpus)} vCPU, ${mem} RAM, ${String(o.max_disk_gib)} GB disk, ${String(o.max_running)} running`;
 }
 
 /**

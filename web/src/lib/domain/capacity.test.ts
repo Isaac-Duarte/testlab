@@ -61,7 +61,7 @@ describe('sizeCost', () => {
 		);
 		expect(c.fits).toBe(false);
 		expect(c.tag).toBe('Won’t fit');
-		expect(c.problems[0].kind).toBe('host-ram');
+		expect(c.problems[0]?.kind).toBe('host-ram');
 		expect(c.line).toContain('only 24 GB is free');
 	});
 

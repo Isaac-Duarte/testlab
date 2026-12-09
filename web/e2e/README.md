@@ -173,8 +173,8 @@ rejected.
 | member@example.com | Max Member | member | `max-server` (running, `clean`), `max-stopped` (stopped)              |
 | olga@example.com   | Olga Other | member | `olga-private` (not shared), `olga-shared` (shared, with notes)       |
 
-Images: Ubuntu Server ready; Windows 11 has its installer but no base image (so the
-wizard shows "An admin needs to build the Windows 11 base image first."). One agent
+Images: Ubuntu Server ready; Windows 11 has its installer but no base image (so it shows
+its remaining setup steps on Images and stays hidden on the New machine wizard). One agent
 profile, "Lab tenant" (Windows automatic, Linux off).
 
 ### `empty`

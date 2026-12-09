@@ -7,6 +7,7 @@
 	import { theme } from '#lib/data/theme.svelte.js';
 	import { initials } from '#lib/domain/format.js';
 	import Icon from '#lib/ui/Icon.svelte';
+	import StatusShape from '#lib/ui/StatusShape.svelte';
 	import type { IconName } from '#lib/ui/icons.js';
 	import JobsPanel from './JobsPanel.svelte';
 	import Logo from './Logo.svelte';
@@ -72,17 +73,7 @@
 		<!-- Narrow screens: the sidebar is a top bar; jobs and theme collapse into compact controls. -->
 		<div class="show-sm row" style="margin-left:auto;gap:4px">
 			{#if activeJobs}<span class="badge s-busy" title="Jobs running on the server">
-					<svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-						<circle
-							cx="5"
-							cy="5"
-							r="3.6"
-							fill="none"
-							stroke="currentColor"
-							stroke-width="1.8"
-							stroke-dasharray="15 8"
-						></circle>
-					</svg>{activeJobs}
+					<StatusShape shape="ring" />{activeJobs}
 					{activeJobs === 1 ? 'job' : 'jobs'}
 				</span>{/if}
 			<button

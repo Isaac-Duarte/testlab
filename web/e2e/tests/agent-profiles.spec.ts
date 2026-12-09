@@ -47,10 +47,16 @@ test('create a profile, edit it, use it for a new machine; a used profile can’
 	// The code is stored and hidden.
 	await expect(edit.getByRole('textbox', { name: 'Registration code, hidden' })).toBeVisible();
 
-	// Edit: a changed tenant; Undo is offered while unsaved.
+	// Edit: a changed tenant; Undo is offered while unsaved, and switching asks via a dialog.
 	await edit.getByLabel('Tenant').fill('field-demo-2.example.com');
 	await expect(edit.getByText('Unsaved changes')).toBeVisible();
 	await expect(edit.getByRole('button', { name: 'Undo changes' })).toBeVisible();
+	await page.getByRole('button', { name: 'New profile' }).click();
+	const discardDialog = page.getByRole('alertdialog', { name: 'Discard unsaved changes?' });
+	await expect(discardDialog).toBeVisible();
+	await discardDialog.getByRole('button', { name: 'Keep editing' }).click();
+	await expect(discardDialog).toBeHidden();
+	await expect(edit.getByLabel('Tenant')).toHaveValue('field-demo-2.example.com');
 	await edit.getByRole('button', { name: 'Save profile' }).click();
 	await expect(toasts(page).getByText('Profile “Field demo” saved')).toHaveCount(2);
 	await expect(tile(page, 'Field demo')).toContainText('field-demo-2.example.com');

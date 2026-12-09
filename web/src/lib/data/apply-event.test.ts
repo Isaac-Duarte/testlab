@@ -37,7 +37,7 @@ describe('applyEvent', () => {
 		qc.setQueryData<Machine[]>(keys.machines, [machine({ state: 'stopped' })]);
 		const inv = vi.spyOn(qc, 'invalidateQueries');
 		applyEvent(qc, { type: 'machine', data: machine({ state: 'running' }) });
-		expect(qc.getQueryData<Machine[]>(keys.machines)?.[0].state).toBe('running');
+		expect(qc.getQueryData<Machine[]>(keys.machines)?.[0]?.state).toBe('running');
 		expect(qc.getQueryData<Machine>(keys.machine('m1'))?.state).toBe('running');
 		expect(inv).toHaveBeenCalledWith({ queryKey: keys.capacity });
 	});
@@ -47,7 +47,7 @@ describe('applyEvent', () => {
 		qc.setQueryData<Machine[]>(keys.machines, [machine()]);
 		const inv = vi.spyOn(qc, 'invalidateQueries');
 		applyEvent(qc, { type: 'machine', data: machine({ notes: 'hi' }) });
-		expect(qc.getQueryData<Machine[]>(keys.machines)?.[0].notes).toBe('hi');
+		expect(qc.getQueryData<Machine[]>(keys.machines)?.[0]?.notes).toBe('hi');
 		expect(inv).not.toHaveBeenCalled();
 	});
 
@@ -74,7 +74,7 @@ describe('applyEvent', () => {
 
 		const stale = job({ id: 'j2', message: 'old', updated_at: '2026-12-08T09:59:59Z' });
 		applyEvent(qc, { type: 'job', data: stale });
-		expect(qc.getQueryData<Job[]>(keys.machineJobs('m1'))?.[0].message).toBe(fresh.message);
+		expect(qc.getQueryData<Job[]>(keys.machineJobs('m1'))?.[0]?.message).toBe(fresh.message);
 	});
 
 	it('job: a finished snapshot job refreshes the snapshots and the audit log', () => {

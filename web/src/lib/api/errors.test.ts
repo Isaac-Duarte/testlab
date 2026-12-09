@@ -158,11 +158,7 @@ describe('request', () => {
 		});
 		expect(await api.startMachine('m1')).toEqual({ id: 'j1' });
 		expect(await request('DELETE', '/x')).toBeUndefined();
-		expect(seen[0].method).toBe('POST');
-	});
-	it('the low-level api(path, init) call still works for the dev console page', async () => {
-		setFetch((url) => Promise.resolve(json(200, { url })));
-		expect(await api<{ url: string }>('/health')).toEqual({ url: '/api/health' });
+		expect(seen[0]?.method).toBe('POST');
 	});
 	it('builds query strings, skipping empty values', () => {
 		expect(queryString({ all: true, limit: 5, machine_id: undefined })).toBe('?all=true&limit=5');

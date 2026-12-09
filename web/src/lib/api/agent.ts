@@ -3,6 +3,9 @@
 import { errorFromResponse, LabApiError, NETWORK_ERROR, request } from './client.js';
 import type { AgentProfile } from './types/AgentProfile.js';
 import type { CreateAgentProfileRequest } from './types/CreateAgentProfileRequest.js';
+import type { GuidedCompleteRequest } from './types/GuidedCompleteRequest.js';
+import type { GuidedStepRequest } from './types/GuidedStepRequest.js';
+import type { InstallAgentRequest } from './types/InstallAgentRequest.js';
 import type { Job } from './types/Job.js';
 import type { MachineAgent } from './types/MachineAgent.js';
 import type { OsFamily } from './types/OsFamily.js';
@@ -15,9 +18,9 @@ export const agentApi = {
 	profiles: () => request<AgentProfile[]>('GET', '/agent-profiles'),
 	profile: (id: string) => request<AgentProfile>('GET', `/agent-profiles/${enc(id)}`),
 	createProfile: (req: CreateAgentProfileRequest) =>
-		request<AgentProfile>('POST', '/agent-profiles', req),
+		request<AgentProfile, CreateAgentProfileRequest>('POST', '/agent-profiles', req),
 	updateProfile: (id: string, req: UpdateAgentProfileRequest) =>
-		request<AgentProfile>('PATCH', `/agent-profiles/${enc(id)}`, req),
+		request<AgentProfile, UpdateAgentProfileRequest>('PATCH', `/agent-profiles/${enc(id)}`, req),
 	deleteProfile: (id: string) => request<void>('DELETE', `/agent-profiles/${enc(id)}`),
 	/** Admins only; labd writes every call to the audit log. */
 	revealCode: (id: string) =>
@@ -30,7 +33,7 @@ export const agentApi = {
 		request<AgentProfile>('POST', `/agent-profiles/${enc(profileId)}/installers/${os}/download`),
 
 	install: (machineId: string, profileId: string, startOnFirstBoot = false) =>
-		request<Job>('POST', `/machines/${enc(machineId)}/agent/install`, {
+		request<Job, InstallAgentRequest>('POST', `/machines/${enc(machineId)}/agent/install`, {
 			profile_id: profileId,
 			start_on_first_boot: startOnFirstBoot
 		}),
@@ -40,15 +43,23 @@ export const agentApi = {
 	collectLogs: (machineId: string) =>
 		request<Job>('POST', `/machines/${enc(machineId)}/agent/logs`),
 	guidedStep: (machineId: string, profileId: string, index: number, done: boolean) =>
-		request<MachineAgent>('POST', `/machines/${enc(machineId)}/agent/guided-step`, {
-			profile_id: profileId,
-			index,
-			done
-		}),
+		request<MachineAgent, GuidedStepRequest>(
+			'POST',
+			`/machines/${enc(machineId)}/agent/guided-step`,
+			{
+				profile_id: profileId,
+				index,
+				done
+			}
+		),
 	guidedComplete: (machineId: string, profileId: string) =>
-		request<MachineAgent>('POST', `/machines/${enc(machineId)}/agent/guided-complete`, {
-			profile_id: profileId
-		})
+		request<MachineAgent, GuidedCompleteRequest>(
+			'POST',
+			`/machines/${enc(machineId)}/agent/guided-complete`,
+			{
+				profile_id: profileId
+			}
+		)
 };
 
 /**

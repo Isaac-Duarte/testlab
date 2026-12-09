@@ -257,9 +257,13 @@ export function draftProblem(d: ProfileDraft, isNew: boolean): string {
 /** Move item `i` up (-1) or down (+1); a copy, unchanged at the ends. */
 export function moveItem<T>(list: T[], i: number, dir: -1 | 1): T[] {
 	const j = i + dir;
-	if (i < 0 || i >= list.length || j < 0 || j >= list.length) return [...list];
 	const out = [...list];
-	[out[i], out[j]] = [out[j], out[i]];
+	if (i < 0 || i >= out.length || j < 0 || j >= out.length) return out;
+	const a = out[i];
+	const b = out[j];
+	if (a === undefined || b === undefined) return out;
+	out[i] = b;
+	out[j] = a;
 	return out;
 }
 

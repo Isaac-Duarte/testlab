@@ -1,5 +1,5 @@
 // New machine wizard: OS, size (presets, Advanced, Custom), review, create.
-import { expect, loginAs, test } from '../support';
+import { expect, loginAs, resetFixture, test } from '../support';
 
 // Linux presets (lab-core `Resources::preset`).
 const LINUX = {
@@ -14,21 +14,44 @@ test.beforeEach(async ({ page }) => {
 	await expect(page.getByRole('heading', { name: 'Choose an operating system' })).toBeVisible();
 });
 
-test('unavailable systems are shown, disabled, with the reason', async ({ page }) => {
-	const windows = page.getByRole('radio', { name: /^Windows 11/ });
-	await expect(windows).toBeDisabled();
-	// The fixture has the Windows installer but no base image.
-	await expect(windows).toHaveAccessibleDescription(
-		'An admin needs to build the Windows 11 base image first.'
-	);
-	const desktop = page.getByRole('radio', { name: /^Ubuntu Desktop/ });
-	await expect(desktop).toBeDisabled();
-	await expect(desktop).toHaveAccessibleDescription(
-		'An admin needs to build the Ubuntu Desktop 24.04 base image first.'
-	);
-	// The one ready system is picked, and Next is on.
+test('only available systems are shown; unavailable systems and empty groups are hidden', async ({
+	page
+}) => {
+	// The fixture has only Ubuntu Server ready; Windows 11, Ubuntu Desktop and macOS 15 aren't.
+	await expect(page.getByRole('radio')).toHaveCount(1);
 	await expect(page.getByRole('radio', { name: /^Ubuntu Server/ })).toBeChecked();
+	await expect(page.getByRole('radio', { name: /^Windows 11/ })).toHaveCount(0);
+	await expect(page.getByRole('radio', { name: /^Ubuntu Desktop/ })).toHaveCount(0);
+	await expect(page.getByRole('radio', { name: /^macOS/ })).toHaveCount(0);
+	await expect(page.getByText(/An admin needs/)).toHaveCount(0);
+	// Empty OS group headings are hidden too.
+	await expect(page.getByRole('heading', { name: 'Linux', exact: true })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Windows', exact: true })).toHaveCount(0);
+	await expect(page.getByRole('heading', { name: 'Graphics and Mac', exact: true })).toHaveCount(0);
 	await expect(page.getByRole('button', { name: 'Next: size' })).toBeEnabled();
+});
+
+test('zero available systems shows a clean empty state and disables Next', async ({
+	page,
+	request
+}) => {
+	await resetFixture(request, 'empty');
+	await loginAs(page, 'admin');
+	await page.goto('/machines/new');
+	await expect(page.getByRole('heading', { name: 'Choose an operating system' })).toBeVisible();
+	await expect(page.getByRole('radio')).toHaveCount(0);
+	const adminNote = page.getByRole('note');
+	await expect(adminNote).toContainText('No operating systems are available yet.');
+	await expect(adminNote.getByRole('link', { name: 'Images' })).toHaveAttribute('href', '/images');
+	await expect(page.getByRole('button', { name: 'Next: size' })).toBeDisabled();
+
+	await loginAs(page, 'member');
+	await page.goto('/machines/new');
+	await expect(page.getByRole('radio')).toHaveCount(0);
+	await expect(page.getByRole('note')).toContainText(
+		'Ask an admin to prepare a base image on the Images page.'
+	);
+	await expect(page.getByRole('button', { name: 'Next: size' })).toBeDisabled();
 });
 
 test('Advanced size fields follow the chosen preset (regression: db90c27)', async ({ page }) => {

@@ -18,6 +18,7 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import LoginPopover from '#lib/console/LoginPopover.svelte';
 	import Menu from '#lib/ui/Menu.svelte';
+	import Spinner from '#lib/ui/Spinner.svelte';
 	import type { MenuItem } from '#lib/ui/menu.js';
 
 	const id = $derived(page.params.id ?? '');
@@ -215,29 +216,7 @@
 			<div class="overlay-c" role="status">
 				<div class="panel">
 					<div style="display:flex;gap:12px;align-items:center">
-						<svg
-							class="spin"
-							width="18"
-							height="18"
-							viewBox="0 0 16 16"
-							fill="none"
-							aria-hidden="true"
-							style="color:#F2B035"
-						>
-							<circle
-								cx="8"
-								cy="8"
-								r="6"
-								stroke="currentColor"
-								stroke-opacity="0.3"
-								stroke-width="2"
-							/><path
-								d="M14 8a6 6 0 0 0-6-6"
-								stroke="currentColor"
-								stroke-width="2"
-								stroke-linecap="round"
-							/>
-						</svg>
+						<Spinner size={18} style="color:var(--console-status-busy)" />
 						<span class="ptitle">
 							{phase === 'reconnecting' ? 'Reconnecting…' : `Opening the ${what}…`}
 						</span>
@@ -250,14 +229,16 @@
 					<div class="stack" style="gap:8px;font-size:13px">
 						<span style="display:flex;gap:8px;align-items:center">
 							<span
-								style="color:{phase === 'requesting' ? '#F2B035' : '#3CCB7F'}"
+								style="color:{phase === 'requesting'
+									? 'var(--console-status-busy)'
+									: 'var(--console-status-running)'}"
 								aria-hidden="true"
 							>
 								{phase === 'requesting' ? '•' : '✓'}
 							</span>Reaching the host
 						</span>
 						<span style="display:flex;gap:8px;align-items:center">
-							<span style="color:#F2B035" aria-hidden="true">•</span>Opening the {what}{session?.protocol
+							<span style="color:var(--console-status-busy)" aria-hidden="true">•</span>Opening the {what}{session?.protocol
 								? ` (${session.protocol.toUpperCase()})`
 								: ''}
 						</span>
@@ -269,8 +250,10 @@
 			<div class="overlay-c">
 				<div class="panel" role="alert">
 					<h1 class="ptitle" style="font-size:18px;line-height:26px">{p.title}</h1>
-					{#if p.detail}<p style="font-size:14px;color:#C9D1E4">{p.detail}</p>{/if}
-					{#if p.hint}<p style="font-size:14px;color:#99A2B8">{p.hint}</p>{/if}
+					{#if p.detail}<p style="font-size:14px;color:var(--console-foreground)">
+							{p.detail}
+						</p>{/if}
+					{#if p.hint}<p style="font-size:14px;color:var(--console-muted)">{p.hint}</p>{/if}
 					<div class="row" style="padding-top:4px">
 						{#if p.canStart && canAct && m?.state !== 'running'}
 							<button type="button" class="btn btn-pri" disabled={starting} onclick={startIt}>
@@ -294,7 +277,7 @@
 					<h1 id="dc-t" class="ptitle" style="font-size:18px;line-height:26px">
 						Disconnected. The machine is still running.
 					</h1>
-					<p id="dc-d" style="font-size:14px;color:#99A2B8">
+					<p id="dc-d" style="font-size:14px;color:var(--console-muted)">
 						{phase === 'closed'
 							? 'You closed the console.'
 							: `${session?.lostReason ?? ''} Reconnect to continue.`}
@@ -312,7 +295,7 @@
 			<div class="overlay-c">
 				<div class="panel" role="alert">
 					<h1 class="ptitle">Couldn’t open this machine</h1>
-					<p style="font-size:14px;color:#99A2B8">{machine.error.message}</p>
+					<p style="font-size:14px;color:var(--console-muted)">{machine.error.message}</p>
 					<div class="row">
 						<button type="button" class="btn btn-pri" onclick={() => machine.refetch()}>
 							Try again
@@ -333,12 +316,17 @@
 			sendClip();
 		}}
 	>
-		<label for={inputId} style="font-size:13px;font-weight:600;color:#E6E9F2">
+		<label
+			for={inputId}
+			style="font-size:13px;font-weight:600;color:var(--console-foreground-strong)"
+		>
 			Paste text into the machine
 		</label>
 		<textarea id={inputId} rows="3" bind:value={clipText} class="clip-ta"></textarea>
 		<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-			<span style="font-size:12px;color:#99A2B8">Typed into the machine as keystrokes</span>
+			<span style="font-size:12px;color:var(--console-muted)">
+				Typed into the machine as keystrokes
+			</span>
 			<button type="submit" class="btn btn-pri btn-sm" disabled={!clipText}>Send text</button>
 		</div>
 	</form>
@@ -347,8 +335,8 @@
 <style>
 	.console {
 		--hover: rgb(255 255 255 / 0.08);
-		--ring: #7d9bff;
-		--foreground: #c9d1e4;
+		--ring: var(--console-ring);
+		--foreground: var(--console-foreground);
 		height: 100vh;
 		display: flex;
 		flex-direction: column;
@@ -367,7 +355,7 @@
 		z-index: 20;
 	}
 	.bar :global(.btn-gh) {
-		color: #c9d1e4;
+		color: var(--console-foreground);
 	}
 	.sep {
 		width: 1px;
@@ -386,7 +374,7 @@
 	.state {
 		font-weight: 400;
 		font-size: 12.5px;
-		color: #8d96ad;
+		color: var(--console-subtle);
 		white-space: nowrap;
 	}
 	.wide-flex {
@@ -444,30 +432,30 @@
 		font-weight: 600;
 		/* Machine names can be one long word. */
 		overflow-wrap: anywhere;
-		color: #e6e9f2;
+		color: var(--console-foreground-strong);
 		font-family: var(--font-sans);
 		letter-spacing: 0;
 	}
 	.psub {
 		font-size: 13px;
-		color: #8d96ad;
+		color: var(--console-subtle);
 	}
 	:global(.popover.clip) {
 		width: 320px;
-		background: #161b2a;
-		border-color: #232a3b;
+		background: var(--console-surface);
+		border-color: var(--console-border);
 	}
 	.clip-inline {
 		padding: 12px;
-		background: #161b2a;
-		border-bottom: 1px solid #232a3b;
+		background: var(--console-surface);
+		border-bottom: 1px solid var(--console-border);
 	}
 	.clip-ta {
 		resize: none;
 		border-radius: 8px;
-		border: 1px solid #5b6580;
-		background: #121623;
-		color: #e6e9f2;
+		border: 1px solid var(--console-input-border);
+		background: var(--console-input-background);
+		color: var(--console-foreground-strong);
 		font: 13px var(--font-mono);
 		padding: 8px;
 	}

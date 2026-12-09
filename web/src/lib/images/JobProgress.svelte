@@ -10,6 +10,7 @@
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
+	import Spinner from '#lib/ui/Spinner.svelte';
 
 	let {
 		jobId,
@@ -112,28 +113,9 @@
 							style:color={done ? 'var(--status-running)' : 'var(--status-busy)'}
 							style:border={done || now ? '0' : '1.5px solid var(--input)'}
 						>
-							{#if done}<Icon name="check" size={11} stroke={3} />{:else if now}<svg
-									class="spin"
-									width="11"
-									height="11"
-									viewBox="0 0 16 16"
-									fill="none"
-									aria-hidden="true"
-								>
-									<circle
-										cx="8"
-										cy="8"
-										r="6"
-										stroke="currentColor"
-										stroke-opacity="0.3"
-										stroke-width="2"
-									/><path
-										d="M14 8a6 6 0 0 0-6-6"
-										stroke="currentColor"
-										stroke-width="2"
-										stroke-linecap="round"
-									/>
-								</svg>{/if}
+							{#if done}<Icon name="check" size={11} stroke={3} />{:else if now}<Spinner
+									size={11}
+								/>{/if}
 						</span>
 						<span>
 							<span class="sr-only">{done ? 'Done: ' : now ? 'Now: ' : 'Next: '}</span>Step {i + 1} of

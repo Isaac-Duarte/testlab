@@ -27,7 +27,7 @@ export function firstFree(base: string, taken: Iterable<string>): string {
 
 /** "win11-dana" for prefix "win11" and login "dana@example.com", made unique. */
 export function suggestName(prefix: string, login: string, taken: Iterable<string>): string {
-	const who = slugify(login.split('@')[0]).slice(0, 16) || 'me';
+	const who = slugify(login.split('@')[0] ?? '').slice(0, 16) || 'me';
 	return firstFree(slugify(`${prefix}-${who}`), taken);
 }
 

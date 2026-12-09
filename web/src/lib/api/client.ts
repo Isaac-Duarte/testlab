@@ -23,6 +23,7 @@ import type { Job } from './types/Job.js';
 import type { JobLogLine } from './types/JobLogLine.js';
 import type { JobLogQuery } from './types/JobLogQuery.js';
 import type { JobsQuery } from './types/JobsQuery.js';
+import type { KeepRunningRequest } from './types/KeepRunningRequest.js';
 import type { LifecycleSettings } from './types/LifecycleSettings.js';
 import type { ListMachinesQuery } from './types/ListMachinesQuery.js';
 import type { Machine } from './types/Machine.js';
@@ -30,8 +31,10 @@ import type { MachineLogin } from './types/MachineLogin.js';
 import type { MakeImageRequest } from './types/MakeImageRequest.js';
 import type { MakeImageResponse } from './types/MakeImageResponse.js';
 import type { UpdateImageRequest } from './types/UpdateImageRequest.js';
+import type { PutSettingRequest } from './types/PutSettingRequest.js';
 import type { RegisterImageRequest } from './types/RegisterImageRequest.js';
 import type { RestoreMachineRequest } from './types/RestoreMachineRequest.js';
+import type { SetExpiryRequest } from './types/SetExpiryRequest.js';
 import type { Setting } from './types/Setting.js';
 import type { Snapshot } from './types/Snapshot.js';
 import type { StopRequest } from './types/StopRequest.js';
@@ -113,12 +116,12 @@ export async function errorFromResponse(res: Response): Promise<LabApiError> {
 	return new LabApiError(res.status, body);
 }
 
-export async function request<T>(
+export async function request<TRes, TReq = undefined>(
 	method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
 	path: string,
-	body?: unknown,
+	body?: TReq,
 	signal?: AbortSignal
-): Promise<T> {
+): Promise<TRes> {
 	let res: Response;
 	try {
 		res = await fetchImpl(`/api${path}`, {
@@ -132,8 +135,8 @@ export async function request<T>(
 		throw new LabApiError(0, { ...NETWORK_ERROR });
 	}
 	if (!res.ok) throw await errorFromResponse(res);
-	if (res.status === 204) return undefined as T;
-	return (await res.json()) as T;
+	if (res.status === 204) return undefined as TRes;
+	return (await res.json()) as TRes;
 }
 
 /** GET a plain-text body (e.g. a build log). */
@@ -152,89 +155,74 @@ export async function requestText(path: string, signal?: AbortSignal): Promise<s
 const get = <T>(path: string, signal?: AbortSignal) => request<T>('GET', path, undefined, signal);
 const enc = encodeURIComponent;
 
-/**
- * The original low-level call (path under /api, fetch-style init), kept callable so existing
- * code such as the dev console page works unchanged. New code uses the typed methods below.
- */
-async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
-	let res: Response;
-	try {
-		res = await fetchImpl(`/api${path}`, {
-			...init,
-			headers: { 'content-type': 'application/json', ...(init.headers ?? {}) }
-		});
-	} catch (e) {
-		if (e instanceof DOMException && e.name === 'AbortError') throw e;
-		throw new LabApiError(0, { ...NETWORK_ERROR });
-	}
-	if (!res.ok) throw await errorFromResponse(res);
-	if (res.status === 204) return undefined as T;
-	return (await res.json()) as T;
-}
-
-export const api = Object.assign(call, {
+export const api = {
 	health: () => get<Health>('/health'),
 
 	me: () => get<User>('/me'),
 	tour: () => get<TourState>('/me/tour'),
-	putTour: (req: SetTourRequest) => request<TourState>('PUT', '/me/tour', req),
+	putTour: (req: SetTourRequest) => request<TourState, SetTourRequest>('PUT', '/me/tour', req),
 	users: () => get<User[]>('/users'),
 	updateUser: (id: string, req: UpdateUserRequest) =>
-		request<User>('PATCH', `/users/${enc(id)}`, req),
+		request<User, UpdateUserRequest>('PATCH', `/users/${enc(id)}`, req),
 	audit: (q: AuditQuery = {}) => get<AuditEntry[]>(`/audit${queryString(q)}`),
 	/** The quota new members get and how long the audit log is kept: everyone reads, admins change. */
 	teamSettings: () => get<TeamSettings>('/team/settings'),
 	updateTeamSettings: (req: UpdateTeamSettingsRequest) =>
-		request<TeamSettings>('PATCH', '/team/settings', req),
+		request<TeamSettings, UpdateTeamSettingsRequest>('PATCH', '/team/settings', req),
 
 	capacity: () => get<HostCapacity>('/host/capacity'),
-	updateHost: (req: UpdateHostRequest) => request<HostCapacity>('PATCH', '/host', req),
+	updateHost: (req: UpdateHostRequest) =>
+		request<HostCapacity, UpdateHostRequest>('PATCH', '/host', req),
 	/** Expiry and idle auto-stop: everyone reads, admins change. */
 	lifecycle: () => get<LifecycleSettings>('/host/lifecycle'),
 	updateLifecycle: (req: UpdateLifecycleRequest) =>
-		request<LifecycleSettings>('PATCH', '/host/lifecycle', req),
+		request<LifecycleSettings, UpdateLifecycleRequest>('PATCH', '/host/lifecycle', req),
 
 	setting: (key: string) => get<Setting>(`/settings/${enc(key)}`),
 	putSetting: (key: string, value: string) =>
-		request<Setting>('PUT', `/settings/${enc(key)}`, { value }),
+		request<Setting, PutSettingRequest>('PUT', `/settings/${enc(key)}`, { value }),
 
 	/** Every machine: everyone sees the whole team's (ADR-0002 #2). `all` is ignored by labd. */
 	machines: (q: ListMachinesQuery = { all: false }) =>
 		get<Machine[]>(`/machines${queryString(q.all ? { all: true } : {})}`),
 	machine: (id: string) => get<Machine>(`/machines/${enc(id)}`),
 	createMachine: (req: CreateMachineRequest) =>
-		request<CreateMachineResponse>('POST', '/machines', req),
+		request<CreateMachineResponse, CreateMachineRequest>('POST', '/machines', req),
 	/** 2-10 machines named NAME-1 to NAME-N; quota and host RAM are checked for all first. */
 	createMachines: (req: CreateMachinesRequest) =>
-		request<CreateMachinesResponse>('POST', '/machines/batch', req),
+		request<CreateMachinesResponse, CreateMachinesRequest>('POST', '/machines/batch', req),
 	/** Presets, bounds of custom values, and what this host can apply. */
 	networkOptions: () => get<NetworkOptions>('/network-conditions'),
 	/** Change the network condition live (anyone who can use the machine). */
 	setNetwork: (id: string, c: NetworkCondition) =>
-		request<Machine>('PUT', `/machines/${enc(id)}/network`, c),
+		request<Machine, NetworkCondition>('PUT', `/machines/${enc(id)}/network`, c),
 	updateMachine: (id: string, req: UpdateMachineRequest) =>
-		request<Machine>('PATCH', `/machines/${enc(id)}`, req),
+		request<Machine, UpdateMachineRequest>('PATCH', `/machines/${enc(id)}`, req),
 	startMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/start`),
 	stopMachine: (id: string, req: StopRequest) =>
-		request<Job>('POST', `/machines/${enc(id)}/stop`, req),
+		request<Job, StopRequest>('POST', `/machines/${enc(id)}/stop`, req),
 	rebootMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/reboot`),
 	/** Deletes itself this many days from now; null = never (owner or admin). */
 	setExpiry: (id: string, days: number | null) =>
-		request<Machine>('PUT', `/machines/${enc(id)}/expiry`, { expires_in_days: days }),
+		request<Machine, SetExpiryRequest>('PUT', `/machines/${enc(id)}/expiry`, {
+			expires_in_days: days
+		}),
 	/** Never stop it for being idle (owner or admin). */
 	setKeepRunning: (id: string, on: boolean) =>
-		request<Machine>('PUT', `/machines/${enc(id)}/keep-running`, { keep_running: on }),
+		request<Machine, KeepRunningRequest>('PUT', `/machines/${enc(id)}/keep-running`, {
+			keep_running: on
+		}),
 	deleteMachine: (id: string, req: DeleteMachineRequest) =>
-		request<Job>('DELETE', `/machines/${enc(id)}`, req),
+		request<Job, DeleteMachineRequest>('DELETE', `/machines/${enc(id)}`, req),
 	/** Stop it, copy it (compressed) to the archive drive, remove it from the host (owner or admin). */
 	archiveMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/archive`),
 	/** Copy an archived machine back onto the host, optionally starting it (owner or admin). */
 	restoreMachine: (id: string, req: RestoreMachineRequest = {}) =>
-		request<Job>('POST', `/machines/${enc(id)}/restore`, req),
+		request<Job, RestoreMachineRequest>('POST', `/machines/${enc(id)}/restore`, req),
 
 	snapshots: (id: string) => get<Snapshot[]>(`/machines/${enc(id)}/snapshots`),
 	createSnapshot: (id: string, req: CreateSnapshotRequest) =>
-		request<Job>('POST', `/machines/${enc(id)}/snapshots`, req),
+		request<Job, CreateSnapshotRequest>('POST', `/machines/${enc(id)}/snapshots`, req),
 	revertSnapshot: (id: string, name: string) =>
 		request<Job>('POST', `/machines/${enc(id)}/snapshots/${enc(name)}/revert`),
 	deleteSnapshot: (id: string, name: string) =>
@@ -245,22 +233,29 @@ export const api = Object.assign(call, {
 	jobLog: (id: string, q: JobLogQuery = {}) =>
 		get<JobLogLine[]>(`/jobs/${enc(id)}/log${queryString(q)}`),
 	openConsole: (id: string, req: OpenConsoleRequest) =>
-		request<OpenConsoleResponse>('POST', `/machines/${enc(id)}/console`, req),
+		request<OpenConsoleResponse, OpenConsoleRequest>('POST', `/machines/${enc(id)}/console`, req),
 	cancelJob: (id: string) => request<Job>('POST', `/jobs/${enc(id)}/cancel`),
 
 	/** What can be created right now (with the reason when not), size presets, supporting discs. */
 	catalog: () => get<CatalogResponse>('/catalog'),
 	images: () => get<Image[]>('/images'),
-	downloadImage: (req: DownloadImageRequest) => request<Job>('POST', '/images/download', req),
-	registerImage: (req: RegisterImageRequest) => request<Job>('POST', '/images/register', req),
-	buildImage: (req: BuildImageRequest) => request<Job>('POST', '/images/build', req),
+	downloadImage: (req: DownloadImageRequest) =>
+		request<Job, DownloadImageRequest>('POST', '/images/download', req),
+	registerImage: (req: RegisterImageRequest) =>
+		request<Job, RegisterImageRequest>('POST', '/images/register', req),
+	buildImage: (req: BuildImageRequest) =>
+		request<Job, BuildImageRequest>('POST', '/images/build', req),
 	deleteImage: (id: string) => request<void>('DELETE', `/images/${enc(id)}`),
 	updateImage: (id: string, req: UpdateImageRequest) =>
-		request<Image>('PATCH', `/images/${enc(id)}`, req),
+		request<Image, UpdateImageRequest>('PATCH', `/images/${enc(id)}`, req),
 	makeImage: (machineId: string, req: MakeImageRequest) =>
-		request<MakeImageResponse>('POST', `/machines/${enc(machineId)}/make-image`, req),
+		request<MakeImageResponse, MakeImageRequest>(
+			'POST',
+			`/machines/${enc(machineId)}/make-image`,
+			req
+		),
 	/** The full log of a golden-image build (admins, plain text). */
 	buildLog: (jobId: string) => requestText(`/images/logs/${enc(jobId)}`),
 	/** The guest's local account. Every reveal is written to the audit log. */
 	machineLogin: (id: string) => get<MachineLogin>(`/machines/${enc(id)}/login`)
-});
+};

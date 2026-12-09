@@ -53,7 +53,7 @@
 		>
 			<span style="font-weight:600">Sign-in details</span>
 			{#if login}
-				{#each [['User name', login.username], ['Password', login.password]] as [k, v] (k)}
+				{#each [{ k: 'User name', v: login.username }, { k: 'Password', v: login.password }] as { k, v } (k)}
 					<div style="display:flex;flex-direction:column;gap:4px">
 						<span class="xs muted">{k}</span>
 						<div style="display:flex;gap:6px;align-items:center">

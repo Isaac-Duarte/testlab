@@ -98,14 +98,15 @@ export function timeLeft(seconds: number | null | undefined): string {
 
 /** "Dana Kim" → "DK", "dana@example.com" → "DA". */
 export function initials(name: string): string {
-	const base = name.split('@')[0];
+	const base = name.split('@')[0] ?? '';
 	const parts = base.split(/[\s._-]+/).filter(Boolean);
-	if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+	const [p0, p1] = parts;
+	if (p0 && p1) return (p0.charAt(0) + p1.charAt(0)).toUpperCase();
 	return base.slice(0, 2).toUpperCase();
 }
 
 export function firstName(name: string): string {
-	return name.split('@')[0].split(/\s+/)[0];
+	return (name.split('@')[0] ?? '').split(/\s+/)[0] ?? '';
 }
 
 /** Bytes → "12 GB" / "1.8 TB" / "640 MB" (binary, like `gb`), for disks and archives. */

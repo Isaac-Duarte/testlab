@@ -19,7 +19,9 @@ async function uploadScript(request: APIRequestContext, profileId: string) {
 
 test('Linux: install, check status, collect logs, uninstall', async ({ page, request }) => {
 	const ids = await resetFixture(request, 'linux-agent');
-	await uploadScript(request, ids.agent_profiles['Linux tenant']);
+	const profileId = ids.agent_profiles['Linux tenant'];
+	expect(profileId).toBeDefined();
+	if (profileId) await uploadScript(request, profileId);
 	await loginAs(page, 'member');
 	await page.goto(`/machines/${ids.machines['max-ubuntu']}?tab=agent`);
 

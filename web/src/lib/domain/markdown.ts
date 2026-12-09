@@ -10,7 +10,7 @@ const ESC: Record<string, string> = {
 	"'": '&#39;'
 };
 export function escapeHtml(s: string): string {
-	return s.replace(/[&<>"']/g, (c) => ESC[c]);
+	return s.replace(/[&<>"']/g, (c) => ESC[c] ?? c);
 }
 
 function safeHref(raw: string): string | null {
@@ -32,8 +32,8 @@ export function inline(text: string): string {
 			let m: RegExpExecArray | null;
 			while ((m = link.exec(rest))) {
 				out += emphasis(escapeHtml(rest.slice(0, m.index)));
-				const href = safeHref(m[2]);
-				const label = emphasis(escapeHtml(m[1]));
+				const href = safeHref(m[2] ?? '');
+				const label = emphasis(escapeHtml(m[1] ?? ''));
 				out += href
 					? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`
 					: label;
@@ -73,12 +73,13 @@ export function renderMarkdown(src: string): string {
 		const line = raw.trimEnd();
 		const bullet = /^\s*[-*]\s+(.*)$/.exec(line);
 		const num = /^\s*\d+[.)]\s+(.*)$/.exec(line);
-		if (bullet || num) {
+		const match = bullet ?? num;
+		if (match) {
 			flushPara();
 			const tag = bullet ? 'ul' : 'ol';
 			if (list && list.tag !== tag) flushList();
 			list ??= { tag, items: [] };
-			list.items.push((bullet ?? num)![1]);
+			list.items.push(match[1] ?? '');
 		} else if (line.trim() === '') {
 			flushPara();
 			flushList();

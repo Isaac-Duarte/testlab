@@ -31,7 +31,7 @@ describe('storage locations (WP-18)', () => {
 			storage({ kind: 'library' })
 		];
 		expect(sortStorage(list).map((l) => l.kind)).toEqual(['data', 'library', 'archive']);
-		expect(list[0].kind).toBe('archive'); // not sorted in place
+		expect(list[0]?.kind).toBe('archive'); // not sorted in place
 	});
 
 	it('tags the disk: SSD/NVMe or spinning, plus USB; nothing when unknown', () => {

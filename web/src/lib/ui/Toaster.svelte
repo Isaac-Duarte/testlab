@@ -5,6 +5,7 @@
 	import { timeLeft } from '#lib/domain/format.js';
 	import Icon from './Icon.svelte';
 	import Progress from './Progress.svelte';
+	import Spinner from './Spinner.svelte';
 
 	function jobOf(t: Toast) {
 		return t.jobId ? jobs.byId[t.jobId] : undefined;
@@ -29,23 +30,7 @@
 		<div class="toast">
 			<span style="padding-top:2px;flex:none">
 				{#if t.kind === 'job'}
-					<svg
-						class="spin"
-						width="16"
-						height="16"
-						viewBox="0 0 16 16"
-						fill="none"
-						aria-hidden="true"
-						style="color:var(--status-busy)"
-					>
-						<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.3" stroke-width="2"
-						></circle><path
-							d="M14 8a6 6 0 0 0-6-6"
-							stroke="currentColor"
-							stroke-width="2"
-							stroke-linecap="round"
-						></path>
-					</svg>
+					<Spinner size={16} style="color:var(--status-busy)" />
 				{:else if t.kind === 'success'}
 					<span style="color:var(--status-running)">
 						<Icon name="check" size={18} stroke={2.4} />

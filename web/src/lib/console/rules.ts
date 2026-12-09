@@ -8,7 +8,9 @@ export const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 8000] as const;
 export const MAX_RECONNECTS = RECONNECT_DELAYS_MS.length;
 
 export function reconnectDelay(attempt: number): number | null {
-	return attempt >= 1 && attempt <= MAX_RECONNECTS ? RECONNECT_DELAYS_MS[attempt - 1] : null;
+	return attempt >= 1 && attempt <= MAX_RECONNECTS
+		? (RECONNECT_DELAYS_MS[attempt - 1] ?? null)
+		: null;
 }
 
 /**

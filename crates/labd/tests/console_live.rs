@@ -6,7 +6,7 @@
 //! Needs guacd on `LABD_GUACD_ADDR` (default 127.0.0.1:4822) and the cached Alpine image
 //! the lab-libvirt integration tests download. `LAB_CONSOLE_LIVE_PORT` fixes labd's port
 //! (default: any free one); `LAB_CONSOLE_LIVE_HOLD_SECS` keeps labd and the VM up that long
-//! afterwards, to look at `/dev/console/<id>` in a browser.
+//! afterwards, to look at `/machines/<id>/console` in a browser.
 //!
 //! Only the `tl-test-*` domain it creates is ever started, stopped or deleted. The
 //! reconciler lists the host's other VMs (read-only) into the scratch database.
@@ -301,7 +301,7 @@ async fn vnc_console_through_real_guacd() {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
     {
-        eprintln!("holding for {hold}s: open http://{addr}/dev/console/{id}");
+        eprintln!("holding for {hold}s: open http://{addr}/machines/{id}/console");
         // Behave like Guacamole.Client meanwhile: acknowledge frames, and send `nop` every
         // 5 s (guacd drops a user it hasn't heard from in 15 s).
         let until = tokio::time::Instant::now() + Duration::from_secs(hold);

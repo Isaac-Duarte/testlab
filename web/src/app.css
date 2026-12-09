@@ -1,4 +1,4 @@
-/* Testlab design tokens v1.0. Paste into src/app.css (SvelteKit + shadcn-svelte).
+/* Testlab design tokens v1.0.
    Light is :root; dark is .dark on <html>. Dark is the default theme. */
 :root {
 	color-scheme: light;
@@ -67,23 +67,24 @@
 	/* Remote console chrome: always dark, in both themes */
 	--console-background: #05070c;
 	--console-toolbar: #10141f;
+	--console-surface: #161b2a;
+	--console-input-background: #121623;
+	--console-input-border: #5b6580;
 	--console-foreground: #c9d1e4;
+	--console-foreground-strong: #e6e9f2;
+	--console-muted: #99a2b8;
+	--console-subtle: #8d96ad;
 	--console-border: #232a3b;
+	--console-ring: #7d9bff;
+	--console-status-busy: #f2b035;
+	--console-status-running: #3ccb7f;
 
-	/* shadcn-svelte sidebar + charts */
+	/* Sidebar */
 	--sidebar: #ffffff;
 	--sidebar-foreground: #0f1322;
-	--sidebar-primary: #2147d9;
-	--sidebar-primary-foreground: #ffffff;
 	--sidebar-accent: #e7ecfd;
 	--sidebar-accent-foreground: #1b2f8f;
 	--sidebar-border: #dce1eb;
-	--sidebar-ring: #2147d9;
-	--chart-1: #2147d9;
-	--chart-2: #0b8574;
-	--chart-3: #c9530e;
-	--chart-4: #b8336f;
-	--chart-5: #7a5ad6;
 
 	/* Elevation */
 	--shadow-xs: 0 1px 2px rgb(15 19 34 / 0.06);
@@ -126,8 +127,7 @@
 	--space-12: 48px;
 	--space-16: 64px;
 
-	/* Radius (shadcn reads --radius) */
-	--radius: 0.625rem;
+	/* Radius */
 	--radius-sm: 6px;
 	--radius-md: 8px;
 	--radius-lg: 10px;
@@ -215,17 +215,9 @@
 
 	--sidebar: #0e121c;
 	--sidebar-foreground: #e6e9f2;
-	--sidebar-primary: #7d9bff;
-	--sidebar-primary-foreground: #0a1030;
 	--sidebar-accent: #1d2642;
 	--sidebar-accent-foreground: #c9d5ff;
 	--sidebar-border: #252b3b;
-	--sidebar-ring: #7d9bff;
-	--chart-1: #7d9bff;
-	--chart-2: #3fd3bd;
-	--chart-3: #ff9a4d;
-	--chart-4: #ff7fb8;
-	--chart-5: #a98bff;
 
 	--shadow-xs: 0 1px 2px rgb(0 0 0 / 0.4);
 	--shadow-sm: 0 1px 2px rgb(0 0 0 / 0.4), 0 2px 6px rgb(0 0 0 / 0.3);

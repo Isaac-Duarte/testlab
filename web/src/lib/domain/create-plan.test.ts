@@ -23,7 +23,7 @@ describe('create plan', () => {
 	it('uses the job’s own steps, with our words where we know the label', () => {
 		const p = createPlan(win, false, { steps: ['Copying the image', 'Something new'] });
 		expect(p.map((s) => s.label)).toEqual(['Copying the image', 'Something new']);
-		expect(p[0].help).toContain('Windows 11');
+		expect(p[0]?.help).toContain('Windows 11');
 		expect(p[1]).toEqual({ label: 'Something new', help: '', does: 'something new' });
 	});
 

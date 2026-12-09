@@ -2,13 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
 import {
 	about,
+	availableGroups,
 	belowMinimum,
 	choiceFrom,
 	choicesFrom,
 	estimateMinutes,
 	estimateText,
 	firstUsable,
-	fixLabel,
 	minimumText,
 	osLabel,
 	opensTerminal,
@@ -125,16 +125,17 @@ describe('catalog choices', () => {
 		expect(choicesFrom(undefined)).toEqual([]);
 	});
 
-	it('tells admins what to fix', () => {
-		const off = { unavailable: 'x' };
-		expect(fixLabel({ ...off, name: 'Windows 11', setup: 'build' })).toBe(
-			'Build the Windows 11 base image first'
-		);
-		expect(fixLabel({ ...off, name: 'Ubuntu Server 24.04', setup: 'download' })).toBe(
-			'Download the Ubuntu Server 24.04 image first'
-		);
-		expect(fixLabel({ ...off, name: 'macOS 15', setup: 'manual' })).toBeUndefined();
-		expect(fixLabel({ name: 'Windows 11', setup: 'build' })).toBeUndefined();
+	it('groups only available choices and omits empty groups', () => {
+		const list = choicesFrom([
+			entry({ id: 'win11-24h2', os: 'windows', name: 'Windows 11', available: false }),
+			entry({ id: 'ubuntu-24.04-desktop', os: 'linux', name: 'Ubuntu Desktop', available: false }),
+			entry({ id: 'ubuntu-24.04-server', os: 'linux', name: 'Ubuntu Server', available: true }),
+			entry({ id: 'macos-15', os: 'mac_os', name: 'macOS 15', available: false })
+		]);
+		expect(availableGroups(list).map((g) => [g.group, g.choices.map((c) => c.id)])).toEqual([
+			['Linux', ['ubuntu-24.04-server']]
+		]);
+		expect(availableGroups(choicesFrom([entry({ available: false })]))).toEqual([]);
 	});
 
 	it('says how long', () => {

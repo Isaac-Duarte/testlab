@@ -130,12 +130,13 @@ export function firstUsable(choices: OsChoice[], wanted?: string | null): OsChoi
 	return w ?? choices.find((c) => !c.unavailable);
 }
 
-/** What an admin does on the Images screen so this choice can be created. Undefined if nothing helps. */
-export function fixLabel(c: Pick<OsChoice, 'name' | 'setup' | 'unavailable'>): string | undefined {
-	if (!c.unavailable) return undefined;
-	if (c.setup === 'build') return `Build the ${c.name} base image first`;
-	if (c.setup === 'download') return `Download the ${c.name} image first`;
-	return undefined;
+/** Available wizard choices grouped in display order; unavailable choices and empty groups are omitted. */
+export function availableGroups(choices: OsChoice[]): { group: OsGroup; choices: OsChoice[] }[] {
+	const usable = choices.filter((c) => !c.unavailable);
+	return OS_GROUPS.map((group) => ({
+		group,
+		choices: usable.filter((c) => c.group === group)
+	})).filter((g) => g.choices.length > 0);
 }
 
 /** "Ready in about 8 min" / "Ready in under a minute"; `fromCatalog` adds the busy-host caveat. */

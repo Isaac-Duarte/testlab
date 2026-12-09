@@ -18,13 +18,12 @@
 		networkOptionsQuery
 	} from '#lib/data/queries.svelte.js';
 	import {
-		OS_GROUPS,
 		PRESETS,
 		CUSTOM_LIMITS,
+		availableGroups,
 		belowMinimum,
 		choicesFrom,
 		firstUsable,
-		fixLabel,
 		minimumText,
 		presetBlurb,
 		presetResources,
@@ -53,6 +52,8 @@
 	import OsIcon from '#lib/ui/OsIcon.svelte';
 	import OsTile from '#lib/ui/OsTile.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
+	import Spinner from '#lib/ui/Spinner.svelte';
+	import StatusShape from '#lib/ui/StatusShape.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import SizeCard from '#lib/ui/SizeCard.svelte';
 	import LearnMore from '#lib/ui/LearnMore.svelte';
@@ -106,9 +107,10 @@
 
 	const choices = $derived(choicesFrom(cat.data?.os));
 	const usableOs = $derived(choices.filter((c) => !c.unavailable));
+	const osGroups = $derived(availableGroups(choices));
 	$effect(() => {
-		if (!osId && choices.length)
-			osId = firstUsable(choices, page.url.searchParams.get('os'))?.id ?? '';
+		if (!osId && usableOs.length)
+			osId = firstUsable(usableOs, page.url.searchParams.get('os'))?.id ?? '';
 	});
 	// Until something is picked (or nothing can be), a placeholder keeps the summary readable.
 	const NONE: OsChoice = {
@@ -123,7 +125,7 @@
 		setup: 'manual',
 		unavailable: 'Pick an operating system.'
 	};
-	const os = $derived(choices.find((c) => c.id === osId) ?? NONE);
+	const os = $derived(usableOs.find((c) => c.id === osId) ?? NONE);
 	// Base images made from machines (WP-21) for the chosen system: start from one instead of a
 	// fresh install. `?base=<id>` (from the Images page) picks one.
 	const imgs = imagesQuery();
@@ -134,7 +136,7 @@
 	$effect(() => {
 		const want = page.url.searchParams.get('base');
 		const img = want ? imgs.data?.find((i) => i.id === want && i.custom) : undefined;
-		if (img && osId !== img.catalog_id && choices.some((c) => c.id === img.catalog_id))
+		if (img && osId !== img.catalog_id && usableOs.some((c) => c.id === img.catalog_id))
 			osId = img.catalog_id;
 	});
 	const base = $derived(bases.find((i) => i.id === basePick));
@@ -287,6 +289,7 @@
 	}
 
 	async function submit() {
+		if (os.unavailable) return;
 		if (!nameCheck.ok) {
 			nameTouched = true;
 			name = finalName;
@@ -396,7 +399,6 @@
 						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">
 							Choose an operating system
 						</h2>
-						<p class="sm muted" style="margin-top:4px"></p>
 					</div>
 					{#if cat.isError}
 						<ErrorNote
@@ -412,51 +414,48 @@
 							{#each [1, 2, 3, 4] as i (i)}<Skeleton h="130px" r="10px" />{/each}
 						</div>
 						<span class="sr-only" role="status">Loading the list of systems…</span>
+					{:else if osGroups.length === 0}
+						<div class="note info" role="note">
+							<Icon name="info" />
+							<span>
+								<b style="font-weight:600">No operating systems are available yet.</b>
+								{#if session.isAdmin}
+									Prepare a base image on <a href="/images">Images</a> first. Ubuntu Server takes a few
+									minutes.
+								{:else}
+									Ask an admin to prepare a base image on the Images page.
+								{/if}
+							</span>
+						</div>
 					{:else}
-						{#if usableOs.length === 0}
-							<div class="note info" role="note">
-								<Icon name="info" />
-								<span>
-									<b style="font-weight:600">No base images yet.</b>
-									{#if session.isAdmin}
-										Prepare one on <a href="/images">Images</a>. Ubuntu Server takes a few minutes.
-									{:else}
-										An admin needs to prepare one on the Images page.
-									{/if}
-								</span>
-							</div>
-						{/if}
 						<RadioGroup.Root
 							bind:value={osId}
 							class="stack"
 							style="gap:20px"
 							aria-label="Operating system"
 						>
-							{#each OS_GROUPS as g (g)}
-								{@const inGroup = choices.filter((o) => o.group === g)}
-								{#if inGroup.length}
-									<div
-										class="stack"
-										style="gap:10px"
-										role="group"
-										aria-labelledby="grp-{g.replace(/\W+/g, '-')}"
+							{#each osGroups as { group: g, choices: inGroup } (g)}
+								<div
+									class="stack"
+									style="gap:10px"
+									role="group"
+									aria-labelledby="grp-{g.replace(/\W+/g, '-')}"
+								>
+									<h3
+										id="grp-{g.replace(/\W+/g, '-')}"
+										class="sm"
+										style="font-family:var(--font-sans);letter-spacing:0;color:var(--muted-foreground)"
 									>
-										<h3
-											id="grp-{g.replace(/\W+/g, '-')}"
-											class="sm"
-											style="font-family:var(--font-sans);letter-spacing:0;color:var(--muted-foreground)"
-										>
-											{g}
-										</h3>
-										<div
-											style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px"
-										>
-											{#each inGroup as choice (choice.id)}
-												<OsTile {choice} fix={session.isAdmin ? fixLabel(choice) : undefined} />
-											{/each}
-										</div>
+										{g}
+									</h3>
+									<div
+										style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px"
+									>
+										{#each inGroup as choice (choice.id)}
+											<OsTile {choice} />
+										{/each}
 									</div>
-								{/if}
+								</div>
 							{/each}
 						</RadioGroup.Root>
 						{#if bases.length && !os.unavailable}
@@ -804,7 +803,6 @@
 						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">
 							Review and name
 						</h2>
-						<p class="sm muted" style="margin-top:4px"></p>
 					</div>
 					<div class="name-row">
 						<div class="field" style="flex:1 1 280px;max-width:460px">
@@ -926,7 +924,7 @@
 							disabled={!canNext}
 							onclick={() => go(step + 1)}
 						>
-							Next: {STEPS[step].label.toLowerCase()}<Icon name="chevronRight" />
+							Next: {STEPS[step]?.label.toLowerCase() ?? ''}<Icon name="chevronRight" />
 						</button>
 					{:else}
 						<button type="button" class="btn btn-pri btn-lg" disabled={!canNext} onclick={submit}>
@@ -1044,9 +1042,7 @@
 			<div class="stack" style="gap:18px">
 				{#if job?.state === 'failed' || job?.state === 'cancelled'}
 					<span class="badge s-err" style="align-self:flex-start">
-						<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-							<path d="M5 0.6L9.6 9H0.4Z" fill="currentColor" />
-						</svg>{job.state === 'failed' ? 'Didn’t work' : 'Cancelled'}
+						<StatusShape shape="triangle" />{job.state === 'failed' ? 'Didn’t work' : 'Cancelled'}
 					</span>
 					<h2 style="font-size:28px;line-height:34px">Couldn’t create {m.name}</h2>
 					{#if job.error}<ErrorNote error={job.error} />{/if}
@@ -1057,20 +1053,8 @@
 					</div>
 				{:else}
 					<span class="badge {ready ? 's-run' : 's-busy'}" style="align-self:flex-start">
-						{#if ready}<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-								<circle cx="5" cy="5" r="4" fill="currentColor" />
-							</svg>Ready
-						{:else}<svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-								<circle
-									cx="5"
-									cy="5"
-									r="3.6"
-									fill="none"
-									stroke="currentColor"
-									stroke-width="1.8"
-									stroke-dasharray="15 8"
-								/>
-							</svg>Creating {createPct}%{/if}
+						{#if ready}<StatusShape shape="circle" />Ready
+						{:else}<StatusShape shape="ring" />Creating {createPct}%{/if}
 					</span>
 					<h2 style="font-size:28px;line-height:34px">
 						{ready ? `${m.name} is ready` : `Creating ${m.name}`}
@@ -1092,28 +1076,9 @@
 										? 'var(--status-running)'
 										: 'var(--status-busy)'};border:{done || now ? '0' : '1.5px solid var(--input)'}"
 								>
-									{#if done}<Icon name="check" size={13} stroke={3} />{:else if now}<svg
-											class="spin"
-											width="14"
-											height="14"
-											viewBox="0 0 16 16"
-											fill="none"
-											aria-hidden="true"
-										>
-											<circle
-												cx="8"
-												cy="8"
-												r="6"
-												stroke="currentColor"
-												stroke-opacity="0.3"
-												stroke-width="2"
-											/><path
-												d="M14 8a6 6 0 0 0-6-6"
-												stroke="currentColor"
-												stroke-width="2"
-												stroke-linecap="round"
-											/>
-										</svg>{/if}
+									{#if done}<Icon name="check" size={13} stroke={3} />{:else if now}<Spinner
+											size={14}
+										/>{/if}
 								</span>
 								<span
 									style="font-weight:{now ? 600 : 400};color:{done || now

@@ -26,6 +26,7 @@
 	import Meter from '#lib/ui/Meter.svelte';
 	import Segmented from '#lib/ui/Segmented.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
+	import StatusShape from '#lib/ui/StatusShape.svelte';
 
 	const session = getSession();
 	const users = usersQuery();
@@ -185,11 +186,7 @@
 					<h2 id="host-t" class="sec-title">
 						The host{#if c}: <span class="mono" style="font-weight:600">{c.hostname}</span>{/if}
 					</h2>
-					{#if c}<span class="badge s-run">
-							<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-								<circle cx="5" cy="5" r="4" fill="currentColor" />
-							</svg>Answering
-						</span>{/if}
+					{#if c}<span class="badge s-run"><StatusShape shape="circle" />Answering</span>{/if}
 				</div>
 				{#if c}<span class="xs muted">
 						{gb(c.memory_total_mib)} RAM, {c.cpu_threads} CPU threads, {c.disk_total_gib} GB disk{c.gpu

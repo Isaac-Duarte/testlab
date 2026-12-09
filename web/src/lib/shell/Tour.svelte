@@ -50,7 +50,7 @@
 		}
 	]);
 
-	const step = $derived(STEPS[Math.min(tour.step, STEPS.length - 1)]);
+	const step = $derived(STEPS[Math.min(tour.step, STEPS.length - 1)] ?? STEPS[0]);
 	const last = $derived(tour.step >= STEPS.length - 1);
 
 	let card = $state<HTMLElement | null>(null);
@@ -72,7 +72,7 @@
 		const vw = window.innerWidth;
 		const vh = window.innerHeight;
 		narrow = vw < 640;
-		const el = target(step.anchor);
+		const el = target(step?.anchor);
 		if (!el) {
 			ring = null;
 			pos = '';
@@ -168,23 +168,25 @@
 				nextBtn?.focus();
 			}}
 		>
-			<p class="xs muted tour-count">Step {tour.step + 1} of {STEPS.length}</p>
-			<Dialog.Title class="tour-title">{step.title}</Dialog.Title>
-			<Dialog.Description class="sm tour-body">{step.body}</Dialog.Description>
-			{#if step.art === 'actions'}
-				<!-- An illustration, not controls: labelled as one, no button shapes, nothing to click. -->
-				<figure class="tour-art" aria-hidden="true">
-					<figcaption class="xs muted">The buttons, as they look on a machine’s page</figcaption>
-					<span class="tour-art-items">
-						<span class="tour-art-item"><Icon name="desktop" size={14} />Open desktop</span>
-						<span class="tour-art-item"><Icon name="snapshot" size={14} />Take snapshot</span>
-						<span class="tour-art-item"><Icon name="undo" size={14} />Reset to clean</span>
-					</span>
-				</figure>
+			{#if step}
+				<p class="xs muted tour-count">Step {tour.step + 1} of {STEPS.length}</p>
+				<Dialog.Title class="tour-title">{step.title}</Dialog.Title>
+				<Dialog.Description class="sm tour-body">{step.body}</Dialog.Description>
+				{#if step.art === 'actions'}
+					<!-- An illustration, not controls: labelled as one, no button shapes, nothing to click. -->
+					<figure class="tour-art" aria-hidden="true">
+						<figcaption class="xs muted">The buttons, as they look on a machine’s page</figcaption>
+						<span class="tour-art-items">
+							<span class="tour-art-item"><Icon name="desktop" size={14} />Open desktop</span>
+							<span class="tour-art-item"><Icon name="snapshot" size={14} />Take snapshot</span>
+							<span class="tour-art-item"><Icon name="undo" size={14} />Reset to clean</span>
+						</span>
+					</figure>
+				{/if}
+				<div class="sr-only" aria-live="polite">
+					Step {tour.step + 1} of {STEPS.length}: {step.title}
+				</div>
 			{/if}
-			<div class="sr-only" aria-live="polite">
-				Step {tour.step + 1} of {STEPS.length}: {step.title}
-			</div>
 			<div class="tour-actions">
 				<button type="button" class="btn btn-gh btn-sm" onclick={() => tour.finish()}>
 					Skip tour

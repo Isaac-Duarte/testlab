@@ -75,11 +75,11 @@ describe('osSetup (build)', () => {
 			['virtio-win drivers and guest tools', 'missing'],
 			['Base image', 'blocked']
 		]);
-		expect(s.items[2].waitingFor).toBe(
+		expect(s.items[2]?.waitingFor).toBe(
 			'the installer ISO and the virtio-win drivers and guest tools'
 		);
-		expect(s.items[1].downloadable).toBe(true);
-		expect(s.items[0].downloadable).toBe(false);
+		expect(s.items[1]?.downloadable).toBe(true);
+		expect(s.items[0]?.downloadable).toBe(false);
 		expect(s.next?.label).toBe('Installer ISO');
 		expect(s.ready).toBe(false);
 		expect(setupSummary(s)).toBe('0 of 3 steps done.');
@@ -87,7 +87,7 @@ describe('osSetup (build)', () => {
 
 	it('with both discs ready the base image can be built', () => {
 		const s = osSetup(os(), [img(), img({ catalog_id: 'virtio-win' })], MEDIA);
-		expect(s.items[2].state).toBe('missing');
+		expect(s.items[2]?.state).toBe('missing');
 		expect(s.next?.label).toBe('Base image');
 		expect(setupSummary(s)).toBe('2 of 3 steps done.');
 	});
@@ -99,7 +99,7 @@ describe('osSetup (build)', () => {
 			[...discs, img({ kind: 'golden', state: 'pending', job_id: 'j' })],
 			MEDIA
 		);
-		expect(building.items[2].state).toBe('working');
+		expect(building.items[2]?.state).toBe('working');
 		expect(setupSummary(building)).toBe('Building the base image…');
 		const done = osSetup(
 			os({ available: true, reason: undefined }),
@@ -135,7 +135,7 @@ describe('osSetup (download, manual)', () => {
 			[img({ catalog_id: ubu.id, kind: 'golden', state: 'failed', error: 'checksum mismatch' })],
 			MEDIA
 		);
-		expect(failed.items[0].state).toBe('failed');
+		expect(failed.items[0]?.state).toBe('failed');
 		expect(setupSummary(failed)).toMatch(/failed\. See below, then try again/);
 	});
 
@@ -161,11 +161,11 @@ describe('osSetup (download, manual)', () => {
 			['Ubuntu Server 24.04 image', ubu.id, 'missing'],
 			['Base image', desk.id, 'blocked']
 		]);
-		expect(s.items[0].downloadable).toBe(true);
-		expect(s.items[1].waitingFor).toBe('the Ubuntu Server 24.04 image');
+		expect(s.items[0]?.downloadable).toBe(true);
+		expect(s.items[1]?.waitingFor).toBe('the Ubuntu Server 24.04 image');
 		expect(s.next?.catalogId).toBe(ubu.id);
 		const half = osSetup(desk, [img({ catalog_id: ubu.id, kind: 'golden' })], MEDIA, [ubu, desk]);
-		expect(half.items[1].state).toBe('missing');
+		expect(half.items[1]?.state).toBe('missing');
 		expect(half.next?.catalogId).toBe(desk.id);
 		expect(setupSummary(half)).toBe('1 of 2 steps done.');
 	});

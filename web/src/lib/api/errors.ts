@@ -19,9 +19,11 @@ export interface UiError {
 	field?: string;
 }
 
+const FALLBACK_HINT = 'Try again. If it keeps happening, ask an admin to check the labd logs.';
+
 const DEFAULT_HINTS: Record<string, string> = {
-	network: NETWORK_ERROR.hint!,
-	internal: 'Try again. If it keeps happening, ask an admin to check the labd logs.',
+	network: NETWORK_ERROR.hint ?? FALLBACK_HINT,
+	internal: FALLBACK_HINT,
 	backend: 'Try again in a minute. If it keeps happening, ask an admin.',
 	unauthenticated: 'Open Testlab from a device on the tailnet.',
 	forbidden: 'Ask the owner or an admin.',
@@ -58,7 +60,7 @@ export function sentence(text: string): string {
 	if (!s) return s;
 	// Not when it starts with a name, path, address or command ("win11-test isn't running",
 	// "msiexec shows its help"): those are case-sensitive.
-	const first = s.split(/\s/, 1)[0];
+	const first = s.split(/\s/, 1)[0] ?? '';
 	if (!/[-_./:@\d]/.test(first) && !COMMANDS.has(first.replace(/[^a-z]/gi, '')))
 		s = s.charAt(0).toUpperCase() + s.slice(1);
 	if (!ENDED.test(s)) s += '.';
@@ -81,7 +83,7 @@ export function joinSentences(...parts: (string | null | undefined)[]): string {
 function fromApiError(status: number, body: ApiError, context?: string): UiError {
 	const code = body.code || 'unknown';
 	const msg = sentence(body.message);
-	const hint = body.hint ? sentence(body.hint) : (DEFAULT_HINTS[code] ?? DEFAULT_HINTS.internal);
+	const hint = body.hint ? sentence(body.hint) : (DEFAULT_HINTS[code] ?? FALLBACK_HINT);
 	const retryable = RETRYABLE.has(code) || status >= 500 || status === 0;
 	const field = body.field ?? undefined;
 	if (context) return { title: context, detail: msg, hint, code, status, retryable, field };

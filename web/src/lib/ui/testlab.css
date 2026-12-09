@@ -1159,7 +1159,7 @@ fieldset {
 	padding: 4px 6px 4px 12px;
 	border-bottom: 1px solid var(--console-border);
 	background: var(--console-toolbar);
-	color: #99a2b8;
+	color: var(--console-muted);
 	font-size: 12px;
 }
 .cmdbox .cmd {
@@ -1170,7 +1170,7 @@ fieldset {
 }
 .btn.cmdbox-copy {
 	background: transparent;
-	color: #e6e9f2;
+	color: var(--console-foreground-strong);
 	border: 1px solid var(--console-border);
 	height: 26px;
 }

@@ -68,7 +68,7 @@
 		</p>
 	{:else if login}
 		<dl class="stack" style="gap:8px;margin:0">
-			{#each [['User name', login.username], ['Password', login.password], [m.os === 'windows' ? 'Computer name' : 'Host name', login.hostname]] as [k, v] (k)}
+			{#each [{ k: 'User name', v: login.username }, { k: 'Password', v: login.password }, { k: m.os === 'windows' ? 'Computer name' : 'Host name', v: login.hostname }] as { k, v } (k)}
 				<div
 					style="display:grid;grid-template-columns:120px minmax(0,1fr) auto;gap:10px;align-items:center"
 				>

@@ -46,6 +46,7 @@
 	import Progress from '#lib/ui/Progress.svelte';
 	import SettingText from '#lib/ui/SettingText.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
+	import StatusShape from '#lib/ui/StatusShape.svelte';
 	import Tip from '#lib/ui/Tip.svelte';
 
 	const session = getSession();
@@ -87,7 +88,7 @@
 	// ---- Save errors: on the field they're about (labd names it), else above Save ----
 	/** Input id for a field labd names (`tenant`, `windows.command`, ...). */
 	function inputId(field: string): string | undefined {
-		const [a, b] = field.split('.');
+		const [a = '', b] = field.split('.');
 		if (b)
 			return b === 'command'
 				? `cmd-${a}`
@@ -109,7 +110,7 @@
 	}
 	/** The draft's current value of a field, to tell when it has been edited since the error. */
 	function valueOf(field: string): string {
-		const [a, b] = field.split('.');
+		const [a = '', b] = field.split('.');
 		if (b) {
 			const m = (draft.methods as unknown as Record<string, Record<string, unknown>>)[a];
 			return JSON.stringify(m?.[b] ?? null);
@@ -128,10 +129,19 @@
 		saveError && !(saveError.ui.field && inputId(saveError.ui.field)) ? saveError.raw : null
 	);
 
+	let pendingPick = $state<string | null>(null);
 	function pick(id: string) {
 		if (id === selId || (id !== 'new' && id === cur?.id && !isNew)) return;
-		if (dirty && !confirm('Discard unsaved changes?')) return;
+		if (dirty) {
+			pendingPick = id;
+			return;
+		}
 		selId = id;
+	}
+	function discardAndPick() {
+		const id = pendingPick;
+		pendingPick = null;
+		if (id !== null) selId = id;
 	}
 
 	function setMethod(os: OsFamily, method: AgentMethod) {
@@ -733,9 +743,7 @@
 													</div>
 												{:else}
 													<span class="badge s-pause">
-														<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-															<path d="M5 0.6L9.6 9H0.4Z" fill="currentColor" />
-														</svg>Installer needed
+														<StatusShape shape="triangle" />Installer needed
 													</span>
 												{/if}
 												<label
@@ -997,6 +1005,25 @@
 		{/snippet}
 	</Dialog>
 {/if}
+
+<Dialog
+	bind:open={
+		() => pendingPick !== null,
+		(v) => {
+			if (!v) pendingPick = null;
+		}
+	}
+	alert
+	title="Discard unsaved changes?"
+	description="You have unsaved edits to this profile. Switching now will lose them."
+>
+	{#snippet actions()}
+		<button type="button" class="btn btn-gh" onclick={() => (pendingPick = null)}>
+			Keep editing
+		</button>
+		<button type="button" class="btn btn-des" onclick={discardAndPick}>Discard changes</button>
+	{/snippet}
+</Dialog>
 
 <style>
 	.method {

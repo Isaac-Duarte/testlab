@@ -16,6 +16,7 @@
 	} from '#lib/domain/storage.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
+	import StatusShape from '#lib/ui/StatusShape.svelte';
 
 	let { storage }: { storage: StorageLocation[] } = $props();
 	const rows = $derived(sortStorage(storage));
@@ -49,9 +50,7 @@
 							<div class="row" style="gap:8px">
 								<span style="font-weight:600">{STORAGE_LABELS[loc.kind]}</span>
 								{#if !loc.available}<span class="badge s-err" style="height:22px">
-										<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-											<path d="M5 0.6L9.6 9H0.4Z" fill="currentColor" />
-										</svg>Not available
+										<StatusShape shape="triangle" />Not available
 									</span>{/if}
 								{#each tags as t (t)}<span
 										class="chip {t === 'spinning disk' || t === 'USB'

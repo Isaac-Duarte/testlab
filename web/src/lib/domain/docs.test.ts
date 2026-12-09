@@ -9,11 +9,12 @@ function slugs(md: string): Set<string> {
 	const out = new Set<string>();
 	for (const line of md.split('\n')) {
 		const m = /^#{2,6}\s+(.*)$/.exec(line);
-		if (!m) continue;
-		const custom = /\{#([\w-]+)\}\s*$/.exec(m[1]);
-		if (custom) out.add(custom[1]);
+		const heading = m?.[1];
+		if (!heading) continue;
+		const custom = /\{#([\w-]+)\}\s*$/.exec(heading);
+		if (custom?.[1]) out.add(custom[1]);
 		out.add(
-			m[1]
+			heading
 				.toLowerCase()
 				.replace(/`/g, '')
 				.replace(/[^\p{L}\p{N}\s-]/gu, '')
@@ -27,7 +28,7 @@ function slugs(md: string): Set<string> {
 describe('docs links', () => {
 	for (const [name, path] of Object.entries(DOCS)) {
 		it(`${name} → /docs/${path} exists`, () => {
-			const [page, hash] = path.split('#');
+			const [page = '', hash] = path.split('#');
 			const file = new URL(page === '' ? 'index.md' : `${page.replace(/\/$/, '')}.md`, CONTENT);
 			expect(existsSync(file), file.pathname).toBe(true);
 			if (hash) expect([...slugs(readFileSync(file, 'utf8'))]).toContain(hash);

@@ -134,7 +134,7 @@
 					{#if notesDirty}<button type="button" class="btn btn-gh btn-sm" onclick={() => (draft = null)}>Undo changes</button>{/if}
 				</div>
 			{:else}
-				<p class="sm {m.notes ? '' : 'muted'}" style="white-space:pre-wrap">{m.notes || 'No notes.'}</p>
+				<p class="sm {m.notes ? '' : 'muted'}" style="white-space:pre-wrap;overflow-wrap:anywhere">{m.notes || 'No notes.'}</p>
 			{/if}
 		</section>
 
@@ -160,7 +160,7 @@
 						</p>
 					{:else}
 						<p class="sm muted" style="margin-top:2px">
-							Removes the machine, its disk{snapshotCount ? ` and its ${plural(snapshotCount, 'snapshot')}` : ''} permanently.
+							Removes the machine{snapshotCount ? `, its disk and its ${plural(snapshotCount, 'snapshot')}` : ' and its disk'} permanently.
 						</p>
 					{/if}
 				</div>

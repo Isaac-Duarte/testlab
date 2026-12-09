@@ -24,9 +24,9 @@ test('Images: actions are for admins only', async ({ page }) => {
 	await loginAs(page, 'admin');
 	await page.goto('/images');
 	await expect(page.getByRole('heading', { name: 'Files in the library' })).toBeVisible();
-	// Windows 11 still needs its drivers disc: admins can add it.
-	await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeVisible();
-	await expect(page.getByRole('button', { name: 'Use a file on the host…' })).toBeVisible();
+	// The Windows systems still need their drivers disc: admins can add it (one button each).
+	await expect(page.getByRole('button', { name: 'Download', exact: true }).first()).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Use a file on the host…' }).first()).toBeVisible();
 	await expect(page.getByRole('button', { name: /^Delete Ubuntu Server/ })).toBeVisible();
 
 	await loginAs(page, 'member');

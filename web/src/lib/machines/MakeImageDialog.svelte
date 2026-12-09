@@ -56,7 +56,7 @@
 			<span class="label">What happens</span>
 			<ol class="steps">
 				<li>Takes a safety snapshot of {m.name}{running ? ', including what’s running' : ''}.</li>
-				<li>{running ? 'Generalizes' : 'Starts it, then generalizes'} Windows with sysprep, so every machine made from the image gets its own name, account password and identity. Store apps installed or updated for one account only are removed first (sysprep refuses them), Notepad and Calculator included; desktop apps stay.</li>
+				<li>{running ? 'Generalizes' : 'Starts it, then generalizes'} Windows with sysprep, so every machine made from the image gets its own name, account password and identity. Apps stay. Store apps don’t update on their own on Testlab machines, since sysprep refuses apps updated for one account; any that were updated are removed first.</li>
 				<li>Saves its disk as a new, independent base image.</li>
 				<li>Puts {m.name} back exactly as it was ({running ? 'running' : 'stopped'}) and deletes the snapshot.</li>
 			</ol>

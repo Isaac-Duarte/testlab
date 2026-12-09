@@ -11,8 +11,10 @@ Every machine is a linked copy of a **base image** (golden image) for its system
 |---|---|---|
 | **Ubuntu Server 24.04** | **Download** (Ubuntu's cloud image, checked against its published SHA-256) | ready in a few minutes; no build |
 | **Windows 11** Pro | You provide the ISO (Microsoft's download links expire): [add the file](/docs/images/register-iso/). It also needs the **virtio-win** driver disc: **Download** | **Build base image…**, about 15 minutes, unattended |
+| **Windows 10** Pro 22H2 | You provide the ISO, as for Windows 11 | **Build base image…**, about 20 minutes |
+| **Windows Server 2025** and **2022** Datacenter (Desktop Experience) | You provide Microsoft's **evaluation** ISO | **Build base image…**, about 20 minutes |
 
-Other systems (Ubuntu Desktop, Windows Server, Fedora, ChromeOS Flex, GPU desktops, macOS) are listed with the reason they can't be used yet.
+Other systems (Ubuntu Desktop, Fedora, ChromeOS Flex, GPU desktops, macOS) are listed with the reason they can't be used yet.
 
 `labctl catalog` shows the same, with what's missing for each system.
 
@@ -25,7 +27,20 @@ When the ISO and virtio-win are both in the library, press **Build base image…
 3. generalizes Windows with sysprep;
 4. saves the result as the base image and removes the build machine.
 
-It takes about 15 minutes, sometimes longer, and runs on the server: you can close the tab. It needs 8 GB of free host RAM while it runs, and free space in the data folder for about twice the image's size. Windows is installed with Microsoft's generic key, so it isn't activated.
+It takes about 15 minutes, sometimes longer, and runs on the server: you can close the tab. It needs 8 GB of free host RAM while it runs, and free space in the data folder for about twice the image's size. Windows 10 and 11 are installed with Microsoft's generic key, so they aren't activated. Windows Server is installed from the evaluation ISO without a key and runs for 180 days; to keep a machine longer, convert it with `DISM /Online /Set-Edition:ServerDatacenter /ProductKey:<your key> /AcceptEula`.
+
+Every Windows base image and machine has:
+
+- **Secure Boot on**, with Microsoft's keys (`Confirm-SecureBootUEFI` is True), and a TPM 2.0. See [Secure Boot](#secure-boot).
+- **No automatic Store app updates**, so [base images made from machines](/docs/images/from-machine/) keep Notepad, Calculator, Terminal and the other Store apps.
+- Remote Desktop, OpenSSH Server and the QEMU guest agent; on Windows Server, Server Manager doesn't open at sign-in.
+- A local administrator `labadmin` with its own password per machine (**Show login**). On Windows Server the built-in `Administrator` gets the same password.
+
+## Secure Boot
+
+New Windows machines and base-image builds boot with Secure Boot enforced: Microsoft's KEK and db certificates (the 2011 and 2023 CAs) are enrolled in their UEFI variables. When the host's firmware package ships a template with those keys (Fedora, Debian), Testlab uses it; otherwise (Arch) labd makes one from the empty template when it starts, in `<data_dir>/firmware/`. `labctl doctor` reports which (**Secure Boot keys**).
+
+Machines that existed before keep their UEFI variables, so they stay in Secure Boot **setup mode** (Secure Boot not enforced) and work exactly as before; nothing changes on them, including their snapshots. Base images don't hold UEFI variables, so new machines from images built earlier get Secure Boot on too. `secure_boot_keys = false` in `labd.toml` goes back to setup mode for new machines.
 
 If a build fails, its log is on the Images page (and `labctl image log <job>`). **Build again…** starts over. `labctl image build win11-24h2 --keep-vm-on-failure` keeps the failed build machine to look at.
 

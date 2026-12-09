@@ -1,0 +1,710 @@
+//! E2E FAKE MODE: labd for browser tests and demos. Never part of a production build.
+//!
+//! Compiled only with the non-default `e2e` cargo feature, and only reachable through the
+//! separate `labd-e2e` binary (`src/bin/labd-e2e.rs`, `required-features = ["e2e"]`). The
+//! real `labd` binary never references this module, and `./ci.sh` checks that its build
+//! contains none of the markers below (see web/e2e/README.md, "Why this can't reach
+//! production").
+//!
+//! What it adds on top of the normal app (`crate::app`):
+//! * the [`FakeProvider`] for machines and a fixture-backed image library (no libvirt,
+//!   no downloads);
+//! * identity from the [`TEST_USER_HEADER`] header or [`TEST_USER_COOKIE`] cookie instead
+//!   of Tailscale whois;
+//! * `POST /__test/reset` `{"fixture": "default"}`: throws the whole state away and seeds a
+//!   fresh one from `<fixtures dir>/<name>.json` (see [`Fixture`]).
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use http_body_util::BodyExt;
+use lab_core::{
+    CatalogResponse, Image, ImageKind, ImageState, JobState, LabResult, OsFamily, Quota, Role,
+    SizePreset,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::auth::{Identity, IdentityResolver};
+use crate::capacity::FixedProbe;
+use crate::catalog::Catalog;
+use crate::config::Config;
+use crate::db::{self, Db};
+use crate::fake::FakeProvider;
+use crate::images::store::{self, GuestRecord, ImageRecord};
+use crate::images::{FakeImages, ImageCatalog, ImageLibrary, NewMachine, Prepared};
+use crate::providers::Registry;
+use crate::state::{AppState, Deps};
+
+/// Header naming who a request is from (fake mode only). Value: a login, e.g.
+/// `admin@example.com`; its role comes from the fixture.
+pub const TEST_USER_HEADER: &str = "x-testlab-test-user";
+/// Cookie alternative to [`TEST_USER_HEADER`] (what the browser tests use, so EventSource
+/// and every other request carry it too).
+pub const TEST_USER_COOKIE: &str = "testlab_test_user";
+/// Logged at startup and returned by `/__test/reset`. `./ci.sh` greps the production binary
+/// for it (and for the header name): it must not be there.
+pub const FAKE_MODE_MARKER: &str = "TESTLAB-E2E-FAKE-MODE";
+
+// ---------------------------------------------------------------------------------------
+// Fixtures
+
+/// Seed data for one fake-mode state. JSON, in `web/e2e/fixtures/<name>.json`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fixture {
+    /// How long each fake VM operation (create, start, stop, snapshot, ...) takes, so jobs
+    /// are visibly "running" before they're done. `--job-delay-ms` overrides it.
+    #[serde(default = "default_delay")]
+    pub job_delay_ms: u64,
+    /// In order; give roles explicitly (the first user is not special here).
+    #[serde(default)]
+    pub users: Vec<FixtureUser>,
+    /// Images in the library, all ready. A golden image makes its OS creatable.
+    #[serde(default)]
+    pub images: Vec<FixtureImage>,
+    /// `POST /api/agent-profiles` bodies, created by the first admin.
+    #[serde(default)]
+    pub agent_profiles: Vec<Value>,
+    #[serde(default)]
+    pub machines: Vec<FixtureMachine>,
+    /// Extra audit entries (machines and profiles above add their own).
+    #[serde(default)]
+    pub audit: Vec<FixtureAudit>,
+}
+
+fn default_delay() -> u64 {
+    700
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureUser {
+    pub login: String,
+    /// Display name (default: the part of the login before `@`).
+    #[serde(default)]
+    pub name: Option<String>,
+    pub role: Role,
+    #[serde(default)]
+    pub quota: Option<Quota>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureImage {
+    /// Catalog id, e.g. `ubuntu-24.04-desktop` or `win11-24h2`.
+    pub catalog_id: String,
+    /// `golden` (default; the OS can be created) or `iso` (an installer: Windows then
+    /// still needs its base image built).
+    #[serde(default = "golden")]
+    pub kind: ImageKind,
+}
+
+fn golden() -> ImageKind {
+    ImageKind::Golden
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureMachine {
+    /// Login of a fixture user.
+    pub owner: String,
+    pub name: String,
+    /// Catalog id; needs a golden image in `images`.
+    pub os_variant: String,
+    #[serde(default = "small")]
+    pub size: SizePreset,
+    /// `running` (default) or `stopped`.
+    #[serde(default = "running")]
+    pub state: String,
+    #[serde(default)]
+    pub shared: bool,
+    /// Take the automatic "clean" snapshot when it's created.
+    #[serde(default)]
+    pub clean_snapshot: bool,
+    /// More snapshots, taken in order after it's created.
+    #[serde(default)]
+    pub snapshots: Vec<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+fn small() -> SizePreset {
+    SizePreset::Small
+}
+
+fn running() -> String {
+    "running".into()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureAudit {
+    /// Login of a fixture user; none = labd itself.
+    #[serde(default)]
+    pub actor: Option<String>,
+    pub action: String,
+    #[serde(default = "machine_kind")]
+    pub target_kind: String,
+    /// For machines: the fixture machine's name (replaced by its id).
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub detail: Value,
+}
+
+fn machine_kind() -> String {
+    "machine".into()
+}
+
+impl Fixture {
+    pub fn load(dir: &Path, name: &str) -> anyhow::Result<Self> {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            anyhow::bail!("fixture names are letters, digits, '-' and '_': {name:?}");
+        }
+        let path = dir.join(format!("{name}.json"));
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("can't read fixture {}: {e}", path.display()))?;
+        serde_json::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("invalid fixture {}: {e}", path.display()))
+    }
+}
+
+/// What a reset seeded: ids by login / name, so tests can open pages directly.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Seeded {
+    pub marker: &'static str,
+    pub fixture: String,
+    pub users: HashMap<String, Uuid>,
+    pub machines: HashMap<String, Uuid>,
+    pub agent_profiles: HashMap<String, Uuid>,
+}
+
+// ---------------------------------------------------------------------------------------
+// Identity
+
+/// Who a request is from: [`TEST_USER_HEADER`], else the [`TEST_USER_COOKIE`] cookie,
+/// else nobody (the "Couldn't identify you" screen).
+pub struct TestIdentity {
+    names: Arc<RwLock<HashMap<String, String>>>,
+}
+
+pub fn identity_from(headers: &HeaderMap) -> Option<String> {
+    let header = headers
+        .get(TEST_USER_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let cookie = || {
+        headers
+            .get_all(axum::http::header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .filter_map(|kv| kv.trim().split_once('='))
+            .find(|(k, _)| *k == TEST_USER_COOKIE)
+            .map(|(_, v)| v.replace("%40", "@"))
+    };
+    header
+        .or_else(cookie)
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| !l.is_empty())
+}
+
+#[async_trait]
+impl IdentityResolver for TestIdentity {
+    async fn identify(&self, _: Option<SocketAddr>, h: &HeaderMap) -> LabResult<Option<Identity>> {
+        Ok(identity_from(h).map(|login| {
+            let display_name = self
+                .names
+                .read()
+                .unwrap()
+                .get(&login)
+                .cloned()
+                .unwrap_or_else(|| login.split('@').next().unwrap_or(&login).to_owned());
+            Identity {
+                login,
+                display_name,
+            }
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Images: the real library's bookkeeping (what's ready, why an OS can't be used yet) over
+// fake files; machines get a fake base image.
+
+pub struct FixtureImages(pub ImageLibrary);
+
+#[async_trait]
+impl ImageCatalog for FixtureImages {
+    async fn check(&self, db: &Db, os: &OsFamily, os_variant: &str) -> LabResult<()> {
+        self.0.check(db, os, os_variant).await
+    }
+    async fn prepare(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared> {
+        self.0.check(db, &m.os, &m.os_variant).await?;
+        FakeImages.prepare(db, m).await
+    }
+    async fn release(&self, _: Option<&GuestRecord>) {}
+    async fn catalog(&self, db: &Db) -> LabResult<CatalogResponse> {
+        self.0.catalog(db).await
+    }
+    fn library(&self) -> Option<&ImageLibrary> {
+        Some(&self.0)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The lab: one current state, replaced on every reset.
+
+pub struct Options {
+    /// Parent of every state's data dir (a temp dir).
+    pub data_dir: PathBuf,
+    pub fixtures_dir: PathBuf,
+    /// Overrides the fixture's `job_delay_ms`.
+    pub job_delay_ms: Option<u64>,
+}
+
+struct Current {
+    state: AppState,
+    router: Router,
+    reconciler: tokio::task::JoinHandle<()>,
+}
+
+pub struct FakeLab {
+    opts: Options,
+    names: Arc<RwLock<HashMap<String, String>>>,
+    current: RwLock<Option<Current>>,
+    /// Serialises resets.
+    resetting: tokio::sync::Mutex<u64>,
+}
+
+impl FakeLab {
+    pub fn new(opts: Options) -> Arc<Self> {
+        Arc::new(Self {
+            opts,
+            names: Arc::default(),
+            current: RwLock::new(None),
+            resetting: tokio::sync::Mutex::new(0),
+        })
+    }
+
+    /// The app every non-`/__test` request goes to.
+    fn router(&self) -> Option<Router> {
+        self.current
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.router.clone())
+    }
+
+    /// Replace the state with a fresh one seeded from fixture `name`.
+    pub async fn reset(&self, name: &str, job_delay_ms: Option<u64>) -> anyhow::Result<Seeded> {
+        let mut n = self.resetting.lock().await;
+        *n += 1;
+        let fixture = Fixture::load(&self.opts.fixtures_dir, name)?;
+        let dir = self.opts.data_dir.join(format!("state-{n}"));
+        std::fs::create_dir_all(&dir)?;
+        let (state, provider) = build_state(&dir, self.names.clone()).await?;
+        *self.names.write().unwrap() = fixture
+            .users
+            .iter()
+            .map(|u| {
+                let login = u.login.trim().to_lowercase();
+                let name = u
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| login.split('@').next().unwrap_or(&login).to_owned());
+                (login, name)
+            })
+            .collect();
+        let router = crate::app(state.clone());
+        let mut seeded = seed(&state, &router, &fixture).await?;
+        seeded.fixture = name.to_owned();
+        let delay = Duration::from_millis(
+            job_delay_ms
+                .or(self.opts.job_delay_ms)
+                .unwrap_or(fixture.job_delay_ms),
+        );
+        *provider.create_delay.lock().unwrap() = delay;
+        *provider.op_delay.lock().unwrap() = delay;
+        let reconciler = crate::reconciler::spawn(state.clone());
+        let old = self.current.write().unwrap().replace(Current {
+            state,
+            router,
+            reconciler,
+        });
+        if let Some(old) = old {
+            // Ends its SSE streams (browsers reconnect to the new state), reconciler and jobs.
+            old.state.shutdown.cancel();
+            old.state.jobs.cancel_all();
+            old.reconciler.abort();
+        }
+        tracing::info!(fixture = name, "{FAKE_MODE_MARKER}: state reset");
+        Ok(seeded)
+    }
+
+    /// Stop the current state's streams, reconciler and jobs (for a graceful exit).
+    pub fn shutdown(&self) {
+        if let Some(c) = self.current.read().unwrap().as_ref() {
+            c.state.shutdown.cancel();
+            c.state.jobs.cancel_all();
+            c.reconciler.abort();
+        }
+    }
+
+    /// `/__test/*` plus everything else forwarded to the current app.
+    pub fn app(self: &Arc<Self>) -> Router {
+        Router::new()
+            .route("/__test/reset", post(reset_handler))
+            .fallback(forward)
+            .with_state(self.clone())
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ResetRequest {
+    #[serde(default)]
+    fixture: Option<String>,
+    #[serde(default)]
+    job_delay_ms: Option<u64>,
+}
+
+async fn reset_handler(State(lab): State<Arc<FakeLab>>, body: axum::body::Bytes) -> Response {
+    let req: ResetRequest = if body.is_empty() {
+        ResetRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let name = req.fixture.unwrap_or_else(|| "default".into());
+    match lab.reset(&name, req.job_delay_ms).await {
+        Ok(s) => axum::Json(s).into_response(),
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "reset failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({ "error": format!("{e:#}") })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn forward(State(lab): State<Arc<FakeLab>>, req: Request) -> Response {
+    match lab.router() {
+        Some(r) => r.oneshot(req).await.into_response(),
+        None => (StatusCode::SERVICE_UNAVAILABLE, "no fixture loaded yet").into_response(),
+    }
+}
+
+/// A full labd over `dir`: temp SQLite, FakeProvider, fixture images, test identities.
+async fn build_state(
+    dir: &Path,
+    names: Arc<RwLock<HashMap<String, String>>>,
+) -> anyhow::Result<(AppState, Arc<FakeProvider>)> {
+    let config = Config {
+        data_dir: dir.to_owned(),
+        // Never the production key or tailscaled: nothing here is read.
+        key_file: dir.join("key"),
+        tailscale_socket: dir.join("no-tailscaled.sock"),
+        libvirt_uri: String::new(),
+        listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ..Config::default()
+    };
+    let db = db::open(&config.db_path()).await?;
+    let provider = Arc::new(FakeProvider::new());
+    let mut providers = Registry::new();
+    crate::providers::register(&mut providers, provider.clone());
+    let images = FixtureImages(ImageLibrary::new(
+        Catalog::embedded().clone(),
+        config.data_dir.clone(),
+        None,
+    ));
+    let state = AppState::new(Deps {
+        config,
+        db,
+        providers,
+        auth: Arc::new(TestIdentity { names }),
+        probe: Arc::new(FixedProbe::new(crate::test_support::roomy_host())),
+        images: Arc::new(images),
+        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+    });
+    Ok((state, provider))
+}
+
+// ---------------------------------------------------------------------------------------
+// Seeding: through the real API where there is one, so seeded data looks like real data.
+
+async fn call(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    user: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(TEST_USER_HEADER, user);
+    let req = match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string())),
+        None => {
+            req = req.header("content-length", "0");
+            req.body(Body::empty())
+        }
+    }
+    .expect("request");
+    let resp = router.clone().oneshot(req).await.expect("infallible");
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map(|b| b.to_bytes())
+        .unwrap_or_default();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn ok(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    user: &str,
+    body: Option<Value>,
+) -> anyhow::Result<Value> {
+    let (s, v) = call(router, method, uri, user, body).await;
+    if !s.is_success() {
+        anyhow::bail!("seeding: {method} {uri} as {user} answered {s}: {v}");
+    }
+    Ok(v)
+}
+
+async fn wait_job(st: &AppState, id: &Value) -> anyhow::Result<()> {
+    let id: Uuid = id
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("seeding: no job id in {id}"))?;
+    for _ in 0..1000 {
+        if let Some(j) = db::get_job(&st.db, id).await? {
+            match j.state {
+                JobState::Succeeded => return Ok(()),
+                JobState::Failed | JobState::Cancelled => {
+                    anyhow::bail!(
+                        "seeding: job {} ended {:?}: {:?}",
+                        j.message,
+                        j.state,
+                        j.error
+                    )
+                }
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    anyhow::bail!("seeding: job {id} didn't finish")
+}
+
+async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<Seeded> {
+    let mut out = Seeded {
+        marker: FAKE_MODE_MARKER,
+        ..Seeded::default()
+    };
+    // Users, in order, with the fixture's roles and quotas.
+    for u in &f.users {
+        let login = u.login.trim().to_lowercase();
+        let name = u.name.clone().unwrap_or_default();
+        let (user, _) = db::upsert_user(&st.db, &login, &name).await?;
+        let quota = u.quota.clone().unwrap_or(user.quota.clone());
+        db::update_user(&st.db, user.id, &u.role, &quota).await?;
+        out.users.insert(login, user.id);
+    }
+    let admin = f
+        .users
+        .iter()
+        .find(|u| u.role == Role::Admin)
+        .map(|u| u.login.trim().to_lowercase());
+
+    // Images: ready records (fake files) in the library.
+    let catalog = Catalog::embedded();
+    for img in &f.images {
+        let entry = catalog
+            .require(&img.catalog_id)
+            .map_err(|e| anyhow::anyhow!("fixture image: {e}"))?;
+        let file = match img.kind {
+            ImageKind::Golden => format!("images/golden/{}.qcow2", img.catalog_id),
+            ImageKind::Iso => format!("images/iso/{}.iso", img.catalog_id),
+        };
+        store::insert_image(
+            &st.db,
+            &ImageRecord {
+                image: Image {
+                    id: Uuid::new_v4(),
+                    catalog_id: img.catalog_id.clone(),
+                    kind: img.kind,
+                    name: entry.name().to_owned(),
+                    path: st.config.data_dir.join(file).to_string_lossy().into_owned(),
+                    state: ImageState::Ready,
+                    size_bytes: Some(4 << 30),
+                    sha256: Some("0".repeat(64)),
+                    managed: true,
+                    used_by: 0,
+                    job_id: None,
+                    error: None,
+                    created_at: db::now(),
+                },
+                source_url: None,
+                built_from: None,
+            },
+        )
+        .await?;
+    }
+
+    // Agent profiles, by the first admin.
+    for body in &f.agent_profiles {
+        let who = admin
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("fixture agent profiles need an admin user"))?;
+        let v = ok(
+            router,
+            "POST",
+            "/api/agent-profiles",
+            who,
+            Some(body.clone()),
+        )
+        .await?;
+        if let (Some(name), Some(id)) = (v["name"].as_str(), v["id"].as_str()) {
+            out.agent_profiles.insert(name.to_owned(), id.parse()?);
+        }
+    }
+
+    // Machines: created, snapshotted, shared and stopped through the API.
+    for m in &f.machines {
+        let owner = m.owner.trim().to_lowercase();
+        let entry = catalog
+            .os
+            .iter()
+            .find(|o| o.id == m.os_variant)
+            .ok_or_else(|| anyhow::anyhow!("fixture machine {}: unknown os_variant", m.name))?;
+        let created = ok(
+            router,
+            "POST",
+            "/api/machines",
+            &owner,
+            Some(json!({
+                "name": m.name,
+                "os": entry.os,
+                "os_variant": m.os_variant,
+                "size": m.size,
+                "gpu": false,
+                "take_clean_snapshot": m.clean_snapshot,
+            })),
+        )
+        .await?;
+        wait_job(st, &created["job"]["id"]).await?;
+        let id = created["machine"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        for s in &m.snapshots {
+            let job = ok(
+                router,
+                "POST",
+                &format!("/api/machines/{id}/snapshots"),
+                &owner,
+                Some(json!({ "name": s, "description": "" })),
+            )
+            .await?;
+            wait_job(st, &job["id"]).await?;
+        }
+        if m.shared || m.notes.is_some() {
+            let mut patch = json!({});
+            if m.shared {
+                patch["shared"] = json!(true);
+            }
+            if let Some(n) = &m.notes {
+                patch["notes"] = json!(n);
+            }
+            ok(
+                router,
+                "PATCH",
+                &format!("/api/machines/{id}"),
+                &owner,
+                Some(patch),
+            )
+            .await?;
+        }
+        match m.state.as_str() {
+            "running" => {}
+            "stopped" => {
+                let job = ok(
+                    router,
+                    "POST",
+                    &format!("/api/machines/{id}/stop"),
+                    &owner,
+                    Some(json!({ "force": true })),
+                )
+                .await?;
+                wait_job(st, &job["id"]).await?;
+            }
+            other => anyhow::bail!(
+                "fixture machine {}: state {other:?} isn't supported (running, stopped)",
+                m.name
+            ),
+        }
+        out.machines.insert(m.name.clone(), id.parse()?);
+    }
+
+    // Extra audit entries.
+    for a in &f.audit {
+        let user = match &a.actor {
+            Some(l) => db::get_user_by_login(&st.db, &l.trim().to_lowercase()).await?,
+            None => None,
+        };
+        let target = a.target.as_ref().map(|t| {
+            out.machines
+                .get(t)
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| t.clone())
+        });
+        db::audit(
+            &st.db,
+            user.as_ref(),
+            &a.action,
+            &a.target_kind,
+            target,
+            a.detail.clone(),
+        )
+        .await?;
+    }
+    Ok(out)
+}

@@ -31,6 +31,9 @@ pub struct FakeProvider {
     calls: Mutex<Vec<String>>,
     /// Artificial latency for create(), to test progress and cancellation.
     pub create_delay: Mutex<Duration>,
+    /// Artificial latency for every other call that changes a VM (start, stop, reboot,
+    /// delete, snapshot, revert), so jobs are visibly "running" for a moment (e2e fake mode).
+    pub op_delay: Mutex<Duration>,
     /// If set, the next mutating call fails with this backend error.
     pub fail_next: Mutex<Option<String>>,
     /// If set, the next call of this method (e.g. "snapshot") fails with this message.
@@ -113,6 +116,7 @@ impl FakeProvider {
             vms: Mutex::new(HashMap::new()),
             calls: Mutex::new(Vec::new()),
             create_delay: Mutex::new(Duration::ZERO),
+            op_delay: Mutex::new(Duration::ZERO),
             fail_next: Mutex::new(None),
             fail_method: Mutex::new(None),
             no_ip: Default::default(),
@@ -238,6 +242,14 @@ impl FakeProvider {
         Ok(())
     }
 
+    /// Sleep for `op_delay` (if any).
+    async fn pause(&self) {
+        let delay = *self.op_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
     fn with_vm<T>(
         &self,
         backend_ref: &str,
@@ -324,6 +336,7 @@ impl Provider for FakeProvider {
 
     async fn start(&self, backend_ref: &str) -> LabResult<()> {
         self.mutate("start", backend_ref)?;
+        self.pause().await;
         self.with_vm(backend_ref, |vm| {
             vm.state = MachineState::Running;
             Ok(())
@@ -332,6 +345,7 @@ impl Provider for FakeProvider {
 
     async fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()> {
         self.mutate("stop", backend_ref)?;
+        self.pause().await;
         if !force
             && self
                 .ignore_shutdown
@@ -347,6 +361,7 @@ impl Provider for FakeProvider {
 
     async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
         self.mutate("reboot", backend_ref)?;
+        self.pause().await;
         self.with_vm(backend_ref, |vm| {
             if vm.state != MachineState::Running {
                 return Err(LabError::invalid("The machine isn't running", None));
@@ -357,6 +372,7 @@ impl Provider for FakeProvider {
 
     async fn delete(&self, backend_ref: &str) -> LabResult<()> {
         self.mutate("delete", backend_ref)?;
+        self.pause().await;
         self.vms
             .lock()
             .unwrap()
@@ -372,6 +388,7 @@ impl Provider for FakeProvider {
 
     async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()> {
         self.mutate("snapshot", backend_ref)?;
+        self.pause().await;
         self.with_vm(backend_ref, |vm| {
             if vm.snapshots.iter().any(|s| s.name == name) {
                 return Err(LabError::invalid(
@@ -396,6 +413,7 @@ impl Provider for FakeProvider {
 
     async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
         self.mutate("revert", backend_ref)?;
+        self.pause().await;
         self.with_vm(backend_ref, |vm| {
             if !vm.snapshots.iter().any(|s| s.name == name) {
                 return Err(LabError::not_found(format!("Snapshot \"{name}\"")));
@@ -409,6 +427,7 @@ impl Provider for FakeProvider {
 
     async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()> {
         self.mutate("delete_snapshot", backend_ref)?;
+        self.pause().await;
         self.with_vm(backend_ref, |vm| {
             let before = vm.snapshots.len();
             vm.snapshots.retain(|s| s.name != name);

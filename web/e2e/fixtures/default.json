@@ -1,0 +1,21 @@
+{
+	"job_delay_ms": 700,
+	"users": [
+		{ "login": "admin@example.com", "name": "Ada Admin", "role": "admin" },
+		{ "login": "member@example.com", "name": "Max Member", "role": "member" },
+		{ "login": "olga@example.com", "name": "Olga Other", "role": "member" }
+	],
+	"images": [
+		{ "catalog_id": "ubuntu-24.04-server" },
+		{ "catalog_id": "win11-24h2", "kind": "iso" }
+	],
+	"agent_profiles": [{ "name": "Lab tenant", "tenant": "lab.example.com", "code": "E2E-CODE-0001" }],
+	"machines": [
+		{ "owner": "admin@example.com", "name": "ada-server", "os_variant": "ubuntu-24.04-server", "size": "medium", "clean_snapshot": true, "snapshots": ["before-update"] },
+		{ "owner": "member@example.com", "name": "max-server", "os_variant": "ubuntu-24.04-server", "clean_snapshot": true },
+		{ "owner": "member@example.com", "name": "max-stopped", "os_variant": "ubuntu-24.04-server", "state": "stopped" },
+		{ "owner": "olga@example.com", "name": "olga-private", "os_variant": "ubuntu-24.04-server" },
+		{ "owner": "olga@example.com", "name": "olga-shared", "os_variant": "ubuntu-24.04-server", "shared": true, "notes": "Shared for the **demo**." }
+	],
+	"audit": [{ "actor": "admin@example.com", "action": "settings.update", "target_kind": "setting", "target": "default_quota", "detail": {} }]
+}

@@ -336,7 +336,7 @@
 									<div class="stack" style="gap:6px">
 										<span class="label">Installer <span class="opt">({o.format})</span></span>
 										{#if DEFAULT_DOWNLOAD_URLS[o.key] || m.source === 'download'}
-											<div class="seg" role="group" aria-label="Where the {o.name} installer comes from">
+											<div class="seg wrap" role="group" aria-label="Where the {o.name} installer comes from">
 												<button type="button" aria-pressed={m.source === 'download'} onclick={() => ((m.source = 'download'), m.download_url || (m.download_url = DEFAULT_DOWNLOAD_URLS[o.key]))}>{SOURCE_LABELS.download}</button>
 												<button type="button" aria-pressed={m.source === 'upload'} onclick={() => (m.source = 'upload')}>{SOURCE_LABELS.upload}</button>
 											</div>

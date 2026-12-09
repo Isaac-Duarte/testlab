@@ -1,0 +1,117 @@
+// Machine page: start, stop, snapshot, reset to clean, share, delete.
+import { expect, loginAs, test, type Seeded } from '../support';
+import type { Page } from '@playwright/test';
+
+async function open(page: Page, seeded: Seeded, name: string) {
+	await page.goto(`/machines/${seeded.machines[name]}`);
+	await expect(page.getByRole('heading', { level: 1, name })).toBeVisible();
+}
+
+const status = (page: Page, label: string) => page.getByRole('main').getByText(`Status: ${label}`, { exact: true });
+const toast = (page: Page, title: string) => page.getByRole('region', { name: 'Notifications' }).getByText(title, { exact: true });
+
+test('start and stop', async ({ page, seeded }) => {
+	await loginAs(page, 'member');
+	await open(page, seeded, 'max-stopped');
+	await expect(status(page, 'Stopped')).toBeVisible();
+
+	await page.getByRole('button', { name: 'Start' }).click();
+	// Visibly busy first, then running.
+	await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Safe to leave this page.' })).toBeVisible();
+	await expect(status(page, 'Running')).toBeVisible({ timeout: 10_000 });
+	await expect(toast(page, 'max-stopped is running')).toBeVisible();
+
+	await page.getByRole('button', { name: 'Stop', exact: true }).click();
+	await expect(status(page, 'Stopped')).toBeVisible({ timeout: 10_000 });
+	await expect(toast(page, 'max-stopped is stopped')).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Start' })).toBeEnabled();
+});
+
+test('take a snapshot', async ({ page, seeded }) => {
+	await loginAs(page, 'admin');
+	await open(page, seeded, 'ada-server');
+	await page.getByRole('button', { name: 'Take snapshot' }).first().click();
+	await expect(page.getByRole('tab', { name: /Snapshots/ })).toHaveAttribute('aria-selected', 'true');
+	const name = page.getByLabel('Name');
+	await expect(name).toHaveValue('before-change');
+	await name.fill('e2e-snap');
+	await page.getByLabel(/What’s about to change/).fill('Before the e2e test');
+	await page.getByRole('button', { name: 'Save snapshot' }).click();
+	await expect(toast(page, 'Snapshot “e2e-snap” saved')).toBeVisible({ timeout: 10_000 });
+	const panel = page.getByRole('tabpanel');
+	await expect(panel.getByText('e2e-snap', { exact: true })).toBeVisible();
+	await expect(panel.getByText('Before the e2e test')).toBeVisible();
+	await expect(page.getByRole('tab', { name: /Snapshots/ })).toContainText('3');
+});
+
+test('reset to clean asks first, then keeps the current state as a snapshot', async ({ page, seeded }) => {
+	await loginAs(page, 'admin');
+	await open(page, seeded, 'ada-server');
+	await page.getByRole('button', { name: 'More actions' }).click();
+	await page.getByRole('menuitem', { name: 'Reset to clean…' }).click();
+
+	const dialog = page.getByRole('alertdialog', { name: 'Reset ada-server to clean?' });
+	await expect(dialog).toBeVisible();
+	await expect(dialog.getByRole('checkbox', { name: /Snapshot the current state first/ })).toBeChecked();
+	// Changing your mind changes nothing.
+	await dialog.getByRole('button', { name: 'Keep current state' }).click();
+	await expect(dialog).toBeHidden();
+
+	await page.getByRole('button', { name: 'More actions' }).click();
+	await page.getByRole('menuitem', { name: 'Reset to clean…' }).click();
+	await dialog.getByRole('button', { name: 'Reset to clean' }).click();
+	await expect(toast(page, 'ada-server is clean again')).toBeVisible({ timeout: 15_000 });
+
+	await page.getByRole('tab', { name: /Snapshots/ }).click();
+	const panel = page.getByRole('tabpanel');
+	await expect(panel.getByText(/^before-reset/)).toBeVisible();
+	await expect(panel.getByText('Started from “clean”.', { exact: false })).toBeVisible();
+});
+
+test('share and stop sharing', async ({ page, seeded }) => {
+	await loginAs(page, 'admin');
+	await open(page, seeded, 'ada-server');
+	// The Overview's Share switch and Details say whether it's shared.
+	const sharedLine = page.getByRole('definition').filter({ hasText: 'Yes: anyone can open and use it' });
+	const sw = page.getByRole('checkbox', { name: /^Share/ });
+	await expect(sharedLine).toHaveCount(0);
+	await expect(sw).not.toBeChecked();
+
+	await page.getByRole('button', { name: 'More actions' }).click();
+	await page.getByRole('menuitem', { name: 'Share', exact: true }).click();
+	await expect(toast(page, 'ada-server is shared')).toBeVisible();
+	await expect(sharedLine).toBeVisible();
+	await expect(sw).toBeChecked();
+
+	await page.getByRole('button', { name: 'More actions' }).click();
+	await page.getByRole('menuitem', { name: /Stop sharing/ }).click();
+	await expect(toast(page, 'ada-server is no longer shared')).toBeVisible();
+	await expect(sharedLine).toHaveCount(0);
+	await expect(sw).not.toBeChecked();
+});
+
+test('delete needs the name typed exactly', async ({ page, seeded }) => {
+	await loginAs(page, 'admin');
+	await open(page, seeded, 'ada-server');
+	await page.getByRole('button', { name: 'More actions' }).click();
+	await page.getByRole('menuitem', { name: 'Delete machine…' }).click();
+
+	const dialog = page.getByRole('alertdialog', { name: 'Delete ada-server?' });
+	await expect(dialog).toBeVisible();
+	const del = dialog.getByRole('button', { name: 'Delete machine' });
+	const field = dialog.getByLabel('Type ada-server to confirm');
+	await expect(field).toBeFocused();
+	await expect(del).toBeDisabled();
+	await field.fill('ada-serv');
+	await expect(del).toBeDisabled();
+	await field.fill('ada-server2');
+	await expect(dialog.getByText('Doesn’t match the machine name.')).toBeVisible();
+	await expect(del).toBeDisabled();
+	await field.fill('ada-server');
+	await expect(dialog.getByText('Name matches.')).toBeVisible();
+	await del.click();
+
+	await expect(page).toHaveURL('/');
+	await expect(toast(page, 'ada-server was deleted')).toBeVisible({ timeout: 10_000 });
+	await expect(page.getByRole('main').getByRole('link', { name: 'ada-server' })).toHaveCount(0);
+});

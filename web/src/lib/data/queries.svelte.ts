@@ -25,6 +25,10 @@ export function lifecycleQuery() {
 }
 
 /** What can be created and why not. Image jobs refresh it (apply-event); this is the backup. */
+export function teamSettingsQuery() {
+	return createQuery(() => ({ queryKey: keys.teamSettings, queryFn: api.teamSettings, staleTime: 5 * 60_000 }));
+}
+
 export function catalogQuery() {
 	return createQuery(() => ({ queryKey: keys.catalog, queryFn: api.catalog, staleTime: 60_000 }));
 }

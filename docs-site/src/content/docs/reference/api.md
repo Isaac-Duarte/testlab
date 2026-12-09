@@ -68,11 +68,13 @@ Long-running operations.
 
 ## admin
 
-Users and audit log (admins).
+Users, team defaults and the audit log (admins).
 
 | Method | Path | |
 |---|---|---|
 | `GET` | `/api/audit` | Admins: who did what. |
+| `GET` | `/api/team/settings` | The quota new members get and how long the audit log is kept. |
+| `PATCH` | `/api/team/settings` | Admins: change the default quota for new members and the audit log's retention. Audited (`team.settings`). |
 | `GET` | `/api/users` | Everyone who has used Testlab. |
 | `PATCH` | `/api/users/{id}` | Admins: change someone's role or quota. |
 

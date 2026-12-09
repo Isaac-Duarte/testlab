@@ -229,3 +229,166 @@ async fn catalog_minimum_sizes_are_enforced_and_listed() {
         json!({ "vcpus": 2, "memory_mib": 4096, "disk_gib": 64 })
     );
 }
+
+// ---------- 4 + 5. team defaults: audit retention (pruned) and the default quota ----------
+
+async fn audit_at(app: &TestApp, action: &str, days_ago: i64) {
+    sqlx::query(
+        "INSERT INTO audit_log (at, user_id, user_login, action, target_kind, target_id, detail_json)
+         VALUES (?1, NULL, 'labd', ?2, 'machine', NULL, '{}')",
+    )
+    .bind(db::fmt_ts(db::now() - time::Duration::days(days_ago)))
+    .bind(action)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+}
+
+async fn audit_actions(app: &TestApp) -> Vec<String> {
+    let (_, v) = get(app, "/api/audit?limit=1000", ALICE).await;
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["action"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn patch_team(app: &TestApp, user: &str, body: Value) -> (StatusCode, Value) {
+    call(app, "PATCH", "/api/team/settings", Some(user), Some(body)).await
+}
+
+#[tokio::test]
+async fn audit_log_is_pruned_after_the_retention() {
+    let app = test_app().await;
+    users(&app).await;
+    audit_at(&app, "old.400", 400).await;
+    audit_at(&app, "old.300", 300).await;
+    audit_at(&app, "old.40", 40).await;
+    // Default: a year.
+    let (_, s) = get(&app, "/api/team/settings", BOB).await;
+    assert_eq!(s["audit_retention_days"], 365);
+    let r = crate::lifecycle::sweep(&app.state, app.state.lifecycle.now())
+        .await
+        .unwrap();
+    assert_eq!(r.audit_pruned, 1);
+    let left = audit_actions(&app).await;
+    assert!(!left.contains(&"old.400".to_owned()), "{left:?}");
+    assert!(left.contains(&"old.300".to_owned()) && left.contains(&"old.40".to_owned()));
+
+    // Shorter: 30 days. Members can't change it; the change is audited.
+    let (s, v) = patch_team(&app, BOB, json!({ "audit_retention_days": 30 })).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let (s, v) = patch_team(&app, ALICE, json!({ "audit_retention_days": 7 })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("between 30 and 3650 days")
+    );
+    let (s, v) = patch_team(&app, ALICE, json!({ "audit_retention_days": 30 })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["audit_retention_days"], 30);
+    let r = crate::lifecycle::sweep(&app.state, app.state.lifecycle.now())
+        .await
+        .unwrap();
+    assert_eq!(r.audit_pruned, 2);
+    let left = audit_actions(&app).await;
+    assert_eq!(left[0], "team.settings", "{left:?}");
+    assert!(!left.iter().any(|a| a.starts_with("old.")), "{left:?}");
+}
+
+#[tokio::test]
+async fn admins_change_the_default_quota_for_new_members() {
+    let app = test_app().await;
+    users(&app).await;
+    let q =
+        json!({ "max_vcpus": 6, "max_memory_mib": 12288, "max_disk_gib": 150, "max_running": 2 });
+    let (s, v) = patch_team(&app, BOB, json!({ "default_quota": q })).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let huge =
+        json!({ "max_vcpus": 99999, "max_memory_mib": 1, "max_disk_gib": 1, "max_running": 1 });
+    let (s, v) = patch_team(&app, ALICE, json!({ "default_quota": huge })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, v) = patch_team(&app, ALICE, json!({ "default_quota": q })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["default_quota"], q);
+    // New people get it; Bob (already here) keeps his.
+    let (_, carol) = get(&app, "/api/me", CAROL).await;
+    assert_eq!(carol["quota"], q);
+    let (_, bob) = get(&app, "/api/me", BOB).await;
+    assert_eq!(bob["quota"]["max_running"], 3);
+    // Audited with before and after.
+    let (_, audit) = get(&app, "/api/audit", ALICE).await;
+    let e = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["action"] == "team.settings")
+        .unwrap();
+    assert_eq!(e["detail"]["default_quota"]["after"], q);
+    assert_eq!(e["detail"]["default_quota"]["before"]["max_running"], 3);
+    assert!(e["detail"].get("audit_retention_days").is_none(), "{e}");
+}
+
+// ---------- 9. every audit action labd writes has words in the UI ----------
+
+/// The action of every `audit(` call in labd's source: the first string literal after it
+/// that looks like `thing.verb`.
+fn audit_actions_in(dir: &std::path::Path, out: &mut std::collections::BTreeSet<String>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            if p.file_name().is_some_and(|n| n != "tests") {
+                audit_actions_in(&p, out);
+            }
+            continue;
+        }
+        if p.extension().is_none_or(|x| x != "rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&p).unwrap();
+        for (i, _) in src.match_indices("audit(") {
+            let after = &src[i + "audit(".len()..];
+            let window = &after[..after.len().min(300)];
+            let Some(start) = window.find('"') else {
+                continue;
+            };
+            let rest = &window[start + 1..];
+            let Some(end) = rest.find('"') else { continue };
+            let lit = &rest[..end];
+            let looks_like_action = lit.contains('.')
+                && lit.split('.').all(|w| {
+                    !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                });
+            if looks_like_action {
+                out.insert(lit.to_owned());
+            }
+        }
+    }
+}
+
+#[test]
+fn audit_actions_all_have_words() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut actions = std::collections::BTreeSet::new();
+    audit_actions_in(&root.join("src"), &mut actions);
+    // Sanity: the scan finds the ones we know about.
+    for a in [
+        "machine.create",
+        "snapshot.revert",
+        "team.settings",
+        "console.close",
+    ] {
+        assert!(actions.contains(a), "the scan missed {a}: {actions:?}");
+    }
+    let ts = std::fs::read_to_string(root.join("../../web/src/lib/domain/audit.ts")).unwrap();
+    let missing: Vec<&String> = actions
+        .iter()
+        .filter(|a| !ts.contains(&format!("case '{a}':")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "audit actions without words in web/src/lib/domain/audit.ts (they'd show raw on the Team page): {missing:?}"
+    );
+}

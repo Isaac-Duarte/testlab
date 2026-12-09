@@ -17,5 +17,17 @@
 		{ "owner": "olga@example.com", "name": "olga-private", "os_variant": "ubuntu-24.04-server" },
 		{ "owner": "olga@example.com", "name": "olga-shared", "os_variant": "ubuntu-24.04-server", "shared": true, "notes": "Shared for the **demo**." }
 	],
-	"audit": [{ "actor": "admin@example.com", "action": "settings.update", "target_kind": "setting", "target": "default_quota", "detail": {} }]
+	"audit": [
+		{
+			"actor": "admin@example.com",
+			"action": "team.settings",
+			"target_kind": "team",
+			"detail": {
+				"default_quota": {
+					"before": { "max_vcpus": 16, "max_memory_mib": 32768, "max_disk_gib": 400, "max_running": 3 },
+					"after": { "max_vcpus": 8, "max_memory_mib": 16384, "max_disk_gib": 200, "max_running": 2 }
+				}
+			}
+		}
+	]
 }

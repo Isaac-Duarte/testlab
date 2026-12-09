@@ -22,7 +22,7 @@ Quotas are per person and count against the machine's **owner**:
 - vCPU, RAM and number of running machines: running machines only;
 - disk: every machine except archived ones.
 
-New members get 16 vCPU, 32 GB RAM, 400 GB disk and 3 running machines. Change someone's quota on **Team and capacity → People and quotas → Edit**. Admins have no quota.
+New members get 16 vCPU, 32 GB RAM, 400 GB disk and 3 running machines unless an admin changes that on **Team and capacity → Team defaults → Change** (audited; people who already have a quota keep it). Change someone's quota on **Team and capacity → People and quotas → Edit**. Admins have no quota.
 
 The default for new members can't be changed from the app yet.
 

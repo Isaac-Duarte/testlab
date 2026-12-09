@@ -1182,6 +1182,16 @@ pub async fn audit(
     Ok(())
 }
 
+/// Delete audit entries from before `cutoff` (the retention pass); returns how many.
+pub async fn delete_audit_before(db: &Db, cutoff: OffsetDateTime) -> LabResult<u64> {
+    let r = sqlx::query("DELETE FROM audit_log WHERE at < ?1")
+        .bind(fmt_ts(cutoff))
+        .execute(db)
+        .await
+        .db()?;
+    Ok(r.rows_affected())
+}
+
 /// Newest first, optionally only entries about one target id.
 pub async fn list_audit(
     db: &Db,

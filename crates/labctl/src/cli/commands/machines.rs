@@ -2,7 +2,7 @@
 
 use std::io::IsTerminal;
 
-use lab_core::JobState;
+use lab_core::{CatalogOs, CatalogResponse, JobState, OsFamily, Resources, SizePreset};
 use serde_json::Value;
 
 use super::agent::resolve_profile;
@@ -15,7 +15,7 @@ use crate::render;
 pub(crate) struct CreateArgs {
     pub name: String,
     pub os: Option<String>,
-    pub size: String,
+    pub size: Option<String>,
     pub cpus: Option<u32>,
     pub memory_gib: Option<u64>,
     pub disk_gib: Option<u64>,
@@ -26,6 +26,39 @@ pub(crate) struct CreateArgs {
     pub net: String,
     pub count: Option<u32>,
     pub wait: bool,
+}
+
+/// Pick the smallest standard size preset (`Small`, `Medium`, `Large`) that satisfies `entry`'s
+/// catalog minimums (`min`). Falls back to `Small` when `min` is unset, or `Large` if even
+/// `Large` falls short.
+pub fn default_size_for(catalog: &CatalogResponse, entry: &CatalogOs) -> SizePreset {
+    let Some(min) = entry.min.as_ref() else {
+        return SizePreset::Small;
+    };
+    let preset_os = match entry.os {
+        OsFamily::Windows => OsFamily::Windows,
+        _ => OsFamily::Linux,
+    };
+    for size in [SizePreset::Small, SizePreset::Medium, SizePreset::Large] {
+        let resources = catalog
+            .presets
+            .iter()
+            .find(|p| p.id == size && p.os == preset_os)
+            .map(|p| Resources {
+                vcpus: p.vcpus,
+                memory_mib: p.memory_mib,
+                disk_gib: p.disk_gib,
+            })
+            .or_else(|| Resources::preset(&size, &entry.os));
+        if let Some(r) = resources
+            && r.vcpus >= min.vcpus
+            && r.memory_mib >= min.memory_mib
+            && r.disk_gib >= min.disk_gib
+        {
+            return size;
+        }
+    }
+    SizePreset::Large
 }
 
 /// Parse an expiry duration argument for `labctl extend` / `create --expires`:
@@ -157,11 +190,18 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         None => None,
     };
     let condition = parse_condition(&net, None, None)?;
+    let size_value = if cpus.is_some() {
+        serde_json::json!(SizePreset::Custom)
+    } else if let Some(s) = size {
+        serde_json::json!(s)
+    } else {
+        serde_json::json!(default_size_for(&catalog, entry))
+    };
     let mut body = serde_json::json!({
         "name": name,
         "os": entry.os,
         "os_variant": variant,
-        "size": if cpus.is_some() { "custom" } else { size.as_str() },
+        "size": size_value,
         "take_clean_snapshot": !no_clean_snapshot,
     });
     if let (Some(c), Some(m), Some(d)) = (cpus, memory_gib, disk_gib) {
@@ -421,4 +461,119 @@ pub(crate) async fn login(ctx: &mut Context<'_>, machine: &str) -> Result<(), Cl
     let (l, raw) = ctx.client.login(m.id).await?;
     ctx.emit(&raw, render::login(&m, &l));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use lab_core::{CatalogPreset, Estimate, ImageSetup};
+
+    use super::*;
+
+    fn sample_catalog() -> CatalogResponse {
+        let mut presets = Vec::new();
+        for os in [OsFamily::Windows, OsFamily::Linux] {
+            for id in [SizePreset::Small, SizePreset::Medium, SizePreset::Large] {
+                let r = Resources::preset(&id, &os).unwrap();
+                presets.push(CatalogPreset {
+                    id,
+                    os,
+                    vcpus: r.vcpus,
+                    memory_mib: r.memory_mib,
+                    disk_gib: r.disk_gib,
+                });
+            }
+        }
+        CatalogResponse {
+            os: vec![],
+            presets,
+            media: vec![],
+        }
+    }
+
+    fn os_entry(id: &str, os: OsFamily, min: Option<Resources>) -> CatalogOs {
+        CatalogOs {
+            id: id.into(),
+            os,
+            name: id.into(),
+            description: String::new(),
+            available: true,
+            reason: None,
+            minutes: 1,
+            variant: String::new(),
+            setup: ImageSetup::Download,
+            needs: vec![],
+            downloadable: true,
+            source_page: None,
+            build_minutes: None,
+            min,
+            build_from: None,
+            ready: Estimate::default(),
+            build: None,
+            snapshot: Estimate::default(),
+            make_image: None,
+        }
+    }
+
+    #[test]
+    fn default_size_picks_smallest_fitting_preset() {
+        let cat = sample_catalog();
+
+        let ubuntu_server = os_entry(
+            "ubuntu-24.04-server",
+            OsFamily::Linux,
+            Some(Resources {
+                vcpus: 1,
+                memory_mib: 1024,
+                disk_gib: 8,
+            }),
+        );
+        assert_eq!(default_size_for(&cat, &ubuntu_server), SizePreset::Small);
+
+        let ubuntu_desktop = os_entry(
+            "ubuntu-24.04-desktop",
+            OsFamily::Linux,
+            Some(Resources {
+                vcpus: 2,
+                memory_mib: 4096,
+                disk_gib: 25,
+            }),
+        );
+        assert_eq!(default_size_for(&cat, &ubuntu_desktop), SizePreset::Medium);
+
+        let win11 = os_entry(
+            "win11-24h2",
+            OsFamily::Windows,
+            Some(Resources {
+                vcpus: 2,
+                memory_mib: 4096,
+                disk_gib: 64,
+            }),
+        );
+        assert_eq!(default_size_for(&cat, &win11), SizePreset::Small);
+
+        let macos = os_entry(
+            "macos-15",
+            OsFamily::MacOs,
+            Some(Resources {
+                vcpus: 4,
+                memory_mib: 8192,
+                disk_gib: 64,
+            }),
+        );
+        assert_eq!(default_size_for(&cat, &macos), SizePreset::Large);
+
+        let no_min = os_entry("custom-linux", OsFamily::Linux, None);
+        assert_eq!(default_size_for(&cat, &no_min), SizePreset::Small);
+
+        // Falls back to `Resources::preset` when catalog presets list is empty.
+        let empty_cat = CatalogResponse {
+            os: vec![],
+            presets: vec![],
+            media: vec![],
+        };
+        assert_eq!(
+            default_size_for(&empty_cat, &ubuntu_desktop),
+            SizePreset::Medium
+        );
+    }
 }

@@ -27,6 +27,11 @@ apt install -y ubuntu-desktop-minimal || { apt update; apt install -y --fix-miss
 # at boot so GDM finds a screen on the console.
 echo virtio_gpu > /etc/modules-load.d/testlab-display.conf
 
+# NetworkManager owns the NIC on the desktop, so networkd sees it as unmanaged and
+# systemd-networkd-wait-online times out after 2 minutes on every boot, holding back
+# cloud-init and the guest agent. NetworkManager-wait-online covers network-online.target.
+systemctl mask systemd-networkd-wait-online.service
+
 # Sign in automatically as the machine's account ({{USER}}, made by cloud-init on each clone
 # before the display manager starts). Xorg: the console works the same either way, and
 # Xorg is what remote-support tools on these machines expect.

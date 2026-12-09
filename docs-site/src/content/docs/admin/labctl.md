@@ -53,7 +53,7 @@ labctl exec ubuntu-1 -- uname -a
 labctl exec ubuntu-1 -s -- "systemctl is-active ssh && uptime"
 
 # Windows (PowerShell via --shell)
-labctl exec win11-1 -s -- "Get-Service cuAgentManager | Select-Object Status"
+labctl exec win11-1 -s -- "Get-Service 'ControlUp Agent Manager' | Select-Object Status"
 
 # Custom timeout (1..=600 seconds) and JSON output
 labctl exec ubuntu-1 --timeout 120 -s -- "apt-get update"

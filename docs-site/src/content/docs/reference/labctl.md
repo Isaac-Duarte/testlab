@@ -214,9 +214,8 @@ Options:
           Print raw JSON instead of tables (for scripts)
 
       --size <SIZE>
-          small, medium or large (see `labctl catalog`)
+          Size preset: small, medium, or large (defaults to the smallest preset that fits the OS; see `labctl catalog`)
           
-          [default: small]
           [possible values: small, medium, large]
 
       --cpus <CPUS>
@@ -1016,7 +1015,7 @@ Run a command inside a running machine via the guest agent.
 
 Without `--shell`, the first token is the executable and the rest are its arguments. With `--shell` (`-s`), tokens are joined with spaces and run via `/bin/sh -lc` on Linux or `powershell.exe -NoProfile -NonInteractive -Command` on Windows. Exits with the guest command's exit code so scripts can branch on it directly.
 
-Examples: `labctl exec web-1 -- uname -a` `labctl exec web-1 -s -- "systemctl status nginx | head -n 5"` `labctl exec win11-1 -s -- Get-Service cuAgentManager`
+Examples: `labctl exec web-1 -- uname -a` `labctl exec web-1 -s -- "systemctl status nginx | head -n 5"` `labctl exec win11-1 -s -- "Get-Service 'ControlUp Agent Manager'"`
 
 Usage: labctl exec [OPTIONS] <MACHINE> <COMMAND>...
 

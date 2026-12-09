@@ -174,8 +174,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "size": {
                         "type": "string",
                         "enum": ["small", "medium", "large", "custom"],
-                        "default": "small",
-                        "description": "Size preset ('small', 'medium', 'large', or 'custom')."
+                        "description": "Size preset ('small', 'medium', 'large', or 'custom'). When omitted, automatically picks the smallest preset that satisfies the OS minimum (e.g. 'small' for Ubuntu Server/Windows, 'medium' for Ubuntu Desktop)."
                     },
                     "vcpus": {
                         "type": "integer",

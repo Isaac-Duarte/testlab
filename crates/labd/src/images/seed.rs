@@ -522,6 +522,7 @@ mod tests {
         // A package replaced mid-download (404) refreshes the index and retries.
         assert!(script.contains("apt install -y --download-only ubuntu-desktop-minimal"));
         assert!(script.contains("AutomaticLogin=labadmin"));
+        assert!(script.contains("systemctl mask systemd-networkd-wait-online.service"));
         assert!(!script.contains("{{"));
         assert_eq!(v["write_files"][0]["path"].as_str(), Some(LINUX_SETUP_PATH));
         let run = v["runcmd"][1][2].as_str().unwrap();

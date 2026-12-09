@@ -19,7 +19,7 @@ pub use commands::guest::{
     plan_cp,
 };
 pub use commands::host::migrate_root_problem;
-pub use commands::machines::{check_confirmation, parse_days};
+pub use commands::machines::{check_confirmation, default_size_for, parse_days};
 pub use commands::network::parse_condition;
 pub use commands::{BUILD_WAIT_TIMEOUT, WAIT_TIMEOUT};
 

@@ -87,9 +87,10 @@ pub enum Command {
         /// catalog`). Optional with --image.
         #[arg(long)]
         os: Option<String>,
-        /// small, medium or large (see `labctl catalog`).
-        #[arg(long, default_value = "small", value_parser = ["small", "medium", "large"])]
-        size: String,
+        /// Size preset: small, medium, or large (defaults to the smallest preset that fits the OS;
+        /// see `labctl catalog`).
+        #[arg(long, value_parser = ["small", "medium", "large"])]
+        size: Option<String>,
         /// Custom size: vCPUs (with --memory-gib and --disk-gib; overrides --size).
         #[arg(long, requires_all = ["memory_gib", "disk_gib"])]
         cpus: Option<u32>,
@@ -288,7 +289,7 @@ pub enum Command {
     /// Examples:
     ///   `labctl exec web-1 -- uname -a`
     ///   `labctl exec web-1 -s -- "systemctl status nginx | head -n 5"`
-    ///   `labctl exec win11-1 -s -- Get-Service cuAgentManager`
+    ///   `labctl exec win11-1 -s -- "Get-Service 'ControlUp Agent Manager'"`
     Exec {
         /// Machine name, id, or id prefix.
         machine: String,

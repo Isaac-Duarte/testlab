@@ -13,9 +13,105 @@ use crate::state::AppState;
 
 /// How often a waiting job asks the guest agent.
 pub const POLL: Duration = Duration::from_secs(3);
+/// How often a waiting job checks whether a Linux desktop's graphical session is up.
+pub const DESKTOP_POLL: Duration = Duration::from_secs(2);
 /// A boot this recent (a Start, Restart or create job, or the machine's state changing) means
 /// a guest agent that doesn't answer is most likely still starting.
 pub const RECENT_BOOT: Duration = Duration::from_mins(5);
+
+/// Shell command that succeeds once a Linux desktop's graphical session (GDM + GNOME Shell)
+/// is active, so the browser console and screenshots show the desktop instead of a black screen.
+pub const DESKTOP_READY_CMD: &str =
+    "systemctl is-active --quiet graphical.target && pgrep -x gnome-shell >/dev/null 2>&1";
+
+/// Does this machine boot a Linux graphical desktop (e.g. `ubuntu-24.04-desktop`)?
+pub fn is_linux_desktop(os: OsFamily, os_variant: &str) -> bool {
+    os == OsFamily::Linux
+        && crate::catalog::Catalog::embedded()
+            .os_entry(os_variant)
+            .is_some_and(crate::catalog::OsEntry::is_linux_desktop)
+}
+
+/// Probe whether the Linux graphical desktop session is up inside the guest.
+pub async fn desktop_ready(provider: &Arc<dyn Provider>, backend_ref: &str) -> bool {
+    let args = vec!["-c".to_owned(), DESKTOP_READY_CMD.to_owned()];
+    matches!(
+        provider
+            .exec(backend_ref, "/bin/sh", &args, Some(Duration::from_secs(10)))
+            .await,
+        Ok(out) if out.exit_code == 0
+    )
+}
+
+/// Wait until a Linux desktop's graphical session (`gnome-shell` on `graphical.target`) is up,
+/// bounded by `limit`.
+///
+/// Returns `Ok(true)` once the desktop is running, or `Ok(false)` on timeout or cancellation
+/// (degrading gracefully so a slow desktop boot never fails machine creation, start, or reboot).
+pub async fn wait_desktop_ready(
+    ctx: &JobCtx,
+    provider: &Arc<dyn Provider>,
+    backend_ref: &str,
+    limit: Duration,
+    progress: Option<f32>,
+) -> LabResult<bool> {
+    wait_desktop_ready_with_poll(ctx, provider, backend_ref, limit, DESKTOP_POLL, progress).await
+}
+
+pub(crate) async fn wait_desktop_ready_with_poll(
+    ctx: &JobCtx,
+    provider: &Arc<dyn Provider>,
+    backend_ref: &str,
+    limit: Duration,
+    poll: Duration,
+    progress: Option<f32>,
+) -> LabResult<bool> {
+    let started = tokio::time::Instant::now();
+    let mut logged_waiting = false;
+    let mut logged_min = 0;
+    loop {
+        if desktop_ready(provider, backend_ref).await {
+            if logged_waiting {
+                ctx.log(format!(
+                    "Desktop session is ready ({} s)",
+                    started.elapsed().as_secs()
+                ))
+                .await?;
+            }
+            return Ok(true);
+        }
+        let waited = started.elapsed();
+        if waited >= limit {
+            ctx.log(
+                "The desktop session didn't finish loading within the wait limit; continuing anyway.",
+            )
+            .await?;
+            return Ok(false);
+        }
+        if !logged_waiting {
+            logged_waiting = true;
+            ctx.log("Waiting for the desktop to load").await?;
+        }
+        ctx.update_quiet(
+            format!("Waiting for the desktop to load ({} s)", waited.as_secs()),
+            progress,
+        )
+        .await?;
+        let minutes = waited.as_secs() / 60;
+        if minutes > logged_min {
+            logged_min = minutes;
+            ctx.log(format!(
+                "Still waiting for the desktop to load: {minutes} min"
+            ))
+            .await?;
+        }
+        let sleep_for = poll.min(limit.saturating_sub(waited));
+        tokio::select! {
+            () = tokio::time::sleep(sleep_for) => {}
+            () = ctx.cancellation().cancelled() => return Ok(false),
+        }
+    }
+}
 
 /// The command that prints seconds since the guest booted (also how tests recognise it).
 pub fn uptime_command(os: OsFamily) -> (&'static str, Vec<String>) {
@@ -92,6 +188,17 @@ pub async fn wait_up(
                     Some(t) => saw_down || up <= t.elapsed().as_secs() + 10,
                 };
                 if fresh {
+                    if is_linux_desktop(m.os, &m.os_variant) {
+                        let remaining = limit.saturating_sub(started.elapsed());
+                        let _ = wait_desktop_ready(
+                            ctx,
+                            provider,
+                            &m.backend_ref,
+                            remaining,
+                            Some(progress),
+                        )
+                        .await?;
+                    }
                     return Ok(started.elapsed());
                 }
             }
@@ -190,5 +297,14 @@ mod tests {
     fn uptime_commands() {
         assert_eq!(uptime_command(OsFamily::Linux).0, "/bin/cat");
         assert!(uptime_command(OsFamily::Windows).1[2].contains("LastBootUpTime"));
+    }
+
+    #[test]
+    fn is_linux_desktop_identifies_desktop_only() {
+        assert!(is_linux_desktop(OsFamily::Linux, "ubuntu-24.04-desktop"));
+        assert!(!is_linux_desktop(OsFamily::Linux, "ubuntu-24.04-server"));
+        assert!(!is_linux_desktop(OsFamily::Windows, "win11-24h2"));
+        assert!(!is_linux_desktop(OsFamily::Windows, "ubuntu-24.04-desktop"));
+        assert!(!is_linux_desktop(OsFamily::Linux, "unknown-variant"));
     }
 }

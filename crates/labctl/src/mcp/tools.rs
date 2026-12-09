@@ -540,7 +540,9 @@ async fn create_machine(client: &Client, config: &McpConfig, args: Value) -> Cal
             }
         }
     } else {
-        let size = args.size.unwrap_or(SizePreset::Small);
+        let size = args
+            .size
+            .unwrap_or_else(|| crate::cli::default_size_for(&catalog, entry));
         if size == SizePreset::Custom {
             return CallToolResult::error(
                 "size='custom' requires vcpus, memory_mib, and disk_gib.",

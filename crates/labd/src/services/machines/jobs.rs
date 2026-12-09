@@ -247,7 +247,8 @@ async fn run_create(
             .as_ref()
             .and_then(|p| p.guest.as_ref())
             .map(|g| (g.hostname.clone(), spec.os));
-        if !wait_ready(&ctx, &provider, &backend_ref, limit, expect).await? {
+        let wait_desktop = crate::guest::is_linux_desktop(spec.os, &spec.os_variant);
+        if !wait_ready(&ctx, &provider, &backend_ref, limit, expect, wait_desktop).await? {
             let suffix = if clean.is_some() {
                 "taking the clean snapshot anyway."
             } else {
@@ -357,23 +358,40 @@ async fn wait_ready(
     backend_ref: &str,
     limit: Duration,
     expect_hostname: Option<(String, OsFamily)>,
+    wait_desktop: bool,
 ) -> LabResult<bool> {
     let started = tokio::time::Instant::now();
     let mut last_note = 0;
     loop {
         if let Ok(Some(ip)) = provider.ip_address(backend_ref).await {
-            match &expect_hostname {
+            let ready = match &expect_hostname {
                 None => {
                     ctx.log(format!("It's up: network address {ip}")).await?;
-                    return Ok(true);
+                    true
                 }
                 Some((want, os)) => {
                     if guest_hostname_is(provider, backend_ref, want, os).await {
                         ctx.log(format!("It's up as {want}: network address {ip}"))
                             .await?;
-                        return Ok(true);
+                        true
+                    } else {
+                        false
                     }
                 }
+            };
+            if ready {
+                if wait_desktop {
+                    let remaining = limit.saturating_sub(started.elapsed());
+                    let _ = crate::guest::wait_desktop_ready(
+                        ctx,
+                        provider,
+                        backend_ref,
+                        remaining,
+                        None,
+                    )
+                    .await?;
+                }
+                return Ok(true);
             }
         }
         let waited = started.elapsed();

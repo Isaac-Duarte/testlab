@@ -290,3 +290,248 @@ async fn failed_desktop_setup_fails_the_build_and_removes_the_vm() {
         .unwrap();
     assert_eq!(failed["state"], "failed");
 }
+
+#[tokio::test]
+async fn desktop_create_polls_until_graphical_session_is_ready() {
+    use std::sync::atomic::AtomicU32;
+
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+
+    let probes = Arc::new(AtomicU32::new(0));
+    let probes_c = probes.clone();
+    *app.provider.guest_handler.lock().unwrap() = Some(Arc::new(move |_vm, program, args| {
+        if program == "/bin/sh"
+            && args.first().map(String::as_str) == Some("-c")
+            && args.get(1).map(String::as_str) == Some(crate::guest::DESKTOP_READY_CMD)
+        {
+            let n = probes_c.fetch_add(1, Ordering::SeqCst) + 1;
+            return Some(ExecOutput {
+                // Ready on the third probe (0 = ready, 1 = still starting).
+                exit_code: i32::from(n < 3),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        None
+    }));
+
+    let (s, v) = post(
+        &app,
+        "/api/machines",
+        ALICE,
+        json!({
+            "name": "desk-poll",
+            "os": "linux",
+            "os_variant": DESKTOP,
+            "size": "medium",
+            "take_clean_snapshot": false,
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let job_id = v["job"]["id"].as_str().unwrap();
+    let job = wait_job(&app, job_id).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert_eq!(probes.load(Ordering::SeqCst), 3);
+
+    let (_, logs) = get(&app, &format!("/api/jobs/{job_id}/log"), ALICE).await;
+    let lines: Vec<&str> = logs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["message"].as_str())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Waiting for the desktop to load")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("Desktop session is ready")),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_graphical_timeout_degrades_gracefully() {
+    use std::sync::atomic::AtomicU32;
+
+    let app = test_app_custom(Arc::new(crate::images::FakeImages), |c| {
+        c.ready_timeout_secs = 1;
+    })
+    .await;
+    get(&app, "/api/me", ALICE).await;
+
+    let probes = Arc::new(AtomicU32::new(0));
+    let probes_c = probes.clone();
+    *app.provider.guest_handler.lock().unwrap() = Some(Arc::new(move |_vm, program, args| {
+        if program == "/bin/sh"
+            && args.first().map(String::as_str) == Some("-c")
+            && args.get(1).map(String::as_str) == Some(crate::guest::DESKTOP_READY_CMD)
+        {
+            probes_c.fetch_add(1, Ordering::SeqCst);
+            return Some(ExecOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        None
+    }));
+
+    let (s, v) = post(
+        &app,
+        "/api/machines",
+        ALICE,
+        json!({
+            "name": "desk-timeout",
+            "os": "linux",
+            "os_variant": DESKTOP,
+            "size": "medium",
+            "take_clean_snapshot": false,
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let job_id = v["job"]["id"].as_str().unwrap();
+    let job = wait_job(&app, job_id).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert!(probes.load(Ordering::SeqCst) >= 1);
+
+    let (_, m) = get(
+        &app,
+        &format!("/api/machines/{}", v["machine"]["id"].as_str().unwrap()),
+        ALICE,
+    )
+    .await;
+    assert_eq!(m["state"], "running", "{m}");
+
+    let (_, logs) = get(&app, &format!("/api/jobs/{job_id}/log"), ALICE).await;
+    let lines: Vec<&str> = logs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["message"].as_str())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("desktop session didn't finish loading")),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn server_linux_never_probes_graphical_session() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+
+    let (s, v) = post(
+        &app,
+        "/api/machines",
+        ALICE,
+        json!({
+            "name": "srv-no-gui",
+            "os": "linux",
+            "os_variant": SERVER,
+            "size": "small",
+            "take_clean_snapshot": false,
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let job = wait_job(&app, v["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+
+    let id = v["machine"]["id"].as_str().unwrap();
+    let (s, rv) = post(
+        &app,
+        &format!("/api/machines/{id}/reboot"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{rv}");
+    let rjob = wait_job(&app, rv["id"].as_str().unwrap()).await;
+    assert_eq!(rjob.state, JobState::Succeeded, "{rjob:?}");
+
+    let execs = app.provider.execs.lock().unwrap().clone();
+    assert!(
+        !execs
+            .iter()
+            .any(|(_, _, args)| args.iter().any(|a| a == crate::guest::DESKTOP_READY_CMD)),
+        "Ubuntu Server must not run the desktop readiness probe: {execs:?}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_reboot_waits_for_graphical_session() {
+    use std::sync::atomic::AtomicU32;
+
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+
+    let (s, v) = post(
+        &app,
+        "/api/machines",
+        ALICE,
+        json!({
+            "name": "desk-reboot",
+            "os": "linux",
+            "os_variant": DESKTOP,
+            "size": "medium",
+            "take_clean_snapshot": false,
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let job = wait_job(&app, v["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+
+    let probes = Arc::new(AtomicU32::new(0));
+    let probes_c = probes.clone();
+    *app.provider.guest_handler.lock().unwrap() = Some(Arc::new(move |_vm, program, args| {
+        if program == "/bin/sh"
+            && args.first().map(String::as_str) == Some("-c")
+            && args.get(1).map(String::as_str) == Some(crate::guest::DESKTOP_READY_CMD)
+        {
+            let n = probes_c.fetch_add(1, Ordering::SeqCst) + 1;
+            return Some(ExecOutput {
+                exit_code: i32::from(n < 2),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        None
+    }));
+
+    let id = v["machine"]["id"].as_str().unwrap();
+    let (s, rv) = post(
+        &app,
+        &format!("/api/machines/{id}/reboot"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{rv}");
+    let rjob_id = rv["id"].as_str().unwrap();
+    let rjob = wait_job(&app, rjob_id).await;
+    assert_eq!(rjob.state, JobState::Succeeded, "{rjob:?}");
+    assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+    let (_, logs) = get(&app, &format!("/api/jobs/{rjob_id}/log"), ALICE).await;
+    let lines: Vec<&str> = logs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["message"].as_str())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Waiting for the desktop to load")),
+        "{lines:?}"
+    );
+}

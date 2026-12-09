@@ -1236,3 +1236,68 @@ async fn create_with_image_name_prefix_ambiguity_and_missing() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(o.stdout.contains("Deleted deletable-base"), "{}", o.stdout);
 }
+
+#[tokio::test]
+async fn create_picks_smallest_fitting_size_and_honors_explicit_small() {
+    let (_app, url) = labd_as_alice().await;
+
+    // Ubuntu Desktop requires >=4 GiB RAM / 25 GiB disk: omitting --size picks medium.
+    let o = labctl(
+        &url,
+        &[
+            "create",
+            "desk-auto",
+            "--os",
+            "ubuntu-24.04-desktop",
+            "--no-clean-snapshot",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "desk-auto: ready.\n");
+
+    let o = labctl(&url, &["--json", "machine", "desk-auto"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(m["resources"]["vcpus"], 4);
+    assert_eq!(m["resources"]["memory_mib"], 4096);
+    assert_eq!(m["resources"]["disk_gib"], 40);
+
+    // Ubuntu Server fits small when --size is omitted.
+    let o = labctl(
+        &url,
+        &[
+            "create",
+            "srv-auto",
+            "--os",
+            "ubuntu-24.04-server",
+            "--no-clean-snapshot",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = labctl(&url, &["--json", "machine", "srv-auto"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(m["resources"]["vcpus"], 2);
+    assert_eq!(m["resources"]["memory_mib"], 2048);
+    assert_eq!(m["resources"]["disk_gib"], 24);
+
+    // Explicit --size small is still passed through to labd and rejected with its minimum hint.
+    let o = labctl(
+        &url,
+        &[
+            "create",
+            "desk-small",
+            "--os",
+            "ubuntu-24.04-desktop",
+            "--size",
+            "small",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("needs at least"), "{}", o.stderr);
+}

@@ -855,3 +855,49 @@ async fn cli_rejects_empty_prefix() {
     let stderr = String::from_utf8(err).unwrap();
     assert!(stderr.contains("--prefix must not be empty"), "{stderr}");
 }
+
+#[tokio::test]
+async fn create_machine_omitted_size_defaults_to_smallest_fitting_preset() {
+    let (_app, url) = labd_as_alice().await;
+    let mut mcp = McpHarness::spawn(&url, None);
+
+    // Omitting `size` for Ubuntu Desktop auto-selects `medium` (4 vCPU, 4096 MiB, 40 GiB).
+    let created = mcp
+        .call_tool_json(
+            "create_machine",
+            json!({
+                "name": "desk-mcp",
+                "os_variant": "ubuntu-24.04-desktop",
+                "take_clean_snapshot": false,
+                "wait": true
+            }),
+        )
+        .await;
+    assert_eq!(created["job"]["state"], "succeeded");
+    assert_eq!(created["machine"]["resources"]["vcpus"], 4);
+    assert_eq!(created["machine"]["resources"]["memory_mib"], 4096);
+    assert_eq!(created["machine"]["resources"]["disk_gib"], 40);
+
+    // Explicit `size: "small"` is still honored and rejected by labd's minimum check.
+    let err = mcp
+        .call_tool(
+            "create_machine",
+            json!({
+                "name": "desk-mcp-small",
+                "os_variant": "ubuntu-24.04-desktop",
+                "size": "small",
+                "take_clean_snapshot": false
+            }),
+        )
+        .await;
+    assert_eq!(err["isError"], true, "{err}");
+    assert!(
+        err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("needs at least"),
+        "{err}"
+    );
+
+    mcp.shutdown().await;
+}

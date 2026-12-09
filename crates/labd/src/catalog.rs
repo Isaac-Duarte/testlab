@@ -127,6 +127,11 @@ impl OsEntry {
     pub fn download_is_golden(&self) -> bool {
         self.install == InstallMethod::CloudInit
     }
+
+    /// Linux desktop images (GDM + GNOME Shell) boot a graphical session on top of the OS.
+    pub fn is_linux_desktop(&self) -> bool {
+        self.os == OsFamily::Linux && self.build == Some(CloudBuildKind::Desktop)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

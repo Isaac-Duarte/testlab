@@ -592,6 +592,17 @@ impl Provider for FakeProvider {
                 stderr: String::new(),
             });
         }
+        // Linux desktop graphical session readiness probe: ready by default so tests stay fast.
+        if program == "/bin/sh"
+            && args.first().map(String::as_str) == Some("-c")
+            && args.get(1).map(String::as_str) == Some(crate::guest::DESKTOP_READY_CMD)
+        {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
         // Seconds since boot (Start and Restart wait for the guest agent): a guest
         // that booted moments ago.
         if (program == "/bin/cat" && args.first().map(String::as_str) == Some("/proc/uptime"))

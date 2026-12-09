@@ -54,7 +54,13 @@ In Testlab:
   The code and the tenant are each passed as one argument. They are checked when the profile is
   saved: no whitespace and no quotes. Testlab appends the profile's group and proxy as `GROUP=`
   and `PROXY=` unless the command already sets them. It appends `ONLYSTARTONBOOT=1` when you tick
-  "Start on first boot" (`labctl agent install --start-on-first-boot`).
+  "Start on first boot" (`labctl agent install --start-on-first-boot`). The Agent tab then says
+  "Installed. Starts on the next restart" (not a failed service) until the machine restarts
+  through Testlab or the agent is seen running. The option is for a machine that becomes a
+  base image: make the base image while the machine still runs (Make base image…, WP-21,
+  ADR-0004); a running machine never boots for it, so the agent stays unregistered. Each
+  machine created from that image starts with the agent marked installed and registers on its
+  first boot.
 - **What an install does.**
   1. Takes the "before-agent" snapshot. If one already exists, it is kept.
   2. Copies the MSI to `C:\Windows\Temp\testlab-agent\`.
@@ -71,7 +77,11 @@ In Testlab:
   - the msiexec log (`C:\Windows\Temp\testlab-agent\install.log`, which is UTF-16; the
     tenant and code are scrubbed from it);
   - any files under `Program Files\ControlUp`, `Program Files (x86)\ControlUp`,
-    `ProgramData\ControlUp` and `Smart-X`.
+    `ProgramData\ControlUp` and `Smart-X`;
+  - `Event Log\ControlUp events.txt`: Windows Event Log entries from the sources "SIP Agent",
+    "ControlUp SIP Agent" and "ControlUp Agent Manager", any log whose name contains
+    ControlUp or SIP, and MsiInstaller events that mention ControlUp (exported as text with
+    `Get-WinEvent`, so the tenant and code are scrubbed from it like the other files).
 
   Big files keep only their last 20 MiB.
 

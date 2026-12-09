@@ -96,7 +96,7 @@
 	const makeImageSecs = $derived(
 		catalog.data?.os.find((o) => o.id === m?.os_variant)?.make_image?.seconds || 15 * 60
 	);
-	// WP-21: Windows machines Testlab made can become base images (owner or admin).
+	// Windows machines Testlab made can become base images (owner or admin).
 	const canMakeImage = $derived(
 		!!m &&
 			canManage &&
@@ -111,7 +111,7 @@
 	);
 	const terminal = $derived(m ? opensTerminal(m) : false);
 	const clean = $derived(snapshots.data?.find((s) => s.name === 'clean'));
-	// PM decision (rev 1): right after a reset to clean the agent is gone, so Install agent is
+	// Right after a reset to clean the agent is gone, so Install agent is promoted to
 	// the main action, when some profile can install it on this system.
 	const agentProfiles = agentProfilesQuery();
 	const agentFirst = $derived(

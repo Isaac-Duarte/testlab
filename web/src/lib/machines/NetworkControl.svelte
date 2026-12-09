@@ -1,5 +1,5 @@
 <script lang="ts">
-	// WP-15, machine page: the network condition, changed live (no restart). Anyone who can
+	// Machine page: the network condition, changed live (no restart). Anyone who can
 	// use the machine; imported machines keep their own network (not shown for them).
 	import { api } from '#lib/api/client.js';
 	import type { Machine } from '#lib/api/types/Machine.js';

@@ -1,4 +1,4 @@
-// Archiving machines (WP-18): an archived machine only exists as a compressed copy on the
+// Archiving machines: an archived machine only exists as a compressed copy on the
 // archive drive. No VM, no RAM, not in the disk quota; restore it to use it again. labd
 // refuses start, stop, console and snapshots on it (409).
 import type { Machine } from '#lib/api/types/Machine.js';

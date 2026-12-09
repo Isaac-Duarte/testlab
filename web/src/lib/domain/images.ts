@@ -52,7 +52,7 @@ export function pickImage(images: Image[], catalogId: string, kind: ImageKind): 
 }
 
 /**
- * A failed file whose job was cancelled, not one that broke (WP-27): say "Cancelled", not
+ * A failed file whose job was cancelled, not one that broke: say "Cancelled", not
  * "Didn’t work". `jobState` when the job is known; labd's error says so otherwise.
  */
 export function wasCancelled(
@@ -163,7 +163,7 @@ export function deleteBlocker(
 	if (img.state === 'pending')
 		return 'It’s still being downloaded, verified or built. Cancel or wait for it to finish.';
 	if (img.used_by > 0) {
-		// Name them (WP-27): "Delete that machine first" alone leaves people searching.
+		// Name them: "Delete that machine first" alone leaves people searching.
 		const names = img.used_by_names ?? [];
 		const list = names.length
 			? ` (${names.length > 5 ? `${names.slice(0, 5).join(', ')} and ${names.length - 5} more` : names.join(', ')})`

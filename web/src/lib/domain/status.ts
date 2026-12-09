@@ -80,7 +80,7 @@ export function waitingLabel(j: Pick<Job, 'created_at'>, now = Date.now()): stri
  */
 export function machineStatus(state: MachineState, job?: Job | null): StatusLook {
 	if (job && isActiveJob(job)) {
-		// Going back to the snapshot called clean is "Resetting" everywhere (prototype rev 1).
+		// Going back to the snapshot called clean is always shown as "Resetting".
 		const verb =
 			job.kind === 'revert' && /["“]clean["”]/.test(job.message)
 				? 'Resetting'

@@ -1,4 +1,4 @@
-// Archive and restore (WP-18): the round trip, what a member sees of someone else's archived
+// Archive and restore: the round trip, what a member sees of someone else's archived
 // machine, and the archive drive being unplugged or full (fake mode simulates the drive:
 // fixture `archive-drive`, `setArchiveDrive`).
 import {
@@ -61,7 +61,7 @@ test('archive a running machine, find it under Archived, restore and start it', 
 	// The page becomes the archived view.
 	const panel = page.getByRole('region', { name: 'This machine is archived' });
 	await expect(panel).toBeVisible();
-	// Where it is on the host is for admins only (WP-23).
+	// Where it is on the host is for admins only.
 	await expect(panel.getByText('Where', { exact: true })).toHaveCount(0);
 	await expect(panel.getByText('clean', { exact: true })).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Start' })).toHaveCount(0);
@@ -128,7 +128,7 @@ test('archive drive unplugged: said up front, archiving and restoring refused wi
 	await open(page, 'max-server');
 	await page.getByRole('button', { name: 'Archive…' }).click();
 	const dialog = page.getByRole('alertdialog', { name: 'Archive max-server?' });
-	// A member is told to ask an admin: no host path, no sudo (WP-23).
+	// A member is told to ask an admin: no host path, no sudo.
 	await expect(dialog.getByRole('note')).toContainText(
 		"The drive for the archive isn't connected. Ask an admin to connect it."
 	);

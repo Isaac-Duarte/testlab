@@ -1,5 +1,5 @@
 <script lang="ts">
-	// WP-15: pick a network condition: normal, offline, isolated (with a group), a slow
+	// Pick a network condition: normal, offline, isolated (with a group), a slow
 	// preset, or custom slow values. Used by the wizard and the machine page.
 	import type { NetShaping } from '#lib/api/types/NetShaping.js';
 	import type { NetworkOptions } from '#lib/api/types/NetworkOptions.js';

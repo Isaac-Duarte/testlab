@@ -1,4 +1,4 @@
-// The ControlUp agent on a Linux machine (WP-12), against labd-e2e's scripted Ubuntu guest:
+// The ControlUp agent on a Linux machine, against labd-e2e's scripted Ubuntu guest:
 // install with ControlUp's install script, check, collect logs (files + journal), uninstall,
 // and a failed install that says why. Fixture: linux-agent.json.
 import { expect, loginAs, resetFixture, test, USERS } from '../support';
@@ -123,7 +123,7 @@ test('admin: switching Linux to Automatic fills in the install script command', 
 	// labd refuses a command the install script can't take.
 	await edit.locator('#cmd-linux').fill('/bin/sh "{installer}" -t "{tenant}"');
 	await edit.getByRole('button', { name: 'Save profile' }).click();
-	// On the command itself (WP-27), with labd's hint.
+	// Validation error is attached to the command field itself, with labd's hint.
 	await expect(edit.locator('#cmd-linux')).toHaveAttribute('aria-invalid', 'true');
 	await expect(edit.getByRole('alert')).toContainText(
 		/The Linux install command won't work: it doesn't pass the registration code/

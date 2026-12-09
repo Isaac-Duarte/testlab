@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Where Testlab keeps its files (WP-18): one row per location with its folder, free space,
+	// Where Testlab keeps its files: one row per location with its folder, free space,
 	// the disk under it, and plain words when it can't be used (e.g. the USB drive is out).
 	import type { StorageLocation } from '#lib/api/types/StorageLocation.js';
 	import { diskSize } from '#lib/domain/format.js';

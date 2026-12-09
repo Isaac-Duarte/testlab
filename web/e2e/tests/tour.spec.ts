@@ -1,7 +1,7 @@
-// The first-login tour (WP-16): once per person, skippable, keyboard and phone friendly,
+// The first-login tour: once per person, skippable, keyboard and phone friendly,
 // restartable from Help, and never in the way when the API fails.
 import AxeBuilder from '@axe-core/playwright';
-import { expect, loginAs, showTour, test, USERS } from '../support';
+import { expect, loginAs, resetFixture, showTour, test, USERS } from '../support';
 
 const TOUR = { name: /Welcome to Testlab|Machines|New machine|On a machine’s page|Help/ };
 
@@ -185,4 +185,42 @@ test('saving "seen" can fail without blocking: the tour still closes', async ({
 	await expect(page.getByRole('heading', { name: 'Machines', level: 1 })).toBeVisible();
 	await page.waitForTimeout(300);
 	await expect(page.getByRole('dialog')).toHaveCount(0);
+});
+
+test('tour: the count matches, an admin with no image is sent to Images, the preview isn’t buttons', async ({
+	page,
+	request
+}) => {
+	await resetFixture(request, 'empty');
+	await showTour(request, 'admin');
+	await loginAs(page, 'admin');
+	await page.goto('/');
+	const first = page.getByRole('dialog', { name: 'Welcome to Testlab' });
+	await expect(first).toContainText('Five short steps');
+	await expect(first.getByText('Step 1 of 5', { exact: true })).toBeVisible();
+	await first.getByRole('button', { name: 'Next' }).click();
+	await page.getByRole('dialog').getByRole('button', { name: 'Next' }).click();
+	const setup = page.getByRole('dialog', { name: 'Set up a base image' });
+	await expect(setup).toContainText('On Images, download Ubuntu Server');
+	// It points at Images in the navigation (the ring sits on it).
+	const ring = await page.locator('.tour-dim.spot').boundingBox();
+	const images = await page
+		.getByRole('complementary', { name: 'Testlab navigation' })
+		.getByRole('link', { name: 'Images' })
+		.boundingBox();
+	expect(ring).not.toBeNull();
+	expect(Math.abs(ring!.y - images!.y)).toBeLessThan(10);
+	await setup.getByRole('button', { name: 'Next' }).click();
+	const art = page.getByRole('dialog', { name: 'On a machine’s page' });
+	await expect(art.getByText('The buttons, as they look on a machine’s page')).toBeVisible();
+	// Only the tour's own buttons are buttons.
+	await expect(
+		art.locator('.btn').filter({ hasText: /Open desktop|Take snapshot|Reset to clean/ })
+	).toHaveCount(0);
+	const r = await new AxeBuilder({ page })
+		.withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+		.analyze();
+	expect(r.violations.flatMap((v) => v.nodes.map((n) => `${v.id}: ${n.target.join(' ')}`))).toEqual(
+		[]
+	);
 });

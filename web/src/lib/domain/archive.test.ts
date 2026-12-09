@@ -3,7 +3,7 @@ import { archived, job, machine } from '#lib/test-fixtures.js';
 import { archiveBlocker, isArchived, snapshotFate, splitArchived } from './archive.js';
 import { JOB_NAMES, jobTitle, machineStatus } from './status.js';
 
-describe('archived machines (WP-18)', () => {
+describe('archived machines', () => {
 	it('badge: Archived, with its own shape (not the Stopped square)', () => {
 		expect(machineStatus('archived')).toEqual({
 			tone: 'stop',

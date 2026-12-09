@@ -7,7 +7,7 @@
 	import Meter from '#lib/ui/Meter.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 
-	// Members don't see the graphics card strip (prototype rev 1: no jargon on member screens).
+	// Members don't see the graphics card strip (keeps member screens free of GPU jargon).
 	let { machines, admin = false }: { machines: Machine[] | undefined; admin?: boolean } = $props();
 	const cap = capacityQuery();
 

@@ -1,4 +1,4 @@
-// ControlUp agent: pure helpers for profiles and a machine's agent (ADR-0002 #5, #6, #12, #13).
+// ControlUp agent: pure helpers for profiles and a machine's agent.
 // The data comes from labd (#lib/api/agent.ts); this file only names and shapes it.
 import type { AgentMethod } from '#lib/api/types/AgentMethod.js';
 import type { AgentOsMethod } from '#lib/api/types/AgentOsMethod.js';
@@ -98,7 +98,7 @@ export const COMMAND_PLACEHOLDERS: [string, string][] = [
 export const DEFAULT_WINDOWS_COMMAND =
 	'msiexec /i "{installer}" /qn DEVREGCODE="{code}" TENANT="{tenant}" ALLUSERS=1 /l*v "{log}"';
 
-/** ControlUp's Linux install script, run as root (WP-12). */
+/** ControlUp's Linux install script, run as root. */
 export const DEFAULT_LINUX_COMMAND = '/bin/sh "{installer}" -t "{tenant}" -d "{code}"';
 
 /** What a method switched to Automatic starts with, per OS ('' = none). */

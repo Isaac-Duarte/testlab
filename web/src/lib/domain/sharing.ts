@@ -1,4 +1,4 @@
-// Sharing (ADR-0002 #2 and its WP-05b amendment): `shared` = shared with the whole team.
+// Sharing: `shared` = shared with the whole team.
 // Everyone sees every machine; sharing lets anyone open and use it. Deleting,
 // going back to a snapshot and changing sharing stay with the owner and admins.
 import type { Machine } from '#lib/api/types/Machine.js';

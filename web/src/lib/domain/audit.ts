@@ -65,8 +65,8 @@ function quotaText(q: unknown): string {
 }
 
 /**
- * labd puts the machine's name in every machine entry's detail (snapshot entries too, since
- * WP-05b). `names` (machine id → name) is only a fallback for entries written before that.
+ * labd puts the machine's name in every machine and snapshot entry's detail.
+ * `names` (machine id → name) is only a fallback for older entries without it.
  */
 export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>): AuditLine {
 	const d = a.detail ?? {};

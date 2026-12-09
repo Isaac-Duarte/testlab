@@ -39,7 +39,7 @@ function entry(p: Partial<CatalogOs> = {}): CatalogOs {
 	};
 }
 
-describe('estimates (WP-26)', () => {
+describe('estimates', () => {
 	it('uses this host’s history for "ready in", and flags the catalog’s figure', () => {
 		const fromHost = choiceFrom(
 			entry({ minutes: 1, ready: { seconds: 360, source: 'history', runs: 4 } })

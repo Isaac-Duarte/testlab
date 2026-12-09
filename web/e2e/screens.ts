@@ -210,7 +210,7 @@ export const SCREENS: Screen[] = [
 		},
 		mask: storageMeters
 	},
-	// WP-21: base images made from machines (fixtures/base-images.json).
+	// Base images made from machines (fixtures/base-images.json).
 	{
 		name: 'images-custom',
 		fixture: 'base-images',
@@ -260,7 +260,7 @@ export const SCREENS: Screen[] = [
 		}
 	},
 	{
-		// WP-15: network condition badges on the cards.
+		// Network condition badges on the cards.
 		name: 'machines-network',
 		fixture: 'network',
 		who: 'member',
@@ -270,7 +270,7 @@ export const SCREENS: Screen[] = [
 		}
 	},
 	{
-		// WP-15: the machine page's Network section, changing to custom values.
+		// Machine page's Network section, changing to custom values.
 		name: 'machine-network-edit',
 		fixture: 'network',
 		who: 'member',
@@ -284,7 +284,7 @@ export const SCREENS: Screen[] = [
 		}
 	},
 	{
-		// WP-15: several at once, on Review and name.
+		// Batch creation (several at once), on Review and name.
 		name: 'wizard-batch',
 		fixture: 'network',
 		who: 'member',

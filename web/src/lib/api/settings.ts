@@ -1,4 +1,4 @@
-// Org settings (ADR-0002 #11, #12): admin-written help text. Everyone reads, admins write
+// Org settings: admin-written help text. Everyone reads, admins write
 // (GET/PUT /api/settings/{key}). A setting nobody has saved yet comes back with
 // `updated_at: null`; we show our built-in default text for it.
 import { api } from './client.js';

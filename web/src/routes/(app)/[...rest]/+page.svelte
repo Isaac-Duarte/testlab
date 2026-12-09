@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Not found, inside the app shell (WP-27): what was asked for, and the ways back.
+	// Not found, inside the app shell: what was asked for, and the ways back.
 	import { page } from '$app/state';
 	import Icon from '#lib/ui/Icon.svelte';
 </script>

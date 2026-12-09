@@ -77,7 +77,7 @@ export function imagesQuery() {
 	}));
 }
 
-/** Every machine: everyone sees the whole team's (ADR-0002 #2). */
+/** Every machine: everyone sees the whole team's. */
 export function machinesQuery(_session?: Session) {
 	return createQuery(() => ({
 		queryKey: keys.machines,

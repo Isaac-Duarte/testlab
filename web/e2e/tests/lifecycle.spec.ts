@@ -1,9 +1,17 @@
-// WP-22: "Deletes itself" (expiry) and idle auto-stop, as people see them. The `lifecycle`
+// "Deletes itself" (expiry) and idle auto-stop, as people see them. The `lifecycle`
 // fixture has a machine that expires tomorrow, one idle for 3 h 35 min (stops in 25 min with
 // the default 4 h), and one with Keep running on.
 import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
-import { expect, loginAs, resetFixture, test, type Seeded } from '../support';
+import {
+	expect,
+	loginAs,
+	resetFixture,
+	runLifecyclePass,
+	test,
+	waitForJobs,
+	type Seeded
+} from '../support';
 
 const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];
 
@@ -114,4 +122,29 @@ test('admins switch automatic cleanup on the Team page', async ({ page, request 
 	await open(page, ids, 'max-expiring');
 	await expect(detail(page, 'Deletes itself')).toContainText('(automatic deletion is off)');
 	await expect(detail(page, 'Stops when idle')).toHaveText('Never (off for everyone)');
+});
+
+test('a machine stopped for being idle says so until it starts again', async ({
+	page,
+	request
+}) => {
+	const ids = await resetFixture(request, 'machine-states');
+	await runLifecyclePass(request);
+	await waitForJobs(request, 'member');
+	await loginAs(page, 'member');
+	await page.goto('/');
+	const cardEl = page.getByRole('article', { name: 'max-idle' });
+	await expect(cardEl.getByText('Stopped after 4 h idle. Uses no RAM.')).toBeVisible({
+		timeout: 10_000
+	});
+	// Someone else's stop doesn't claim idleness.
+	await expect(page.getByRole('article', { name: 'max-win-plain' })).not.toContainText('idle.');
+	await page.goto(`/machines/${ids.machines['max-idle']}`);
+	await expect(page.getByRole('main').getByText(/Stopped after 4 h idle, since/)).toBeVisible();
+	await page.getByRole('button', { name: 'Start', exact: true }).click();
+	await expect(toast(page, 'max-idle is running')).toBeVisible({
+		timeout: 10_000
+	});
+	await page.goto('/');
+	await expect(page.getByRole('article', { name: 'max-idle' })).not.toContainText('idle.');
 });

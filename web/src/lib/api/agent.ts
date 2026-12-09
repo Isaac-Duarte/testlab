@@ -1,4 +1,4 @@
-// labd's agent endpoints (WP-11): agent profiles (admins edit, everyone lists) and the
+// labd's agent endpoints: agent profiles (admins edit, everyone lists) and the
 // agent on one machine. Long operations answer 202 + Job, followed by #lib/data/jobs.
 import { errorFromResponse, LabApiError, NETWORK_ERROR, request } from './client.js';
 import type { AgentProfile } from './types/AgentProfile.js';

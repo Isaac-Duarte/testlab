@@ -1,6 +1,6 @@
 <script lang="ts">
 	// Machines (home): mine or the team's, search, a card per machine, host capacity.
-	// Archived machines (WP-18) only show under the Archived filter.
+	// Archived machines only show under the Archived filter.
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { jobs } from '#lib/data/jobs.svelte.js';
@@ -56,7 +56,7 @@
 		machines.isSuccess && view === 'mine' && mine.length === 0 && !q.trim()
 	);
 	const freshId = $derived(page.url.searchParams.get('new'));
-	// WP-15: machines just created together, from the wizard.
+	// Machines just created together in a batch from the wizard.
 	const batchIds = $derived((page.url.searchParams.get('batch') ?? '').split(',').filter(Boolean));
 	function dismissBatch() {
 		const u = new URL(page.url.href);

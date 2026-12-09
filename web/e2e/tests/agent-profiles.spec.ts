@@ -1,5 +1,6 @@
 // Agent profiles: create, edit, use in the New machine wizard, delete; what bad input says;
 // what members see (names and methods, never tenants or codes).
+import AxeBuilder from '@axe-core/playwright';
 import { expect, expectNoOverflow, loginAs, test, WIDTHS } from '../support';
 import type { Page } from '@playwright/test';
 
@@ -168,7 +169,7 @@ test('bad input says what’s wrong before saving; labd’s refusal is shown too
 	await expect(problem).toHaveText('A proxy test IP needs a proxy too.');
 	await form.getByLabel(/Proxy test IP/).fill('');
 	await form.getByLabel('Profile name').fill('   ');
-	// A new profile says which required fields are still empty (WP-27).
+	// A new profile says which required fields are still empty.
 	await expect(problem).toHaveText('Needs a name.');
 	// Names are capped at labd's limit (64 characters).
 	await form.getByLabel('Profile name').fill('x'.repeat(80));
@@ -179,7 +180,7 @@ test('bad input says what’s wrong before saving; labd’s refusal is shown too
 	await expect(create).toBeEnabled();
 
 	// Something only labd catches (an underscore isn't valid in a host name): it's shown on
-	// the Tenant field itself (WP-27), not in a toast over the Save button; nothing is created.
+	// the Tenant field itself, not in a toast over the Save button; nothing is created.
 	await form.getByLabel('Tenant').fill('lab_tenant.example.com');
 	await create.click();
 	const tenant = form.getByLabel('Tenant');
@@ -227,5 +228,76 @@ for (const width of WIDTHS) {
 		});
 		await expect(form.getByRole('status')).toContainText('without https://');
 		await expectNoOverflow(page, page.getByRole('main'));
+	});
+}
+
+test('labd’s refusal marks the field, with one full stop per sentence', async ({ page }) => {
+	await loginAs(page, 'admin');
+	await page.goto('/agents');
+	const edit = page.getByRole('region', { name: 'Edit “Lab tenant”' });
+	const cmd = edit.locator('#cmd-windows');
+	await cmd.fill('msiexec /i "{installer}" /qn bogus');
+	await edit.getByRole('button', { name: 'Save profile' }).click();
+	await expect(cmd).toHaveAttribute('aria-invalid', 'true');
+	await expect(cmd).toBeFocused();
+	const err = edit
+		.getByRole('alert')
+		.filter({ hasText: 'The Windows install command won’t work with msiexec' })
+		.or(
+			edit
+				.getByRole('alert')
+				.filter({ hasText: "The Windows install command won't work with msiexec" })
+		);
+	await expect(err).toBeVisible();
+	await expect(err).toContainText('msiexec shows its help dialog');
+	expect(await err.textContent()).not.toContain('..');
+	// It's on the form, not in a toast over the Save button.
+	await expect(toasts(page).getByText(/Couldn’t save/)).toHaveCount(0);
+	// The field is described by the error.
+	const described = await cmd.getAttribute('aria-describedby');
+	expect(described).toContain('cmd-windows-err');
+	const r = await new AxeBuilder({ page })
+		.withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+		.analyze();
+	expect(r.violations.flatMap((v) => v.nodes.map((n) => `${v.id}: ${n.target.join(' ')}`))).toEqual(
+		[]
+	);
+
+	// Fixing the field clears its error.
+	await cmd.fill('msiexec /i "{installer}" /qn');
+	await expect(cmd).not.toHaveAttribute('aria-invalid', 'true');
+	await expect(err).toHaveCount(0);
+});
+
+test('a new profile says what it still needs; no “go to Agent profiles” hint here', async ({
+	page
+}) => {
+	await loginAs(page, 'admin');
+	await page.goto('/agents');
+	await page.getByRole('button', { name: 'New profile' }).click();
+	const form = page.getByRole('region', { name: 'New profile' });
+	const create = form.getByRole('button', { name: 'Create profile' });
+	await expect(create).toBeDisabled();
+	await expect(form.getByText('Needs a name, the tenant and the registration code.')).toBeVisible();
+	await form.getByLabel('Profile name').fill('Demo');
+	await expect(form.getByText('Needs the tenant and the registration code.')).toBeVisible();
+	await page
+		.getByRole('group', { name: 'Install method for macOS' })
+		.getByRole('button', { name: 'Guided' })
+		.click();
+	await expect(form).toContainText('No steps yet. Add at least one, or pick Off.');
+	await expect(form).not.toContainText('An admin can add them under Agent profiles');
+});
+
+for (const width of WIDTHS) {
+	test(`an inline save error fits at ${width}px`, async ({ page }) => {
+		await page.setViewportSize({ width, height: 900 });
+		await loginAs(page, 'admin');
+		await page.goto('/agents');
+		const edit = page.getByRole('region', { name: 'Edit “Lab tenant”' });
+		await edit.locator('#cmd-windows').fill('msiexec /i "{installer}" /qn bogus');
+		await edit.getByRole('button', { name: 'Save profile' }).click();
+		await expect(edit.getByRole('alert')).toBeVisible();
+		await expectNoOverflow(page);
 	});
 }

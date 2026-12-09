@@ -16,7 +16,7 @@ const on = { expiry_enabled: true, idle_stop_hours: 4 };
 const now = new Date(2026, 11, 8, 10, 0, 0);
 const at = (days: number, h = 10, min = 0) => new Date(2026, 11, 8 + days, h, min).toISOString();
 
-describe('expiry wording (WP-22)', () => {
+describe('expiry wording', () => {
 	it('today, tomorrow, in N days, by calendar day', () => {
 		expect(expiryWhen(at(0, 14, 5), now)).toBe('today at 14:05');
 		expect(expiryWhen(at(1, 9), now)).toBe('tomorrow');
@@ -46,7 +46,7 @@ describe('expiry wording (WP-22)', () => {
 	});
 });
 
-describe('idle stop wording (WP-22)', () => {
+describe('idle stop wording', () => {
 	const stopIn = (min: number) => new Date(now.getTime() + min * 60_000).toISOString();
 
 	it('warns within the last hour only', () => {
@@ -72,7 +72,7 @@ describe('idle stop wording (WP-22)', () => {
 	});
 });
 
-describe('WP-27', () => {
+describe('idle-stopped status wording', () => {
 	it('says a machine was stopped for being idle, only while it is stopped', () => {
 		expect(stoppedText(machine({ state: 'stopped', idle_stopped_hours: 4 }))).toBe(
 			'Stopped after 4 h idle.'

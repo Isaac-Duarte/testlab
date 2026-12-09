@@ -183,7 +183,7 @@ export const api = {
 	putSetting: (key: string, value: string) =>
 		request<Setting, PutSettingRequest>('PUT', `/settings/${enc(key)}`, { value }),
 
-	/** Every machine: everyone sees the whole team's (ADR-0002 #2). `all` is ignored by labd. */
+	/** Every machine: everyone sees the whole team's. `all` is ignored by labd. */
 	machines: (q: ListMachinesQuery = { all: false }, signal?: AbortSignal) =>
 		get<Machine[]>(`/machines${queryString(q.all ? { all: true } : {})}`, signal),
 	machine: (id: string, signal?: AbortSignal) => get<Machine>(`/machines/${enc(id)}`, signal),

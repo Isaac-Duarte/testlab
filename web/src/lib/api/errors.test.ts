@@ -57,7 +57,7 @@ describe('errorFromResponse', () => {
 			hint: 'wait for the job'
 		});
 	});
-	it('keeps the field a validation error is about (WP-27)', async () => {
+	it('keeps the field a validation error is about', async () => {
 		const e = await errorFromResponse(
 			json(400, { code: 'invalid', message: 'bad tenant', hint: null, field: 'tenant' })
 		);

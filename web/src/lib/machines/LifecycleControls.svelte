@@ -1,5 +1,5 @@
 <script lang="ts">
-	// WP-22, machine page (owner and admins): when it deletes itself, and Keep running (never
+	// Machine page (owner and admins): when it deletes itself, and Keep running (never
 	// stopped for being idle).
 	import { api } from '#lib/api/client.js';
 	import type { LifecycleSettings } from '#lib/api/types/LifecycleSettings.js';

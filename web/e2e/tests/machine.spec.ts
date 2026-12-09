@@ -31,13 +31,10 @@ test('start and stop', async ({ page, seeded }) => {
 	await expect(page.getByRole('button', { name: 'Start' })).toBeEnabled();
 });
 
-test('clean says the agent is in it when the base image brought it (WP-26)', async ({
-	page,
-	seeded
-}) => {
+test('clean says the agent is in it when the base image brought it', async ({ page, seeded }) => {
 	// Fake mode can't finish a Windows clone from a base image (the guest never reports its
-	// new name), so labd's answer for such a machine is stubbed; labd's side is
-	// tests::wp26::a_clone_of_an_image_with_the_agent_says_clean_has_it.
+	// new name), so labd's answer for such a machine is stubbed; labd's side is covered
+	// by its integration test for cloning a base image with the agent installed.
 	await page.route('**/api/machines/*/agent', async (route) => {
 		const r = await route.fetch();
 		const body = (await r.json()) as Record<string, unknown>;
@@ -65,7 +62,7 @@ test('take a snapshot', async ({ page, seeded }) => {
 	);
 	const name = page.getByLabel('Name');
 	await expect(name).toHaveValue('before-change');
-	// No snapshots timed on this host yet: the typical figure, with the caveat (WP-26).
+	// No snapshots timed on this host yet: shows the typical figure, with the caveat.
 	await expect(
 		page.getByText('Takes about 20 s, longer on a busy host. The machine keeps running.')
 	).toBeVisible();
@@ -156,4 +153,35 @@ test('delete needs the name typed exactly', async ({ page, seeded }) => {
 	await expect(page).toHaveURL('/');
 	await expect(toast(page, 'ada-server was deleted')).toBeVisible({ timeout: 10_000 });
 	await expect(page.getByRole('main').getByRole('link', { name: 'ada-server' })).toHaveCount(0);
+});
+
+test('snapshots: authors by name, the Now row says it once', async ({ page, seeded }) => {
+	await loginAs(page, 'admin');
+	await page.goto(`/machines/${seeded.machines['max-server']}`);
+	await page.getByRole('tab', { name: /Snapshots/ }).click();
+	const panel = page.getByRole('tabpanel');
+	await expect(panel.getByText(/by Max Member/).first()).toBeVisible();
+	await expect(panel).not.toContainText('by member@');
+	await expect(panel.getByText('The machine as it is right now')).toHaveCount(1);
+	await expect(panel).not.toContainText('agent-installed');
+});
+
+test('a member who can’t go back isn’t told what going back does', async ({ page, seeded }) => {
+	await loginAs(page, 'member');
+	await page.goto(`/machines/${seeded.machines['olga-shared']}`);
+	await page.getByRole('tab', { name: /Snapshots/ }).click();
+	const panel = page.getByRole('tabpanel');
+	await expect(
+		panel.getByText(
+			'You can take snapshots. Going back and deleting are limited to the owner and admins.'
+		)
+	).toBeVisible();
+	await expect(panel.getByRole('heading', { name: 'What “go back” does' })).toHaveCount(0);
+
+	// The owner still gets it.
+	await page.goto(`/machines/${seeded.machines['max-server']}`);
+	await page.getByRole('tab', { name: /Snapshots/ }).click();
+	await expect(
+		page.getByRole('tabpanel').getByRole('heading', { name: 'What “go back” does' })
+	).toBeVisible();
 });

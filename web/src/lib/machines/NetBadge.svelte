@@ -1,5 +1,5 @@
 <script lang="ts">
-	// WP-15: a machine's network condition as a chip (nothing when normal). Warns when labd
+	// A machine's network condition as a chip (nothing when normal). Warns when labd
 	// couldn't put it in effect.
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { networkOptionsQuery } from '#lib/data/queries.svelte.js';

@@ -1,4 +1,4 @@
-// The docs site (docs-site/, served by labd under /docs/, WP-16): it's there, nothing loads
+// The docs site (docs-site/, served by labd under /docs/): it's there, nothing loads
 // from outside (support.ts aborts any such request, and we check none was attempted), search
 // works offline, the theme follows the app's, axe passes, and Help links into it.
 // Needs a docs build (`npm run build` in docs-site/; ./ci.sh does it before these tests).

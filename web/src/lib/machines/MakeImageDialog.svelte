@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Make a base image from a Windows machine (WP-21, ADR-0004): what happens to the machine,
+	// Make a base image from a Windows machine: what happens to the machine,
 	// how long it takes and what it costs on disk, then the job. labd checks everything again
 	// and its refusals show here.
 	import type { Machine } from '#lib/api/types/Machine.js';

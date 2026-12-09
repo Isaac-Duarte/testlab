@@ -106,7 +106,7 @@ export async function deleteMachine(m: M, confirmName: string): Promise<Job | un
 	return job;
 }
 
-/** Make a base image from a Windows machine (WP-21). Throws so the dialog can show why not. */
+/** Make a base image from a Windows machine. Throws so the dialog can show why not. */
 export async function makeImage(m: M, name: string, description: string): Promise<Job> {
 	const res = await api.makeImage(m.id, { name, description });
 	void queryClient.invalidateQueries({ queryKey: keys.images });

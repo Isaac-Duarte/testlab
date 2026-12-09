@@ -1,6 +1,6 @@
 <script lang="ts">
 	// Everything done to a machine: its jobs (who, what, how it went) and, for admins, the
-	// audit log rows about it. Local time, UTC on hover (ADR-0002 #10).
+	// audit log rows about it. Local time, UTC on hover.
 	import { createQuery } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import { sentence } from '#lib/api/errors.js';

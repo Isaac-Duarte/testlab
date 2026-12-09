@@ -1,4 +1,4 @@
-// Expiry ("Deletes itself") and idle auto-stop (WP-22), as people read them. labd does the
+// Expiry ("Deletes itself") and idle auto-stop, as people read them. labd does the
 // work; these only word it. `idle_stop_at` comes from labd (it knows about open consoles
 // and running jobs); `expires_at` is the stored date.
 import type { LifecycleSettings } from '#lib/api/types/LifecycleSettings.js';
@@ -11,7 +11,7 @@ export const IDLE_WARN_MS = 60 * 60_000;
 /** Choices for "Deletes itself" on the machine page (days from now). */
 export const EXPIRY_CHOICES = [1, 3, 7, 14, 30, 90] as const;
 
-/** "Stopped after 4 h idle." when labd stopped it for being idle, else "Stopped." (WP-27). */
+/** "Stopped after 4 h idle." when labd stopped it for being idle, else "Stopped.". */
 export function stoppedText(m: Pick<Machine, 'state' | 'idle_stopped_hours'>): string {
 	return m.state === 'stopped' &&
 		m.idle_stopped_hours !== null &&

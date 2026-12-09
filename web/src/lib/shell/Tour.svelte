@@ -1,5 +1,5 @@
 <script lang="ts">
-	// First-login tour (WP-16): five short steps. A modal dialog (Bits UI: focus trap, Escape
+	// First-login tour: five short steps. A modal dialog (Bits UI: focus trap, Escape
 	// skips, focus returns), placed next to the element it talks about, which gets a ring.
 	// Phones: the card sits at the bottom. Elements are found by `data-tour`; a missing one
 	// (e.g. not on the Machines page) just centres the card.

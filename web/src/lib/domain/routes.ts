@@ -1,4 +1,4 @@
-// Paths people guess or remember from older builds, and where they really are (WP-27).
+// Paths people guess or remember from older builds, and where they really live.
 // Anything else unknown gets the not-found page inside the app shell.
 
 /** Lower-case path (no trailing slash) → real route. */

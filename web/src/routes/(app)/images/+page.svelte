@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Image library (WP-08/09). Top: each operating system's checklist (what it needs before
+	// Image library. Top: each operating system's checklist (what it needs before
 	// machines can be created from it). Bottom: every file in the library, with delete.
 	// Admins manage it; members see the same page read-only.
 	import { page } from '$app/state';
@@ -39,7 +39,7 @@
 	const cap = capacityQuery();
 
 	const catalog = $derived(cat.data);
-	// Base images made from machines (WP-21) have their own section; the table lists the rest.
+	// Base images made from machines have their own section; the table lists the rest.
 	const library = $derived(imgs.data?.filter((i) => !i.custom));
 	const customs = $derived(imgs.data?.filter((i) => i.custom) ?? []);
 	/** Its creator or an admin may rename or delete a custom image. */
@@ -66,7 +66,7 @@
 		cat.data?.os.find((o) => o.id === id)?.name ??
 		cat.data?.media.find((m) => m.id === id)?.name ??
 		id;
-	/** The agent in a base image: registers on each machine's first boot, or already started on the source (WP-27). */
+	/** The agent in a base image: registers on each machine's first boot, or already started on the source. */
 	const agentNote = (c: NonNullable<Image['custom']>) =>
 		c.agent_first_boot === true
 			? ' (starts on first boot)'

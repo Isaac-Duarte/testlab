@@ -1,5 +1,5 @@
 <script lang="ts">
-	// WP-23, Team page (admins): the quota people get on their first visit and how long the
+	// Team page (admins): the default quota for new members and how long the
 	// audit log is kept (GET/PATCH /api/team/settings; changes are audited as team.settings).
 	import { api } from '#lib/api/client.js';
 	import { attempt, refresh } from '#lib/data/actions.js';

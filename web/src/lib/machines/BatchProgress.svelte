@@ -1,5 +1,5 @@
 <script lang="ts">
-	// WP-15: several machines created at once (`/?batch=id,id,…` after the wizard): how far
+	// Several machines created at once (`/?batch=id,id,…` after the wizard): how far
 	// the whole batch is, from their create jobs and states.
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';

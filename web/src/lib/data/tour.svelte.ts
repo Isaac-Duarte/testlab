@@ -1,4 +1,4 @@
-// The first-login tour (WP-16): shown once per person, on their first visit; "seen" is kept
+// The first-login tour: shown once per person, on their first visit; "seen" is kept
 // server-side (GET/PUT /api/me/tour) so it follows them across browsers. Help restarts it.
 // Nothing here may block the app: every failure just means no tour.
 import { api } from '#lib/api/client.js';

@@ -2,9 +2,9 @@
 //
 // Host RAM follows labd's admission control (`admit_memory`): free for machines =
 // MemAvailable - reserved - RAM promised to machines still being created or started.
-// Quotas follow ADR-0002 #1: CPU and RAM count running machines only, disk counts every
-// machine except archived ones (they live in the archive, not on the host), and admins are
-// exempt (admission control still applies to them).
+// Quotas: CPU and RAM count running machines only, disk counts every machine except
+// archived ones (they live in the archive, not on the host), and admins are exempt
+// (admission control still applies to them).
 import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { Resources } from '#lib/api/types/Resources.js';
@@ -123,7 +123,7 @@ export interface CostContext {
 /**
  * The cost of creating (and so starting) a machine of size `res`. Creating counts against
  * `max_running` too, because a new machine starts right away. `count` > 1: that many at
- * once (WP-15), all checked together like labd does.
+ * once, all checked together like labd does.
  */
 export function sizeCost(one: Resources, ctx: CostContext, count = 1): Cost {
 	const problems: Problem[] = [];

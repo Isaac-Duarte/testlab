@@ -200,7 +200,7 @@ export const PRESETS: {
 ];
 
 /**
- * What a preset is good for, worded for the system (WP-27): "a server with no desktop" is
+ * What a preset is good for, worded for the system: "a server with no desktop" is
  * only true of a server without one.
  */
 export function presetBlurb(

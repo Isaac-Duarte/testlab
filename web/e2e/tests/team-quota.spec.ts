@@ -95,3 +95,28 @@ test('one running machine at most: every size is over quota until one is stopped
 	await expect(page.getByRole('radio', { name: /^Small/ })).toBeEnabled();
 	await expect(page.getByRole('button', { name: 'Next: agent' })).toBeEnabled();
 });
+
+test('an admin changes the default quota; the audit log says so in words', async ({ page }) => {
+	await loginAs(page, 'admin');
+	await page.goto('/team');
+	const card = page.getByRole('region', { name: 'Team defaults' });
+	await expect(card.getByText('Audit log kept:')).toBeVisible();
+	await expect(card).toContainText('1 year');
+	await card.getByRole('button', { name: 'Change team defaults' }).click();
+	await card.getByLabel('vCPU').fill('6');
+	await card.getByLabel('Keep the audit log for (days)').fill('10');
+	await expect(card.getByText('Keep the audit log from 30 to 3650 days.')).toBeVisible();
+	await expect(card.getByRole('button', { name: 'Save' })).toBeDisabled();
+	await card.getByLabel('Keep the audit log for (days)').fill('730');
+	await card.getByRole('button', { name: 'Save' }).click();
+	await expect(card).toContainText(/New members get:\s*6 vCPU/);
+	await expect(card).toContainText('2 years');
+	const audit = page.getByRole('table', { name: 'Audit log' });
+	await expect(audit.getByText('Changed team defaults').first()).toBeVisible();
+	await expect(page.getByRole('main')).not.toContainText('team.settings');
+
+	// Members see the defaults but can't change them.
+	await loginAs(page, 'member');
+	await page.goto('/team');
+	await expect(page.getByRole('button', { name: 'Change team defaults' })).toHaveCount(0);
+});

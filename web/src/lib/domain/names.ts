@@ -69,7 +69,7 @@ export function checkMachineName(raw: string, taken: Iterable<string>): NameChec
 	return { ok: true, message: 'Looks good. This name also appears in ControlUp.' };
 }
 
-/** `base-1` to `base-N` (WP-15's several at once), as labd names them. */
+/** `base-1` to `base-N` for batch creation, as labd names them. */
 export function batchNames(base: string, count: number): string[] {
 	return Array.from({ length: count }, (_, i) => `${base.trim()}-${i + 1}`);
 }

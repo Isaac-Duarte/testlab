@@ -1,4 +1,4 @@
-// A deliberately tiny Markdown renderer for admin-written help text (ADR-0002 #12).
+// A deliberately tiny Markdown renderer for admin-written help text.
 // Everything is HTML-escaped first; the only markup produced is <p>, <ul>/<ol>/<li>,
 // <code>, <strong>, <em> and <a> with http(s)/mailto links. Nothing else gets through.
 

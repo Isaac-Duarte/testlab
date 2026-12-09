@@ -15,7 +15,7 @@ import {
 
 const GiB = 1024 ** 3;
 
-describe('storage locations (WP-18)', () => {
+describe('storage locations', () => {
 	it('labels the three kinds in plain words', () => {
 		expect(STORAGE_LABELS).toEqual({
 			data: 'Data folder (VM disks)',

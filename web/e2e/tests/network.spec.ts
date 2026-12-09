@@ -1,4 +1,4 @@
-// WP-15: network conditions (badges, the machine page's Network section) and creating
+// Network conditions (badges, the machine page's Network section) and creating
 // several machines at once. The `network` fixture: Max has an offline, a slow (Slow WAN), a
 // stopped isolated (group lab1) and a normal machine, 3 running of his 5; Olga's private
 // machine is offline.

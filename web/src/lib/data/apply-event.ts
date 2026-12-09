@@ -41,7 +41,7 @@ const SNAPSHOT_JOBS = new Set<Job['kind']>([
 	'restore_machine',
 	'make_image'
 ]);
-/** Jobs that move files between the host's disks (WP-18): the Storage section's free space changes. */
+/** Jobs that move files between the host's disks: the Storage section's free space changes. */
 const STORAGE_JOBS = new Set<Job['kind']>([
 	'archive_machine',
 	'restore_machine',

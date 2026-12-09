@@ -1,5 +1,5 @@
 // New machine wizard: OS, size (presets, Advanced, Custom), review, create.
-import { expect, loginAs, resetFixture, test } from '../support';
+import { expect, expectNoOverflow, loginAs, resetFixture, test } from '../support';
 
 // Linux presets (lab-core `Resources::preset`).
 const LINUX = {
@@ -133,4 +133,98 @@ test('review shows the chosen size, and create shows progress then the finished 
 	await page.getByRole('link', { name: 'Details' }).click();
 	await expect(page.getByRole('heading', { level: 1, name: 'e2e-wizard' })).toBeVisible();
 	await expect(page.getByText('16 GB, 8 vCPU', { exact: false })).toBeVisible();
+});
+
+test('the wizard names the minimum size, and a custom size below it blocks Next', async ({
+	page
+}) => {
+	await page.getByRole('button', { name: 'Next: size' }).click();
+	await page.getByRole('button', { name: /Advanced options/ }).click();
+	await expect(
+		page.getByText('Ubuntu Server 24.04 needs at least 1 vCPU, 1 GB RAM and 8 GB disk.')
+	).toBeVisible();
+	await page.getByLabel('RAM (GB)').fill('0.5');
+	await expect(page.getByRole('button', { name: 'Next: agent' })).toBeDisabled();
+});
+
+test('the step indicator is one compact row on a phone', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.goto('/machines/new');
+	const steps = page.getByRole('list', { name: 'Steps' });
+	await expect(steps.getByText('Step 1 of 4')).toBeVisible();
+	const box = await steps.boundingBox();
+	expect(box!.height).toBeLessThan(60);
+	// The other steps' labels are still there for screen readers.
+	await expect(steps.getByRole('listitem')).toHaveCount(4);
+	await expectNoOverflow(page, page.getByRole('main'));
+	await page.getByRole('button', { name: 'Next: size' }).click();
+	await expect(steps.getByText('Step 2 of 4')).toBeVisible();
+	await expect(steps.getByRole('button', { name: /Done:/ })).toHaveCount(1);
+});
+
+test('automatic deletion with labd’s 1–365 day limits, reflected in the review', async ({
+	page,
+	request
+}) => {
+	await resetFixture(request, 'machine-states');
+	await loginAs(page, 'admin');
+	await page.goto('/machines/new?os=ubuntu-24.04-server');
+	await page.getByRole('button', { name: 'Next: size' }).click();
+	await page.getByRole('button', { name: /Advanced options/ }).click();
+	const exp = page.getByLabel('Delete automatically');
+	await expect(exp).toBeEnabled();
+	await expect(page.locator('.field').filter({ has: exp })).not.toContainText('Coming soon');
+	await exp.selectOption('custom');
+	const days = page.getByLabel('Days until it deletes itself');
+	const next = page.getByRole('button', { name: 'Next: agent' });
+	for (const bad of ['0', '366']) {
+		await days.fill(bad);
+		await expect(page.getByText('Pick a whole number of days from 1 to 365.')).toBeVisible();
+		await expect(days).toHaveAttribute('aria-invalid', 'true');
+		await expect(next).toBeDisabled();
+	}
+	await days.fill('10');
+	await expect(next).toBeEnabled();
+	await expect(page.getByRole('button', { name: /Advanced options/ })).toContainText(
+		'deletes itself after 10 days'
+	);
+	await next.click();
+	await page.getByRole('button', { name: 'Next: review and name' }).click();
+	await expect(page.getByRole('main').locator('dl')).toContainText('deletes itself after 10 days');
+	await page.getByLabel(/Machine name/).fill('e2e-expiring');
+	await page.getByRole('button', { name: 'Create machine' }).click();
+	await expect(page.getByRole('heading', { name: 'e2e-expiring is ready' })).toBeVisible({
+		timeout: 15_000
+	});
+	const ms = (await (await page.request.get('/api/machines')).json()) as {
+		name: string;
+		expires_at: string | null;
+	}[];
+	const at = Date.parse(ms.find((m) => m.name === 'e2e-expiring')!.expires_at!);
+	const days10 = Date.now() + 10 * 86_400_000;
+	expect(Math.abs(at - days10)).toBeLessThan(10 * 60_000);
+});
+
+test('size wording fits the system; the only profile is said to be preselected', async ({
+	page,
+	request
+}) => {
+	await resetFixture(request, 'machine-states');
+	await loginAs(page, 'admin');
+	await page.goto('/machines/new?os=win11-24h2');
+	await page.getByRole('button', { name: 'Next: size' }).click();
+	const sizes = page.getByRole('radiogroup', { name: 'Machine size' });
+	await expect(sizes).not.toContainText('server with no desktop');
+	await expect(sizes.getByRole('radio', { name: /Small/ })).toContainText(
+		'Light use: one app, short tests.'
+	);
+	await page.getByRole('button', { name: 'Next: agent' }).click();
+	await expect(page.getByText('Using Lab tenant, the only profile for Windows 11.')).toBeVisible();
+	await expect(page.getByRole('radio', { name: /^Lab tenant/ })).toBeChecked();
+
+	await page.goto('/machines/new?os=ubuntu-24.04-server');
+	await page.getByRole('button', { name: 'Next: size' }).click();
+	await expect(
+		page.getByRole('radiogroup', { name: 'Machine size' }).getByRole('radio', { name: /Small/ })
+	).toContainText('Fine for a server with no desktop.');
 });

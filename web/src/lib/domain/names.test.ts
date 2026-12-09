@@ -55,7 +55,7 @@ describe('suggestions', () => {
 	});
 });
 
-describe('several at once (WP-15)', () => {
+describe('batch names (several at once)', () => {
 	it('names them base-1 to base-N and checks each', () => {
 		expect(batchNames(' agent ', 3)).toEqual(['agent-1', 'agent-2', 'agent-3']);
 		expect(checkBatchNames('agent', 3, [])).toEqual({

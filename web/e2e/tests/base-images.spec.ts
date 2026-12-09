@@ -1,5 +1,6 @@
-// Base images made from machines (WP-21): Make base image… on the machine page, the
+// Base images made from machines: Make base image… on the machine page, the
 // "Made from machines" section on Images, and starting from one in New machine.
+import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
 import {
 	expect,
@@ -201,3 +202,139 @@ for (const width of WIDTHS) {
 		await expectNoOverflow(page, page.getByRole('main'));
 	});
 }
+
+test.describe('first-boot agent and base image registration state', () => {
+	const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];
+
+	async function noAxeViolations(page: Page) {
+		const r = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+		expect(
+			r.violations.flatMap((v) => v.nodes.map((n) => `${v.id}: ${n.target.join(' ')}`))
+		).toEqual([]);
+	}
+
+	async function baseId(page: Page, name: string): Promise<string> {
+		const imgs = (await (await page.request.get('/api/images')).json()) as {
+			id: string;
+			name: string;
+		}[];
+		return imgs.find((i) => i.name === name)!.id;
+	}
+
+	let stateIds: Seeded;
+	test.beforeEach(async ({ request }) => {
+		stateIds = await resetFixture(request, 'machine-states');
+	});
+
+	test('Restart now asks first and explains the choice; Make base image is the main way on', async ({
+		page
+	}) => {
+		await loginAs(page, 'member');
+		await page.goto(`/machines/${stateIds.machines['max-win']}?tab=agent`);
+		const panel = page.getByRole('tabpanel', { name: 'Agent' });
+		const status = panel.getByRole('status').filter({ hasText: 'Starts on the next restart.' });
+		await expect(status).toBeVisible();
+		await expect(status).toContainText('For a base image, make it before restarting.');
+		const make = status.getByRole('button', { name: 'Make base image…' });
+		const restart = status.getByRole('button', { name: 'Restart now…' });
+		// Make base image comes first and looks like the main action; Restart is the quiet one.
+		const [mb, rb] = [await make.boundingBox(), await restart.boundingBox()];
+		expect(mb!.x).toBeLessThan(rb!.x);
+		await expect(make).toHaveClass(/btn-sec/);
+		await expect(restart).toHaveClass(/btn-gh/);
+
+		// Changing your mind restarts nothing.
+		await restart.click();
+		const dialog = page.getByRole('alertdialog', { name: 'Restart max-win now?' });
+		await expect(dialog).toContainText(
+			'Restarting starts the agent, which registers this machine with ControlUp as a device.'
+		);
+		await expect(dialog).toContainText('Make it first, without restarting.');
+		await noAxeViolations(page);
+		await dialog.getByRole('button', { name: 'Cancel' }).click();
+		await expect(dialog).toBeHidden();
+		await expect(status).toBeVisible();
+
+		// From the dialog straight to Make base image.
+		await restart.click();
+		await dialog.getByRole('button', { name: 'Make base image…' }).click();
+		await expect(
+			page.getByRole('dialog', { name: 'Make a base image from max-win' })
+		).toBeVisible();
+		await page
+			.getByRole('dialog', { name: 'Make a base image from max-win' })
+			.getByRole('button', { name: 'Cancel' })
+			.click();
+
+		// Restarting on purpose.
+		await restart.click();
+		await dialog.getByRole('button', { name: 'Restart and register' }).click();
+		await expect(toast(page, 'max-win is restarting')).toBeVisible({
+			timeout: 10_000
+		});
+		await page.reload();
+		await expect(
+			page.getByRole('tabpanel', { name: 'Agent' }).getByText('Starts on the next restart.')
+		).toHaveCount(0);
+	});
+
+	test('the restart dialog fits a phone', async ({ page }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		await loginAs(page, 'member');
+		await page.goto(`/machines/${stateIds.machines['max-win']}?tab=agent`);
+		await page.getByRole('button', { name: 'Restart now…' }).click();
+		const dialog = page.getByRole('alertdialog', { name: 'Restart max-win now?' });
+		await expect(dialog).toBeVisible();
+		await expectNoOverflow(page, dialog);
+		await noAxeViolations(page);
+	});
+
+	test('base images say whether their agent starts on first boot; the wizard warns when it doesn’t', async ({
+		page
+	}) => {
+		await loginAs(page, 'member');
+		await page.goto('/images');
+		const made = page.getByRole('region', { name: 'Made from machines' });
+		const row = (name: string) =>
+			made.getByRole('listitem').filter({ has: page.getByText(name, { exact: true }) });
+		await expect(row('Win11 first boot')).toContainText(
+			'ControlUp agent 2.18.1 (starts on first boot)'
+		);
+		await expect(row('Win11 registered')).toContainText(
+			'ControlUp agent 2.18.1 (already started on max-win)'
+		);
+		await expect(row('Win11 registered')).not.toContainText('starts on first boot');
+
+		// An admin (no quota; Max already runs 3) starts a machine from it.
+		await loginAs(page, 'admin');
+		await page.goto(`/machines/new?base=${await baseId(page, 'Win11 registered')}`);
+		await page.getByRole('button', { name: 'Next: size' }).click();
+		await page.getByRole('button', { name: 'Next: agent' }).click();
+		await expect(
+			page.getByRole('note').filter({ hasText: 'had already started on max-win' })
+		).toContainText('It may not register as a new device.');
+	});
+
+	test('the Agent tab: checkbox beside its label, no “Agent profile: None”, short install message', async ({
+		page
+	}) => {
+		await loginAs(page, 'member');
+		await page.goto(`/machines/${stateIds.machines['max-win-plain']}?tab=agent`);
+		const panel = page.getByRole('tabpanel', { name: 'Agent' });
+		await expect(panel.getByLabel('Agent profile')).toBeVisible();
+		// The picker says which profile; the facts above it don't repeat "None".
+		await expect(panel.locator('dl').getByText('Agent profile', { exact: true })).toHaveCount(0);
+		// Start on first boot: the box sits on the first line of its label, to its left.
+		const box = await panel.getByRole('checkbox', { name: /Start on first boot/ }).boundingBox();
+		const label = await panel.getByText('Start on first boot', { exact: true }).boundingBox();
+		expect(box!.x + box!.width).toBeLessThanOrEqual(label!.x);
+		expect(Math.abs(box!.y + box!.height / 2 - (label!.y + label!.height / 2))).toBeLessThan(8);
+
+		// An installed agent's message is one short line from what was found.
+		// With a profile, the facts name it.
+		await page.goto(`/machines/${stateIds.machines['max-win']}?tab=agent`);
+		await expect(page.getByRole('tabpanel', { name: 'Agent' }).locator('dl')).toContainText(
+			'Lab tenant'
+		);
+	});
+});

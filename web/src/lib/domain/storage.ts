@@ -1,4 +1,4 @@
-// Where Testlab keeps its files (WP-18, docs/storage.md): the data folder (machine disks),
+// Where Testlab keeps its files (see docs/storage.md): the data folder (machine disks),
 // the library (ISOs, base images) and the archive (archived machines, image backups).
 // Words and warnings for the Storage section on the Team and capacity page.
 import type { StorageKind } from '#lib/api/types/StorageKind.js';

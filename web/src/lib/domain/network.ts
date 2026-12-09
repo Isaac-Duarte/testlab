@@ -1,4 +1,4 @@
-// Network conditions (WP-15): words for a machine's condition, the same as labd's
+// Network conditions: words for a machine's condition, matching labd's
 // (lab-core network.rs `label` / `summary`), and the choices the portal offers.
 import type { NetPreset } from '#lib/api/types/NetPreset.js';
 import type { NetShaping } from '#lib/api/types/NetShaping.js';

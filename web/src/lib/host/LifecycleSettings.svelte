@@ -1,5 +1,5 @@
 <script lang="ts">
-	// WP-22, Team page (admins): automatic deletion of expired machines and idle auto-stop
+	// Team page (admins): automatic deletion of expired machines and idle auto-stop
 	// (GET/PATCH /api/host/lifecycle). Only machines Testlab created are ever touched.
 	import { api } from '#lib/api/client.js';
 	import { attempt, refresh } from '#lib/data/actions.js';

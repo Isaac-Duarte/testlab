@@ -141,7 +141,7 @@ audit log.
 			"snapshots": ["before-update"], // more, in order
 			"shared": false,
 			"notes": "Markdown notes",
-			"expires_in_days": 1, // deletes itself (WP-22)
+			"expires_in_days": 1, // deletes itself
 			"keep_running": false, // never stopped for being idle
 			"idle_for_minutes": 215
 		} // fake mode only: idle that long already
@@ -183,7 +183,7 @@ An admin and a member; no images, profiles or machines (first-run screens).
 
 ### `lifecycle`
 
-Expiry and idle auto-stop (WP-22), used by `tests/lifecycle.spec.ts`. Same three people as
+Expiry and idle auto-stop, used by `tests/lifecycle.spec.ts`. Same three people as
 `default`. Max owns `max-expiring` (deletes itself tomorrow), `max-idle` (idle for 3 h 35 min:
 "Stops in 25 min if idle" with the default 4 h) and `max-long-test` (Keep running on, idle
 longer); Olga owns `olga-shared` (shared, deletes itself in 7 days). `idle_for_minutes` moves
@@ -210,12 +210,20 @@ the space it needs). The field works in any fixture.
 
 ### `linux-agent`
 
-The ControlUp agent on Linux (WP-12), used by `tests/linux-agent.spec.ts`. An admin and Max
+The ControlUp agent on Linux, used by `tests/linux-agent.spec.ts`. An admin and Max
 (member); the Ubuntu Server base image; Max owns `max-ubuntu` (running). Two agent profiles
 with fake tenants and codes, Linux automatic: "Linux tenant" (uploaded installer; the test
 uploads a stand-in script first) and "Linux download" (its download address is a closed
 local port, so the install fails the same way every time). labd-e2e answers the Linux
 agent's commands in the guest with a fake (`FakeLinuxAgent` in `crates/labd/src/fake.rs`).
+
+### `machine-states`
+
+Windows machines with a first-boot agent (`max-win`) and without (`max-win-plain`), custom base
+images with and without a first-boot agent (`Win11 first boot`, `Win11 registered`), a cancelled
+Ubuntu Desktop build, and an idle machine (`max-idle`, 5 h idle against a 4 h limit). Used by
+`tests/base-images.spec.ts`, `tests/images.spec.ts`, `tests/wizard.spec.ts`, and
+`tests/lifecycle.spec.ts`.
 
 Add a fixture by adding a file; use it with `resetFixture(request, '<file name>')`.
 Changing `default` changes every test's starting point, so prefer a new file for

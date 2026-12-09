@@ -2,7 +2,15 @@
 // admins can do in fake mode (use a file on the host, delete, start a build), how a failed
 // download is shown (fake mode has no internet), and the member's read-only view.
 import { writeFileSync } from 'node:fs';
-import { expect, expectNoOverflow, loginAs, resetFixture, test, WIDTHS } from '../support';
+import {
+	expect,
+	expectNoOverflow,
+	loginAs,
+	resetFixture,
+	test,
+	waitForJobs,
+	WIDTHS
+} from '../support';
 import type { Page } from '@playwright/test';
 
 const card = (page: Page, os: string) => page.getByRole('region', { name: new RegExp(`^${os}`) });
@@ -36,7 +44,7 @@ test('the three states: ready, installer but no base image, not automated', asyn
 	await expect(base).toContainText(`Can be built once the ${VIRTIO} are ready.`);
 	await expect(base.getByRole('button')).toHaveCount(0);
 
-	// Ubuntu Desktop (WP-12) is built on the Ubuntu Server image, which is ready.
+	// Ubuntu Desktop is built on the Ubuntu Server image, which is ready.
 	const desk = card(page, 'Ubuntu Desktop 24.04');
 	await expect(desk.getByText('1 of 2 steps done.')).toBeVisible();
 	await expect(step(page, 'Ubuntu Desktop 24.04', 'Ubuntu Server 24.04 image')).toContainText(
@@ -237,3 +245,56 @@ for (const width of WIDTHS) {
 		await expectNoOverflow(page, page.getByRole('main'));
 	});
 }
+
+test('a cancelled build says Cancelled and offers Build again', async ({ page, request }) => {
+	await resetFixture(request, 'machine-states');
+	await loginAs(page, 'admin');
+	await page.goto('/images');
+	const desk = page.getByRole('region', { name: /^Ubuntu Desktop 24.04/ });
+	await expect(desk.getByText('The base image was cancelled. Start it again below.')).toBeVisible();
+	const base = page
+		.getByRole('list', { name: 'Ubuntu Desktop 24.04: what it needs' })
+		.getByRole('listitem')
+		.filter({ has: page.getByText('Base image', { exact: true }) });
+	await expect(base).toContainText('Cancelled');
+	await expect(base).toContainText('Build cancelled. Nothing was kept.');
+	await expect(base).not.toContainText('Didn’t work');
+	await expect(base).not.toContainText('failed');
+	await expect(base.getByRole('button', { name: 'Build again…' })).toBeVisible();
+	await expect(
+		page
+			.getByRole('table', { name: 'Files in the library' })
+			.getByRole('row')
+			.filter({ hasText: 'Ubuntu Desktop' })
+	).toContainText('Cancelled');
+	await expectNoOverflow(page);
+});
+
+test('an image in use names the machines that use it', async ({ page, request }) => {
+	await resetFixture(request, 'machine-states');
+	// As an admin: Max already runs 3 machines, his limit.
+	await loginAs(page, 'admin');
+	const imgs = (await (await page.request.get('/api/images')).json()) as {
+		id: string;
+		name: string;
+	}[];
+	const win11FirstBoot = imgs.find((i) => i.name === 'Win11 first boot')!.id;
+	const r = await page.request.post('/api/machines', {
+		data: {
+			name: 'ada-from-base',
+			os: 'windows',
+			os_variant: 'win11-24h2',
+			size: 'medium',
+			gpu: false,
+			base_image_id: win11FirstBoot,
+			take_clean_snapshot: false
+		}
+	});
+	expect(r.ok(), await r.text()).toBe(true);
+	await waitForJobs(page.request, 'admin');
+	await page.goto('/images');
+	const made = page.getByRole('region', { name: 'Made from machines' });
+	await made.getByRole('button', { name: 'Delete Win11 first boot' }).click();
+	const dialog = page.getByRole('alertdialog', { name: 'Win11 first boot can’t be deleted yet' });
+	await expect(dialog).toContainText('A machine is linked to it (ada-from-base). Delete it first.');
+});

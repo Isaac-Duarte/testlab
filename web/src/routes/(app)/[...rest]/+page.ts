@@ -1,4 +1,4 @@
-// Any path no other route matches (WP-27): known aliases redirect to the real route;
+// Any path no other route matches: known aliases redirect to the real route;
 // the rest get the not-found page inside the app shell.
 import { redirect } from '@sveltejs/kit';
 import { aliasFor } from '#lib/domain/routes.js';

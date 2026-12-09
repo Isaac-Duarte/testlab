@@ -27,7 +27,7 @@ describe('hostRam', () => {
 	});
 });
 
-describe('quotaUse (ADR-0002: CPU/RAM count running machines, disk counts all)', () => {
+describe('quotaUse (CPU/RAM count running machines, disk counts all)', () => {
 	it('adds up', () => {
 		const u = quotaUse([
 			machine({ state: 'running' }),
@@ -103,7 +103,7 @@ describe('sizeCost', () => {
 	});
 });
 
-describe('several at once (WP-15)', () => {
+describe('batch creation (several at once)', () => {
 	const small = { vcpus: 2, memory_mib: 4 * GIB, disk_gib: 40 };
 	it('checks them together and says how many fit', () => {
 		// 24 GB free on the host: 6 small machines; quota 3 running.

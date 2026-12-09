@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Help: quick start, every machine button in plain words, who the admins are (plus the
-	// admin-written team contact, ADR-0002 #11), and a FAQ. Everything else is static.
-	// Short in-app answers; each links to the full page in the docs (/docs/, WP-16). The
+	// admin-written team contact), and a FAQ. Everything else is static.
+	// Short in-app answers; each links to the full page in the docs (/docs/). The
 	// first-login tour restarts from here.
 	import {
 		capacityQuery,

@@ -161,3 +161,33 @@ A background sweep (`crates/labd/src/lifecycle.rs`) manages only `Ours` machines
 - `/*` fallback (`crates/labd/src/spa.rs`) — SvelteKit static SPA built into `web/build`; paths without a file extension fall back to `index.html` for client-side routing, while missing asset paths return `404`.
 
 Both `spa.rs` and `docs.rs` use `rust-embed` with `#[allow_missing = true]`: release builds embed the static files inside the `labd` binary, while debug builds read directly from disk for rapid local iteration. Content-hashed assets (`_app/immutable/*` and `_astro/*`) are served with `Cache-Control: public, max-age=31536000, immutable`; HTML pages and manifests use `Cache-Control: no-cache` paired with SHA-256 ETags.
+
+## Frontend (`web/`) and Docs (`docs-site/`)
+
+### SvelteKit Static SPA (`web/`)
+
+The portal UI is a Svelte 5 (runes mode enforced for all app source) + SvelteKit 3 static SPA configured in `web/vite.config.ts` (`@sveltejs/adapter-static` with `fallback: 'index.html'`), using Node package `#lib/*` subpath imports and bundled `@fontsource-variable/*` fonts so nothing loads from external CDNs. In development (`npm run dev`), Vite proxies `/api` (including WebSocket console upgrades) to a local `labd`.
+
+Source modules under `web/src/` follow a strict layering boundary:
+
+| Layer | Path | Responsibility |
+|---|---|---|
+| API & contracts | `src/lib/api/` | Typed HTTP client (`request<TRes, TReq>`, `requestText`, `agentApi`, `LabApiError`), error formatting (`errors.ts`), and `ts-rs` generated types in `src/lib/api/types/` (regenerated from `lab-core` via `just gen-types`) |
+| Reactive data & actions | `src/lib/data/` | TanStack Query v6 (`queries.svelte.ts`) for server state, mutation/action helpers (`actions.ts`, `agent-actions.ts`, `image-actions.ts`, `team-actions.ts`), SSE live event reducer (`live.svelte.ts`, `apply-event.ts`), and `.svelte.ts` runes stores (`jobs.svelte.ts`, `toasts.svelte.ts`, `tour.svelte.ts`) |
+| Pure domain logic | `src/lib/domain/` | Side-effect-free helpers for capacity/quota math, status/lifecycle wording, image/catalog state, agent profiles, route aliases, audit descriptions, and sanitized help Markdown |
+| UI primitives & feature widgets | `src/lib/ui/`, `src/lib/{shell,machines,images,host,console}/` | Accessible `bits-ui` dialogs/menus/switches styled with design tokens in `src/app.css` and component styles in `src/lib/ui/testlab.css`, plus shared feature widgets (console client using `guacamole-common-js`, capacity strip, network picker, storage/lifecycle panels) |
+| Routes & colocated views | `src/routes/(app)/`, `src/routes/(console)/` | Page routes and route-colocated subcomponents (machine list, detail, wizard steps, images, agent profiles, team/capacity, help, catch-all not-found/alias route, and full-screen browser console) |
+
+### Documentation Site (`docs-site/`)
+
+User and admin documentation is an Astro 7 + Starlight static site built into `docs-site/dist` and embedded under `/docs/`. It bundles the same `@fontsource-variable/*` fonts for offline use, generates offline search indexes, and verifies internal links during build (`scripts/check-links.mjs`).
+
+### Frontend and Docs Quality Gates
+
+All gates are run locally via `./ci.sh` or `just` (`just web-ci`, `just docs-ci`, `just ci-all`):
+
+- **Formatting:** Prettier 3 with tab indentation (`npm run format:check` in `web/` and `docs-site/`).
+- **Linting:** ESLint 10 flat config (`typescript-eslint` type-checked rules + `eslint-plugin-svelte`, `--max-warnings 0`).
+- **Typechecking:** `svelte-check --fail-on-warnings` against `web/tsconfig.json` (`strict` + `noUncheckedIndexedAccess` + `noImplicitOverride` + `noFallthroughCasesInSwitch`).
+- **Unit tests:** Vitest (`npm test`) covering `src/lib/domain/`, `src/lib/api/`, `src/lib/console/`, and `.svelte.ts` runes stores in Node.
+- **Browser E2E, accessibility, and visual regression:** Playwright (`web/e2e/`) running Chromium against `labd-e2e` (fake hypervisor/images, real SQLite/API/jobs/SSE, all external requests blocked), `@axe-core/playwright` WCAG 2.0/2.1 A/AA checks across desktop/phone and dark/light themes, layout overflow assertions, and zero-tolerance `x86_64` visual goldens.

@@ -19,13 +19,14 @@ Open the printed address (like `https://testlab.example.ts.net:7610`) first: the
 | `crates/lab-libvirt` | KVM/libvirt backend |
 | `crates/labd` | Daemon: JSON API, jobs, auth; serves the web UI and the docs |
 | `crates/labctl` | CLI + `doctor` |
-| `web/` | SvelteKit UI (types in `web/src/lib/api/types` are generated from Rust); browser tests in `web/e2e` |
+| `web/` | Svelte 5 + SvelteKit 3 static SPA (`ts-rs` types in `web/src/lib/api/types`); Vitest unit tests and Playwright E2E in `web/e2e` |
 | `docs-site/` | Astro Starlight docs, served at `/docs/` (in-app Help stays at `/help`) |
 | `deploy/` | install.sh, systemd unit, guacd |
 | `docs/` | Backlog, ADRs, [voice and copy guide](docs/voice.md), storage and agent notes |
 
 ## Dev checks (must pass before merge)
 ```sh
-./ci.sh            # Rust, web, docs build, browser tests
-./ci.sh --no-e2e   # without the browser tests
+./ci.sh            # Rust, web (Prettier, ESLint, svelte-check, Vitest, build), docs, Playwright E2E
+./ci.sh --no-e2e   # same without Playwright browser tests
+just ci-all        # Rust + web + docs gates via justfile (see `just --list` for web-ci, docs-ci, gen-types)
 ```

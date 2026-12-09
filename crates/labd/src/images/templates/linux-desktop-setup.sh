@@ -59,6 +59,21 @@ EOF
 dconf update
 systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
 
+# No "new Ubuntu release" or "updates available" pop-ups over the desktop: test machines
+# keep the release they were made from (seen live: a 26.04 upgrade prompt on first sign-in).
+if [ -f /etc/update-manager/release-upgrades ]; then
+  sed -i 's/^Prompt=.*/Prompt=never/' /etc/update-manager/release-upgrades
+fi
+cat > /etc/dconf/db/local.d/01-testlab-updates <<'EOF'
+[com/ubuntu/update-notifier]
+no-show-notifications=true
+regular-auto-launch-interval=uint32 3650
+
+[com/ubuntu/update-manager]
+check-dist-upgrades=false
+EOF
+dconf update
+
 # No first-sign-in wizard ("Welcome to Ubuntu") for new accounts.
 mkdir -p /etc/skel/.config
 echo yes > /etc/skel/.config/gnome-initial-setup-done

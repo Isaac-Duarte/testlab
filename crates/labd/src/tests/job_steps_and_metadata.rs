@@ -118,8 +118,15 @@ async fn create_takes_the_clean_snapshot_server_side_with_steps() {
 async fn create_without_clean_snapshot_and_windows_step_label() {
     let app = test_app().await;
     let (m, job) = create_with(&app, ALICE, linux("bare")).await;
-    assert_eq!(job.steps, vec!["Copying the image", "Starting the machine"]);
-    assert_eq!(job.step_index, Some(1));
+    assert_eq!(
+        job.steps,
+        vec![
+            "Copying the image",
+            "Starting the machine",
+            "Waiting for the first boot to finish",
+        ]
+    );
+    assert_eq!(job.step_index, Some(2));
     assert_eq!(job.message, "Machine created and started");
     let (_, snaps) = get(
         &app,
@@ -133,13 +140,23 @@ async fn create_without_clean_snapshot_and_windows_step_label() {
         &app,
         "/api/machines",
         ALICE,
-        json!({ "name": "win", "os": "windows", "os_variant": "win11-24h2", "size": "small" }),
+        json!({
+            "name": "win",
+            "os": "windows",
+            "os_variant": "win11-24h2",
+            "size": "small",
+            "take_clean_snapshot": false
+        }),
     )
     .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
     assert_eq!(
-        v["job"]["steps"][2],
-        "Waiting for Windows to finish setting up"
+        v["job"]["steps"],
+        json!([
+            "Copying the image",
+            "Starting the machine",
+            "Waiting for Windows to finish setting up",
+        ])
     );
     wait_job(&app, v["job"]["id"].as_str().unwrap()).await;
 }

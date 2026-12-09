@@ -48,22 +48,17 @@ fn backend_name(login: &str, name: &str, id: Uuid) -> String {
     format!("tl-{user}-{name}-{tag}")
 }
 
-/// Step labels for a create job. `wait` waits for guest readiness (clean snapshot and/or agent).
-pub fn create_steps(os: &OsFamily, wait: bool) -> Vec<String> {
-    create_steps_for(*os, wait, wait)
-}
-
-fn create_steps_for(os: OsFamily, wait: bool, clean: bool) -> Vec<String> {
+/// Step labels for a create job. Always waits for first-boot readiness; adds the clean
+/// snapshot step when `clean` is true.
+pub fn create_steps(os: &OsFamily, clean: bool) -> Vec<String> {
     let mut steps = vec![
         "Copying the image".to_owned(),
         "Starting the machine".to_owned(),
-    ];
-    if wait {
-        steps.push(match os {
+        match os {
             OsFamily::Windows => "Waiting for Windows to finish setting up".to_owned(),
             _ => "Waiting for the first boot to finish".to_owned(),
-        });
-    }
+        },
+    ];
     if clean {
         steps.push("Taking the clean snapshot".to_owned());
     }
@@ -169,11 +164,7 @@ pub(crate) async fn submit_create(
     let auto_agent = checked.agent_profile.clone().filter(|p| {
         crate::agent::method_for(&p.methods, &req.os).method == lab_core::AgentMethod::Automatic
     });
-    let mut steps = create_steps_for(
-        req.os,
-        clean.is_some() || auto_agent.is_some(),
-        clean.is_some(),
-    );
+    let mut steps = create_steps(&req.os, clean.is_some());
     if auto_agent.is_some() {
         steps.extend(crate::agent::jobs::install_steps(clean.is_none()));
     }
@@ -246,23 +237,26 @@ async fn run_create(
         ctx.step(1, None).await?;
         provider.start(&backend_ref).await?;
         let mut done = "Machine created and started".to_owned();
-        if clean.is_some() || agent.is_some() {
-            ctx.time_as(crate::estimates::CREATE, new.os_variant.clone());
-            ctx.step(2, None).await?;
-            let limit = Duration::from_secs(st.config.ready_timeout_secs);
-            // Made from a golden image: ready once the guest reports its new hostname
-            // (Windows obtains an IP before sysprep specialize finishes renaming it).
-            let expect = prepared
-                .as_ref()
-                .and_then(|p| p.guest.as_ref())
-                .map(|g| (g.hostname.clone(), spec.os));
-            if !wait_ready(&ctx, &provider, &backend_ref, limit, expect).await? {
-                ctx.log(format!(
-                    "It didn't report a network address within {} minutes; taking the clean snapshot anyway.",
-                    limit.as_secs().div_ceil(60)
-                ))
-                .await?;
-            }
+        ctx.time_as(crate::estimates::CREATE, new.os_variant.clone());
+        ctx.step(2, None).await?;
+        let limit = Duration::from_secs(st.config.ready_timeout_secs);
+        // Made from a golden image: ready once the guest reports its new hostname
+        // (Windows obtains an IP before sysprep specialize finishes renaming it).
+        let expect = prepared
+            .as_ref()
+            .and_then(|p| p.guest.as_ref())
+            .map(|g| (g.hostname.clone(), spec.os));
+        if !wait_ready(&ctx, &provider, &backend_ref, limit, expect).await? {
+            let suffix = if clean.is_some() {
+                "taking the clean snapshot anyway."
+            } else {
+                "continuing without waiting further."
+            };
+            ctx.log(format!(
+                "It didn't report a network address within {} minutes; {suffix}",
+                limit.as_secs().div_ceil(60)
+            ))
+            .await?;
         }
         if let Some(by) = &clean {
             ctx.step(3, None).await?;

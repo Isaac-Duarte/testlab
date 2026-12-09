@@ -470,8 +470,7 @@ async fn check_status_right_after_restart_says_try_again() {
 #[tokio::test]
 async fn estimates_come_from_history_else_the_catalog() {
     let app = test_app().await;
-    let m = create_ready(&app, ALICE, "est").await;
-    let id = m["id"].as_str().unwrap();
+    get(&app, "/api/me", ALICE).await;
     let os = |cat: &Value, id: &str| {
         cat["os"]
             .as_array()
@@ -494,6 +493,10 @@ async fn estimates_come_from_history_else_the_catalog() {
     assert_eq!(win["build"]["source"], "catalog", "{win}");
     assert_eq!(win["make_image"]["source"], "catalog");
 
+    // Creating a machine always waits for first-boot readiness, so its time becomes history.
+    let m = create_ready(&app, ALICE, "est").await;
+    let id = m["id"].as_str().unwrap();
+
     // A snapshot ran on this host: its own time is the estimate now.
     let (_, v) = post(
         &app,
@@ -507,24 +510,24 @@ async fn estimates_come_from_history_else_the_catalog() {
     let ubuntu = os(&cat, "ubuntu-24.04-server");
     assert_eq!(ubuntu["snapshot"]["source"], "history", "{ubuntu}");
     assert_eq!(ubuntu["snapshot"]["runs"], 1);
-    // A create that didn't wait for the machine to be ready isn't a "ready" time.
-    assert_eq!(ubuntu["ready"]["source"], "catalog");
+    assert_eq!(ubuntu["ready"]["source"], "history", "{ubuntu}");
+    assert_eq!(ubuntu["ready"]["runs"], 1);
 
     // Real durations: the median of the recent runs.
     for s in [360, 300, 420] {
         crate::estimates::record(
             &app.state.db,
             crate::estimates::CREATE,
-            "ubuntu-24.04-server",
+            "ubuntu-24.04-desktop",
             s,
         )
         .await
         .unwrap();
     }
     let (_, cat) = get(&app, "/api/catalog", ALICE).await;
-    let ubuntu = os(&cat, "ubuntu-24.04-server");
-    assert_eq!(ubuntu["ready"]["seconds"], 360, "{ubuntu}");
-    assert_eq!(ubuntu["ready"]["source"], "history");
+    let desktop = os(&cat, "ubuntu-24.04-desktop");
+    assert_eq!(desktop["ready"]["seconds"], 360, "{desktop}");
+    assert_eq!(desktop["ready"]["source"], "history");
 }
 
 #[tokio::test]

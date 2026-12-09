@@ -14,9 +14,13 @@ describe('create plan', () => {
 			'Taking the clean snapshot'
 		]);
 		expect(expectedSteps(ubuntu, true)[2]).toBe('Waiting for the first boot to finish');
-		expect(expectedSteps(ubuntu, false)).toEqual(['Copying the image', 'Starting the machine']);
+		expect(expectedSteps(ubuntu, false)).toEqual([
+			'Copying the image',
+			'Starting the machine',
+			'Waiting for the first boot to finish'
+		]);
 		expect(planSentence(createPlan(ubuntu, false))).toBe(
-			'copies the Ubuntu 24.04 image, then starts it'
+			'copies the Ubuntu 24.04 image, starts it, then waits for the first boot to finish'
 		);
 	});
 

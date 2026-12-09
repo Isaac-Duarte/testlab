@@ -13,7 +13,7 @@ export interface PlanStep {
 
 type Choice = Pick<OsChoice, 'kind' | 'name'> | undefined;
 
-/** labd's step labels (labd/src/api/machines.rs `create_steps`), with our words for them. */
+/** labd's step labels (labd/src/services/machines/jobs.rs `create_steps`), with our words for them. */
 function known(choice: Choice): Record<string, Omit<PlanStep, 'label'>> {
 	const sys = choice?.name ?? 'system';
 	return {
@@ -39,13 +39,14 @@ function known(choice: Choice): Record<string, Omit<PlanStep, 'label'>> {
 
 /** The labels labd will use for this choice (mirrors `create_steps`). */
 export function expectedSteps(choice: Choice, clean: boolean): string[] {
-	const steps = ['Copying the image', 'Starting the machine'];
+	const steps = [
+		'Copying the image',
+		'Starting the machine',
+		choice?.kind === 'win'
+			? 'Waiting for Windows to finish setting up'
+			: 'Waiting for the first boot to finish'
+	];
 	if (clean) {
-		steps.push(
-			choice?.kind === 'win'
-				? 'Waiting for Windows to finish setting up'
-				: 'Waiting for the first boot to finish'
-		);
 		steps.push('Taking the clean snapshot');
 	}
 	return steps;

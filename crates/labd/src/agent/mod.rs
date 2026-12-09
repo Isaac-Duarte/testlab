@@ -805,6 +805,27 @@ pub async fn set_details(
     Ok(())
 }
 
+/// Remember (or forget) that the agent was installed to start on the next boot
+/// (ONLYSTARTONBOOT=1). Cleared once the machine restarts through Testlab, or a status check
+/// finds the agent (not just the Agent Manager) running.
+pub async fn set_start_on_boot(db: &Db, machine: Uuid, on: bool) -> LabResult<()> {
+    sqlx::query(
+        "INSERT INTO machine_agent (machine_id, start_on_boot) VALUES (?1, ?2)
+         ON CONFLICT(machine_id) DO UPDATE SET start_on_boot = excluded.start_on_boot",
+    )
+    .bind(machine.to_string())
+    .bind(on)
+    .execute(db)
+    .await
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// See [`set_start_on_boot`].
+pub async fn start_on_boot(db: &Db, machine: Uuid) -> LabResult<bool> {
+    Ok(details(db, machine).await?.start_on_boot)
+}
+
 pub async fn set_logs(db: &Db, machine: Uuid, job: Uuid, bytes: u64) -> LabResult<Option<Uuid>> {
     let old: Option<Option<String>> =
         sqlx::query_scalar("SELECT logs_job_id FROM machine_agent WHERE machine_id = ?1")
@@ -836,11 +857,12 @@ struct DetailsRow {
     logs_job_id: Option<String>,
     logs_bytes: Option<i64>,
     logs_at: Option<String>,
+    start_on_boot: bool,
 }
 
 async fn details(db: &Db, machine: Uuid) -> LabResult<DetailsRow> {
     Ok(sqlx::query_as::<_, DetailsRow>(
-        "SELECT message, service, checked_at, logs_job_id, logs_bytes, logs_at
+        "SELECT message, service, checked_at, logs_job_id, logs_bytes, logs_at, start_on_boot
              FROM machine_agent WHERE machine_id = ?1",
     )
     .bind(machine.to_string())
@@ -964,6 +986,7 @@ pub async fn machine_agent(db: &Db, m: &Machine) -> LabResult<MachineAgent> {
         service: d.service,
         checked_at: d.checked_at.as_deref().map(parse_ts).transpose()?,
         logs,
+        starts_on_next_boot: d.start_on_boot && m.agent_state == AgentState::Installed,
     })
 }
 

@@ -1175,7 +1175,25 @@ async fn download_latest_and_start_on_first_boot() {
     )
     .await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
-    assert!(job.message.contains("next boot"), "{}", job.message);
+    assert!(job.message.contains("next restart"), "{}", job.message);
+    // WP-21: "Check status" later still says it starts on the next restart (not Failed).
+    let (_, a) = get(&app, &format!("/api/machines/{mid}/agent"), ALICE).await;
+    assert_eq!(a["starts_on_next_boot"], true, "{a}");
+    let job = act(
+        &app,
+        &format!("/api/machines/{mid}/agent/check"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    let (_, a) = get(&app, &format!("/api/machines/{mid}/agent"), ALICE).await;
+    assert_eq!(a["state"], "installed", "{a}");
+    assert_eq!(a["starts_on_next_boot"], true, "{a}");
+    assert!(
+        a["message"].as_str().unwrap().starts_with("Installed."),
+        "{a}"
+    );
     // The real MSI starts the service anyway: still installed, and the message says when it
     // registers.
     guest.service_running.store(true, Ordering::SeqCst);
@@ -1198,6 +1216,18 @@ async fn download_latest_and_start_on_first_boot() {
     assert!(args.contains(&"ONLYSTARTONBOOT=1".to_owned()), "{args:?}");
     let (_, a) = get(&app, &format!("/api/machines/{mid}/agent"), ALICE).await;
     assert_eq!(a["state"], "installed", "{a}");
+    assert_eq!(a["starts_on_next_boot"], true, "{a}");
+    // A restart through Testlab is that next boot.
+    let job = act(
+        &app,
+        &format!("/api/machines/{mid}/reboot"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    let (_, a) = get(&app, &format!("/api/machines/{mid}/agent"), ALICE).await;
+    assert_eq!(a["starts_on_next_boot"], false, "{a}");
 
     // A day-old download is refreshed before the next install.
     let id = Uuid::parse_str(&pid).unwrap();

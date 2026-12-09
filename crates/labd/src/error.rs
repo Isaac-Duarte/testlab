@@ -35,6 +35,7 @@ impl AppError {
             LabError::Forbidden { .. } => StatusCode::FORBIDDEN,
             LabError::Unsupported { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             LabError::Backend { .. } => StatusCode::BAD_GATEWAY,
+            e if is_db_busy(e) => StatusCode::SERVICE_UNAVAILABLE,
             LabError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -47,6 +48,11 @@ impl AppError {
 /// `LabError` → `ApiError`, but never leak internal error text to the browser.
 pub fn api_error(e: &LabError) -> ApiError {
     match e {
+        e if is_db_busy(e) => ApiError {
+            code: "db_busy".into(),
+            message: "labd's database is busy right now".into(),
+            hint: Some(DB_BUSY_HINT.into()),
+        },
         LabError::Other(_) => ApiError {
             code: "internal".into(),
             message: "Something went wrong inside labd".into(),
@@ -67,9 +73,100 @@ pub fn api_error(e: &LabError) -> ApiError {
     }
 }
 
+/// Retry-After (seconds) sent with an [`is_db_busy`] 503.
+pub const DB_BUSY_RETRY_SECS: u64 = 30;
+const DB_BUSY_HINT: &str = "The host's disk is overloaded (often VMs or image builds writing heavily). Try again in a minute.";
+
+/// SQLite couldn't get its lock within the busy timeout (SQLITE_BUSY or SQLITE_LOCKED, any
+/// extended code), or no database connection came free in time: the disk is overloaded,
+/// nothing is broken. Answered with 503 and a retry hint; background passes back off on
+/// it (WP-25).
+pub fn is_db_busy(e: &LabError) -> bool {
+    let LabError::Other(inner) = e else {
+        return false;
+    };
+    match inner.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::PoolTimedOut) => true,
+        Some(sqlx::Error::Database(d)) => d
+            .code()
+            .and_then(|c| c.parse::<i32>().ok())
+            .is_some_and(|c| matches!(c & 0xff, 5 | 6)),
+        _ => false,
+    }
+}
+
+/// Pacing of a periodic background pass (reconciler, lifecycle) when the database is busy
+/// ([`is_db_busy`]): the wait doubles with each busy pass in a row, up to `max`, and only
+/// the first busy pass of a run is a warning (the rest are debug), so an overloaded disk
+/// gets less load from labd and the log isn't flooded.
+#[derive(Debug)]
+pub struct BusyBackoff {
+    what: &'static str,
+    base: std::time::Duration,
+    max: std::time::Duration,
+    streak: u32,
+}
+
+impl BusyBackoff {
+    pub fn new(what: &'static str, base: std::time::Duration, max: std::time::Duration) -> Self {
+        Self {
+            what,
+            base,
+            max,
+            streak: 0,
+        }
+    }
+
+    /// Busy passes in a row so far.
+    pub fn streak(&self) -> u32 {
+        self.streak
+    }
+
+    /// A pass that wasn't stopped by a busy database: back to the normal pace.
+    pub fn ok(&mut self) -> std::time::Duration {
+        if self.streak > 0 {
+            tracing::info!(
+                pass = self.what,
+                busy_passes = self.streak,
+                "database responsive again"
+            );
+        }
+        self.streak = 0;
+        self.base
+    }
+
+    /// A pass stopped by a busy database: how long to wait before the next one.
+    pub fn busy(&mut self, e: &LabError) -> std::time::Duration {
+        self.streak += 1;
+        let wait = self
+            .base
+            .saturating_mul(1 << self.streak.min(16))
+            .min(self.max);
+        if self.streak == 1 {
+            tracing::warn!(pass = self.what, error = %e, next_in_secs = wait.as_secs(), "database busy: backing off");
+        } else {
+            tracing::debug!(
+                pass = self.what,
+                streak = self.streak,
+                next_in_secs = wait.as_secs(),
+                "database still busy"
+            );
+        }
+        wait
+    }
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status();
+        if is_db_busy(&self.0) {
+            tracing::warn!(error = ?self.0, "database busy: answered 503");
+            let retry = [(
+                axum::http::header::RETRY_AFTER,
+                DB_BUSY_RETRY_SECS.to_string(),
+            )];
+            return (status, retry, axum::Json(self.body())).into_response();
+        }
         if let LabError::Other(e) = &self.0 {
             tracing::error!(error = %e, "internal error");
         } else if status.is_server_error() {

@@ -10,14 +10,16 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use lab_core::{Job, JobKind, JobState, LabError, LabResult};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::db::{self, Db};
-use crate::error::api_error;
+use crate::error::{api_error, is_db_busy};
 use crate::events::{Event, EventBus};
 
 pub const BUSY_HINT: &str =
@@ -27,7 +29,24 @@ pub const BUSY_HINT: &str =
 struct Active {
     token: CancellationToken,
     machine_id: Option<Uuid>,
+    /// The job's task, set right after it is spawned.
+    task: Option<AbortHandle>,
+    since: Instant,
 }
+
+impl Active {
+    /// Nothing will ever finish this job: its task ended (it panicked, or was aborted)
+    /// without freeing the entry, or it never got a task at all.
+    fn orphaned(&self) -> bool {
+        match &self.task {
+            Some(t) => t.is_finished(),
+            None => self.since.elapsed() > NO_TASK_GRACE,
+        }
+    }
+}
+
+/// An entry may go this long without a task (normally it gets one at once).
+const NO_TASK_GRACE: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct JobManager {
@@ -99,16 +118,8 @@ impl JobCtx {
     }
 
     async fn persist(&self, snapshot: Job, log_message: bool) -> LabResult<()> {
-        db::update_job(&self.db, &snapshot).await?;
-        if log_message && !snapshot.message.is_empty() {
-            db::append_job_log(
-                &self.db,
-                snapshot.id,
-                snapshot.updated_at,
-                &snapshot.message,
-            )
-            .await?;
-        }
+        let line = (log_message && !snapshot.message.is_empty()).then_some(&*snapshot.message);
+        db::update_job_logged(&self.db, &snapshot, line).await?;
         self.events.send(Event::Job(snapshot));
         Ok(())
     }
@@ -220,6 +231,8 @@ impl JobManager {
                 Active {
                     token: token.clone(),
                     machine_id,
+                    task: None,
+                    since: Instant::now(),
                 },
             );
         }
@@ -241,18 +254,74 @@ impl JobManager {
             created_at: now,
             updated_at: now,
         };
-        if let Err(e) = db::insert_job(&self.db, &job).await {
-            self.active.lock().unwrap().remove(&id);
-            return Err(e);
-        }
-        if let Err(e) = db::append_job_log(&self.db, id, now, &job.message).await {
-            tracing::warn!(error = %e, "couldn't write the job log");
-        }
-        self.events.send(Event::Job(job.clone()));
+        // Cancel safety (WP-25): the caller (an HTTP handler) may be dropped at any await,
+        // e.g. when the client gives up on a slow request. So the row is written, and the
+        // job run, by a task of its own; the caller only waits for the row. Dropping the
+        // caller can't leave a queued row with nothing working on it, nor a busy machine.
+        let (queued_tx, queued_rx) = oneshot::channel();
         let this = self.clone();
-        let queued = job.clone();
-        tokio::spawn(async move { this.run(queued, token, work).await });
-        Ok(job)
+        let task = tokio::spawn(async move {
+            if let Err(e) = db::insert_job(&this.db, &job).await {
+                this.active.lock().unwrap().remove(&id);
+                let _ = queued_tx.send(Err(e));
+                return;
+            }
+            if let Err(e) = db::append_job_log(&this.db, id, now, &job.message).await {
+                tracing::warn!(error = %e, "couldn't write the job log");
+            }
+            this.events.send(Event::Job(job.clone()));
+            let _ = queued_tx.send(Ok(job.clone()));
+            this.run(job, token, work).await
+        });
+        // No await between inserting the entry and this, so nothing can drop us in between.
+        if let Some(a) = self.active.lock().unwrap().get_mut(&id) {
+            a.task = Some(task.abort_handle());
+        }
+        queued_rx
+            .await
+            .map_err(|_| LabError::Other("the job ended before it was queued".into()))?
+    }
+
+    /// Free jobs that nothing will ever finish (see [`Active::orphaned`]): mark them failed
+    /// and make their machine actionable again. The reconciler loop runs this every pass.
+    /// Returns the jobs freed.
+    pub async fn reap_orphans(&self) -> Vec<Uuid> {
+        let orphans: Vec<(Uuid, Active)> = {
+            let mut active = self.active.lock().unwrap();
+            let ids: Vec<Uuid> = active
+                .iter()
+                .filter(|(_, a)| a.orphaned())
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| active.remove(&id).map(|a| (id, a)))
+                .collect()
+        };
+        let mut freed = Vec::new();
+        for (id, a) in orphans {
+            tracing::error!(
+                job = %id,
+                machine = ?a.machine_id,
+                age_secs = a.since.elapsed().as_secs(),
+                "job has no task working on it any more: marking it failed and freeing its machine"
+            );
+            match db::fail_orphaned_job(&self.db, id).await {
+                Ok(Some(job)) => {
+                    let line = "Failed: stopped unexpectedly";
+                    if let Err(e) = db::append_job_log(&self.db, id, job.updated_at, line).await {
+                        tracing::warn!(error = %e, "couldn't write the job log");
+                    }
+                    self.events.send(Event::Job(job));
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(job = %id, error = %e, "couldn't mark the job failed"),
+            }
+            freed.push(id);
+        }
+        if !freed.is_empty() {
+            self.reconcile.notify_one();
+        }
+        freed
     }
 
     /// Request cancellation. `Ok(false)` if the job isn't queued/running any more.
@@ -345,9 +414,6 @@ impl JobManager {
                 tracing::info!(job = %done.id, kind = ?done.kind, state = ?done.state, "job finished")
             }
         }
-        if let Err(e) = db::update_job(&self.db, &done).await {
-            tracing::error!(error = %e, "couldn't persist finished job");
-        }
         let last_line = match &done.state {
             JobState::Succeeded => "Done".to_owned(),
             JobState::Cancelled => "Cancelled".to_owned(),
@@ -359,8 +425,20 @@ impl JobManager {
                 None => "Failed".to_owned(),
             },
         };
-        if let Err(e) = db::append_job_log(&self.db, done.id, done.updated_at, &last_line).await {
-            tracing::warn!(error = %e, "couldn't write the job log");
+        // The final state must land, or the row stays "running" until a restart: a busy
+        // database is waited out (a few more busy timeouts) rather than given up on.
+        for attempt in 1.. {
+            match db::update_job_logged(&self.db, &done, Some(&last_line)).await {
+                Ok(()) => break,
+                Err(e) if is_db_busy(&e) && attempt < 4 => {
+                    tracing::warn!(job = %done.id, attempt, "database busy; retrying the job's final state");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Err(e) => {
+                    tracing::error!(job = %done.id, error = %e, "couldn't persist finished job");
+                    break;
+                }
+            }
         }
         // WP-22: a job on a machine is activity on it (its idle clock restarts now).
         if let Some(mid) = done.machine_id {

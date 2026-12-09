@@ -56,6 +56,7 @@ use uuid::Uuid;
 
 use crate::api::machines::{provider_for, run_delete, run_stop};
 use crate::db;
+use crate::error::{BusyBackoff, is_db_busy};
 use crate::events::Event;
 use crate::reconciler::was_adopted;
 use crate::state::AppState;
@@ -316,17 +317,27 @@ pub async fn track_activity(State(st): State<AppState>, req: Request, next: Next
 /// Run [`sweep`] every [`SWEEP_EVERY`] until shutdown.
 pub fn spawn(st: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut backoff = BusyBackoff::new("lifecycle", SWEEP_EVERY, Duration::from_secs(600));
+        let mut wait = SWEEP_EVERY;
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(SWEEP_EVERY) => {}
+                _ = tokio::time::sleep(wait) => {}
                 _ = st.shutdown.cancelled() => break,
             }
             let now = st.lifecycle.now();
-            match sweep(&st, now).await {
-                Ok(r) if r != Report::default() => tracing::info!(?r, "lifecycle pass"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e, "lifecycle pass failed"),
-            }
+            wait = match sweep(&st, now).await {
+                Err(e) if is_db_busy(&e) => backoff.busy(&e),
+                Err(e) => {
+                    tracing::warn!(error = %e, "lifecycle pass failed");
+                    backoff.ok()
+                }
+                Ok(r) => {
+                    if r != Report::default() {
+                        tracing::info!(?r, "lifecycle pass");
+                    }
+                    backoff.ok()
+                }
+            };
         }
         tracing::debug!("lifecycle stopped");
     })
@@ -376,16 +387,24 @@ pub async fn sweep(st: &AppState, now: Now) -> LabResult<Report> {
     let ours = ours(st).await;
     for m in db::list_machines(&st.db).await? {
         let is_ours = !was_adopted(&m) && ours.contains(&(m.provider, m.backend_ref.clone()));
+        // A busy database ends the pass (the loop backs off); other errors skip one machine.
         if let Err(e) = expiry(st, &m, is_ours, &settings, now, &mut report).await {
+            if is_db_busy(&e) {
+                return Err(e);
+            }
             tracing::warn!(machine = %m.name, error = %e, "lifecycle: expiry check failed");
         }
         if let Err(e) = idle(st, &m, is_ours, &settings, now, &mut report).await {
+            if is_db_busy(&e) {
+                return Err(e);
+            }
             tracing::warn!(machine = %m.name, error = %e, "lifecycle: idle check failed");
         }
     }
     // The audit log is kept for the retention set on the Team page (ADR-0002 #10).
     match crate::api::team::prune_audit(&st.db, now.wall).await {
         Ok(n) => report.audit_pruned = n,
+        Err(e) if is_db_busy(&e) => return Err(e),
         Err(e) => tracing::warn!(error = %e, "lifecycle: pruning the audit log failed"),
     }
     // Forget machines that are gone.

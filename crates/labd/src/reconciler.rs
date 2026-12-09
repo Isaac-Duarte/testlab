@@ -35,6 +35,7 @@ use lab_core::{
 use uuid::Uuid;
 
 use crate::db;
+use crate::error::{BusyBackoff, is_db_busy};
 use crate::events::Event;
 use crate::state::AppState;
 
@@ -66,15 +67,28 @@ pub fn was_adopted(m: &Machine) -> bool {
 pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let every = Duration::from_secs(state.config.reconcile_interval_secs);
+        let mut backoff = BusyBackoff::new("reconcile", every, Duration::from_secs(300));
         loop {
-            match reconcile_once(&state).await {
-                Ok(r) if r != Report::default() => tracing::info!(?r, "reconciled"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e, "reconcile failed"),
-            }
+            // A job that nothing works on any more mustn't keep its machine busy (WP-25).
+            state.jobs.reap_orphans().await;
+            let wait = match reconcile_once(&state).await {
+                Err(e) if is_db_busy(&e) => backoff.busy(&e),
+                Err(e) => {
+                    tracing::warn!(error = %e, "reconcile failed");
+                    backoff.ok()
+                }
+                Ok(r) => {
+                    if r != Report::default() {
+                        tracing::info!(?r, "reconciled");
+                    }
+                    backoff.ok()
+                }
+            };
+            // While backing off, a finished job's poke doesn't cut the wait short.
+            let backing_off = backoff.streak() > 0;
             tokio::select! {
-                _ = tokio::time::sleep(every) => {}
-                _ = state.reconcile.notified() => {}
+                _ = tokio::time::sleep(wait) => {}
+                _ = state.reconcile.notified(), if !backing_off => {}
                 _ = state.shutdown.cancelled() => break,
             }
         }

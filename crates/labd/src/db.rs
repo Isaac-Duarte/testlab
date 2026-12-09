@@ -12,7 +12,7 @@ use lab_core::{
     Resources, Role, User,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{FromRow, SqlitePool};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -30,18 +30,37 @@ pub async fn open(path: &Path) -> anyhow::Result<Db> {
     {
         std::fs::create_dir_all(dir)?;
     }
-    let opts = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .foreign_keys(true)
-        .busy_timeout(Duration::from_secs(5));
     let pool = SqlitePoolOptions::new()
         .max_connections(8)
-        .connect_with(opts)
+        .connect_with(connect_options(path))
         .await?;
     MIGRATOR.run(&pool).await?;
     Ok(pool)
+}
+
+/// How long a statement waits for another connection's write lock before failing with
+/// "database is locked" (SQLITE_BUSY).
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Connection settings (WP-25).
+///
+/// * WAL: readers never wait for the writer.
+/// * `synchronous = NORMAL`: a commit appends to the WAL without an fsync; only
+///   checkpoints fsync. With the default (FULL) every commit fsyncs while it holds the
+///   write lock, and labd shares its disk with VM disks and image builds: under that I/O
+///   an fsync took seconds, every other write queued behind it, and writes that waited
+///   longer than the busy timeout failed with "database is locked" (seen in production
+///   while two Windows image builds ran). NORMAL in WAL mode can't corrupt the database;
+///   a power cut can lose the last commits.
+/// * [`BUSY_TIMEOUT`]: a write that has to wait for a slow one waits rather than fails.
+pub fn connect_options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .foreign_keys(true)
+        .busy_timeout(BUSY_TIMEOUT)
 }
 
 // ---------- encoding helpers ----------
@@ -993,6 +1012,13 @@ pub async fn insert_job(db: &Db, job: &Job) -> LabResult<()> {
 
 /// Persist the mutable fields of a job (state, message, progress, eta, error).
 pub async fn update_job(db: &Db, job: &Job) -> LabResult<()> {
+    update_job_logged(db, job, None).await
+}
+
+/// [`update_job`] plus, if `line` is given, a line in its log ([`append_job_log`]): one
+/// transaction, so one commit (WP-25: job progress is the busiest write path).
+pub async fn update_job_logged(db: &Db, job: &Job, line: Option<&str>) -> LabResult<()> {
+    let mut tx = db.begin().await.db()?;
     sqlx::query(
         "UPDATE jobs SET state = ?2, message = ?3, progress = ?4, eta_seconds = ?5,
                          error_json = ?6, updated_at = ?7, steps_json = ?8, step_index = ?9,
@@ -1014,10 +1040,13 @@ pub async fn update_job(db: &Db, job: &Job) -> LabResult<()> {
     .bind(serde_json::to_string(&job.steps).map_err(internal)?)
     .bind(job.step_index.map(i64::from))
     .bind(&job.step_label)
-    .execute(db)
+    .execute(&mut *tx)
     .await
     .db()?;
-    Ok(())
+    if let Some(line) = line {
+        add_job_log_line(&mut tx, job.id, job.updated_at, line).await?;
+    }
+    tx.commit().await.db()
 }
 
 /// Lines kept per job; older ones are dropped.
@@ -1029,12 +1058,24 @@ pub async fn append_job_log(
     at: OffsetDateTime,
     message: &str,
 ) -> LabResult<()> {
+    // One transaction (one commit) for the line and the trim.
+    let mut tx = db.begin().await.db()?;
+    add_job_log_line(&mut tx, job_id, at, message).await?;
+    tx.commit().await.db()
+}
+
+async fn add_job_log_line(
+    conn: &mut sqlx::SqliteConnection,
+    job_id: Uuid,
+    at: OffsetDateTime,
+    message: &str,
+) -> LabResult<()> {
     let id = job_id.to_string();
     sqlx::query("INSERT INTO job_log (job_id, at, message) VALUES (?1, ?2, ?3)")
         .bind(&id)
         .bind(fmt_ts(at))
         .bind(message)
-        .execute(db)
+        .execute(&mut *conn)
         .await
         .db()?;
     sqlx::query(
@@ -1043,7 +1084,7 @@ pub async fn append_job_log(
     )
     .bind(&id)
     .bind(JOB_LOG_CAP)
-    .execute(db)
+    .execute(&mut *conn)
     .await
     .db()?;
     Ok(())
@@ -1143,6 +1184,30 @@ pub async fn fail_interrupted_jobs(db: &Db) -> LabResult<u64> {
     Ok(res.rows_affected())
 }
 
+/// Mark a job that has no task any more (see [`crate::jobs::JobManager::reap_orphans`])
+/// failed, if it is still queued/running. Returns it as stored.
+pub async fn fail_orphaned_job(db: &Db, id: Uuid) -> LabResult<Option<Job>> {
+    let err = ApiError {
+        code: "interrupted".into(),
+        message: "This job stopped unexpectedly".into(),
+        hint: Some(
+            "Nothing is working on it any more, so the machine was freed. Try again.".into(),
+        ),
+    };
+    sqlx::query(
+        "UPDATE jobs SET state = 'failed', error_json = ?2, updated_at = ?3,
+                         message = 'Stopped unexpectedly'
+         WHERE id = ?1 AND state IN ('running', 'queued')",
+    )
+    .bind(id.to_string())
+    .bind(serde_json::to_string(&err).map_err(internal)?)
+    .bind(fmt_ts(now()))
+    .execute(db)
+    .await
+    .db()?;
+    get_job(db, id).await
+}
+
 // ---------- audit ----------
 
 #[derive(FromRow)]
@@ -1182,14 +1247,31 @@ pub async fn audit(
     Ok(())
 }
 
+/// Audit entries deleted per transaction by [`delete_audit_before`].
+pub const AUDIT_PRUNE_BATCH: i64 = 500;
+
 /// Delete audit entries from before `cutoff` (the retention pass); returns how many.
+/// In batches of [`AUDIT_PRUNE_BATCH`], each its own short write, so a big first prune
+/// (e.g. after the retention was shortened) never holds the write lock for long.
 pub async fn delete_audit_before(db: &Db, cutoff: OffsetDateTime) -> LabResult<u64> {
-    let r = sqlx::query("DELETE FROM audit_log WHERE at < ?1")
-        .bind(fmt_ts(cutoff))
+    let cutoff = fmt_ts(cutoff);
+    let mut total = 0;
+    loop {
+        let r = sqlx::query(
+            "DELETE FROM audit_log WHERE id IN (
+                 SELECT id FROM audit_log WHERE at < ?1 ORDER BY at LIMIT ?2)",
+        )
+        .bind(&cutoff)
+        .bind(AUDIT_PRUNE_BATCH)
         .execute(db)
         .await
         .db()?;
-    Ok(r.rows_affected())
+        total += r.rows_affected();
+        if r.rows_affected() < AUDIT_PRUNE_BATCH as u64 {
+            return Ok(total);
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 /// Newest first, optionally only entries about one target id.

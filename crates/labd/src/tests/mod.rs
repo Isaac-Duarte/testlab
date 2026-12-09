@@ -93,7 +93,7 @@ async fn act(app: &TestApp, uri: &str, user: &str, body: Value) -> Job {
 }
 
 fn linux(name: &str) -> Value {
-    json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-desktop", "size": "small", "gpu": false, "take_clean_snapshot": false })
+    json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-server", "size": "small", "gpu": false, "take_clean_snapshot": false })
 }
 
 /// Create a machine and wait for its job; returns the machine JSON (running).

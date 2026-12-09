@@ -58,7 +58,7 @@ async fn labctl(url: &str, args: &[&str]) -> Out {
 /// Create a running Linux machine through the API and wait for its job.
 async fn create(url: &str, name: &str) -> Value {
     let c = Client::new(url).unwrap();
-    let body = json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-desktop", "size": "small", "take_clean_snapshot": false });
+    let body = json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-server", "size": "small", "take_clean_snapshot": false });
     let v = c
         .request(reqwest::Method::POST, "/api/machines", Some(body))
         .await
@@ -99,12 +99,12 @@ async fn machines_table_detail_and_lifecycle() {
     let lines: Vec<&str> = o.stdout.lines().collect();
     assert_eq!(lines.len(), 2, "{}", o.stdout);
     assert!(
-        lines[0].starts_with("NAME   STATE    OS                    CPUS  RAM    DISK    IP"),
+        lines[0].starts_with("NAME   STATE    OS                   CPUS  RAM    DISK    IP"),
         "{}",
         lines[0]
     );
     assert!(
-        lines[1].starts_with("web-1  running  ubuntu-24.04-desktop  2     2 GiB  24 GiB"),
+        lines[1].starts_with("web-1  running  ubuntu-24.04-server  2     2 GiB  24 GiB"),
         "{}",
         lines[1]
     );

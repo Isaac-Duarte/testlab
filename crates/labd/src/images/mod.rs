@@ -114,6 +114,7 @@ fn catalog_os(o: &OsEntry, reason: Option<String>) -> CatalogOs {
         downloadable: o.source.downloadable(),
         source_page: o.source.page.clone(),
         build_minutes: o.build_minutes,
+        min: Some(o.min.clone()),
     }
 }
 

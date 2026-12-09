@@ -7,7 +7,7 @@ use super::*;
 use crate::fake::FAKE_SNAPSHOT_BYTES;
 
 fn with_clean(name: &str) -> Value {
-    json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-desktop", "size": "small" })
+    json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-server", "size": "small" })
 }
 
 /// Create (with the request's own options) and wait; returns (machine, job).

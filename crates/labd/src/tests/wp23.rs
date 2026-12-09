@@ -189,3 +189,43 @@ async fn revert_that_starts_a_stopped_machine_checks_ram_and_quota() {
     let (_, after) = get(&app, &format!("/api/machines/{id}"), BOB).await;
     assert_eq!(after["state"], "running");
 }
+
+// ---------- 3. the catalog's minimum sizes ----------
+
+#[tokio::test]
+async fn catalog_minimum_sizes_are_enforced_and_listed() {
+    let app = test_app().await;
+    users(&app).await;
+    let tiny = json!({ "name": "tiny-win", "os": "windows", "os_variant": "win11-24h2", "size": "custom",
+        "resources": { "vcpus": 1, "memory_mib": 512, "disk_gib": 8 }, "take_clean_snapshot": false });
+    let (s, v) = post(&app, "/api/machines", BOB, tiny).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_api_error(&v, "invalid");
+    assert_eq!(
+        v["message"],
+        "Windows 11 needs at least 2 vCPUs, 4 GiB of memory and 64 GiB of disk (asked for 1 vCPU, 512 MiB and 8 GiB)"
+    );
+    assert!(v["hint"].as_str().unwrap().contains("bigger size"), "{v}");
+    // A preset that meets it, and one exactly at the minimum, are fine.
+    let at_min = json!({ "name": "min-win", "os": "windows", "os_variant": "win11-24h2", "size": "custom",
+        "resources": { "vcpus": 2, "memory_mib": 4096, "disk_gib": 64 }, "take_clean_snapshot": false });
+    let (s, v) = post(&app, "/api/machines", BOB, at_min).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    // Presets are checked too: Ubuntu Desktop wants 4 GiB, Small Linux has 2.
+    let mut small_desktop = linux("desk");
+    small_desktop["os_variant"] = json!("ubuntu-24.04-desktop");
+    let (s, v) = post(&app, "/api/machines", BOB, small_desktop).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    // The catalog tells the wizard.
+    let (_, cat) = get(&app, "/api/catalog", BOB).await;
+    let win = cat["os"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "win11-24h2")
+        .unwrap();
+    assert_eq!(
+        win["min"],
+        json!({ "vcpus": 2, "memory_mib": 4096, "disk_gib": 64 })
+    );
+}

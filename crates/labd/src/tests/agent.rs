@@ -789,7 +789,7 @@ async fn install_refusals_in_plain_words() {
     let app = test_app().await;
     windows_guest(&app);
     let pid = profile(&app, json!({})).await;
-    let (lin, _) = create_windows(&app, ALICE, json!({ "name": "lin", "os": "linux", "os_variant": "ubuntu-24.04-desktop", "size": "small", "take_clean_snapshot": false })).await;
+    let (lin, _) = create_windows(&app, ALICE, json!({ "name": "lin", "os": "linux", "os_variant": "ubuntu-24.04-server", "size": "small", "take_clean_snapshot": false })).await;
     let (s, v) = post(
         &app,
         &format!(
@@ -923,7 +923,7 @@ async fn create_with_agent_installs_after_the_clean_snapshot() {
     assert_eq!(m["agent_state"], "failed");
 
     // Off for the OS: refused up front.
-    let (s, v) = post(&app, "/api/machines", ALICE, json!({ "name": "l", "os": "linux", "os_variant": "ubuntu-24.04-desktop", "size": "small", "agent_profile_id": pid })).await;
+    let (s, v) = post(&app, "/api/machines", ALICE, json!({ "name": "l", "os": "linux", "os_variant": "ubuntu-24.04-server", "size": "small", "agent_profile_id": pid })).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
 }
 
@@ -932,7 +932,7 @@ async fn guided_checklist() {
     let app = test_app().await;
     let pid = profile(&app, json!({})).await;
     get(&app, "/api/me", BOB).await;
-    let cros = json!({ "name": "cros", "os": "chrome_os", "os_variant": "chromeos-flex", "size": "small", "take_clean_snapshot": false, "agent_profile_id": pid });
+    let cros = json!({ "name": "cros", "os": "chrome_os", "os_variant": "chromeos-flex", "size": "medium", "take_clean_snapshot": false, "agent_profile_id": pid });
     let (m, job) = create_windows(&app, ALICE, cros).await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
     let base = format!("/api/machines/{}/agent", m["id"].as_str().unwrap());

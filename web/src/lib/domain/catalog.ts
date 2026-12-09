@@ -38,6 +38,8 @@ export interface OsChoice {
 	unavailable?: string;
 	/** How its base image is made; tells admins what to do on the Images screen. */
 	setup: ImageSetup;
+	/** The smallest size labd accepts for it (catalog.yaml `min`). */
+	min?: Resources;
 }
 
 /** Presentation for the catalog ids we know; anything else gets sensible defaults. */
@@ -90,7 +92,8 @@ export function choiceFrom(c: CatalogOs): OsChoice {
 		gpu: k?.gpu,
 		prefix: k?.prefix ?? prefixFor(c.id),
 		unavailable: c.available ? undefined : (c.reason ?? 'Not available right now.'),
-		setup: c.setup ?? 'manual'
+		setup: c.setup ?? 'manual',
+		min: c.min ?? undefined
 	};
 }
 
@@ -165,3 +168,16 @@ export function presetResources(size: SizePreset, os: OsFamily, presets?: Catalo
 
 /** Server limits for a custom size (labd's `resolve_resources`). */
 export const CUSTOM_LIMITS = { vcpus: [1, 64], memoryGb: [0.5, 256], diskGb: [8, 4096] } as const;
+
+const gbOf = (mib: number) => `${Math.round((mib / 1024) * 10) / 10} GB`;
+
+/** "Windows 11 needs at least 2 vCPU, 4 GB RAM and 64 GB disk." (null when there's no minimum). */
+export function minimumText(name: string, min: Resources | undefined): string | null {
+	if (!min) return null;
+	return `${name} needs at least ${min.vcpus} vCPU, ${gbOf(min.memory_mib)} RAM and ${min.disk_gib} GB disk.`;
+}
+
+/** Is this size below the OS's minimum (labd refuses it)? */
+export function belowMinimum(r: Resources, min: Resources | undefined): boolean {
+	return !!min && (r.vcpus < min.vcpus || r.memory_mib < min.memory_mib || r.disk_gib < min.disk_gib);
+}

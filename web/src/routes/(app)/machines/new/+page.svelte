@@ -10,7 +10,7 @@
 	import type { SizePreset } from '#lib/api/types/SizePreset.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { capacityQuery, catalogQuery, getSession, machinesQuery } from '#lib/data/queries.svelte.js';
-	import { OS_GROUPS, PRESETS, CUSTOM_LIMITS, choicesFrom, firstUsable, fixLabel, presetResources, readyIn, type OsChoice } from '#lib/domain/catalog.js';
+	import { OS_GROUPS, PRESETS, CUSTOM_LIMITS, belowMinimum, choicesFrom, firstUsable, fixLabel, minimumText, presetResources, readyIn, type OsChoice } from '#lib/domain/catalog.js';
 	import { hostRam, pendingMib, sizeCost } from '#lib/domain/capacity.js';
 	import { gb, timeLeft } from '#lib/domain/format.js';
 	import { checkMachineName, suggestName } from '#lib/domain/names.js';
@@ -89,8 +89,10 @@
 		if (!(custom.vcpus >= c0 && custom.vcpus <= c1)) return `vCPU must be between ${c0} and ${c1}.`;
 		if (!(custom.memoryGb >= r0 && custom.memoryGb <= r1)) return `RAM must be between ${r0} and ${r1} GB.`;
 		if (!(custom.diskGb >= d0 && custom.diskGb <= d1)) return `Disk must be between ${d0} and ${d1} GB.`;
+		if (belowMinimum(customResources(), os.min)) return minimumText(os.name, os.min) ?? '';
 		return '';
 	});
+	const minimum = $derived(minimumText(os.name, os.min));
 
 	const suggested = $derived(suggestName(os.prefix, session.me.login, takenNames));
 	const finalName = $derived(nameTouched ? name : suggested);
@@ -281,7 +283,7 @@
 									</div>
 									<p class="help {customProblem ? 'err' : ''}">
 										{customProblem ||
-											`${cap.data ? `The host has ${cap.data.cpu_threads} CPU threads, shared by all machines. 8 vCPU or less is a good limit.` : ''}`}
+											[minimum, cap.data ? `The host has ${cap.data.cpu_threads} CPU threads, shared by all machines. 8 vCPU or less is a good limit.` : ''].filter(Boolean).join(' ')}
 									</p>
 								</fieldset>
 								<div class="field">

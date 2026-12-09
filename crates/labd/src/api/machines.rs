@@ -250,6 +250,33 @@ fn resolve_resources(req: &CreateMachineRequest) -> LabResult<Resources> {
     Ok(r)
 }
 
+/// The catalog's minimum size for the OS (`min` in catalog.yaml), presets included.
+pub fn check_minimum(os_variant: &str, r: &Resources) -> LabResult<()> {
+    let Some(entry) = crate::catalog::Catalog::embedded().os_entry(os_variant) else {
+        return Ok(());
+    };
+    let min = &entry.min;
+    if r.vcpus >= min.vcpus && r.memory_mib >= min.memory_mib && r.disk_gib >= min.disk_gib {
+        return Ok(());
+    }
+    let plural = |n: u32| if n == 1 { "" } else { "s" };
+    Err(LabError::invalid(
+        format!(
+            "{} needs at least {} vCPU{}, {} of memory and {} GiB of disk (asked for {} vCPU{}, {} and {} GiB)",
+            entry.name,
+            min.vcpus,
+            plural(min.vcpus),
+            gib(min.memory_mib),
+            min.disk_gib,
+            r.vcpus,
+            plural(r.vcpus),
+            gib(r.memory_mib),
+            r.disk_gib
+        ),
+        Some("Pick a bigger size, or raise the custom size to at least the minimum."),
+    ))
+}
+
 /// Which backend runs a machine of this OS (containers for GPU desktops arrive with WP-13).
 fn provider_kind_for(os: &OsFamily) -> ProviderKind {
     match os {
@@ -490,6 +517,7 @@ pub async fn create_machine(
     let name = validate_name(&req.name)?;
     validate_variant(&req.os_variant)?;
     let resources = resolve_resources(&req)?;
+    check_minimum(&req.os_variant, &resources)?;
     if req.gpu && req.os != OsFamily::Linux {
         return Err(LabError::invalid(
             "GPU acceleration is only available for Linux machines",

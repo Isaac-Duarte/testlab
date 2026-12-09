@@ -17,7 +17,7 @@ export const agentKeys = {
 export function agentProfilesQuery() {
 	return createQuery(() => ({
 		queryKey: agentKeys.profiles,
-		queryFn: agentApi.profiles,
+		queryFn: ({ signal }) => agentApi.profiles(signal),
 		staleTime: 60_000
 	}));
 }
@@ -25,7 +25,7 @@ export function agentProfilesQuery() {
 export function machineAgentQuery(id: () => string, enabled: () => boolean = () => true) {
 	return createQuery(() => ({
 		queryKey: agentKeys.machine(id()),
-		queryFn: () => agentApi.machineAgent(id()),
+		queryFn: ({ signal }) => agentApi.machineAgent(id(), signal),
 		enabled: !!id() && enabled()
 	}));
 }

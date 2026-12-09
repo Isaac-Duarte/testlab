@@ -1,13 +1,19 @@
 // Machine actions: call labd, follow the job, and say how it went (toasts with message + hint,
 // and a way out: "Try again", "Force stop").
+import { goto } from '$app/navigation';
 import { api } from '#lib/api/client.js';
 import { toUiError } from '#lib/api/errors.js';
+import type { CreateMachineRequest } from '#lib/api/types/CreateMachineRequest.js';
+import type { CreateMachineResponse } from '#lib/api/types/CreateMachineResponse.js';
+import type { CreateMachinesRequest } from '#lib/api/types/CreateMachinesRequest.js';
+import type { CreateMachinesResponse } from '#lib/api/types/CreateMachinesResponse.js';
 import type { Job } from '#lib/api/types/Job.js';
 import type { Machine } from '#lib/api/types/Machine.js';
+import type { Snapshot } from '#lib/api/types/Snapshot.js';
 import { stampedName } from '#lib/domain/names.js';
 import { jobs } from './jobs.svelte.js';
-import { queryClient } from './query.js';
-import { keys } from './query.js';
+import { snapshotsQueryOptions } from './queries.svelte.js';
+import { keys, queryClient } from './query.js';
 import { toasts, type ToastAction } from './toasts.svelte.js';
 
 /** Run a request; on failure show "what happened" + why + hint, with "Try again" if it may help. */
@@ -255,6 +261,55 @@ export async function setShared(m: M, shared: boolean): Promise<boolean> {
 
 export async function cancelJob(job: Job, what: string): Promise<void> {
 	await attempt(() => api.cancelJob(job.id), `Couldn’t cancel ${what}`);
+}
+
+/** Create one machine and track its setup job. Throws on API error so the wizard can show it inline. */
+export async function createMachine(
+	req: CreateMachineRequest,
+	cleanSnap: boolean
+): Promise<CreateMachineResponse> {
+	const res = await api.createMachine(req);
+	const m = res.machine;
+	jobs.track(res.job, {
+		running: `Creating ${m.name}`,
+		runningActions: [{ label: 'Watch progress', run: () => void goto(`/machines/${m.id}`) }],
+		done: `${m.name} is ready`,
+		doneBody: cleanSnap ? 'Its clean snapshot is saved: reset to clean any time.' : undefined,
+		failed: `Couldn’t create ${m.name}`
+	});
+	return res;
+}
+
+/** Create 2–10 machines in one batch and track each setup job. Throws on API error for inline display. */
+export async function createMachinesBatch(
+	req: CreateMachinesRequest
+): Promise<CreateMachinesResponse> {
+	const res = await api.createMachines(req);
+	for (const { machine: m, job } of res.machines) {
+		jobs.track(job, { failed: `Couldn’t create ${m.name}` });
+	}
+	return res;
+}
+
+/** Prefetch a machine's snapshots and locate its `clean` snapshot, showing a toast if missing or unreachable. */
+export async function findCleanSnapshot(m: M): Promise<Snapshot | undefined> {
+	try {
+		const list = await queryClient.fetchQuery(snapshotsQueryOptions(m.id));
+		const clean = list.find((s) => s.name === 'clean');
+		if (!clean) {
+			toasts.error(
+				`Couldn’t reset ${m.name} to clean`,
+				'It has no snapshot named clean. Older and imported machines may not have one.',
+				'Take a snapshot named clean on its Snapshots tab.'
+			);
+			return undefined;
+		}
+		return clean;
+	} catch (e) {
+		const u = toUiError(e, `Couldn’t reset ${m.name} to clean`);
+		toasts.error(u.title, u.detail, u.hint);
+		return undefined;
+	}
 }
 
 /** Refresh the caches a page shows after a mutation that has no event (users, audit). */

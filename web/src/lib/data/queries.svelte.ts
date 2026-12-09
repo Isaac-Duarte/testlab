@@ -4,21 +4,29 @@ import { getContext, setContext } from 'svelte';
 import { api } from '#lib/api/client.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { User } from '#lib/api/types/User.js';
-import { keys } from './query.js';
+import { keys, queryClient } from './query.js';
 
 export function meQuery() {
-	return createQuery(() => ({ queryKey: keys.me, queryFn: api.me, staleTime: 5 * 60_000 }));
+	return createQuery(() => ({
+		queryKey: keys.me,
+		queryFn: ({ signal }) => api.me(signal),
+		staleTime: 5 * 60_000
+	}));
 }
 
 export function usersQuery() {
-	return createQuery(() => ({ queryKey: keys.users, queryFn: api.users, staleTime: 60_000 }));
+	return createQuery(() => ({
+		queryKey: keys.users,
+		queryFn: ({ signal }) => api.users(signal),
+		staleTime: 60_000
+	}));
 }
 
 /** Host capacity; polled because RAM use moves without events. */
 export function capacityQuery() {
 	return createQuery(() => ({
 		queryKey: keys.capacity,
-		queryFn: api.capacity,
+		queryFn: ({ signal }) => api.capacity(signal),
 		refetchInterval: 15_000
 	}));
 }
@@ -27,7 +35,7 @@ export function capacityQuery() {
 export function lifecycleQuery() {
 	return createQuery(() => ({
 		queryKey: keys.lifecycle,
-		queryFn: api.lifecycle,
+		queryFn: ({ signal }) => api.lifecycle(signal),
 		staleTime: 5 * 60_000
 	}));
 }
@@ -36,7 +44,7 @@ export function lifecycleQuery() {
 export function teamSettingsQuery() {
 	return createQuery(() => ({
 		queryKey: keys.teamSettings,
-		queryFn: api.teamSettings,
+		queryFn: ({ signal }) => api.teamSettings(signal),
 		staleTime: 5 * 60_000
 	}));
 }
@@ -44,13 +52,17 @@ export function teamSettingsQuery() {
 export function networkOptionsQuery() {
 	return createQuery(() => ({
 		queryKey: keys.networkOptions,
-		queryFn: api.networkOptions,
+		queryFn: ({ signal }) => api.networkOptions(signal),
 		staleTime: 5 * 60_000
 	}));
 }
 
 export function catalogQuery() {
-	return createQuery(() => ({ queryKey: keys.catalog, queryFn: api.catalog, staleTime: 60_000 }));
+	return createQuery(() => ({
+		queryKey: keys.catalog,
+		queryFn: ({ signal }) => api.catalog(signal),
+		staleTime: 60_000
+	}));
 }
 
 /**
@@ -60,7 +72,7 @@ export function catalogQuery() {
 export function imagesQuery() {
 	return createQuery(() => ({
 		queryKey: keys.images,
-		queryFn: api.images,
+		queryFn: ({ signal }) => api.images(signal),
 		refetchInterval: (q) => (q.state.data?.some((i) => i.state === 'pending') ? 10_000 : false)
 	}));
 }
@@ -69,7 +81,60 @@ export function imagesQuery() {
 export function machinesQuery(_session?: Session) {
 	return createQuery(() => ({
 		queryKey: keys.machines,
-		queryFn: () => api.machines()
+		queryFn: ({ signal }) => api.machines({ all: false }, signal)
+	}));
+}
+
+/** Shared options for a single machine, usable with `createQuery` and `fetchQuery`. */
+export function machineQueryOptions(id: string) {
+	return {
+		queryKey: keys.machine(id),
+		queryFn: ({ signal }: { signal: AbortSignal }) => api.machine(id, signal)
+	};
+}
+
+/** Single machine detail; optionally seeds initial data from the machines list cache. */
+export function machineQuery(
+	id: () => string,
+	opts?: { enabled?: () => boolean; useListInitialData?: boolean }
+) {
+	return createQuery(() => {
+		const mid = id();
+		return {
+			...machineQueryOptions(mid),
+			...(opts?.useListInitialData
+				? {
+						initialData: () =>
+							queryClient.getQueryData<Machine[]>(keys.machines)?.find((m) => m.id === mid),
+						initialDataUpdatedAt: () => queryClient.getQueryState(keys.machines)?.dataUpdatedAt
+					}
+				: {}),
+			enabled: !!mid && (opts?.enabled ? opts.enabled() : true)
+		};
+	});
+}
+
+/** Shared options for a machine's snapshots, usable with `createQuery` and `fetchQuery`. */
+export function snapshotsQueryOptions(id: string) {
+	return {
+		queryKey: keys.snapshots(id),
+		queryFn: ({ signal }: { signal: AbortSignal }) => api.snapshots(id, signal)
+	};
+}
+
+export function snapshotsQuery(id: () => string, enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		...snapshotsQueryOptions(id()),
+		enabled: !!id() && enabled()
+	}));
+}
+
+/** Admin audit log (newest first). */
+export function auditQuery(enabled: () => boolean, limit = 500) {
+	return createQuery(() => ({
+		queryKey: keys.audit(),
+		queryFn: ({ signal }) => api.audit({ limit }, signal),
+		enabled: enabled()
 	}));
 }
 

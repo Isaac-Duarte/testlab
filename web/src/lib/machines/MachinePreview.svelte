@@ -1,0 +1,195 @@
+<script lang="ts">
+	// Visual preview thumbnail on MachineCard: sketches a running desktop or terminal,
+	// shows fill progress while busy, or an icon for stopped/archived/error states.
+	import type { OsKind } from '#lib/domain/catalog.js';
+	import type { Tone } from '#lib/domain/status.js';
+	import Icon from '#lib/ui/Icon.svelte';
+
+	let {
+		busy,
+		archived,
+		tone,
+		terminal,
+		kind,
+		pct
+	}: {
+		busy: boolean;
+		archived: boolean;
+		tone: Tone;
+		terminal: boolean;
+		kind: OsKind;
+		pct: number | null;
+	} = $props();
+
+	const pvClass = $derived(
+		busy
+			? 'pv-busy'
+			: archived
+				? 'pv-arch'
+				: tone === 'run'
+					? `pv-run-${terminal ? 'term' : kind}`
+					: `pv-${tone}`
+	);
+</script>
+
+<div aria-hidden="true" class="pv {pvClass}">
+	{#if busy}
+		<div class="fill" style:height="{pct ?? 30}%"></div>
+		{#if pct !== null}<span class="num pct">{pct}%</span>{/if}
+	{:else if tone === 'run'}
+		{#if terminal}
+			<div class="term">
+				<span class="t1"></span><span class="t2"></span><span class="t3"></span><span class="t4"
+				></span><span class="t5"></span>
+			</div>
+		{:else}
+			<div class="win">
+				<div class="bar"></div>
+				<div class="line l1"></div>
+				<div class="line l2"></div>
+			</div>
+			<div class="win2"></div>
+			<div class="task"></div>
+		{/if}
+	{:else if tone === 'err'}
+		<Icon name="warning" size={24} />
+	{:else if archived}
+		<Icon name="archive" size={24} />
+	{:else}
+		<Icon name="stop" size={22} />
+	{/if}
+</div>
+
+<style>
+	.pv {
+		height: 124px;
+		border-radius: 8px;
+		position: relative;
+		overflow: hidden;
+		border: 1px solid var(--border);
+		background: var(--muted);
+		display: grid;
+		place-items: center;
+		color: var(--muted-foreground);
+	}
+	.pv-arch {
+		background: repeating-linear-gradient(
+			135deg,
+			var(--muted) 0 10px,
+			color-mix(in srgb, var(--muted) 70%, var(--card)) 10px 20px
+		);
+	}
+	.pv-err {
+		background: var(--status-error-soft);
+		color: var(--status-error);
+	}
+	.pv-run-win {
+		background: var(--os-windows-soft);
+		--tint: var(--os-windows);
+	}
+	.pv-run-linux {
+		background: var(--os-linux-soft);
+		--tint: var(--os-linux);
+	}
+	.pv-run-mac {
+		background: var(--os-macos-soft);
+		--tint: var(--os-macos);
+	}
+	.pv-run-gpu {
+		background: #0c1407;
+		--tint: #a8e05a;
+	}
+	.pv-run-term {
+		background: var(--console-background);
+	}
+	.win {
+		position: absolute;
+		left: 14px;
+		top: 14px;
+		width: 46%;
+		height: 58px;
+		border-radius: 5px;
+		background: var(--card);
+		box-shadow: var(--shadow-sm);
+	}
+	.win .bar {
+		height: 9px;
+		border-radius: 5px 5px 0 0;
+		background: var(--tint);
+	}
+	.win .line {
+		margin: 8px 8px 0;
+		height: 5px;
+		border-radius: 3px;
+		background: var(--muted);
+	}
+	.win .l1 {
+		width: 60%;
+	}
+	.win .l2 {
+		width: 40%;
+	}
+	.win2 {
+		position: absolute;
+		right: 16px;
+		top: 32px;
+		width: 34%;
+		height: 48px;
+		border-radius: 5px;
+		background: var(--card);
+		opacity: 0.85;
+		box-shadow: var(--shadow-sm);
+	}
+	.task {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		height: 16px;
+		background: color-mix(in srgb, var(--foreground) 14%, transparent);
+	}
+	.term {
+		position: absolute;
+		inset: 12px 14px;
+		display: flex;
+		flex-direction: column;
+		gap: 7px;
+	}
+	.term span {
+		height: 5px;
+		border-radius: 2px;
+		background: rgb(201 209 228 / 0.45);
+	}
+	.term .t1 {
+		width: 46%;
+		background: #3ccb7f;
+	}
+	.term .t2 {
+		width: 72%;
+	}
+	.term .t3 {
+		width: 64%;
+	}
+	.term .t4 {
+		width: 30%;
+	}
+	.term .t5 {
+		width: 52%;
+		background: #3ccb7f;
+	}
+	.fill {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		background: color-mix(in srgb, var(--primary) 22%, var(--muted));
+		transition: height var(--duration-slow) var(--ease-standard);
+	}
+	.pct {
+		position: absolute;
+		left: 12px;
+		top: 10px;
+		font: 600 22px/1 var(--font-display);
+		color: var(--foreground);
+	}
+</style>

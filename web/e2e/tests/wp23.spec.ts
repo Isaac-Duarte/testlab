@@ -15,7 +15,7 @@ test('an admin changes the default quota; the audit log says so in words', async
 	await expect(card.getByRole('button', { name: 'Save' })).toBeDisabled();
 	await card.getByLabel('Keep the audit log for (days)').fill('730');
 	await card.getByRole('button', { name: 'Save' }).click();
-	await expect(card).toContainText('New members get:6 vCPU');
+	await expect(card).toContainText(/New members get:\s*6 vCPU/);
 	await expect(card).toContainText('2 years');
 	const audit = page.getByRole('table', { name: 'Audit log' });
 	await expect(audit.getByText('Changed team defaults').first()).toBeVisible();

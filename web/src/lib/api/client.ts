@@ -156,43 +156,44 @@ const get = <T>(path: string, signal?: AbortSignal) => request<T>('GET', path, u
 const enc = encodeURIComponent;
 
 export const api = {
-	health: () => get<Health>('/health'),
+	health: (signal?: AbortSignal) => get<Health>('/health', signal),
 
-	me: () => get<User>('/me'),
-	tour: () => get<TourState>('/me/tour'),
+	me: (signal?: AbortSignal) => get<User>('/me', signal),
+	tour: (signal?: AbortSignal) => get<TourState>('/me/tour', signal),
 	putTour: (req: SetTourRequest) => request<TourState, SetTourRequest>('PUT', '/me/tour', req),
-	users: () => get<User[]>('/users'),
+	users: (signal?: AbortSignal) => get<User[]>('/users', signal),
 	updateUser: (id: string, req: UpdateUserRequest) =>
 		request<User, UpdateUserRequest>('PATCH', `/users/${enc(id)}`, req),
-	audit: (q: AuditQuery = {}) => get<AuditEntry[]>(`/audit${queryString(q)}`),
+	audit: (q: AuditQuery = {}, signal?: AbortSignal) =>
+		get<AuditEntry[]>(`/audit${queryString(q)}`, signal),
 	/** The quota new members get and how long the audit log is kept: everyone reads, admins change. */
-	teamSettings: () => get<TeamSettings>('/team/settings'),
+	teamSettings: (signal?: AbortSignal) => get<TeamSettings>('/team/settings', signal),
 	updateTeamSettings: (req: UpdateTeamSettingsRequest) =>
 		request<TeamSettings, UpdateTeamSettingsRequest>('PATCH', '/team/settings', req),
 
-	capacity: () => get<HostCapacity>('/host/capacity'),
+	capacity: (signal?: AbortSignal) => get<HostCapacity>('/host/capacity', signal),
 	updateHost: (req: UpdateHostRequest) =>
 		request<HostCapacity, UpdateHostRequest>('PATCH', '/host', req),
 	/** Expiry and idle auto-stop: everyone reads, admins change. */
-	lifecycle: () => get<LifecycleSettings>('/host/lifecycle'),
+	lifecycle: (signal?: AbortSignal) => get<LifecycleSettings>('/host/lifecycle', signal),
 	updateLifecycle: (req: UpdateLifecycleRequest) =>
 		request<LifecycleSettings, UpdateLifecycleRequest>('PATCH', '/host/lifecycle', req),
 
-	setting: (key: string) => get<Setting>(`/settings/${enc(key)}`),
+	setting: (key: string, signal?: AbortSignal) => get<Setting>(`/settings/${enc(key)}`, signal),
 	putSetting: (key: string, value: string) =>
 		request<Setting, PutSettingRequest>('PUT', `/settings/${enc(key)}`, { value }),
 
 	/** Every machine: everyone sees the whole team's (ADR-0002 #2). `all` is ignored by labd. */
-	machines: (q: ListMachinesQuery = { all: false }) =>
-		get<Machine[]>(`/machines${queryString(q.all ? { all: true } : {})}`),
-	machine: (id: string) => get<Machine>(`/machines/${enc(id)}`),
+	machines: (q: ListMachinesQuery = { all: false }, signal?: AbortSignal) =>
+		get<Machine[]>(`/machines${queryString(q.all ? { all: true } : {})}`, signal),
+	machine: (id: string, signal?: AbortSignal) => get<Machine>(`/machines/${enc(id)}`, signal),
 	createMachine: (req: CreateMachineRequest) =>
 		request<CreateMachineResponse, CreateMachineRequest>('POST', '/machines', req),
 	/** 2-10 machines named NAME-1 to NAME-N; quota and host RAM are checked for all first. */
 	createMachines: (req: CreateMachinesRequest) =>
 		request<CreateMachinesResponse, CreateMachinesRequest>('POST', '/machines/batch', req),
 	/** Presets, bounds of custom values, and what this host can apply. */
-	networkOptions: () => get<NetworkOptions>('/network-conditions'),
+	networkOptions: (signal?: AbortSignal) => get<NetworkOptions>('/network-conditions', signal),
 	/** Change the network condition live (anyone who can use the machine). */
 	setNetwork: (id: string, c: NetworkCondition) =>
 		request<Machine, NetworkCondition>('PUT', `/machines/${enc(id)}/network`, c),
@@ -220,7 +221,8 @@ export const api = {
 	restoreMachine: (id: string, req: RestoreMachineRequest = {}) =>
 		request<Job, RestoreMachineRequest>('POST', `/machines/${enc(id)}/restore`, req),
 
-	snapshots: (id: string) => get<Snapshot[]>(`/machines/${enc(id)}/snapshots`),
+	snapshots: (id: string, signal?: AbortSignal) =>
+		get<Snapshot[]>(`/machines/${enc(id)}/snapshots`, signal),
 	createSnapshot: (id: string, req: CreateSnapshotRequest) =>
 		request<Job, CreateSnapshotRequest>('POST', `/machines/${enc(id)}/snapshots`, req),
 	revertSnapshot: (id: string, name: string) =>
@@ -228,17 +230,17 @@ export const api = {
 	deleteSnapshot: (id: string, name: string) =>
 		request<Job>('DELETE', `/machines/${enc(id)}/snapshots/${enc(name)}`),
 
-	jobs: (q: JobsQuery = {}) => get<Job[]>(`/jobs${queryString(q)}`),
-	job: (id: string) => get<Job>(`/jobs/${enc(id)}`),
-	jobLog: (id: string, q: JobLogQuery = {}) =>
-		get<JobLogLine[]>(`/jobs/${enc(id)}/log${queryString(q)}`),
+	jobs: (q: JobsQuery = {}, signal?: AbortSignal) => get<Job[]>(`/jobs${queryString(q)}`, signal),
+	job: (id: string, signal?: AbortSignal) => get<Job>(`/jobs/${enc(id)}`, signal),
+	jobLog: (id: string, q: JobLogQuery = {}, signal?: AbortSignal) =>
+		get<JobLogLine[]>(`/jobs/${enc(id)}/log${queryString(q)}`, signal),
 	openConsole: (id: string, req: OpenConsoleRequest) =>
 		request<OpenConsoleResponse, OpenConsoleRequest>('POST', `/machines/${enc(id)}/console`, req),
 	cancelJob: (id: string) => request<Job>('POST', `/jobs/${enc(id)}/cancel`),
 
 	/** What can be created right now (with the reason when not), size presets, supporting discs. */
-	catalog: () => get<CatalogResponse>('/catalog'),
-	images: () => get<Image[]>('/images'),
+	catalog: (signal?: AbortSignal) => get<CatalogResponse>('/catalog', signal),
+	images: (signal?: AbortSignal) => get<Image[]>('/images', signal),
 	downloadImage: (req: DownloadImageRequest) =>
 		request<Job, DownloadImageRequest>('POST', '/images/download', req),
 	registerImage: (req: RegisterImageRequest) =>
@@ -255,7 +257,9 @@ export const api = {
 			req
 		),
 	/** The full log of a golden-image build (admins, plain text). */
-	buildLog: (jobId: string) => requestText(`/images/logs/${enc(jobId)}`),
+	buildLog: (jobId: string, signal?: AbortSignal) =>
+		requestText(`/images/logs/${enc(jobId)}`, signal),
 	/** The guest's local account. Every reveal is written to the audit log. */
-	machineLogin: (id: string) => get<MachineLogin>(`/machines/${enc(id)}/login`)
+	machineLogin: (id: string, signal?: AbortSignal) =>
+		get<MachineLogin>(`/machines/${enc(id)}/login`, signal)
 };

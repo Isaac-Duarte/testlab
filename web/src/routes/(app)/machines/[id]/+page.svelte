@@ -1,18 +1,19 @@
 <script lang="ts">
 	// Machine detail: header with the one main action for its state, then Overview,
 	// Snapshots and Activity.
-	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { Tabs } from 'bits-ui';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { api } from '#lib/api/client.js';
-	import type { Machine } from '#lib/api/types/Machine.js';
 	import { rebootMachine, setShared, startMachine, stopMachine } from '#lib/data/actions.js';
 	import { agentProfilesQuery } from '#lib/data/agent.svelte.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { live } from '#lib/data/live.svelte.js';
-	import { catalogQuery, getSession } from '#lib/data/queries.svelte.js';
-	import { keys } from '#lib/data/query.js';
+	import {
+		catalogQuery,
+		getSession,
+		machineQuery,
+		snapshotsQuery
+	} from '#lib/data/queries.svelte.js';
 	import { usableProfiles } from '#lib/domain/agent.js';
 	import { about, kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
 	import { firstName, sizeLine, timeLeft } from '#lib/domain/format.js';
@@ -40,28 +41,22 @@
 	import NetBadge from '#lib/machines/NetBadge.svelte';
 
 	const session = getSession();
-	const qc = useQueryClient();
 	const id = $derived(page.params.id ?? '');
 
-	const machine = createQuery(() => ({
-		queryKey: keys.machine(id),
-		queryFn: () => api.machine(id),
-		// Show the card's data straight away when coming from the list.
-		initialData: () => qc.getQueryData<Machine[]>(keys.machines)?.find((m) => m.id === id),
-		initialDataUpdatedAt: () => qc.getQueryState(keys.machines)?.dataUpdatedAt,
-		enabled: !!id && !live.deleted[id]
-	}));
-	const snapshots = createQuery(() => ({
-		queryKey: keys.snapshots(id),
-		queryFn: () => api.snapshots(id),
-		// Archived machines have no snapshots of their own (labd answers []).
-		enabled:
-			!!id &&
+	// Show the card's data straight away when coming from the list.
+	const machine = machineQuery(() => id, {
+		enabled: () => !live.deleted[id],
+		useListInitialData: true
+	});
+	// Archived machines have no snapshots of their own (labd answers []).
+	const snapshots = snapshotsQuery(
+		() => id,
+		() =>
 			!!machine.data &&
 			machine.data.state !== 'creating' &&
 			machine.data.state !== 'archived' &&
 			!live.deleted[id]
-	}));
+	);
 
 	type Tab = 'overview' | 'snapshots' | 'agent' | 'activity';
 	const TABS: Tab[] = ['overview', 'snapshots', 'agent', 'activity'];

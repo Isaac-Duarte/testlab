@@ -95,6 +95,72 @@ code,
 	flex: 1 1 300px;
 	min-width: 0;
 }
+.semi {
+	font-weight: 600;
+}
+.medium {
+	font-weight: 500;
+}
+.wrap-any {
+	overflow-wrap: anywhere;
+}
+.min-0 {
+	min-width: 0;
+}
+.self-start {
+	align-self: flex-start;
+}
+.ta-r {
+	text-align: right;
+}
+.between {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 12px;
+	flex-wrap: wrap;
+}
+.between-sm {
+	display: flex;
+	justify-content: space-between;
+	gap: 8px;
+}
+.between-base {
+	display: flex;
+	justify-content: space-between;
+	align-items: baseline;
+}
+.clip-card {
+	overflow: hidden;
+}
+.divider-top {
+	border-top: 1px solid var(--border);
+	padding-top: 16px;
+}
+.g-4 {
+	gap: 4px;
+}
+.g-6 {
+	gap: 6px;
+}
+.g-8 {
+	gap: 8px;
+}
+.g-10 {
+	gap: 10px;
+}
+.g-12 {
+	gap: 12px;
+}
+.g-16 {
+	gap: 16px;
+}
+.g-18 {
+	gap: 18px;
+}
+.g-20 {
+	gap: 20px;
+}
 
 /* App shell: sidebar + content. Wraps to a top bar below 760px. */
 .app {

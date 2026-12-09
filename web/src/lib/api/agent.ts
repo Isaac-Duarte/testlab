@@ -15,8 +15,10 @@ import type { UpdateAgentProfileRequest } from './types/UpdateAgentProfileReques
 const enc = encodeURIComponent;
 
 export const agentApi = {
-	profiles: () => request<AgentProfile[]>('GET', '/agent-profiles'),
-	profile: (id: string) => request<AgentProfile>('GET', `/agent-profiles/${enc(id)}`),
+	profiles: (signal?: AbortSignal) =>
+		request<AgentProfile[]>('GET', '/agent-profiles', undefined, signal),
+	profile: (id: string, signal?: AbortSignal) =>
+		request<AgentProfile>('GET', `/agent-profiles/${enc(id)}`, undefined, signal),
 	createProfile: (req: CreateAgentProfileRequest) =>
 		request<AgentProfile, CreateAgentProfileRequest>('POST', '/agent-profiles', req),
 	updateProfile: (id: string, req: UpdateAgentProfileRequest) =>
@@ -26,8 +28,8 @@ export const agentApi = {
 	revealCode: (id: string) =>
 		request<RevealCodeResponse>('POST', `/agent-profiles/${enc(id)}/reveal-code`),
 
-	machineAgent: (machineId: string) =>
-		request<MachineAgent>('GET', `/machines/${enc(machineId)}/agent`),
+	machineAgent: (machineId: string, signal?: AbortSignal) =>
+		request<MachineAgent>('GET', `/machines/${enc(machineId)}/agent`, undefined, signal),
 	/** Admins: fetch the latest installer from the profile's download address and keep it. */
 	downloadInstaller: (profileId: string, os: OsFamily) =>
 		request<AgentProfile>('POST', `/agent-profiles/${enc(profileId)}/installers/${os}/download`),

@@ -256,10 +256,9 @@ pub async fn start(
         }
     };
     store::set_image_job(&st.db, image_id, job.id).await?;
-    let image = store::get_image(&st.db, image_id)
-        .await?
-        .map(|r| r.image)
-        .unwrap_or(image);
+    // The image as accepted (pending), not re-read: the job may already have moved it on.
+    let mut image = image;
+    image.job_id = Some(job.id);
     Ok((image, job))
 }
 

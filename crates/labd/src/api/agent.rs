@@ -514,14 +514,14 @@ async fn audit_machine(
     super::machines::audit(st, user, action, m, detail).await
 }
 
-/// Install the agent (Windows): takes a "before-agent" snapshot first, then copies the
-/// installer in and runs the profile's silent-install command.
+/// Install the agent (Windows, Linux): takes a "before-agent" snapshot first, then copies
+/// the installer in and runs the profile's silent-install command.
 #[utoipa::path(post, path = "/api/machines/{id}/agent/install", tag = "agent",
     params(("id" = Uuid, Path, description = "Machine id")),
     request_body = InstallAgentRequest,
     responses((status = 202, body = Job), (status = 400, body = lab_core::ApiError),
         (status = 409, body = lab_core::ApiError, description = "Not running, or busy"),
-        (status = 422, body = lab_core::ApiError, description = "Not a Windows machine")))]
+        (status = 422, body = lab_core::ApiError, description = "Not a Windows or Linux machine")))]
 pub async fn install_agent(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -535,6 +535,13 @@ pub async fn install_agent(
     st.jobs.ensure_idle(id)?;
     let provider = provider_for(&st, &m.provider)?;
     let start_on_first_boot = req.start_on_first_boot.unwrap_or(false);
+    if start_on_first_boot && m.os != lab_core::OsFamily::Windows {
+        return Err(LabError::invalid(
+            "Start on first boot is for Windows machines",
+            Some("Install without it; the agent registers right away."),
+        )
+        .into());
+    }
     let (st2, m2, by) = (st.clone(), m.clone(), user.0.clone());
     let job = st
         .jobs
@@ -862,13 +869,15 @@ pub async fn check_create_choice(
             ),
             Some("Pick \"No agent\", or ask an admin to set it up on the Agent profiles page."),
         )),
-        AgentMethod::Automatic if *os != OsFamily::Windows => Err(LabError::unsupported_with_hint(
-            format!(
-                "Installing the agent automatically on {}",
-                agent::os_label(os)
-            ),
-            "Automatic installs work on Windows machines for now. Pick \"No agent\", or a profile with guided steps.",
-        )),
+        AgentMethod::Automatic if !matches!(os, OsFamily::Windows | OsFamily::Linux) => {
+            Err(LabError::unsupported_with_hint(
+                format!(
+                    "Installing the agent automatically on {}",
+                    agent::os_label(os)
+                ),
+                "Automatic installs work on Windows and Linux machines for now. Pick \"No agent\", or a profile with guided steps.",
+            ))
+        }
         AgentMethod::Automatic if method.installer.is_none() => Err(LabError::invalid(
             format!(
                 "Profile \"{}\" has no {} installer uploaded yet",

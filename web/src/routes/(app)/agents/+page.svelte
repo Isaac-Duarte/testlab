@@ -20,7 +20,7 @@
 		COMMAND_PLACEHOLDERS,
 		DEFAULT_CODE_HELP,
 		DEFAULT_DOWNLOAD_URLS,
-		DEFAULT_WINDOWS_COMMAND,
+		DEFAULT_COMMANDS,
 		SOURCE_LABELS,
 		MASKED_CODE,
 		draftOf,
@@ -88,7 +88,7 @@
 	function setMethod(os: OsFamily, method: AgentMethod) {
 		const m = draft.methods[os];
 		m.method = method;
-		if (method === 'automatic' && !m.command.trim() && os === 'windows') m.command = DEFAULT_WINDOWS_COMMAND;
+		if (method === 'automatic' && !m.command.trim()) m.command = DEFAULT_COMMANDS[os];
 	}
 
 	// ---- Save / delete ----
@@ -202,7 +202,7 @@
 		toasts.success(`Downloaded ${f?.file_name ?? 'the installer'}`, f ? `${fileSize(f.size_bytes)}, SHA-256 ${shortSha(f.sha256)}…` : undefined);
 	}
 
-	const ACCEPT: Record<OsFamily, string> = { windows: '.msi,.exe', linux: '.deb,.rpm', chrome_os: '', mac_os: '.pkg' };
+	const ACCEPT: Record<OsFamily, string> = { windows: '.msi,.exe', linux: '.sh,.deb,.rpm', chrome_os: '', mac_os: '.pkg' };
 	const tileLine = (p: AgentProfile) =>
 		AGENT_OSES.filter((o) => p.methods[o.key].method !== 'off')
 			.map((o) => o.name)

@@ -638,6 +638,8 @@ async fn build_state(
     };
     let db = db::open(&config.db_path()).await?;
     let provider = Arc::new(FakeProvider::new());
+    // Linux guests answer the agent's scripts (WP-12): install, status, logs, uninstall.
+    crate::fake::FakeLinuxAgent::attach(&provider);
     let mut providers = Registry::new();
     crate::providers::register(&mut providers, provider.clone());
     let images = FixtureImages(ImageLibrary::new(

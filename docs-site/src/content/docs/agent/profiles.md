@@ -29,8 +29,15 @@ Then **Install method per OS**:
   Testlab adds `GROUP=`, `PROXY=` and, for [Start on first boot](/docs/agent/install/#start-on-first-boot), `ONLYSTARTONBOOT=1`, unless the command already sets them.
 
   A custom command is checked when you save it. msiexec needs one `/i "{installer}"`, a quiet switch (`/qn`, `/quiet` or `/passive`) and a file after `/l*v`; it doesn't know `/silent`. Given a command it can't read, msiexec shows its help dialog and waits, so Testlab refuses it rather than let the install hang.
+- **Automatic** (Linux): Testlab runs ControlUp's install script, downloaded from ControlUp (the default) or uploaded (`.sh`, or a `.deb`/`.rpm` with your own command). Switching to Automatic fills in the default command:
+
+  ```
+  /bin/sh "{installer}" -t "{tenant}" -d "{code}"
+  ```
+
+  Testlab adds `-g`, `-p` and `-x` from the profile unless the command has them. Each part goes to the machine as its own argument, without a shell, so shell operators (`|`, `&&`, `;`, `>`, `$(…)`) are refused. For the script, only its options (`-t -d -p -x -g`) are accepted, each with a value; `-t` and `-d` are required. A `.deb` works with e.g. `dpkg -i "{installer}"`.
 - **Guided steps**: steps you write (Markdown), shown as a checklist on the machine's Agent tab. ChromeOS uses this.
-- **Not available**: the profile isn't offered for that system. Linux and macOS start here until automatic installs exist for them.
+- **Not available**: the profile isn't offered for that system. New profiles start here for Linux (switch it to Automatic) and macOS (no automatic install yet).
 
 ## The registration code
 

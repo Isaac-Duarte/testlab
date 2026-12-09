@@ -1,5 +1,7 @@
-//! "Collect logs": the installer's and the agent's logs from a Windows machine, as one zip
-//! the user downloads (`<data_dir>/agent/logs/<machine>/<job>.zip`, newest only).
+//! "Collect logs": the installer's and the agent's logs from a Windows or Linux machine, as
+//! one zip the user downloads (`<data_dir>/agent/logs/<machine>/<job>.zip`, newest only).
+//! Linux (WP-12): the agent's log files and the systemd journal of its services
+//! (`journalctl -u`), staged by a shell script ([`linux::stage_logs_script`]).
 //!
 //! Like `/srv/controlup/scripts/vm-copy.py`, files move through the guest agent in chunks
 //! (`Provider::pull_file`: 1 MiB reads). To stay safe with big or busy files, a PowerShell
@@ -12,12 +14,13 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lab_core::{LabError, LabResult, Machine, Provider};
+use lab_core::{LabError, LabResult, Machine, OsFamily, Provider};
 use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
 
-use super::jobs::{Scrub, all_secrets};
-use super::windows::{self, Status};
+use super::jobs::{Scrub, all_secrets, query_status, sh};
+use super::linux;
+use super::windows;
 use super::{logs_dir, logs_zip, set_logs};
 use crate::error::internal;
 use crate::images::golden::ps;
@@ -52,13 +55,27 @@ pub async fn collect(
     let r = collect_inner(st, ctx, provider, m, &scrub, &tmp).await;
     let _ = tokio::fs::remove_dir_all(&tmp).await;
     // Best effort: don't leave copies of the logs in the guest.
-    let _ = ps(
-        provider,
-        &m.backend_ref,
-        &windows::cleanup_stage_script(),
-        Duration::from_secs(60),
-    )
-    .await;
+    let _ = match m.os {
+        OsFamily::Linux => {
+            sh(
+                provider,
+                &m.backend_ref,
+                &linux::cleanup_stage_script(),
+                &[],
+                Duration::from_secs(60),
+            )
+            .await
+        }
+        _ => {
+            ps(
+                provider,
+                &m.backend_ref,
+                &windows::cleanup_stage_script(),
+                Duration::from_secs(60),
+            )
+            .await
+        }
+    };
     r.map_err(|e| scrub.err(e))
 }
 
@@ -71,23 +88,31 @@ async fn collect_inner(
     tmp: &std::path::Path,
 ) -> LabResult<String> {
     ctx.step(0, None).await?;
-    let status = ps(
-        provider,
-        &m.backend_ref,
-        &windows::status_script(),
-        Duration::from_secs(120),
-    )
-    .await
-    .ok()
-    .and_then(|o| Status::parse(&o.stdout));
-    let out = ps(
-        provider,
-        &m.backend_ref,
-        &windows::stage_logs_script(TAIL_BYTES, MAX_FILES, MAX_TOTAL),
-        STAGE_TIMEOUT,
-    )
-    .await?;
-    let files = windows::parse_staged(&out.stdout).ok_or_else(|| {
+    let status = query_status(provider, m, scrub).await.ok();
+    let files = match m.os {
+        OsFamily::Linux => {
+            let out = sh(
+                provider,
+                &m.backend_ref,
+                &linux::stage_logs_script(TAIL_BYTES, MAX_FILES, MAX_TOTAL),
+                &[],
+                STAGE_TIMEOUT,
+            )
+            .await?;
+            linux::parse_staged(&out.stdout)
+        }
+        _ => {
+            let out = ps(
+                provider,
+                &m.backend_ref,
+                &windows::stage_logs_script(TAIL_BYTES, MAX_FILES, MAX_TOTAL),
+                STAGE_TIMEOUT,
+            )
+            .await?;
+            windows::parse_staged(&out.stdout)
+        }
+    };
+    let files = files.ok_or_else(|| {
         LabError::backend(
             format!("Couldn't list the log files in {}", m.name),
             Some("Check the machine has finished starting, then try again."),
@@ -146,9 +171,14 @@ async fn collect_inner(
     }
     if let Some(s) = &status {
         manifest.push_str(&format!(
-            "\nAgent: {} {}\nProduct code: {}\nServices: {}\n",
+            "\nAgent: {} {}\n{}: {}\nServices: {}\n",
             s.product.as_deref().unwrap_or("not installed"),
             s.version.as_deref().unwrap_or(""),
+            if m.os == OsFamily::Linux {
+                "Package"
+            } else {
+                "Product code"
+            },
             s.product_code.as_deref().unwrap_or("-"),
             s.service_line().unwrap_or_else(|| "none".into()),
         ));

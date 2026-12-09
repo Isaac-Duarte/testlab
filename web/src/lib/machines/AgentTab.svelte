@@ -17,7 +17,7 @@
 	import LearnMore from '#lib/ui/LearnMore.svelte';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { getSession } from '#lib/data/queries.svelte.js';
-	import { AGENT_JOB_KINDS, fileSize, methodLabel, noStepsText, osName, usableProfiles } from '#lib/domain/agent.js';
+	import { AGENT_JOB_KINDS, fileSize, logsBlurb, methodLabel, noStepsText, osName, usableProfiles } from '#lib/domain/agent.js';
 	import { ago, dateTime, utcTitle } from '#lib/domain/format.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
@@ -261,7 +261,7 @@
 
 	<aside class="card pad side-col stack" style="gap:12px" aria-labelledby="logs-t">
 		<h2 id="logs-t" class="sec-title">Agent logs</h2>
-		<p class="sm muted">Zips the agent’s log folders and its Windows Event Log entries for download.</p>
+		<p class="sm muted">{logsBlurb(m.os)}</p>
 		{#if a?.logs}
 			<div class="stack" style="gap:4px;padding:12px;border-radius:10px;background:var(--muted)">
 				<a class="row" href={a.logs.download_url} download style="font-weight:600"><Icon name="download" size={16} />Download the newest logs</a>

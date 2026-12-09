@@ -24,6 +24,7 @@ mod custom_images;
 mod images;
 mod instances;
 mod lifecycle;
+mod linux_agent;
 mod no_backdoor;
 mod sharing_quotas;
 mod wp05b;

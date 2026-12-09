@@ -144,7 +144,7 @@ ControlUp agent profiles and per-machine agent.
 | `POST` | `/api/machines/{id}/agent/check` |  |
 | `POST` | `/api/machines/{id}/agent/guided-complete` | Tick every guided step (marks the agent installed). |
 | `POST` | `/api/machines/{id}/agent/guided-step` | Tick or untick one guided step. Ticking the last one marks the agent installed. |
-| `POST` | `/api/machines/{id}/agent/install` | Install the agent (Windows): takes a "before-agent" snapshot first, then copies the installer in and runs the profile's silent-install command. |
+| `POST` | `/api/machines/{id}/agent/install` | Install the agent (Windows, Linux): takes a "before-agent" snapshot first, then copies the installer in and runs the profile's silent-install command. |
 | `POST` | `/api/machines/{id}/agent/logs` | Collect the installer's and agent's logs into a zip (secrets scrubbed). Download it from `logs.download_url` of `GET /api/machines/{id}/agent` when the job is done. |
 | `GET` | `/api/machines/{id}/agent/logs/{job_id}` | Download the newest collected-logs zip. |
 | `POST` | `/api/machines/{id}/agent/uninstall` |  |

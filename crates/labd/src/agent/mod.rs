@@ -1,6 +1,6 @@
-//! ControlUp agent (WP-11): profiles (tenant, sealed registration code, per-OS install
-//! method), the per-machine agent state and guided checklists, and the Windows
-//! install/uninstall/check/collect-logs jobs (see [`jobs`]).
+//! ControlUp agent (WP-11, WP-12): profiles (tenant, sealed registration code, per-OS
+//! install method), the per-machine agent state and guided checklists, and the Windows and
+//! Linux install/uninstall/check/collect-logs jobs (see [`jobs`], [`windows`], [`linux`]).
 //!
 //! Secrets: the registration code is sealed in the database (`crate::secrets`) and only
 //! opened inside a job (to fill in the install command) or by the audited, admin-only
@@ -9,6 +9,7 @@
 
 pub mod installer;
 pub mod jobs;
+pub mod linux;
 pub mod logs;
 pub mod windows;
 
@@ -35,6 +36,19 @@ pub const BEFORE_AGENT_DESCRIPTION: &str = "Taken by Testlab right before instal
 /// plus a verbose log for "Collect logs". The code and tenant are each one quoted argument.
 pub const WINDOWS_DEFAULT_COMMAND: &str =
     r#"msiexec /i "{installer}" /qn DEVREGCODE="{code}" TENANT="{tenant}" ALLUSERS=1 /l*v "{log}""#;
+
+/// Linux default: ControlUp's install script (docs/controlup-agent-install.md), run with
+/// /bin/sh as root through the guest agent (so no sudo).
+pub const LINUX_DEFAULT_COMMAND: &str = linux::DEFAULT_COMMAND;
+
+/// The default install command for an OS (empty where there's none).
+pub fn default_command(os: &OsFamily) -> &'static str {
+    match os {
+        OsFamily::Windows => WINDOWS_DEFAULT_COMMAND,
+        OsFamily::Linux => LINUX_DEFAULT_COMMAND,
+        OsFamily::ChromeOs | OsFamily::MacOs => "",
+    }
+}
 
 /// ControlUp's official downloads (the "download latest" default per OS).
 pub const WINDOWS_DOWNLOAD_URL: &str = "https://downloads.sip.controlup.com/agentmanagersetup.msi";
@@ -87,7 +101,9 @@ pub fn default_method(os: &OsFamily) -> AgentOsMethod {
     let (method, command) = match os {
         OsFamily::Windows => (AgentMethod::Automatic, WINDOWS_DEFAULT_COMMAND.to_owned()),
         OsFamily::ChromeOs => (AgentMethod::Guided, String::new()),
-        // Linux: off until the owner provides a .deb (WP-12). macOS: no installer yet.
+        // Linux: automatic is supported (WP-12) but stays opt-in until it has been tried with
+        // a real tenant; turning it on fills in [`LINUX_DEFAULT_COMMAND`]. macOS: no
+        // installer yet.
         OsFamily::Linux | OsFamily::MacOs => (AgentMethod::Off, String::new()),
     };
     let download_url = match os {
@@ -276,7 +292,14 @@ pub fn validate_download_url(os: &OsFamily, raw: &str) -> LabResult<String> {
     if !ok {
         return Err(LabError::invalid(
             format!("The {} download address isn't a web address", os_label(os)),
-            Some(&format!("Example: {WINDOWS_DOWNLOAD_URL}")),
+            Some(&format!(
+                "Example: {}",
+                match os {
+                    OsFamily::Linux => LINUX_DOWNLOAD_URL,
+                    OsFamily::MacOs => MAC_DOWNLOAD_URL,
+                    _ => WINDOWS_DOWNLOAD_URL,
+                }
+            )),
         ));
     }
     Ok(v.to_owned())
@@ -285,20 +308,25 @@ pub fn validate_download_url(os: &OsFamily, raw: &str) -> LabResult<String> {
 fn validate_command(os: &OsFamily, cmd: &str) -> LabResult<String> {
     let cmd = cmd.trim();
     let label = os_label(os);
+    let example = match os {
+        OsFamily::Linux => LINUX_DEFAULT_COMMAND,
+        _ => WINDOWS_DEFAULT_COMMAND,
+    };
     if cmd.is_empty() || cmd.len() > MAX_COMMAND_LEN || cmd.contains(['\n', '\r']) {
         return Err(LabError::invalid(
             format!(
                 "The {label} install command must be one line of up to {MAX_COMMAND_LEN} characters"
             ),
-            Some(&format!("Example: {WINDOWS_DEFAULT_COMMAND}")),
+            Some(&format!("Example: {example}")),
         ));
     }
     if !cmd.contains("{installer}") {
         return Err(LabError::invalid(
             format!("The {label} install command doesn't use {{installer}}"),
-            Some(
-                "Put {installer} where the installer path goes: msiexec /i \"{installer}\" /qn ...",
-            ),
+            Some(&match os {
+                OsFamily::Linux => "Put {installer} where the installer path goes: /bin/sh \"{installer}\" -t ...".to_owned(),
+                _ => "Put {installer} where the installer path goes: msiexec /i \"{installer}\" /qn ...".to_owned(),
+            }),
         ));
     }
     // Unknown {placeholders} are almost certainly typos.
@@ -317,7 +345,22 @@ fn validate_command(os: &OsFamily, cmd: &str) -> LabResult<String> {
     }
     let words = tokenize(cmd)?;
     check_msiexec_template(os, &words)?;
+    check_linux_template(os, &words)?;
     Ok(cmd.to_owned())
+}
+
+/// A Linux command runs without a shell; one that runs ControlUp's install script must pass
+/// the tenant and code with options the script knows (WP-12).
+pub fn check_linux_template(os: &OsFamily, words: &[String]) -> LabResult<()> {
+    if *os != OsFamily::Linux {
+        return Ok(());
+    }
+    linux::check_command(words).map_err(|why| {
+        LabError::invalid(
+            format!("The Linux install command won't work: {why}"),
+            Some(&format!("The default is: {LINUX_DEFAULT_COMMAND}")),
+        )
+    })
 }
 
 /// A Windows command that runs msiexec must be one msiexec can read; otherwise it shows its
@@ -401,10 +444,7 @@ pub fn apply_input(
     }
     if m.method == AgentMethod::Automatic {
         if m.command.trim().is_empty() {
-            m.command = match os {
-                OsFamily::Windows => WINDOWS_DEFAULT_COMMAND.to_owned(),
-                _ => String::new(),
-            };
+            m.command = default_command(os).to_owned();
         }
         m.command = validate_command(os, &m.command)?;
     } else if !m.command.trim().is_empty() {
@@ -1101,6 +1141,36 @@ mod tests {
         let e = validate_command(&w, "msiexec /i {installer} {tenent}").unwrap_err();
         assert!(e.to_string().contains("{tenent}"));
         assert!(validate_command(&w, "msiexec /i {installer}\nx").is_err());
+        let l = OsFamily::Linux;
+        validate_command(&l, LINUX_DEFAULT_COMMAND).unwrap();
+        validate_command(&l, "dpkg -i {installer}").unwrap();
+        let e = validate_command(&l, "/bin/sh {installer} -t {tenant}").unwrap_err();
+        assert!(e.to_string().contains("registration code"), "{e}");
+        assert!(e.hint().unwrap().contains(LINUX_DEFAULT_COMMAND));
+        assert!(validate_command(&l, "dpkg -i {installer} && reboot").is_err());
+        // The msiexec check is Windows-only, the script check Linux-only.
+        validate_command(&w, "/bin/sh {installer} -t {tenant}").unwrap();
+    }
+
+    #[test]
+    fn automatic_linux_gets_the_default_command() {
+        let cur = default_method(&OsFamily::Linux);
+        assert_eq!(cur.method, AgentMethod::Off);
+        let m = apply_input(
+            &cur,
+            &OsFamily::Linux,
+            &AgentOsMethodInput {
+                method: AgentMethod::Automatic,
+                source: None,
+                download_url: None,
+                command: None,
+                steps: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(m.command, LINUX_DEFAULT_COMMAND);
+        assert_eq!(m.source, InstallerSource::Download);
+        assert_eq!(m.download_url, LINUX_DOWNLOAD_URL);
     }
 
     #[test]

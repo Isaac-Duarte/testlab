@@ -144,13 +144,21 @@ pub async fn create_profile(
 ) -> AppResult<(StatusCode, ApiJson<AgentProfile>)> {
     user.require_admin()?;
     let req: CreateAgentProfileRequest = parse_body(&body)?;
-    let name = agent::validate_profile_name(&req.name)?;
-    let tenant = agent::validate_tenant(&req.tenant)?;
-    let code = agent::validate_credential("registration code", &req.code)?;
-    let group = agent::validate_group(req.group.as_deref())?.flatten();
-    let proxy = agent::validate_proxy(req.proxy.as_deref())?.flatten();
-    let proxy_test_ip = agent::validate_proxy_test_ip(req.proxy_test_ip.as_deref())?.flatten();
-    agent::check_proxy_pair(proxy.as_deref(), proxy_test_ip.as_deref())?;
+    let name = agent::validate_profile_name(&req.name).map_err(|e| e.on_field("name"))?;
+    let tenant = agent::validate_tenant(&req.tenant).map_err(|e| e.on_field("tenant"))?;
+    let code = agent::validate_credential("registration code", &req.code)
+        .map_err(|e| e.on_field("code"))?;
+    let group = agent::validate_group(req.group.as_deref())
+        .map_err(|e| e.on_field("group"))?
+        .flatten();
+    let proxy = agent::validate_proxy(req.proxy.as_deref())
+        .map_err(|e| e.on_field("proxy"))?
+        .flatten();
+    let proxy_test_ip = agent::validate_proxy_test_ip(req.proxy_test_ip.as_deref())
+        .map_err(|e| e.on_field("proxy_test_ip"))?
+        .flatten();
+    agent::check_proxy_pair(proxy.as_deref(), proxy_test_ip.as_deref())
+        .map_err(|e| e.on_field("proxy_test_ip"))?;
     let mut methods = agent::default_methods();
     for (os, input) in [
         (OsFamily::Windows, &req.windows),
@@ -214,23 +222,27 @@ pub async fn update_profile(
     let req: UpdateAgentProfileRequest = parse_body(&body)?;
     let mut p = agent::require_profile(&st.db, id).await?;
     if let Some(n) = &req.name {
-        p.name = agent::validate_profile_name(n)?;
+        p.name = agent::validate_profile_name(n).map_err(|e| e.on_field("name"))?;
     }
     if let Some(t) = &req.tenant {
-        p.tenant = agent::validate_tenant(t)?;
+        p.tenant = agent::validate_tenant(t).map_err(|e| e.on_field("tenant"))?;
     }
-    if let Some(g) = agent::validate_group(req.group.as_deref())? {
+    if let Some(g) = agent::validate_group(req.group.as_deref()).map_err(|e| e.on_field("group"))? {
         p.group = g;
     }
-    if let Some(x) = agent::validate_proxy(req.proxy.as_deref())? {
+    if let Some(x) = agent::validate_proxy(req.proxy.as_deref()).map_err(|e| e.on_field("proxy"))? {
         p.proxy = x;
     }
-    if let Some(x) = agent::validate_proxy_test_ip(req.proxy_test_ip.as_deref())? {
+    if let Some(x) = agent::validate_proxy_test_ip(req.proxy_test_ip.as_deref())
+        .map_err(|e| e.on_field("proxy_test_ip"))?
+    {
         p.proxy_test_ip = x;
     }
-    agent::check_proxy_pair(p.proxy.as_deref(), p.proxy_test_ip.as_deref())?;
+    agent::check_proxy_pair(p.proxy.as_deref(), p.proxy_test_ip.as_deref())
+        .map_err(|e| e.on_field("proxy_test_ip"))?;
     if let Some(c) = &req.code {
-        let code = agent::validate_credential("registration code", c)?;
+        let code =
+            agent::validate_credential("registration code", c).map_err(|e| e.on_field("code"))?;
         p.code_sealed = st.secrets.seal(&agent::code_purpose(id), &code)?;
     }
     for (os, input) in [

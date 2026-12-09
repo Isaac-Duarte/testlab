@@ -4,7 +4,7 @@
 	import { Popover } from 'bits-ui';
 	import { api, LabApiError } from '#lib/api/client.js';
 	import type { MachineLogin } from '#lib/api/types/MachineLogin.js';
-	import { toUiError } from '#lib/api/errors.js';
+	import { joinSentences, toUiError } from '#lib/api/errors.js';
 	import Icon from '#lib/ui/Icon.svelte';
 
 	let { machineId, live, ontype }: { machineId: string; live: boolean; ontype: (text: string) => void } = $props();
@@ -25,7 +25,7 @@
 					? 'No Testlab-created account on this machine.'
 					: (() => {
 							const u = toUiError(e, 'Couldn’t show the sign-in details');
-							return `${u.title}. ${u.detail} ${u.hint}`.trim();
+							return joinSentences(u.title, u.detail, u.hint);
 						})();
 		} finally {
 			busy = false;

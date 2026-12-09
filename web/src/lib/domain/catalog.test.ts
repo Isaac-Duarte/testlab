@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
-import { about, belowMinimum, choiceFrom, choicesFrom, estimateMinutes, estimateText, firstUsable, fixLabel, minimumText, osLabel, opensTerminal, presetResources, readyIn } from './catalog.js';
+import { about, belowMinimum, choiceFrom, choicesFrom, estimateMinutes, estimateText, firstUsable, fixLabel, minimumText, osLabel, opensTerminal, presetBlurb, presetResources, readyIn } from './catalog.js';
 
 function entry(p: Partial<CatalogOs> = {}): CatalogOs {
 	return {
@@ -123,5 +123,15 @@ describe('minimum sizes (catalog.yaml `min`, enforced by labd)', () => {
 	});
 	it('carries the minimum into the wizard choice', () => {
 		expect(choiceFrom(entry({ min })).min).toEqual(min);
+	});
+});
+
+describe('presetBlurb', () => {
+	it('words the small size for the system', () => {
+		expect(presetBlurb('small', { os: 'linux', name: 'Ubuntu Server 24.04', terminal: true })).toBe('Fine for a server with no desktop.');
+		expect(presetBlurb('small', { os: 'windows', name: 'Windows 11' })).not.toMatch(/server/i);
+		expect(presetBlurb('small', { os: 'windows', name: 'Windows Server 2025' })).not.toMatch(/no desktop/);
+		expect(presetBlurb('small', { os: 'linux', name: 'Ubuntu Desktop 24.04' })).toMatch(/desktop/);
+		expect(presetBlurb('medium', { os: 'windows', name: 'Windows 11' })).toBe('Right for most tests.');
 	});
 });

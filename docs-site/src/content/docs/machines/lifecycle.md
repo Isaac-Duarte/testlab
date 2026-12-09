@@ -9,7 +9,7 @@ RAM is the host's real limit: a handful of Windows machines fill it. Two automat
 
 A machine can have a date. When the date passes, the machine is deleted with its snapshots. Machines have no date unless someone sets one.
 
-- **Set or change it** on the machine page (**Set a deletion date**, then a number of days or **Never**), or with `labctl extend win11-test 7d` (1 to 365 days; `never` clears it). Owner or admin. The New machine wizard doesn't set dates yet.
+- **Set or change it** on the machine page (**Set a deletion date**, then a number of days or **Never**), or with `labctl extend win11-test 7d` (1 to 365 days; `never` clears it). Owner or admin. In the New machine wizard, **Advanced options → Delete automatically** sets one when creating (after 1, 7 or 30 days, or any number from 1 to 365).
 - **Warning.** From a day before, the machine's card and page say **Deletes itself tomorrow** (or today, with the time). There's no e-mail.
 - **Safety waits.** Testlab only deletes a machine after it has seen it expired for 10 minutes, and at least 10 minutes after the date was set. If the host's clock jumps, every wait starts over. A date changed in the meantime is respected.
 - **Archived machines** never delete themselves. A machine restored after its date is deleted about 10 minutes later unless you change the date.
@@ -19,7 +19,7 @@ Admins can switch automatic deletion off on **Team and capacity → Automatic cl
 
 ## Idle stop
 
-A running machine that nobody uses for a while (4 hours by default) is stopped: first a clean shutdown, then power off if it doesn't shut down. Its disk and snapshots are kept; start it again any time.
+A running machine that nobody uses for a while (4 hours by default) is stopped: first a clean shutdown, then power off if it doesn't shut down. Its disk and snapshots are kept; start it again any time. Until then, its card and page say **Stopped after 4 h idle** (with the hours set at the time), so it's clear nobody stopped it by hand.
 
 A machine counts as **in use** while:
 

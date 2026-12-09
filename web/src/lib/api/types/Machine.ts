@@ -71,6 +71,11 @@ last_activity_at: string | null,
  */
 idle_stop_at: string | null, 
 /**
+ * Set while it's stopped because labd stopped it for being idle this many hours
+ * (WP-22); None otherwise (stopped by someone, never stopped, running again).
+ */
+idle_stopped_hours: number | null, 
+/**
  * When `state` last changed (e.g. "running since").
  */
 state_changed_at: string, 

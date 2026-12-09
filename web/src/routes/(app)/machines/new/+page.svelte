@@ -10,7 +10,8 @@
 	import type { SizePreset } from '#lib/api/types/SizePreset.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { capacityQuery, catalogQuery, getSession, imagesQuery, machinesQuery } from '#lib/data/queries.svelte.js';
-	import { OS_GROUPS, PRESETS, CUSTOM_LIMITS, belowMinimum, choicesFrom, firstUsable, fixLabel, minimumText, presetResources, readyIn, type OsChoice } from '#lib/domain/catalog.js';
+	import { OS_GROUPS, PRESETS, CUSTOM_LIMITS, belowMinimum, choicesFrom, firstUsable, fixLabel, minimumText, presetBlurb, presetResources, readyIn, type OsChoice } from '#lib/domain/catalog.js';
+	import { EXPIRY_LIMITS, expiryDaysProblem } from '#lib/domain/lifecycle.js';
 	import { hostRam, pendingMib, sizeCost } from '#lib/domain/capacity.js';
 	import { gb, timeLeft } from '#lib/domain/format.js';
 	import { checkMachineName, suggestName } from '#lib/domain/names.js';
@@ -40,6 +41,9 @@
 	let custom = $state({ vcpus: 4, memoryGb: 8, diskGb: 80 });
 	let advOpen = $state(false);
 	let gpuWanted = $state(false);
+	// Delete automatically (WP-22's expiry; labd takes 1-365 days).
+	let expiry = $state<'never' | '1' | '7' | '30' | 'custom'>('never');
+	let expiryCustom = $state(14);
 	let cleanSnap = $state(true);
 	let name = $state('');
 	let nameTouched = $state(false);
@@ -105,6 +109,9 @@
 		return '';
 	});
 	const minimum = $derived(minimumText(os.name, os.min));
+	const expiryDays = $derived(expiry === 'never' ? null : expiry === 'custom' ? Number(expiryCustom) : Number(expiry));
+	const expiryProblem = $derived(expiryDays == null ? '' : expiryDaysProblem(expiryDays));
+	const keptText = $derived(expiryDays == null || expiryProblem ? 'kept until deleted' : `deletes itself after ${expiryDays === 1 ? '1 day' : `${expiryDays} days`}`);
 
 	const suggested = $derived(suggestName(os.prefix, session.me.login, takenNames));
 	const finalName = $derived(nameTouched ? name : suggested);
@@ -118,6 +125,8 @@
 		agentPick === 'none' || usable.some((p) => p.id === agentPick) ? (agentPick as string) : baseAgent ? 'none' : (usable[0]?.id ?? 'none')
 	);
 	const agentProfile = $derived(usable.find((p) => p.id === agentChoice));
+	/** Preselected because it's the only one (not picked by the person). */
+	const onlyProfile = $derived(agentPick === null && !baseAgent && usable.length === 1 ? usable[0] : undefined);
 	const agentMethod = $derived(agentProfile?.methods[os.os].method);
 	const agentSummary = $derived(
 		agentProfile
@@ -139,7 +148,7 @@
 		{ label: 'Agent', sub: agentProfile?.name ?? 'No agent' },
 		{ label: 'Review and name', sub: finalName }
 	]);
-	const canNext = $derived(step === 1 ? !os.unavailable : step === 2 ? cost.fits && !customProblem : step === 4 ? nameCheck.ok && cost.fits && !submitting : true);
+	const canNext = $derived(step === 1 ? !os.unavailable : step === 2 ? cost.fits && !customProblem && !expiryProblem : step === 4 ? nameCheck.ok && cost.fits && !expiryProblem && !submitting : true);
 	const said = $derived(
 		planSentence([...createPlan(os, cleanSnap), ...(agentMethod === 'automatic' ? [{ label: '', help: '', does: 'installs the ControlUp agent' }] : [])])
 	);
@@ -170,7 +179,8 @@
 				take_clean_snapshot: cleanSnap,
 				network: 'lab',
 				agent_profile_id: agentProfile?.id,
-				base_image_id: base?.id
+				base_image_id: base?.id,
+				...(expiryDays != null ? { expires_in_days: expiryDays } : {})
 			});
 			const m = res.machine;
 			jobs.track(res.job, {
@@ -294,7 +304,7 @@
 					{/if}
 					<RadioGroup.Root bind:value={() => preset, (v) => (preset = v as SizePreset)} aria-label="Machine size" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px">
 						{#each presetCosts as { p, cost: c } (p.id)}
-							<SizeCard value={p.id} name={p.name} blurb={p.blurb} cost={c} recommended={p.recommended} />
+							<SizeCard value={p.id} name={p.name} blurb={presetBlurb(p.id, os)} cost={c} recommended={p.recommended} />
 						{/each}
 						{#if preset === 'custom'}
 							<SizeCard value="custom" name="Custom" blurb="Set under Advanced options." {cost} />
@@ -309,7 +319,7 @@
 					<div class="stack" style="border-top:1px solid var(--border);padding-top:16px;gap:16px">
 						<button type="button" class="btn btn-gh" aria-expanded={advOpen} aria-controls="adv" onclick={() => (advOpen = !advOpen)} style="align-self:flex-start;padding-left:8px;flex-wrap:wrap;justify-content:flex-start;white-space:normal;height:auto;min-height:var(--control-height);padding-block:6px;text-align:left;line-height:1.3;max-width:100%">
 							<Icon name={advOpen ? 'chevronLeft' : 'chevronRight'} size={15} />Advanced options
-							<span class="sm muted" style="font-weight:400">{preset === 'custom' ? 'Custom size, ' : ''}Lab network, graphics card {gpu ? 'on' : 'off'}, kept until deleted</span>
+							<span class="sm muted" style="font-weight:400">{preset === 'custom' ? 'Custom size, ' : ''}Lab network, graphics card {gpu ? 'on' : 'off'}, {keptText}</span>
 						</button>
 						{#if advOpen}
 							<div id="adv" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px">
@@ -349,14 +359,35 @@
 									<span class="help">Internet access; inbound only through Testlab. More networks later.</span>
 								</div>
 								<div class="field">
-									<label class="label" for="exp">Delete automatically <span class="chip" style="margin-left:4px">Coming soon</span></label>
-									<select id="exp" class="input" disabled>
-										<option>Never</option>
-										<option>After 1 day</option>
-										<option>After 7 days</option>
-										<option>After 30 days</option>
+									<label class="label" for="exp">Delete automatically</label>
+									<select id="exp" class="input" bind:value={expiry} aria-describedby="exp-help">
+										<option value="never">Never</option>
+										<option value="1">After 1 day</option>
+										<option value="7">After 7 days</option>
+										<option value="30">After 30 days</option>
+										<option value="custom">After…</option>
 									</select>
-									<span class="help">Kept until you delete it.</span>
+									{#if expiry === 'custom'}
+										<div class="row" style="gap:8px;margin-top:6px">
+											<input
+												id="exp-days"
+												class="input num {expiryProblem ? 'bad' : ''}"
+												type="number"
+												min={EXPIRY_LIMITS[0]}
+												max={EXPIRY_LIMITS[1]}
+												step="1"
+												style="width:96px"
+												bind:value={expiryCustom}
+												aria-label="Days until it deletes itself"
+												aria-invalid={!!expiryProblem || undefined}
+												aria-describedby="exp-help"
+											/>
+											<span class="sm muted">days</span>
+										</div>
+									{/if}
+									<span id="exp-help" class="help {expiryProblem ? 'err' : ''}">
+										{expiryProblem || (expiryDays == null ? 'Kept until you delete it.' : `Deleted with its snapshots ${expiryDays === 1 ? 'a day' : `${expiryDays} days`} after it’s created. Change it later on its page.`)}
+									</span>
 								</div>
 							</div>
 						{/if}
@@ -370,7 +401,11 @@
 						<ErrorNote error={agentProfiles.error} context="Couldn’t load the agent profiles" onretry={() => agentProfiles.refetch()} />
 					{/if}
 					{#if baseAgent}
-						<div class="note info" role="note"><Icon name="info" /><span>The base image {base?.name} already has the ControlUp agent. It registers on this machine’s first boot; no need to install it again.</span></div>
+						{#if base?.custom?.agent_first_boot === false}
+							<div class="note warn" role="note"><Icon name="warning" /><span>The base image {base?.name} has the ControlUp agent, but it had already started on {base?.custom?.source_machine_name} before the image was made. It may not register as a new device.</span></div>
+						{:else}
+							<div class="note info" role="note"><Icon name="info" /><span>The base image {base?.name} already has the ControlUp agent. It registers on this machine’s first boot; no need to install it again.</span></div>
+						{/if}
 					{:else if !agentProfiles.isError && !agentProfiles.isPending && usable.length === 0}
 						<div class="note info"><Icon name="info" /><span>No agent profile supports {os.name} yet. An admin can add one under Agent profiles.</span></div>
 					{/if}
@@ -396,7 +431,9 @@
 							<span class="sm muted">Install it later from the Agent tab if needed.</span>
 						</RadioGroup.Item>
 					</RadioGroup.Root>
-					{#if usable.length > 0}
+					{#if onlyProfile}
+						<span class="help">Using {onlyProfile.name}, the only profile for {os.name}.</span>
+					{:else if usable.length > 0}
 						<span class="help">A profile is a tenant and registration code set up by an admin.</span>
 					{/if}
 					<label class="check boxed" for="snap">
@@ -441,7 +478,7 @@
 						</span>
 					</div>
 					<dl style="margin:0;border:1px solid var(--border);border-radius:10px;overflow:hidden">
-						{#each [{ k: 'Operating system', v: base ? `${os.name}, from the base image ${base.name}` : os.name, n: 1 }, { k: 'Size', v: `${gb(resources.memory_mib)} RAM, ${resources.vcpus} vCPU, disk up to ${diskGib} GB`, n: 2 }, { k: 'Options', v: `Lab network, graphics card ${gpu ? 'on' : 'off'}, kept until you delete it`, n: 2 }, { k: 'ControlUp agent', v: agentSummary, n: 3 }, { k: 'Clean snapshot', v: cleanSnap ? (agentMethod === 'automatic' ? 'Before the agent is installed' : 'When it’s ready') : 'Not taken', n: 3 }] as r, i (r.k)}
+						{#each [{ k: 'Operating system', v: base ? `${os.name}, from the base image ${base.name}` : os.name, n: 1 }, { k: 'Size', v: `${gb(resources.memory_mib)} RAM, ${resources.vcpus} vCPU, disk up to ${diskGib} GB`, n: 2 }, { k: 'Options', v: `Lab network, graphics card ${gpu ? 'on' : 'off'}, ${expiryDays == null ? 'kept until you delete it' : keptText}`, n: 2 }, { k: 'ControlUp agent', v: agentSummary, n: 3 }, { k: 'Clean snapshot', v: cleanSnap ? (agentMethod === 'automatic' ? 'Before the agent is installed' : 'When it’s ready') : 'Not taken', n: 3 }] as r, i (r.k)}
 							<div class="review-row" style={i ? 'border-top:1px solid var(--border)' : ''}>
 								<dt class="sm muted">{r.k}</dt>
 								<dd style="margin:0;overflow-wrap:anywhere">{r.v}</dd>

@@ -606,6 +606,8 @@ async fn stop_idle(st: &AppState, m: &Machine, since: OffsetDateTime, hours: u32
                         .update(format!("Kept {} running: it's in use", now.name), Some(1.0))
                         .await;
                 }
+                // Said on the card once it's stopped; any other state change clears it.
+                db::set_idle_stopped(&st2.db, now.id, Some(hours)).await?;
                 match run_stop(
                     st2.clone(),
                     ctx.clone(),

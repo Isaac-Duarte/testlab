@@ -416,6 +416,22 @@ pub fn apply_input(
     os: &OsFamily,
     input: &AgentOsMethodInput,
 ) -> LabResult<AgentOsMethod> {
+    apply_input_checked(current, os, input).map_err(|e| {
+        let field = e.field().map(str::to_owned);
+        e.on_field(&format!(
+            "{}.{}",
+            crate::db::enc(os),
+            field.as_deref().unwrap_or("method")
+        ))
+    })
+}
+
+/// [`apply_input`]; validation errors name the method's field (`command`, `steps`, ...).
+fn apply_input_checked(
+    current: &AgentOsMethod,
+    os: &OsFamily,
+    input: &AgentOsMethodInput,
+) -> LabResult<AgentOsMethod> {
     let mut m = current.clone();
     m.method = input.method;
     if let Some(src) = input.source {
@@ -432,24 +448,26 @@ pub fn apply_input(
             return Err(LabError::invalid(
                 format!("{} has no download address", os_label(os)),
                 Some("Fill in where to download the installer, or upload one instead."),
-            ));
+            )
+            .on_field("download_url"));
         }
-        m.download_url = validate_download_url(os, &m.download_url)?;
+        m.download_url =
+            validate_download_url(os, &m.download_url).map_err(|e| e.on_field("download_url"))?;
     }
     if let Some(c) = &input.command {
         m.command = c.clone();
     }
     if let Some(s) = &input.steps {
-        m.steps = validate_steps(os, s)?;
+        m.steps = validate_steps(os, s).map_err(|e| e.on_field("steps"))?;
     }
     if m.method == AgentMethod::Automatic {
         if m.command.trim().is_empty() {
             m.command = default_command(os).to_owned();
         }
-        m.command = validate_command(os, &m.command)?;
+        m.command = validate_command(os, &m.command).map_err(|e| e.on_field("command"))?;
     } else if !m.command.trim().is_empty() {
         // Kept (not used) so switching back to automatic restores it; still checked.
-        m.command = validate_command(os, &m.command)?;
+        m.command = validate_command(os, &m.command).map_err(|e| e.on_field("command"))?;
     }
     Ok(m)
 }

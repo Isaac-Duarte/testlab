@@ -8,7 +8,7 @@
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 
-	let { open = $bindable(false), img, users = [] }: { open?: boolean; img: Image; /** Names of machines cloned from it, when known. */ users?: string[] } = $props();
+	let { open = $bindable(false), img }: { open?: boolean; img: Image } = $props();
 	let busy = $state(false);
 	let error = $state<unknown>(null);
 	const blocker = $derived(deleteBlocker(img));
@@ -35,7 +35,6 @@
 	<div class="stack body sm" style="gap:12px">
 		{#if blocker}
 			<div class="note warn" style="margin:0"><Icon name="warning" /><span>{blocker}</span></div>
-			{#if users.length}<p>Built on it: <span class="mono">{users.join(', ')}</span>.</p>{/if}
 		{:else}
 			<p>{deleteEffect(img)}</p>
 			{#if img.kind === 'golden'}<p>Machines can’t be created from it until it’s built or downloaded again.</p>{/if}

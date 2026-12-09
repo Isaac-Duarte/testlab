@@ -173,6 +173,8 @@
 		{/if}
 	</section>
 
+	<!-- Only for people who can go back (owner, admins): to anyone else it explains a button they don't have. -->
+	{#if canManage}
 	<aside class="card pad side-col stack" style="gap:12px" aria-labelledby="goback-t">
 		<h2 id="goback-t" class="sec-title">What “go back” does</h2>
 		<ul class="plain stack" style="gap:12px;font-size:13.5px">
@@ -188,6 +190,7 @@
 			</div>
 		{/if}
 	</aside>
+	{/if}
 </div>
 
 {#if revertTo}

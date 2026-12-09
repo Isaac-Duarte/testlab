@@ -52,6 +52,7 @@ pub fn api_error(e: &LabError) -> ApiError {
             code: "db_busy".into(),
             message: "labd's database is busy right now".into(),
             hint: Some(DB_BUSY_HINT.into()),
+            field: None,
         },
         LabError::Other(_) => ApiError {
             code: "internal".into(),
@@ -60,6 +61,7 @@ pub fn api_error(e: &LabError) -> ApiError {
                 "Try again. If it keeps happening, check the labd logs (journalctl -u labd)."
                     .into(),
             ),
+            field: None,
         },
         LabError::NotFound { .. } => ApiError {
             hint: Some("It may have been deleted. Refresh the page.".into()),

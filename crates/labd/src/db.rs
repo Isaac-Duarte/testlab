@@ -417,6 +417,8 @@ struct MachineRow {
     keep_running: bool,
     #[sqlx(default)]
     last_activity_at: Option<String>,
+    #[sqlx(default)]
+    idle_stopped_hours: Option<i64>,
 }
 
 /// Bytes → GiB, rounded to 0.1.
@@ -457,6 +459,7 @@ impl TryFrom<MachineRow> for Machine {
             keep_running: r.keep_running,
             last_activity_at: r.last_activity_at.as_deref().map(parse_ts).transpose()?,
             idle_stop_at: None,
+            idle_stopped_hours: r.idle_stopped_hours.map(|h| h.max(0) as u32),
             disk_used_gib: r.disk_used_bytes.map(bytes_to_gib),
             archive: match (r.archive_path, r.archived_at) {
                 (Some(path), Some(at)) => Some(lab_core::MachineArchive {
@@ -595,6 +598,8 @@ pub async fn set_machine_state(
     sqlx::query(
         "UPDATE machines SET ip_address = ?3,
              state_changed_at = CASE WHEN state = ?2 THEN state_changed_at ELSE ?4 END,
+             idle_stopped_hours = CASE WHEN ?2 IN ('stopped', 'stopping')
+                                       THEN idle_stopped_hours ELSE NULL END,
              state = ?2
          WHERE id = ?1",
     )
@@ -662,6 +667,19 @@ pub async fn set_expiry_warned(db: &Db, id: Uuid, at: OffsetDateTime) -> LabResu
     sqlx::query("UPDATE machines SET expiry_warned_at = ?2 WHERE id = ?1")
         .bind(id.to_string())
         .bind(fmt_ts(at))
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// labd is stopping `id` for being idle `hours` (WP-22): the card says so while it's
+/// stopped. Cleared by [`set_machine_state`] when it changes to anything but stopping or
+/// stopped.
+pub async fn set_idle_stopped(db: &Db, id: Uuid, hours: Option<u32>) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET idle_stopped_hours = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(hours.map(i64::from))
         .execute(db)
         .await
         .db()?;
@@ -782,7 +800,7 @@ pub async fn set_archive(db: &Db, id: Uuid, a: &lab_core::MachineArchive) -> Lab
     .db()?;
     sqlx::query(
         "UPDATE machines SET state = 'archived', state_changed_at = ?2, ip_address = NULL,
-                             disk_used_bytes = NULL
+                             disk_used_bytes = NULL, idle_stopped_hours = NULL
          WHERE id = ?1",
     )
     .bind(id.to_string())
@@ -806,13 +824,16 @@ pub async fn clear_archive(db: &Db, id: Uuid, state: &MachineState) -> LabResult
         .execute(&mut *tx)
         .await
         .db()?;
-    sqlx::query("UPDATE machines SET state = ?2, state_changed_at = ?3 WHERE id = ?1")
-        .bind(id.to_string())
-        .bind(enc(state))
-        .bind(fmt_ts(now()))
-        .execute(&mut *tx)
-        .await
-        .db()?;
+    sqlx::query(
+        "UPDATE machines SET state = ?2, state_changed_at = ?3, idle_stopped_hours = NULL
+         WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .bind(enc(state))
+    .bind(fmt_ts(now()))
+    .execute(&mut *tx)
+    .await
+    .db()?;
     tx.commit().await.db()
 }
 
@@ -1170,6 +1191,7 @@ pub async fn fail_interrupted_jobs(db: &Db) -> LabResult<u64> {
         code: "interrupted".into(),
         message: "This job was interrupted".into(),
         hint: Some("labd restarted during this job — try again".into()),
+        field: None,
     };
     let res = sqlx::query(
         "UPDATE jobs SET state = 'failed', error_json = ?1, updated_at = ?2,
@@ -1193,6 +1215,7 @@ pub async fn fail_orphaned_job(db: &Db, id: Uuid) -> LabResult<Option<Job>> {
         hint: Some(
             "Nothing is working on it any more, so the machine was freed. Try again.".into(),
         ),
+        field: None,
     };
     sqlx::query(
         "UPDATE jobs SET state = 'failed', error_json = ?2, updated_at = ?3,

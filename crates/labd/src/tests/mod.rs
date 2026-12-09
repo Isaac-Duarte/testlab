@@ -120,7 +120,13 @@ fn assert_api_error(v: &Value, code: &str) {
     let obj = v
         .as_object()
         .unwrap_or_else(|| panic!("not an object: {v}"));
-    assert_eq!(obj.len(), 3, "ApiError has exactly code/message/hint: {v}");
+    // code/message/hint, plus `field` on validation errors about one field (WP-27).
+    let extra = usize::from(obj.get("field").is_some_and(Value::is_string));
+    assert_eq!(
+        obj.len(),
+        3 + extra,
+        "ApiError has exactly code/message/hint (+ field): {v}"
+    );
     assert_eq!(v["code"], code, "{v}");
     assert!(!v["message"].as_str().unwrap().is_empty(), "{v}");
     assert!(obj.contains_key("hint"));
@@ -861,6 +867,47 @@ async fn tour_is_seen_once_per_person() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+/// WP-27: every non-API, non-docs path without a file extension is the SPA (its own
+/// not-found page handles unknown routes); /api and /docs keep real 404s.
+#[tokio::test]
+async fn unknown_paths_get_the_spa_but_api_and_docs_404() {
+    let app = test_app().await;
+    let req = |uri: &str| {
+        app.router
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+    };
+    for uri in ["/no-such-page", "/agent-profiles", "/machines/nope/deeper"] {
+        let resp = req(uri).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        assert!(
+            resp.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html"),
+            "{uri}"
+        );
+    }
+    for uri in [
+        "/api/no-such-endpoint",
+        "/api/machines/x/y/z",
+        "/docs/no/such/page/",
+        "/nope.js",
+    ] {
+        assert_eq!(
+            req(uri).await.unwrap().status(),
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+    let resp = req("/api/no-such-endpoint").await.unwrap();
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "not_found", "{v}");
 }
 
 #[tokio::test]

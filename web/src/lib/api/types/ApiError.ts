@@ -7,4 +7,9 @@ export type ApiError = { code: string, message: string,
 /**
  * What the user should do about it.
  */
-hint: string | null, };
+hint: string | null, 
+/**
+ * The request field the error is about (validation errors), as named in the
+ * request body, e.g. `"tenant"` or `"windows.command"`. The UI marks that field.
+ */
+field?: string, };

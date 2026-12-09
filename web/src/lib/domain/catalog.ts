@@ -175,6 +175,21 @@ export const PRESETS: { id: Exclude<SizePreset, 'custom'>; name: string; blurb: 
 ];
 
 /**
+ * What a preset is good for, worded for the system (WP-27): "a server with no desktop" is
+ * only true of a server without one.
+ */
+export function presetBlurb(id: Exclude<SizePreset, 'custom'>, c: Pick<OsChoice, 'os' | 'name' | 'terminal'>): string {
+	const server = /server/i.test(c.name);
+	if (id === 'small') {
+		if (c.os === 'windows') return server ? 'A few roles, light load.' : 'Light use: one app, short tests.';
+		if (c.terminal) return 'Fine for a server with no desktop.';
+		return 'A light desktop: a browser and a few apps.';
+	}
+	if (id === 'large') return c.os === 'windows' && !server ? 'Heavy apps, many users.' : 'Heavy workloads and many services.';
+	return PRESETS.find((p) => p.id === id)?.blurb ?? '';
+}
+
+/**
  * A preset's resources: labd's (`GET /api/catalog` presets, one set for Windows and one for
  * everything else) when loaded, else the same numbers as `lab_core::Resources::preset`.
  */

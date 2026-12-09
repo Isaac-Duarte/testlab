@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { joinSentences } from '#lib/api/errors.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { toasts, type Toast } from '#lib/data/toasts.svelte.js';
 	import { timeLeft } from '#lib/domain/format.js';
@@ -13,7 +14,7 @@
 	// text arrives (a role=status added together with its text is often not read), and never
 	// the job toasts' ticking progress.
 	const newest = $derived(toasts.list[toasts.list.length - 1]);
-	const say = (t: Toast | undefined) => (t ? [t.title, t.kind === 'job' ? '' : t.body, t.hint].filter(Boolean).join('. ') : '');
+	const say = (t: Toast | undefined) => (t ? joinSentences(t.title, t.kind === 'job' ? '' : t.body, t.hint) : '');
 	const polite = $derived(newest && newest.kind !== 'error' ? say(newest) : '');
 	const assertive = $derived(newest?.kind === 'error' ? say(newest) : '');
 </script>

@@ -26,7 +26,7 @@ test('Linux: install, check status, collect logs, uninstall', async ({ page, req
 	await expect(main(page).getByText('Zips the agent’s log files and its systemd journal for download.')).toBeVisible();
 	await main(page).getByRole('button', { name: 'Install agent' }).click();
 
-	await expect(page.getByRole('tabpanel', { name: 'Agent' }).getByText('ControlUp Edge DX agent is installed and its service is running.')).toBeVisible({ timeout: 15_000 });
+	await expect(page.getByRole('tabpanel', { name: 'Agent' }).getByText('ControlUp Edge DX agent installed and running.')).toBeVisible({ timeout: 15_000 });
 	await expect(main(page).getByText('ControlUp Edge DX Service (avaceesip.service): Running')).toBeVisible();
 	await expect(main(page).getByRole('definition').filter({ hasText: 'Linux tenant' })).toBeVisible();
 	// Members never see the tenant.
@@ -34,7 +34,7 @@ test('Linux: install, check status, collect logs, uninstall', async ({ page, req
 
 	await main(page).getByRole('button', { name: 'Check status' }).click();
 	await expect(main(page).getByRole('button', { name: 'Check status' })).toBeEnabled({ timeout: 15_000 });
-	await expect(page.getByRole('tabpanel', { name: 'Agent' }).getByText('ControlUp Edge DX agent is installed and its service is running.')).toBeVisible();
+	await expect(page.getByRole('tabpanel', { name: 'Agent' }).getByText('ControlUp Edge DX agent installed and running.')).toBeVisible();
 
 	await main(page).getByRole('button', { name: 'Collect logs' }).click();
 	await expect(main(page).getByRole('link', { name: 'Download the newest logs' })).toBeVisible({ timeout: 15_000 });
@@ -71,5 +71,7 @@ test('admin: switching Linux to Automatic fills in the install script command', 
 	// labd refuses a command the install script can't take.
 	await edit.locator('#cmd-linux').fill('/bin/sh "{installer}" -t "{tenant}"');
 	await edit.getByRole('button', { name: 'Save profile' }).click();
-	await expect(page.getByRole('region', { name: 'Notifications' }).getByText(/The Linux install command won't work: it doesn't pass the registration code/)).toBeVisible();
+	// On the command itself (WP-27), with labd's hint.
+	await expect(edit.locator('#cmd-linux')).toHaveAttribute('aria-invalid', 'true');
+	await expect(edit.getByRole('alert')).toContainText(/The Linux install command won't work: it doesn't pass the registration code/);
 });

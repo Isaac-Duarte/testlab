@@ -29,6 +29,10 @@ managed: boolean,
  */
 used_by: number, 
 /**
+ * Their names (machines by name, golden images by name), sorted.
+ */
+used_by_names: Array<string>, 
+/**
  * The download/check/build job, while pending or if it failed.
  */
 job_id: string | null, error: string | null, created_at: string, 

@@ -106,11 +106,17 @@
 	}
 
 	let uninstallOpen = $state(false);
+	let restartOpen = $state(false);
+	// No profile yet: the picker below says which one; "Agent profile: None" above it only adds noise.
 	const facts = $derived(
 		a
 			? ([
-					['Agent profile', a.profile_name ?? 'None'],
-					['Install method', a.profile_id ? methodLabel(a.method) : '—'],
+					...(a.profile_id
+						? [
+								['Agent profile', a.profile_name ?? 'Unknown'],
+								['Install method', methodLabel(a.method)]
+							]
+						: []),
 					['Version', a.version ?? m.agent_version ?? 'Not known'],
 					['Service', a.service ?? 'Not checked yet'],
 					['Last checked', a.checked_at ? `${dateTime(a.checked_at)} (${ago(a.checked_at)})` : 'Never', a.checked_at ? utcTitle(a.checked_at) : undefined]
@@ -143,10 +149,10 @@
 				<div class="note info" role="status" style="margin:0">
 					<Icon name="info" />
 					<div class="stack" style="gap:8px;min-width:0">
-						<span><strong>Installed. Starts on the next restart.</strong> It was installed with Start on first boot, so it registers with ControlUp when this machine{onmakeimage ? ', or each machine made from its base image,' : ''} next boots.</span>
+						<span><strong>Installed. Starts on the next restart.</strong> It registers with ControlUp when this machine{onmakeimage ? ', or each machine made from its base image,' : ''} next boots.{onmakeimage ? ' For a base image, make it before restarting.' : ''}</span>
 						<div class="row" style="gap:8px">
-							{@render action('Restart now', 'btn-sec', () => void rebootMachine(m))}
-							{#if onmakeimage}<button type="button" class="btn btn-gh" onclick={onmakeimage}>Make base image…</button>{/if}
+							{#if onmakeimage}<button type="button" class="btn btn-sec" onclick={onmakeimage}>Make base image…</button>{/if}
+							{@render action('Restart now…', 'btn-gh', () => (restartOpen = true))}
 						</div>
 					</div>
 				</div>
@@ -204,9 +210,12 @@
 						{#if m.os === 'windows'}
 							<fieldset class="stack base-image" disabled={!canAct}>
 								<legend class="label">For a base image</legend>
-								<label class="row sm" style="gap:8px;align-items:flex-start">
-									<input type="checkbox" bind:checked={firstBoot} style="margin-top:3px" />
-									<span>Start on first boot<br /><span class="xs muted">Installs without registering. Each machine made from this one’s base image registers as its own device on its first boot (ONLYSTARTONBOOT=1). Then make the base image while this machine runs, without restarting it.</span></span>
+								<label class="check" for="ag-firstboot">
+									<input id="ag-firstboot" type="checkbox" bind:checked={firstBoot} />
+									<span>
+										<span class="label">Start on first boot</span>
+										<span class="help" style="display:block;margin-top:2px">Installs without registering. Each machine made from this one’s base image registers as its own device on its first boot (ONLYSTARTONBOOT=1). Then make the base image while this machine runs, without restarting it.</span>
+									</span>
 								</label>
 								{#if onmakeimage}
 									<span class="xs muted">Next: <button type="button" class="linkish" onclick={onmakeimage}>Make base image…</button> <LearnMore page="fromMachine" about="the agent in a base image" /></span>
@@ -273,6 +282,35 @@
 		<div>{@render action('Collect logs', 'btn-sec', () => void collectAgentLogs(m), agentState === 'not_installed')}</div>
 	</aside>
 </div>
+
+<Dialog
+	bind:open={restartOpen}
+	alert
+	title="Restart {m.name} now?"
+	description="Restarting starts the agent, which registers this machine with ControlUp as a device.{onmakeimage ? ' Want a base image whose machines each register on their own? Make it first, without restarting.' : ''}"
+>
+	{#snippet actions()}
+		<button type="button" class="btn btn-gh" onclick={() => (restartOpen = false)}>Cancel</button>
+		{#if onmakeimage}
+			<button
+				type="button"
+				class="btn btn-sec"
+				onclick={() => {
+					restartOpen = false;
+					onmakeimage?.();
+				}}>Make base image…</button
+			>
+		{/if}
+		<button
+			type="button"
+			class="btn btn-pri"
+			onclick={() => {
+				restartOpen = false;
+				void rebootMachine(m);
+			}}>Restart and register</button
+		>
+	{/snippet}
+</Dialog>
 
 <Dialog bind:open={uninstallOpen} alert title="Remove the agent from {m.name}?" description="The machine stops reporting to ControlUp. You can reinstall it from this tab.">
 	{#snippet actions()}

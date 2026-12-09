@@ -452,6 +452,7 @@ impl ImageLibrary {
                 sha256: None,
                 managed: true,
                 used_by: 0,
+                used_by_names: vec![],
                 job_id: None,
                 error: None,
                 created_at: crate::db::now(),
@@ -616,6 +617,7 @@ impl ImageLibrary {
                 sha256: None,
                 managed: false,
                 used_by: 0,
+                used_by_names: vec![],
                 job_id: None,
                 error: None,
                 created_at: crate::db::now(),
@@ -786,6 +788,7 @@ impl ImageLibrary {
                 sha256: None,
                 managed: true,
                 used_by: 0,
+                used_by_names: vec![],
                 job_id: None,
                 error: None,
                 created_at: crate::db::now(),
@@ -896,6 +899,7 @@ impl ImageLibrary {
                 sha256: None,
                 managed: true,
                 used_by: 0,
+                used_by_names: vec![],
                 job_id: None,
                 error: None,
                 created_at: crate::db::now(),
@@ -966,15 +970,22 @@ impl ImageLibrary {
                 ),
             ));
         }
-        let goldens = store::list_images(&st.db)
+        let mut goldens: Vec<String> = store::list_images(&st.db)
             .await?
             .into_iter()
             .filter(|r| r.built_from == Some(id))
-            .count();
-        if goldens > 0 {
+            .map(|r| r.image.name)
+            .collect();
+        goldens.sort();
+        if !goldens.is_empty() {
             return Err(LabError::conflict(
-                format!("{} was used to build {goldens} golden image(s)", img.name),
-                Some("Delete those golden images first."),
+                format!(
+                    "{} was used to build {} base image(s): {}",
+                    img.name,
+                    goldens.len(),
+                    goldens.join(", ")
+                ),
+                Some("Delete those base images first."),
             ));
         }
         if img.managed && !img.path.is_empty() {

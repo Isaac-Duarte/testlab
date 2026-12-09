@@ -72,7 +72,7 @@ test('reset to clean asks first, then keeps the current state as a snapshot', as
 	await expect(dialog).toBeVisible();
 	await expect(dialog.getByRole('checkbox', { name: /Snapshot the current state first/ })).toBeChecked();
 	// Changing your mind changes nothing.
-	await dialog.getByRole('button', { name: 'Keep current state' }).click();
+	await dialog.getByRole('button', { name: 'Cancel' }).click();
 	await expect(dialog).toBeHidden();
 
 	await page.getByRole('button', { name: 'More actions' }).click();

@@ -165,6 +165,9 @@ api_type! {
         pub managed: bool,
         /// Machines (for a golden image) or golden images (for an ISO) that depend on it.
         pub used_by: u32,
+        /// Their names (machines by name, golden images by name), sorted.
+        #[serde(default)]
+        pub used_by_names: Vec<String>,
         /// The download/check/build job, while pending or if it failed.
         pub job_id: Option<Uuid>,
         pub error: Option<String>,
@@ -194,6 +197,12 @@ api_type! {
         pub agent_profile_id: Option<Uuid>,
         #[serde(default)]
         pub agent_version: Option<String>,
+        /// The agent was installed with Start on first boot and the source machine wasn't
+        /// restarted before the image was made: each machine made from it registers as its
+        /// own device on its first boot. `false`: the agent had already started (and
+        /// registered) on the source machine. None: not known (images made before WP-27).
+        #[serde(default)]
+        pub agent_first_boot: Option<bool>,
     }
 
     /// `POST /api/machines/{id}/make-image` (the machine's owner or an admin): generalize a

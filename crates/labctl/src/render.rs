@@ -657,6 +657,7 @@ win11  stopped  win11-24h2            2     8 GiB  80 GiB  -               9c0d2
                 code: "capacity".into(),
                 message: "not enough RAM".into(),
                 hint: Some("Stop a machine".into()),
+                field: None,
             }),
         );
         assert_eq!(

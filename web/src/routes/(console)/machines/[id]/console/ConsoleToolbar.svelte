@@ -112,7 +112,7 @@
 		<button type="button" class="btn btn-gh btn-sm" onclick={ondisconnect}>
 			<Icon name="unplug" size={15} />Disconnect
 		</button>
-	{:else if phase === 'lost' || phase === 'closed'}
+	{:else if phase === 'lost' || phase === 'closed' || phase === 'idle'}
 		<button type="button" class="btn btn-pri btn-sm" onclick={onreconnect}>Reconnect</button>
 	{/if}
 	<span class="narrow-flex"><Menu label="More console actions" items={more} size="sm" /></span>

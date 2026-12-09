@@ -373,3 +373,75 @@ async fn console_tunnel_rejections() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_api_error(&v, "invalid");
 }
+
+#[tokio::test]
+async fn console_tunnel_inactivity_timeout_disconnects_and_frees_guard() {
+    let (guacd, _seen) = fake_guacd().await;
+    let app = test_app_custom(Arc::new(FakeImages), |c| {
+        c.guacd_addr = guacd;
+        c.console_idle_timeout_secs = 1;
+    })
+    .await;
+    let addr = serve(&app).await;
+    let m = create_ready(&app, ALICE, "idle-desk").await;
+    let mid: Uuid = id(&m).parse().unwrap();
+    let (s, v) = open(&app, &id(&m), ALICE, size()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let token = v["token"].as_str().unwrap();
+
+    let mut ws = connect_ws(addr, token, ALICE).await;
+    // Drain opening frames (UUID, ready, size, sync).
+    let mut got = vec![];
+    while got.len() < 4 {
+        got.extend(
+            lab_guac::protocol::parse_all(&next(&mut ws).await.unwrap(), LengthUnit::Utf16)
+                .unwrap(),
+        );
+    }
+    assert!(app.state.lifecycle.console_open(mid));
+
+    // Keep sending protocol keepalives (pings, nop, sync) with no user input.
+    let mut saw_idle_error = false;
+    let mut closed = None;
+    for i in 0..10 {
+        let _ = ws
+            .send(Message::text(format!(
+                "0.,4.ping,1.{i};3.nop;4.sync,1.{i};"
+            )))
+            .await;
+        match tokio::time::timeout(Duration::from_millis(250), ws.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                if t.as_str().contains("5.error,") && t.as_str().ends_with(",3.522;") {
+                    assert!(t.as_str().contains("inactivity"), "{t}");
+                    saw_idle_error = true;
+                }
+            }
+            Ok(Some(Ok(Message::Close(Some(f))))) => {
+                closed = Some((u16::from(f.code), f.reason.as_str().to_owned()));
+                break;
+            }
+            _ => {}
+        }
+    }
+    // Drain remaining frames if close came right after error.
+    while closed.is_none() {
+        match next(&mut ws).await {
+            Ok(t) => {
+                if t.contains("5.error,") && t.ends_with(",3.522;") {
+                    assert!(t.contains("inactivity"), "{t}");
+                    saw_idle_error = true;
+                }
+            }
+            Err(c) => closed = Some(c),
+        }
+    }
+    assert!(saw_idle_error, "expected Guacamole 522 error instruction");
+    assert_eq!(closed, Some((1000, "522".into())));
+
+    let close_row = wait_audit(&app, "console.close").await;
+    assert_eq!(close_row.detail["reason"], "idle_timeout");
+    assert!(
+        !app.state.lifecycle.console_open(mid),
+        "ConsoleGuard must be freed after inactivity disconnect"
+    );
+}

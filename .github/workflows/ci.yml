@@ -112,3 +112,23 @@ jobs:
       - name: Run Playwright E2E tests
         working-directory: web
         run: npm run e2e
+
+  check:
+    runs-on: ubuntu-latest
+    needs: [rust, web-docs, shellcheck, e2e]
+    if: always()
+    steps:
+      - name: Verify required checks passed
+        env:
+          RUST_RESULT: ${{ needs.rust.result }}
+          WEB_DOCS_RESULT: ${{ needs.web-docs.result }}
+          SHELLCHECK_RESULT: ${{ needs.shellcheck.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+        run: |
+          echo "rust=$RUST_RESULT web-docs=$WEB_DOCS_RESULT shellcheck=$SHELLCHECK_RESULT e2e=$E2E_RESULT"
+          for r in "$RUST_RESULT" "$WEB_DOCS_RESULT" "$SHELLCHECK_RESULT" "$E2E_RESULT"; do
+            if [ "$r" != "success" ]; then
+              echo "One or more required CI jobs did not succeed." >&2
+              exit 1
+            fi
+          done

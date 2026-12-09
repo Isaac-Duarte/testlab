@@ -65,6 +65,9 @@ pub struct Config {
     /// guacd (browser consoles), `host:port`. Keep it on loopback: guacd runs with host
     /// networking and has no authentication of its own.
     pub guacd_addr: String,
+    /// Seconds without keyboard, mouse, or clipboard input before an open browser console
+    /// disconnects (0 disables). Default: 1800 (30 minutes).
+    pub console_idle_timeout_secs: u64,
     /// Key that encrypts registration codes and guest passwords in the database. Created
     /// (mode 0600) on first start if missing; back it up with the database.
     pub key_file: PathBuf,
@@ -100,6 +103,7 @@ impl Default for Config {
             stop_timeout_secs: 180,
             ready_timeout_secs: 900,
             guacd_addr: "127.0.0.1:4822".into(),
+            console_idle_timeout_secs: 1800,
             key_file: PathBuf::from(DEFAULT_KEY_FILE),
             tc_command: vec!["tc".into()],
         }
@@ -206,6 +210,9 @@ impl Config {
         }
         if let Some(v) = get("LABD_GUACD_ADDR") {
             v.trim().clone_into(&mut self.guacd_addr);
+        }
+        if let Some(v) = get("LABD_CONSOLE_IDLE_TIMEOUT_SECS") {
+            self.console_idle_timeout_secs = parse("LABD_CONSOLE_IDLE_TIMEOUT_SECS", &v)?;
         }
         if let Some(v) = get("LABD_IMPORT_EXISTING_VMS") {
             self.import_existing_vms = parse("LABD_IMPORT_EXISTING_VMS", &v)?;
@@ -320,6 +327,7 @@ mod tests {
         let c = Config::from_toml("").unwrap();
         assert_eq!(c.listen.to_string(), "127.0.0.1:7610");
         assert_eq!(c.memory_reserve_mib, 16384);
+        assert_eq!(c.console_idle_timeout_secs, 1800);
         assert_eq!(
             c.db_path(),
             PathBuf::from("/srv/controlup/testlab-data/labd.sqlite")
@@ -334,10 +342,19 @@ mod tests {
             "LABD_TRUSTED_PROXIES" => Some("10.0.0.1, ::1".into()),
             "LABD_DEV_USER" => Some("bob@example.com".into()),
             "LABD_GUACD_ADDR" => Some(" 127.0.0.1:14822 ".into()),
+            "LABD_CONSOLE_IDLE_TIMEOUT_SECS" => Some("600".into()),
             _ => None,
         })
         .unwrap();
         assert_eq!(c.guacd_addr, "127.0.0.1:14822");
+        assert_eq!(c.console_idle_timeout_secs, 600);
+        c.apply_env(|k| match k {
+            "LABD_CONSOLE_IDLE_TIMEOUT_SECS" => Some("0".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(c.console_idle_timeout_secs, 0);
+        c.validate().unwrap();
         assert_eq!(c.listen.port(), 9999);
         assert_eq!(c.memory_reserve_mib, 1);
         assert_eq!(c.trusted_proxies.len(), 2);

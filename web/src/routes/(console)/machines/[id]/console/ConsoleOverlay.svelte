@@ -3,7 +3,7 @@
 	// failure (with Start / Retry), disconnected dialog, and machine-load error.
 	import type { ConsoleProtocol } from '#lib/api/types/ConsoleProtocol.js';
 	import type { Machine } from '#lib/api/types/Machine.js';
-	import { MAX_RECONNECTS, type ConsoleProblem } from '#lib/console/rules.js';
+	import type { ConsoleProblem } from '#lib/console/rules.js';
 	import type { ConsolePhase } from '#lib/console/session.svelte.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Spinner from '#lib/ui/Spinner.svelte';
@@ -15,13 +15,18 @@
 		what,
 		phase,
 		attempt,
+		maxAttempts,
+		waitingForBoot,
 		protocol,
 		problem,
 		lostReason,
+		idleMessage,
 		canAct,
 		starting,
 		onstart,
 		onreconnect,
+		onretryNow,
+		oncancel,
 		onretryMachine
 	}: {
 		machineId: string;
@@ -30,13 +35,18 @@
 		what: string;
 		phase: ConsolePhase;
 		attempt: number;
+		maxAttempts: number;
+		waitingForBoot: boolean;
 		protocol: ConsoleProtocol | null;
 		problem: ConsoleProblem | null;
 		lostReason: string;
+		idleMessage: string;
 		canAct: boolean;
 		starting: boolean;
 		onstart: () => void;
 		onreconnect: () => void;
+		onretryNow: () => void;
+		oncancel: () => void;
 		onretryMachine: () => void;
 	} = $props();
 </script>
@@ -47,12 +57,18 @@
 			<div class="spin-row">
 				<Spinner size={18} style="color:var(--console-status-busy)" />
 				<span class="ptitle">
-					{phase === 'reconnecting' ? 'Reconnecting…' : `Opening the ${what}…`}
+					{phase === 'reconnecting'
+						? waitingForBoot
+							? `Waiting for the ${what} to finish starting…`
+							: 'Reconnecting…'
+						: `Opening the ${what}…`}
 				</span>
 			</div>
 			<span class="psub">
 				{phase === 'reconnecting'
-					? `Connection dropped, often during a restart or resolution change. Attempt ${attempt || 1} of ${MAX_RECONNECTS}.`
+					? waitingForBoot
+						? `Attempt ${attempt || 1} of ${maxAttempts}. This can take up to a minute while the machine finishes starting.`
+						: `Connection dropped, often during a restart or resolution change. Attempt ${attempt || 1} of ${maxAttempts}.`
 					: 'Usually a few seconds.'}
 			</span>
 			<div class="stack g-8 steps-list">
@@ -66,6 +82,28 @@
 						? ` (${protocol.toUpperCase()})`
 						: ''}
 				</span>
+			</div>
+			{#if phase === 'reconnecting'}
+				<div class="row action-row">
+					<button type="button" class="btn btn-pri" onclick={onretryNow}>Retry now</button>
+					<button type="button" class="btn btn-gh" onclick={oncancel}>Cancel</button>
+				</div>
+			{/if}
+		</div>
+	</div>
+{:else if phase === 'idle'}
+	<div class="overlay-c translucent">
+		<div class="panel" role="alertdialog" aria-labelledby="idle-t" aria-describedby="idle-d">
+			<h1 id="idle-t" class="ptitle lg">
+				{idleMessage || 'Disconnected due to inactivity'}
+			</h1>
+			<p id="idle-d" class="phint">
+				The machine is still running, but it may stop automatically if it stays idle. Reconnect to
+				continue.
+			</p>
+			<div class="row action-row">
+				<button type="button" class="btn btn-pri" onclick={onreconnect}>Reconnect</button>
+				<a class="btn btn-gh" href="/machines/{machineId}">Back to machine</a>
 			</div>
 		</div>
 	</div>
@@ -193,5 +231,6 @@
 	}
 	.action-row {
 		padding-top: 4px;
+		flex-wrap: wrap;
 	}
 </style>

@@ -4,6 +4,7 @@
 	import { onMount, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import type { ConsoleProtocol } from '#lib/api/types/ConsoleProtocol.js';
+	import type { MachineState } from '#lib/api/types/MachineState.js';
 	import { MAX_RECONNECTS } from '#lib/console/rules.js';
 	import { ConsoleSession } from '#lib/console/session.svelte.js';
 	import { startMachine } from '#lib/data/actions.js';
@@ -48,6 +49,24 @@
 		};
 	});
 
+	let lastMachineState: MachineState | undefined;
+	// Stop retrying immediately if the machine transitions out of running/starting or disappears.
+	$effect(() => {
+		const s = session;
+		const err = machine.isError;
+		const state = m?.state;
+		const prev = lastMachineState;
+		lastMachineState = state;
+		if (!s) return;
+		if (err) {
+			untrack(() => s.cancelRetry());
+			return;
+		}
+		if (state && prev && state !== prev) {
+			untrack(() => s.stopForMachineState(state));
+		}
+	});
+
 	onMount(() => {
 		const syncFullscreen = () => (fullscreen = !!document.fullscreenElement);
 		document.addEventListener('fullscreenchange', syncFullscreen);
@@ -55,11 +74,14 @@
 	});
 
 	const phase = $derived(session?.phase ?? 'requesting');
+	const maxAttempts = $derived(session?.maxAttempts ?? MAX_RECONNECTS);
 	const statusText = $derived(
 		phase === 'connected'
 			? 'Connected'
 			: phase === 'reconnecting'
-				? `Reconnecting… (try ${session?.attempt ?? 1} of ${MAX_RECONNECTS})`
+				? session?.waitingForBoot
+					? `Waiting… (attempt ${session?.attempt ?? 1} of ${maxAttempts})`
+					: `Reconnecting… (try ${session?.attempt ?? 1} of ${maxAttempts})`
 				: phase === 'requesting' || phase === 'connecting'
 					? 'Connecting…'
 					: 'Disconnected'
@@ -135,13 +157,18 @@
 			{what}
 			{phase}
 			attempt={session?.attempt ?? 1}
+			{maxAttempts}
+			waitingForBoot={session?.waitingForBoot ?? false}
 			protocol={session?.protocol ?? null}
 			problem={session?.problem ?? null}
 			lostReason={session?.lostReason ?? ''}
+			idleMessage={session?.idleMessage ?? ''}
 			{canAct}
 			{starting}
 			onstart={startIt}
 			onreconnect={() => session?.reconnect()}
+			onretryNow={() => session?.retryNow()}
+			oncancel={() => session?.disconnect()}
 			onretryMachine={() => void machine.refetch()}
 		/>
 	</div>

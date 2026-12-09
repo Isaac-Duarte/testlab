@@ -1,9 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { LabApiError } from '#lib/api/client.js';
 import {
+	BOOT_RECONNECT_DELAYS_MS,
+	closeReason,
 	consoleProblem,
+	formatIdleDuration,
+	formatIdleMessage,
+	GUAC_STATUS,
+	isBootRetryCode,
+	isIdleDisconnect,
 	keysymFor,
+	MAX_BOOT_RECONNECTS,
 	MAX_RECONNECTS,
+	maxReconnects,
 	reconnectDelay,
 	shouldRetry,
 	textToKeyEvents,
@@ -11,17 +20,66 @@ import {
 } from './rules.js';
 
 describe('reconnecting', () => {
-	it('backs off 1, 2, 4 s and stops after the last try', () => {
-		expect([1, 2, 3].map(reconnectDelay)).toEqual([1000, 2000, 4000]);
+	it('backs off 1, 2, 4 s and stops after the last try for plain drops and 519', () => {
+		expect([1, 2, 3].map((a) => reconnectDelay(a))).toEqual([1000, 2000, 4000]);
+		expect([1, 2, 3].map((a) => reconnectDelay(a, GUAC_STATUS.UPSTREAM_NOT_FOUND))).toEqual([
+			1000, 2000, 4000
+		]);
 		expect(reconnectDelay(MAX_RECONNECTS)).not.toBeNull();
 		expect(reconnectDelay(MAX_RECONNECTS + 1)).toBeNull();
 		expect(reconnectDelay(0)).toBeNull();
+		expect(maxReconnects(GUAC_STATUS.UPSTREAM_NOT_FOUND)).toBe(5);
 	});
-	it('retries guacd’s 515 and plain drops, not client errors or a user disconnect', () => {
+	it('uses gentle capped backoff (2s, 3s, 5s, 12 tries) for boot/upstream-not-ready codes', () => {
+		for (const code of [
+			GUAC_STATUS.UPSTREAM_ERROR,
+			GUAC_STATUS.UPSTREAM_TIMEOUT,
+			GUAC_STATUS.SERVER_ERROR,
+			GUAC_STATUS.SERVER_BUSY,
+			GUAC_STATUS.UPSTREAM_UNAVAILABLE
+		]) {
+			expect(isBootRetryCode(code)).toBe(true);
+			expect(maxReconnects(code)).toBe(MAX_BOOT_RECONNECTS);
+			expect([1, 2, 3, 4, 12].map((a) => reconnectDelay(a, code))).toEqual([
+				2000, 3000, 5000, 5000, 5000
+			]);
+			expect(reconnectDelay(MAX_BOOT_RECONNECTS + 1, code)).toBeNull();
+		}
+		const totalMs = BOOT_RECONNECT_DELAYS_MS.reduce((a, b) => a + b, 0);
+		expect(totalMs).toBeGreaterThanOrEqual(50_000);
+		expect(totalMs).toBeLessThanOrEqual(65_000);
+	});
+	it('retries guacd’s 515/514/512/519 and plain drops, never inactivity/conflict/client/user close', () => {
 		expect(shouldRetry(515, false)).toBe(true);
+		expect(shouldRetry(514, false)).toBe(true);
+		expect(shouldRetry(512, false)).toBe(true);
+		expect(shouldRetry(519, false)).toBe(true);
 		expect(shouldRetry(null, false)).toBe(true);
+		expect(shouldRetry(GUAC_STATUS.SESSION_TIMEOUT, false)).toBe(false);
+		expect(shouldRetry(GUAC_STATUS.SESSION_CONFLICT, false)).toBe(false);
+		expect(shouldRetry(GUAC_STATUS.SESSION_CLOSED, false)).toBe(false);
+		expect(shouldRetry(GUAC_STATUS.RESOURCE_NOT_FOUND, false)).toBe(false);
 		expect(shouldRetry(0x0301, false)).toBe(false);
+		expect(shouldRetry(0x0308, false)).toBe(false);
 		expect(shouldRetry(515, true)).toBe(false);
+		expect(shouldRetry(515, false, 'idle_timeout')).toBe(false);
+		expect(shouldRetry(null, false, 'Disconnected after 30 minutes of inactivity.')).toBe(false);
+	});
+	it('detects and formats inactivity disconnects cleanly', () => {
+		expect(isIdleDisconnect(GUAC_STATUS.SESSION_TIMEOUT)).toBe(true);
+		expect(isIdleDisconnect(null, 'idle_timeout')).toBe(true);
+		expect(isIdleDisconnect(515, null)).toBe(false);
+		expect(formatIdleMessage('Disconnected after 30 minutes of inactivity.')).toBe(
+			'Disconnected after 30 minutes of inactivity'
+		);
+		expect(formatIdleMessage('522')).toBe('Disconnected due to inactivity');
+		expect(formatIdleMessage('idle_timeout')).toBe('Disconnected due to inactivity');
+		expect(formatIdleDuration(30 * 60 * 1000)).toBe('Disconnected after 30 minutes of inactivity');
+		expect(formatIdleDuration(60 * 60 * 1000)).toBe('Disconnected after 1 hour of inactivity');
+		expect(formatIdleDuration(45 * 1000)).toBe('Disconnected after 45 seconds of inactivity');
+		expect(
+			closeReason(GUAC_STATUS.SESSION_TIMEOUT, 'Disconnected after 30 minutes of inactivity.')
+		).toBe('Disconnected after 30 minutes of inactivity.');
 	});
 });
 

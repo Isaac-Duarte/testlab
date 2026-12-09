@@ -16,6 +16,9 @@ pub enum Status {
     ResourceNotFound = 0x0204,
     UpstreamNotFound = 0x0207,
     UpstreamUnavailable = 0x0208,
+    SessionConflict = 0x0209,
+    SessionTimeout = 0x020A,
+    SessionClosed = 0x020B,
     ClientBadRequest = 0x0300,
     ClientUnauthorized = 0x0301,
     ClientForbidden = 0x0303,
@@ -32,7 +35,7 @@ impl Status {
     /// The WebSocket close code Guacamole pairs with this status.
     pub fn ws_code(self) -> u16 {
         match self {
-            Self::Success => 1000,
+            Self::Success | Self::SessionTimeout | Self::SessionClosed => 1000,
             Self::ResourceNotFound | Self::ClientBadRequest | Self::ClientTimeout => 1002,
             Self::ClientBadType => 1003,
             Self::ClientUnauthorized | Self::ClientForbidden => 1008,
@@ -54,6 +57,8 @@ mod tests {
     #[test]
     fn codes_match_guacamole() {
         assert_eq!(Status::UpstreamNotFound.ws_reason(), "519");
+        assert_eq!(Status::SessionTimeout.ws_reason(), "522");
+        assert_eq!(Status::SessionTimeout.ws_code(), 1000);
         assert_eq!(Status::ClientUnauthorized.code(), 769);
         assert_eq!(Status::Success.ws_code(), 1000);
         assert_eq!(Status::UpstreamTimeout.ws_code(), 1011);

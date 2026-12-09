@@ -1,12 +1,20 @@
 // One browser console session: asks labd for a single-use token, opens the Guacamole
-// tunnel, and reconnects by itself (with a fresh token, backing off) when guacd drops.
+// tunnel, and reconnects by itself (with a fresh token, backing off) when guacd drops
+// or while a booting machine's desktop isn't ready yet. Never auto-reconnects after an
+// inactivity disconnect.
 import { api } from '#lib/api/client.js';
 import type { ConsoleProtocol } from '#lib/api/types/ConsoleProtocol.js';
+import type { MachineState } from '#lib/api/types/MachineState.js';
 import Guacamole, { KEYSYM, type Client, type Mouse } from './guacamole.js';
 import {
 	closeReason,
 	consoleProblem,
+	formatIdleDuration,
+	formatIdleMessage,
+	isBootRetryCode,
+	isIdleDisconnect,
 	MAX_RECONNECTS,
+	maxReconnects,
 	reconnectDelay,
 	shouldRetry,
 	textToKeyEvents,
@@ -14,34 +22,51 @@ import {
 } from './rules.js';
 
 export type ConsolePhase =
-	'requesting' | 'connecting' | 'connected' | 'reconnecting' | 'lost' | 'failed' | 'closed';
+	| 'requesting'
+	| 'connecting'
+	| 'connected'
+	| 'reconnecting'
+	| 'idle'
+	| 'lost'
+	| 'failed'
+	| 'closed';
 
 const GUAC_DISCONNECTED = 5;
 const GUAC_CONNECTED = 3;
+const GUAC_TUNNEL_CLOSED = 2;
 
 export class ConsoleSession {
 	phase = $state<ConsolePhase>('requesting');
 	protocol = $state<ConsoleProtocol | null>(null);
 	problem = $state<ConsoleProblem | null>(null);
-	/** Why it closed, in plain words, when the retries ran out. */
+	/** Why it closed, in plain words, when the retries ran out or a non-retryable error occurred. */
 	lostReason = $state('');
+	/** Friendly heading shown when disconnected for inactivity. */
+	idleMessage = $state('');
 	attempt = $state(0);
+	maxAttempts = $state<number>(MAX_RECONNECTS);
+	/** True while waiting on initial boot/startup (e.g. guacd 515 before first connect). */
+	waitingForBoot = $state(false);
 	/** Fit the remote screen to the window (true) or show it 1:1 (false). */
 	fit = $state(true);
 
 	#client: Client | null = null;
+	#tunnel: InstanceType<typeof Guacamole.WebSocketTunnel> | null = null;
 	#keyboard: InstanceType<typeof Guacamole.Keyboard> | null = null;
 	#host: HTMLElement | null = null;
 	#userClosed = false;
 	#lastCode: number | null = null;
+	#lastMessage: string | null = null;
 	#timer: ReturnType<typeof setTimeout> | undefined;
+	#idleTimer: ReturnType<typeof setTimeout> | undefined;
 	#disposed = false;
 	#ever = false;
 
 	constructor(
 		private machineId: string,
 		private machineName: string,
-		private requested?: ConsoleProtocol
+		private requested?: ConsoleProtocol,
+		private idleTimeoutMs?: number
 	) {}
 
 	get live() {
@@ -59,26 +84,90 @@ export class ConsoleSession {
 	dispose() {
 		this.#disposed = true;
 		clearTimeout(this.#timer);
+		this.#timer = undefined;
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
 		window.removeEventListener('resize', this.#onResize);
 		this.#teardown(true);
 	}
 
 	disconnect() {
 		clearTimeout(this.#timer);
+		this.#timer = undefined;
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
+		this.attempt = 0;
+		this.waitingForBoot = false;
 		this.#teardown(true);
 		this.phase = 'closed';
 	}
 
 	reconnect() {
 		clearTimeout(this.#timer);
+		this.#timer = undefined;
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
 		this.attempt = 0;
+		this.maxAttempts = MAX_RECONNECTS;
+		this.waitingForBoot = false;
 		this.problem = null;
+		this.idleMessage = '';
 		void this.#open();
+	}
+
+	/** Skip the current reconnect backoff wait and try connecting immediately. */
+	retryNow() {
+		if (this.#disposed) return;
+		clearTimeout(this.#timer);
+		this.#timer = undefined;
+		void this.#open();
+	}
+
+	/** Stop background reconnect retries immediately if the machine stopped or is being deleted. */
+	stopForMachineState(state: MachineState) {
+		if (this.phase !== 'reconnecting') return;
+		if (state === 'running' || state === 'starting' || state === 'creating') return;
+		clearTimeout(this.#timer);
+		this.#timer = undefined;
+		this.#teardown(true);
+		this.attempt = 0;
+		this.waitingForBoot = false;
+		if (state === 'deleting') {
+			this.problem = {
+				title: `${this.machineName} is being deleted`,
+				detail: '',
+				hint: 'Its console is no longer available.',
+				code: 'conflict',
+				status: 409,
+				retryable: false,
+				canStart: false
+			};
+		} else {
+			this.problem = {
+				title: `${this.machineName} isn’t running`,
+				detail: '',
+				hint: state === 'stopped' ? 'Start it, then reopen the console.' : '',
+				code: 'conflict',
+				status: 409,
+				retryable: state !== 'archived',
+				canStart: state === 'stopped'
+			};
+		}
+		this.phase = 'failed';
+	}
+
+	/** Stop any pending retry timer when the machine itself can no longer be loaded. */
+	cancelRetry() {
+		clearTimeout(this.#timer);
+		this.#timer = undefined;
+		this.attempt = 0;
+		this.waitingForBoot = false;
 	}
 
 	ctrlAltDel() {
 		const c = this.#client;
 		if (!c) return;
+		this.#bumpLocalActivity();
 		const keys = [KEYSYM.ControlLeft, KEYSYM.AltLeft, KEYSYM.Delete];
 		for (const k of keys) c.sendKeyEvent(1, k);
 		for (const k of [...keys].reverse()) c.sendKeyEvent(0, k);
@@ -89,6 +178,7 @@ export class ConsoleSession {
 	typeText(text: string) {
 		const c = this.#client;
 		if (!c) return;
+		this.#bumpLocalActivity();
 		for (const [pressed, k] of textToKeyEvents(text)) c.sendKeyEvent(pressed, k);
 		this.#host?.focus();
 	}
@@ -100,6 +190,26 @@ export class ConsoleSession {
 
 	focus() {
 		this.#host?.focus();
+	}
+
+	#bumpLocalActivity() {
+		const ms = this.idleTimeoutMs;
+		if (!ms || ms <= 0 || this.phase !== 'connected' || this.#disposed) return;
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = setTimeout(() => this.#disconnectIdle(formatIdleDuration(ms)), ms);
+	}
+
+	#disconnectIdle(heading: string) {
+		clearTimeout(this.#timer);
+		this.#timer = undefined;
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
+		this.#teardown(true);
+		if (this.#disposed) return;
+		this.idleMessage = heading;
+		this.attempt = 0;
+		this.waitingForBoot = false;
+		this.phase = 'idle';
 	}
 
 	#size() {
@@ -128,6 +238,7 @@ export class ConsoleSession {
 
 	#onResize = () => {
 		if (!this.#client || this.phase !== 'connected') return;
+		this.#bumpLocalActivity();
 		const s = this.#size();
 		this.#client.sendSize(s.width, s.height);
 		this.#scale();
@@ -135,12 +246,20 @@ export class ConsoleSession {
 
 	#teardown(userClosed: boolean) {
 		this.#userClosed = userClosed;
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
 		this.#keyboard?.reset();
 		if (this.#keyboard) {
 			this.#keyboard.onkeydown = null;
 			this.#keyboard.onkeyup = null;
 		}
 		this.#keyboard = null;
+		const t = this.#tunnel;
+		this.#tunnel = null;
+		if (t) {
+			t.onerror = null;
+			t.onstatechange = null;
+		}
 		const c = this.#client;
 		this.#client = null;
 		if (c) {
@@ -156,6 +275,7 @@ export class ConsoleSession {
 		this.#teardown(true);
 		this.#userClosed = false;
 		this.#lastCode = null;
+		this.#lastMessage = null;
 		if (this.attempt === 0) this.phase = this.#ever ? 'connecting' : 'requesting';
 
 		let res;
@@ -171,6 +291,8 @@ export class ConsoleSession {
 			const p = consoleProblem(e, this.machineName);
 			// Network blips while reconnecting: keep trying; anything the server refused: stop.
 			if (this.attempt > 0 && p.status === 0) return this.#retryLater();
+			this.attempt = 0;
+			this.waitingForBoot = false;
 			this.problem = p;
 			this.phase = 'failed';
 			return;
@@ -180,7 +302,9 @@ export class ConsoleSession {
 		this.phase = this.attempt > 0 ? 'reconnecting' : 'connecting';
 
 		const host = this.#host;
-		const c = new Guacamole.Client(new Guacamole.WebSocketTunnel(res.ws_url));
+		const tunnel = new Guacamole.WebSocketTunnel(res.ws_url);
+		const c = new Guacamole.Client(tunnel);
+		this.#tunnel = tunnel;
 		this.#client = c;
 		const display = c.getDisplay();
 		const el = display.getElement();
@@ -192,8 +316,11 @@ export class ConsoleSession {
 			if (s === GUAC_CONNECTED) {
 				this.phase = 'connected';
 				this.attempt = 0;
+				this.waitingForBoot = false;
 				this.#ever = true;
 				this.problem = null;
+				this.idleMessage = '';
+				this.#bumpLocalActivity();
 				this.#scale();
 				host.focus();
 			} else if (s === GUAC_DISCONNECTED) {
@@ -201,21 +328,40 @@ export class ConsoleSession {
 			}
 		};
 		c.onerror = (status) => {
-			if (c === this.#client) this.#lastCode = status.code;
+			if (c === this.#client) {
+				this.#lastCode = status.code;
+				this.#lastMessage = status.message ?? null;
+			}
+		};
+		tunnel.onerror = (status) => {
+			if (c === this.#client) {
+				if (this.#lastCode === null) this.#lastCode = status.code;
+				if (!this.#lastMessage && status.message) this.#lastMessage = status.message;
+			}
+		};
+		tunnel.onstatechange = (state) => {
+			if (c === this.#client && state === GUAC_TUNNEL_CLOSED) {
+				this.#closed();
+			}
 		};
 
 		// Guacamole.Mouse cancels mousedown, so focus the box for the keyboard by hand.
 		el.addEventListener('mousedown', () => host.focus());
 		const mouse = new Guacamole.Mouse(el);
-		mouse.onEach(['mousedown', 'mousemove', 'mouseup'], (e) =>
-			c.sendMouseState((e as Mouse.Event).state, true)
-		);
+		mouse.onEach(['mousedown', 'mousemove', 'mouseup'], (e) => {
+			this.#bumpLocalActivity();
+			c.sendMouseState((e as Mouse.Event).state, true);
+		});
 		const kb = new Guacamole.Keyboard(host);
 		kb.onkeydown = (k) => {
+			this.#bumpLocalActivity();
 			c.sendKeyEvent(1, k);
 			return false;
 		};
-		kb.onkeyup = (k) => c.sendKeyEvent(0, k);
+		kb.onkeyup = (k) => {
+			this.#bumpLocalActivity();
+			c.sendKeyEvent(0, k);
+		};
 		this.#keyboard = kb;
 
 		c.connect('token=' + encodeURIComponent(res.token));
@@ -223,21 +369,40 @@ export class ConsoleSession {
 
 	#closed() {
 		const code = this.#lastCode;
+		const message = this.#lastMessage;
 		const userClosed = this.#userClosed;
 		this.#teardown(true);
 		if (this.#disposed || userClosed) return;
-		if (shouldRetry(code, false)) return this.#retryLater(code);
-		this.lostReason = closeReason(code);
+		if (isIdleDisconnect(code, message)) {
+			this.idleMessage = formatIdleMessage(message);
+			this.attempt = 0;
+			this.waitingForBoot = false;
+			this.phase = 'idle';
+			return;
+		}
+		if (shouldRetry(code, false, message)) return this.#retryLater(code, message);
+		this.lostReason = closeReason(code, message);
+		this.attempt = 0;
+		this.waitingForBoot = false;
 		this.phase = 'lost';
 	}
 
-	#retryLater(code: number | null = this.#lastCode) {
+	#retryLater(code: number | null = this.#lastCode, message: string | null = this.#lastMessage) {
 		this.attempt += 1;
-		const wait = reconnectDelay(this.attempt);
+		const max = maxReconnects(code);
+		const boot = isBootRetryCode(code);
+		this.maxAttempts = max;
+		this.waitingForBoot = boot && !this.#ever;
+		const wait = reconnectDelay(this.attempt, code);
 		if (wait === null) {
-			this.lostReason = `${closeReason(code)} Gave up after ${MAX_RECONNECTS} reconnect attempts.`;
+			const base =
+				boot && !this.#ever
+					? 'The machine’s screen didn’t become ready in time.'
+					: closeReason(code, message);
+			this.lostReason = `${base} Gave up after ${max} reconnect attempts.`;
 			this.phase = 'lost';
 			this.attempt = 0;
+			this.waitingForBoot = false;
 			return;
 		}
 		this.phase = 'reconnecting';

@@ -62,6 +62,10 @@ pub struct RelayConfig {
     pub client_idle: Duration,
     /// Close if guacd sends nothing for this long (it sends `nop` every 5 s at least).
     pub guacd_idle: Duration,
+    /// Close if the user sends no genuine input (`key`, `mouse`, `touch`, `clipboard`,
+    /// `size`, `argv`, `file`, `pipe`, `blob`) for this long. Keepalives (`nop`, `sync`,
+    /// `ack`, internal pings) do not reset this timer. `None` (or zero) disables it.
+    pub inactivity_timeout: Option<Duration>,
     /// How the browser counts element lengths ([`LengthUnit::Utf16`] for
     /// guacamole-common-js 1.5).
     pub client_lengths: LengthUnit,
@@ -75,9 +79,41 @@ impl Default for RelayConfig {
             tunnel_id: Uuid::new_v4(),
             client_idle: Duration::from_secs(30),
             guacd_idle: Duration::from_secs(30),
+            inactivity_timeout: None,
             client_lengths: LengthUnit::Utf16,
             frame_bytes: 8192,
         }
+    }
+}
+
+/// Whether a browser-to-guacd instruction is genuine user activity that should reset
+/// [`RelayConfig::inactivity_timeout`]. Protocol keepalives (`nop`, `sync`, `ack`) and
+/// internal tunnel pings do not count as user activity.
+fn is_user_activity(opcode: &str) -> bool {
+    matches!(
+        opcode,
+        "key" | "mouse" | "touch" | "clipboard" | "size" | "argv" | "file" | "pipe" | "blob"
+    )
+}
+
+/// Human-readable reason sent in the Guacamole `error` instruction on inactivity disconnect.
+fn idle_timeout_message(timeout: Option<Duration>) -> String {
+    match timeout.map(|d| d.as_secs()).filter(|&s| s > 0) {
+        Some(secs) if secs >= 3600 && secs % 3600 == 0 => {
+            let h = secs / 3600;
+            let unit = if h == 1 { "hour" } else { "hours" };
+            format!("Disconnected after {h} {unit} of inactivity.")
+        }
+        Some(secs) if secs >= 60 && secs % 60 == 0 => {
+            let m = secs / 60;
+            let unit = if m == 1 { "minute" } else { "minutes" };
+            format!("Disconnected after {m} {unit} of inactivity.")
+        }
+        Some(secs) => {
+            let unit = if secs == 1 { "second" } else { "seconds" };
+            format!("Disconnected after {secs} {unit} of inactivity.")
+        }
+        None => "Disconnected due to inactivity.".into(),
     }
 }
 
@@ -92,6 +128,8 @@ pub enum EndReason {
     GuacdClosed,
     ClientIdle,
     GuacdIdle,
+    /// No genuine user input arrived before [`RelayConfig::inactivity_timeout`] elapsed.
+    IdleTimeout,
     /// The caller's `stop` future fired (labd shutting down).
     Stopped,
     /// The browser sent something that isn't Guacamole protocol.
@@ -109,6 +147,7 @@ impl EndReason {
             Self::GuacdClosed => "guacd_closed",
             Self::ClientIdle => "client_idle",
             Self::GuacdIdle => "guacd_idle",
+            Self::IdleTimeout => "idle_timeout",
             Self::Stopped => "stopped",
             Self::ClientProtocol(_) => "client_protocol_error",
             Self::GuacdProtocol(_) => "guacd_protocol_error",
@@ -123,6 +162,7 @@ impl EndReason {
             Self::ClientClosed | Self::ClientDisconnected | Self::GuacdClosed => Status::Success,
             Self::ClientIdle => Status::ClientTimeout,
             Self::GuacdIdle => Status::UpstreamTimeout,
+            Self::IdleTimeout => Status::SessionTimeout,
             Self::Stopped | Self::ClientIo(_) => Status::ServerError,
             Self::ClientProtocol(_) => Status::ClientBadRequest,
             Self::GuacdProtocol(_) | Self::GuacdIo(_) => Status::UpstreamError,
@@ -204,12 +244,20 @@ where
         let mut buf = vec![0u8; 16 * 1024];
         let client_deadline = tokio::time::sleep(cfg.client_idle);
         let guacd_deadline = tokio::time::sleep(cfg.guacd_idle);
-        tokio::pin!(client_deadline, guacd_deadline);
+        let inactivity_timeout = cfg.inactivity_timeout.filter(|d| !d.is_zero());
+        let inactivity_deadline = inactivity_timeout.map(tokio::time::sleep);
+        tokio::pin!(client_deadline, guacd_deadline, inactivity_deadline);
         loop {
             tokio::select! {
                 () = &mut stop => break 'relay EndReason::Stopped,
                 () = &mut client_deadline => break 'relay EndReason::ClientIdle,
                 () = &mut guacd_deadline => break 'relay EndReason::GuacdIdle,
+                () = async {
+                    match inactivity_deadline.as_mut().as_pin_mut() {
+                        Some(sleep) => sleep.await,
+                        None => std::future::pending().await,
+                    }
+                } => break 'relay EndReason::IdleTimeout,
                 read = guacd.read(&mut buf) => {
                     let n = match read {
                         Ok(0) => break 'relay EndReason::GuacdClosed,
@@ -252,6 +300,7 @@ where
                     let mut to_guacd = String::new();
                     let mut pongs = String::new();
                     let mut disconnect = false;
+                    let mut user_active = false;
                     while !disconnect {
                         match from_client.next_instruction() {
                             Ok(None) => break,
@@ -262,11 +311,22 @@ where
                                 }
                             }
                             Ok(Some(i)) => {
+                                if is_user_activity(&i.opcode) {
+                                    user_active = true;
+                                }
                                 disconnect = i.opcode == "disconnect";
                                 i.encode_into(&mut to_guacd, LengthUnit::CodePoints);
                             }
                             Err(e) => break 'relay EndReason::ClientProtocol(e.to_string()),
                         }
+                    }
+                    if user_active
+                        && let (Some(timeout), Some(sleep)) = (
+                            inactivity_timeout,
+                            inactivity_deadline.as_mut().as_pin_mut(),
+                        )
+                    {
+                        sleep.reset(tokio::time::Instant::now() + timeout);
                     }
                     if !pongs.is_empty() {
                         to_client_bytes += pongs.len() as u64;
@@ -297,6 +357,13 @@ where
         let _ = tokio::time::timeout(Duration::from_secs(1), guacd.write_all(bye.as_bytes())).await;
     }
     let _ = tokio::time::timeout(Duration::from_secs(1), guacd.shutdown()).await;
+    if matches!(end, EndReason::IdleTimeout) {
+        let msg = idle_timeout_message(cfg.inactivity_timeout.filter(|d| !d.is_zero()));
+        let err = Instruction::new("error", [msg, Status::SessionTimeout.code().to_string()]);
+        let encoded = err.encode(unit);
+        to_client_bytes += encoded.len() as u64;
+        let _ = tx.send(ServerFrame::Text(encoded)).await;
+    }
     if !matches!(end, EndReason::ClientClosed | EndReason::ClientIo(_)) {
         let _ = tx.send(ServerFrame::close(end.status())).await;
     }
@@ -580,6 +647,150 @@ mod tests {
                     reason: "769".into()
                 }
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn inactivity_timeout_ignores_keepalives_and_sends_session_timeout() {
+        let (mut h, mut guacd) = start(RelayConfig {
+            client_idle: Duration::from_secs(5),
+            guacd_idle: Duration::from_secs(5),
+            inactivity_timeout: Some(Duration::from_millis(160)),
+            ..RelayConfig::default()
+        })
+        .await;
+        opened(&mut h).await;
+
+        // Repeatedly send pings, nop, sync, ack and guacd frames — none are user input, so
+        // the inactivity timeout must still fire.
+        let sender = h.to_relay.clone();
+        let keepalive = tokio::spawn(async move {
+            for i in 0..10u32 {
+                let _ = sender.unbounded_send(ClientFrame::Text(format!(
+                    "0.,4.ping,1.{i};3.nop;4.sync,1.{i};3.ack,1.0,2.OK,1.0;"
+                )));
+                tokio::time::sleep(Duration::from_millis(35)).await;
+            }
+        });
+
+        let stats = tokio::time::timeout(Duration::from_secs(2), h.relay)
+            .await
+            .expect("relay timed out")
+            .unwrap();
+        keepalive.abort();
+        assert_eq!(stats.end, EndReason::IdleTimeout);
+        assert_eq!(stats.end.as_str(), "idle_timeout");
+
+        // guacd was told to disconnect.
+        let mut p = Parser::new(LengthUnit::CodePoints);
+        let mut saw_disconnect = false;
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = guacd.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            p.push(&buf[..n]);
+            while let Some(i) = p.next_instruction().unwrap() {
+                if i.opcode == "disconnect" {
+                    saw_disconnect = true;
+                }
+            }
+        }
+        assert!(saw_disconnect, "expected disconnect forwarded to guacd");
+
+        // Browser got an `error` instruction with code 522 followed by a SessionTimeout close.
+        let frames = h.from_relay.collect::<Vec<_>>().await;
+        assert_eq!(
+            frames.last(),
+            Some(&ServerFrame::Close {
+                code: 1000,
+                reason: "522".into(),
+            })
+        );
+        let err_frame = frames
+            .iter()
+            .rev()
+            .find_map(|f| match f {
+                ServerFrame::Text(t) if t.contains("5.error,") => Some(t.as_str()),
+                _ => None,
+            })
+            .expect("expected Guacamole error instruction before close");
+        let parsed = parse_all(err_frame, LengthUnit::Utf16).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].opcode, "error");
+        assert!(parsed[0].args[0].contains("inactivity"), "{parsed:?}");
+        assert_eq!(parsed[0].args[1], "522");
+    }
+
+    #[tokio::test]
+    async fn inactivity_timeout_resets_on_user_input() {
+        let (mut h, _guacd) = start(RelayConfig {
+            client_idle: Duration::from_secs(5),
+            guacd_idle: Duration::from_secs(5),
+            inactivity_timeout: Some(Duration::from_millis(180)),
+            ..RelayConfig::default()
+        })
+        .await;
+        opened(&mut h).await;
+
+        // Genuine user input (key, mouse, size) resets the timer across >300 ms.
+        for instr in [
+            "3.key,2.97,1.1;",
+            "5.mouse,2.10,2.20,1.0;",
+            "4.size,3.800,3.600;",
+        ] {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            assert!(
+                !h.relay.is_finished(),
+                "relay closed early while receiving user input"
+            );
+            h.to_relay
+                .unbounded_send(ClientFrame::Text(instr.into()))
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !h.relay.is_finished(),
+            "relay should still be open right after user input"
+        );
+
+        // Once user input stops, it closes with IdleTimeout even if sync/nop continue.
+        h.to_relay
+            .unbounded_send(ClientFrame::Text("3.nop;4.sync,1.9;".into()))
+            .unwrap();
+        let stats = tokio::time::timeout(Duration::from_secs(2), h.relay)
+            .await
+            .expect("relay timed out after input stopped")
+            .unwrap();
+        assert_eq!(stats.end, EndReason::IdleTimeout);
+    }
+
+    #[test]
+    fn idle_timeout_message_formats_units() {
+        assert_eq!(
+            idle_timeout_message(Some(Duration::from_mins(30))),
+            "Disconnected after 30 minutes of inactivity."
+        );
+        assert_eq!(
+            idle_timeout_message(Some(Duration::from_mins(1))),
+            "Disconnected after 1 minute of inactivity."
+        );
+        assert_eq!(
+            idle_timeout_message(Some(Duration::from_hours(1))),
+            "Disconnected after 1 hour of inactivity."
+        );
+        assert_eq!(
+            idle_timeout_message(Some(Duration::from_hours(2))),
+            "Disconnected after 2 hours of inactivity."
+        );
+        assert_eq!(
+            idle_timeout_message(Some(Duration::from_secs(45))),
+            "Disconnected after 45 seconds of inactivity."
+        );
+        assert_eq!(
+            idle_timeout_message(None),
+            "Disconnected due to inactivity."
         );
     }
 }

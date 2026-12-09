@@ -37,12 +37,19 @@ The machine page has the same sign-in details under **Sign-in inside the machine
 - Leave fullscreen with the toolbar button or your browser's usual key (Esc).
 - Long text: use **Clipboard** instead of typing it.
 
-## When the connection drops
+## Starting up and reconnecting
 
-During a restart or a resolution change the connection can drop. The console reconnects on its own, up to 5 times ("Reconnecting… (try 2 of 5)"), then shows **Reconnect**.
+If a machine is still booting or restarting when you open its console (for example, while Windows Remote Desktop or VNC is starting), the console waits and retries automatically for about a minute (up to 12 attempts). During a brief drop or resolution change, it reconnects automatically as well. You can press **Retry now** to try immediately, or **Cancel** to stop.
+
+## Inactivity timeout
+
+An open console disconnects automatically after 30 minutes with no keyboard, mouse, or clipboard input (admins can adjust `console_idle_timeout_secs` in `labd.toml`, or set `0` to disable it). After an inactivity disconnect, the console does not reconnect on its own so unused machines can be stopped by idle auto-stop. Press **Reconnect** whenever you are ready to continue.
+
+## Troubleshooting messages
 
 | Message | What to do |
 |---|---|
 | "… isn't running" | Start the machine first. |
 | "Testlab's console service (guacd) isn't reachable" | Ask an admin: see [troubleshooting](/docs/admin/troubleshooting/). |
-| "Gave up after 5 reconnect attempts" | Check the machine is running, then press **Reconnect**. |
+| "Disconnected after … of inactivity" | Press **Reconnect** to resume your session. |
+| "Gave up after … reconnect attempts" | Check the machine is running, then press **Reconnect**. |

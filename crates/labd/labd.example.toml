@@ -55,6 +55,10 @@ network = "default"
 # guacd (browser consoles: deploy/guacd/compose.yaml). Keep it on loopback.
 guacd_addr = "127.0.0.1:4822"
 
+# Seconds without keyboard, mouse, or clipboard input before an open browser console
+# disconnects (0 disables). Freeing idle consoles lets idle auto-stop shut down unused VMs.
+console_idle_timeout_secs = 1800
+
 # libvirt connection; "" disables the libvirt backend.
 libvirt_uri = "qemu:///system"
 

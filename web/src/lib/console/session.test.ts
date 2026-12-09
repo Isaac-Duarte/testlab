@@ -1,0 +1,314 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { GUAC_STATUS, MAX_BOOT_RECONNECTS } from './rules.js';
+
+type FakeClient = {
+	onstatechange: ((state: number) => void) | null;
+	onerror: ((status: { code: number; message?: string }) => void) | null;
+	connect: ReturnType<typeof vi.fn>;
+	disconnect: ReturnType<typeof vi.fn>;
+	sendMouseState: ReturnType<typeof vi.fn>;
+	sendKeyEvent: ReturnType<typeof vi.fn>;
+	sendSize: ReturnType<typeof vi.fn>;
+	getDisplay: () => {
+		getElement: () => FakeEl;
+		getWidth: () => number;
+		getHeight: () => number;
+		scale: ReturnType<typeof vi.fn>;
+		onresize: (() => void) | null;
+	};
+};
+
+type FakeTunnel = {
+	onerror: ((status: { code: number; message?: string }) => void) | null;
+	onstatechange: ((state: number) => void) | null;
+};
+
+type FakeKeyboard = {
+	onkeydown: ((k: number) => boolean) | null;
+	onkeyup: ((k: number) => void) | null;
+	reset: ReturnType<typeof vi.fn>;
+};
+
+type FakeMouse = {
+	handlers: ((e: { state: unknown }) => void)[];
+	onEach: (_names: string[], fn: (e: { state: unknown }) => void) => void;
+};
+
+type FakeEl = {
+	clientWidth: number;
+	clientHeight: number;
+	appendChild: ReturnType<typeof vi.fn>;
+	remove: ReturnType<typeof vi.fn>;
+	focus: ReturnType<typeof vi.fn>;
+	addEventListener: ReturnType<typeof vi.fn>;
+};
+
+const mocks = vi.hoisted(() => ({
+	openConsole: vi.fn(),
+	clients: [] as FakeClient[],
+	tunnels: [] as FakeTunnel[],
+	keyboards: [] as FakeKeyboard[],
+	mice: [] as FakeMouse[]
+}));
+
+vi.mock('#lib/api/client.js', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('#lib/api/client.js')>();
+	return {
+		...actual,
+		api: {
+			...actual.api,
+			openConsole: mocks.openConsole
+		}
+	};
+});
+
+vi.mock('./guacamole.js', () => {
+	function makeEl(): FakeEl {
+		return {
+			clientWidth: 1280,
+			clientHeight: 800,
+			appendChild: vi.fn(),
+			remove: vi.fn(),
+			focus: vi.fn(),
+			addEventListener: vi.fn()
+		};
+	}
+	class WebSocketTunnel {
+		onerror: FakeTunnel['onerror'] = null;
+		onstatechange: FakeTunnel['onstatechange'] = null;
+		constructor() {
+			mocks.tunnels.push(this);
+		}
+	}
+	class Client {
+		onstatechange: FakeClient['onstatechange'] = null;
+		onerror: FakeClient['onerror'] = null;
+		connect = vi.fn();
+		disconnect = vi.fn();
+		sendMouseState = vi.fn();
+		sendKeyEvent = vi.fn();
+		sendSize = vi.fn();
+		#display = {
+			getElement: () => makeEl(),
+			getWidth: () => 1280,
+			getHeight: () => 800,
+			scale: vi.fn(),
+			onresize: null as (() => void) | null
+		};
+		constructor() {
+			mocks.clients.push(this);
+		}
+		getDisplay() {
+			return this.#display;
+		}
+	}
+	class Mouse {
+		handlers: FakeMouse['handlers'] = [];
+		constructor() {
+			mocks.mice.push(this);
+		}
+		onEach(_names: string[], fn: (e: { state: unknown }) => void) {
+			this.handlers.push(fn);
+		}
+	}
+	class Keyboard {
+		onkeydown: FakeKeyboard['onkeydown'] = null;
+		onkeyup: FakeKeyboard['onkeyup'] = null;
+		reset = vi.fn();
+		constructor() {
+			mocks.keyboards.push(this);
+		}
+	}
+	return {
+		default: { WebSocketTunnel, Client, Mouse, Keyboard },
+		KEYSYM: { ControlLeft: 0xffe3, AltLeft: 0xffe9, Delete: 0xffff }
+	};
+});
+
+import { ConsoleSession } from './session.svelte.js';
+
+function makeHost(): HTMLElement {
+	return {
+		clientWidth: 1280,
+		clientHeight: 800,
+		appendChild: vi.fn(),
+		remove: vi.fn(),
+		focus: vi.fn(),
+		addEventListener: vi.fn()
+	} as unknown as HTMLElement;
+}
+
+async function flush() {
+	await Promise.resolve();
+	await Promise.resolve();
+}
+
+describe('ConsoleSession', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+		mocks.openConsole.mockReset();
+		mocks.clients.length = 0;
+		mocks.tunnels.length = 0;
+		mocks.keyboards.length = 0;
+		mocks.mice.length = 0;
+		vi.stubGlobal('window', {
+			devicePixelRatio: 1,
+			addEventListener: vi.fn(),
+			removeEventListener: vi.fn()
+		});
+		mocks.openConsole.mockResolvedValue({
+			token: 'tok',
+			protocol: 'rdp',
+			ws_url: '/api/console/ws',
+			expires_in_secs: 60
+		});
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		vi.useRealTimers();
+	});
+
+	it('retries Guacamole 515 with capped backoff up to 12 attempts, then gives up', async () => {
+		const s = new ConsoleSession('m1', 'win11');
+		const stop = s.mount(makeHost());
+		await flush();
+		expect(mocks.openConsole).toHaveBeenCalledTimes(1);
+
+		// First failure (515) schedules attempt 1 after 2000ms in boot-wait mode.
+		const failLast = () => {
+			const c = mocks.clients.at(-1)!;
+			c.onerror?.({ code: GUAC_STATUS.UPSTREAM_ERROR });
+			c.onstatechange?.(5);
+		};
+
+		failLast();
+		expect(s.phase).toBe('reconnecting');
+		expect(s.waitingForBoot).toBe(true);
+		expect(s.attempt).toBe(1);
+		expect(s.maxAttempts).toBe(MAX_BOOT_RECONNECTS);
+
+		// Not yet retried at 1999ms, retries at 2000ms.
+		await vi.advanceTimersByTimeAsync(1999);
+		expect(mocks.openConsole).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(mocks.openConsole).toHaveBeenCalledTimes(2);
+
+		// Second failure waits 3000ms.
+		failLast();
+		expect(s.attempt).toBe(2);
+		await vi.advanceTimersByTimeAsync(2999);
+		expect(mocks.openConsole).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(mocks.openConsole).toHaveBeenCalledTimes(3);
+
+		// Remaining 10 attempts wait 5000ms each.
+		for (let attempt = 3; attempt <= MAX_BOOT_RECONNECTS; attempt++) {
+			failLast();
+			expect(s.attempt).toBe(attempt);
+			await vi.advanceTimersByTimeAsync(5000);
+		}
+		expect(mocks.openConsole).toHaveBeenCalledTimes(MAX_BOOT_RECONNECTS + 1);
+
+		// Final failure gives up cleanly.
+		failLast();
+		expect(s.phase).toBe('lost');
+		expect(s.lostReason).toContain(`Gave up after ${MAX_BOOT_RECONNECTS} reconnect attempts.`);
+		stop();
+	});
+
+	it('supports Retry now, Cancel, and stopping immediately when the machine stops', async () => {
+		const s = new ConsoleSession('m1', 'win11');
+		const stop = s.mount(makeHost());
+		await flush();
+
+		const c1 = mocks.clients.at(-1)!;
+		c1.onerror?.({ code: GUAC_STATUS.UPSTREAM_ERROR });
+		c1.onstatechange?.(5);
+		expect(s.phase).toBe('reconnecting');
+
+		// Retry now fires immediately without waiting 2000ms.
+		s.retryNow();
+		await flush();
+		expect(mocks.openConsole).toHaveBeenCalledTimes(2);
+
+		// Fail again, then machine stops -> retries halt immediately.
+		const c2 = mocks.clients.at(-1)!;
+		c2.onerror?.({ code: GUAC_STATUS.UPSTREAM_ERROR });
+		c2.onstatechange?.(5);
+		expect(s.phase).toBe('reconnecting');
+
+		s.stopForMachineState('stopped');
+		expect(s.phase).toBe('failed');
+		expect(s.problem?.canStart).toBe(true);
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(mocks.openConsole).toHaveBeenCalledTimes(2);
+
+		// Reconnect, fail with 515, then user clicks Cancel/Disconnect -> no further retries.
+		s.reconnect();
+		await flush();
+		expect(mocks.openConsole).toHaveBeenCalledTimes(3);
+		const c3 = mocks.clients.at(-1)!;
+		c3.onerror?.({ code: GUAC_STATUS.UPSTREAM_ERROR });
+		c3.onstatechange?.(5);
+		expect(s.phase).toBe('reconnecting');
+
+		s.disconnect();
+		expect(s.phase).toBe('closed');
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(mocks.openConsole).toHaveBeenCalledTimes(3);
+		stop();
+	});
+
+	it('transitions to idle without auto-reconnecting on backend inactivity timeout (522)', async () => {
+		const s = new ConsoleSession('m1', 'win11');
+		const stop = s.mount(makeHost());
+		await flush();
+
+		const c = mocks.clients.at(-1)!;
+		c.onstatechange?.(3); // connected
+		expect(s.phase).toBe('connected');
+
+		c.onerror?.({
+			code: GUAC_STATUS.SESSION_TIMEOUT,
+			message: 'Disconnected after 30 minutes of inactivity.'
+		});
+		c.onstatechange?.(5); // disconnected
+
+		expect(s.phase).toBe('idle');
+		expect(s.idleMessage).toBe('Disconnected after 30 minutes of inactivity');
+
+		// Must NEVER auto-reconnect.
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(mocks.openConsole).toHaveBeenCalledTimes(1);
+		expect(s.phase).toBe('idle');
+		stop();
+	});
+
+	it('local inactivity guard resets on input and disconnects to idle without reconnecting', async () => {
+		const s = new ConsoleSession('m1', 'win11', undefined, 5000);
+		const stop = s.mount(makeHost());
+		await flush();
+
+		const c = mocks.clients.at(-1)!;
+		c.onstatechange?.(3); // connected
+		expect(s.phase).toBe('connected');
+
+		// User input at 3s resets the 5s local timer.
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(s.phase).toBe('connected');
+		mocks.keyboards.at(-1)!.onkeydown?.(0x61);
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(s.phase).toBe('connected');
+
+		// Quiet for 5s -> transitions to idle, never reconnects.
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(s.phase).toBe('idle');
+		expect(s.idleMessage).toBe('Disconnected after 5 seconds of inactivity');
+
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(mocks.openConsole).toHaveBeenCalledTimes(1);
+		expect(s.phase).toBe('idle');
+		stop();
+	});
+});

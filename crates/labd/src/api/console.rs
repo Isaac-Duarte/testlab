@@ -411,7 +411,11 @@ async fn run_tunnel(
         }
     };
 
-    let cfg = RelayConfig::default();
+    let cfg = RelayConfig {
+        inactivity_timeout: (st.config.console_idle_timeout_secs > 0)
+            .then(|| Duration::from_secs(st.config.console_idle_timeout_secs)),
+        ..RelayConfig::default()
+    };
     let tunnel_id = cfg.tunnel_id;
     let guacd_connection = session.connection_id.clone();
     tracing::info!(machine = %m.name, user = %user.0.login, protocol = label(protocol), %tunnel_id, %guacd_connection, "console opened");

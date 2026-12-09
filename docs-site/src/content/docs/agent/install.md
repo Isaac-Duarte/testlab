@@ -23,7 +23,7 @@ About a minute; the machine keeps running. When you create a machine with a prof
 
 **Linux: automatic.** Same steps, when the profile's Linux method is Automatic. Testlab copies the install script into `/var/tmp/testlab-agent/` and runs it as root with `-t <tenant> -d <code>`, plus `-g`, `-p` and `-x` from the profile. The machine needs internet access: the script downloads the agent from ControlUp. The script's output (tenant and code removed) is in the job's log.
 
-**Other systems: guided steps.** Profiles can give step-by-step instructions written by an admin (ChromeOS, for example). Press **Show the steps**, do them inside the machine and tick each one; the agent is marked installed when every step is ticked.
+**Other systems: guided steps.** Profiles can give step-by-step instructions written by an admin. Press **Show the steps**, do them inside the machine and tick each one; the agent is marked installed when every step is ticked.
 
 ### Start on first boot
 

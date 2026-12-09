@@ -13,12 +13,14 @@ import type { OsKind } from './catalog.js';
 export const AGENT_OSES: { key: OsFamily; name: string; kind: OsKind; format: string }[] = [
 	{ key: 'windows', name: 'Windows', kind: 'win', format: '.msi' },
 	{ key: 'linux', name: 'Linux', kind: 'linux', format: 'install script or .deb' },
-	{ key: 'chrome_os', name: 'ChromeOS', kind: 'cros', format: 'no installer yet' },
+	// ChromeOS is left out for now (dropped 2026-12-09): its stored method stays as it is.
 	{ key: 'mac_os', name: 'macOS', kind: 'mac', format: '.pkg' }
 ];
 
+const OS_NAMES: Record<OsFamily, string> = { windows: 'Windows', linux: 'Linux', chrome_os: 'ChromeOS', mac_os: 'macOS' };
+
 export function osName(os: OsFamily): string {
-	return AGENT_OSES.find((o) => o.key === os)?.name ?? os;
+	return OS_NAMES[os] ?? os;
 }
 
 export const NO_GUIDED_STEPS = {

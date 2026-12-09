@@ -12,9 +12,17 @@ apt() {
 # Don't let the daily apt jobs race the install.
 systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service || true
 
-apt update
 # Ubuntu's own "minimal installation" desktop: GNOME, GDM, Firefox (snap), NetworkManager.
-apt install -y ubuntu-desktop-minimal
+# The download takes a while; if Ubuntu publishes an update meanwhile, the version the index
+# named is gone (404). So: refresh the index and retry, then install from what's downloaded.
+for attempt in 1 2 3 4; do
+  apt update
+  if apt install -y --download-only ubuntu-desktop-minimal; then break; fi
+  if [ "$attempt" = 4 ]; then echo "testlab: couldn't download the desktop packages" >&2; exit 100; fi
+  echo "testlab: download failed (attempt $attempt), refreshing the package index and retrying"
+  sleep $((attempt * 30))
+done
+apt install -y ubuntu-desktop-minimal || { apt update; apt install -y --fix-missing ubuntu-desktop-minimal; }
 # The cloud image's linux-virtual kernel has the virtio display driver; make sure it loads
 # at boot so GDM finds a screen on the console.
 echo virtio_gpu > /etc/modules-load.d/testlab-display.conf

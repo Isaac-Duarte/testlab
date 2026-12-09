@@ -13,9 +13,19 @@ path = "src/lib.rs"
 name = "labd"
 path = "src/main.rs"
 
+[[bin]]
+# Browser-test / demo server (fake VMs, test identity header, `/__test/reset`). Never
+# built by default or by deploy/install.sh: `cargo build -p labd --features e2e --bin labd-e2e`.
+name = "labd-e2e"
+path = "src/bin/labd-e2e.rs"
+required-features = ["e2e"]
+
 [features]
 # Exposes `labd::test_support` (FakeProvider, injectable identity) to other crates' tests.
 test-support = ["dep:tempfile"]
+# E2E FAKE MODE (`labd::e2e`, the `labd-e2e` binary). Tests and demos only; must never be
+# enabled for a production build. ./ci.sh checks the default build doesn't contain it.
+e2e = ["test-support", "dep:tower"]
 
 [dependencies]
 lab-core.workspace = true
@@ -41,6 +51,7 @@ serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tempfile = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true

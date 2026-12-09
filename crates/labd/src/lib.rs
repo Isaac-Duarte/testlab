@@ -24,6 +24,10 @@ pub mod storage;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+/// E2E fake mode (fake VMs, test identities, `/__test/reset`): only with `--features e2e`.
+#[cfg(feature = "e2e")]
+pub mod e2e;
+
 #[cfg(test)]
 mod tests;
 

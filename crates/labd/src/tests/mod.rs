@@ -21,6 +21,7 @@ mod archive;
 mod console;
 mod images;
 mod instances;
+mod no_backdoor;
 mod sharing_quotas;
 mod wp05b;
 

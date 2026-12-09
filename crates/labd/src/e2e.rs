@@ -343,39 +343,51 @@ impl IdentityResolver for TestIdentity {
 // Images: the real library's bookkeeping (what's ready, why an OS can't be used yet) over
 // fake files; machines get a fake base image.
 
-pub struct FixtureImages(pub ImageLibrary);
+pub struct FixtureImages {
+    pub library: ImageLibrary,
+    provider: Arc<FakeProvider>,
+}
 
 #[async_trait]
 impl ImageCatalog for FixtureImages {
     async fn check(&self, db: &Db, os: &OsFamily, os_variant: &str) -> LabResult<()> {
-        self.0.check(db, os, os_variant).await
+        self.library.check(db, os, os_variant).await
     }
     async fn prepare(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared> {
         match m.base_image {
             Some(id) => {
-                self.0.check_custom(db, &m.os, &m.os_variant, id).await?;
+                self.library
+                    .check_custom(db, &m.os, &m.os_variant, id)
+                    .await?;
                 // Linked to the custom image, so "used by" and the delete refusal show.
                 let mut p = FakeImages.prepare(db, m).await?;
+                let hostname = format!("TL-{}", &m.id.simple().to_string()[..8]).to_uppercase();
+                // Create jobs always wait until the guest reports its expected hostname.
+                self.provider
+                    .hostnames
+                    .lock()
+                    .unwrap()
+                    .insert(m.backend_ref.clone(), hostname.clone());
                 p.guest = Some(GuestRecord {
                     machine_id: m.id,
                     image_id: Some(id),
-                    hostname: format!("TL-{}", &m.id.simple().to_string()[..8]).to_uppercase(),
+                    hostname,
                     username: crate::images::seed::GUEST_USER.into(),
                     password: "e2e-not-a-secret".into(),
                     seed_path: None,
                 });
                 return Ok(p);
             }
-            None => self.0.check(db, &m.os, &m.os_variant).await?,
+            None => self.library.check(db, &m.os, &m.os_variant).await?,
         }
         FakeImages.prepare(db, m).await
     }
     async fn release(&self, _: Option<&GuestRecord>) {}
     async fn catalog(&self, db: &Db) -> LabResult<CatalogResponse> {
-        self.0.catalog(db).await
+        self.library.catalog(db).await
     }
     fn library(&self) -> Option<&ImageLibrary> {
-        Some(&self.0)
+        Some(&self.library)
     }
 }
 
@@ -720,11 +732,10 @@ async fn build_state(
     crate::fake::FakeLinuxAgent::attach(&provider);
     let mut providers = Registry::new();
     crate::providers::register(&mut providers, provider.clone());
-    let images = FixtureImages(ImageLibrary::new(
-        Catalog::embedded().clone(),
-        config.data_dir.clone(),
-        None,
-    ));
+    let images = FixtureImages {
+        library: ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone(), None),
+        provider: provider.clone(),
+    };
     let state = AppState::new(Deps {
         config,
         db,

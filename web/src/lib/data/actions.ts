@@ -9,6 +9,7 @@ import type { CreateMachinesRequest } from '#lib/api/types/CreateMachinesRequest
 import type { CreateMachinesResponse } from '#lib/api/types/CreateMachinesResponse.js';
 import type { Job } from '#lib/api/types/Job.js';
 import type { Machine } from '#lib/api/types/Machine.js';
+import type { ResizeMachineRequest } from '#lib/api/types/ResizeMachineRequest.js';
 import type { Snapshot } from '#lib/api/types/Snapshot.js';
 import { stampedName } from '#lib/domain/names.js';
 import { jobs } from './jobs.svelte.js';
@@ -153,6 +154,30 @@ export async function restoreMachine(m: M, start = false): Promise<Job | undefin
 			doneBody: start ? undefined : 'Restored and stopped.',
 			failed,
 			retry: () => void restoreMachine(m, start)
+		});
+	return job;
+}
+
+/** Change a machine's CPU, RAM, and/or (grow-only) disk size. */
+export async function resizeMachine(m: M, req: ResizeMachineRequest): Promise<Job | undefined> {
+	const failed = `Couldn’t resize ${m.name}`;
+	const job = await attempt(
+		() => api.resizeMachine(m.id, req),
+		failed,
+		() => void resizeMachine(m, req)
+	);
+	if (job)
+		jobs.track(job, {
+			running: `Resizing ${m.name}`,
+			done: req.restart ? `${m.name} was resized and started` : `${m.name} was resized`,
+			doneBody:
+				req.disk_gib !== undefined
+					? req.restart
+						? 'The guest partition expands automatically as it boots.'
+						: 'The guest partition will expand automatically the next time it starts.'
+					: undefined,
+			failed,
+			retry: () => void resizeMachine(m, req)
 		});
 	return job;
 }

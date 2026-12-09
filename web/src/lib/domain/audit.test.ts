@@ -183,6 +183,34 @@ describe('describeAudit', () => {
 		).toBe('Was olga@example.com’s');
 	});
 
+	it('describes machine resizes in words', () => {
+		const r = describeAudit(
+			entry('machine.resize', {
+				name: 'win11-dana',
+				from: { vcpus: 4, memory_mib: 8192, disk_gib: 80 },
+				to: { vcpus: 8, memory_mib: 16384, disk_gib: 128 },
+				restart: true
+			})
+		);
+		expect(r).toMatchObject({
+			what: 'Resized machine',
+			on: 'win11-dana',
+			details: '8 vCPU, 16 GB RAM, 128 GB disk; restarted',
+			group: 'machines',
+			tone: 'neutral'
+		});
+		expect(
+			describeAudit(
+				entry('machine.resize', {
+					name: 'win11-dana',
+					from: { vcpus: 4, memory_mib: 8192, disk_gib: 80 },
+					to: { vcpus: 4, memory_mib: 16384, disk_gib: 80 },
+					restart: false
+				})
+			).details
+		).toBe('4 vCPU, 16 GB RAM, 80 GB disk');
+	});
+
 	// Every action labd writes (labd's `audit_actions_all_have_words` keeps this list honest).
 	const ACTIONS = [
 		'machine.create',
@@ -195,6 +223,7 @@ describe('describeAudit', () => {
 		'machine.keep_running',
 		'machine.network',
 		'machine.update',
+		'machine.resize',
 		'machine.archive',
 		'machine.restore',
 		'machine.import',

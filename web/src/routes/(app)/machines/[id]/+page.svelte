@@ -20,6 +20,7 @@
 	import { canMakeBaseImage, defaultMakeImageSecs } from '#lib/domain/images.js';
 	import { machineStatus } from '#lib/domain/status.js';
 	import { archiveBlocker } from '#lib/domain/archive.js';
+	import { canResize, resizeBlocker } from '#lib/domain/resize.js';
 	import ActivityTab from '#lib/machines/ActivityTab.svelte';
 	import ArchiveDialog from '#lib/machines/ArchiveDialog.svelte';
 	import ArchivedPanel from '#lib/machines/ArchivedPanel.svelte';
@@ -28,6 +29,7 @@
 	import DeleteDialog from '#lib/machines/DeleteDialog.svelte';
 	import MakeImageDialog from '#lib/machines/MakeImageDialog.svelte';
 	import OverviewTab from '#lib/machines/OverviewTab.svelte';
+	import ResizeDialog from '#lib/machines/ResizeDialog.svelte';
 	import RestoreDialog from '#lib/machines/RestoreDialog.svelte';
 	import RevertDialog from '#lib/machines/RevertDialog.svelte';
 	import SnapshotsTab from '#lib/machines/SnapshotsTab.svelte';
@@ -83,6 +85,7 @@
 	let archiveOpen = $state(false);
 	let restoreOpen = $state(false);
 	let makeImageOpen = $state(false);
+	let resizeOpen = $state(false);
 
 	const m = $derived(machine.data);
 	const job = $derived(m ? jobs.activeFor(m.id) : undefined);
@@ -149,6 +152,12 @@
 			aside: m.shared ? 'shared now' : undefined,
 			run: () => void setShared(m, !m.shared)
 		});
+		if (canResize(m, canManage))
+			items.push({
+				label: 'Resize…',
+				aside: 'CPU, RAM, disk',
+				run: () => (resizeOpen = true)
+			});
 		if (canMakeImage)
 			items.push({
 				label: 'Make base image…',
@@ -350,6 +359,7 @@
 						snapshotCount={snapshots.data?.length}
 						ondelete={() => (deleteOpen = true)}
 						onarchive={archiveBlocker(m, busy) ? undefined : () => (archiveOpen = true)}
+						onresize={resizeBlocker(m, busy) ? undefined : () => (resizeOpen = true)}
 						onagent={() => (tab = 'agent')}
 					/>
 				</Tabs.Content>
@@ -384,6 +394,7 @@
 				snapshots={snapshots.data}
 			/>{/if}
 		{#if canManage && archived}<RestoreDialog bind:open={restoreOpen} {m} />{/if}
+		{#if canManage && !archived && !m.imported}<ResizeDialog bind:open={resizeOpen} {m} />{/if}
 		{#if canMakeImage}<MakeImageDialog bind:open={makeImageOpen} {m} />{/if}
 	{:else if machine.isPending}
 		<div class="stack" style="gap:14px" aria-busy="true">

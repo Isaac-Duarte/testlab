@@ -64,6 +64,16 @@ function quotaText(q: unknown): string {
 	return `${String(o.max_vcpus)} vCPU, ${mem} RAM, ${String(o.max_disk_gib)} GB disk, ${String(o.max_running)} running`;
 }
 
+function resourcesText(r: unknown): string {
+	if (!r || typeof r !== 'object') return '';
+	const o = r as Record<string, unknown>;
+	const parts: string[] = [];
+	if (typeof o.vcpus === 'number') parts.push(`${o.vcpus} vCPU`);
+	if (typeof o.memory_mib === 'number') parts.push(`${gb(o.memory_mib)} RAM`);
+	if (typeof o.disk_gib === 'number') parts.push(`${o.disk_gib} GB disk`);
+	return parts.join(', ');
+}
+
 /**
  * labd puts the machine's name in every machine and snapshot entry's detail.
  * `names` (machine id → name) is only a fallback for older entries without it.
@@ -156,6 +166,17 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				what: 'Changed machine details',
 				on: name,
 				details: parts.join(', '),
+				group: 'machines',
+				tone: 'neutral'
+			};
+		}
+		case 'machine.resize': {
+			const target = resourcesText(d.to && typeof d.to === 'object' ? d.to : d);
+			const parts = [target, d.restart ? 'restarted' : ''].filter(Boolean);
+			return {
+				what: 'Resized machine',
+				on: name,
+				details: parts.join('; '),
 				group: 'machines',
 				tone: 'neutral'
 			};

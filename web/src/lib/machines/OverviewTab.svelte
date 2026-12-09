@@ -21,6 +21,7 @@
 		utcTitle
 	} from '#lib/domain/format.js';
 	import { machineStatus } from '#lib/domain/status.js';
+	import { resizeBlocker } from '#lib/domain/resize.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
 	import GuestLogin from './GuestLogin.svelte';
@@ -37,6 +38,7 @@
 		snapshotCount,
 		ondelete,
 		onarchive,
+		onresize,
 		onagent
 	}: {
 		m: Machine;
@@ -46,6 +48,8 @@
 		ondelete: () => void;
 		/** Open the Archive dialog; undefined while archiving isn't possible (imported, busy). */
 		onarchive?: () => void;
+		/** Open the Resize dialog; undefined while resizing isn't possible (imported, busy, wrong state). */
+		onresize?: () => void;
 		onagent: () => void;
 	} = $props();
 	const session = getSession();
@@ -61,6 +65,7 @@
 				? 'Wait for the current job to finish.'
 				: ''
 	);
+	const resizeWhy = $derived(resizeBlocker(m, !!jobs.activeFor(m.id)));
 
 	const specs = $derived([
 		['System', osLabel(m)],
@@ -286,7 +291,18 @@
 	</div>
 
 	<section class="card pad side-col stack" style="gap:2px" aria-labelledby="det-t">
-		<h2 id="det-t" class="sec-title" style="margin-bottom:8px">Details</h2>
+		<div class="between" style="margin-bottom:8px">
+			<h2 id="det-t" class="sec-title">Details</h2>
+			{#if canManage && !m.imported && m.state !== 'archived'}
+				{#if !onresize || resizeWhy}
+					<Tip text={resizeWhy ?? 'Wait for the current job to finish.'}>
+						<button type="button" class="btn btn-sec btn-sm" disabled>Resize…</button>
+					</Tip>
+				{:else}
+					<button type="button" class="btn btn-sec btn-sm" onclick={onresize}>Resize…</button>
+				{/if}
+			{/if}
+		</div>
 		{#if m.state === 'running' && m.stats}
 			{@const stats = m.stats}
 			{@const cpuVal = Math.min(100, Math.max(0, Math.round(stats.cpu_pct)))}

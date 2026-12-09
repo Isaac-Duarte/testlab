@@ -33,6 +33,7 @@ import type { MakeImageResponse } from './types/MakeImageResponse.js';
 import type { UpdateImageRequest } from './types/UpdateImageRequest.js';
 import type { PutSettingRequest } from './types/PutSettingRequest.js';
 import type { RegisterImageRequest } from './types/RegisterImageRequest.js';
+import type { ResizeMachineRequest } from './types/ResizeMachineRequest.js';
 import type { RestoreMachineRequest } from './types/RestoreMachineRequest.js';
 import type { SetExpiryRequest } from './types/SetExpiryRequest.js';
 import type { Setting } from './types/Setting.js';
@@ -220,6 +221,9 @@ export const api = {
 	/** Copy an archived machine back onto the host, optionally starting it (owner or admin). */
 	restoreMachine: (id: string, req: RestoreMachineRequest = {}) =>
 		request<Job, RestoreMachineRequest>('POST', `/machines/${enc(id)}/restore`, req),
+	/** Change a machine's vCPU, RAM, and/or (grow-only) disk size (owner or admin). */
+	resizeMachine: (id: string, req: ResizeMachineRequest) =>
+		request<Job, ResizeMachineRequest>('POST', `/machines/${enc(id)}/resize`, req),
 
 	snapshots: (id: string, signal?: AbortSignal) =>
 		get<Snapshot[]>(`/machines/${enc(id)}/snapshots`, signal),

@@ -41,13 +41,14 @@ const SNAPSHOT_JOBS = new Set<Job['kind']>([
 	'restore_machine',
 	'make_image'
 ]);
-/** Jobs that move files between the host's disks: the Storage section's free space changes. */
+/** Jobs that move files between the host's disks or change allocated size: capacity changes. */
 const STORAGE_JOBS = new Set<Job['kind']>([
 	'archive_machine',
 	'restore_machine',
 	'backup_image',
 	'restore_image',
-	'make_image'
+	'make_image',
+	'resize_machine'
 ]);
 /** Jobs that change the image library, and so what can be created. */
 export const IMAGE_JOBS = new Set<Job['kind']>([
@@ -77,8 +78,14 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 				qc.getQueryData<Machine[]>(keys.machines)?.find((x) => x.id === m.id);
 			qc.setQueryData<Machine[]>(keys.machines, (list) => upsertById(list, m));
 			qc.setQueryData<Machine>(keys.machine(m.id), m);
-			// RAM in use changes with power state.
-			if (!before || before.state !== m.state)
+			// RAM in use changes with power state or resized resources.
+			if (
+				!before ||
+				before.state !== m.state ||
+				before.resources.vcpus !== m.resources.vcpus ||
+				before.resources.memory_mib !== m.resources.memory_mib ||
+				before.resources.disk_gib !== m.resources.disk_gib
+			)
 				void qc.invalidateQueries({ queryKey: keys.capacity });
 			break;
 		}
@@ -117,6 +124,10 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 				if (TERMINAL.has(job.state)) {
 					if (SNAPSHOT_JOBS.has(job.kind))
 						void qc.invalidateQueries({ queryKey: keys.snapshots(mid) });
+					if (job.kind === 'resize_machine') {
+						void qc.invalidateQueries({ queryKey: keys.machine(mid) });
+						void qc.invalidateQueries({ queryKey: keys.machines });
+					}
 					void qc.invalidateQueries({ queryKey: ['audit'] });
 				}
 			}

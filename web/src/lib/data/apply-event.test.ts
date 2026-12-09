@@ -85,6 +85,33 @@ describe('applyEvent', () => {
 		expect(inv).toHaveBeenCalledWith({ queryKey: ['audit'] });
 	});
 
+	it('resize job: when it finishes, refreshes machine and capacity queries, not while it runs', () => {
+		const qc = client();
+		const inv = vi.spyOn(qc, 'invalidateQueries');
+		applyEvent(qc, { type: 'job', data: job({ kind: 'resize_machine', state: 'running' }) });
+		expect(inv).not.toHaveBeenCalledWith({ queryKey: keys.capacity });
+		expect(inv).not.toHaveBeenCalledWith({ queryKey: keys.machine('m1') });
+		applyEvent(qc, { type: 'job', data: job({ kind: 'resize_machine', state: 'succeeded' }) });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.capacity });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.machine('m1') });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.machines });
+		expect(inv).toHaveBeenCalledWith({ queryKey: ['audit'] });
+	});
+
+	it('machine: a same-state resource resize refreshes capacity', () => {
+		const qc = client();
+		qc.setQueryData<Machine[]>(keys.machines, [machine({ state: 'stopped' })]);
+		const inv = vi.spyOn(qc, 'invalidateQueries');
+		applyEvent(qc, {
+			type: 'machine',
+			data: machine({
+				state: 'stopped',
+				resources: { vcpus: 8, memory_mib: 16384, disk_gib: 128 }
+			})
+		});
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.capacity });
+	});
+
 	it('archive job: when it finishes, refreshes the snapshots and the host’s storage, not while it runs', () => {
 		const qc = client();
 		const inv = vi.spyOn(qc, 'invalidateQueries');

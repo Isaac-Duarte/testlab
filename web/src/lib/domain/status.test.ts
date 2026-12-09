@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { activeJobsSummary, waitingLabel } from './status.js';
+import { job } from '#lib/test-fixtures.js';
+import { activeJobsSummary, JOB_NAMES, jobTitle, machineStatus, waitingLabel } from './status.js';
+
+describe('resize_machine status labels', () => {
+	it('shows Resizing while active and Resize machine in activity lists', () => {
+		const j = job({ kind: 'resize_machine', state: 'running' });
+		expect(machineStatus('stopped', j).label).toBe('Resizing');
+		expect(jobTitle(j, 'win11-dana')).toBe('Resizing win11-dana');
+		expect(JOB_NAMES.resize_machine).toBe('Resize machine');
+	});
+});
 
 describe('activeJobsSummary', () => {
 	it('counts running and waiting jobs separately', () => {

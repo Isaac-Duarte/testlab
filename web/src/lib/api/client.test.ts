@@ -101,6 +101,7 @@ describe('request and HTTP verbs', () => {
 		await api.machine('id/with spaces?x=1');
 		await api.revertSnapshot('m/1', 'snap#2/clean');
 		await api.setting('help/contact');
+		await api.resizeMachine('m/1', { vcpus: 8, memory_mib: 16384, restart: true });
 
 		expect(fetchMock).toHaveBeenNthCalledWith(
 			1,
@@ -116,6 +117,15 @@ describe('request and HTTP verbs', () => {
 			3,
 			'/api/settings/help%2Fcontact',
 			expect.objectContaining({ method: 'GET' })
+		);
+		expect(fetchMock).toHaveBeenNthCalledWith(
+			4,
+			'/api/machines/m%2F1/resize',
+			expect.objectContaining({
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ vcpus: 8, memory_mib: 16384, restart: true })
+			})
 		);
 	});
 

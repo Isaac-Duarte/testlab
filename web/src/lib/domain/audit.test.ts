@@ -45,4 +45,19 @@ describe('describeAudit', () => {
 		expect(describeAudit(entry('machine.restore', { name: 'w10', start: false })).details).toBe('');
 		expect(describeAudit(entry('image.backup', { name: 'Win 11 base', path: '/a/images/x' }, 'img'))).toMatchObject({ what: 'Backed up a base image', on: 'Win 11 base', group: 'admin' });
 	});
+
+	it('describes agent profile changes in words, never as raw JSON', () => {
+		const created = describeAudit(entry('agent_profile.create', { name: 'Lab tenant', group: null, proxy: null, windows: null, linux: { method: 'guided', steps: 2 }, chrome_os: null, mac_os: null }, 'p-1'));
+		expect(created).toMatchObject({ what: 'Created agent profile', on: 'Lab tenant', details: 'Linux guided steps', group: 'admin' });
+		const updated = describeAudit(entry('agent_profile.update', { name: 'Lab', renamed: false, tenant_changed: true, code_changed: true, group: null, proxy: 'p:1', windows: { method: 'automatic' } }, 'p-1'));
+		expect(updated.details).toBe('tenant changed, registration code changed, proxy changed, Windows automatic');
+		expect(describeAudit(entry('agent_profile.reveal_code', { name: 'Lab' }, 'p-1'))).toMatchObject({ what: 'Showed a registration code', on: 'Lab' });
+		expect(describeAudit(entry('agent_profile.upload_installer', { name: 'Lab', os: 'windows', file_name: 'agent.msi' }, 'p-1')).details).toBe('agent.msi for Windows');
+		expect(describeAudit(entry('agent_profile.delete', { name: 'Lab' }, 'p-1')).what).toBe('Deleted agent profile');
+		for (const a of ['agent_profile.create', 'agent_profile.update', 'agent_profile.delete', 'agent.install', 'agent.check']) {
+			const l = describeAudit(entry(a, { name: 'x' }, 'p-1'));
+			expect(l.what).not.toBe(a);
+			expect(l.details).not.toContain('{');
+		}
+	});
 });

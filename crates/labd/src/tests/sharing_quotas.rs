@@ -155,10 +155,7 @@ async fn sharing_permission_matrix() {
                     let v = forbidden(&app, "POST", &format!("{base}/{action}"), actor, json!({}))
                         .await;
                     assert!(
-                        v["hint"]
-                            .as_str()
-                            .unwrap()
-                            .contains("share it with the team"),
+                        v["hint"].as_str().unwrap().contains("to share it"),
                         "{ctx} {action}: {v}"
                     );
                 }

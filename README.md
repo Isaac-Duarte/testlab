@@ -20,7 +20,7 @@ Teammates just open the portal URL over Tailscale; there's no account to create.
 | `crates/labctl` | CLI + `doctor` |
 | `web/` | SvelteKit UI (types in `web/src/lib/api/types` are generated from `lab-core`) |
 | `site/` | Astro Starlight docs, served at `/help` |
-| `docs/` | Backlog, ADRs |
+| `docs/` | Backlog, ADRs, [voice and copy guide](docs/voice.md) |
 
 ## Dev checks (must pass before merge)
 ```sh

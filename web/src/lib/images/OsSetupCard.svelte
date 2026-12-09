@@ -51,13 +51,13 @@
 	function detail(it: SetupItem, img: Image | undefined): string {
 		if (it.state === 'blocked') return `Can be built once ${it.waitingFor} ${it.waitingFor?.includes(' and ') ? 'are' : 'is'} ready.`;
 		if (it.state === 'missing') {
-			if (it.kind === 'golden' && os.setup === 'build') return `An unattended install makes it, about ${os.build_minutes ?? 15} minutes.`;
-			if (it.kind === 'golden') return 'Testlab downloads the official cloud image and checks it. A few minutes.';
-			if (it.downloadable) return 'Testlab can download it for you, or you can add a copy that’s already on the host.';
-			return 'You download this yourself (the link expires), copy it to the host and add it here.';
+			if (it.kind === 'golden' && os.setup === 'build') return `Unattended install, about ${os.build_minutes ?? 15} minutes.`;
+			if (it.kind === 'golden') return 'Official cloud image, downloaded and verified. A few minutes.';
+			if (it.downloadable) return 'Download it, or use a copy already on the host.';
+			return 'Download it manually (the link expires), copy it to the host and add it here.';
 		}
 		if (!img) return '';
-		if (it.state === 'failed') return img.error ?? 'It didn’t work. Try again.';
+		if (it.state === 'failed') return img.error ?? 'Failed. Try again.';
 		return [fileSize(img.size_bytes), it.state === 'ready' ? usedByLine(img) : ''].filter(Boolean).join(' · ');
 	}
 
@@ -148,7 +148,7 @@
 		</ol>
 	{/if}
 	{#if !isAdmin && !setup.ready && !setup.manual}
-		<p class="sm muted">An admin sets this up on this page. Ask an admin if you need it.</p>
+		<p class="sm muted">Not set up yet. Ask an admin.</p>
 	{/if}
 </section>
 
@@ -159,11 +159,11 @@
 {#if isAdmin && os.setup === 'build'}
 	<Dialog bind:open={buildOpen} title="Build the {os.name} base image?">
 		<div class="stack body sm" style="gap:10px">
-			<p>Testlab installs {os.name} from the installer ISO in a temporary machine, adds the drivers and Remote Desktop, prepares it for copying and saves it as the base image. Every {os.name} machine is then a quick copy of it.</p>
+			<p>Installs {os.name} from the ISO in a temporary machine, adds drivers and Remote Desktop, and saves the result as the base image for every {os.name} machine.</p>
 			<ul class="stack" style="gap:4px;padding-left:18px;margin:0">
-				<li>It takes about <b style="font-weight:600">{os.build_minutes ?? 15} minutes</b>, sometimes longer. Nothing for you to do.</li>
-				<li>While it runs it borrows 8 GB of the host’s RAM, given back when it’s done.</li>
-				<li>You can close this tab; it carries on on the server.</li>
+				<li>It takes about <b style="font-weight:600">{os.build_minutes ?? 15} minutes</b>, sometimes longer. Unattended.</li>
+				<li>Uses 8 GB of host RAM while it runs.</li>
+				<li>You can close this tab; it continues on the server.</li>
 			</ul>
 		</div>
 		{#snippet actions()}

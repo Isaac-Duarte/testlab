@@ -20,11 +20,11 @@ function known(choice: Choice): Record<string, Omit<PlanStep, 'label'>> {
 		'Copying the image': { help: `Copies the ${sys} image from the image library.`, does: `copies the ${sys} image` },
 		'Starting the machine': { help: 'Turns it on for the first time.', does: 'starts it' },
 		'Waiting for Windows to finish setting up': {
-			help: 'Windows finishes setting up and restarts once by itself. This is the long part (several minutes); it hasn’t hung.',
+			help: 'Windows finishes setup and restarts once. The slow part: several minutes with no visible progress.',
 			does: 'waits for Windows to finish setting up'
 		},
-		'Waiting for the first boot to finish': { help: 'The system starts for the first time and sets itself up.', does: 'waits for the first boot to finish' },
-		'Taking the clean snapshot': { help: 'Saves the fresh machine so you can always reset to it.', does: 'takes the clean snapshot' }
+		'Waiting for the first boot to finish': { help: 'First boot and initial setup.', does: 'waits for the first boot to finish' },
+		'Taking the clean snapshot': { help: 'Saves the fresh machine so you can reset to it.', does: 'takes the clean snapshot' }
 	};
 }
 

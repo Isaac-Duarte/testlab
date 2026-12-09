@@ -47,7 +47,7 @@
 				<div style="font-weight:600">{t.title}</div>
 				{#if job}
 					<div class="sm muted" style="line-height:1.45">
-						{job.message}{#if job.eta_seconds != null}, {timeLeft(job.eta_seconds)}{/if}. You can leave this page; it carries on on the server.
+						{job.message}{#if job.eta_seconds != null}, {timeLeft(job.eta_seconds)}{/if}. Safe to leave this page.
 					</div>
 					<Progress value={job.state === 'queued' ? null : job.progress} label={t.title} />
 				{:else}

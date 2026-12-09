@@ -30,14 +30,14 @@
 <section class="card" style="overflow:hidden" aria-labelledby="act-t">
 	<div class="pad" style="padding-bottom:12px">
 		<h2 id="act-t" class="sec-title">Activity</h2>
-		<p class="sm muted" style="margin-top:2px">Everything done to this machine, by whom, and how it went. Times are your local time; hover for UTC.</p>
+		<p class="sm muted" style="margin-top:2px">Jobs on this machine, in local time (hover for UTC).</p>
 	</div>
 	{#if jobsQ.isPending}
 		<div class="pad stack" style="gap:12px" aria-busy="true">{#each [1, 2, 3, 4] as i (i)}<Skeleton h="18px" />{/each}</div>
 	{:else if jobsQ.isError}
 		<div class="pad"><ErrorNote error={jobsQ.error} context="Couldn’t load the activity" onretry={() => jobsQ.refetch()} /></div>
 	{:else if jobsQ.data.length === 0}
-		<p class="pad sm muted" style="padding-top:0">Nothing has happened to this machine yet.</p>
+		<p class="pad sm muted" style="padding-top:0">No activity yet.</p>
 	{:else}
 		<div class="scroll">
 			<div role="table" aria-label="Activity" style="min-width:720px">
@@ -65,7 +65,7 @@
 	<section class="card" style="overflow:hidden" aria-labelledby="aud-t">
 		<div class="pad" style="padding-bottom:12px">
 			<h2 id="aud-t" class="sec-title">Audit log for this machine</h2>
-			<p class="sm muted" style="margin-top:2px">Admins only. Every change anyone asked for, including ones that were refused before they started.</p>
+			<p class="sm muted" style="margin-top:2px">Admins only. Every requested change, including refused ones.</p>
 		</div>
 		{#if auditQ.isPending}
 			<div class="pad stack" style="gap:12px" aria-busy="true">{#each [1, 2, 3] as i (i)}<Skeleton h="18px" />{/each}</div>

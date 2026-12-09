@@ -229,7 +229,7 @@ async fn unauthenticated_explains_tailscale_auth() {
     let o = labctl(&url, &["machines"]).await;
     assert_eq!(o.code, 1);
     assert!(
-        o.stderr.starts_with("error: We couldn't tell who you are\n  hint: Open Testlab through Tailscale\n  note: labd knows you by your Tailscale identity"),
+        o.stderr.starts_with("error: Couldn't identify you\n  hint: Open Testlab from a device on the tailnet\n  note: labd knows you by your Tailscale identity"),
         "{}",
         o.stderr
     );

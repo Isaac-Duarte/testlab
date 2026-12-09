@@ -22,7 +22,7 @@ pub enum LabError {
         hint: Option<String>,
     },
     /// We don't know who is asking (e.g. not coming through Tailscale).
-    #[error("We couldn't tell who you are")]
+    #[error("Couldn't identify you")]
     Unauthenticated { hint: String },
     #[error("{message}")]
     Forbidden {
@@ -127,9 +127,9 @@ mod tests {
 
     #[test]
     fn codes_and_hints() {
-        let e = LabError::unauthenticated("Open Testlab through Tailscale");
+        let e = LabError::unauthenticated("Open Testlab from a device on the tailnet");
         assert_eq!(e.code(), "unauthenticated");
-        assert_eq!(e.hint(), Some("Open Testlab through Tailscale"));
+        assert_eq!(e.hint(), Some("Open Testlab from a device on the tailnet"));
         let e = LabError::conflict("busy", Some("wait"));
         assert_eq!(
             (e.code(), e.to_string().as_str(), e.hint()),

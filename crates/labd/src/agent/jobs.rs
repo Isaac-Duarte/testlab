@@ -114,7 +114,7 @@ pub fn check_can_run(m: &Machine) -> LabResult<()> {
     if m.os != OsFamily::Windows {
         return Err(LabError::unsupported_with_hint(
             format!("Installing the agent automatically on {}", os_label(&m.os)),
-            "Automatic installs work on Windows machines for now (Linux arrives with WP-12). For other systems, set the profile's method to Guided and follow the steps on the Agent tab.",
+            "Automatic installs support Windows only for now. For other systems, set the profile's method to Guided and follow the steps on the Agent tab.",
         ));
     }
     if m.state != MachineState::Running {
@@ -159,7 +159,7 @@ pub fn check_profile(p: &ProfileRecord, m: &Machine) -> LabResult<()> {
                 p.name,
                 os_label(&m.os)
             ),
-            Some("An admin can upload it on the Agent profiles page (e.g. agentmanagersetup.msi)."),
+            Some("An admin can upload it (agentmanagersetup.msi) on the Agent profiles page."),
         ));
     }
     Ok(())

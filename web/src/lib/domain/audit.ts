@@ -49,7 +49,7 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 			const parts: string[] = [];
 			if (d.name !== undefined && d.name !== name) parts.push(`renamed to ${str(d.name)}`);
 			if (d.notes !== undefined) parts.push('notes changed');
-			if (d.shared !== undefined) parts.push(d.shared ? 'shared with the team' : 'no longer shared');
+			if (d.shared !== undefined) parts.push(d.shared ? 'shared' : 'no longer shared');
 			return { what: 'Changed machine details', on: name, details: parts.join(', '), group: 'machines', tone: 'neutral' };
 		}
 		case 'machine.archive':
@@ -57,9 +57,9 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 		case 'machine.restore':
 			return { what: 'Restored machine from the archive', on: name, details: d.start ? 'And started it' : '', group: 'machines', tone: 'ok' };
 		case 'machine.import':
-			return { what: 'Found an existing machine', on: name, details: 'Testlab didn’t create it, so it won’t delete it', group: 'machines', tone: 'admin' };
+			return { what: 'Found an existing machine', on: name, details: 'Imported; Testlab won’t delete it', group: 'machines', tone: 'admin' };
 		case 'snapshot.create':
-			return { what: 'Took snapshot', on: name, details: d.automatic ? `${snap} (taken automatically when it was ready)` : snap, group: 'machines', tone: 'ok' };
+			return { what: 'Took snapshot', on: name, details: d.automatic ? `${snap} (automatic, at creation)` : snap, group: 'machines', tone: 'ok' };
 		case 'snapshot.revert':
 			return { what: 'Went back to snapshot', on: name, details: snap, group: 'machines', tone: 'neutral' };
 		case 'snapshot.delete':

@@ -54,8 +54,8 @@ describe('agent helpers', () => {
 	});
 
 	it('says who has to write missing guided steps', () => {
-		expect(noStepsText('chrome_os')).toBe('An admin hasn’t written the ChromeOS steps yet.');
-		expect(noStepsText('mac_os')).toBe('An admin hasn’t written the steps for this system yet.');
+		expect(noStepsText('chrome_os')).toBe('No ChromeOS steps yet. An admin can add them under Agent profiles.');
+		expect(noStepsText('mac_os')).toBe('No steps for this system yet. An admin can add them under Agent profiles.');
 	});
 
 	it('offers only profiles that are on for the OS', () => {

@@ -71,14 +71,14 @@
 		<JobsPanel {machines} />
 		{#if live.status === 'reconnecting'}
 			<p class="xs" role="status" style="display:flex;gap:6px;align-items:flex-start;color:var(--status-busy-text);padding:0 6px">
-				<Icon name="refresh" size={14} />Live updates paused. Reconnecting; nothing is lost.
+				<Icon name="refresh" size={14} />Live updates paused. Reconnecting…
 			</p>
 		{/if}
 		<div style="display:flex;gap:10px;align-items:center;padding:4px 6px">
 			<span class="avatar" aria-hidden="true">{initials(session.me.display_name)}</span>
 			<span style="display:flex;flex-direction:column;line-height:1.35;flex:1;min-width:0">
 				<span style="font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis" title={session.me.login}>{session.me.display_name}</span>
-				<span class="xs muted">{session.isAdmin ? 'Admin' : 'Member'}, signed in with Tailscale</span>
+				<span class="xs muted">{session.isAdmin ? 'Admin' : 'Member'}</span>
 			</span>
 			<button type="button" class="btn btn-gh btn-icon btn-sm" onclick={() => theme.toggle()} aria-label={theme.current === 'dark' ? 'Use light theme' : 'Use dark theme'} title={theme.current === 'dark' ? 'Use light theme' : 'Use dark theme'}>
 				<Icon name={theme.current === 'dark' ? 'sun' : 'moon'} />

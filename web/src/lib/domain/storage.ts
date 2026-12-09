@@ -13,7 +13,7 @@ export const STORAGE_LABELS: Record<StorageKind, string> = {
 
 /** What lives there, in one sentence. */
 export const STORAGE_HELP: Record<StorageKind, string> = {
-	data: 'Machine disks and their snapshots. Machines run from here, so it should be a fast internal disk.',
+	data: 'Machine disks and snapshots. Use a fast internal disk.',
 	library: 'Installer ISOs, downloaded images and the base images new machines are made from.',
 	archive: 'Archived machines and base image backups. A slower or USB drive is fine.'
 };
@@ -63,9 +63,9 @@ export function storageWarnings(loc: Pick<StorageLocation, 'kind' | 'rotational'
 	if (loc.kind !== 'data') return [];
 	const w: string[] = [];
 	if (loc.rotational)
-		w.push('Machine disks are on a spinning disk, so every machine will be slow. Move the data folder to an SSD or NVMe drive (labctl migrate-storage).');
+		w.push('Machine disks are on a spinning disk; all machines will be slow. Move the data folder to an SSD or NVMe drive (labctl migrate-storage).');
 	if (loc.usb)
-		w.push('Machine disks are on a USB drive: machines are slower, and they break if the drive is unplugged. Move the data folder to an internal disk (labctl migrate-storage).');
+		w.push('Machine disks are on a USB drive: slower, and machines break if it’s unplugged. Move the data folder to an internal disk (labctl migrate-storage).');
 	return w;
 }
 
@@ -85,7 +85,7 @@ export function archiveLocation(list: readonly StorageLocation[] | undefined): S
 /** Why a location can't be used and what to do, as full sentences (labd's reason has no full stop). */
 export function unavailableText(loc: Pick<StorageLocation, 'reason' | 'hint'>): { reason: string; hint: string } {
 	return {
-		reason: loc.reason ? sentence(loc.reason) : 'Testlab can’t use this folder right now.',
+		reason: loc.reason ? sentence(loc.reason) : 'This folder isn’t usable right now.',
 		hint: loc.hint ? sentence(loc.hint) : ''
 	};
 }

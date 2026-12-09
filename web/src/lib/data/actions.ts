@@ -40,7 +40,7 @@ export async function stopMachine(m: M, force = false): Promise<Job | undefined>
 		jobs.track(job, {
 			running: force ? `Force stopping ${m.name}` : `Stopping ${m.name}`,
 			done: `${m.name} is stopped`,
-			doneBody: 'It keeps its disk and snapshots, and uses no RAM while stopped.',
+			doneBody: 'Disk and snapshots kept. Uses no RAM while stopped.',
 			failed,
 			failActions: () => forceAction
 		});
@@ -69,7 +69,7 @@ export async function archiveMachine(m: M): Promise<Job | undefined> {
 		jobs.track(job, {
 			running: `Archiving ${m.name}`,
 			done: `${m.name} is archived`,
-			doneBody: 'It no longer takes room on the host or in your disk quota. Find it under Archived on the Machines page.',
+			doneBody: 'Freed from the host and your disk quota. Listed under Archived on Machines.',
 			failed,
 			retry: () => void archiveMachine(m)
 		});
@@ -84,7 +84,7 @@ export async function restoreMachine(m: M, start = false): Promise<Job | undefin
 		jobs.track(job, {
 			running: `Restoring ${m.name}`,
 			done: start ? `${m.name} is back and running` : `${m.name} is back`,
-			doneBody: start ? undefined : 'It’s stopped. Start it when you need it.',
+			doneBody: start ? undefined : 'Restored and stopped.',
 			failed,
 			retry: () => void restoreMachine(m, start)
 		});
@@ -99,7 +99,7 @@ export async function takeSnapshot(m: M, name: string, description: string, quie
 			running: quiet ? undefined : `Saving snapshot “${name}”`,
 			// Quiet (the automatic one before a reset): the reset's own toast mentions it.
 			done: quiet ? undefined : `Snapshot “${name}” saved`,
-			doneBody: `You can go back to it from ${m.name}’s Snapshots tab.`,
+			doneBody: `Available on ${m.name}’s Snapshots tab.`,
 			failed
 		});
 	return job;
@@ -118,7 +118,7 @@ export async function revertToSnapshot(m: M, snapshot: string, keepNow: boolean,
 		if (!saving) return undefined;
 		const done = await jobs.waitFor(saving.id);
 		if (done.state !== 'succeeded') {
-			toasts.error(failed, 'Saving the current state first didn’t work, so nothing was changed.', 'Try again, or go back without saving the current state.');
+			toasts.error(failed, 'Couldn’t snapshot the current state first, so nothing was changed.', 'Try again, or go back without saving the current state.');
 			return undefined;
 		}
 	}
@@ -128,7 +128,7 @@ export async function revertToSnapshot(m: M, snapshot: string, keepNow: boolean,
 			running: isClean ? `Resetting ${m.name} to clean` : `Going back to “${snapshot}”`,
 			done: isClean ? `${m.name} is clean again` : `${m.name} is back at “${snapshot}”`,
 			doneBody:
-				[keepNow ? `The state before is saved as “${'before-reset'}…”, in case you need it.` : '', isClean && m.agent_installed ? 'The ControlUp agent went too: clean is from before it was installed.' : '']
+				[keepNow ? `The previous state is saved as “${'before-reset'}…”.` : '', isClean && m.agent_installed ? 'The ControlUp agent was removed too: clean predates it.' : '']
 					.filter(Boolean)
 					.join(' ') || undefined,
 			failed
@@ -152,7 +152,7 @@ export async function setShared(m: M, shared: boolean): Promise<boolean> {
 	);
 	if (r) {
 		queryClient.setQueryData(keys.machine(m.id), r);
-		toasts.success(shared ? `${m.name} is shared with the team` : `${m.name} is no longer shared`);
+		toasts.success(shared ? `${m.name} is shared` : `${m.name} is no longer shared`);
 	}
 	return !!r;
 }

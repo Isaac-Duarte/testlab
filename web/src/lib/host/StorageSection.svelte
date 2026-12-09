@@ -15,7 +15,7 @@
 <div class="stack" style="gap:10px">
 	<div>
 		<h3 class="sub">Storage</h3>
-		<p class="sm muted" style="margin-top:2px">Where Testlab keeps machine disks, installer files and the archive. Move them with <span class="mono">labctl migrate-storage</span>.</p>
+		<p class="sm muted" style="margin-top:2px">Machine disks, installer files and the archive. Move them with <span class="mono">labctl migrate-storage</span>.</p>
 	</div>
 	{#if rows.length === 0}
 		<p class="sm muted">This version of labd doesn’t report its storage locations.</p>

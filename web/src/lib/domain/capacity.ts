@@ -124,7 +124,7 @@ export function sizeCost(res: Resources, ctx: CostContext): Cost {
 	if (ram && !hostFits) {
 		problems.push({
 			kind: 'host-ram',
-			message: `Needs ${gb(addMib)}, but only ${gb(ram.freeMib)} is free on the host right now. Stopping one of your machines frees its RAM.`
+			message: `Needs ${gb(addMib)}, but only ${gb(ram.freeMib)} is free on the host. Stop a machine to free RAM.`
 		});
 	}
 
@@ -151,12 +151,12 @@ export function sizeCost(res: Resources, ctx: CostContext): Cost {
 		if (after.diskGib > max.max_disk_gib)
 			problems.push({
 				kind: 'quota-disk',
-				message: `Your machines would use ${after.diskGib} GB of your ${max.max_disk_gib} GB disk quota. Delete a machine you don’t need, or ask an admin for more.`
+				message: `Your machines would use ${after.diskGib} GB of your ${max.max_disk_gib} GB disk quota. Delete or archive a machine, or ask an admin for more.`
 			});
 		if (use.running >= max.max_running)
 			problems.push({
 				kind: 'quota-running',
-				message: `You already have ${use.running} running ${use.running === 1 ? 'machine' : 'machines'}, and your limit is ${max.max_running}. Stop one first, or ask an admin to raise your limit.`
+				message: `You have ${use.running} running ${use.running === 1 ? 'machine' : 'machines'} (limit ${max.max_running}). Stop one first, or ask an admin to raise the limit.`
 			});
 	}
 	const quotaFits = !problems.some((p) => p.kind.startsWith('quota'));

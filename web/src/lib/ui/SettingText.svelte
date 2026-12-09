@@ -29,7 +29,7 @@
 		saving = true;
 		try {
 			await putSetting(key, draft);
-			toasts.success(`${label} saved`, 'Everyone sees the new text now.');
+			toasts.success(`${label} saved`, 'Visible to everyone now.');
 			draft = null;
 			await qc.invalidateQueries({ queryKey: ['settings', key] });
 		} catch (e) {

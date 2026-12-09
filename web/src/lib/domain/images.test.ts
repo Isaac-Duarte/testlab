@@ -89,7 +89,7 @@ describe('osSetup (download, manual)', () => {
 		expect(s.items[0]).toMatchObject({ label: 'Base image', kind: 'golden', state: 'missing', downloadable: true });
 		const failed = osSetup(ubu, [img({ catalog_id: ubu.id, kind: 'golden', state: 'failed', error: 'checksum mismatch' })], MEDIA);
 		expect(failed.items[0].state).toBe('failed');
-		expect(setupSummary(failed)).toMatch(/didn’t work out/);
+		expect(setupSummary(failed)).toMatch(/failed\. See below, then try again/);
 	});
 
 	it('manual entries have no steps and say why', () => {
@@ -118,7 +118,7 @@ describe('library helpers', () => {
 		expect(deleteBlocker(img({ kind: 'iso', used_by: 1 }))).toMatch(/base image/);
 		expect(deleteBlocker(img({ state: 'pending' }))).toMatch(/still being/);
 		expect(deleteBlocker(img())).toBeUndefined();
-		expect(deleteEffect(img({ managed: false }))).toMatch(/stays where it is on the host \(\/srv\/iso\/win.iso\)/);
+		expect(deleteEffect(img({ managed: false }))).toMatch(/Removed from Testlab only\. The file stays on the host \(\/srv\/iso\/win.iso\)/);
 		expect(deleteEffect(img({ managed: true }))).toMatch(/deleted from the host/);
 	});
 

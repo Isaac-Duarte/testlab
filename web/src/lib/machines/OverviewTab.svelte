@@ -39,7 +39,7 @@
 	const isOwner = $derived(m.owner_id === session.me.id);
 	const profiles = agentProfilesQuery();
 	const agentPossible = $derived(!profiles.data || usableProfiles(profiles.data, m.os).length > 0);
-	const checkWhy = $derived(m.state !== 'running' ? 'Start the machine first.' : jobs.activeFor(m.id) ? 'Wait for what’s running on this machine to finish.' : '');
+	const checkWhy = $derived(m.state !== 'running' ? 'Start the machine first.' : jobs.activeFor(m.id) ? 'Wait for the current job to finish.' : '');
 
 	const specs = $derived(
 		[
@@ -52,8 +52,8 @@
 			['Owner', `${session.nameOf(m.owner_id, m.owner_login)}${isOwner ? ' (you)' : ''}`],
 			['Created', dateTime(m.created_at), '', utcTitle(m.created_at)],
 			['Came from', m.imported ? 'Found on the host (made outside Testlab)' : 'Created in Testlab'],
-			['Deletes itself', m.expires_at ? `Set for ${dateOnly(m.expires_at)}. Automatic deletion is coming soon; until then it stays.` : 'Never. Stays until you delete it.', '', m.expires_at ? utcTitle(m.expires_at) : undefined],
-			['Shared with the team', m.shared ? 'Yes: every teammate can open and use it' : 'No: only the owner and admins can use it'],
+			['Deletes itself', m.expires_at ? `Set for ${dateOnly(m.expires_at)} (automatic deletion not enabled yet)` : 'Never', '', m.expires_at ? utcTitle(m.expires_at) : undefined],
+			['Shared', m.shared ? 'Yes: anyone can open and use it' : 'No: only the owner and admins'],
 			...(session.isAdmin ? [['Name on the host', m.backend_ref, 'mono']] : [])
 		] as [string, string, string?, string?][]
 	);
@@ -87,10 +87,10 @@
 			</div>
 			<div class="sm muted" style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
 				{#if m.state === 'running'}
-					<span>Running. {terminal ? 'Open the terminal' : 'Open the desktop'} to use it.</span>
+					<span>Running.</span>
 					{#if canUse}<a href="/machines/{m.id}/console">{terminal ? 'Open terminal' : 'Open desktop'}</a>{/if}
 				{:else}
-					<span>The screen shows here while the machine is running.</span>
+					<span>Screen preview appears while running.</span>
 				{/if}
 			</div>
 		</section>
@@ -104,10 +104,10 @@
 			</div>
 			<p class="sm muted">
 				{#if m.agent_state === 'installed'}Reporting to ControlUp{m.agent_version ? `, version ${m.agent_version}` : ''}.
-				{:else if m.agent_state === 'installing'}Installing now. The machine keeps running.
-				{:else if m.agent_state === 'failed'}The last install didn’t work. The Agent tab says why and lets you try again.
-				{:else if !agentPossible}No agent profile installs the agent on this system yet.
-				{:else}It isn’t reporting to ControlUp. Install it from the Agent tab: Testlab saves a “before-agent” snapshot first.{/if}
+				{:else if m.agent_state === 'installing'}Installing.
+				{:else if m.agent_state === 'failed'}Last install failed. See the Agent tab for details.
+				{:else if !agentPossible}No agent profile supports this system yet.
+				{:else}Not reporting to ControlUp. Installing takes a “before-agent” snapshot first.{/if}
 			</p>
 			<div class="row">
 				{#if m.agent_state === 'installed'}
@@ -128,7 +128,7 @@
 			<h2 id="notes-t" class="sec-title">Notes</h2>
 			{#if canManage}
 				<label for="notes" class="sr-only">Notes about {m.name}</label>
-				<textarea id="notes" class="input" rows="3" maxlength="4000" bind:value={() => draft ?? m.notes, (v) => (draft = v)} placeholder="What is this machine for? Anything teammates should know before touching it?"></textarea>
+				<textarea id="notes" class="input" rows="3" maxlength="4000" bind:value={() => draft ?? m.notes, (v) => (draft = v)} placeholder="What it’s for, and anything others should know before using it"></textarea>
 				<div class="row">
 					<button type="button" class="btn btn-sec btn-sm" disabled={!notesDirty || savingNotes} onclick={saveNotes}>{savingNotes ? 'Saving…' : 'Save notes'}</button>
 					{#if notesDirty}<button type="button" class="btn btn-gh btn-sm" onclick={() => (draft = null)}>Undo changes</button>{/if}
@@ -143,7 +143,7 @@
 				<div style="flex:1 1 320px">
 					<h2 id="arch-t" class="sec-title">Archive this machine</h2>
 					<p class="sm muted" style="margin-top:2px">
-						Not using it for a while? Archiving moves it, compressed, to the archive drive{m.disk_used_gib != null ? ` and frees ${m.disk_used_gib} GB` : ''} on the host and in your disk quota. Restore it any time, as it was.
+						Moves it, compressed, to the archive drive{m.disk_used_gib != null ? `, freeing ${m.disk_used_gib} GB` : ''} on the host and in your disk quota. Restore it any time.
 					</p>
 				</div>
 				<button type="button" class="btn btn-sec" disabled={!onarchive} onclick={() => onarchive?.()}><Icon name="archive" />Archive…</button>
@@ -156,11 +156,11 @@
 					<h2 id="del-t" class="sec-title">Delete this machine</h2>
 					{#if m.imported}
 						<p class="sm muted" style="margin-top:2px">
-							Testlab didn’t create this machine (it was found on the host), so it won’t delete it. An admin can remove it on the host itself if it’s really no longer needed.
+							Imported machines can’t be deleted from Testlab. An admin can remove it on the host.
 						</p>
 					{:else}
 						<p class="sm muted" style="margin-top:2px">
-							Removes the machine, its disk{snapshotCount ? ` and its ${plural(snapshotCount, 'snapshot')}` : ''} for good. Take what you need off it first.
+							Removes the machine, its disk{snapshotCount ? ` and its ${plural(snapshotCount, 'snapshot')}` : ''} permanently.
 						</p>
 					{/if}
 				</div>
@@ -184,7 +184,7 @@
 		{#if canManage}
 			<label class="check" style="padding-top:12px;border-top:1px solid var(--border)">
 				<input type="checkbox" checked={m.shared} onchange={(e) => void setShared(m, e.currentTarget.checked)} />
-				<span><span class="label">Share with team</span><span class="help" style="display:block;margin-top:2px">{SHARE_HELP}</span></span>
+				<span><span class="label">Share</span><span class="help" style="display:block;margin-top:2px">{SHARE_HELP}</span></span>
 			</label>
 		{/if}
 	</section>

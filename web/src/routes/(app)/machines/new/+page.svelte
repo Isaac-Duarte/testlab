@@ -183,7 +183,7 @@
 			<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a><span aria-hidden="true">/</span><span aria-current="page">New machine</span></nav>
 			<h1 style="margin-top:6px">New machine</h1>
 			<p class="lead">
-				{step === 5 ? (ready ? 'It’s ready to use.' : 'It’s on its way.') : 'Four short steps. Nothing is created until you press Create machine, and you can change anything on the way.'}
+				{step === 5 ? (ready ? 'It’s ready to use.' : 'It’s on its way.') : 'Nothing is created until you press Create machine.'}
 			</p>
 		</div>
 		{#if step < 5}<a class="btn btn-gh" href="/">Cancel</a>{/if}
@@ -197,7 +197,7 @@
 				{#if step === 1}
 					<div>
 						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">Choose an operating system</h2>
-						<p class="sm muted" style="margin-top:4px">This is what the machine runs. Pick the one you need to test on; you can make more machines later.</p>
+						<p class="sm muted" style="margin-top:4px"></p>
 					</div>
 					{#if cat.isError}
 						<ErrorNote error={cat.error} context="Couldn’t load the list of systems" onretry={() => cat.refetch()} />
@@ -211,11 +211,11 @@
 							<div class="note info" role="note">
 								<Icon name="info" />
 								<span>
-									<b style="font-weight:600">Nothing can be created yet.</b>
+									<b style="font-weight:600">No base images yet.</b>
 									{#if session.isAdmin}
-										Each system needs its base image first. Ubuntu Server is the quickest: a few minutes on the <a href="/images">Images</a> page.
+										Prepare one on <a href="/images">Images</a>. Ubuntu Server takes a few minutes.
 									{:else}
-										An admin needs to prepare a base image first. Ask an admin to set one up on the Images page.
+										An admin needs to prepare one on the Images page.
 									{/if}
 								</span>
 							</div>
@@ -239,7 +239,7 @@
 				{:else if step === 2}
 					<div>
 						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">Choose a size</h2>
-						<p class="sm muted" style="margin-top:4px">Every machine borrows RAM from the host, which the whole team shares. The bar on each size shows what it would take.</p>
+						<p class="sm muted" style="margin-top:4px">RAM comes from the shared host. Each bar shows what the size would take.</p>
 					</div>
 					{#if cap.isError}
 						<ErrorNote error={cap.error} context="Couldn’t check how much room the host has" onretry={() => cap.refetch()} />
@@ -274,7 +274,7 @@
 									</div>
 									<p class="help {customProblem ? 'err' : ''}">
 										{customProblem ||
-											`Changing these switches the size to Custom. ${cap.data ? `The host has ${cap.data.cpu_threads} CPU threads; machines share them, so 8 vCPU or less is a good limit.` : ''}`}
+											`${cap.data ? `The host has ${cap.data.cpu_threads} CPU threads, shared by all machines. 8 vCPU or less is a good limit.` : ''}`}
 									</p>
 								</fieldset>
 								<div class="field">
@@ -298,7 +298,7 @@
 										<option disabled>Isolated (coming soon)</option>
 										<option disabled>{session.isAdmin ? 'Office LAN (coming soon)' : 'Office LAN (admins only, coming soon)'}</option>
 									</select>
-									<span class="help">The Lab network reaches the internet, and others reach the machine only through Testlab. Other networks arrive in a later release.</span>
+									<span class="help">Internet access; inbound only through Testlab. More networks later.</span>
 								</div>
 								<div class="field">
 									<label class="label" for="exp">Delete automatically <span class="chip" style="margin-left:4px">Coming soon</span></label>
@@ -308,7 +308,7 @@
 										<option>After 7 days</option>
 										<option>After 30 days</option>
 									</select>
-									<span class="help">Stays until you delete it. Later you can pick a time: we remind you the day before, then it’s stopped and kept 7 days, then deleted.</span>
+									<span class="help">Kept until you delete it.</span>
 								</div>
 							</div>
 						{/if}
@@ -316,12 +316,12 @@
 				{:else if step === 3}
 					<div>
 						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">ControlUp agent</h2>
-						<p class="sm muted" style="margin-top:4px">The agent lets ControlUp monitor this machine. Testlab installs it for you after setup, so the machine shows up in ControlUp a minute after it’s ready.</p>
+						<p class="sm muted" style="margin-top:4px">Installed after setup. The machine appears in ControlUp about a minute after it’s ready.</p>
 					</div>
 					{#if agentProfiles.isError}
 						<ErrorNote error={agentProfiles.error} context="Couldn’t load the agent profiles" onretry={() => agentProfiles.refetch()} />
 					{:else if !agentProfiles.isPending && usable.length === 0}
-						<div class="note info"><Icon name="info" /><span>No agent profile installs the agent on {os.name} yet, so this machine won’t have one. An admin can set one up under Agent profiles.</span></div>
+						<div class="note info"><Icon name="info" /><span>No agent profile supports {os.name} yet. An admin can add one under Agent profiles.</span></div>
 					{/if}
 					<RadioGroup.Root bind:value={() => agentChoice, (v) => (agentPick = v)} aria-label="ControlUp agent" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">
 						{#each agentProfiles.data ?? [] as p (p.id)}
@@ -336,29 +336,29 @@
 									<span style="display:flex;justify-content:space-between;width:100%;gap:8px"><span style="font-weight:600;font-size:15px">{p.name}</span><span class="radio"><span></span></span></span>
 									{#if p.tenant}<span class="sm muted">Reports to {p.tenant}.</span>{/if}
 									<span class="chip" style="align-self:flex-start">{methodLabel(method)}</span>
-									<span class="xs muted">{method === 'automatic' ? 'Testlab installs it after the clean snapshot, so clean stays from before the agent.' : 'You follow an admin’s steps inside the machine and tick them off on its Agent tab.'}</span>
+									<span class="xs muted">{method === 'automatic' ? 'Installed after the clean snapshot, so clean has no agent.' : 'Follow the steps on the machine’s Agent tab.'}</span>
 								</RadioGroup.Item>
 							{/if}
 						{/each}
 						<RadioGroup.Item value="none" class="tile">
 							<span style="display:flex;justify-content:space-between;width:100%;gap:8px"><span style="font-weight:600;font-size:15px">No agent</span><span class="radio"><span></span></span></span>
-							<span class="sm muted">A plain machine. You can install the agent later from the machine’s Agent tab.</span>
+							<span class="sm muted">Install it later from the Agent tab if needed.</span>
 						</RadioGroup.Item>
 					</RadioGroup.Root>
 					{#if usable.length > 0}
-						<span class="help">An agent profile is a saved tenant and registration code that an admin set up. Pick the first one unless someone asked you to use another.</span>
+						<span class="help">A profile is a tenant and registration code set up by an admin.</span>
 					{/if}
 					<label class="check boxed" for="snap">
 						<input id="snap" type="checkbox" bind:checked={cleanSnap} />
 						<span>
 							<span class="label">Take the clean snapshot</span>
-							<span class="help" style="display:block;margin-top:2px">Clean = the machine right after Testlab sets it up, before the agent and your changes. Reset to clean then gives you that fresh machine in one click.</span>
+							<span class="help" style="display:block;margin-top:2px">The machine right after setup, before the agent and your changes. Reset to clean returns to it.</span>
 						</span>
 					</label>
 				{:else if step === 4}
 					<div>
 						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">Review and name</h2>
-						<p class="sm muted" style="margin-top:4px">Check the choices, then create. You can change anything by going back.</p>
+						<p class="sm muted" style="margin-top:4px"></p>
 					</div>
 					<div class="field" style="max-width:460px">
 						<label class="label" for="mname">Machine name <span class="opt">(required)</span></label>
@@ -390,7 +390,7 @@
 						</span>
 					</div>
 					<dl style="margin:0;border:1px solid var(--border);border-radius:10px;overflow:hidden">
-						{#each [{ k: 'Operating system', v: os.name, n: 1 }, { k: 'Size', v: `${gb(resources.memory_mib)} RAM, ${resources.vcpus} vCPU, disk up to ${resources.disk_gib} GB`, n: 2 }, { k: 'Options', v: `Lab network, graphics card ${gpu ? 'on' : 'off'}, kept until you delete it`, n: 2 }, { k: 'ControlUp agent', v: agentSummary, n: 3 }, { k: 'Clean snapshot', v: cleanSnap ? (agentMethod === 'automatic' ? 'Taken before the agent goes on' : 'Taken when it’s ready') : 'Not taken', n: 3 }] as r, i (r.k)}
+						{#each [{ k: 'Operating system', v: os.name, n: 1 }, { k: 'Size', v: `${gb(resources.memory_mib)} RAM, ${resources.vcpus} vCPU, disk up to ${resources.disk_gib} GB`, n: 2 }, { k: 'Options', v: `Lab network, graphics card ${gpu ? 'on' : 'off'}, kept until you delete it`, n: 2 }, { k: 'ControlUp agent', v: agentSummary, n: 3 }, { k: 'Clean snapshot', v: cleanSnap ? (agentMethod === 'automatic' ? 'Before the agent is installed' : 'When it’s ready') : 'Not taken', n: 3 }] as r, i (r.k)}
 							<div style="display:grid;grid-template-columns:160px minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px 16px;{i ? 'border-top:1px solid var(--border)' : ''}">
 								<dt class="sm muted">{r.k}</dt>
 								<dd style="margin:0">{r.v}</dd>
@@ -411,7 +411,7 @@
 					{#if step > 1}
 						<button type="button" class="btn btn-gh" onclick={() => go(step - 1)}><Icon name="chevronLeft" />Back</button>
 					{:else}
-						<span class="sm muted">Step 1 of 4. Nothing is created until the last step.</span>
+						<span class="sm muted">Step 1 of 4</span>
 					{/if}
 					{#if step < 4}
 						<button type="button" class="btn btn-pri" disabled={!canNext} onclick={() => go(step + 1)}>Next: {STEPS[step].label.toLowerCase()}<Icon name="chevronRight" /></button>
@@ -447,7 +447,7 @@
 						/>
 						<span class="xs {cost.host.fits ? 'muted' : 'err-text'}">
 							{cost.host.fits
-								? `Leaves ${gb(cost.host.freeAfterMib)} free for the team. The host has ${gb(ram.poolMib)} for machines (${gb(cap.data?.memory_total_mib ?? 0)} minus ${gb(ram.reservedMib)} held back).`
+								? `Leaves ${gb(cost.host.freeAfterMib)} free of ${gb(ram.poolMib)} for machines.`
 								: `Doesn’t fit: only ${gb(ram.freeMib)} free.`}
 						</span>
 					{:else if cap.isPending}
@@ -472,9 +472,9 @@
 						/>
 					{/if}
 					<span class="xs {cost.quota.fits ? 'muted' : 'err-text'}">
-						{#if cost.quota.exempt}Admins have no quota. Only free room on the host limits you.
-						{:else if cost.quota.fits}Your running machines use {gb(cost.quota.use.memoryMib)}. This one fits. Stopped machines don’t count.
-						{:else}Over your quota. Stop one of your machines or ask an admin for more.{/if}
+						{#if cost.quota.exempt}Admins have no quota.
+						{:else if cost.quota.fits}Fits. Your running machines use {gb(cost.quota.use.memoryMib)}.
+						{:else}Over your quota. Stop a machine or ask an admin for more.{/if}
 					</span>
 				</div>
 			</aside>
@@ -518,13 +518,13 @@
 						<span class="sm muted">{job?.eta_seconds != null ? `${timeLeft(job.eta_seconds)}. ` : ''}{ready ? `Created by ${session.me.display_name}.` : `Started by ${session.me.display_name}.`}</span>
 					</div>
 					{#if !ready && m.os === 'windows'}
-						<div class="note info" role="note" style="max-width:480px;margin:0"><Icon name="clock" /><span>Windows takes about {os.minutes} minutes, including <b style="font-weight:600">one automatic restart</b>. If the progress stands still for a few minutes, it hasn’t hung: Windows is setting itself up.</span></div>
+						<div class="note info" role="note" style="max-width:480px;margin:0"><Icon name="clock" /><span>Windows takes about {os.minutes} minutes, including <b style="font-weight:600">one automatic restart</b>. Progress can stall for several minutes; that’s normal.</span></div>
 					{/if}
-					{#if !ready}<p class="sm muted" style="max-width:440px">You can close this tab. The machine keeps building on the server, and its card on Machines shows the progress. We’ll tell you when it’s ready.</p>{/if}
+					{#if !ready}<p class="sm muted" style="max-width:440px">You can close this tab. Progress shows on the machine’s card.</p>{/if}
 					<div class="row">
 						{#if ready}
 							<a class="btn btn-pri btn-lg" href="/machines/{m.id}/console"><Icon name={os.terminal ? 'terminal' : 'desktop'} size={18} />{os.terminal ? 'Open terminal' : 'Open desktop'}</a>
-							<a class="btn btn-gh btn-lg" href="/machines/{m.id}">See its details</a>
+							<a class="btn btn-gh btn-lg" href="/machines/{m.id}">Details</a>
 						{:else}
 							<a class="btn btn-pri btn-lg" href="/?new={m.id}">Go to machines</a>
 						{/if}

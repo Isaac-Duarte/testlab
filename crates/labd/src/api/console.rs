@@ -216,11 +216,11 @@ pub async fn open_console(
     if !can_open_console(&user, &m) {
         return Err(LabError::forbidden(
             format!(
-                "Only {} (the owner) or an admin can open this machine's console, because it isn't shared with the team",
+                "Only {} (the owner) or an admin can open this machine's console; it isn't shared",
                 m.owner_login
             ),
             Some(&format!(
-                "Ask {} to share it with the team, or create your own machine.",
+                "Ask {} to share it, or create your own machine.",
                 m.owner_login
             )),
         )

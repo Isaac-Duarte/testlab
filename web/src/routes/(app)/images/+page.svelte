@@ -69,17 +69,17 @@
 		<div>
 			<h1>Images</h1>
 			<p class="lead">
-				Every machine is a quick copy of a <b style="font-weight:600">base image</b>. An admin prepares each operating system’s base image once, here, and then the whole team can create machines from it.
+				Every machine is a linked copy of a <b style="font-weight:600">base image</b>. Prepare each OS once here; anyone can then create machines from it.
 			</p>
 		</div>
 	</div>
 
 	{#if !session.isAdmin}
-		<div class="note info" role="note"><Icon name="info" /><span>Only admins can add, build or delete images. This page shows what’s ready and what’s being prepared.</span></div>
+		<div class="note info" role="note"><Icon name="info" /><span>Only admins can add, build or delete images.</span></div>
 	{:else if nothingReady}
 		<div class="note info" role="note">
 			<Icon name="info" />
-			<span><b style="font-weight:600">Start here.</b> Nothing can be created yet. The quickest start is <b style="font-weight:600">Ubuntu Server</b>: press Download below and it’s ready in a few minutes. Windows 11 needs its installer ISO and a 15-minute build.</span>
+			<span><b style="font-weight:600">No base images yet.</b> <b style="font-weight:600">Ubuntu Server</b> is quickest: Download, ready in a few minutes. Windows 11 needs its installer ISO and a 15-minute build.</span>
 		</div>
 	{/if}
 
@@ -98,7 +98,7 @@
 		{#if manual.length}
 			<section class="card pad stack" style="gap:10px" aria-labelledby="later-t">
 				<h2 id="later-t" class="sec-title">Not automated yet</h2>
-				<p class="sm muted">These show in the New machine list so people know they’re coming, but nobody can create them yet.</p>
+				<p class="sm muted">Listed in New machine as coming soon; can’t be created yet.</p>
 				<ul class="plain stack" style="gap:6px">
 					{#each manual as s (s.os.id)}
 						<li class="sm" style="display:flex;gap:8px;flex-wrap:wrap"><span style="font-weight:600">{s.os.name}</span><span class="muted">{s.os.reason ?? 'Not automated yet.'}</span></li>
@@ -112,7 +112,7 @@
 				{@const used = cap.data.disk_total_gib - cap.data.disk_free_gib}
 				<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><span style="font-weight:600">Disk on {cap.data.hostname}</span><span class="sm num">{used} of {cap.data.disk_total_gib} GB used</span></div>
 				<Meter label="Disk on the host" total={cap.data.disk_total_gib} valueText="{used} of {cap.data.disk_total_gib} GB used" segments={[{ value: used, kind: 'used' }]} />
-				<span class="xs muted">{cap.data.disk_free_gib} GB free for images, machines and snapshots. The files below take {totalBytes ? fileSize(totalBytes) : 'nothing yet'}{library.some((i) => !i.managed) ? ' (files added from the host stay where they are)' : ''}.</span>
+				<span class="xs muted">{cap.data.disk_free_gib} GB free for images, machines and snapshots. The files below take {totalBytes ? fileSize(totalBytes) : 'nothing yet'}{library.some((i) => !i.managed) ? ' (files added from the host aren’t moved)' : ''}.</span>
 			{:else}
 				<span class="sm muted">Checking the host’s disk…</span>
 			{/if}
@@ -121,7 +121,7 @@
 		<section class="card scroll" aria-labelledby="files-t">
 			<div style="padding:16px 20px 4px"><h2 id="files-t" class="sec-title">Files in the library</h2></div>
 			{#if library.length === 0}
-				<p class="sm muted" style="padding:8px 20px 18px">No files yet. They appear here as they’re downloaded, added or built.</p>
+				<p class="sm muted" style="padding:8px 20px 18px">No files yet.</p>
 			{:else}
 				<div role="table" aria-labelledby="files-t" style="min-width:760px">
 					<div role="row" class="trow head" style={cols}>
@@ -168,7 +168,7 @@
 				</div>
 			{/if}
 		</section>
-		<p class="sm muted">A base image can’t be deleted while any machine uses it: machines are built on top of it and keep reading from it. An installer can’t be deleted while a base image built from it exists.</p>
+		<p class="sm muted">A base image can’t be deleted while machines use it. An installer can’t be deleted while a base image built from it exists.</p>
 	{/if}
 </div>
 

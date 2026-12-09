@@ -22,8 +22,8 @@ export function osName(os: OsFamily): string {
 }
 
 export const NO_GUIDED_STEPS = {
-	chrome_os: 'An admin hasn’t written the ChromeOS steps yet.',
-	other: 'An admin hasn’t written the steps for this system yet.'
+	chrome_os: 'No ChromeOS steps yet. An admin can add them under Agent profiles.',
+	other: 'No steps for this system yet. An admin can add them under Agent profiles.'
 };
 
 export function noStepsText(os: OsFamily): string {
@@ -84,10 +84,10 @@ export const AGENT_JOB_KINDS: ReadonlySet<JobKind> = new Set<JobKind>([
 ]);
 
 export const COMMAND_PLACEHOLDERS: [string, string][] = [
-	['{installer}', 'where Testlab put the installer inside the machine'],
+	['{installer}', 'installer path in the machine'],
 	['{tenant}', 'the profile’s tenant'],
 	['{code}', 'the registration code'],
-	['{log}', 'where the installer writes its log (Collect logs picks it up)']
+	['{log}', 'install log path (picked up by Collect logs)']
 ];
 
 export const DEFAULT_WINDOWS_COMMAND = 'msiexec /i "{installer}" /qn DEVREGCODE="{code}" TENANT="{tenant}" ALLUSERS=1 /l*v "{log}"';
@@ -108,7 +108,7 @@ export const SOURCE_LABELS: Record<InstallerSource, string> = {
 /** Shown instead of a code until an admin asks to see it. */
 export const MASKED_CODE = '••••••••';
 
-export const DEFAULT_CODE_HELP = `Ask whoever runs your ControlUp tenant for the registration code, then paste it here with **Change code**. Testlab stores it encrypted; teammates never need it.`;
+export const DEFAULT_CODE_HELP = `Get the registration code from your ControlUp tenant admin and paste it with **Change code**. It’s stored encrypted; members never see it.`;
 
 // ---- Profile editor draft ----
 
@@ -178,9 +178,9 @@ export function methodInput(d: MethodDraft): AgentOsMethodInput {
 /** Why the draft can't be saved yet, or '' when it can. */
 export function draftProblem(d: ProfileDraft, isNew: boolean): string {
 	if (!d.name.trim()) return 'Give the profile a name.';
-	if (!d.tenant.trim()) return 'Say which tenant it reports to.';
+	if (!d.tenant.trim()) return 'Enter the tenant.';
 	if (isNew && !d.code.trim()) return 'Paste the registration code.';
-	if (d.proxy.trim() && !/^[^\s:/]+(:[^\s:/]+)*:\d{1,5}$/.test(d.proxy.trim())) return 'Write the proxy as host:port, e.g. proxy.example.com:8080.';
+	if (d.proxy.trim() && !/^[^\s:/]+(:[^\s:/]+)*:\d{1,5}$/.test(d.proxy.trim())) return 'Use host:port for the proxy, like proxy.example.com:8080.';
 	if (d.proxy_test_ip.trim() && !d.proxy.trim()) return 'A proxy test IP needs a proxy too.';
 	for (const o of AGENT_OSES) {
 		const m = d.methods[o.key];

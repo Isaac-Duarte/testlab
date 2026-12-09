@@ -59,7 +59,7 @@
 	<div class="ph">
 		<div>
 			<h1>Machines</h1>
-			<p class="lead">Test computers on the team’s shared host that open right here in your browser. Break them on purpose: a snapshot puts them back in one click.</p>
+			<p class="lead">Test VMs on the shared host, opened in the browser. Take a snapshot before you break something.</p>
 		</div>
 		{#if !emptyMine}
 			<a class="btn btn-pri btn-lg" href="/machines/new"><Icon name="plus" size={18} stroke={2.2} />New machine</a>
@@ -108,12 +108,12 @@
 		<div class="card" style="padding:28px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap">
 			{#if q.trim()}
 				<span style="font-size:16px">No machines match “{q.trim()}”.</span>
-				<button type="button" class="btn btn-sec" onclick={() => (q = '')}>Clear the search to see all {list.length}</button>
+				<button type="button" class="btn btn-sec" onclick={() => (q = '')}>Clear search ({list.length})</button>
 			{:else if view === 'archived'}
-				<span style="font-size:16px">No archived machines. Archive one you aren’t using from its page to free room on the host.</span>
+				<span style="font-size:16px">No archived machines. Archive an idle machine from its page to free host space.</span>
 			{:else}
-				<span style="font-size:16px">Nobody on the team has a machine yet.</span>
-				<a class="btn btn-pri" href="/machines/new">Create the first one</a>
+				<span style="font-size:16px">No machines yet.</span>
+				<a class="btn btn-pri" href="/machines/new">New machine</a>
 			{/if}
 		</div>
 	{:else}
@@ -132,7 +132,7 @@
 			{/each}
 		</div>
 		{#if view === 'archived'}
-			<p class="sm muted">Archived machines are kept, compressed, on the archive drive. They use no RAM and don’t count toward disk quotas. Restore one to use it again.</p>
+			<p class="sm muted">Archived machines are stored compressed on the archive drive. They use no RAM and don’t count toward disk quotas.</p>
 		{:else if view === 'mine' && all.length > mine.length}
 			<p class="sm muted">
 				{plural(all.length - mine.length, 'more machine')} under <button type="button" class="link-btn" onclick={() => (view = 'team')}>Team</button>.

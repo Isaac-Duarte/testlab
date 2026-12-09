@@ -28,14 +28,14 @@
 	}
 </script>
 
-<Dialog bind:open alert title="Archive {m.name}?" description="Archiving puts the machine away on the archive drive. You can restore it later, exactly as it is now.">
+<Dialog bind:open alert title="Archive {m.name}?" description="Moves the machine to the archive drive. Restore it later exactly as it is now.">
 	<ol class="steps sm">
-		<li>{running ? 'It stops the machine first. Save anything open in it.' : 'The machine is already stopped.'}</li>
-		<li>It copies the machine, compressed, to the archive drive{#if where}&nbsp;(<span class="mono" style="overflow-wrap:anywhere">{where.path}</span>){/if}.</li>
-		<li>It removes the machine’s disk from the host. That frees {frees} on the host and in your disk quota.</li>
+		<li>{running ? 'Stops the machine first. Save any open work.' : 'The machine is already stopped.'}</li>
+		<li>Copies the machine, compressed, to the archive drive{#if where}&nbsp;(<span class="mono" style="overflow-wrap:anywhere">{where.path}</span>){/if}.</li>
+		<li>Removes its disk from the host, freeing {frees} on the host and in your disk quota.</li>
 	</ol>
 	<p class="sm">{snapshotFate(snapshots?.map((s) => s.name))}</p>
-	<p class="sm muted">While archived it can’t be started or opened. It stays listed under Archived on the Machines page; Restore copies it back. Big machines take a few minutes each way.</p>
+	<p class="sm muted">Archived machines can’t be started or opened; they’re listed under Archived on Machines. Large machines take a few minutes each way.</p>
 	{#if where && !where.available}
 		<div class="note warn" role="note">
 			<Icon name="warning" />

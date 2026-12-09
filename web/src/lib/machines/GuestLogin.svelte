@@ -44,7 +44,7 @@
 			await navigator.clipboard.writeText(text);
 			toasts.success(`${what} copied`);
 		} catch {
-			toasts.error(`Couldn’t copy the ${what.toLowerCase()}`, 'The browser didn’t allow it.', 'Select the text and copy it yourself.');
+			toasts.error(`Couldn’t copy the ${what.toLowerCase()}`, 'The browser didn’t allow it.', 'Select the text and copy it manually.');
 		}
 	}
 </script>
@@ -55,7 +55,7 @@
 		{#if login}<button bind:this={hideBtn} type="button" class="btn btn-gh btn-sm" onclick={hide}><Icon name="eye" />Hide</button>{/if}
 	</div>
 	{#if none}
-		<p class="sm muted">Testlab didn’t set up an account on this machine, so there’s no login to show. Use the account you made when you installed it.</p>
+		<p class="sm muted">No Testlab-created account on this machine. Use the account set up during install.</p>
 	{:else if login}
 		<dl class="stack" style="gap:8px;margin:0">
 			{#each [['User name', login.username], ['Password', login.password], [m.os === 'windows' ? 'Computer name' : 'Host name', login.hostname]] as [k, v] (k)}
@@ -69,13 +69,13 @@
 			{/each}
 		</dl>
 		<p class="xs muted">
-			Showing it was recorded in the audit log.
+			Recorded in the audit log.
 			{m.os === 'windows'
-				? 'Remote Desktop signs you in by itself; you need these for things like “Run as administrator” or a locked screen.'
-				: 'Type them at the terminal’s login prompt. The password also works for sudo and SSH.'}
+				? 'Remote Desktop signs in automatically. Use these for “Run as administrator” or a locked screen.'
+				: 'For the terminal login prompt. The password also works for sudo and SSH.'}
 		</p>
 	{:else}
-		<p class="sm muted">The user name and password of the account Testlab made in this machine. Every time someone shows them, it’s recorded in the audit log.</p>
+		<p class="sm muted">The account Testlab created on this machine. Showing it is recorded in the audit log.</p>
 		<button type="button" class="btn btn-sec btn-sm" style="align-self:flex-start" disabled={busy} onclick={reveal}><Icon name="lock" />{busy ? 'Getting it…' : 'Show login'}</button>
 	{/if}
 	{#if error}<ErrorNote {error} context="Couldn’t show the login" onretry={reveal} />{/if}

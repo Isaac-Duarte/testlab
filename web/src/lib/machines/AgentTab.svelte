@@ -55,9 +55,9 @@
 	const running = $derived(m.state === 'running');
 	const why = $derived(
 		!canAct
-			? 'Only the owner, admins, and teammates it’s shared with can change its agent.'
+			? 'Only the owner and admins can change the agent on an unshared machine.'
 			: job
-				? 'Wait for what’s running on this machine to finish.'
+				? 'Wait for the current job to finish.'
 				: !running
 					? 'Start the machine first.'
 					: ''
@@ -140,10 +140,10 @@
 			{#if guided}
 				<hr class="rule" />
 				{#if a.steps.length === 0}
-					<div class="note warn"><Icon name="warning" /><span>{noStepsText(m.os)} Ask an admin to add them under Agent profiles.</span></div>
+					<div class="note warn"><Icon name="warning" /><span>{noStepsText(m.os)}</span></div>
 				{:else}
 					<fieldset class="stack" style="gap:12px;border:1px solid var(--border);border-radius:10px;padding:14px 16px;margin:0" disabled={!canAct || saving}>
-						<legend class="label" style="padding:0 6px">Do these inside the machine, then tick each one</legend>
+						<legend class="label" style="padding:0 6px">Do these inside the machine and tick each one</legend>
 						{#each a.steps as s, i (i)}
 							<label class="check" for="gstep-{i}">
 								<input id="gstep-{i}" type="checkbox" checked={s.done} onchange={(e) => void tick(i, e.currentTarget.checked)} />
@@ -156,10 +156,10 @@
 					</fieldset>
 					<div class="row" style="gap:12px">
 						{#if allDone}
-							<p class="sm" role="status"><Icon name="check" size={14} /> Every step is done, so Testlab counts the agent as installed.</p>
+							<p class="sm" role="status"><Icon name="check" size={14} /> All steps done. Agent marked as installed.</p>
 						{:else}
 							<button type="button" class="btn btn-sec" disabled={!canAct || saving} onclick={markAll}>Mark all done</button>
-							<span class="xs muted" style="flex:1 1 240px">When every step is ticked, Testlab records the agent as installed.{canAct ? '' : ' Only the owner, admins, and teammates it’s shared with can tick them.'}</span>
+							<span class="xs muted" style="flex:1 1 240px">The agent is marked installed when every step is ticked.{canAct ? '' : ' Only the owner and admins can tick them on an unshared machine.'}</span>
 						{/if}
 					</div>
 				{/if}
@@ -168,32 +168,32 @@
 				{#if profiles.isPending}
 					<Skeleton h="60px" />
 				{:else if usable.length === 0}
-					<p class="sm muted">No agent profile installs the agent on {os} yet. An admin can set one up under <a href="/agents">Agent profiles</a>.</p>
+					<p class="sm muted">No agent profile supports {os} yet. An admin can add one under <a href="/agents">Agent profiles</a>.</p>
 				{:else}
 					<div class="field" style="max-width:420px">
 						<label class="label" for="ag-prof">Agent profile</label>
 						<select id="ag-prof" class="input" value={profileId} onchange={(e) => (pickedId = e.currentTarget.value)} disabled={!canAct}>
 							{#each usable as p (p.id)}<option value={p.id}>{p.name}{p.tenant ? ` (${p.tenant})` : ''}, {methodLabel(p.methods[m.os].method).toLowerCase()}</option>{/each}
 						</select>
-						<span class="help">Says which ControlUp tenant it reports to. Pick the one your team uses unless someone asked for another.</span>
+						<span class="help">Sets the ControlUp tenant it reports to.</span>
 					</div>
 					{#if pickedMethod?.method === 'automatic' && picked}
-						<div class="note info"><Icon name="snapshot" /><span>Testlab first saves a <b class="mono" style="font-weight:600">before-agent</b> snapshot, then installs the agent. If anything looks wrong afterwards, go back to before-agent from the Snapshots tab. About a minute; the machine keeps running.</span></div>
+						<div class="note info"><Icon name="snapshot" /><span>Takes a <b class="mono" style="font-weight:600">before-agent</b> snapshot first, then installs. About a minute; the machine keeps running.</span></div>
 						{#if m.os === 'windows'}
 							<label class="row sm" style="gap:8px;align-items:flex-start">
 								<input type="checkbox" bind:checked={firstBoot} disabled={!canAct} style="margin-top:3px" />
-								<span>Start on first boot <span class="muted">(for a base image)</span><br /><span class="xs muted">The agent registers the next time the machine, or a copy of it, boots, rather than now (ONLYSTARTONBOOT=1).</span></span>
+								<span>Start on first boot <span class="muted">(for a base image)</span><br /><span class="xs muted">Registers on the next boot of this machine or a copy (ONLYSTARTONBOOT=1).</span></span>
 							</label>
 						{/if}
 						<div class="row">{@render action(agentState === 'failed' ? 'Try installing again' : 'Install agent', 'btn-pri', () => void installAgent(m, picked.id, picked.name, m.os === 'windows' && firstBoot))}</div>
 					{:else if pickedMethod?.method === 'guided' && picked}
-						<p class="sm muted">With this profile you install the agent yourself inside the machine, following the steps an admin wrote, and tick them off here.</p>
+						<p class="sm muted">This profile uses guided steps: install the agent inside the machine and tick each step here.</p>
 						{#if session.isAdmin && pickedMethod.steps.length === 0}
 							<div class="note warn"><Icon name="warning" /><span>{noStepsText(m.os)}</span></div>
 						{:else}
 							<div class="row">
 								<button type="button" class="btn btn-pri" disabled={!canAct || saving} onclick={startGuided}>Show the steps</button>
-								{#if !canAct}<span class="xs muted">Only the owner, admins, and teammates it’s shared with can do this.</span>{/if}
+								{#if !canAct}<span class="xs muted">Only the owner and admins can do this on an unshared machine.</span>{/if}
 							</div>
 						{/if}
 					{/if}
@@ -205,25 +205,25 @@
 				<div class="stack" style="gap:12px">
 					<div class="row" style="gap:12px">
 						{@render action('Check status', 'btn-sec', () => void checkAgent(m))}
-						<span class="sm muted" style="flex:1 1 260px">Looks inside the machine for the agent’s service and version.</span>
+						<span class="sm muted" style="flex:1 1 260px">Reads the agent’s service state and version from the machine.</span>
 					</div>
 					{#if agentState === 'installed' && a.profile_id && a.profile_name}
 						{@const pid = a.profile_id}
 						{@const pname = a.profile_name}
 						<div class="row" style="gap:12px">
 							{@render action('Reinstall', 'btn-sec', () => void installAgent(m, pid, pname))}
-							<span class="sm muted" style="flex:1 1 260px">Installs it again with the same profile (the existing before-agent snapshot is kept). Try this when it stops reporting.</span>
+							<span class="sm muted" style="flex:1 1 260px">Reinstalls with the same profile; keeps the existing before-agent snapshot. Use when it stops reporting.</span>
 						</div>
 					{/if}
 					<div class="row" style="gap:12px">
 						{@render action('Uninstall', 'btn-red', () => (uninstallOpen = true))}
-						<span class="sm muted" style="flex:1 1 260px">Takes the agent off. The machine stops reporting to ControlUp.</span>
+						<span class="sm muted" style="flex:1 1 260px">The machine stops reporting to ControlUp.</span>
 					</div>
 				</div>
 			{:else if agentState === 'not_installed' && !guided}
 				<div class="row" style="gap:12px">
 					{@render action('Check status', 'btn-gh', () => void checkAgent(m))}
-					<span class="xs muted" style="flex:1 1 260px">Installed it inside the machine yourself? Check status finds it.</span>
+					<span class="xs muted" style="flex:1 1 260px">Installed it manually? Check status detects it.</span>
 				</div>
 			{/if}
 		{/if}
@@ -231,7 +231,7 @@
 
 	<aside class="card pad side-col stack" style="gap:12px" aria-labelledby="logs-t">
 		<h2 id="logs-t" class="sec-title">Agent logs</h2>
-		<p class="sm muted">Zips the agent’s log folders so you can download them or attach them to a ticket.</p>
+		<p class="sm muted">Zips the agent’s log folders for download.</p>
 		{#if a?.logs}
 			<div class="stack" style="gap:4px;padding:12px;border-radius:10px;background:var(--muted)">
 				<a class="row" href={a.logs.download_url} download style="font-weight:600"><Icon name="download" size={16} />Download the newest logs</a>
@@ -244,7 +244,7 @@
 	</aside>
 </div>
 
-<Dialog bind:open={uninstallOpen} alert title="Remove the agent from {m.name}?" description="The machine stops reporting to ControlUp. You can install it again later from this tab.">
+<Dialog bind:open={uninstallOpen} alert title="Remove the agent from {m.name}?" description="The machine stops reporting to ControlUp. You can reinstall it from this tab.">
 	{#snippet actions()}
 		<button type="button" class="btn btn-gh" onclick={() => (uninstallOpen = false)}>Keep the agent</button>
 		<button

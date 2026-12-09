@@ -564,13 +564,13 @@ pub(crate) mod tests {
             status: 401,
             error: ApiError {
                 code: "unauthenticated".into(),
-                message: "We couldn't tell who you are".into(),
-                hint: Some("Open Testlab through Tailscale".into()),
+                message: "Couldn't identify you".into(),
+                hint: Some("Open Testlab from a device on the tailnet".into()),
             },
         };
         let r = e.render();
         assert!(r.starts_with(
-            "error: We couldn't tell who you are\n  hint: Open Testlab through Tailscale\n  note: "
+            "error: Couldn't identify you\n  hint: Open Testlab from a device on the tailnet\n  note: "
         ));
         let e = ClientError::Unreachable {
             url: "http://127.0.0.1:1".into(),

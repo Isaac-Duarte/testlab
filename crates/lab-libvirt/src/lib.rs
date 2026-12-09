@@ -715,7 +715,7 @@ fn delete_blocking(inner: &Inner, conn: &Connect, name: &str, keep_tpm: bool) ->
                         "machine removed, but {} could not be deleted: {e}",
                         f.display()
                     ),
-                    Some("Ask an admin to delete the file by hand."),
+                    Some("Ask an admin to delete the file manually."),
                 ));
             }
         }

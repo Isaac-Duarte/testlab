@@ -39,10 +39,10 @@ export type NameCheck = { ok: true; message: string } | { ok: false; message: st
  */
 export function checkMachineName(raw: string, taken: Iterable<string>): NameCheck {
 	const name = raw.trim();
-	if (!name) return { ok: false, message: 'Give the machine a name.' };
+	if (!name) return { ok: false, message: 'Enter a name.' };
 	if (name.length > MACHINE_NAME_MAX) {
 		const s = slugify(name);
-		return { ok: false, message: `Keep it to ${MACHINE_NAME_MAX} characters or fewer. Try “${s}”.`, suggestion: s };
+		return { ok: false, message: `Use ${MACHINE_NAME_MAX} characters or fewer. Try “${s}”.`, suggestion: s };
 	}
 	if (!/^[A-Za-z0-9._-]+$/.test(name) || !/^[A-Za-z0-9]/.test(name)) {
 		const s = slugify(name) || 'my-machine';
@@ -55,14 +55,14 @@ export function checkMachineName(raw: string, taken: Iterable<string>): NameChec
 	const set = new Set(taken);
 	if (set.has(name)) {
 		const s = firstFree(name, set);
-		return { ok: false, message: `You already have a machine called “${name}”. Try “${s}”.`, suggestion: s };
+		return { ok: false, message: `You already have a machine named “${name}”. Try “${s}”.`, suggestion: s };
 	}
-	return { ok: true, message: 'Looks good. You’ll see this name everywhere, including in ControlUp.' };
+	return { ok: true, message: 'Looks good. This name also appears in ControlUp.' };
 }
 
 export function checkSnapshotName(raw: string, taken: Iterable<string> = []): NameCheck {
 	const name = raw.trim();
-	if (!name) return { ok: false, message: 'Give the snapshot a name, like before-update.' };
+	if (!name) return { ok: false, message: 'Enter a name, like before-update.' };
 	if (name.length > SNAPSHOT_NAME_MAX || !/^[A-Za-z0-9._-]+$/.test(name)) {
 		const s = slugify(name, SNAPSHOT_NAME_MAX) || 'snapshot';
 		return { ok: false, message: `Use up to ${SNAPSHOT_NAME_MAX} letters, numbers, dots, dashes or underscores. Try “${s}”.`, suggestion: s };
@@ -70,7 +70,7 @@ export function checkSnapshotName(raw: string, taken: Iterable<string> = []): Na
 	const set = new Set(taken);
 	if (set.has(name)) {
 		const s = firstFree(name, set);
-		return { ok: false, message: `This machine already has a snapshot called “${name}”. Try “${s}”.`, suggestion: s };
+		return { ok: false, message: `A snapshot named “${name}” already exists. Try “${s}”.`, suggestion: s };
 	}
 	return { ok: true, message: '' };
 }

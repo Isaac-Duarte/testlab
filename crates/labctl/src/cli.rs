@@ -21,7 +21,7 @@ Authentication:
     e.g. --url https://testlab.<your-tailnet>.ts.net (or wherever Caddy/`tailscale serve`
     exposes labd).
   - On the host itself, requests to 127.0.0.1 carry no Tailscale identity and get
-    \"We couldn't tell who you are\". Either use the host's tailnet address (as above), or
+    \"Couldn't identify you\". Either use the host's tailnet address (as above), or
     run labd in dev mode (`dev_user = \"you@example.com\"` in labd.toml, or
     LABD_DEV_USER=you@example.com), which treats every request as that user. Never use
     dev mode in production.

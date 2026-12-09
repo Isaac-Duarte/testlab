@@ -1,5 +1,5 @@
 <script lang="ts" module>
-	export const CLEAN_MEANS = 'Clean = the machine right after Testlab set it up (or imported it), before the agent and your changes.';
+	export const CLEAN_MEANS = 'Clean is the machine right after setup (or import), before the agent and your changes.';
 </script>
 
 <script lang="ts">
@@ -44,8 +44,8 @@
 	const title = $derived(clean ? `Reset ${m.name} to clean?` : `Go back to “${snapshot.name}”?`);
 	const body = $derived(
 		clean
-			? `${CLEAN_MEANS} Everything since then is lost unless you snapshot it first. Your snapshots stay.`
-			: `${m.name} returns to ${dateTime(snapshot.created_at)}. Changes since then are lost unless you snapshot them first. Your snapshots stay.`
+			? `${CLEAN_MEANS} Later changes are lost unless you snapshot them first. Other snapshots are kept.`
+			: `${m.name} returns to ${dateTime(snapshot.created_at)}. Later changes are lost unless you snapshot them first. Other snapshots are kept.`
 	);
 	const button = $derived(keepNow ? (clean ? 'Reset to clean' : 'Go back to snapshot') : clean ? 'Reset and lose changes' : 'Go back and lose changes');
 </script>
@@ -54,13 +54,13 @@
 	{#if agentGoes}
 		<p class="sm" style="display:flex;gap:8px">
 			<span style="color:var(--status-busy);flex:none;margin-top:1px"><Icon name="warning" size={16} /></span>
-			<span>The ControlUp agent goes too: clean is from before it was installed.</span>
+			<span>The ControlUp agent is removed too: clean predates it.</span>
 		</p>
 		<label class="check" for="reinstall-after">
 			<input id="reinstall-after" type="checkbox" checked={canReinstall && reinstall} onchange={(e) => (reinstall = e.currentTarget.checked)} disabled={!canReinstall} />
 			<span>
 				<span class="label">Install the ControlUp agent again afterwards{profile ? ` (${profile.name})` : ''}</span>
-				{#if !canReinstall}<span class="help" style="display:block;margin-top:2px">Its agent profile doesn’t install automatically on this system, so install it again from the Agent tab.</span>{/if}
+				{#if !canReinstall}<span class="help" style="display:block;margin-top:2px">This profile has no automatic install for this system. Reinstall from the Agent tab.</span>{/if}
 			</span>
 		</label>
 	{/if}
@@ -68,7 +68,7 @@
 		<input id="keep-now" type="checkbox" bind:checked={keepNow} />
 		<span>
 			<span class="label">Snapshot the current state first</span>
-			<span class="help" style="display:block;margin-top:2px">Saved as “before-reset” with today’s date, so you can come back to now.</span>
+			<span class="help" style="display:block;margin-top:2px">Saved as “before-reset” with today’s date.</span>
 		</span>
 	</label>
 	{#if !keepNow}<p class="sm" style="color:var(--status-error-text);font-weight:600" role="status">You can’t undo this.</p>{/if}

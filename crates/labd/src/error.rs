@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use lab_core::{ApiError, LabError};
 
-pub const SIGN_IN_HINT: &str = "Open Testlab through Tailscale";
+pub const SIGN_IN_HINT: &str = "Open Testlab from a device on the tailnet";
 
 /// The error type of every handler: a [`LabError`] that knows its HTTP status. (A newtype
 /// because both `LabError` and axum's `IntoResponse` are foreign to this crate.)

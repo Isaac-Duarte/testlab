@@ -21,7 +21,7 @@ describe('archived machines (WP-18)', () => {
 		expect(archiveBlocker(machine({ state: 'running' }))).toBeUndefined();
 		expect(archiveBlocker(machine({ state: 'stopped' }))).toBeUndefined();
 		expect(archiveBlocker(machine({ state: 'stopped' }), true)).toMatch(/Wait/);
-		expect(archiveBlocker(machine({ imported: true }))).toMatch(/didn’t create/);
+		expect(archiveBlocker(machine({ imported: true }))).toMatch(/Imported machines can’t be archived/);
 		expect(archiveBlocker(machine({ state: 'creating' }))).toBeDefined();
 		expect(archiveBlocker(archived())).toMatch(/already archived/);
 	});

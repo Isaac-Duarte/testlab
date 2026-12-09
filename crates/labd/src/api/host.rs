@@ -61,7 +61,7 @@ pub async fn update_host(
                     "The reserve can't be more than the host's {} of RAM",
                     gib(cap.memory_total_mib)
                 ),
-                Some("Enter the reserve in MiB, e.g. 16384 for 16 GiB."),
+                Some("Enter the reserve in MiB (16384 = 16 GiB)."),
             )
             .into());
         }

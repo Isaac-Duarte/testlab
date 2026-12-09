@@ -38,7 +38,7 @@
 			{#if users.length}<p>Built on it: <span class="mono">{users.join(', ')}</span>.</p>{/if}
 		{:else}
 			<p>{deleteEffect(img)}</p>
-			{#if img.kind === 'golden'}<p>Nobody can create machines from it until it’s built or downloaded again.</p>{/if}
+			{#if img.kind === 'golden'}<p>Machines can’t be created from it until it’s built or downloaded again.</p>{/if}
 		{/if}
 		{#if error}<ErrorNote {error} context="Couldn’t delete {img.name}" />{/if}
 	</div>

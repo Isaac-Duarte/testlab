@@ -27,15 +27,15 @@
 	}
 </script>
 
-<Dialog bind:open title="Restore {m.name}?" description="This copies the machine back from the archive onto the host, as it was when it was archived.">
+<Dialog bind:open title="Restore {m.name}?" description="Copies the machine back to the host as it was when archived.">
 	<ul class="sm stack" style="gap:6px;margin:0;padding-left:20px">
-		<li>It takes up to {m.resources.disk_gib} GB on the host again, and counts toward your disk quota.</li>
-		<li>Once it’s back, the archive copy{m.archive ? ` (${diskSize(m.archive.size_bytes)})` : ''} is removed from the archive drive.</li>
-		{#if m.archive?.snapshots.length}<li>Its old snapshots aren’t restored: they were folded into its disk when it was archived.</li>{/if}
+		<li>Uses up to {m.resources.disk_gib} GB on the host and counts toward your disk quota.</li>
+		<li>The archive copy{m.archive ? ` (${diskSize(m.archive.size_bytes)})` : ''} is then removed from the archive drive.</li>
+		{#if m.archive?.snapshots.length}<li>Snapshots aren’t restored; they were folded into the disk when archived.</li>{/if}
 	</ul>
 	<label class="check boxed">
 		<input type="checkbox" bind:checked={start} />
-		<span><span class="label">Start it afterwards</span><span class="help" style="display:block;margin-top:2px">Needs room for its {gb(m.resources.memory_mib)} of RAM on the host, and a free running-machine slot in your quota.</span></span>
+		<span><span class="label">Start it afterwards</span><span class="help" style="display:block;margin-top:2px">Needs {gb(m.resources.memory_mib)} of free RAM and a free running-machine slot in your quota.</span></span>
 	</label>
 	{#if where && !where.available}
 		<div class="note warn" role="note">

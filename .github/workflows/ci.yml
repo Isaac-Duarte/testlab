@@ -1,14 +1,100 @@
 name: ci
-on: [push, pull_request]
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_WARNINGS: deny
+
 jobs:
-  check:
+  rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y libvirt-dev pkg-config
-      - uses: dtolnay/rust-toolchain@stable
-        with: { components: "rustfmt, clippy" }
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libvirt-dev pkg-config
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p labd --features e2e --all-targets -- -D warnings
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --document-private-items --workspace
+      - name: Tests
+        run: |
+          cargo test --workspace
+          cargo test --doc --workspace
+      - name: Verify default binary excludes E2E fake mode
+        run: |
+          cargo build --quiet -p labd --bin labd
+          for m in TESTLAB-E2E-FAKE-MODE x-testlab-test-user testlab_test_user /__test/reset; do
+            if grep -aqF -- "$m" target/debug/labd; then
+              echo "target/debug/labd contains \"$m\": E2E fake mode leaked into the default build" >&2
+              exit 1
+            fi
+          done
+
+  web-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Web check, test, and build
+        working-directory: web
+        run: |
+          npm ci --silent
+          npm run check
+          npm test
+          npm run build
+      - name: Docs site build and link check
+        working-directory: docs-site
+        run: |
+          npm ci --silent
+          ASTRO_TELEMETRY_DISABLED=1 npm run build
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libvirt-dev pkg-config
+      - uses: dtolnay/rust-toolchain@master
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - run: ./ci.sh
+        with:
+          node-version: 22
+      - name: Install web dependencies and Playwright Chromium
+        working-directory: web
+        run: |
+          npm ci --silent
+          npx playwright install --with-deps chromium
+          npm run build
+      - name: Build docs site for E2E
+        working-directory: docs-site
+        run: |
+          npm ci --silent
+          ASTRO_TELEMETRY_DISABLED=1 npm run build
+      - name: Build and verify labd-e2e binary
+        run: |
+          cargo build --quiet -p labd --features e2e --bin labd-e2e
+          for m in TESTLAB-E2E-FAKE-MODE x-testlab-test-user testlab_test_user /__test/reset; do
+            grep -aqF -- "$m" target/debug/labd-e2e || { echo "marker \"$m\" not found in labd-e2e" >&2; exit 1; }
+          done
+      - name: Run Playwright E2E tests
+        working-directory: web
+        run: npm run e2e

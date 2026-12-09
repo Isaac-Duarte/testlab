@@ -1,0 +1,32 @@
+# cargo-deny configuration (v2 format).
+# Run with: cargo deny check advisories bans sources
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+]
+
+[advisories]
+yanked = "deny"
+unmaintained = "workspace"
+ignore = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+# This repository is a private UNLICENSED workspace; license checks are kept
+# non-blocking so `cargo deny check advisories bans sources` stays focused on
+# supply-chain hygiene.
+[licenses.private]
+ignore = true

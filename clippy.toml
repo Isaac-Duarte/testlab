@@ -1,0 +1,50 @@
+# Clippy configuration for the controlup-lab workspace.
+# Note: disallowed-methods will be enabled alongside [workspace.lints] once
+# legitimate blocking/startup call sites carry #[expect] annotations.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
+doc-valid-idents = [
+    "AppDX",
+    "BitLocker",
+    "ChaCha20",
+    "ChromeOS",
+    "CloudInit",
+    "ControlUp",
+    "ETag",
+    "EventSource",
+    "GiB",
+    "Guacamole",
+    "HTTPS",
+    "IPv4",
+    "IPv6",
+    "LibVirt",
+    "LocalAPI",
+    "MiB",
+    "NVMe",
+    "NetBIOS",
+    "NoCloud",
+    "OVMF",
+    "OpenAPI",
+    "OpenSSH",
+    "PowerShell",
+    "QEMU",
+    "RDP",
+    "SQLite",
+    "SQLx",
+    "SSH",
+    "SvelteKit",
+    "Sysprep",
+    "Tailscale",
+    "TypeScript",
+    "VNC",
+    "VirtIO",
+    "WebP",
+    "WebSocket",
+    "WinRM",
+    "macOS",
+    "vCPUs",
+    "..",
+]

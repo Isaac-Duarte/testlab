@@ -21,10 +21,11 @@
 		return path === href || path.startsWith(`${href}/`);
 	}
 
-	const main: { href: string; icon: IconName; label: string }[] = [
-		{ href: '/', icon: 'machines', label: 'Machines' },
+	// `tour`: what the first-login tour points at (Tour.svelte).
+	const main: { href: string; icon: IconName; label: string; tour?: string }[] = [
+		{ href: '/', icon: 'machines', label: 'Machines', tour: 'machines' },
 		{ href: '/images', icon: 'images', label: 'Images' },
-		{ href: '/help', icon: 'help', label: 'Help' }
+		{ href: '/help', icon: 'help', label: 'Help', tour: 'help' }
 	];
 	const admin: { href: string; icon: IconName; label: string }[] = [
 		{ href: '/agents', icon: 'agents', label: 'Agent profiles' },
@@ -40,7 +41,7 @@
 	</a>
 	<nav class="nav" aria-label="Main">
 		{#each main as l (l.href)}
-			<a href={l.href} aria-current={current(l.href) ? 'page' : undefined}>
+			<a href={l.href} aria-current={current(l.href) ? 'page' : undefined} data-tour={l.tour}>
 				<Icon name={l.icon} size={18} /><span>{l.label}</span>
 				{#if l.href === '/' && mineCount}<span class="count hide-sm" style="margin-left:auto" aria-label="{mineCount} of yours">{mineCount}</span>{/if}
 			</a>

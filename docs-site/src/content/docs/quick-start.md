@@ -1,0 +1,18 @@
+---
+title: Quick start
+description: Open Testlab, create a machine, open it, take a snapshot and reset it.
+---
+
+1. **Open Testlab.** Use the address your admin gave you, for example `https://testlab.example.ts.net:7610`, from a device on the tailnet. There's no account or password: Tailscale tells Testlab who you are.
+
+2. **Create a machine.** On **Machines**, press **New machine**. Pick a system, keep the **Medium** size, skip the agent if you don't need it, name it and press **Create machine**. Ubuntu Server is ready in about a minute, Windows 11 in about 8 (it restarts once). If a system says it needs setup, an admin prepares its [base image](/docs/images/catalog/) first.
+
+3. **Open it.** Press **Open desktop** (or **Open terminal** for a server). The screen opens in the browser tab. **Send Ctrl+Alt+Del** and **Clipboard** are in the toolbar. Closing the tab leaves the machine running.
+
+4. **Take a snapshot.** On the machine's **Snapshots** tab, press **Take snapshot** and give it a name like `before-update`. It saves disk and memory; the machine keeps running.
+
+5. **Reset.** To undo everything since setup, choose **More actions → Reset to clean…**. To return to your own snapshot, press **Go back to this** next to it. Both offer to snapshot the current state first, so you can change your mind.
+
+When you're done, **Stop** the machine: stopped machines use no RAM. Running machines nobody uses are [stopped automatically](/docs/machines/lifecycle/) after a few hours.
+
+Next: [sizes and quotas](/docs/machines/create/), [snapshots](/docs/machines/snapshots/), [the console](/docs/machines/console/).

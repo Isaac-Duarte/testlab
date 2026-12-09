@@ -174,7 +174,7 @@ pub enum Command {
         #[command(subcommand)]
         command: ImageCommand,
     },
-    /// Show the local account inside a machine (owner and admins; the reveal is audited).
+    /// Show the local account inside a machine (anyone who can use it: owner, admins, everyone if shared; the reveal is audited).
     Login {
         /// Machine name, id, or id prefix.
         machine: String,

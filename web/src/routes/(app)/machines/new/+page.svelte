@@ -25,6 +25,7 @@
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import SizeCard from '#lib/ui/SizeCard.svelte';
+	import LearnMore from '#lib/ui/LearnMore.svelte';
 	import Stepper from '#lib/ui/Stepper.svelte';
 
 	const session = getSession();
@@ -245,7 +246,7 @@
 				{:else if step === 2}
 					<div>
 						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">Choose a size</h2>
-						<p class="sm muted" style="margin-top:4px">RAM comes from the shared host. Each bar shows what the size would take.</p>
+						<p class="sm muted" style="margin-top:4px">RAM comes from the shared host. Each bar shows what the size would take. <LearnMore page="sizes" about="sizes and quotas" /></p>
 					</div>
 					{#if cap.isError}
 						<ErrorNote error={cap.error} context="Couldn’t check how much room the host has" onretry={() => cap.refetch()} />

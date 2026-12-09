@@ -45,7 +45,7 @@
 			{#if nothingYet && session.isAdmin}
 				<a class="btn btn-pri btn-lg" href="/images">Set up a base image</a>
 			{:else}
-				<a class="btn btn-pri btn-lg" href="/machines/new">Create your first machine</a>
+				<a class="btn btn-pri btn-lg" href="/machines/new" data-tour="new-machine">Create your first machine</a>
 			{/if}
 			<a class="btn btn-gh btn-lg" href="/help">How machines work</a>
 		</div>

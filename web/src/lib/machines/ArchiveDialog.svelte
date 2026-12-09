@@ -10,6 +10,7 @@
 	import { archiveLocation, unavailableText } from '#lib/domain/storage.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
+	import LearnMore from '#lib/ui/LearnMore.svelte';
 
 	let { open = $bindable(false), m, snapshots }: { open?: boolean; m: Machine; snapshots: Snapshot[] | undefined } = $props();
 
@@ -35,7 +36,7 @@
 		<li>Removes its disk from the host, freeing {frees} on the host and in your disk quota.</li>
 	</ol>
 	<p class="sm">{snapshotFate(snapshots?.map((s) => s.name))}</p>
-	<p class="sm muted">Archived machines can’t be started or opened; they’re listed under Archived on Machines. Large machines take a few minutes each way.</p>
+	<p class="sm muted">Archived machines can’t be started or opened; they’re listed under Archived on Machines. Large machines take a few minutes each way. <LearnMore page="archive" about="archive and restore" /></p>
 	{#if where && !where.available}
 		<div class="note warn" role="note">
 			<Icon name="warning" />

@@ -1,0 +1,67 @@
+/* The app's look (web/src/app.css): fonts, background, text and the blue accent.
+   Dark is :root (Starlight's default), light is [data-theme='light']. */
+:root {
+	--tl-font-display: 'Instrument Sans Variable', 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+	--sl-font: 'Inter Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+	--sl-font-mono: 'JetBrains Mono Variable', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+
+	--sl-color-white: #ffffff;
+	--sl-color-gray-1: #e6e9f2;
+	--sl-color-gray-2: #c9cfdd;
+	--sl-color-gray-3: #99a2b8;
+	--sl-color-gray-4: #5b6378;
+	--sl-color-gray-5: #252b3b;
+	--sl-color-gray-6: #121623;
+	--sl-color-black: #0b0e17;
+
+	--sl-color-accent-low: #16224d;
+	--sl-color-accent: #7d9bff;
+	--sl-color-accent-high: #a9bcff;
+	--sl-color-text-accent: #7d9bff;
+	--sl-color-bg-accent: #7d9bff;
+	--sl-color-text-invert: #0a1030;
+}
+
+:root[data-theme='light'] {
+	--sl-color-white: #0f1322;
+	--sl-color-gray-1: #1d2333;
+	--sl-color-gray-2: #353d52;
+	--sl-color-gray-3: #576077;
+	--sl-color-gray-4: #8a93a8;
+	--sl-color-gray-5: #dce1eb;
+	--sl-color-gray-6: #eef1f6;
+	--sl-color-gray-7: #f6f7fa;
+	--sl-color-black: #ffffff;
+
+	--sl-color-accent-low: #e3e9ff;
+	--sl-color-accent: #2147d9;
+	--sl-color-accent-high: #1a3bbf;
+	--sl-color-text-accent: #2147d9;
+	--sl-color-bg-accent: #2147d9;
+	--sl-color-text-invert: #ffffff;
+}
+
+h1,
+h2,
+h3,
+.sl-markdown-content :is(h1, h2, h3) {
+	font-family: var(--tl-font-display);
+	letter-spacing: -0.02em;
+}
+
+/* The search button's "Ctrl K" hint is visible text missing from its accessible name "Search"
+   (axe label-content-name-mismatch). The shortcut still works and is in aria-keyshortcuts. */
+button[data-open-modal] kbd {
+	display: none !important;
+}
+
+/* Keyboard keys in tables and steps. */
+.sl-markdown-content kbd {
+	font-family: var(--sl-font-mono);
+	font-size: 0.85em;
+	padding: 0.05em 0.4em;
+	border: 1px solid var(--sl-color-gray-5);
+	border-bottom-width: 2px;
+	border-radius: 4px;
+	background: var(--sl-color-gray-6);
+}

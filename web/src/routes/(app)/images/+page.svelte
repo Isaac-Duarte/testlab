@@ -13,6 +13,7 @@
 	import OsSetupCard from '#lib/images/OsSetupCard.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
+	import LearnMore from '#lib/ui/LearnMore.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
@@ -80,7 +81,7 @@
 	{:else if nothingReady}
 		<div class="note info" role="note">
 			<Icon name="info" />
-			<span><b style="font-weight:600">No base images yet.</b> <b style="font-weight:600">Ubuntu Server</b> is quickest: Download, ready in a few minutes. Windows 11 needs its installer ISO and a 15-minute build.</span>
+			<span><b style="font-weight:600">No base images yet.</b> <b style="font-weight:600">Ubuntu Server</b> is quickest: Download, ready in a few minutes. Windows 11 needs its installer ISO and a 15-minute build. <LearnMore page="images" about="base images" /></span>
 		</div>
 	{/if}
 

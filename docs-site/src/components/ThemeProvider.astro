@@ -1,0 +1,28 @@
+{/*
+  Replaces Starlight's ThemeProvider so the docs and the app share one theme: the app's
+  choice ("testlab-theme" in localStorage, dark by default) wins on every page load, and a
+  change in the docs' theme picker is written back for the app. Inlined to avoid a flash.
+*/}
+<script is:inline>
+	(() => {
+		let theme = 'dark';
+		try {
+			theme = localStorage.getItem('testlab-theme') === 'light' ? 'light' : 'dark';
+			localStorage.setItem('starlight-theme', theme);
+		} catch (e) {}
+		document.documentElement.dataset.theme = theme;
+		// Code blocks that scroll sideways must be reachable by keyboard (axe
+		// scrollable-region-focusable), like the app's wide tables.
+		document.addEventListener('DOMContentLoaded', () => {
+			for (const pre of document.querySelectorAll('.expressive-code pre')) pre.tabIndex = 0;
+		});
+		document.addEventListener('change', (e) => {
+			const s = e.target;
+			if (!(s instanceof HTMLSelectElement) || !s.closest('starlight-theme-select')) return;
+			const v = s.value === 'auto' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : s.value;
+			try {
+				localStorage.setItem('testlab-theme', v === 'light' ? 'light' : 'dark');
+			} catch (err) {}
+		});
+	})();
+</script>

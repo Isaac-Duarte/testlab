@@ -22,6 +22,7 @@ pub mod lifecycle;
 pub mod machines;
 pub mod settings;
 pub mod snapshots;
+pub mod tour;
 pub mod users;
 
 #[derive(OpenApi)]
@@ -34,6 +35,8 @@ pub mod users;
     paths(
         health,
         users::me,
+        tour::get_tour,
+        tour::put_tour,
         users::list_users,
         users::update_user,
         users::list_audit,
@@ -97,6 +100,8 @@ pub mod users;
     components(schemas(
         lab_core::ApiError,
         lab_core::User,
+        tour::TourState,
+        tour::SetTourRequest,
         lab_core::Role,
         lab_core::Quota,
         lab_core::Machine,
@@ -186,6 +191,7 @@ pub struct ApiDoc;
 pub fn router(state: AppState) -> Router<AppState> {
     let protected = Router::new()
         .route("/me", get(users::me))
+        .route("/me/tour", get(tour::get_tour).put(tour::put_tour))
         .route("/users", get(users::list_users))
         .route("/users/{id}", axum::routing::patch(users::update_user))
         .route("/audit", get(users::list_audit))

@@ -33,6 +33,8 @@ import type { UpdateLifecycleRequest } from './types/UpdateLifecycleRequest.js';
 import type { UpdateMachineRequest } from './types/UpdateMachineRequest.js';
 import type { UpdateUserRequest } from './types/UpdateUserRequest.js';
 import type { User } from './types/User.js';
+import type { SetTourRequest } from './types/SetTourRequest.js';
+import type { TourState } from './types/TourState.js';
 
 /** Thrown for any failed request; carries the server's human message + hint. */
 export class LabApiError extends Error {
@@ -154,6 +156,8 @@ export const api = Object.assign(call, {
 	health: () => get<Health>('/health'),
 
 	me: () => get<User>('/me'),
+	tour: () => get<TourState>('/me/tour'),
+	putTour: (req: SetTourRequest) => request<TourState>('PUT', '/me/tour', req),
 	users: () => get<User[]>('/users'),
 	updateUser: (id: string, req: UpdateUserRequest) => request<User>('PATCH', `/users/${enc(id)}`, req),
 	audit: (q: AuditQuery = {}) => get<AuditEntry[]>(`/audit${queryString(q)}`),

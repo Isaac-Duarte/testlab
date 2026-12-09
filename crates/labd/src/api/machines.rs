@@ -57,9 +57,7 @@ pub fn not_archived(m: &Machine) -> LabResult<()> {
     if m.state == MachineState::Archived {
         return Err(LabError::conflict(
             format!("{} is archived", m.name),
-            Some(
-                "Restore it first (Archived filter on the Machines page, or `labctl machine restore`).",
-            ),
+            Some("Restore it first (Archived filter on the Machines page, or `labctl restore`)."),
         ));
     }
     Ok(())

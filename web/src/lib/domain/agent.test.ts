@@ -70,8 +70,14 @@ describe('agent helpers', () => {
 		const d = newDraft();
 		expect(draftProblem(d, true)).toMatch(/name/);
 		d.name = 'Lab';
-		d.tenant = 'Lab tenant';
+		d.tenant = 'lab.example.com';
 		expect(draftProblem(d, true)).toMatch(/registration code/);
+		expect(draftProblem(d, false)).toBe('');
+		for (const t of ['https://lab.example.com', 'lab.example.com/', 'lab example.com', '"lab.example.com"']) {
+			d.tenant = t;
+			expect(draftProblem(d, false)).toMatch(/without https:\/\/, slashes or spaces/);
+		}
+		d.tenant = '  Lab.Example.com ';
 		expect(draftProblem(d, false)).toBe('');
 		d.proxy_test_ip = '192.0.2.10';
 		expect(draftProblem(d, false)).toMatch(/needs a proxy/);

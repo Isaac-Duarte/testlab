@@ -266,7 +266,7 @@
 						{#if cur && !isNew}<span class="xs muted" title={utcTitle(cur.updated_at)}>Changed {dateTime(cur.updated_at)}{cur.updated_by ? ` by ${session.nameOf(cur.updated_by, cur.updated_by)}` : ''}</span>{/if}
 					</div>
 					<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px">
-						<div class="field"><label class="label" for="pname">Profile name</label><input id="pname" class="input" bind:value={draft.name} maxlength="80" /><span class="help">Shown when creating a machine.</span></div>
+						<div class="field"><label class="label" for="pname">Profile name</label><input id="pname" class="input" bind:value={draft.name} maxlength="64" /><span class="help">Shown when creating a machine.</span></div>
 						<div class="field"><label class="label" for="ptenant">Tenant</label><input id="ptenant" class="input" bind:value={draft.tenant} maxlength="120" /><span class="help">From the ControlUp console.</span></div>
 					</div>
 					<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px">

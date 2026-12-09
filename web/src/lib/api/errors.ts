@@ -38,7 +38,10 @@ export function sentence(text: string): string {
 	let s = text.trim();
 	for (const p of PREFIXES) s = s.replace(p, '');
 	if (!s) return s;
-	s = s.charAt(0).toUpperCase() + s.slice(1);
+	// Not when it starts with a name, path or address ("win11-test isn't running"): those
+	// are case-sensitive.
+	const first = s.split(/\s/, 1)[0];
+	if (!/[-_./:@\d]/.test(first)) s = s.charAt(0).toUpperCase() + s.slice(1);
 	if (!/[.!?…]$/.test(s)) s += '.';
 	return s;
 }

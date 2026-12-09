@@ -38,6 +38,7 @@
         <ProtectYourPC>3</ProtectYourPC>
       </OOBE>
       <UserAccounts>
+{{ADMIN_PASSWORD_XML}}
         <LocalAccounts>
           <LocalAccount wcm:action="add">
             <Name>{{USERNAME}}</Name>

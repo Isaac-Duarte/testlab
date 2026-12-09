@@ -878,8 +878,14 @@ impl ImageLibrary {
                     .as_ref()
                     .map(|w| w.locale.as_str())
                     .unwrap_or("en-US");
-                let xml =
-                    seed::windows_clone_unattend(locale, &hostname, seed::GUEST_USER, &password);
+                let server = o.windows.as_ref().is_some_and(|w| w.server);
+                let xml = seed::windows_clone_unattend(
+                    locale,
+                    &hostname,
+                    seed::GUEST_USER,
+                    &password,
+                    server,
+                );
                 seed::write_iso(
                     &seed_path,
                     "TLSEED",

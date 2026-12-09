@@ -38,15 +38,17 @@ fn fill(template: &str, vars: &[(&str, String)]) -> String {
     out
 }
 
-/// `PathAndCredentials` entries for the virtio storage + network drivers on whichever drive
-/// letter the virtio-win disc gets in Windows PE (D: to H:; missing paths are skipped).
-fn driver_paths() -> String {
+/// `PathAndCredentials` entries for the virtio storage + network drivers (folder `drivers`,
+/// e.g. `w11` or `2k25`) on whichever drive letter the virtio-win disc gets in Windows PE
+/// (D: to H:; missing paths are skipped).
+fn driver_paths(drivers: &str) -> String {
     let mut out = Vec::new();
     let mut key = 1;
     for drive in ['D', 'E', 'F', 'G', 'H'] {
         for drv in ["viostor", "NetKVM"] {
             out.push(format!(
-                "        <PathAndCredentials wcm:action=\"add\" wcm:keyValue=\"{key}\"><Path>{drive}:\\{drv}\\w11\\amd64</Path></PathAndCredentials>"
+                "        <PathAndCredentials wcm:action=\"add\" wcm:keyValue=\"{key}\"><Path>{drive}:\\{drv}\\{}\\amd64</Path></PathAndCredentials>",
+                xml_esc(drivers)
             ));
             key += 1;
         }
@@ -56,25 +58,50 @@ fn driver_paths() -> String {
 
 /// `autounattend.xml` for the golden-image build.
 pub fn windows_build_unattend(w: &WindowsSettings, computer_name: &str) -> String {
+    let (key_xml, key_note) = match &w.product_key {
+        Some(k) => (
+            format!(
+                "        <ProductKey>\n          <Key>{}</Key>\n          <WillShowUI>OnError</WillShowUI>\n        </ProductKey>",
+                xml_esc(k)
+            ),
+            " with the generic installation key",
+        ),
+        None => (
+            "        <!-- No product key: evaluation media installs without one. -->".to_owned(),
+            " without a product key (evaluation media)",
+        ),
+    };
     fill(
         WIN_BUILD_UNATTEND,
         &[
             ("LOCALE", xml_esc(&w.locale)),
-            ("DRIVER_PATHS", driver_paths()),
+            ("DRIVER_PATHS", driver_paths(&w.drivers)),
             ("IMAGE_NAME", xml_esc(&w.image_name)),
-            ("PRODUCT_KEY", xml_esc(&w.product_key)),
+            ("PRODUCT_KEY_XML", key_xml),
+            ("KEY_NOTE", key_note.to_owned()),
             ("COMPUTER_NAME", xml_esc(computer_name)),
         ],
     )
 }
 
-/// `Autounattend.xml` for a clone's first boot (specialize + oobeSystem).
+/// `Autounattend.xml` for a clone's first boot (specialize + oobeSystem). On Windows Server
+/// (`server`) the built-in Administrator gets the same password: Server's setup screens ask
+/// for it otherwise, and the clone would wait there.
 pub fn windows_clone_unattend(
     locale: &str,
     computer_name: &str,
     user: &str,
     password: &str,
+    server: bool,
 ) -> String {
+    let admin = if server {
+        format!(
+            "        <AdministratorPassword>\n          <Value>{}</Value>\n          <PlainText>true</PlainText>\n        </AdministratorPassword>",
+            xml_esc(password)
+        )
+    } else {
+        "        <!-- Windows client: the built-in Administrator stays disabled. -->".to_owned()
+    };
     fill(
         WIN_CLONE_UNATTEND,
         &[
@@ -82,6 +109,7 @@ pub fn windows_clone_unattend(
             ("COMPUTER_NAME", xml_esc(computer_name)),
             ("USERNAME", xml_esc(user)),
             ("PASSWORD", xml_esc(password)),
+            ("ADMIN_PASSWORD_XML", admin),
         ],
     )
 }
@@ -256,8 +284,10 @@ mod tests {
     fn win() -> WindowsSettings {
         WindowsSettings {
             image_name: "Windows 11 Pro".into(),
-            product_key: "VK7JG-NPHTM-C97JM-9MPGT-3V66T".into(),
+            product_key: Some("VK7JG-NPHTM-C97JM-9MPGT-3V66T".into()),
             locale: "en-US".into(),
+            drivers: "w11".into(),
+            server: false,
         }
     }
 
@@ -290,11 +320,81 @@ mod tests {
         assert_eq!(text(&doc, "ComputerName"), ["TL-GOLDEN"]);
         assert!(x.contains("PreventDeviceEncryption"));
         assert!(x.contains("\\testlab\\setup.ps1"));
+        assert_eq!(
+            text(&doc, "Key"),
+            ["/IMAGE/NAME", "VK7JG-NPHTM-C97JM-9MPGT-3V66T"]
+        );
+        // WP-24: no automatic Store updates (policy + the Store's own setting), no
+        // suggested apps, no Server Manager at sign-in.
+        let cmds = text(&doc, "Path").join("\n");
+        for want in [
+            r#"HKLM\SOFTWARE\Policies\Microsoft\WindowsStore" /v AutoDownload /t REG_DWORD /d 2 "#,
+            r#"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsStore\WindowsUpdate" /v AutoDownload /t REG_DWORD /d 2 "#,
+            r#"\CloudContent" /v DisableWindowsConsumerFeatures /t REG_DWORD /d 1 "#,
+            r#"\ServerManager" /v DoNotOpenAtLogon /t REG_DWORD /d 1 "#,
+        ] {
+            assert!(cmds.contains(want), "{want}");
+        }
+        let orders = text(&doc, "Order");
+        assert_eq!(
+            orders[orders.len() - 7..],
+            ["1", "2", "3", "4", "5", "6", "1"]
+        );
+    }
+
+    #[test]
+    fn build_unattend_for_evaluation_media_and_server_drivers() {
+        let w = WindowsSettings {
+            image_name: "Windows Server 2025 SERVERDATACENTER".into(),
+            product_key: None,
+            locale: "en-US".into(),
+            drivers: "2k25".into(),
+            server: true,
+        };
+        let x = windows_build_unattend(&w, "TL-GOLDEN");
+        let doc = Document::parse(&x).expect("well-formed");
+        assert!(!doc.descendants().any(|n| n.has_tag_name("ProductKey")));
+        assert!(x.contains("without a product key"));
+        assert_eq!(
+            text(&doc, "Value"),
+            ["Windows Server 2025 SERVERDATACENTER"]
+        );
+        let paths = text(&doc, "Path");
+        assert!(paths.contains(&"E:\\viostor\\2k25\\amd64"));
+        assert!(paths.contains(&"D:\\NetKVM\\2k25\\amd64"));
+        assert!(!x.contains("\\w11\\"));
+    }
+
+    #[test]
+    fn server_clone_sets_the_administrator_password() {
+        let x = windows_clone_unattend("en-US", "SRV-1", "labadmin", "Pw1<x>", true);
+        let doc = Document::parse(&x).expect("well-formed");
+        let admin = doc
+            .descendants()
+            .find(|n| n.has_tag_name("AdministratorPassword"))
+            .expect("AdministratorPassword");
+        let value = admin
+            .children()
+            .find(|n| n.has_tag_name("Value"))
+            .and_then(|n| n.text());
+        assert_eq!(value, Some("Pw1<x>"));
+        // Before LocalAccounts, as the unattend schema orders them.
+        let names: Vec<&str> = admin
+            .parent()
+            .unwrap()
+            .children()
+            .filter(|n| n.is_element())
+            .map(|n| n.tag_name().name())
+            .collect();
+        assert_eq!(names, ["AdministratorPassword", "LocalAccounts"]);
+        let client = windows_clone_unattend("en-US", "PC-1", "labadmin", "pw", false);
+        assert!(!client.contains("<AdministratorPassword>"));
+        Document::parse(&client).expect("well-formed");
     }
 
     #[test]
     fn clone_unattend_escapes_and_sets_account() {
-        let x = windows_clone_unattend("en-US", "WIN-<&>-1", "labadmin", "p<w>&\"'");
+        let x = windows_clone_unattend("en-US", "WIN-<&>-1", "labadmin", "p<w>&\"'", false);
         let doc = Document::parse(&x).expect("well-formed");
         assert_eq!(text(&doc, "ComputerName"), ["WIN-<&>-1"]);
         assert_eq!(text(&doc, "Name"), ["labadmin"]);

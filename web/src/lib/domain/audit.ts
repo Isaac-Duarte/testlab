@@ -130,6 +130,12 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 			return { what: 'Deleted snapshot', on: name, details: snap, group: 'machines', tone: 'neutral' };
 		case 'machine.login.reveal':
 			return { what: 'Showed the sign-in details', on: name, details: str(d.username) ? `User ${str(d.username)}` : '', group: 'machines', tone: 'admin' };
+		case 'image.create_from_machine':
+			return { what: 'Started making a base image', on: name, details: str(d.image_name) ? `“${str(d.image_name)}”` : '', group: 'machines', tone: 'neutral' };
+		case 'image.create_from_machine.done':
+			return { what: 'Made a base image', on: str(d.name) || str(a.target_id), details: str(d.machine) ? `From ${str(d.machine)}` : '', group: 'machines', tone: 'neutral' };
+		case 'image.update':
+			return { what: 'Renamed or described a base image', on: str(d.name) || str(a.target_id), details: str(d.was) && str(d.was) !== str(d.name) ? `Was ${str(d.was)}` : '', group: 'machines', tone: 'neutral' };
 		case 'image.download':
 			return { what: 'Started downloading an image', on: str(a.target_id), details: '', group: 'admin', tone: 'admin' };
 		case 'image.register':

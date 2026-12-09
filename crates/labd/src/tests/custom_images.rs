@@ -136,7 +136,7 @@ async fn owner_makes_an_image_everyone_uses_it_and_it_outlives_its_parent() {
         &l,
         CAROL,
         json!({ "name": "from-office", "os": "windows", "os_variant": "win11-24h2",
-                "size": "custom", "resources": { "vcpus": 2, "memory_mib": 4096, "disk_gib": 20 },
+                "size": "custom", "resources": { "vcpus": 2, "memory_mib": 4096, "disk_gib": 64 },
                 "base_image_id": iid }),
     )
     .await;
@@ -160,6 +160,17 @@ async fn owner_makes_an_image_everyone_uses_it_and_it_outlives_its_parent() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    // The system's minimum size applies as for a fresh install (WP-23).
+    let (s, v) = post(
+        &l.app,
+        "/api/machines",
+        CAROL,
+        json!({ "name": "tiny", "os": "windows", "os_variant": "win11-24h2", "size": "custom",
+                "resources": { "vcpus": 2, "memory_mib": 4096, "disk_gib": 20 }, "base_image_id": iid }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("at least"), "{v}");
 
     // Only its creator or an admin may rename or delete it; never while machines use it.
     let uri = format!("/api/images/{iid}");

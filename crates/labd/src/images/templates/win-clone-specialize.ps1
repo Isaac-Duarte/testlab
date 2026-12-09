@@ -1,9 +1,10 @@
 # Testlab: on a clone's seed disc as testlab\specialize.ps1; run as SYSTEM in the specialize
 # pass of the clone's first boot by the golden image's bootstrap script.
 #  * sets the computer name (from the clone's answer file next to it),
-#  * if the answer file's local account already exists (an image made from a machine, WP-21):
-#    sets its password to the clone's own and leaves it out of the copied answer file, so
-#    Windows Setup doesn't try to create it again,
+#  * notes when the answer file's local account already exists (an image made from a machine,
+#    WP-21): Windows Setup then keeps the account and its profile and sets its password from
+#    the answer file in the oobeSystem pass (seen live). Changing it here doesn't work: the
+#    Workstation service isn't running yet in this pass,
 #  * puts that answer file where Windows Setup looks for the oobeSystem pass (skip the setup
 #    screens, create the local account, sign it in once). Setup rewrites
 #    C:\Windows\Panther\unattend.xml at the end of this pass, so the file goes to
@@ -39,7 +40,6 @@ if ($x) {
     } catch { Log "Couldn't set the computer name: $_" }
 }
 
-$modified = $false
 if ($x) {
     try {
         $acct = @($x.GetElementsByTagName('LocalAccount'))[0]
@@ -47,28 +47,14 @@ if ($x) {
             $user = @($acct.GetElementsByTagName('Name'))[0].InnerText
             & net.exe user $user *> $null
             if ($user -and $LASTEXITCODE -eq 0) {
-                $pw = @($acct.GetElementsByTagName('Value'))[0].InnerText
-                $u = [ADSI]"WinNT://./$user,user"
-                $u.SetPassword($pw)
-                # Enabled (clear ACCOUNTDISABLE), password never expires.
-                $u.UserFlags.Value = ($u.UserFlags.Value -band (-bnot 0x2)) -bor 0x10000
-                $u.SetInfo()
-                & net.exe localgroup Administrators $user /add *> $null
-                $accounts = $acct.ParentNode.ParentNode
-                [void]$accounts.ParentNode.RemoveChild($accounts)
-                $modified = $true
-                Log "Account $user exists already (image made from a machine): password set"
+                Log "Account $user exists already (image made from a machine); setup sets its password"
             }
         }
-    } catch { Log "Couldn't update the existing account: $_" }
+    } catch { Log "Couldn't look up the local account: $_" }
 }
 
 $dir = 'C:\Windows\Panther\Unattend'
 New-Item -Path $dir -ItemType Directory -Force | Out-Null
-if ($modified) {
-    $x.Save("$dir\Unattend.xml")
-} else {
-    Copy-Item -Path $src -Destination "$dir\Unattend.xml" -Force
-}
+Copy-Item -Path $src -Destination "$dir\Unattend.xml" -Force
 Set-ItemProperty -Path 'HKLM:\SYSTEM\Setup' -Name UnattendFile -Value "$dir\Unattend.xml"
 Log 'Clone answer file in place for the oobeSystem pass'

@@ -121,8 +121,10 @@ OS catalog and image library.
 | `GET` | `/api/images/logs/{job_id}` | Admins: the log of a golden-image build job (plain text). |
 | `POST` | `/api/images/register` | Admins: use a file that's already on the host (e.g. a Windows ISO). It is never moved, modified or deleted by Testlab. 202 + the checksum job. |
 | `POST` | `/api/images/restore` | Admins: copy a golden-image backup back into the library (same image id). |
-| `DELETE` | `/api/images/{id}` | Admins: delete an image. Refused while a machine is cloned from it or a golden image was built from it (ADR-0002 #9). Registered host files are only forgotten, never deleted. |
+| `PATCH` | `/api/images/{id}` | Rename a custom image or change its description (its creator or an admin). |
+| `DELETE` | `/api/images/{id}` | Delete an image: admins any, members a custom image they made. Refused while a machine is cloned from it or a golden image was built from it (ADR-0002 #9). Registered host files are only forgotten, never deleted. |
 | `POST` | `/api/images/{id}/backup` | Admins: copy a ready golden image into the archive (`labctl image backup`). |
+| `POST` | `/api/machines/{id}/make-image` | Make a base image from a Windows machine (its owner or an admin; WP-21). The machine is generalized with sysprep under a safety snapshot and put back as it was afterwards; the image is independent of the image the machine came from. 202 + the image (pending) and the job, about 15 minutes. |
 
 ## agent
 

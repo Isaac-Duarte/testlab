@@ -627,6 +627,20 @@ async fn windows_machine_to_base_image() {
     .await;
     eprintln!("--- clone specialize log ---\n{spec_log}");
     assert!(spec_log.contains("exists already"), "{spec_log}");
+    // The account's password is the clone's own (not the source machine's).
+    let check = format!(
+        "Add-Type -AssemblyName System.DirectoryServices.AccountManagement; \
+         $c = New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Machine'); \
+         'new:' + $c.ValidateCredentials('{}', '{}') + ' old:' + $c.ValidateCredentials('{}', '{}')",
+        login["username"].as_str().unwrap(),
+        login["password"].as_str().unwrap().replace('\'', "''"),
+        src_login["username"].as_str().unwrap(),
+        src_login["password"].as_str().unwrap().replace('\'', "''"),
+    );
+    let creds = guest_ps(&l, &cvm, &check, Duration::from_secs(60)).await;
+    eprintln!("clone password check: {}", creds.trim());
+    assert!(creds.contains("new:True"), "{creds}");
+    assert!(creds.contains("old:False"), "{creds}");
     let ver = guest_ps(&l, &cvm, "cmd /c ver", Duration::from_secs(60)).await;
     eprintln!("guest agent works: {}", ver.trim());
     if with_agent {

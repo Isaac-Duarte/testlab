@@ -243,11 +243,11 @@
 		{/if}
 	{:else}
 		<div class="split">
-			<section aria-label="Profiles" class="stack" style="gap:10px;flex:1 1 280px;max-width:360px">
+			<section aria-label="Profiles" class="stack" style="gap:10px;flex:1 1 280px;max-width:min(360px, 100%);min-width:0">
 				{#each list as p (p.id)}
 					<button type="button" class="tile" aria-pressed={!isNew && p.id === cur?.id} onclick={() => pick(p.id)} style="gap:4px">
 						<span style="font-weight:600;font-size:15px">{p.name}</span>
-						<span class="sm muted">{p.tenant ? `${p.tenant}, ` : ''}{tileLine(p)}</span>
+						<span class="sm muted" style="overflow-wrap:anywhere">{p.tenant ? `${p.tenant}, ` : ''}{tileLine(p)}</span>
 						<span class="xs muted">{p.machines ? `Used by ${plural(p.machines, 'machine')}` : 'Not used yet'}</span>
 					</button>
 				{:else}

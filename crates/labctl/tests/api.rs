@@ -550,7 +550,11 @@ async fn create_count_and_net() {
     );
     let o = labctl(&url, &["net", "agent-1", "slow", "--delay", "9000"]).await;
     assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("Latency must be 0 to 5000 ms"), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("Latency must be 0 to 5000 ms"),
+        "{}",
+        o.stderr
+    );
     let o = labctl(&url, &["net-conditions"]).await;
     assert!(
         o.stdout.contains("slow_wan") && o.stdout.contains("Satellite"),
@@ -561,7 +565,14 @@ async fn create_count_and_net() {
     // A taken name refuses the whole batch.
     let o = labctl(
         &url,
-        &["create", "agent", "--os", "ubuntu-24.04-server", "--count", "2"],
+        &[
+            "create",
+            "agent",
+            "--os",
+            "ubuntu-24.04-server",
+            "--count",
+            "2",
+        ],
     )
     .await;
     assert_eq!(o.code, 1);

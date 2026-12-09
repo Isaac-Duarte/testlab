@@ -835,7 +835,9 @@ async fn network_conditions_on_a_running_domain() {
     for other in virsh(&["list", "--name"]).lines().map(str::trim) {
         if !other.is_empty() && other != name {
             assert!(
-                !virsh(&["domiflist", other]).split_whitespace().any(|w| w == tap),
+                !virsh(&["domiflist", other])
+                    .split_whitespace()
+                    .any(|w| w == tap),
                 "{tap} also belongs to {other}"
             );
         }
@@ -852,10 +854,16 @@ async fn network_conditions_on_a_running_domain() {
     };
     p.apply_network(name, &iso).await.unwrap();
     let live = virsh(&["dumpxml", name]);
-    assert!(live.contains(lab_libvirt::netcond::ISOLATED_FILTER), "{live}");
+    assert!(
+        live.contains(lab_libvirt::netcond::ISOLATED_FILTER),
+        "{live}"
+    );
     assert!(live.contains(&peer), "{live}");
     let bindings = virsh(&["nwfilter-binding-list"]);
-    assert!(bindings.contains(&tap), "no filter binding for {tap}: {bindings}");
+    assert!(
+        bindings.contains(&tap),
+        "no filter binding for {tap}: {bindings}"
+    );
     // Changing the group live re-instantiates the filter.
     let iso2 = NetworkPlan {
         isolate_peers: Some(vec![mac.clone()]),
@@ -888,7 +896,10 @@ async fn network_conditions_on_a_running_domain() {
         Err(e) => {
             // No CAP_NET_ADMIN and no LAB_TC_COMMAND: the error says what to do.
             eprintln!("slow refused: {e:?}");
-            assert!(e.hint().unwrap_or_default().contains("CAP_NET_ADMIN"), "{e:?}");
+            assert!(
+                e.hint().unwrap_or_default().contains("CAP_NET_ADMIN"),
+                "{e:?}"
+            );
         }
     }
     p.stop(name, true).await.unwrap();

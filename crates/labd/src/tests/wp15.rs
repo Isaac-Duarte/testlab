@@ -63,7 +63,10 @@ async fn options_list_presets_limits_and_availability() {
         .iter()
         .map(|p| p["id"].as_str().unwrap())
         .collect();
-    assert!(ids.starts_with(&["slow_wan", "lossy", "satellite"]), "{ids:?}");
+    assert!(
+        ids.starts_with(&["slow_wan", "lossy", "satellite"]),
+        "{ids:?}"
+    );
     assert_eq!(o["limits"]["max_delay_ms"], 5000);
     for k in ["offline", "isolated", "slow"] {
         assert_eq!(o[k]["available"], true, "{k}: {o}");
@@ -87,9 +90,20 @@ async fn slow_needs_cap_net_admin_with_the_default_tc() {
         return;
     }
     assert_eq!(o["slow"]["available"], false, "{o}");
-    assert!(o["slow"]["reason"].as_str().unwrap().contains("CAP_NET_ADMIN"));
+    assert!(
+        o["slow"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("CAP_NET_ADMIN")
+    );
     assert_eq!(o["offline"]["available"], true);
-    let (s, v) = put_net(&app, &id_of(&m), ALICE, json!({"mode": "slow", "preset": "lossy"})).await;
+    let (s, v) = put_net(
+        &app,
+        &id_of(&m),
+        ALICE,
+        json!({"mode": "slow", "preset": "lossy"}),
+    )
+    .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     assert!(v["hint"].as_str().unwrap().contains("CAP_NET_ADMIN"), "{v}");
     // Nothing was changed or stored.
@@ -114,10 +128,19 @@ async fn conditions_apply_live_persist_and_are_audited() {
     assert_eq!(v["network_condition"]["mode"], "offline");
     assert_eq!(v["network_error"], Value::Null);
     assert!(!net(&app, &m).link_up);
-    assert_eq!(app.provider.vm(&backend(&m)).unwrap().state, MachineState::Running);
+    assert_eq!(
+        app.provider.vm(&backend(&m)).unwrap().state,
+        MachineState::Running
+    );
 
     // Slow from a preset: the preset's values are stored and applied.
-    let (s, v) = put_net(&app, &id, BOB, json!({"mode": "slow", "preset": "slow_wan"})).await;
+    let (s, v) = put_net(
+        &app,
+        &id,
+        BOB,
+        json!({"mode": "slow", "preset": "slow_wan"}),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["network_condition"]["shaping"]["delay_ms"], 300);
     assert_eq!(v["network_condition"]["shaping"]["rate_kbit"], 2000);
@@ -143,7 +166,13 @@ async fn conditions_apply_live_persist_and_are_audited() {
     );
     assert_eq!(net_entries[0]["user_login"], BOB);
     // Setting the same again changes nothing in the audit log.
-    put_net(&app, &id, BOB, json!({"mode": "slow", "preset": "slow_wan"})).await;
+    put_net(
+        &app,
+        &id,
+        BOB,
+        json!({"mode": "slow", "preset": "slow_wan"}),
+    )
+    .await;
     assert_eq!(
         audit_actions(&app, &id)
             .await
@@ -162,7 +191,8 @@ async fn conditions_apply_live_persist_and_are_audited() {
     assert_eq!(applies(&app, &m), before + 1);
     let log = db::job_log(&app.state.db, j.id, 100).await.unwrap();
     assert!(
-        log.iter().any(|l| l.message.starts_with("Network: Slow WAN")),
+        log.iter()
+            .any(|l| l.message.starts_with("Network: Slow WAN")),
         "{log:?}"
     );
     let j = act(&app, &format!("/api/machines/{id}/reboot"), BOB, json!({})).await;
@@ -218,9 +248,15 @@ async fn reapplied_after_revert_and_when_the_device_changes() {
     app.provider.stop(&b, true).await.unwrap();
     app.provider.start(&b).await.unwrap();
     let before = applies(&app, &m);
-    assert_eq!(crate::netcond::reapply_drifted(&app.state).await.unwrap(), 1);
+    assert_eq!(
+        crate::netcond::reapply_drifted(&app.state).await.unwrap(),
+        1
+    );
     assert_eq!(applies(&app, &m), before + 1);
-    assert_eq!(crate::netcond::reapply_drifted(&app.state).await.unwrap(), 0);
+    assert_eq!(
+        crate::netcond::reapply_drifted(&app.state).await.unwrap(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -352,14 +388,20 @@ async fn imported_machines_are_never_touched() {
     let (s, v) = put_net(&app, &id_of(&win), ALICE, json!({"mode": "offline"})).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert!(
-        !app.provider.calls().iter().any(|c| c.starts_with("apply_network")),
+        !app.provider
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("apply_network")),
         "{:?}",
         app.provider.calls()
     );
     // Not even by the background pass.
     crate::netcond::reapply_drifted(&app.state).await.unwrap();
     assert!(
-        !app.provider.calls().iter().any(|c| c.starts_with("apply_network")),
+        !app.provider
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("apply_network")),
         "{:?}",
         app.provider.calls()
     );
@@ -392,8 +434,20 @@ async fn isolated_groups_follow_their_members() {
     assert_eq!(peers(&c), vec![mac(&c)]);
     assert_eq!(peers(&a).len(), 2);
     // A named group crosses owners.
-    put_net(&app, &id_of(&c), CAROL, json!({"mode": "isolated", "group": "lab1"})).await;
-    put_net(&app, &id_of(&b), BOB, json!({"mode": "isolated", "group": "LAB1"})).await;
+    put_net(
+        &app,
+        &id_of(&c),
+        CAROL,
+        json!({"mode": "isolated", "group": "lab1"}),
+    )
+    .await;
+    put_net(
+        &app,
+        &id_of(&b),
+        BOB,
+        json!({"mode": "isolated", "group": "LAB1"}),
+    )
+    .await;
     assert_eq!(peers(&c), sorted(vec![mac(&b), mac(&c)]));
     assert_eq!(peers(&b), sorted(vec![mac(&b), mac(&c)]));
     assert_eq!(peers(&a), vec![mac(&a)], "b left Bob's own group");
@@ -440,12 +494,18 @@ async fn bulk_create_names_jobs_and_audit() {
     for (i, c) in ms.iter().enumerate() {
         assert_eq!(c["machine"]["name"], format!("web-{}", i + 1));
         assert_eq!(c["job"]["kind"], "create_machine");
-        assert_eq!(c["job"]["message"], format!("Waiting to create web-{}", i + 1));
+        assert_eq!(
+            c["job"]["message"],
+            format!("Waiting to create web-{}", i + 1)
+        );
         let j = wait_job(&app, c["job"]["id"].as_str().unwrap()).await;
         assert_eq!(j.state, JobState::Succeeded, "{j:?}");
         assert_eq!(net(&app, &c["machine"]).shaping.unwrap().loss_pct, 5.0);
         let audit = audit_actions(&app, c["machine"]["id"].as_str().unwrap()).await;
-        let create = audit.iter().find(|e| e["action"] == "machine.create").unwrap();
+        let create = audit
+            .iter()
+            .find(|e| e["action"] == "machine.create")
+            .unwrap();
         assert_eq!(create["detail"]["batch"]["index"], i + 1);
         assert_eq!(create["detail"]["batch"]["count"], 3);
         assert_eq!(create["detail"]["name"], format!("web-{}", i + 1));
@@ -455,7 +515,13 @@ async fn bulk_create_names_jobs_and_audit() {
     // A taken name refuses the whole batch.
     let (s, v) = post(&app, "/api/machines/batch", BOB, batch("web", 4)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-    assert!(v["message"].as_str().unwrap().contains("web-1, web-2, web-3"), "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("web-1, web-2, web-3"),
+        "{v}"
+    );
     assert_eq!(v["field"], "machine.name");
     assert_eq!(names_of(&app).await.len(), 3);
     // Bounds.
@@ -479,7 +545,10 @@ async fn bulk_create_checks_quota_for_the_whole_batch() {
     assert_api_error(&v, "capacity");
     let msg = v["message"].as_str().unwrap();
     assert!(msg.contains("only 3 of 5 machines fit"), "{msg}");
-    assert!(v["hint"].as_str().unwrap().starts_with("Create 3 instead."), "{v}");
+    assert!(
+        v["hint"].as_str().unwrap().starts_with("Create 3 instead."),
+        "{v}"
+    );
     assert!(names_of(&app).await.is_empty());
     // One running already: 2 fit.
     create_ready(&app, BOB, "one").await;
@@ -509,7 +578,10 @@ async fn bulk_create_checks_host_ram_for_the_whole_batch() {
     let (s, v) = post(&app, "/api/machines/batch", ALICE, batch("ram", 4)).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     let msg = v["message"].as_str().unwrap();
-    assert!(msg.contains("only 2 of 4 machines fit") && msg.contains("RAM"), "{msg}");
+    assert!(
+        msg.contains("only 2 of 4 machines fit") && msg.contains("RAM"),
+        "{msg}"
+    );
     assert!(names_of(&app).await.is_empty());
     let (s, v) = post(&app, "/api/machines/batch", ALICE, batch("ram", 2)).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");

@@ -431,14 +431,13 @@ impl FakeLab {
         let fixture = Fixture::load(&self.opts.fixtures_dir, name)?;
         let dir = self.opts.data_dir.join(format!("state-{n}"));
         std::fs::create_dir_all(&dir)?;
-        let (state, provider, drive) =
-            build_state(
-                &dir,
-                self.names.clone(),
-                fixture.archive_drive,
-                fixture.net_shaping,
-            )
-            .await?;
+        let (state, provider, drive) = build_state(
+            &dir,
+            self.names.clone(),
+            fixture.archive_drive,
+            fixture.net_shaping,
+        )
+        .await?;
         *self.names.write().unwrap() = fixture
             .users
             .iter()

@@ -27,7 +27,10 @@ pub use api::*;
 pub use error::{LabError, LabResult};
 pub use images::*;
 pub use model::*;
-pub use network::{NetAvailability, NetLimits, NetPreset, NetShaping, NetworkCondition, NetworkMode, NetworkOptions};
+pub use network::{
+    NetAvailability, NetLimits, NetPreset, NetShaping, NetworkCondition, NetworkMode,
+    NetworkOptions,
+};
 pub use provider::{
     ConsoleEndpoint, ConsoleScope, CreateSpec, DiscoveredMachine, ExecOutput, MachineExport,
     NetworkPlan, NicInfo, Ownership, ProgressFn, Provider,

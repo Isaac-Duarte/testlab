@@ -100,14 +100,20 @@ pub fn options(st: &AppState) -> NetworkOptions {
     };
     let no_backend = "No machine backend on this host supports network conditions.";
     // The fake provider (dev, tests) and a configured tc wrapper need no capability.
-    let slow_ok = st.config.dev_fake_provider
-        || st.config.tc_command != ["tc"]
-        || has_net_admin();
+    let slow_ok = st.config.dev_fake_provider || st.config.tc_command != ["tc"] || has_net_admin();
     NetworkOptions {
         presets: lab_core::network::presets(),
         limits: lab_core::network::limits(),
-        offline: if libvirt { yes.clone() } else { none(no_backend) },
-        isolated: if libvirt { yes.clone() } else { none(no_backend) },
+        offline: if libvirt {
+            yes.clone()
+        } else {
+            none(no_backend)
+        },
+        isolated: if libvirt {
+            yes.clone()
+        } else {
+            none(no_backend)
+        },
         slow: if !libvirt {
             none(no_backend)
         } else if slow_ok {
@@ -151,7 +157,9 @@ async fn peers(st: &AppState, m: &Machine) -> LabResult<Vec<String>> {
         match provider.nic(&other.backend_ref).await {
             Ok(n) => macs.extend(n.mac),
             // A member whose VM isn't there (yet): it gets the list when it starts.
-            Err(e) => tracing::debug!(machine = %other.name, error = %e, "no MAC for an isolated peer"),
+            Err(e) => {
+                tracing::debug!(machine = %other.name, error = %e, "no MAC for an isolated peer")
+            }
         }
     }
     macs.sort();

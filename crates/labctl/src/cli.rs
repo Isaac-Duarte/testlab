@@ -832,7 +832,12 @@ async fn run_api(
             }
             if !failed.is_empty() {
                 return Err(ClientError::local(
-                    format!("{} of {} didn't get created: {}", failed.len(), created.len(), failed.join(", ")),
+                    format!(
+                        "{} of {} didn't get created: {}",
+                        failed.len(),
+                        created.len(),
+                        failed.join(", ")
+                    ),
                     Some("See `labctl jobs` for what happened."),
                 ));
             }
@@ -1298,9 +1303,15 @@ mod tests {
     #[test]
     fn net_conditions_parse() {
         use lab_core::NetworkMode;
-        assert_eq!(parse_condition("offline", None, None).unwrap().mode, NetworkMode::Offline);
+        assert_eq!(
+            parse_condition("offline", None, None).unwrap().mode,
+            NetworkMode::Offline
+        );
         let c = parse_condition("slow-wan", None, None).unwrap();
-        assert_eq!((c.mode, c.preset.as_deref()), (NetworkMode::Slow, Some("slow_wan")));
+        assert_eq!(
+            (c.mode, c.preset.as_deref()),
+            (NetworkMode::Slow, Some("slow_wan"))
+        );
         let s = lab_core::NetShaping {
             delay_ms: 200,
             jitter_ms: 0,

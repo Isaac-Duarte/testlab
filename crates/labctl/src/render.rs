@@ -110,7 +110,9 @@ pub fn machines(ms: &[Machine]) -> String {
         })
         .collect();
     table(
-        &["NAME", "STATE", "OS", "CPUS", "RAM", "DISK", "IP", "NET", "ID"],
+        &[
+            "NAME", "STATE", "OS", "CPUS", "RAM", "DISK", "IP", "NET", "ID",
+        ],
         &rows,
     )
 }
@@ -149,7 +151,11 @@ pub fn network_options(o: &lab_core::NetworkOptions) -> String {
         "\nCustom slow values: --delay 0-{} ms, --jitter 0-{} ms, --loss 0-{}%, --rate {}-{} kbit/s.\n",
         l.max_delay_ms, l.max_jitter_ms, l.max_loss_pct, l.min_rate_kbit, l.max_rate_kbit
     ));
-    for (name, a) in [("offline", &o.offline), ("isolated", &o.isolated), ("slow", &o.slow)] {
+    for (name, a) in [
+        ("offline", &o.offline),
+        ("isolated", &o.isolated),
+        ("slow", &o.slow),
+    ] {
         if !a.available {
             out.push_str(&format!(
                 "Not available here: {name}. {}\n",

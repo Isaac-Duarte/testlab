@@ -272,12 +272,31 @@ pub fn tc_commands(dev: &str, shaping: Option<&NetShaping>) -> LabResult<Vec<TcC
             ],
             false,
         ));
-        cmds.push(tc(&["qdisc", "add", "dev", dev, "handle", "ffff:", "ingress"], false));
+        cmds.push(tc(
+            &["qdisc", "add", "dev", dev, "handle", "ffff:", "ingress"],
+            false,
+        ));
         cmds.push(tc(
             &[
-                "filter", "add", "dev", dev, "parent", "ffff:", "protocol", "all", "prio", "1",
-                "matchall", "action", "police", "rate", &rate_s, "burst", &police_burst,
-                "conform-exceed", "drop",
+                "filter",
+                "add",
+                "dev",
+                dev,
+                "parent",
+                "ffff:",
+                "protocol",
+                "all",
+                "prio",
+                "1",
+                "matchall",
+                "action",
+                "police",
+                "rate",
+                &rate_s,
+                "burst",
+                &police_burst,
+                "conform-exceed",
+                "drop",
             ],
             false,
         ));
@@ -393,12 +412,20 @@ mod tests {
         let down = rewrite_interface(xml, false, None).unwrap();
         assert!(down.contains("<link state='down'/>"), "{down}");
         assert_eq!(down.matches("<link").count(), 1);
-        for keep in ["portid='3d8a'", "<target dev='vnet7'/>", "<alias name='net0'/>", "slot='0x00'"] {
+        for keep in [
+            "portid='3d8a'",
+            "<target dev='vnet7'/>",
+            "<alias name='net0'/>",
+            "slot='0x00'",
+        ] {
             assert!(down.contains(keep), "{keep} missing: {down}");
         }
         roxmltree::Document::parse(&down).unwrap();
 
-        let peers = vec!["52:54:00:ab:cd:01".to_owned(), "52:54:00:00:00:02".to_owned()];
+        let peers = vec![
+            "52:54:00:ab:cd:01".to_owned(),
+            "52:54:00:00:00:02".to_owned(),
+        ];
         let iso = rewrite_interface(&down, true, Some(&peers)).unwrap();
         assert!(iso.contains("<link state='up'/>"));
         assert!(iso.contains(&format!("<filterref filter='{ISOLATED_FILTER}'>")));
@@ -426,7 +453,12 @@ mod tests {
         let e = rewrite_interface(xml, true, Some(&["52:54:00:00:00:01".into()])).unwrap_err();
         assert!(e.to_string().contains("clean-traffic"), "{e}");
         // A peer that isn't a MAC address can't be injected into the XML.
-        let e = rewrite_interface(xml.replace("<filterref filter='clean-traffic'/>", "").as_str(), true, Some(&["x'/><evil".into()]));
+        let e = rewrite_interface(
+            xml.replace("<filterref filter='clean-traffic'/>", "")
+                .as_str(),
+            true,
+            Some(&["x'/><evil".into()]),
+        );
         assert!(e.is_err());
     }
 
@@ -442,7 +474,11 @@ mod tests {
         // Only mac/ip (ebtables) matches: no tcp/udp/all elements, which would be iptables.
         for r in &rules {
             for m in r.children().filter(|n| n.is_element()) {
-                assert!(["mac", "ip"].contains(&m.tag_name().name()), "{}", m.tag_name().name());
+                assert!(
+                    ["mac", "ip"].contains(&m.tag_name().name()),
+                    "{}",
+                    m.tag_name().name()
+                );
             }
         }
         let last = rules.last().unwrap();
@@ -464,10 +500,16 @@ mod tests {
 
     #[test]
     fn shaping_is_recognised() {
-        assert!(!has_shaping("qdisc fq_codel 0: root refcnt 2 limit 10240p\n"));
+        assert!(!has_shaping(
+            "qdisc fq_codel 0: root refcnt 2 limit 10240p\n"
+        ));
         assert!(!has_shaping("qdisc noqueue 0: root refcnt 2\n"));
-        assert!(has_shaping("qdisc netem 1: root refcnt 2 limit 10000 delay 300ms\n"));
-        assert!(has_shaping("qdisc ingress ffff: parent ffff:fff1 ----------------\n"));
+        assert!(has_shaping(
+            "qdisc netem 1: root refcnt 2 limit 10000 delay 300ms\n"
+        ));
+        assert!(has_shaping(
+            "qdisc ingress ffff: parent ffff:fff1 ----------------\n"
+        ));
     }
 
     #[test]
@@ -512,7 +554,10 @@ mod tests {
             .iter()
             .map(args)
             .collect();
-        assert_eq!(a[2], "qdisc add dev vnet9 root handle 1: netem limit 10000 loss 0.5%");
+        assert_eq!(
+            a[2],
+            "qdisc add dev vnet9 root handle 1: netem limit 10000 loss 0.5%"
+        );
         // Bursts never go below a few packets.
         assert!(a[3].contains("burst 3200 "), "{}", a[3]);
         assert!(a[5].contains("burst 16384 "), "{}", a[5]);
@@ -541,13 +586,23 @@ mod tests {
 
     #[test]
     fn run_tc_reports_permission_problems_and_skips_expected_failures() {
-        let sh = |script: &str| vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned(), "tc".to_owned()];
+        let sh = |script: &str| {
+            vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                "tc".to_owned(),
+            ]
+        };
         // Clearing may fail.
         run_tc(&sh("exit 2"), &tc_commands("vnet1", None).unwrap()).unwrap();
         let s = lab_core::network::preset("lossy").unwrap().shaping;
         let cmds = tc_commands("vnet1", Some(&s)).unwrap();
-        let e = run_tc(&sh("echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2"), &cmds)
-            .unwrap_err();
+        let e = run_tc(
+            &sh("echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2"),
+            &cmds,
+        )
+        .unwrap_err();
         assert!(e.hint().unwrap().contains("CAP_NET_ADMIN"), "{e:?}");
         let e = run_tc(&sh("echo 'Error: nope' >&2; exit 1"), &cmds).unwrap_err();
         assert!(e.to_string().contains("nope"), "{e}");

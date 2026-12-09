@@ -639,7 +639,9 @@ impl Provider for FakeProvider {
         let ours = self.with_vm(backend_ref, |vm| Ok(vm.ownership == Ownership::Ours))?;
         if !ours {
             return Err(LabError::forbidden(
-                format!("'{backend_ref}' wasn't created by this Testlab, so its network is left alone"),
+                format!(
+                    "'{backend_ref}' wasn't created by this Testlab, so its network is left alone"
+                ),
                 None,
             ));
         }

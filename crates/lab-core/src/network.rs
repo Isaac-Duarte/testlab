@@ -321,11 +321,7 @@ pub fn normalize(c: &NetworkCondition) -> LabResult<NetworkCondition> {
     match c.mode {
         NetworkMode::Normal | NetworkMode::Offline => Ok(NetworkCondition::of(c.mode)),
         NetworkMode::Isolated => {
-            let group = c
-                .group
-                .as_deref()
-                .map(str::trim)
-                .filter(|g| !g.is_empty());
+            let group = c.group.as_deref().map(str::trim).filter(|g| !g.is_empty());
             if let Some(g) = group
                 && (g.len() > MAX_GROUP_LEN
                     || !g
@@ -403,7 +399,10 @@ mod tests {
             assert_eq!(p.shaping.validated().unwrap(), p.shaping, "{}", p.id);
             assert_eq!(ps.iter().filter(|q| q.id == p.id).count(), 1);
         }
-        assert_eq!(preset("slow_wan").unwrap().summary, "300 ms ±20 ms, 2 Mbit/s");
+        assert_eq!(
+            preset("slow_wan").unwrap().summary,
+            "300 ms ±20 ms, 2 Mbit/s"
+        );
         assert_eq!(preset("lossy").unwrap().summary, "40 ms ±10 ms, 5% loss");
         assert_eq!(
             preset("satellite").unwrap().summary,
@@ -512,7 +511,10 @@ mod tests {
     #[test]
     fn labels() {
         assert_eq!(NetworkCondition::normal().label(), "Normal");
-        assert_eq!(NetworkCondition::of(NetworkMode::Offline).label(), "Offline");
+        assert_eq!(
+            NetworkCondition::of(NetworkMode::Offline).label(),
+            "Offline"
+        );
         let c = normalize(&NetworkCondition {
             preset: Some("satellite".into()),
             ..NetworkCondition::of(NetworkMode::Slow)

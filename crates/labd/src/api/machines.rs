@@ -15,9 +15,9 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use lab_core::{
     CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
-    CreateSpec, DeleteMachineRequest, Job, JobKind,
-    LabError, LabResult, ListMachinesQuery, Machine, MachineState, OsFamily, Provider,
-    ProviderKind, Resources, Role, StopRequest, UpdateMachineRequest, User,
+    CreateSpec, DeleteMachineRequest, Job, JobKind, LabError, LabResult, ListMachinesQuery,
+    Machine, MachineState, OsFamily, Provider, ProviderKind, Resources, Role, StopRequest,
+    UpdateMachineRequest, User,
 };
 use uuid::Uuid;
 
@@ -673,10 +673,7 @@ pub async fn create_machines(
             // The ones already submitted go ahead; say how far it got.
             Err(e) if !machines.is_empty() => {
                 return Err(LabError::backend(
-                    format!(
-                        "Created {} of {count} machines, then: {e}",
-                        machines.len()
-                    ),
+                    format!("Created {} of {count} machines, then: {e}", machines.len()),
                     Some("Create the rest again with a different name."),
                 )
                 .into());
@@ -769,8 +766,12 @@ async fn check_create(
         None | Some("") | Some("lab") => st.config.network.clone(),
         Some(other) => {
             return Err(LabError::invalid(
-                format!("There's no \"{other}\" network; machines can only use the \"lab\" network for now"),
-                Some("Use \"lab\" (the private lab network), or leave the network out. Other networks, like the office LAN, come in a later release."),
+                format!(
+                    "There's no \"{other}\" network; machines can only use the \"lab\" network for now"
+                ),
+                Some(
+                    "Use \"lab\" (the private lab network), or leave the network out. Other networks, like the office LAN, come in a later release.",
+                ),
             ));
         }
     };
@@ -780,7 +781,9 @@ async fn check_create(
         Some(_) => {
             return Err(LabError::invalid(
                 "Automatic deletion must be between 1 and 365 days away",
-                Some("Pick a number of days from 1 to 365, or leave it off to keep the machine until you delete it."),
+                Some(
+                    "Pick a number of days from 1 to 365, or leave it off to keep the machine until you delete it.",
+                ),
             ));
         }
     };
@@ -788,8 +791,7 @@ async fn check_create(
     let network_condition = match &req.network_condition {
         None => lab_core::NetworkCondition::normal(),
         Some(c) => {
-            let c = lab_core::network::normalize(c)
-                .map_err(|e| e.on_field("network_condition"))?;
+            let c = lab_core::network::normalize(c).map_err(|e| e.on_field("network_condition"))?;
             crate::netcond::check_available(st, &c)?;
             c
         }

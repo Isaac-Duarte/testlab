@@ -607,9 +607,10 @@ fn apply_network_blocking(
     };
     let inactive = read(sys::VIR_DOMAIN_XML_INACTIVE)?;
     let active = is_active(&dom, name)?;
-    let config_nic = netcond::nics(&inactive)?.into_iter().next().ok_or_else(|| {
-        LabError::invalid(format!("'{name}' has no network card"), None)
-    })?;
+    let config_nic = netcond::nics(&inactive)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| LabError::invalid(format!("'{name}' has no network card"), None))?;
     if plan.isolate_peers.is_some() {
         ensure_isolated_filter(conn)?;
     }
@@ -630,9 +631,10 @@ fn apply_network_blocking(
     if !active {
         return Ok(info);
     }
-    let live = netcond::nics(&read(0)?)?.into_iter().next().ok_or_else(|| {
-        LabError::invalid(format!("'{name}' has no network card"), None)
-    })?;
+    let live = netcond::nics(&read(0)?)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| LabError::invalid(format!("'{name}' has no network card"), None))?;
     let new_live = netcond::rewrite_interface(&live.xml, plan.link_up, peers)?;
     if new_live != live.xml {
         update(&new_live, sys::VIR_DOMAIN_AFFECT_LIVE, "running machine")?;

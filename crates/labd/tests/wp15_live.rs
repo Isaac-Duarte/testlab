@@ -39,7 +39,6 @@ const UBUNTU_FILE: &str = "ubuntu-24.04-server-cloudimg-amd64.img";
 const DEV_USER: &str = "test@example.com";
 /// Every domain this file may create or remove starts with this.
 const OURS: &str = "tl-test-n15-";
-const GATEWAY: &str = "192.168.122.1";
 
 fn test_root() -> PathBuf {
     lab_libvirt::testing::live_test_root()
@@ -185,7 +184,9 @@ async fn api(router: &axum::Router, method: &str, uri: &str, body: Option<Value>
         .method(method)
         .uri(uri)
         .header("content-type", "application/json")
-        .body(Body::from(body.map_or(Vec::new(), |b| b.to_string().into_bytes())))
+        .body(Body::from(
+            body.map_or(Vec::new(), |b| b.to_string().into_bytes()),
+        ))
         .unwrap();
     let resp = router.clone().oneshot(req).await.unwrap();
     let status = resp.status().as_u16();
@@ -208,7 +209,10 @@ async fn wait_job(router: &axum::Router, id: &str, limit: Duration) -> Value {
         if ["succeeded", "failed", "cancelled"].contains(&j["state"].as_str().unwrap()) {
             return j;
         }
-        assert!(start.elapsed() < limit, "job {id} still running after {limit:?}");
+        assert!(
+            start.elapsed() < limit,
+            "job {id} still running after {limit:?}"
+        );
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
@@ -265,7 +269,10 @@ async fn sh_until_ok(l: &Live, vm: &str, script: &str, limit: Duration) -> Strin
         {
             return o.stdout;
         }
-        assert!(start.elapsed() < limit, "`{script}` didn't succeed in {vm} within {limit:?}");
+        assert!(
+            start.elapsed() < limit,
+            "`{script}` didn't succeed in {vm} within {limit:?}"
+        );
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
@@ -276,7 +283,10 @@ const HTTP: &str = "curl -sS -m 8 -o /dev/null -w '%{http_code}' http://archive.
 /// Average RTT to the gateway in ms, waiting until ping works.
 async fn rtt(l: &Live, vm: &str) -> f64 {
     let out = sh_until_ok(l, vm, PING, Duration::from_secs(120)).await;
-    let line = out.lines().find(|l| l.contains("min/avg/max")).unwrap_or_default();
+    let line = out
+        .lines()
+        .find(|l| l.contains("min/avg/max"))
+        .unwrap_or_default();
     // rtt min/avg/max/mdev = 0.213/0.296/0.402/0.061 ms
     line.split('=')
         .nth(1)
@@ -324,7 +334,13 @@ fn qdiscs(tap: &str) -> String {
 }
 
 async fn set_net(l: &Live, id: &str, c: Value) -> Value {
-    let m = api(&l.router, "PUT", &format!("/api/machines/{id}/network"), Some(c)).await;
+    let m = api(
+        &l.router,
+        "PUT",
+        &format!("/api/machines/{id}/network"),
+        Some(c),
+    )
+    .await;
     assert!(m["network_error"].is_null(), "{m}");
     m
 }
@@ -370,7 +386,9 @@ async fn network_conditions_on_ubuntu() {
     assert_ne!(code, 0, "ping worked while offline: {out}");
     let (code, out) = sh_once(&l, &vm, HTTP).await;
     assert_ne!(code, 0, "http worked while offline: {out}");
-    let carrier = sh_once(&l, &vm, "cat /sys/class/net/*/carrier | tr '\\n' ' '").await.1;
+    let carrier = sh_once(&l, &vm, "cat /sys/class/net/*/carrier | tr '\\n' ' '")
+        .await
+        .1;
     eprintln!("offline: ping and http fail; carrier {carrier}");
 
     // Normal again.
@@ -398,14 +416,23 @@ async fn network_conditions_on_ubuntu() {
     let tap1 = tap(&vm);
     let q = qdiscs(&tap1);
     eprintln!("slow on {tap1}:\n{q}");
-    assert!(q.contains("netem") && q.contains("delay 200ms") && q.contains("tbf"), "{q}");
+    assert!(
+        q.contains("netem") && q.contains("delay 200ms") && q.contains("tbf"),
+        "{q}"
+    );
     let slow_rtt = rtt(&l, &vm).await;
     eprintln!("slow: rtt {slow_rtt:.1} ms (was {base:.2})");
-    assert!(slow_rtt >= 190.0 && slow_rtt < 400.0, "{slow_rtt}");
+    assert!((190.0..400.0).contains(&slow_rtt), "{slow_rtt}");
 
     // Survives a restart (the job puts it back on the new boot's tap).
     mind_io(&vm).await;
-    let job = api(&l.router, "POST", &format!("/api/machines/{id}/reboot"), None).await;
+    let job = api(
+        &l.router,
+        "POST",
+        &format!("/api/machines/{id}/reboot"),
+        None,
+    )
+    .await;
     job_ok(&l, &job, Duration::from_secs(600)).await;
     let tap2 = tap(&vm);
     let q = qdiscs(&tap2);
@@ -417,9 +444,21 @@ async fn network_conditions_on_ubuntu() {
 
     // And a stop and start (a new tap for sure).
     mind_io(&vm).await;
-    let job = api(&l.router, "POST", &format!("/api/machines/{id}/stop"), Some(json!({ "force": false }))).await;
+    let job = api(
+        &l.router,
+        "POST",
+        &format!("/api/machines/{id}/stop"),
+        Some(json!({ "force": false })),
+    )
+    .await;
     job_ok(&l, &job, Duration::from_secs(300)).await;
-    let job = api(&l.router, "POST", &format!("/api/machines/{id}/start"), None).await;
+    let job = api(
+        &l.router,
+        "POST",
+        &format!("/api/machines/{id}/start"),
+        None,
+    )
+    .await;
     job_ok(&l, &job, Duration::from_secs(600)).await;
     let tap3 = tap(&vm);
     let q = qdiscs(&tap3);
@@ -435,7 +474,10 @@ async fn network_conditions_on_ubuntu() {
     set_net(&l, &id, json!({ "mode": "normal" })).await;
     let q = qdiscs(&tap3);
     eprintln!("normal, {tap3}:\n{q}");
-    assert!(!q.contains("netem") && !q.contains("tbf") && !q.contains("ingress"), "{q}");
+    assert!(
+        !q.contains("netem") && !q.contains("tbf") && !q.contains("ingress"),
+        "{q}"
+    );
     let r = rtt(&l, &vm).await;
     eprintln!("normal: rtt {r:.2} ms");
     assert!(r < 50.0);

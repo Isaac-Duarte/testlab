@@ -41,11 +41,18 @@ pub async fn serve(uri: Uri) -> Response {
 
 fn file(path: &str) -> Option<Response> {
     let f = Assets::get(path)?;
+    // index.html, version.json etc. must be revalidated so deploys show up.
+    Some(respond(path, f, path.starts_with("_app/immutable/")))
+}
+
+/// An embedded file as a response: content type from the name, an ETag from its hash, and
+/// either a year of caching (`immutable`: the name has a content hash) or `no-cache`. Shared
+/// with the docs (`docs.rs`).
+pub(crate) fn respond(path: &str, f: rust_embed::EmbeddedFile, immutable: bool) -> Response {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let cache = if path.starts_with("_app/immutable/") {
+    let cache = if immutable {
         "public, max-age=31536000, immutable"
     } else {
-        // index.html, version.json etc. must be revalidated so deploys show up.
         "no-cache"
     };
     let mut r = (
@@ -60,7 +67,7 @@ fn file(path: &str) -> Option<Response> {
     {
         r.headers_mut().insert(header::ETAG, etag);
     }
-    Some(r)
+    r
 }
 
 fn hex(b: &[u8]) -> String {

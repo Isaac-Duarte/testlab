@@ -45,7 +45,8 @@ test('archive a running machine, find it under Archived, restore and start it', 
 	// The page becomes the archived view.
 	const panel = page.getByRole('region', { name: 'This machine is archived' });
 	await expect(panel).toBeVisible();
-	await expect(panel.getByRole('definition').filter({ hasText: /testlab-archive\/machines\/max-server-/ })).toBeVisible();
+	// Where it is on the host is for admins only (WP-23).
+	await expect(panel.getByText('Where', { exact: true })).toHaveCount(0);
 	await expect(panel.getByText('clean', { exact: true })).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Start' })).toHaveCount(0);
 	await expect(page.getByRole('link', { name: 'Open terminal' })).toHaveCount(0);
@@ -94,18 +95,19 @@ test('archive drive unplugged: said up front, archiving and restoring refused wi
 	await open(page, 'max-server');
 	await page.getByRole('button', { name: 'Archive…' }).click();
 	const dialog = page.getByRole('alertdialog', { name: 'Archive max-server?' });
-	await expect(dialog.getByRole('note')).toContainText("isn't connected, so the archive can't be used");
-	await expect(dialog.getByRole('note')).toContainText('Plug it in, then run `sudo mount');
+	// A member is told to ask an admin: no host path, no sudo (WP-23).
+	await expect(dialog.getByRole('note')).toContainText("The drive for the archive isn't connected. Ask an admin to connect it.");
+	await expect(dialog).not.toContainText('sudo');
 	await dialog.getByRole('button', { name: 'Archive machine' }).click();
 	await expect(toasts(page).getByText('Couldn’t archive max-server')).toBeVisible();
-	await expect(toasts(page).getByText(/isn't connected, so the archive can't be used/)).toBeVisible();
+	await expect(toasts(page).getByText(/The drive for the archive isn't connected/)).toBeVisible();
 	await page.keyboard.press('Escape');
 	await expect(status(page, 'Running')).toBeVisible();
 
 	// The archived one says it can't come back now; Restore says why.
 	await open(page, 'max-stopped');
 	const panel = page.getByRole('region', { name: 'This machine is archived' });
-	await expect(panel.getByRole('status')).toContainText("isn't connected, so the archive can't be used");
+	await expect(panel.getByRole('status')).toContainText("The drive for the archive isn't connected");
 	await panel.getByRole('button', { name: 'Restore…' }).click();
 	const restore = page.getByRole('dialog', { name: 'Restore max-stopped?' });
 	await expect(restore.getByRole('note')).toContainText("isn't connected");
@@ -123,6 +125,21 @@ test('archive drive unplugged: said up front, archiving and restoring refused wi
 	await expect(status(page, 'Stopped')).toBeVisible();
 });
 
+test('archive drive unplugged: an admin gets the path and the command', async ({ page, request }) => {
+	await archiveByApi(request, 'max-stopped', USERS.member);
+	await setArchiveDrive(request, 'unplugged');
+	await loginAs(page, 'admin');
+	await open(page, 'max-server');
+	await page.getByRole('button', { name: 'Archive…' }).click();
+	const dialog = page.getByRole('alertdialog', { name: 'Archive max-server?' });
+	await expect(dialog.getByRole('note')).toContainText("isn't connected, so the archive can't be used");
+	await expect(dialog.getByRole('note')).toContainText('Plug it in, then run `sudo mount');
+	await page.keyboard.press('Escape');
+	await open(page, 'max-stopped');
+	const panel = page.getByRole('region', { name: 'This machine is archived' });
+	await expect(panel.getByRole('definition').filter({ hasText: /testlab-archive\/machines\/max-stopped-/ })).toBeVisible();
+});
+
 test('archive drive full: refused with how much room it needs', async ({ page, request }) => {
 	await setArchiveDrive(request, 'full');
 	await loginAs(page, 'member');
@@ -130,8 +147,8 @@ test('archive drive full: refused with how much room it needs', async ({ page, r
 	await page.getByRole('button', { name: 'Archive…' }).click();
 	await page.getByRole('alertdialog', { name: 'Archive max-server?' }).getByRole('button', { name: 'Archive machine' }).click();
 	await expect(toasts(page).getByText('Couldn’t archive max-server')).toBeVisible();
-	await expect(toasts(page).getByText(/^Archiving max-server needs about .* free on .* \(the archive\), but only [\d.]+ GB is free there\.$/)).toBeVisible();
-	await expect(toasts(page).getByText(/^Free up at least .* there/)).toBeVisible();
+	await expect(toasts(page).getByText(/^Archiving max-server needs about .* free on the archive, but only [\d.]+ GB is free there\.$/)).toBeVisible();
+	await expect(toasts(page).getByText('Ask an admin to free up space there.')).toBeVisible();
 	await expect(status(page, 'Running')).toBeVisible();
 });
 

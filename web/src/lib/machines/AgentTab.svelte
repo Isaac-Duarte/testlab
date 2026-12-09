@@ -14,6 +14,7 @@
 		uninstallAgent
 	} from '#lib/data/agent.svelte.js';
 	import { rebootMachine } from '#lib/data/actions.js';
+	import LearnMore from '#lib/ui/LearnMore.svelte';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { getSession } from '#lib/data/queries.svelte.js';
 	import { AGENT_JOB_KINDS, fileSize, methodLabel, noStepsText, osName, usableProfiles } from '#lib/domain/agent.js';
@@ -208,7 +209,9 @@
 									<span>Start on first boot<br /><span class="xs muted">Installs without registering. Each machine made from this one’s base image registers as its own device on its first boot (ONLYSTARTONBOOT=1). Then make the base image while this machine runs, without restarting it.</span></span>
 								</label>
 								{#if onmakeimage}
-									<span class="xs muted">Next: <button type="button" class="linkish" onclick={onmakeimage}>Make base image…</button></span>
+									<span class="xs muted">Next: <button type="button" class="linkish" onclick={onmakeimage}>Make base image…</button> <LearnMore page="fromMachine" about="the agent in a base image" /></span>
+								{:else}
+									<span class="xs muted"><LearnMore page="fromMachine" about="the agent in a base image" /></span>
 								{/if}
 							</fieldset>
 						{/if}

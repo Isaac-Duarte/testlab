@@ -38,6 +38,7 @@
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
+	import LearnMore from '#lib/ui/LearnMore.svelte';
 	import Markdown from '#lib/ui/Markdown.svelte';
 	import OsIcon from '#lib/ui/OsIcon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
@@ -214,7 +215,7 @@
 	<div class="ph">
 		<div>
 			<h1>Agent profiles</h1>
-			<p class="lead">A ControlUp tenant, registration code and install method per OS. Chosen when creating a machine. Codes are visible to admins only.</p>
+			<p class="lead">A ControlUp tenant, registration code and install method per OS. Chosen when creating a machine. Codes are visible to admins only. <LearnMore page="agentProfiles" about="agent profiles" /></p>
 		</div>
 		{#if session.isAdmin}<button type="button" class="btn btn-sec" onclick={() => pick('new')}><Icon name="plus" />New profile</button>{/if}
 	</div>

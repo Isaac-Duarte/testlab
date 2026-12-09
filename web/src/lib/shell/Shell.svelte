@@ -8,11 +8,13 @@
 	import { machinesQuery, setSession, usersQuery, type Session } from '#lib/data/queries.svelte.js';
 	import { canManage, canUse } from '#lib/domain/sharing.js';
 	import Sidebar from './Sidebar.svelte';
+	import Tour from './Tour.svelte';
 
 	let { me, children }: { me: User; children: Snippet } = $props();
 
 	const users = usersQuery();
 	const byId = $derived(new Map((users.data ?? []).map((u) => [u.id, u])));
+	const byLogin = $derived(new Map((users.data ?? []).map((u) => [u.login, u])));
 
 	const session: Session = {
 		get me() {
@@ -25,6 +27,10 @@
 			if (!id) return fallback ?? 'Testlab';
 			if (id === me.id) return me.display_name;
 			return byId.get(id)?.display_name ?? fallback ?? 'Someone';
+		},
+		nameOfLogin(login) {
+			if (login === me.login) return me.display_name;
+			return byLogin.get(login)?.display_name ?? login;
 		},
 		mine(list: Machine[] | undefined) {
 			return (list ?? []).filter((m) => m.owner_id === me.id);
@@ -53,3 +59,4 @@
 		{@render children()}
 	</main>
 </div>
+<Tour />

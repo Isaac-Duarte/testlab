@@ -33,9 +33,13 @@ import type { Snapshot } from './types/Snapshot.js';
 import type { StopRequest } from './types/StopRequest.js';
 import type { UpdateHostRequest } from './types/UpdateHostRequest.js';
 import type { UpdateLifecycleRequest } from './types/UpdateLifecycleRequest.js';
+import type { TeamSettings } from './types/TeamSettings.js';
+import type { UpdateTeamSettingsRequest } from './types/UpdateTeamSettingsRequest.js';
 import type { UpdateMachineRequest } from './types/UpdateMachineRequest.js';
 import type { UpdateUserRequest } from './types/UpdateUserRequest.js';
 import type { User } from './types/User.js';
+import type { SetTourRequest } from './types/SetTourRequest.js';
+import type { TourState } from './types/TourState.js';
 
 /** Thrown for any failed request; carries the server's human message + hint. */
 export class LabApiError extends Error {
@@ -157,9 +161,14 @@ export const api = Object.assign(call, {
 	health: () => get<Health>('/health'),
 
 	me: () => get<User>('/me'),
+	tour: () => get<TourState>('/me/tour'),
+	putTour: (req: SetTourRequest) => request<TourState>('PUT', '/me/tour', req),
 	users: () => get<User[]>('/users'),
 	updateUser: (id: string, req: UpdateUserRequest) => request<User>('PATCH', `/users/${enc(id)}`, req),
 	audit: (q: AuditQuery = {}) => get<AuditEntry[]>(`/audit${queryString(q)}`),
+	/** The quota new members get and how long the audit log is kept: everyone reads, admins change. */
+	teamSettings: () => get<TeamSettings>('/team/settings'),
+	updateTeamSettings: (req: UpdateTeamSettingsRequest) => request<TeamSettings>('PATCH', '/team/settings', req),
 
 	capacity: () => get<HostCapacity>('/host/capacity'),
 	updateHost: (req: UpdateHostRequest) => request<HostCapacity>('PATCH', '/host', req),

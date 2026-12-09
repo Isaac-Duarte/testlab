@@ -3,7 +3,7 @@
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{Job, OsFamily, SizePreset};
+use crate::{Job, OsFamily, Resources, SizePreset};
 
 api_type! {
     /// `GET /api/catalog`: what can be created right now, and the size presets.
@@ -74,6 +74,10 @@ api_type! {
         /// Rough minutes to build its base image (`build` entries).
         #[serde(default)]
         pub build_minutes: Option<u32>,
+        /// The smallest machine labd accepts for it (WP-23; `min` in catalog.yaml).
+        #[serde(default)]
+        #[ts(optional)]
+        pub min: Option<Resources>,
     }
 
     pub struct CatalogPreset {

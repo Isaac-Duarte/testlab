@@ -2,7 +2,8 @@
 node_modules/
 /web/build/
 /web/.svelte-kit/
-/site/dist/
+/docs-site/dist/
+/docs-site/.astro/
 .env*
 *.db
 *.db-*

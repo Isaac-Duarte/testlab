@@ -7,13 +7,14 @@
 	import type { Role } from '#lib/api/types/Role.js';
 	import type { User } from '#lib/api/types/User.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
-	import { capacityQuery, getSession, machinesQuery, usersQuery } from '#lib/data/queries.svelte.js';
+	import { capacityQuery, getSession, machinesQuery, teamSettingsQuery, usersQuery } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { describeAudit, type AuditGroup } from '#lib/domain/audit.js';
 	import { isActive, quotaUse } from '#lib/domain/capacity.js';
-	import { auditTime, gb, initials, utcTitle } from '#lib/domain/format.js';
+	import { auditTime, gb, initials, retentionText, utcTitle } from '#lib/domain/format.js';
 	import LifecycleSettings from '#lib/host/LifecycleSettings.svelte';
+	import TeamDefaults from '#lib/host/TeamDefaults.svelte';
 	import StorageSection from '#lib/host/StorageSection.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
@@ -25,6 +26,7 @@
 	const cap = capacityQuery();
 	const machines = machinesQuery(session);
 	const audit = createQuery(() => ({ queryKey: keys.audit(), queryFn: () => api.audit({ limit: 500 }), enabled: session.isAdmin }));
+	const team = teamSettingsQuery();
 
 	// ---- Host ----
 	const c = $derived(cap.data);
@@ -208,6 +210,8 @@
 
 		<LifecycleSettings />
 
+		<TeamDefaults />
+
 		<section class="card" style="overflow:hidden" aria-labelledby="people-t">
 			<div class="pad" style="padding-bottom:12px">
 				<h2 id="people-t" class="sec-title">People and quotas</h2>
@@ -274,7 +278,7 @@
 			<div class="pad" style="padding-bottom:12px;display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap">
 				<div>
 					<h2 id="audit-t" class="sec-title">Audit log</h2>
-					<p class="sm muted" style="margin-top:2px">Newest first, in local time (hover for UTC). Kept for 1 year.</p>
+					<p class="sm muted" style="margin-top:2px">Newest first, in local time (hover for UTC).{#if team.data}{' '}Kept for {retentionText(team.data.audit_retention_days)}.{/if}</p>
 				</div>
 				<div class="row">
 					<Segmented

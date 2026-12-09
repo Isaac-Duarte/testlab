@@ -79,10 +79,35 @@ pub fn msi_command_line(args: &[String]) -> String {
 /// Marks the PowerShell that runs a program with a hand-built command line.
 pub const RUN_MARKER: &str = "# testlab: run with a raw command line";
 
+/// How long msiexec gets to start writing its log. A command line msiexec can't read makes
+/// it show its help (usage) dialog and wait for a click that never comes (even with /qn);
+/// it then never writes the log, so the run is stopped after this and fails as 1639.
+pub const USAGE_DIALOG_WAIT_SECS: u32 = 90;
+
 /// PowerShell that starts `program` with exactly `command_line` (guest-exec would quote each
 /// argument its own way) and exits with its exit code. Holds secrets: never log it.
-pub fn run_script(program: &str, command_line: &str) -> String {
+///
+/// `log`: the log file the command line makes msiexec write. If it hasn't been written
+/// [`USAGE_DIALOG_WAIT_SECS`] after the start, msiexec is stuck on its help dialog: the
+/// script stops it and exits with 1639 (ERROR_INVALID_COMMAND_LINE) instead of waiting for
+/// the job's timeout.
+pub fn run_script(program: &str, command_line: &str, log: Option<&str>) -> String {
     let q = |s: &str| s.replace('\'', "''");
+    let wait = match log {
+        None => "$p.WaitForExit()\n".to_owned(),
+        Some(log) => format!(
+            "$log = '{}'\n\
+             $deadline = $started.AddSeconds({USAGE_DIALOG_WAIT_SECS})\n\
+             while (-not $p.WaitForExit(2000)) {{\n\
+             \x20 if ($deadline -and (Get-Date) -gt $deadline) {{\n\
+             \x20   $written = (Test-Path -LiteralPath $log) -and ((Get-Item -LiteralPath $log).LastWriteTime -ge $started)\n\
+             \x20   if (-not $written) {{ $p.Kill(); [Console]::Error.WriteLine('msiexec wrote no log in {USAGE_DIALOG_WAIT_SECS} s: it is showing its help dialog'); exit 1639 }}\n\
+             \x20   $deadline = $null\n\
+             \x20 }}\n\
+             }}\n",
+            q(log)
+        ),
+    };
     format!(
         "{RUN_MARKER}\n\
          $ErrorActionPreference = 'Stop'\n\
@@ -91,12 +116,129 @@ pub fn run_script(program: &str, command_line: &str) -> String {
          $psi.FileName = '{}'\n\
          $psi.Arguments = '{}'\n\
          $psi.UseShellExecute = $false\n\
+         $started = (Get-Date).AddSeconds(-2)\n\
          $p = [System.Diagnostics.Process]::Start($psi)\n\
-         $p.WaitForExit()\n\
+         {wait}\
          exit $p.ExitCode\n",
         q(program),
         q(command_line)
     )
+}
+
+/// msiexec switches that show a dialog and wait for a click (so a silent install hangs).
+const MSI_MODAL: &[&str] = &[
+    "/qb",
+    "/qr",
+    "/qf",
+    "/qb+",
+    "/qn+",
+    "/qb!+",
+    "/qb+!",
+    "/promptrestart",
+];
+/// msiexec UI switches that never wait for anyone.
+const MSI_QUIET: &[&str] = &["/q", "/qn", "/quiet", "/passive", "/qb-", "/qb-!", "/qb!-"];
+
+/// Check an msiexec install command line (its words after `msiexec`, placeholders or values
+/// in place) is one msiexec reads without showing its help dialog, which waits for a click
+/// and so hangs a silent install until the job times out. Returns what's wrong, in words.
+///
+/// Accepted: one `/i <package>` (or `/package`), a quiet UI switch (`/qn`, `/quiet`,
+/// `/passive`, ...), `/norestart`, logging (`/l*v <file>`, `/log <file>`) and properties
+/// `NAME=value`. Switches may start with `-` as well as `/`.
+pub fn check_msiexec_args(args: &[String]) -> Result<(), String> {
+    let mut package = 0;
+    let mut quiet = false;
+    let mut i = 0;
+    let needs_value = |i: usize, what: &str| -> Result<(), String> {
+        match args.get(i + 1) {
+            Some(v) if !v.starts_with('/') && !v.starts_with('-') && !v.is_empty() => Ok(()),
+            _ => Err(format!("{what} needs a file after it")),
+        }
+    };
+    while i < args.len() {
+        let word = &args[i];
+        let lower = word.to_ascii_lowercase();
+        let switch = lower
+            .strip_prefix('-')
+            .map(|s| format!("/{s}"))
+            .unwrap_or(lower.clone());
+        if switch.starts_with('/') {
+            match switch.as_str() {
+                "/i" | "/package" => {
+                    needs_value(i, word)?;
+                    package += 1;
+                    i += 2;
+                    continue;
+                }
+                "/log" => {
+                    needs_value(i, word)?;
+                    i += 2;
+                    continue;
+                }
+                "/norestart" => {}
+                s if MSI_QUIET.contains(&s) => quiet = true,
+                s if MSI_MODAL.contains(&s) => {
+                    return Err(format!(
+                        "{word} shows a dialog that waits for a click; use /qn"
+                    ));
+                }
+                "/forcerestart" => {
+                    return Err(format!(
+                        "{word} restarts the machine in the middle of the install; use /norestart"
+                    ));
+                }
+                "/x" | "/uninstall" | "/a" | "/j" | "/jm" | "/ju" | "/p" | "/update" | "/f" => {
+                    return Err(format!(
+                        "{word} isn't an install; the command installs with /i \"{{installer}}\""
+                    ));
+                }
+                // /l, /l*v, /L*V+ ...: log modes, then the file.
+                s if s.starts_with("/l")
+                    && s[2..].chars().all(|c| "iwearucmopvx+!*".contains(c)) =>
+                {
+                    needs_value(i, word)?;
+                    i += 2;
+                    continue;
+                }
+                _ => return Err(format!("msiexec has no {word} option")),
+            }
+            i += 1;
+            continue;
+        }
+        if let Some((name, _)) = word.split_once('=')
+            && !name.is_empty()
+            && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            i += 1;
+            continue;
+        }
+        return Err(format!(
+            "\"{word}\" is neither an option nor a NAME=value property"
+        ));
+    }
+    match (package, quiet) {
+        (0, _) => Err("it has no /i \"{installer}\"".to_owned()),
+        (1, false) => {
+            Err("it has no quiet switch (/qn), so the installer would wait for a click".to_owned())
+        }
+        (1, true) => Ok(()),
+        _ => Err("it installs more than one package (/i appears twice)".to_owned()),
+    }
+}
+
+/// The log file an msiexec command line writes (`/l*v <file>`, `/log <file>`), if any.
+pub fn msiexec_log(args: &[String]) -> Option<&str> {
+    args.windows(2).find_map(|w| {
+        let s = w[0].to_ascii_lowercase();
+        let s = s.strip_prefix('-').map(|x| format!("/{x}")).unwrap_or(s);
+        let is_log = s == "/log"
+            || (s.starts_with("/l") && s[2..].chars().all(|c| "iwearucmopvx+!*".contains(c)));
+        is_log.then_some(w[1].as_str())
+    })
 }
 
 /// PowerShell's serialized progress records on stderr ("#< CLIXML" with only progress
@@ -366,8 +508,8 @@ pub fn msi_exit(code: i32) -> Result<Option<&'static str>, (String, &'static str
             "Uninstall it first (Uninstall on the Agent tab), or go back to the before-agent snapshot.",
         ),
         1639 => fail(
-            "msiexec rejected the command line",
-            "Check the silent-install command on the Agent profiles page (quotes, property names).",
+            "msiexec couldn't read the command line (it showed its help dialog instead of installing)",
+            "Check the silent-install command on the Agent profiles page (quotes, option names, a file after /l*v), or go back to the default.",
         ),
         1605 => fail(
             "The agent isn't installed",
@@ -593,7 +735,7 @@ mod tests {
             line,
             r#"/i C:\Windows\Temp\testlab-agent\a.msi /qn TENANT=t.example GROUP="Lab Group" "C:\Program Files\x.log" ONLYSTARTONBOOT=1"#
         );
-        let script = run_script(MSIEXEC, &format!("{line} NAME=o'brien"));
+        let script = run_script(MSIEXEC, &format!("{line} NAME=o'brien"), None);
         assert!(script.contains("NAME=o''brien"));
         assert_eq!(
             run_script_command_line(&script).unwrap(),
@@ -603,6 +745,78 @@ mod tests {
             crate::agent::tokenize(&line).unwrap(),
             args,
             "the line splits back into the same words"
+        );
+    }
+
+    fn words(s: &str) -> Vec<String> {
+        crate::agent::tokenize(s).unwrap()
+    }
+
+    #[test]
+    fn msiexec_command_lines_that_would_hang_are_refused() {
+        let ok = [
+            &crate::agent::WINDOWS_DEFAULT_COMMAND["msiexec ".len()..],
+            r#"/i "{installer}" /quiet /norestart TENANT="{tenant}" DEVREGCODE={code}"#,
+            r#"-i "{installer}" -qn /log "{log}""#,
+            r#"/package "{installer}" /passive "GROUP=Lab Group""#,
+            r#"/i "{installer}" /qn /L*V+ "{log}" ONLYSTARTONBOOT=1"#,
+        ];
+        for c in ok {
+            assert_eq!(check_msiexec_args(&words(c)), Ok(()), "{c}");
+        }
+        let bad = [
+            (r#"/i "{installer}" /qn /silent"#, "no /silent option"),
+            (r#"/i "{installer}" /qn foo"#, "\"foo\" is neither"),
+            (r#"/i "{installer}" /qn /l*v"#, "/l*v needs a file"),
+            (
+                r#"/i "{installer}" /qn /l*v /norestart"#,
+                "/l*v needs a file",
+            ),
+            (r#"/i "{installer}" TENANT=x"#, "no quiet switch"),
+            (r#"/i "{installer}" /qn+"#, "waits for a click"),
+            (r#"/i "{installer}" /qb"#, "waits for a click"),
+            (r#"/qn TENANT=x"#, "no /i"),
+            (r#"/i"#, "/i needs a file"),
+            (r#"/i a.msi /i b.msi /qn"#, "more than one package"),
+            (r#"/x "{installer}" /qn"#, "isn't an install"),
+            (
+                r#"/i "{installer}" /qn /forcerestart"#,
+                "restarts the machine",
+            ),
+            (r#"/i "{installer}" /qn 1TENANT=x"#, "neither an option"),
+        ];
+        for (c, why) in bad {
+            let e = check_msiexec_args(&words(c)).unwrap_err();
+            assert!(e.contains(why), "{c}: {e}");
+        }
+        assert_eq!(
+            msiexec_log(&words(r#"/i x /qn /l*v "C:\a b\i.log""#)),
+            Some(r"C:\a b\i.log")
+        );
+        assert_eq!(msiexec_log(&words("/i x /qn")), None);
+    }
+
+    #[test]
+    fn usage_dialog_watchdog() {
+        let s = run_script(
+            MSIEXEC,
+            "/i x.msi /qn /l*v C:\\l.log",
+            Some(r"C:\o'k\l.log"),
+        );
+        assert!(s.contains(r"$log = 'C:\o''k\l.log'"), "{s}");
+        assert!(s.contains(&format!("AddSeconds({USAGE_DIALOG_WAIT_SECS})")));
+        assert!(s.contains("$p.Kill()") && s.contains("exit 1639"), "{s}");
+        // The fake guest (and tests) still find the command line in it.
+        assert_eq!(
+            run_script_command_line(&s).unwrap(),
+            "/i x.msi /qn /l*v C:\\l.log"
+        );
+        let plain = run_script(MSIEXEC, "/i x.msi /qn", None);
+        assert!(plain.contains("$p.WaitForExit()") && !plain.contains("1639"));
+        let (m, h) = msi_exit(1639).unwrap_err();
+        assert!(
+            m.contains("couldn't read the command line") && h.contains("Agent profiles"),
+            "{m} {h}"
         );
     }
 

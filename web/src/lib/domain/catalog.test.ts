@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
-import { choiceFrom, choicesFrom, firstUsable, fixLabel, osLabel, opensTerminal, presetResources, readyIn } from './catalog.js';
+import { belowMinimum, choiceFrom, choicesFrom, firstUsable, fixLabel, minimumText, osLabel, opensTerminal, presetResources, readyIn } from './catalog.js';
 
 function entry(p: Partial<CatalogOs> = {}): CatalogOs {
 	return {
@@ -72,5 +72,23 @@ describe('presetResources', () => {
 		expect(presetResources('medium', 'chrome_os', presets)).toEqual({ vcpus: 3, memory_mib: 3072, disk_gib: 30 });
 		expect(presetResources('medium', 'windows', presets)).toEqual({ vcpus: 4, memory_mib: 8192, disk_gib: 80 });
 		expect(presetResources('custom', 'linux', presets)).toBeNull();
+	});
+});
+
+describe('minimum sizes (catalog.yaml `min`, enforced by labd)', () => {
+	const min = { vcpus: 2, memory_mib: 4096, disk_gib: 64 };
+	it('says the minimum in plain words', () => {
+		expect(minimumText('Windows 11', min)).toBe('Windows 11 needs at least 2 vCPU, 4 GB RAM and 64 GB disk.');
+		expect(minimumText('Ubuntu Server 24.04', { vcpus: 1, memory_mib: 1536, disk_gib: 8 })).toBe('Ubuntu Server 24.04 needs at least 1 vCPU, 1.5 GB RAM and 8 GB disk.');
+		expect(minimumText('X', undefined)).toBeNull();
+	});
+	it('flags a size below any part of it', () => {
+		expect(belowMinimum({ vcpus: 1, memory_mib: 512, disk_gib: 8 }, min)).toBe(true);
+		expect(belowMinimum({ vcpus: 2, memory_mib: 4096, disk_gib: 63 }, min)).toBe(true);
+		expect(belowMinimum(min, min)).toBe(false);
+		expect(belowMinimum({ vcpus: 1, memory_mib: 512, disk_gib: 8 }, undefined)).toBe(false);
+	});
+	it('carries the minimum into the wizard choice', () => {
+		expect(choiceFrom(entry({ min })).min).toEqual(min);
 	});
 });

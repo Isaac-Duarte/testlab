@@ -29,7 +29,7 @@ struct Args {
 enum Cmd {
     /// Move a storage location to another folder or disk (labd must be stopped; run as
     /// root). Copies, verifies, re-points VMs and the database, updates labd.toml, and
-    /// keeps the old copy until you remove it. See docs/storage.md.
+    /// keeps the old copy until you remove it. See /docs/admin/storage/ on your Testlab.
     #[command(group(clap::ArgGroup::new("what").required(true).args(["data_dir", "library_dir", "archive_dir"])))]
     MigrateStorage {
         /// New folder for data_dir (VM disks, golden images, database). Must stay fast (NVMe/SSD).
@@ -235,6 +235,11 @@ async fn migrate_storage(
     config: Config,
 ) -> anyhow::Result<()> {
     use labd::storage::migrate::{Domains, LibvirtDomains, NoDomains};
+    if !rustix::process::geteuid().is_root() {
+        anyhow::bail!(
+            "migrate-storage must run as root (it copies files owned by labd and qemu, and changes labd.toml); stop labd, then run `sudo labctl migrate-storage ...` (add --dry-run to see the plan first)"
+        );
+    }
     if !req.config_path.is_file() {
         anyhow::bail!(
             "{} doesn't exist; migrate-storage changes the config file, so pass the one labd uses with --config",

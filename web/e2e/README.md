@@ -135,9 +135,10 @@ audit log.
 		  "idle_for_minutes": 215 }                // fake mode only: idle that long already
 	],
 	"lifecycle": { "expiry_enabled": true, "idle_stop_hours": 4 },  // PATCH /api/host/lifecycle
+	"tour_seen": true,                         // default: the users above have seen the first-login tour
 	"audit": [                                 // extra audit entries
-		{ "actor": "admin@example.com", "action": "settings.update", "target_kind": "setting",
-		  "target": "default_quota", "detail": {} }
+		{ "actor": "admin@example.com", "action": "team.settings", "target_kind": "team",
+		  "detail": { "audit_retention_days": { "before": 365, "after": 180 } } }
 	]
 }
 ```
@@ -192,6 +193,22 @@ the space it needs). The field works in any fixture.
 Add a fixture by adding a file; use it with `resetFixture(request, '<file name>')`.
 Changing `default` changes every test's starting point, so prefer a new file for
 anything special.
+
+### The first-login tour
+
+Every fixture marks its users as having seen the first-login tour (`"tour_seen": true` is the
+default), so it never covers the screens other tests look at. To show it to someone,
+`await showTour(request, 'member')` before their first page load (it calls
+`PUT /api/me/tour {"seen": false}` as them), or set `"tour_seen": false` in a fixture.
+`tests/tour.spec.ts` covers the tour itself.
+
+## The docs site
+
+`tests/docs.spec.ts` opens `/docs/` (the Starlight build in `docs-site/dist`, which labd-e2e
+reads from disk like `web/build`): pages load with no outside request, search works offline,
+the theme follows the app's, Help and the Learn more links open the right page, and axe passes
+on five docs pages in both themes at both widths. Build the docs first:
+`(cd docs-site && npm ci && npm run build)`; `./ci.sh` does it before the browser tests.
 
 ## Identity
 

@@ -227,12 +227,17 @@ pub async fn archive_machine(
     }
     st.jobs.ensure_idle(id)?;
     let provider = provider_for(&st, &m.provider)?;
-    let root = st.storage.require(StorageKind::Archive)?;
+    let admin = user.is_admin();
+    let root = st.storage.require_as(StorageKind::Archive, admin)?;
     // Room for a flattened copy (compression usually saves a third or more, so this is
     // the most it can take).
     let need = provider.export_size(&m.backend_ref).await?;
-    st.storage
-        .require_space(StorageKind::Archive, need, &format!("Archiving {}", m.name))?;
+    st.storage.require_space_as(
+        StorageKind::Archive,
+        need,
+        &format!("Archiving {}", m.name),
+        admin,
+    )?;
     let dir = root.join("machines").join(format!(
         "{}-{}-{}",
         slug(&m.name),
@@ -435,7 +440,7 @@ pub async fn restore_machine(
     st.jobs.ensure_idle(id)?;
     let provider = provider_for(&st, &m.provider)?;
     let dir = PathBuf::from(&archive.path);
-    st.storage.require_readable(&dir)?;
+    st.storage.require_readable_as(&dir, user.is_admin())?;
     let manifest = read_manifest(&dir).await?;
     // Quotas: it counts against the owner's disk quota again (and running ones if started).
     let owner = db::get_user(&st.db, m.owner_id)
@@ -463,8 +468,12 @@ pub async fn restore_machine(
         (Some(_), Some(o)) => o + crate::storage::CLONE_NEED_BYTES,
         _ => manifest.flat_bytes,
     };
-    st.storage
-        .require_space(StorageKind::Data, need, &format!("Restoring {}", m.name))?;
+    st.storage.require_space_as(
+        StorageKind::Data,
+        need,
+        &format!("Restoring {}", m.name),
+        user.is_admin(),
+    )?;
     audit(
         &st,
         &user,

@@ -18,13 +18,14 @@ pub struct FakeVm {
     pub resources: Resources,
     pub os: Option<OsFamily>,
     pub snapshots: Vec<Snapshot>,
+    /// Names of the snapshots taken while it ran: going back to one of them leaves it
+    /// running (with its memory), to any other leaves it shut off, as with libvirt.
+    pub running_snapshots: Vec<String>,
     /// Whose VM it is, like the libvirt provider's classes (WP-17): `create()` makes `Ours`,
     /// `add_existing` `Unmanaged`, `add_legacy` `Legacy`.
     pub ownership: Ownership,
     /// Another labd instance's VM (see `add_foreign`): never listed, every call refused.
     pub foreign: bool,
-    /// The power state each snapshot was taken in (`revert` restores it, like libvirt).
-    pub snapshot_states: HashMap<String, MachineState>,
 }
 
 pub struct FakeProvider {
@@ -168,9 +169,9 @@ impl FakeProvider {
                 resources,
                 os: None,
                 snapshots: vec![],
+                running_snapshots: vec![],
                 ownership,
                 foreign,
-                snapshot_states: HashMap::new(),
             },
         );
     }
@@ -331,9 +332,9 @@ impl Provider for FakeProvider {
                 resources: spec.resources.clone(),
                 os: Some(spec.os),
                 snapshots: vec![],
+                running_snapshots: vec![],
                 ownership: Ownership::Ours,
                 foreign: false,
-                snapshot_states: HashMap::new(),
             },
         );
         Ok(spec.backend_name.clone())
@@ -404,7 +405,9 @@ impl Provider for FakeProvider {
             for s in &mut vm.snapshots {
                 s.is_current = false;
             }
-            vm.snapshot_states.insert(name.to_owned(), vm.state);
+            if vm.state == MachineState::Running {
+                vm.running_snapshots.push(name.to_owned());
+            }
             vm.snapshots.push(Snapshot {
                 name: name.to_owned(),
                 description: description.to_owned(),
@@ -427,9 +430,11 @@ impl Provider for FakeProvider {
             for s in &mut vm.snapshots {
                 s.is_current = s.name == name;
             }
-            if let Some(st) = vm.snapshot_states.get(name) {
-                vm.state = *st;
-            }
+            vm.state = if vm.running_snapshots.iter().any(|s| s == name) {
+                MachineState::Running
+            } else {
+                MachineState::Stopped
+            };
             Ok(())
         })
     }
@@ -440,6 +445,7 @@ impl Provider for FakeProvider {
         self.with_vm(backend_ref, |vm| {
             let before = vm.snapshots.len();
             vm.snapshots.retain(|s| s.name != name);
+            vm.running_snapshots.retain(|s| s != name);
             if vm.snapshots.len() == before {
                 return Err(LabError::not_found(format!("Snapshot \"{name}\"")));
             }
@@ -701,9 +707,9 @@ impl Provider for FakeProvider {
                 resources,
                 os: serde_json::from_value(def["os"].clone()).unwrap_or(None),
                 snapshots: vec![],
+                running_snapshots: vec![],
                 ownership: Ownership::Ours,
                 foreign: false,
-                snapshot_states: HashMap::new(),
             },
         );
         progress(1.0);

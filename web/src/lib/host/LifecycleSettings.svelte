@@ -7,6 +7,7 @@
 	import { keys, queryClient } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
+	import LearnMore from '#lib/ui/LearnMore.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 
 	const q = lifecycleQuery();
@@ -35,7 +36,7 @@
 <section class="card pad stack" style="gap:12px" aria-labelledby="cleanup-t">
 	<div>
 		<h2 id="cleanup-t" class="sec-title">Automatic cleanup</h2>
-		<p class="sm muted" style="margin-top:2px">Frees RAM and disk. Only machines created in Testlab are affected; every action is in the audit log.</p>
+		<p class="sm muted" style="margin-top:2px">Frees RAM and disk. Only machines created in Testlab are affected; every action is in the audit log. <LearnMore page="cleanup" about="automatic cleanup" /></p>
 	</div>
 	{#if s && editing}
 		<form

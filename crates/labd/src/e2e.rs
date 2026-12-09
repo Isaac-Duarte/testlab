@@ -91,6 +91,10 @@ pub struct Fixture {
     /// is a plain folder in the data dir). Change it later with `POST /__test/archive-drive`.
     #[serde(default)]
     pub archive_drive: Option<DriveState>,
+    /// Whether the fixture's users have already seen the first-login tour (WP-16). Default
+    /// true, so it doesn't cover the screens other tests look at; `false` shows it.
+    #[serde(default = "default_true")]
+    pub tour_seen: bool,
     /// Base images made from machines (WP-21), ready; added after `machines`.
     #[serde(default)]
     pub custom_images: Vec<FixtureCustomImage>,
@@ -110,6 +114,10 @@ pub struct FixtureCustomImage {
     /// The ControlUp agent version in it, if any.
     #[serde(default)]
     pub agent_version: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// A simulated removable archive drive.
@@ -750,6 +758,9 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
         let (user, _) = db::upsert_user(&st.db, &login, &name).await?;
         let quota = u.quota.clone().unwrap_or(user.quota.clone());
         db::update_user(&st.db, user.id, &u.role, &quota).await?;
+        if f.tour_seen {
+            crate::api::tour::set(&st.db, user.id, true).await?;
+        }
         out.users.insert(login, user.id);
     }
     let admin = f

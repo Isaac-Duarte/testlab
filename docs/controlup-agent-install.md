@@ -72,18 +72,31 @@ In Testlab:
 - msiexec is started from PowerShell with an exact command line (`GROUP="Lab Group"`), because
   msiexec needs `PROP="value with spaces"`. Given `"PROP=value with spaces"` instead, it shows
   its usage dialog and waits forever, even with `/qn`.
-- **Uninstall** runs `msiexec /x {product code}`.
-- **Collect logs** zips:
-  - the msiexec log (`C:\Windows\Temp\testlab-agent\install.log`, which is UTF-16; the
-    tenant and code are scrubbed from it);
-  - any files under `Program Files\ControlUp`, `Program Files (x86)\ControlUp`,
-    `ProgramData\ControlUp` and `Smart-X`;
+- **A command msiexec can't read** (WP-23). A custom command that runs msiexec is checked when
+  it's saved, and again before each install (for profiles saved earlier): one `/i <installer>`,
+  a quiet switch (`/qn`, `/quiet`, `/passive`), a file after `/l*v` or `/log`, `NAME=value`
+  properties, and no switch msiexec doesn't know or that shows a dialog (`/qb`, `/qn+`). If the
+  command has no log, Testlab adds `/l*v C:\Windows\Temp\testlab-agent\install.log`. If msiexec
+  still hasn't written its log 90 seconds after it started, it is showing its usage dialog:
+  Testlab stops it and the install fails with exit code 1639 ("msiexec couldn't read the
+  command line") instead of waiting for the 20-minute timeout.
+- **Uninstall** removes every ControlUp product the machine has (from the Uninstall registry),
+  **Agent Manager first**: while it runs, it reinstalls the agent it manages. Each one is
+  `msiexec /x {product code} /qn /norestart /l*v+ C:\Windows\Temp\testlab-agent\uninstall.log`
+  (one log for all of them). Exit code 1605 (not installed any more, e.g. removed with the
+  Manager) is fine. Afterwards it checks that nothing is left.
+- **Collect logs** zips the newest 200 files (300 MiB at most in all) with the extensions
+  `.log`, `.txt`, `.json`, `.xml` or `.config` (and rotated `*.log.*`) from:
+  - `C:\Windows\Temp\testlab-agent\` (Testlab's own folder: `install.log` and
+    `uninstall.log` from msiexec, UTF-16);
+  - `Program Files\ControlUp`, `Program Files (x86)\ControlUp` and `ProgramData\ControlUp`;
+  - `Program Files\Smart-X` and `ProgramData\Smart-X`.
   - `Event Log\ControlUp events.txt`: Windows Event Log entries from the sources "SIP Agent",
     "ControlUp SIP Agent" and "ControlUp Agent Manager", any log whose name contains
     ControlUp or SIP, and MsiInstaller events that mention ControlUp (exported as text with
     `Get-WinEvent`, so the tenant and code are scrubbed from it like the other files).
 
-  Big files keep only their last 20 MiB.
+  The tenant and code are scrubbed from every file. Big files keep only their last 20 MiB.
 
 ## Linux (WP-12, not built yet)
 

@@ -1,10 +1,14 @@
 <script lang="ts">
 	// Help: quick start, every machine button in plain words, who the admins are (plus the
 	// admin-written team contact, ADR-0002 #11), and a FAQ. Everything else is static.
-	// (In-app help lives at /help; the Starlight docs will live at /docs, WP-16.)
+	// Short in-app answers; each links to the full page in the docs (/docs/, WP-16). The
+	// first-login tour restarts from here.
 	import { capacityQuery, getSession, lifecycleQuery, usersQuery } from '#lib/data/queries.svelte.js';
 	import { SHARE_HELP } from '#lib/domain/sharing.js';
 	import SettingText from '#lib/ui/SettingText.svelte';
+	import LearnMore from '#lib/ui/LearnMore.svelte';
+	import { docsUrl, type DocPage } from '#lib/domain/docs.js';
+	import { tour } from '#lib/data/tour.svelte.js';
 	import { gb, initials } from '#lib/domain/format.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import OsIcon from '#lib/ui/OsIcon.svelte';
@@ -42,16 +46,17 @@
 			h === 0
 				? 'Testlab doesn’t stop idle machines on this host right now. Check its Activity tab for who stopped it.'
 				: `Running machines stop after ${h ?? 'a few'} h without use (no console open, no job and no action on them) to free RAM for others. The card warns an hour before. For long tests, turn on Keep running on the machine page.`;
-		return [
-			{ q: 'Why can’t I start my machine?', a: 'The host is short of RAM, or you’ve hit your quota; the error says which. Quotas count running machines only, so stop one you aren’t using, pick a smaller size, or ask an admin for more.' },
-			{ q: 'How much RAM is there?', a: ramAnswer },
-			{ q: 'Who can see and use my machines?', a: 'Everyone can see every machine and its activity. Only you and admins can open, start or stop yours, unless you share it; then anyone can open and use it. Deleting, going back to a snapshot and sharing stay with you and admins. Shared machines still count against your quota.' },
-			{ q: 'Snapshot or reset to clean?', a: 'A snapshot is a point you chose to save. Clean is the snapshot taken right after setup, before the agent and your changes; Reset to clean returns to it.' },
-			{ q: 'Does every machine need the ControlUp agent?', a: 'No. Pick an agent profile when creating a machine, or later on its Agent tab. Windows installs automatically (after a before-agent snapshot); other systems use guided steps written by an admin.' },
-			{ q: 'What happens when a machine deletes itself?', a: 'On its date, it and its snapshots are deleted. From a day before, its card says “Deletes itself tomorrow”. The owner or an admin can change or clear the date on the machine page (or with labctl extend). Machines without a date are kept until someone deletes them.' },
-			{ q: 'Why did my machine stop?', a: idleAnswer },
-			{ q: 'Why can’t I open a machine’s screen?', a: 'It must be running. If the console says the display type isn’t supported, ask an admin to switch it.' }
+		const faq: { q: string; a: string; doc: DocPage; about: string }[] = [
+			{ q: 'Why can’t I start my machine?', a: 'The host is short of RAM, or you’ve hit your quota; the error says which. Quotas count running machines only, so stop one you aren’t using, pick a smaller size, or ask an admin for more.', doc: 'sizes', about: 'sizes and quotas' },
+			{ q: 'How much RAM is there?', a: ramAnswer, doc: 'capacity', about: 'host capacity' },
+			{ q: 'Who can see and use my machines?', a: 'Everyone can see every machine and its activity. Only you and admins can open, start or stop yours, unless you share it; then anyone can open and use it. Deleting, going back to a snapshot and sharing stay with you and admins. Shared machines still count against your quota.', doc: 'sharing', about: 'sharing' },
+			{ q: 'Snapshot or reset to clean?', a: 'A snapshot is a point you chose to save. Clean is the snapshot taken right after setup, before the agent and your changes; Reset to clean returns to it.', doc: 'snapshots', about: 'snapshots' },
+			{ q: 'Does every machine need the ControlUp agent?', a: 'No. Pick an agent profile when creating a machine, or later on its Agent tab. Windows installs automatically (after a before-agent snapshot); other systems use guided steps written by an admin.', doc: 'agentInstall', about: 'the ControlUp agent' },
+			{ q: 'What happens when a machine deletes itself?', a: 'On its date, it and its snapshots are deleted. From a day before, its card says “Deletes itself tomorrow”. The owner or an admin can change or clear the date on the machine page (or with labctl extend). Machines without a date are kept until someone deletes them.', doc: 'lifecycle', about: 'automatic deletion' },
+			{ q: 'Why did my machine stop?', a: idleAnswer, doc: 'lifecycle', about: 'idle stop' },
+			{ q: 'Why can’t I open a machine’s screen?', a: 'It must be running. If the console says the display type isn’t supported, ask an admin to switch it.', doc: 'console', about: 'the console' }
 		];
+		return faq;
 	});
 
 	const needle = $derived(q.trim().toLowerCase());
@@ -69,6 +74,10 @@
 		<div>
 			<h1>Help</h1>
 			<p class="lead">Testlab in five minutes. Admins are listed below.</p>
+			<div class="row" style="gap:8px;margin-top:12px;flex-wrap:wrap">
+				<a class="btn btn-sec btn-sm" href={docsUrl('home')} data-sveltekit-reload><Icon name="external" />Open the docs</a>
+				<button type="button" class="btn btn-gh btn-sm" onclick={() => tour.start()}><Icon name="restart" />Take the tour again</button>
+			</div>
 		</div>
 		<SearchBox bind:value={q} label="Search help" placeholder="Search help" width="300px" />
 	</div>
@@ -108,6 +117,7 @@
 				<h2 id="btns" class="sec-title">What does this button do?</h2>
 				<p class="sm muted" style="margin-top:2px">
 					Machine actions and whether they can be undone. The square shows the button colour: blue = main action, grey = everyday, red = destructive.
+					<LearnMore page="snapshots" about="snapshots and Reset to clean" />
 				</p>
 			</div>
 			<dl style="margin:0">
@@ -155,7 +165,7 @@
 				{#each faq as f (f.q)}
 					<details class="faq">
 						<summary>{f.q}</summary>
-						<p class="sm muted">{f.a}</p>
+						<p class="sm muted">{f.a} <LearnMore page={f.doc} about={f.about} /></p>
 					</details>
 				{/each}
 				{#if faq.length === 0}

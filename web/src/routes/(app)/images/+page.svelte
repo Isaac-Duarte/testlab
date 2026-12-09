@@ -15,6 +15,7 @@
 	import OsSetupCard from '#lib/images/OsSetupCard.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
+	import LearnMore from '#lib/ui/LearnMore.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
@@ -88,7 +89,7 @@
 	{:else if nothingReady}
 		<div class="note info" role="note">
 			<Icon name="info" />
-			<span><b style="font-weight:600">No base images yet.</b> <b style="font-weight:600">Ubuntu Server</b> is quickest: Download, ready in a few minutes. Windows 11 needs its installer ISO and a 15-minute build.</span>
+			<span><b style="font-weight:600">No base images yet.</b> <b style="font-weight:600">Ubuntu Server</b> is quickest: Download, ready in a few minutes. Windows 11 needs its installer ISO and a 15-minute build. <LearnMore page="images" about="base images" /></span>
 		</div>
 	{/if}
 
@@ -107,7 +108,7 @@
 		<section class="card pad stack" style="gap:12px" aria-labelledby="custom-t">
 			<div class="stack" style="gap:4px">
 				<h2 id="custom-t" class="sec-title">Made from machines</h2>
-				<p class="sm muted">Base images made from a Windows machine with Make base image… on its page. Anyone can create machines from them in New machine.</p>
+				<p class="sm muted">Base images made from a Windows machine with Make base image… on its page. Anyone can create machines from them in New machine. <LearnMore page="fromMachine" about="base images from machines" /></p>
 			</div>
 			{#if customs.length === 0}
 				<p class="sm muted">None yet.</p>

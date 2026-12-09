@@ -7,6 +7,7 @@
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
+	import LearnMore from '#lib/ui/LearnMore.svelte';
 
 	let { open = $bindable(false), m }: { open?: boolean; m: Machine } = $props();
 
@@ -62,7 +63,7 @@
 		</div>
 		<p class="muted" style="margin:0">
 			About 15 minutes. {m.name} can’t be used meanwhile and open consoles disconnect. The image takes up to {m.resources.disk_gib} GB on the host
-			(usually much less){running ? `, plus ${Math.ceil(m.resources.memory_mib / 1024)} GB while the job runs` : ''}. Everyone can create machines from it.
+			(usually much less){running ? `, plus ${Math.ceil(m.resources.memory_mib / 1024)} GB while the job runs` : ''}. Everyone can create machines from it. <LearnMore page="fromMachine" about="base images from machines" />
 		</p>
 		{#if agentOnBoot}
 			<div class="note warn" role="note" style="margin:0">

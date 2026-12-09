@@ -43,7 +43,12 @@ labd keeps running. Everything that needs the location fails before it starts, w
 message like:
 
 > The storage drive at /srv/labstore isn't connected, so the archive can't be used.
-> Plug it in, then run `sudo mount /srv/labstore`.
+> Plug it in, then run `sudo mount /srv/labstore`. Testlab won't write into the empty folder
+> while the drive is missing.
+
+That's what admins see. Members never see host paths or commands: they get "The drive for the
+archive isn't connected. Ask an admin to connect it." (and, for a full disk, how much room is
+needed but not where).
 
 labd **never writes into the empty mountpoint**. Without this check, an archive written
 while the drive is unplugged would quietly fill the system disk, then vanish behind the

@@ -53,6 +53,16 @@ export async function loginAs(page: Page, who: Who | string): Promise<void> {
 	await page.context().addCookies([{ name: IDENTITY_COOKIE, value: login, url: baseURLOf(test.info().project.use) }]);
 }
 
+/**
+ * Fixtures mark the first-login tour as seen for their users (`"tour_seen": false` in a
+ * fixture shows it to all of them). This shows it to one person on their next page load.
+ */
+export async function showTour(request: APIRequestContext, who: Who | string): Promise<void> {
+	const login = who in USERS ? USERS[who as Who] : who;
+	const r = await request.put('/api/me/tour', { headers: { 'x-testlab-test-user': login }, data: { seen: false } });
+	if (!r.ok()) throw new Error(`showTour(${login}) failed: ${r.status()} ${await r.text()}`);
+}
+
 /** Back to "nobody": the "Couldn't identify you" screen. */
 export async function logout(page: Page): Promise<void> {
 	await page.context().clearCookies({ name: IDENTITY_COOKIE });

@@ -10,7 +10,7 @@
 	import type { SizePreset } from '#lib/api/types/SizePreset.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { capacityQuery, catalogQuery, getSession, imagesQuery, machinesQuery } from '#lib/data/queries.svelte.js';
-	import { OS_GROUPS, PRESETS, CUSTOM_LIMITS, choicesFrom, firstUsable, fixLabel, presetResources, readyIn, type OsChoice } from '#lib/domain/catalog.js';
+	import { OS_GROUPS, PRESETS, CUSTOM_LIMITS, belowMinimum, choicesFrom, firstUsable, fixLabel, minimumText, presetResources, readyIn, type OsChoice } from '#lib/domain/catalog.js';
 	import { hostRam, pendingMib, sizeCost } from '#lib/domain/capacity.js';
 	import { gb, timeLeft } from '#lib/domain/format.js';
 	import { checkMachineName, suggestName } from '#lib/domain/names.js';
@@ -25,6 +25,7 @@
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import SizeCard from '#lib/ui/SizeCard.svelte';
+	import LearnMore from '#lib/ui/LearnMore.svelte';
 	import Stepper from '#lib/ui/Stepper.svelte';
 
 	const session = getSession();
@@ -100,8 +101,10 @@
 		if (!(custom.vcpus >= c0 && custom.vcpus <= c1)) return `vCPU must be between ${c0} and ${c1}.`;
 		if (!(custom.memoryGb >= r0 && custom.memoryGb <= r1)) return `RAM must be between ${r0} and ${r1} GB.`;
 		if (!(custom.diskGb >= d0 && custom.diskGb <= d1)) return `Disk must be between ${d0} and ${d1} GB.`;
+		if (belowMinimum(customResources(), os.min)) return minimumText(os.name, os.min) ?? '';
 		return '';
 	});
+	const minimum = $derived(minimumText(os.name, os.min));
 
 	const suggested = $derived(suggestName(os.prefix, session.me.login, takenNames));
 	const finalName = $derived(nameTouched ? name : suggested);
@@ -284,7 +287,7 @@
 				{:else if step === 2}
 					<div>
 						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">Choose a size</h2>
-						<p class="sm muted" style="margin-top:4px">RAM comes from the shared host. Each bar shows what the size would take.</p>
+						<p class="sm muted" style="margin-top:4px">RAM comes from the shared host. Each bar shows what the size would take. <LearnMore page="sizes" about="sizes and quotas" /></p>
 					</div>
 					{#if cap.isError}
 						<ErrorNote error={cap.error} context="Couldn’t check how much room the host has" onretry={() => cap.refetch()} />
@@ -319,7 +322,7 @@
 									</div>
 									<p class="help {customProblem ? 'err' : ''}">
 										{customProblem ||
-											`${cap.data ? `The host has ${cap.data.cpu_threads} CPU threads, shared by all machines. 8 vCPU or less is a good limit.` : ''}`}
+											[minimum, cap.data ? `The host has ${cap.data.cpu_threads} CPU threads, shared by all machines. 8 vCPU or less is a good limit.` : ''].filter(Boolean).join(' ')}
 									</p>
 								</fieldset>
 								<div class="field">

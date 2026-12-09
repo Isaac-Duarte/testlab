@@ -366,6 +366,35 @@ mod tests {
     }
 
     #[test]
+    fn every_windows_catalog_entry_renders() {
+        // The build and clone answer files of each Windows system in the embedded catalog
+        // are well-formed and carry its edition, key (or none) and driver folder.
+        let c = crate::catalog::Catalog::embedded();
+        let mut n = 0;
+        for o in c.os.iter().filter(|o| o.windows.is_some()) {
+            let w = o.windows.as_ref().unwrap();
+            let x = windows_build_unattend(w, "TL-GOLDEN");
+            let doc = Document::parse(&x).unwrap_or_else(|e| panic!("{}: {e}", o.id));
+            assert_eq!(text(&doc, "Value"), [w.image_name.as_str()], "{}", o.id);
+            let keys: Vec<&str> = text(&doc, "Key");
+            match &w.product_key {
+                Some(k) => assert_eq!(keys, ["/IMAGE/NAME", k.as_str()], "{}", o.id),
+                None => assert_eq!(keys, ["/IMAGE/NAME"], "{}", o.id),
+            }
+            let want = format!("E:\\viostor\\{}\\amd64", w.drivers);
+            assert!(text(&doc, "Path").contains(&want.as_str()), "{}", o.id);
+            let clone = windows_clone_unattend(&w.locale, "PC-1", "labadmin", "pw", w.server);
+            let cdoc = Document::parse(&clone).unwrap();
+            let admin = cdoc
+                .descendants()
+                .any(|n| n.has_tag_name("AdministratorPassword"));
+            assert_eq!(admin, w.server, "{}", o.id);
+            n += 1;
+        }
+        assert_eq!(n, 4);
+    }
+
+    #[test]
     fn server_clone_sets_the_administrator_password() {
         let x = windows_clone_unattend("en-US", "SRV-1", "labadmin", "Pw1<x>", true);
         let doc = Document::parse(&x).expect("well-formed");

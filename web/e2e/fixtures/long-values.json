@@ -18,7 +18,10 @@
 			"role": "member"
 		}
 	],
-	"images": [{ "catalog_id": "ubuntu-24.04-server" }, { "catalog_id": "win11-24h2", "kind": "iso" }],
+	"images": [
+		{ "catalog_id": "ubuntu-24.04-server" },
+		{ "catalog_id": "win11-24h2", "kind": "iso" }
+	],
 	"agent_profiles": [
 		{
 			"name": "Customer escalation repro: EMEA production tenant with proxy (2)",

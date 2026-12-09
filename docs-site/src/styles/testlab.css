@@ -1,9 +1,12 @@
 /* The app's look (web/src/app.css): fonts, background, text and the blue accent.
    Dark is :root (Starlight's default), light is [data-theme='light']. */
 :root {
-	--tl-font-display: 'Instrument Sans Variable', 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
-	--sl-font: 'Inter Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
-	--sl-font-mono: 'JetBrains Mono Variable', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+	--tl-font-display:
+		'Instrument Sans Variable', 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+	--sl-font:
+		'Inter Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+	--sl-font-mono:
+		'JetBrains Mono Variable', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
 
 	--sl-color-white: #ffffff;
 	--sl-color-gray-1: #e6e9f2;

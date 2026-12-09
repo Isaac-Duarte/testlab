@@ -14,7 +14,9 @@
 	const cat = catalogQuery();
 	// Fresh install, nothing creatable yet: an admin's next step is a base image on Images,
 	// not the New machine button (which isn't there). Members still hear about New machine.
-	const noImageYet = $derived(session.isAdmin && !!cat.data && !cat.data.os.some((o) => o.available));
+	const noImageYet = $derived(
+		session.isAdmin && !!cat.data && !cat.data.os.some((o) => o.available)
+	);
 	const STEPS: Step[] = $derived([
 		{
 			title: 'Welcome to Testlab',
@@ -78,7 +80,12 @@
 		}
 		const r = el.getBoundingClientRect();
 		const pad = 4;
-		ring = { top: r.top - pad, left: r.left - pad, width: r.width + 2 * pad, height: r.height + 2 * pad };
+		ring = {
+			top: r.top - pad,
+			left: r.left - pad,
+			width: r.width + 2 * pad,
+			height: r.height + 2 * pad
+		};
 		if (narrow) {
 			pos = '';
 			return;
@@ -89,7 +96,8 @@
 		const clampX = (x: number) => Math.max(16, Math.min(x, vw - w - 16));
 		const clampY = (y: number) => Math.max(16, Math.min(y, vh - h - 16));
 		if (r.right + gap + w <= vw - 16) pos = `left:${r.right + gap}px;top:${clampY(r.top - 8)}px`;
-		else if (r.bottom + gap + h <= vh - 16) pos = `left:${clampX(r.left)}px;top:${r.bottom + gap}px`;
+		else if (r.bottom + gap + h <= vh - 16)
+			pos = `left:${clampX(r.left)}px;top:${r.bottom + gap}px`;
 		else pos = `left:${clampX(r.left)}px;top:${clampY(r.top - gap - h)}px`;
 	}
 
@@ -98,7 +106,11 @@
 		if (!tour.open) return;
 		const el = target(STEPS[tour.step]?.anchor);
 		const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-		el?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: reduce ? 'auto' : 'smooth' });
+		el?.scrollIntoView({
+			block: 'nearest',
+			inline: 'nearest',
+			behavior: reduce ? 'auto' : 'smooth'
+		});
 		place();
 		const id = requestAnimationFrame(place);
 		return () => cancelAnimationFrame(id);
@@ -136,7 +148,14 @@
 >
 	<Dialog.Portal>
 		{#if tour.open}
-			<div class="tour-dim" class:spot={!!ring} aria-hidden="true" style={ring ? `top:${ring.top}px;left:${ring.left}px;width:${ring.width}px;height:${ring.height}px` : ''}></div>
+			<div
+				class="tour-dim"
+				class:spot={!!ring}
+				aria-hidden="true"
+				style={ring
+					? `top:${ring.top}px;left:${ring.left}px;width:${ring.width}px;height:${ring.height}px`
+					: ''}
+			></div>
 		{/if}
 		<Dialog.Content
 			bind:ref={card}
@@ -163,12 +182,20 @@
 					</span>
 				</figure>
 			{/if}
-			<div class="sr-only" aria-live="polite">Step {tour.step + 1} of {STEPS.length}: {step.title}</div>
+			<div class="sr-only" aria-live="polite">
+				Step {tour.step + 1} of {STEPS.length}: {step.title}
+			</div>
 			<div class="tour-actions">
-				<button type="button" class="btn btn-gh btn-sm" onclick={() => tour.finish()}>Skip tour</button>
+				<button type="button" class="btn btn-gh btn-sm" onclick={() => tour.finish()}>
+					Skip tour
+				</button>
 				<span style="flex:1"></span>
-				{#if tour.step > 0}<button type="button" class="btn btn-sec btn-sm" onclick={back}>Back</button>{/if}
-				<button type="button" class="btn btn-pri btn-sm" bind:this={nextBtn} onclick={next}>{last ? 'Done' : 'Next'}</button>
+				{#if tour.step > 0}<button type="button" class="btn btn-sec btn-sm" onclick={back}>
+						Back
+					</button>{/if}
+				<button type="button" class="btn btn-pri btn-sm" bind:this={nextBtn} onclick={next}>
+					{last ? 'Done' : 'Next'}
+				</button>
 			</div>
 		</Dialog.Content>
 	</Dialog.Portal>

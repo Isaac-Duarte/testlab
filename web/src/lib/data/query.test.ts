@@ -8,9 +8,16 @@ describe('createQueryClient', () => {
 	});
 
 	it('does not retry answers that will not change', () => {
-		const retry = createQueryClient().getDefaultOptions().queries?.retry as (n: number, e: unknown) => boolean;
-		expect(retry(0, new LabApiError(404, { code: 'not_found', message: 'x', hint: null }))).toBe(false);
-		expect(retry(0, new LabApiError(502, { code: 'network', message: 'x', hint: null }))).toBe(true);
+		const retry = createQueryClient().getDefaultOptions().queries?.retry as (
+			n: number,
+			e: unknown
+		) => boolean;
+		expect(retry(0, new LabApiError(404, { code: 'not_found', message: 'x', hint: null }))).toBe(
+			false
+		);
+		expect(retry(0, new LabApiError(502, { code: 'network', message: 'x', hint: null }))).toBe(
+			true
+		);
 		expect(retry(2, new Error('x'))).toBe(false);
 	});
 });

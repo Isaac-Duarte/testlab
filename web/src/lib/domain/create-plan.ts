@@ -17,14 +17,23 @@ type Choice = Pick<OsChoice, 'kind' | 'name'> | undefined;
 function known(choice: Choice): Record<string, Omit<PlanStep, 'label'>> {
 	const sys = choice?.name ?? 'system';
 	return {
-		'Copying the image': { help: `Copies the ${sys} image from the image library.`, does: `copies the ${sys} image` },
+		'Copying the image': {
+			help: `Copies the ${sys} image from the image library.`,
+			does: `copies the ${sys} image`
+		},
 		'Starting the machine': { help: 'Turns it on for the first time.', does: 'starts it' },
 		'Waiting for Windows to finish setting up': {
 			help: 'Windows finishes setup and restarts once. The slow part: several minutes with no visible progress.',
 			does: 'waits for Windows to finish setting up'
 		},
-		'Waiting for the first boot to finish': { help: 'First boot and initial setup.', does: 'waits for the first boot to finish' },
-		'Taking the clean snapshot': { help: 'Saves the fresh machine so you can reset to it.', does: 'takes the clean snapshot' }
+		'Waiting for the first boot to finish': {
+			help: 'First boot and initial setup.',
+			does: 'waits for the first boot to finish'
+		},
+		'Taking the clean snapshot': {
+			help: 'Saves the fresh machine so you can reset to it.',
+			does: 'takes the clean snapshot'
+		}
 	};
 }
 
@@ -32,7 +41,11 @@ function known(choice: Choice): Record<string, Omit<PlanStep, 'label'>> {
 export function expectedSteps(choice: Choice, clean: boolean): string[] {
 	const steps = ['Copying the image', 'Starting the machine'];
 	if (clean) {
-		steps.push(choice?.kind === 'win' ? 'Waiting for Windows to finish setting up' : 'Waiting for the first boot to finish');
+		steps.push(
+			choice?.kind === 'win'
+				? 'Waiting for Windows to finish setting up'
+				: 'Waiting for the first boot to finish'
+		);
 		steps.push('Taking the clean snapshot');
 	}
 	return steps;
@@ -49,7 +62,10 @@ export function createPlan(choice: Choice, clean: boolean, job?: Pick<Job, 'step
 }
 
 /** Index of the current step; the step count once the job succeeded (everything done). */
-export function planIndex(job: Pick<Job, 'state' | 'step_index' | 'steps'> | undefined, count: number): number {
+export function planIndex(
+	job: Pick<Job, 'state' | 'step_index' | 'steps'> | undefined,
+	count: number
+): number {
 	if (!job) return 0;
 	if (job.state === 'succeeded') return count;
 	return Math.min(job.step_index ?? 0, Math.max(count - 1, 0));
@@ -58,5 +74,7 @@ export function planIndex(job: Pick<Job, 'state' | 'step_index' | 'steps'> | und
 /** "copies the image, starts it, then takes the clean snapshot". */
 export function planSentence(plan: PlanStep[]): string {
 	const verbs = plan.map((p) => p.does);
-	return verbs.length > 1 ? `${verbs.slice(0, -1).join(', ')}, then ${verbs[verbs.length - 1]}` : (verbs[0] ?? '');
+	return verbs.length > 1
+		? `${verbs.slice(0, -1).join(', ')}, then ${verbs[verbs.length - 1]}`
+		: (verbs[0] ?? '');
 }

@@ -5,7 +5,12 @@ import type { Page } from '@playwright/test';
 const people = (page: Page) => page.getByRole('table', { name: 'People and quotas' });
 const row = (page: Page, name: string) => people(page).getByRole('row').filter({ hasText: name });
 
-async function setQuota(page: Page, who: string, field: 'RAM limit in GB' | 'Running machines limit' | 'Disk limit in GB' | 'vCPU limit', value: string) {
+async function setQuota(
+	page: Page,
+	who: string,
+	field: 'RAM limit in GB' | 'Running machines limit' | 'Disk limit in GB' | 'vCPU limit',
+	value: string
+) {
 	await page.getByRole('button', { name: `Edit ${who}’s role and quota` }).click();
 	await page.getByRole('spinbutton', { name: `${field} for ${who}` }).fill(value);
 	await row(page, who).getByRole('button', { name: 'Save' }).click();
@@ -18,7 +23,9 @@ async function sizeStep(page: Page) {
 	await expect(page.getByRole('heading', { name: 'Choose a size' })).toBeVisible();
 }
 
-test('a lower RAM quota disables the sizes that no longer fit, with the reason', async ({ page }) => {
+test('a lower RAM quota disables the sizes that no longer fit, with the reason', async ({
+	page
+}) => {
 	// Before: every size fits Max's default quota.
 	await loginAs(page, 'member');
 	await sizeStep(page);
@@ -40,17 +47,24 @@ test('a lower RAM quota disables the sizes that no longer fit, with the reason',
 		await expect(card).toHaveAttribute('aria-disabled', 'true');
 		await expect(card).toContainText('Over your quota');
 	}
-	await expect(page.getByRole('radio', { name: /^Medium/ })).toHaveAccessibleDescription(/Your running machines would use 6 GB of your 4 GB quota\./);
+	await expect(page.getByRole('radio', { name: /^Medium/ })).toHaveAccessibleDescription(
+		/Your running machines would use 6 GB of your 4 GB quota\./
+	);
 	await expect(page.getByRole('button', { name: 'Next: agent' })).toBeEnabled();
 
 	// Custom, bigger than the quota: explained, and Next is off.
 	await page.getByRole('button', { name: /Advanced options/ }).click();
 	await page.getByLabel('RAM (GB)').fill('8');
-	await expect(page.getByRole('main').getByText('Over your quota. Stop a machine or ask an admin for more.')).toBeVisible();
+	await expect(
+		page.getByRole('main').getByText('Over your quota. Stop a machine or ask an admin for more.')
+	).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Next: agent' })).toBeDisabled();
 });
 
-test('one running machine at most: every size is over quota until one is stopped', async ({ page, seeded }) => {
+test('one running machine at most: every size is over quota until one is stopped', async ({
+	page,
+	seeded
+}) => {
 	await loginAs(page, 'admin');
 	await page.goto('/team');
 	await setQuota(page, 'Max Member', 'Running machines limit', '1');
@@ -59,15 +73,24 @@ test('one running machine at most: every size is over quota until one is stopped
 	await loginAs(page, 'member');
 	await sizeStep(page);
 	for (const name of ['Small', 'Medium', 'Large']) {
-		await expect(page.getByRole('radio', { name: new RegExp(`^${name}`) })).toHaveAttribute('aria-disabled', 'true');
+		await expect(page.getByRole('radio', { name: new RegExp(`^${name}`) })).toHaveAttribute(
+			'aria-disabled',
+			'true'
+		);
 	}
 	await expect(page.getByRole('button', { name: 'Next: agent' })).toBeDisabled();
-	await expect(page.getByRole('radio', { name: /^Small/ }).getByRole('link', { name: 'Show my running machines' })).toBeVisible();
+	await expect(
+		page
+			.getByRole('radio', { name: /^Small/ })
+			.getByRole('link', { name: 'Show my running machines' })
+	).toBeVisible();
 
 	// Stop max-server, and Small fits again.
 	await page.goto(`/machines/${seeded.machines['max-server']}`);
 	await page.getByRole('button', { name: 'Stop', exact: true }).click();
-	await expect(page.getByRole('region', { name: 'Notifications' }).getByText('max-server is stopped')).toBeVisible({ timeout: 10_000 });
+	await expect(
+		page.getByRole('region', { name: 'Notifications' }).getByText('max-server is stopped')
+	).toBeVisible({ timeout: 10_000 });
 	await sizeStep(page);
 	await expect(page.getByRole('radio', { name: /^Small/ })).toBeEnabled();
 	await expect(page.getByRole('button', { name: 'Next: agent' })).toBeEnabled();

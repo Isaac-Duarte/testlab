@@ -60,7 +60,7 @@
 			fit();
 		};
 
-		(async () => {
+		void (async () => {
 			const requested = page.url.searchParams.get('protocol') as ConsoleProtocol | null;
 			const body: OpenConsoleRequest = {
 				...size(el),
@@ -92,7 +92,10 @@
 
 			c.onstatechange = (s) => (status = STATES[s] ?? String(s));
 			c.onerror = (s) => {
-				error = { message: s.message || `Console error ${s.code}`, hint: `Guacamole status ${s.code}` };
+				error = {
+					message: s.message || `Console error ${s.code}`,
+					hint: `Guacamole status ${s.code}`
+				};
 			};
 
 			// Guacamole.Mouse cancels mousedown, so focus the box for the keyboard by hand.
@@ -132,8 +135,10 @@
 		{#if protocol}<span class="meta">{protocol.toUpperCase()}</span>{/if}
 		<span class="meta" data-testid="console-state">{status}</span>
 		<span class="spacer"></span>
-		<button onclick={ctrlAltDel} disabled={status !== 'connected'}>Ctrl+Alt+Del</button>
-		<button onclick={disconnect} disabled={status !== 'connected'}>Disconnect</button>
+		<button type="button" onclick={ctrlAltDel} disabled={status !== 'connected'}>
+			Ctrl+Alt+Del
+		</button>
+		<button type="button" onclick={disconnect} disabled={status !== 'connected'}>Disconnect</button>
 	</header>
 	{#if error}
 		<p class="error" role="alert">

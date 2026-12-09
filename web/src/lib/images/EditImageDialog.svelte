@@ -35,19 +35,36 @@
 </script>
 
 <Dialog bind:open title="Edit {img.name}">
-	<form class="stack sm" style="gap:14px" onsubmit={(e) => { e.preventDefault(); void save(); }}>
+	<form
+		class="stack sm"
+		style="gap:14px"
+		onsubmit={(e) => {
+			e.preventDefault();
+			void save();
+		}}
+	>
 		<div class="field">
 			<label class="label" for="ei-name">Name</label>
-			<input id="ei-name" class="input" maxlength="64" required bind:value={name} autocomplete="off" />
+			<input
+				id="ei-name"
+				class="input"
+				maxlength="64"
+				required
+				bind:value={name}
+				autocomplete="off"
+			/>
 		</div>
 		<div class="field">
 			<label class="label" for="ei-desc">Description</label>
-			<textarea id="ei-desc" class="input" rows="3" maxlength="500" bind:value={description}></textarea>
+			<textarea id="ei-desc" class="input" rows="3" maxlength="500" bind:value={description}
+			></textarea>
 		</div>
 		{#if error}<ErrorNote {error} context="Couldn’t save" />{/if}
 	</form>
 	{#snippet actions()}
 		<button type="button" class="btn btn-gh" onclick={() => (open = false)}>Cancel</button>
-		<button type="button" class="btn btn-pri" disabled={busy || !name.trim()} onclick={save}>{busy ? 'Saving…' : 'Save'}</button>
+		<button type="button" class="btn btn-pri" disabled={busy || !name.trim()} onclick={save}>
+			{busy ? 'Saving…' : 'Save'}
+		</button>
 	{/snippet}
 </Dialog>

@@ -8,8 +8,14 @@ import { expect, loginAs, resetFixture, test, type Seeded } from '../support';
 const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];
 
 const card = (page: Page, name: string) => page.getByRole('article', { name });
-const toast = (page: Page, title: string | RegExp) => page.getByRole('region', { name: 'Notifications' }).getByText(title, { exact: true });
-const detail = (page: Page, label: string) => page.getByRole('main').locator('dl > div').filter({ has: page.getByText(label, { exact: true }) }).locator('dd');
+const toast = (page: Page, title: string | RegExp) =>
+	page.getByRole('region', { name: 'Notifications' }).getByText(title, { exact: true });
+const detail = (page: Page, label: string) =>
+	page
+		.getByRole('main')
+		.locator('dl > div')
+		.filter({ has: page.getByText(label, { exact: true }) })
+		.locator('dd');
 
 async function open(page: Page, ids: Seeded, name: string) {
 	await page.goto(`/machines/${ids.machines[name]}`);
@@ -18,10 +24,15 @@ async function open(page: Page, ids: Seeded, name: string) {
 
 async function noAxeViolations(page: Page) {
 	const r = await new AxeBuilder({ page }).withTags(TAGS).analyze();
-	expect(r.violations.flatMap((v) => v.nodes.map((n) => `${v.id}: ${n.target.join(' ')}`))).toEqual([]);
+	expect(r.violations.flatMap((v) => v.nodes.map((n) => `${v.id}: ${n.target.join(' ')}`))).toEqual(
+		[]
+	);
 }
 
-test('cards warn before a machine deletes itself or stops for being idle', async ({ page, request }) => {
+test('cards warn before a machine deletes itself or stops for being idle', async ({
+	page,
+	request
+}) => {
 	await resetFixture(request, 'lifecycle');
 	await loginAs(page, 'member');
 	await page.goto('/');
@@ -69,7 +80,10 @@ test('Keep running stops the idle countdown', async ({ page, request }) => {
 	await expect(card(page, 'max-idle').getByText(/if idle/)).toHaveCount(0);
 });
 
-test('people who can only use a machine see the dates but can’t change them', async ({ page, request }) => {
+test('people who can only use a machine see the dates but can’t change them', async ({
+	page,
+	request
+}) => {
 	const ids = await resetFixture(request, 'lifecycle');
 	await loginAs(page, 'member');
 	await open(page, ids, 'olga-shared');

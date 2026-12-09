@@ -13,7 +13,11 @@ export const EXPIRY_CHOICES = [1, 3, 7, 14, 30, 90] as const;
 
 /** "Stopped after 4 h idle." when labd stopped it for being idle, else "Stopped." (WP-27). */
 export function stoppedText(m: Pick<Machine, 'state' | 'idle_stopped_hours'>): string {
-	return m.state === 'stopped' && m.idle_stopped_hours != null ? `Stopped after ${m.idle_stopped_hours} h idle.` : 'Stopped.';
+	return m.state === 'stopped' &&
+		m.idle_stopped_hours !== null &&
+		m.idle_stopped_hours !== undefined
+		? `Stopped after ${m.idle_stopped_hours} h idle.`
+		: 'Stopped.';
 }
 
 /** Days from now a machine may be set to delete itself (labd refuses anything else). */
@@ -22,7 +26,9 @@ export const EXPIRY_LIMITS = [1, 365] as const;
 /** Why `days` can't be a deletion date, or '' when it can. */
 export function expiryDaysProblem(days: number): string {
 	const [lo, hi] = EXPIRY_LIMITS;
-	return Number.isInteger(days) && days >= lo && days <= hi ? '' : `Pick a whole number of days from ${lo} to ${hi}.`;
+	return Number.isInteger(days) && days >= lo && days <= hi
+		? ''
+		: `Pick a whole number of days from ${lo} to ${hi}.`;
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -46,7 +52,11 @@ export function expiryWhen(expiresAt: string, now = new Date()): string | null {
 }
 
 /** The card chip: "Deletes itself tomorrow", "Deletes itself soon"; null when it won't. */
-export function expiryChip(m: Machine, settings: LifecycleSettings | undefined, now = new Date()): string | null {
+export function expiryChip(
+	m: Machine,
+	settings: LifecycleSettings | undefined,
+	now = new Date()
+): string | null {
 	if (!m.expires_at || m.imported || m.state === 'archived') return null;
 	if (settings && !settings.expiry_enabled) return null;
 	const when = expiryWhen(m.expires_at, now);
@@ -59,7 +69,11 @@ export function expirySoon(m: Machine, now = new Date()): boolean {
 }
 
 /** The "Deletes itself" detail row on the machine page. */
-export function expiryDetail(m: Machine, settings: LifecycleSettings | undefined, now = new Date()): string {
+export function expiryDetail(
+	m: Machine,
+	settings: LifecycleSettings | undefined,
+	now = new Date()
+): string {
 	if (m.imported) return 'Never (imported)';
 	if (!m.expires_at) return 'Never';
 	const date = dateOnly(m.expires_at);
@@ -87,7 +101,11 @@ export function idleWarning(m: Machine, now = new Date()): string | null {
 }
 
 /** The "Stops when idle" detail row on the machine page. */
-export function idleDetail(m: Machine, settings: LifecycleSettings | undefined, now = new Date()): string {
+export function idleDetail(
+	m: Machine,
+	settings: LifecycleSettings | undefined,
+	now = new Date()
+): string {
 	if (m.imported) return 'Never (imported)';
 	if (!settings) return '…';
 	if (settings.idle_stop_hours === 0) return 'Never (off for everyone)';

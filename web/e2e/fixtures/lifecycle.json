@@ -7,10 +7,32 @@
 	],
 	"images": [{ "catalog_id": "ubuntu-24.04-server" }],
 	"machines": [
-		{ "owner": "member@example.com", "name": "max-expiring", "os_variant": "ubuntu-24.04-server", "expires_in_days": 1 },
-		{ "owner": "member@example.com", "name": "max-idle", "os_variant": "ubuntu-24.04-server", "idle_for_minutes": 215 },
-		{ "owner": "member@example.com", "name": "max-long-test", "os_variant": "ubuntu-24.04-server", "keep_running": true, "idle_for_minutes": 230 },
-		{ "owner": "olga@example.com", "name": "olga-shared", "os_variant": "ubuntu-24.04-server", "shared": true, "expires_in_days": 7 }
+		{
+			"owner": "member@example.com",
+			"name": "max-expiring",
+			"os_variant": "ubuntu-24.04-server",
+			"expires_in_days": 1
+		},
+		{
+			"owner": "member@example.com",
+			"name": "max-idle",
+			"os_variant": "ubuntu-24.04-server",
+			"idle_for_minutes": 215
+		},
+		{
+			"owner": "member@example.com",
+			"name": "max-long-test",
+			"os_variant": "ubuntu-24.04-server",
+			"keep_running": true,
+			"idle_for_minutes": 230
+		},
+		{
+			"owner": "olga@example.com",
+			"name": "olga-shared",
+			"os_variant": "ubuntu-24.04-server",
+			"shared": true,
+			"expires_in_days": 7
+		}
 	],
 	"lifecycle": { "expiry_enabled": true, "idle_stop_hours": 4 }
 }

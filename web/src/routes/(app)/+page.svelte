@@ -47,10 +47,14 @@
 		const sorted = [...list].sort((a, b) => b.created_at.localeCompare(a.created_at));
 		if (!needle) return sorted;
 		return sorted.filter((m) =>
-			[m.name, osLabel(m), session.nameOf(m.owner_id, m.owner_login), m.owner_login].some((s) => s.toLowerCase().includes(needle))
+			[m.name, osLabel(m), session.nameOf(m.owner_id, m.owner_login), m.owner_login].some((s) =>
+				s.toLowerCase().includes(needle)
+			)
 		);
 	});
-	const emptyMine = $derived(machines.isSuccess && view === 'mine' && mine.length === 0 && !q.trim());
+	const emptyMine = $derived(
+		machines.isSuccess && view === 'mine' && mine.length === 0 && !q.trim()
+	);
 	const freshId = $derived(page.url.searchParams.get('new'));
 	// WP-15: machines just created together, from the wizard.
 	const batchIds = $derived((page.url.searchParams.get('batch') ?? '').split(',').filter(Boolean));
@@ -67,18 +71,29 @@
 	<div class="ph">
 		<div>
 			<h1>Machines</h1>
-			<p class="lead">Test VMs on the shared host, opened in the browser. Take a snapshot before you break something.</p>
+			<p class="lead">
+				Test VMs on the shared host, opened in the browser. Take a snapshot before you break
+				something.
+			</p>
 		</div>
 		{#if !emptyMine}
-			<a class="btn btn-pri btn-lg" href="/machines/new" data-tour="new-machine"><Icon name="plus" size={18} stroke={2.2} />New machine</a>
+			<a class="btn btn-pri btn-lg" href="/machines/new" data-tour="new-machine">
+				<Icon name="plus" size={18} stroke={2.2} />New machine
+			</a>
 		{/if}
 	</div>
 
 	<CapacityStrip machines={machines.data} admin={session.isAdmin} />
 
-	{#if batchIds.length && machines.data}<BatchProgress ids={batchIds} machines={machines.data} ondismiss={dismissBatch} />{/if}
+	{#if batchIds.length && machines.data}<BatchProgress
+			ids={batchIds}
+			machines={machines.data}
+			ondismiss={dismissBatch}
+		/>{/if}
 
-	<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+	<div
+		style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"
+	>
 		<div class="row" style="gap:12px">
 			<Segmented
 				label="Whose machines"
@@ -89,10 +104,21 @@
 					{ value: 'archived', label: 'Archived', count: archivedAll.length }
 				]}
 			/>
-			<SearchBox bind:value={q} label="Search machines" placeholder="Name, system or owner" width="280px" />
+			<SearchBox
+				bind:value={q}
+				label="Search machines"
+				placeholder="Name, system or owner"
+				width="280px"
+			/>
 		</div>
 		{#if machines.isSuccess && !emptyMine}
-			<span class="sm muted" role="status">{view === 'mine' ? 'Your machines' : view === 'team' ? 'Everyone’s machines' : 'Archived machines'}, {shown.length} shown</span>
+			<span class="sm muted" role="status">
+				{view === 'mine'
+					? 'Your machines'
+					: view === 'team'
+						? 'Everyone’s machines'
+						: 'Archived machines'}, {shown.length} shown
+			</span>
 		{/if}
 	</div>
 
@@ -100,27 +126,49 @@
 		<div class="grid" aria-busy="true">
 			{#each [1, 2, 3] as i (i)}
 				<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:12px">
-					<Skeleton h="124px" r="8px" /><Skeleton w="60%" h="16px" /><Skeleton w="40%" h="22px" r="9999px" /><Skeleton w="50%" h="30px" r="8px" />
+					<Skeleton h="124px" r="8px" /><Skeleton w="60%" h="16px" /><Skeleton
+						w="40%"
+						h="22px"
+						r="9999px"
+					/><Skeleton w="50%" h="30px" r="8px" />
 				</div>
 			{/each}
 		</div>
 		<span class="sr-only" role="status">Loading machines…</span>
 	{:else if machines.isError}
-		<ErrorNote error={machines.error} context="Couldn’t load the machines" onretry={() => machines.refetch()} />
+		<ErrorNote
+			error={machines.error}
+			context="Couldn’t load the machines"
+			onretry={() => machines.refetch()}
+		/>
 	{:else if emptyMine}
-		<WelcomeEmpty name={firstName(session.me.display_name)} teamCount={all.length} onteam={() => (view = 'team')} />
+		<WelcomeEmpty
+			name={firstName(session.me.display_name)}
+			teamCount={all.length}
+			onteam={() => (view = 'team')}
+		/>
 		{#if archivedMine.length}
 			<p class="sm muted">
-				You also have {plural(archivedMine.length, 'archived machine')} under <button type="button" class="link-btn" onclick={() => (view = 'archived')}>Archived</button>.
+				You also have {plural(archivedMine.length, 'archived machine')} under
+				<button type="button" class="link-btn" onclick={() => (view = 'archived')}>
+					Archived
+				</button>.
 			</p>
 		{/if}
 	{:else if shown.length === 0}
-		<div class="card" style="padding:28px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap">
+		<div
+			class="card"
+			style="padding:28px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap"
+		>
 			{#if q.trim()}
 				<span style="font-size:16px">No machines match “{q.trim()}”.</span>
-				<button type="button" class="btn btn-sec" onclick={() => (q = '')}>Clear search ({list.length})</button>
+				<button type="button" class="btn btn-sec" onclick={() => (q = '')}>
+					Clear search ({list.length})
+				</button>
 			{:else if view === 'archived'}
-				<span style="font-size:16px">No archived machines. Archive an idle machine from its page to free host space.</span>
+				<span style="font-size:16px">
+					No archived machines. Archive an idle machine from its page to free host space.
+				</span>
 			{:else}
 				<span style="font-size:16px">No machines yet.</span>
 				<a class="btn btn-pri" href="/machines/new">New machine</a>
@@ -142,10 +190,14 @@
 			{/each}
 		</div>
 		{#if view === 'archived'}
-			<p class="sm muted">Archived machines are stored compressed on the archive drive. They use no RAM and don’t count toward disk quotas.</p>
+			<p class="sm muted">
+				Archived machines are stored compressed on the archive drive. They use no RAM and don’t
+				count toward disk quotas.
+			</p>
 		{:else if view === 'mine' && all.length > mine.length}
 			<p class="sm muted">
-				{plural(all.length - mine.length, 'more machine')} under <button type="button" class="link-btn" onclick={() => (view = 'team')}>Team</button>.
+				{plural(all.length - mine.length, 'more machine')} under
+				<button type="button" class="link-btn" onclick={() => (view = 'team')}>Team</button>.
 			</p>
 		{/if}
 	{/if}

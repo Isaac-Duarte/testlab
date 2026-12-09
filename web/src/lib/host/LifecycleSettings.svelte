@@ -17,12 +17,18 @@
 	let expiry = $state(true);
 	let hours = $state(4);
 	let saving = $state(false);
-	const problem = $derived(!Number.isInteger(hours) || hours < 0 || hours > 720 ? 'Enter whole hours from 0 to 720.' : '');
+	const problem = $derived(
+		!Number.isInteger(hours) || hours < 0 || hours > 720 ? 'Enter whole hours from 0 to 720.' : ''
+	);
 
 	async function save() {
 		if (problem) return;
 		saving = true;
-		const r = await attempt(() => api.updateLifecycle({ expiry_enabled: expiry, idle_stop_hours: hours }), 'Couldn’t change automatic cleanup', () => void save());
+		const r = await attempt(
+			() => api.updateLifecycle({ expiry_enabled: expiry, idle_stop_hours: hours }),
+			'Couldn’t change automatic cleanup',
+			() => void save()
+		);
 		saving = false;
 		if (r) {
 			editing = false;
@@ -36,7 +42,10 @@
 <section class="card pad stack" style="gap:12px" aria-labelledby="cleanup-t">
 	<div>
 		<h2 id="cleanup-t" class="sec-title">Automatic cleanup</h2>
-		<p class="sm muted" style="margin-top:2px">Frees RAM and disk. Only machines created in Testlab are affected; every action is in the audit log. <LearnMore page="cleanup" about="automatic cleanup" /></p>
+		<p class="sm muted" style="margin-top:2px">
+			Frees RAM and disk. Only machines created in Testlab are affected; every action is in the
+			audit log. <LearnMore page="cleanup" about="automatic cleanup" />
+		</p>
 	</div>
 	{#if s && editing}
 		<form
@@ -49,23 +58,58 @@
 		>
 			<label class="check">
 				<input type="checkbox" bind:checked={expiry} />
-				<span><span class="label">Delete machines when their date passes</span><span class="help" style="display:block;margin-top:2px">Owners are warned a day before and can change or clear the date.</span></span>
+				<span>
+					<span class="label">Delete machines when their date passes</span><span
+						class="help"
+						style="display:block;margin-top:2px"
+					>
+						Owners are warned a day before and can change or clear the date.
+					</span>
+				</span>
 			</label>
 			<div class="field" style="gap:4px">
 				<label class="label" for="idle-hours">Stop idle machines after (hours)</label>
-				<input id="idle-hours" class="input num sm" type="number" min="0" max="720" step="1" style="max-width:120px" bind:value={hours} aria-invalid={!!problem} aria-describedby="idle-help" />
-				<span id="idle-help" class="xs {problem ? 'err-text' : 'muted'}">{problem || 'Idle: no open console, no job and no action on it. 0 = never. Keep running on a machine opts it out.'}</span>
+				<input
+					id="idle-hours"
+					class="input num sm"
+					type="number"
+					min="0"
+					max="720"
+					step="1"
+					style="max-width:120px"
+					bind:value={hours}
+					aria-invalid={!!problem}
+					aria-describedby="idle-help"
+				/>
+				<span id="idle-help" class="xs {problem ? 'err-text' : 'muted'}">
+					{problem ||
+						'Idle: no open console, no job and no action on it. 0 = never. Keep running on a machine opts it out.'}
+				</span>
 			</div>
 			<div class="row" style="gap:8px">
-				<button type="submit" class="btn btn-pri btn-sm" disabled={saving || !!problem}>{saving ? 'Saving…' : 'Save'}</button>
-				<button type="button" class="btn btn-gh btn-sm" onclick={() => (editing = false)}>Cancel</button>
+				<button type="submit" class="btn btn-pri btn-sm" disabled={saving || !!problem}>
+					{saving ? 'Saving…' : 'Save'}
+				</button>
+				<button type="button" class="btn btn-gh btn-sm" onclick={() => (editing = false)}>
+					Cancel
+				</button>
 			</div>
 		</form>
 	{:else if s}
 		<div class="row sm" style="gap:8px 16px;justify-content:space-between">
 			<dl class="stack" style="gap:4px;margin:0">
-				<div class="row" style="gap:6px"><dt class="muted">Expired machines:</dt><dd style="margin:0">{s.expiry_enabled ? 'deleted' : 'kept (automatic deletion is off)'}</dd></div>
-				<div class="row" style="gap:6px"><dt class="muted">Idle machines:</dt><dd style="margin:0">{s.idle_stop_hours ? `stopped after ${s.idle_stop_hours} h` : 'never stopped'}</dd></div>
+				<div class="row" style="gap:6px">
+					<dt class="muted">Expired machines:</dt>
+					<dd style="margin:0">
+						{s.expiry_enabled ? 'deleted' : 'kept (automatic deletion is off)'}
+					</dd>
+				</div>
+				<div class="row" style="gap:6px">
+					<dt class="muted">Idle machines:</dt>
+					<dd style="margin:0">
+						{s.idle_stop_hours ? `stopped after ${s.idle_stop_hours} h` : 'never stopped'}
+					</dd>
+				</div>
 			</dl>
 			<button
 				type="button"
@@ -74,12 +118,20 @@
 					expiry = s.expiry_enabled;
 					hours = s.idle_stop_hours;
 					editing = true;
-				}}>Change</button
+				}}
 			>
+				Change
+			</button>
 		</div>
 	{:else if q.isPending}
-		<div class="stack" style="gap:8px" aria-busy="true"><Skeleton w="50%" /><Skeleton w="40%" /></div>
+		<div class="stack" style="gap:8px" aria-busy="true">
+			<Skeleton w="50%" /><Skeleton w="40%" />
+		</div>
 	{:else}
-		<ErrorNote error={q.error} context="Couldn’t load the cleanup settings" onretry={() => q.refetch()} />
+		<ErrorNote
+			error={q.error}
+			context="Couldn’t load the cleanup settings"
+			onretry={() => q.refetch()}
+		/>
 	{/if}
 </section>

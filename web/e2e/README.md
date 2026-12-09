@@ -65,7 +65,9 @@ test('a member can stop their machine', async ({ page, seeded }) => {
 	await loginAs(page, 'member');
 	await page.goto(`/machines/${seeded.machines['max-server']}`);
 	await page.getByRole('button', { name: 'Stop', exact: true }).click();
-	await expect(page.getByRole('main').getByText('Status: Stopped', { exact: true })).toBeVisible({ timeout: 10_000 });
+	await expect(page.getByRole('main').getByText('Status: Stopped', { exact: true })).toBeVisible({
+		timeout: 10_000
+	});
 });
 ```
 
@@ -108,37 +110,52 @@ audit log.
 
 ```jsonc
 {
-	"job_delay_ms": 700,                       // optional, default 700
-	"users": [                                 // in order; roles are explicit
+	"job_delay_ms": 700, // optional, default 700
+	"users": [
+		// in order; roles are explicit
 		{ "login": "admin@example.com", "name": "Ada Admin", "role": "admin" },
-		{ "login": "member@example.com", "name": "Max Member", "role": "member",
-		  "quota": { "max_vcpus": 16, "max_memory_mib": 32768, "max_disk_gib": 400, "max_running": 3 } }
+		{
+			"login": "member@example.com",
+			"name": "Max Member",
+			"role": "member",
+			"quota": { "max_vcpus": 16, "max_memory_mib": 32768, "max_disk_gib": 400, "max_running": 3 }
+		}
 	],
-	"images": [                                // ready files in the image library
-		{ "catalog_id": "ubuntu-24.04-server" },          // golden (default): can be created
-		{ "catalog_id": "win11-24h2", "kind": "iso" }     // installer only: Windows needs setup
+	"images": [
+		// ready files in the image library
+		{ "catalog_id": "ubuntu-24.04-server" }, // golden (default): can be created
+		{ "catalog_id": "win11-24h2", "kind": "iso" } // installer only: Windows needs setup
 	],
-	"agent_profiles": [                        // POST /api/agent-profiles bodies, as the first admin
+	"agent_profiles": [
+		// POST /api/agent-profiles bodies, as the first admin
 		{ "name": "Lab tenant", "tenant": "lab.example.com", "code": "E2E-CODE-0001" }
 	],
 	"machines": [
-		{ "owner": "member@example.com", "name": "max-server",
-		  "os_variant": "ubuntu-24.04-server",     // needs a golden image above
-		  "size": "small",                         // small (default), medium, large
-		  "state": "running",                      // running (default) or stopped
-		  "clean_snapshot": true,                  // the automatic "clean" snapshot
-		  "snapshots": ["before-update"],          // more, in order
-		  "shared": false,
-		  "notes": "Markdown notes",
-		  "expires_in_days": 1,                    // deletes itself (WP-22)
-		  "keep_running": false,                   // never stopped for being idle
-		  "idle_for_minutes": 215 }                // fake mode only: idle that long already
+		{
+			"owner": "member@example.com",
+			"name": "max-server",
+			"os_variant": "ubuntu-24.04-server", // needs a golden image above
+			"size": "small", // small (default), medium, large
+			"state": "running", // running (default) or stopped
+			"clean_snapshot": true, // the automatic "clean" snapshot
+			"snapshots": ["before-update"], // more, in order
+			"shared": false,
+			"notes": "Markdown notes",
+			"expires_in_days": 1, // deletes itself (WP-22)
+			"keep_running": false, // never stopped for being idle
+			"idle_for_minutes": 215
+		} // fake mode only: idle that long already
 	],
-	"lifecycle": { "expiry_enabled": true, "idle_stop_hours": 4 },  // PATCH /api/host/lifecycle
-	"tour_seen": true,                         // default: the users above have seen the first-login tour
-	"audit": [                                 // extra audit entries
-		{ "actor": "admin@example.com", "action": "team.settings", "target_kind": "team",
-		  "detail": { "audit_retention_days": { "before": 365, "after": 180 } } }
+	"lifecycle": { "expiry_enabled": true, "idle_stop_hours": 4 }, // PATCH /api/host/lifecycle
+	"tour_seen": true, // default: the users above have seen the first-login tour
+	"audit": [
+		// extra audit entries
+		{
+			"actor": "admin@example.com",
+			"action": "team.settings",
+			"target_kind": "team",
+			"detail": { "audit_retention_days": { "before": 365, "after": 180 } }
+		}
 	]
 }
 ```
@@ -150,11 +167,11 @@ rejected.
 
 ### `default`
 
-| Login | Name | Role | Owns |
-|---|---|---|---|
-| admin@example.com | Ada Admin | admin | `ada-server` (medium, running, snapshots `clean` and `before-update`) |
-| member@example.com | Max Member | member | `max-server` (running, `clean`), `max-stopped` (stopped) |
-| olga@example.com | Olga Other | member | `olga-private` (not shared), `olga-shared` (shared, with notes) |
+| Login              | Name       | Role   | Owns                                                                  |
+| ------------------ | ---------- | ------ | --------------------------------------------------------------------- |
+| admin@example.com  | Ada Admin  | admin  | `ada-server` (medium, running, snapshots `clean` and `before-update`) |
+| member@example.com | Max Member | member | `max-server` (running, `clean`), `max-stopped` (stopped)              |
+| olga@example.com   | Olga Other | member | `olga-private` (not shared), `olga-shared` (shared, with notes)       |
 
 Images: Ubuntu Server ready; Windows 11 has its installer but no base image (so the
 wizard shows "An admin needs to build the Windows 11 base image first."). One agent
@@ -329,13 +346,15 @@ the console toolbar, all through `expectNoOverflow` at 1280 and 390 px.
   list instead. Run it at `WIDTHS` (1280 and 390 px) after `page.setViewportSize`:
 
   ```ts
-  for (const width of WIDTHS) test(`fits at ${width}px`, async ({ page }) => {
-  	await page.setViewportSize({ width, height: 900 });
-  	await loginAs(page, 'admin');
-  	await page.goto('/team');
-  	await expectNoOverflow(page);
-  });
+  for (const width of WIDTHS)
+  	test(`fits at ${width}px`, async ({ page }) => {
+  		await page.setViewportSize({ width, height: 900 });
+  		await loginAs(page, 'admin');
+  		await page.goto('/team');
+  		await expectNoOverflow(page);
+  	});
   ```
+
 - `pageAs('olga')`: a second browser (own context and cookies, same settings), signed in
   as someone else, for live updates between people (`live-updates.spec.ts`).
 - `setArchiveDrive(request, state)`: see the `archive-drive` fixture.

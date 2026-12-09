@@ -13,7 +13,13 @@ export interface StatusLook {
 	label: string;
 }
 
-const TONE_SHAPE: Record<Tone, Shape> = { run: 'circle', stop: 'square', busy: 'ring', err: 'triangle', pause: 'bars' };
+const TONE_SHAPE: Record<Tone, Shape> = {
+	run: 'circle',
+	stop: 'square',
+	busy: 'ring',
+	err: 'triangle',
+	pause: 'bars'
+};
 
 const STATES: Record<MachineState, { tone: Tone; label: string; shape?: Shape }> = {
 	running: { tone: 'run', label: 'Running' },
@@ -56,7 +62,9 @@ export function isActiveJob(j: Pick<Job, 'state'>): boolean {
 export function activeJobsSummary(jobs: Pick<Job, 'state'>[]): string {
 	const waiting = jobs.filter((j) => j.state === 'queued').length;
 	const running = jobs.length - waiting;
-	return [running ? `${running} running` : '', waiting ? `${waiting} waiting` : ''].filter(Boolean).join(', ');
+	return [running ? `${running} running` : '', waiting ? `${waiting} waiting` : '']
+		.filter(Boolean)
+		.join(', ');
 }
 
 /** A queued job's label: "Waiting", then how long once it has waited a minute ("Waiting 4 min"). */
@@ -73,9 +81,15 @@ export function waitingLabel(j: Pick<Job, 'created_at'>, now = Date.now()): stri
 export function machineStatus(state: MachineState, job?: Job | null): StatusLook {
 	if (job && isActiveJob(job)) {
 		// Going back to the snapshot called clean is "Resetting" everywhere (prototype rev 1).
-		const verb = job.kind === 'revert' && /["“]clean["”]/.test(job.message) ? 'Resetting' : JOB_VERBS[job.kind];
+		const verb =
+			job.kind === 'revert' && /["“]clean["”]/.test(job.message)
+				? 'Resetting'
+				: JOB_VERBS[job.kind];
 		if (verb) {
-			const pct = job.progress != null && job.kind === 'create_machine' ? ` ${Math.round(job.progress * 100)}%` : '';
+			const pct =
+				job.progress !== null && job.progress !== undefined && job.kind === 'create_machine'
+					? ` ${Math.round(job.progress * 100)}%`
+					: '';
 			return { tone: 'busy', shape: 'ring', label: verb + pct };
 		}
 	}
@@ -123,12 +137,25 @@ export const JOB_NAMES: Record<JobKind, string> = {
 
 /** Machine states that hold host RAM and count as "running" for quotas (labd's `is_active`). */
 export const ACTIVE_STATES: readonly MachineState[] = ['running', 'starting', 'paused', 'creating'];
-export const TRANSIENT_STATES: readonly MachineState[] = ['creating', 'starting', 'stopping', 'deleting'];
+export const TRANSIENT_STATES: readonly MachineState[] = [
+	'creating',
+	'starting',
+	'stopping',
+	'deleting'
+];
 
 /** "Creating win11-test", "Saving snapshot on win11-test"; falls back to the job's own message. */
 export function jobTitle(j: Pick<Job, 'kind' | 'message'>, machineName?: string): string {
 	const verb = JOB_VERBS[j.kind];
 	if (!verb || !machineName) return j.message;
-	const on = ['snapshot', 'revert', 'delete_snapshot', 'install_agent', 'uninstall_agent', 'collect_logs', 'check_agent'].includes(j.kind);
+	const on = [
+		'snapshot',
+		'revert',
+		'delete_snapshot',
+		'install_agent',
+		'uninstall_agent',
+		'collect_logs',
+		'check_agent'
+	].includes(j.kind);
 	return `${verb} ${on ? 'on ' : ''}${machineName}`;
 }

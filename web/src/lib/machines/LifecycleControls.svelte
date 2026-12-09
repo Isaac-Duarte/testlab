@@ -19,17 +19,28 @@
 	async function saveExpiry() {
 		saving = true;
 		const days = choice === 'never' ? null : Number(choice);
-		const r = await attempt(() => api.setExpiry(m.id, days), `Couldn’t change when ${m.name} deletes itself`, () => void saveExpiry());
+		const r = await attempt(
+			() => api.setExpiry(m.id, days),
+			`Couldn’t change when ${m.name} deletes itself`,
+			() => void saveExpiry()
+		);
 		saving = false;
 		if (r) {
 			editing = false;
 			queryClient.setQueryData(keys.machine(m.id), r);
-			toasts.success(r.expires_at ? `${m.name} deletes itself on ${dateOnly(r.expires_at)}` : `${m.name} no longer deletes itself`);
+			toasts.success(
+				r.expires_at
+					? `${m.name} deletes itself on ${dateOnly(r.expires_at)}`
+					: `${m.name} no longer deletes itself`
+			);
 		}
 	}
 
 	async function setKeepRunning(on: boolean) {
-		const r = await attempt(() => api.setKeepRunning(m.id, on), `Couldn’t change Keep running for ${m.name}`);
+		const r = await attempt(
+			() => api.setKeepRunning(m.id, on),
+			`Couldn’t change Keep running for ${m.name}`
+		);
 		if (r) {
 			queryClient.setQueryData(keys.machine(m.id), r);
 			toasts.success(on ? `${m.name} keeps running when idle` : `${m.name} stops when idle`);
@@ -45,8 +56,19 @@
 
 <div class="stack" style="gap:14px;padding-top:12px;border-top:1px solid var(--border)">
 	<label class="check">
-		<input type="checkbox" checked={m.keep_running} onchange={(e) => void setKeepRunning(e.currentTarget.checked)} />
-		<span><span class="label">Keep running</span><span class="help" style="display:block;margin-top:2px">{idleHelp}</span></span>
+		<input
+			type="checkbox"
+			checked={m.keep_running}
+			onchange={(e) => void setKeepRunning(e.currentTarget.checked)}
+		/>
+		<span>
+			<span class="label">Keep running</span><span
+				class="help"
+				style="display:block;margin-top:2px"
+			>
+				{idleHelp}
+			</span>
+		</span>
 	</label>
 
 	{#if editing}
@@ -60,12 +82,18 @@
 		>
 			<label class="label" for="expiry-{m.id}">Delete it automatically</label>
 			<select id="expiry-{m.id}" class="input sm" bind:value={choice}>
-				{#each EXPIRY_CHOICES as d (d)}<option value={String(d)}>In {plural(d, 'day')}</option>{/each}
+				{#each EXPIRY_CHOICES as d (d)}<option value={String(d)}>
+						In {plural(d, 'day')}
+					</option>{/each}
 				<option value="never">Never</option>
 			</select>
 			<div class="row" style="gap:8px">
-				<button type="submit" class="btn btn-pri btn-sm" disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
-				<button type="button" class="btn btn-gh btn-sm" onclick={() => (editing = false)}>Cancel</button>
+				<button type="submit" class="btn btn-pri btn-sm" disabled={saving}>
+					{saving ? 'Saving…' : 'Save'}
+				</button>
+				<button type="button" class="btn btn-gh btn-sm" onclick={() => (editing = false)}>
+					Cancel
+				</button>
 			</div>
 		</form>
 	{:else}
@@ -76,8 +104,10 @@
 				onclick={() => {
 					choice = '7';
 					editing = true;
-				}}>{m.expires_at ? 'Change deletion date' : 'Set a deletion date'}</button
+				}}
 			>
+				{m.expires_at ? 'Change deletion date' : 'Set a deletion date'}
+			</button>
 		</div>
 	{/if}
 </div>

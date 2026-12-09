@@ -5,7 +5,11 @@ import { JOB_NAMES, jobTitle, machineStatus } from './status.js';
 
 describe('archived machines (WP-18)', () => {
 	it('badge: Archived, with its own shape (not the Stopped square)', () => {
-		expect(machineStatus('archived')).toEqual({ tone: 'stop', shape: 'diamond', label: 'Archived' });
+		expect(machineStatus('archived')).toEqual({
+			tone: 'stop',
+			shape: 'diamond',
+			label: 'Archived'
+		});
 		expect(machineStatus('stopped').shape).toBe('square');
 	});
 
@@ -21,7 +25,9 @@ describe('archived machines (WP-18)', () => {
 		expect(archiveBlocker(machine({ state: 'running' }))).toBeUndefined();
 		expect(archiveBlocker(machine({ state: 'stopped' }))).toBeUndefined();
 		expect(archiveBlocker(machine({ state: 'stopped' }), true)).toMatch(/Wait/);
-		expect(archiveBlocker(machine({ imported: true }))).toMatch(/Imported machines can’t be archived/);
+		expect(archiveBlocker(machine({ imported: true }))).toMatch(
+			/Imported machines can’t be archived/
+		);
 		expect(archiveBlocker(machine({ state: 'creating' }))).toBeDefined();
 		expect(archiveBlocker(archived())).toMatch(/already archived/);
 	});
@@ -35,7 +41,9 @@ describe('archived machines (WP-18)', () => {
 
 	it('says what happens to snapshots: folded in, names kept', () => {
 		expect(snapshotFate([])).toMatch(/no snapshots/);
-		expect(snapshotFate(['clean'])).toMatch(/^Its snapshot “clean” is folded into the archived disk/);
+		expect(snapshotFate(['clean'])).toMatch(
+			/^Its snapshot “clean” is folded into the archived disk/
+		);
 		const many = snapshotFate(['clean', 'a', 'b', 'c', 'd']);
 		expect(many).toContain('Its 5 snapshots (“clean”, “a”, “b” and 2 more)');
 		expect(snapshotFate(undefined)).toMatch(/folded into the archived disk/);

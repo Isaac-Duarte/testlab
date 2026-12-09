@@ -46,15 +46,28 @@ export interface OsChoice {
 }
 
 /** Presentation for the catalog ids we know; anything else gets sensible defaults. */
-const KNOWN: Record<string, { name: string; kind: OsKind; prefix: string; terminal?: boolean; gpu?: boolean }> = {
+const KNOWN: Record<
+	string,
+	{ name: string; kind: OsKind; prefix: string; terminal?: boolean; gpu?: boolean }
+> = {
 	'win11-24h2': { name: 'Windows 11', kind: 'win', prefix: 'win11' },
 	'win10-22h2': { name: 'Windows 10', kind: 'win', prefix: 'win10' },
 	'winsrv-2025': { name: 'Windows Server 2025', kind: 'win', prefix: 'srv2025' },
 	'winsrv-2022': { name: 'Windows Server 2022', kind: 'win', prefix: 'srv2022' },
 	'ubuntu-24.04-desktop': { name: 'Ubuntu Desktop 24.04', kind: 'linux', prefix: 'ubuntu-desk' },
-	'ubuntu-24.04-server': { name: 'Ubuntu Server 24.04', kind: 'linux', prefix: 'ubuntu-srv', terminal: true },
+	'ubuntu-24.04-server': {
+		name: 'Ubuntu Server 24.04',
+		kind: 'linux',
+		prefix: 'ubuntu-srv',
+		terminal: true
+	},
 	'fedora-45-workstation': { name: 'Fedora 45 Workstation', kind: 'linux', prefix: 'fedora' },
-	'gpu-desktop-ubuntu-24.04': { name: 'GPU Linux desktop', kind: 'gpu', prefix: 'gpu-desktop', gpu: true },
+	'gpu-desktop-ubuntu-24.04': {
+		name: 'GPU Linux desktop',
+		kind: 'gpu',
+		prefix: 'gpu-desktop',
+		gpu: true
+	},
 	'macos-15': { name: 'macOS 15', kind: 'mac', prefix: 'macos' }
 };
 
@@ -75,7 +88,12 @@ export function groupOf(kind: OsKind): OsGroup {
 
 /** "ubuntu-24.04-server" → "ubuntu-24" style prefix for unknown ids (letters, digits, '-'). */
 function prefixFor(id: string): string {
-	const p = id.split(/[^a-z0-9]+/i).filter(Boolean).slice(0, 2).join('-').toLowerCase();
+	const p = id
+		.split(/[^a-z0-9]+/i)
+		.filter(Boolean)
+		.slice(0, 2)
+		.join('-')
+		.toLowerCase();
 	return p || 'machine';
 }
 
@@ -122,7 +140,10 @@ export function fixLabel(c: Pick<OsChoice, 'name' | 'setup' | 'unavailable'>): s
 
 /** "Ready in about 8 min" / "Ready in under a minute"; `fromCatalog` adds the busy-host caveat. */
 export function readyIn(minutes: number, fromCatalog = false): string {
-	return (minutes <= 1 ? 'Ready in under a minute' : `Ready in about ${minutes} min`) + (fromCatalog ? BUSY : '');
+	return (
+		(minutes <= 1 ? 'Ready in under a minute' : `Ready in about ${minutes} min`) +
+		(fromCatalog ? BUSY : '')
+	);
 }
 
 /** Added to estimates that come from the catalog, not from runs on this host. */
@@ -166,7 +187,12 @@ export function isWindows(m: Pick<Machine, 'os'>): boolean {
 	return m.os === 'windows';
 }
 
-export const PRESETS: { id: Exclude<SizePreset, 'custom'>; name: string; blurb: string; recommended?: boolean }[] = [
+export const PRESETS: {
+	id: Exclude<SizePreset, 'custom'>;
+	name: string;
+	blurb: string;
+	recommended?: boolean;
+}[] = [
 	{ id: 'small', name: 'Small', blurb: 'Fine for a server with no desktop.' },
 	{ id: 'medium', name: 'Medium', blurb: 'Right for most tests.', recommended: true },
 	{ id: 'large', name: 'Large', blurb: 'Heavy apps, many users.' }
@@ -176,14 +202,21 @@ export const PRESETS: { id: Exclude<SizePreset, 'custom'>; name: string; blurb: 
  * What a preset is good for, worded for the system (WP-27): "a server with no desktop" is
  * only true of a server without one.
  */
-export function presetBlurb(id: Exclude<SizePreset, 'custom'>, c: Pick<OsChoice, 'os' | 'name' | 'terminal'>): string {
+export function presetBlurb(
+	id: Exclude<SizePreset, 'custom'>,
+	c: Pick<OsChoice, 'os' | 'name' | 'terminal'>
+): string {
 	const server = /server/i.test(c.name);
 	if (id === 'small') {
-		if (c.os === 'windows') return server ? 'A few roles, light load.' : 'Light use: one app, short tests.';
+		if (c.os === 'windows')
+			return server ? 'A few roles, light load.' : 'Light use: one app, short tests.';
 		if (c.terminal) return 'Fine for a server with no desktop.';
 		return 'A light desktop: a browser and a few apps.';
 	}
-	if (id === 'large') return c.os === 'windows' && !server ? 'Heavy apps, many users.' : 'Heavy workloads and many services.';
+	if (id === 'large')
+		return c.os === 'windows' && !server
+			? 'Heavy apps, many users.'
+			: 'Heavy workloads and many services.';
 	return PRESETS.find((p) => p.id === id)?.blurb ?? '';
 }
 
@@ -191,7 +224,11 @@ export function presetBlurb(id: Exclude<SizePreset, 'custom'>, c: Pick<OsChoice,
  * A preset's resources: labd's (`GET /api/catalog` presets, one set for Windows and one for
  * everything else) when loaded, else the same numbers as `lab_core::Resources::preset`.
  */
-export function presetResources(size: SizePreset, os: OsFamily, presets?: CatalogPreset[]): Resources | null {
+export function presetResources(
+	size: SizePreset,
+	os: OsFamily,
+	presets?: CatalogPreset[]
+): Resources | null {
 	if (size === 'custom') return null;
 	const fam: OsFamily = os === 'windows' ? 'windows' : 'linux';
 	const p = presets?.find((x) => x.id === size && x.os === fam);
@@ -221,5 +258,7 @@ export function minimumText(name: string, min: Resources | undefined): string | 
 
 /** Is this size below the OS's minimum (labd refuses it)? */
 export function belowMinimum(r: Resources, min: Resources | undefined): boolean {
-	return !!min && (r.vcpus < min.vcpus || r.memory_mib < min.memory_mib || r.disk_gib < min.disk_gib);
+	return (
+		!!min && (r.vcpus < min.vcpus || r.memory_mib < min.memory_mib || r.disk_gib < min.disk_gib)
+	);
 }

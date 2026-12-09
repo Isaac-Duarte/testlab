@@ -23,18 +23,26 @@
 				{#each [1, 2, 3] as i (i)}<div style="padding:9px 10px"><Skeleton w="70%" /></div>{/each}
 			</aside>
 		</div>
-		<main class="main"><div class="page"><Skeleton w="220px" h="34px" /><Skeleton h="96px" r="10px" /><Skeleton h="240px" r="10px" /></div></main>
+		<main class="main">
+			<div class="page">
+				<Skeleton w="220px" h="34px" /><Skeleton h="96px" r="10px" /><Skeleton h="240px" r="10px" />
+			</div>
+		</main>
 	</div>
 	<span class="sr-only" role="status">Loading Testlab…</span>
 {:else}
-	<main style="max-width:560px;margin:12vh auto;padding:0 16px;display:flex;flex-direction:column;gap:20px">
+	<main
+		style="max-width:560px;margin:12vh auto;padding:0 16px;display:flex;flex-direction:column;gap:20px"
+	>
 		<div style="display:flex;gap:8px;align-items:center"><Logo /></div>
 		{#if signedOut}
 			<h1 style="font-size:var(--text-3xl);line-height:40px">Couldn’t identify you</h1>
 			<p style="font-size:16px;line-height:24px" class="muted">
 				Open Testlab from a device on the tailnet, using the address your admin gave you.
 			</p>
-			<div class="row"><button type="button" class="btn btn-pri" onclick={() => me.refetch()}>Try again</button></div>
+			<div class="row">
+				<button type="button" class="btn btn-pri" onclick={() => me.refetch()}>Try again</button>
+			</div>
 		{:else}
 			<ErrorNote error={me.error} context="Couldn’t open Testlab" onretry={() => me.refetch()} />
 		{/if}

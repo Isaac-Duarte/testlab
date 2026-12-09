@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest';
 import type { AuditEntry } from '#lib/api/types/AuditEntry.js';
 import { describeAudit } from './audit.js';
 
-const entry = (action: string, detail: Record<string, unknown>, target_id: string | null = 'm-1234567890'): AuditEntry => ({
+const entry = (
+	action: string,
+	detail: Record<string, unknown>,
+	target_id: string | null = 'm-1234567890'
+): AuditEntry => ({
 	id: 1,
 	at: '2026-12-08T10:00:00Z',
 	user_id: 'u1',
@@ -18,43 +22,133 @@ describe('describeAudit', () => {
 		const l = describeAudit(entry('snapshot.revert', { name: 'win11-dana', snapshot: 'clean' }));
 		expect(l).toMatchObject({ what: 'Went back to snapshot', on: 'win11-dana', details: 'clean' });
 		// Older entries without a name still fall back to the lookup, then the id.
-		expect(describeAudit(entry('snapshot.delete', { snapshot: 'x' }), new Map([['m-1234567890', 'old-box']])).on).toBe('old-box');
+		expect(
+			describeAudit(
+				entry('snapshot.delete', { snapshot: 'x' }),
+				new Map([['m-1234567890', 'old-box']])
+			).on
+		).toBe('old-box');
 		expect(describeAudit(entry('snapshot.delete', { snapshot: 'x' })).on).toBe('m-123456');
 	});
 
 	it('describes login reveals and image changes', () => {
-		expect(describeAudit(entry('machine.login.reveal', { name: 'ubu', username: 'testlab' }))).toMatchObject({ what: 'Showed the sign-in details', on: 'ubu', details: 'User testlab' });
-		expect(describeAudit(entry('image.register', { path: '/srv/iso/w.iso' }, 'win11-24h2'))).toMatchObject({ on: 'win11-24h2', details: '/srv/iso/w.iso', group: 'admin' });
-		expect(describeAudit(entry('image.delete', { name: 'Windows 11 base image', path: '/x' }, 'id'))).toMatchObject({ what: 'Deleted an image', on: 'Windows 11 base image' });
+		expect(
+			describeAudit(entry('machine.login.reveal', { name: 'ubu', username: 'testlab' }))
+		).toMatchObject({ what: 'Showed the sign-in details', on: 'ubu', details: 'User testlab' });
+		expect(
+			describeAudit(entry('image.register', { path: '/srv/iso/w.iso' }, 'win11-24h2'))
+		).toMatchObject({ on: 'win11-24h2', details: '/srv/iso/w.iso', group: 'admin' });
+		expect(
+			describeAudit(entry('image.delete', { name: 'Windows 11 base image', path: '/x' }, 'id'))
+		).toMatchObject({ what: 'Deleted an image', on: 'Windows 11 base image' });
 	});
 
 	it('marks the automatic clean snapshot', () => {
-		expect(describeAudit(entry('snapshot.create', { name: 'w', snapshot: 'clean', automatic: true })).details).toContain('(automatic, at creation)');
+		expect(
+			describeAudit(entry('snapshot.create', { name: 'w', snapshot: 'clean', automatic: true }))
+				.details
+		).toContain('(automatic, at creation)');
 	});
 
 	it('describes host and setting changes as admin entries', () => {
-		const h = describeAudit(entry('host.update', { memory_reserve_mib: { before: 16384, after: 8192 } }, null));
-		expect(h).toMatchObject({ what: 'Changed the RAM held back', group: 'admin', details: '16 GB to 8 GB' });
-		const s = describeAudit(entry('setting.update', { key: 'team_contact', before: '', after: 'x' }, 'team_contact'));
-		expect(s).toMatchObject({ what: 'Changed help text', on: 'Team contact on Help', group: 'admin' });
+		const h = describeAudit(
+			entry('host.update', { memory_reserve_mib: { before: 16384, after: 8192 } }, null)
+		);
+		expect(h).toMatchObject({
+			what: 'Changed the RAM held back',
+			group: 'admin',
+			details: '16 GB to 8 GB'
+		});
+		const s = describeAudit(
+			entry('setting.update', { key: 'team_contact', before: '', after: 'x' }, 'team_contact')
+		);
+		expect(s).toMatchObject({
+			what: 'Changed help text',
+			on: 'Team contact on Help',
+			group: 'admin'
+		});
 	});
 
 	it('describes archiving, restoring and image backups', () => {
-		expect(describeAudit(entry('machine.archive', { name: 'w10', path: '/mnt/a/machines/w10' }))).toMatchObject({ what: 'Archived machine', on: 'w10', details: 'To /mnt/a/machines/w10', group: 'machines' });
-		expect(describeAudit(entry('machine.restore', { name: 'w10', start: true }))).toMatchObject({ what: 'Restored machine from the archive', details: 'And started it' });
+		expect(
+			describeAudit(entry('machine.archive', { name: 'w10', path: '/mnt/a/machines/w10' }))
+		).toMatchObject({
+			what: 'Archived machine',
+			on: 'w10',
+			details: 'To /mnt/a/machines/w10',
+			group: 'machines'
+		});
+		expect(describeAudit(entry('machine.restore', { name: 'w10', start: true }))).toMatchObject({
+			what: 'Restored machine from the archive',
+			details: 'And started it'
+		});
 		expect(describeAudit(entry('machine.restore', { name: 'w10', start: false })).details).toBe('');
-		expect(describeAudit(entry('image.backup', { name: 'Win 11 base', path: '/a/images/x' }, 'img'))).toMatchObject({ what: 'Backed up a base image', on: 'Win 11 base', group: 'admin' });
+		expect(
+			describeAudit(entry('image.backup', { name: 'Win 11 base', path: '/a/images/x' }, 'img'))
+		).toMatchObject({ what: 'Backed up a base image', on: 'Win 11 base', group: 'admin' });
 	});
 
 	it('describes agent profile changes in words, never as raw JSON', () => {
-		const created = describeAudit(entry('agent_profile.create', { name: 'Lab tenant', group: null, proxy: null, windows: null, linux: { method: 'guided', steps: 2 }, mac_os: null }, 'p-1'));
-		expect(created).toMatchObject({ what: 'Created agent profile', on: 'Lab tenant', details: 'Linux guided steps', group: 'admin' });
-		const updated = describeAudit(entry('agent_profile.update', { name: 'Lab', renamed: false, tenant_changed: true, code_changed: true, group: null, proxy: 'p:1', windows: { method: 'automatic' } }, 'p-1'));
-		expect(updated.details).toBe('tenant changed, registration code changed, proxy changed, Windows automatic');
-		expect(describeAudit(entry('agent_profile.reveal_code', { name: 'Lab' }, 'p-1'))).toMatchObject({ what: 'Showed a registration code', on: 'Lab' });
-		expect(describeAudit(entry('agent_profile.upload_installer', { name: 'Lab', os: 'windows', file_name: 'agent.msi' }, 'p-1')).details).toBe('agent.msi for Windows');
-		expect(describeAudit(entry('agent_profile.delete', { name: 'Lab' }, 'p-1')).what).toBe('Deleted agent profile');
-		for (const a of ['agent_profile.create', 'agent_profile.update', 'agent_profile.delete', 'agent.install', 'agent.check']) {
+		const created = describeAudit(
+			entry(
+				'agent_profile.create',
+				{
+					name: 'Lab tenant',
+					group: null,
+					proxy: null,
+					windows: null,
+					linux: { method: 'guided', steps: 2 },
+					mac_os: null
+				},
+				'p-1'
+			)
+		);
+		expect(created).toMatchObject({
+			what: 'Created agent profile',
+			on: 'Lab tenant',
+			details: 'Linux guided steps',
+			group: 'admin'
+		});
+		const updated = describeAudit(
+			entry(
+				'agent_profile.update',
+				{
+					name: 'Lab',
+					renamed: false,
+					tenant_changed: true,
+					code_changed: true,
+					group: null,
+					proxy: 'p:1',
+					windows: { method: 'automatic' }
+				},
+				'p-1'
+			)
+		);
+		expect(updated.details).toBe(
+			'tenant changed, registration code changed, proxy changed, Windows automatic'
+		);
+		expect(describeAudit(entry('agent_profile.reveal_code', { name: 'Lab' }, 'p-1'))).toMatchObject(
+			{ what: 'Showed a registration code', on: 'Lab' }
+		);
+		expect(
+			describeAudit(
+				entry(
+					'agent_profile.upload_installer',
+					{ name: 'Lab', os: 'windows', file_name: 'agent.msi' },
+					'p-1'
+				)
+			).details
+		).toBe('agent.msi for Windows');
+		expect(describeAudit(entry('agent_profile.delete', { name: 'Lab' }, 'p-1')).what).toBe(
+			'Deleted agent profile'
+		);
+		for (const a of [
+			'agent_profile.create',
+			'agent_profile.update',
+			'agent_profile.delete',
+			'agent.install',
+			'agent.check'
+		]) {
 			const l = describeAudit(entry(a, { name: 'x' }, 'p-1'));
 			expect(l.what).not.toBe(a);
 			expect(l.details).not.toContain('{');
@@ -63,24 +157,78 @@ describe('describeAudit', () => {
 
 	it('describes team defaults, console sessions and reconciler entries in words', () => {
 		const q = { max_vcpus: 8, max_memory_mib: 16384, max_disk_gib: 200, max_running: 2 };
-		const t = describeAudit(entry('team.settings', { default_quota: { before: q, after: q }, audit_retention_days: { before: 365, after: 180 } }, null));
+		const t = describeAudit(
+			entry(
+				'team.settings',
+				{
+					default_quota: { before: q, after: q },
+					audit_retention_days: { before: 365, after: 180 }
+				},
+				null
+			)
+		);
 		expect(t).toMatchObject({ what: 'Changed team defaults', on: 'The team', group: 'admin' });
-		expect(t.details).toBe('new members get 8 vCPU, 16 GB RAM, 200 GB disk, 2 running; audit log kept 180 days');
-		expect(describeAudit(entry('console.open', { name: 'w', protocol: 'rdp' }))).toMatchObject({ what: 'Opened the console', details: 'RDP' });
-		expect(describeAudit(entry('console.close', { name: 'w', duration_secs: 312.4 })).details).toBe('After 5 min');
-		expect(describeAudit(entry('machine.forget', { name: 'w', owner: 'olga@example.com' })).details).toBe('Was olga@example.com’s');
+		expect(t.details).toBe(
+			'new members get 8 vCPU, 16 GB RAM, 200 GB disk, 2 running; audit log kept 180 days'
+		);
+		expect(describeAudit(entry('console.open', { name: 'w', protocol: 'rdp' }))).toMatchObject({
+			what: 'Opened the console',
+			details: 'RDP'
+		});
+		expect(describeAudit(entry('console.close', { name: 'w', duration_secs: 312.4 })).details).toBe(
+			'After 5 min'
+		);
+		expect(
+			describeAudit(entry('machine.forget', { name: 'w', owner: 'olga@example.com' })).details
+		).toBe('Was olga@example.com’s');
 	});
 
 	// Every action labd writes (labd's `audit_actions_all_have_words` keeps this list honest).
 	const ACTIONS = [
-		'machine.create', 'machine.start', 'machine.stop', 'machine.reboot', 'machine.delete', 'machine.expiry', 'machine.expiry_warning',
-		'machine.keep_running', 'machine.network', 'machine.update', 'machine.archive', 'machine.restore', 'machine.import', 'machine.claim', 'machine.forget',
-		'machine.login.reveal', 'console.open', 'console.close', 'snapshot.create', 'snapshot.revert', 'snapshot.delete',
-		'image.download', 'image.register', 'image.build', 'image.backup', 'image.restore', 'image.delete',
-		'host.update', 'host.lifecycle', 'team.settings', 'setting.update', 'job.cancel', 'user.update',
-		'agent_profile.create', 'agent_profile.update', 'agent_profile.delete', 'agent_profile.reveal_code',
-		'agent_profile.upload_installer', 'agent_profile.download_installer',
-		'agent.install', 'agent.uninstall', 'agent.check', 'agent.collect_logs', 'agent.guided_complete'
+		'machine.create',
+		'machine.start',
+		'machine.stop',
+		'machine.reboot',
+		'machine.delete',
+		'machine.expiry',
+		'machine.expiry_warning',
+		'machine.keep_running',
+		'machine.network',
+		'machine.update',
+		'machine.archive',
+		'machine.restore',
+		'machine.import',
+		'machine.claim',
+		'machine.forget',
+		'machine.login.reveal',
+		'console.open',
+		'console.close',
+		'snapshot.create',
+		'snapshot.revert',
+		'snapshot.delete',
+		'image.download',
+		'image.register',
+		'image.build',
+		'image.backup',
+		'image.restore',
+		'image.delete',
+		'host.update',
+		'host.lifecycle',
+		'team.settings',
+		'setting.update',
+		'job.cancel',
+		'user.update',
+		'agent_profile.create',
+		'agent_profile.update',
+		'agent_profile.delete',
+		'agent_profile.reveal_code',
+		'agent_profile.upload_installer',
+		'agent_profile.download_installer',
+		'agent.install',
+		'agent.uninstall',
+		'agent.check',
+		'agent.collect_logs',
+		'agent.guided_complete'
 	];
 	it.each(ACTIONS)('never shows %s raw', (action) => {
 		const l = describeAudit(entry(action, { name: 'x', key: 'team_contact' }));

@@ -85,9 +85,17 @@ export function queryString(q: Query | undefined): string {
 export async function errorFromResponse(res: Response): Promise<LabApiError> {
 	let body: ApiError | undefined;
 	try {
-		const json = await res.json();
-		if (json && typeof json.message === 'string') {
-			body = { code: String(json.code ?? 'unknown'), message: json.message, hint: json.hint ?? null, ...(typeof json.field === 'string' ? { field: json.field } : {}) };
+		const json: unknown = await res.json();
+		if (json && typeof json === 'object' && 'message' in json && typeof json.message === 'string') {
+			const rec = json as Record<string, unknown>;
+			const code =
+				typeof rec.code === 'string' || typeof rec.code === 'number' ? String(rec.code) : 'unknown';
+			body = {
+				code,
+				message: json.message,
+				hint: typeof rec.hint === 'string' ? rec.hint : null,
+				...(typeof rec.field === 'string' ? { field: rec.field } : {})
+			};
 		}
 	} catch {
 		// not JSON: a proxy error page, or labd isn't running behind the dev proxy
@@ -151,7 +159,10 @@ const enc = encodeURIComponent;
 async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
 	let res: Response;
 	try {
-		res = await fetchImpl(`/api${path}`, { ...init, headers: { 'content-type': 'application/json', ...(init.headers ?? {}) } });
+		res = await fetchImpl(`/api${path}`, {
+			...init,
+			headers: { 'content-type': 'application/json', ...(init.headers ?? {}) }
+		});
 	} catch (e) {
 		if (e instanceof DOMException && e.name === 'AbortError') throw e;
 		throw new LabApiError(0, { ...NETWORK_ERROR });
@@ -168,46 +179,58 @@ export const api = Object.assign(call, {
 	tour: () => get<TourState>('/me/tour'),
 	putTour: (req: SetTourRequest) => request<TourState>('PUT', '/me/tour', req),
 	users: () => get<User[]>('/users'),
-	updateUser: (id: string, req: UpdateUserRequest) => request<User>('PATCH', `/users/${enc(id)}`, req),
+	updateUser: (id: string, req: UpdateUserRequest) =>
+		request<User>('PATCH', `/users/${enc(id)}`, req),
 	audit: (q: AuditQuery = {}) => get<AuditEntry[]>(`/audit${queryString(q)}`),
 	/** The quota new members get and how long the audit log is kept: everyone reads, admins change. */
 	teamSettings: () => get<TeamSettings>('/team/settings'),
-	updateTeamSettings: (req: UpdateTeamSettingsRequest) => request<TeamSettings>('PATCH', '/team/settings', req),
+	updateTeamSettings: (req: UpdateTeamSettingsRequest) =>
+		request<TeamSettings>('PATCH', '/team/settings', req),
 
 	capacity: () => get<HostCapacity>('/host/capacity'),
 	updateHost: (req: UpdateHostRequest) => request<HostCapacity>('PATCH', '/host', req),
 	/** Expiry and idle auto-stop: everyone reads, admins change. */
 	lifecycle: () => get<LifecycleSettings>('/host/lifecycle'),
-	updateLifecycle: (req: UpdateLifecycleRequest) => request<LifecycleSettings>('PATCH', '/host/lifecycle', req),
+	updateLifecycle: (req: UpdateLifecycleRequest) =>
+		request<LifecycleSettings>('PATCH', '/host/lifecycle', req),
 
 	setting: (key: string) => get<Setting>(`/settings/${enc(key)}`),
-	putSetting: (key: string, value: string) => request<Setting>('PUT', `/settings/${enc(key)}`, { value }),
+	putSetting: (key: string, value: string) =>
+		request<Setting>('PUT', `/settings/${enc(key)}`, { value }),
 
 	/** Every machine: everyone sees the whole team's (ADR-0002 #2). `all` is ignored by labd. */
-	machines: (q: ListMachinesQuery = { all: false }) => get<Machine[]>(`/machines${queryString(q.all ? { all: true } : {})}`),
+	machines: (q: ListMachinesQuery = { all: false }) =>
+		get<Machine[]>(`/machines${queryString(q.all ? { all: true } : {})}`),
 	machine: (id: string) => get<Machine>(`/machines/${enc(id)}`),
-	createMachine: (req: CreateMachineRequest) => request<CreateMachineResponse>('POST', '/machines', req),
+	createMachine: (req: CreateMachineRequest) =>
+		request<CreateMachineResponse>('POST', '/machines', req),
 	/** 2-10 machines named NAME-1 to NAME-N; quota and host RAM are checked for all first. */
-	createMachines: (req: CreateMachinesRequest) => request<CreateMachinesResponse>('POST', '/machines/batch', req),
+	createMachines: (req: CreateMachinesRequest) =>
+		request<CreateMachinesResponse>('POST', '/machines/batch', req),
 	/** Presets, bounds of custom values, and what this host can apply. */
 	networkOptions: () => get<NetworkOptions>('/network-conditions'),
 	/** Change the network condition live (anyone who can use the machine). */
-	setNetwork: (id: string, c: NetworkCondition) => request<Machine>('PUT', `/machines/${enc(id)}/network`, c),
+	setNetwork: (id: string, c: NetworkCondition) =>
+		request<Machine>('PUT', `/machines/${enc(id)}/network`, c),
 	updateMachine: (id: string, req: UpdateMachineRequest) =>
 		request<Machine>('PATCH', `/machines/${enc(id)}`, req),
 	startMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/start`),
-	stopMachine: (id: string, req: StopRequest) => request<Job>('POST', `/machines/${enc(id)}/stop`, req),
+	stopMachine: (id: string, req: StopRequest) =>
+		request<Job>('POST', `/machines/${enc(id)}/stop`, req),
 	rebootMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/reboot`),
 	/** Deletes itself this many days from now; null = never (owner or admin). */
-	setExpiry: (id: string, days: number | null) => request<Machine>('PUT', `/machines/${enc(id)}/expiry`, { expires_in_days: days }),
+	setExpiry: (id: string, days: number | null) =>
+		request<Machine>('PUT', `/machines/${enc(id)}/expiry`, { expires_in_days: days }),
 	/** Never stop it for being idle (owner or admin). */
-	setKeepRunning: (id: string, on: boolean) => request<Machine>('PUT', `/machines/${enc(id)}/keep-running`, { keep_running: on }),
+	setKeepRunning: (id: string, on: boolean) =>
+		request<Machine>('PUT', `/machines/${enc(id)}/keep-running`, { keep_running: on }),
 	deleteMachine: (id: string, req: DeleteMachineRequest) =>
 		request<Job>('DELETE', `/machines/${enc(id)}`, req),
 	/** Stop it, copy it (compressed) to the archive drive, remove it from the host (owner or admin). */
 	archiveMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/archive`),
 	/** Copy an archived machine back onto the host, optionally starting it (owner or admin). */
-	restoreMachine: (id: string, req: RestoreMachineRequest = {}) => request<Job>('POST', `/machines/${enc(id)}/restore`, req),
+	restoreMachine: (id: string, req: RestoreMachineRequest = {}) =>
+		request<Job>('POST', `/machines/${enc(id)}/restore`, req),
 
 	snapshots: (id: string) => get<Snapshot[]>(`/machines/${enc(id)}/snapshots`),
 	createSnapshot: (id: string, req: CreateSnapshotRequest) =>
@@ -219,8 +242,10 @@ export const api = Object.assign(call, {
 
 	jobs: (q: JobsQuery = {}) => get<Job[]>(`/jobs${queryString(q)}`),
 	job: (id: string) => get<Job>(`/jobs/${enc(id)}`),
-	jobLog: (id: string, q: JobLogQuery = {}) => get<JobLogLine[]>(`/jobs/${enc(id)}/log${queryString(q)}`),
-	openConsole: (id: string, req: OpenConsoleRequest) => request<OpenConsoleResponse>('POST', `/machines/${enc(id)}/console`, req),
+	jobLog: (id: string, q: JobLogQuery = {}) =>
+		get<JobLogLine[]>(`/jobs/${enc(id)}/log${queryString(q)}`),
+	openConsole: (id: string, req: OpenConsoleRequest) =>
+		request<OpenConsoleResponse>('POST', `/machines/${enc(id)}/console`, req),
 	cancelJob: (id: string) => request<Job>('POST', `/jobs/${enc(id)}/cancel`),
 
 	/** What can be created right now (with the reason when not), size presets, supporting discs. */
@@ -230,8 +255,10 @@ export const api = Object.assign(call, {
 	registerImage: (req: RegisterImageRequest) => request<Job>('POST', '/images/register', req),
 	buildImage: (req: BuildImageRequest) => request<Job>('POST', '/images/build', req),
 	deleteImage: (id: string) => request<void>('DELETE', `/images/${enc(id)}`),
-	updateImage: (id: string, req: UpdateImageRequest) => request<Image>('PATCH', `/images/${enc(id)}`, req),
-	makeImage: (machineId: string, req: MakeImageRequest) => request<MakeImageResponse>('POST', `/machines/${enc(machineId)}/make-image`, req),
+	updateImage: (id: string, req: UpdateImageRequest) =>
+		request<Image>('PATCH', `/images/${enc(id)}`, req),
+	makeImage: (machineId: string, req: MakeImageRequest) =>
+		request<MakeImageResponse>('POST', `/machines/${enc(machineId)}/make-image`, req),
 	/** The full log of a golden-image build (admins, plain text). */
 	buildLog: (jobId: string) => requestText(`/images/logs/${enc(jobId)}`),
 	/** The guest's local account. Every reveal is written to the audit log. */

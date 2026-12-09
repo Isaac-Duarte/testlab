@@ -31,7 +31,11 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 const pad = (n: number) => String(n).padStart(2, '0');
 
 function sameDay(a: Date, b: Date) {
-	return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+	return (
+		a.getFullYear() === b.getFullYear() &&
+		a.getMonth() === b.getMonth() &&
+		a.getDate() === b.getDate()
+	);
 }
 
 /** "Today 09:42", "Yesterday 17:40", "12 Nov 2026, 14:05" (local time). */
@@ -83,7 +87,7 @@ export function ago(iso: string, now = Date.now()): string {
 
 /** Rounded time left: "less than a minute left", "about 4 min left", "about 1 h 20 min left". */
 export function timeLeft(seconds: number | null | undefined): string {
-	if (seconds == null) return '';
+	if (seconds === null || seconds === undefined) return '';
 	if (seconds < 60) return 'less than a minute left';
 	const m = Math.round(seconds / 60);
 	if (m < 60) return `about ${m} min left`;

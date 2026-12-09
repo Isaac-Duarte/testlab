@@ -17,11 +17,16 @@
 	import { canUse } from '#lib/domain/sharing.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import LoginPopover from '#lib/console/LoginPopover.svelte';
-	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
+	import Menu from '#lib/ui/Menu.svelte';
+	import type { MenuItem } from '#lib/ui/menu.js';
 
 	const id = $derived(page.params.id ?? '');
 	const me = meQuery();
-	const machine = createQuery(() => ({ queryKey: keys.machine(id), queryFn: () => api.machine(id), enabled: !!id }));
+	const machine = createQuery(() => ({
+		queryKey: keys.machine(id),
+		queryFn: () => api.machine(id),
+		enabled: !!id
+	}));
 	const m = $derived(machine.data);
 	const terminal = $derived(m ? opensTerminal(m) : false);
 	const what = $derived(terminal ? 'terminal' : 'desktop');
@@ -39,9 +44,11 @@
 	let stop: (() => void) | undefined;
 	$effect(() => {
 		if (session || !host || !m) return;
-		const el = host, mm = m;
+		const el = host,
+			mm = m;
 		untrack(() => {
-			const requested = (page.url.searchParams.get('protocol') as ConsoleProtocol | null) ?? undefined;
+			const requested =
+				(page.url.searchParams.get('protocol') as ConsoleProtocol | null) ?? undefined;
 			const s = new ConsoleSession(mm.id, mm.name, requested);
 			session = s;
 			stop = s.mount(el);
@@ -74,7 +81,10 @@
 	/** Type into the machine, then hand the keyboard back to the screen (the popover took it). */
 	function typeIn(text: string) {
 		session?.typeText(text);
-		setTimeout(() => document.querySelector<HTMLElement>('.console [role="application"]')?.focus(), 60);
+		setTimeout(
+			() => document.querySelector<HTMLElement>('.console [role="application"]')?.focus(),
+			60
+		);
 	}
 
 	function sendClip() {
@@ -96,42 +106,89 @@
 	}
 
 	const more: MenuItem[] = $derived([
-		...(terminal ? [] : [{ label: 'Send Ctrl+Alt+Del', disabled: !session?.live, run: () => session?.ctrlAltDel() }]),
+		...(terminal
+			? []
+			: [
+					{ label: 'Send Ctrl+Alt+Del', disabled: !session?.live, run: () => session?.ctrlAltDel() }
+				]),
 		{ label: 'Paste text…', disabled: !session?.live, run: () => (clipInline = true) },
-		{ label: session?.fit === false ? 'Fit to window' : 'Actual size', disabled: !session?.live, run: () => session?.toggleFit() },
+		{
+			label: session?.fit === false ? 'Fit to window' : 'Actual size',
+			disabled: !session?.live,
+			run: () => session?.toggleFit()
+		},
 		{ label: fullscreen ? 'Leave fullscreen' : 'Fullscreen', run: toggleFullscreen }
 	]);
 </script>
 
-<svelte:head><title>{m ? `${terminal ? 'Terminal' : 'Desktop'} of ${m.name}` : 'Console'} · Testlab</title></svelte:head>
+<svelte:head>
+	<title>{m ? `${terminal ? 'Terminal' : 'Desktop'} of ${m.name}` : 'Console'} · Testlab</title>
+</svelte:head>
 
 <div class="console">
 	<div role="toolbar" aria-label="Remote console" class="bar">
-		<a class="btn btn-gh btn-sm" href="/machines/{id}" style="padding-left:6px"><Icon name="chevronLeft" size={15} /><span class="wide">Back to machine</span><span class="narrow sr-only">Back to machine</span></a>
+		<a class="btn btn-gh btn-sm" href="/machines/{id}" style="padding-left:6px">
+			<Icon name="chevronLeft" size={15} /><span class="wide">Back to machine</span><span
+				class="narrow sr-only"
+			>
+				Back to machine
+			</span>
+		</a>
 		<span aria-hidden="true" class="sep wide"></span>
 		<span class="who">
-			<span class="mono" style="font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{m?.name ?? '…'}</span>
+			<span
+				class="mono"
+				style="font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+			>
+				{m?.name ?? '…'}
+			</span>
 			<span class="state" role="status">{statusText}</span>
 		</span>
 		<span class="wide-flex">
-			{#if !terminal}<button type="button" class="btn btn-gh btn-sm" disabled={!session?.live} onclick={() => session?.ctrlAltDel()}><Icon name="keyboard" size={15} />Send Ctrl+Alt+Del</button>{/if}
-			{#if canAct && m && !m.imported}<LoginPopover machineId={m.id} live={!!session?.live} ontype={typeIn} />{/if}
+			{#if !terminal}<button
+					type="button"
+					class="btn btn-gh btn-sm"
+					disabled={!session?.live}
+					onclick={() => session?.ctrlAltDel()}
+				>
+					<Icon name="keyboard" size={15} />Send Ctrl+Alt+Del
+				</button>{/if}
+			{#if canAct && m && !m.imported}<LoginPopover
+					machineId={m.id}
+					live={!!session?.live}
+					ontype={typeIn}
+				/>{/if}
 			<Popover.Root bind:open={clipOpen}>
-				<Popover.Trigger class="btn btn-gh btn-sm" disabled={!session?.live}><Icon name="clipboard" size={15} />Clipboard</Popover.Trigger>
+				<Popover.Trigger class="btn btn-gh btn-sm" disabled={!session?.live}>
+					<Icon name="clipboard" size={15} />Clipboard
+				</Popover.Trigger>
 				<Popover.Portal>
 					<Popover.Content class="popover clip" sideOffset={8} align="end">
 						{@render clip('clip-in')}
 					</Popover.Content>
 				</Popover.Portal>
 			</Popover.Root>
-			<button type="button" class="btn btn-gh btn-sm" disabled={!session?.live} onclick={() => session?.toggleFit()}><Icon name="fit" size={15} />{session?.fit === false ? 'Fit to window' : 'Actual size'}</button>
-			<button type="button" class="btn btn-gh btn-sm" onclick={toggleFullscreen}><Icon name="fullscreen" size={15} />{fullscreen ? 'Leave fullscreen' : 'Fullscreen'}</button>
+			<button
+				type="button"
+				class="btn btn-gh btn-sm"
+				disabled={!session?.live}
+				onclick={() => session?.toggleFit()}
+			>
+				<Icon name="fit" size={15} />{session?.fit === false ? 'Fit to window' : 'Actual size'}
+			</button>
+			<button type="button" class="btn btn-gh btn-sm" onclick={toggleFullscreen}>
+				<Icon name="fullscreen" size={15} />{fullscreen ? 'Leave fullscreen' : 'Fullscreen'}
+			</button>
 			<span aria-hidden="true" class="sep"></span>
 		</span>
 		{#if phase === 'connected' || phase === 'connecting' || phase === 'reconnecting' || phase === 'requesting'}
-			<button type="button" class="btn btn-gh btn-sm" onclick={() => session?.disconnect()}><Icon name="unplug" size={15} />Disconnect</button>
+			<button type="button" class="btn btn-gh btn-sm" onclick={() => session?.disconnect()}>
+				<Icon name="unplug" size={15} />Disconnect
+			</button>
 		{:else if phase === 'lost' || phase === 'closed'}
-			<button type="button" class="btn btn-pri btn-sm" onclick={() => session?.reconnect()}>Reconnect</button>
+			<button type="button" class="btn btn-pri btn-sm" onclick={() => session?.reconnect()}>
+				Reconnect
+			</button>
 		{/if}
 		<span class="narrow-flex"><Menu label="More console actions" items={more} size="sm" /></span>
 	</div>
@@ -148,7 +205,9 @@
 			bind:this={host}
 			tabindex="0"
 			role="application"
-			aria-label={m ? `Remote ${what} of ${m.name}. Keys you press go to the machine.` : 'Remote screen'}
+			aria-label={m
+				? `Remote ${what} of ${m.name}. Keys you press go to the machine.`
+				: 'Remote screen'}
 			class:dim={phase !== 'connected'}
 		></div>
 
@@ -156,8 +215,32 @@
 			<div class="overlay-c" role="status">
 				<div class="panel">
 					<div style="display:flex;gap:12px;align-items:center">
-						<svg class="spin" width="18" height="18" viewBox="0 0 16 16" fill="none" aria-hidden="true" style="color:#F2B035"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.3" stroke-width="2" /><path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg>
-						<span class="ptitle">{phase === 'reconnecting' ? 'Reconnecting…' : `Opening the ${what}…`}</span>
+						<svg
+							class="spin"
+							width="18"
+							height="18"
+							viewBox="0 0 16 16"
+							fill="none"
+							aria-hidden="true"
+							style="color:#F2B035"
+						>
+							<circle
+								cx="8"
+								cy="8"
+								r="6"
+								stroke="currentColor"
+								stroke-opacity="0.3"
+								stroke-width="2"
+							/><path
+								d="M14 8a6 6 0 0 0-6-6"
+								stroke="currentColor"
+								stroke-width="2"
+								stroke-linecap="round"
+							/>
+						</svg>
+						<span class="ptitle">
+							{phase === 'reconnecting' ? 'Reconnecting…' : `Opening the ${what}…`}
+						</span>
 					</div>
 					<span class="psub">
 						{phase === 'reconnecting'
@@ -165,8 +248,19 @@
 							: 'Usually a few seconds.'}
 					</span>
 					<div class="stack" style="gap:8px;font-size:13px">
-						<span style="display:flex;gap:8px;align-items:center"><span style="color:{phase === 'requesting' ? '#F2B035' : '#3CCB7F'}" aria-hidden="true">{phase === 'requesting' ? '•' : '✓'}</span>Reaching the host</span>
-						<span style="display:flex;gap:8px;align-items:center"><span style="color:#F2B035" aria-hidden="true">•</span>Opening the {what}{session?.protocol ? ` (${session.protocol.toUpperCase()})` : ''}</span>
+						<span style="display:flex;gap:8px;align-items:center">
+							<span
+								style="color:{phase === 'requesting' ? '#F2B035' : '#3CCB7F'}"
+								aria-hidden="true"
+							>
+								{phase === 'requesting' ? '•' : '✓'}
+							</span>Reaching the host
+						</span>
+						<span style="display:flex;gap:8px;align-items:center">
+							<span style="color:#F2B035" aria-hidden="true">•</span>Opening the {what}{session?.protocol
+								? ` (${session.protocol.toUpperCase()})`
+								: ''}
+						</span>
 					</div>
 				</div>
 			</div>
@@ -179,9 +273,17 @@
 					{#if p.hint}<p style="font-size:14px;color:#99A2B8">{p.hint}</p>{/if}
 					<div class="row" style="padding-top:4px">
 						{#if p.canStart && canAct && m?.state !== 'running'}
-							<button type="button" class="btn btn-pri" disabled={starting} onclick={startIt}><Icon name="play" />{starting ? 'Starting…' : 'Start machine'}</button>
+							<button type="button" class="btn btn-pri" disabled={starting} onclick={startIt}>
+								<Icon name="play" />{starting ? 'Starting…' : 'Start machine'}
+							</button>
 						{/if}
-						{#if p.retryable}<button type="button" class="btn {p.canStart && canAct ? 'btn-gh' : 'btn-pri'}" onclick={() => session?.reconnect()}>Try again</button>{/if}
+						{#if p.retryable}<button
+								type="button"
+								class="btn {p.canStart && canAct ? 'btn-gh' : 'btn-pri'}"
+								onclick={() => session?.reconnect()}
+							>
+								Try again
+							</button>{/if}
 						<a class="btn btn-gh" href="/machines/{id}">Back to machine</a>
 					</div>
 				</div>
@@ -189,12 +291,18 @@
 		{:else if phase === 'lost' || phase === 'closed'}
 			<div class="overlay-c" style="background:rgb(5 7 12 / 0.7)">
 				<div class="panel" role="alertdialog" aria-labelledby="dc-t" aria-describedby="dc-d">
-					<h1 id="dc-t" class="ptitle" style="font-size:18px;line-height:26px">Disconnected. The machine is still running.</h1>
+					<h1 id="dc-t" class="ptitle" style="font-size:18px;line-height:26px">
+						Disconnected. The machine is still running.
+					</h1>
 					<p id="dc-d" style="font-size:14px;color:#99A2B8">
-						{phase === 'closed' ? 'You closed the console.' : `${session?.lostReason ?? ''} Reconnect to continue.`}
+						{phase === 'closed'
+							? 'You closed the console.'
+							: `${session?.lostReason ?? ''} Reconnect to continue.`}
 					</p>
 					<div class="row" style="padding-top:4px">
-						<button type="button" class="btn btn-pri" onclick={() => session?.reconnect()}>Reconnect</button>
+						<button type="button" class="btn btn-pri" onclick={() => session?.reconnect()}>
+							Reconnect
+						</button>
 						<a class="btn btn-gh" href="/machines/{id}">Back to machine</a>
 					</div>
 				</div>
@@ -205,7 +313,11 @@
 				<div class="panel" role="alert">
 					<h1 class="ptitle">Couldn’t open this machine</h1>
 					<p style="font-size:14px;color:#99A2B8">{machine.error.message}</p>
-					<div class="row"><button type="button" class="btn btn-pri" onclick={() => machine.refetch()}>Try again</button><a class="btn btn-gh" href="/">Back to machines</a></div>
+					<div class="row">
+						<button type="button" class="btn btn-pri" onclick={() => machine.refetch()}>
+							Try again
+						</button><a class="btn btn-gh" href="/">Back to machines</a>
+					</div>
 				</div>
 			</div>
 		{/if}
@@ -221,7 +333,9 @@
 			sendClip();
 		}}
 	>
-		<label for={inputId} style="font-size:13px;font-weight:600;color:#E6E9F2">Paste text into the machine</label>
+		<label for={inputId} style="font-size:13px;font-weight:600;color:#E6E9F2">
+			Paste text into the machine
+		</label>
 		<textarea id={inputId} rows="3" bind:value={clipText} class="clip-ta"></textarea>
 		<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
 			<span style="font-size:12px;color:#99A2B8">Typed into the machine as keystrokes</span>

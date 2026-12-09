@@ -38,12 +38,16 @@ test('snapshots: authors by name, the Now row says it once', async ({ page, seed
 	await expect(panel).not.toContainText('agent-installed');
 });
 
-test('the wizard names the minimum size, and a custom size below it blocks Next', async ({ page }) => {
+test('the wizard names the minimum size, and a custom size below it blocks Next', async ({
+	page
+}) => {
 	await loginAs(page, 'member');
 	await page.goto('/machines/new');
 	await page.getByRole('button', { name: 'Next: size' }).click();
 	await page.getByRole('button', { name: /Advanced options/ }).click();
-	await expect(page.getByText('Ubuntu Server 24.04 needs at least 1 vCPU, 1 GB RAM and 8 GB disk.')).toBeVisible();
+	await expect(
+		page.getByText('Ubuntu Server 24.04 needs at least 1 vCPU, 1 GB RAM and 8 GB disk.')
+	).toBeVisible();
 	await page.getByLabel('RAM (GB)').fill('0.5');
 	await expect(page.getByRole('button', { name: 'Next: agent' })).toBeDisabled();
 });

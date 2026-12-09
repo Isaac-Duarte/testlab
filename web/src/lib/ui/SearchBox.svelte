@@ -1,7 +1,12 @@
 <script lang="ts">
 	import Icon from './Icon.svelte';
 
-	let { value = $bindable(''), label, placeholder, width = '260px' }: { value?: string; label: string; placeholder: string; width?: string } = $props();
+	let {
+		value = $bindable(''),
+		label,
+		placeholder,
+		width = '260px'
+	}: { value?: string; label: string; placeholder: string; width?: string } = $props();
 	const id = $props.id();
 </script>
 

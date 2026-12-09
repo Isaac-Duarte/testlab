@@ -11,7 +11,11 @@ indent_size = 2
 [*.rs]
 indent_size = 4
 
-[*.{toml,yml,yaml,json,ts,js,mjs,cjs,svelte,css,html,astro}]
+[*.{toml,yml,yaml}]
+indent_size = 2
+
+[*.{ts,js,mjs,cjs,svelte,css,html,astro,json}]
+indent_style = tab
 indent_size = 2
 
 [*.sh]

@@ -18,10 +18,14 @@ test('unavailable systems are shown, disabled, with the reason', async ({ page }
 	const windows = page.getByRole('radio', { name: /^Windows 11/ });
 	await expect(windows).toBeDisabled();
 	// The fixture has the Windows installer but no base image.
-	await expect(windows).toHaveAccessibleDescription('An admin needs to build the Windows 11 base image first.');
+	await expect(windows).toHaveAccessibleDescription(
+		'An admin needs to build the Windows 11 base image first.'
+	);
 	const desktop = page.getByRole('radio', { name: /^Ubuntu Desktop/ });
 	await expect(desktop).toBeDisabled();
-	await expect(desktop).toHaveAccessibleDescription('An admin needs to build the Ubuntu Desktop 24.04 base image first.');
+	await expect(desktop).toHaveAccessibleDescription(
+		'An admin needs to build the Ubuntu Desktop 24.04 base image first.'
+	);
 	// The one ready system is picked, and Next is on.
 	await expect(page.getByRole('radio', { name: /^Ubuntu Server/ })).toBeChecked();
 	await expect(page.getByRole('button', { name: 'Next: size' })).toBeEnabled();
@@ -70,7 +74,9 @@ test('editing Advanced switches to Custom; out-of-range values block Next', asyn
 	await expect(next).toBeEnabled();
 });
 
-test('review shows the chosen size, and create shows progress then the finished view', async ({ page }) => {
+test('review shows the chosen size, and create shows progress then the finished view', async ({
+	page
+}) => {
 	await page.getByRole('button', { name: 'Next: size' }).click();
 	await page.getByRole('radio', { name: /^Large/ }).click();
 	await page.getByRole('button', { name: 'Next: agent' }).click();
@@ -80,7 +86,9 @@ test('review shows the chosen size, and create shows progress then the finished 
 
 	const size = page.getByRole('definition').filter({ hasText: 'vCPU' });
 	await expect(size).toHaveText('16 GB RAM, 8 vCPU, disk up to 80 GB');
-	await expect(page.getByRole('definition').filter({ hasText: /^Ubuntu Server 24.04$/ })).toBeVisible();
+	await expect(
+		page.getByRole('definition').filter({ hasText: /^Ubuntu Server 24.04$/ })
+	).toBeVisible();
 
 	const name = page.getByLabel(/Machine name/);
 	await name.fill('e2e-wizard');
@@ -89,8 +97,12 @@ test('review shows the chosen size, and create shows progress then the finished 
 
 	// Progress first (each fake step takes ~0.7 s), then the finished view.
 	await expect(page.getByRole('heading', { name: 'Creating e2e-wizard' })).toBeVisible();
-	await expect(page.getByRole('main').getByRole('progressbar', { name: 'Creating e2e-wizard' })).toBeVisible();
-	await expect(page.getByRole('heading', { name: 'e2e-wizard is ready' })).toBeVisible({ timeout: 15_000 });
+	await expect(
+		page.getByRole('main').getByRole('progressbar', { name: 'Creating e2e-wizard' })
+	).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'e2e-wizard is ready' })).toBeVisible({
+		timeout: 15_000
+	});
 	await expect(page.getByText('It’s ready to use.')).toBeVisible();
 	await expect(page.getByRole('link', { name: 'Open terminal' })).toBeVisible();
 

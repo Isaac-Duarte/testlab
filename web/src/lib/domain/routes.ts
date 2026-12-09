@@ -28,7 +28,8 @@ const ALIASES: Record<string, string> = {
 export function aliasFor(pathname: string, search = '', hash = ''): string | null {
 	const path = (pathname.replace(/\/+$/, '') || '/').toLowerCase();
 	const one = /^\/machine\/([^/]+)(\/console)?$/i.exec(pathname.replace(/\/+$/, ''));
-	if (one && one[1].toLowerCase() !== 'new') return `/machines/${one[1]}${one[2] ?? ''}${search}${hash}`;
+	if (one && one[1].toLowerCase() !== 'new')
+		return `/machines/${one[1]}${one[2] ?? ''}${search}${hash}`;
 	const to = ALIASES[path];
 	return to ? `${to}${search}${hash}` : null;
 }

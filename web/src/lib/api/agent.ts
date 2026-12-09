@@ -14,35 +14,60 @@ const enc = encodeURIComponent;
 export const agentApi = {
 	profiles: () => request<AgentProfile[]>('GET', '/agent-profiles'),
 	profile: (id: string) => request<AgentProfile>('GET', `/agent-profiles/${enc(id)}`),
-	createProfile: (req: CreateAgentProfileRequest) => request<AgentProfile>('POST', '/agent-profiles', req),
-	updateProfile: (id: string, req: UpdateAgentProfileRequest) => request<AgentProfile>('PATCH', `/agent-profiles/${enc(id)}`, req),
+	createProfile: (req: CreateAgentProfileRequest) =>
+		request<AgentProfile>('POST', '/agent-profiles', req),
+	updateProfile: (id: string, req: UpdateAgentProfileRequest) =>
+		request<AgentProfile>('PATCH', `/agent-profiles/${enc(id)}`, req),
 	deleteProfile: (id: string) => request<void>('DELETE', `/agent-profiles/${enc(id)}`),
 	/** Admins only; labd writes every call to the audit log. */
-	revealCode: (id: string) => request<RevealCodeResponse>('POST', `/agent-profiles/${enc(id)}/reveal-code`),
+	revealCode: (id: string) =>
+		request<RevealCodeResponse>('POST', `/agent-profiles/${enc(id)}/reveal-code`),
 
-	machineAgent: (machineId: string) => request<MachineAgent>('GET', `/machines/${enc(machineId)}/agent`),
+	machineAgent: (machineId: string) =>
+		request<MachineAgent>('GET', `/machines/${enc(machineId)}/agent`),
 	/** Admins: fetch the latest installer from the profile's download address and keep it. */
-	downloadInstaller: (profileId: string, os: OsFamily) => request<AgentProfile>('POST', `/agent-profiles/${enc(profileId)}/installers/${os}/download`),
+	downloadInstaller: (profileId: string, os: OsFamily) =>
+		request<AgentProfile>('POST', `/agent-profiles/${enc(profileId)}/installers/${os}/download`),
 
 	install: (machineId: string, profileId: string, startOnFirstBoot = false) =>
-		request<Job>('POST', `/machines/${enc(machineId)}/agent/install`, { profile_id: profileId, start_on_first_boot: startOnFirstBoot }),
-	uninstall: (machineId: string) => request<Job>('POST', `/machines/${enc(machineId)}/agent/uninstall`),
+		request<Job>('POST', `/machines/${enc(machineId)}/agent/install`, {
+			profile_id: profileId,
+			start_on_first_boot: startOnFirstBoot
+		}),
+	uninstall: (machineId: string) =>
+		request<Job>('POST', `/machines/${enc(machineId)}/agent/uninstall`),
 	check: (machineId: string) => request<Job>('POST', `/machines/${enc(machineId)}/agent/check`),
-	collectLogs: (machineId: string) => request<Job>('POST', `/machines/${enc(machineId)}/agent/logs`),
+	collectLogs: (machineId: string) =>
+		request<Job>('POST', `/machines/${enc(machineId)}/agent/logs`),
 	guidedStep: (machineId: string, profileId: string, index: number, done: boolean) =>
-		request<MachineAgent>('POST', `/machines/${enc(machineId)}/agent/guided-step`, { profile_id: profileId, index, done }),
+		request<MachineAgent>('POST', `/machines/${enc(machineId)}/agent/guided-step`, {
+			profile_id: profileId,
+			index,
+			done
+		}),
 	guidedComplete: (machineId: string, profileId: string) =>
-		request<MachineAgent>('POST', `/machines/${enc(machineId)}/agent/guided-complete`, { profile_id: profileId })
+		request<MachineAgent>('POST', `/machines/${enc(machineId)}/agent/guided-complete`, {
+			profile_id: profileId
+		})
 };
 
 /**
  * `PUT /api/agent-profiles/{id}/installers/{os}?file_name=…` with the raw file as the body.
  * XMLHttpRequest rather than fetch, for upload progress (installers run up to ~100 MB).
  */
-export function uploadInstaller(profileId: string, os: OsFamily, file: File, onProgress?: (fraction: number) => void, signal?: AbortSignal): Promise<AgentProfile> {
+export function uploadInstaller(
+	profileId: string,
+	os: OsFamily,
+	file: File,
+	onProgress?: (fraction: number) => void,
+	signal?: AbortSignal
+): Promise<AgentProfile> {
 	return new Promise((resolve, reject) => {
 		const xhr = new XMLHttpRequest();
-		xhr.open('PUT', `/api/agent-profiles/${enc(profileId)}/installers/${os}?file_name=${enc(file.name)}`);
+		xhr.open(
+			'PUT',
+			`/api/agent-profiles/${enc(profileId)}/installers/${os}?file_name=${enc(file.name)}`
+		);
 		xhr.setRequestHeader('content-type', 'application/octet-stream');
 		xhr.upload.onprogress = (e) => {
 			if (e.lengthComputable) onProgress?.(e.loaded / e.total);
@@ -52,11 +77,24 @@ export function uploadInstaller(profileId: string, os: OsFamily, file: File, onP
 				try {
 					resolve(JSON.parse(xhr.responseText) as AgentProfile);
 				} catch {
-					reject(new LabApiError(xhr.status, { code: 'http', message: 'Testlab sent back something unexpected after the upload', hint: 'Refresh the page to see if the installer arrived.' }));
+					reject(
+						new LabApiError(xhr.status, {
+							code: 'http',
+							message: 'Testlab sent back something unexpected after the upload',
+							hint: 'Refresh the page to see if the installer arrived.'
+						})
+					);
 				}
 				return;
 			}
-			reject(await errorFromResponse(new Response(xhr.responseText, { status: xhr.status, headers: { 'content-type': xhr.getResponseHeader('content-type') ?? '' } })));
+			reject(
+				await errorFromResponse(
+					new Response(xhr.responseText, {
+						status: xhr.status,
+						headers: { 'content-type': xhr.getResponseHeader('content-type') ?? '' }
+					})
+				)
+			);
 		};
 		xhr.onerror = () => reject(new LabApiError(0, { ...NETWORK_ERROR }));
 		xhr.onabort = () => reject(new DOMException('Upload cancelled', 'AbortError'));

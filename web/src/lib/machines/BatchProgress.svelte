@@ -6,7 +6,8 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 
-	let { ids, machines, ondismiss }: { ids: string[]; machines: Machine[]; ondismiss: () => void } = $props();
+	let { ids, machines, ondismiss }: { ids: string[]; machines: Machine[]; ondismiss: () => void } =
+		$props();
 
 	const rows = $derived(
 		ids.map((id) => {
@@ -26,20 +27,38 @@
 	const first = $derived(rows[0]?.m?.name.replace(/-\d+$/, ''));
 </script>
 
-<section class="card" style="padding:12px 16px;display:flex;flex-direction:column;gap:8px" aria-labelledby="batch-t" data-testid="batch-progress">
-	<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-		<h2 id="batch-t" class="sm" style="font-family:var(--font-sans);letter-spacing:0;font-weight:600">
+<section
+	class="card"
+	style="padding:12px 16px;display:flex;flex-direction:column;gap:8px"
+	aria-labelledby="batch-t"
+	data-testid="batch-progress"
+>
+	<div
+		style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"
+	>
+		<h2
+			id="batch-t"
+			class="sm"
+			style="font-family:var(--font-sans);letter-spacing:0;font-weight:600"
+		>
 			{#if done}
-				{failed ? `${ready} of ${rows.length} created` : `All ${rows.length} ready`}{first ? `: ${first}-1 to ${first}-${rows.length}` : ''}
+				{failed ? `${ready} of ${rows.length} created` : `All ${rows.length} ready`}{first
+					? `: ${first}-1 to ${first}-${rows.length}`
+					: ''}
 			{:else}
 				Creating {rows.length} machines{first ? `: ${first}-1 to ${first}-${rows.length}` : ''}
 			{/if}
 		</h2>
-		{#if done}<button type="button" class="btn btn-gh btn-sm" onclick={ondismiss}><Icon name="x" size={14} />Dismiss</button>{/if}
+		{#if done}<button type="button" class="btn btn-gh btn-sm" onclick={ondismiss}>
+				<Icon name="x" size={14} />Dismiss
+			</button>{/if}
 	</div>
 	<Progress value={done ? 1 : overall} label="Creating {rows.length} machines" />
 	<p class="sm muted" role="status">
-		{ready} ready{failed ? `, ${failed} failed` : ''}{!done && queued ? `, ${queued} waiting for their turn` : ''}.
-		{#if !done}A few at a time, so other jobs keep running. Safe to leave this page.{:else if failed}See each failed machine for what happened.{/if}
+		{ready} ready{failed ? `, ${failed} failed` : ''}{!done && queued
+			? `, ${queued} waiting for their turn`
+			: ''}.
+		{#if !done}A few at a time, so other jobs keep running. Safe to leave this page.{:else if failed}See
+			each failed machine for what happened.{/if}
 	</p>
 </section>

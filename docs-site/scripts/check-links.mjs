@@ -15,7 +15,11 @@ const pages = [];
 
 const ids = new Map();
 function idsOf(file) {
-	if (!ids.has(file)) ids.set(file, new Set([...readFileSync(file, 'utf8').matchAll(/\sid="([^"]+)"/g)].map((m) => m[1])));
+	if (!ids.has(file))
+		ids.set(
+			file,
+			new Set([...readFileSync(file, 'utf8').matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]))
+		);
 	return ids.get(file);
 }
 
@@ -26,12 +30,14 @@ for (const page of pages) {
 		const [path, hash] = href.split('#');
 		const rel = path.replace(/^\/docs\//, '');
 		if (/\.[a-z0-9]+$/i.test(rel)) {
-			if (!existsSync(join(dist, rel))) bad.push(`${page.slice(dist.length)}: ${href} (no such file)`);
+			if (!existsSync(join(dist, rel)))
+				bad.push(`${page.slice(dist.length)}: ${href} (no such file)`);
 			continue;
 		}
 		const target = join(dist, rel, 'index.html');
 		if (!existsSync(target)) bad.push(`${page.slice(dist.length)}: ${href} (no such page)`);
-		else if (hash && !idsOf(target).has(decodeURIComponent(hash))) bad.push(`${page.slice(dist.length)}: ${href} (no such anchor)`);
+		else if (hash && !idsOf(target).has(decodeURIComponent(hash)))
+			bad.push(`${page.slice(dist.length)}: ${href} (no such anchor)`);
 	}
 }
 if (bad.length) {

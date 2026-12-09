@@ -31,7 +31,8 @@ export function suggestName(prefix: string, login: string, taken: Iterable<strin
 	return firstFree(slugify(`${prefix}-${who}`), taken);
 }
 
-export type NameCheck = { ok: true; message: string } | { ok: false; message: string; suggestion?: string };
+export type NameCheck =
+	{ ok: true; message: string } | { ok: false; message: string; suggestion?: string };
 
 /**
  * Check a machine name. `taken` = names of the user's own machines (labd requires a name to be
@@ -42,7 +43,11 @@ export function checkMachineName(raw: string, taken: Iterable<string>): NameChec
 	if (!name) return { ok: false, message: 'Enter a name.' };
 	if (name.length > MACHINE_NAME_MAX) {
 		const s = slugify(name);
-		return { ok: false, message: `Use ${MACHINE_NAME_MAX} characters or fewer. Try “${s}”.`, suggestion: s };
+		return {
+			ok: false,
+			message: `Use ${MACHINE_NAME_MAX} characters or fewer. Try “${s}”.`,
+			suggestion: s
+		};
 	}
 	if (!/^[A-Za-z0-9._-]+$/.test(name) || !/^[A-Za-z0-9]/.test(name)) {
 		const s = slugify(name) || 'my-machine';
@@ -55,7 +60,11 @@ export function checkMachineName(raw: string, taken: Iterable<string>): NameChec
 	const set = new Set(taken);
 	if (set.has(name)) {
 		const s = firstFree(name, set);
-		return { ok: false, message: `You already have a machine named “${name}”. Try “${s}”.`, suggestion: s };
+		return {
+			ok: false,
+			message: `You already have a machine named “${name}”. Try “${s}”.`,
+			suggestion: s
+		};
 	}
 	return { ok: true, message: 'Looks good. This name also appears in ControlUp.' };
 }
@@ -71,7 +80,11 @@ export function checkBatchNames(raw: string, count: number, taken: Iterable<stri
 	const max = MACHINE_NAME_MAX - `-${count}`.length;
 	if (base.length > max) {
 		const s = slugify(base, max);
-		return { ok: false, message: `Use ${max} characters or fewer, so “-${count}” still fits. Try “${s}”.`, suggestion: s };
+		return {
+			ok: false,
+			message: `Use ${max} characters or fewer, so “-${count}” still fits. Try “${s}”.`,
+			suggestion: s
+		};
 	}
 	const one = checkMachineName(base, []);
 	if (!one.ok) return one;
@@ -81,10 +94,17 @@ export function checkBatchNames(raw: string, count: number, taken: Iterable<stri
 		let i = 2;
 		while (batchNames(`${base}${i}`, count).some((n) => set.has(n))) i++;
 		const s = `${base}${i}`;
-		return { ok: false, message: `You already have ${clash.map((n) => `“${n}”`).join(', ')}. Try “${s}”.`, suggestion: s };
+		return {
+			ok: false,
+			message: `You already have ${clash.map((n) => `“${n}”`).join(', ')}. Try “${s}”.`,
+			suggestion: s
+		};
 	}
 	const names = batchNames(base, count);
-	return { ok: true, message: `Creates ${names[0]} to ${names[names.length - 1]}. The names also appear in ControlUp.` };
+	return {
+		ok: true,
+		message: `Creates ${names[0]} to ${names[names.length - 1]}. The names also appear in ControlUp.`
+	};
 }
 
 export function checkSnapshotName(raw: string, taken: Iterable<string> = []): NameCheck {
@@ -92,12 +112,20 @@ export function checkSnapshotName(raw: string, taken: Iterable<string> = []): Na
 	if (!name) return { ok: false, message: 'Enter a name, like before-update.' };
 	if (name.length > SNAPSHOT_NAME_MAX || !/^[A-Za-z0-9._-]+$/.test(name)) {
 		const s = slugify(name, SNAPSHOT_NAME_MAX) || 'snapshot';
-		return { ok: false, message: `Use up to ${SNAPSHOT_NAME_MAX} letters, numbers, dots, dashes or underscores. Try “${s}”.`, suggestion: s };
+		return {
+			ok: false,
+			message: `Use up to ${SNAPSHOT_NAME_MAX} letters, numbers, dots, dashes or underscores. Try “${s}”.`,
+			suggestion: s
+		};
 	}
 	const set = new Set(taken);
 	if (set.has(name)) {
 		const s = firstFree(name, set);
-		return { ok: false, message: `A snapshot named “${name}” already exists. Try “${s}”.`, suggestion: s };
+		return {
+			ok: false,
+			message: `A snapshot named “${name}” already exists. Try “${s}”.`,
+			suggestion: s
+		};
 	}
 	return { ok: true, message: '' };
 }

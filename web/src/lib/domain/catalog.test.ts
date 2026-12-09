@@ -1,6 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
-import { about, belowMinimum, choiceFrom, choicesFrom, estimateMinutes, estimateText, firstUsable, fixLabel, minimumText, osLabel, opensTerminal, presetBlurb, presetResources, readyIn } from './catalog.js';
+import {
+	about,
+	belowMinimum,
+	choiceFrom,
+	choicesFrom,
+	estimateMinutes,
+	estimateText,
+	firstUsable,
+	fixLabel,
+	minimumText,
+	osLabel,
+	opensTerminal,
+	presetBlurb,
+	presetResources,
+	readyIn
+} from './catalog.js';
 
 function entry(p: Partial<CatalogOs> = {}): CatalogOs {
 	return {
@@ -26,12 +41,18 @@ function entry(p: Partial<CatalogOs> = {}): CatalogOs {
 
 describe('estimates (WP-26)', () => {
 	it('uses this host’s history for "ready in", and flags the catalog’s figure', () => {
-		const fromHost = choiceFrom(entry({ minutes: 1, ready: { seconds: 360, source: 'history', runs: 4 } }));
+		const fromHost = choiceFrom(
+			entry({ minutes: 1, ready: { seconds: 360, source: 'history', runs: 4 } })
+		);
 		expect(fromHost).toMatchObject({ minutes: 6, fromCatalog: false });
 		expect(readyIn(fromHost.minutes, fromHost.fromCatalog)).toBe('Ready in about 6 min');
-		const typical = choiceFrom(entry({ minutes: 8, ready: { seconds: 480, source: 'catalog', runs: 0 } }));
+		const typical = choiceFrom(
+			entry({ minutes: 8, ready: { seconds: 480, source: 'catalog', runs: 0 } })
+		);
 		expect(typical).toMatchObject({ minutes: 8, fromCatalog: true });
-		expect(readyIn(typical.minutes, typical.fromCatalog)).toBe('Ready in about 8 min, longer on a busy host');
+		expect(readyIn(typical.minutes, typical.fromCatalog)).toBe(
+			'Ready in about 8 min, longer on a busy host'
+		);
 	});
 	it('words durations briefly', () => {
 		expect(about(20)).toBe('about 20 s');
@@ -43,7 +64,9 @@ describe('estimates (WP-26)', () => {
 	});
 	it('adds the busy-host caveat only to catalog figures', () => {
 		expect(estimateText({ seconds: 180, source: 'history', runs: 3 }, 20)).toBe('about 3 min');
-		expect(estimateText({ seconds: 20, source: 'catalog', runs: 0 }, 20)).toBe('about 20 s, longer on a busy host');
+		expect(estimateText({ seconds: 20, source: 'catalog', runs: 0 }, 20)).toBe(
+			'about 20 s, longer on a busy host'
+		);
 		expect(estimateText(null, 15 * 60)).toBe('about 15 min, longer on a busy host');
 		expect(estimateMinutes({ seconds: 57 * 60, source: 'history', runs: 2 }, 15)).toBe(57);
 		expect(estimateMinutes(null, 15)).toBe(15);
@@ -53,19 +76,49 @@ describe('estimates (WP-26)', () => {
 describe('catalog choices', () => {
 	it('takes name, description, minutes and availability from labd, and adds presentation', () => {
 		const c = choiceFrom(entry());
-		expect(c).toMatchObject({ id: 'ubuntu-24.04-server', kind: 'linux', group: 'Linux', terminal: true, prefix: 'ubuntu-srv', minutes: 1, unavailable: undefined });
-		const win = choiceFrom(entry({ id: 'win11-24h2', os: 'windows', name: 'Windows 11', available: false, reason: 'An admin needs to build the Windows 11 base image first.', setup: 'build' }));
-		expect(win).toMatchObject({ kind: 'win', group: 'Windows', unavailable: 'An admin needs to build the Windows 11 base image first.' });
+		expect(c).toMatchObject({
+			id: 'ubuntu-24.04-server',
+			kind: 'linux',
+			group: 'Linux',
+			terminal: true,
+			prefix: 'ubuntu-srv',
+			minutes: 1,
+			unavailable: undefined
+		});
+		const win = choiceFrom(
+			entry({
+				id: 'win11-24h2',
+				os: 'windows',
+				name: 'Windows 11',
+				available: false,
+				reason: 'An admin needs to build the Windows 11 base image first.',
+				setup: 'build'
+			})
+		);
+		expect(win).toMatchObject({
+			kind: 'win',
+			group: 'Windows',
+			unavailable: 'An admin needs to build the Windows 11 base image first.'
+		});
 	});
 
 	it('handles ids it has never seen', () => {
-		const c = choiceFrom(entry({ id: 'debian-13', name: 'Debian 13', available: false, reason: undefined }));
-		expect(c).toMatchObject({ kind: 'linux', prefix: 'debian-13', unavailable: 'Not available right now.' });
+		const c = choiceFrom(
+			entry({ id: 'debian-13', name: 'Debian 13', available: false, reason: undefined })
+		);
+		expect(c).toMatchObject({
+			kind: 'linux',
+			prefix: 'debian-13',
+			unavailable: 'Not available right now.'
+		});
 		expect(choiceFrom(entry({ id: 'x', os: 'mac_os' })).group).toBe('Graphics and Mac');
 	});
 
 	it('starts on the requested choice if usable, else the first usable one', () => {
-		const list = choicesFrom([entry({ id: 'win11-24h2', os: 'windows', available: false }), entry()]);
+		const list = choicesFrom([
+			entry({ id: 'win11-24h2', os: 'windows', available: false }),
+			entry()
+		]);
 		expect(firstUsable(list)?.id).toBe('ubuntu-24.04-server');
 		expect(firstUsable(list, 'win11-24h2')?.id).toBe('ubuntu-24.04-server');
 		expect(firstUsable(choicesFrom([entry({ available: false })]))).toBeUndefined();
@@ -74,8 +127,12 @@ describe('catalog choices', () => {
 
 	it('tells admins what to fix', () => {
 		const off = { unavailable: 'x' };
-		expect(fixLabel({ ...off, name: 'Windows 11', setup: 'build' })).toBe('Build the Windows 11 base image first');
-		expect(fixLabel({ ...off, name: 'Ubuntu Server 24.04', setup: 'download' })).toBe('Download the Ubuntu Server 24.04 image first');
+		expect(fixLabel({ ...off, name: 'Windows 11', setup: 'build' })).toBe(
+			'Build the Windows 11 base image first'
+		);
+		expect(fixLabel({ ...off, name: 'Ubuntu Server 24.04', setup: 'download' })).toBe(
+			'Download the Ubuntu Server 24.04 image first'
+		);
 		expect(fixLabel({ ...off, name: 'macOS 15', setup: 'manual' })).toBeUndefined();
 		expect(fixLabel({ name: 'Windows 11', setup: 'build' })).toBeUndefined();
 	});
@@ -101,9 +158,19 @@ describe('machine labels', () => {
 
 describe('presetResources', () => {
 	it('uses labd’s presets when given, Windows vs everything else', () => {
-		const presets = [{ id: 'medium' as const, os: 'linux' as const, vcpus: 3, memory_mib: 3072, disk_gib: 30 }];
-		expect(presetResources('medium', 'mac_os', presets)).toEqual({ vcpus: 3, memory_mib: 3072, disk_gib: 30 });
-		expect(presetResources('medium', 'windows', presets)).toEqual({ vcpus: 4, memory_mib: 8192, disk_gib: 80 });
+		const presets = [
+			{ id: 'medium' as const, os: 'linux' as const, vcpus: 3, memory_mib: 3072, disk_gib: 30 }
+		];
+		expect(presetResources('medium', 'mac_os', presets)).toEqual({
+			vcpus: 3,
+			memory_mib: 3072,
+			disk_gib: 30
+		});
+		expect(presetResources('medium', 'windows', presets)).toEqual({
+			vcpus: 4,
+			memory_mib: 8192,
+			disk_gib: 80
+		});
 		expect(presetResources('custom', 'linux', presets)).toBeNull();
 	});
 });
@@ -111,8 +178,12 @@ describe('presetResources', () => {
 describe('minimum sizes (catalog.yaml `min`, enforced by labd)', () => {
 	const min = { vcpus: 2, memory_mib: 4096, disk_gib: 64 };
 	it('says the minimum in plain words', () => {
-		expect(minimumText('Windows 11', min)).toBe('Windows 11 needs at least 2 vCPU, 4 GB RAM and 64 GB disk.');
-		expect(minimumText('Ubuntu Server 24.04', { vcpus: 1, memory_mib: 1536, disk_gib: 8 })).toBe('Ubuntu Server 24.04 needs at least 1 vCPU, 1.5 GB RAM and 8 GB disk.');
+		expect(minimumText('Windows 11', min)).toBe(
+			'Windows 11 needs at least 2 vCPU, 4 GB RAM and 64 GB disk.'
+		);
+		expect(minimumText('Ubuntu Server 24.04', { vcpus: 1, memory_mib: 1536, disk_gib: 8 })).toBe(
+			'Ubuntu Server 24.04 needs at least 1 vCPU, 1.5 GB RAM and 8 GB disk.'
+		);
 		expect(minimumText('X', undefined)).toBeNull();
 	});
 	it('flags a size below any part of it', () => {
@@ -128,10 +199,16 @@ describe('minimum sizes (catalog.yaml `min`, enforced by labd)', () => {
 
 describe('presetBlurb', () => {
 	it('words the small size for the system', () => {
-		expect(presetBlurb('small', { os: 'linux', name: 'Ubuntu Server 24.04', terminal: true })).toBe('Fine for a server with no desktop.');
+		expect(presetBlurb('small', { os: 'linux', name: 'Ubuntu Server 24.04', terminal: true })).toBe(
+			'Fine for a server with no desktop.'
+		);
 		expect(presetBlurb('small', { os: 'windows', name: 'Windows 11' })).not.toMatch(/server/i);
-		expect(presetBlurb('small', { os: 'windows', name: 'Windows Server 2025' })).not.toMatch(/no desktop/);
+		expect(presetBlurb('small', { os: 'windows', name: 'Windows Server 2025' })).not.toMatch(
+			/no desktop/
+		);
 		expect(presetBlurb('small', { os: 'linux', name: 'Ubuntu Desktop 24.04' })).toMatch(/desktop/);
-		expect(presetBlurb('medium', { os: 'windows', name: 'Windows 11' })).toBe('Right for most tests.');
+		expect(presetBlurb('medium', { os: 'windows', name: 'Windows 11' })).toBe(
+			'Right for most tests.'
+		);
 	});
 });

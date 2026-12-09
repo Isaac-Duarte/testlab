@@ -61,7 +61,7 @@ export function job(p: Partial<Job> = {}): Job {
 		created_at: '2026-12-08T10:00:00Z',
 		updated_at: '2026-12-08T10:00:01Z',
 		...p
-	} as Job;
+	};
 }
 
 export function user(p: Partial<User> = {}): User {
@@ -117,7 +117,12 @@ export function archived(p: Partial<Machine> = {}): Machine {
 		name: 'win10-old',
 		state: 'archived',
 		disk_used_gib: null,
-		archive: { path: '/mnt/labstore/archive/machines/win10-old-m2-20261201-100000', size_bytes: 12 * 1024 ** 3, archived_at: '2026-12-01T10:00:00Z', snapshots: ['clean', 'before-agent'] },
+		archive: {
+			path: '/mnt/labstore/archive/machines/win10-old-m2-20261201-100000',
+			size_bytes: 12 * 1024 ** 3,
+			archived_at: '2026-12-01T10:00:00Z',
+			snapshots: ['clean', 'before-agent']
+		},
 		...p
 	});
 }

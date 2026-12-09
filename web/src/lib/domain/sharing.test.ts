@@ -3,7 +3,11 @@ import { machine, user } from '#lib/test-fixtures.js';
 import { canManage, canUse } from './sharing.js';
 
 describe('sharing rules (match labd can_use / can_manage)', () => {
-	const people = { owner: user({ id: 'u1' }), member: user({ id: 'u2' }), admin: user({ id: 'u3', role: 'admin' }) };
+	const people = {
+		owner: user({ id: 'u1' }),
+		member: user({ id: 'u2' }),
+		admin: user({ id: 'u3', role: 'admin' })
+	};
 	const cases = [
 		{ who: 'owner', shared: false, use: true, manage: true },
 		{ who: 'owner', shared: true, use: true, manage: true },

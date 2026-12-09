@@ -4,12 +4,20 @@
 	import { docsUrl, type DocPage } from '#lib/domain/docs.js';
 	import Icon from './Icon.svelte';
 
-	let { page, about, label = 'Learn more' }: { page: DocPage; about: string; label?: string } = $props();
+	let {
+		page,
+		about,
+		label = 'Learn more'
+	}: { page: DocPage; about: string; label?: string } = $props();
 </script>
 
-<a class="learn-more" href={docsUrl(page)} target="_blank" rel="noopener" data-sveltekit-reload
-	>{label}<span class="sr-only"> about {about} (opens in a new tab)</span><Icon name="external" size={12} class="lm-icon" /></a
->
+<a class="learn-more" href={docsUrl(page)} target="_blank" rel="noopener" data-sveltekit-reload>
+	{label}<span class="sr-only"> about {about} (opens in a new tab)</span><Icon
+		name="external"
+		size={12}
+		class="lm-icon"
+	/>
+</a>
 
 <style>
 	/* Inline, same font size as the text around it: it must not change the height of its line. */

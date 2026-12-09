@@ -15,7 +15,7 @@ export interface ShownSetting extends Setting {
 }
 
 export function withDefault(s: Setting, fallback: string): ShownSetting {
-	const isDefault = s.updated_at == null;
+	const isDefault = s.updated_at === null;
 	return { ...s, value: isDefault ? fallback : s.value, isDefault };
 }
 

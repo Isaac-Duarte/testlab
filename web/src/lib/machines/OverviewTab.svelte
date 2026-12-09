@@ -45,25 +45,53 @@
 	const isOwner = $derived(m.owner_id === session.me.id);
 	const profiles = agentProfilesQuery();
 	const agentPossible = $derived(!profiles.data || usableProfiles(profiles.data, m.os).length > 0);
-	const checkWhy = $derived(m.state !== 'running' ? 'Start the machine first.' : jobs.activeFor(m.id) ? 'Wait for the current job to finish.' : '');
-
-	const specs = $derived(
-		[
-			['System', osLabel(m)],
-			['Size', `${gb(m.resources.memory_mib)} RAM, ${m.resources.vcpus} vCPU`],
-			['Status', `${machineStatus(m.state, undefined).label}${m.state === 'stopped' && m.idle_stopped_hours != null ? ` after ${m.idle_stopped_hours} h idle,` : ''} since ${dateTime(m.state_changed_at)} (${ago(m.state_changed_at)})`, '', utcTitle(m.state_changed_at)],
-			['Disk', m.disk_used_gib != null ? `${m.disk_used_gib} GB used on the host, up to ${m.resources.disk_gib} GB` : `Up to ${m.resources.disk_gib} GB`],
-			['IP address', m.ip_address ?? (m.state === 'running' ? 'Getting an address…' : 'Only while running'), m.ip_address ? 'mono' : ''],
-			['Graphics card', m.gpu ? 'Shared graphics card' : 'Not used'],
-			['Owner', `${session.nameOf(m.owner_id, m.owner_login)}${isOwner ? ' (you)' : ''}`],
-			['Created', dateTime(m.created_at), '', utcTitle(m.created_at)],
-			['Came from', m.imported ? 'Found on the host (made outside Testlab)' : 'Created in Testlab'],
-			['Deletes itself', expiryDetail(m, lifecycle.data, clock.now), '', m.expires_at ? utcTitle(m.expires_at) : undefined],
-			['Stops when idle', idleDetail(m, lifecycle.data, clock.now), '', m.idle_stop_at ? utcTitle(m.idle_stop_at) : undefined],
-			['Shared', m.shared ? 'Yes: anyone can open and use it' : 'No: only the owner and admins'],
-			...(session.isAdmin ? [['Name on the host', m.backend_ref, 'mono']] : [])
-		] as [string, string, string?, string?][]
+	const checkWhy = $derived(
+		m.state !== 'running'
+			? 'Start the machine first.'
+			: jobs.activeFor(m.id)
+				? 'Wait for the current job to finish.'
+				: ''
 	);
+
+	const specs = $derived([
+		['System', osLabel(m)],
+		['Size', `${gb(m.resources.memory_mib)} RAM, ${m.resources.vcpus} vCPU`],
+		[
+			'Status',
+			`${machineStatus(m.state, undefined).label}${m.state === 'stopped' && m.idle_stopped_hours !== null ? ` after ${m.idle_stopped_hours} h idle,` : ''} since ${dateTime(m.state_changed_at)} (${ago(m.state_changed_at)})`,
+			'',
+			utcTitle(m.state_changed_at)
+		],
+		[
+			'Disk',
+			m.disk_used_gib !== null
+				? `${m.disk_used_gib} GB used on the host, up to ${m.resources.disk_gib} GB`
+				: `Up to ${m.resources.disk_gib} GB`
+		],
+		[
+			'IP address',
+			m.ip_address ?? (m.state === 'running' ? 'Getting an address…' : 'Only while running'),
+			m.ip_address ? 'mono' : ''
+		],
+		['Graphics card', m.gpu ? 'Shared graphics card' : 'Not used'],
+		['Owner', `${session.nameOf(m.owner_id, m.owner_login)}${isOwner ? ' (you)' : ''}`],
+		['Created', dateTime(m.created_at), '', utcTitle(m.created_at)],
+		['Came from', m.imported ? 'Found on the host (made outside Testlab)' : 'Created in Testlab'],
+		[
+			'Deletes itself',
+			expiryDetail(m, lifecycle.data, clock.now),
+			'',
+			m.expires_at ? utcTitle(m.expires_at) : undefined
+		],
+		[
+			'Stops when idle',
+			idleDetail(m, lifecycle.data, clock.now),
+			'',
+			m.idle_stop_at ? utcTitle(m.idle_stop_at) : undefined
+		],
+		['Shared', m.shared ? 'Yes: anyone can open and use it' : 'No: only the owner and admins'],
+		...(session.isAdmin ? [['Name on the host', m.backend_ref, 'mono']] : [])
+	] as [string, string, string?, string?][]);
 
 	// null = not edited: follow the machine's notes as they change live.
 	let draft = $state<string | null>(null);
@@ -72,7 +100,11 @@
 	async function saveNotes() {
 		if (draft === null) return;
 		savingNotes = true;
-		const r = await attempt(() => api.updateMachine(m.id, { notes: draft ?? '' }), 'Couldn’t save the notes', saveNotes);
+		const r = await attempt(
+			() => api.updateMachine(m.id, { notes: draft ?? '' }),
+			'Couldn’t save the notes',
+			() => void saveNotes()
+		);
 		savingNotes = false;
 		if (r) {
 			draft = null;
@@ -83,7 +115,11 @@
 
 <div class="split">
 	<div class="grow stack" style="gap:20px">
-		<section class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px" aria-label="Screen">
+		<section
+			class="card"
+			style="padding:14px;display:flex;flex-direction:column;gap:10px"
+			aria-label="Screen"
+		>
 			<div class="screen" aria-hidden="true">
 				{#if m.state === 'running'}
 					<div class="glow"></div>
@@ -92,10 +128,15 @@
 					<span class="screen-text muted"><Icon name="stop" size={26} /></span>
 				{/if}
 			</div>
-			<div class="sm muted" style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
+			<div
+				class="sm muted"
+				style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap"
+			>
 				{#if m.state === 'running'}
 					<span>Running.</span>
-					{#if canUse}<a href="/machines/{m.id}/console">{terminal ? 'Open terminal' : 'Open desktop'}</a>{/if}
+					{#if canUse}<a href="/machines/{m.id}/console">
+							{terminal ? 'Open terminal' : 'Open desktop'}
+						</a>{/if}
 				{:else}
 					<span>Screen preview appears while running.</span>
 				{/if}
@@ -105,12 +146,16 @@
 		{#if canUse && !m.imported && m.state !== 'creating'}<GuestLogin {m} />{/if}
 
 		<section class="card pad stack" style="gap:14px" aria-labelledby="agent-t">
-			<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+			<div
+				style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"
+			>
 				<h2 id="agent-t" class="sec-title">ControlUp agent</h2>
 				<AgentBadge state={m.agent_state} />
 			</div>
 			<p class="sm muted">
-				{#if m.agent_state === 'installed'}Reporting to ControlUp{m.agent_version ? `, version ${m.agent_version}` : ''}.
+				{#if m.agent_state === 'installed'}Reporting to ControlUp{m.agent_version
+						? `, version ${m.agent_version}`
+						: ''}.
 				{:else if m.agent_state === 'installing'}Installing.
 				{:else if m.agent_state === 'failed'}Last install failed. See the Agent tab for details.
 				{:else if !agentPossible}No agent profile supports this system yet.
@@ -119,12 +164,22 @@
 			<div class="row">
 				{#if m.agent_state === 'installed'}
 					{#if canUse}
-						{#if checkWhy}<Tip text={checkWhy}><button type="button" class="btn btn-sec btn-sm" disabled>Check status</button></Tip>
-						{:else}<button type="button" class="btn btn-sec btn-sm" onclick={() => void checkAgent(m)}>Check status</button>{/if}
+						{#if checkWhy}<Tip text={checkWhy}>
+								<button type="button" class="btn btn-sec btn-sm" disabled>Check status</button>
+							</Tip>
+						{:else}<button
+								type="button"
+								class="btn btn-sec btn-sm"
+								onclick={() => void checkAgent(m)}
+							>
+								Check status
+							</button>{/if}
 					{/if}
 					<button type="button" class="btn btn-gh btn-sm" onclick={onagent}>Manage agent</button>
 				{:else if m.agent_state !== 'installing' && agentPossible && canUse}
-					<button type="button" class="btn btn-pri" onclick={onagent}>{m.agent_state === 'failed' ? 'See what happened' : 'Install agent…'}</button>
+					<button type="button" class="btn btn-pri" onclick={onagent}>
+						{m.agent_state === 'failed' ? 'See what happened' : 'Install agent…'}
+					</button>
 				{:else}
 					<button type="button" class="link-btn sm" onclick={onagent}>Open the Agent tab</button>
 				{/if}
@@ -137,30 +192,68 @@
 			<h2 id="notes-t" class="sec-title">Notes</h2>
 			{#if canManage}
 				<label for="notes" class="sr-only">Notes about {m.name}</label>
-				<textarea id="notes" class="input" rows="3" maxlength="4000" bind:value={() => draft ?? m.notes, (v) => (draft = v)} placeholder="What it’s for, and anything others should know before using it"></textarea>
+				<textarea
+					id="notes"
+					class="input"
+					rows="3"
+					maxlength="4000"
+					bind:value={() => draft ?? m.notes, (v) => (draft = v)}
+					placeholder="What it’s for, and anything others should know before using it"></textarea>
 				<div class="row">
-					<button type="button" class="btn btn-sec btn-sm" disabled={!notesDirty || savingNotes} onclick={saveNotes}>{savingNotes ? 'Saving…' : 'Save notes'}</button>
-					{#if notesDirty}<button type="button" class="btn btn-gh btn-sm" onclick={() => (draft = null)}>Undo changes</button>{/if}
+					<button
+						type="button"
+						class="btn btn-sec btn-sm"
+						disabled={!notesDirty || savingNotes}
+						onclick={saveNotes}
+					>
+						{savingNotes ? 'Saving…' : 'Save notes'}
+					</button>
+					{#if notesDirty}<button
+							type="button"
+							class="btn btn-gh btn-sm"
+							onclick={() => (draft = null)}
+						>
+							Undo changes
+						</button>{/if}
 				</div>
 			{:else}
-				<p class="sm {m.notes ? '' : 'muted'}" style="white-space:pre-wrap;overflow-wrap:anywhere">{m.notes || 'No notes.'}</p>
+				<p class="sm {m.notes ? '' : 'muted'}" style="white-space:pre-wrap;overflow-wrap:anywhere">
+					{m.notes || 'No notes.'}
+				</p>
 			{/if}
 		</section>
 
 		{#if canManage && !m.imported}
-			<section class="card pad" aria-labelledby="arch-t" style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap">
+			<section
+				class="card pad"
+				aria-labelledby="arch-t"
+				style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap"
+			>
 				<div style="flex:1 1 320px">
 					<h2 id="arch-t" class="sec-title">Archive this machine</h2>
 					<p class="sm muted" style="margin-top:2px">
-						Moves it, compressed, to the archive drive{m.disk_used_gib != null ? `, freeing ${m.disk_used_gib} GB` : ''} on the host and in your disk quota. Restore it any time.
+						Moves it, compressed, to the archive drive{m.disk_used_gib !== null
+							? `, freeing ${m.disk_used_gib} GB`
+							: ''} on the host and in your disk quota. Restore it any time.
 					</p>
 				</div>
-				<button type="button" class="btn btn-sec" disabled={!onarchive} onclick={() => onarchive?.()}><Icon name="archive" />Archive…</button>
+				<button
+					type="button"
+					class="btn btn-sec"
+					disabled={!onarchive}
+					onclick={() => onarchive?.()}
+				>
+					<Icon name="archive" />Archive…
+				</button>
 			</section>
 		{/if}
 
 		{#if canManage}
-			<section class="card pad" aria-labelledby="del-t" style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;border-color:color-mix(in srgb, var(--status-error) 35%, var(--border))">
+			<section
+				class="card pad"
+				aria-labelledby="del-t"
+				style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;border-color:color-mix(in srgb, var(--status-error) 35%, var(--border))"
+			>
 				<div style="flex:1 1 320px">
 					<h2 id="del-t" class="sec-title">Delete this machine</h2>
 					{#if m.imported}
@@ -169,12 +262,16 @@
 						</p>
 					{:else}
 						<p class="sm muted" style="margin-top:2px">
-							Removes the machine{snapshotCount ? `, its disk and its ${plural(snapshotCount, 'snapshot')}` : ' and its disk'} permanently.
+							Removes the machine{snapshotCount
+								? `, its disk and its ${plural(snapshotCount, 'snapshot')}`
+								: ' and its disk'} permanently.
 						</p>
 					{/if}
 				</div>
 				{#if !m.imported}
-					<button type="button" class="btn btn-red outlined" onclick={ondelete}>Delete machine…</button>
+					<button type="button" class="btn btn-red outlined" onclick={ondelete}>
+						Delete machine…
+					</button>
 				{/if}
 			</section>
 		{/if}
@@ -184,7 +281,11 @@
 		<h2 id="det-t" class="sec-title" style="margin-bottom:8px">Details</h2>
 		<dl style="margin:0">
 			{#each specs as [k, v, cls, title], i (k)}
-				<div style="display:flex;justify-content:space-between;gap:16px;padding:9px 0;font-size:13px;{i ? 'border-top:1px solid var(--border)' : ''}">
+				<div
+					style="display:flex;justify-content:space-between;gap:16px;padding:9px 0;font-size:13px;{i
+						? 'border-top:1px solid var(--border)'
+						: ''}"
+				>
 					<dt class="muted nowrap">{k}</dt>
 					<dd class={cls} style="margin:0;text-align:right;overflow-wrap:anywhere" {title}>{v}</dd>
 				</div>
@@ -192,8 +293,16 @@
 		</dl>
 		{#if canManage}
 			<label class="check" style="padding-top:12px;border-top:1px solid var(--border)">
-				<input type="checkbox" checked={m.shared} onchange={(e) => void setShared(m, e.currentTarget.checked)} />
-				<span><span class="label">Share</span><span class="help" style="display:block;margin-top:2px">{SHARE_HELP}</span></span>
+				<input
+					type="checkbox"
+					checked={m.shared}
+					onchange={(e) => void setShared(m, e.currentTarget.checked)}
+				/>
+				<span>
+					<span class="label">Share</span><span class="help" style="display:block;margin-top:2px">
+						{SHARE_HELP}
+					</span>
+				</span>
 			</label>
 			{#if !m.imported}<LifecycleControls {m} settings={lifecycle.data} />{/if}
 		{/if}

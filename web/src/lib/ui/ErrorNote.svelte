@@ -16,10 +16,17 @@
 <div class="note bad" role="alert">
 	<Icon name="warning" />
 	<div class="stack" style="gap:6px;flex:1">
-		<span><b style="font-weight:600">{joinSentences(e.title)}</b>{#if e.detail}&nbsp;{e.detail}{/if}</span>
+		<span>
+			<b style="font-weight:600">{joinSentences(e.title)}</b>{#if e.detail}&nbsp;{e.detail}{/if}
+		</span>
 		<span>{e.hint}</span>
 		{#if onretry && e.retryable}
-			<button type="button" class="btn btn-sec btn-sm" style="align-self:flex-start" onclick={onretry}>
+			<button
+				type="button"
+				class="btn btn-sec btn-sm"
+				style="align-self:flex-start"
+				onclick={onretry}
+			>
 				<Icon name="refresh" />{retryLabel}
 			</button>
 		{/if}

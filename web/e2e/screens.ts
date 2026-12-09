@@ -11,7 +11,8 @@ export const WIDTHS = [
 /** Logins in fixtures/long-values.json. */
 export const LONG = {
 	/** Member; owns the two long-named machines (one shared, one stopped). */
-	owner: 'maximiliane.alexandra.von-hohenzollern-sigmaringen@engineering.subsidiary-holdings.example.com',
+	owner:
+		'maximiliane.alexandra.von-hohenzollern-sigmaringen@engineering.subsidiary-holdings.example.com',
 	/** Admin; owns a private machine. */
 	admin: 'bartholomew.okonkwo-fitzgerald.contractor@external-partners.example.com',
 	/** Member who owns nothing: sees the shared machine read-only (notes as text). */
@@ -26,14 +27,15 @@ export interface Screen {
 	/** File-name friendly: the golden is `<name>-<desktop|phone>-linux.png`. */
 	name: string;
 	fixture: 'default' | 'empty' | 'long-values' | 'base-images' | 'network';
-	who: Who | string | null;
+	who: Who | (string & {}) | null;
 	/** Open the screen and wait until it shows what it should (data loaded). */
 	open: (page: Page, seeded: Seeded) => Promise<void>;
 	/** Parts that change between runs and can't be normalised as text (real disk usage). */
 	mask?: (page: Page) => Locator[];
 }
 
-const h1 = (page: Page, name: string | RegExp) => expect(page.getByRole('heading', { level: 1, name })).toBeVisible();
+const h1 = (page: Page, name: string | RegExp) =>
+	expect(page.getByRole('heading', { level: 1, name })).toBeVisible();
 /** Storage meters on Team show the real free space of the temp folder's disk. */
 const storageMeters = (page: Page) => [page.getByRole('meter', { name: /: space used$/ })];
 
@@ -116,7 +118,9 @@ export const SCREENS: Screen[] = [
 		open: async (page) => {
 			await page.goto('/agents');
 			await page.getByRole('button', { name: /Lab tenant/ }).click();
-			await expect(page.getByRole('region', { name: 'Edit “Lab tenant”' }).getByLabel('Tenant')).toHaveValue('lab.example.com');
+			await expect(
+				page.getByRole('region', { name: 'Edit “Lab tenant”' }).getByLabel('Tenant')
+			).toHaveValue('lab.example.com');
 		}
 	},
 	{
@@ -187,7 +191,11 @@ export const SCREENS: Screen[] = [
 		open: async (page) => {
 			await page.goto('/agents');
 			await page.getByRole('button', { name: /^Customer escalation repro/ }).click();
-			await expect(page.getByRole('region', { name: `Edit “${LONG.profile}”` }).getByRole('textbox', { name: /^Proxy \(optional\)/ })).toHaveValue(/^proxy-egress-01/);
+			await expect(
+				page
+					.getByRole('region', { name: `Edit “${LONG.profile}”` })
+					.getByRole('textbox', { name: /^Proxy \(optional\)/ })
+			).toHaveValue(/^proxy-egress-01/);
 		}
 	},
 	{
@@ -210,7 +218,11 @@ export const SCREENS: Screen[] = [
 		open: async (page) => {
 			await page.goto('/images');
 			await h1(page, 'Images');
-			await expect(page.getByRole('region', { name: 'Made from machines' }).getByText('Win11 with Office', { exact: true })).toBeVisible();
+			await expect(
+				page
+					.getByRole('region', { name: 'Made from machines' })
+					.getByText('Win11 with Office', { exact: true })
+			).toBeVisible();
 		}
 	},
 	{
@@ -222,7 +234,11 @@ export const SCREENS: Screen[] = [
 			await h1(page, 'max-win');
 			await page.getByRole('button', { name: 'More actions' }).click();
 			await page.getByRole('menuitem', { name: /Make base image…/ }).click();
-			await expect(page.getByRole('dialog', { name: 'Make a base image from max-win' }).getByLabel('Image name')).toHaveValue('max-win image');
+			await expect(
+				page
+					.getByRole('dialog', { name: 'Make a base image from max-win' })
+					.getByLabel('Image name')
+			).toHaveValue('max-win image');
 		}
 	},
 	{
@@ -232,8 +248,15 @@ export const SCREENS: Screen[] = [
 		open: async (page) => {
 			await page.goto('/machines/new');
 			await page.getByRole('radio', { name: /^Windows 11/ }).click();
-			await page.getByRole('radiogroup', { name: 'Start from' }).getByRole('radio', { name: /^Win11 with Office/ }).click();
-			await expect(page.getByRole('radiogroup', { name: 'Start from' }).getByRole('radio', { name: /^Win11 with Office/ })).toBeChecked();
+			await page
+				.getByRole('radiogroup', { name: 'Start from' })
+				.getByRole('radio', { name: /^Win11 with Office/ })
+				.click();
+			await expect(
+				page
+					.getByRole('radiogroup', { name: 'Start from' })
+					.getByRole('radio', { name: /^Win11 with Office/ })
+			).toBeChecked();
 		}
 	},
 	{
@@ -273,7 +296,9 @@ export const SCREENS: Screen[] = [
 			await page.getByRole('button', { name: 'Next: review and name' }).click();
 			await page.getByLabel('Machine name').fill('agent');
 			await page.getByLabel('How many').fill('2');
-			await expect(page.getByText('Creates agent-1 to agent-2. The names also appear in ControlUp.')).toBeVisible();
+			await expect(
+				page.getByText('Creates agent-1 to agent-2. The names also appear in ControlUp.')
+			).toBeVisible();
 		}
 	}
 ];
@@ -295,7 +320,10 @@ export async function normaliseVaryingText(page: Page): Promise<void> {
 	await page.addInitScript(() => {
 		const rules: [RegExp, string | ((...m: string[]) => string)][] = [
 			// "Today 01:24", "Yesterday 23:59", "7 Dec 2026, 17:40", "Today 01:24:26", "7 Dec 17:40:22"
-			[/\b(?:Today|Yesterday|\d{1,2} [A-Z][a-z]{2}(?: \d{4})?,?) \d{2}:\d{2}(:\d{2})?/g, (_m: string, sec?: string) => (sec ? 'Today 12:00:00' : 'Today 12:00')],
+			[
+				/\b(?:Today|Yesterday|\d{1,2} [A-Z][a-z]{2}(?: \d{4})?,?) \d{2}:\d{2}(:\d{2})?/g,
+				(_m: string, sec?: string) => (sec ? 'Today 12:00:00' : 'Today 12:00')
+			],
 			[/\b(?:just now|\d+ min ago|\d+ hours? ago|\d+ days? ago)/g, 'just now'],
 			[/\b192\.168\.\d{1,3}\.\d{1,3}\b/g, '192.168.122.10'],
 			// tl-<user>-<name>-<4 hex from the id>; keep the length so wrapping doesn't change.
@@ -307,7 +335,8 @@ export async function normaliseVaryingText(page: Page): Promise<void> {
 			const t = node.nodeValue;
 			if (!t) return;
 			let out = t;
-			for (const [re, to] of rules) out = typeof to === 'string' ? out.replace(re, to) : out.replace(re, to);
+			for (const [re, to] of rules)
+				out = typeof to === 'string' ? out.replace(re, to) : out.replace(re, to);
 			if (out !== t) node.nodeValue = out;
 		};
 		const walk = (root: Node) => {

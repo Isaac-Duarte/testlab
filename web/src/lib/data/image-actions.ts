@@ -13,12 +13,18 @@ function refreshLibrary() {
 	void queryClient.invalidateQueries({ queryKey: keys.catalog });
 }
 
-const watch = (id: string) => [{ label: 'Watch progress', run: () => void goto(`/images#setup-${id}`) }];
+const watch = (id: string) => [
+	{ label: 'Watch progress', run: () => void goto(`/images#setup-${id}`) }
+];
 
 /** Download a catalog entry's file (an OS cloud image or a driver disc). */
 export async function downloadImage(catalogId: string, name: string): Promise<Job | undefined> {
 	const failed = `Couldn’t download ${name}`;
-	const job = await attempt(() => api.downloadImage({ catalog_id: catalogId }), failed, () => void downloadImage(catalogId, name));
+	const job = await attempt(
+		() => api.downloadImage({ catalog_id: catalogId }),
+		failed,
+		() => void downloadImage(catalogId, name)
+	);
 	if (job) {
 		refreshLibrary();
 		jobs.track(job, {
@@ -50,7 +56,11 @@ export async function registerImage(catalogId: string, name: string, path: strin
 /** Build a golden image: an unattended install, about 15 minutes. */
 export async function buildImage(catalogId: string, name: string): Promise<Job | undefined> {
 	const failed = `Couldn’t build the ${name} base image`;
-	const job = await attempt(() => api.buildImage({ catalog_id: catalogId, keep_vm_on_failure: false }), failed, () => void buildImage(catalogId, name));
+	const job = await attempt(
+		() => api.buildImage({ catalog_id: catalogId, keep_vm_on_failure: false }),
+		failed,
+		() => void buildImage(catalogId, name)
+	);
 	if (job) {
 		refreshLibrary();
 		jobs.track(job, {
@@ -73,14 +83,21 @@ export async function deleteImage(img: Pick<Image, 'id' | 'name'>): Promise<void
 }
 
 /** Rename a custom base image or change its description. Throws so the dialog can show why not. */
-export async function updateImage(img: Pick<Image, 'id'>, name: string, description: string): Promise<void> {
+export async function updateImage(
+	img: Pick<Image, 'id'>,
+	name: string,
+	description: string
+): Promise<void> {
 	await api.updateImage(img.id, { name, description });
 	refreshLibrary();
 	toasts.success('Saved');
 }
 
 /** Start over after a failure: forget the failed file, then try again. */
-export async function retryImage(failedImage: Image | undefined, again: () => Promise<unknown>): Promise<void> {
+export async function retryImage(
+	failedImage: Image | undefined,
+	again: () => Promise<unknown>
+): Promise<void> {
 	if (failedImage?.state === 'failed') {
 		try {
 			await api.deleteImage(failedImage.id);

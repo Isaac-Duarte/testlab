@@ -33,8 +33,17 @@ export function pendingMib(machines: Machine[]): number {
 
 export function hostRam(cap: HostCapacity, pending = 0): HostRam {
 	const poolMib = Math.max(0, cap.memory_total_mib - cap.memory_reserved_mib);
-	const freeMib = Math.min(poolMib, Math.max(0, cap.memory_available_mib - cap.memory_reserved_mib - pending));
-	return { totalMib: cap.memory_total_mib, reservedMib: cap.memory_reserved_mib, poolMib, freeMib, usedMib: poolMib - freeMib };
+	const freeMib = Math.min(
+		poolMib,
+		Math.max(0, cap.memory_available_mib - cap.memory_reserved_mib - pending)
+	);
+	return {
+		totalMib: cap.memory_total_mib,
+		reservedMib: cap.memory_reserved_mib,
+		poolMib,
+		freeMib,
+		usedMib: poolMib - freeMib
+	};
 }
 
 export interface QuotaUse {
@@ -118,7 +127,14 @@ export interface CostContext {
  */
 export function sizeCost(one: Resources, ctx: CostContext, count = 1): Cost {
 	const problems: Problem[] = [];
-	const res: Resources = count === 1 ? one : { vcpus: one.vcpus * count, memory_mib: one.memory_mib * count, disk_gib: one.disk_gib * count };
+	const res: Resources =
+		count === 1
+			? one
+			: {
+					vcpus: one.vcpus * count,
+					memory_mib: one.memory_mib * count,
+					disk_gib: one.disk_gib * count
+				};
 	const addMib = res.memory_mib;
 
 	const ram = ctx.cap ? hostRam(ctx.cap, ctx.pending ?? 0) : null;
@@ -167,7 +183,11 @@ export function sizeCost(one: Resources, ctx: CostContext, count = 1): Cost {
 	const quotaFits = !problems.some((p) => p.kind.startsWith('quota'));
 	const fits = hostFits && quotaFits;
 	const tag = !hostFits ? 'Won’t fit' : !quotaFits ? 'Over your quota' : '';
-	const line = problems[0]?.message ?? (ram ? `Uses ${gb(addMib)} of ${gb(ram.freeMib)} free on the host` : `Uses ${gb(addMib)} of RAM.`);
+	const line =
+		problems[0]?.message ??
+		(ram
+			? `Uses ${gb(addMib)} of ${gb(ram.freeMib)} free on the host`
+			: `Uses ${gb(addMib)} of RAM.`);
 
 	return {
 		resources: res,

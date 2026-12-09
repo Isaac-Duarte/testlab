@@ -42,6 +42,45 @@ ci:
 ci-fast:
     ./ci.sh --no-e2e
 
+# Format web frontend files with Prettier
+web-fmt:
+    npm --prefix web run format
+
+# Check web frontend formatting without modifying files
+web-fmt-check:
+    npm --prefix web run format:check
+
+# Lint web frontend with ESLint (warnings denied)
+web-lint:
+    npm --prefix web run lint
+
+# Typecheck web frontend with svelte-check (warnings denied)
+web-check:
+    npm --prefix web run check
+
+# Run web frontend unit tests
+web-test:
+    npm --prefix web test
+
+# Build the web frontend SPA
+web-build:
+    npm --prefix web run build
+
+# Run all web frontend CI checks (format, lint, check, test, build)
+web-ci: web-fmt-check web-lint web-check web-test web-build
+
+# Format docs site config, components, scripts, and styles with Prettier
+docs-fmt:
+    npm --prefix docs-site run format
+
+# Run all docs site CI checks (format, build, link check)
+docs-ci:
+    npm --prefix docs-site run format:check
+    ASTRO_TELEMETRY_DISABLED=1 npm --prefix docs-site run build
+
+# Run Rust, web, and docs checks (fast CI gate, no Playwright E2E)
+ci-all: fmt-check clippy doc test test-doc web-ci docs-ci
+
 # Regenerate TypeScript API bindings in web/src/lib/api/types/
 gen-types:
     cargo test -p lab-core export_bindings

@@ -3,7 +3,17 @@
 	// the disk under it, and plain words when it can't be used (e.g. the USB drive is out).
 	import type { StorageLocation } from '#lib/api/types/StorageLocation.js';
 	import { diskSize } from '#lib/domain/format.js';
-	import { diskTags, sharedWith, sortStorage, STORAGE_HELP, STORAGE_LABELS, storageLevel, storageUse, storageWarnings, unavailableText } from '#lib/domain/storage.js';
+	import {
+		diskTags,
+		sharedWith,
+		sortStorage,
+		STORAGE_HELP,
+		STORAGE_LABELS,
+		storageLevel,
+		storageUse,
+		storageWarnings,
+		unavailableText
+	} from '#lib/domain/storage.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
 
@@ -15,7 +25,11 @@
 <div class="stack" style="gap:10px">
 	<div>
 		<h3 class="sub">Storage</h3>
-		<p class="sm muted" style="margin-top:2px">Machine disks, installer files and the archive. Move them with <span class="mono">labctl migrate-storage</span>.</p>
+		<p class="sm muted" style="margin-top:2px">
+			Machine disks, installer files and the archive. Move them with <span class="mono">
+				labctl migrate-storage
+			</span>.
+		</p>
 	</div>
 	{#if rows.length === 0}
 		<p class="sm muted">This version of labd doesn’t report its storage locations.</p>
@@ -28,32 +42,57 @@
 				{@const same = sharedWith(loc)}
 				<li class="loc {loc.available ? '' : 'off'}">
 					<div class="head">
-						<span class="ico" aria-hidden="true"><Icon name={loc.kind === 'archive' ? 'archive' : 'drive'} size={18} /></span>
+						<span class="ico" aria-hidden="true">
+							<Icon name={loc.kind === 'archive' ? 'archive' : 'drive'} size={18} />
+						</span>
 						<div class="stack what" style="gap:2px;min-width:0">
 							<div class="row" style="gap:8px">
 								<span style="font-weight:600">{STORAGE_LABELS[loc.kind]}</span>
-								{#if !loc.available}<span class="badge s-err" style="height:22px"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M5 0.6L9.6 9H0.4Z" fill="currentColor" /></svg>Not available</span>{/if}
-								{#each tags as t (t)}<span class="chip {t === 'spinning disk' || t === 'USB' ? (loc.kind === 'data' ? 'warn' : '') : ''}">{t}</span>{/each}
+								{#if !loc.available}<span class="badge s-err" style="height:22px">
+										<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+											<path d="M5 0.6L9.6 9H0.4Z" fill="currentColor" />
+										</svg>Not available
+									</span>{/if}
+								{#each tags as t (t)}<span
+										class="chip {t === 'spinning disk' || t === 'USB'
+											? loc.kind === 'data'
+												? 'warn'
+												: ''
+											: ''}"
+									>
+										{t}
+									</span>{/each}
 								{#if loc.device}<span class="chip mono">{loc.device}</span>{/if}
 							</div>
 							<span class="mono xs" style="overflow-wrap:anywhere">{loc.path}</span>
-							<span class="xs muted">{STORAGE_HELP[loc.kind]}{same ? ` ${same}` : ''}{loc.required_mount ? ` Must be on the drive mounted at ${loc.required_mount}.` : ''}</span>
+							<span class="xs muted">
+								{STORAGE_HELP[loc.kind]}{same ? ` ${same}` : ''}{loc.required_mount
+									? ` Must be on the drive mounted at ${loc.required_mount}.`
+									: ''}
+							</span>
 						</div>
-						{#if use}<span class="sm num nowrap free">{diskSize(use.free)} free of {diskSize(use.total)}</span>{/if}
+						{#if use}<span class="sm num nowrap free">
+								{diskSize(use.free)} free of {diskSize(use.total)}
+							</span>{/if}
 					</div>
 					{#if use}
 						<Meter
 							size="mid"
 							label="{STORAGE_LABELS[loc.kind]}: space used"
 							total={use.total}
-							valueText="{diskSize(use.used)} of {diskSize(use.total)} used, {diskSize(use.free)} free"
+							valueText="{diskSize(use.used)} of {diskSize(use.total)} used, {diskSize(
+								use.free
+							)} free"
 							segments={[{ value: use.used, kind: lvl(storageLevel(use.frac)) }]}
 						/>
 					{/if}
 					{#if !loc.available}
 						<div class="note bad" role="note">
 							<Icon name="warning" />
-							<span><strong>{unavailableText(loc).reason}</strong> {unavailableText(loc).hint}</span>
+							<span>
+								<strong>{unavailableText(loc).reason}</strong>
+								{unavailableText(loc).hint}
+							</span>
 						</div>
 					{/if}
 					{#each warnings as w (w)}

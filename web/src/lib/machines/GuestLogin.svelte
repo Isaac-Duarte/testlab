@@ -44,26 +44,45 @@
 			await navigator.clipboard.writeText(text);
 			toasts.success(`${what} copied`);
 		} catch {
-			toasts.error(`Couldn’t copy the ${what.toLowerCase()}`, 'The browser didn’t allow it.', 'Select the text and copy it manually.');
+			toasts.error(
+				`Couldn’t copy the ${what.toLowerCase()}`,
+				'The browser didn’t allow it.',
+				'Select the text and copy it manually.'
+			);
 		}
 	}
 </script>
 
 <section class="card pad stack" style="gap:12px" aria-labelledby="login-t">
-	<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+	<div
+		style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"
+	>
 		<h2 id="login-t" class="sec-title">Sign-in inside the machine</h2>
-		{#if login}<button bind:this={hideBtn} type="button" class="btn btn-gh btn-sm" onclick={hide}><Icon name="eye" />Hide</button>{/if}
+		{#if login}<button bind:this={hideBtn} type="button" class="btn btn-gh btn-sm" onclick={hide}>
+				<Icon name="eye" />Hide
+			</button>{/if}
 	</div>
 	{#if none}
-		<p class="sm muted">No Testlab-created account on this machine. Use the account set up during install.</p>
+		<p class="sm muted">
+			No Testlab-created account on this machine. Use the account set up during install.
+		</p>
 	{:else if login}
 		<dl class="stack" style="gap:8px;margin:0">
 			{#each [['User name', login.username], ['Password', login.password], [m.os === 'windows' ? 'Computer name' : 'Host name', login.hostname]] as [k, v] (k)}
-				<div style="display:grid;grid-template-columns:120px minmax(0,1fr) auto;gap:10px;align-items:center">
+				<div
+					style="display:grid;grid-template-columns:120px minmax(0,1fr) auto;gap:10px;align-items:center"
+				>
 					<dt class="sm muted">{k}</dt>
 					<dd class="mono" style="margin:0;overflow-wrap:anywhere;user-select:all">{v}</dd>
 					{#if k !== 'Computer name' && k !== 'Host name'}
-						<button type="button" class="btn btn-gh btn-sm" onclick={() => copy(v, k)} aria-label="Copy the {k.toLowerCase()}"><Icon name="clipboard" />Copy</button>
+						<button
+							type="button"
+							class="btn btn-gh btn-sm"
+							onclick={() => copy(v, k)}
+							aria-label="Copy the {k.toLowerCase()}"
+						>
+							<Icon name="clipboard" />Copy
+						</button>
 					{:else}<span></span>{/if}
 				</div>
 			{/each}
@@ -75,8 +94,18 @@
 				: 'For the terminal login prompt. The password also works for sudo and SSH.'}
 		</p>
 	{:else}
-		<p class="sm muted">The account Testlab created on this machine. Showing it is recorded in the audit log.</p>
-		<button type="button" class="btn btn-sec btn-sm" style="align-self:flex-start" disabled={busy} onclick={reveal}><Icon name="lock" />{busy ? 'Getting it…' : 'Show login'}</button>
+		<p class="sm muted">
+			The account Testlab created on this machine. Showing it is recorded in the audit log.
+		</p>
+		<button
+			type="button"
+			class="btn btn-sec btn-sm"
+			style="align-self:flex-start"
+			disabled={busy}
+			onclick={reveal}
+		>
+			<Icon name="lock" />{busy ? 'Getting it…' : 'Show login'}
+		</button>
 	{/if}
 	{#if error}<ErrorNote {error} context="Couldn’t show the login" onretry={reveal} />{/if}
 	<span class="sr-only" role="status">{said}</span>

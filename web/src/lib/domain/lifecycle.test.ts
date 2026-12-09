@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { machine } from '#lib/test-fixtures.js';
-import { expiryChip, expiryDaysProblem, expiryDetail, expirySoon, expiryWhen, idleDetail, idleWarning, stoppedText } from './lifecycle.js';
+import {
+	expiryChip,
+	expiryDaysProblem,
+	expiryDetail,
+	expirySoon,
+	expiryWhen,
+	idleDetail,
+	idleWarning,
+	stoppedText
+} from './lifecycle.js';
 
 const on = { expiry_enabled: true, idle_stop_hours: 4 };
 // Local time, so the calendar-day wording doesn't depend on the test machine's zone.
@@ -19,7 +28,9 @@ describe('expiry wording (WP-22)', () => {
 		expect(expiryChip(machine({ expires_at: at(1) }), on, now)).toBe('Deletes itself tomorrow');
 		expect(expiryChip(machine({ expires_at: at(0, 9) }), on, now)).toBe('Deletes itself soon');
 		expect(expiryChip(machine({ expires_at: null }), on, now)).toBeNull();
-		expect(expiryChip(machine({ expires_at: at(1) }), { ...on, expiry_enabled: false }, now)).toBeNull();
+		expect(
+			expiryChip(machine({ expires_at: at(1) }), { ...on, expiry_enabled: false }, now)
+		).toBeNull();
 		expect(expiryChip(machine({ expires_at: at(1), imported: true }), on, now)).toBeNull();
 		expect(expiryChip(machine({ expires_at: at(1), state: 'archived' }), on, now)).toBeNull();
 	});
@@ -27,7 +38,9 @@ describe('expiry wording (WP-22)', () => {
 	it('detail row', () => {
 		expect(expiryDetail(machine({ expires_at: null }), on, now)).toBe('Never');
 		expect(expiryDetail(machine({ expires_at: at(3) }), on, now)).toBe('11 Dec 2026, in 3 days');
-		expect(expiryDetail(machine({ expires_at: at(3) }), { ...on, expiry_enabled: false }, now)).toBe('11 Dec 2026 (automatic deletion is off)');
+		expect(
+			expiryDetail(machine({ expires_at: at(3) }), { ...on, expiry_enabled: false }, now)
+		).toBe('11 Dec 2026 (automatic deletion is off)');
 		expect(expirySoon(machine({ expires_at: at(1, 9) }), now)).toBe(true);
 		expect(expirySoon(machine({ expires_at: at(3) }), now)).toBe(false);
 	});
@@ -45,17 +58,25 @@ describe('idle stop wording (WP-22)', () => {
 	});
 
 	it('detail row', () => {
-		expect(idleDetail(machine({ idle_stop_at: stopIn(200) }), on, now)).toBe('After 4 h without use');
-		expect(idleDetail(machine({ idle_stop_at: stopIn(25) }), on, now)).toBe('In 25 min, if still idle');
+		expect(idleDetail(machine({ idle_stop_at: stopIn(200) }), on, now)).toBe(
+			'After 4 h without use'
+		);
+		expect(idleDetail(machine({ idle_stop_at: stopIn(25) }), on, now)).toBe(
+			'In 25 min, if still idle'
+		);
 		expect(idleDetail(machine({ keep_running: true }), on, now)).toBe('Never (Keep running is on)');
-		expect(idleDetail(machine(), { ...on, idle_stop_hours: 0 }, now)).toBe('Never (off for everyone)');
+		expect(idleDetail(machine(), { ...on, idle_stop_hours: 0 }, now)).toBe(
+			'Never (off for everyone)'
+		);
 		expect(idleDetail(machine({ imported: true }), on, now)).toBe('Never (imported)');
 	});
 });
 
 describe('WP-27', () => {
 	it('says a machine was stopped for being idle, only while it is stopped', () => {
-		expect(stoppedText(machine({ state: 'stopped', idle_stopped_hours: 4 }))).toBe('Stopped after 4 h idle.');
+		expect(stoppedText(machine({ state: 'stopped', idle_stopped_hours: 4 }))).toBe(
+			'Stopped after 4 h idle.'
+		);
 		expect(stoppedText(machine({ state: 'stopped', idle_stopped_hours: null }))).toBe('Stopped.');
 		expect(stoppedText(machine({ state: 'running', idle_stopped_hours: 4 }))).toBe('Stopped.');
 	});

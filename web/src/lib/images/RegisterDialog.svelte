@@ -13,7 +13,13 @@
 		name,
 		sourcePage,
 		hostname
-	}: { open?: boolean; catalogId: string; name: string; sourcePage?: string | null; hostname?: string } = $props();
+	}: {
+		open?: boolean;
+		catalogId: string;
+		name: string;
+		sourcePage?: string | null;
+		hostname?: string;
+	} = $props();
 
 	let path = $state('');
 	let touched = $state(false);
@@ -55,9 +61,13 @@
 	<form id="reg-{catalogId}" class="stack" style="gap:14px" onsubmit={submit} novalidate>
 		<p class="body sm">
 			{#if sourcePage}
-				Download it from <a href={sourcePage} target="_blank" rel="noopener">{new URL(sourcePage).host}<span class="sr-only"> (opens in a new tab)</span></a>, copy it to the Testlab host{hostname ? ` (${hostname})` : ''}, then enter its full path.
+				Download it from <a href={sourcePage} target="_blank" rel="noopener">
+					{new URL(sourcePage).host}<span class="sr-only"> (opens in a new tab)</span>
+				</a>, copy it to the Testlab host{hostname ? ` (${hostname})` : ''}, then enter its full
+				path.
 			{:else}
-				Copy the file to the Testlab host{hostname ? ` (${hostname})` : ''}, then enter its full path.
+				Copy the file to the Testlab host{hostname ? ` (${hostname})` : ''}, then enter its full
+				path.
 			{/if}
 			The file is verified and read in place; it’s never moved, changed or deleted.
 		</p>
@@ -75,13 +85,16 @@
 				aria-describedby="{fieldId}-help"
 			/>
 			<span id="{fieldId}-help" class="help {touched && problem ? 'err' : ''}" aria-live="polite">
-				{#if touched && problem}<Icon name="warning" size={14} />{problem}{:else}A path on the Testlab host, not your computer.{/if}
+				{#if touched && problem}<Icon name="warning" size={14} />{problem}{:else}A path on the
+					Testlab host, not your computer.{/if}
 			</span>
 		</div>
 		{#if error}<ErrorNote {error} context="Couldn’t add that file" />{/if}
 	</form>
 	{#snippet actions()}
 		<button type="button" class="btn btn-gh" onclick={() => (open = false)}>Cancel</button>
-		<button type="submit" form="reg-{catalogId}" class="btn btn-pri" disabled={busy}>{busy ? 'Adding…' : 'Add and check it'}</button>
+		<button type="submit" form="reg-{catalogId}" class="btn btn-pri" disabled={busy}>
+			{busy ? 'Adding…' : 'Add and check it'}
+		</button>
 	{/snippet}
 </Dialog>

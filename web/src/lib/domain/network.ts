@@ -23,9 +23,10 @@ function pct(p: number): string {
 /** "300 ms ±20 ms, 5% loss, 2 Mbit/s". */
 export function shapingSummary(s: NetShaping): string {
 	const parts: string[] = [];
-	if (s.delay_ms > 0) parts.push(s.jitter_ms > 0 ? `${s.delay_ms} ms ±${s.jitter_ms} ms` : `${s.delay_ms} ms`);
+	if (s.delay_ms > 0)
+		parts.push(s.jitter_ms > 0 ? `${s.delay_ms} ms ±${s.jitter_ms} ms` : `${s.delay_ms} ms`);
 	if (s.loss_pct > 0) parts.push(`${pct(s.loss_pct)} loss`);
-	if (s.rate_kbit != null) parts.push(rate(s.rate_kbit));
+	if (s.rate_kbit !== null && s.rate_kbit !== undefined) parts.push(rate(s.rate_kbit));
 	return parts.length ? parts.join(', ') : 'no changes';
 }
 
@@ -47,13 +48,16 @@ export function netLabel(c: NetworkCondition | undefined, presets: NetPreset[] =
 			const s = c.shaping ?? presets.find((p) => p.id === c.preset)?.shaping;
 			return s ? `${name} (${shapingSummary(s)})` : name;
 		}
-		default:
+		case 'normal':
 			return 'Normal';
 	}
 }
 
 /** One or two words for a badge; null when normal (no badge). */
-export function netBadge(c: NetworkCondition | undefined, presets: NetPreset[] = []): string | null {
+export function netBadge(
+	c: NetworkCondition | undefined,
+	presets: NetPreset[] = []
+): string | null {
 	if (!c) return null;
 	switch (c.mode) {
 		case 'offline':
@@ -62,7 +66,7 @@ export function netBadge(c: NetworkCondition | undefined, presets: NetPreset[] =
 			return 'Isolated';
 		case 'slow':
 			return c.preset ? slowName(c, presets) : 'Slow network';
-		default:
+		case 'normal':
 			return null;
 	}
 }
@@ -85,7 +89,10 @@ export function choiceOf(c: NetworkCondition | undefined): NetChoice {
 }
 
 /** The condition a picker value means (custom values and group passed in). */
-export function conditionOf(choice: NetChoice, opts: { group?: string; shaping?: NetShaping } = {}): NetworkCondition {
+export function conditionOf(
+	choice: NetChoice,
+	opts: { group?: string; shaping?: NetShaping } = {}
+): NetworkCondition {
 	if (choice.startsWith('preset:')) return { mode: 'slow', preset: choice.slice(7) };
 	if (choice === 'custom') return { mode: 'slow', shaping: opts.shaping };
 	if (choice === 'isolated') {
@@ -107,12 +114,23 @@ export function shapingProblem(s: NetShaping, o: NetworkOptions | undefined): st
 	if (!o) return '';
 	const l = o.limits;
 	const whole = (n: number) => Number.isInteger(n) && n >= 0;
-	if (!whole(s.delay_ms) || s.delay_ms > l.max_delay_ms) return `Latency must be 0 to ${l.max_delay_ms} ms.`;
+	if (!whole(s.delay_ms) || s.delay_ms > l.max_delay_ms)
+		return `Latency must be 0 to ${l.max_delay_ms} ms.`;
 	if (!whole(s.jitter_ms) || s.jitter_ms > l.max_jitter_ms || s.jitter_ms > s.delay_ms)
 		return `Jitter must be 0 to ${l.max_jitter_ms} ms, and no more than the latency.`;
-	if (!(s.loss_pct >= 0 && s.loss_pct <= l.max_loss_pct)) return `Packet loss must be 0 to ${l.max_loss_pct}%.`;
-	if (s.rate_kbit != null && !(Number.isInteger(s.rate_kbit) && s.rate_kbit >= l.min_rate_kbit && s.rate_kbit <= l.max_rate_kbit))
+	if (!(s.loss_pct >= 0 && s.loss_pct <= l.max_loss_pct))
+		return `Packet loss must be 0 to ${l.max_loss_pct}%.`;
+	if (
+		s.rate_kbit !== null &&
+		s.rate_kbit !== undefined &&
+		!(
+			Number.isInteger(s.rate_kbit) &&
+			s.rate_kbit >= l.min_rate_kbit &&
+			s.rate_kbit <= l.max_rate_kbit
+		)
+	)
 		return `Bandwidth must be ${l.min_rate_kbit} to ${l.max_rate_kbit} kbit/s.`;
-	if (s.delay_ms === 0 && s.loss_pct === 0 && s.rate_kbit == null) return 'Set a latency, a loss or a bandwidth cap.';
+	if (s.delay_ms === 0 && s.loss_pct === 0 && (s.rate_kbit === null || s.rate_kbit === undefined))
+		return 'Set a latency, a loss or a bandwidth cap.';
 	return '';
 }

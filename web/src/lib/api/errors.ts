@@ -37,7 +37,17 @@ const RETRYABLE = new Set(['network', 'internal', 'backend', 'conflict', 'http']
 const PREFIXES = [/^not enough capacity:\s*/i, /^backend error:\s*/i];
 
 /** Lower-case command names that stay lower-case at the start of a sentence. */
-const COMMANDS = new Set(['msiexec', 'labctl', 'sudo', 'sysprep', 'virsh', 'systemctl', 'journalctl', 'dpkg', 'apt']);
+const COMMANDS = new Set([
+	'msiexec',
+	'labctl',
+	'sudo',
+	'sysprep',
+	'virsh',
+	'systemctl',
+	'journalctl',
+	'dpkg',
+	'apt'
+]);
 
 /** Ends like a sentence (a closing quote or bracket after the stop counts). */
 const ENDED = /[.!?…]["'”’)\]]*$/;
@@ -49,7 +59,8 @@ export function sentence(text: string): string {
 	// Not when it starts with a name, path, address or command ("win11-test isn't running",
 	// "msiexec shows its help"): those are case-sensitive.
 	const first = s.split(/\s/, 1)[0];
-	if (!/[-_./:@\d]/.test(first) && !COMMANDS.has(first.replace(/[^a-z]/gi, ''))) s = s.charAt(0).toUpperCase() + s.slice(1);
+	if (!/[-_./:@\d]/.test(first) && !COMMANDS.has(first.replace(/[^a-z]/gi, '')))
+		s = s.charAt(0).toUpperCase() + s.slice(1);
 	if (!ENDED.test(s)) s += '.';
 	return s;
 }

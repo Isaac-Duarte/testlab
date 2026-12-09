@@ -15,7 +15,13 @@
 		label,
 		valueText,
 		size = 'md'
-	}: { segments: MeterSegment[]; total: number; label: string; valueText?: string; size?: 'thin' | 'mid' | 'md' } = $props();
+	}: {
+		segments: MeterSegment[];
+		total: number;
+		label: string;
+		valueText?: string;
+		size?: 'thin' | 'mid' | 'md';
+	} = $props();
 
 	const shown = $derived.by(() => {
 		let left = 100;
@@ -26,7 +32,13 @@
 		});
 	});
 	const now = $derived(segments.reduce((n, s) => n + s.value, 0));
-	const CLS = { used: 'm-used', held: 'm-held hatch', add: 'm-add stripes', warn: 'm-warn stripes', err: 'm-err stripes' };
+	const CLS = {
+		used: 'm-used',
+		held: 'm-held hatch',
+		add: 'm-add stripes',
+		warn: 'm-warn stripes',
+		err: 'm-err stripes'
+	};
 </script>
 
 <div

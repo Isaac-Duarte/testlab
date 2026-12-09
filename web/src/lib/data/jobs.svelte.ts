@@ -49,7 +49,8 @@ class Jobs {
 	activeFor(machineId: string): Job | undefined {
 		let best: Job | undefined;
 		for (const j of Object.values(this.byId)) {
-			if (j.machine_id === machineId && isActiveJob(j) && (!best || j.created_at > best.created_at)) best = j;
+			if (j.machine_id === machineId && isActiveJob(j) && (!best || j.created_at > best.created_at))
+				best = j;
 		}
 		return best;
 	}
@@ -81,7 +82,14 @@ class Jobs {
 
 	/** Show progress and the result of a job started from this tab. */
 	track(job: Job, opts: TrackOptions) {
-		const toastId = opts.running ? toasts.push({ kind: 'job', title: opts.running, jobId: job.id, actions: opts.runningActions }) : undefined;
+		const toastId = opts.running
+			? toasts.push({
+					kind: 'job',
+					title: opts.running,
+					jobId: job.id,
+					actions: opts.runningActions
+				})
+			: undefined;
 		this.#tracked.set(job.id, { ...opts, toastId });
 		this.upsert(job);
 		// Fast jobs can finish (over SSE) before the POST that started them answers.
@@ -113,9 +121,16 @@ class Jobs {
 		if (job.state === 'succeeded') {
 			if (t.done) toasts.success(t.done, t.doneBody);
 		} else if (job.state === 'cancelled') {
-			toasts.push({ kind: 'info', title: `${t.failed.replace(/^Couldn’t /, 'Cancelled: ')}`, body: 'Nothing else changed.' });
+			toasts.push({
+				kind: 'info',
+				title: `${t.failed.replace(/^Couldn’t /, 'Cancelled: ')}`,
+				body: 'Nothing else changed.'
+			});
 		} else {
-			const e = toUiError(job.error ?? { code: 'internal', message: job.message, hint: null }, t.failed);
+			const e = toUiError(
+				job.error ?? { code: 'internal', message: job.message, hint: null },
+				t.failed
+			);
 			const actions: ToastAction[] = [...(t.failActions?.(job) ?? [])];
 			if (t.retry) actions.push({ label: 'Try again', run: t.retry });
 			toasts.error(e.title, e.detail, e.hint, actions);
@@ -126,22 +141,24 @@ class Jobs {
 	/** Backup for when SSE is down: poll jobs someone is waiting on that went quiet. */
 	#ensurePolling() {
 		if (this.#poller) return;
-		this.#poller = setInterval(async () => {
-			const ids = new Set([...this.#tracked.keys(), ...this.#waiters.keys()]);
-			if (ids.size === 0) {
-				clearInterval(this.#poller);
-				this.#poller = undefined;
-				return;
+		this.#poller = setInterval(() => void this.#pollTick(), POLL_MS);
+	}
+
+	async #pollTick() {
+		const ids = new Set([...this.#tracked.keys(), ...this.#waiters.keys()]);
+		if (ids.size === 0) {
+			clearInterval(this.#poller);
+			this.#poller = undefined;
+			return;
+		}
+		for (const id of ids) {
+			if (Date.now() - (this.#lastSeen.get(id) ?? 0) < POLL_MS) continue;
+			try {
+				this.upsert(await api.job(id));
+			} catch {
+				// try again next tick
 			}
-			for (const id of ids) {
-				if (Date.now() - (this.#lastSeen.get(id) ?? 0) < POLL_MS) continue;
-				try {
-					this.upsert(await api.job(id));
-				} catch {
-					// try again next tick
-				}
-			}
-		}, POLL_MS);
+		}
 	}
 }
 

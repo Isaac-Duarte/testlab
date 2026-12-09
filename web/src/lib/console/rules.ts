@@ -19,7 +19,7 @@ export function reconnectDelay(attempt: number): number | null {
  */
 export function shouldRetry(code: number | null | undefined, userClosed: boolean): boolean {
 	if (userClosed) return false;
-	if (code == null || code === 0) return true;
+	if (code === null || code === undefined || code === 0) return true;
 	return code >= 0x0200 && code < 0x0300;
 }
 
@@ -35,12 +35,25 @@ export function consoleProblem(err: unknown, machineName: string): ConsoleProble
 		if (err.status === 409) {
 			// labd's message usually just says the same ("x isn't running"): don't repeat it.
 			const detail = /isn['’]t running/i.test(base.detail) ? '' : base.detail;
-			return { ...base, title: `${machineName} isn’t running`, detail, hint: base.hint || 'Start it, then reopen the console.', retryable: true, canStart: true };
+			return {
+				...base,
+				title: `${machineName} isn’t running`,
+				detail,
+				hint: base.hint || 'Start it, then reopen the console.',
+				retryable: true,
+				canStart: true
+			};
 		}
 		if (err.status === 422 || err.body.code === 'unsupported') {
-			return { ...base, title: `${machineName}’s display type isn’t supported in the browser`, retryable: false, canStart: false };
+			return {
+				...base,
+				title: `${machineName}’s display type isn’t supported in the browser`,
+				retryable: false,
+				canStart: false
+			};
 		}
-		if (err.status === 403) return { ...base, title: `You can’t open ${machineName}`, retryable: false, canStart: false };
+		if (err.status === 403)
+			return { ...base, title: `You can’t open ${machineName}`, retryable: false, canStart: false };
 		return { ...base, canStart: false };
 	}
 	return { ...toUiError(err, `Couldn’t open ${machineName}`), canStart: false };
@@ -48,13 +61,16 @@ export function consoleProblem(err: unknown, machineName: string): ConsoleProble
 
 /** Guacamole's own status codes in plain words (shown after retries run out). */
 export function closeReason(code: number | null | undefined): string {
-	if (code == null || code === 0) return 'The connection dropped.';
-	if (code === 0x0203 || code === 0x0202) return 'The machine’s screen stopped responding, often during a restart or resolution change.';
+	if (code === null || code === undefined || code === 0) return 'The connection dropped.';
+	if (code === 0x0203 || code === 0x0202)
+		return 'The machine’s screen stopped responding, often during a restart or resolution change.';
 	if (code === 0x0204 || code === 0x0205) return 'The machine’s screen isn’t available right now.';
-	if (code === 0x0301 || code === 0x0303) return 'Your console session wasn’t accepted. It may have expired.';
+	if (code === 0x0301 || code === 0x0303)
+		return 'Your console session wasn’t accepted. It may have expired.';
 	if (code === 0x0308) return 'The console closed after a period of inactivity.';
 	if (code === 0x0209) return 'Closed because someone else opened this console.';
-	if (code === 0x0207) return 'Testlab’s console service (guacd) isn’t reachable. Ask an admin to check it.';
+	if (code === 0x0207)
+		return 'Testlab’s console service (guacd) isn’t reachable. Ask an admin to check it.';
 	return `The console closed (code ${code}).`;
 }
 

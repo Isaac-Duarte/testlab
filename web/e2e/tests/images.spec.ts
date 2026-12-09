@@ -7,7 +7,10 @@ import type { Page } from '@playwright/test';
 
 const card = (page: Page, os: string) => page.getByRole('region', { name: new RegExp(`^${os}`) });
 const steps = (page: Page, os: string) => page.getByRole('list', { name: `${os}: what it needs` });
-const step = (page: Page, os: string, label: string) => steps(page, os).getByRole('listitem').filter({ has: page.getByText(label, { exact: true }) });
+const step = (page: Page, os: string, label: string) =>
+	steps(page, os)
+		.getByRole('listitem')
+		.filter({ has: page.getByText(label, { exact: true }) });
 const toasts = (page: Page) => page.getByRole('region', { name: 'Notifications' });
 const VIRTIO = 'virtio-win drivers and guest tools';
 
@@ -19,7 +22,9 @@ test('the three states: ready, installer but no base image, not automated', asyn
 	const ubuntu = card(page, 'Ubuntu Server 24.04');
 	await expect(ubuntu.getByText('Ready to use')).toBeVisible();
 	await expect(ubuntu.getByText('Ready. Anyone can create machines from it.')).toBeVisible();
-	await expect(ubuntu.getByRole('link', { name: 'New Ubuntu Server 24.04 machine' })).toHaveAttribute('href', '/machines/new?os=ubuntu-24.04-server');
+	await expect(
+		ubuntu.getByRole('link', { name: 'New Ubuntu Server 24.04 machine' })
+	).toHaveAttribute('href', '/machines/new?os=ubuntu-24.04-server');
 
 	// Windows 11: the installer is there, the drivers disc and the base image aren't.
 	const win = card(page, 'Windows 11');
@@ -34,35 +39,49 @@ test('the three states: ready, installer but no base image, not automated', asyn
 	// Ubuntu Desktop (WP-12) is built on the Ubuntu Server image, which is ready.
 	const desk = card(page, 'Ubuntu Desktop 24.04');
 	await expect(desk.getByText('1 of 2 steps done.')).toBeVisible();
-	await expect(step(page, 'Ubuntu Desktop 24.04', 'Ubuntu Server 24.04 image')).toContainText('Ready');
+	await expect(step(page, 'Ubuntu Desktop 24.04', 'Ubuntu Server 24.04 image')).toContainText(
+		'Ready'
+	);
 	const deskBase = step(page, 'Ubuntu Desktop 24.04', 'Base image');
-	await expect(deskBase).toContainText('Installs the desktop on it, about 30 min, longer on a busy host. Needs the Ubuntu archive.');
+	await expect(deskBase).toContainText(
+		'Installs the desktop on it, about 30 min, longer on a busy host. Needs the Ubuntu archive.'
+	);
 	await deskBase.getByRole('button', { name: 'Build base image…' }).click();
 	const dialog = page.getByRole('dialog', { name: 'Build the Ubuntu Desktop 24.04 base image?' });
-	await expect(dialog).toContainText('Installs the desktop on the Ubuntu Server 24.04 image in a temporary machine');
+	await expect(dialog).toContainText(
+		'Installs the desktop on the Ubuntu Server 24.04 image in a temporary machine'
+	);
 	await expect(dialog).toContainText('Uses 4 GB of host RAM while it runs.');
 	await dialog.getByRole('button', { name: 'Not now' }).click();
 
 	// Not automated: listed with the reason, no actions.
 	const later = page.getByRole('region', { name: 'Not automated yet' });
 	await expect(later.getByText('macOS 15')).toBeVisible();
-	await expect(later.getByText('Not available yet: the Mac node arrives in a later release.')).toBeVisible();
+	await expect(
+		later.getByText('Not available yet: the Mac node arrives in a later release.')
+	).toBeVisible();
 	await expect(later.getByRole('button')).toHaveCount(0);
 
 	// The files table lists both files with their sizes.
 	const files = page.getByRole('table', { name: 'Files in the library' });
 	await expect(files.getByRole('row')).toHaveCount(3);
-	await expect(files.getByRole('row').filter({ hasText: 'Installer or driver disc for Windows 11' })).toContainText('4.3 GB');
+	await expect(
+		files.getByRole('row').filter({ hasText: 'Installer or driver disc for Windows 11' })
+	).toContainText('4.3 GB');
 });
 
-test('a download fails without internet and says why, then can be tried again', async ({ page }) => {
+test('a download fails without internet and says why, then can be tried again', async ({
+	page
+}) => {
 	await loginAs(page, 'admin');
 	await page.goto('/images');
 	const virtio = step(page, 'Windows 11', VIRTIO);
 	await virtio.getByRole('button', { name: 'Download', exact: true }).click();
 
 	// A toast that says what failed and what to do.
-	await expect(toasts(page).getByText(`Couldn’t download ${VIRTIO}`)).toBeVisible({ timeout: 10_000 });
+	await expect(toasts(page).getByText(`Couldn’t download ${VIRTIO}`)).toBeVisible({
+		timeout: 10_000
+	});
 	await expect(toasts(page).getByText(/^Check the host's internet connection/)).toBeVisible();
 
 	// The step says it didn't work, in a sentence (no "backend error:" log prefix), and offers it again.
@@ -79,8 +98,12 @@ test('first run: no base images yet, and a failed Ubuntu download', async ({ pag
 	await resetFixture(request, 'empty');
 	await loginAs(page, 'admin');
 	await page.goto('/images');
-	await expect(page.getByRole('note').filter({ hasText: 'No base images yet.' })).toContainText('Ubuntu Server is quickest');
-	await expect(page.getByRole('region', { name: 'Files in the library' }).getByText('No files yet.')).toBeVisible();
+	await expect(page.getByRole('note').filter({ hasText: 'No base images yet.' })).toContainText(
+		'Ubuntu Server is quickest'
+	);
+	await expect(
+		page.getByRole('region', { name: 'Files in the library' }).getByText('No files yet.')
+	).toBeVisible();
 	const ubuntu = step(page, 'Ubuntu Server 24.04', 'Base image');
 	// The page's one primary action.
 	const download = ubuntu.getByRole('button', { name: 'Download', exact: true });
@@ -91,10 +114,14 @@ test('first run: no base images yet, and a failed Ubuntu download', async ({ pag
 	await expect(ubuntu.getByRole('button', { name: 'Download again' })).toBeVisible();
 });
 
-test('use a file on the host: checks the path, then adds it; the base image can then be built', async ({ page }, testInfo) => {
+test('use a file on the host: checks the path, then adds it; the base image can then be built', async ({
+	page
+}, testInfo) => {
 	await loginAs(page, 'admin');
 	await page.goto('/images');
-	await step(page, 'Windows 11', VIRTIO).getByRole('button', { name: 'Use a file on the host…' }).click();
+	await step(page, 'Windows 11', VIRTIO)
+		.getByRole('button', { name: 'Use a file on the host…' })
+		.click();
 	const dialog = page.getByRole('dialog', { name: `Add the ${VIRTIO} file` });
 	await expect(dialog).toBeVisible();
 	const path = dialog.getByLabel('Path on the host');
@@ -103,7 +130,9 @@ test('use a file on the host: checks the path, then adds it; the base image can 
 	// Checked as you go: a relative path, a folder.
 	await path.fill('virtio-win.iso');
 	await dialog.getByRole('button', { name: 'Add and check it' }).click();
-	await expect(dialog.getByText('Use the full path, starting with /, like /srv/iso/Win11.iso.')).toBeVisible();
+	await expect(
+		dialog.getByText('Use the full path, starting with /, like /srv/iso/Win11.iso.')
+	).toBeVisible();
 	await expect(path).toHaveAttribute('aria-invalid', 'true');
 	await path.fill('/srv/iso/');
 	await expect(dialog.getByText('That’s a folder. Enter the file’s path.')).toBeVisible();
@@ -123,7 +152,9 @@ test('use a file on the host: checks the path, then adds it; the base image can 
 	await path.fill(file);
 	await dialog.getByRole('button', { name: 'Add and check it' }).click();
 	await expect(dialog).toBeHidden();
-	await expect(toasts(page).getByText(`${VIRTIO} is in the library`)).toBeVisible({ timeout: 10_000 });
+	await expect(toasts(page).getByText(`${VIRTIO} is in the library`)).toBeVisible({
+		timeout: 10_000
+	});
 	await expect(step(page, 'Windows 11', VIRTIO)).toContainText('Ready');
 	await expect(step(page, 'Windows 11', VIRTIO)).toContainText(file);
 	await expect(card(page, 'Windows 11').getByText('2 of 3 steps done.')).toBeVisible();
@@ -132,7 +163,9 @@ test('use a file on the host: checks the path, then adds it; the base image can 
 
 	// The base image is now the next thing to do. Its dialog says what a build takes;
 	// fake mode can't really build one, so stop there.
-	const build = step(page, 'Windows 11', 'Base image').getByRole('button', { name: 'Build base image…' });
+	const build = step(page, 'Windows 11', 'Base image').getByRole('button', {
+		name: 'Build base image…'
+	});
 	await expect(build).toBeVisible();
 	await build.click();
 	const confirm = page.getByRole('dialog', { name: 'Build the Windows 11 base image?' });
@@ -160,7 +193,9 @@ test('delete an installer: asks first, then the step is open again', async ({ pa
 	await expect(toasts(page).getByText('Windows 11 was removed from the library')).toBeVisible();
 	await expect(files.getByRole('row')).toHaveCount(2);
 	await expect(step(page, 'Windows 11', 'Installer ISO')).toContainText('Not added yet');
-	await expect(step(page, 'Windows 11', 'Installer ISO').getByRole('button', { name: 'Add the file…' })).toBeVisible();
+	await expect(
+		step(page, 'Windows 11', 'Installer ISO').getByRole('button', { name: 'Add the file…' })
+	).toBeVisible();
 	await expect(card(page, 'Windows 11').getByText('0 of 3 steps done.')).toBeVisible();
 });
 
@@ -168,8 +203,12 @@ test('a member sees the same states, read-only', async ({ page }) => {
 	await loginAs(page, 'member');
 	await page.goto('/images');
 	const main = page.getByRole('main');
-	await expect(main.getByRole('note').filter({ hasText: 'Only admins can add, build or delete images.' })).toBeVisible();
-	await expect(card(page, 'Ubuntu Server 24.04').getByRole('link', { name: 'New Ubuntu Server 24.04 machine' })).toBeVisible();
+	await expect(
+		main.getByRole('note').filter({ hasText: 'Only admins can add, build or delete images.' })
+	).toBeVisible();
+	await expect(
+		card(page, 'Ubuntu Server 24.04').getByRole('link', { name: 'New Ubuntu Server 24.04 machine' })
+	).toBeVisible();
 	// A ready OS doesn't show members its checklist; one that isn't says who can help.
 	await expect(steps(page, 'Ubuntu Server 24.04')).toHaveCount(0);
 	await expect(card(page, 'Windows 11').getByText('Not set up yet. Ask an admin.')).toBeVisible();
@@ -179,12 +218,18 @@ test('a member sees the same states, read-only', async ({ page }) => {
 });
 
 for (const width of WIDTHS) {
-	test(`nothing overflows at ${width}px, as admin and member, with a failed download`, async ({ page }) => {
+	test(`nothing overflows at ${width}px, as admin and member, with a failed download`, async ({
+		page
+	}) => {
 		await page.setViewportSize({ width, height: 900 });
 		await loginAs(page, 'admin');
 		await page.goto('/images');
-		await step(page, 'Windows 11', VIRTIO).getByRole('button', { name: 'Download', exact: true }).click();
-		await expect(step(page, 'Windows 11', VIRTIO)).toContainText('Didn’t work', { timeout: 10_000 });
+		await step(page, 'Windows 11', VIRTIO)
+			.getByRole('button', { name: 'Download', exact: true })
+			.click();
+		await expect(step(page, 'Windows 11', VIRTIO)).toContainText('Didn’t work', {
+			timeout: 10_000
+		});
 		await expectNoOverflow(page, page.getByRole('main'));
 		await loginAs(page, 'member');
 		await page.reload();

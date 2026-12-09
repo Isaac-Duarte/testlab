@@ -1,9 +1,18 @@
 // Base images made from machines (WP-21): Make base image… on the machine page, the
 // "Made from machines" section on Images, and starting from one in New machine.
 import type { Page } from '@playwright/test';
-import { expect, expectNoOverflow, loginAs, resetFixture, test, WIDTHS, type Seeded } from '../support';
+import {
+	expect,
+	expectNoOverflow,
+	loginAs,
+	resetFixture,
+	test,
+	WIDTHS,
+	type Seeded
+} from '../support';
 
-const toast = (page: Page, title: string) => page.getByRole('region', { name: 'Notifications' }).getByText(title, { exact: true });
+const toast = (page: Page, title: string) =>
+	page.getByRole('region', { name: 'Notifications' }).getByText(title, { exact: true });
 
 async function open(page: Page, seeded: Seeded, name: string) {
 	await page.goto(`/machines/${seeded.machines[name]}`);
@@ -24,7 +33,9 @@ test('the owner makes a base image from a running Windows machine', async ({ pag
 	const dialog = page.getByRole('dialog', { name: 'Make a base image from max-win' });
 	await expect(dialog).toBeVisible();
 	// Says what happens to the machine, how long and what it costs.
-	await expect(dialog.getByText('Takes a safety snapshot of max-win, including what’s running.')).toBeVisible();
+	await expect(
+		dialog.getByText('Takes a safety snapshot of max-win, including what’s running.')
+	).toBeVisible();
 	await expect(dialog.getByText(/Puts max-win back exactly as it was \(running\)/)).toBeVisible();
 	await expect(dialog.getByText(/Takes about 15 min, longer on a busy host\./)).toBeVisible();
 	await dialog.getByLabel('Image name').fill('Win11 e2e image');
@@ -32,7 +43,9 @@ test('the owner makes a base image from a running Windows machine', async ({ pag
 	await dialog.getByRole('button', { name: 'Make base image' }).click();
 	await expect(dialog).toBeHidden();
 
-	await expect(toast(page, 'Base image “Win11 e2e image” is ready')).toBeVisible({ timeout: 20_000 });
+	await expect(toast(page, 'Base image “Win11 e2e image” is ready')).toBeVisible({
+		timeout: 20_000
+	});
 	await expect(page.getByRole('main').getByText('Status: Running', { exact: true })).toBeVisible();
 
 	await page.goto('/images');
@@ -69,7 +82,9 @@ test('only Windows machines of yours offer Make base image', async ({ page }) =>
 	await expect(page.getByRole('button', { name: 'More actions' })).toHaveCount(0);
 });
 
-test('the Agent tab explains Start on first boot and links to Make base image', async ({ page }) => {
+test('the Agent tab explains Start on first boot and links to Make base image', async ({
+	page
+}) => {
 	await loginAs(page, 'member');
 	await page.goto(`/machines/${ids.machines['max-win']}?tab=agent`);
 	const group = page.getByRole('group', { name: 'For a base image' });
@@ -113,7 +128,9 @@ test('new machine from a base image made from a machine', async ({ page }) => {
 	await expect(page.getByText(/already has the ControlUp agent/)).toBeVisible();
 	await expect(page.getByRole('radio', { name: /^No agent/ })).toBeChecked();
 	await page.getByRole('button', { name: 'Next: review and name' }).click();
-	await expect(page.getByText('Windows 11, from the base image Win11 with Office').first()).toBeVisible();
+	await expect(
+		page.getByText('Windows 11, from the base image Win11 with Office').first()
+	).toBeVisible();
 	await page.getByRole('button', { name: 'Create machine' }).click();
 	await expect(page.getByText(/It’s (on its way|ready to use)\./)).toBeVisible({ timeout: 10_000 });
 
@@ -128,18 +145,32 @@ test('New machine from it opens the wizard with the image picked', async ({ page
 	await loginAs(page, 'olga');
 	await page.goto('/images');
 	const made = page.getByRole('region', { name: 'Made from machines' });
-	await made.getByRole('listitem').filter({ hasText: 'Win11 dev tools' }).getByRole('link', { name: 'New machine from it' }).click();
+	await made
+		.getByRole('listitem')
+		.filter({ hasText: 'Win11 dev tools' })
+		.getByRole('link', { name: 'New machine from it' })
+		.click();
 	await expect(page.getByRole('heading', { level: 1, name: 'New machine' })).toBeVisible();
 	await expect(page.getByRole('radio', { name: /^Windows 11/ })).toBeChecked();
-	await expect(page.getByRole('radiogroup', { name: 'Start from' }).getByRole('radio', { name: /^Win11 dev tools/ })).toBeChecked();
+	await expect(
+		page
+			.getByRole('radiogroup', { name: 'Start from' })
+			.getByRole('radio', { name: /^Win11 dev tools/ })
+	).toBeChecked();
 });
 
 for (const width of WIDTHS) {
-	test(`nothing overflows at ${width}px: Images, Make base image dialog, New machine with a base image`, async ({ page }) => {
+	test(`nothing overflows at ${width}px: Images, Make base image dialog, New machine with a base image`, async ({
+		page
+	}) => {
 		await page.setViewportSize({ width, height: 900 });
 		await loginAs(page, 'member');
 		await page.goto('/images');
-		await expect(page.getByRole('region', { name: 'Made from machines' }).getByText('Win11 with Office', { exact: true })).toBeVisible();
+		await expect(
+			page
+				.getByRole('region', { name: 'Made from machines' })
+				.getByText('Win11 with Office', { exact: true })
+		).toBeVisible();
 		await expectNoOverflow(page, page.getByRole('main'));
 
 		await open(page, ids, 'max-win');
@@ -156,12 +187,17 @@ for (const width of WIDTHS) {
 
 		await page.goto('/machines/new');
 		await page.getByRole('radio', { name: /^Windows 11/ }).click();
-		await page.getByRole('radiogroup', { name: 'Start from' }).getByRole('radio', { name: /^Win11 with Office/ }).click();
+		await page
+			.getByRole('radiogroup', { name: 'Start from' })
+			.getByRole('radio', { name: /^Win11 with Office/ })
+			.click();
 		await expectNoOverflow(page, page.getByRole('main'));
 		await page.getByRole('button', { name: 'Next: size' }).click();
 		await page.getByRole('button', { name: 'Next: agent' }).click();
 		await page.getByRole('button', { name: 'Next: review and name' }).click();
-		await expect(page.getByText('Windows 11, from the base image Win11 with Office').first()).toBeVisible();
+		await expect(
+			page.getByText('Windows 11, from the base image Win11 with Office').first()
+		).toBeVisible();
 		await expectNoOverflow(page, page.getByRole('main'));
 	});
 }

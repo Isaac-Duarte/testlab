@@ -12,7 +12,10 @@ for (const s of SCREENS) {
 			await signIn(page, s.who);
 			await s.open(page, ids);
 			await settled(page);
-			await expect(page).toHaveScreenshot(`${s.name}-${w.name}.png`, { fullPage: true, mask: s.mask?.(page) ?? [] });
+			await expect(page).toHaveScreenshot(`${s.name}-${w.name}.png`, {
+				fullPage: true,
+				mask: s.mask?.(page) ?? []
+			});
 		});
 	}
 }

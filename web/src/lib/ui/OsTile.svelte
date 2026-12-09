@@ -12,8 +12,18 @@
 </script>
 
 <div class="stack" style="gap:6px">
-	<RadioGroup.Item value={choice.id} disabled={!!choice.unavailable} class="tile {choice.unavailable ? 'off' : ''}" aria-describedby="os-note-{choice.id}" style="flex:1">
-		<span style="display:flex;justify-content:space-between;align-items:flex-start;width:100%;{choice.unavailable ? 'opacity:0.7' : ''}">
+	<RadioGroup.Item
+		value={choice.id}
+		disabled={!!choice.unavailable}
+		class="tile {choice.unavailable ? 'off' : ''}"
+		aria-describedby="os-note-{choice.id}"
+		style="flex:1"
+	>
+		<span
+			style="display:flex;justify-content:space-between;align-items:flex-start;width:100%;{choice.unavailable
+				? 'opacity:0.7'
+				: ''}"
+		>
 			<OsIcon kind={choice.kind} />
 			<span class="radio"><span></span></span>
 		</span>
@@ -21,11 +31,23 @@
 			<span style="font-weight:600;font-size:15px">{choice.name}</span>
 			<span style="font-size:12.5px;color:var(--muted-foreground)">{choice.desc}</span>
 		</span>
-		<span id="os-note-{choice.id}" class="xs" style="font-weight:500;color:{choice.unavailable ? 'var(--status-error-text)' : 'var(--muted-foreground)'}">
+		<span
+			id="os-note-{choice.id}"
+			class="xs"
+			style="font-weight:500;color:{choice.unavailable
+				? 'var(--status-error-text)'
+				: 'var(--muted-foreground)'}"
+		>
 			{choice.unavailable ?? readyIn(choice.minutes)}
 		</span>
 	</RadioGroup.Item>
 	{#if fix}
-		<a class="xs" href="/images#setup-{choice.id}" style="display:inline-flex;gap:4px;align-items:center;padding-left:4px"><Icon name="chevronRight" size={12} />{fix}</a>
+		<a
+			class="xs"
+			href="/images#setup-{choice.id}"
+			style="display:inline-flex;gap:4px;align-items:center;padding-left:4px"
+		>
+			<Icon name="chevronRight" size={12} />{fix}
+		</a>
 	{/if}
 </div>

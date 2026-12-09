@@ -8,7 +8,11 @@ const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];
 
 for (const theme of ['dark', 'light'] as const) {
 	for (const w of WIDTHS) {
-		test(`axe: key screens have no WCAG 2.1 A/AA violations (${theme}, ${w.name})`, async ({ page, request, seeded }) => {
+		test(`axe: key screens have no WCAG 2.1 A/AA violations (${theme}, ${w.name})`, async ({
+			page,
+			request,
+			seeded
+		}) => {
 			test.setTimeout(120_000);
 			await page.setViewportSize({ width: w.width, height: w.height });
 			if (theme === 'light') await useLightTheme(page);
@@ -22,7 +26,8 @@ for (const theme of ['dark', 'light'] as const) {
 				await settled(page);
 				const r = await new AxeBuilder({ page }).withTags(TAGS).analyze();
 				for (const v of r.violations) {
-					for (const n of v.nodes) found.push(`${s.name}: ${v.id} (${v.impact}) ${v.help}: ${n.target.join(' ')}`);
+					for (const n of v.nodes)
+						found.push(`${s.name}: ${v.id} (${v.impact}) ${v.help}: ${n.target.join(' ')}`);
 				}
 			}
 			expect(found).toEqual([]);

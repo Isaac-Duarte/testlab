@@ -6,7 +6,13 @@
 	import { gb } from '#lib/domain/format.js';
 	import Meter from './Meter.svelte';
 
-	let { value, name, blurb, cost, recommended = false }: { value: string; name: string; blurb: string; cost: Cost; recommended?: boolean } = $props();
+	let {
+		value,
+		name,
+		blurb,
+		cost,
+		recommended = false
+	}: { value: string; name: string; blurb: string; cost: Cost; recommended?: boolean } = $props();
 
 	const r = $derived(cost.resources);
 	const tag = $derived(cost.tag || (recommended ? 'Recommended' : ''));
@@ -18,15 +24,28 @@
 		{#if tag}
 			<span
 				class="xs"
-				style="font-weight:600;padding:2px 8px;border-radius:9999px;background:{cost.fits ? 'var(--accent)' : 'var(--status-error-soft)'};color:{cost.fits
+				style="font-weight:600;padding:2px 8px;border-radius:9999px;background:{cost.fits
+					? 'var(--accent)'
+					: 'var(--status-error-soft)'};color:{cost.fits
 					? 'var(--accent-foreground)'
-					: 'var(--status-error-text)'}">{tag}</span
+					: 'var(--status-error-text)'}"
 			>
+				{tag}
+			</span>
 		{/if}
 	</span>
-	<span class="num" style="font-family:var(--font-display);font-size:26px;font-weight:600;letter-spacing:-0.02em;line-height:1;{cost.fits ? '' : 'opacity:0.7'}"
-		>{gb(r.memory_mib).replace(/ [GM]B$/, '')}<span style="font-size:14px;font-family:var(--font-sans);font-weight:500;color:var(--muted-foreground)">&nbsp;{gb(r.memory_mib).endsWith('MB') ? 'MB' : 'GB'} RAM</span></span
+	<span
+		class="num"
+		style="font-family:var(--font-display);font-size:26px;font-weight:600;letter-spacing:-0.02em;line-height:1;{cost.fits
+			? ''
+			: 'opacity:0.7'}"
 	>
+		{gb(r.memory_mib).replace(/ [GM]B$/, '')}<span
+			style="font-size:14px;font-family:var(--font-sans);font-weight:500;color:var(--muted-foreground)"
+		>
+			&nbsp;{gb(r.memory_mib).endsWith('MB') ? 'MB' : 'GB'} RAM
+		</span>
+	</span>
 	<span class="sm muted">{r.vcpus} vCPU, disk up to {r.disk_gib} GB. {blurb}</span>
 	<span class="stack" style="gap:6px;width:100%">
 		{#if cost.host.known}
@@ -41,7 +60,14 @@
 				]}
 			/>
 		{/if}
-		<span id="size-cost-{value}" style="font-size:12.5px;color:{cost.fits ? 'var(--muted-foreground)' : 'var(--status-error-text)'}">{cost.line}</span>
+		<span
+			id="size-cost-{value}"
+			style="font-size:12.5px;color:{cost.fits
+				? 'var(--muted-foreground)'
+				: 'var(--status-error-text)'}"
+		>
+			{cost.line}
+		</span>
 	</span>
 {/snippet}
 
@@ -50,8 +76,17 @@
 		{@render body()}
 	</RadioGroup.Item>
 {:else}
-	<div class="tile off" role="radio" aria-checked="false" aria-disabled="true" aria-describedby="size-cost-{value}" style="gap:12px">
+	<div
+		class="tile off"
+		role="radio"
+		aria-checked="false"
+		aria-disabled="true"
+		aria-describedby="size-cost-{value}"
+		style="gap:12px"
+	>
 		{@render body()}
-		<a class="btn btn-sec btn-sm" href="/" style="align-self:flex-start">Show my running machines</a>
+		<a class="btn btn-sec btn-sm" href="/" style="align-self:flex-start">
+			Show my running machines
+		</a>
 	</div>
 {/if}

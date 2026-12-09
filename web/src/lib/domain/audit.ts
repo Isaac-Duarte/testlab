@@ -21,7 +21,11 @@ const SETTING_NAMES: Record<string, string> = {
 };
 
 const OS_NAMES: Record<string, string> = { windows: 'Windows', linux: 'Linux', mac_os: 'macOS' };
-const METHOD_WORDS: Record<string, string> = { automatic: 'automatic', guided: 'guided steps', off: 'off' };
+const METHOD_WORDS: Record<string, string> = {
+	automatic: 'automatic',
+	guided: 'guided steps',
+	off: 'off'
+};
 
 /** "Windows automatic, Linux guided steps" from an agent profile entry's per-OS methods. */
 function methodsText(d: Record<string, unknown>): string {
@@ -34,7 +38,8 @@ function methodsText(d: Record<string, unknown>): string {
 		.join(', ');
 }
 
-const str = (v: unknown) => (typeof v === 'string' ? v : v == null ? '' : String(v));
+const str = (v: unknown) =>
+	typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : '';
 
 /** "40 s", "5 min", "1 h 5 min" from seconds. */
 function duration(secs: unknown): string {
@@ -68,12 +73,26 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 	const snap = str(d.snapshot);
 	switch (a.action) {
 		case 'machine.create': {
-			const b = d.batch && typeof d.batch === 'object' ? (d.batch as Record<string, unknown>) : null;
+			const b =
+				d.batch && typeof d.batch === 'object' ? (d.batch as Record<string, unknown>) : null;
 			const of = b ? `${str(b.index)} of ${str(b.count)} at once` : '';
-			return { what: 'Created machine', on: name, details: [str(d.os_variant), str(d.size), of].filter(Boolean).join(', '), group: 'machines', tone: 'ok' };
+			return {
+				what: 'Created machine',
+				on: name,
+				details: [str(d.os_variant), str(d.size), of].filter(Boolean).join(', '),
+				group: 'machines',
+				tone: 'ok'
+			};
 		}
 		case 'machine.network':
-			return { what: 'Changed the network', on: name, details: str(d.before) && str(d.after) ? `${str(d.before)} to ${str(d.after)}` : str(d.after), group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Changed the network',
+				on: name,
+				details:
+					str(d.before) && str(d.after) ? `${str(d.before)} to ${str(d.after)}` : str(d.after),
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'machine.start':
 			return { what: 'Started machine', on: name, details: '', group: 'machines', tone: 'ok' };
 		case 'machine.stop':
@@ -85,12 +104,21 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				tone: 'neutral'
 			};
 		case 'machine.reboot':
-			return { what: 'Restarted machine', on: name, details: '', group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Restarted machine',
+				on: name,
+				details: '',
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'machine.delete':
 			return {
 				what: 'Deleted machine',
 				on: name,
-				details: d.reason === 'expired' ? 'Its date to delete itself passed' : 'With its disk and snapshots',
+				details:
+					d.reason === 'expired'
+						? 'Its date to delete itself passed'
+						: 'With its disk and snapshots',
 				group: 'machines',
 				tone: 'neutral'
 			};
@@ -103,62 +131,203 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				tone: 'neutral'
 			};
 		case 'machine.expiry_warning':
-			return { what: 'Warned: deletes itself soon', on: name, details: d.expires_at ? `On ${dateOnly(str(d.expires_at))}` : '', group: 'machines', tone: 'admin' };
+			return {
+				what: 'Warned: deletes itself soon',
+				on: name,
+				details: d.expires_at ? `On ${dateOnly(str(d.expires_at))}` : '',
+				group: 'machines',
+				tone: 'admin'
+			};
 		case 'machine.keep_running':
-			return { what: d.keep_running ? 'Turned on Keep running' : 'Turned off Keep running', on: name, details: '', group: 'machines', tone: 'neutral' };
+			return {
+				what: d.keep_running ? 'Turned on Keep running' : 'Turned off Keep running',
+				on: name,
+				details: '',
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'machine.update': {
 			const parts: string[] = [];
 			if (d.name !== undefined && d.name !== name) parts.push(`renamed to ${str(d.name)}`);
 			if (d.notes !== undefined) parts.push('notes changed');
 			if (d.shared !== undefined) parts.push(d.shared ? 'shared' : 'no longer shared');
-			return { what: 'Changed machine details', on: name, details: parts.join(', '), group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Changed machine details',
+				on: name,
+				details: parts.join(', '),
+				group: 'machines',
+				tone: 'neutral'
+			};
 		}
 		case 'machine.archive':
-			return { what: 'Archived machine', on: name, details: str(d.path) ? `To ${str(d.path)}` : '', group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Archived machine',
+				on: name,
+				details: str(d.path) ? `To ${str(d.path)}` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'machine.restore':
-			return { what: 'Restored machine from the archive', on: name, details: d.start ? 'And started it' : '', group: 'machines', tone: 'ok' };
+			return {
+				what: 'Restored machine from the archive',
+				on: name,
+				details: d.start ? 'And started it' : '',
+				group: 'machines',
+				tone: 'ok'
+			};
 		case 'machine.import':
-			return { what: 'Found an existing machine', on: name, details: 'Imported; Testlab won’t delete it', group: 'machines', tone: 'admin' };
+			return {
+				what: 'Found an existing machine',
+				on: name,
+				details: 'Imported; Testlab won’t delete it',
+				group: 'machines',
+				tone: 'admin'
+			};
 		case 'machine.claim':
-			return { what: 'Took over a machine from an older Testlab', on: name, details: str(d.backend_ref), group: 'machines', tone: 'admin' };
+			return {
+				what: 'Took over a machine from an older Testlab',
+				on: name,
+				details: str(d.backend_ref),
+				group: 'machines',
+				tone: 'admin'
+			};
 		case 'machine.forget':
-			return { what: 'Removed a machine that’s gone from the host', on: name, details: str(d.owner) ? `Was ${str(d.owner)}’s` : '', group: 'machines', tone: 'admin' };
+			return {
+				what: 'Removed a machine that’s gone from the host',
+				on: name,
+				details: str(d.owner) ? `Was ${str(d.owner)}’s` : '',
+				group: 'machines',
+				tone: 'admin'
+			};
 		case 'console.open':
-			return { what: 'Opened the console', on: name, details: str(d.protocol).toUpperCase(), group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Opened the console',
+				on: name,
+				details: str(d.protocol).toUpperCase(),
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'console.close':
-			return { what: 'Closed the console', on: name, details: duration(d.duration_secs) ? `After ${duration(d.duration_secs)}` : '', group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Closed the console',
+				on: name,
+				details: duration(d.duration_secs) ? `After ${duration(d.duration_secs)}` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'snapshot.create':
-			return { what: 'Took snapshot', on: name, details: d.automatic ? `${snap} (automatic, at creation)` : snap, group: 'machines', tone: 'ok' };
+			return {
+				what: 'Took snapshot',
+				on: name,
+				details: d.automatic ? `${snap} (automatic, at creation)` : snap,
+				group: 'machines',
+				tone: 'ok'
+			};
 		case 'snapshot.revert':
-			return { what: 'Went back to snapshot', on: name, details: snap, group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Went back to snapshot',
+				on: name,
+				details: snap,
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'snapshot.delete':
-			return { what: 'Deleted snapshot', on: name, details: snap, group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Deleted snapshot',
+				on: name,
+				details: snap,
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'machine.login.reveal':
-			return { what: 'Showed the sign-in details', on: name, details: str(d.username) ? `User ${str(d.username)}` : '', group: 'machines', tone: 'admin' };
+			return {
+				what: 'Showed the sign-in details',
+				on: name,
+				details: str(d.username) ? `User ${str(d.username)}` : '',
+				group: 'machines',
+				tone: 'admin'
+			};
 		case 'image.create_from_machine':
-			return { what: 'Started making a base image', on: name, details: str(d.image_name) ? `“${str(d.image_name)}”` : '', group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Started making a base image',
+				on: name,
+				details: str(d.image_name) ? `“${str(d.image_name)}”` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'image.create_from_machine.done':
-			return { what: 'Made a base image', on: str(d.name) || str(a.target_id), details: str(d.machine) ? `From ${str(d.machine)}` : '', group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Made a base image',
+				on: str(d.name) || str(a.target_id),
+				details: str(d.machine) ? `From ${str(d.machine)}` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'image.update':
-			return { what: 'Renamed or described a base image', on: str(d.name) || str(a.target_id), details: str(d.was) && str(d.was) !== str(d.name) ? `Was ${str(d.was)}` : '', group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Renamed or described a base image',
+				on: str(d.name) || str(a.target_id),
+				details: str(d.was) && str(d.was) !== str(d.name) ? `Was ${str(d.was)}` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'image.download':
-			return { what: 'Started downloading an image', on: str(a.target_id), details: '', group: 'admin', tone: 'admin' };
+			return {
+				what: 'Started downloading an image',
+				on: str(a.target_id),
+				details: '',
+				group: 'admin',
+				tone: 'admin'
+			};
 		case 'image.register':
-			return { what: 'Added an image file from the host', on: str(a.target_id), details: str(d.path), group: 'admin', tone: 'admin' };
+			return {
+				what: 'Added an image file from the host',
+				on: str(a.target_id),
+				details: str(d.path),
+				group: 'admin',
+				tone: 'admin'
+			};
 		case 'image.build':
-			return { what: 'Started building a base image', on: str(a.target_id), details: '', group: 'admin', tone: 'admin' };
+			return {
+				what: 'Started building a base image',
+				on: str(a.target_id),
+				details: '',
+				group: 'admin',
+				tone: 'admin'
+			};
 		case 'image.backup':
-			return { what: 'Backed up a base image', on: str(d.name) || str(a.target_id), details: str(d.path) ? `To ${str(d.path)}` : '', group: 'admin', tone: 'admin' };
+			return {
+				what: 'Backed up a base image',
+				on: str(d.name) || str(a.target_id),
+				details: str(d.path) ? `To ${str(d.path)}` : '',
+				group: 'admin',
+				tone: 'admin'
+			};
 		case 'image.restore':
-			return { what: 'Restored a base image from a backup', on: str(d.name) || str(a.target_id), details: str(d.from) ? `From ${str(d.from)}` : '', group: 'admin', tone: 'admin' };
+			return {
+				what: 'Restored a base image from a backup',
+				on: str(d.name) || str(a.target_id),
+				details: str(d.from) ? `From ${str(d.from)}` : '',
+				group: 'admin',
+				tone: 'admin'
+			};
 		case 'image.delete':
-			return { what: 'Deleted an image', on: str(d.name) || str(a.target_id), details: str(d.path), group: 'admin', tone: 'admin' };
+			return {
+				what: 'Deleted an image',
+				on: str(d.name) || str(a.target_id),
+				details: str(d.path),
+				group: 'admin',
+				tone: 'admin'
+			};
 		case 'host.update': {
 			const r = d.memory_reserve_mib as { before?: number; after?: number } | undefined;
 			return {
 				what: 'Changed the RAM held back',
 				on: 'The host',
-				details: r?.after != null ? `${r.before != null ? `${gb(r.before)} to ` : ''}${gb(r.after)}` : '',
+				details:
+					typeof r?.after === 'number'
+						? `${typeof r.before === 'number' ? `${gb(r.before)} to ` : ''}${gb(r.after)}`
+						: '',
 				group: 'admin',
 				tone: 'admin'
 			};
@@ -168,65 +337,161 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 			const h = d.idle_stop_hours as { before?: number; after?: number } | undefined;
 			const parts: string[] = [];
 			if (e && e.before !== e.after) parts.push(`automatic deletion ${e.after ? 'on' : 'off'}`);
-			if (h && h.before !== h.after) parts.push(h.after ? `idle stop after ${h.after} h` : 'idle stop off');
-			return { what: 'Changed expiry and idle stop', on: 'The host', details: parts.join(', '), group: 'admin', tone: 'admin' };
+			if (h && h.before !== h.after)
+				parts.push(h.after ? `idle stop after ${h.after} h` : 'idle stop off');
+			return {
+				what: 'Changed expiry and idle stop',
+				on: 'The host',
+				details: parts.join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
 		}
 		case 'team.settings': {
 			const q = d.default_quota as { after?: unknown } | undefined;
 			const r = d.audit_retention_days as { after?: number } | undefined;
 			const parts: string[] = [];
 			if (q?.after) parts.push(`new members get ${quotaText(q.after)}`);
-			if (r?.after != null) parts.push(`audit log kept ${r.after} days`);
-			return { what: 'Changed team defaults', on: 'The team', details: parts.join('; '), group: 'admin', tone: 'admin' };
+			if (typeof r?.after === 'number') parts.push(`audit log kept ${r.after} days`);
+			return {
+				what: 'Changed team defaults',
+				on: 'The team',
+				details: parts.join('; '),
+				group: 'admin',
+				tone: 'admin'
+			};
 		}
 		case 'setting.update':
-			return { what: 'Changed help text', on: SETTING_NAMES[str(d.key)] ?? str(d.key), details: '', group: 'admin', tone: 'admin' };
+			return {
+				what: 'Changed help text',
+				on: SETTING_NAMES[str(d.key)] ?? str(d.key),
+				details: '',
+				group: 'admin',
+				tone: 'admin'
+			};
 		case 'job.cancel':
-			return { what: 'Cancelled a job', on: str(d.kind).replace(/_/g, ' '), details: '', group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Cancelled a job',
+				on: str(d.kind).replace(/_/g, ' '),
+				details: '',
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'user.update': {
 			const before = d.before as Record<string, unknown> | undefined;
 			const after = d.after as Record<string, unknown> | undefined;
 			const parts: string[] = [];
-			if (before?.role !== after?.role) parts.push(`role ${str(before?.role)} to ${str(after?.role)}`);
-			if (JSON.stringify(before?.quota) !== JSON.stringify(after?.quota)) parts.push(`quota now ${quotaText(after?.quota)}`);
-			return { what: 'Changed role or quota', on: str(d.login), details: parts.join('; '), group: 'admin', tone: 'admin' };
+			if (before?.role !== after?.role)
+				parts.push(`role ${str(before?.role)} to ${str(after?.role)}`);
+			if (JSON.stringify(before?.quota) !== JSON.stringify(after?.quota))
+				parts.push(`quota now ${quotaText(after?.quota)}`);
+			return {
+				what: 'Changed role or quota',
+				on: str(d.login),
+				details: parts.join('; '),
+				group: 'admin',
+				tone: 'admin'
+			};
 		}
 		case 'agent_profile.create':
-			return { what: 'Created agent profile', on: str(d.name), details: methodsText(d), group: 'admin', tone: 'admin' };
+			return {
+				what: 'Created agent profile',
+				on: str(d.name),
+				details: methodsText(d),
+				group: 'admin',
+				tone: 'admin'
+			};
 		case 'agent_profile.update': {
 			const parts: string[] = [];
 			if (d.renamed) parts.push('renamed');
 			if (d.tenant_changed) parts.push('tenant changed');
 			if (d.code_changed) parts.push('registration code changed');
-			if (d.group != null) parts.push('device group changed');
-			if (d.proxy != null || d.proxy_test_ip != null) parts.push('proxy changed');
+			if (d.group !== null && d.group !== undefined) parts.push('device group changed');
+			if (
+				(d.proxy !== null && d.proxy !== undefined) ||
+				(d.proxy_test_ip !== null && d.proxy_test_ip !== undefined)
+			)
+				parts.push('proxy changed');
 			const methods = methodsText(d);
 			if (methods) parts.push(methods);
-			return { what: 'Changed agent profile', on: str(d.name), details: parts.join(', '), group: 'admin', tone: 'admin' };
+			return {
+				what: 'Changed agent profile',
+				on: str(d.name),
+				details: parts.join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
 		}
 		case 'agent_profile.delete':
-			return { what: 'Deleted agent profile', on: str(d.name), details: '', group: 'admin', tone: 'admin' };
+			return {
+				what: 'Deleted agent profile',
+				on: str(d.name),
+				details: '',
+				group: 'admin',
+				tone: 'admin'
+			};
 		case 'agent_profile.reveal_code':
-			return { what: 'Showed a registration code', on: str(d.name), details: '', group: 'admin', tone: 'admin' };
+			return {
+				what: 'Showed a registration code',
+				on: str(d.name),
+				details: '',
+				group: 'admin',
+				tone: 'admin'
+			};
 		case 'agent_profile.upload_installer':
 		case 'agent_profile.download_installer':
 			return {
-				what: a.action === 'agent_profile.upload_installer' ? 'Uploaded an agent installer' : 'Downloaded the latest agent installer',
+				what:
+					a.action === 'agent_profile.upload_installer'
+						? 'Uploaded an agent installer'
+						: 'Downloaded the latest agent installer',
 				on: str(d.name),
-				details: [str(d.file_name), OS_NAMES[str(d.os)] ? `for ${OS_NAMES[str(d.os)]}` : ''].filter(Boolean).join(' '),
+				details: [str(d.file_name), OS_NAMES[str(d.os)] ? `for ${OS_NAMES[str(d.os)]}` : '']
+					.filter(Boolean)
+					.join(' '),
 				group: 'admin',
 				tone: 'admin'
 			};
 		case 'agent.install':
-			return { what: 'Started installing the agent', on: name, details: d.start_on_first_boot ? 'Starts on first boot' : '', group: 'machines', tone: 'ok' };
+			return {
+				what: 'Started installing the agent',
+				on: name,
+				details: d.start_on_first_boot ? 'Starts on first boot' : '',
+				group: 'machines',
+				tone: 'ok'
+			};
 		case 'agent.uninstall':
-			return { what: 'Removed the agent', on: name, details: '', group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Removed the agent',
+				on: name,
+				details: '',
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'agent.check':
-			return { what: 'Checked the agent', on: name, details: '', group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Checked the agent',
+				on: name,
+				details: '',
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'agent.collect_logs':
-			return { what: 'Collected agent logs', on: name, details: '', group: 'machines', tone: 'neutral' };
+			return {
+				what: 'Collected agent logs',
+				on: name,
+				details: '',
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'agent.guided_complete':
-			return { what: 'Finished the guided agent steps', on: name, details: '', group: 'machines', tone: 'ok' };
+			return {
+				what: 'Finished the guided agent steps',
+				on: name,
+				details: '',
+				group: 'machines',
+				tone: 'ok'
+			};
 		default:
 			return {
 				what: humanize(a.action),

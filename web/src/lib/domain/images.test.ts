@@ -2,7 +2,16 @@ import { describe, expect, it } from 'vitest';
 import type { CatalogMedia } from '#lib/api/types/CatalogMedia.js';
 import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
 import type { Image } from '#lib/api/types/Image.js';
-import { checkHostPath, deleteBlocker, deleteEffect, fileSize, osSetup, pickImage, setupSummary, usedByLine } from './images.js';
+import {
+	checkHostPath,
+	deleteBlocker,
+	deleteEffect,
+	fileSize,
+	osSetup,
+	pickImage,
+	setupSummary,
+	usedByLine
+} from './images.js';
 
 function os(p: Partial<CatalogOs> = {}): CatalogOs {
 	return {
@@ -27,7 +36,14 @@ function os(p: Partial<CatalogOs> = {}): CatalogOs {
 	};
 }
 
-const MEDIA: CatalogMedia[] = [{ id: 'virtio-win', name: 'virtio-win drivers and guest tools', description: '', downloadable: true }];
+const MEDIA: CatalogMedia[] = [
+	{
+		id: 'virtio-win',
+		name: 'virtio-win drivers and guest tools',
+		description: '',
+		downloadable: true
+	}
+];
 
 let n = 0;
 function img(p: Partial<Image> = {}): Image {
@@ -59,7 +75,9 @@ describe('osSetup (build)', () => {
 			['virtio-win drivers and guest tools', 'missing'],
 			['Base image', 'blocked']
 		]);
-		expect(s.items[2].waitingFor).toBe('the installer ISO and the virtio-win drivers and guest tools');
+		expect(s.items[2].waitingFor).toBe(
+			'the installer ISO and the virtio-win drivers and guest tools'
+		);
 		expect(s.items[1].downloadable).toBe(true);
 		expect(s.items[0].downloadable).toBe(false);
 		expect(s.next?.label).toBe('Installer ISO');
@@ -76,10 +94,18 @@ describe('osSetup (build)', () => {
 
 	it('a build in progress and a finished one', () => {
 		const discs = [img(), img({ catalog_id: 'virtio-win' })];
-		const building = osSetup(os(), [...discs, img({ kind: 'golden', state: 'pending', job_id: 'j' })], MEDIA);
+		const building = osSetup(
+			os(),
+			[...discs, img({ kind: 'golden', state: 'pending', job_id: 'j' })],
+			MEDIA
+		);
 		expect(building.items[2].state).toBe('working');
 		expect(setupSummary(building)).toBe('Building the base image…');
-		const done = osSetup(os({ available: true, reason: undefined }), [...discs, img({ kind: 'golden', used_by: 2 })], MEDIA);
+		const done = osSetup(
+			os({ available: true, reason: undefined }),
+			[...discs, img({ kind: 'golden', used_by: 2 })],
+			MEDIA
+		);
 		expect(done.ready).toBe(true);
 		expect(done.next).toBeUndefined();
 		expect(setupSummary(done)).toMatch(/^Ready/);
@@ -88,18 +114,48 @@ describe('osSetup (build)', () => {
 
 describe('osSetup (download, manual)', () => {
 	it('a cloud image is one step: download the base image', () => {
-		const ubu = os({ id: 'ubuntu-24.04-server', os: 'linux', setup: 'download', needs: [], downloadable: true, name: 'Ubuntu Server 24.04' });
+		const ubu = os({
+			id: 'ubuntu-24.04-server',
+			os: 'linux',
+			setup: 'download',
+			needs: [],
+			downloadable: true,
+			name: 'Ubuntu Server 24.04'
+		});
 		const s = osSetup(ubu, [], MEDIA);
 		expect(s.items).toHaveLength(1);
-		expect(s.items[0]).toMatchObject({ label: 'Base image', kind: 'golden', state: 'missing', downloadable: true });
-		const failed = osSetup(ubu, [img({ catalog_id: ubu.id, kind: 'golden', state: 'failed', error: 'checksum mismatch' })], MEDIA);
+		expect(s.items[0]).toMatchObject({
+			label: 'Base image',
+			kind: 'golden',
+			state: 'missing',
+			downloadable: true
+		});
+		const failed = osSetup(
+			ubu,
+			[img({ catalog_id: ubu.id, kind: 'golden', state: 'failed', error: 'checksum mismatch' })],
+			MEDIA
+		);
 		expect(failed.items[0].state).toBe('failed');
 		expect(setupSummary(failed)).toMatch(/failed\. See below, then try again/);
 	});
 
 	it('a desktop built on the cloud image: download that image, then build', () => {
-		const ubu = os({ id: 'ubuntu-24.04-server', os: 'linux', setup: 'download', needs: [], downloadable: true, name: 'Ubuntu Server 24.04' });
-		const desk = os({ id: 'ubuntu-24.04-desktop', os: 'linux', setup: 'build', needs: [ubu.id], build_from: ubu.id, name: 'Ubuntu Desktop 24.04' });
+		const ubu = os({
+			id: 'ubuntu-24.04-server',
+			os: 'linux',
+			setup: 'download',
+			needs: [],
+			downloadable: true,
+			name: 'Ubuntu Server 24.04'
+		});
+		const desk = os({
+			id: 'ubuntu-24.04-desktop',
+			os: 'linux',
+			setup: 'build',
+			needs: [ubu.id],
+			build_from: ubu.id,
+			name: 'Ubuntu Desktop 24.04'
+		});
 		const s = osSetup(desk, [], MEDIA, [ubu, desk]);
 		expect(s.items.map((i) => [i.label, i.catalogId, i.state])).toEqual([
 			['Ubuntu Server 24.04 image', ubu.id, 'missing'],
@@ -115,7 +171,14 @@ describe('osSetup (download, manual)', () => {
 	});
 
 	it('manual entries have no steps and say why', () => {
-		const s = osSetup(os({ setup: 'manual', reason: 'Not available yet: the Mac node arrives in a later release.' }), [], MEDIA);
+		const s = osSetup(
+			os({
+				setup: 'manual',
+				reason: 'Not available yet: the Mac node arrives in a later release.'
+			}),
+			[],
+			MEDIA
+		);
 		expect(s.items).toEqual([]);
 		expect(s.manual).toBe(true);
 		expect(setupSummary(s)).toMatch(/Mac node/);
@@ -136,15 +199,25 @@ describe('library helpers', () => {
 		expect(usedByLine({ kind: 'golden', used_by: 0 })).toBe('Not used');
 		expect(usedByLine({ kind: 'golden', used_by: 2 })).toBe('Used by 2 machines');
 		expect(usedByLine({ kind: 'iso', used_by: 1 })).toBe('Used by 1 base image');
-		expect(deleteBlocker(img({ kind: 'golden', used_by: 1, used_by_names: ['win-a'] }))).toBe('A machine is linked to it (win-a). Delete it first.');
-		expect(deleteBlocker(img({ kind: 'golden', used_by: 2, used_by_names: ['a', 'b'] }))).toBe('2 machines are linked to it (a, b). Delete them first.');
-		expect(deleteBlocker(img({ kind: 'golden', used_by: 7, used_by_names: ['a', 'b', 'c', 'd', 'e', 'f', 'g'] }))).toMatch(/\(a, b, c, d, e and 2 more\)/);
-		expect(deleteBlocker(img({ kind: 'iso', used_by: 1, used_by_names: ['Windows 11 base image'] }))).toBe(
-			'A base image was built from it (Windows 11 base image). Delete it first.'
+		expect(deleteBlocker(img({ kind: 'golden', used_by: 1, used_by_names: ['win-a'] }))).toBe(
+			'A machine is linked to it (win-a). Delete it first.'
 		);
+		expect(deleteBlocker(img({ kind: 'golden', used_by: 2, used_by_names: ['a', 'b'] }))).toBe(
+			'2 machines are linked to it (a, b). Delete them first.'
+		);
+		expect(
+			deleteBlocker(
+				img({ kind: 'golden', used_by: 7, used_by_names: ['a', 'b', 'c', 'd', 'e', 'f', 'g'] })
+			)
+		).toMatch(/\(a, b, c, d, e and 2 more\)/);
+		expect(
+			deleteBlocker(img({ kind: 'iso', used_by: 1, used_by_names: ['Windows 11 base image'] }))
+		).toBe('A base image was built from it (Windows 11 base image). Delete it first.');
 		expect(deleteBlocker(img({ state: 'pending' }))).toMatch(/still being/);
 		expect(deleteBlocker(img())).toBeUndefined();
-		expect(deleteEffect(img({ managed: false }))).toMatch(/Removed from Testlab only\. The file stays on the host \(\/srv\/iso\/win.iso\)/);
+		expect(deleteEffect(img({ managed: false }))).toMatch(
+			/Removed from Testlab only\. The file stays on the host \(\/srv\/iso\/win.iso\)/
+		);
 		expect(deleteEffect(img({ managed: true }))).toMatch(/deleted from the host/);
 	});
 

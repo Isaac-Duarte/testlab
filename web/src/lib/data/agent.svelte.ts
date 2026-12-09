@@ -15,11 +15,19 @@ export const agentKeys = {
 };
 
 export function agentProfilesQuery() {
-	return createQuery(() => ({ queryKey: agentKeys.profiles, queryFn: agentApi.profiles, staleTime: 60_000 }));
+	return createQuery(() => ({
+		queryKey: agentKeys.profiles,
+		queryFn: agentApi.profiles,
+		staleTime: 60_000
+	}));
 }
 
 export function machineAgentQuery(id: () => string, enabled: () => boolean = () => true) {
-	return createQuery(() => ({ queryKey: agentKeys.machine(id()), queryFn: () => agentApi.machineAgent(id()), enabled: !!id() && enabled() }));
+	return createQuery(() => ({
+		queryKey: agentKeys.machine(id()),
+		queryFn: () => agentApi.machineAgent(id()),
+		enabled: !!id() && enabled()
+	}));
 }
 
 type M = Pick<Machine, 'id' | 'name'>;
@@ -31,10 +39,19 @@ function refreshAgent(m: M) {
 }
 
 /** `startOnFirstBoot`: register on the next boot (ONLYSTARTONBOOT=1), for a base image. */
-export async function installAgent(m: M, profileId: string, profileName: string, startOnFirstBoot = false): Promise<Job | undefined> {
+export async function installAgent(
+	m: M,
+	profileId: string,
+	profileName: string,
+	startOnFirstBoot = false
+): Promise<Job | undefined> {
 	const failed = `Couldn’t install the agent on ${m.name}`;
 	const again = () => void installAgent(m, profileId, profileName, startOnFirstBoot);
-	const job = await attempt(() => agentApi.install(m.id, profileId, startOnFirstBoot), failed, again);
+	const job = await attempt(
+		() => agentApi.install(m.id, profileId, startOnFirstBoot),
+		failed,
+		again
+	);
 	if (job)
 		jobs.track(job, {
 			running: `Installing the agent on ${m.name}`,
@@ -50,7 +67,11 @@ export async function installAgent(m: M, profileId: string, profileName: string,
 
 export async function uninstallAgent(m: M): Promise<Job | undefined> {
 	const failed = `Couldn’t remove the agent from ${m.name}`;
-	const job = await attempt(() => agentApi.uninstall(m.id), failed, () => void uninstallAgent(m));
+	const job = await attempt(
+		() => agentApi.uninstall(m.id),
+		failed,
+		() => void uninstallAgent(m)
+	);
 	if (job)
 		jobs.track(job, {
 			running: `Removing the agent from ${m.name}`,
@@ -65,14 +86,28 @@ export async function uninstallAgent(m: M): Promise<Job | undefined> {
 
 export async function checkAgent(m: M): Promise<Job | undefined> {
 	const failed = `Couldn’t check the agent on ${m.name}`;
-	const job = await attempt(() => agentApi.check(m.id), failed, () => void checkAgent(m));
-	if (job) jobs.track(job, { done: `Checked the agent on ${m.name}`, failed, retry: () => void checkAgent(m), onDone: () => refreshAgent(m) });
+	const job = await attempt(
+		() => agentApi.check(m.id),
+		failed,
+		() => void checkAgent(m)
+	);
+	if (job)
+		jobs.track(job, {
+			done: `Checked the agent on ${m.name}`,
+			failed,
+			retry: () => void checkAgent(m),
+			onDone: () => refreshAgent(m)
+		});
 	return job;
 }
 
 export async function collectAgentLogs(m: M): Promise<Job | undefined> {
 	const failed = `Couldn’t collect the agent logs from ${m.name}`;
-	const job = await attempt(() => agentApi.collectLogs(m.id), failed, () => void collectAgentLogs(m));
+	const job = await attempt(
+		() => agentApi.collectLogs(m.id),
+		failed,
+		() => void collectAgentLogs(m)
+	);
 	if (job)
 		jobs.track(job, {
 			running: `Collecting agent logs from ${m.name}`,
@@ -86,14 +121,23 @@ export async function collectAgentLogs(m: M): Promise<Job | undefined> {
 }
 
 /** Tick or untick a guided step (or all of them); updates the cached agent from the answer. */
-export async function setGuidedStep(m: M, profileId: string, index: number | 'all', done = true): Promise<MachineAgent | undefined> {
+export async function setGuidedStep(
+	m: M,
+	profileId: string,
+	index: number | 'all',
+	done = true
+): Promise<MachineAgent | undefined> {
 	const r = await attempt(
-		() => (index === 'all' ? agentApi.guidedComplete(m.id, profileId) : agentApi.guidedStep(m.id, profileId, index, done)),
+		() =>
+			index === 'all'
+				? agentApi.guidedComplete(m.id, profileId)
+				: agentApi.guidedStep(m.id, profileId, index, done),
 		index === 'all' ? 'Couldn’t mark the steps done' : 'Couldn’t save that step'
 	);
 	if (r) {
 		queryClient.setQueryData(agentKeys.machine(m.id), r);
-		if (r.state === 'installed') void queryClient.invalidateQueries({ queryKey: keys.machine(m.id) });
+		if (r.state === 'installed')
+			void queryClient.invalidateQueries({ queryKey: keys.machine(m.id) });
 	}
 	return r;
 }

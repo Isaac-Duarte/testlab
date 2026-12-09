@@ -4,7 +4,12 @@
 	// step's label with "Step n of N" (the other labels stay for screen readers).
 	import Icon from './Icon.svelte';
 
-	let { steps, current, ongo }: { steps: { label: string; sub: string }[]; current: number; ongo: (n: number) => void } = $props();
+	let {
+		steps,
+		current,
+		ongo
+	}: { steps: { label: string; sub: string }[]; current: number; ongo: (n: number) => void } =
+		$props();
 </script>
 
 <ol aria-label="Steps" class="plain stepper">
@@ -13,11 +18,30 @@
 		{@const done = n < current}
 		{@const cur = n === current}
 		<li aria-current={cur ? 'step' : undefined}>
-			{#if i > 0}<span aria-hidden="true" class="line" style:background={n <= current ? 'var(--primary)' : 'var(--border)'}></span>{/if}
-			<button type="button" disabled={!done} onclick={() => ongo(n)} class="step {done ? 'done' : cur ? 'cur' : ''}">
-				<span class="dot">{#if done}<Icon name="check" size={15} stroke={2.6} /><span class="sr-only">Done:</span>{:else}{n}{/if}</span>
+			{#if i > 0}<span
+					aria-hidden="true"
+					class="line"
+					style:background={n <= current ? 'var(--primary)' : 'var(--border)'}
+				></span>{/if}
+			<button
+				type="button"
+				disabled={!done}
+				onclick={() => ongo(n)}
+				class="step {done ? 'done' : cur ? 'cur' : ''}"
+			>
+				<span class="dot">
+					{#if done}<Icon name="check" size={15} stroke={2.6} /><span class="sr-only">
+							Done:
+						</span>{:else}{n}{/if}
+				</span>
 				<span class="stack step-text" style="line-height:1.3">
-					<span style="font-weight:600;font-size:14px;color:{n <= current ? 'var(--foreground)' : 'var(--muted-foreground)'}">{s.label}</span>
+					<span
+						style="font-weight:600;font-size:14px;color:{n <= current
+							? 'var(--foreground)'
+							: 'var(--muted-foreground)'}"
+					>
+						{s.label}
+					</span>
 					<span class="xs muted wide">{done ? s.sub : cur ? 'In progress' : 'Not started'}</span>
 					{#if cur}<span class="xs muted narrow">Step {n} of {steps.length}</span>{/if}
 				</span>
@@ -112,7 +136,7 @@
 			display: inline;
 		}
 		/* Other steps: the dot only (the label stays for screen readers). */
-		li:not([aria-current="step"]) .step-text {
+		li:not([aria-current='step']) .step-text {
 			position: absolute;
 			width: 1px;
 			height: 1px;

@@ -8,8 +8,23 @@
 	],
 	"images": [{ "catalog_id": "ubuntu-24.04-server" }],
 	"machines": [
-		{ "owner": "member@example.com", "name": "max-server", "os_variant": "ubuntu-24.04-server", "clean_snapshot": true },
-		{ "owner": "member@example.com", "name": "max-stopped", "os_variant": "ubuntu-24.04-server", "state": "stopped" },
-		{ "owner": "olga@example.com", "name": "olga-shared", "os_variant": "ubuntu-24.04-server", "shared": true }
+		{
+			"owner": "member@example.com",
+			"name": "max-server",
+			"os_variant": "ubuntu-24.04-server",
+			"clean_snapshot": true
+		},
+		{
+			"owner": "member@example.com",
+			"name": "max-stopped",
+			"os_variant": "ubuntu-24.04-server",
+			"state": "stopped"
+		},
+		{
+			"owner": "olga@example.com",
+			"name": "olga-shared",
+			"os_variant": "ubuntu-24.04-server",
+			"shared": true
+		}
 	]
 }

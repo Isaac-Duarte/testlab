@@ -14,7 +14,8 @@
 	// text arrives (a role=status added together with its text is often not read), and never
 	// the job toasts' ticking progress.
 	const newest = $derived(toasts.list[toasts.list.length - 1]);
-	const say = (t: Toast | undefined) => (t ? joinSentences(t.title, t.kind === 'job' ? '' : t.body, t.hint) : '');
+	const say = (t: Toast | undefined) =>
+		t ? joinSentences(t.title, t.kind === 'job' ? '' : t.body, t.hint) : '';
 	const polite = $derived(newest && newest.kind !== 'error' ? say(newest) : '');
 	const assertive = $derived(newest?.kind === 'error' ? say(newest) : '');
 </script>
@@ -28,16 +29,27 @@
 		<div class="toast">
 			<span style="padding-top:2px;flex:none">
 				{#if t.kind === 'job'}
-					<svg class="spin" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" style="color:var(--status-busy)"
-						><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.3" stroke-width="2"></circle><path
+					<svg
+						class="spin"
+						width="16"
+						height="16"
+						viewBox="0 0 16 16"
+						fill="none"
+						aria-hidden="true"
+						style="color:var(--status-busy)"
+					>
+						<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.3" stroke-width="2"
+						></circle><path
 							d="M14 8a6 6 0 0 0-6-6"
 							stroke="currentColor"
 							stroke-width="2"
 							stroke-linecap="round"
-						></path></svg
-					>
+						></path>
+					</svg>
 				{:else if t.kind === 'success'}
-					<span style="color:var(--status-running)"><Icon name="check" size={18} stroke={2.4} /></span>
+					<span style="color:var(--status-running)">
+						<Icon name="check" size={18} stroke={2.4} />
+					</span>
 				{:else if t.kind === 'error'}
 					<span style="color:var(--status-error)"><Icon name="warning" size={18} /></span>
 				{:else}
@@ -48,7 +60,8 @@
 				<div style="font-weight:600">{t.title}</div>
 				{#if job}
 					<div class="sm muted" style="line-height:1.45">
-						{job.message}{#if job.eta_seconds != null}, {timeLeft(job.eta_seconds)}{/if}. Safe to leave this page.
+						{job.message}{#if job.eta_seconds !== null}, {timeLeft(job.eta_seconds)}{/if}. Safe to
+						leave this page.
 					</div>
 					<Progress value={job.state === 'queued' ? null : job.progress} label={t.title} />
 				{:else}
@@ -64,13 +77,21 @@
 								onclick={() => {
 									toasts.dismiss(t.id);
 									a.run();
-								}}>{a.label}</button
+								}}
 							>
+								{a.label}
+							</button>
 						{/each}
 					</div>
 				{/if}
 			</div>
-			<button type="button" class="btn btn-gh btn-sm btn-icon" aria-label="Dismiss" style="color:var(--muted-foreground)" onclick={() => toasts.dismiss(t.id)}>
+			<button
+				type="button"
+				class="btn btn-gh btn-sm btn-icon"
+				aria-label="Dismiss"
+				style="color:var(--muted-foreground)"
+				onclick={() => toasts.dismiss(t.id)}
+			>
 				<Icon name="x" size={15} />
 			</button>
 		</div>

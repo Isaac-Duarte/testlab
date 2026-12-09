@@ -5,7 +5,8 @@ import type { Page } from '@playwright/test';
 
 const toasts = (page: Page) => page.getByRole('region', { name: 'Notifications' });
 const tiles = (page: Page) => page.getByRole('region', { name: 'Profiles' });
-const tile = (page: Page, name: string) => tiles(page).getByRole('button', { name: new RegExp(`^${name}`) });
+const tile = (page: Page, name: string) =>
+	tiles(page).getByRole('button', { name: new RegExp(`^${name}`) });
 
 async function newProfile(page: Page, p: { name: string; tenant: string; code: string }) {
 	await page.getByRole('button', { name: 'New profile' }).click();
@@ -16,14 +17,25 @@ async function newProfile(page: Page, p: { name: string; tenant: string; code: s
 	return form;
 }
 
-test('create a profile, edit it, use it for a new machine; a used profile can’t be deleted', async ({ page }) => {
+test('create a profile, edit it, use it for a new machine; a used profile can’t be deleted', async ({
+	page
+}) => {
 	await loginAs(page, 'admin');
 	await page.goto('/agents');
-	const form = await newProfile(page, { name: 'Field demo', tenant: 'field-demo.example.com', code: 'E2E-CODE-0002' });
+	const form = await newProfile(page, {
+		name: 'Field demo',
+		tenant: 'field-demo.example.com',
+		code: 'E2E-CODE-0002'
+	});
 	// Ubuntu machines get guided steps.
-	await page.getByRole('group', { name: 'Install method for Linux' }).getByRole('button', { name: 'Guided' }).click();
+	await page
+		.getByRole('group', { name: 'Install method for Linux' })
+		.getByRole('button', { name: 'Guided' })
+		.click();
 	await page.getByRole('button', { name: 'Add step' }).first().click();
-	await form.getByRole('textbox', { name: 'Step 1' }).fill('Run `sudo ./install.sh` from the **agent** share.');
+	await form
+		.getByRole('textbox', { name: 'Step 1' })
+		.fill('Run `sudo ./install.sh` from the **agent** share.');
 	await form.getByRole('button', { name: 'Create profile' }).click();
 
 	await expect(toasts(page).getByText('Profile “Field demo” saved')).toBeVisible();
@@ -45,7 +57,9 @@ test('create a profile, edit it, use it for a new machine; a used profile can’
 	await expect(edit.getByText('Unsaved changes')).toHaveCount(0);
 	await page.reload();
 	await tile(page, 'Field demo').click();
-	await expect(page.getByRole('region', { name: 'Edit “Field demo”' }).getByLabel('Tenant')).toHaveValue('field-demo-2.example.com');
+	await expect(
+		page.getByRole('region', { name: 'Edit “Field demo”' }).getByLabel('Tenant')
+	).toHaveValue('field-demo-2.example.com');
 
 	// A member picks it in the wizard; Lab tenant (no Linux method) can't be picked for Ubuntu.
 	await loginAs(page, 'member');
@@ -53,8 +67,13 @@ test('create a profile, edit it, use it for a new machine; a used profile can’
 	await page.getByRole('button', { name: 'Next: size' }).click();
 	await page.getByRole('button', { name: 'Next: agent' }).click();
 	const agents = page.getByRole('radiogroup', { name: 'ControlUp agent' });
-	await expect(agents.getByRole('radio', { name: /^Lab tenant/ })).toHaveAttribute('aria-disabled', 'true');
-	await expect(agents.getByRole('radio', { name: /^Lab tenant/ })).toContainText('Not available on Ubuntu Server 24.04.');
+	await expect(agents.getByRole('radio', { name: /^Lab tenant/ })).toHaveAttribute(
+		'aria-disabled',
+		'true'
+	);
+	await expect(agents.getByRole('radio', { name: /^Lab tenant/ })).toContainText(
+		'Not available on Ubuntu Server 24.04.'
+	);
 	const demo = agents.getByRole('radio', { name: /^Field demo/ });
 	await demo.click();
 	await expect(demo).toBeChecked();
@@ -65,14 +84,20 @@ test('create a profile, edit it, use it for a new machine; a used profile can’
 	await expect(page.getByRole('definition').filter({ hasText: 'Field demo' })).toBeVisible();
 	await page.getByLabel(/Machine name/).fill('e2e-with-agent');
 	await page.getByRole('button', { name: 'Create machine' }).click();
-	await expect(page.getByRole('heading', { name: 'e2e-with-agent is ready' })).toBeVisible({ timeout: 15_000 });
+	await expect(page.getByRole('heading', { name: 'e2e-with-agent is ready' })).toBeVisible({
+		timeout: 15_000
+	});
 
 	// Back as admin: it's in use, so it can't be deleted.
 	await loginAs(page, 'admin');
 	await page.goto('/agents');
 	await expect(tile(page, 'Field demo')).toContainText('Used by 1 machine');
 	await tile(page, 'Field demo').click();
-	await expect(page.getByRole('region', { name: 'Edit “Field demo”' }).getByRole('button', { name: 'Delete profile' })).toBeDisabled();
+	await expect(
+		page
+			.getByRole('region', { name: 'Edit “Field demo”' })
+			.getByRole('button', { name: 'Delete profile' })
+	).toBeDisabled();
 });
 
 test('delete a profile: asks first, then it’s gone', async ({ page }) => {
@@ -90,23 +115,34 @@ test('delete a profile: asks first, then it’s gone', async ({ page }) => {
 	await dialog.getByRole('button', { name: 'Delete profile' }).click();
 	await expect(toasts(page).getByText('Profile “Lab tenant” deleted')).toBeVisible();
 	await expect(tiles(page).getByRole('button')).toHaveCount(0);
-	await expect(tiles(page).getByText('No profiles yet. Create one to install the agent on new machines.')).toBeVisible();
+	await expect(
+		tiles(page).getByText('No profiles yet. Create one to install the agent on new machines.')
+	).toBeVisible();
 
 	// The wizard has nothing to offer now.
 	await page.goto('/machines/new');
 	await page.getByRole('button', { name: 'Next: size' }).click();
 	await page.getByRole('button', { name: 'Next: agent' }).click();
-	await expect(page.getByText('No agent profile supports Ubuntu Server 24.04 yet. An admin can add one under Agent profiles.')).toBeVisible();
+	await expect(
+		page.getByText(
+			'No agent profile supports Ubuntu Server 24.04 yet. An admin can add one under Agent profiles.'
+		)
+	).toBeVisible();
 	await expect(page.getByRole('radio', { name: /^No agent/ })).toBeChecked();
 });
 
 test('bad input says what’s wrong before saving; labd’s refusal is shown too', async ({ page }) => {
 	await loginAs(page, 'admin');
 	await page.goto('/agents');
-	const form = await newProfile(page, { name: 'Pasted tenant', tenant: 'https://lab.example.com', code: 'E2E-CODE-0003' });
+	const form = await newProfile(page, {
+		name: 'Pasted tenant',
+		tenant: 'https://lab.example.com',
+		code: 'E2E-CODE-0003'
+	});
 	const create = form.getByRole('button', { name: 'Create profile' });
 	const problem = form.getByRole('status');
-	const TENANT = 'Enter the tenant as the ControlUp console shows it, without https://, slashes or spaces.';
+	const TENANT =
+		'Enter the tenant as the ControlUp console shows it, without https://, slashes or spaces.';
 
 	// A pasted URL, a trailing slash, spaces.
 	await expect(problem).toHaveText(TENANT);
@@ -148,7 +184,9 @@ test('bad input says what’s wrong before saving; labd’s refusal is shown too
 	await expect(toasts(page).getByText('Couldn’t create the profile')).toHaveCount(0);
 	await expect(tile(page, 'Pasted tenant')).toContainText('Not saved yet');
 	await expect(form).toBeVisible();
-	expect(await (await page.request.get('/api/agent-profiles')).text()).not.toContain('Pasted tenant');
+	expect(await (await page.request.get('/api/agent-profiles')).text()).not.toContain(
+		'Pasted tenant'
+	);
 });
 
 test('a member sees names and methods, never tenants or codes', async ({ page }) => {
@@ -176,7 +214,11 @@ for (const width of WIDTHS) {
 		await page.setViewportSize({ width, height: 900 });
 		await loginAs(page, 'admin');
 		await page.goto('/agents');
-		const form = await newProfile(page, { name: 'Pasted tenant with a long name for small screens', tenant: 'https://emea-field-engineering.tenants.example.com/', code: 'E2E-CODE-0004' });
+		const form = await newProfile(page, {
+			name: 'Pasted tenant with a long name for small screens',
+			tenant: 'https://emea-field-engineering.tenants.example.com/',
+			code: 'E2E-CODE-0004'
+		});
 		await expect(form.getByRole('status')).toContainText('without https://');
 		await expectNoOverflow(page, page.getByRole('main'));
 	});

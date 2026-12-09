@@ -4,7 +4,9 @@ import { activeJobsSummary, waitingLabel } from './status.js';
 describe('activeJobsSummary', () => {
 	it('counts running and waiting jobs separately', () => {
 		expect(activeJobsSummary([{ state: 'running' }, { state: 'running' }])).toBe('2 running');
-		expect(activeJobsSummary([{ state: 'running' }, { state: 'queued' }])).toBe('1 running, 1 waiting');
+		expect(activeJobsSummary([{ state: 'running' }, { state: 'queued' }])).toBe(
+			'1 running, 1 waiting'
+		);
 		expect(activeJobsSummary([{ state: 'queued' }])).toBe('1 waiting');
 	});
 });

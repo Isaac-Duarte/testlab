@@ -3,9 +3,18 @@
 import { api } from '#lib/api/client.js';
 import type { ConsoleProtocol } from '#lib/api/types/ConsoleProtocol.js';
 import Guacamole, { KEYSYM, type Client, type Mouse } from './guacamole.js';
-import { closeReason, consoleProblem, MAX_RECONNECTS, reconnectDelay, shouldRetry, textToKeyEvents, type ConsoleProblem } from './rules.js';
+import {
+	closeReason,
+	consoleProblem,
+	MAX_RECONNECTS,
+	reconnectDelay,
+	shouldRetry,
+	textToKeyEvents,
+	type ConsoleProblem
+} from './rules.js';
 
-export type ConsolePhase = 'requesting' | 'connecting' | 'connected' | 'reconnecting' | 'lost' | 'failed' | 'closed';
+export type ConsolePhase =
+	'requesting' | 'connecting' | 'connected' | 'reconnecting' | 'lost' | 'failed' | 'closed';
 
 const GUAC_DISCONNECTED = 5;
 const GUAC_CONNECTED = 3;
@@ -110,7 +119,11 @@ export class ConsoleSession {
 		const d = c.getDisplay();
 		if (!d.getWidth() || !d.getHeight()) return;
 		const ratio = window.devicePixelRatio || 1;
-		d.scale(this.fit ? Math.min(el.clientWidth / d.getWidth(), el.clientHeight / d.getHeight()) : 1 / ratio);
+		d.scale(
+			this.fit
+				? Math.min(el.clientWidth / d.getWidth(), el.clientHeight / d.getHeight())
+				: 1 / ratio
+		);
 	};
 
 	#onResize = () => {
@@ -194,7 +207,9 @@ export class ConsoleSession {
 		// Guacamole.Mouse cancels mousedown, so focus the box for the keyboard by hand.
 		el.addEventListener('mousedown', () => host.focus());
 		const mouse = new Guacamole.Mouse(el);
-		mouse.onEach(['mousedown', 'mousemove', 'mouseup'], (e) => c.sendMouseState((e as Mouse.Event).state, true));
+		mouse.onEach(['mousedown', 'mousemove', 'mouseup'], (e) =>
+			c.sendMouseState((e as Mouse.Event).state, true)
+		);
 		const kb = new Guacamole.Keyboard(host);
 		kb.onkeydown = (k) => {
 			c.sendKeyEvent(1, k);
@@ -219,7 +234,7 @@ export class ConsoleSession {
 	#retryLater(code: number | null = this.#lastCode) {
 		this.attempt += 1;
 		const wait = reconnectDelay(this.attempt);
-		if (wait == null) {
+		if (wait === null) {
 			this.lostReason = `${closeReason(code)} Gave up after ${MAX_RECONNECTS} reconnect attempts.`;
 			this.phase = 'lost';
 			this.attempt = 0;

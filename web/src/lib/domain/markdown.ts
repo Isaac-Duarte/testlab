@@ -2,7 +2,13 @@
 // Everything is HTML-escaped first; the only markup produced is <p>, <ul>/<ol>/<li>,
 // <code>, <strong>, <em> and <a> with http(s)/mailto links. Nothing else gets through.
 
-const ESC: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const ESC: Record<string, string> = {
+	'&': '&amp;',
+	'<': '&lt;',
+	'>': '&gt;',
+	'"': '&quot;',
+	"'": '&#39;'
+};
 export function escapeHtml(s: string): string {
 	return s.replace(/[&<>"']/g, (c) => ESC[c]);
 }
@@ -28,7 +34,9 @@ export function inline(text: string): string {
 				out += emphasis(escapeHtml(rest.slice(0, m.index)));
 				const href = safeHref(m[2]);
 				const label = emphasis(escapeHtml(m[1]));
-				out += href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${label}</a>` : label;
+				out += href
+					? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`
+					: label;
 				rest = rest.slice(m.index + m[0].length);
 			}
 			return out + emphasis(escapeHtml(rest));
@@ -37,7 +45,9 @@ export function inline(text: string): string {
 }
 
 function emphasis(escaped: string): string {
-	return escaped.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>').replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
+	return escaped
+		.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+		.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
 }
 
 /** Block level: paragraphs separated by blank lines, "- " / "* " bullets, "1. " numbered lists. */
@@ -52,7 +62,10 @@ export function renderMarkdown(src: string): string {
 		para = [];
 	};
 	const flushList = () => {
-		if (list) html.push(`<${list.tag}>${list.items.map((i) => `<li>${inline(i)}</li>`).join('')}</${list.tag}>`);
+		if (list)
+			html.push(
+				`<${list.tag}>${list.items.map((i) => `<li>${inline(i)}</li>`).join('')}</${list.tag}>`
+			);
 		list = null;
 	};
 

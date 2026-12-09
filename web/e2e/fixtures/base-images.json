@@ -6,14 +6,27 @@
 		{ "login": "olga@example.com", "name": "Olga Other", "role": "member" }
 	],
 	"images": [{ "catalog_id": "ubuntu-24.04-server" }, { "catalog_id": "win11-24h2" }],
-	"agent_profiles": [{ "name": "Lab tenant", "tenant": "lab.example.com", "code": "E2E-CODE-0001" }],
+	"agent_profiles": [
+		{ "name": "Lab tenant", "tenant": "lab.example.com", "code": "E2E-CODE-0001" }
+	],
 	"machines": [
 		{ "owner": "member@example.com", "name": "max-win", "os_variant": "win11-24h2" },
 		{ "owner": "member@example.com", "name": "max-server", "os_variant": "ubuntu-24.04-server" },
-		{ "owner": "admin@example.com", "name": "ada-win", "os_variant": "win11-24h2", "state": "stopped" }
+		{
+			"owner": "admin@example.com",
+			"name": "ada-win",
+			"os_variant": "win11-24h2",
+			"state": "stopped"
+		}
 	],
 	"custom_images": [
-		{ "name": "Win11 with Office", "description": "Office 2024 and the test documents.", "creator": "member@example.com", "machine": "max-win", "agent_version": "9.1.0.517" },
+		{
+			"name": "Win11 with Office",
+			"description": "Office 2024 and the test documents.",
+			"creator": "member@example.com",
+			"machine": "max-win",
+			"agent_version": "9.1.0.517"
+		},
 		{ "name": "Win11 dev tools", "creator": "admin@example.com", "machine": "ada-win" }
 	]
 }

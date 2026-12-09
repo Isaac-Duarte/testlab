@@ -8,7 +8,19 @@
 	import { archiveLocation, unavailableText } from '#lib/domain/storage.js';
 	import Icon from '#lib/ui/Icon.svelte';
 
-	let { m, canManage, busy = false, onrestore, ondelete }: { m: Machine; canManage: boolean; busy?: boolean; onrestore: () => void; ondelete: () => void } = $props();
+	let {
+		m,
+		canManage,
+		busy = false,
+		onrestore,
+		ondelete
+	}: {
+		m: Machine;
+		canManage: boolean;
+		busy?: boolean;
+		onrestore: () => void;
+		ondelete: () => void;
+	} = $props();
 
 	const session = getSession();
 	const cap = capacityQuery();
@@ -24,22 +36,41 @@
 			<div class="stack" style="gap:4px">
 				<h2 id="arch-t" class="sec-title">This machine is archived</h2>
 				<p class="sm muted">
-					Stored compressed on the archive drive. Uses no RAM and doesn’t count toward {m.owner_id === session.me.id ? 'your' : `${firstName(owner)}’s`} disk quota. Restore it to use it.
+					Stored compressed on the archive drive. Uses no RAM and doesn’t count toward {m.owner_id ===
+					session.me.id
+						? 'your'
+						: `${firstName(owner)}’s`} disk quota. Restore it to use it.
 				</p>
 			</div>
 		</div>
 
 		{#if a}
 			<dl class="kv">
-				<div><dt>Archived</dt><dd title={utcTitle(a.archived_at)}>{dateTime(a.archived_at)} ({ago(a.archived_at)})</dd></div>
-				{#if session.isAdmin}<div><dt>Where</dt><dd class="mono" style="overflow-wrap:anywhere">{a.path}</dd></div>{/if}
-				<div><dt>Size of the copy</dt><dd>{diskSize(a.size_bytes)} <span class="muted">(compressed; up to {m.resources.disk_gib} GB once restored)</span></dd></div>
+				<div>
+					<dt>Archived</dt>
+					<dd title={utcTitle(a.archived_at)}>{dateTime(a.archived_at)} ({ago(a.archived_at)})</dd>
+				</div>
+				{#if session.isAdmin}<div>
+						<dt>Where</dt>
+						<dd class="mono" style="overflow-wrap:anywhere">{a.path}</dd>
+					</div>{/if}
+				<div>
+					<dt>Size of the copy</dt>
+					<dd>
+						{diskSize(a.size_bytes)}
+						<span class="muted">(compressed; up to {m.resources.disk_gib} GB once restored)</span>
+					</dd>
+				</div>
 				<div>
 					<dt>Snapshots it had</dt>
 					<dd>
 						{#if a.snapshots.length}
-							<span class="row" style="gap:6px">{#each a.snapshots as s (s)}<span class="chip mono">{s}</span>{/each}</span>
-							<span class="xs muted" style="display:block;margin-top:6px">Folded into the archived disk. Names kept for reference.</span>
+							<span class="row" style="gap:6px">
+								{#each a.snapshots as s (s)}<span class="chip mono">{s}</span>{/each}
+							</span>
+							<span class="xs muted" style="display:block;margin-top:6px">
+								Folded into the archived disk. Names kept for reference.
+							</span>
 						{:else}
 							<span class="muted">None</span>
 						{/if}
@@ -59,21 +90,39 @@
 
 		{#if canManage}
 			<div class="row" style="gap:8px">
-				<button type="button" class="btn btn-pri" disabled={busy} onclick={onrestore}><Icon name="undo" />Restore…</button>
-				<button type="button" class="btn btn-red outlined" disabled={busy} onclick={ondelete}><Icon name="trash" />Delete…</button>
+				<button type="button" class="btn btn-pri" disabled={busy} onclick={onrestore}>
+					<Icon name="undo" />Restore…
+				</button>
+				<button type="button" class="btn btn-red outlined" disabled={busy} onclick={ondelete}>
+					<Icon name="trash" />Delete…
+				</button>
 			</div>
 		{:else}
-			<p class="sm muted">Only {firstName(owner)} (the owner) and admins can restore or delete it.</p>
+			<p class="sm muted">
+				Only {firstName(owner)} (the owner) and admins can restore or delete it.
+			</p>
 		{/if}
 	</section>
 
 	<section class="card pad side-col stack" style="gap:2px" aria-labelledby="arch-det-t">
 		<h2 id="arch-det-t" class="sec-title" style="margin-bottom:8px">Details</h2>
 		<dl class="kv">
-			<div><dt>System</dt><dd>{osLabel(m)}</dd></div>
-			<div><dt>Size</dt><dd>{sizeFull(m.resources)}</dd></div>
-			<div><dt>Owner</dt><dd>{owner}{m.owner_id === session.me.id ? ' (you)' : ''}</dd></div>
-			<div><dt>Created</dt><dd title={utcTitle(m.created_at)}>{dateTime(m.created_at)}</dd></div>
+			<div>
+				<dt>System</dt>
+				<dd>{osLabel(m)}</dd>
+			</div>
+			<div>
+				<dt>Size</dt>
+				<dd>{sizeFull(m.resources)}</dd>
+			</div>
+			<div>
+				<dt>Owner</dt>
+				<dd>{owner}{m.owner_id === session.me.id ? ' (you)' : ''}</dd>
+			</div>
+			<div>
+				<dt>Created</dt>
+				<dd title={utcTitle(m.created_at)}>{dateTime(m.created_at)}</dd>
+			</div>
 		</dl>
 	</section>
 </div>

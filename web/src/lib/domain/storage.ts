@@ -43,8 +43,17 @@ export interface StorageUse {
 }
 
 /** Bytes used, free and the share used, when the location reports its sizes. */
-export function storageUse(loc: Pick<StorageLocation, 'total_bytes' | 'free_bytes'>): StorageUse | null {
-	if (loc.total_bytes == null || loc.free_bytes == null || loc.total_bytes <= 0) return null;
+export function storageUse(
+	loc: Pick<StorageLocation, 'total_bytes' | 'free_bytes'>
+): StorageUse | null {
+	if (
+		loc.total_bytes === null ||
+		loc.total_bytes === undefined ||
+		loc.free_bytes === null ||
+		loc.free_bytes === undefined ||
+		loc.total_bytes <= 0
+	)
+		return null;
 	const free = Math.max(0, Math.min(loc.free_bytes, loc.total_bytes));
 	const used = loc.total_bytes - free;
 	return { used, total: loc.total_bytes, free, frac: used / loc.total_bytes };
@@ -59,17 +68,27 @@ export function storageLevel(frac: number): 'ok' | 'warn' | 'err' {
  * Warnings about where machines run from: the data folder on a spinning or USB disk makes
  * every machine slow (and a USB cable can be pulled). The library and archive may be slow.
  */
-export function storageWarnings(loc: Pick<StorageLocation, 'kind' | 'rotational' | 'usb'>): string[] {
+export function storageWarnings(
+	loc: Pick<StorageLocation, 'kind' | 'rotational' | 'usb'>
+): string[] {
 	if (loc.kind !== 'data') return [];
 	const w: string[] = [];
 	if (loc.rotational)
-		w.push('Machine disks are on a spinning disk; all machines will be slow. Move the data folder to an SSD or NVMe drive (labctl migrate-storage).');
+		w.push(
+			'Machine disks are on a spinning disk; all machines will be slow. Move the data folder to an SSD or NVMe drive (labctl migrate-storage).'
+		);
 	if (loc.usb)
-		w.push('Machine disks are on a USB drive: slower, and machines break if it’s unplugged. Move the data folder to an internal disk (labctl migrate-storage).');
+		w.push(
+			'Machine disks are on a USB drive: slower, and machines break if it’s unplugged. Move the data folder to an internal disk (labctl migrate-storage).'
+		);
 	return w;
 }
 
-const KIND_WORDS: Record<StorageKind, string> = { data: 'the data folder', library: 'the library', archive: 'the archive' };
+const KIND_WORDS: Record<StorageKind, string> = {
+	data: 'the data folder',
+	library: 'the library',
+	archive: 'the archive'
+};
 
 /** "Same disk as the library." when other kinds share this disk (labd's defaults all do). */
 export function sharedWith(loc: Pick<StorageLocation, 'same_disk_as'>): string | null {
@@ -78,12 +97,17 @@ export function sharedWith(loc: Pick<StorageLocation, 'same_disk_as'>): string |
 }
 
 /** The archive location, if labd reports one. */
-export function archiveLocation(list: readonly StorageLocation[] | undefined): StorageLocation | undefined {
+export function archiveLocation(
+	list: readonly StorageLocation[] | undefined
+): StorageLocation | undefined {
 	return list?.find((l) => l.kind === 'archive');
 }
 
 /** Why a location can't be used and what to do, as full sentences (labd's reason has no full stop). */
-export function unavailableText(loc: Pick<StorageLocation, 'reason' | 'hint'>): { reason: string; hint: string } {
+export function unavailableText(loc: Pick<StorageLocation, 'reason' | 'hint'>): {
+	reason: string;
+	hint: string;
+} {
 	return {
 		reason: loc.reason ? sentence(loc.reason) : 'This folder isn’t usable right now.',
 		hint: loc.hint ? sentence(loc.hint) : ''

@@ -56,13 +56,22 @@ class Toasts {
 		return this.push({ kind: 'success', title, body, actions });
 	}
 
-	error(title: string, body: string | undefined, hint: string | undefined, actions?: ToastAction[]) {
+	error(
+		title: string,
+		body: string | undefined,
+		hint: string | undefined,
+		actions?: ToastAction[]
+	) {
 		return this.push({ kind: 'error', title, body, hint, actions });
 	}
 
 	#arm(id: number, kind: Toast['kind']) {
 		clearTimeout(this.#timers.get(id));
-		if (kind === 'success' || kind === 'info') this.#timers.set(id, setTimeout(() => this.dismiss(id), SUCCESS_MS));
+		if (kind === 'success' || kind === 'info')
+			this.#timers.set(
+				id,
+				setTimeout(() => this.dismiss(id), SUCCESS_MS)
+			);
 	}
 }
 

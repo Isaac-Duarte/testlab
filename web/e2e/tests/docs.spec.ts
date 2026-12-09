@@ -6,7 +6,13 @@ import AxeBuilder from '@axe-core/playwright';
 import { WIDTHS } from '../screens';
 import { expect, loginAs, test } from '../support';
 
-const PAGES = ['/docs/', '/docs/quick-start/', '/docs/machines/create/', '/docs/admin/install/', '/docs/reference/labctl/'];
+const PAGES = [
+	'/docs/',
+	'/docs/quick-start/',
+	'/docs/machines/create/',
+	'/docs/admin/install/',
+	'/docs/reference/labctl/'
+];
 const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];
 
 test('docs pages load with nothing from outside', async ({ page, baseURL }) => {
@@ -34,7 +40,9 @@ test('search works offline', async ({ page }) => {
 	await page.getByRole('button', { name: 'Search' }).click();
 	const dialog = page.getByRole('dialog', { name: 'Search' });
 	await dialog.getByRole('textbox', { name: 'Search' }).fill('snapshot');
-	await expect(dialog.getByRole('link', { name: /Snapshots and Reset to clean/ }).first()).toBeVisible({ timeout: 10_000 });
+	await expect(
+		dialog.getByRole('link', { name: /Snapshots and Reset to clean/ }).first()
+	).toBeVisible({ timeout: 10_000 });
 });
 
 test('the docs follow the app’s theme, and the docs’ picker sets it', async ({ page }) => {
@@ -57,14 +65,19 @@ for (const theme of ['dark', 'light'] as const) {
 				await page.goto(p);
 				await page.evaluate(() => document.fonts.ready.then(() => undefined));
 				const r = await new AxeBuilder({ page }).withTags(TAGS).analyze();
-				for (const v of r.violations) for (const n of v.nodes) found.push(`${p}: ${v.id} (${v.impact}) ${v.help}: ${n.target.join(' ')}`);
+				for (const v of r.violations)
+					for (const n of v.nodes)
+						found.push(`${p}: ${v.id} (${v.impact}) ${v.help}: ${n.target.join(' ')}`);
 			}
 			expect(found).toEqual([]);
 		});
 	}
 }
 
-test('Help links into the docs, and Learn more opens the matching page', async ({ page, context }) => {
+test('Help links into the docs, and Learn more opens the matching page', async ({
+	page,
+	context
+}) => {
 	await loginAs(page, 'member');
 	await page.goto('/help');
 	await page.getByRole('link', { name: 'Open the docs' }).click();
@@ -75,7 +88,9 @@ test('Help links into the docs, and Learn more opens the matching page', async (
 	await page.getByRole('button', { name: /Next: size/ }).click();
 	const [tab] = await Promise.all([
 		context.waitForEvent('page'),
-		page.getByRole('link', { name: 'Learn more about sizes and quotas (opens in a new tab)' }).click()
+		page
+			.getByRole('link', { name: 'Learn more about sizes and quotas (opens in a new tab)' })
+			.click()
 	]);
 	await expect(tab).toHaveURL(/\/docs\/machines\/create\/#sizes$/);
 	await expect(tab.getByRole('heading', { level: 2, name: 'Sizes' })).toBeVisible();

@@ -55,7 +55,10 @@ export function pickImage(images: Image[], catalogId: string, kind: ImageKind): 
  * A failed file whose job was cancelled, not one that broke (WP-27): say "Cancelled", not
  * "Didn’t work". `jobState` when the job is known; labd's error says so otherwise.
  */
-export function wasCancelled(img: Pick<Image, 'state' | 'error'> | undefined, jobState?: string): boolean {
+export function wasCancelled(
+	img: Pick<Image, 'state' | 'error'> | undefined,
+	jobState?: string
+): boolean {
 	if (!img || img.state !== 'failed') return false;
 	return jobState === 'cancelled' || /\bcancell?ed\b/i.test(img.error ?? '');
 }
@@ -65,13 +68,24 @@ function stateOf(img: Image | undefined): ItemState {
 	return img.state === 'ready' ? 'ready' : img.state === 'pending' ? 'working' : 'failed';
 }
 
-function item(images: Image[], label: string, catalogId: string, kind: ImageKind, downloadable: boolean): SetupItem {
+function item(
+	images: Image[],
+	label: string,
+	catalogId: string,
+	kind: ImageKind,
+	downloadable: boolean
+): SetupItem {
 	const image = pickImage(images, catalogId, kind);
 	return { label, catalogId, kind, state: stateOf(image), image, downloadable };
 }
 
 /** `allOs`: the whole catalog, for entries built on another entry's image (`build_from`). */
-export function osSetup(os: CatalogOs, images: Image[], media: CatalogMedia[], allOs: CatalogOs[] = []): OsSetup {
+export function osSetup(
+	os: CatalogOs,
+	images: Image[],
+	media: CatalogMedia[],
+	allOs: CatalogOs[] = []
+): OsSetup {
 	const items: SetupItem[] = [];
 	if (os.setup === 'download') {
 		items.push(item(images, 'Base image', os.id, 'golden', true));
@@ -95,7 +109,9 @@ export function osSetup(os: CatalogOs, images: Image[], media: CatalogMedia[], a
 		const before = items.filter((i) => i.state !== 'ready');
 		if (base.state === 'missing' && before.length) {
 			base.state = 'blocked';
-			base.waitingFor = before.map((i) => (i.label === 'Installer ISO' ? 'the installer ISO' : `the ${i.label}`)).join(' and ');
+			base.waitingFor = before
+				.map((i) => (i.label === 'Installer ISO' ? 'the installer ISO' : `the ${i.label}`))
+				.join(' and ');
 		}
 		items.push(base);
 	}
@@ -113,9 +129,13 @@ export function setupSummary(s: OsSetup): string {
 	if (s.ready) return 'Ready. Anyone can create machines from it.';
 	if (s.manual) return s.os.reason ?? 'Not automated yet.';
 	const working = s.items.find((i) => i.state === 'working');
-	if (working) return working.kind === 'golden' && s.os.setup === 'build' ? 'Building the base image…' : `Getting the ${lc(working.label)} ready…`;
+	if (working)
+		return working.kind === 'golden' && s.os.setup === 'build'
+			? 'Building the base image…'
+			: `Getting the ${lc(working.label)} ready…`;
 	const failed = s.items.find((i) => i.state === 'failed');
-	if (failed && wasCancelled(failed.image)) return `The ${lc(failed.label)} was cancelled. Start it again below.`;
+	if (failed && wasCancelled(failed.image))
+		return `The ${lc(failed.label)} was cancelled. Start it again below.`;
 	if (failed) return `The ${lc(failed.label)} failed. See below, then try again.`;
 	const done = s.items.filter((i) => i.state === 'ready').length;
 	return `${done} of ${s.items.length} steps done.`;
@@ -130,19 +150,24 @@ export function usedByLine(img: Pick<Image, 'kind' | 'used_by'>): string {
 
 /** Bytes → "6.2 GB" / "840 MB" (decimal, like file managers and download pages). */
 export function fileSize(bytes: number | null | undefined): string {
-	if (bytes == null) return '';
+	if (bytes === null || bytes === undefined) return '';
 	if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
 	if (bytes >= 1e6) return `${Math.round(bytes / 1e6)} MB`;
 	return `${Math.max(1, Math.round(bytes / 1e3))} KB`;
 }
 
 /** Why a delete would be refused, before asking the server (it re-checks). */
-export function deleteBlocker(img: Pick<Image, 'state' | 'kind' | 'used_by' | 'name'> & { used_by_names?: string[] }): string | undefined {
-	if (img.state === 'pending') return 'It’s still being downloaded, verified or built. Cancel or wait for it to finish.';
+export function deleteBlocker(
+	img: Pick<Image, 'state' | 'kind' | 'used_by' | 'name'> & { used_by_names?: string[] }
+): string | undefined {
+	if (img.state === 'pending')
+		return 'It’s still being downloaded, verified or built. Cancel or wait for it to finish.';
 	if (img.used_by > 0) {
 		// Name them (WP-27): "Delete that machine first" alone leaves people searching.
 		const names = img.used_by_names ?? [];
-		const list = names.length ? ` (${names.length > 5 ? `${names.slice(0, 5).join(', ')} and ${names.length - 5} more` : names.join(', ')})` : '';
+		const list = names.length
+			? ` (${names.length > 5 ? `${names.slice(0, 5).join(', ')} and ${names.length - 5} more` : names.join(', ')})`
+			: '';
 		return img.kind === 'golden'
 			? `${img.used_by === 1 ? 'A machine is' : `${img.used_by} machines are`} linked to it${list}. Delete ${img.used_by === 1 ? 'it' : 'them'} first.`
 			: `${img.used_by === 1 ? 'A base image was' : `${img.used_by} base images were`} built from it${list}. Delete ${img.used_by === 1 ? 'it' : 'them'} first.`;

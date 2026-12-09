@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { batchNames, checkBatchNames, checkMachineName, checkSnapshotName, firstFree, slugify, stampedName, suggestName } from './names.js';
+import {
+	batchNames,
+	checkBatchNames,
+	checkMachineName,
+	checkSnapshotName,
+	firstFree,
+	slugify,
+	stampedName,
+	suggestName
+} from './names.js';
 
 describe('machine names (labd validate_name)', () => {
 	it('accepts a good name', () => {
@@ -23,7 +32,11 @@ describe('machine names (labd validate_name)', () => {
 	});
 	it('must be unique among your machines, and offers the next free one', () => {
 		const r = checkMachineName('win11-dana', ['win11-dana', 'win11-dana-2']);
-		expect(r).toEqual({ ok: false, message: 'You already have a machine named “win11-dana”. Try “win11-dana-3”.', suggestion: 'win11-dana-3' });
+		expect(r).toEqual({
+			ok: false,
+			message: 'You already have a machine named “win11-dana”. Try “win11-dana-3”.',
+			suggestion: 'win11-dana-3'
+		});
 	});
 });
 
@@ -45,9 +58,19 @@ describe('suggestions', () => {
 describe('several at once (WP-15)', () => {
 	it('names them base-1 to base-N and checks each', () => {
 		expect(batchNames(' agent ', 3)).toEqual(['agent-1', 'agent-2', 'agent-3']);
-		expect(checkBatchNames('agent', 3, [])).toEqual({ ok: true, message: 'Creates agent-1 to agent-3. The names also appear in ControlUp.' });
-		expect(checkBatchNames('agent', 3, ['agent-2'])).toMatchObject({ ok: false, message: 'You already have “agent-2”. Try “agent2”.', suggestion: 'agent2' });
-		expect(checkBatchNames('x'.repeat(47), 10, [])).toMatchObject({ ok: false, suggestion: 'x'.repeat(45) });
+		expect(checkBatchNames('agent', 3, [])).toEqual({
+			ok: true,
+			message: 'Creates agent-1 to agent-3. The names also appear in ControlUp.'
+		});
+		expect(checkBatchNames('agent', 3, ['agent-2'])).toMatchObject({
+			ok: false,
+			message: 'You already have “agent-2”. Try “agent2”.',
+			suggestion: 'agent2'
+		});
+		expect(checkBatchNames('x'.repeat(47), 10, [])).toMatchObject({
+			ok: false,
+			suggestion: 'x'.repeat(45)
+		});
 		expect(checkBatchNames('bad name', 2, [])).toMatchObject({ ok: false, suggestion: 'bad-name' });
 	});
 });
@@ -56,8 +79,14 @@ describe('snapshot names', () => {
 	it('checks characters, length and uniqueness', () => {
 		expect(checkSnapshotName('before-update')).toMatchObject({ ok: true });
 		expect(checkSnapshotName('')).toMatchObject({ ok: false });
-		expect(checkSnapshotName('before update')).toMatchObject({ ok: false, suggestion: 'before-update' });
+		expect(checkSnapshotName('before update')).toMatchObject({
+			ok: false,
+			suggestion: 'before-update'
+		});
 		expect(checkSnapshotName('x'.repeat(65))).toMatchObject({ ok: false });
-		expect(checkSnapshotName('clean', ['clean'])).toMatchObject({ ok: false, suggestion: 'clean-2' });
+		expect(checkSnapshotName('clean', ['clean'])).toMatchObject({
+			ok: false,
+			suggestion: 'clean-2'
+		});
 	});
 });

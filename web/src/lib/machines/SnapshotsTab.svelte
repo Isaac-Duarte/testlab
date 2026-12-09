@@ -5,7 +5,13 @@
 	import { deleteSnapshot, takeSnapshot } from '#lib/data/actions.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { dateTime, utcTitle } from '#lib/domain/format.js';
-	import { BEFORE_AGENT, nowLines, snapshotMeta } from '#lib/domain/snapshots.js';
+	import {
+		BEFORE_AGENT,
+		CLEAN_MEANS,
+		CLEAN_MEANS_WITH_AGENT,
+		nowLines,
+		snapshotMeta
+	} from '#lib/domain/snapshots.js';
 	import { catalogQuery, getSession } from '#lib/data/queries.svelte.js';
 	import { estimateText } from '#lib/domain/catalog.js';
 	import { checkSnapshotName, firstFree } from '#lib/domain/names.js';
@@ -15,7 +21,7 @@
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import Tip from '#lib/ui/Tip.svelte';
 	import { machineAgentQuery } from '#lib/data/agent.svelte.js';
-	import RevertDialog, { CLEAN_MEANS, CLEAN_MEANS_WITH_AGENT } from './RevertDialog.svelte';
+	import RevertDialog from './RevertDialog.svelte';
 
 	let {
 		m,
@@ -23,7 +29,13 @@
 		canManage,
 		query,
 		formOpen = $bindable(false)
-	}: { m: Machine; canUse: boolean; canManage: boolean; query: CreateQueryResult<Snapshot[]>; formOpen?: boolean } = $props();
+	}: {
+		m: Machine;
+		canUse: boolean;
+		canManage: boolean;
+		query: CreateQueryResult<Snapshot[]>;
+		formOpen?: boolean;
+	} = $props();
 	const session = getSession();
 	// A base image with the agent: clean has it too (Reset to clean keeps it).
 	const agent = machineAgentQuery(
@@ -32,12 +44,16 @@
 	);
 	// How long a snapshot takes on this host (the catalog's 20 s until it has history).
 	const cat = catalogQuery();
-	const snapTakes = $derived(estimateText(cat.data?.os.find((o) => o.id === m.os_variant)?.snapshot, 20));
+	const snapTakes = $derived(
+		estimateText(cat.data?.os.find((o) => o.id === m.os_variant)?.snapshot, 20)
+	);
 	const cleanMeans = $derived(agent.data?.clean_has_agent ? CLEAN_MEANS_WITH_AGENT : CLEAN_MEANS);
 	/** "by Dana Kim, 1.2 GB" from the snapshot's metadata (each part only when known). */
 	const meta = (s: Snapshot) => snapshotMeta(s, session.me.login, (l) => session.nameOfLogin(l));
 
-	const list = $derived([...(query.data ?? [])].sort((a, b) => b.created_at.localeCompare(a.created_at)));
+	const list = $derived(
+		[...(query.data ?? [])].sort((a, b) => b.created_at.localeCompare(a.created_at))
+	);
 	const names = $derived(list.map((s) => s.name));
 	const current = $derived(list.find((s) => s.is_current));
 	const blocked = $derived(m.state === 'creating' || m.state === 'deleting');
@@ -77,7 +93,9 @@
 
 <div class="split">
 	<section class="card pad grow stack" style="gap:18px" aria-labelledby="snaps-t">
-		<div style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap">
+		<div
+			style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap"
+		>
 			<div>
 				<h2 id="snaps-t" class="sec-title">Snapshots</h2>
 				<p class="sm muted" style="margin-top:2px">Newest first.</p>
@@ -85,32 +103,65 @@
 			{#if canUse && !formOpen}
 				{#if blocked}
 					<Tip text="Available once setup finishes.">
-						<button type="button" class="btn btn-sec" disabled><Icon name="snapshot" />Take snapshot</button>
+						<button type="button" class="btn btn-sec" disabled>
+							<Icon name="snapshot" />Take snapshot
+						</button>
 					</Tip>
 				{:else}
-					<button type="button" class="btn btn-sec" onclick={() => (formOpen = true)}><Icon name="snapshot" />Take snapshot</button>
+					<button type="button" class="btn btn-sec" onclick={() => (formOpen = true)}>
+						<Icon name="snapshot" />Take snapshot
+					</button>
 				{/if}
 			{/if}
 		</div>
 
 		{#if formOpen}
-			<form onsubmit={save} style="border:1px solid var(--border);border-radius:10px;padding:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;align-items:start;background:var(--muted)">
+			<form
+				onsubmit={save}
+				style="border:1px solid var(--border);border-radius:10px;padding:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;align-items:start;background:var(--muted)"
+			>
 				<div class="field">
 					<label class="label" for="snap-name">Name</label>
-					<input id="snap-name" class="input mono {touched && !check.ok ? 'bad' : ''}" bind:this={nameInput} bind:value={name} oninput={() => (touched = true)} spellcheck="false" autocomplete="off" aria-describedby="snap-name-help" aria-invalid={touched && !check.ok} />
+					<input
+						id="snap-name"
+						class="input mono {touched && !check.ok ? 'bad' : ''}"
+						bind:this={nameInput}
+						bind:value={name}
+						oninput={() => (touched = true)}
+						spellcheck="false"
+						autocomplete="off"
+						aria-describedby="snap-name-help"
+						aria-invalid={touched && !check.ok}
+					/>
 					<span id="snap-name-help" class="help {touched && !check.ok ? 'err' : ''}">
 						{#if touched && !check.ok}<Icon name="warning" size={14} />{check.message}
-							{#if check.suggestion}<button type="button" class="link-btn" onclick={() => (name = check.suggestion ?? name)}>Use it</button>{/if}
+							{#if check.suggestion}<button
+									type="button"
+									class="link-btn"
+									onclick={() => (name = check.suggestion ?? name)}
+								>
+									Use it
+								</button>{/if}
 						{:else}Letters, numbers, dots and dashes.{/if}
 					</span>
 				</div>
 				<div class="field">
-					<label class="label" for="snap-desc">What’s about to change <span class="opt">(optional)</span></label>
-					<input id="snap-desc" class="input" bind:value={desc} placeholder="Before the agent upgrade" maxlength="500" />
+					<label class="label" for="snap-desc">
+						What’s about to change <span class="opt">(optional)</span>
+					</label>
+					<input
+						id="snap-desc"
+						class="input"
+						bind:value={desc}
+						placeholder="Before the agent upgrade"
+						maxlength="500"
+					/>
 				</div>
 				<div class="row" style="grid-column:1 / -1">
 					<button type="submit" class="btn btn-pri">Save snapshot</button>
-					<button type="button" class="btn btn-gh" onclick={() => (formOpen = false)}>Cancel</button>
+					<button type="button" class="btn btn-gh" onclick={() => (formOpen = false)}>
+						Cancel
+					</button>
 					<span class="xs muted">Takes {snapTakes}. The machine keeps running.</span>
 				</div>
 			</form>
@@ -118,10 +169,16 @@
 
 		{#if query.isPending}
 			<div class="stack" style="gap:14px" aria-busy="true">
-				{#each [1, 2, 3] as i (i)}<div class="stack" style="gap:6px"><Skeleton w="40%" h="16px" /><Skeleton w="70%" h="12px" /></div>{/each}
+				{#each [1, 2, 3] as i (i)}<div class="stack" style="gap:6px">
+						<Skeleton w="40%" h="16px" /><Skeleton w="70%" h="12px" />
+					</div>{/each}
 			</div>
 		{:else if query.isError}
-			<ErrorNote error={query.error} context="Couldn’t load the snapshots" onretry={() => query.refetch()} />
+			<ErrorNote
+				error={query.error}
+				context="Couldn’t load the snapshots"
+				onretry={() => query.refetch()}
+			/>
 		{:else}
 			<ol class="plain timeline">
 				<li class="now">
@@ -136,7 +193,9 @@
 				</li>
 				{#each list as s (s.name)}
 					{@const clean = s.name === 'clean'}
-					{@const delLabel = clean ? 'The clean snapshot can’t be deleted: Reset to clean needs it' : `Delete snapshot ${s.name}`}
+					{@const delLabel = clean
+						? 'The clean snapshot can’t be deleted: Reset to clean needs it'
+						: `Delete snapshot ${s.name}`}
 					<li class={clean ? 'clean' : ''}>
 						<span class="dot" aria-hidden="true"></span>
 						<div class="body">
@@ -146,14 +205,35 @@
 									{#if clean}<span class="chip ok">Clean</span>{/if}
 									{#if justSaved(s) && !clean}<span class="chip accent">Just saved</span>{/if}
 								</div>
-								{#if s.description}<span class="sm" style="overflow-wrap:anywhere">{s.description}</span>{/if}
-								<span class="xs muted"><span title={utcTitle(s.created_at)}>{dateTime(s.created_at)}</span>{#if meta(s)}<span>, {meta(s)}</span>{/if}</span>
+								{#if s.description}<span class="sm" style="overflow-wrap:anywhere">
+										{s.description}
+									</span>{/if}
+								<span class="xs muted">
+									<span title={utcTitle(s.created_at)}>
+										{dateTime(s.created_at)}
+									</span>{#if meta(s)}<span>, {meta(s)}</span>{/if}
+								</span>
 							</div>
 							{#if canManage}
 								<div class="row" style="gap:6px">
-									<button type="button" class="btn btn-sec btn-sm" disabled={working || blocked} onclick={() => ((revertTo = s), (revertOpen = true))}>{clean ? 'Reset to clean' : 'Go back to this'}</button>
+									<button
+										type="button"
+										class="btn btn-sec btn-sm"
+										disabled={working || blocked}
+										onclick={() => ((revertTo = s), (revertOpen = true))}
+									>
+										{clean ? 'Reset to clean' : 'Go back to this'}
+									</button>
 									<Tip text={delLabel}>
-										<button type="button" class="btn btn-gh btn-sm btn-icon" aria-label={delLabel} aria-disabled={clean || working} onclick={() => !clean && !working && ((deleting = s), (deleteOpen = true))}><Icon name="trash" size={15} /></button>
+										<button
+											type="button"
+											class="btn btn-gh btn-sm btn-icon"
+											aria-label={delLabel}
+											aria-disabled={clean || working}
+											onclick={() => !clean && !working && ((deleting = s), (deleteOpen = true))}
+										>
+											<Icon name="trash" size={15} />
+										</button>
 									</Tip>
 								</div>
 							{/if}
@@ -164,32 +244,65 @@
 			{#if list.length === 0}
 				<p class="sm muted">No snapshots yet. Take one before a risky change.</p>
 			{/if}
-			{#if working && canManage}<p class="xs muted">A job is running. Going back and deleting are available when it finishes.</p>{/if}
+			{#if working && canManage}<p class="xs muted">
+					A job is running. Going back and deleting are available when it finishes.
+				</p>{/if}
 		{/if}
 		{#if !canUse}
 			<p class="sm muted">Not shared. Only the owner and admins can manage its snapshots.</p>
 		{:else if !canManage}
-			<p class="sm muted">You can take snapshots. Going back and deleting are limited to the owner and admins.</p>
+			<p class="sm muted">
+				You can take snapshots. Going back and deleting are limited to the owner and admins.
+			</p>
 		{/if}
 	</section>
 
 	<!-- Only for people who can go back (owner, admins): to anyone else it explains a button they don't have. -->
 	{#if canManage}
-	<aside class="card pad side-col stack" style="gap:12px" aria-labelledby="goback-t">
-		<h2 id="goback-t" class="sec-title">What “go back” does</h2>
-		<ul class="plain stack" style="gap:12px;font-size:13.5px">
-			<li style="display:flex;gap:10px"><span style="color:var(--primary);flex:none;margin-top:2px"><Icon name="undo" size={14} stroke={2.4} /></span><span>Disk and memory return to the moment of the snapshot.</span></li>
-			<li style="display:flex;gap:10px"><span style="color:var(--status-busy);flex:none;margin-top:2px"><Icon name="warning" size={14} stroke={2.4} /></span><span>Later changes are lost, unless you snapshot the current state first (offered in the dialog).</span></li>
-			<li style="display:flex;gap:10px"><span style="color:var(--status-running);flex:none;margin-top:2px"><Icon name="check" size={14} stroke={2.6} /></span><span>Other snapshots are kept.</span></li>
-		</ul>
-		<div class="note"><span>{cleanMeans} <b style="font-weight:600">Reset to clean</b> goes back to it.</span></div>
-		{#if agentSnap && canManage}
-			<div class="note info" style="flex-direction:column;gap:8px">
-				<span>To test the agent install again, go back to <b class="mono" style="font-weight:600">{BEFORE_AGENT}</b>, taken right before it.</span>
-				<button type="button" class="btn btn-sec btn-sm" style="align-self:flex-start" disabled={working} onclick={() => ((revertTo = agentSnap ?? null), (revertOpen = true))}>Go back to {BEFORE_AGENT}</button>
+		<aside class="card pad side-col stack" style="gap:12px" aria-labelledby="goback-t">
+			<h2 id="goback-t" class="sec-title">What “go back” does</h2>
+			<ul class="plain stack" style="gap:12px;font-size:13.5px">
+				<li style="display:flex;gap:10px">
+					<span style="color:var(--primary);flex:none;margin-top:2px">
+						<Icon name="undo" size={14} stroke={2.4} />
+					</span><span>Disk and memory return to the moment of the snapshot.</span>
+				</li>
+				<li style="display:flex;gap:10px">
+					<span style="color:var(--status-busy);flex:none;margin-top:2px">
+						<Icon name="warning" size={14} stroke={2.4} />
+					</span><span>
+						Later changes are lost, unless you snapshot the current state first (offered in the
+						dialog).
+					</span>
+				</li>
+				<li style="display:flex;gap:10px">
+					<span style="color:var(--status-running);flex:none;margin-top:2px">
+						<Icon name="check" size={14} stroke={2.6} />
+					</span><span>Other snapshots are kept.</span>
+				</li>
+			</ul>
+			<div class="note">
+				<span>{cleanMeans} <b style="font-weight:600">Reset to clean</b> goes back to it.</span>
 			</div>
-		{/if}
-	</aside>
+			{#if agentSnap && canManage}
+				<div class="note info" style="flex-direction:column;gap:8px">
+					<span>
+						To test the agent install again, go back to <b class="mono" style="font-weight:600">
+							{BEFORE_AGENT}
+						</b>, taken right before it.
+					</span>
+					<button
+						type="button"
+						class="btn btn-sec btn-sm"
+						style="align-self:flex-start"
+						disabled={working}
+						onclick={() => ((revertTo = agentSnap ?? null), (revertOpen = true))}
+					>
+						Go back to {BEFORE_AGENT}
+					</button>
+				</div>
+			{/if}
+		</aside>
 	{/if}
 </div>
 
@@ -199,17 +312,26 @@
 
 {#if deleting}
 	{@const s = deleting}
-	<Dialog bind:open={deleteOpen} alert title="Delete snapshot “{s.name}”?" description="You can’t go back to it afterwards. The machine and other snapshots are unchanged.">
+	<Dialog
+		bind:open={deleteOpen}
+		alert
+		title="Delete snapshot “{s.name}”?"
+		description="You can’t go back to it afterwards. The machine and other snapshots are unchanged."
+	>
 		{#snippet actions()}
-			<button type="button" class="btn btn-gh" onclick={() => (deleteOpen = false)}>Keep snapshot</button>
+			<button type="button" class="btn btn-gh" onclick={() => (deleteOpen = false)}>
+				Keep snapshot
+			</button>
 			<button
 				type="button"
 				class="btn btn-des"
 				onclick={() => {
 					deleteOpen = false;
 					void deleteSnapshot(m, s.name);
-				}}>Delete snapshot</button
+				}}
 			>
+				Delete snapshot
+			</button>
 		{/snippet}
 	</Dialog>
 {/if}

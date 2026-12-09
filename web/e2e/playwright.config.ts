@@ -11,7 +11,9 @@ const web = resolve(here, '..');
 const repo = resolve(web, '..');
 
 if (!existsSync(resolve(web, 'build/index.html'))) {
-	throw new Error('web/build is missing: run `npm run build` in web/ first (labd-e2e serves the built SPA).');
+	throw new Error(
+		'web/build is missing: run `npm run build` in web/ first (labd-e2e serves the built SPA).'
+	);
 }
 
 /** A free port on 127.0.0.1, chosen once by the main process; workers inherit it via the env. */
@@ -22,7 +24,9 @@ async function freePort(): Promise<number> {
 		s.on('error', fail);
 		s.listen(0, '127.0.0.1', () => {
 			const addr = s.address();
-			s.close(() => (typeof addr === 'object' && addr ? ok(addr.port) : fail(new Error('no port'))));
+			s.close(() =>
+				typeof addr === 'object' && addr ? ok(addr.port) : fail(new Error('no port'))
+			);
 		});
 	});
 }

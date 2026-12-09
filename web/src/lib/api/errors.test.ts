@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { api, errorFromResponse, LabApiError, queryString, request, setFetch } from './client.js';
 import { joinSentences, sentence, toUiError } from './errors.js';
 
-const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const json = (status: number, body: unknown) =>
+	new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 afterEach(() => setFetch((...a) => fetch(...a)));
 
@@ -29,7 +30,13 @@ describe('sentence', () => {
 
 describe('joinSentences', () => {
 	it('ends each part with exactly one stop', () => {
-		expect(joinSentences('Couldn’t save “Lab”', '"x" is neither an option nor a NAME=value property.', 'msiexec shows its help dialog')).toBe(
+		expect(
+			joinSentences(
+				'Couldn’t save “Lab”',
+				'"x" is neither an option nor a NAME=value property.',
+				'msiexec shows its help dialog'
+			)
+		).toBe(
 			'Couldn’t save “Lab”. "x" is neither an option nor a NAME=value property. msiexec shows its help dialog.'
 		);
 		expect(joinSentences('Done!', '', null, undefined, 'Next?')).toBe('Done! Next?');
@@ -39,13 +46,21 @@ describe('joinSentences', () => {
 
 describe('errorFromResponse', () => {
 	it('keeps the server’s message and hint', async () => {
-		const e = await errorFromResponse(json(409, { code: 'conflict', message: 'machine is busy', hint: 'wait for the job' }));
+		const e = await errorFromResponse(
+			json(409, { code: 'conflict', message: 'machine is busy', hint: 'wait for the job' })
+		);
 		expect(e).toBeInstanceOf(LabApiError);
 		expect(e.status).toBe(409);
-		expect(e.body).toEqual({ code: 'conflict', message: 'machine is busy', hint: 'wait for the job' });
+		expect(e.body).toEqual({
+			code: 'conflict',
+			message: 'machine is busy',
+			hint: 'wait for the job'
+		});
 	});
 	it('keeps the field a validation error is about (WP-27)', async () => {
-		const e = await errorFromResponse(json(400, { code: 'invalid', message: 'bad tenant', hint: null, field: 'tenant' }));
+		const e = await errorFromResponse(
+			json(400, { code: 'invalid', message: 'bad tenant', hint: null, field: 'tenant' })
+		);
 		expect(e.body.field).toBe('tenant');
 		expect(toUiError(e, 'Couldn’t save').field).toBe('tenant');
 	});
@@ -62,30 +77,66 @@ describe('errorFromResponse', () => {
 
 describe('toUiError', () => {
 	it('with context: title is what happened, detail is the server’s reason', () => {
-		const u = toUiError(new LabApiError(409, { code: 'capacity', message: 'not enough capacity: needs 8 GB, 3 GB free', hint: null }), 'Couldn’t start win11');
-		expect(u).toMatchObject({ title: 'Couldn’t start win11', detail: 'Needs 8 GB, 3 GB free.', code: 'capacity', retryable: false });
+		const u = toUiError(
+			new LabApiError(409, {
+				code: 'capacity',
+				message: 'not enough capacity: needs 8 GB, 3 GB free',
+				hint: null
+			}),
+			'Couldn’t start win11'
+		);
+		expect(u).toMatchObject({
+			title: 'Couldn’t start win11',
+			detail: 'Needs 8 GB, 3 GB free.',
+			code: 'capacity',
+			retryable: false
+		});
 		expect(u.hint).toContain('Stop a machine');
 	});
 	it('without context: the message is the title', () => {
-		const u = toUiError(new LabApiError(404, { code: 'not_found', message: 'Machine not found.', hint: null }));
+		const u = toUiError(
+			new LabApiError(404, { code: 'not_found', message: 'Machine not found.', hint: null })
+		);
 		expect(u).toMatchObject({ title: 'Machine not found', detail: '', retryable: false });
 	});
 	it('server errors and “no answer” can be retried', () => {
-		expect(toUiError(new LabApiError(500, { code: 'internal', message: 'x', hint: null })).retryable).toBe(true);
-		expect(toUiError(new LabApiError(0, { code: 'network', message: 'x', hint: null })).retryable).toBe(true);
-		expect(toUiError(new LabApiError(403, { code: 'forbidden', message: 'x', hint: 'ask Dana' })).hint).toBe('Ask Dana.');
+		expect(
+			toUiError(new LabApiError(500, { code: 'internal', message: 'x', hint: null })).retryable
+		).toBe(true);
+		expect(
+			toUiError(new LabApiError(0, { code: 'network', message: 'x', hint: null })).retryable
+		).toBe(true);
+		expect(
+			toUiError(new LabApiError(403, { code: 'forbidden', message: 'x', hint: 'ask Dana' })).hint
+		).toBe('Ask Dana.');
 	});
 	it('keeps the field a validation error is about', () => {
-		const u = toUiError(new LabApiError(400, { code: 'invalid', message: 'bad command', hint: null, field: 'windows.command' }), 'Couldn’t save');
+		const u = toUiError(
+			new LabApiError(400, {
+				code: 'invalid',
+				message: 'bad command',
+				hint: null,
+				field: 'windows.command'
+			}),
+			'Couldn’t save'
+		);
 		expect(u.field).toBe('windows.command');
-		expect(toUiError(new LabApiError(400, { code: 'invalid', message: 'x', hint: null })).field).toBeUndefined();
+		expect(
+			toUiError(new LabApiError(400, { code: 'invalid', message: 'x', hint: null })).field
+		).toBeUndefined();
 	});
 	it('maps a failed job’s error (ApiError-shaped)', () => {
-		const u = toUiError({ code: 'backend', message: 'backend error: disk full', hint: null }, 'Couldn’t create x');
+		const u = toUiError(
+			{ code: 'backend', message: 'backend error: disk full', hint: null },
+			'Couldn’t create x'
+		);
 		expect(u).toMatchObject({ status: -1, detail: 'Disk full.', retryable: true });
 	});
 	it('maps anything else to a page error', () => {
-		expect(toUiError(new TypeError('x is undefined'))).toMatchObject({ code: 'client', retryable: true });
+		expect(toUiError(new TypeError('x is undefined'))).toMatchObject({
+			code: 'client',
+			retryable: true
+		});
 	});
 });
 
@@ -101,7 +152,9 @@ describe('request', () => {
 		const seen: RequestInit[] = [];
 		setFetch((_u, init) => {
 			seen.push(init ?? {});
-			return Promise.resolve(init?.method === 'DELETE' ? new Response(null, { status: 204 }) : json(202, { id: 'j1' }));
+			return Promise.resolve(
+				init?.method === 'DELETE' ? new Response(null, { status: 204 }) : json(202, { id: 'j1' })
+			);
 		});
 		expect(await api.startMachine('m1')).toEqual({ id: 'j1' });
 		expect(await request('DELETE', '/x')).toBeUndefined();

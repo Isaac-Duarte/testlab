@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { LabApiError } from '#lib/api/client.js';
-import { consoleProblem, keysymFor, MAX_RECONNECTS, reconnectDelay, shouldRetry, textToKeyEvents, textToKeysyms } from './rules.js';
+import {
+	consoleProblem,
+	keysymFor,
+	MAX_RECONNECTS,
+	reconnectDelay,
+	shouldRetry,
+	textToKeyEvents,
+	textToKeysyms
+} from './rules.js';
 
 describe('reconnecting', () => {
 	it('backs off 1, 2, 4 s and stops after the last try', () => {
@@ -19,19 +27,61 @@ describe('reconnecting', () => {
 
 describe('consoleProblem', () => {
 	it('409: not running, offers to start it', () => {
-		const p = consoleProblem(new LabApiError(409, { code: 'conflict', message: 'the machine isn’t running', hint: 'wait until it has started' }), 'win11');
-		expect(p).toMatchObject({ title: 'win11 isn’t running', hint: 'Wait until it has started.', canStart: true, retryable: true });
+		const p = consoleProblem(
+			new LabApiError(409, {
+				code: 'conflict',
+				message: 'the machine isn’t running',
+				hint: 'wait until it has started'
+			}),
+			'win11'
+		);
+		expect(p).toMatchObject({
+			title: 'win11 isn’t running',
+			hint: 'Wait until it has started.',
+			canStart: true,
+			retryable: true
+		});
 	});
 	it('409: doesn’t repeat labd’s “isn’t running” under the title', () => {
-		const p = consoleProblem(new LabApiError(409, { code: 'conflict', message: "max-stopped isn't running", hint: 'Start it first.' }), 'max-stopped');
-		expect(p).toMatchObject({ title: 'max-stopped isn’t running', detail: '', hint: 'Start it first.' });
+		const p = consoleProblem(
+			new LabApiError(409, {
+				code: 'conflict',
+				message: "max-stopped isn't running",
+				hint: 'Start it first.'
+			}),
+			'max-stopped'
+		);
+		expect(p).toMatchObject({
+			title: 'max-stopped isn’t running',
+			detail: '',
+			hint: 'Start it first.'
+		});
 	});
 	it('422 unsupported: says so plainly with the server’s hint, no retry', () => {
-		const p = consoleProblem(new LabApiError(422, { code: 'unsupported', message: 'this machine only has a SPICE display', hint: 'switch its display to VNC' }), 'win11');
-		expect(p).toMatchObject({ title: 'win11’s display type isn’t supported in the browser', hint: 'Switch its display to VNC.', retryable: false, canStart: false });
+		const p = consoleProblem(
+			new LabApiError(422, {
+				code: 'unsupported',
+				message: 'this machine only has a SPICE display',
+				hint: 'switch its display to VNC'
+			}),
+			'win11'
+		);
+		expect(p).toMatchObject({
+			title: 'win11’s display type isn’t supported in the browser',
+			hint: 'Switch its display to VNC.',
+			retryable: false,
+			canStart: false
+		});
 	});
 	it('403 keeps the server’s message (it names the owner)', () => {
-		const p = consoleProblem(new LabApiError(403, { code: 'forbidden', message: 'only Dana Kim or an admin can open this machine', hint: null }), 'win11');
+		const p = consoleProblem(
+			new LabApiError(403, {
+				code: 'forbidden',
+				message: 'only Dana Kim or an admin can open this machine',
+				hint: null
+			}),
+			'win11'
+		);
 		expect(p.title).toBe('You can’t open win11');
 		expect(p.detail).toContain('Dana Kim');
 	});

@@ -54,6 +54,7 @@ class Live {
 			if (gap) this.#resync();
 		};
 		es.onmessage = (msg) => {
+			if (typeof msg.data !== 'string') return;
 			const ev = parseEvent(msg.data);
 			if (!ev || !this.#qc) return;
 			applyEvent(this.#qc, ev, {
@@ -68,7 +69,8 @@ class Live {
 			es.close();
 			if (this.#es !== es) return;
 			this.status = this.#everConnected ? 'reconnecting' : 'connecting';
-			const delay = Math.min(MAX_BACKOFF_MS, 1000 * 2 ** this.#attempt++) * (0.8 + Math.random() * 0.4);
+			const delay =
+				Math.min(MAX_BACKOFF_MS, 1000 * 2 ** this.#attempt++) * (0.8 + Math.random() * 0.4);
 			clearTimeout(this.#timer);
 			this.#timer = setTimeout(() => this.#connect(), delay);
 		};

@@ -3,7 +3,9 @@ import { escapeHtml, inline, renderMarkdown } from './markdown.js';
 
 describe('renderMarkdown (admin help text)', () => {
 	it('escapes all HTML', () => {
-		expect(renderMarkdown('<script>alert(1)</script>')).toBe('<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>');
+		expect(renderMarkdown('<script>alert(1)</script>')).toBe(
+			'<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>'
+		);
 		expect(renderMarkdown('<img src=x onerror=alert(1)>')).not.toContain('<img');
 		expect(escapeHtml(`"'&`)).toBe('&quot;&#39;&amp;');
 	});
@@ -13,7 +15,9 @@ describe('renderMarkdown (admin help text)', () => {
 		expect(renderMarkdown('1. a\n2. b')).toBe('<ol><li>a</li><li>b</li></ol>');
 	});
 	it('only links http(s) and mailto, and opens them safely', () => {
-		expect(inline('[docs](https://example.com/a?b=1&c=2)')).toBe('<a href="https://example.com/a?b=1&amp;c=2" target="_blank" rel="noopener noreferrer">docs</a>');
+		expect(inline('[docs](https://example.com/a?b=1&c=2)')).toBe(
+			'<a href="https://example.com/a?b=1&amp;c=2" target="_blank" rel="noopener noreferrer">docs</a>'
+		);
 		expect(inline('[x](javascript:alert(1))')).not.toContain('href');
 		expect(inline('[x](" onmouseover="alert(1))')).not.toContain('onmouseover="');
 	});

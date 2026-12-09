@@ -9,7 +9,11 @@ import { keys } from './query.js';
 type WithId = { id: string };
 
 /** Replace the item with the same id, or add it (at the front when `prepend`). */
-export function upsertById<T extends WithId>(list: T[] | undefined, item: T, prepend = false): T[] | undefined {
+export function upsertById<T extends WithId>(
+	list: T[] | undefined,
+	item: T,
+	prepend = false
+): T[] | undefined {
 	if (!list) return list;
 	const i = list.findIndex((x) => x.id === item.id);
 	if (i === -1) return prepend ? [item, ...list] : [...list, item];
@@ -29,11 +33,30 @@ export function isNewerJob(incoming: Job, existing: Job | undefined): boolean {
 	return !existing || incoming.updated_at >= existing.updated_at;
 }
 
-const SNAPSHOT_JOBS = new Set<Job['kind']>(['snapshot', 'revert', 'delete_snapshot', 'archive_machine', 'restore_machine', 'make_image']);
+const SNAPSHOT_JOBS = new Set<Job['kind']>([
+	'snapshot',
+	'revert',
+	'delete_snapshot',
+	'archive_machine',
+	'restore_machine',
+	'make_image'
+]);
 /** Jobs that move files between the host's disks (WP-18): the Storage section's free space changes. */
-const STORAGE_JOBS = new Set<Job['kind']>(['archive_machine', 'restore_machine', 'backup_image', 'restore_image', 'make_image']);
+const STORAGE_JOBS = new Set<Job['kind']>([
+	'archive_machine',
+	'restore_machine',
+	'backup_image',
+	'restore_image',
+	'make_image'
+]);
 /** Jobs that change the image library, and so what can be created. */
-export const IMAGE_JOBS = new Set<Job['kind']>(['download_image', 'build_golden', 'backup_image', 'restore_image', 'make_image']);
+export const IMAGE_JOBS = new Set<Job['kind']>([
+	'download_image',
+	'build_golden',
+	'backup_image',
+	'restore_image',
+	'make_image'
+]);
 const TERMINAL = new Set<Job['state']>(['succeeded', 'failed', 'cancelled']);
 
 export interface EventSinks {
@@ -49,11 +72,14 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 	switch (ev.type) {
 		case 'machine': {
 			const m = ev.data;
-			const before = qc.getQueryData<Machine>(keys.machine(m.id)) ?? qc.getQueryData<Machine[]>(keys.machines)?.find((x) => x.id === m.id);
+			const before =
+				qc.getQueryData<Machine>(keys.machine(m.id)) ??
+				qc.getQueryData<Machine[]>(keys.machines)?.find((x) => x.id === m.id);
 			qc.setQueryData<Machine[]>(keys.machines, (list) => upsertById(list, m));
 			qc.setQueryData<Machine>(keys.machine(m.id), m);
 			// RAM in use changes with power state.
-			if (!before || before.state !== m.state) void qc.invalidateQueries({ queryKey: keys.capacity });
+			if (!before || before.state !== m.state)
+				void qc.invalidateQueries({ queryKey: keys.capacity });
 			break;
 		}
 		case 'machine_deleted': {
@@ -67,7 +93,8 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 		case 'job': {
 			const job = ev.data;
 			sinks.job?.(job);
-			if (STORAGE_JOBS.has(job.kind) && TERMINAL.has(job.state)) void qc.invalidateQueries({ queryKey: keys.capacity });
+			if (STORAGE_JOBS.has(job.kind) && TERMINAL.has(job.state))
+				void qc.invalidateQueries({ queryKey: keys.capacity });
 			if (IMAGE_JOBS.has(job.kind)) {
 				// The library's rows follow their job; a finished one changes what can be created.
 				const known = qc.getQueryData<Job>(keys.job(job.id));
@@ -88,7 +115,8 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 					return isNewerJob(job, existing) ? upsertById(list, job, true) : list;
 				});
 				if (TERMINAL.has(job.state)) {
-					if (SNAPSHOT_JOBS.has(job.kind)) void qc.invalidateQueries({ queryKey: keys.snapshots(mid) });
+					if (SNAPSHOT_JOBS.has(job.kind))
+						void qc.invalidateQueries({ queryKey: keys.snapshots(mid) });
 					void qc.invalidateQueries({ queryKey: ['audit'] });
 				}
 			}
@@ -105,8 +133,15 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 /** Parse one SSE `data:` payload; null for anything that isn't a known event. */
 export function parseEvent(data: string): Event | null {
 	try {
-		const ev = JSON.parse(data);
-		if (ev && typeof ev.type === 'string' && ['job', 'machine', 'machine_deleted', 'resync'].includes(ev.type)) return ev as Event;
+		const ev: unknown = JSON.parse(data);
+		if (
+			ev &&
+			typeof ev === 'object' &&
+			'type' in ev &&
+			typeof ev.type === 'string' &&
+			['job', 'machine', 'machine_deleted', 'resync'].includes(ev.type)
+		)
+			return ev as Event;
 	} catch {
 		// ignore keep-alives and junk
 	}

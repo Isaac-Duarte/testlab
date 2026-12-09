@@ -16,21 +16,37 @@ export function usersQuery() {
 
 /** Host capacity; polled because RAM use moves without events. */
 export function capacityQuery() {
-	return createQuery(() => ({ queryKey: keys.capacity, queryFn: api.capacity, refetchInterval: 15_000 }));
+	return createQuery(() => ({
+		queryKey: keys.capacity,
+		queryFn: api.capacity,
+		refetchInterval: 15_000
+	}));
 }
 
 /** Expiry and idle auto-stop settings (rarely change; a change resyncs every client). */
 export function lifecycleQuery() {
-	return createQuery(() => ({ queryKey: keys.lifecycle, queryFn: api.lifecycle, staleTime: 5 * 60_000 }));
+	return createQuery(() => ({
+		queryKey: keys.lifecycle,
+		queryFn: api.lifecycle,
+		staleTime: 5 * 60_000
+	}));
 }
 
 /** What can be created and why not. Image jobs refresh it (apply-event); this is the backup. */
 export function teamSettingsQuery() {
-	return createQuery(() => ({ queryKey: keys.teamSettings, queryFn: api.teamSettings, staleTime: 5 * 60_000 }));
+	return createQuery(() => ({
+		queryKey: keys.teamSettings,
+		queryFn: api.teamSettings,
+		staleTime: 5 * 60_000
+	}));
 }
 
 export function networkOptionsQuery() {
-	return createQuery(() => ({ queryKey: keys.networkOptions, queryFn: api.networkOptions, staleTime: 5 * 60_000 }));
+	return createQuery(() => ({
+		queryKey: keys.networkOptions,
+		queryFn: api.networkOptions,
+		staleTime: 5 * 60_000
+	}));
 }
 
 export function catalogQuery() {

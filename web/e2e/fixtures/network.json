@@ -12,10 +12,31 @@
 	],
 	"images": [{ "catalog_id": "ubuntu-24.04-server" }],
 	"machines": [
-		{ "owner": "member@example.com", "name": "max-offline", "os_variant": "ubuntu-24.04-server", "network": { "mode": "offline" } },
-		{ "owner": "member@example.com", "name": "max-slow", "os_variant": "ubuntu-24.04-server", "network": { "mode": "slow", "preset": "slow_wan" } },
-		{ "owner": "member@example.com", "name": "max-isolated", "os_variant": "ubuntu-24.04-server", "state": "stopped", "network": { "mode": "isolated", "group": "lab1" } },
+		{
+			"owner": "member@example.com",
+			"name": "max-offline",
+			"os_variant": "ubuntu-24.04-server",
+			"network": { "mode": "offline" }
+		},
+		{
+			"owner": "member@example.com",
+			"name": "max-slow",
+			"os_variant": "ubuntu-24.04-server",
+			"network": { "mode": "slow", "preset": "slow_wan" }
+		},
+		{
+			"owner": "member@example.com",
+			"name": "max-isolated",
+			"os_variant": "ubuntu-24.04-server",
+			"state": "stopped",
+			"network": { "mode": "isolated", "group": "lab1" }
+		},
 		{ "owner": "member@example.com", "name": "max-normal", "os_variant": "ubuntu-24.04-server" },
-		{ "owner": "olga@example.com", "name": "olga-private", "os_variant": "ubuntu-24.04-server", "network": { "mode": "offline" } }
+		{
+			"owner": "olga@example.com",
+			"name": "olga-private",
+			"os_variant": "ubuntu-24.04-server",
+			"network": { "mode": "offline" }
+		}
 	]
 }

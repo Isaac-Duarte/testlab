@@ -14,7 +14,9 @@
 	let { open = $bindable(false), m }: { open?: boolean; m: Machine } = $props();
 	// This host's recent runs for this system, else the typical 15 minutes.
 	const cat = catalogQuery();
-	const takes = $derived(estimateText(cat.data?.os.find((o) => o.id === m.os_variant)?.make_image, 15 * 60));
+	const takes = $derived(
+		estimateText(cat.data?.os.find((o) => o.id === m.os_variant)?.make_image, 15 * 60)
+	);
 
 	let name = $state('');
 	let description = $state('');
@@ -47,40 +49,82 @@
 	}
 </script>
 
-<Dialog bind:open title="Make a base image from {m.name}" description="New machines can then start from a copy of it, with its apps and settings.">
-	<form class="stack sm" style="gap:14px" onsubmit={(e) => { e.preventDefault(); void confirm(); }}>
+<Dialog
+	bind:open
+	title="Make a base image from {m.name}"
+	description="New machines can then start from a copy of it, with its apps and settings."
+>
+	<form
+		class="stack sm"
+		style="gap:14px"
+		onsubmit={(e) => {
+			e.preventDefault();
+			void confirm();
+		}}
+	>
 		<div class="field">
 			<label class="label" for="mi-name">Image name</label>
-			<input id="mi-name" class="input" maxlength="64" required bind:value={name} autocomplete="off" />
+			<input
+				id="mi-name"
+				class="input"
+				maxlength="64"
+				required
+				bind:value={name}
+				autocomplete="off"
+			/>
 		</div>
 		<div class="field">
 			<label class="label" for="mi-desc">Description <span class="muted">(optional)</span></label>
-			<textarea id="mi-desc" class="input" rows="2" maxlength="500" bind:value={description} placeholder="What's installed and configured"></textarea>
+			<textarea
+				id="mi-desc"
+				class="input"
+				rows="2"
+				maxlength="500"
+				bind:value={description}
+				placeholder="What's installed and configured"></textarea>
 		</div>
 		<div class="stack" style="gap:6px">
 			<span class="label">What happens</span>
 			<ol class="steps">
 				<li>Takes a safety snapshot of {m.name}{running ? ', including what’s running' : ''}.</li>
-				<li>{running ? 'Generalizes' : 'Starts it, then generalizes'} Windows with sysprep, so every machine made from the image gets its own name, account password and identity. Apps stay. Store apps don’t update on their own on Testlab machines, since sysprep refuses apps updated for one account; any that were updated are removed first.</li>
+				<li>
+					{running ? 'Generalizes' : 'Starts it, then generalizes'} Windows with sysprep, so every machine
+					made from the image gets its own name, account password and identity. Apps stay. Store apps
+					don’t update on their own on Testlab machines, since sysprep refuses apps updated for one account;
+					any that were updated are removed first.
+				</li>
 				<li>Saves its disk as a new, independent base image.</li>
-				<li>Puts {m.name} back exactly as it was ({running ? 'running' : 'stopped'}) and deletes the snapshot.</li>
+				<li>
+					Puts {m.name} back exactly as it was ({running ? 'running' : 'stopped'}) and deletes the
+					snapshot.
+				</li>
 			</ol>
 		</div>
 		<p class="muted" style="margin:0">
-			Takes {takes}. {m.name} can’t be used meanwhile and open consoles disconnect. The image takes up to {m.resources.disk_gib} GB on the host
-			(usually much less){running ? `, plus ${Math.ceil(m.resources.memory_mib / 1024)} GB while the job runs` : ''}. Everyone can create machines from it. <LearnMore page="fromMachine" about="base images from machines" />
+			Takes {takes}. {m.name} can’t be used meanwhile and open consoles disconnect. The image takes up
+			to {m.resources.disk_gib} GB on the host (usually much less){running
+				? `, plus ${Math.ceil(m.resources.memory_mib / 1024)} GB while the job runs`
+				: ''}. Everyone can create machines from it. <LearnMore
+				page="fromMachine"
+				about="base images from machines"
+			/>
 		</p>
 		{#if agentOnBoot}
 			<div class="note warn" role="note" style="margin:0">
 				<Icon name="warning" />
-				<span>{m.name} is stopped, so it boots for sysprep and the ControlUp agent starts then. If it was installed to start on first boot, start the machine and make the image while it runs.</span>
+				<span>
+					{m.name} is stopped, so it boots for sysprep and the ControlUp agent starts then. If it was
+					installed to start on first boot, start the machine and make the image while it runs.
+				</span>
 			</div>
 		{/if}
 		{#if error}<ErrorNote {error} context="Couldn’t make the base image" />{/if}
 	</form>
 	{#snippet actions()}
 		<button type="button" class="btn btn-gh" onclick={() => (open = false)}>Cancel</button>
-		<button type="button" class="btn btn-pri" disabled={busy || !valid} onclick={confirm}><Icon name="images" />{busy ? 'Starting…' : 'Make base image'}</button>
+		<button type="button" class="btn btn-pri" disabled={busy || !valid} onclick={confirm}>
+			<Icon name="images" />{busy ? 'Starting…' : 'Make base image'}
+		</button>
 	{/snippet}
 </Dialog>
 

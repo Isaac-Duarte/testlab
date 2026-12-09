@@ -36,11 +36,17 @@
 			// Archived: the snapshots were folded into the archived disk; only their names are left.
 			const names = m.archive.snapshots;
 			if (!names.length) return null;
-			return `Everything that was in its ${names.length === 1 ? 'snapshot' : 'snapshots'} (${names.slice(0, 2).map((n) => `“${n}”`).join(' and ')}${names.length > 2 ? ', …' : ''}), folded into the archive`;
+			return `Everything that was in its ${names.length === 1 ? 'snapshot' : 'snapshots'} (${names
+				.slice(0, 2)
+				.map((n) => `“${n}”`)
+				.join(' and ')}${names.length > 2 ? ', …' : ''}), folded into the archive`;
 		}
 		if (!snapshots) return 'Its snapshots';
 		if (snapshots.length === 0) return null;
-		const named = snapshots.slice(0, 2).map((s) => `“${s.name}”`).join(' and ');
+		const named = snapshots
+			.slice(0, 2)
+			.map((s) => `“${s.name}”`)
+			.join(' and ');
 		return `${snapshots.length === 1 ? '1 snapshot' : `${snapshots.length} snapshots`}, including ${named}`;
 	});
 
@@ -57,15 +63,25 @@
 	}
 </script>
 
-<Dialog bind:open alert title="Delete {m.name}?" description="This permanently removes the machine. You can’t undo it." initialFocus={() => input}>
+<Dialog
+	bind:open
+	alert
+	title="Delete {m.name}?"
+	description="This permanently removes the machine. You can’t undo it."
+	initialFocus={() => input}
+>
 	<ul class="loss">
 		{#if m.archive}
-			<li>The archived copy of the machine ({diskSize(m.archive.size_bytes)} on the archive drive)</li>
+			<li>
+				The archived copy of the machine ({diskSize(m.archive.size_bytes)} on the archive drive)
+			</li>
 		{:else}
 			<li>The machine and its {m.resources.disk_gib} GB disk</li>
 		{/if}
 		{#if snapLine}<li>{snapLine}</li>{/if}
-		{#if m.agent_installed}<li>Its ControlUp agent registration; it stops reporting to its tenant.</li>{/if}
+		{#if m.agent_installed}<li>
+				Its ControlUp agent registration; it stops reporting to its tenant.
+			</li>{/if}
 	</ul>
 	<form
 		class="field"
@@ -74,7 +90,9 @@
 			void confirm();
 		}}
 	>
-		<label class="label" for="confirm-name">Type <span class="mono">{m.name}</span> to confirm</label>
+		<label class="label" for="confirm-name">
+			Type <span class="mono">{m.name}</span> to confirm
+		</label>
 		<input
 			id="confirm-name"
 			bind:this={input}
@@ -92,6 +110,8 @@
 	</form>
 	{#snippet actions()}
 		<button type="button" class="btn btn-gh" onclick={() => (open = false)}>Keep machine</button>
-		<button type="button" class="btn btn-des" disabled={!match || busy} onclick={confirm}>{busy ? 'Deleting…' : 'Delete machine'}</button>
+		<button type="button" class="btn btn-des" disabled={!match || busy} onclick={confirm}>
+			{busy ? 'Deleting…' : 'Delete machine'}
+		</button>
 	{/snippet}
 </Dialog>

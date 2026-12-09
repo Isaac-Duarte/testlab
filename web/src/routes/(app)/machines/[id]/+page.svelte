@@ -31,7 +31,8 @@
 	import SnapshotsTab from '#lib/machines/SnapshotsTab.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
-	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
+	import Menu from '#lib/ui/Menu.svelte';
+	import type { MenuItem } from '#lib/ui/menu.js';
 	import OsIcon from '#lib/ui/OsIcon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
@@ -54,12 +55,21 @@
 		queryKey: keys.snapshots(id),
 		queryFn: () => api.snapshots(id),
 		// Archived machines have no snapshots of their own (labd answers []).
-		enabled: !!id && !!machine.data && machine.data.state !== 'creating' && machine.data.state !== 'archived' && !live.deleted[id]
+		enabled:
+			!!id &&
+			!!machine.data &&
+			machine.data.state !== 'creating' &&
+			machine.data.state !== 'archived' &&
+			!live.deleted[id]
 	}));
 
 	type Tab = 'overview' | 'snapshots' | 'agent' | 'activity';
 	const TABS: Tab[] = ['overview', 'snapshots', 'agent', 'activity'];
-	let tab = $state<Tab>(TABS.includes(page.url.searchParams.get('tab') as Tab) ? (page.url.searchParams.get('tab') as Tab) : 'overview');
+	let tab = $state<Tab>(
+		TABS.includes(page.url.searchParams.get('tab') as Tab)
+			? (page.url.searchParams.get('tab') as Tab)
+			: 'overview'
+	);
 	$effect(() => {
 		const want = tab === 'overview' ? null : tab;
 		if (page.url.searchParams.get('tab') === want) return;
@@ -88,19 +98,32 @@
 	const archived = $derived(m?.state === 'archived');
 	// Make base image: this host's recent runs for this system, else about 15 minutes.
 	const catalog = catalogQuery();
-	const makeImageSecs = $derived(catalog.data?.os.find((o) => o.id === m?.os_variant)?.make_image?.seconds || 15 * 60);
+	const makeImageSecs = $derived(
+		catalog.data?.os.find((o) => o.id === m?.os_variant)?.make_image?.seconds || 15 * 60
+	);
 	// WP-21: Windows machines Testlab made can become base images (owner or admin).
 	const canMakeImage = $derived(
-		!!m && canManage && m.os === 'windows' && !m.imported && m.os_variant !== 'imported' && (m.state === 'running' || m.state === 'stopped')
+		!!m &&
+			canManage &&
+			m.os === 'windows' &&
+			!m.imported &&
+			m.os_variant !== 'imported' &&
+			(m.state === 'running' || m.state === 'stopped')
 	);
-	const busy = $derived(!!m && (look?.tone === 'busy' || ['creating', 'starting', 'stopping', 'deleting'].includes(m.state)));
+	const busy = $derived(
+		!!m &&
+			(look?.tone === 'busy' || ['creating', 'starting', 'stopping', 'deleting'].includes(m.state))
+	);
 	const terminal = $derived(m ? opensTerminal(m) : false);
 	const clean = $derived(snapshots.data?.find((s) => s.name === 'clean'));
 	// PM decision (rev 1): right after a reset to clean the agent is gone, so Install agent is
 	// the main action, when some profile can install it on this system.
 	const agentProfiles = agentProfilesQuery();
 	const agentFirst = $derived(
-		!!m && m.agent_state === 'not_installed' && !!clean?.is_current && usableProfiles(agentProfiles.data, m.os).length > 0
+		!!m &&
+			m.agent_state === 'not_installed' &&
+			!!clean?.is_current &&
+			usableProfiles(agentProfiles.data, m.os).length > 0
 	);
 
 	function takeSnapshot() {
@@ -113,9 +136,17 @@
 		const items: MenuItem[] = [];
 		if (m.state === 'running') {
 			items.push({ label: 'Restart', run: () => void rebootMachine(m) });
-			items.push({ label: 'Force stop', aside: 'when Stop hangs', run: () => void stopMachine(m, true) });
+			items.push({
+				label: 'Force stop',
+				aside: 'when Stop hangs',
+				run: () => void stopMachine(m, true)
+			});
 		} else if (m.state === 'error' || m.state === 'unknown' || m.state === 'paused') {
-			items.push({ label: 'Force stop', aside: 'pulls the plug', run: () => void stopMachine(m, true) });
+			items.push({
+				label: 'Force stop',
+				aside: 'pulls the plug',
+				run: () => void stopMachine(m, true)
+			});
 		}
 		if (!canManage) return items;
 		if (m.state === 'archived') {
@@ -123,11 +154,38 @@
 			return items;
 		}
 		if (clean) items.push({ label: 'Reset to clean…', run: () => (resetOpen = true) });
-		items.push({ label: m.shared ? 'Stop sharing' : 'Share', aside: m.shared ? 'shared now' : undefined, run: () => void setShared(m, !m.shared) });
-		if (canMakeImage) items.push({ label: 'Make base image…', aside: about(makeImageSecs), run: () => (makeImageOpen = true) });
-		if (!archiveBlocker(m)) items.push({ label: 'Archive…', aside: 'frees disk space', sep: true, run: () => (archiveOpen = true) });
-		if (m.imported) items.push({ label: 'Can’t delete: not created by Testlab', sep: true, disabled: true, run: () => {} });
-		else items.push({ label: 'Delete machine…', red: true, sep: true, run: () => (deleteOpen = true) });
+		items.push({
+			label: m.shared ? 'Stop sharing' : 'Share',
+			aside: m.shared ? 'shared now' : undefined,
+			run: () => void setShared(m, !m.shared)
+		});
+		if (canMakeImage)
+			items.push({
+				label: 'Make base image…',
+				aside: about(makeImageSecs),
+				run: () => (makeImageOpen = true)
+			});
+		if (!archiveBlocker(m))
+			items.push({
+				label: 'Archive…',
+				aside: 'frees disk space',
+				sep: true,
+				run: () => (archiveOpen = true)
+			});
+		if (m.imported)
+			items.push({
+				label: 'Can’t delete: not created by Testlab',
+				sep: true,
+				disabled: true,
+				run: () => {}
+			});
+		else
+			items.push({
+				label: 'Delete machine…',
+				red: true,
+				sep: true,
+				run: () => (deleteOpen = true)
+			});
 		return items;
 	});
 </script>
@@ -139,12 +197,23 @@
 		<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a></nav>
 		<section class="card pad stack" style="gap:12px;align-items:flex-start">
 			<h1 style="font-size:var(--text-xl)">This machine was deleted</h1>
-			<p class="muted">{m ? `${m.name} and its disk and snapshots are gone.` : 'It and its disk and snapshots are gone.'}</p>
+			<p class="muted">
+				{m
+					? `${m.name} and its disk and snapshots are gone.`
+					: 'It and its disk and snapshots are gone.'}
+			</p>
 			<a class="btn btn-pri" href="/">Back to machines</a>
 		</section>
 	{:else if m && look}
 		<div class="stack" style="gap:14px">
-			<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a><span aria-hidden="true">/</span><span aria-current="page" title={m.name}>{m.name}</span></nav>
+			<nav class="crumb" aria-label="Breadcrumb">
+				<a href="/">Machines</a><span aria-hidden="true">/</span><span
+					aria-current="page"
+					title={m.name}
+				>
+					{m.name}
+				</span>
+			</nav>
 			<div class="ph" style="align-items:center">
 				<div style="display:flex;gap:16px;align-items:center;min-width:0">
 					<OsIcon kind={kindOf(m.os, m.gpu)} size="lg" />
@@ -162,23 +231,55 @@
 				{#if canUse}
 					<div class="row">
 						{#if busy}
-							{#if job && creating && canManage}<button type="button" class="btn btn-sec" onclick={() => (cancelOpen = true)}>Cancel and delete…</button>{/if}
+							{#if job && creating && canManage}<button
+									type="button"
+									class="btn btn-sec"
+									onclick={() => (cancelOpen = true)}
+								>
+									Cancel and delete…
+								</button>{/if}
 						{:else if archived}
-							{#if canManage}<button type="button" class="btn btn-pri btn-lg" onclick={() => (restoreOpen = true)}><Icon name="undo" size={18} />Restore…</button>{/if}
+							{#if canManage}<button
+									type="button"
+									class="btn btn-pri btn-lg"
+									onclick={() => (restoreOpen = true)}
+								>
+									<Icon name="undo" size={18} />Restore…
+								</button>{/if}
 						{:else if m.state === 'running'}
-							<button type="button" class="btn btn-gh" onclick={takeSnapshot}><Icon name="snapshot" />Take snapshot</button>
-							<button type="button" class="btn btn-sec" onclick={() => stopMachine(m)}><Icon name="stop" />Stop</button>
+							<button type="button" class="btn btn-gh" onclick={takeSnapshot}>
+								<Icon name="snapshot" />Take snapshot
+							</button>
+							<button type="button" class="btn btn-sec" onclick={() => stopMachine(m)}>
+								<Icon name="stop" />Stop
+							</button>
 							{#if agentFirst}
-								<a class="btn btn-sec" href="/machines/{m.id}/console"><Icon name={terminal ? 'terminal' : 'desktop'} />{terminal ? 'Open terminal' : 'Open desktop'}</a>
-								<button type="button" class="btn btn-pri btn-lg" onclick={() => (tab = 'agent')}>Install agent</button>
+								<a class="btn btn-sec" href="/machines/{m.id}/console">
+									<Icon name={terminal ? 'terminal' : 'desktop'} />{terminal
+										? 'Open terminal'
+										: 'Open desktop'}
+								</a>
+								<button type="button" class="btn btn-pri btn-lg" onclick={() => (tab = 'agent')}>
+									Install agent
+								</button>
 							{:else}
-								<a class="btn btn-pri btn-lg" href="/machines/{m.id}/console"><Icon name={terminal ? 'terminal' : 'desktop'} size={18} />{terminal ? 'Open terminal' : 'Open desktop'}</a>
+								<a class="btn btn-pri btn-lg" href="/machines/{m.id}/console">
+									<Icon name={terminal ? 'terminal' : 'desktop'} size={18} />{terminal
+										? 'Open terminal'
+										: 'Open desktop'}
+								</a>
 							{/if}
 						{:else if m.state === 'stopped'}
-							<button type="button" class="btn btn-gh" onclick={takeSnapshot}><Icon name="snapshot" />Take snapshot</button>
-							<button type="button" class="btn btn-pri btn-lg" onclick={() => startMachine(m)}><Icon name="play" size={18} />Start</button>
+							<button type="button" class="btn btn-gh" onclick={takeSnapshot}>
+								<Icon name="snapshot" />Take snapshot
+							</button>
+							<button type="button" class="btn btn-pri btn-lg" onclick={() => startMachine(m)}>
+								<Icon name="play" size={18} />Start
+							</button>
 						{:else}
-							<button type="button" class="btn btn-pri btn-lg" onclick={() => startMachine(m)}><Icon name="play" size={18} />Try starting it</button>
+							<button type="button" class="btn btn-pri btn-lg" onclick={() => startMachine(m)}>
+								<Icon name="play" size={18} />Try starting it
+							</button>
 						{/if}
 						{#if !busy && menu.length}<Menu label="More actions" items={menu} />{/if}
 					</div>
@@ -191,21 +292,41 @@
 			{#if m.shared && canUse && !canManage}
 				<div class="note info" role="note">
 					<Icon name="info" />
-					<span>Shared by {ownerFirst}. You can open, start, stop and snapshot it. Deleting, going back to a snapshot and sharing are limited to {ownerFirst} and admins.</span>
+					<span>
+						Shared by {ownerFirst}. You can open, start, stop and snapshot it. Deleting, going back
+						to a snapshot and sharing are limited to {ownerFirst} and admins.
+					</span>
 				</div>
 			{/if}
 			{#if busy && !creating}
-				<div class="card" style="padding:12px 16px;display:flex;flex-direction:column;gap:8px" role="status">
-					<div class="sm" style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
+				<div
+					class="card"
+					style="padding:12px 16px;display:flex;flex-direction:column;gap:8px"
+					role="status"
+				>
+					<div
+						class="sm"
+						style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap"
+					>
 						<span>{job?.message ?? `${look.label}…`}</span>
-						<span class="muted">{job?.eta_seconds != null ? timeLeft(job.eta_seconds) + '. ' : ''}Safe to leave this page.</span>
+						<span class="muted">
+							{job?.eta_seconds !== null && job?.eta_seconds !== undefined
+								? timeLeft(job.eta_seconds) + '. '
+								: ''}Safe to leave this page.
+						</span>
 					</div>
-					<Progress value={job && job.state !== 'queued' ? job.progress : null} label={look.label} />
+					<Progress
+						value={job && job.state !== 'queued' ? job.progress : null}
+						label={look.label}
+					/>
 				</div>
 			{:else if m.state === 'error'}
 				<div class="note bad" role="status">
 					<Icon name="warning" />
-					<span>Something went wrong. See the Activity tab for the last event. Starting it again often fixes it; if not, ask an admin.</span>
+					<span>
+						Something went wrong. See the Activity tab for the last event. Starting it again often
+						fixes it; if not, ask an admin.
+					</span>
 				</div>
 			{/if}
 		</div>
@@ -213,55 +334,90 @@
 		{#if creating}
 			<CreatingView {m} {job} canAct={canManage} bind:cancelOpen />
 		{:else if archived}
-			<ArchivedPanel {m} {canManage} {busy} onrestore={() => (restoreOpen = true)} ondelete={() => (deleteOpen = true)} />
+			<ArchivedPanel
+				{m}
+				{canManage}
+				{busy}
+				onrestore={() => (restoreOpen = true)}
+				ondelete={() => (deleteOpen = true)}
+			/>
 			<ActivityTab {m} />
 		{:else}
-		<Tabs.Root bind:value={tab}>
-			<Tabs.List class="tabs" aria-label="Machine sections">
-				<Tabs.Trigger class="tab" value="overview">Overview</Tabs.Trigger>
-				<Tabs.Trigger class="tab" value="snapshots">Snapshots{#if snapshots.data}<span class="count">{snapshots.data.length}</span>{/if}</Tabs.Trigger>
-				<Tabs.Trigger class="tab" value="agent">Agent</Tabs.Trigger>
-				<Tabs.Trigger class="tab" value="activity">Activity</Tabs.Trigger>
-			</Tabs.List>
-			<Tabs.Content value="overview" style="padding-top:24px">
-				<OverviewTab
-					{m}
-					{canUse}
-					{canManage}
-					snapshotCount={snapshots.data?.length}
-					ondelete={() => (deleteOpen = true)}
-					onarchive={archiveBlocker(m, busy) ? undefined : () => (archiveOpen = true)}
-					onagent={() => (tab = 'agent')}
-				/>
-			</Tabs.Content>
-			<Tabs.Content value="snapshots" style="padding-top:24px">
-				<SnapshotsTab {m} {canUse} {canManage} query={snapshots} bind:formOpen={snapFormOpen} />
-			</Tabs.Content>
-			<Tabs.Content value="agent" style="padding-top:24px">
-				<AgentTab {m} canAct={canUse} onmakeimage={canMakeImage ? () => (makeImageOpen = true) : undefined} />
-			</Tabs.Content>
-			<Tabs.Content value="activity" style="padding-top:24px;display:flex;flex-direction:column;gap:20px">
-				<ActivityTab {m} />
-			</Tabs.Content>
-		</Tabs.Root>
+			<Tabs.Root bind:value={tab}>
+				<Tabs.List class="tabs" aria-label="Machine sections">
+					<Tabs.Trigger class="tab" value="overview">Overview</Tabs.Trigger>
+					<Tabs.Trigger class="tab" value="snapshots">
+						Snapshots{#if snapshots.data}<span class="count">{snapshots.data.length}</span>{/if}
+					</Tabs.Trigger>
+					<Tabs.Trigger class="tab" value="agent">Agent</Tabs.Trigger>
+					<Tabs.Trigger class="tab" value="activity">Activity</Tabs.Trigger>
+				</Tabs.List>
+				<Tabs.Content value="overview" style="padding-top:24px">
+					<OverviewTab
+						{m}
+						{canUse}
+						{canManage}
+						snapshotCount={snapshots.data?.length}
+						ondelete={() => (deleteOpen = true)}
+						onarchive={archiveBlocker(m, busy) ? undefined : () => (archiveOpen = true)}
+						onagent={() => (tab = 'agent')}
+					/>
+				</Tabs.Content>
+				<Tabs.Content value="snapshots" style="padding-top:24px">
+					<SnapshotsTab {m} {canUse} {canManage} query={snapshots} bind:formOpen={snapFormOpen} />
+				</Tabs.Content>
+				<Tabs.Content value="agent" style="padding-top:24px">
+					<AgentTab
+						{m}
+						canAct={canUse}
+						onmakeimage={canMakeImage ? () => (makeImageOpen = true) : undefined}
+					/>
+				</Tabs.Content>
+				<Tabs.Content
+					value="activity"
+					style="padding-top:24px;display:flex;flex-direction:column;gap:20px"
+				>
+					<ActivityTab {m} />
+				</Tabs.Content>
+			</Tabs.Root>
 		{/if}
 
-		{#if canManage && !m.imported}<DeleteDialog bind:open={deleteOpen} {m} snapshots={snapshots.data} />{/if}
+		{#if canManage && !m.imported}<DeleteDialog
+				bind:open={deleteOpen}
+				{m}
+				snapshots={snapshots.data}
+			/>{/if}
 		{#if clean && canManage}<RevertDialog bind:open={resetOpen} {m} snapshot={clean} />{/if}
-		{#if canManage && !archived && !m.imported}<ArchiveDialog bind:open={archiveOpen} {m} snapshots={snapshots.data} />{/if}
+		{#if canManage && !archived && !m.imported}<ArchiveDialog
+				bind:open={archiveOpen}
+				{m}
+				snapshots={snapshots.data}
+			/>{/if}
 		{#if canManage && archived}<RestoreDialog bind:open={restoreOpen} {m} />{/if}
 		{#if canMakeImage}<MakeImageDialog bind:open={makeImageOpen} {m} />{/if}
 	{:else if machine.isPending}
 		<div class="stack" style="gap:14px" aria-busy="true">
 			<Skeleton w="160px" h="14px" />
-			<div style="display:flex;gap:16px;align-items:center"><Skeleton w="52px" h="52px" r="12px" /><div class="stack" style="gap:8px;flex:1"><Skeleton w="260px" h="30px" /><Skeleton w="340px" h="20px" /></div></div>
+			<div style="display:flex;gap:16px;align-items:center">
+				<Skeleton w="52px" h="52px" r="12px" />
+				<div class="stack" style="gap:8px;flex:1">
+					<Skeleton w="260px" h="30px" /><Skeleton w="340px" h="20px" />
+				</div>
+			</div>
 			<Skeleton h="42px" />
-			<div class="split"><div class="grow"><Skeleton h="320px" r="10px" /></div><div class="side-col"><Skeleton h="320px" r="10px" /></div></div>
+			<div class="split">
+				<div class="grow"><Skeleton h="320px" r="10px" /></div>
+				<div class="side-col"><Skeleton h="320px" r="10px" /></div>
+			</div>
 		</div>
 		<span class="sr-only" role="status">Loading the machine…</span>
 	{:else}
 		<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a></nav>
-		<ErrorNote error={machine.error} context="Couldn’t open this machine" onretry={() => machine.refetch()} />
+		<ErrorNote
+			error={machine.error}
+			context="Couldn’t open this machine"
+			onretry={() => machine.refetch()}
+		/>
 		<a class="btn btn-sec" href="/" style="align-self:flex-start">Back to machines</a>
 	{/if}
 </div>

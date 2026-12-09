@@ -43,8 +43,16 @@
 	}));
 	const lines = $derived((log.data ?? []).slice(-12));
 	const isBuild = $derived(job?.kind === 'build_golden');
-	const clock = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-	const startedAgo = $derived(job ? Math.max(0, Math.round((Date.now() - new Date(job.created_at).getTime()) / 60000)) : 0);
+	const clock = (iso: string) =>
+		new Date(iso).toLocaleTimeString(undefined, {
+			hour: '2-digit',
+			minute: '2-digit',
+			second: '2-digit',
+			hour12: false
+		});
+	const startedAgo = $derived(
+		job ? Math.max(0, Math.round((Date.now() - new Date(job.created_at).getTime()) / 60000)) : 0
+	);
 	let cancelOpen = $state(false);
 	// For screen readers: one line per step change and at the end, not every progress tick.
 	const announce = $derived(
@@ -72,9 +80,12 @@
 	<div class="stack" style="gap:12px">
 		<div class="stack" style="gap:6px">
 			<div class="sm" style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
-				<span style="font-weight:600">{job.state === 'queued' ? 'Waiting to start' : job.message || what}</span>
+				<span style="font-weight:600">
+					{job.state === 'queued' ? 'Waiting to start' : job.message || what}
+				</span>
 				<span class="muted num">
-					{#if job.eta_seconds != null}{timeLeft(job.eta_seconds)}{:else if minutes}About {minutes} min in all{/if}{#if startedAgo >= 1}, started {startedAgo} min ago{/if}
+					{#if job.eta_seconds !== null}{timeLeft(job.eta_seconds)}{:else if minutes}About {minutes} min
+						in all{/if}{#if startedAgo >= 1}, started {startedAgo} min ago{/if}
 				</span>
 			</div>
 			<Progress value={job.state === 'queued' ? null : job.progress} label={what} />
@@ -84,11 +95,50 @@
 				{#each steps as s, i (s)}
 					{@const done = i < at}
 					{@const now = i === at && job.state === 'running'}
-					<li class="sm" style="display:flex;gap:10px;align-items:center;color:{done || now ? 'var(--foreground)' : 'var(--muted-foreground)'};font-weight:{now ? 600 : 400}" aria-current={now ? 'step' : undefined}>
-						<span class="dot" style:background={done ? 'var(--status-running-soft)' : now ? 'var(--status-busy-soft)' : 'transparent'} style:color={done ? 'var(--status-running)' : 'var(--status-busy)'} style:border={done || now ? '0' : '1.5px solid var(--input)'}>
-							{#if done}<Icon name="check" size={11} stroke={3} />{:else if now}<svg class="spin" width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.3" stroke-width="2" /><path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg>{/if}
+					<li
+						class="sm"
+						style="display:flex;gap:10px;align-items:center;color:{done || now
+							? 'var(--foreground)'
+							: 'var(--muted-foreground)'};font-weight:{now ? 600 : 400}"
+						aria-current={now ? 'step' : undefined}
+					>
+						<span
+							class="dot"
+							style:background={done
+								? 'var(--status-running-soft)'
+								: now
+									? 'var(--status-busy-soft)'
+									: 'transparent'}
+							style:color={done ? 'var(--status-running)' : 'var(--status-busy)'}
+							style:border={done || now ? '0' : '1.5px solid var(--input)'}
+						>
+							{#if done}<Icon name="check" size={11} stroke={3} />{:else if now}<svg
+									class="spin"
+									width="11"
+									height="11"
+									viewBox="0 0 16 16"
+									fill="none"
+									aria-hidden="true"
+								>
+									<circle
+										cx="8"
+										cy="8"
+										r="6"
+										stroke="currentColor"
+										stroke-opacity="0.3"
+										stroke-width="2"
+									/><path
+										d="M14 8a6 6 0 0 0-6-6"
+										stroke="currentColor"
+										stroke-width="2"
+										stroke-linecap="round"
+									/>
+								</svg>{/if}
 						</span>
-						<span><span class="sr-only">{done ? 'Done: ' : now ? 'Now: ' : 'Next: '}</span>Step {i + 1} of {steps.length}: {s}</span>
+						<span>
+							<span class="sr-only">{done ? 'Done: ' : now ? 'Now: ' : 'Next: '}</span>Step {i + 1} of
+							{steps.length}: {s}
+						</span>
 					</li>
 				{/each}
 			</ol>
@@ -105,29 +155,61 @@
 			</span>
 		</div>
 		<div class="stack" style="gap:6px">
-			<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline;flex-wrap:wrap">
+			<div
+				style="display:flex;justify-content:space-between;gap:8px;align-items:baseline;flex-wrap:wrap"
+			>
 				<span class="sm" style="font-weight:600" id="log-{jobId}">Server log</span>
-				{#if isBuild}<a class="xs" href="/api/images/logs/{jobId}" target="_blank" rel="noopener">Full build log<span class="sr-only"> (opens in a new tab)</span></a>{/if}
+				{#if isBuild}<a class="xs" href="/api/images/logs/{jobId}" target="_blank" rel="noopener">
+						Full build log<span class="sr-only"> (opens in a new tab)</span>
+					</a>{/if}
 			</div>
 			<!-- A log, but not read out line by line: the status above announces each step. It scrolls, so it takes keyboard focus. -->
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-			<div bind:this={logEl} class="cmd" role="log" aria-live="off" tabindex="0" aria-labelledby="log-{jobId}" style="white-space:pre-wrap;max-height:200px;overflow:auto">
-				{#each lines as l, i (i)}<div style="display:flex;gap:14px"><span style="opacity:0.6;flex:none">{clock(l.at)}</span><span>{l.message}</span></div>{:else}<span style="opacity:0.6">Waiting for the first update…</span>{/each}
+			<div
+				bind:this={logEl}
+				class="cmd"
+				role="log"
+				aria-live="off"
+				tabindex="0"
+				aria-labelledby="log-{jobId}"
+				style="white-space:pre-wrap;max-height:200px;overflow:auto"
+			>
+				{#each lines as l, i (i)}<div style="display:flex;gap:14px">
+						<span style="opacity:0.6;flex:none">{clock(l.at)}</span><span>{l.message}</span>
+					</div>{:else}<span style="opacity:0.6">Waiting for the first update…</span>{/each}
 			</div>
 		</div>
 		{#if canCancel && (job.state === 'running' || job.state === 'queued')}
-			<button type="button" class="btn btn-gh btn-sm" style="align-self:flex-start" onclick={() => (cancelOpen = true)}>{isBuild ? 'Stop the build…' : 'Cancel…'}</button>
-			<Dialog bind:open={cancelOpen} alert title={isBuild ? 'Stop building the base image?' : 'Cancel this?'} description={isBuild ? 'The partly built machine is deleted. A new build starts from the beginning.' : 'Progress so far is discarded.'}>
+			<button
+				type="button"
+				class="btn btn-gh btn-sm"
+				style="align-self:flex-start"
+				onclick={() => (cancelOpen = true)}
+			>
+				{isBuild ? 'Stop the build…' : 'Cancel…'}
+			</button>
+			<Dialog
+				bind:open={cancelOpen}
+				alert
+				title={isBuild ? 'Stop building the base image?' : 'Cancel this?'}
+				description={isBuild
+					? 'The partly built machine is deleted. A new build starts from the beginning.'
+					: 'Progress so far is discarded.'}
+			>
 				{#snippet actions()}
-					<button type="button" class="btn btn-gh" onclick={() => (cancelOpen = false)}>Keep going</button>
+					<button type="button" class="btn btn-gh" onclick={() => (cancelOpen = false)}>
+						Keep going
+					</button>
 					<button
 						type="button"
 						class="btn btn-des"
 						onclick={() => {
 							cancelOpen = false;
 							void cancelJob(job, what.charAt(0).toLowerCase() + what.slice(1));
-						}}>{isBuild ? 'Stop the build' : 'Cancel it'}</button
+						}}
 					>
+						{isBuild ? 'Stop the build' : 'Cancel it'}
+					</button>
 				{/snippet}
 			</Dialog>
 		{/if}

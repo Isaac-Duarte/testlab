@@ -1,0 +1,4 @@
+package-lock.json
+.astro/
+dist/
+src/content/

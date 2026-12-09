@@ -6,9 +6,15 @@ import { LONG, SCREENS, WIDTHS, signIn } from '../screens';
 import { expect, findOverflow, loginAs, resetFixture, test } from '../support';
 
 /** How far the page scrolls sideways (0 = not at all). */
-const sideScroll = (page: Page) => page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth));
+const sideScroll = (page: Page) =>
+	page.evaluate(() =>
+		Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)
+	);
 
-test('long values: nothing overflows on any long-values screen, desktop or phone', async ({ page, request }) => {
+test('long values: nothing overflows on any long-values screen, desktop or phone', async ({
+	page,
+	request
+}) => {
 	test.setTimeout(90_000);
 	const seeded = await resetFixture(request, 'long-values');
 	for (const w of WIDTHS) {
@@ -21,12 +27,17 @@ test('long values: nothing overflows on any long-values screen, desktop or phone
 	}
 });
 
-test('a long unbroken machine name ends in an ellipsis in the breadcrumb (phone)', async ({ page, request }) => {
+test('a long unbroken machine name ends in an ellipsis in the breadcrumb (phone)', async ({
+	page,
+	request
+}) => {
 	const seeded = await resetFixture(request, 'long-values');
 	await page.setViewportSize({ width: 390, height: 844 });
 	await loginAs(page, LONG.owner);
 	await page.goto(`/machines/${seeded.machines[LONG.unbroken]}`);
-	const current = page.getByRole('navigation', { name: 'Breadcrumb' }).locator('[aria-current="page"]');
+	const current = page
+		.getByRole('navigation', { name: 'Breadcrumb' })
+		.locator('[aria-current="page"]');
 	await expect(current).toHaveText(LONG.unbroken);
 	await expect(current).toHaveAttribute('title', LONG.unbroken);
 	const m = await current.evaluate((el) => ({
@@ -40,7 +51,10 @@ test('a long unbroken machine name ends in an ellipsis in the breadcrumb (phone)
 	expect(await sideScroll(page)).toBe(0);
 });
 
-test('read-only notes with a long URL wrap inside their card (phone)', async ({ page, request }) => {
+test('read-only notes with a long URL wrap inside their card (phone)', async ({
+	page,
+	request
+}) => {
 	const seeded = await resetFixture(request, 'long-values');
 	await page.setViewportSize({ width: 390, height: 844 });
 	await loginAs(page, LONG.viewer);
@@ -56,21 +70,33 @@ test('read-only notes with a long URL wrap inside their card (phone)', async ({ 
 	expect(m.right).toBeLessThanOrEqual(m.cardRight);
 });
 
-test('a long display name in the sidebar is one line with an ellipsis, full name and login on hover', async ({ page, request }) => {
+test('a long display name in the sidebar is one line with an ellipsis, full name and login on hover', async ({
+	page,
+	request
+}) => {
 	await resetFixture(request, 'long-values');
 	await loginAs(page, LONG.owner);
 	await page.goto('/');
-	const name = page.getByText('Maximiliane Alexandra Theodora von Hohenzollern-Sigmaringen', { exact: true }).and(page.locator('[title]'));
-	await expect(name).toHaveAttribute('title', `Maximiliane Alexandra Theodora von Hohenzollern-Sigmaringen (${LONG.owner})`);
+	const name = page
+		.getByText('Maximiliane Alexandra Theodora von Hohenzollern-Sigmaringen', { exact: true })
+		.and(page.locator('[title]'));
+	await expect(name).toHaveAttribute(
+		'title',
+		`Maximiliane Alexandra Theodora von Hohenzollern-Sigmaringen (${LONG.owner})`
+	);
 	const m = await name.evaluate((el) => ({
 		cut: el.scrollWidth > el.clientWidth,
 		ellipsis: getComputedStyle(el).textOverflow,
-		lines: Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight))
+		lines: Math.round(
+			el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)
+		)
 	}));
 	expect(m).toEqual({ cut: true, ellipsis: 'ellipsis', lines: 1 });
 });
 
-test('Team storage: on a phone the free space wraps below instead of squeezing the path and help text', async ({ page }) => {
+test('Team storage: on a phone the free space wraps below instead of squeezing the path and help text', async ({
+	page
+}) => {
 	await page.setViewportSize({ width: 390, height: 844 });
 	await loginAs(page, 'admin');
 	await page.goto('/team');

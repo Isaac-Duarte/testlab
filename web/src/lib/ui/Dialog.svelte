@@ -38,7 +38,9 @@
 			<AlertDialog.Overlay class="overlay" />
 			<AlertDialog.Content class="dialog" onOpenAutoFocus={focusFirst}>
 				<AlertDialog.Title class="dialog-title">{title}</AlertDialog.Title>
-				{#if description}<AlertDialog.Description class="body">{description}</AlertDialog.Description>{/if}
+				{#if description}<AlertDialog.Description class="body">
+						{description}
+					</AlertDialog.Description>{/if}
 				{@render children?.()}
 				<div class="actions">{@render actions()}</div>
 			</AlertDialog.Content>

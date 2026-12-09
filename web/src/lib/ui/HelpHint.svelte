@@ -9,6 +9,8 @@
 <Popover.Root>
 	<Popover.Trigger class="hint-btn" aria-label={`What is ${label}?`}>?</Popover.Trigger>
 	<Popover.Portal>
-		<Popover.Content class="popover" sideOffset={6} align="start">{@render children()}</Popover.Content>
+		<Popover.Content class="popover" sideOffset={6} align="start">
+			{@render children()}
+		</Popover.Content>
 	</Popover.Portal>
 </Popover.Root>

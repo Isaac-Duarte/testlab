@@ -7,10 +7,17 @@ const ubuntu = { kind: 'linux' as const, name: 'Ubuntu 24.04' };
 
 describe('create plan', () => {
 	it('mirrors labd’s steps before there is a job', () => {
-		expect(expectedSteps(win, true)).toEqual(['Copying the image', 'Starting the machine', 'Waiting for Windows to finish setting up', 'Taking the clean snapshot']);
+		expect(expectedSteps(win, true)).toEqual([
+			'Copying the image',
+			'Starting the machine',
+			'Waiting for Windows to finish setting up',
+			'Taking the clean snapshot'
+		]);
 		expect(expectedSteps(ubuntu, true)[2]).toBe('Waiting for the first boot to finish');
 		expect(expectedSteps(ubuntu, false)).toEqual(['Copying the image', 'Starting the machine']);
-		expect(planSentence(createPlan(ubuntu, false))).toBe('copies the Ubuntu 24.04 image, then starts it');
+		expect(planSentence(createPlan(ubuntu, false))).toBe(
+			'copies the Ubuntu 24.04 image, then starts it'
+		);
 	});
 
 	it('uses the job’s own steps, with our words where we know the label', () => {
@@ -23,9 +30,13 @@ describe('create plan', () => {
 	it('follows step_index, and is past the end once the job succeeded', () => {
 		const steps = expectedSteps(win, true);
 		expect(planIndex(undefined, 4)).toBe(0);
-		expect(planIndex(job({ kind: 'create_machine', steps, step_index: null, state: 'queued' }), 4)).toBe(0);
+		expect(
+			planIndex(job({ kind: 'create_machine', steps, step_index: null, state: 'queued' }), 4)
+		).toBe(0);
 		expect(planIndex(job({ kind: 'create_machine', steps, step_index: 2 }), 4)).toBe(2);
 		expect(planIndex(job({ kind: 'create_machine', steps, step_index: 9 }), 4)).toBe(3);
-		expect(planIndex(job({ kind: 'create_machine', steps, step_index: 3, state: 'succeeded' }), 4)).toBe(4);
+		expect(
+			planIndex(job({ kind: 'create_machine', steps, step_index: 3, state: 'succeeded' }), 4)
+		).toBe(4);
 	});
 });

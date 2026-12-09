@@ -10,12 +10,22 @@
 	const opts = networkOptionsQuery();
 	const presets = $derived(opts.data?.presets ?? []);
 	const text = $derived(netBadge(m.network_condition, presets));
-	const icon = $derived(m.network_condition?.mode === 'offline' ? 'unplug' : m.network_condition?.mode === 'isolated' ? 'shield' : 'clock');
-	const title = $derived(`Network: ${netLabel(m.network_condition, presets)}${m.network_error ? `. Not in effect: ${m.network_error}` : ''}`);
+	const icon = $derived(
+		m.network_condition?.mode === 'offline'
+			? 'unplug'
+			: m.network_condition?.mode === 'isolated'
+				? 'shield'
+				: 'clock'
+	);
+	const title = $derived(
+		`Network: ${netLabel(m.network_condition, presets)}${m.network_error ? `. Not in effect: ${m.network_error}` : ''}`
+	);
 </script>
 
 {#if text}
 	<span class="chip {m.network_error ? 'warn' : ''}" {title} data-testid="net-badge">
-		<Icon name={m.network_error ? 'warning' : icon} size={12} /><span class="sr-only">{'Network: '}</span>{text}{#if m.network_error}<span class="sr-only">, not in effect</span>{/if}
+		<Icon name={m.network_error ? 'warning' : icon} size={12} /><span class="sr-only">
+			Network:&#32;
+		</span>{text}{#if m.network_error}<span class="sr-only">, not in effect</span>{/if}
 	</span>
 {/if}

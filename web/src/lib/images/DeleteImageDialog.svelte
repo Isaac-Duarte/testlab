@@ -31,13 +31,19 @@
 	}
 </script>
 
-<Dialog bind:open alert title={blocker ? `${img.name} can’t be deleted yet` : `Delete ${img.name}?`}>
+<Dialog
+	bind:open
+	alert
+	title={blocker ? `${img.name} can’t be deleted yet` : `Delete ${img.name}?`}
+>
 	<div class="stack body sm" style="gap:12px">
 		{#if blocker}
 			<div class="note warn" style="margin:0"><Icon name="warning" /><span>{blocker}</span></div>
 		{:else}
 			<p>{deleteEffect(img)}</p>
-			{#if img.kind === 'golden'}<p>Machines can’t be created from it until it’s built or downloaded again.</p>{/if}
+			{#if img.kind === 'golden'}<p>
+					Machines can’t be created from it until it’s built or downloaded again.
+				</p>{/if}
 		{/if}
 		{#if error}<ErrorNote {error} context="Couldn’t delete {img.name}" />{/if}
 	</div>
@@ -46,7 +52,9 @@
 			<button type="button" class="btn btn-pri" onclick={() => (open = false)}>OK</button>
 		{:else}
 			<button type="button" class="btn btn-gh" onclick={() => (open = false)}>Keep it</button>
-			<button type="button" class="btn btn-des" disabled={busy} onclick={confirm}>{busy ? 'Deleting…' : img.managed ? 'Delete it' : 'Remove from Testlab'}</button>
+			<button type="button" class="btn btn-des" disabled={busy} onclick={confirm}>
+				{busy ? 'Deleting…' : img.managed ? 'Delete it' : 'Remove from Testlab'}
+			</button>
 		{/if}
 	{/snippet}
 </Dialog>

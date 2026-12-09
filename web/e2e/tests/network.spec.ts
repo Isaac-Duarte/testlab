@@ -9,12 +9,15 @@ import { expect, expectNoOverflow, loginAs, resetFixture, test, type Seeded } fr
 const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];
 
 const card = (page: Page, name: string) => page.getByRole('article', { name });
-const toast = (page: Page, title: string | RegExp) => page.getByRole('region', { name: 'Notifications' }).getByText(title, { exact: true });
+const toast = (page: Page, title: string | RegExp) =>
+	page.getByRole('region', { name: 'Notifications' }).getByText(title, { exact: true });
 const network = (page: Page) => page.getByRole('region', { name: 'Network' });
 
 async function noAxeViolations(page: Page) {
 	const r = await new AxeBuilder({ page }).withTags(TAGS).analyze();
-	expect(r.violations.flatMap((v) => v.nodes.map((n) => `${v.id}: ${n.target.join(' ')}`))).toEqual([]);
+	expect(r.violations.flatMap((v) => v.nodes.map((n) => `${v.id}: ${n.target.join(' ')}`))).toEqual(
+		[]
+	);
 }
 
 async function open(page: Page, ids: Seeded, name: string) {
@@ -28,7 +31,10 @@ test('cards show the network condition; normal shows nothing', async ({ page, re
 	await page.goto('/');
 	await expect(card(page, 'max-offline').getByTestId('net-badge')).toHaveText('Network: Offline');
 	await expect(card(page, 'max-slow').getByTestId('net-badge')).toHaveText('Network: Slow WAN');
-	await expect(card(page, 'max-slow').getByTestId('net-badge')).toHaveAttribute('title', 'Network: Slow WAN (300 ms ±20 ms, 2 Mbit/s)');
+	await expect(card(page, 'max-slow').getByTestId('net-badge')).toHaveAttribute(
+		'title',
+		'Network: Slow WAN (300 ms ±20 ms, 2 Mbit/s)'
+	);
 	await expect(card(page, 'max-isolated').getByTestId('net-badge')).toHaveText('Network: Isolated');
 	await expect(card(page, 'max-normal').getByTestId('net-badge')).toHaveCount(0);
 	await noAxeViolations(page);
@@ -36,7 +42,11 @@ test('cards show the network condition; normal shows nothing', async ({ page, re
 	await expectNoOverflow(page);
 });
 
-test('change the network live from the machine page, then back to normal', async ({ page, request, pageAs }) => {
+test('change the network live from the machine page, then back to normal', async ({
+	page,
+	request,
+	pageAs
+}) => {
 	const ids = await resetFixture(request, 'network');
 	await loginAs(page, 'member');
 	await open(page, ids, 'max-normal');
@@ -45,12 +55,18 @@ test('change the network live from the machine page, then back to normal', async
 	await network(page).getByRole('button', { name: 'Change network…' }).click();
 	const pick = network(page).getByLabel('Network condition');
 	await pick.selectOption({ label: 'Lossy (40 ms ±10 ms, 5% loss)' });
-	await expect(network(page).getByText('40 ms ±10 ms, 5% loss. Adds latency, packet loss or a bandwidth cap.')).toBeVisible();
+	await expect(
+		network(page).getByText('40 ms ±10 ms, 5% loss. Adds latency, packet loss or a bandwidth cap.')
+	).toBeVisible();
 	await noAxeViolations(page);
 	await network(page).getByRole('button', { name: 'Apply' }).click();
 	await expect(toast(page, 'max-normal: Lossy (40 ms ±10 ms, 5% loss)')).toBeVisible();
-	await expect(network(page).getByTestId('net-current')).toContainText('Lossy (40 ms ±10 ms, 5% loss) In effect now.');
-	await expect(page.getByRole('main').getByTestId('net-badge').first()).toHaveText('Network: Lossy');
+	await expect(network(page).getByTestId('net-current')).toContainText(
+		'Lossy (40 ms ±10 ms, 5% loss) In effect now.'
+	);
+	await expect(page.getByRole('main').getByTestId('net-badge').first()).toHaveText(
+		'Network: Lossy'
+	);
 
 	// Custom values: bounds are checked before labd is asked.
 	await network(page).getByRole('button', { name: 'Change network…' }).click();
@@ -74,14 +90,21 @@ test('change the network live from the machine page, then back to normal', async
 	const admin = await pageAs('admin');
 	await admin.goto('/team');
 	const log = admin.getByRole('table', { name: 'Audit log' });
-	await expect(log.getByRole('row').filter({ hasText: 'Custom (250 ms, 512 kbit/s) to Normal' })).toContainText('Changed the network');
+	await expect(
+		log.getByRole('row').filter({ hasText: 'Custom (250 ms, 512 kbit/s) to Normal' })
+	).toContainText('Changed the network');
 });
 
-test('isolated takes a group; a stopped machine gets it when it starts', async ({ page, request }) => {
+test('isolated takes a group; a stopped machine gets it when it starts', async ({
+	page,
+	request
+}) => {
 	const ids = await resetFixture(request, 'network');
 	await loginAs(page, 'member');
 	await open(page, ids, 'max-isolated');
-	await expect(network(page).getByTestId('net-current')).toContainText('Isolated (lab1) Takes effect when it starts.');
+	await expect(network(page).getByTestId('net-current')).toContainText(
+		'Isolated (lab1) Takes effect when it starts.'
+	);
 	await network(page).getByRole('button', { name: 'Change network…' }).click();
 	await expect(network(page).getByLabel('Network condition')).toHaveValue('isolated');
 	await network(page).getByLabel('Group (optional)').fill('lab2');
@@ -89,7 +112,10 @@ test('isolated takes a group; a stopped machine gets it when it starts', async (
 	await expect(toast(page, 'max-isolated: Isolated (lab2)')).toBeVisible();
 });
 
-test('people who can’t use a machine see its network but can’t change it', async ({ page, request }) => {
+test('people who can’t use a machine see its network but can’t change it', async ({
+	page,
+	request
+}) => {
 	const ids = await resetFixture(request, 'network');
 	await loginAs(page, 'member');
 	await open(page, ids, 'olga-private');
@@ -97,7 +123,10 @@ test('people who can’t use a machine see its network but can’t change it', a
 	await expect(network(page).getByRole('button', { name: /network/ })).toHaveCount(0);
 });
 
-test('create several at once: names, network, quota, and the batch on the machines page', async ({ page, request }) => {
+test('create several at once: names, network, quota, and the batch on the machines page', async ({
+	page,
+	request
+}) => {
 	await resetFixture(request, 'network');
 	await loginAs(page, 'member');
 	await page.goto('/machines/new');
@@ -105,14 +134,18 @@ test('create several at once: names, network, quota, and the batch on the machin
 	await page.getByRole('radio', { name: /^Small/ }).click();
 	await page.getByRole('button', { name: /Advanced options/ }).click();
 	await page.getByLabel('Network', { exact: true }).selectOption({ label: 'Offline' });
-	await expect(page.getByText('Like an unplugged cable. The desktop and terminal still work.')).toBeVisible();
+	await expect(
+		page.getByText('Like an unplugged cable. The desktop and terminal still work.')
+	).toBeVisible();
 	await page.getByRole('button', { name: 'Next: agent' }).click();
 	await page.getByRole('button', { name: 'Next: review and name' }).click();
 
 	await page.getByLabel('Machine name').fill('agent');
 	await page.getByLabel('How many').fill('3');
 	await expect(page.getByLabel('Base name')).toHaveValue('agent');
-	await expect(page.getByText('Creates agent-1 to agent-3. The names also appear in ControlUp.')).toBeVisible();
+	await expect(
+		page.getByText('Creates agent-1 to agent-3. The names also appear in ControlUp.')
+	).toBeVisible();
 	await expect(page.getByText(/Network: Offline, graphics card off/)).toBeVisible();
 	// 3 running + 3 is over Max's 5: it says how many fit, and offers that.
 	const over = page.getByRole('alert');
@@ -122,13 +155,17 @@ test('create several at once: names, network, quota, and the batch on the machin
 	await page.setViewportSize({ width: 390, height: 844 });
 	await expectNoOverflow(page);
 	await over.getByRole('button', { name: 'Create 2 instead' }).click();
-	await expect(page.getByText('Creates agent-1 to agent-2. The names also appear in ControlUp.')).toBeVisible();
+	await expect(
+		page.getByText('Creates agent-1 to agent-2. The names also appear in ControlUp.')
+	).toBeVisible();
 	await page.getByRole('button', { name: 'Create 2 machines' }).click();
 
 	await expect(page).toHaveURL(/\/\?batch=/);
 	const batch = page.getByRole('region', { name: /machines: agent-1 to agent-2$/ });
 	await expect(batch).toBeVisible();
-	await expect(page.getByRole('region', { name: 'All 2 ready: agent-1 to agent-2' })).toBeVisible({ timeout: 15_000 });
+	await expect(page.getByRole('region', { name: 'All 2 ready: agent-1 to agent-2' })).toBeVisible({
+		timeout: 15_000
+	});
 	await expect(card(page, 'agent-1').getByTestId('net-badge')).toHaveText('Network: Offline');
 	await expect(card(page, 'agent-2').getByTestId('net-badge')).toHaveText('Network: Offline');
 	await noAxeViolations(page);
@@ -150,6 +187,8 @@ test('How many takes 1 to 10', async ({ page, request }) => {
 	await expect(page.getByText('Create 1 to 10 at once.')).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Create machine' })).toBeDisabled();
 	await page.getByLabel('How many').fill('2');
-	await expect(page.getByText('Creates max-1 to max-2. The names also appear in ControlUp.')).toBeVisible();
+	await expect(
+		page.getByText('Creates max-1 to max-2. The names also appear in ControlUp.')
+	).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Create 2 machines' })).toBeEnabled();
 });

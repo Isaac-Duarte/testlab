@@ -19,7 +19,12 @@
 		document.addEventListener('change', (e) => {
 			const s = e.target;
 			if (!(s instanceof HTMLSelectElement) || !s.closest('starlight-theme-select')) return;
-			const v = s.value === 'auto' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : s.value;
+			const v =
+				s.value === 'auto'
+					? matchMedia('(prefers-color-scheme: light)').matches
+						? 'light'
+						: 'dark'
+					: s.value;
 			try {
 				localStorage.setItem('testlab-theme', v === 'light' ? 'light' : 'dark');
 			} catch (err) {}

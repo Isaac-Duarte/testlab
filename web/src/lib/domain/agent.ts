@@ -54,7 +54,9 @@ export function usableProfiles(profiles: AgentProfile[] | undefined, os: OsFamil
 
 /** "Windows: Automatic, Linux: Not available, ..." for a profile tile. */
 export function methodsLine(p: Pick<AgentProfile, 'methods'>): string {
-	return AGENT_OSES.map((o) => `${o.name}: ${methodLabel(p.methods[o.key].method).toLowerCase()}`).join(', ');
+	return AGENT_OSES.map(
+		(o) => `${o.name}: ${methodLabel(p.methods[o.key].method).toLowerCase()}`
+	).join(', ');
 }
 
 export interface AgentLook {
@@ -71,7 +73,7 @@ export function agentLook(state: AgentState): AgentLook {
 			return { cls: 's-busy', label: 'Installing', shape: 'ring' };
 		case 'failed':
 			return { cls: 's-err', label: 'Install failed', shape: 'triangle' };
-		default:
+		case 'not_installed':
 			return { cls: 's-stop', label: 'Not installed', shape: 'square' };
 	}
 }
@@ -93,7 +95,8 @@ export const COMMAND_PLACEHOLDERS: [string, string][] = [
 	['{log}', 'install log path (picked up by Collect logs)']
 ];
 
-export const DEFAULT_WINDOWS_COMMAND = 'msiexec /i "{installer}" /qn DEVREGCODE="{code}" TENANT="{tenant}" ALLUSERS=1 /l*v "{log}"';
+export const DEFAULT_WINDOWS_COMMAND =
+	'msiexec /i "{installer}" /qn DEVREGCODE="{code}" TENANT="{tenant}" ALLUSERS=1 /l*v "{log}"';
 
 /** ControlUp's Linux install script, run as root (WP-12). */
 export const DEFAULT_LINUX_COMMAND = '/bin/sh "{installer}" -t "{tenant}" -d "{code}"';
@@ -107,7 +110,9 @@ export const DEFAULT_COMMANDS: Record<OsFamily, string> = {
 
 /** What "Collect logs" gathers, per OS. */
 export function logsBlurb(os: OsFamily): string {
-	return os === 'linux' ? 'Zips the agent’s log files and its systemd journal for download.' : 'Zips the agent’s log folders and its Windows Event Log entries for download.';
+	return os === 'linux'
+		? 'Zips the agent’s log files and its systemd journal for download.'
+		: 'Zips the agent’s log folders and its Windows Event Log entries for download.';
 }
 
 /** ControlUp's official downloads ("download latest"), as labd defaults them. */
@@ -153,7 +158,10 @@ export interface ProfileDraft {
 
 /** What a new profile starts as (mirrors labd's defaults for omitted OSes). */
 export function newDraft(): ProfileDraft {
-	const dl = (os: OsFamily) => ({ source: 'download' as const, download_url: DEFAULT_DOWNLOAD_URLS[os] });
+	const dl = (os: OsFamily) => ({
+		source: 'download' as const,
+		download_url: DEFAULT_DOWNLOAD_URLS[os]
+	});
 	return {
 		name: '',
 		tenant: '',
@@ -162,7 +170,12 @@ export function newDraft(): ProfileDraft {
 		proxy: '',
 		proxy_test_ip: '',
 		methods: {
-			windows: { method: 'automatic', ...dl('windows'), command: DEFAULT_WINDOWS_COMMAND, steps: [] },
+			windows: {
+				method: 'automatic',
+				...dl('windows'),
+				command: DEFAULT_WINDOWS_COMMAND,
+				steps: []
+			},
 			linux: { method: 'off', ...dl('linux'), command: '', steps: [] },
 			mac_os: { method: 'off', ...dl('mac_os'), command: '', steps: [] }
 		}
@@ -172,7 +185,13 @@ export function newDraft(): ProfileDraft {
 export function draftOf(p: AgentProfile): ProfileDraft {
 	const m = (os: OsFamily): MethodDraft => {
 		const x = p.methods[os];
-		return { method: x.method, source: x.source, download_url: x.download_url, command: x.command, steps: [...x.steps] };
+		return {
+			method: x.method,
+			source: x.source,
+			download_url: x.download_url,
+			command: x.command,
+			steps: [...x.steps]
+		};
 	};
 	return {
 		name: p.name,
@@ -186,7 +205,12 @@ export function draftOf(p: AgentProfile): ProfileDraft {
 }
 
 export function methodInput(d: MethodDraft): AgentOsMethodInput {
-	const out: AgentOsMethodInput = { method: d.method, source: d.source, command: d.command, steps: d.steps.map((s) => s.trim()).filter(Boolean) };
+	const out: AgentOsMethodInput = {
+		method: d.method,
+		source: d.source,
+		command: d.command,
+		steps: d.steps.map((s) => s.trim()).filter(Boolean)
+	};
 	if (d.download_url.trim()) out.download_url = d.download_url.trim();
 	return out;
 }
@@ -203,7 +227,10 @@ export function missingFields(d: ProfileDraft, isNew: boolean): string[] {
 /** "Needs a name, the tenant and the registration code." ('' when nothing is missing). */
 export function missingText(fields: string[]): string {
 	if (!fields.length) return '';
-	const list = fields.length === 1 ? fields[0] : `${fields.slice(0, -1).join(', ')} and ${fields[fields.length - 1]}`;
+	const list =
+		fields.length === 1
+			? fields[0]
+			: `${fields.slice(0, -1).join(', ')} and ${fields[fields.length - 1]}`;
 	return `Needs ${list}.`;
 }
 
@@ -213,13 +240,16 @@ export function draftProblem(d: ProfileDraft, isNew: boolean): string {
 	if (!d.tenant.trim()) return 'Enter the tenant.';
 	// It goes into a command line as a host name: catch what labd would refuse (a pasted URL,
 	// spaces, quotes) while it's typed, not after Save.
-	if (/:\/\/|[\s/"'`]/.test(d.tenant.trim())) return 'Enter the tenant as the ControlUp console shows it, without https://, slashes or spaces.';
+	if (/:\/\/|[\s/"'`]/.test(d.tenant.trim()))
+		return 'Enter the tenant as the ControlUp console shows it, without https://, slashes or spaces.';
 	if (isNew && !d.code.trim()) return 'Paste the registration code.';
-	if (d.proxy.trim() && !/^[^\s:/]+(:[^\s:/]+)*:\d{1,5}$/.test(d.proxy.trim())) return 'Use host:port for the proxy, like proxy.example.com:8080.';
+	if (d.proxy.trim() && !/^[^\s:/]+(:[^\s:/]+)*:\d{1,5}$/.test(d.proxy.trim()))
+		return 'Use host:port for the proxy, like proxy.example.com:8080.';
 	if (d.proxy_test_ip.trim() && !d.proxy.trim()) return 'A proxy test IP needs a proxy too.';
 	for (const o of AGENT_OSES) {
 		const m = d.methods[o.key];
-		if (m.method === 'automatic' && !m.command.trim()) return `Add the install command for ${o.name}, or pick Guided or Off.`;
+		if (m.method === 'automatic' && !m.command.trim())
+			return `Add the install command for ${o.name}, or pick Guided or Off.`;
 	}
 	return '';
 }

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	import Icon, { type IconName } from './Icon.svelte';
+	import Icon from './Icon.svelte';
+	import type { IconName } from './icons.js';
 
 	let {
 		tone = 'plain',

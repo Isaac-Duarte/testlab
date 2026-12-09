@@ -10,7 +10,9 @@
 		{ "catalog_id": "win11-24h2" },
 		{ "catalog_id": "ubuntu-24.04-desktop", "failed": "the build was cancelled" }
 	],
-	"agent_profiles": [{ "name": "Lab tenant", "tenant": "lab.example.com", "code": "E2E-CODE-0001" }],
+	"agent_profiles": [
+		{ "name": "Lab tenant", "tenant": "lab.example.com", "code": "E2E-CODE-0001" }
+	],
 	"machines": [
 		{
 			"owner": "member@example.com",
@@ -19,11 +21,28 @@
 			"agent": { "profile": "Lab tenant", "version": "2.18.1", "start_on_first_boot": true }
 		},
 		{ "owner": "member@example.com", "name": "max-win-plain", "os_variant": "win11-24h2" },
-		{ "owner": "member@example.com", "name": "max-idle", "os_variant": "ubuntu-24.04-server", "idle_for_minutes": 300 }
+		{
+			"owner": "member@example.com",
+			"name": "max-idle",
+			"os_variant": "ubuntu-24.04-server",
+			"idle_for_minutes": 300
+		}
 	],
 	"custom_images": [
-		{ "name": "Win11 first boot", "creator": "member@example.com", "machine": "max-win", "agent_version": "2.18.1", "agent_first_boot": true },
-		{ "name": "Win11 registered", "creator": "member@example.com", "machine": "max-win", "agent_version": "2.18.1", "agent_first_boot": false }
+		{
+			"name": "Win11 first boot",
+			"creator": "member@example.com",
+			"machine": "max-win",
+			"agent_version": "2.18.1",
+			"agent_first_boot": true
+		},
+		{
+			"name": "Win11 registered",
+			"creator": "member@example.com",
+			"machine": "max-win",
+			"agent_version": "2.18.1",
+			"agent_first_boot": false
+		}
 	],
 	"lifecycle": { "expiry_enabled": true, "idle_stop_hours": 4 }
 }

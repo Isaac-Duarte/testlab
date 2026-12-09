@@ -5,7 +5,7 @@ description: Open Testlab, create a machine, open it, take a snapshot and reset 
 
 1. **Open Testlab.** Use the address your admin gave you, for example `https://testlab.example.ts.net:7610`, from a device on the tailnet. There's no account or password: Tailscale tells Testlab who you are.
 
-2. **Create a machine.** On **Machines**, press **New machine**. Pick a system, keep the **Medium** size, skip the agent if you don't need it, name it and press **Create machine**. The wizard says how long it usually takes on this host: about a minute for Ubuntu Server and 8 for Windows 11 (it restarts once) when the host isn't busy. If a system says it needs setup, an admin prepares its [base image](/docs/images/catalog/) first.
+2. **Create a machine.** On **Machines**, press **New machine**. Pick a system, keep the **Medium** size, skip the agent if you don't need it, name it and press **Create machine**. The wizard says how long it usually takes on this host: about a minute for Ubuntu Server and 8 for Windows 11 (it restarts once) when the host isn't busy. Only systems with a ready [base image](/docs/images/catalog/) appear in the wizard; if none are available yet, an admin prepares one on **Images** first.
 
 3. **Open it.** Press **Open desktop** (or **Open terminal** for a server). The screen opens in the browser tab. **Send Ctrl+Alt+Del** and **Clipboard** are in the toolbar. Closing the tab leaves the machine running.
 

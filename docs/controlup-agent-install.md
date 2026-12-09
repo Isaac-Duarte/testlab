@@ -16,7 +16,7 @@ The Agent Manager is what you install. Once the device registers with the tenant
 the ControlUp Agent itself, and the device then connects to the DEX environment. Testlab's
 "Check status" reports both: the Agent Manager service, and the Agent's service once it exists.
 
-## Windows (automatic in Testlab, WP-11)
+## Windows (automatic in Testlab)
 
 | | |
 |---|---|
@@ -57,8 +57,8 @@ In Testlab:
   "Start on first boot" (`labctl agent install --start-on-first-boot`). The Agent tab then says
   "Installed. Starts on the next restart" (not a failed service) until the machine restarts
   through Testlab or the agent is seen running. The option is for a machine that becomes a
-  base image: make the base image while the machine still runs (Make base image…, WP-21,
-  ADR-0004); a running machine never boots for it, so the agent stays unregistered. Each
+  base image: make the base image while the machine still runs (Make base image…,
+  [ADR-0004](adr/0004-base-images-from-machines.md)); a running machine never boots for it, so the agent stays unregistered. Each
   machine created from that image starts with the agent marked installed and registers on its
   first boot.
 - **What an install does.**
@@ -72,7 +72,7 @@ In Testlab:
 - msiexec is started from PowerShell with an exact command line (`GROUP="Lab Group"`), because
   msiexec needs `PROP="value with spaces"`. Given `"PROP=value with spaces"` instead, it shows
   its usage dialog and waits forever, even with `/qn`.
-- **A command msiexec can't read** (WP-23). A custom command that runs msiexec is checked when
+- **A command msiexec can't read.** A custom command that runs msiexec is checked when
   it's saved, and again before each install (for profiles saved earlier): one `/i <installer>`,
   a quiet switch (`/qn`, `/quiet`, `/passive`), a file after `/l*v` or `/log`, `NAME=value`
   properties, and no switch msiexec doesn't know or that shows a dialog (`/qb`, `/qn+`). If the
@@ -98,7 +98,7 @@ In Testlab:
 
   The tenant and code are scrubbed from every file. Big files keep only their last 20 MiB.
 
-## Linux (automatic in Testlab, WP-12)
+## Linux (automatic in Testlab)
 
 ControlUp's instructions:
 
@@ -174,7 +174,7 @@ not with ControlUp's installer, which needs a real tenant):
   log the agent writes contains the code encoded (not as typed), scrubbing can't catch it.
 - Start on first boot (an agent baked into a base image) is Windows-only for now.
 
-## macOS 13.7.2+ (WP-14, not built yet)
+## macOS 13.7.2+ (not built yet)
 
 1. Write `/tmp/ControlUpEdgeDX.json`:
 

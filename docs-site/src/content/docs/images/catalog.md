@@ -15,7 +15,7 @@ Every machine is a linked copy of a **base image** (golden image) for its system
 | **Windows 10** Pro 22H2 | You provide the ISO, as for Windows 11 | **Build base image…**, about 20 minutes |
 | **Windows Server 2025** and **2022** Datacenter (Desktop Experience) | You provide Microsoft's **evaluation** ISO | **Build base image…**, about 20 minutes |
 
-Other systems (Fedora, GPU desktops, macOS) are listed with the reason they can't be used yet.
+Other systems (Fedora, GPU desktops, macOS) are listed on **Images** with the reason they can't be used yet; they stay hidden in **New machine**.
 
 `labctl catalog` shows the same, with what's missing for each system.
 

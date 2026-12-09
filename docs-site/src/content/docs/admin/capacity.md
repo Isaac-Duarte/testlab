@@ -24,8 +24,6 @@ Quotas are per person and count against the machine's **owner**:
 
 New members get 16 vCPU, 32 GB RAM, 400 GB disk and 3 running machines unless an admin changes that on **Team and capacity → Team defaults → Change** (audited; people who already have a quota keep it). Change someone's quota on **Team and capacity → People and quotas → Edit**. Admins have no quota.
 
-The default for new members can't be changed from the app yet.
-
 ## Machine sizes
 
 See [sizes](/docs/machines/create/#sizes). Windows Medium is 8 GB RAM, so a host with 64 GB and the default 16 GB reserve fits about five or six Windows machines running at once. [Idle stop](/docs/admin/cleanup/) frees RAM held by forgotten machines.

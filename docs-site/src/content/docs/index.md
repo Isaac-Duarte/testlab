@@ -14,7 +14,9 @@ New here? Start with the [quick start](/docs/quick-start/): five steps, one scre
 - [Snapshots and Reset to clean](/docs/machines/snapshots/).
 - [Sharing](/docs/machines/sharing/): what others can do with your machine.
 - [Deletes itself and idle stop](/docs/machines/lifecycle/): what Testlab does on its own.
+- [Network conditions](/docs/machines/network/): offline, isolated, or slow links, and creating several machines at once.
 - [Archive and restore](/docs/machines/archive/): keep a machine without using the host's disk.
+- [Base image from a machine](/docs/images/from-machine/): turn a configured Windows machine into a reusable base image.
 - [ControlUp agent on a machine](/docs/agent/install/): install, check, collect logs, uninstall.
 
 ## Running Testlab (admins)

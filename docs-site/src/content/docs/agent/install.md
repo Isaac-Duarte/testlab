@@ -31,7 +31,7 @@ About a minute; the machine keeps running. When you create a machine with a prof
 
 ## Collect logs
 
-**Collect logs** zips the installer's log and the agent's log folders from the machine (ControlUp and Smart-X folders under Program Files and ProgramData), with the tenant and registration code scrubbed out. Then **Download the newest logs**. Large files keep their last 20 MB. With labctl: `labctl agent logs win11-test -o ./logs`.
+**Collect logs** zips the installer's and uninstaller's logs (`install.log`, `uninstall.log`) and the log, text and config files in the ControlUp and Smart-X folders under Program Files and ProgramData, newest first, with the tenant and registration code scrubbed out. Then **Download the newest logs**. Large files keep their last 20 MB. With labctl: `labctl agent logs win11-test -o ./logs`.
 
 ## Uninstall
 
@@ -48,6 +48,7 @@ The job's message says why, in plain words. Common ones:
 | "… isn't running" | Start it, wait until Windows is up, and install again. |
 | "The installer hit a fatal error (exit code 1603)" | **Collect logs** and look for "Return value 3" in `install.log`. |
 | "Another installation is already running" (1618) | Wait for Windows Update or the other installer to finish, then try again. |
+| "msiexec couldn't read the command line" (1639) | The profile's custom silent-install command has a mistake. An admin fixes it on **Agent profiles**, or goes back to the default. |
 | "The registration code … can't be decrypted" | An admin enters the code again on **Agent profiles**. |
 
 ## From the command line

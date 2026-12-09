@@ -17,7 +17,7 @@ Snapshots are folded into the archived disk: the archive is the machine as it wa
 
 Archived machines are listed under **Machines → Archived**. They can't be started or opened. Large machines take a few minutes each way.
 
-Imported machines can't be archived. If the archive is on a drive that isn't connected, archiving is refused with what to plug in (admins: see [storage](/docs/admin/storage/)).
+Imported machines can't be archived. If the archive is on a drive that isn't connected, archiving is refused: members are told to ask an admin, and admins get the drive and the command to mount it (see [storage](/docs/admin/storage/)).
 
 ## Restore
 

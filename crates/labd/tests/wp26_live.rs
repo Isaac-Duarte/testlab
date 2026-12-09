@@ -413,6 +413,7 @@ async fn use_cached_golden(l: &Live, catalog_id: &str, iso: &str) {
                 sha256: None,
                 managed: false,
                 used_by: 0,
+                used_by_names: Vec::new(),
                 job_id: None,
                 error: None,
                 created_at: labd::db::now(),
@@ -660,6 +661,36 @@ async fn make_image(l: &Live, m: &Value, name: &str) -> (String, String) {
     let log = api(&l.router, "GET", &format!("/api/jobs/{job_id}/log"), None).await;
     let log = log.to_string();
     eprintln!("--- make-image log ---\n{log}");
+    if job["state"] == "failed"
+        && job["error"]["message"]
+            .as_str()
+            .is_some_and(|e| e.contains("waiting for a restart"))
+        && !name.ends_with(" (after restart)")
+    {
+        // A fresh clone that installed updates: do what the error says, once.
+        eprintln!(
+            "MAKE IMAGE refused after {}: updates waiting; restarting",
+            mins(t)
+        );
+        let (s, _) = call(&l.router, "DELETE", &format!("/api/images/{iid}"), None).await;
+        eprintln!("deleting the failed image: {s}");
+        let job = api(
+            &l.router,
+            "POST",
+            &format!("/api/machines/{id}/reboot"),
+            Some(json!({})),
+        )
+        .await;
+        let job = wait_job(
+            &l.router,
+            job["id"].as_str().unwrap(),
+            Duration::from_secs(1800),
+        )
+        .await;
+        assert_eq!(job["state"], "succeeded", "{job}");
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        return Box::pin(make_image(l, m, &format!("{name} (after restart)"))).await;
+    }
     assert_eq!(job["state"], "succeeded", "{job}");
     eprintln!("MAKE IMAGE took {}", mins(t));
     (iid, log)
@@ -757,6 +788,7 @@ async fn w26_ubuntu() {
                 sha256: None,
                 managed: false,
                 used_by: 0,
+                used_by_names: Vec::new(),
                 job_id: None,
                 error: None,
                 created_at: labd::db::now(),

@@ -159,6 +159,8 @@ pub async fn revert_snapshot(
                 db::set_machine_state(&st2.db, id, &state, ip.as_deref()).await?;
                 emit_machine(&st2, id).await?;
             }
+            // WP-15: the snapshot's definition has the network it was taken with.
+            crate::netcond::after_boot(&st2, id, Some(&ctx), true).await;
             ctx.update(format!("Reverted to \"{snap}\""), Some(1.0))
                 .await
         },

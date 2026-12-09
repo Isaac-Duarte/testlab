@@ -14,7 +14,8 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use lab_core::{
-    CreateMachineRequest, CreateMachineResponse, CreateSpec, DeleteMachineRequest, Job, JobKind,
+    CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
+    CreateSpec, DeleteMachineRequest, Job, JobKind,
     LabError, LabResult, ListMachinesQuery, Machine, MachineState, OsFamily, Provider,
     ProviderKind, Resources, Role, StopRequest, UpdateMachineRequest, User,
 };
@@ -411,6 +412,18 @@ pub fn check_running_quota(
     except: Option<Uuid>,
     need: &Resources,
 ) -> LabResult<()> {
+    check_running_quota_n(owner, actor, owned, except, need, 1)
+}
+
+/// [`check_running_quota`] for `n` new machines that each need `need` (bulk create).
+pub fn check_running_quota_n(
+    owner: &User,
+    actor: &CurrentUser,
+    owned: &[Machine],
+    except: Option<Uuid>,
+    need: &Resources,
+    n: u32,
+) -> LabResult<()> {
     if !quota_applies(owner, actor) {
         return Ok(());
     }
@@ -432,6 +445,13 @@ pub fn check_running_quota(
         message: format!("this would go over {who} quota: {what}"),
         hint: Some(stop_hint.clone()),
     };
+    if n > 1 && active.len() as u32 + n > q.max_running {
+        return Err(over(format!(
+            "{} running machines of {} allowed",
+            active.len() as u32 + n,
+            q.max_running
+        )));
+    }
     if active.len() as u32 >= q.max_running {
         return Err(LabError::Capacity {
             message: format!(
@@ -448,14 +468,16 @@ pub fn check_running_quota(
             hint: Some(stop_hint.clone()),
         });
     }
-    let cpu: u64 = active.iter().map(|m| m.resources.vcpus as u64).sum::<u64>() + need.vcpus as u64;
+    let n = n as u64;
+    let cpu: u64 =
+        active.iter().map(|m| m.resources.vcpus as u64).sum::<u64>() + need.vcpus as u64 * n;
     if cpu > q.max_vcpus as u64 {
         return Err(over(format!(
             "{cpu} vCPUs running of {} allowed",
             q.max_vcpus
         )));
     }
-    let mem: u64 = active.iter().map(|m| m.resources.memory_mib).sum::<u64>() + need.memory_mib;
+    let mem: u64 = active.iter().map(|m| m.resources.memory_mib).sum::<u64>() + need.memory_mib * n;
     if mem > q.max_memory_mib {
         return Err(over(format!(
             "{} of memory running of {} allowed",
@@ -571,26 +593,177 @@ pub async fn create_machine(
     user: CurrentUser,
     ApiJson(req): ApiJson<CreateMachineRequest>,
 ) -> AppResult<(StatusCode, ApiJson<CreateMachineResponse>)> {
-    // 1. validation
     let name = validate_name(&req.name)?;
+    let checked = check_create(&st, &user, &req, std::slice::from_ref(&name)).await?;
+    let created = submit_create(&st, &user, &req, &checked, &name, None, None).await?;
+    Ok((StatusCode::ACCEPTED, ApiJson(created)))
+}
+
+/// Fewest and most machines one bulk create makes.
+pub const BATCH_MIN: u32 = 2;
+pub const BATCH_MAX: u32 = 10;
+
+/// The names of a batch: `<base>-1` to `<base>-<count>`.
+pub fn batch_names(base: &str, count: u32) -> LabResult<Vec<String>> {
+    let base = validate_name(base).map_err(|e| e.on_field("machine.name"))?;
+    (1..=count)
+        .map(|i| {
+            let n = format!("{base}-{i}");
+            if n.len() > 48 {
+                return Err(LabError::invalid(
+                    format!("\"{n}\" is too long for a machine name"),
+                    Some(&format!(
+                        "Use a name of up to {} characters, so \"-{count}\" still fits in 48.",
+                        48 - format!("-{count}").len()
+                    )),
+                )
+                .on_field("machine.name"));
+            }
+            Ok(n)
+        })
+        .collect()
+}
+
+/// Create 2-10 machines with the same choices, named `<name>-1` to `<name>-<count>`.
+/// Quota, host RAM and disk space are checked for all of them up front: if they don't all
+/// fit, nothing is created and the error says how many would. The create jobs queue; at
+/// most half the job workers run them at a time, so other jobs keep moving.
+#[utoipa::path(post, path = "/api/machines/batch", tag = "machines",
+    request_body = CreateMachinesRequest,
+    responses(
+        (status = 202, body = CreateMachinesResponse),
+        (status = 400, body = lab_core::ApiError, description = "Invalid request, a name is taken, or no image available"),
+        (status = 409, body = lab_core::ApiError, description = "Not all of them fit the quota or the host (the message says how many do)"),
+    ))]
+pub async fn create_machines(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiJson(batch): ApiJson<CreateMachinesRequest>,
+) -> AppResult<(StatusCode, ApiJson<CreateMachinesResponse>)> {
+    let count = batch.count;
+    if !(BATCH_MIN..=BATCH_MAX).contains(&count) {
+        return Err(LabError::invalid(
+            format!("A batch is {BATCH_MIN} to {BATCH_MAX} machines (asked for {count})"),
+            Some("Create one machine with POST /api/machines, or pick 2 to 10."),
+        )
+        .on_field("count")
+        .into());
+    }
+    let req = &batch.machine;
+    let names = batch_names(&req.name, count)?;
+    let checked = check_create(&st, &user, req, &names).await?;
+    // At most half the workers (at least one) run this batch's jobs; the rest wait queued.
+    let gate = Arc::new(tokio::sync::Semaphore::new(
+        (st.config.job_workers / 2).max(1),
+    ));
+    let mut machines = Vec::with_capacity(names.len());
+    for (i, name) in names.iter().enumerate() {
+        match submit_create(
+            &st,
+            &user,
+            req,
+            &checked,
+            name,
+            Some(gate.clone()),
+            Some((i as u32 + 1, count)),
+        )
+        .await
+        {
+            Ok(c) => machines.push(c),
+            // The ones already submitted go ahead; say how far it got.
+            Err(e) if !machines.is_empty() => {
+                return Err(LabError::backend(
+                    format!(
+                        "Created {} of {count} machines, then: {e}",
+                        machines.len()
+                    ),
+                    Some("Create the rest again with a different name."),
+                )
+                .into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        ApiJson(CreateMachinesResponse { machines }),
+    ))
+}
+
+/// Everything checked before creating machines, shared by every machine of a batch.
+pub struct CheckedCreate {
+    resources: Resources,
+    kind: ProviderKind,
+    provider: Arc<dyn Provider>,
+    network: String,
+    expires_at: Option<time::OffsetDateTime>,
+    custom: Option<crate::images::store::ImageRecord>,
+    agent_profile: Option<crate::agent::ProfileRecord>,
+    network_condition: lab_core::NetworkCondition,
+}
+
+/// `Capacity` error for a batch where only `fit` of `count` fit, from the reason the next
+/// one doesn't.
+fn batch_capacity_error(fit: u32, count: u32, reason: LabError) -> LabError {
+    if fit == 0 {
+        return reason;
+    }
+    let (message, hint) = match &reason {
+        LabError::Capacity { message, hint } => (message.clone(), hint.clone()),
+        other => (other.to_string(), other.hint().map(str::to_owned)),
+    };
+    LabError::Capacity {
+        message: format!("only {fit} of {count} machines fit: {message}"),
+        hint: Some(match hint {
+            Some(h) => format!("Create {fit} instead. {h}"),
+            None => format!("Create {fit} instead."),
+        }),
+    }
+}
+
+/// Validate a create request for the machines `names` (one, or a batch) and check quota,
+/// host RAM and disk space for all of them.
+async fn check_create(
+    st: &AppState,
+    user: &CurrentUser,
+    req: &CreateMachineRequest,
+    names: &[String],
+) -> LabResult<CheckedCreate> {
+    let count = names.len() as u32;
+    // 1. validation
     validate_variant(&req.os_variant)?;
-    let resources = resolve_resources(&req)?;
+    let resources = resolve_resources(req)?;
     check_minimum(&req.os_variant, &resources)?;
     if req.gpu && req.os != OsFamily::Linux {
         return Err(LabError::invalid(
             "GPU acceleration is only available for Linux machines",
             Some("Turn off GPU, or pick a Linux OS."),
-        )
-        .into());
+        ));
     }
     let kind = provider_kind_for(&req.os);
-    let provider = provider_for(&st, &kind)?;
-    if db::machine_name_taken(&st.db, user.0.id, &name).await? {
-        return Err(LabError::invalid(
-            format!("You already have a machine called \"{name}\""),
-            Some("Pick a different name."),
-        )
-        .into());
+    let provider = provider_for(st, &kind)?;
+    let mut taken = Vec::new();
+    for name in names {
+        if db::machine_name_taken(&st.db, user.0.id, name).await? {
+            taken.push(name.clone());
+        }
+    }
+    match taken.as_slice() {
+        [] => {}
+        [one] => {
+            return Err(LabError::invalid(
+                format!("You already have a machine called \"{one}\""),
+                Some("Pick a different name."),
+            )
+            .on_field(if count > 1 { "machine.name" } else { "name" }));
+        }
+        many => {
+            return Err(LabError::invalid(
+                format!("You already have machines called {}", many.join(", ")),
+                Some("Pick a different name."),
+            )
+            .on_field("machine.name"));
+        }
     }
     let network = match req.network.as_deref().map(str::trim) {
         None | Some("") | Some("lab") => st.config.network.clone(),
@@ -598,8 +771,7 @@ pub async fn create_machine(
             return Err(LabError::invalid(
                 format!("There's no \"{other}\" network; machines can only use the \"lab\" network for now"),
                 Some("Use \"lab\" (the private lab network), or leave the network out. Other networks, like the office LAN, come in a later release."),
-            )
-            .into());
+            ));
         }
     };
     let expires_at = match req.expires_in_days {
@@ -609,15 +781,20 @@ pub async fn create_machine(
             return Err(LabError::invalid(
                 "Automatic deletion must be between 1 and 365 days away",
                 Some("Pick a number of days from 1 to 365, or leave it off to keep the machine until you delete it."),
-            )
-            .into());
+            ));
         }
     };
-    // 2. quota (creating also starts it, so the running quotas apply too)
-    let owned = db::list_owned_machines(&st.db, user.0.id).await?;
-    check_disk_quota(&user.0, &user, &owned, &resources)?;
-    check_running_quota(&user.0, &user, &owned, None, &resources)?;
-    // 3. image: a golden image must exist for this variant (the seed is written in the job),
+    // WP-15: the network condition it gets once it's set up.
+    let network_condition = match &req.network_condition {
+        None => lab_core::NetworkCondition::normal(),
+        Some(c) => {
+            let c = lab_core::network::normalize(c)
+                .map_err(|e| e.on_field("network_condition"))?;
+            crate::netcond::check_available(st, &c)?;
+            c
+        }
+    };
+    // 2. image: a golden image must exist for this variant (the seed is written in the job),
     // or the custom base image asked for (WP-21), which sets the smallest disk.
     let custom = match req.base_image_id {
         Some(id) => Some(
@@ -635,33 +812,92 @@ pub async fn create_machine(
         && resources.disk_gib < c.disk_gib
     {
         resources.disk_gib = c.disk_gib;
-        check_disk_quota(&user.0, &user, &owned, &resources)?;
+    }
+    // 3. quota (creating also starts it, so the running quotas apply too) and RAM
+    // admission, for all of them: if they don't all fit, find how many do.
+    let owned = db::list_owned_machines(&st.db, user.0.id).await?;
+    let fits = async |n: u32| -> LabResult<()> {
+        let disk = Resources {
+            disk_gib: resources.disk_gib * n as u64,
+            ..resources.clone()
+        };
+        check_disk_quota(&user.0, user, &owned, &disk)?;
+        check_running_quota_n(&user.0, user, &owned, None, &resources, n)?;
+        admit(st, resources.memory_mib * n as u64, None).await
+    };
+    if let Err(e) = fits(count).await {
+        if count == 1 || !matches!(e, LabError::Capacity { .. }) {
+            return Err(e);
+        }
+        let mut fit = 0;
+        let mut reason = e;
+        for n in (1..count).rev() {
+            match fits(n).await {
+                Ok(()) => {
+                    fit = n;
+                    break;
+                }
+                Err(e) => reason = e,
+            }
+        }
+        // `reason`: why one more than `fit` doesn't fit.
+        if fit + 1 < count {
+            reason = fits(fit + 1).await.err().unwrap_or(reason);
+        }
+        return Err(batch_capacity_error(fit, count, reason));
     }
     // 4. agent choice (ADR-0002 #13): automatic installs run in the create job, after the
     // clean snapshot; guided ones show their checklist on the Agent tab.
     let agent_profile = match req.agent_profile_id {
-        Some(pid) => Some(super::agent::check_create_choice(&st, &req.os, pid).await?),
+        Some(pid) => Some(super::agent::check_create_choice(st, &req.os, pid).await?),
         None => None,
     };
-    // 5. room on the data disk for the new linked clone, and RAM admission
+    // 5. room on the data disk for the new linked clones
+    let what = if count == 1 {
+        format!("A new machine ({})", names[0])
+    } else {
+        format!("{count} new machines")
+    };
     st.storage.require_space_as(
         lab_core::StorageKind::Data,
-        crate::storage::CLONE_NEED_BYTES,
-        &format!("A new machine ({name})"),
+        crate::storage::CLONE_NEED_BYTES * count as u64,
+        &what,
         user.is_admin(),
     )?;
-    admit(&st, resources.memory_mib, None).await?;
+    Ok(CheckedCreate {
+        resources,
+        kind,
+        provider,
+        network,
+        expires_at,
+        custom,
+        agent_profile,
+        network_condition,
+    })
+}
 
+/// Insert machine `name` and submit its create job. `gate`: the batch's limit on jobs
+/// running at once; `batch`: (index from 1, count), for the audit entry.
+async fn submit_create(
+    st: &AppState,
+    user: &CurrentUser,
+    req: &CreateMachineRequest,
+    checked: &CheckedCreate,
+    name: &str,
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+    batch: Option<(u32, u32)>,
+) -> LabResult<CreateMachineResponse> {
     let id = Uuid::new_v4();
+    let resources = checked.resources.clone();
     let machine = Machine {
         id,
-        name: name.clone(),
+        name: name.to_owned(),
         owner_id: user.0.id,
         owner_login: user.0.login.clone(),
         os: req.os,
         os_variant: req.os_variant.clone(),
-        provider: kind,
-        backend_ref: backend_name(&user.0.login, &name, id),
+        provider: checked.kind,
+        backend_ref: backend_name(&user.0.login, name, id),
         state: MachineState::Creating,
         resources: resources.clone(),
         agent_profile_id: req.agent_profile_id,
@@ -674,7 +910,7 @@ pub async fn create_machine(
         gpu: req.gpu,
         imported: false,
         created_at: db::now(),
-        expires_at,
+        expires_at: checked.expires_at,
         keep_running: false,
         last_activity_at: None,
         idle_stop_at: None,
@@ -682,10 +918,12 @@ pub async fn create_machine(
         state_changed_at: db::now(),
         disk_used_gib: None,
         archive: None,
+        network_condition: checked.network_condition.clone(),
+        network_error: None,
     };
     db::insert_machine(&st.db, &machine).await?;
     // The ControlUp agent in a custom image comes with it: it registers on first boot.
-    if let Some(r) = &custom
+    if let Some(r) = &checked.custom
         && let Some(c) = &r.image.custom
         && let Some(p) = c.agent_profile_id
     {
@@ -722,19 +960,19 @@ pub async fn create_machine(
         resources,
         base_image: None,
         install_media: vec![],
-        network,
+        network: checked.network.clone(),
         gpu: req.gpu,
     };
     let new = NewMachine {
         id,
-        name: name.clone(),
+        name: name.to_owned(),
         backend_ref: machine.backend_ref.clone(),
         os: req.os,
         os_variant: req.os_variant.clone(),
         base_image: req.base_image_id,
     };
     let clean = req.take_clean_snapshot.then(|| user.0.clone());
-    let auto_agent = agent_profile.filter(|p| {
+    let auto_agent = checked.agent_profile.clone().filter(|p| {
         crate::agent::method_for(&p.methods, &req.os).method == lab_core::AgentMethod::Automatic
     });
     let mut steps = create_steps_for(
@@ -747,18 +985,20 @@ pub async fn create_machine(
     }
     let agent = auto_agent.map(|p| (p, user.0.clone()));
     let st2 = st.clone();
+    let provider = checked.provider.clone();
     // The job starts once "machine.create" is in the audit log, so the log reads in order
     // (created, then the job's own entries such as the clean snapshot). If the signal never
     // comes (the request failed after submitting), the job goes ahead anyway.
     let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
     let job = st
         .jobs
-        .submit_with_steps(
+        .submit_gated(
             JobKind::CreateMachine,
             Some(id),
             user.0.id,
             format!("Waiting to create {name}"),
             steps,
+            gate,
             move |ctx| async move {
                 let _ = audited_rx.await;
                 run_create(st2, ctx, new, provider, spec, clean, agent).await
@@ -769,24 +1009,21 @@ pub async fn create_machine(
         Ok(j) => j,
         Err(e) => {
             db::delete_machine(&st.db, id).await?;
-            return Err(e.into());
+            return Err(e);
         }
     };
-    audit_submitted(
-        &st,
-        &user,
-        "machine.create",
-        &machine,
-        serde_json::to_value(&req).unwrap_or_default(),
-        job.id,
-    )
-    .await;
+    let mut detail = serde_json::to_value(req).unwrap_or_default();
+    if let (Some((index, count)), Some(o)) = (batch, detail.as_object_mut()) {
+        o.insert("name".into(), name.into());
+        o.insert(
+            "batch".into(),
+            serde_json::json!({ "index": index, "count": count, "base_name": req.name.trim() }),
+        );
+    }
+    audit_submitted(st, user, "machine.create", &machine, detail, job.id).await;
     let _ = audited_tx.send(());
     st.events.send(Event::Machine(machine.clone()));
-    Ok((
-        StatusCode::ACCEPTED,
-        ApiJson(CreateMachineResponse { machine, job }),
-    ))
+    Ok(CreateMachineResponse { machine, job })
 }
 
 /// Name and description of the snapshot a create job takes when asked to.
@@ -950,6 +1187,8 @@ async fn run_create(
                 }
             };
         }
+        // WP-15: its network condition, now that it's set up.
+        crate::netcond::after_boot(&st, id, Some(&ctx), false).await;
         ctx.update(done, Some(1.0)).await
     }
     .await;
@@ -1116,6 +1355,8 @@ pub async fn start_machine(
                 return Err(e);
             }
             refresh_state(&st2, &provider, &m2, MachineState::Running).await?;
+            // WP-15: a new boot has a new host-side device: set the condition again.
+            crate::netcond::after_boot(&st2, m2.id, Some(&ctx), false).await;
             // A boot: an agent installed to start on the next boot has started now.
             crate::agent::set_start_on_boot(&st2.db, m2.id, false).await?;
             // WP-26: done once the guest agent answers (agent actions work right away).
@@ -1290,6 +1531,9 @@ pub(crate) async fn run_reboot(
     let asked = std::time::Instant::now();
     provider.reboot(&m.backend_ref).await?;
     crate::agent::set_start_on_boot(&st.db, m.id, false).await?;
+    // WP-15: set the network condition again (same device after a guest reboot; this is
+    // for backends where a restart gives the machine a new one).
+    crate::netcond::after_boot(&st, m.id, Some(&ctx), false).await;
     let limit = Duration::from_secs(st.config.ready_timeout_secs);
     if !has_agent || limit.is_zero() {
         return ctx
@@ -1385,6 +1629,8 @@ pub(crate) async fn run_delete(
         .ok()
         .flatten();
     db::delete_machine(&st.db, m.id).await?;
+    // WP-15: its isolated group loses it.
+    crate::netcond::forget(&st, &m).await;
     st.images.release(guest.as_ref()).await;
     st.events.send(Event::MachineDeleted { id: m.id });
     ctx.update(format!("Deleted {}", m.name), Some(1.0)).await

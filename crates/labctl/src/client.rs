@@ -531,6 +531,8 @@ pub(crate) mod tests {
             state_changed_at: time::OffsetDateTime::UNIX_EPOCH,
             disk_used_gib: None,
             archive: None,
+            network_condition: Default::default(),
+            network_error: None,
         }
     }
 

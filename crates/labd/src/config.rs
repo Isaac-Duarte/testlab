@@ -68,6 +68,9 @@ pub struct Config {
     /// Key that encrypts registration codes and guest passwords in the database. Created
     /// (mode 0600) on first start if missing; back it up with the database.
     pub key_file: PathBuf,
+    /// How labd runs `tc` for slow networks (WP-15): the program, then arguments put before
+    /// tc's own. labd needs `CAP_NET_ADMIN` for it (deploy/labd.service grants it).
+    pub tc_command: Vec<String>,
 }
 
 impl Default for Config {
@@ -95,6 +98,7 @@ impl Default for Config {
             ready_timeout_secs: 900,
             guacd_addr: "127.0.0.1:4822".into(),
             key_file: PathBuf::from(DEFAULT_KEY_FILE),
+            tc_command: vec!["tc".into()],
         }
     }
 }
@@ -212,10 +216,16 @@ impl Config {
         if let Some(v) = get("LABD_LIBVIRT_URI") {
             self.libvirt_uri = v.trim().to_owned();
         }
+        if let Some(v) = get("LABD_TC_COMMAND") {
+            self.tc_command = v.split_whitespace().map(str::to_owned).collect();
+        }
         Ok(())
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.tc_command.first().is_none_or(|p| p.trim().is_empty()) {
+            bail!("tc_command must name a program, e.g. [\"tc\"]");
+        }
         if self.job_workers == 0 {
             bail!("job_workers must be at least 1");
         }

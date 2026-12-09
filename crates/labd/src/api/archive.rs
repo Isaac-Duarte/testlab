@@ -563,6 +563,8 @@ async fn run_restore(
     } else {
         emit_machine(&st, m.id).await?;
     }
+    // WP-15: the archived definition has the network it was archived with.
+    crate::netcond::after_boot(&st, m.id, Some(&ctx), true).await;
     let root = st.storage.path(StorageKind::Archive).to_owned();
     if let Err(e) = remove_inside(&root, &dir).await {
         ctx.log(format!(

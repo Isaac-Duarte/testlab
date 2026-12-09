@@ -41,6 +41,7 @@ pub async fn build(
         // labd's stop job enforces the same limit; both fail with "Use Force stop".
         cfg.shutdown_timeout = Duration::from_secs(config.stop_timeout_secs);
         cfg.instance_id = instance_id.to_owned();
+        cfg.tc_command = config.tc_command.clone();
         if config.secure_boot_keys {
             cfg.secure_boot_keys_dir = Some(config.data_dir.join("firmware"));
         }

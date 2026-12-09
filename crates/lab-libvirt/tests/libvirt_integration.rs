@@ -774,3 +774,123 @@ async fn two_instances_never_see_or_touch_each_others_domains() {
     }
     eprintln!("all three tl-test domains deleted by their owners");
 }
+
+/// `tc` for the network test: `$LAB_TC_COMMAND` (e.g. labd's tests/tc-via-docker when the
+/// build user has no CAP_NET_ADMIN), else plain `tc`.
+fn tc_command() -> Vec<String> {
+    match std::env::var("LAB_TC_COMMAND") {
+        Ok(c) if !c.trim().is_empty() => c.split_whitespace().map(str::to_owned).collect(),
+        _ => vec!["tc".into()],
+    }
+}
+
+fn tc_show(dev: &str) -> String {
+    let out = std::process::Command::new("tc")
+        .args(["qdisc", "show", "dev", dev])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// WP-15: link state, the isolation filter and tc on a running blank domain (it boots
+/// nothing, but QEMU runs its NIC). Only this test's own tap is ever shaped: it comes from
+/// the domain's live definition, and the test checks it belongs to no other domain.
+#[tokio::test]
+#[ignore = "needs libvirt on the host"]
+async fn network_conditions_on_a_running_domain() {
+    use lab_core::{NetworkPlan, network::preset};
+    let mut cfg = LibvirtConfig::new(machines_dir());
+    cfg.instance_id = TEST_INSTANCE.to_owned();
+    cfg.tc_command = tc_command();
+    let p = LibvirtProvider::connect(URI, cfg).await.unwrap();
+    let t = TestDomain::new("net");
+    let name = t.name.as_str();
+    p.create(&spec(name, OsFamily::Linux, None, false))
+        .await
+        .unwrap();
+    let virsh = |args: &[&str]| {
+        let o = std::process::Command::new("virsh")
+            .args(["-c", URI])
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+
+    // Stopped: offline goes into the definition, so it boots unplugged.
+    let off = NetworkPlan {
+        link_up: false,
+        ..NetworkPlan::normal()
+    };
+    let nic = p.apply_network(name, &off).await.unwrap();
+    assert!(nic.tap.is_none());
+    let mac = nic.mac.clone().expect("mac");
+    assert!(virsh(&["dumpxml", "--inactive", name]).contains("<link state='down'/>"));
+    p.start(name).await.unwrap();
+    wait_state(&p, name, MachineState::Running).await;
+    let nic = p.nic(name).await.unwrap();
+    let tap = nic.tap.clone().expect("a running domain has a tap");
+    eprintln!("{name}: mac {mac}, tap {tap}");
+    // The tap is this domain's and nobody else's.
+    for other in virsh(&["list", "--name"]).lines().map(str::trim) {
+        if !other.is_empty() && other != name {
+            assert!(
+                !virsh(&["domiflist", other]).split_whitespace().any(|w| w == tap),
+                "{tap} also belongs to {other}"
+            );
+        }
+    }
+    assert!(virsh(&["domif-getlink", name, &mac]).contains("down"));
+
+    // Running: back up, then isolated with a peer, then normal again (live, no restart).
+    p.apply_network(name, &NetworkPlan::normal()).await.unwrap();
+    assert!(virsh(&["domif-getlink", name, &mac]).contains("up"));
+    let peer = "52:54:00:0f:15:01".to_owned();
+    let iso = NetworkPlan {
+        isolate_peers: Some(vec![mac.clone(), peer.clone()]),
+        ..NetworkPlan::normal()
+    };
+    p.apply_network(name, &iso).await.unwrap();
+    let live = virsh(&["dumpxml", name]);
+    assert!(live.contains(lab_libvirt::netcond::ISOLATED_FILTER), "{live}");
+    assert!(live.contains(&peer), "{live}");
+    let bindings = virsh(&["nwfilter-binding-list"]);
+    assert!(bindings.contains(&tap), "no filter binding for {tap}: {bindings}");
+    // Changing the group live re-instantiates the filter.
+    let iso2 = NetworkPlan {
+        isolate_peers: Some(vec![mac.clone()]),
+        ..NetworkPlan::normal()
+    };
+    p.apply_network(name, &iso2).await.unwrap();
+    assert!(!virsh(&["dumpxml", name]).contains(&peer));
+    p.apply_network(name, &NetworkPlan::normal()).await.unwrap();
+    assert!(!virsh(&["dumpxml", name]).contains("filterref"));
+    assert!(!virsh(&["nwfilter-binding-list"]).contains(&tap));
+
+    // Slow: netem + tbf + ingress police on the tap, cleared by normal.
+    let slow = NetworkPlan {
+        shaping: Some(preset("slow_wan").unwrap().shaping),
+        ..NetworkPlan::normal()
+    };
+    match p.apply_network(name, &slow).await {
+        Ok(_) => {
+            let q = tc_show(&tap);
+            eprintln!("tc after slow_wan: {q}");
+            assert!(q.contains("netem") && q.contains("delay 300ms"), "{q}");
+            assert!(q.contains("tbf") && q.contains("ingress"), "{q}");
+            // Re-applying replaces, never stacks.
+            p.apply_network(name, &slow).await.unwrap();
+            assert_eq!(tc_show(&tap).matches("netem").count(), 1);
+            p.apply_network(name, &NetworkPlan::normal()).await.unwrap();
+            let q = tc_show(&tap);
+            assert!(!q.contains("netem") && !q.contains("ingress"), "{q}");
+        }
+        Err(e) => {
+            // No CAP_NET_ADMIN and no LAB_TC_COMMAND: the error says what to do.
+            eprintln!("slow refused: {e:?}");
+            assert!(e.hint().unwrap_or_default().contains("CAP_NET_ADMIN"), "{e:?}");
+        }
+    }
+    p.stop(name, true).await.unwrap();
+    p.delete(name).await.unwrap();
+}

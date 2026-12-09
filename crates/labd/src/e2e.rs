@@ -454,6 +454,8 @@ impl FakeLab {
         *provider.op_delay.lock().unwrap() = delay;
         let reconciler = crate::reconciler::spawn(state.clone());
         let lifecycle = crate::lifecycle::spawn(state.clone());
+        // Network conditions (WP-15): ends with the state's shutdown token.
+        let _ = crate::netcond::spawn(state.clone());
         let old = self.current.write().unwrap().replace(Current {
             state,
             router,

@@ -134,6 +134,15 @@ api_type! {
         /// Set while it's archived (`state == archived`): where the copy is and how big.
         #[serde(default)]
         pub archive: Option<crate::MachineArchive>,
+        /// Its network condition (WP-15): normal, offline, isolated or slow. Kept while
+        /// it's stopped and applied again whenever it starts, restarts or goes back to a
+        /// snapshot.
+        #[serde(default)]
+        pub network_condition: crate::NetworkCondition,
+        /// Why the condition couldn't be applied the last time labd tried (None = it is in
+        /// effect, or the machine isn't running).
+        #[serde(default)]
+        pub network_error: Option<String>,
     }
 
     pub struct Snapshot {

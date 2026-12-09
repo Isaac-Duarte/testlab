@@ -95,6 +95,7 @@ mod error;
 pub mod firmware;
 pub mod guard;
 pub mod inspect;
+pub mod netcond;
 pub mod plan;
 pub mod secureboot;
 pub mod storage;
@@ -151,6 +152,9 @@ pub struct LibvirtConfig {
     /// host's firmware package has none ([`FirmwareSet::with_testlab_keys`]). None: use the
     /// host's templates as they are (no keys: Secure Boot in setup mode).
     pub secure_boot_keys_dir: Option<PathBuf>,
+    /// How to run `tc` for slow networks (WP-15): the program and arguments put before
+    /// tc's own. Default `["tc"]`; labd needs `CAP_NET_ADMIN` for it.
+    pub tc_command: Vec<String>,
 }
 
 impl LibvirtConfig {
@@ -168,6 +172,7 @@ impl LibvirtConfig {
             agent_timeout: Duration::from_secs(30),
             instance_id: String::new(),
             secure_boot_keys_dir: None,
+            tc_command: vec!["tc".into()],
         }
     }
 }
@@ -536,6 +541,122 @@ impl LibvirtProvider {
         })
         .await
     }
+}
+
+/// Define [`netcond::ISOLATED_FILTER`] unless libvirt already has it exactly so.
+fn ensure_isolated_filter(conn: &Connect) -> LabResult<()> {
+    let want = netcond::isolated_filter_xml();
+    let existing = conn
+        .list_all_nw_filters(0)
+        .map_err(|e| from_virt(e, "list the network filters"))?
+        .into_iter()
+        .find(|f| f.name().ok().as_deref() == Some(netcond::ISOLATED_FILTER));
+    if let Some(f) = existing {
+        // Same rules (libvirt adds a <uuid> and reformats): nothing to do.
+        let have = f.xml_desc(0).unwrap_or_default();
+        let norm = |x: &str| -> String {
+            x.lines()
+                .map(str::trim)
+                .filter(|l| !l.starts_with("<uuid>") && !l.starts_with("<!--"))
+                .collect::<Vec<_>>()
+                .join("")
+                .replace('"', "'")
+        };
+        if norm(&have) == norm(&want) {
+            return Ok(());
+        }
+    }
+    let c = std::ffi::CString::new(want)
+        .map_err(|_| LabError::backend("the network filter has a NUL byte", None))?;
+    // SAFETY: the connection pointer is valid for this call; libvirt copies the XML. The
+    // returned filter object is freed right away (dropping the wrapper unrefs it).
+    let ptr = unsafe { sys::virNWFilterDefineXML(conn.as_ptr(), c.as_ptr()) };
+    if ptr.is_null() {
+        let e = virt::error::Error::last_error();
+        return Err(LabError::backend(
+            format!(
+                "couldn't define the network filter {}: {}",
+                netcond::ISOLATED_FILTER,
+                e.message()
+            ),
+            Some("Isolated machines need libvirt's network filter driver (nwfilter) on the host."),
+        ));
+    }
+    // SAFETY: `ptr` is a new reference returned by libvirt; the wrapper frees it on drop.
+    drop(unsafe { virt::nwfilter::NWFilter::from_ptr(ptr) });
+    Ok(())
+}
+
+/// See [`Provider::apply_network`] and [`netcond`].
+fn apply_network_blocking(
+    inner: &Inner,
+    conn: &Connect,
+    name: &str,
+    plan: &lab_core::NetworkPlan,
+) -> LabResult<lab_core::NicInfo> {
+    let dom = lookup_for(inner, conn, name, Access::Use)?;
+    if class_of(inner, &dom, name)? != DomainClass::Ours {
+        return Err(LabError::forbidden(
+            format!("'{name}' wasn't created by this Testlab, so its network is left alone"),
+            None,
+        ));
+    }
+    let read = |flags| {
+        dom.xml_desc(flags)
+            .map_err(|e| from_virt(e, &format!("read the definition of '{name}'")))
+    };
+    let inactive = read(sys::VIR_DOMAIN_XML_INACTIVE)?;
+    let active = is_active(&dom, name)?;
+    let config_nic = netcond::nics(&inactive)?.into_iter().next().ok_or_else(|| {
+        LabError::invalid(format!("'{name}' has no network card"), None)
+    })?;
+    if plan.isolate_peers.is_some() {
+        ensure_isolated_filter(conn)?;
+    }
+    let peers = plan.isolate_peers.as_deref();
+    let update = |xml: &str, flags: u32, what: &str| {
+        dom.update_device_flags(xml, flags)
+            .map_err(|e| from_virt(e, &format!("change the network of '{name}' ({what})")))
+    };
+    // The definition first, so the next start has it; then the running machine.
+    let new_config = netcond::rewrite_interface(&config_nic.xml, plan.link_up, peers)?;
+    if new_config != config_nic.xml {
+        update(&new_config, sys::VIR_DOMAIN_AFFECT_CONFIG, "definition")?;
+    }
+    let mut info = lab_core::NicInfo {
+        mac: config_nic.mac.clone(),
+        tap: None,
+    };
+    if !active {
+        return Ok(info);
+    }
+    let live = netcond::nics(&read(0)?)?.into_iter().next().ok_or_else(|| {
+        LabError::invalid(format!("'{name}' has no network card"), None)
+    })?;
+    let new_live = netcond::rewrite_interface(&live.xml, plan.link_up, peers)?;
+    if new_live != live.xml {
+        update(&new_live, sys::VIR_DOMAIN_AFFECT_LIVE, "running machine")?;
+    }
+    info.mac = live.mac.clone().or(info.mac);
+    if let Some(tap) = live.tap {
+        // Nothing to shape: only clear when something is there (a fresh tap after a boot
+        // has nothing, and reading needs no privilege).
+        let clear_needed = plan.shaping.is_some()
+            || netcond::show_qdiscs(&inner.cfg.tc_command, &tap)
+                .map(|q| netcond::has_shaping(&q))
+                .unwrap_or(true);
+        if clear_needed {
+            let cmds = netcond::tc_commands(&tap, plan.shaping.as_ref())?;
+            netcond::run_tc(&inner.cfg.tc_command, &cmds)?;
+        }
+        info.tap = Some(tap);
+    } else if plan.shaping.is_some() {
+        return Err(LabError::backend(
+            format!("'{name}' has no host network device to slow down"),
+            None,
+        ));
+    }
+    Ok(info)
 }
 
 fn join_err(e: tokio::task::JoinError) -> LabError {
@@ -1145,6 +1266,36 @@ impl Provider for LibvirtProvider {
             agent::pull(&t, &guest_path, &local)
         })
         .await
+    }
+
+    async fn nic(&self, backend_ref: &str) -> LabResult<lab_core::NicInfo> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| {
+            let dom = lookup_for(inner, conn, &name, Access::Read)?;
+            let xml = dom
+                .xml_desc(0)
+                .map_err(|e| from_virt(e, &format!("read the definition of '{name}'")))?;
+            let active = is_active(&dom, &name)?;
+            Ok(netcond::nics(&xml)?
+                .into_iter()
+                .next()
+                .map(|n| lab_core::NicInfo {
+                    mac: n.mac,
+                    tap: n.tap.filter(|_| active),
+                })
+                .unwrap_or_default())
+        })
+        .await
+    }
+
+    async fn apply_network(
+        &self,
+        backend_ref: &str,
+        plan: &lab_core::NetworkPlan,
+    ) -> LabResult<lab_core::NicInfo> {
+        let (name, plan) = (backend_ref.to_owned(), plan.clone());
+        self.blocking(move |inner, conn| apply_network_blocking(inner, conn, &name, &plan))
+            .await
     }
 
     async fn claim(&self, backend_ref: &str) -> LabResult<()> {

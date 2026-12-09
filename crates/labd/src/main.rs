@@ -182,6 +182,7 @@ async fn main() -> anyhow::Result<()> {
     let reconciler = reconciler::spawn(state.clone());
     labd::lifecycle::init(&state).await?;
     let lifecycle = labd::lifecycle::spawn(state.clone());
+    let _netcond = labd::netcond::spawn(state.clone());
 
     let listener = tokio::net::TcpListener::bind(listen)
         .await

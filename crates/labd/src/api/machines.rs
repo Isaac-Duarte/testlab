@@ -8,8 +8,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use lab_core::{
     CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
-    DeleteMachineRequest, Job, LabError, ListMachinesQuery, Machine, StopRequest,
-    UpdateMachineRequest,
+    DeleteMachineRequest, Job, LabError, ListMachinesQuery, Machine, ResizeMachineRequest,
+    StopRequest, UpdateMachineRequest,
 };
 use uuid::Uuid;
 
@@ -139,6 +139,27 @@ pub async fn reboot_machine(
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     let job = svc::reboot_machine(&st, &user, id).await?;
+    Ok((StatusCode::ACCEPTED, ApiJson(job)))
+}
+
+/// Resize a machine's vCPUs, memory, or virtual disk (grow-only). Stopped machines resize
+/// immediately; running machines require `restart: true` to stop, resize, and start again.
+#[utoipa::path(post, path = "/api/machines/{id}/resize", tag = "machines",
+    params(("id" = Uuid, Path, description = "Machine id")),
+    request_body = ResizeMachineRequest,
+    responses(
+        (status = 202, body = Job),
+        (status = 400, body = lab_core::ApiError, description = "Invalid size, nothing to change, or disk shrink"),
+        (status = 403, body = lab_core::ApiError, description = "Not owner/admin or imported machine"),
+        (status = 409, body = lab_core::ApiError, description = "Running without restart, busy, over quota, or not enough host RAM"),
+    ))]
+pub async fn resize_machine(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ResizeMachineRequest>,
+) -> AppResult<(StatusCode, ApiJson<Job>)> {
+    let job = svc::resize_machine(&st, &user, id, &req).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 

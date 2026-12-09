@@ -63,6 +63,7 @@ pub mod users;
         machines::start_machine,
         machines::stop_machine,
         machines::reboot_machine,
+        machines::resize_machine,
         machines::delete_machine,
         archive::archive_machine,
         archive::restore_machine,
@@ -155,6 +156,7 @@ pub mod users;
         lab_core::StopRequest,
         lab_core::DeleteMachineRequest,
         lab_core::UpdateMachineRequest,
+        lab_core::ResizeMachineRequest,
         lab_core::CreateSnapshotRequest,
         lab_core::UpdateUserRequest,
         lab_core::ConsoleProtocol,
@@ -262,6 +264,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/machines/{id}/start", post(machines::start_machine))
         .route("/machines/{id}/stop", post(machines::stop_machine))
         .route("/machines/{id}/reboot", post(machines::reboot_machine))
+        .route("/machines/{id}/resize", post(machines::resize_machine))
         .route(
             "/machines/{id}/expiry",
             axum::routing::put(lifecycle::set_expiry),

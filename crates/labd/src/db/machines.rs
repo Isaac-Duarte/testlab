@@ -465,3 +465,49 @@ pub async fn set_agent_profile(db: &Db, id: Uuid, profile: Option<Uuid>) -> LabR
         .db()?;
     Ok(())
 }
+
+/// Update a machine's stored vCPUs, memory, disk size, and whether guest partition
+/// expansion is still pending for its next boot.
+pub async fn update_machine_resources(
+    db: &Db,
+    id: Uuid,
+    resources: &Resources,
+    disk_expand_pending: bool,
+) -> LabResult<()> {
+    sqlx::query(
+        "UPDATE machines SET vcpus = ?2, memory_mib = ?3, disk_gib = ?4, disk_expand_pending = ?5
+         WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .bind(i64::from(resources.vcpus))
+    .bind(resources.memory_mib as i64)
+    .bind(resources.disk_gib as i64)
+    .bind(disk_expand_pending)
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+/// Whether this machine's virtual disk grew and its guest partition/filesystem still needs
+/// expanding inside the guest.
+pub async fn get_disk_expand_pending(db: &Db, id: Uuid) -> LabResult<bool> {
+    let pending: Option<bool> =
+        sqlx::query_scalar("SELECT disk_expand_pending FROM machines WHERE id = ?1")
+            .bind(id.to_string())
+            .fetch_optional(db)
+            .await
+            .db()?;
+    Ok(pending.unwrap_or(false))
+}
+
+/// Set or clear the `disk_expand_pending` flag on a machine.
+pub async fn set_disk_expand_pending(db: &Db, id: Uuid, pending: bool) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET disk_expand_pending = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(pending)
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}

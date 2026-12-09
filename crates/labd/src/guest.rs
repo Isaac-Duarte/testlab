@@ -279,6 +279,160 @@ pub async fn explain_no_agent(st: &AppState, m: &Machine, e: LabError) -> LabErr
     e
 }
 
+/// Windows PowerShell command that refreshes storage cache and expands the OS partition
+/// to its maximum supported size (no-op if already at maximum).
+const WINDOWS_EXPAND_DISK_SCRIPT: &str = "\
+$ErrorActionPreference = 'Stop'; \
+try { Update-HostStorageCache } catch {}; \
+$drive = $env:SystemDrive.Substring(0,1); \
+$p = Get-Partition -DriveLetter $drive; \
+$max = (Get-PartitionSupportedSize -DriveLetter $drive).SizeMax; \
+if ($max -gt $p.Size) { \
+    Resize-Partition -DriveLetter $drive -Size $max; \
+    Write-Output \"expanded:$($p.Size)->$max\" \
+} else { \
+    Write-Output \"already-max:$($p.Size)\" \
+}";
+
+/// POSIX shell script that expands the Linux root partition (raw partition or LVM PV/LV)
+/// and grows its filesystem (`ext2/3/4`, `xfs`, or `btrfs`). Idempotent when already full size.
+const LINUX_EXPAND_DISK_SCRIPT: &str = r#"set -eu
+ROOT_DEV="$(findmnt -n -o SOURCE /)"
+ROOT_DEV="${ROOT_DEV%%\[*}"
+FSTYPE="$(findmnt -n -o FSTYPE /)"
+
+grow_part() {
+  PART="$1"
+  PK="$(lsblk -no PKNAME "$PART" 2>/dev/null | head -n1)"
+  [ -n "$PK" ] || return 0
+  DISK="/dev/$PK"
+  PNUM="$(lsblk -no PARTN "$PART" 2>/dev/null | head -n1)"
+  if [ -z "$PNUM" ]; then
+    PNUM="$(printf '%s' "$PART" | sed -n 's/^.*[^0-9]\([0-9][0-9]*\)$/\1/p')"
+  fi
+  [ -n "$PNUM" ] || return 0
+  if command -v growpart >/dev/null 2>&1; then
+    rc=0
+    growpart "$DISK" "$PNUM" || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+      return "$rc"
+    fi
+  fi
+}
+
+DEV_TYPE="$(lsblk -no TYPE "$ROOT_DEV" 2>/dev/null | head -n1)"
+if [ "$DEV_TYPE" = "lvm" ]; then
+  VG="$(lvs --noheadings -o vg_name "$ROOT_DEV" | tr -d '[:space:]')"
+  for PV in $(pvs --noheadings -o pv_name -S "vg_name=$VG"); do
+    grow_part "$PV"
+    pvresize "$PV"
+  done
+  FREE="$(vgs --noheadings --nosuffix --units b -o vg_free "$VG" | tr -d '[:space:]')"
+  if [ "${FREE:-0}" -gt 0 ]; then
+    lvextend -l +100%FREE "$ROOT_DEV"
+  fi
+elif [ "$DEV_TYPE" = "part" ]; then
+  grow_part "$ROOT_DEV"
+fi
+
+case "$FSTYPE" in
+  ext2|ext3|ext4)
+    resize2fs "$ROOT_DEV"
+    ;;
+  xfs)
+    xfs_growfs /
+    ;;
+  btrfs)
+    btrfs filesystem resize max /
+    ;;
+  *)
+    echo "unsupported root filesystem: $FSTYPE" >&2
+    exit 1
+    ;;
+esac
+"#;
+
+/// Build the guest-agent `(program, args)` command to expand the OS partition and filesystem
+/// for `os`, or `None` when automatic expansion is not supported on that OS family.
+pub fn expand_disk_command(os: OsFamily) -> Option<(&'static str, Vec<String>)> {
+    match os {
+        OsFamily::Windows => Some((
+            crate::images::golden::POWERSHELL,
+            vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                WINDOWS_EXPAND_DISK_SCRIPT.into(),
+            ],
+        )),
+        OsFamily::Linux => Some((
+            "/bin/sh",
+            vec!["-c".into(), LINUX_EXPAND_DISK_SCRIPT.into()],
+        )),
+        OsFamily::MacOs => None,
+    }
+}
+
+/// Best-effort expansion of the guest's root partition and filesystem via the guest agent.
+///
+/// Returns `Ok(true)` if the expansion ran cleanly (or the disk is already full size),
+/// or `Ok(false)` if the guest agent was unavailable or expansion failed. Logs clearly to
+/// `ctx.log` and never fails the surrounding job.
+pub async fn expand_disk(
+    ctx: &JobCtx,
+    provider: &Arc<dyn Provider>,
+    m: &Machine,
+) -> LabResult<bool> {
+    let Some((prog, args)) = expand_disk_command(m.os) else {
+        ctx.log(format!(
+            "Skipping automatic disk expansion on {} (expand the volume inside the guest if needed).",
+            os_word(m.os)
+        ))
+        .await?;
+        return Ok(true);
+    };
+    ctx.log("Expanding the guest partition and filesystem")
+        .await?;
+    match provider
+        .exec(&m.backend_ref, prog, &args, Some(Duration::from_secs(120)))
+        .await
+    {
+        Ok(out) if out.exit_code == 0 => {
+            let detail = out.stdout.trim();
+            if detail.is_empty() {
+                ctx.log("Expanded the guest filesystem").await?;
+            } else {
+                ctx.log(format!("Expanded the guest filesystem ({detail})"))
+                    .await?;
+            }
+            Ok(true)
+        }
+        Ok(out) => {
+            let err = out.stderr.trim();
+            let msg = if err.is_empty() {
+                out.stdout.trim()
+            } else {
+                err
+            };
+            ctx.log(format!(
+                "Couldn't expand the guest filesystem automatically (exit {}): {msg}. \
+                 The virtual disk was resized; expand the partition inside the guest or restart later to retry.",
+                out.exit_code
+            ))
+            .await?;
+            Ok(false)
+        }
+        Err(e) => {
+            ctx.log(format!(
+                "Couldn't reach the guest agent to expand the filesystem: {e}. \
+                 The virtual disk was resized; it will retry on the next start."
+            ))
+            .await?;
+            Ok(false)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +460,42 @@ mod tests {
         assert!(!is_linux_desktop(OsFamily::Windows, "win11-24h2"));
         assert!(!is_linux_desktop(OsFamily::Windows, "ubuntu-24.04-desktop"));
         assert!(!is_linux_desktop(OsFamily::Linux, "unknown-variant"));
+    }
+
+    #[test]
+    fn expand_disk_command_windows() {
+        let (prog, args) = expand_disk_command(OsFamily::Windows).expect("windows command");
+        assert_eq!(prog, crate::images::golden::POWERSHELL);
+        assert_eq!(args[0], "-NoProfile");
+        assert_eq!(args[1], "-NonInteractive");
+        assert_eq!(args[2], "-Command");
+        let script = &args[3];
+        assert!(script.contains("Update-HostStorageCache"));
+        assert!(script.contains("$env:SystemDrive.Substring(0,1)"));
+        assert!(script.contains("Get-PartitionSupportedSize"));
+        assert!(script.contains("SizeMax"));
+        assert!(script.contains("Resize-Partition"));
+    }
+
+    #[test]
+    fn expand_disk_command_linux() {
+        let (prog, args) = expand_disk_command(OsFamily::Linux).expect("linux command");
+        assert_eq!(prog, "/bin/sh");
+        assert_eq!(args[0], "-c");
+        let script = &args[1];
+        assert!(script.contains("findmnt -n -o SOURCE /"));
+        assert!(script.contains("findmnt -n -o FSTYPE /"));
+        assert!(script.contains("lsblk -no PKNAME"));
+        assert!(script.contains("growpart"));
+        assert!(script.contains("pvresize"));
+        assert!(script.contains("lvextend -l +100%FREE"));
+        assert!(script.contains("resize2fs"));
+        assert!(script.contains("xfs_growfs /"));
+        assert!(script.contains("btrfs filesystem resize max /"));
+    }
+
+    #[test]
+    fn expand_disk_command_macos_is_none() {
+        assert!(expand_disk_command(OsFamily::MacOs).is_none());
     }
 }

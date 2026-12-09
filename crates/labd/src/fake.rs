@@ -121,6 +121,7 @@ pub const MUTATING_METHODS: &[&str] = &[
     "discard_export",
     "flatten_disk",
     "apply_network",
+    "resize",
 ];
 
 /// The error the fake (like the libvirt provider) gives for another instance's VM.
@@ -896,6 +897,39 @@ impl Provider for FakeProvider {
             }
         }
         Ok(out)
+    }
+
+    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
+        self.mutate("resize", backend_ref)?;
+        self.pause().await;
+        self.with_vm(backend_ref, |vm| {
+            if vm.ownership != Ownership::Ours {
+                return Err(LabError::forbidden(
+                    format!(
+                        "'{backend_ref}' wasn't created by this Testlab, so it can't be resized"
+                    ),
+                    None,
+                ));
+            }
+            if vm.state != MachineState::Stopped {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is running"),
+                    Some("Stop the machine before resizing it, or choose Stop, resize & start."),
+                ));
+            }
+            if resources.disk_gib < vm.resources.disk_gib {
+                return Err(LabError::invalid(
+                    format!(
+                        "Disk size can only grow (currently {} GiB, asked for {} GiB)",
+                        vm.resources.disk_gib, resources.disk_gib
+                    ),
+                    Some("Keep the disk at its current size or make it larger."),
+                )
+                .on_field("disk_gib"));
+            }
+            vm.resources = resources.clone();
+            Ok(())
+        })
     }
 }
 

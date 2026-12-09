@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use lab_core::{
     CreateMachineRequest, CreateMachineResponse, CreateSpec, JobKind, LabError, LabResult, Machine,
-    MachineState, OsFamily, Provider, User,
+    MachineState, OsFamily, Provider, Resources, User,
 };
 use uuid::Uuid;
 
 use super::admission::CheckedCreate;
-use super::{FORCE_STOP_HINT, audit_submitted, refresh_state, set_state};
+use super::{FORCE_STOP_HINT, audit_submitted, emit_machine, refresh_state, set_state};
 use crate::auth::CurrentUser;
 use crate::db;
 use crate::events::Event;
@@ -536,4 +536,101 @@ pub(crate) async fn run_delete(
     st.images.release(guest.as_ref()).await;
     st.events.send(Event::MachineDeleted { id: m.id });
     ctx.update(format!("Deleted {}", m.name), Some(1.0)).await
+}
+
+/// Resize a machine's resources; when `restart` is true, gracefully stop first, resize,
+/// start again, and expand the guest filesystem if the virtual disk grew (or was pending).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal job runner carrying validated resize inputs"
+)]
+pub(crate) async fn run_resize(
+    st: AppState,
+    ctx: JobCtx,
+    provider: Arc<dyn Provider>,
+    m: Machine,
+    target: Resources,
+    restart: bool,
+    needs_expand: bool,
+    stop_limit: Duration,
+) -> LabResult<()> {
+    if !restart {
+        ctx.step(0, Some(0.2)).await?;
+        if let Err(e) = provider.resize(&m.backend_ref, &target).await {
+            let _ = refresh_state(&st, &provider, &m, m.state).await;
+            return Err(e);
+        }
+        db::update_machine_resources(&st.db, m.id, &target, needs_expand).await?;
+        emit_machine(&st, m.id).await?;
+        return ctx.update(format!("Resized {}", m.name), Some(1.0)).await;
+    }
+
+    // Step 0: graceful stop.
+    ctx.step(0, Some(0.1)).await?;
+    set_state(&st, m.id, MachineState::Stopping, m.ip_address.as_deref()).await?;
+    let stop_res =
+        match tokio::time::timeout(stop_limit, provider.stop(&m.backend_ref, false)).await {
+            Ok(r) => r,
+            Err(_) => Err(LabError::conflict(
+                format!(
+                    "{} didn't shut down within {}s",
+                    m.name,
+                    stop_limit.as_secs()
+                ),
+                Some(FORCE_STOP_HINT),
+            )),
+        };
+    let now = refresh_state(&st, &provider, &m, MachineState::Unknown).await?;
+    match stop_res {
+        Ok(()) => {}
+        Err(e) if now.state != MachineState::Stopped => {
+            return Err(LabError::Conflict {
+                message: e.to_string(),
+                hint: Some(FORCE_STOP_HINT.into()),
+            });
+        }
+        Err(e) => return Err(e),
+    }
+
+    // Step 1: apply new resources on the stopped VM and persist them.
+    ctx.step(1, None).await?;
+    if let Err(e) = provider.resize(&m.backend_ref, &target).await {
+        let _ = refresh_state(&st, &provider, &m, MachineState::Stopped).await;
+        return Err(e);
+    }
+    db::update_machine_resources(&st.db, m.id, &target, needs_expand).await?;
+    emit_machine(&st, m.id).await?;
+
+    // Step 2: start the VM back up, reapply network conditions, and wait for the guest agent.
+    ctx.step(2, None).await?;
+    set_state(&st, m.id, MachineState::Starting, None).await?;
+    if let Err(e) = provider.start(&m.backend_ref).await {
+        let _ = refresh_state(&st, &provider, &m, MachineState::Stopped).await;
+        return Err(e);
+    }
+    refresh_state(&st, &provider, &m, MachineState::Running).await?;
+    crate::netcond::after_boot(&st, m.id, Some(&ctx), false).await;
+    crate::agent::set_start_on_boot(&st.db, m.id, false).await?;
+    let ready_limit = Duration::from_secs(st.config.ready_timeout_secs);
+    if !ready_limit.is_zero() && crate::guest::expects_agent(&st, &m).await {
+        let took = crate::guest::wait_up(&ctx, &provider, &m, ready_limit, None, 0.7).await?;
+        let _ = refresh_state(&st, &provider, &m, MachineState::Running).await;
+        ctx.log(format!(
+            "{} answered after {} s",
+            crate::guest::os_word(m.os),
+            took.as_secs()
+        ))
+        .await?;
+    }
+
+    // Step 3 (when disk grew or expansion was pending): expand guest partition & filesystem.
+    if needs_expand {
+        ctx.step(3, None).await?;
+        if crate::guest::expand_disk(&ctx, &provider, &m).await? {
+            db::set_disk_expand_pending(&st.db, m.id, false).await?;
+        }
+    }
+
+    ctx.update(format!("Resized and restarted {}", m.name), Some(1.0))
+        .await
 }

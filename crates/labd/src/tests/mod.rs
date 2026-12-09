@@ -32,6 +32,7 @@ mod lifecycle;
 mod linux_agent;
 mod network_conditions_and_batch;
 mod no_backdoor;
+mod resize;
 mod security_and_hardening;
 mod sharing_quotas;
 

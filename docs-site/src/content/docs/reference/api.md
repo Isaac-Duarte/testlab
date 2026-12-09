@@ -45,6 +45,7 @@ Test machines.
 | `GET` | `/api/machines/{id}/login` | The local account inside the machine, for anyone who may use it (owner, admins, and everyone when it is shared). Every reveal is audited; the password is never logged. |
 | `PUT` | `/api/machines/{id}/network` | Change a machine's network condition: normal, offline (cable unplugged), isolated (reaches its group only) or slow (latency, loss, bandwidth). Takes effect at once, no restart; a stopped machine gets it when it starts. Anyone who can use the machine. |
 | `POST` | `/api/machines/{id}/reboot` |  |
+| `POST` | `/api/machines/{id}/resize` | Resize a machine's vCPUs, memory, or virtual disk (grow-only). Stopped machines resize immediately; running machines require `restart: true` to stop, resize, and start again. |
 | `POST` | `/api/machines/{id}/restore` | Put an archived machine back: copy it to the data disk, define it, and start it if asked. The archive copy is removed once it's back. |
 | `GET` | `/api/machines/{id}/screenshot` | Capture a PNG screenshot of a running machine's graphical display. |
 | `POST` | `/api/machines/{id}/start` | Start a stopped machine (subject to your running-machine limit and free host RAM). |

@@ -19,7 +19,7 @@ pub use jobs::{CLEAN_DESCRIPTION, CLEAN_DESCRIPTION_WITH_AGENT, CLEAN_SNAPSHOT, 
 pub(crate) use jobs::{run_delete, run_stop};
 pub use lifecycle::{
     BATCH_MAX, BATCH_MIN, create_machine, create_machines, delete_machine, get_machine,
-    list_machines, reboot_machine, start_machine, stop_machine, update_machine,
+    list_machines, reboot_machine, resize_machine, start_machine, stop_machine, update_machine,
 };
 
 use std::sync::Arc;

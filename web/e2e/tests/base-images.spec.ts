@@ -26,7 +26,7 @@ test('the owner makes a base image from a running Windows machine', async ({ pag
 	// Says what happens to the machine, how long and what it costs.
 	await expect(dialog.getByText('Takes a safety snapshot of max-win, including what’s running.')).toBeVisible();
 	await expect(dialog.getByText(/Puts max-win back exactly as it was \(running\)/)).toBeVisible();
-	await expect(dialog.getByText(/About 15 minutes\./)).toBeVisible();
+	await expect(dialog.getByText(/Takes about 15 min, longer on a busy host\./)).toBeVisible();
 	await dialog.getByLabel('Image name').fill('Win11 e2e image');
 	await dialog.getByLabel(/Description/).fill('Made by the browser test.');
 	await dialog.getByRole('button', { name: 'Make base image' }).click();

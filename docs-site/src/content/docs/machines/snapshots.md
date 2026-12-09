@@ -7,13 +7,13 @@ A snapshot saves a machine as it is: its disk and, if it's running, its memory. 
 
 ## Take a snapshot
 
-On the machine's **Snapshots** tab, press **Take snapshot**. Names are up to 64 letters, numbers, dots, dashes or underscores, like `before-update`; a description is optional. It takes about 20 seconds and the machine keeps running. Stopped machines can be snapshotted too.
+On the machine's **Snapshots** tab, press **Take snapshot**. Names are up to 64 letters, numbers, dots, dashes or underscores, like `before-update`; a description is optional. The machine keeps running. The form says how long snapshots take on this host: about 20 seconds on a quiet one, minutes while the host's disk is busy. Stopped machines can be snapshotted too.
 
 Anyone who can use the machine can take a snapshot: its owner, admins, and everyone if it's [shared](/docs/machines/sharing/).
 
 ## The clean snapshot
 
-When a machine is created, Testlab takes a snapshot called **clean**: the machine right after setup, before the ControlUp agent and your changes. It's on by default in the wizard (**Take the clean snapshot**). If the machine is slow to come up, clean is taken anyway after 15 minutes.
+When a machine is created, Testlab takes a snapshot called **clean**: the machine right after setup, before the ControlUp agent and your changes. A machine made from a [base image that has the agent](/docs/images/from-machine/#the-controlup-agent-in-an-image) is the exception: its clean includes the agent, so **Reset to clean** keeps it. It's on by default in the wizard (**Take the clean snapshot**). If the machine is slow to come up, clean is taken anyway after 15 minutes.
 
 ## Reset to clean, Go back to this
 

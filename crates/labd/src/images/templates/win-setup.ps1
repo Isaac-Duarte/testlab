@@ -42,19 +42,6 @@ Step 'Remote Desktop' {
     Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
     Get-NetFirewallRule | Where-Object { $_.Name -like 'RemoteDesktop-*' } | Enable-NetFirewallRule
 }
-Step 'OpenSSH Server' {
-    if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
-        $cap = Get-WindowsCapability -Online | Where-Object Name -like 'OpenSSH.Server*' | Select-Object -First 1
-        if ($cap) { Add-WindowsCapability -Online -Name $cap.Name | Out-Null }
-    }
-    Set-Service -Name sshd -StartupType Automatic
-    Start-Service -Name sshd
-    if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {
-        New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
-    }
-    # Windows' own rule only covers private networks; the lab network counts as public.
-    Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Profile Any -Enabled True
-}
 Step 'never sleep' {
     powercfg.exe /change standby-timeout-ac 0
     powercfg.exe /change monitor-timeout-ac 0
@@ -85,6 +72,37 @@ Step 'clone first-boot script' {
     if (-not $seed) { throw 'the seed disc has no testlab\specialize-bootstrap.ps1' }
     Copy-Item -Path (Join-Path $seed 'testlab\specialize-bootstrap.ps1') -Destination 'C:\Windows\Setup\Scripts\testlab-specialize.ps1' -Force
     Copy-Item -Path (Join-Path $seed 'testlab\generalize.xml') -Destination 'C:\Windows\System32\Sysprep\testlab-generalize.xml' -Force
+}
+
+# Last, because it can take long: Windows downloads OpenSSH Server from Microsoft (43 min
+# seen on a busy host). Testlab needs Remote Desktop and the guest agent (above), not SSH, so
+# a download that fails or runs past $sshMinutes is a FAILED line (labd warns), not a failed
+# build.
+$sshMinutes = 30
+Step 'OpenSSH Server' {
+    if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+        $job = Start-Job -ScriptBlock {
+            $cap = Get-WindowsCapability -Online | Where-Object Name -like 'OpenSSH.Server*' | Select-Object -First 1
+            if (-not $cap) { throw 'Windows offers no OpenSSH Server capability' }
+            if ($cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name $cap.Name | Out-Null }
+        }
+        if (-not (Wait-Job $job -Timeout ($sshMinutes * 60))) {
+            Stop-Job $job
+            Remove-Job $job -Force
+            throw "not installed within $sshMinutes minutes (Windows downloads it from Microsoft)"
+        }
+        $failed = $job.State -eq 'Failed'
+        Receive-Job $job -ErrorAction SilentlyContinue -ErrorVariable jobErrors | Out-Null
+        Remove-Job $job -Force
+        if ($failed -or $jobErrors) { throw "download failed: $($jobErrors | Select-Object -First 1)" }
+    }
+    Set-Service -Name sshd -StartupType Automatic
+    Start-Service -Name sshd
+    if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
+    }
+    # Windows' own rule only covers private networks; the lab network counts as public.
+    Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Profile Any -Enabled True
 }
 
 $agent = Get-Service QEMU-GA -ErrorAction SilentlyContinue

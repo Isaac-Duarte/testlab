@@ -27,6 +27,22 @@ test('start and stop', async ({ page, seeded }) => {
 	await expect(page.getByRole('button', { name: 'Start' })).toBeEnabled();
 });
 
+test('clean says the agent is in it when the base image brought it (WP-26)', async ({ page, seeded }) => {
+	// Fake mode can't finish a Windows clone from a base image (the guest never reports its
+	// new name), so labd's answer for such a machine is stubbed; labd's side is
+	// tests::wp26::a_clone_of_an_image_with_the_agent_says_clean_has_it.
+	await page.route('**/api/machines/*/agent', async (route) => {
+		const r = await route.fetch();
+		await route.fulfill({ response: r, json: { ...(await r.json()), clean_has_agent: true } });
+	});
+	await loginAs(page, 'admin');
+	await open(page, seeded, 'ada-server');
+	await page.getByRole('tab', { name: /Snapshots/ }).click();
+	await expect(
+		page.getByRole('tabpanel').getByText('Clean is the machine right after setup, with the ControlUp agent from its base image, before your changes.')
+	).toBeVisible();
+});
+
 test('take a snapshot', async ({ page, seeded }) => {
 	await loginAs(page, 'admin');
 	await open(page, seeded, 'ada-server');
@@ -34,6 +50,8 @@ test('take a snapshot', async ({ page, seeded }) => {
 	await expect(page.getByRole('tab', { name: /Snapshots/ })).toHaveAttribute('aria-selected', 'true');
 	const name = page.getByLabel('Name');
 	await expect(name).toHaveValue('before-change');
+	// No snapshots timed on this host yet: the typical figure, with the caveat (WP-26).
+	await expect(page.getByText('Takes about 20 s, longer on a busy host. The machine keeps running.')).toBeVisible();
 	await name.fill('e2e-snap');
 	await page.getByLabel(/What’s about to change/).fill('Before the e2e test');
 	await page.getByRole('button', { name: 'Save snapshot' }).click();

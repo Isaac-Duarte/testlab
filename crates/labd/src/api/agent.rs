@@ -543,30 +543,26 @@ pub async fn install_agent(
         .into());
     }
     let (st2, m2, by) = (st.clone(), m.clone(), user.0.clone());
-    let job = st
-        .jobs
-        .submit_with_steps(
-            JobKind::InstallAgent,
-            Some(id),
-            user.0.id,
-            format!("Waiting to install the agent on {}", m.name),
-            jobs::install_steps(true),
-            move |ctx| async move {
-                let opts = jobs::InstallOpts {
-                    snapshot: true,
-                    start_on_first_boot,
-                };
-                let msg = jobs::install(&st2, &ctx, &provider, &m2, &p, &by, 0, opts).await?;
-                ctx.update(msg, Some(1.0)).await
-            },
-        )
-        .await?;
-    audit_machine(
+    let job = super::machines::audited_job(
         &st,
         &user,
-        "agent.install",
+        JobKind::InstallAgent,
         &m,
+        format!("Waiting to install the agent on {}", m.name),
+        jobs::install_steps(true),
+        "agent.install",
         serde_json::json!({ "profile_id": req.profile_id, "start_on_first_boot": start_on_first_boot }),
+        move |ctx| async move {
+            let opts = jobs::InstallOpts {
+                snapshot: true,
+                start_on_first_boot,
+            };
+            let msg = match jobs::install(&st2, &ctx, &provider, &m2, &p, &by, 0, opts).await {
+                Ok(msg) => msg,
+                Err(e) => return Err(crate::guest::explain_no_agent(&st2, &m2, e).await),
+            };
+            ctx.update(msg, Some(1.0)).await
+        },
     )
     .await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
@@ -595,18 +591,25 @@ where
     st.jobs.ensure_idle(id)?;
     let provider = provider_for(st, &m.provider)?;
     let (st2, m2) = (st.clone(), m.clone());
-    let job = st
-        .jobs
-        .submit_with_steps(
-            kind,
-            Some(id),
-            user.0.id,
-            format!("Waiting to {verb} on {}", m.name),
-            steps,
-            move |ctx| work(st2, ctx, provider, m2),
-        )
-        .await?;
-    audit_machine(st, user, action, &m, serde_json::json!({})).await?;
+    let job = super::machines::audited_job(
+        st,
+        user,
+        kind,
+        &m,
+        format!("Waiting to {verb} on {}", m.name),
+        steps,
+        action,
+        serde_json::json!({}),
+        move |ctx| async move {
+            let (st3, m3) = (st2.clone(), m2.clone());
+            match work(st2, ctx, provider, m2).await {
+                Ok(()) => Ok(()),
+                // WP-26: right after a restart Windows is still starting.
+                Err(e) => Err(crate::guest::explain_no_agent(&st3, &m3, e).await),
+            }
+        },
+    )
+    .await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 

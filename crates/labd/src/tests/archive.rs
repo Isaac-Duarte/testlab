@@ -7,7 +7,7 @@ use super::*;
 use crate::storage::fs::{Fs, MountEntry, RealFs};
 
 /// The real filesystem, but reporting `free` bytes free everywhere.
-struct TightFs(u64);
+pub(super) struct TightFs(pub(super) u64);
 
 impl Fs for TightFs {
     fn is_dir(&self, p: &Path) -> bool {

@@ -157,6 +157,11 @@ fn catalog_os(o: &OsEntry, reason: Option<String>) -> CatalogOs {
         build_from: (o.install == InstallMethod::CloudBuild)
             .then(|| o.needs.first().cloned())
             .flatten(),
+        // Filled in from this host's history by the catalog API (crate::estimates).
+        ready: Default::default(),
+        build: None,
+        snapshot: Default::default(),
+        make_image: None,
     }
 }
 
@@ -457,6 +462,8 @@ impl ImageLibrary {
         };
         store::insert_image(&st.db, &rec).await?;
         let (st2, name) = (st.clone(), entry.name().to_owned());
+        // A downloaded base image: its download time is its "build" estimate (WP-26).
+        let timed = golden.then(|| entry.id().to_owned());
         let job = st
             .jobs
             .submit_with_steps(
@@ -470,6 +477,9 @@ impl ImageLibrary {
                 ],
                 move |ctx| async move {
                     let _guard = guard;
+                    if let Some(id) = timed {
+                        ctx.time_as(crate::estimates::BUILD, id);
+                    }
                     let r = async {
                         let client = download::client()?;
                         ctx.step(0, Some(0.0)).await?;
@@ -806,6 +816,7 @@ impl ImageLibrary {
                 golden::build_steps_plan(),
                 move |ctx| async move {
                     let _guard = guard;
+                    ctx.time_as(crate::estimates::BUILD, build.entry.id.clone());
                     golden::run_windows_build(st2, ctx, build).await
                 },
             )
@@ -913,6 +924,7 @@ impl ImageLibrary {
                 desktop::steps_plan(),
                 move |ctx| async move {
                     let _guard = guard;
+                    ctx.time_as(crate::estimates::BUILD, build.entry.id.clone());
                     desktop::run(st2, ctx, build).await
                 },
             )

@@ -41,20 +41,88 @@ const KEY_ENTER: u32 = 28;
 #[derive(Debug, Clone)]
 pub struct BuildTimeouts {
     pub install: Duration,
+    /// The setup script. It gives OpenSSH Server [`SSH_BUDGET_MIN`] minutes, and the rest
+    /// takes 5-10 minutes on a busy host.
     pub setup: Duration,
     pub sysprep: Duration,
     pub poll: Duration,
+    /// How often a long step says it is still working (in the job log).
+    pub heartbeat: Duration,
 }
 
 impl Default for BuildTimeouts {
     fn default() -> Self {
         BuildTimeouts {
             install: Duration::from_secs(90 * 60),
-            setup: Duration::from_secs(45 * 60),
+            setup: Duration::from_secs(60 * 60),
             sysprep: Duration::from_secs(30 * 60),
             poll: Duration::from_secs(10),
+            heartbeat: Duration::from_secs(60),
         }
     }
+}
+
+/// Minutes the setup script gives the OpenSSH Server download (`$sshMinutes` in
+/// win-setup.ps1) before it gives up on it and carries on.
+pub const SSH_BUDGET_MIN: u64 = 30;
+
+/// Due once every `every` (first after `every`): for "still working" lines in long steps.
+pub(crate) struct Heartbeat {
+    every: Duration,
+    last: Instant,
+}
+
+impl Heartbeat {
+    pub(crate) fn new(every: Duration) -> Self {
+        Heartbeat {
+            every,
+            last: Instant::now(),
+        }
+    }
+
+    pub(crate) fn due(&mut self) -> bool {
+        if self.last.elapsed() >= self.every {
+            self.last = Instant::now();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// The setup script's step still running: the last `BEGIN <step>` without its `OK` or
+/// `FAILED` line (see `Step` in win-setup.ps1).
+pub(crate) fn current_setup_step(log: &str) -> Option<String> {
+    let mut current: Option<String> = None;
+    for l in log.lines() {
+        if let Some((_, step)) = l.split_once(" BEGIN ") {
+            current = Some(step.trim().to_owned());
+        } else if let Some(c) = &current
+            && (l.contains(&format!(" OK {c}")) || l.contains(&format!(" FAILED {c}")))
+        {
+            current = None;
+        }
+    }
+    current
+}
+
+/// What a setup step is doing, for "Still ...: N min".
+fn setup_step_doing(step: &str) -> String {
+    match step {
+        "OpenSSH Server" => {
+            "installing OpenSSH Server (Windows downloads it from Microsoft)".to_owned()
+        }
+        "virtio drivers" => "installing the virtio drivers".to_owned(),
+        "QEMU guest agent" => "installing the QEMU guest agent".to_owned(),
+        other => format!("on \"{other}\""),
+    }
+}
+
+/// The OpenSSH step's `FAILED` reason, if the setup script gave up on it.
+pub(crate) fn ssh_failure(log: &str) -> Option<String> {
+    log.lines()
+        .find_map(|l| l.split_once(" FAILED OpenSSH Server"))
+        .map(|(_, why)| why.trim_start_matches([' ', ':']).trim().to_owned())
 }
 
 /// Presses keys on a VM's keyboard (to answer "Press any key to boot from CD").
@@ -497,10 +565,7 @@ async fn build_steps(
         steps
             .within(
                 frac.min(0.95),
-                Some(&format!(
-                    "{} min so far, usually about 15",
-                    mins(started.elapsed())
-                )),
+                Some(&format!("{} min so far", mins(started.elapsed()))),
             )
             .await?;
         tokio::time::sleep(b.timeouts.poll).await;
@@ -516,9 +581,33 @@ async fn build_steps(
         .begin("Installing drivers, guest agent, Remote Desktop and OpenSSH")
         .await?;
     let started = Instant::now();
+    let mut beat = Heartbeat::new(b.timeouts.heartbeat);
+    // The script's step running now, and since when (labd's clock; the guest's may be off).
+    let mut current: Option<(String, Instant)> = None;
     loop {
         if guest_file(provider, vm, SETUP_DONE).await.is_some() {
             break;
+        }
+        if beat.due() {
+            let log_now = guest_file(provider, vm, SETUP_LOG)
+                .await
+                .unwrap_or_default();
+            let step = current_setup_step(&log_now);
+            if current.as_ref().map(|(s, _)| s) != step.as_ref() {
+                current = step.map(|s| (s, Instant::now()));
+            }
+            let line = match &current {
+                Some((s, since)) => format!(
+                    "Still {}: {} min",
+                    setup_step_doing(s),
+                    mins(since.elapsed()).max(1)
+                ),
+                None => format!(
+                    "Still waiting for the setup script: {} min",
+                    mins(started.elapsed()).max(1)
+                ),
+            };
+            log.line(line).await;
         }
         if started.elapsed() > b.timeouts.setup {
             if let Some(l) = guest_file(provider, vm, SETUP_LOG).await {
@@ -532,15 +621,27 @@ async fn build_steps(
                 Some("See the build log for the script's own log."),
             ));
         }
+        let detail = current.as_ref().map(|(s, _)| s.as_str());
         steps
-            .within((started.elapsed().as_secs_f32() / 600.0).min(0.95), None)
+            .within((started.elapsed().as_secs_f32() / 600.0).min(0.95), detail)
             .await?;
         tokio::time::sleep(b.timeouts.poll).await;
     }
+    let mut no_ssh = None;
     if let Some(l) = guest_file(provider, vm, SETUP_LOG).await {
         log.line(format!("--- testlab-setup.log ---\n{}", l.trim_end()))
             .await;
-        if l.contains("FAILED") {
+        no_ssh = ssh_failure(&l);
+        if let Some(why) = &no_ssh {
+            // Clones work without it: Testlab uses Remote Desktop and the guest agent.
+            log.line(format!(
+                "Warning: OpenSSH Server isn't in this image ({why}). Remote Desktop and the guest agent are. Add OpenSSH in a machine under Settings > System > Optional features."
+            ))
+            .await;
+        }
+        if l.lines()
+            .any(|x| x.contains(" FAILED ") && !x.contains(" FAILED OpenSSH Server"))
+        {
             log.line("Some setup steps failed (see above); continuing")
                 .await;
         }
@@ -567,9 +668,17 @@ async fn build_steps(
         ));
     }
     let started = Instant::now();
+    let mut beat = Heartbeat::new(b.timeouts.heartbeat);
     loop {
         if provider.state(vm).await? == MachineState::Stopped {
             break;
+        }
+        if beat.due() {
+            log.line(format!(
+                "Still generalizing (sysprep): {} min",
+                mins(started.elapsed()).max(1)
+            ))
+            .await;
         }
         if started.elapsed() > b.timeouts.sysprep {
             for f in [
@@ -619,10 +728,11 @@ async fn build_steps(
     let dest = golden_dir.join(format!("{}-{stamp}.qcow2", b.entry.id));
     let (size, sha) = save_golden(&src, &dest).await?;
     store::set_image_path(&st.db, b.golden_id, &dest.to_string_lossy()).await?;
+    // Host paths stay out of the job log (people see it); the build's log file has it.
+    log.file(format!("Saved {}", dest.display())).await;
     log.line(format!(
-        "Saved {} ({} bytes, sha256 {sha})",
-        dest.display(),
-        size
+        "Saved the golden image ({:.1} GB, sha256 {sha})",
+        size as f64 / 1e9
     ))
     .await;
 
@@ -639,10 +749,14 @@ async fn build_steps(
         None,
     )
     .await?;
-    steps
-        .ctx
-        .update(format!("{} golden image is ready", b.entry.name), Some(1.0))
-        .await
+    let done = match no_ssh {
+        Some(_) => format!(
+            "{} golden image is ready, without OpenSSH Server",
+            b.entry.name
+        ),
+        None => format!("{} golden image is ready", b.entry.name),
+    };
+    steps.ctx.update(done, Some(1.0)).await
 }
 
 /// `qemu-img convert` `src` → `dest` (qcow2, via `.part`), then make it read-only.
@@ -751,6 +865,49 @@ mod tests {
         assert!(n.starts_with("tl-golden-win11-24h2-"), "{n}");
         assert_eq!(n.len(), "tl-golden-win11-24h2-".len() + 4);
         assert!(build_vm_name("Weird id!").starts_with("tl-golden-weird-id-"));
+    }
+
+    #[test]
+    fn setup_log_current_step_and_ssh_failure() {
+        let log = "2026-12-09 10:00:00Z Testlab setup starting\n\
+                   2026-12-09 10:00:01Z BEGIN virtio drivers\n\
+                   2026-12-09 10:01:00Z OK virtio drivers\n\
+                   2026-12-09 10:01:01Z BEGIN OpenSSH Server\n";
+        assert_eq!(current_setup_step(log).as_deref(), Some("OpenSSH Server"));
+        assert_eq!(
+            setup_step_doing("OpenSSH Server"),
+            "installing OpenSSH Server (Windows downloads it from Microsoft)"
+        );
+        let failed = format!(
+            "{log}2026-12-09 10:31:01Z FAILED OpenSSH Server : not installed within 30 minutes (Windows downloads it from Microsoft)\n"
+        );
+        assert_eq!(current_setup_step(&failed), None);
+        assert_eq!(
+            ssh_failure(&failed).as_deref(),
+            Some("not installed within 30 minutes (Windows downloads it from Microsoft)")
+        );
+        assert_eq!(ssh_failure(log), None);
+        assert_eq!(current_setup_step(""), None);
+    }
+
+    #[test]
+    fn ssh_gets_a_bounded_budget_last_in_the_setup_script() {
+        let s = seed::WIN_SETUP_PS1;
+        assert!(
+            s.contains(&format!("$sshMinutes = {SSH_BUDGET_MIN}")),
+            "win-setup.ps1 and SSH_BUDGET_MIN agree"
+        );
+        // The script's other steps fit in what is left of the setup timeout.
+        assert!(BuildTimeouts::default().setup.as_secs() / 60 >= SSH_BUDGET_MIN + 20);
+        // OpenSSH runs after everything clones need (RDP, guest agent, first-boot script).
+        let ssh = s.find("Step 'OpenSSH Server'").unwrap();
+        for before in [
+            "Step 'QEMU guest agent'",
+            "Step 'Remote Desktop'",
+            "Step 'clone first-boot script'",
+        ] {
+            assert!(s.find(before).unwrap() < ssh, "{before}");
+        }
     }
 
     #[test]

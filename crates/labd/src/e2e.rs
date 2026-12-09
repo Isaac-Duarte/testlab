@@ -416,6 +416,11 @@ impl FakeLab {
         let router = crate::app(state.clone());
         let mut seeded = seed(&state, &router, &fixture).await?;
         seeded.fixture = name.to_owned();
+        // Seeding's instant fake jobs aren't durations to estimate from (WP-26): the screens
+        // start with the catalog's figures.
+        sqlx::query("DELETE FROM job_timings")
+            .execute(&state.db)
+            .await?;
         let delay = Duration::from_millis(
             job_delay_ms
                 .or(self.opts.job_delay_ms)

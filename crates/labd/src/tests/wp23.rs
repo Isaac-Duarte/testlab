@@ -333,8 +333,9 @@ async fn admins_change_the_default_quota_for_new_members() {
 
 // ---------- 9. every audit action labd writes has words in the UI ----------
 
-/// The action of every `audit(` call in labd's source: the first string literal after it
-/// that looks like `thing.verb`.
+/// The action of every `audit(` call in labd's source (and of `audited_job(` and
+/// `audit_submitted(`, WP-26): the first string literal after it that looks like
+/// `thing.verb`.
 fn audit_actions_in(dir: &std::path::Path, out: &mut std::collections::BTreeSet<String>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
@@ -348,21 +349,25 @@ fn audit_actions_in(dir: &std::path::Path, out: &mut std::collections::BTreeSet<
             continue;
         }
         let src = std::fs::read_to_string(&p).unwrap();
-        for (i, _) in src.match_indices("audit(") {
-            let after = &src[i + "audit(".len()..];
-            let window = &after[..after.len().min(300)];
-            let Some(start) = window.find('"') else {
-                continue;
-            };
-            let rest = &window[start + 1..];
-            let Some(end) = rest.find('"') else { continue };
-            let lit = &rest[..end];
-            let looks_like_action = lit.contains('.')
-                && lit.split('.').all(|w| {
-                    !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c == '_')
-                });
-            if looks_like_action {
-                out.insert(lit.to_owned());
+        for call in ["audit(", "audited_job(", "audit_submitted("] {
+            for (i, _) in src.match_indices(call) {
+                let after = &src[i + call.len()..];
+                let mut window = &after[..after.len().min(600)];
+                // String literals in order: the first that looks like an action.
+                while let Some(start) = window.find('"') {
+                    let rest = &window[start + 1..];
+                    let Some(end) = rest.find('"') else { break };
+                    let lit = &rest[..end];
+                    let looks_like_action = lit.contains('.')
+                        && lit.split('.').all(|w| {
+                            !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                        });
+                    if looks_like_action {
+                        out.insert(lit.to_owned());
+                        break;
+                    }
+                    window = &rest[end + 1..];
+                }
             }
         }
     }

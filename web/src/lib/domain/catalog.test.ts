@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
-import { belowMinimum, choiceFrom, choicesFrom, firstUsable, fixLabel, minimumText, osLabel, opensTerminal, presetResources, readyIn } from './catalog.js';
+import { about, belowMinimum, choiceFrom, choicesFrom, estimateMinutes, estimateText, firstUsable, fixLabel, minimumText, osLabel, opensTerminal, presetResources, readyIn } from './catalog.js';
 
 function entry(p: Partial<CatalogOs> = {}): CatalogOs {
 	return {
@@ -16,9 +16,39 @@ function entry(p: Partial<CatalogOs> = {}): CatalogOs {
 		downloadable: true,
 		source_page: null,
 		build_minutes: 3,
+		ready: { seconds: 60, source: 'catalog', runs: 0 },
+		build: null,
+		snapshot: { seconds: 20, source: 'catalog', runs: 0 },
+		make_image: null,
 		...p
 	};
 }
+
+describe('estimates (WP-26)', () => {
+	it('uses this host’s history for "ready in", and flags the catalog’s figure', () => {
+		const fromHost = choiceFrom(entry({ minutes: 1, ready: { seconds: 360, source: 'history', runs: 4 } }));
+		expect(fromHost).toMatchObject({ minutes: 6, fromCatalog: false });
+		expect(readyIn(fromHost.minutes, fromHost.fromCatalog)).toBe('Ready in about 6 min');
+		const typical = choiceFrom(entry({ minutes: 8, ready: { seconds: 480, source: 'catalog', runs: 0 } }));
+		expect(typical).toMatchObject({ minutes: 8, fromCatalog: true });
+		expect(readyIn(typical.minutes, typical.fromCatalog)).toBe('Ready in about 8 min, longer on a busy host');
+	});
+	it('words durations briefly', () => {
+		expect(about(20)).toBe('about 20 s');
+		expect(about(3)).toBe('about 5 s');
+		expect(about(60)).toBe('about a minute');
+		expect(about(180)).toBe('about 3 min');
+		expect(about(57 * 60)).toBe('about 57 min');
+		expect(about(150 * 60)).toBe('about 2.5 h');
+	});
+	it('adds the busy-host caveat only to catalog figures', () => {
+		expect(estimateText({ seconds: 180, source: 'history', runs: 3 }, 20)).toBe('about 3 min');
+		expect(estimateText({ seconds: 20, source: 'catalog', runs: 0 }, 20)).toBe('about 20 s, longer on a busy host');
+		expect(estimateText(null, 15 * 60)).toBe('about 15 min, longer on a busy host');
+		expect(estimateMinutes({ seconds: 57 * 60, source: 'history', runs: 2 }, 15)).toBe(57);
+		expect(estimateMinutes(null, 15)).toBe(15);
+	});
+});
 
 describe('catalog choices', () => {
 	it('takes name, description, minutes and availability from labd, and adds presentation', () => {

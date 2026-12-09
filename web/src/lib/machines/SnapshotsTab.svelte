@@ -6,14 +6,16 @@
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { dateTime, utcTitle } from '#lib/domain/format.js';
 	import { BEFORE_AGENT, nowLines, snapshotMeta } from '#lib/domain/snapshots.js';
-	import { getSession } from '#lib/data/queries.svelte.js';
+	import { catalogQuery, getSession } from '#lib/data/queries.svelte.js';
+	import { estimateText } from '#lib/domain/catalog.js';
 	import { checkSnapshotName, firstFree } from '#lib/domain/names.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import Tip from '#lib/ui/Tip.svelte';
-	import RevertDialog, { CLEAN_MEANS } from './RevertDialog.svelte';
+	import { machineAgentQuery } from '#lib/data/agent.svelte.js';
+	import RevertDialog, { CLEAN_MEANS, CLEAN_MEANS_WITH_AGENT } from './RevertDialog.svelte';
 
 	let {
 		m,
@@ -23,6 +25,15 @@
 		formOpen = $bindable(false)
 	}: { m: Machine; canUse: boolean; canManage: boolean; query: CreateQueryResult<Snapshot[]>; formOpen?: boolean } = $props();
 	const session = getSession();
+	// A base image with the agent: clean has it too (Reset to clean keeps it).
+	const agent = machineAgentQuery(
+		() => m.id,
+		() => m.agent_installed
+	);
+	// How long a snapshot takes on this host (the catalog's 20 s until it has history).
+	const cat = catalogQuery();
+	const snapTakes = $derived(estimateText(cat.data?.os.find((o) => o.id === m.os_variant)?.snapshot, 20));
+	const cleanMeans = $derived(agent.data?.clean_has_agent ? CLEAN_MEANS_WITH_AGENT : CLEAN_MEANS);
 	/** "by Dana Kim, 1.2 GB" from the snapshot's metadata (each part only when known). */
 	const meta = (s: Snapshot) => snapshotMeta(s, session.me.login, (l) => session.nameOfLogin(l));
 
@@ -100,7 +111,7 @@
 				<div class="row" style="grid-column:1 / -1">
 					<button type="submit" class="btn btn-pri">Save snapshot</button>
 					<button type="button" class="btn btn-gh" onclick={() => (formOpen = false)}>Cancel</button>
-					<span class="xs muted">Takes about 20 s. The machine keeps running.</span>
+					<span class="xs muted">Takes {snapTakes}. The machine keeps running.</span>
 				</div>
 			</form>
 		{/if}
@@ -169,7 +180,7 @@
 			<li style="display:flex;gap:10px"><span style="color:var(--status-busy);flex:none;margin-top:2px"><Icon name="warning" size={14} stroke={2.4} /></span><span>Later changes are lost, unless you snapshot the current state first (offered in the dialog).</span></li>
 			<li style="display:flex;gap:10px"><span style="color:var(--status-running);flex:none;margin-top:2px"><Icon name="check" size={14} stroke={2.6} /></span><span>Other snapshots are kept.</span></li>
 		</ul>
-		<div class="note"><span>{CLEAN_MEANS} <b style="font-weight:600">Reset to clean</b> goes back to it.</span></div>
+		<div class="note"><span>{cleanMeans} <b style="font-weight:600">Reset to clean</b> goes back to it.</span></div>
 		{#if agentSnap && canManage}
 			<div class="note info" style="flex-direction:column;gap:8px">
 				<span>To test the agent install again, go back to <b class="mono" style="font-weight:600">{BEFORE_AGENT}</b>, taken right before it.</span>

@@ -73,3 +73,24 @@ export function textToKeysyms(text: string): number[] {
 	for (const ch of text.replace(/\r\n/g, '\n')) out.push(keysymFor(ch));
 	return out;
 }
+
+const SHIFT_L = 0xffe1;
+/** Characters typed with Shift on a US keyboard (the layout QEMU's VNC server maps keysyms with). */
+const US_SHIFTED = /^[A-Z~!@#$%^&*()_+{}|:"<>?]$/;
+
+/**
+ * Key events (pressed, keysym) that type `text`. A shifted character is wrapped in Shift:
+ * QEMU's VNC server turns a keysym into the key that makes it, but presses Shift only if the
+ * client does, so a bare `_` arrived as `-` and `A` as `a`.
+ */
+export function textToKeyEvents(text: string): [0 | 1, number][] {
+	const out: [0 | 1, number][] = [];
+	for (const ch of text.replace(/\r\n/g, '\n')) {
+		const k = keysymFor(ch);
+		const shift = US_SHIFTED.test(ch);
+		if (shift) out.push([1, SHIFT_L]);
+		out.push([1, k], [0, k]);
+		if (shift) out.push([0, SHIFT_L]);
+	}
+	return out;
+}

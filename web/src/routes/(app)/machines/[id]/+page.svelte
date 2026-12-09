@@ -11,10 +11,10 @@
 	import { agentProfilesQuery } from '#lib/data/agent.svelte.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { live } from '#lib/data/live.svelte.js';
-	import { getSession } from '#lib/data/queries.svelte.js';
+	import { catalogQuery, getSession } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
 	import { usableProfiles } from '#lib/domain/agent.js';
-	import { kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
+	import { about, kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
 	import { firstName, sizeLine, timeLeft } from '#lib/domain/format.js';
 	import { machineStatus } from '#lib/domain/status.js';
 	import { archiveBlocker } from '#lib/domain/archive.js';
@@ -85,6 +85,9 @@
 	const ownerFirst = $derived(m ? firstName(session.nameOf(m.owner_id, m.owner_login)) : '');
 	const creating = $derived(m?.state === 'creating');
 	const archived = $derived(m?.state === 'archived');
+	// Make base image: this host's recent runs for this system, else about 15 minutes.
+	const catalog = catalogQuery();
+	const makeImageSecs = $derived(catalog.data?.os.find((o) => o.id === m?.os_variant)?.make_image?.seconds || 15 * 60);
 	// WP-21: Windows machines Testlab made can become base images (owner or admin).
 	const canMakeImage = $derived(
 		!!m && canManage && m.os === 'windows' && !m.imported && m.os_variant !== 'imported' && (m.state === 'running' || m.state === 'stopped')
@@ -120,7 +123,7 @@
 		}
 		if (clean) items.push({ label: 'Reset to clean…', run: () => (resetOpen = true) });
 		items.push({ label: m.shared ? 'Stop sharing' : 'Share', aside: m.shared ? 'shared now' : undefined, run: () => void setShared(m, !m.shared) });
-		if (canMakeImage) items.push({ label: 'Make base image…', aside: 'about 15 min', run: () => (makeImageOpen = true) });
+		if (canMakeImage) items.push({ label: 'Make base image…', aside: about(makeImageSecs), run: () => (makeImageOpen = true) });
 		if (!archiveBlocker(m)) items.push({ label: 'Archive…', aside: 'frees disk space', sep: true, run: () => (archiveOpen = true) });
 		if (m.imported) items.push({ label: 'Can’t delete: not created by Testlab', sep: true, disabled: true, run: () => {} });
 		else items.push({ label: 'Delete machine…', red: true, sep: true, run: () => (deleteOpen = true) });

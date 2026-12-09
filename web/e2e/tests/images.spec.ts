@@ -36,7 +36,7 @@ test('the three states: ready, installer but no base image, not automated', asyn
 	await expect(desk.getByText('1 of 2 steps done.')).toBeVisible();
 	await expect(step(page, 'Ubuntu Desktop 24.04', 'Ubuntu Server 24.04 image')).toContainText('Ready');
 	const deskBase = step(page, 'Ubuntu Desktop 24.04', 'Base image');
-	await expect(deskBase).toContainText('Installs the desktop on it, about 30 minutes. Needs the Ubuntu archive.');
+	await expect(deskBase).toContainText('Installs the desktop on it, about 30 min, longer on a busy host. Needs the Ubuntu archive.');
 	await deskBase.getByRole('button', { name: 'Build base image…' }).click();
 	const dialog = page.getByRole('dialog', { name: 'Build the Ubuntu Desktop 24.04 base image?' });
 	await expect(dialog).toContainText('Installs the desktop on the Ubuntu Server 24.04 image in a temporary machine');
@@ -136,7 +136,7 @@ test('use a file on the host: checks the path, then adds it; the base image can 
 	await expect(build).toBeVisible();
 	await build.click();
 	const confirm = page.getByRole('dialog', { name: 'Build the Windows 11 base image?' });
-	await expect(confirm).toContainText('about 15 minutes');
+	await expect(confirm).toContainText('about 15 min, longer on a busy host');
 	await expect(confirm).toContainText('Uses 8 GB of host RAM while it runs.');
 	await confirm.getByRole('button', { name: 'Not now' }).click();
 	await expect(confirm).toBeHidden();

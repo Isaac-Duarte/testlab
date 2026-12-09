@@ -19,6 +19,10 @@ function os(p: Partial<CatalogOs> = {}): CatalogOs {
 		downloadable: false,
 		source_page: 'https://www.microsoft.com/software-download/windows11',
 		build_minutes: 20,
+		ready: { seconds: 480, source: 'catalog', runs: 0 },
+		build: { seconds: 1200, source: 'catalog', runs: 0 },
+		snapshot: { seconds: 20, source: 'catalog', runs: 0 },
+		make_image: { seconds: 900, source: 'catalog', runs: 0 },
 		...p
 	};
 }

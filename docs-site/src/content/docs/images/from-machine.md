@@ -22,7 +22,7 @@ Testlab then:
 3. saves the disk as a new, independent base image (it doesn't depend on the catalog image the machine came from);
 4. goes back to the safety snapshot and deletes it, so the machine is exactly as it was: running if it was running.
 
-It takes about 15 minutes. The machine can't be used meanwhile, and open consoles disconnect. The image takes up to the machine's disk size on the host (usually much less), plus the machine's memory size while the job runs.
+It takes about 15 minutes on a quiet host (the dialog shows how long it took here before), and longer while the host's disk is busy; the job shows how far saving the image is, in percent. The machine can't be used meanwhile, and open consoles disconnect. The image takes up to the machine's disk size on the host (usually much less), plus the machine's memory size while the job runs.
 
 ### Store apps
 
@@ -43,7 +43,7 @@ If anything fails or you cancel, the machine is put back the same way and no ima
 
 ## The ControlUp agent in an image
 
-To have every new machine register with ControlUp as its own device, install the agent on the machine with **Start on first boot** (Agent tab). It installs without registering; the Agent tab then says **Installed. Starts on the next restart**. Make the base image **while the machine is still running**, without restarting it: a running machine never boots for the image, so it stays unregistered. Each machine created from the image shows the agent as installed and registers on its first boot.
+To have every new machine register with ControlUp as its own device, install the agent on the machine with **Start on first boot** (Agent tab). It installs without registering; the Agent tab then says **Installed. Starts on the next restart**. Make the base image **while the machine is still running**, without restarting it: a running machine never boots for the image, so it stays unregistered. Each machine created from the image shows the agent as installed and registers on its first boot. Its **clean** snapshot includes the agent, so **Reset to clean** keeps it.
 
 If the machine is stopped, it has to boot for sysprep, and the agent starts then.
 

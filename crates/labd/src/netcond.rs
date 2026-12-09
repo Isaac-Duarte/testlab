@@ -85,7 +85,7 @@ fn has_net_admin() -> bool {
 }
 
 pub const SLOW_UNAVAILABLE: &str = "labd needs the CAP_NET_ADMIN capability for slow networks. \
-     Admins: apply the current labd.service (sudo deploy/install.sh --skip-build).";
+     Admins: apply the current labd.service (re-run sudo deploy/install.sh).";
 
 /// What the host can do (`GET /api/network-conditions`).
 pub fn options(st: &AppState) -> NetworkOptions {

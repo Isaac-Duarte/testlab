@@ -10,7 +10,12 @@
 #   connect() on a socket doesn't need a writable filesystem, so ProtectSystem=strict is fine;
 # - runs qemu-img (disks under data_dir) and nvidia-smi (capacity probe);
 # - reads /proc/meminfo and stats data_dir; checks /dev/dri/renderD128 exists;
-# - listens on loopback TCP, and talks to guacd on 127.0.0.1:4822.
+# - listens on loopback TCP, and talks to guacd on 127.0.0.1:4822;
+# - runs `tc` on the host-side device (vnetN) of its own running machines for slow
+#   networks (WP-15). That is the only reason for CAP_NET_ADMIN below: labd keeps it as an
+#   ambient capability so the tc it runs gets it too. Nothing else changes: labd stays the
+#   unprivileged `labd` user, NoNewPrivileges stays on, and it gets no other capability.
+#   Offline and isolated networks need none (libvirtd applies them).
 # Deliberately NOT used:
 # - PrivateUsers=: libvirtd/polkit must see the real uid and its libvirt group membership.
 # - PrivateDevices= / DevicePolicy=closed: hides /dev/dri/renderD128 (VM GL setup) and
@@ -38,8 +43,9 @@ UMask=0022
 
 # --- Hardening ---
 NoNewPrivileges=yes
-CapabilityBoundingSet=
-AmbientCapabilities=
+# WP-15: tc on its machines' vnet devices (slow networks). See the top of this file.
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
 ProtectSystem=strict
 ReadWritePaths=/srv/controlup/testlab-data
 # Read-only rather than hidden, so ISOs kept in a home directory can still be read.

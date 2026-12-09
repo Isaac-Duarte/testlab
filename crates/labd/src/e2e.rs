@@ -98,6 +98,10 @@ pub struct Fixture {
     /// Base images made from machines (WP-21), ready; added after `machines`.
     #[serde(default)]
     pub custom_images: Vec<FixtureCustomImage>,
+    /// Slow networks can be applied (WP-15; default true). false = as on a host where labd
+    /// lacks CAP_NET_ADMIN: the Slow options show as unavailable.
+    #[serde(default = "default_true")]
+    pub net_shaping: bool,
 }
 
 /// A ready custom base image, as if made from a fixture machine.
@@ -211,6 +215,10 @@ pub struct FixtureMachine {
     /// Windows installer to run).
     #[serde(default)]
     pub agent: Option<FixtureAgent>,
+    /// Its network condition (WP-15), a `PUT /api/machines/{id}/network` body, e.g.
+    /// `{"mode": "offline"}` or `{"mode": "slow", "preset": "slow_wan"}`.
+    #[serde(default)]
+    pub network: Option<Value>,
 }
 
 /// An installed agent on a fixture machine.
@@ -424,7 +432,13 @@ impl FakeLab {
         let dir = self.opts.data_dir.join(format!("state-{n}"));
         std::fs::create_dir_all(&dir)?;
         let (state, provider, drive) =
-            build_state(&dir, self.names.clone(), fixture.archive_drive).await?;
+            build_state(
+                &dir,
+                self.names.clone(),
+                fixture.archive_drive,
+                fixture.net_shaping,
+            )
+            .await?;
         *self.names.write().unwrap() = fixture
             .users
             .iter()
@@ -455,7 +469,7 @@ impl FakeLab {
         let reconciler = crate::reconciler::spawn(state.clone());
         let lifecycle = crate::lifecycle::spawn(state.clone());
         // Network conditions (WP-15): ends with the state's shutdown token.
-        let _ = crate::netcond::spawn(state.clone());
+        drop(crate::netcond::spawn(state.clone()));
         let old = self.current.write().unwrap().replace(Current {
             state,
             router,
@@ -668,6 +682,7 @@ async fn build_state(
     dir: &Path,
     names: Arc<RwLock<HashMap<String, String>>>,
     drive: Option<DriveState>,
+    net_shaping: bool,
 ) -> anyhow::Result<(AppState, Arc<FakeProvider>, Option<Arc<RwLock<DriveState>>>)> {
     // The simulated drive's mount point: a folder in the temp dir.
     let drive_dir = drive
@@ -689,6 +704,13 @@ async fn build_state(
         // which on a lab host can be a real VM's screen. A dead port: consoles fail fast.
         guacd_addr: "127.0.0.1:9".into(),
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+        // WP-15: the fake provider never runs tc; a non-default command marks slow networks
+        // as available (the default `tc` needs CAP_NET_ADMIN, which labd-e2e doesn't have).
+        tc_command: if net_shaping {
+            vec!["true".into()]
+        } else {
+            Config::default().tc_command
+        },
         ..Config::default()
     };
     let db = db::open(&config.db_path()).await?;
@@ -959,6 +981,16 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
                 "fixture machine {}: state {other:?} isn't supported (running, stopped)",
                 m.name
             ),
+        }
+        if let Some(n) = &m.network {
+            ok(
+                router,
+                "PUT",
+                &format!("/api/machines/{id}/network"),
+                &owner,
+                Some(n.clone()),
+            )
+            .await?;
         }
         if m.keep_running {
             ok(

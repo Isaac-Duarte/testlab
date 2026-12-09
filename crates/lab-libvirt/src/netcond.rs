@@ -287,7 +287,7 @@ pub fn tc_commands(dev: &str, shaping: Option<&NetShaping>) -> LabResult<Vec<TcC
 
 /// The hint for a `tc` that isn't allowed to change the device.
 pub const TC_PERMISSION_HINT: &str = "labd needs the CAP_NET_ADMIN capability for slow networks: \
-     apply the current deploy/labd.service (sudo deploy/install.sh --skip-build), or ask an admin.";
+     apply the current deploy/labd.service (re-run sudo deploy/install.sh), or ask an admin.";
 
 /// Run `cmds` with `program` (+ `prefix` arguments), in order. Stops at the first failure
 /// that isn't allowed to fail.

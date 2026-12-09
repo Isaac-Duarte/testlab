@@ -57,7 +57,6 @@ const KNOWN: Record<string, { name: string; kind: OsKind; prefix: string; termin
 		prefix: 'ubuntu-srv',
 		terminal: true
 	},
-	'fedora-45-workstation': { name: 'Fedora 45 Workstation', kind: 'linux', prefix: 'fedora' },
 	'macos-15': { name: 'macOS 15', kind: 'mac', prefix: 'macos' }
 };
 

@@ -150,7 +150,13 @@ users:
     sudo: \"ALL=(ALL) NOPASSWD:ALL\"
     lock_passwd: false
     plain_text_passwd: {p}
-{keys}ssh_pwauth: true
+{keys}chpasswd:
+  expire: false
+  users:
+    - name: {u}
+      password: {p}
+      type: text
+ssh_pwauth: true
 package_update: true
 packages: [qemu-guest-agent]
 runcmd:
@@ -481,6 +487,10 @@ mod tests {
         assert!(u.starts_with("#cloud-config\n"));
         assert!(u.contains("hostname: \"box-1a2b\"\n"), "{u}");
         assert!(u.contains("plain_text_passwd: \"pw: \\\"x\\\"\"\n"), "{u}");
+        assert!(
+            u.contains("chpasswd:\n  expire: false\n  users:\n    - name: \"labadmin\"\n      password: \"pw: \\\"x\\\"\"\n      type: text\n"),
+            "{u}"
+        );
         assert!(
             u.contains("ssh_authorized_keys: [\"ssh-ed25519 AAA a@b\"]\n"),
             "{u}"

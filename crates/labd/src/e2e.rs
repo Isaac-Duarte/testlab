@@ -192,6 +192,9 @@ pub struct FixtureMachine {
     pub state: String,
     #[serde(default)]
     pub shared: bool,
+    /// Mark the machine as imported from the host (not created in Testlab).
+    #[serde(default)]
+    pub imported: bool,
     /// Take the automatic "clean" snapshot when it's created.
     #[serde(default)]
     pub clean_snapshot: bool,
@@ -1034,6 +1037,12 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
                 )
             };
             crate::agent::set_details(&st.db, mid, Some(&msg), None).await?;
+        }
+        if m.imported {
+            sqlx::query("UPDATE machines SET imported = 1, os_variant = 'imported' WHERE id = ?1")
+                .bind(&id)
+                .execute(&st.db)
+                .await?;
         }
         out.machines.insert(m.name.clone(), id.parse()?);
     }

@@ -11,6 +11,8 @@ import type { CatalogMedia } from '#lib/api/types/CatalogMedia.js';
 import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
 import type { Image } from '#lib/api/types/Image.js';
 import type { ImageKind } from '#lib/api/types/ImageKind.js';
+import type { Machine } from '#lib/api/types/Machine.js';
+import type { OsFamily } from '#lib/api/types/OsFamily.js';
 
 /** Where one checklist item stands. */
 export type ItemState = 'ready' | 'working' | 'failed' | 'missing' | 'blocked';
@@ -189,4 +191,24 @@ export function checkHostPath(path: string): string | undefined {
 	if (!p.startsWith('/')) return 'Use the full path, starting with /, like /srv/iso/Win11.iso.';
 	if (p.endsWith('/')) return 'That’s a folder. Enter the file’s path.';
 	return undefined;
+}
+
+/** Whether a user who can manage `m` may make a base image from it (Windows or Linux created in Testlab). */
+export function canMakeBaseImage(
+	m: Pick<Machine, 'os' | 'os_variant' | 'imported' | 'state'> | undefined,
+	canManage: boolean
+): boolean {
+	return (
+		!!m &&
+		canManage &&
+		(m.os === 'windows' || m.os === 'linux') &&
+		!m.imported &&
+		m.os_variant !== 'imported' &&
+		(m.state === 'running' || m.state === 'stopped')
+	);
+}
+
+/** Fallback duration (seconds) when the catalog has no make-image estimate for this OS. */
+export function defaultMakeImageSecs(os: OsFamily | undefined): number {
+	return os === 'linux' ? 3 * 60 : 15 * 60;
 }

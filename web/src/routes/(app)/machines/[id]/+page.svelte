@@ -17,6 +17,7 @@
 	import { usableProfiles } from '#lib/domain/agent.js';
 	import { about, kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
 	import { firstName, sizeLine, timeLeft } from '#lib/domain/format.js';
+	import { canMakeBaseImage, defaultMakeImageSecs } from '#lib/domain/images.js';
 	import { machineStatus } from '#lib/domain/status.js';
 	import { archiveBlocker } from '#lib/domain/archive.js';
 	import ActivityTab from '#lib/machines/ActivityTab.svelte';
@@ -91,20 +92,14 @@
 	const ownerFirst = $derived(m ? firstName(session.nameOf(m.owner_id, m.owner_login)) : '');
 	const creating = $derived(m?.state === 'creating');
 	const archived = $derived(m?.state === 'archived');
-	// Make base image: this host's recent runs for this system, else about 15 minutes.
+	// Make base image: this host's recent runs for this system, else the OS default.
 	const catalog = catalogQuery();
 	const makeImageSecs = $derived(
-		catalog.data?.os.find((o) => o.id === m?.os_variant)?.make_image?.seconds || 15 * 60
+		catalog.data?.os.find((o) => o.id === m?.os_variant)?.make_image?.seconds ||
+			defaultMakeImageSecs(m?.os)
 	);
-	// Windows machines Testlab made can become base images (owner or admin).
-	const canMakeImage = $derived(
-		!!m &&
-			canManage &&
-			m.os === 'windows' &&
-			!m.imported &&
-			m.os_variant !== 'imported' &&
-			(m.state === 'running' || m.state === 'stopped')
-	);
+	// Windows and Linux machines Testlab made can become base images (owner or admin).
+	const canMakeImage = $derived(canMakeBaseImage(m, canManage));
 	const busy = $derived(
 		!!m &&
 			(look?.tone === 'busy' || ['creating', 'starting', 'stopping', 'deleting'].includes(m.state))

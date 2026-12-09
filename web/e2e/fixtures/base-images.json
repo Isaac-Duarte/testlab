@@ -13,6 +13,13 @@
 		{ "owner": "member@example.com", "name": "max-win", "os_variant": "win11-24h2" },
 		{ "owner": "member@example.com", "name": "max-server", "os_variant": "ubuntu-24.04-server" },
 		{
+			"owner": "member@example.com",
+			"name": "max-imported",
+			"os_variant": "ubuntu-24.04-server",
+			"state": "stopped",
+			"imported": true
+		},
+		{
 			"owner": "admin@example.com",
 			"name": "ada-win",
 			"os_variant": "win11-24h2",

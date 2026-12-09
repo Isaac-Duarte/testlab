@@ -29,7 +29,7 @@ Commands:
   reboot           Reboot a running machine
   archive          Archive a machine: stop it, copy it (compressed, self-contained) into the archive folder, and remove it from the host. It stays listed as archived until restored
   restore          Bring an archived machine back onto the host (the archive copy is then removed)
-  make-image       Make a base image from a Windows machine (its owner or an admin; about 15 minutes). The machine is generalized with sysprep under a safety snapshot and put back as it was; the new image shows up in `labctl images` and the New machine wizard
+  make-image       Make a base image from a Windows or Linux machine (its owner or an admin). The machine is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put back as it was; the new image shows up in `labctl images` and the New machine wizard
   delete           Delete a machine with its disks and snapshots (owner or admin). Asks you to type the machine's name unless --yes is given; without a terminal, --yes is required
   extend           Set when a machine deletes itself: `7d` (7 days from now, 1d-365d), or `never`. Owner or admin. Example: `labctl extend win11-test 7d`
   keep-running     Keep a machine running even when idle (for long-running tests), or allow idle stop again. Owner or admin. Example: `labctl keep-running win11-test on`
@@ -454,7 +454,7 @@ Options:
 ## labctl make-image
 
 ```text
-Make a base image from a Windows machine (its owner or an admin; about 15 minutes). The machine is generalized with sysprep under a safety snapshot and put back as it was; the new image shows up in `labctl images` and the New machine wizard
+Make a base image from a Windows or Linux machine (its owner or an admin). The machine is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put back as it was; the new image shows up in `labctl images` and the New machine wizard
 
 Usage: labctl make-image [OPTIONS] <MACHINE> <NAME>
 

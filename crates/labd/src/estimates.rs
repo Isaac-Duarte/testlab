@@ -22,6 +22,7 @@ const KEEP: i64 = 20;
 /// Typical figures until a host has history.
 pub const SNAPSHOT_SECS: u64 = 20;
 pub const MAKE_IMAGE_SECS: u64 = crate::images::custom::TYPICAL_MINUTES as u64 * 60;
+pub const LINUX_MAKE_IMAGE_SECS: u64 = crate::images::custom::LINUX_TYPICAL_MINUTES as u64 * 60;
 const BUILD_DEFAULT_MIN: u64 = 15;
 
 /// Record a successful run (and retain only the most recent 20 runs of its kind and key).
@@ -110,10 +111,14 @@ pub async fn fill(db: &Db, resp: &mut CatalogResponse) -> LabResult<()> {
             ImageSetup::Download => from_history(db, BUILD, &o.id).await?,
             ImageSetup::Manual => None,
         };
-        o.make_image = if o.os == OsFamily::Windows && o.setup == ImageSetup::Build {
-            Some(or_catalog(db, MAKE_IMAGE, &o.id, MAKE_IMAGE_SECS).await?)
-        } else {
-            None
+        o.make_image = match (o.os, o.setup) {
+            (OsFamily::Windows, ImageSetup::Build) => {
+                Some(or_catalog(db, MAKE_IMAGE, &o.id, MAKE_IMAGE_SECS).await?)
+            }
+            (OsFamily::Linux, ImageSetup::Download | ImageSetup::Build) => {
+                Some(or_catalog(db, MAKE_IMAGE, &o.id, LINUX_MAKE_IMAGE_SECS).await?)
+            }
+            _ => None,
         };
     }
     Ok(())

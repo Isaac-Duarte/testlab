@@ -170,17 +170,6 @@ minutes = 3
 build_minutes = 30
 
 [[os]]
-id = "fedora-45-workstation"
-os = "linux"
-name = "Fedora 45 Workstation"
-variant = "Workstation"
-description = "GNOME desktop, newest packages."
-install = "manual"
-min = { vcpus = 2, memory_mib = 4096, disk_gib = 25 }
-minutes = 4
-unavailable = "Fedora isn't in the image library yet."
-
-[[os]]
 id = "macos-15"
 os = "mac_os"
 name = "macOS 15"

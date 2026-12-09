@@ -68,11 +68,60 @@ test('a name already in use is refused in the dialog', async ({ page }) => {
 	await expect(dialog.getByRole('alert').or(dialog.locator('.note.bad'))).toContainText(/already/i);
 });
 
-test('only Windows machines of yours offer Make base image', async ({ page }) => {
+test('the owner makes a base image from a running Linux machine', async ({ page }) => {
 	await loginAs(page, 'member');
 	await open(page, ids, 'max-server');
 	await page.getByRole('button', { name: 'More actions' }).click();
-	await expect(page.getByRole('menuitem', { name: /Restart/ })).toBeVisible();
+	await page.getByRole('menuitem', { name: /Make base image…/ }).click();
+
+	const dialog = page.getByRole('dialog', { name: 'Make a base image from max-server' });
+	await expect(dialog).toBeVisible();
+	await expect(
+		dialog.getByText('Takes a safety snapshot of max-server, including what’s running.')
+	).toBeVisible();
+	await expect(dialog.getByText(/Generalizes Linux with cloud-init/)).toBeVisible();
+	await expect(dialog.getByText(/Installed packages, files and settings stay\./)).toBeVisible();
+	await expect(
+		dialog.getByText(/Puts max-server back exactly as it was \(running\)/)
+	).toBeVisible();
+	await expect(dialog.getByText(/Takes about 3 min, longer on a busy host\./)).toBeVisible();
+	await dialog.getByLabel('Image name').fill('Ubuntu e2e image');
+	await dialog.getByLabel(/Description/).fill('Docker and test tools.');
+	await dialog.getByRole('button', { name: 'Make base image' }).click();
+	await expect(dialog).toBeHidden();
+
+	await expect(toast(page, 'Base image “Ubuntu e2e image” is ready')).toBeVisible({
+		timeout: 20_000
+	});
+	await expect(page.getByRole('main').getByText('Status: Running', { exact: true })).toBeVisible();
+
+	await page.goto('/images');
+	const made = page.getByRole('region', { name: 'Made from machines' });
+	await expect(made.getByText('Ubuntu e2e image', { exact: true })).toBeVisible();
+	await expect(made.getByText('Docker and test tools.')).toBeVisible();
+
+	await page.goto('/machines/new?os=ubuntu-24.04-server');
+	await expect(
+		page
+			.getByRole('radiogroup', { name: 'Start from' })
+			.getByRole('radio', { name: /^Ubuntu e2e image/ })
+	).toBeVisible();
+});
+
+test('managed Windows and Linux machines of yours offer Make base image; imported and others’ don’t', async ({
+	page
+}) => {
+	await loginAs(page, 'member');
+	for (const name of ['max-win', 'max-server']) {
+		await open(page, ids, name);
+		await page.getByRole('button', { name: 'More actions' }).click();
+		await expect(page.getByRole('menuitem', { name: /Make base image…/ })).toBeVisible();
+		await page.keyboard.press('Escape');
+	}
+
+	// Imported machine: does not offer Make base image.
+	await open(page, ids, 'max-imported');
+	await page.getByRole('button', { name: 'More actions' }).click();
 	await expect(page.getByRole('menuitem', { name: /Make base image/ })).toHaveCount(0);
 	await page.keyboard.press('Escape');
 

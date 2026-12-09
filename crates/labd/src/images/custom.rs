@@ -1,13 +1,18 @@
 //! Base images made from machines ("custom" images, ADR-0004).
 //!
-//! A Windows machine becomes a base image in one job, and survives it:
+//! A Windows or Linux machine becomes a base image in one job, and survives it:
 //!
 //! 1. a safety snapshot of the machine ([`SAFETY_SNAPSHOT`]; with its memory if it runs, so
-//!    the ControlUp agent installed with ONLYSTARTONBOOT never starts on it),
+//!    on Windows a ControlUp agent installed with ONLYSTARTONBOOT never starts on it),
 //! 2. if it was stopped, it is started and the job waits for the guest agent,
-//! 3. sysprep `/generalize /oobe /shutdown` with the same answer file catalog golden images
-//!    use, so clones get the seed-disc first boot (host name, local account and password,
-//!    sign-in, RDP, guest agent) exactly like clones of a catalog image,
+//! 3. generalization:
+//!    - Windows: sysprep `/generalize /oobe /shutdown` with the same answer file catalog
+//!      golden images use, so clones get the seed-disc first boot (host name, local account
+//!      and password, sign-in, RDP, guest agent) exactly like clones of a catalog image,
+//!    - Linux: `cloud-init clean --logs --seed`, empty `/etc/machine-id`, fresh SSH host
+//!      keys and clean shutdown, so each clone runs cloud-init from its own NoCloud seed
+//!      ISO (host name, password, SSH keys, instance-id) while keeping installed packages,
+//!      files and settings,
 //! 4. the shut-down disk is flattened into one independent qcow2 in `images/golden/`
 //!    (no backing file: the catalog image it came from can be deleted or rebuilt),
 //! 5. the machine goes back to the safety snapshot (running again if it was) and the
@@ -42,6 +47,8 @@ const SAFETY_DESCRIPTION: &str =
     "Taken while making a base image; Testlab goes back to it and deletes it when done";
 /// First line of the sysprep script (the fake provider shuts down on it).
 pub const SYSPREP_MARKER: &str = "# testlab: sysprep for a base image";
+/// First line of the Linux generalization script (the fake provider shuts down on it).
+pub const LINUX_GENERALIZE_MARKER: &str = "# testlab: generalize Linux for a base image";
 
 pub const MAKE_STEPS: [&str; 6] = [
     "Checking the machine",
@@ -52,11 +59,30 @@ pub const MAKE_STEPS: [&str; 6] = [
     "Putting the machine back",
 ];
 
-/// Rough minutes for the whole job (shown before it starts).
+pub const LINUX_MAKE_STEPS: [&str; 6] = [
+    "Checking the machine",
+    "Taking a safety snapshot",
+    "Waiting for Linux",
+    "Generalizing Linux with cloud-init",
+    "Saving the base image",
+    "Putting the machine back",
+];
+
+/// Rough minutes for the whole job on Windows (shown before it starts).
 pub const TYPICAL_MINUTES: u32 = 15;
+/// Rough minutes for the whole job on Linux (shown before it starts).
+pub const LINUX_TYPICAL_MINUTES: u32 = 3;
 
 pub fn make_steps() -> Vec<String> {
     MAKE_STEPS.iter().map(|s| (*s).to_owned()).collect()
+}
+
+pub fn make_steps_for(os: OsFamily) -> Vec<String> {
+    let steps = match os {
+        OsFamily::Linux => &LINUX_MAKE_STEPS,
+        _ => &MAKE_STEPS,
+    };
+    steps.iter().map(|s| (*s).to_owned()).collect()
 }
 
 pub fn validate_name(raw: &str) -> LabResult<String> {
@@ -104,20 +130,40 @@ pub async fn start(
         LabError::unsupported("Making base images (this labd runs without an image library)")
     })?;
     crate::services::machines::not_archived(&m)?;
-    if m.os != OsFamily::Windows {
+    if !matches!(m.os, OsFamily::Windows | OsFamily::Linux) {
         return Err(LabError::invalid(
             format!("{} machines can't become base images yet", os_name(m.os)),
-            Some("Only Windows machines can, for now."),
+            Some("Only Windows and Linux machines can, for now."),
         ));
     }
+    if m.imported {
+        return Err(LabError::invalid(
+            format!("{} wasn't created in Testlab", m.name),
+            Some(
+                "Only machines created from a Windows or Linux catalog or custom image can become base images.",
+            ),
+        ));
+    }
+    let supported_install = |o: &crate::catalog::OsEntry| match m.os {
+        OsFamily::Windows => o.install == InstallMethod::Autounattend,
+        OsFamily::Linux => matches!(
+            o.install,
+            InstallMethod::CloudInit | InstallMethod::CloudBuild
+        ),
+        OsFamily::MacOs => false,
+    };
     let entry = lib
         .catalog_def()
         .os_entry(&m.os_variant)
-        .filter(|o| o.install == InstallMethod::Autounattend)
+        .filter(|o| o.os == m.os && supported_install(o))
         .ok_or_else(|| {
             LabError::invalid(
-                format!("{} wasn't made from a Windows base image in Testlab", m.name),
-                Some("Only machines created from a Windows catalog or custom image can become base images."),
+                format!(
+                    "{} wasn't made from a {} base image in Testlab",
+                    m.name,
+                    os_name(m.os)
+                ),
+                Some("Only machines created from a Windows or Linux catalog or custom image can become base images."),
             )
         })?;
     let was_running = match m.state {
@@ -178,11 +224,19 @@ pub async fn start(
         .join("golden")
         .join(format!("custom-{image_id}.qcow2"));
     let agent = (m.agent_state == AgentState::Installed).then_some(());
-    // Installed with Start on first boot and not restarted since: clones register as their
-    // own devices. Otherwise the agent already started (registered) on this machine. A
-    // stopped machine boots for sysprep, and the agent starts then.
     let first_boot = match agent {
-        Some(()) => Some(was_running && crate::agent::start_on_boot(&st.db, m.id).await?),
+        Some(()) => Some(match m.os {
+            // Linux generalization scrubs the ControlUp agent's persisted device identity
+            // (DeviceAccessToken.txt, uid.txt, settings.json device_id) while leaving
+            // avaceesip enabled with tenant + registration code, so clones always register
+            // as fresh devices on first boot (whether the source was running or stopped).
+            OsFamily::Linux => true,
+            // Windows: installed with Start on first boot and not restarted since: clones
+            // register as their own devices. Otherwise the agent already started
+            // (registered) on this machine. A stopped machine boots for sysprep, and the
+            // agent starts then.
+            _ => was_running && crate::agent::start_on_boot(&st.db, m.id).await?,
+        }),
         None => None,
     };
     let image = Image {
@@ -240,7 +294,7 @@ pub async fn start(
             Some(m.id),
             by.id,
             format!("Waiting to make the base image \"{name}\""),
-            make_steps(),
+            make_steps_for(m.os),
             move |ctx| async move {
                 tokio::spawn(run(st2, ctx, plan)).await.map_err(|e| {
                     LabError::backend(format!("the job stopped unexpectedly: {e}"), None)
@@ -272,6 +326,14 @@ fn os_name(os: OsFamily) -> &'static str {
 
 fn cancelled() -> LabError {
     LabError::conflict("Making the base image was cancelled", None)
+}
+
+fn check_cancelled(token: &tokio_util::sync::CancellationToken) -> LabResult<()> {
+    if token.is_cancelled() {
+        Err(cancelled())
+    } else {
+        Ok(())
+    }
 }
 
 /// Where the job got to, for cleanup.
@@ -347,13 +409,7 @@ async fn make(
 ) -> LabResult<()> {
     let vm = p.m.backend_ref.as_str();
     let token = ctx.cancellation().clone();
-    let check = || {
-        if token.is_cancelled() {
-            Err(cancelled())
-        } else {
-            Ok(())
-        }
-    };
+    let check = || check_cancelled(&token);
 
     // 0. The machine is still as it was when the job was asked for.
     ctx.time_as(crate::estimates::MAKE_IMAGE, p.m.os_variant.clone());
@@ -372,6 +428,8 @@ async fn make(
         if running { "running" } else { "stopped" },
         if running {
             "the safety snapshot keeps its memory, so it comes back running"
+        } else if p.m.os == OsFamily::Linux {
+            "it is started to generalize and stopped again afterwards"
         } else {
             "it is started for sysprep and stopped again afterwards"
         }
@@ -392,12 +450,131 @@ async fn make(
     db::record_snapshot(&st.db, p.m.id, SAFETY_SNAPSHOT, &p.by.login).await?;
     check()?;
 
-    // 2. Windows running, guest agent answering.
+    // 2. Guest running, guest agent answering and first-boot setup finished.
     ctx.step(2, None).await?;
     if !running {
         provider.start(vm).await?;
         let _ = refresh_state(st, provider, &p.m, MachineState::Running).await;
     }
+    match p.m.os {
+        OsFamily::Windows => wait_windows_ready(provider, vm, p, &token).await?,
+        OsFamily::Linux => wait_linux_ready(provider, vm, p, &token).await?,
+        OsFamily::MacOs => {
+            return Err(LabError::invalid(
+                "macOS machines can't become base images yet",
+                None,
+            ));
+        }
+    }
+    check()?;
+
+    // 3. Generalize and wait for the guest to power itself off cleanly.
+    ctx.step(3, None).await?;
+    match p.m.os {
+        OsFamily::Windows => generalize_windows(ctx, provider, vm, p, &token).await?,
+        OsFamily::Linux => generalize_linux(ctx, provider, vm, p, &token).await?,
+        OsFamily::MacOs => unreachable!(),
+    }
+    check()?;
+
+    // 4. Flatten into an independent image (not cancellable midway: the copy runs to the end).
+    ctx.step(4, None).await?;
+    let part = part_path(&p.dest);
+    let _ = tokio::fs::remove_file(&part).await;
+    let (report, reporting) = crate::services::archive::reporter(ctx, 4, MAKE_STEPS.len());
+    let flattened = provider.flatten_disk(vm, &part, &report).await;
+    reporting.finish().await;
+    let size = flattened?;
+    tokio::fs::rename(&part, &p.dest)
+        .await
+        .map_err(|e| LabError::backend(format!("can't move the image into place: {e}"), None))?;
+    golden::make_read_only(&p.dest).await?;
+    // The host path goes to the journal only: the job log is for people.
+    tracing::info!(image = %p.image_id, path = %p.dest.display(), bytes = size, "base image saved");
+    ctx.log(format!(
+        "Saved the base image ({:.1} GB)",
+        size as f64 / 1e9
+    ))
+    .await?;
+    check()?;
+
+    // 5. The machine back as it was.
+    ctx.step(5, None).await?;
+    put_back(st, ctx, provider, p).await?;
+    prog.snapshot = false;
+    store::set_image_result(
+        &st.db,
+        p.image_id,
+        ImageState::Ready,
+        Some(size),
+        None,
+        None,
+    )
+    .await?;
+    ctx.update(format!("Base image \"{}\" is ready", p.name), Some(1.0))
+        .await
+}
+
+/// Go back to the safety snapshot (running again if it was taken running) and delete it.
+async fn put_back(
+    st: &AppState,
+    ctx: &JobCtx,
+    provider: &Arc<dyn Provider>,
+    p: &Plan,
+) -> LabResult<()> {
+    let vm = p.m.backend_ref.as_str();
+    if provider.state(vm).await.ok() == Some(MachineState::Running) {
+        let _ = provider.stop(vm, true).await;
+    }
+    provider.revert(vm, SAFETY_SNAPSHOT).await?;
+    provider.delete_snapshot(vm, SAFETY_SNAPSHOT).await?;
+    db::forget_snapshot(&st.db, p.m.id, SAFETY_SNAPSHOT).await?;
+    let m = refresh_state(st, provider, &p.m, MachineState::Unknown).await?;
+    // The safety snapshot's definition carries the network it was taken with; reapply.
+    crate::netcond::after_boot(st, p.m.id, Some(ctx), true).await;
+    let _ = ctx
+        .log(format!(
+            "{} is back as it was ({})",
+            p.m.name,
+            db::enc(&m.state)?
+        ))
+        .await;
+    if m.state == MachineState::Running {
+        // Its clock stood still while it was away.
+        match p.m.os {
+            OsFamily::Windows => {
+                let args = ["/resync".to_owned(), "/nowait".to_owned()];
+                let _ = provider
+                    .exec(
+                        vm,
+                        r"C:\Windows\System32\w32tm.exe",
+                        &args,
+                        Some(Duration::from_secs(20)),
+                    )
+                    .await;
+            }
+            OsFamily::Linux => {
+                let args = [
+                    "-c".to_owned(),
+                    "hwclock --hctosys 2>/dev/null || systemctl try-restart systemd-timesyncd 2>/dev/null || true"
+                        .to_owned(),
+                ];
+                let _ = provider
+                    .exec(vm, "/bin/sh", &args, Some(Duration::from_secs(20)))
+                    .await;
+            }
+            OsFamily::MacOs => {}
+        }
+    }
+    Ok(())
+}
+
+async fn wait_windows_ready(
+    provider: &Arc<dyn Provider>,
+    vm: &str,
+    p: &Plan,
+    token: &tokio_util::sync::CancellationToken,
+) -> LabResult<()> {
     let started = Instant::now();
     loop {
         // Ready once the guest agent answers and Windows setup has finished: a machine
@@ -417,7 +594,7 @@ async fn make(
             )
             .await;
         if answer.is_ok_and(|out| setup_finished(&out.stdout)) {
-            break;
+            return Ok(());
         }
         if started.elapsed() > p.ready_timeout {
             return Err(LabError::backend(
@@ -428,13 +605,52 @@ async fn make(
                 Some("Open the machine's console to see where it is stuck, then try again."),
             ));
         }
-        check()?;
+        check_cancelled(token)?;
         tokio::time::sleep(p.timeouts.poll).await;
     }
-    check()?;
+}
 
-    // 3. sysprep.
-    ctx.step(3, None).await?;
+async fn wait_linux_ready(
+    provider: &Arc<dyn Provider>,
+    vm: &str,
+    p: &Plan,
+    token: &tokio_util::sync::CancellationToken,
+) -> LabResult<()> {
+    let started = Instant::now();
+    let args = [
+        "-c".to_owned(),
+        "cloud-init status 2>/dev/null || true".to_owned(),
+    ];
+    loop {
+        // Ready once the guest agent answers and cloud-init is no longer running first-boot
+        // setup.
+        let answer = provider
+            .exec(vm, "/bin/sh", &args, Some(Duration::from_secs(20)))
+            .await;
+        if answer.is_ok_and(|out| out.exit_code == 0 && linux_setup_finished(&out.stdout)) {
+            return Ok(());
+        }
+        if started.elapsed() > p.ready_timeout {
+            return Err(LabError::backend(
+                format!(
+                    "Linux didn't finish starting up (guest agent and cloud-init) within {} minutes",
+                    p.ready_timeout.as_secs() / 60
+                ),
+                Some("Open the machine's console to see where it is stuck, then try again."),
+            ));
+        }
+        check_cancelled(token)?;
+        tokio::time::sleep(p.timeouts.poll).await;
+    }
+}
+
+async fn generalize_windows(
+    ctx: &JobCtx,
+    provider: &Arc<dyn Provider>,
+    vm: &str,
+    p: &Plan,
+    token: &tokio_util::sync::CancellationToken,
+) -> LabResult<()> {
     let out = ps(provider, vm, &sysprep_script(), Duration::from_mins(10)).await?;
     for l in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
         ctx.log(l.to_owned()).await?;
@@ -525,91 +741,85 @@ async fn make(
             Some((3.0 + frac) / MAKE_STEPS.len() as f32),
         )
         .await?;
-        check()?;
+        check_cancelled(token)?;
         tokio::time::sleep(p.timeouts.poll).await;
     }
     ctx.log(format!(
         "sysprep shut Windows down after {} min",
         started.elapsed().as_secs().div_ceil(60)
     ))
-    .await?;
-    check()?;
-
-    // 4. Flatten into an independent image (not cancellable midway: the copy runs to the end).
-    ctx.step(4, None).await?;
-    let part = part_path(&p.dest);
-    let _ = tokio::fs::remove_file(&part).await;
-    let (report, reporting) = crate::services::archive::reporter(ctx, 4, MAKE_STEPS.len());
-    let flattened = provider.flatten_disk(vm, &part, &report).await;
-    reporting.finish().await;
-    let size = flattened?;
-    tokio::fs::rename(&part, &p.dest)
-        .await
-        .map_err(|e| LabError::backend(format!("can't move the image into place: {e}"), None))?;
-    golden::make_read_only(&p.dest).await?;
-    // The host path goes to the journal only: the job log is for people.
-    tracing::info!(image = %p.image_id, path = %p.dest.display(), bytes = size, "base image saved");
-    ctx.log(format!(
-        "Saved the base image ({:.1} GB)",
-        size as f64 / 1e9
-    ))
-    .await?;
-    check()?;
-
-    // 5. The machine back as it was.
-    ctx.step(5, None).await?;
-    put_back(st, ctx, provider, p).await?;
-    prog.snapshot = false;
-    store::set_image_result(
-        &st.db,
-        p.image_id,
-        ImageState::Ready,
-        Some(size),
-        None,
-        None,
-    )
-    .await?;
-    ctx.update(format!("Base image \"{}\" is ready", p.name), Some(1.0))
-        .await
+    .await
 }
 
-/// Go back to the safety snapshot (running again if it was taken running) and delete it.
-async fn put_back(
-    st: &AppState,
+async fn generalize_linux(
     ctx: &JobCtx,
     provider: &Arc<dyn Provider>,
+    vm: &str,
     p: &Plan,
+    token: &tokio_util::sync::CancellationToken,
 ) -> LabResult<()> {
-    let vm = p.m.backend_ref.as_str();
-    if provider.state(vm).await.ok() == Some(MachineState::Running) {
-        let _ = provider.stop(vm, true).await;
+    let script = linux_generalize_script();
+    let out = provider
+        .exec(
+            vm,
+            "/bin/sh",
+            &["-c".to_owned(), script],
+            Some(Duration::from_mins(5)),
+        )
+        .await?;
+    for l in out
+        .stdout
+        .lines()
+        .chain(out.stderr.lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        ctx.log(l.to_owned()).await?;
     }
-    provider.revert(vm, SAFETY_SNAPSHOT).await?;
-    provider.delete_snapshot(vm, SAFETY_SNAPSHOT).await?;
-    db::forget_snapshot(&st.db, p.m.id, SAFETY_SNAPSHOT).await?;
-    let m = refresh_state(st, provider, &p.m, MachineState::Unknown).await?;
-    // The safety snapshot's definition carries the network it was taken with; reapply.
-    crate::netcond::after_boot(st, p.m.id, Some(ctx), true).await;
-    let _ = ctx
-        .log(format!(
-            "{} is back as it was ({})",
-            p.m.name,
-            db::enc(&m.state)?
-        ))
-        .await;
-    if m.state == MachineState::Running {
-        // Its clock stood still while it was away.
-        let args = ["/resync".to_owned(), "/nowait".to_owned()];
-        let _ = provider
-            .exec(
-                vm,
-                r"C:\Windows\System32\w32tm.exe",
-                &args,
-                Some(Duration::from_secs(20)),
-            )
-            .await;
+    if out.exit_code != 0 {
+        let detail = if !out.stderr.trim().is_empty() {
+            out.stderr.trim()
+        } else {
+            out.stdout.trim()
+        };
+        return Err(LabError::backend(
+            format!(
+                "Linux generalization failed (exit {}): {detail}",
+                out.exit_code
+            ),
+            Some(
+                "Read the job log; check that cloud-init is installed and the machine was made from a Testlab base image.",
+            ),
+        ));
     }
-    Ok(())
+    let started = Instant::now();
+    loop {
+        if provider.state(vm).await? == MachineState::Stopped {
+            break;
+        }
+        if started.elapsed() > p.timeouts.sysprep {
+            return Err(LabError::backend(
+                format!(
+                    "Linux didn't shut down after generalization within {} minutes",
+                    p.timeouts.sysprep.as_secs() / 60
+                ),
+                Some("Open the machine's console to see why shutdown hung, then try again."),
+            ));
+        }
+        let frac = (started.elapsed().as_secs_f32() / 60.0).min(0.95);
+        ctx.update(
+            format!("{} (waiting for clean shutdown)", LINUX_MAKE_STEPS[3]),
+            Some((3.0 + frac) / LINUX_MAKE_STEPS.len() as f32),
+        )
+        .await?;
+        check_cancelled(token)?;
+        tokio::time::sleep(p.timeouts.poll.min(Duration::from_secs(3))).await;
+    }
+    ctx.log(format!(
+        "Linux generalized and shut down after {} s",
+        started.elapsed().as_secs()
+    ))
+    .await
 }
 
 /// sysprep's log says it gave up: the first error worth showing, else a generic reason.
@@ -681,6 +891,71 @@ fn b64(s: &str) -> String {
 /// without the value (older builds, the fake provider) counts as finished.
 fn setup_finished(reg_query: &str) -> bool {
     !reg_query.contains("IMAGE_STATE_") || reg_query.contains("IMAGE_STATE_COMPLETE")
+}
+
+/// Linux has finished first-boot cloud-init setup (`cloud-init status` is no longer running
+/// or waiting to start). An empty/unrecognized answer (fake provider) counts as finished.
+fn linux_setup_finished(status_out: &str) -> bool {
+    let lower = status_out.to_ascii_lowercase();
+    !lower.contains("status: running") && !lower.contains("status: not started")
+}
+
+/// Runs in a Linux machine via QEMU Guest Agent right before flattening its disk into a
+/// custom base image: resets cloud-init, machine IDs, netplan, SSH host keys and any
+/// ControlUp Linux agent (`avaceesip`) device identity so every clone gets its own identity
+/// while keeping installed packages, files and settings, then flushes disks and powers off
+/// cleanly.
+pub fn linux_generalize_script() -> String {
+    format!(
+        r#"{LINUX_GENERALIZE_MARKER}
+set -e
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+systemctl stop unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+# Scrub ControlUp Linux agent device identity if installed, without disabling avaceesip,
+# so clones start the service automatically and register as fresh devices on first boot.
+if [ -d /usr/local/avacee/sip_agent ]; then
+    systemctl stop avaceesip 2>/dev/null || service avaceesip stop 2>/dev/null || true
+    pkill -x sipagent 2>/dev/null || true
+    rm -f /usr/local/avacee/sip_agent/cachefiles/DeviceAccessToken.txt \
+        /usr/local/avacee/sip_agent/cachefiles/uid.txt \
+        /usr/local/avacee/sip_agent/cachefiles/device_group.txt \
+        /usr/local/ControlUp/EdgeDx/device_group.txt
+    rm -rf /var/log/avacee/*
+    if [ -f /usr/local/avacee/sip_agent/settings.json ] && [ -s /usr/local/avacee/sip_agent/settings.json ]; then
+        python3 - <<'PY'
+import json
+p = "/usr/local/avacee/sip_agent/settings.json"
+with open(p, "r+", encoding="utf-8") as f:
+    raw = f.read().strip()
+    if raw:
+        data = json.loads(raw)
+        if isinstance(data, dict) and "device_id" in data:
+            del data["device_id"]
+            f.seek(0)
+            json.dump(data, f, indent=2)
+            f.write("\n")
+            f.truncate()
+PY
+    fi
+fi
+# Reset cloud-init so every clone runs fresh from its own NoCloud seed ISO
+# (new instance-id, hostname, password, and SSH authorized keys).
+cloud-init clean --logs --seed
+rm -f /etc/netplan/50-cloud-init.yaml
+# Reset systemd / D-Bus machine IDs so clones get unique machine IDs and DHCP leases.
+: > /etc/machine-id
+if [ -f /var/lib/dbus/machine-id ] && [ ! -L /var/lib/dbus/machine-id ]; then
+    rm -f /var/lib/dbus/machine-id
+fi
+rm -f /var/lib/systemd/random-seed
+# Remove SSH host keys so clones generate unique keys on first boot.
+rm -f /etc/ssh/ssh_host_*
+sync
+# Power off cleanly once this guest-agent command has answered (do not restart avaceesip).
+systemd-run --on-active=3 /bin/systemctl poweroff >/dev/null
+echo generalized
+"#
+    )
 }
 
 /// Runs in the machine: put this labd's clone first-boot files in place (the same ones a
@@ -799,6 +1074,52 @@ mod tests {
             golden::encoded(&s).len() < 30_000,
             "{}",
             golden::encoded(&s).len()
+        );
+    }
+
+    #[test]
+    fn linux_setup_state() {
+        assert!(linux_setup_finished(""));
+        assert!(linux_setup_finished("status: done\n"));
+        assert!(linux_setup_finished("status: degraded\n"));
+        assert!(linux_setup_finished("status: disabled\n"));
+        assert!(!linux_setup_finished("status: running\n"));
+        assert!(!linux_setup_finished("status: not started\n"));
+    }
+
+    #[test]
+    fn linux_generalize_script_resets_identity_and_shuts_down() {
+        let s = linux_generalize_script();
+        assert!(s.starts_with(LINUX_GENERALIZE_MARKER));
+        for want in [
+            "set -e",
+            "if [ -d /usr/local/avacee/sip_agent ]; then",
+            "systemctl stop avaceesip 2>/dev/null || service avaceesip stop 2>/dev/null || true",
+            "pkill -x sipagent 2>/dev/null || true",
+            "/usr/local/avacee/sip_agent/cachefiles/DeviceAccessToken.txt",
+            "/usr/local/avacee/sip_agent/cachefiles/uid.txt",
+            "/usr/local/avacee/sip_agent/cachefiles/device_group.txt",
+            "/usr/local/ControlUp/EdgeDx/device_group.txt",
+            "rm -rf /var/log/avacee/*",
+            "/usr/local/avacee/sip_agent/settings.json",
+            "del data[\"device_id\"]",
+            "cloud-init clean --logs --seed",
+            ": > /etc/machine-id",
+            "[ -f /var/lib/dbus/machine-id ] && [ ! -L /var/lib/dbus/machine-id ]",
+            "rm -f /var/lib/dbus/machine-id",
+            "rm -f /etc/ssh/ssh_host_*",
+            "sync",
+            "systemctl poweroff",
+        ] {
+            assert!(s.contains(want), "missing {want:?} in:\n{s}");
+        }
+        assert!(
+            !s.contains("systemctl start avaceesip") && !s.contains("systemctl restart avaceesip"),
+            "must not restart avaceesip before shutdown:\n{s}"
+        );
+        assert!(
+            !s.contains("systemctl disable avaceesip"),
+            "must not disable avaceesip so clones start it on first boot:\n{s}"
         );
     }
 }

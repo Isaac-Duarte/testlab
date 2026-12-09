@@ -127,8 +127,8 @@
 	{#if !session.isAdmin}
 		<div class="note info" role="note">
 			<Icon name="info" /><span>
-				Only admins can add, build or delete images. Base images you make from your Windows machines
-				(Make base image… on the machine’s page) are yours to rename or delete.
+				Only admins can add, build or delete images. Base images you make from your machines (Make
+				base image… on the machine’s page) are yours to rename or delete.
 			</span>
 		</div>
 	{:else if nothingReady}
@@ -170,8 +170,8 @@
 			<div class="stack" style="gap:4px">
 				<h2 id="custom-t" class="sec-title">Made from machines</h2>
 				<p class="sm muted">
-					Base images made from a Windows machine with Make base image… on its page. Anyone can
-					create machines from them in New machine. <LearnMore
+					Base images made from a Windows or Linux machine with Make base image… on its page. Anyone
+					can create machines from them in New machine. <LearnMore
 						page="fromMachine"
 						about="base images from machines"
 					/>

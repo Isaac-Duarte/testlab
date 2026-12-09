@@ -562,6 +562,19 @@ impl Provider for FakeProvider {
                 stderr: String::new(),
             });
         }
+        // Linux generalization for a base image: the guest powers itself off.
+        if program == "/bin/sh"
+            && args
+                .get(1)
+                .is_some_and(|s| s.starts_with(crate::images::custom::LINUX_GENERALIZE_MARKER))
+        {
+            self.set_state(backend_ref, MachineState::Stopped);
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "generalized\n".into(),
+                stderr: String::new(),
+            });
+        }
         // Seconds since boot (Start and Restart wait for the guest agent): a guest
         // that booted moments ago.
         if (program == "/bin/cat" && args.first().map(String::as_str) == Some("/proc/uptime"))

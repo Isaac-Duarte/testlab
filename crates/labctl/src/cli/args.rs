@@ -188,9 +188,9 @@ pub enum Command {
         #[arg(long)]
         wait: bool,
     },
-    /// Make a base image from a Windows machine (its owner or an admin; about 15 minutes).
-    /// The machine is generalized with sysprep under a safety snapshot and put back as it
-    /// was; the new image shows up in `labctl images` and the New machine wizard.
+    /// Make a base image from a Windows or Linux machine (its owner or an admin). The machine
+    /// is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put
+    /// back as it was; the new image shows up in `labctl images` and the New machine wizard.
     MakeImage {
         /// Machine name, id, or id prefix.
         machine: String,

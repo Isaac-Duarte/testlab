@@ -244,15 +244,15 @@ pub async fn update_image(
     Ok(ApiJson(img))
 }
 
-/// Make a base image from a Windows machine (its owner or an admin). The machine is
-/// generalized with sysprep under a safety snapshot and put back as it was afterwards; the
-/// image is independent of the image the machine came from. 202 + the image (pending) and
-/// the job, about 15 minutes.
+/// Make a base image from a Windows or Linux machine (its owner or an admin). The machine
+/// is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put
+/// back as it was afterwards; the image is independent of the image the machine came from.
+/// 202 + the image (pending) and the job.
 #[utoipa::path(post, path = "/api/machines/{id}/make-image", tag = "images",
     params(("id" = Uuid, Path, description = "Machine id")),
     request_body = MakeImageRequest,
     responses((status = 202, body = MakeImageResponse),
-        (status = 400, body = lab_core::ApiError, description = "Not a Windows machine made by Testlab, or a bad name"),
+        (status = 400, body = lab_core::ApiError, description = "Not a supported Windows or Linux machine made by Testlab, or a bad name"),
         (status = 403, body = lab_core::ApiError),
         (status = 409, body = lab_core::ApiError, description = "Busy, not running or stopped, or not enough disk space")))]
 pub async fn make_image(

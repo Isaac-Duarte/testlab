@@ -9,8 +9,19 @@ use uuid::Uuid;
 
 use super::images::{Lib, create, fake_golden, lib_app};
 use super::*;
-use crate::images::custom::SAFETY_SNAPSHOT;
+use crate::images::custom::{LINUX_GENERALIZE_MARKER, LINUX_MAKE_STEPS, SAFETY_SNAPSHOT};
 use crate::images::{seed, store};
+
+async fn linux_vm(l: &Lib, user: &str, name: &str, variant: &str, size: &str) -> Value {
+    let (m, job) = create(
+        l,
+        user,
+        json!({ "name": name, "os": "linux", "os_variant": variant, "size": size }),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    m
+}
 
 async fn windows(l: &Lib, user: &str, name: &str) -> Value {
     let (m, job) = create(
@@ -285,17 +296,56 @@ async fn refusals_explain_themselves() {
     }
     let l = lib_app().await;
     fake_golden(&l, "win11-24h2").await;
-    fake_golden(&l, "ubuntu-24.04-server").await;
-    let (lin, job) = create(
-        &l,
-        BOB,
-        json!({ "name": "lin", "os": "linux", "os_variant": "ubuntu-24.04-server", "size": "small" }),
+
+    // Imported machines (not created in Testlab) are refused.
+    let imported_id = Uuid::new_v4();
+    let (_, alice) = get(&l.app, "/api/me", ALICE).await;
+    db::insert_machine(
+        &l.app.state.db,
+        &lab_core::Machine {
+            id: imported_id,
+            name: "foreign-box".into(),
+            owner_id: alice["id"].as_str().unwrap().parse().unwrap(),
+            owner_login: ALICE.into(),
+            os: lab_core::OsFamily::Linux,
+            os_variant: "imported".into(),
+            provider: lab_core::ProviderKind::Libvirt,
+            backend_ref: "foreign-box".into(),
+            state: MachineState::Running,
+            resources: Resources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 24,
+            },
+            agent_profile_id: None,
+            agent_installed: false,
+            agent_state: lab_core::AgentState::NotInstalled,
+            agent_version: None,
+            ip_address: None,
+            notes: String::new(),
+            shared: false,
+            imported: true,
+            created_at: db::now(),
+            expires_at: None,
+            keep_running: false,
+            last_activity_at: None,
+            idle_stop_at: None,
+            idle_stopped_hours: None,
+            state_changed_at: db::now(),
+            disk_used_gib: None,
+            archive: None,
+            network_condition: lab_core::NetworkCondition::normal(),
+            network_error: None,
+        },
     )
-    .await;
-    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
-    let (s, v) = make(&l, BOB, lin["id"].as_str().unwrap(), "lin").await;
+    .await
+    .unwrap();
+    let (s, v) = make(&l, ALICE, &imported_id.to_string(), "from-imported").await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-    assert!(v["message"].as_str().unwrap().contains("Linux"), "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("wasn't created"),
+        "{v}"
+    );
 
     let w = windows(&l, BOB, "w").await;
     let mid = w["id"].as_str().unwrap();
@@ -518,4 +568,304 @@ async fn the_agent_in_an_image_comes_with_its_clones() {
     wait_job(&l.app, v["job"]["id"].as_str().unwrap()).await;
     let img = image(&l, &iid).await.unwrap();
     assert_eq!(img["custom"]["agent_first_boot"], false, "{img}");
+}
+
+#[tokio::test]
+async fn linux_server_and_desktop_make_image_and_clone_with_cloud_init_seed() {
+    if !seed::xorriso_available() {
+        return;
+    }
+    let l = lib_app().await;
+    get(&l.app, "/api/me", CAROL).await;
+    fake_golden(&l, "ubuntu-24.04-server").await;
+    fake_golden(&l, "ubuntu-24.04-desktop").await;
+
+    for (variant, size, src_name, img_name, clone_name) in [
+        (
+            "ubuntu-24.04-server",
+            "small",
+            "srv-dev",
+            "Ubuntu Server + Docker",
+            "srv-clone",
+        ),
+        (
+            "ubuntu-24.04-desktop",
+            "medium",
+            "desk-dev",
+            "Ubuntu Desktop + IDE",
+            "desk-clone",
+        ),
+    ] {
+        let src = linux_vm(&l, BOB, src_name, variant, size).await;
+        let mid = src["id"].as_str().unwrap();
+        let vm = src["backend_ref"].as_str().unwrap();
+        assert_eq!(machine(&l, mid).await["state"], "running");
+
+        // Someone else can't make a base image from Bob's machine.
+        let (s, v) = make(&l, CAROL, mid, "Carol's Linux").await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+        l.app.provider.clear_calls();
+        l.app.provider.execs.lock().unwrap().clear();
+        let (s, v) = make(&l, BOB, mid, img_name).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        assert_eq!(v["image"]["state"], "pending");
+        assert_eq!(v["job"]["kind"], "make_image");
+        assert_eq!(
+            v["job"]["steps"].as_array().unwrap().len(),
+            LINUX_MAKE_STEPS.len()
+        );
+        let iid = v["image"]["id"].as_str().unwrap().to_owned();
+        let job = wait_job(&l.app, v["job"]["id"].as_str().unwrap()).await;
+        assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+
+        // Generalization script ran inside the Linux guest via /bin/sh -c.
+        let execs = l.app.provider.execs.lock().unwrap().clone();
+        let generalize_exec = execs
+            .iter()
+            .find(|(target, prog, args)| {
+                target == vm
+                    && prog == "/bin/sh"
+                    && args
+                        .get(1)
+                        .is_some_and(|s| s.starts_with(LINUX_GENERALIZE_MARKER))
+            })
+            .expect("Linux generalization script must run via guest agent");
+        let script = &generalize_exec.2[1];
+        assert!(script.contains("cloud-init clean --logs --seed"));
+        assert!(script.contains(": > /etc/machine-id"));
+        assert!(script.contains("rm -f /etc/ssh/ssh_host_*"));
+        assert!(script.contains("/usr/local/avacee/sip_agent"));
+        assert!(script.contains("sync"));
+
+        // Safety snapshot -> flatten -> revert -> delete_snapshot, machine back running.
+        let calls: Vec<String> = l
+            .app
+            .provider
+            .calls()
+            .into_iter()
+            .filter(|c| {
+                ["snapshot:", "flatten_disk:", "revert:", "delete_snapshot:"]
+                    .iter()
+                    .any(|p| c.starts_with(p))
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                format!("snapshot:{vm}"),
+                format!("flatten_disk:{vm}"),
+                format!("revert:{vm}"),
+                format!("delete_snapshot:{vm}")
+            ]
+        );
+        assert_eq!(machine(&l, mid).await["state"], "running");
+        let (_, snaps) = get(&l.app, &format!("/api/machines/{mid}/snapshots"), BOB).await;
+        assert!(!snaps.to_string().contains(SAFETY_SNAPSHOT), "{snaps}");
+
+        // Image metadata preserves os = linux and os_variant (server vs desktop).
+        let img = image(&l, &iid).await.unwrap();
+        assert_eq!(img["state"], "ready", "{img}");
+        assert_eq!(img["catalog_id"], variant);
+        assert_eq!(img["custom"]["os"], "linux");
+        assert_eq!(img["custom"]["source_machine_name"], src_name);
+        let path = std::path::PathBuf::from(img["path"].as_str().unwrap());
+        assert!(path.starts_with(l.dir.path().join("images/golden")));
+        assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+
+        // Job log never leaks host paths.
+        let (_, log) = get(&l.app, &format!("/api/jobs/{}/log", job.id), BOB).await;
+        let data = l.dir.path().to_string_lossy().to_string();
+        assert!(!log.to_string().contains(&data), "host path leaked: {log}");
+
+        // Clone from the custom Linux base image gets a cloud-init seed ISO with chpasswd.
+        let (clone, job) = create(
+            &l,
+            CAROL,
+            json!({
+                "name": clone_name,
+                "os": "linux",
+                "os_variant": variant,
+                "size": size,
+                "base_image_id": iid
+            }),
+        )
+        .await;
+        assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+        assert_eq!(clone["os"], "linux");
+        assert_eq!(clone["os_variant"], variant);
+        let cid: Uuid = clone["id"].as_str().unwrap().parse().unwrap();
+        let g = store::get_guest(&l.app.state.db, &l.app.state.secrets, cid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(g.image_id.unwrap().to_string(), iid);
+        assert_eq!(g.username, "labadmin");
+        let iso = std::fs::read(g.seed_path.unwrap()).unwrap();
+        let text = String::from_utf8_lossy(&iso);
+        assert!(text.contains("#cloud-config"));
+        assert!(text.contains(&format!("hostname: \"{}\"", g.hostname)));
+        assert!(text.contains("chpasswd:"));
+        assert!(text.contains(&g.password));
+        assert_eq!(image(&l, &iid).await.unwrap()["used_by"], 1);
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_linux_machine_is_started_generalized_and_stopped_again() {
+    if !seed::xorriso_available() {
+        return;
+    }
+    let l = lib_app().await;
+    fake_golden(&l, "ubuntu-24.04-server").await;
+    let src = linux_vm(&l, BOB, "srv-stopped", "ubuntu-24.04-server", "small").await;
+    let mid = src["id"].as_str().unwrap();
+    let vm = src["backend_ref"].as_str().unwrap().to_owned();
+    let job = act(&l.app, &format!("/api/machines/{mid}/stop"), BOB, json!({})).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+
+    l.app.provider.clear_calls();
+    let (s, v) = make(&l, BOB, mid, "Linux from stopped").await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let job = wait_job(&l.app, v["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert!(l.app.provider.calls().contains(&format!("start:{vm}")));
+    assert_eq!(l.app.provider.vm(&vm).unwrap().state, MachineState::Stopped);
+    assert_eq!(machine(&l, mid).await["state"], "stopped");
+}
+
+#[tokio::test]
+async fn linux_failure_and_cancel_put_the_machine_back() {
+    if !seed::xorriso_available() {
+        return;
+    }
+    let l = lib_app().await;
+    fake_golden(&l, "ubuntu-24.04-server").await;
+    let src = linux_vm(&l, BOB, "srv-fail", "ubuntu-24.04-server", "small").await;
+    let mid = src["id"].as_str().unwrap();
+    let vm = src["backend_ref"].as_str().unwrap().to_owned();
+
+    // 1. Failure during generalization reverts the machine and cleans up the image row.
+    *l.app.provider.exec_handler.lock().unwrap() = Some(std::sync::Arc::new(|prog, args| {
+        if prog == "/bin/sh"
+            && args
+                .get(1)
+                .is_some_and(|s| s.starts_with(LINUX_GENERALIZE_MARKER))
+        {
+            return Some(lab_core::ExecOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "cloud-init: command not found\n".into(),
+            });
+        }
+        None
+    }));
+    let (s, v) = make(&l, BOB, mid, "Broken Linux").await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let iid = v["image"]["id"].as_str().unwrap().to_owned();
+    let job = wait_job(&l.app, v["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(job.state, JobState::Failed, "{job:?}");
+    assert!(
+        job.error
+            .unwrap()
+            .message
+            .contains("cloud-init: command not found")
+    );
+    assert!(image(&l, &iid).await.is_none());
+    let fake = l.app.provider.vm(&vm).unwrap();
+    assert_eq!(fake.state, MachineState::Running);
+    assert!(fake.snapshots.iter().all(|s| s.name != SAFETY_SNAPSHOT));
+    assert_eq!(machine(&l, mid).await["state"], "running");
+
+    // 2. Cancellation after safety snapshot reverts the machine and deletes the snapshot.
+    l.app.provider.exec_handler.lock().unwrap().take();
+    *l.app.provider.op_delay.lock().unwrap() = std::time::Duration::from_millis(300);
+    let (s, v) = make(&l, BOB, mid, "Cancelled Linux").await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let iid = v["image"]["id"].as_str().unwrap().to_owned();
+    let jid = v["job"]["id"].as_str().unwrap();
+    for _ in 0..100 {
+        if l.app
+            .provider
+            .vm(&vm)
+            .unwrap()
+            .snapshots
+            .iter()
+            .any(|s| s.name == SAFETY_SNAPSHOT)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (s, _) = post(&l.app, &format!("/api/jobs/{jid}/cancel"), BOB, json!({})).await;
+    assert!(s.is_success(), "{s}");
+    let job = wait_job(&l.app, jid).await;
+    assert_eq!(job.state, JobState::Cancelled, "{job:?}");
+    for _ in 0..200 {
+        let fake = l.app.provider.vm(&vm).unwrap();
+        if image(&l, &iid).await.is_none()
+            && fake.snapshots.iter().all(|s| s.name != SAFETY_SNAPSHOT)
+        {
+            assert_eq!(fake.state, MachineState::Running);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("Linux machine not cleaned up after cancel");
+}
+
+#[tokio::test]
+async fn linux_agent_in_base_image_registers_on_first_boot() {
+    if !seed::xorriso_available() {
+        return;
+    }
+    let l = lib_app().await;
+    fake_golden(&l, "ubuntu-24.04-server").await;
+    let src = linux_vm(&l, BOB, "srv-agent", "ubuntu-24.04-server", "small").await;
+    let mid: Uuid = src["id"].as_str().unwrap().parse().unwrap();
+    let profile = Uuid::new_v4();
+    db::set_agent_profile(&l.app.state.db, mid, Some(profile))
+        .await
+        .unwrap();
+    db::set_agent_state(
+        &l.app.state.db,
+        mid,
+        lab_core::AgentState::Installed,
+        Some(Some("3.1.0")),
+    )
+    .await
+    .unwrap();
+
+    // Linux generalization scrubs the agent identity, so clones always register on first boot.
+    let (s, v) = make(&l, BOB, &mid.to_string(), "Ubuntu + Agent").await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let iid = v["image"]["id"].as_str().unwrap().to_owned();
+    let job = wait_job(&l.app, v["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    let img = image(&l, &iid).await.unwrap();
+    assert_eq!(img["custom"]["agent_profile_id"], profile.to_string());
+    assert_eq!(img["custom"]["agent_version"], "3.1.0");
+    assert_eq!(img["custom"]["agent_first_boot"], true, "{img}");
+
+    let (c, job) = create(
+        &l,
+        BOB,
+        json!({
+            "name": "srv-agent-clone",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04-server",
+            "size": "small",
+            "base_image_id": iid
+        }),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    let (_, a) = get(
+        &l.app,
+        &format!("/api/machines/{}/agent", c["id"].as_str().unwrap()),
+        BOB,
+    )
+    .await;
+    assert_eq!(a["version"], "3.1.0");
+    assert!(a["message"].as_str().unwrap().contains("first boot"), "{a}");
 }

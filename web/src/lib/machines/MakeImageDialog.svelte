@@ -1,29 +1,34 @@
 <script lang="ts">
-	// Make a base image from a Windows machine: what happens to the machine,
+	// Make a base image from a Windows or Linux machine: what happens to the machine,
 	// how long it takes and what it costs on disk, then the job. labd checks everything again
 	// and its refusals show here.
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { makeImage } from '#lib/data/actions.js';
 	import { catalogQuery } from '#lib/data/queries.svelte.js';
 	import { estimateText } from '#lib/domain/catalog.js';
+	import { defaultMakeImageSecs } from '#lib/domain/images.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import LearnMore from '#lib/ui/LearnMore.svelte';
 
 	let { open = $bindable(false), m }: { open?: boolean; m: Machine } = $props();
-	// This host's recent runs for this system, else the typical 15 minutes.
+	// This host's recent runs for this system, else the OS's typical figure.
 	const cat = catalogQuery();
 	const takes = $derived(
-		estimateText(cat.data?.os.find((o) => o.id === m.os_variant)?.make_image, 15 * 60)
+		estimateText(
+			cat.data?.os.find((o) => o.id === m.os_variant)?.make_image,
+			defaultMakeImageSecs(m.os)
+		)
 	);
 
 	let name = $state('');
 	let description = $state('');
 	let busy = $state(false);
 	let error = $state<unknown>(null);
+	const linux = $derived(m.os === 'linux');
 	const running = $derived(m.state === 'running');
-	const agentOnBoot = $derived(!running && m.agent_state === 'installed');
+	const agentOnBoot = $derived(!linux && !running && m.agent_state === 'installed');
 	const valid = $derived(name.trim().length > 0 && name.trim().length <= 64);
 
 	$effect(() => {
@@ -88,10 +93,18 @@
 			<ol class="steps">
 				<li>Takes a safety snapshot of {m.name}{running ? ', including what’s running' : ''}.</li>
 				<li>
-					{running ? 'Generalizes' : 'Starts it, then generalizes'} Windows with sysprep, so every machine
-					made from the image gets its own name, account password and identity. Apps stay. Store apps
-					don’t update on their own on Testlab machines, since sysprep refuses apps updated for one account;
-					any that were updated are removed first.
+					{#if linux}
+						{running ? 'Generalizes' : 'Starts it, then generalizes'} Linux with cloud-init, so every
+						machine made from the image gets its own hostname, password, machine ID and SSH host keys.
+						Installed packages, files and settings stay{m.agent_state === 'installed'
+							? ', and the ControlUp agent’s device identity is cleared so each new machine registers on its own'
+							: ''}.
+					{:else}
+						{running ? 'Generalizes' : 'Starts it, then generalizes'} Windows with sysprep, so every machine
+						made from the image gets its own name, account password and identity. Apps stay. Store apps
+						don’t update on their own on Testlab machines, since sysprep refuses apps updated for one
+						account; any that were updated are removed first.
+					{/if}
 				</li>
 				<li>Saves its disk as a new, independent base image.</li>
 				<li>

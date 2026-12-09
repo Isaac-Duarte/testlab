@@ -93,7 +93,7 @@
 		{
 			label: 'Make base image',
 			kind: 'sec',
-			what: 'Windows only. Generalizes the machine with sysprep and saves it as a base image anyone can create machines from, with its apps and settings (Store apps too: they don’t update on their own, so sysprep keeps them). About 15 minutes; the machine is then put back as it was.',
+			what: 'Windows and Linux. Generalizes the machine (sysprep on Windows, cloud-init on Linux) and saves it as a base image anyone can create machines from, with its apps, files and settings. About 3 minutes on Linux, 15 minutes on Windows; the machine is then put back as it was.',
 			safe: 'Safe. The machine comes back unchanged',
 			s: 'ok'
 		},

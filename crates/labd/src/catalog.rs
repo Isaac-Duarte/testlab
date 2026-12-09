@@ -347,9 +347,8 @@ mod tests {
         assert!(desk.unavailable.is_none());
         assert!(desk.min.memory_mib >= 4096);
         // Same ids the web UI's static list uses.
-        for id in ["fedora-45-workstation", "macos-15"] {
-            assert!(c.os_entry(id).unwrap().unavailable.is_some(), "{id}");
-        }
+        assert!(c.os_entry("fedora-45-workstation").is_none());
+        assert!(c.os_entry("macos-15").unwrap().unavailable.is_some());
         // Additional Windows editions built with the same autounattend flow as Windows 11.
         for (id, drivers, key, server) in [
             ("win11-24h2", "w11", true, false),

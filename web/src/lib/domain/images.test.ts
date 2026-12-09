@@ -3,7 +3,9 @@ import type { CatalogMedia } from '#lib/api/types/CatalogMedia.js';
 import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
 import type { Image } from '#lib/api/types/Image.js';
 import {
+	canMakeBaseImage,
 	checkHostPath,
+	defaultMakeImageSecs,
 	deleteBlocker,
 	deleteEffect,
 	fileSize,
@@ -229,5 +231,28 @@ describe('library helpers', () => {
 		expect(checkHostPath('Win11.iso')).toMatch(/starting with \//);
 		expect(checkHostPath('/srv/iso/')).toMatch(/folder/);
 		expect(checkHostPath(' /srv/iso/Win11.iso ')).toBeUndefined();
+	});
+
+	it('allows Make base image for managed Windows and Linux machines, not imported or macOS', () => {
+		const base = {
+			os: 'linux' as const,
+			os_variant: 'ubuntu-24.04-server',
+			imported: false,
+			state: 'running' as const
+		};
+		expect(canMakeBaseImage(base, true)).toBe(true);
+		expect(
+			canMakeBaseImage({ ...base, os_variant: 'ubuntu-24.04-desktop', state: 'stopped' }, true)
+		).toBe(true);
+		expect(canMakeBaseImage({ ...base, os: 'windows', os_variant: 'win11-24h2' }, true)).toBe(true);
+		expect(canMakeBaseImage(base, false)).toBe(false);
+		expect(canMakeBaseImage({ ...base, imported: true }, true)).toBe(false);
+		expect(canMakeBaseImage({ ...base, os_variant: 'imported' }, true)).toBe(false);
+		expect(canMakeBaseImage({ ...base, os: 'mac_os', os_variant: 'macos-15' }, true)).toBe(false);
+		expect(canMakeBaseImage({ ...base, state: 'archived' }, true)).toBe(false);
+		expect(canMakeBaseImage({ ...base, state: 'creating' }, true)).toBe(false);
+		expect(canMakeBaseImage(undefined, true)).toBe(false);
+		expect(defaultMakeImageSecs('linux')).toBe(180);
+		expect(defaultMakeImageSecs('windows')).toBe(900);
 	});
 });

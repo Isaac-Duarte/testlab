@@ -1,28 +1,31 @@
 # Testlab
 
-Self-hosted portal where your team creates and uses test machines (Windows, Linux, ChromeOS Flex, GPU Linux desktops, macOS) from a browser, with one-click ControlUp agent install.
+Self-hosted portal for test machines: people create Windows and Linux VMs from base images, use them in the browser, snapshot and reset them, and install the ControlUp agent from agent profiles. One host, reached over Tailscale.
 
-> Status: under construction. See [docs/BACKLOG.md](docs/BACKLOG.md).
+> Status: under construction. See [docs/BACKLOG.md](docs/BACKLOG.md). User and admin docs: `/docs/` on any Testlab (source in `docs-site/`).
 
 ## Quick start (host admin)
 ```sh
-cargo run -p labctl -- doctor     # checks KVM, libvirt, GPU, disk — tells you how to fix anything red
-cargo run -p labd                 # starts the portal (dev)
+cargo run -p labctl -- doctor     # checks KVM, libvirt, Tailscale, disk; a "Fix:" for anything red
+deploy/install.sh --dry-run       # what the install would do
+sudo deploy/install.sh            # build, install, start, publish on the tailnet
 ```
-Teammates just open the portal URL over Tailscale; there's no account to create.
+Open the printed address (like `https://testlab.example.ts.net:7610`) first: the first person to sign in becomes the admin. Everyone else just opens it from the tailnet; there are no accounts. Upgrade: `git pull && sudo deploy/install.sh`.
 
 ## Layout
 | Path | What |
 |---|---|
 | `crates/lab-core` | Domain model + `Provider` trait (the contract every backend implements) |
 | `crates/lab-libvirt` | KVM/libvirt backend |
-| `crates/labd` | Daemon: JSON API, jobs, auth, serves the web UI |
+| `crates/labd` | Daemon: JSON API, jobs, auth; serves the web UI and the docs |
 | `crates/labctl` | CLI + `doctor` |
-| `web/` | SvelteKit UI (types in `web/src/lib/api/types` are generated from `lab-core`) |
-| `site/` | Astro Starlight docs, served at `/help` |
-| `docs/` | Backlog, ADRs, [voice and copy guide](docs/voice.md) |
+| `web/` | SvelteKit UI (types in `web/src/lib/api/types` are generated from Rust); browser tests in `web/e2e` |
+| `docs-site/` | Astro Starlight docs, served at `/docs/` (in-app Help stays at `/help`) |
+| `deploy/` | install.sh, systemd unit, guacd |
+| `docs/` | Backlog, ADRs, [voice and copy guide](docs/voice.md), storage and agent notes |
 
 ## Dev checks (must pass before merge)
 ```sh
-./ci.sh
+./ci.sh            # Rust, web, docs build, browser tests
+./ci.sh --no-e2e   # without the browser tests
 ```

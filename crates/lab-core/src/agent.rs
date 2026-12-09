@@ -297,5 +297,9 @@ api_type! {
         #[serde(with = "time::serde::rfc3339::option")]
         pub checked_at: Option<OffsetDateTime>,
         pub logs: Option<AgentLogsInfo>,
+        /// Installed with "Start on first boot" (Windows ONLYSTARTONBOOT=1) and the machine
+        /// hasn't restarted since: the agent registers with ControlUp on the next boot.
+        #[serde(default)]
+        pub starts_on_next_boot: bool,
     }
 }

@@ -3,7 +3,7 @@
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{OsFamily, SizePreset};
+use crate::{Job, OsFamily, SizePreset};
 
 api_type! {
     /// `GET /api/catalog`: what can be created right now, and the size presets.
@@ -128,6 +128,56 @@ api_type! {
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
+        /// Set for a base image made from a machine (WP-21); absent for catalog images.
+        /// Its `catalog_id` is the catalog OS it is based on, `kind` is `golden`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub custom: Option<CustomImageInfo>,
+    }
+
+    /// What a base image made from a machine adds to [`Image`] (WP-21).
+    pub struct CustomImageInfo {
+        pub description: String,
+        pub os: OsFamily,
+        pub created_by: Uuid,
+        pub created_by_login: String,
+        /// The machine it was made from (it may have been deleted since).
+        pub source_machine_id: Uuid,
+        pub source_machine_name: String,
+        /// That machine's disk size: machines made from the image get at least this much.
+        pub disk_gib: u64,
+        /// Agent profile of the ControlUp agent installed in the image, if any.
+        #[serde(default)]
+        pub agent_profile_id: Option<Uuid>,
+        #[serde(default)]
+        pub agent_version: Option<String>,
+    }
+
+    /// `POST /api/machines/{id}/make-image` (the machine's owner or an admin): generalize a
+    /// copy of a Windows machine with sysprep and save it as a new base image.
+    pub struct MakeImageRequest {
+        /// Unique among base images (1-64 characters).
+        pub name: String,
+        #[serde(default)]
+        pub description: String,
+    }
+
+    /// 202 response of `POST /api/machines/{id}/make-image`.
+    pub struct MakeImageResponse {
+        /// The new image (state `pending` until the job finishes).
+        pub image: Image,
+        pub job: Job,
+    }
+
+    /// `PATCH /api/images/{id}` (a custom image's creator or an admin); omitted = unchanged.
+    #[derive(Default)]
+    pub struct UpdateImageRequest {
+        #[serde(default)]
+        #[ts(optional)]
+        pub name: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        pub description: Option<String>,
     }
 
     /// `POST /api/images/download` (admins): download a catalog entry's file.

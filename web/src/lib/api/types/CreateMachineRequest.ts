@@ -33,4 +33,9 @@ network?: string,
  * Delete automatically after this many days (1-365). Stored as the machine's
  * `expires_at`; Testlab doesn't act on it yet.
  */
-expires_in_days?: number, };
+expires_in_days?: number, 
+/**
+ * A base image made from a machine (WP-21, `Image::custom` set) to clone instead
+ * of the catalog image; it must be based on `os_variant`.
+ */
+base_image_id?: string, };

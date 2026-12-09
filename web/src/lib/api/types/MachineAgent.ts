@@ -29,4 +29,9 @@ message: string | null,
  * The agent's Windows service / Linux unit and its state, e.g.
  * "ControlUp Agent Manager (cuAgentManager): Running".
  */
-service: string | null, checked_at: string | null, logs: AgentLogsInfo | null, };
+service: string | null, checked_at: string | null, logs: AgentLogsInfo | null, 
+/**
+ * Installed with "Start on first boot" (Windows ONLYSTARTONBOOT=1) and the machine
+ * hasn't restarted since: the agent registers with ControlUp on the next boot.
+ */
+starts_on_next_boot: boolean, };

@@ -134,6 +134,8 @@ api_type! {
         DownloadImage, BuildGolden, InstallAgent, UninstallAgent, CollectLogs, CheckAgent,
         Snapshot, Revert, DeleteSnapshot,
         ArchiveMachine, RestoreMachine, BackupImage, RestoreImage,
+        /// WP-21: make a base image from a machine.
+        MakeImage,
     }
 
     #[derive(Copy, Eq, Hash)]

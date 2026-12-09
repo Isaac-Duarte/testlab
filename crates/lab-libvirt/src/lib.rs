@@ -1176,6 +1176,22 @@ impl Provider for LibvirtProvider {
         with_progress(work, &mut rx, progress).await
     }
 
+    async fn flatten_disk(
+        &self,
+        backend_ref: &str,
+        dest: &Path,
+        progress: lab_core::ProgressFn<'_>,
+    ) -> LabResult<u64> {
+        let (tx, mut rx) = tokio::sync::watch::channel(0f32);
+        let (name, dest) = (backend_ref.to_owned(), dest.to_owned());
+        let work = self.blocking(move |inner, conn| {
+            storage::flatten_disk_blocking(inner, conn, &name, &dest, &move |p| {
+                let _ = tx.send(p);
+            })
+        });
+        with_progress(work, &mut rx, progress).await
+    }
+
     async fn remove_exported(&self, backend_ref: &str) -> LabResult<()> {
         let name = backend_ref.to_owned();
         self.blocking(move |inner, conn| delete_blocking(inner, conn, &name, true))

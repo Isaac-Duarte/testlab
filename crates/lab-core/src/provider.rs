@@ -150,6 +150,23 @@ pub trait Provider: Send + Sync {
         Ok(())
     }
 
+    // ---- base images from machines (WP-21, ADR-0004). Default: not supported. ----
+
+    /// Write a **stopped** machine's system disk to `dest` (which must not exist) as one
+    /// self-contained qcow2: the backing chain flattened, uncompressed, no snapshots.
+    /// Doesn't change the machine. Returns the bytes `dest` takes.
+    async fn flatten_disk(
+        &self,
+        backend_ref: &str,
+        dest: &std::path::Path,
+        progress: ProgressFn<'_>,
+    ) -> LabResult<u64> {
+        let _ = (backend_ref, dest, progress);
+        Err(crate::LabError::unsupported(
+            "Making a base image from a machine",
+        ))
+    }
+
     /// Make a [`Ownership::Legacy`] machine this labd's own (e.g. stamp the labd instance id
     /// into its metadata). Called by the reconciler only for legacy machines that labd's
     /// database already has. Backends without instance ownership have nothing to do.

@@ -194,14 +194,12 @@ async fn network_and_expiry_options() {
     let mut body = linux("on-office");
     body["network"] = json!("office");
     let (s, v) = post(&app, "/api/machines", ALICE, body).await;
-    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
-    assert_api_error(&v, "unsupported");
-    assert!(
-        v["message"]
-            .as_str()
-            .unwrap()
-            .contains("\"office\" network"),
-        "{v}"
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_api_error(&v, "invalid");
+    // Reads as a sentence (not "... is not supported for this machine type").
+    assert_eq!(
+        v["message"],
+        "There's no \"office\" network; machines can only use the \"lab\" network for now"
     );
     assert!(v["hint"].as_str().unwrap().contains("\"lab\""), "{v}");
 

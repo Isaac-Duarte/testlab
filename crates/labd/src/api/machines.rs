@@ -537,9 +537,9 @@ pub async fn create_machine(
     let network = match req.network.as_deref().map(str::trim) {
         None | Some("") | Some("lab") => st.config.network.clone(),
         Some(other) => {
-            return Err(LabError::unsupported_with_hint(
-                format!("The \"{other}\" network"),
-                "Use the \"lab\" network (the private lab network). Other networks, like the office LAN, arrive in a later release.",
+            return Err(LabError::invalid(
+                format!("There's no \"{other}\" network; machines can only use the \"lab\" network for now"),
+                Some("Use \"lab\" (the private lab network), or leave the network out. Other networks, like the office LAN, come in a later release."),
             )
             .into());
         }

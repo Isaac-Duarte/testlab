@@ -252,6 +252,28 @@ impl JobManager {
         F: FnOnce(JobCtx) -> Fut + Send + 'static,
         Fut: Future<Output = LabResult<()>> + Send + 'static,
     {
+        self.submit_gated(kind, machine_id, user_id, message, steps, None, work)
+            .await
+    }
+
+    /// [`submit_with_steps`](Self::submit_with_steps), and the job also waits (queued) for a
+    /// permit of `gate` before it takes a worker: e.g. a bulk create (WP-15) lets only a
+    /// few of its jobs run at a time, so the other jobs aren't stuck behind it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_gated<F, Fut>(
+        &self,
+        kind: JobKind,
+        machine_id: Option<Uuid>,
+        user_id: Uuid,
+        message: impl Into<String>,
+        steps: Vec<String>,
+        gate: Option<Arc<Semaphore>>,
+        work: F,
+    ) -> LabResult<Job>
+    where
+        F: FnOnce(JobCtx) -> Fut + Send + 'static,
+        Fut: Future<Output = LabResult<()>> + Send + 'static,
+    {
         let id = Uuid::new_v4();
         let token = CancellationToken::new();
         {
@@ -309,7 +331,7 @@ impl JobManager {
             }
             this.events.send(Event::Job(job.clone()));
             let _ = queued_tx.send(Ok(job.clone()));
-            this.run(job, token, work).await
+            this.run(job, token, gate, work).await
         });
         // No await between inserting the entry and this, so nothing can drop us in between.
         if let Some(a) = self.active.lock().unwrap().get_mut(&id) {
@@ -380,8 +402,13 @@ impl JobManager {
         }
     }
 
-    async fn run<F, Fut>(self, job: Job, token: CancellationToken, work: F)
-    where
+    async fn run<F, Fut>(
+        self,
+        job: Job,
+        token: CancellationToken,
+        gate: Option<Arc<Semaphore>>,
+        work: F,
+    ) where
         F: FnOnce(JobCtx) -> Fut + Send + 'static,
         Fut: Future<Output = LabResult<()>> + Send + 'static,
     {
@@ -395,9 +422,20 @@ impl JobManager {
             timing: timing.clone(),
         };
         let mut ran_for = Duration::ZERO;
-        let permit = tokio::select! {
-            p = self.workers.clone().acquire_owned() => p.ok(),
-            _ = token.cancelled() => None,
+        // The gate first (if any), so a job waiting for it doesn't hold a worker.
+        let gated = match gate {
+            None => Some(None),
+            Some(g) => tokio::select! {
+                p = g.acquire_owned() => p.ok().map(Some),
+                _ = token.cancelled() => None,
+            },
+        };
+        let permit = match gated {
+            None => None,
+            Some(gate_permit) => tokio::select! {
+                p = self.workers.clone().acquire_owned() => p.ok().map(|p| (p, gate_permit)),
+                _ = token.cancelled() => None,
+            },
         };
         let outcome = match permit {
             None => Outcome::Cancelled,

@@ -9,6 +9,10 @@ import type { BuildImageRequest } from './types/BuildImageRequest.js';
 import type { CatalogResponse } from './types/CatalogResponse.js';
 import type { CreateMachineRequest } from './types/CreateMachineRequest.js';
 import type { CreateMachineResponse } from './types/CreateMachineResponse.js';
+import type { CreateMachinesRequest } from './types/CreateMachinesRequest.js';
+import type { CreateMachinesResponse } from './types/CreateMachinesResponse.js';
+import type { NetworkCondition } from './types/NetworkCondition.js';
+import type { NetworkOptions } from './types/NetworkOptions.js';
 import type { CreateSnapshotRequest } from './types/CreateSnapshotRequest.js';
 import type { DeleteMachineRequest } from './types/DeleteMachineRequest.js';
 import type { DownloadImageRequest } from './types/DownloadImageRequest.js';
@@ -183,6 +187,12 @@ export const api = Object.assign(call, {
 	machines: (q: ListMachinesQuery = { all: false }) => get<Machine[]>(`/machines${queryString(q.all ? { all: true } : {})}`),
 	machine: (id: string) => get<Machine>(`/machines/${enc(id)}`),
 	createMachine: (req: CreateMachineRequest) => request<CreateMachineResponse>('POST', '/machines', req),
+	/** 2-10 machines named NAME-1 to NAME-N; quota and host RAM are checked for all first. */
+	createMachines: (req: CreateMachinesRequest) => request<CreateMachinesResponse>('POST', '/machines/batch', req),
+	/** Presets, bounds of custom values, and what this host can apply. */
+	networkOptions: () => get<NetworkOptions>('/network-conditions'),
+	/** Change the network condition live (anyone who can use the machine). */
+	setNetwork: (id: string, c: NetworkCondition) => request<Machine>('PUT', `/machines/${enc(id)}/network`, c),
 	updateMachine: (id: string, req: UpdateMachineRequest) =>
 		request<Machine>('PATCH', `/machines/${enc(id)}`, req),
 	startMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/start`),

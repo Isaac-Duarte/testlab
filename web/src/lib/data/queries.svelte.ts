@@ -29,6 +29,10 @@ export function teamSettingsQuery() {
 	return createQuery(() => ({ queryKey: keys.teamSettings, queryFn: api.teamSettings, staleTime: 5 * 60_000 }));
 }
 
+export function networkOptionsQuery() {
+	return createQuery(() => ({ queryKey: keys.networkOptions, queryFn: api.networkOptions, staleTime: 5 * 60_000 }));
+}
+
 export function catalogQuery() {
 	return createQuery(() => ({ queryKey: keys.catalog, queryFn: api.catalog, staleTime: 60_000 }));
 }

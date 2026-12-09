@@ -419,6 +419,10 @@ struct MachineRow {
     last_activity_at: Option<String>,
     #[sqlx(default)]
     idle_stopped_hours: Option<i64>,
+    #[sqlx(default)]
+    network_condition: Option<String>,
+    #[sqlx(default)]
+    network_error: Option<String>,
 }
 
 /// Bytes → GiB, rounded to 0.1.
@@ -474,6 +478,13 @@ impl TryFrom<MachineRow> for Machine {
                 }),
                 _ => None,
             },
+            // Unreadable (a newer labd's condition): treated as normal rather than failing.
+            network_condition: r
+                .network_condition
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
+            network_error: r.network_error,
         })
     }
 }
@@ -489,9 +500,9 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
                                vcpus, memory_mib, disk_gib, gpu, agent_profile_id, agent_installed,
                                ip_address, notes, shared, imported, created_at, expires_at,
                                state_changed_at, agent_state, agent_version, keep_running,
-                               last_activity_at, expires_set_at)
+                               last_activity_at, expires_set_at, network_condition)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
-                 ?24, ?25, CASE WHEN ?20 IS NULL THEN NULL ELSE ?19 END)",
+                 ?24, ?25, CASE WHEN ?20 IS NULL THEN NULL ELSE ?19 END, ?26)",
     )
     .bind(m.id.to_string())
     .bind(&m.name)
@@ -518,6 +529,7 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
     .bind(&m.agent_version)
     .bind(m.keep_running)
     .bind(m.last_activity_at.map(fmt_ts))
+    .bind(network_json(&m.network_condition))
     .execute(db)
     .await;
     match res {
@@ -728,6 +740,43 @@ pub async fn audit_system(
     .await
     .db()?;
     Ok(())
+}
+
+/// The stored form of a network condition: NULL for normal.
+fn network_json(c: &lab_core::NetworkCondition) -> Option<String> {
+    (!c.is_normal()).then(|| enc_json(c))
+}
+
+fn enc_json<T: Serialize>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
+/// WP-15: store a machine's network condition (applying it is `crate::netcond`'s job).
+pub async fn set_network_condition(
+    db: &Db,
+    id: Uuid,
+    c: &lab_core::NetworkCondition,
+) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET network_condition = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(network_json(c))
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// WP-15: why the condition couldn't be applied (None = fine); `true` if it changed.
+pub async fn set_network_error(db: &Db, id: Uuid, error: Option<&str>) -> LabResult<bool> {
+    let res = sqlx::query(
+        "UPDATE machines SET network_error = ?2 WHERE id = ?1 AND network_error IS NOT ?2",
+    )
+    .bind(id.to_string())
+    .bind(error)
+    .execute(db)
+    .await
+    .db()?;
+    Ok(res.rows_affected() > 0)
 }
 
 pub async fn set_machine_backend_ref(db: &Db, id: Uuid, backend_ref: &str) -> LabResult<()> {

@@ -8,6 +8,7 @@
 	import { splitArchived } from '#lib/domain/archive.js';
 	import { osLabel } from '#lib/domain/catalog.js';
 	import { firstName, plural } from '#lib/domain/format.js';
+	import BatchProgress from '#lib/machines/BatchProgress.svelte';
 	import CapacityStrip from '#lib/machines/CapacityStrip.svelte';
 	import MachineCard from '#lib/machines/MachineCard.svelte';
 	import WelcomeEmpty from '#lib/machines/WelcomeEmpty.svelte';
@@ -51,6 +52,13 @@
 	});
 	const emptyMine = $derived(machines.isSuccess && view === 'mine' && mine.length === 0 && !q.trim());
 	const freshId = $derived(page.url.searchParams.get('new'));
+	// WP-15: machines just created together, from the wizard.
+	const batchIds = $derived((page.url.searchParams.get('batch') ?? '').split(',').filter(Boolean));
+	function dismissBatch() {
+		const u = new URL(page.url.href);
+		u.searchParams.delete('batch');
+		void goto(u, { replace: true, reset: false });
+	}
 </script>
 
 <svelte:head><title>Machines · Testlab</title></svelte:head>
@@ -67,6 +75,8 @@
 	</div>
 
 	<CapacityStrip machines={machines.data} admin={session.isAdmin} />
+
+	{#if batchIds.length && machines.data}<BatchProgress ids={batchIds} machines={machines.data} ondismiss={dismissBatch} />{/if}
 
 	<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
 		<div class="row" style="gap:12px">
@@ -127,7 +137,7 @@
 					ownerName={session.nameOf(m.owner_id, m.owner_login)}
 					showOwner={view !== 'mine'}
 					isMine={m.owner_id === session.me.id}
-					fresh={m.id === freshId}
+					fresh={m.id === freshId || batchIds.includes(m.id)}
 				/>
 			{/each}
 		</div>

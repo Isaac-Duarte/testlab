@@ -36,6 +36,7 @@
 	import Progress from '#lib/ui/Progress.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
+	import NetBadge from '#lib/machines/NetBadge.svelte';
 
 	const session = getSession();
 	const qc = useQueryClient();
@@ -154,6 +155,7 @@
 							<span class="sm muted">{osLabel(m)}, {sizeLine(m.resources)}.</span>
 							{#if m.imported}<span class="chip">Imported</span>{/if}
 							{#if m.shared}<span class="chip">Shared</span>{/if}
+							<NetBadge {m} />
 						</div>
 					</div>
 				</div>

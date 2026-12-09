@@ -26,6 +26,11 @@ pub struct FakeVm {
     pub ownership: Ownership,
     /// Another labd instance's VM (see `add_foreign`): never listed, every call refused.
     pub foreign: bool,
+    /// What `apply_network` last set (WP-15); kept across stop/start like libvirt's
+    /// definition (shaping only means something while it runs).
+    pub net: lab_core::NetworkPlan,
+    /// Bumped by every start: the host-side device ("tap") of a new boot is a new one.
+    pub boots: u32,
 }
 
 pub struct FakeProvider {
@@ -112,6 +117,7 @@ pub const MUTATING_METHODS: &[&str] = &[
     "import_export",
     "discard_export",
     "flatten_disk",
+    "apply_network",
 ];
 
 /// The error the fake (like the libvirt provider) gives for another instance's VM.
@@ -181,6 +187,8 @@ impl FakeProvider {
                 running_snapshots: vec![],
                 ownership,
                 foreign,
+                net: lab_core::NetworkPlan::normal(),
+                boots: 0,
             },
         );
     }
@@ -282,6 +290,15 @@ impl FakeProvider {
         vm.resources.disk_gib * (1 << 30) / 10 + vm.snapshots.len() as u64 * FAKE_SNAPSHOT_BYTES
     }
 
+    /// A stable MAC address per VM.
+    pub fn fake_mac(backend_ref: &str) -> String {
+        let n = backend_ref
+            .bytes()
+            .fold(11u32, |a, b| a.wrapping_mul(131).wrapping_add(b as u32));
+        let b = n.to_be_bytes();
+        format!("52:54:00:{:02x}:{:02x}:{:02x}", b[1], b[2], b[3])
+    }
+
     fn fake_ip(backend_ref: &str) -> String {
         let n = backend_ref
             .bytes()
@@ -344,6 +361,8 @@ impl Provider for FakeProvider {
                 running_snapshots: vec![],
                 ownership: Ownership::Ours,
                 foreign: false,
+                net: lab_core::NetworkPlan::normal(),
+                boots: 0,
             },
         );
         Ok(spec.backend_name.clone())
@@ -353,6 +372,9 @@ impl Provider for FakeProvider {
         self.mutate("start", backend_ref)?;
         self.pause().await;
         self.with_vm(backend_ref, |vm| {
+            if vm.state != MachineState::Running {
+                vm.boots += 1;
+            }
             vm.state = MachineState::Running;
             Ok(())
         })
@@ -598,6 +620,38 @@ impl Provider for FakeProvider {
         Ok(data.len() as u64)
     }
 
+    async fn nic(&self, backend_ref: &str) -> LabResult<lab_core::NicInfo> {
+        self.record("nic", backend_ref);
+        self.with_vm(backend_ref, |vm| {
+            Ok(lab_core::NicInfo {
+                mac: Some(Self::fake_mac(backend_ref)),
+                tap: (vm.state == MachineState::Running).then(|| format!("vnet{}", vm.boots)),
+            })
+        })
+    }
+
+    async fn apply_network(
+        &self,
+        backend_ref: &str,
+        plan: &lab_core::NetworkPlan,
+    ) -> LabResult<lab_core::NicInfo> {
+        self.mutate("apply_network", backend_ref)?;
+        let ours = self.with_vm(backend_ref, |vm| Ok(vm.ownership == Ownership::Ours))?;
+        if !ours {
+            return Err(LabError::forbidden(
+                format!(
+                    "'{backend_ref}' wasn't created by this Testlab, so its network is left alone"
+                ),
+                None,
+            ));
+        }
+        self.with_vm(backend_ref, |vm| {
+            vm.net = plan.clone();
+            Ok(())
+        })?;
+        self.nic(backend_ref).await
+    }
+
     async fn claim(&self, backend_ref: &str) -> LabResult<()> {
         self.record("claim", backend_ref);
         self.check_access(backend_ref, false)?;
@@ -736,6 +790,8 @@ impl Provider for FakeProvider {
                 running_snapshots: vec![],
                 ownership: Ownership::Ours,
                 foreign: false,
+                net: lab_core::NetworkPlan::normal(),
+                boots: 0,
             },
         );
         progress(1.0);

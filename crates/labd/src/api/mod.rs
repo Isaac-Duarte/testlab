@@ -20,6 +20,7 @@ pub mod images;
 pub mod jobs;
 pub mod lifecycle;
 pub mod machines;
+pub mod network;
 pub mod settings;
 pub mod snapshots;
 pub mod team;
@@ -54,6 +55,9 @@ pub mod users;
         machines::list_machines,
         machines::get_machine,
         machines::create_machine,
+        machines::create_machines,
+        network::options,
+        network::set_network,
         machines::update_machine,
         machines::start_machine,
         machines::stop_machine,
@@ -134,6 +138,15 @@ pub mod users;
         lab_core::Health,
         lab_core::CreateMachineRequest,
         lab_core::CreateMachineResponse,
+        lab_core::CreateMachinesRequest,
+        lab_core::CreateMachinesResponse,
+        lab_core::NetworkMode,
+        lab_core::NetworkCondition,
+        lab_core::NetShaping,
+        lab_core::NetPreset,
+        lab_core::NetLimits,
+        lab_core::NetAvailability,
+        lab_core::NetworkOptions,
         lab_core::StopRequest,
         lab_core::DeleteMachineRequest,
         lab_core::UpdateMachineRequest,
@@ -229,6 +242,12 @@ pub fn router(state: AppState) -> Router<AppState> {
             get(machines::get_machine)
                 .patch(machines::update_machine)
                 .delete(machines::delete_machine),
+        )
+        .route("/machines/batch", post(machines::create_machines))
+        .route("/network-conditions", get(network::options))
+        .route(
+            "/machines/{id}/network",
+            axum::routing::put(network::set_network),
         )
         .route("/machines/{id}/start", post(machines::start_machine))
         .route("/machines/{id}/stop", post(machines::stop_machine))

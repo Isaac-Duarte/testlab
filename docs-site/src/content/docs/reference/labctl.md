@@ -21,6 +21,9 @@ Commands:
   me               Who labd thinks you are, and your quota
   machines         List the team's machines (everyone sees every machine)
   machine          Show one machine and its snapshots
+  create           Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota and host RAM are checked for all of them first). Example: `labctl create agent-test --os ubuntu-24.04-server --count 3 --net offline --wait`
+  net              Show or change a machine's network condition, live (no restart). Examples: `labctl net web-1 offline`, `labctl net web-1 slow_wan`, `labctl net web-1 slow --delay 200 --loss 2 --rate 1000`, `labctl net web-1 isolated --group lab1`, `labctl net web-1 normal`
+  net-conditions   The slow-network presets, the bounds of custom values, and what this host supports
   start            Start a machine
   stop             Shut a machine down (asks the guest OS; --force powers it off)
   reboot           Reboot a running machine
@@ -166,6 +169,136 @@ Usage: labctl machine [OPTIONS] <MACHINE>
 Arguments:
   <MACHINE>
           Machine name, id, or id prefix (as shown by `labctl machines`)
+
+Options:
+      --url <URL>
+          labd's base URL
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl create
+
+```text
+Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota and host RAM are checked for all of them first). Example: `labctl create agent-test --os ubuntu-24.04-server --count 3 --net offline --wait`
+
+Usage: labctl create [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+          Machine name (with --count: the base of the names)
+
+Options:
+      --os <OS>
+          Catalog id of the OS, e.g. ubuntu-24.04-server or win11-24h2 (see `labctl catalog`). Optional with --image
+
+      --url <URL>
+          labd's base URL
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+      --size <SIZE>
+          small, medium or large (see `labctl catalog`)
+          
+          [default: small]
+          [possible values: small, medium, large]
+
+      --cpus <CPUS>
+          Custom size: vCPUs (with --memory-gib and --disk-gib; overrides --size)
+
+      --memory-gib <MEMORY_GIB>
+          Custom size: memory in GiB
+
+      --disk-gib <DISK_GIB>
+          Custom size: disk in GiB
+
+      --image <IMAGE>
+          A base image made from a machine (name or id, see `labctl images`)
+
+      --agent <AGENT>
+          Install the ControlUp agent with this profile (name or id) after setup
+
+      --no-clean-snapshot
+          Don't take the "clean" snapshot after setup
+
+      --expires <EXPIRES>
+          Delete it automatically after this many days, e.g. 7d
+
+      --net <NET>
+          Network condition once it's set up: normal, offline, isolated, or a slow preset (slow_wan, lossy, satellite, mobile_3g; see `labctl net-conditions`)
+          
+          [default: normal]
+
+      --count <COUNT>
+          How many to create (2-10)
+
+      --wait
+          Wait until they're ready
+
+  -h, --help
+          Print help
+```
+
+## labctl net
+
+```text
+Show or change a machine's network condition, live (no restart). Examples: `labctl net web-1 offline`, `labctl net web-1 slow_wan`, `labctl net web-1 slow --delay 200 --loss 2 --rate 1000`, `labctl net web-1 isolated --group lab1`, `labctl net web-1 normal`
+
+Usage: labctl net [OPTIONS] <MACHINE> [CONDITION]
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+  [CONDITION]
+          normal, offline, isolated, slow (with --delay/--jitter/--loss/--rate), or a slow preset (see `labctl net-conditions`). Leave out to show the current one
+
+Options:
+      --group <GROUP>
+          isolated: machines with the same group reach each other (default: your other isolated machines without a group)
+
+      --url <URL>
+          labd's base URL
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --delay <DELAY>
+          slow: added round-trip latency in ms
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+      --jitter <JITTER>
+          slow: latency variation in ms
+
+      --loss <LOSS>
+          slow: packet loss in percent
+
+      --rate <RATE>
+          slow: bandwidth cap each way in kbit/s
+
+  -h, --help
+          Print help
+```
+
+## labctl net-conditions
+
+```text
+The slow-network presets, the bounds of custom values, and what this host supports
+
+Usage: labctl net-conditions [OPTIONS]
 
 Options:
       --url <URL>

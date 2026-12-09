@@ -37,6 +37,7 @@ export default defineConfig({
 						'machines/snapshots',
 						'machines/sharing',
 						'machines/lifecycle',
+						'machines/network',
 						'machines/archive'
 					]
 				},

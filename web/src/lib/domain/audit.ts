@@ -67,8 +67,13 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 	const name = str(d.name) || names?.get(str(a.target_id)) || str(a.target_id).slice(0, 8);
 	const snap = str(d.snapshot);
 	switch (a.action) {
-		case 'machine.create':
-			return { what: 'Created machine', on: name, details: [str(d.os_variant), str(d.size)].filter(Boolean).join(', '), group: 'machines', tone: 'ok' };
+		case 'machine.create': {
+			const b = d.batch && typeof d.batch === 'object' ? (d.batch as Record<string, unknown>) : null;
+			const of = b ? `${str(b.index)} of ${str(b.count)} at once` : '';
+			return { what: 'Created machine', on: name, details: [str(d.os_variant), str(d.size), of].filter(Boolean).join(', '), group: 'machines', tone: 'ok' };
+		}
+		case 'machine.network':
+			return { what: 'Changed the network', on: name, details: str(d.before) && str(d.after) ? `${str(d.before)} to ${str(d.after)}` : str(d.after), group: 'machines', tone: 'neutral' };
 		case 'machine.start':
 			return { what: 'Started machine', on: name, details: '', group: 'machines', tone: 'ok' };
 		case 'machine.stop':

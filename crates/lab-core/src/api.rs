@@ -45,6 +45,26 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub base_image_id: Option<Uuid>,
+        /// Network condition (WP-15); omit for normal. It takes effect once the machine is
+        /// set up (after the clean snapshot and an automatic agent install).
+        #[serde(default)]
+        #[ts(optional)]
+        pub network_condition: Option<crate::NetworkCondition>,
+    }
+
+    /// `POST /api/machines/batch`: create several machines with the same choices.
+    pub struct CreateMachinesRequest {
+        /// What each machine gets. Its `name` is the base: the machines are called
+        /// `<name>-1` to `<name>-<count>`.
+        pub machine: CreateMachineRequest,
+        /// How many (2-10). Quota and host RAM are checked for all of them up front.
+        pub count: u32,
+    }
+
+    /// 202 response of `POST /api/machines/batch`: each machine with its create job, in
+    /// order. The jobs queue; a few run at a time.
+    pub struct CreateMachinesResponse {
+        pub machines: Vec<CreateMachineResponse>,
     }
 
     /// 202 response of `POST /api/machines`.
@@ -270,6 +290,8 @@ api_type! {
     }
 
     /// One Server-Sent Event on `GET /api/events`: `{"type": "job", "data": {...}}`.
+    // A machine is the biggest event, and the most common one: boxing it buys nothing.
+    #[allow(clippy::large_enum_variant)]
     #[serde(tag = "type", content = "data", rename_all = "snake_case")]
     pub enum Event {
         /// A job was created or changed (state, message, progress).

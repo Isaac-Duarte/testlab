@@ -151,10 +151,19 @@ gateway address instead of the person.
   run Docker (install.sh starts guacd as root), so it isn't in `docker`. Note that `libvirt`
   membership is root-equivalent, as it is for anything that manages system VMs.
 - **Hardened unit.** `ProtectSystem=strict` (only data_dir, and library/archive folders outside it, are writable), `NoNewPrivileges`,
-  `PrivateTmp`, no capabilities, `@system-service` syscalls, and more. Each directive was
-  checked against what labd does: socket connects, `qemu-img`, `nvidia-smi`,
+  `PrivateTmp`, one capability, `@system-service` syscalls, and more. Each directive was
+  checked against what labd does: socket connects, `qemu-img`, `nvidia-smi`, `tc`,
   `/proc/meminfo`, `/dev/dri`. `PrivateUsers`, `PrivateDevices` and `ProcSubset=pid` would
   break it; `labd.service` says why.
+- **`CAP_NET_ADMIN`, nothing else.** Slow networks (WP-15) run `tc` on the host-side
+  device (`vnetN`) of labd's own running machines. The unit grants exactly that capability
+  (`CapabilityBoundingSet=` and `AmbientCapabilities=CAP_NET_ADMIN`, so the `tc` labd runs
+  inherits it); labd is still the `labd` user with `NoNewPrivileges`. Without it, slow
+  networks show as unavailable and everything else works. Offline and isolated networks
+  need no capability: libvirtd applies them (link state, the `testlab-isolated-v1` network
+  filter). To apply it to an existing install, re-run `sudo deploy/install.sh`
+  (or copy `deploy/labd.service` to `/etc/systemd/system/`, then
+  `sudo systemctl daemon-reload && sudo systemctl restart labd`).
 - **testlab-docker-user.service.** Docker sets the FORWARD policy to DROP. That unit adds
   `DOCKER-USER -i/-o virbr+ -j ACCEPT` after Docker starts, and again whenever Docker
   restarts. A libvirt network hook alone misses the boot race where libvirt starts before

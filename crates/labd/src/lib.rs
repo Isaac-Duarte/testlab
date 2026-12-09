@@ -18,6 +18,7 @@ pub mod guest;
 pub mod images;
 pub mod jobs;
 pub mod lifecycle;
+pub mod netcond;
 pub mod providers;
 pub mod reconciler;
 pub mod secrets;

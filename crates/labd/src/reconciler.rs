@@ -324,6 +324,8 @@ async fn import(
         state_changed_at: db::now(),
         disk_used_gib: None,
         archive: None,
+        network_condition: Default::default(),
+        network_error: None,
     };
     machine.ip_address = ip_of(provider, &machine, &d.state).await;
     db::insert_machine(&st.db, &machine).await?;

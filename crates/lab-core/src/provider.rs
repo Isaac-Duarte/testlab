@@ -167,6 +167,25 @@ pub trait Provider: Send + Sync {
         ))
     }
 
+    // ---- network conditions (WP-15, ADR-0005). Default: not supported. ----
+
+    /// The machine's network card: MAC address and, while it runs, the host-side device.
+    async fn nic(&self, backend_ref: &str) -> LabResult<NicInfo> {
+        let _ = backend_ref;
+        Err(crate::LabError::unsupported("Network conditions"))
+    }
+
+    /// Make the machine's network behave as `plan` says, replacing whatever was applied
+    /// before (idempotent). Stopped machines keep the link and filter settings for their
+    /// next start; shaping only applies while running. Returns the NIC it applied to.
+    async fn apply_network(&self, backend_ref: &str, plan: &NetworkPlan) -> LabResult<NicInfo> {
+        let _ = backend_ref;
+        if plan.is_normal() {
+            return Ok(NicInfo::default());
+        }
+        Err(crate::LabError::unsupported("Network conditions"))
+    }
+
     /// Make a [`Ownership::Legacy`] machine this labd's own (e.g. stamp the labd instance id
     /// into its metadata). Called by the reconciler only for legacy machines that labd's
     /// database already has. Backends without instance ownership have nothing to do.
@@ -228,4 +247,40 @@ pub struct DiscoveredMachine {
     /// the shared base image). Best effort: None when the backend can't tell.
     #[serde(default)]
     pub disk_used_bytes: Option<u64>,
+}
+
+/// What [`Provider::apply_network`] should make of a machine's network (labd computes it
+/// from the machine's [`crate::NetworkCondition`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct NetworkPlan {
+    /// false = the virtual cable is unplugged.
+    pub link_up: bool,
+    /// Some = isolated: only frames to and from these MAC addresses (its group, its own
+    /// included), plus ARP and DHCP, get through.
+    pub isolate_peers: Option<Vec<String>>,
+    /// Latency, loss and bandwidth on the host side of its NIC.
+    pub shaping: Option<crate::NetShaping>,
+}
+
+impl NetworkPlan {
+    pub fn normal() -> Self {
+        NetworkPlan {
+            link_up: true,
+            isolate_peers: None,
+            shaping: None,
+        }
+    }
+
+    pub fn is_normal(&self) -> bool {
+        self.link_up && self.isolate_peers.is_none() && self.shaping.is_none()
+    }
+}
+
+/// A machine's network card, as far as the backend can tell.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NicInfo {
+    /// e.g. "52:54:00:12:34:56" (lower case).
+    pub mac: Option<String>,
+    /// The host-side device while it runs (libvirt: the tap, e.g. "vnet12").
+    pub tap: Option<String>,
 }

@@ -41,6 +41,8 @@ pub struct Inner {
     pub storage: Arc<Storage>,
     /// Expiry and idle auto-stop (WP-22): settings, console sessions, clocks.
     pub lifecycle: crate::lifecycle::Lifecycle,
+    /// Network conditions (WP-15): what was applied, one apply at a time per machine.
+    pub net: crate::netcond::NetState,
 }
 
 #[derive(Clone)]
@@ -91,6 +93,7 @@ impl AppState {
             shutdown: CancellationToken::new(),
             consoles: ConsoleTickets::default(),
             lifecycle: crate::lifecycle::Lifecycle::new(),
+            net: crate::netcond::NetState::default(),
         }))
     }
 }

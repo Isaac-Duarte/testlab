@@ -595,6 +595,8 @@ async fn put_back(
     provider.delete_snapshot(vm, SAFETY_SNAPSHOT).await?;
     db::forget_snapshot(&st.db, p.m.id, SAFETY_SNAPSHOT).await?;
     let m = refresh_state(st, provider, &p.m, MachineState::Unknown).await?;
+    // WP-15: the safety snapshot's definition has the network it was taken with.
+    crate::netcond::after_boot(st, p.m.id, Some(ctx), true).await;
     let _ = ctx
         .log(format!(
             "{} is back as it was ({})",

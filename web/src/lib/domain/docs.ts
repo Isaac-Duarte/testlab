@@ -10,6 +10,8 @@ export const DOCS = {
 	snapshots: 'machines/snapshots/',
 	sharing: 'machines/sharing/',
 	lifecycle: 'machines/lifecycle/',
+	network: 'machines/network/',
+	batch: 'machines/network/#batch',
 	archive: 'machines/archive/',
 	images: 'images/catalog/',
 	registerIso: 'images/register-iso/',

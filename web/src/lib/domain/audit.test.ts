@@ -74,7 +74,7 @@ describe('describeAudit', () => {
 	// Every action labd writes (labd's `audit_actions_all_have_words` keeps this list honest).
 	const ACTIONS = [
 		'machine.create', 'machine.start', 'machine.stop', 'machine.reboot', 'machine.delete', 'machine.expiry', 'machine.expiry_warning',
-		'machine.keep_running', 'machine.update', 'machine.archive', 'machine.restore', 'machine.import', 'machine.claim', 'machine.forget',
+		'machine.keep_running', 'machine.network', 'machine.update', 'machine.archive', 'machine.restore', 'machine.import', 'machine.claim', 'machine.forget',
 		'machine.login.reveal', 'console.open', 'console.close', 'snapshot.create', 'snapshot.revert', 'snapshot.delete',
 		'image.download', 'image.register', 'image.build', 'image.backup', 'image.restore', 'image.delete',
 		'host.update', 'host.lifecycle', 'team.settings', 'setting.update', 'job.cancel', 'user.update',

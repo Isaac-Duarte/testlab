@@ -31,6 +31,7 @@ Test machines.
 | `GET` | `/api/console/ws` | The console tunnel: a WebSocket (subprotocol `guacamole`) carrying the Guacamole protocol, for guacamole-common-js's `WebSocketTunnel`. Problems after the upgrade (expired token, guacd down) arrive as a Guacamole `error` instruction plus a close frame whose reason is the Guacamole status code. |
 | `GET` | `/api/machines` | Every machine: everyone sees the whole team's machines (ADR-0002 #2). |
 | `POST` | `/api/machines` | Create a machine. Validates, checks quota and RAM, then returns 202 with a job. |
+| `POST` | `/api/machines/batch` | Create 2-10 machines with the same choices, named `<name>-1` to `<name>-<count>`. Quota, host RAM and disk space are checked for all of them up front: if they don't all fit, nothing is created and the error says how many would. The create jobs queue; at most half the job workers run them at a time, so other jobs keep moving. |
 | `GET` | `/api/machines/{id}` |  |
 | `PATCH` | `/api/machines/{id}` | Rename, edit notes, or share a machine. |
 | `DELETE` | `/api/machines/{id}` | Delete a machine and its disks. `confirm_name` must equal the machine's name. Imported machines (ones Testlab didn't create) can't be deleted here. |
@@ -39,10 +40,12 @@ Test machines.
 | `PUT` | `/api/machines/{id}/expiry` | Owner or admin: when the machine deletes itself, as days from now (1-365), or `null` for never. Only machines Testlab created can delete themselves. Audited (`machine.expiry`). |
 | `PUT` | `/api/machines/{id}/keep-running` | Owner or admin: never stop this machine for being idle (for long-running tests), or allow it again. Audited (`machine.keep_running`). |
 | `GET` | `/api/machines/{id}/login` | The local account inside the machine, for anyone who may use it (owner, admins, and everyone when it is shared). Every reveal is audited; the password is never logged. |
+| `PUT` | `/api/machines/{id}/network` | Change a machine's network condition: normal, offline (cable unplugged), isolated (reaches its group only) or slow (latency, loss, bandwidth). Takes effect at once, no restart; a stopped machine gets it when it starts. Anyone who can use the machine. |
 | `POST` | `/api/machines/{id}/reboot` |  |
 | `POST` | `/api/machines/{id}/restore` | Put an archived machine back: copy it to the data disk, define it, and start it if asked. The archive copy is removed once it's back. |
 | `POST` | `/api/machines/{id}/start` | Start a stopped machine (subject to your running-machine limit and free host RAM). |
 | `POST` | `/api/machines/{id}/stop` | Shut down (`force: true` = power off). Body is optional. A graceful stop that takes longer than `stop_timeout_secs` fails with the hint "Use Force stop." |
+| `GET` | `/api/network-conditions` | Presets, bounds of custom values, and which conditions this host can apply. |
 
 ## snapshots
 

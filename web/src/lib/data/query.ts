@@ -20,7 +20,9 @@ export const keys = {
 	/** `GET /api/catalog`: what can be created, and why not. */
 	catalog: ['catalog'] as const,
 	/** `GET /api/images`: the image library. */
-	images: ['images'] as const
+	images: ['images'] as const,
+	/** `GET /api/network-conditions`: presets and what this host can apply. */
+	networkOptions: ['network-options'] as const
 };
 
 export function createQueryClient() {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checkMachineName, checkSnapshotName, firstFree, slugify, stampedName, suggestName } from './names.js';
+import { batchNames, checkBatchNames, checkMachineName, checkSnapshotName, firstFree, slugify, stampedName, suggestName } from './names.js';
 
 describe('machine names (labd validate_name)', () => {
 	it('accepts a good name', () => {
@@ -39,6 +39,16 @@ describe('suggestions', () => {
 	});
 	it('stamps snapshot names with local month, day, hour, minute', () => {
 		expect(stampedName('before-reset', new Date(2026, 11, 8, 9, 5))).toBe('before-reset-1208-0905');
+	});
+});
+
+describe('several at once (WP-15)', () => {
+	it('names them base-1 to base-N and checks each', () => {
+		expect(batchNames(' agent ', 3)).toEqual(['agent-1', 'agent-2', 'agent-3']);
+		expect(checkBatchNames('agent', 3, [])).toEqual({ ok: true, message: 'Creates agent-1 to agent-3. The names also appear in ControlUp.' });
+		expect(checkBatchNames('agent', 3, ['agent-2'])).toMatchObject({ ok: false, message: 'You already have “agent-2”. Try “agent2”.', suggestion: 'agent2' });
+		expect(checkBatchNames('x'.repeat(47), 10, [])).toMatchObject({ ok: false, suggestion: 'x'.repeat(45) });
+		expect(checkBatchNames('bad name', 2, [])).toMatchObject({ ok: false, suggestion: 'bad-name' });
 	});
 });
 

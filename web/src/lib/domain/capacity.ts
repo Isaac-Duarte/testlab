@@ -113,10 +113,12 @@ export interface CostContext {
 
 /**
  * The cost of creating (and so starting) a machine of size `res`. Creating counts against
- * `max_running` too, because a new machine starts right away.
+ * `max_running` too, because a new machine starts right away. `count` > 1: that many at
+ * once (WP-15), all checked together like labd does.
  */
-export function sizeCost(res: Resources, ctx: CostContext): Cost {
+export function sizeCost(one: Resources, ctx: CostContext, count = 1): Cost {
 	const problems: Problem[] = [];
+	const res: Resources = count === 1 ? one : { vcpus: one.vcpus * count, memory_mib: one.memory_mib * count, disk_gib: one.disk_gib * count };
 	const addMib = res.memory_mib;
 
 	const ram = ctx.cap ? hostRam(ctx.cap, ctx.pending ?? 0) : null;
@@ -135,7 +137,7 @@ export function sizeCost(res: Resources, ctx: CostContext): Cost {
 		vcpus: use.vcpus + res.vcpus,
 		memoryMib: use.memoryMib + res.memory_mib,
 		diskGib: use.diskGib + res.disk_gib,
-		running: use.running + 1
+		running: use.running + count
 	};
 	if (!exempt) {
 		if (after.memoryMib > max.max_memory_mib)
@@ -153,10 +155,13 @@ export function sizeCost(res: Resources, ctx: CostContext): Cost {
 				kind: 'quota-disk',
 				message: `Your machines would use ${after.diskGib} GB of your ${max.max_disk_gib} GB disk quota. Delete or archive a machine, or ask an admin for more.`
 			});
-		if (use.running >= max.max_running)
+		if (use.running + count > max.max_running)
 			problems.push({
 				kind: 'quota-running',
-				message: `You have ${use.running} running ${use.running === 1 ? 'machine' : 'machines'} (limit ${max.max_running}). Stop one first, or ask an admin to raise the limit.`
+				message:
+					count === 1
+						? `You have ${use.running} running ${use.running === 1 ? 'machine' : 'machines'} (limit ${max.max_running}). Stop one first, or ask an admin to raise the limit.`
+						: `You have ${use.running} running ${use.running === 1 ? 'machine' : 'machines'}, and ${count} more would pass your limit of ${max.max_running}. Stop some first, or ask an admin to raise the limit.`
 			});
 	}
 	const quotaFits = !problems.some((p) => p.kind.startsWith('quota'));
@@ -181,6 +186,12 @@ export function sizeCost(res: Resources, ctx: CostContext): Cost {
 		tag,
 		line
 	};
+}
+
+/** How many of `count` machines of size `one` fit (host RAM and quota), from `count` down to 0. */
+export function howManyFit(one: Resources, ctx: CostContext, count: number): number {
+	for (let k = count; k > 0; k--) if (sizeCost(one, ctx, k).fits) return k;
+	return 0;
 }
 
 /** Meter colour by fill: grey/primary normally, amber from 80%, red from 95% (Components page). */

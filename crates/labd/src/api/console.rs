@@ -236,6 +236,14 @@ pub async fn open_console(
     }
     let provider = provider_for(&st, &m.provider)?;
     let mut endpoints = provider.consoles(&m.backend_ref).await?;
+    // WP-15: offline or isolated, the host can't reach the guest's own RDP/SSH: only the
+    // screen console (a host-side display) works.
+    if matches!(
+        m.network_condition.mode,
+        lab_core::NetworkMode::Offline | lab_core::NetworkMode::Isolated
+    ) {
+        endpoints.retain(|e| e.scope != lab_core::ConsoleScope::GuestNetwork);
+    }
     // RDP/SSH into the guest use the local account Testlab created in it (never logged).
     if let Some(g) = crate::images::store::get_guest(&st.db, &st.secrets, m.id).await? {
         add_guest_credentials(&mut endpoints, &g.username, &g.password);
@@ -495,6 +503,8 @@ mod tests {
             state_changed_at: db::now(),
             disk_used_gib: None,
             archive: None,
+            network_condition: Default::default(),
+            network_error: None,
         }
     }
 

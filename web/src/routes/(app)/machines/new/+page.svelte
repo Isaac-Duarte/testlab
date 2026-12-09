@@ -9,12 +9,15 @@
 	import type { Resources } from '#lib/api/types/Resources.js';
 	import type { SizePreset } from '#lib/api/types/SizePreset.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { capacityQuery, catalogQuery, getSession, imagesQuery, machinesQuery } from '#lib/data/queries.svelte.js';
+	import { capacityQuery, catalogQuery, getSession, imagesQuery, machinesQuery, networkOptionsQuery } from '#lib/data/queries.svelte.js';
 	import { OS_GROUPS, PRESETS, CUSTOM_LIMITS, belowMinimum, choicesFrom, firstUsable, fixLabel, minimumText, presetBlurb, presetResources, readyIn, type OsChoice } from '#lib/domain/catalog.js';
 	import { EXPIRY_LIMITS, expiryDaysProblem } from '#lib/domain/lifecycle.js';
-	import { hostRam, pendingMib, sizeCost } from '#lib/domain/capacity.js';
+	import { howManyFit, hostRam, pendingMib, sizeCost } from '#lib/domain/capacity.js';
 	import { gb, timeLeft } from '#lib/domain/format.js';
-	import { checkMachineName, suggestName } from '#lib/domain/names.js';
+	import { batchNames, checkBatchNames, checkMachineName, suggestName } from '#lib/domain/names.js';
+	import { conditionOf, netLabel, shapingProblem, unavailable, type NetChoice } from '#lib/domain/network.js';
+	import type { NetShaping } from '#lib/api/types/NetShaping.js';
+	import NetPicker from '#lib/machines/NetPicker.svelte';
 	import { createPlan, planIndex, planSentence } from '#lib/domain/create-plan.js';
 	import { agentProfilesQuery } from '#lib/data/agent.svelte.js';
 	import { methodLabel, usableProfiles } from '#lib/domain/agent.js';
@@ -50,6 +53,18 @@
 	let submitting = $state(false);
 	let submitError = $state<unknown>(null);
 	let created = $state<{ machine: Machine; jobId: string } | null>(null);
+	// WP-15: network condition once it's set up, and how many to create at once (1-10).
+	const netOpts = networkOptionsQuery();
+	let netChoice = $state<NetChoice>('normal');
+	let netGroup = $state('');
+	let netShaping = $state<NetShaping>({ delay_ms: 200, jitter_ms: 0, loss_pct: 0, rate_kbit: undefined });
+	const netCondition = $derived(conditionOf(netChoice, { group: netGroup, shaping: netShaping }));
+	const netText = $derived(netLabel(netCondition, netOpts.data?.presets));
+	const netProblem = $derived(unavailable(netChoice, netOpts.data) ?? (netChoice === 'custom' ? shapingProblem(netShaping, netOpts.data) : ''));
+	const BATCH_MAX = 10;
+	let count = $state(1);
+	const n = $derived(Number.isInteger(count) && count >= 1 && count <= BATCH_MAX ? count : 1);
+	const countProblem = $derived(Number.isInteger(count) && count >= 1 && count <= BATCH_MAX ? '' : `Create 1 to ${BATCH_MAX} at once.`);
 
 	const choices = $derived(choicesFrom(cat.data?.os));
 	const usableOs = $derived(choices.filter((c) => !c.unavailable));
@@ -82,7 +97,8 @@
 		return { vcpus: custom.vcpus, memory_mib: Math.round(custom.memoryGb * 1024), disk_gib: custom.diskGb };
 	}
 	const resources = $derived(preset === 'custom' ? customResources() : (presetResources(preset, os.os, cat.data?.presets) as Resources));
-	const cost = $derived(sizeCost(resources, ctx));
+	const cost = $derived(sizeCost(resources, ctx, n));
+	const fitCount = $derived(n > 1 && !cost.fits ? howManyFit(resources, ctx, n) : n);
 	// The Advanced fields always show the current size, so editing them starts from the chosen preset.
 	$effect(() => {
 		if (preset === 'custom') return;
@@ -115,7 +131,8 @@
 
 	const suggested = $derived(suggestName(os.prefix, session.me.login, takenNames));
 	const finalName = $derived(nameTouched ? name : suggested);
-	const nameCheck = $derived(checkMachineName(finalName, takenNames));
+	const nameCheck = $derived(n > 1 ? checkBatchNames(finalName, n, takenNames) : checkMachineName(finalName, takenNames));
+	const names = $derived(n > 1 ? batchNames(finalName, n) : [finalName.trim()]);
 	// Agent: any profile whose method for this system isn't off, or none. Defaults to the first.
 	const agentProfiles = agentProfilesQuery();
 	const usable = $derived(usableProfiles(agentProfiles.data, os.os));
@@ -146,9 +163,19 @@
 		{ label: 'System', sub: base ? base.name : os.name },
 		{ label: 'Size', sub: preset === 'custom' ? `Custom, ${gb(resources.memory_mib)}` : `${PRESETS.find((p) => p.id === preset)?.name}, ${gb(resources.memory_mib)}` },
 		{ label: 'Agent', sub: agentProfile?.name ?? 'No agent' },
-		{ label: 'Review and name', sub: finalName }
+		{ label: 'Review and name', sub: n > 1 ? `${n} × ${finalName}` : finalName }
 	]);
-	const canNext = $derived(step === 1 ? !os.unavailable : step === 2 ? cost.fits && !customProblem && !expiryProblem : step === 4 ? nameCheck.ok && cost.fits && !expiryProblem && !submitting : true);
+	// Step 2 checks one machine; several at once are checked on step 4, where the number is.
+	const oneFits = $derived(n === 1 ? cost.fits : sizeCost(resources, ctx).fits);
+	const canNext = $derived(
+		step === 1
+			? !os.unavailable
+			: step === 2
+				? oneFits && !customProblem && !expiryProblem && !netProblem
+				: step === 4
+					? nameCheck.ok && cost.fits && !expiryProblem && !netProblem && !countProblem && !submitting
+					: true
+	);
 	const said = $derived(
 		planSentence([...createPlan(os, cleanSnap), ...(agentMethod === 'automatic' ? [{ label: '', help: '', does: 'installs the ControlUp agent' }] : [])])
 	);
@@ -167,21 +194,36 @@
 		}
 		submitting = true;
 		submitError = null;
+		const req = {
+			name: finalName.trim(),
+			os: os.os,
+			os_variant: os.id,
+			size: preset,
+			resources: preset === 'custom' ? resources : undefined,
+			gpu,
+			// labd takes it in the create job, so it happens even if this tab closes.
+			take_clean_snapshot: cleanSnap,
+			network: 'lab',
+			agent_profile_id: agentProfile?.id,
+			base_image_id: base?.id,
+			...(expiryDays != null ? { expires_in_days: expiryDays } : {}),
+			...(netCondition.mode !== 'normal' ? { network_condition: $state.snapshot(netCondition) } : {})
+		};
+		if (n > 1) {
+			try {
+				const res = await api.createMachines({ machine: req, count: n });
+				for (const { machine: m, job } of res.machines)
+					jobs.track(job, { failed: `Couldn’t create ${m.name}` });
+				await goto(`/?batch=${res.machines.map((c) => c.machine.id).join(',')}`);
+			} catch (e) {
+				submitError = e;
+			} finally {
+				submitting = false;
+			}
+			return;
+		}
 		try {
-			const res = await api.createMachine({
-				name: finalName.trim(),
-				os: os.os,
-				os_variant: os.id,
-				size: preset,
-				resources: preset === 'custom' ? resources : undefined,
-				gpu,
-				// labd takes it in the create job, so it happens even if this tab closes.
-				take_clean_snapshot: cleanSnap,
-				network: 'lab',
-				agent_profile_id: agentProfile?.id,
-				base_image_id: base?.id,
-				...(expiryDays != null ? { expires_in_days: expiryDays } : {})
-			});
+			const res = await api.createMachine(req);
 			const m = res.machine;
 			jobs.track(res.job, {
 				running: `Creating ${m.name}`,
@@ -319,7 +361,7 @@
 					<div class="stack" style="border-top:1px solid var(--border);padding-top:16px;gap:16px">
 						<button type="button" class="btn btn-gh" aria-expanded={advOpen} aria-controls="adv" onclick={() => (advOpen = !advOpen)} style="align-self:flex-start;padding-left:8px;flex-wrap:wrap;justify-content:flex-start;white-space:normal;height:auto;min-height:var(--control-height);padding-block:6px;text-align:left;line-height:1.3;max-width:100%">
 							<Icon name={advOpen ? 'chevronLeft' : 'chevronRight'} size={15} />Advanced options
-							<span class="sm muted" style="font-weight:400">{preset === 'custom' ? 'Custom size, ' : ''}Lab network, graphics card {gpu ? 'on' : 'off'}, {keptText}</span>
+							<span class="sm muted" style="font-weight:400">{preset === 'custom' ? 'Custom size, ' : ''}{netChoice === 'normal' ? 'Normal network' : `Network: ${netText}`}, graphics card {gpu ? 'on' : 'off'}, {keptText}</span>
 						</button>
 						{#if advOpen}
 							<div id="adv" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px">
@@ -349,14 +391,8 @@
 										</span>
 									</label>
 								</div>
-								<div class="field">
-									<label class="label" for="net">Network</label>
-									<select id="net" class="input">
-										<option value="lab" selected>Lab network</option>
-										<option disabled>Isolated (coming soon)</option>
-										<option disabled>{session.isAdmin ? 'Office LAN (coming soon)' : 'Office LAN (admins only, coming soon)'}</option>
-									</select>
-									<span class="help">Internet access; inbound only through Testlab. More networks later.</span>
+								<div style="grid-column:1 / -1">
+									<NetPicker id="net" opts={netOpts.data} bind:choice={netChoice} bind:group={netGroup} bind:shaping={netShaping} label="Network" />
 								</div>
 								<div class="field">
 									<label class="label" for="exp">Delete automatically</label>
@@ -448,8 +484,9 @@
 						<h2 id="wizard-step" tabindex="-1" style="font-size:22px;line-height:28px">Review and name</h2>
 						<p class="sm muted" style="margin-top:4px"></p>
 					</div>
-					<div class="field" style="max-width:460px">
-						<label class="label" for="mname">Machine name <span class="opt">(required)</span></label>
+					<div class="name-row">
+					<div class="field" style="flex:1 1 280px;max-width:460px">
+						<label class="label" for="mname">{n > 1 ? 'Base name' : 'Machine name'} <span class="opt">(required)</span></label>
 						<input
 							id="mname"
 							class="input mono {nameTouched && !nameCheck.ok ? 'bad' : ''}"
@@ -477,18 +514,31 @@
 							{/if}
 						</span>
 					</div>
+					<div class="field" style="flex:0 0 120px">
+						<label class="label" for="count">How many</label>
+						<input id="count" class="input num {countProblem ? 'bad' : ''}" type="number" min="1" max={BATCH_MAX} step="1" bind:value={count} aria-invalid={!!countProblem || undefined} aria-describedby="count-help" />
+						<span id="count-help" class="help {countProblem ? 'err' : ''}">{countProblem || (n > 1 ? `${n} identical machines` : `Up to ${BATCH_MAX} at once`)}</span>
+					</div>
+					</div>
 					<dl style="margin:0;border:1px solid var(--border);border-radius:10px;overflow:hidden">
-						{#each [{ k: 'Operating system', v: base ? `${os.name}, from the base image ${base.name}` : os.name, n: 1 }, { k: 'Size', v: `${gb(resources.memory_mib)} RAM, ${resources.vcpus} vCPU, disk up to ${diskGib} GB`, n: 2 }, { k: 'Options', v: `Lab network, graphics card ${gpu ? 'on' : 'off'}, ${expiryDays == null ? 'kept until you delete it' : keptText}`, n: 2 }, { k: 'ControlUp agent', v: agentSummary, n: 3 }, { k: 'Clean snapshot', v: cleanSnap ? (agentMethod === 'automatic' ? 'Before the agent is installed' : 'When it’s ready') : 'Not taken', n: 3 }] as r, i (r.k)}
+						{#each [{ k: 'Operating system', v: base ? `${os.name}, from the base image ${base.name}` : os.name, n: 1 }, { k: 'Size', v: `${gb(resources.memory_mib)} RAM, ${resources.vcpus} vCPU, disk up to ${diskGib} GB${n > 1 ? ', each' : ''}`, n: 2 }, { k: 'Options', v: `${netChoice === 'normal' ? 'Normal network' : `Network: ${netText}`}, graphics card ${gpu ? 'on' : 'off'}, ${expiryDays == null ? 'kept until you delete it' : keptText}`, n: 2 }, { k: 'ControlUp agent', v: agentSummary, n: 3 }, { k: 'Clean snapshot', v: cleanSnap ? (agentMethod === 'automatic' ? 'Before the agent is installed' : 'When it’s ready') : 'Not taken', n: 3 }] as r, i (r.k)}
 							<div class="review-row" style={i ? 'border-top:1px solid var(--border)' : ''}>
 								<dt class="sm muted">{r.k}</dt>
 								<dd style="margin:0;overflow-wrap:anywhere">{r.v}</dd>
-								<button type="button" class="btn btn-gh btn-sm" onclick={() => go(r.n)} aria-label="Change {r.k.toLowerCase()}">Change</button>
+								<dd class="chg"><button type="button" class="btn btn-gh btn-sm" onclick={() => go(r.n)} aria-label="Change {r.k.toLowerCase()}">Change</button></dd>
 							</div>
 						{/each}
 					</dl>
 					<div class="note"><span><b style="font-weight:600">What happens next:</b> Testlab {said}. {readyIn(os.minutes, os.fromCatalog)}{os.os === 'windows' ? ', including one automatic restart' : ''}; you can close this tab.</span></div>
 					{#if !cost.fits}
-						<div class="note bad" role="alert"><Icon name="warning" /><span>{cost.line}</span></div>
+						<div class="note bad" role="alert">
+							<Icon name="warning" />
+							<span>
+								{#if n > 1}{fitCount === 0 ? `None of the ${n} fit.` : `Only ${fitCount} of ${n} fit.`}{/if}
+								{cost.line}
+								{#if n > 1 && fitCount > 0}<button type="button" class="link-btn" onclick={() => (count = fitCount)}>Create {fitCount} instead</button>{/if}
+							</span>
+						</div>
 					{/if}
 					{#if submitError}
 						<ErrorNote error={submitError} context="Couldn’t create {finalName}" onretry={submit} />
@@ -504,33 +554,33 @@
 					{#if step < 4}
 						<button type="button" class="btn btn-pri" disabled={!canNext} onclick={() => go(step + 1)}>Next: {STEPS[step].label.toLowerCase()}<Icon name="chevronRight" /></button>
 					{:else}
-						<button type="button" class="btn btn-pri btn-lg" disabled={!canNext} onclick={submit}>{submitting ? 'Creating…' : 'Create machine'}</button>
+						<button type="button" class="btn btn-pri btn-lg" disabled={!canNext} onclick={submit}>{submitting ? 'Creating…' : n > 1 ? `Create ${n} machines` : 'Create machine'}</button>
 					{/if}
 				</div>
 			</section>
 
 			<aside class="card side-col stack" aria-label="Summary" style="padding:20px;gap:16px">
-				<h2 class="sec-title">Your machine</h2>
+				<h2 class="sec-title">{n > 1 ? `Your ${n} machines` : 'Your machine'}</h2>
 				<div style="display:flex;gap:12px;align-items:center">
 					<OsIcon kind={os.kind} />
-					<div style="min-width:0"><div class="mono" style="font-weight:600;overflow-wrap:anywhere">{finalName || '…'}</div><div class="sm muted" style="overflow-wrap:anywhere">{base ? `${os.name}, from ${base.name}` : os.name}</div></div>
+					<div style="min-width:0"><div class="mono" style="font-weight:600;overflow-wrap:anywhere">{n > 1 ? `${names[0]} to ${names[n - 1]}` : finalName || '…'}</div><div class="sm muted" style="overflow-wrap:anywhere">{base ? `${os.name}, from ${base.name}` : os.name}</div></div>
 				</div>
 				<div class="stack" style="gap:8px;font-size:13px">
-					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Size</span><span class="num" style="text-align:right">{gb(resources.memory_mib)}, {resources.vcpus} vCPU, {diskGib} GB disk</span></div>
+					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Size</span><span class="num" style="text-align:right">{gb(resources.memory_mib)}, {resources.vcpus} vCPU, {diskGib} GB disk{n > 1 ? ' each' : ''}</span></div>
 					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Agent</span><span style="text-align:right">{agentProfile?.name ?? (usable.length === 0 && !agentProfiles.isPending ? 'Not available' : 'No agent')}</span></div>
 					<div style="display:flex;justify-content:space-between;gap:12px"><span class="muted">Ready in</span><span style="text-align:right">{os.minutes <= 1 ? 'under a minute' : `about ${os.minutes} min`}</span></div>
 				</div>
 				<hr class="rule" />
 				<div class="stack" style="gap:8px">
-					<div style="display:flex;justify-content:space-between;align-items:baseline"><span style="font-weight:600">RAM on the host</span>{#if ram}<span class="sm num">{gb(ram.usedMib + resources.memory_mib).replace(' GB', '')} of {gb(ram.poolMib)}</span>{/if}</div>
+					<div style="display:flex;justify-content:space-between;align-items:baseline"><span style="font-weight:600">RAM on the host</span>{#if ram}<span class="sm num">{gb(ram.usedMib + cost.host.addMib).replace(' GB', '')} of {gb(ram.poolMib)}</span>{/if}</div>
 					{#if ram}
 						<Meter
 							label="Host RAM after this machine"
 							total={ram.poolMib}
-							valueText="{gb(ram.usedMib)} in use, this adds {gb(resources.memory_mib)}"
+							valueText="{gb(ram.usedMib)} in use, this adds {gb(cost.host.addMib)}"
 							segments={[
 								{ value: ram.usedMib, kind: 'used' },
-								{ value: resources.memory_mib, kind: cost.host.fits ? 'add' : 'err' }
+								{ value: cost.host.addMib, kind: cost.host.fits ? 'add' : 'err' }
 							]}
 						/>
 						<span class="xs {cost.host.fits ? 'muted' : 'err-text'}">
@@ -552,10 +602,10 @@
 							size="thin"
 							label="Your RAM quota after this machine"
 							total={cost.quota.max.max_memory_mib}
-							valueText="{gb(cost.quota.use.memoryMib)} used by your running machines, this adds {gb(resources.memory_mib)}"
+							valueText="{gb(cost.quota.use.memoryMib)} used by your running machines, this adds {gb(cost.host.addMib)}"
 							segments={[
 								{ value: cost.quota.use.memoryMib, kind: 'used' },
-								{ value: resources.memory_mib, kind: cost.quota.fits ? 'add' : 'err' }
+								{ value: cost.host.addMib, kind: cost.quota.fits ? 'add' : 'err' }
 							]}
 						/>
 					{/if}
@@ -625,6 +675,15 @@
 </div>
 
 <style>
+	.name-row {
+		display: flex;
+		gap: 12px 16px;
+		flex-wrap: wrap;
+		align-items: flex-start;
+	}
+	.review-row .chg {
+		margin: 0;
+	}
 	.review-row {
 		display: grid;
 		grid-template-columns: 160px minmax(0, 1fr) auto;
@@ -638,7 +697,7 @@
 			grid-template-columns: minmax(0, 1fr) auto;
 			gap: 4px 12px;
 		}
-		.review-row dd {
+		.review-row dd:not(.chg) {
 			grid-column: 1 / -1;
 			grid-row: 2;
 		}

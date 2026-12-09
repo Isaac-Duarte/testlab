@@ -31,6 +31,8 @@ export function machine(p: Partial<Machine> = {}): Machine {
 		created_at: '2026-12-01T10:00:00Z',
 		expires_at: null,
 		keep_running: false,
+		network_condition: { mode: 'normal' },
+		network_error: null,
 		last_activity_at: null,
 		idle_stop_at: null,
 		idle_stopped_hours: null,

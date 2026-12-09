@@ -62,7 +62,7 @@
 			<p class="lead">Test VMs on the shared host, opened in the browser. Take a snapshot before you break something.</p>
 		</div>
 		{#if !emptyMine}
-			<a class="btn btn-pri btn-lg" href="/machines/new"><Icon name="plus" size={18} stroke={2.2} />New machine</a>
+			<a class="btn btn-pri btn-lg" href="/machines/new" data-tour="new-machine"><Icon name="plus" size={18} stroke={2.2} />New machine</a>
 		{/if}
 	</div>
 

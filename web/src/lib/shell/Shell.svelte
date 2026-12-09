@@ -8,6 +8,7 @@
 	import { machinesQuery, setSession, usersQuery, type Session } from '#lib/data/queries.svelte.js';
 	import { canManage, canUse } from '#lib/domain/sharing.js';
 	import Sidebar from './Sidebar.svelte';
+	import Tour from './Tour.svelte';
 
 	let { me, children }: { me: User; children: Snippet } = $props();
 
@@ -53,3 +54,4 @@
 		{@render children()}
 	</main>
 </div>
+<Tour />

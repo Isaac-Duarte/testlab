@@ -29,8 +29,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use http_body_util::BodyExt;
 use lab_core::{
-    CatalogResponse, Image, ImageKind, ImageState, JobState, LabResult, OsFamily, Quota, Role,
-    SizePreset,
+    CatalogResponse, CustomImageInfo, Image, ImageKind, ImageState, JobState, LabResult, OsFamily,
+    Quota, Role, SizePreset,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -83,6 +83,25 @@ pub struct Fixture {
     /// Extra audit entries (machines and profiles above add their own).
     #[serde(default)]
     pub audit: Vec<FixtureAudit>,
+    /// Base images made from machines (WP-21), ready; added after `machines`.
+    #[serde(default)]
+    pub custom_images: Vec<FixtureCustomImage>,
+}
+
+/// A ready custom base image, as if made from a fixture machine.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureCustomImage {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Login of a fixture user.
+    pub creator: String,
+    /// Name of the fixture machine it was made from.
+    pub machine: String,
+    /// The ControlUp agent version in it, if any.
+    #[serde(default)]
+    pub agent_version: Option<String>,
 }
 
 fn default_delay() -> u64 {
@@ -260,6 +279,17 @@ impl ImageCatalog for FixtureImages {
         match m.base_image {
             Some(id) => {
                 self.0.check_custom(db, &m.os, &m.os_variant, id).await?;
+                // Linked to the custom image, so "used by" and the delete refusal show.
+                let mut p = FakeImages.prepare(db, m).await?;
+                p.guest = Some(GuestRecord {
+                    machine_id: m.id,
+                    image_id: Some(id),
+                    hostname: format!("TL-{}", &m.id.simple().to_string()[..8]).to_uppercase(),
+                    username: crate::images::seed::GUEST_USER.into(),
+                    password: "e2e-not-a-secret".into(),
+                    seed_path: None,
+                });
+                return Ok(p);
             }
             None => self.0.check(db, &m.os, &m.os_variant).await?,
         }
@@ -688,6 +718,60 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
             ),
         }
         out.machines.insert(m.name.clone(), id.parse()?);
+    }
+
+    // Custom base images, made from fixture machines.
+    for c in &f.custom_images {
+        let creator = c.creator.trim().to_lowercase();
+        let created_by = *out.users.get(&creator).ok_or_else(|| {
+            anyhow::anyhow!("fixture custom image {}: unknown creator", c.name)
+        })?;
+        let source = *out.machines.get(&c.machine).ok_or_else(|| {
+            anyhow::anyhow!("fixture custom image {}: unknown machine", c.name)
+        })?;
+        let m = db::get_machine(&st.db, source)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("fixture custom image {}: machine gone", c.name))?;
+        let id = Uuid::new_v4();
+        store::insert_image(
+            &st.db,
+            &ImageRecord {
+                image: Image {
+                    id,
+                    catalog_id: m.os_variant.clone(),
+                    kind: ImageKind::Golden,
+                    name: c.name.clone(),
+                    path: st
+                        .config
+                        .data_dir
+                        .join(format!("images/golden/custom-{id}.qcow2"))
+                        .to_string_lossy()
+                        .into_owned(),
+                    state: ImageState::Ready,
+                    size_bytes: Some(21 << 30),
+                    sha256: None,
+                    managed: true,
+                    used_by: 0,
+                    job_id: None,
+                    error: None,
+                    created_at: db::now(),
+                    custom: Some(CustomImageInfo {
+                        description: c.description.clone(),
+                        os: m.os,
+                        created_by,
+                        created_by_login: creator.clone(),
+                        source_machine_id: source,
+                        source_machine_name: m.name.clone(),
+                        disk_gib: m.resources.disk_gib,
+                        agent_profile_id: None,
+                        agent_version: c.agent_version.clone(),
+                    }),
+                },
+                source_url: None,
+                built_from: None,
+            },
+        )
+        .await?;
     }
 
     // Extra audit entries.

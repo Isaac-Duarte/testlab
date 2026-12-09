@@ -1,0 +1,89 @@
+<script lang="ts">
+	// Make a base image from a Windows machine (WP-21, ADR-0004): what happens to the machine,
+	// how long it takes and what it costs on disk, then the job. labd checks everything again
+	// and its refusals show here.
+	import type { Machine } from '#lib/api/types/Machine.js';
+	import { makeImage } from '#lib/data/actions.js';
+	import Dialog from '#lib/ui/Dialog.svelte';
+	import ErrorNote from '#lib/ui/ErrorNote.svelte';
+	import Icon from '#lib/ui/Icon.svelte';
+
+	let { open = $bindable(false), m }: { open?: boolean; m: Machine } = $props();
+
+	let name = $state('');
+	let description = $state('');
+	let busy = $state(false);
+	let error = $state<unknown>(null);
+	const running = $derived(m.state === 'running');
+	const agentOnBoot = $derived(!running && m.agent_state === 'installed');
+	const valid = $derived(name.trim().length > 0 && name.trim().length <= 64);
+
+	$effect(() => {
+		if (open) {
+			error = null;
+			name = `${m.name} image`.slice(0, 64);
+			description = '';
+		}
+	});
+
+	async function confirm() {
+		if (busy || !valid) return;
+		busy = true;
+		error = null;
+		try {
+			await makeImage(m, name.trim(), description.trim());
+			open = false;
+		} catch (e) {
+			error = e;
+		} finally {
+			busy = false;
+		}
+	}
+</script>
+
+<Dialog bind:open title="Make a base image from {m.name}" description="New machines can then start from a copy of it, with its apps and settings.">
+	<form class="stack sm" style="gap:14px" onsubmit={(e) => { e.preventDefault(); void confirm(); }}>
+		<div class="field">
+			<label class="label" for="mi-name">Image name</label>
+			<input id="mi-name" class="input" maxlength="64" required bind:value={name} autocomplete="off" />
+		</div>
+		<div class="field">
+			<label class="label" for="mi-desc">Description <span class="muted">(optional)</span></label>
+			<textarea id="mi-desc" class="input" rows="2" maxlength="500" bind:value={description} placeholder="What's installed and configured"></textarea>
+		</div>
+		<div class="stack" style="gap:6px">
+			<span class="label">What happens</span>
+			<ol class="steps">
+				<li>Takes a safety snapshot of {m.name}{running ? ', including what’s running' : ''}.</li>
+				<li>{running ? 'Generalizes' : 'Starts it, then generalizes'} Windows with sysprep, so every machine made from the image gets its own name, account password and identity.</li>
+				<li>Saves its disk as a new, independent base image.</li>
+				<li>Puts {m.name} back exactly as it was ({running ? 'running' : 'stopped'}) and deletes the snapshot.</li>
+			</ol>
+		</div>
+		<p class="muted" style="margin:0">
+			About 15 minutes. {m.name} can’t be used meanwhile and open consoles disconnect. The image takes up to {m.resources.disk_gib} GB on the host
+			(usually much less){running ? `, plus ${Math.ceil(m.resources.memory_mib / 1024)} GB while the job runs` : ''}. Everyone can create machines from it.
+		</p>
+		{#if agentOnBoot}
+			<div class="note warn" role="note" style="margin:0">
+				<Icon name="warning" />
+				<span>{m.name} is stopped, so it boots for sysprep and the ControlUp agent starts then. If it was installed to start on first boot, start the machine and make the image while it runs.</span>
+			</div>
+		{/if}
+		{#if error}<ErrorNote {error} context="Couldn’t make the base image" />{/if}
+	</form>
+	{#snippet actions()}
+		<button type="button" class="btn btn-gh" onclick={() => (open = false)}>Cancel</button>
+		<button type="button" class="btn btn-pri" disabled={busy || !valid} onclick={confirm}><Icon name="images" />{busy ? 'Starting…' : 'Make base image'}</button>
+	{/snippet}
+</Dialog>
+
+<style>
+	.steps {
+		margin: 0;
+		padding-left: 20px;
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+	}
+</style>

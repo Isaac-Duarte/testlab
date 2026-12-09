@@ -22,6 +22,9 @@ import type { JobsQuery } from './types/JobsQuery.js';
 import type { ListMachinesQuery } from './types/ListMachinesQuery.js';
 import type { Machine } from './types/Machine.js';
 import type { MachineLogin } from './types/MachineLogin.js';
+import type { MakeImageRequest } from './types/MakeImageRequest.js';
+import type { MakeImageResponse } from './types/MakeImageResponse.js';
+import type { UpdateImageRequest } from './types/UpdateImageRequest.js';
 import type { RegisterImageRequest } from './types/RegisterImageRequest.js';
 import type { RestoreMachineRequest } from './types/RestoreMachineRequest.js';
 import type { Setting } from './types/Setting.js';
@@ -199,6 +202,8 @@ export const api = Object.assign(call, {
 	registerImage: (req: RegisterImageRequest) => request<Job>('POST', '/images/register', req),
 	buildImage: (req: BuildImageRequest) => request<Job>('POST', '/images/build', req),
 	deleteImage: (id: string) => request<void>('DELETE', `/images/${enc(id)}`),
+	updateImage: (id: string, req: UpdateImageRequest) => request<Image>('PATCH', `/images/${enc(id)}`, req),
+	makeImage: (machineId: string, req: MakeImageRequest) => request<MakeImageResponse>('POST', `/machines/${enc(machineId)}/make-image`, req),
 	/** The full log of a golden-image build (admins, plain text). */
 	buildLog: (jobId: string) => requestText(`/images/logs/${enc(jobId)}`),
 	/** The guest's local account. Every reveal is written to the audit log. */

@@ -24,6 +24,7 @@
 	import AgentTab from '#lib/machines/AgentTab.svelte';
 	import CreatingView from '#lib/machines/CreatingView.svelte';
 	import DeleteDialog from '#lib/machines/DeleteDialog.svelte';
+	import MakeImageDialog from '#lib/machines/MakeImageDialog.svelte';
 	import OverviewTab from '#lib/machines/OverviewTab.svelte';
 	import RestoreDialog from '#lib/machines/RestoreDialog.svelte';
 	import RevertDialog from '#lib/machines/RevertDialog.svelte';
@@ -74,6 +75,7 @@
 	let cancelOpen = $state(false);
 	let archiveOpen = $state(false);
 	let restoreOpen = $state(false);
+	let makeImageOpen = $state(false);
 
 	const m = $derived(machine.data);
 	const job = $derived(m ? jobs.activeFor(m.id) : undefined);
@@ -83,6 +85,10 @@
 	const ownerFirst = $derived(m ? firstName(session.nameOf(m.owner_id, m.owner_login)) : '');
 	const creating = $derived(m?.state === 'creating');
 	const archived = $derived(m?.state === 'archived');
+	// WP-21: Windows machines Testlab made can become base images (owner or admin).
+	const canMakeImage = $derived(
+		!!m && canManage && m.os === 'windows' && !m.imported && m.os_variant !== 'imported' && (m.state === 'running' || m.state === 'stopped')
+	);
 	const busy = $derived(!!m && (look?.tone === 'busy' || ['creating', 'starting', 'stopping', 'deleting'].includes(m.state)));
 	const terminal = $derived(m ? opensTerminal(m) : false);
 	const clean = $derived(snapshots.data?.find((s) => s.name === 'clean'));
@@ -114,6 +120,7 @@
 		}
 		if (clean) items.push({ label: 'Reset to clean…', run: () => (resetOpen = true) });
 		items.push({ label: m.shared ? 'Stop sharing' : 'Share', aside: m.shared ? 'shared now' : undefined, run: () => void setShared(m, !m.shared) });
+		if (canMakeImage) items.push({ label: 'Make base image…', aside: 'about 15 min', run: () => (makeImageOpen = true) });
 		if (!archiveBlocker(m)) items.push({ label: 'Archive…', aside: 'frees disk space', sep: true, run: () => (archiveOpen = true) });
 		if (m.imported) items.push({ label: 'Can’t delete: not created by Testlab', sep: true, disabled: true, run: () => {} });
 		else items.push({ label: 'Delete machine…', red: true, sep: true, run: () => (deleteOpen = true) });
@@ -226,7 +233,7 @@
 				<SnapshotsTab {m} {canUse} {canManage} query={snapshots} bind:formOpen={snapFormOpen} />
 			</Tabs.Content>
 			<Tabs.Content value="agent" style="padding-top:24px">
-				<AgentTab {m} canAct={canUse} />
+				<AgentTab {m} canAct={canUse} onmakeimage={canMakeImage ? () => (makeImageOpen = true) : undefined} />
 			</Tabs.Content>
 			<Tabs.Content value="activity" style="padding-top:24px;display:flex;flex-direction:column;gap:20px">
 				<ActivityTab {m} />
@@ -238,6 +245,7 @@
 		{#if clean && canManage}<RevertDialog bind:open={resetOpen} {m} snapshot={clean} />{/if}
 		{#if canManage && !archived && !m.imported}<ArchiveDialog bind:open={archiveOpen} {m} snapshots={snapshots.data} />{/if}
 		{#if canManage && archived}<RestoreDialog bind:open={restoreOpen} {m} />{/if}
+		{#if canMakeImage}<MakeImageDialog bind:open={makeImageOpen} {m} />{/if}
 	{:else if machine.isPending}
 		<div class="stack" style="gap:14px" aria-busy="true">
 			<Skeleton w="160px" h="14px" />

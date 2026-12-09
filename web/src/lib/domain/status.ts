@@ -44,7 +44,8 @@ export const JOB_VERBS: Partial<Record<JobKind, string>> = {
 	collect_logs: 'Collecting logs',
 	check_agent: 'Checking agent',
 	archive_machine: 'Archiving',
-	restore_machine: 'Restoring'
+	restore_machine: 'Restoring',
+	make_image: 'Making base image'
 };
 
 export function isActiveJob(j: Pick<Job, 'state'>): boolean {
@@ -102,7 +103,8 @@ export const JOB_NAMES: Record<JobKind, string> = {
 	archive_machine: 'Archive machine',
 	restore_machine: 'Restore machine',
 	backup_image: 'Back up image',
-	restore_image: 'Restore image from backup'
+	restore_image: 'Restore image from backup',
+	make_image: 'Make base image'
 };
 
 /** Machine states that hold host RAM and count as "running" for quotas (labd's `is_active`). */

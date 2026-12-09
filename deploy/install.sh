@@ -224,9 +224,17 @@ BUILDER="${SUDO_USER:-$(id -un)}"
 run_as_builder_raw() {
   if [[ $EUID -eq 0 && "$BUILDER" != root ]]; then
     # Login shell, so the builder's own PATH (e.g. ~/.cargo/bin from rustup, nvm) applies.
-    # Single quotes are intentional: $1 and "$@" expand inside the inner bash, not here.
+    # Prepend common user toolchain dirs in case the builder's primary shell is zsh/fish,
+    # and avoid `exec "$@"` so shell builtins like `command -v` work too.
+    # Single quotes are intentional: $1, $HOME and "$@" expand inside the inner bash, not here.
     # shellcheck disable=SC2016
-    sudo -u "$BUILDER" -H bash -lc 'cd "$1" && shift && exec "$@"' _ "$REPO" "$@"
+    sudo -u "$BUILDER" -H bash -lc '
+      for d in "$HOME/.cargo/bin" "$HOME/.local/share/mise/shims" "$HOME/.local/bin"; do
+        if [[ -d "$d" && ":$PATH:" != *":$d:"* ]]; then PATH="$d:$PATH"; fi
+      done
+      export PATH
+      cd "$1" && shift && "$@"
+    ' _ "$REPO" "$@"
   else
     (cd "$REPO" && "$@")
   fi

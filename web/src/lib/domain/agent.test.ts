@@ -9,6 +9,8 @@ import {
 	methodInput,
 	methodLabel,
 	moveItem,
+	missingFields,
+	missingText,
 	newDraft,
 	noStepsText,
 	shortSha,
@@ -56,6 +58,8 @@ describe('agent helpers', () => {
 	it('says who has to write missing guided steps', () => {
 		expect(noStepsText('chrome_os')).toBe('No ChromeOS steps yet. An admin can add them under Agent profiles.');
 		expect(noStepsText('mac_os')).toBe('No steps for this system yet. An admin can add them under Agent profiles.');
+		// On Agent profiles itself, no pointer to Agent profiles.
+		expect(noStepsText('chrome_os', 'editor')).not.toContain('Agent profiles');
 	});
 
 	it('offers only profiles that are on for the OS', () => {
@@ -87,6 +91,20 @@ describe('agent helpers', () => {
 		expect(draftProblem(d, false)).toBe('');
 		d.methods.linux = { method: 'automatic', source: 'upload', download_url: '', command: ' ', steps: [] };
 		expect(draftProblem(d, false)).toMatch(/Linux/);
+	});
+
+	it('says which required fields a new profile still lacks', () => {
+		const d = newDraft();
+		expect(missingText(missingFields(d, true))).toBe('Needs a name, the tenant and the registration code.');
+		d.name = 'Lab';
+		expect(missingText(missingFields(d, true))).toBe('Needs the tenant and the registration code.');
+		d.tenant = 'lab.example.com';
+		expect(missingText(missingFields(d, true))).toBe('Needs the registration code.');
+		expect(missingText(missingFields(d, false))).toBe('');
+	});
+
+	it('starts a new profile with ChromeOS off (guided needs steps first)', () => {
+		expect(newDraft().methods.chrome_os.method).toBe('off');
 	});
 
 	it('defaults Windows to downloading the latest installer from ControlUp', () => {

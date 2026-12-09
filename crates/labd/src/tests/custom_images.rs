@@ -456,6 +456,9 @@ async fn the_agent_in_an_image_comes_with_its_clones() {
     let img = image(&l, &iid).await.unwrap();
     assert_eq!(img["custom"]["agent_profile_id"], profile.to_string());
     assert_eq!(img["custom"]["agent_version"], "2.18.1");
+    // Installed without Start on first boot (or restarted since): the image says the agent
+    // already started on the source, and its clones don't promise a first-boot registration.
+    assert_eq!(img["custom"]["agent_first_boot"], false, "{img}");
     let (c, _) = create(
         &l,
         BOB,
@@ -472,4 +475,50 @@ async fn the_agent_in_an_image_comes_with_its_clones() {
     .await;
     assert_eq!(a["version"], "2.18.1");
     assert!(a["message"].as_str().unwrap().contains("With agent"), "{a}");
+    assert!(
+        a["message"]
+            .as_str()
+            .unwrap()
+            .contains("had already started on w"),
+        "{a}"
+    );
+
+    // Start on first boot, not restarted: the image (and its clones) say so.
+    crate::agent::set_start_on_boot(&l.app.state.db, mid, true)
+        .await
+        .unwrap();
+    let (_, v) = make(&l, BOB, &mid.to_string(), "First boot").await;
+    let iid = v["image"]["id"].as_str().unwrap().to_owned();
+    wait_job(&l.app, v["job"]["id"].as_str().unwrap()).await;
+    let img = image(&l, &iid).await.unwrap();
+    assert_eq!(img["custom"]["agent_first_boot"], true, "{img}");
+    let (c, _) = create(
+        &l,
+        BOB,
+        json!({ "name": "c2", "os": "windows", "os_variant": "win11-24h2", "size": "small", "base_image_id": iid }),
+    )
+    .await;
+    let (_, a) = get(
+        &l.app,
+        &format!("/api/machines/{}/agent", c["id"].as_str().unwrap()),
+        BOB,
+    )
+    .await;
+    assert!(a["message"].as_str().unwrap().contains("first boot"), "{a}");
+
+    // Restarting the source after a first-boot install starts the agent: a later image
+    // no longer claims first boot.
+    let job = act(
+        &l.app,
+        &format!("/api/machines/{mid}/reboot"),
+        BOB,
+        json!({}),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    let (_, v) = make(&l, BOB, &mid.to_string(), "After restart").await;
+    let iid = v["image"]["id"].as_str().unwrap().to_owned();
+    wait_job(&l.app, v["job"]["id"].as_str().unwrap()).await;
+    let img = image(&l, &iid).await.unwrap();
+    assert_eq!(img["custom"]["agent_first_boot"], false, "{img}");
 }

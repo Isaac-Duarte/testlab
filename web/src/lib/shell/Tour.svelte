@@ -6,24 +6,36 @@
 	import { Dialog } from 'bits-ui';
 	import { onMount } from 'svelte';
 	import { tour } from '#lib/data/tour.svelte.js';
+	import { catalogQuery, getSession } from '#lib/data/queries.svelte.js';
 	import Icon from '#lib/ui/Icon.svelte';
 
 	type Step = { title: string; body: string; anchor?: string; art?: 'actions' };
-	const STEPS: Step[] = [
+	const session = getSession();
+	const cat = catalogQuery();
+	// Fresh install, nothing creatable yet: an admin's next step is a base image on Images,
+	// not the New machine button (which isn't there). Members still hear about New machine.
+	const noImageYet = $derived(session.isAdmin && !!cat.data && !cat.data.os.some((o) => o.available));
+	const STEPS: Step[] = $derived([
 		{
 			title: 'Welcome to Testlab',
-			body: 'Create test machines, use them in the browser, snapshot them and reset them. Four quick stops; skip any time.'
+			body: 'Create test machines, use them in the browser, snapshot them and reset them. Five short steps; skip any time.'
 		},
 		{
 			title: 'Machines',
 			anchor: 'machines',
 			body: 'Every machine on this host. Everyone sees them all; you can open your own and shared ones.'
 		},
-		{
-			title: 'New machine',
-			anchor: 'new-machine',
-			body: 'Pick a system and a size, then create it. Ubuntu Server is ready in about a minute, Windows in about 8.'
-		},
+		noImageYet
+			? {
+					title: 'Set up a base image',
+					anchor: 'images',
+					body: 'Every machine is a copy of a base image, and there’s none yet. On Images, download Ubuntu Server (a few minutes) or build Windows 11 (about 15 minutes). Then New machine works.'
+				}
+			: {
+					title: 'New machine',
+					anchor: 'new-machine',
+					body: 'Pick a system and a size, then create it. Ubuntu Server is ready in about a minute, Windows in about 8.'
+				},
 		{
 			title: 'On a machine’s page',
 			art: 'actions',
@@ -34,7 +46,7 @@
 			anchor: 'help',
 			body: 'Short answers, and links to the full docs. Restart this tour from there.'
 		}
-	];
+	]);
 
 	const step = $derived(STEPS[Math.min(tour.step, STEPS.length - 1)]);
 	const last = $derived(tour.step >= STEPS.length - 1);
@@ -141,11 +153,15 @@
 			<Dialog.Title class="tour-title">{step.title}</Dialog.Title>
 			<Dialog.Description class="sm tour-body">{step.body}</Dialog.Description>
 			{#if step.art === 'actions'}
-				<div class="tour-art" aria-hidden="true">
-					<span class="btn btn-pri btn-sm"><Icon name="desktop" />Open desktop</span>
-					<span class="btn btn-sec btn-sm"><Icon name="snapshot" />Take snapshot</span>
-					<span class="btn btn-sec btn-sm"><Icon name="undo" />Reset to clean</span>
-				</div>
+				<!-- An illustration, not controls: labelled as one, no button shapes, nothing to click. -->
+				<figure class="tour-art" aria-hidden="true">
+					<figcaption class="xs muted">The buttons, as they look on a machine’s page</figcaption>
+					<span class="tour-art-items">
+						<span class="tour-art-item"><Icon name="desktop" size={14} />Open desktop</span>
+						<span class="tour-art-item"><Icon name="snapshot" size={14} />Take snapshot</span>
+						<span class="tour-art-item"><Icon name="undo" size={14} />Reset to clean</span>
+					</span>
+				</figure>
 			{/if}
 			<div class="sr-only" aria-live="polite">Step {tour.step + 1} of {STEPS.length}: {step.title}</div>
 			<div class="tour-actions">
@@ -211,12 +227,28 @@
 	}
 	.tour-art {
 		display: flex;
-		flex-wrap: wrap;
-		gap: 6px;
-		padding: 10px;
+		flex-direction: column;
+		gap: 8px;
+		margin: 0;
+		padding: 10px 12px;
 		border-radius: var(--radius-md);
+		border: 1px dashed var(--border);
 		background: var(--muted);
 		pointer-events: none;
+		user-select: none;
+	}
+	.tour-art-items {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px 14px;
+	}
+	.tour-art-item {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 12.5px;
+		font-weight: 500;
+		color: var(--muted-foreground);
 	}
 	.tour-actions {
 		display: flex;

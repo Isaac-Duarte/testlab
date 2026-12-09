@@ -23,10 +23,14 @@ export function osName(os: OsFamily): string {
 
 export const NO_GUIDED_STEPS = {
 	chrome_os: 'No ChromeOS steps yet. An admin can add them under Agent profiles.',
-	other: 'No steps for this system yet. An admin can add them under Agent profiles.'
+	other: 'No steps for this system yet. An admin can add them under Agent profiles.',
+	/** In the profile editor itself, where pointing at Agent profiles makes no sense. */
+	editor: 'No steps yet. Add at least one, or pick Off.'
 };
 
-export function noStepsText(os: OsFamily): string {
+/** `editor`: shown in the Agent profiles editor (no "go to Agent profiles"). */
+export function noStepsText(os: OsFamily, where: 'machine' | 'editor' = 'machine'): string {
+	if (where === 'editor') return NO_GUIDED_STEPS.editor;
 	return os === 'chrome_os' ? NO_GUIDED_STEPS.chrome_os : NO_GUIDED_STEPS.other;
 }
 
@@ -163,7 +167,8 @@ export function newDraft(): ProfileDraft {
 		methods: {
 			windows: { method: 'automatic', ...dl('windows'), command: DEFAULT_WINDOWS_COMMAND, steps: [] },
 			linux: { method: 'off', ...dl('linux'), command: '', steps: [] },
-			chrome_os: { method: 'guided', source: 'upload', download_url: '', command: '', steps: [] },
+			// Off until an admin writes the steps: a guided method with none does nothing.
+			chrome_os: { method: 'off', source: 'upload', download_url: '', command: '', steps: [] },
 			mac_os: { method: 'off', ...dl('mac_os'), command: '', steps: [] }
 		}
 	};
@@ -189,6 +194,22 @@ export function methodInput(d: MethodDraft): AgentOsMethodInput {
 	const out: AgentOsMethodInput = { method: d.method, source: d.source, command: d.command, steps: d.steps.map((s) => s.trim()).filter(Boolean) };
 	if (d.download_url.trim()) out.download_url = d.download_url.trim();
 	return out;
+}
+
+/** The required fields a draft still lacks, in form order ("a name", "the tenant", ...). */
+export function missingFields(d: ProfileDraft, isNew: boolean): string[] {
+	const out: string[] = [];
+	if (!d.name.trim()) out.push('a name');
+	if (!d.tenant.trim()) out.push('the tenant');
+	if (isNew && !d.code.trim()) out.push('the registration code');
+	return out;
+}
+
+/** "Needs a name, the tenant and the registration code." ('' when nothing is missing). */
+export function missingText(fields: string[]): string {
+	if (!fields.length) return '';
+	const list = fields.length === 1 ? fields[0] : `${fields.slice(0, -1).join(', ')} and ${fields[fields.length - 1]}`;
+	return `Needs ${list}.`;
 }
 
 /** Why the draft can't be saved yet, or '' when it can. */

@@ -119,6 +119,10 @@ api_type! {
         #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub idle_stop_at: Option<OffsetDateTime>,
+        /// Set while it's stopped because labd stopped it for being idle this many hours
+        /// (WP-22); None otherwise (stopped by someone, never stopped, running again).
+        #[serde(default)]
+        pub idle_stopped_hours: Option<u32>,
         /// When `state` last changed (e.g. "running since").
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
@@ -201,6 +205,11 @@ api_type! {
         pub message: String,
         /// What the user should do about it.
         pub hint: Option<String>,
+        /// The request field the error is about (validation errors), as named in the
+        /// request body, e.g. `"tenant"` or `"windows.command"`. The UI marks that field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub field: Option<String>,
     }
 
     /// Host capacity for the capacity meter and admission control.
@@ -269,6 +278,7 @@ impl From<&crate::LabError> for ApiError {
             code: e.code().to_owned(),
             message: e.to_string(),
             hint: e.hint().map(str::to_owned),
+            field: e.field().map(str::to_owned),
         }
     }
 }

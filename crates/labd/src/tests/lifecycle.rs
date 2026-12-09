@@ -498,6 +498,30 @@ async fn idle_stop_after_the_set_hours() {
     assert_eq!(stop["user_login"], "system");
     assert_eq!(stop["detail"]["reason"], "idle");
     assert_eq!(stop["detail"]["idle_hours"], 4);
+    // WP-27: the machine says why it's stopped, until its state changes again; a machine
+    // someone stopped doesn't.
+    let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;
+    assert_eq!(v["idle_stopped_hours"], 4, "{v}");
+    let (_, v) = get(&app, &format!("/api/machines/{stopped_one}"), ALICE).await;
+    assert_eq!(v["idle_stopped_hours"], Value::Null, "{v}");
+    act(&app, &format!("/api/machines/{m}/start"), ALICE, json!({})).await;
+    wait_idle(&app, m).await;
+    let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;
+    assert_eq!(v["state"], "running", "{v}");
+    assert_eq!(v["idle_stopped_hours"], Value::Null, "{v}");
+    act(
+        &app,
+        &format!("/api/machines/{m}/stop"),
+        ALICE,
+        json!({ "force": true }),
+    )
+    .await;
+    let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;
+    assert_eq!(
+        v["idle_stopped_hours"],
+        Value::Null,
+        "stopped by a person: {v}"
+    );
 
     // Another setting is used as soon as it's saved; 0 = off.
     let m2 = id_of(&create_ready(&app, ALICE, "idler-2").await);

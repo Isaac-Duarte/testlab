@@ -3,11 +3,11 @@
 	// (installer, driver disc, base image), with the one next action for admins.
 	import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
 	import type { Image } from '#lib/api/types/Image.js';
-	import { sentence } from '#lib/api/errors.js';
+	import { joinSentences, sentence } from '#lib/api/errors.js';
 	import { buildImage, downloadImage, retryImage } from '#lib/data/image-actions.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { choiceFrom } from '#lib/domain/catalog.js';
-	import { fileSize, setupSummary, usedByLine, type OsSetup, type SetupItem } from '#lib/domain/images.js';
+	import { fileSize, setupSummary, usedByLine, wasCancelled, type OsSetup, type SetupItem } from '#lib/domain/images.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import OsIcon from '#lib/ui/OsIcon.svelte';
@@ -38,7 +38,11 @@
 		return job && /check/i.test(job.message) && !/download/i.test(job.message) ? 'Checking' : 'Downloading';
 	}
 
+	/** Failed because someone cancelled it (its job, or labd's error, says so). */
+	const cancelled = (it: SetupItem) => wasCancelled(it.image, it.image?.job_id ? jobs.byId[it.image.job_id]?.state : undefined);
+
 	function look(it: SetupItem): StatusLook {
+		if (cancelled(it)) return { tone: 'stop', shape: 'square', label: 'Cancelled' };
 		switch (it.state) {
 			case 'ready':
 				return { tone: 'run', shape: 'circle', label: 'Ready' };
@@ -63,11 +67,12 @@
 			return 'Download it manually (the link expires), copy it to the host and add it here.';
 		}
 		if (!img) return '';
+		if (it.state === 'failed' && cancelled(it)) return built(it) ? 'Build cancelled. Nothing was kept.' : 'Cancelled. Nothing was kept.';
 		if (it.state === 'failed') {
 			// labd's error reads like a log line ("backend error: …"); say it as a sentence, with
 			// what to do when the job still knows.
 			const hint = img.job_id ? jobs.byId[img.job_id]?.error?.hint : null;
-			return img.error ? [sentence(img.error), hint ? sentence(hint) : ''].filter(Boolean).join(' ') : 'Failed. Try again.';
+			return img.error ? joinSentences(sentence(img.error), hint ? sentence(hint) : '') : 'Failed. Try again.';
 		}
 		return [fileSize(img.size_bytes), it.state === 'ready' ? usedByLine(img) : ''].filter(Boolean).join(' · ');
 	}
@@ -119,7 +124,7 @@
 						<span class="num sm muted" style="width:20px;flex:none" aria-hidden="true">{i + 1}.</span>
 						<div class="stack" style="gap:2px;flex:1 1 240px;min-width:0">
 							<span style="font-weight:600">{it.label}</span>
-							<span class="xs {it.state === 'failed' ? 'err-text' : 'muted'}" style="overflow-wrap:anywhere">{detail(it, img)}</span>
+							<span class="xs {it.state === 'failed' && !cancelled(it) ? 'err-text' : 'muted'}" style="overflow-wrap:anywhere">{detail(it, img)}</span>
 							{#if isAdmin && img && it.state !== 'missing' && img.path}<span class="xs muted mono" style="overflow-wrap:anywhere">{img.path}</span>{/if}
 						</div>
 						<StatusBadge look={look(it)} dense />

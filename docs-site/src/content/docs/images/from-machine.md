@@ -45,7 +45,9 @@ If anything fails or you cancel, the machine is put back the same way and no ima
 
 To have every new machine register with ControlUp as its own device, install the agent on the machine with **Start on first boot** (Agent tab). It installs without registering; the Agent tab then says **Installed. Starts on the next restart**. Make the base image **while the machine is still running**, without restarting it: a running machine never boots for the image, so it stays unregistered. Each machine created from the image shows the agent as installed and registers on its first boot.
 
-If the machine is stopped, it has to boot for sysprep, and the agent starts then.
+If the machine is stopped, it has to boot for sysprep, and the agent starts then. **Images** says which is which: **(starts on first boot)** after the agent version when it hadn't started, **(already started on** *machine***)** when it had. New machine warns before you use one of the latter: its machines may not register as new devices.
+
+**Restart now…** on the Agent tab asks first: restarting starts the agent and registers the machine, after which a base image made from it no longer registers each copy on its own. The dialog offers **Make base image…** instead.
 
 ## Use it
 
@@ -53,4 +55,4 @@ On **New machine**, pick the system the machine runs (for example **Windows 11**
 
 ## Rename or delete
 
-Images made from machines have their own section on **Images**, with who made them, from which machine, the size and how many machines use them. Their creator or an admin can rename one or delete it. An image can't be deleted while machines are created from it: delete those first. Deleting the source machine doesn't affect the image.
+Images made from machines have their own section on **Images**, with who made them, from which machine, the size and how many machines use them. Their creator or an admin can rename one or delete it. An image can't be deleted while machines are created from it: the refusal names them, delete those first. Deleting the source machine doesn't affect the image.

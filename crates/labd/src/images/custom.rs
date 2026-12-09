@@ -178,6 +178,13 @@ pub async fn start(
         .join("golden")
         .join(format!("custom-{image_id}.qcow2"));
     let agent = (m.agent_state == AgentState::Installed).then_some(());
+    // Installed with Start on first boot and not restarted since: clones register as their
+    // own devices. Otherwise the agent already started (registered) on this machine. A
+    // stopped machine boots for sysprep, and the agent starts then.
+    let first_boot = match agent {
+        Some(()) => Some(was_running && crate::agent::start_on_boot(&st.db, m.id).await?),
+        None => None,
+    };
     let image = Image {
         id: image_id,
         catalog_id: entry.id.clone(),
@@ -189,6 +196,7 @@ pub async fn start(
         sha256: None,
         managed: true,
         used_by: 0,
+        used_by_names: vec![],
         job_id: None,
         error: None,
         created_at: db::now(),
@@ -202,6 +210,7 @@ pub async fn start(
             disk_gib: m.resources.disk_gib,
             agent_profile_id: agent.and(m.agent_profile_id),
             agent_version: agent.and(m.agent_version.clone()),
+            agent_first_boot: first_boot,
         }),
     };
     store::insert_image(

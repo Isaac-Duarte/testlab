@@ -9,6 +9,8 @@ pub enum LabError {
     Invalid {
         message: String,
         hint: Option<String>,
+        /// The request field it is about, if one (see [`LabError::on_field`]).
+        field: Option<String>,
     },
     #[error("not enough capacity: {message}")]
     Capacity {
@@ -52,6 +54,26 @@ impl LabError {
         Self::Invalid {
             message: message.into(),
             hint: hint.map(str::to_owned),
+            field: None,
+        }
+    }
+    /// Tie a validation error to a request field (`"tenant"`, `"windows.command"`), so the
+    /// UI can mark that field. Other errors are returned unchanged.
+    pub fn on_field(self, name: &str) -> Self {
+        match self {
+            Self::Invalid { message, hint, .. } => Self::Invalid {
+                message,
+                hint,
+                field: Some(name.to_owned()),
+            },
+            other => other,
+        }
+    }
+    /// The request field a validation error is about.
+    pub fn field(&self) -> Option<&str> {
+        match self {
+            Self::Invalid { field, .. } => field.as_deref(),
+            _ => None,
         }
     }
     pub fn conflict(message: impl Into<String>, hint: Option<&str>) -> Self {

@@ -50,7 +50,7 @@
 		[
 			['System', osLabel(m)],
 			['Size', `${gb(m.resources.memory_mib)} RAM, ${m.resources.vcpus} vCPU`],
-			['Status', `${machineStatus(m.state, undefined).label} since ${dateTime(m.state_changed_at)} (${ago(m.state_changed_at)})`, '', utcTitle(m.state_changed_at)],
+			['Status', `${machineStatus(m.state, undefined).label}${m.state === 'stopped' && m.idle_stopped_hours != null ? ` after ${m.idle_stopped_hours} h idle,` : ''} since ${dateTime(m.state_changed_at)} (${ago(m.state_changed_at)})`, '', utcTitle(m.state_changed_at)],
 			['Disk', m.disk_used_gib != null ? `${m.disk_used_gib} GB used on the host, up to ${m.resources.disk_gib} GB` : `Up to ${m.resources.disk_gib} GB`],
 			['IP address', m.ip_address ?? (m.state === 'running' ? 'Getting an address…' : 'Only while running'), m.ip_address ? 'mono' : ''],
 			['Graphics card', m.gpu ? 'Shared graphics card' : 'Not used'],

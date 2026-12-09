@@ -320,6 +320,7 @@ async fn import(
         keep_running: false,
         last_activity_at: None,
         idle_stop_at: None,
+        idle_stopped_hours: None,
         state_changed_at: db::now(),
         disk_used_gib: None,
         archive: None,

@@ -376,6 +376,7 @@ async fn not_found() -> impl IntoResponse {
             code: "not_found".into(),
             message: "There's no such API endpoint".into(),
             hint: Some("See /api/openapi.json for the list of endpoints.".into()),
+            field: None,
         }),
     )
 }

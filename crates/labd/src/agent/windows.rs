@@ -401,7 +401,7 @@ impl Status {
     pub fn agent_summary(&self) -> String {
         let a = self.agent_services();
         if a.is_empty() {
-            return "The ControlUp Agent itself isn't installed yet: the Agent Manager installs it once the device registers with the tenant (it can't with a wrong tenant or code).".to_owned();
+            return "It installs the ControlUp Agent after the device registers.".to_owned();
         }
         let line = a
             .iter()
@@ -416,7 +416,7 @@ impl Status {
             .collect::<Vec<_>>()
             .join("; ");
         if a.iter().all(|s| s.status == "Running") {
-            format!("The ControlUp Agent is installed and running ({line}).")
+            "The ControlUp Agent is installed and running.".to_owned()
         } else {
             format!("The ControlUp Agent is installed but not running ({line}).")
         }
@@ -854,7 +854,7 @@ mod tests {
             ..Default::default()
         };
         assert!(s.running());
-        assert!(s.agent_summary().contains("isn't installed yet"));
+        assert!(s.agent_summary().contains("after the device registers"));
         s.services
             .push(svc("cuAgent", "ControlUp Agent", "Stopped"));
         // The manager decides "running"; the agent's own state is reported alongside.

@@ -222,9 +222,14 @@ pub fn redact(text: &str, secrets: &[&str]) -> String {
 pub fn redact_error(e: LabError, secrets: &[&str]) -> LabError {
     let message = redact(&e.to_string(), secrets);
     let hint = e.hint().map(|h| redact(h, secrets));
+    let field = e.field().map(str::to_owned);
     match e {
         LabError::NotFound { .. } => LabError::NotFound { what: message },
-        LabError::Invalid { .. } => LabError::Invalid { message, hint },
+        LabError::Invalid { .. } => LabError::Invalid {
+            message,
+            hint,
+            field,
+        },
         LabError::Capacity { .. } => LabError::Capacity { message, hint },
         LabError::Conflict { .. } => LabError::Conflict { message, hint },
         LabError::Forbidden { .. } => LabError::Forbidden { message, hint },

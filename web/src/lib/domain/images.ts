@@ -51,6 +51,15 @@ export function pickImage(images: Image[], catalogId: string, kind: ImageKind): 
 		.sort((a, b) => RANK[a.state] - RANK[b.state] || b.created_at.localeCompare(a.created_at))[0];
 }
 
+/**
+ * A failed file whose job was cancelled, not one that broke (WP-27): say "Cancelled", not
+ * "Didn’t work". `jobState` when the job is known; labd's error says so otherwise.
+ */
+export function wasCancelled(img: Pick<Image, 'state' | 'error'> | undefined, jobState?: string): boolean {
+	if (!img || img.state !== 'failed') return false;
+	return jobState === 'cancelled' || /\bcancell?ed\b/i.test(img.error ?? '');
+}
+
 function stateOf(img: Image | undefined): ItemState {
 	if (!img) return 'missing';
 	return img.state === 'ready' ? 'ready' : img.state === 'pending' ? 'working' : 'failed';
@@ -106,6 +115,7 @@ export function setupSummary(s: OsSetup): string {
 	const working = s.items.find((i) => i.state === 'working');
 	if (working) return working.kind === 'golden' && s.os.setup === 'build' ? 'Building the base image…' : `Getting the ${lc(working.label)} ready…`;
 	const failed = s.items.find((i) => i.state === 'failed');
+	if (failed && wasCancelled(failed.image)) return `The ${lc(failed.label)} was cancelled. Start it again below.`;
 	if (failed) return `The ${lc(failed.label)} failed. See below, then try again.`;
 	const done = s.items.filter((i) => i.state === 'ready').length;
 	return `${done} of ${s.items.length} steps done.`;
@@ -127,12 +137,15 @@ export function fileSize(bytes: number | null | undefined): string {
 }
 
 /** Why a delete would be refused, before asking the server (it re-checks). */
-export function deleteBlocker(img: Pick<Image, 'state' | 'kind' | 'used_by' | 'name'>): string | undefined {
+export function deleteBlocker(img: Pick<Image, 'state' | 'kind' | 'used_by' | 'name'> & { used_by_names?: string[] }): string | undefined {
 	if (img.state === 'pending') return 'It’s still being downloaded, verified or built. Cancel or wait for it to finish.';
 	if (img.used_by > 0) {
+		// Name them (WP-27): "Delete that machine first" alone leaves people searching.
+		const names = img.used_by_names ?? [];
+		const list = names.length ? ` (${names.length > 5 ? `${names.slice(0, 5).join(', ')} and ${names.length - 5} more` : names.join(', ')})` : '';
 		return img.kind === 'golden'
-			? `Machines are linked to it. Delete ${img.used_by === 1 ? 'that machine' : `those ${img.used_by} machines`} first.`
-			: `A base image was built from it. Delete that base image first.`;
+			? `${img.used_by === 1 ? 'A machine is' : `${img.used_by} machines are`} linked to it${list}. Delete ${img.used_by === 1 ? 'it' : 'them'} first.`
+			: `${img.used_by === 1 ? 'A base image was' : `${img.used_by} base images were`} built from it${list}. Delete ${img.used_by === 1 ? 'it' : 'them'} first.`;
 	}
 	return undefined;
 }

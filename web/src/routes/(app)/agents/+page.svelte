@@ -5,9 +5,9 @@
 	// one, + silent-install command), guided (admin-written steps) or off.
 	// Members see the names and which systems each profile covers.
 	import { useQueryClient } from '@tanstack/svelte-query';
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { agentApi, uploadInstaller } from '#lib/api/agent.js';
-	import { toUiError } from '#lib/api/errors.js';
+	import { joinSentences, toUiError, type UiError } from '#lib/api/errors.js';
 	import type { AgentMethod } from '#lib/api/types/AgentMethod.js';
 	import type { AgentProfile } from '#lib/api/types/AgentProfile.js';
 	import type { OsFamily } from '#lib/api/types/OsFamily.js';
@@ -28,6 +28,8 @@
 		fileSize,
 		methodInput,
 		methodLabel,
+		missingFields,
+		missingText,
 		moveItem,
 		newDraft,
 		noStepsText,
@@ -69,6 +71,7 @@
 			if (key === draftFor) return;
 			draft = key === 'new' || !cur ? newDraft() : draftOf(cur);
 			draftFor = key;
+			saveError = null;
 			revealed = null;
 			codeEdit = false;
 			preview = {};
@@ -78,6 +81,34 @@
 	const baseline = $derived(isNew ? newDraft() : cur ? draftOf(cur) : newDraft());
 	const dirty = $derived(JSON.stringify(draft) !== JSON.stringify(baseline));
 	const problem = $derived(draftProblem(draft, isNew));
+	// Create stays disabled until these are filled in; say which (WP-27).
+	const missing = $derived(missingText(missingFields(draft, isNew)));
+
+	// ---- Save errors: on the field they're about (labd names it), else above Save ----
+	/** Input id for a field labd names (`tenant`, `windows.command`, ...). */
+	function inputId(field: string): string | undefined {
+		const [a, b] = field.split('.');
+		if (b) return b === 'command' ? `cmd-${a}` : b === 'download_url' ? `dl-${a}` : b === 'steps' ? `step-${a}-0` : undefined;
+		return ({ name: 'pname', tenant: 'ptenant', code: 'pcode', group: 'pgroup', proxy: 'pproxy', proxy_test_ip: 'pproxyip' } as Record<string, string>)[a];
+	}
+	/** The draft's current value of a field, to tell when it has been edited since the error. */
+	function valueOf(field: string): string {
+		const [a, b] = field.split('.');
+		if (b) {
+			const m = (draft.methods as unknown as Record<string, Record<string, unknown>>)[a];
+			return JSON.stringify(m?.[b] ?? null);
+		}
+		return JSON.stringify((draft as unknown as Record<string, unknown>)[a] ?? null);
+	}
+	let saveError = $state<{ ui: UiError; raw: unknown; value: string } | null>(null);
+	/** Inline error for `field`, until that field is edited. */
+	function fieldError(field: string): string {
+		const e = saveError;
+		if (!e || e.ui.field !== field || !inputId(field) || valueOf(field) !== e.value) return '';
+		return joinSentences(e.ui.detail, e.ui.hint);
+	}
+	/** Shown above Save: an error about no field this page can point at. */
+	const formError = $derived(saveError && !(saveError.ui.field && inputId(saveError.ui.field)) ? saveError.raw : null);
 
 	function pick(id: string) {
 		if (id === selId || (id !== 'new' && id === cur?.id && !isNew)) return;
@@ -108,15 +139,25 @@
 		};
 		const base = { name: d.name.trim(), tenant: d.tenant.trim(), group: d.group.trim(), proxy: d.proxy.trim(), proxy_test_ip: d.proxy_test_ip.trim(), ...methods };
 		const editing = cur;
-		const saved = await attempt(
-			() =>
+		saveError = null;
+		let saved: AgentProfile;
+		try {
+			saved =
 				isNew || !editing
-					? agentApi.createProfile({ ...base, code: d.code.trim() })
-					: agentApi.updateProfile(editing.id, { ...base, ...(d.code.trim() ? { code: d.code.trim() } : {}) }),
-			isNew ? 'Couldn’t create the profile' : `Couldn’t save “${d.name.trim()}”`
-		);
+					? await agentApi.createProfile({ ...base, code: d.code.trim() })
+					: await agentApi.updateProfile(editing.id, { ...base, ...(d.code.trim() ? { code: d.code.trim() } : {}) });
+		} catch (e) {
+			// Shown on the form (the field, or above Save), not as a toast over the Save button.
+			const ui = toUiError(e, isNew ? 'Couldn’t create the profile' : `Couldn’t save “${d.name.trim()}”`);
+			saveError = { ui, raw: e, value: ui.field ? valueOf(ui.field) : '' };
+			saving = false;
+			const id = ui.field ? inputId(ui.field) : undefined;
+			await tick();
+			if (id) document.getElementById(id)?.focus();
+			else document.getElementById('prof-save-error')?.scrollIntoView({ block: 'nearest' });
+			return;
+		}
 		saving = false;
-		if (!saved) return;
 		putInCache(saved);
 		draft = draftOf(saved);
 		draftFor = saved.id;
@@ -209,6 +250,14 @@
 			.join(', ') || 'No systems yet';
 </script>
 
+{#snippet fieldHelp(field: string, id: string, help: string)}
+	{#if fieldError(field)}
+		<span {id} class="help err" role="alert">{fieldError(field)}</span>
+	{:else}
+		<span {id} class="help">{help}</span>
+	{/if}
+{/snippet}
+
 <svelte:head><title>Agent profiles · Testlab</title></svelte:head>
 
 <div class="page">
@@ -267,23 +316,23 @@
 						{#if cur && !isNew}<span class="xs muted" title={utcTitle(cur.updated_at)}>Changed {dateTime(cur.updated_at)}{cur.updated_by ? ` by ${session.nameOf(cur.updated_by, cur.updated_by)}` : ''}</span>{/if}
 					</div>
 					<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px">
-						<div class="field"><label class="label" for="pname">Profile name</label><input id="pname" class="input" bind:value={draft.name} maxlength="64" /><span class="help">Shown when creating a machine.</span></div>
-						<div class="field"><label class="label" for="ptenant">Tenant</label><input id="ptenant" class="input" bind:value={draft.tenant} maxlength="120" /><span class="help">From the ControlUp console.</span></div>
+						<div class="field"><label class="label" for="pname">Profile name</label><input id="pname" class="input" bind:value={draft.name} maxlength="64" aria-invalid={!!fieldError('name') || undefined} aria-describedby="pname-help" />{@render fieldHelp('name', 'pname-help', 'Shown when creating a machine.')}</div>
+						<div class="field"><label class="label" for="ptenant">Tenant</label><input id="ptenant" class="input" bind:value={draft.tenant} maxlength="120" aria-invalid={!!fieldError('tenant') || undefined} aria-describedby="ptenant-help" />{@render fieldHelp('tenant', 'ptenant-help', 'From the ControlUp console.')}</div>
 					</div>
 					<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px">
-						<div class="field"><label class="label" for="pgroup">Device group <span class="opt">(optional)</span></label><input id="pgroup" class="input" bind:value={draft.group} maxlength="128" /><span class="help">GROUP=. Can’t be changed later on Linux.</span></div>
-						<div class="field"><label class="label" for="pproxy">Proxy <span class="opt">(optional)</span></label><input id="pproxy" class="input mono" bind:value={draft.proxy} placeholder="proxy.example.com:8080" spellcheck="false" /><span class="help">host:port (PROXY=).</span></div>
-						<div class="field"><label class="label" for="pproxyip">Proxy test IP <span class="opt">(Linux, optional)</span></label><input id="pproxyip" class="input mono" bind:value={draft.proxy_test_ip} placeholder="192.0.2.10" spellcheck="false" /><span class="help">Linux only (-x). Requires a proxy.</span></div>
+						<div class="field"><label class="label" for="pgroup">Device group <span class="opt">(optional)</span></label><input id="pgroup" class="input" bind:value={draft.group} maxlength="128" aria-invalid={!!fieldError('group') || undefined} aria-describedby="pgroup-help" />{@render fieldHelp('group', 'pgroup-help', 'GROUP=. Can’t be changed later on Linux.')}</div>
+						<div class="field"><label class="label" for="pproxy">Proxy <span class="opt">(optional)</span></label><input id="pproxy" class="input mono" bind:value={draft.proxy} placeholder="proxy.example.com:8080" spellcheck="false" aria-invalid={!!fieldError('proxy') || undefined} aria-describedby="pproxy-help" />{@render fieldHelp('proxy', 'pproxy-help', 'host:port (PROXY=).')}</div>
+						<div class="field"><label class="label" for="pproxyip">Proxy test IP <span class="opt">(Linux, optional)</span></label><input id="pproxyip" class="input mono" bind:value={draft.proxy_test_ip} placeholder="192.0.2.10" spellcheck="false" aria-invalid={!!fieldError('proxy_test_ip') || undefined} aria-describedby="pproxyip-help" />{@render fieldHelp('proxy_test_ip', 'pproxyip-help', 'Linux only (-x). Requires a proxy.')}</div>
 					</div>
 
 					<div class="field">
 						<label class="label" for="pcode">Registration code</label>
 						{#if isNew || codeEdit}
 							<div class="row">
-								<input id="pcode" class="input mono" type="text" bind:value={draft.code} placeholder="Paste the registration code" spellcheck="false" autocomplete="off" aria-describedby="pcode-help" style="flex:1 1 260px" />
+								<input id="pcode" class="input mono" type="text" bind:value={draft.code} placeholder="Paste the registration code" spellcheck="false" autocomplete="off" aria-describedby="pcode-help" aria-invalid={!!fieldError('code') || undefined} style="flex:1 1 260px" />
 								{#if codeEdit}<button type="button" class="btn btn-gh" onclick={() => ((codeEdit = false), (draft.code = ''))}>Keep the current code</button>{/if}
 							</div>
-							<span id="pcode-help" class="help">{isNew ? 'From the ControlUp console.' : 'Replaces the stored code on save.'} Stored encrypted; only admins can show it.</span>
+							{@render fieldHelp('code', 'pcode-help', `${isNew ? 'From the ControlUp console.' : 'Replaces the stored code on save.'} Stored encrypted; only admins can show it.`)}
 						{:else if cur}
 							<div class="row">
 								<!-- Never a password input: hidden is read-only masked text; Show swaps in the real value. -->
@@ -345,8 +394,8 @@
 										{#if m.source === 'download'}
 											<div class="field">
 												<label class="label" for="dl-{o.key}">Download address</label>
-												<input id="dl-{o.key}" class="input mono" bind:value={m.download_url} spellcheck="false" />
-												<span class="help">Latest version, checked to be {o.format === '.msi' ? 'an MSI' : 'the right file type'} and cached for a day.</span>
+												<input id="dl-{o.key}" class="input mono" bind:value={m.download_url} spellcheck="false" aria-invalid={!!fieldError(`${o.key}.download_url`) || undefined} aria-describedby="dl-{o.key}-help" />
+												{@render fieldHelp(`${o.key}.download_url`, `dl-${o.key}-help`, `Latest version, checked to be ${o.format === '.msi' ? 'an MSI' : 'the right file type'} and cached for a day.`)}
 											</div>
 										{/if}
 										{#if isNew}
@@ -396,7 +445,8 @@
 									</div>
 									<div class="field">
 										<label class="label" for="cmd-{o.key}">Silent-install command</label>
-										<textarea id="cmd-{o.key}" class="input mono" rows="2" spellcheck="false" bind:value={m.command} aria-describedby="cmd-{o.key}-help"></textarea>
+										<textarea id="cmd-{o.key}" class="input mono" rows="2" spellcheck="false" bind:value={m.command} aria-describedby="{fieldError(`${o.key}.command`) ? `cmd-${o.key}-err ` : ''}cmd-{o.key}-help" aria-invalid={!!fieldError(`${o.key}.command`) || undefined}></textarea>
+										{#if fieldError(`${o.key}.command`)}<span id="cmd-{o.key}-err" class="help err" role="alert">{fieldError(`${o.key}.command`)}</span>{/if}
 										<span id="cmd-{o.key}-help" class="help" style="display:block">
 											Runs inside the machine after the installer is copied in. Placeholders:
 											{#each COMMAND_PLACEHOLDERS as [ph, what], i (ph)}<code class="mono">{ph}</code> {what}{i < COMMAND_PLACEHOLDERS.length - 1 ? '; ' : '.'}{/each}
@@ -412,7 +462,7 @@
 									</div>
 									{#if preview[o.key]}
 										{#if m.steps.filter((s) => s.trim()).length === 0}
-											<p class="sm" style="color:var(--status-busy-text)">{noStepsText(o.key)}</p>
+											<p class="sm" style="color:var(--status-busy-text)">{noStepsText(o.key, 'editor')}</p>
 										{:else}
 											<ol class="steps">
 												{#each m.steps.filter((s) => s.trim()) as s, i (i)}<li><Markdown text={s} /></li>{/each}
@@ -423,7 +473,7 @@
 											{#each m.steps as _, i (i)}
 												<li class="step-row">
 													<label class="xs muted" for="step-{o.key}-{i}" style="padding-top:8px;min-width:48px">Step {i + 1}</label>
-													<textarea id="step-{o.key}-{i}" class="input" rows="2" bind:value={m.steps[i]} placeholder="What to do, in Markdown"></textarea>
+													<textarea id="step-{o.key}-{i}" class="input" rows="2" bind:value={m.steps[i]} placeholder="What to do, in Markdown" aria-invalid={(i === 0 && !!fieldError(`${o.key}.steps`)) || undefined} aria-describedby={i === 0 && fieldError(`${o.key}.steps`) ? `steps-${o.key}-err` : undefined}></textarea>
 													<span class="stack" style="gap:2px">
 														<button type="button" class="btn btn-gh btn-sm btn-icon" aria-label="Move step {i + 1} up" disabled={i === 0} onclick={() => (m.steps = moveItem(m.steps, i, -1))}>↑</button>
 														<button type="button" class="btn btn-gh btn-sm btn-icon" aria-label="Move step {i + 1} down" disabled={i === m.steps.length - 1} onclick={() => (m.steps = moveItem(m.steps, i, 1))}>↓</button>
@@ -432,7 +482,8 @@
 												</li>
 											{/each}
 										</ol>
-										{#if m.steps.length === 0}<p class="sm" style="color:var(--status-busy-text)">{noStepsText(o.key)}</p>{/if}
+										{#if fieldError(`${o.key}.steps`)}<span id="steps-{o.key}-err" class="help err" role="alert">{fieldError(`${o.key}.steps`)}</span>{/if}
+										{#if m.steps.length === 0}<p class="sm" style="color:var(--status-busy-text)">{noStepsText(o.key, 'editor')}</p>{/if}
 										<div><button type="button" class="btn btn-sec btn-sm" onclick={() => (m.steps = [...m.steps, ''])}><Icon name="plus" size={15} />Add step</button></div>
 										<span class="help">Markdown: **bold**, *italic*, `code`, [links](https://…), and lists starting with “- ”.</span>
 									{/if}
@@ -443,6 +494,7 @@
 						{/each}
 					</fieldset>
 
+					{#if formError}<div id="prof-save-error"><ErrorNote error={formError} context={saveError?.ui.title} /></div>{/if}
 					<div class="row" style="justify-content:space-between;border-top:1px solid var(--border);padding-top:14px;gap:12px">
 						<div class="row" style="gap:10px">
 							{#if cur && !isNew}
@@ -456,9 +508,9 @@
 							{/if}
 						</div>
 						<div class="row" style="gap:10px">
-							{#if dirty && problem}<span class="xs" style="color:var(--status-error-text)" role="status">{problem}</span>{:else if dirty}<span class="xs muted">Unsaved changes</span>{/if}
+							{#if isNew && missing}<span class="xs muted" role="status" id="prof-missing">{missing}</span>{:else if dirty && problem}<span class="xs" style="color:var(--status-error-text)" role="status">{problem}</span>{:else if dirty}<span class="xs muted">Unsaved changes</span>{/if}
 							{#if !isNew && dirty}<button type="button" class="btn btn-gh" onclick={() => (draft = isNew || !cur ? newDraft() : draftOf(cur))}>Undo changes</button>{/if}
-							<button type="button" class="btn btn-pri" disabled={!dirty || !!problem || saving} onclick={save}>{saving ? 'Saving…' : isNew ? 'Create profile' : 'Save profile'}</button>
+							<button type="button" class="btn btn-pri" disabled={!dirty || !!problem || saving} aria-describedby={isNew && missing ? 'prof-missing' : undefined} onclick={save}>{saving ? 'Saving…' : isNew ? 'Create profile' : 'Save profile'}</button>
 						</div>
 					</div>
 				</section>

@@ -141,7 +141,7 @@ async fn linux_install_check_logs_uninstall_never_leak_the_secrets() {
     );
     assert_eq!(
         a["message"],
-        "ControlUp Edge DX agent is installed and its service is running."
+        "ControlUp Edge DX agent installed and running."
     );
 
     // Check status: the service failed.
@@ -431,10 +431,7 @@ async fn linux_machine_created_with_an_automatic_profile_gets_the_agent() {
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
     let job = wait_job(&app, v["job"]["id"].as_str().unwrap()).await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
-    assert!(
-        job.message.contains("installed and its service is running"),
-        "{job:?}"
-    );
+    assert!(job.message.contains("installed and running"), "{job:?}");
     let vm = v["machine"]["backend_ref"].as_str().unwrap();
     assert!(guest.has(vm));
     let (_, a) = get(

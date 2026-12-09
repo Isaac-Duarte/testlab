@@ -33,6 +33,7 @@ export function machine(p: Partial<Machine> = {}): Machine {
 		keep_running: false,
 		last_activity_at: null,
 		idle_stop_at: null,
+		idle_stopped_hours: null,
 		state_changed_at: '2026-12-01T10:05:00Z',
 		disk_used_gib: null,
 		archive: null,

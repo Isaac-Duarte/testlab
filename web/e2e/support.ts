@@ -47,6 +47,15 @@ export async function setArchiveDrive(request: APIRequestContext, state: 'connec
 	if (!r.ok()) throw new Error(`archive drive → ${state} failed: ${r.status()} ${await r.text()}`);
 }
 
+/**
+ * Run labd's expiry and idle-stop pass now (it otherwise runs once a minute), e.g. to stop a
+ * fixture machine with `idle_for_minutes` past the limit.
+ */
+export async function runLifecyclePass(request: APIRequestContext): Promise<void> {
+	const r = await request.post('/__test/lifecycle-pass');
+	if (!r.ok()) throw new Error(`lifecycle pass failed: ${r.status()} ${await r.text()}`);
+}
+
 /** Every request from this page (fetch, EventSource, navigation) is from this user. */
 export async function loginAs(page: Page, who: Who | string): Promise<void> {
 	const login = who in USERS ? USERS[who as Who] : who;

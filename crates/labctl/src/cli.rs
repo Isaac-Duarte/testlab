@@ -132,6 +132,18 @@ pub enum Command {
         #[arg(long)]
         wait: bool,
     },
+    /// Delete a machine with its disks and snapshots (owner or admin). Asks you to type the
+    /// machine's name unless --yes is given; without a terminal, --yes is required.
+    Delete {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Don't ask for confirmation.
+        #[arg(long, short)]
+        yes: bool,
+        /// Wait for the delete to finish.
+        #[arg(long)]
+        wait: bool,
+    },
     /// Set when a machine deletes itself: `7d` (7 days from now, 1d-365d), or `never`.
     /// Owner or admin. Example: `labctl extend win11-test 7d`.
     Extend {
@@ -378,10 +390,40 @@ pub fn parse_days(s: &str) -> Result<Option<u32>, ClientError> {
         .map(Some)
         .ok_or_else(|| {
             ClientError::local(
-                format!("\"{s}\" isn't a number of days"),
-                Some("Use 1d to 365d (e.g. 7d), or never."),
+                format!("\"{s}\" isn't between 1d and 365d"),
+                Some("Use 1d to 365d (e.g. 7d), or never to clear the date."),
             )
         })
+}
+
+/// `labctl delete` without --yes: the person types the machine's name (like the portal's
+/// delete dialog). Without a terminal there's no one to ask.
+fn confirm_name(name: &str) -> Result<(), ClientError> {
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return Err(ClientError::local(
+            format!("Deleting {name} needs confirmation"),
+            Some("Pass --yes to delete without a prompt (scripts), or run it in a terminal."),
+        ));
+    }
+    eprint!("This deletes {name} with its disks and snapshots. Type its name to confirm: ");
+    let mut line = String::new();
+    stdin
+        .read_line(&mut line)
+        .map_err(|e| ClientError::local(format!("couldn't read the confirmation: {e}"), None))?;
+    check_confirmation(name, &line)
+}
+
+/// The typed confirmation must be the machine's name.
+pub fn check_confirmation(name: &str, typed: &str) -> Result<(), ClientError> {
+    if typed.trim() == name {
+        Ok(())
+    } else {
+        Err(ClientError::local(
+            format!("Not deleted: \"{}\" isn't {name}", typed.trim()),
+            Some("Type the machine's name exactly, or pass --yes."),
+        ))
+    }
 }
 
 /// How long `--wait` waits for a job.
@@ -653,6 +695,27 @@ async fn run_api(
         Command::Images => {
             let (is, raw) = client.images().await?;
             emit(out, json, &raw, render::images(&is));
+        }
+        Command::Delete { machine, yes, wait } => {
+            let m = client.resolve(&machine).await?;
+            if !yes {
+                confirm_name(&m.name)?;
+            }
+            let raw = client
+                .request(
+                    reqwest::Method::DELETE,
+                    &format!("/api/machines/{}", m.id),
+                    Some(serde_json::json!({ "confirm_name": m.name })),
+                )
+                .await?;
+            let job: lab_core::Job = serde_json::from_value(raw.clone()).map_err(|e| {
+                ClientError::local(
+                    format!("labd sent a response labctl doesn't understand: {e}"),
+                    Some("labctl and labd may be different versions."),
+                )
+            })?;
+            let what = format!("Delete {}", m.name);
+            finish_job(client, job, raw, wait, json, &what, out).await?;
         }
         Command::Extend { machine, when } => {
             let days = parse_days(&when)?;

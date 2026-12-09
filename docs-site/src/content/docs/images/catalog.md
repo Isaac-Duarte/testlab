@@ -43,7 +43,7 @@ New Windows machines and base-image builds boot with Secure Boot enforced: Micro
 
 Machines that existed before keep their UEFI variables, so they stay in Secure Boot **setup mode** (Secure Boot not enforced) and work exactly as before; nothing changes on them, including their snapshots. Base images don't hold UEFI variables, so new machines from images built earlier get Secure Boot on too. `secure_boot_keys = false` in `labd.toml` goes back to setup mode for new machines.
 
-If a build fails, its log is on the Images page (and `labctl image log <job>`). **Build again…** starts over. `labctl image build win11-24h2 --keep-vm-on-failure` keeps the failed build machine to look at.
+If a build fails, its log is on the Images page (and `labctl image log <job>`). A build you stopped shows **Cancelled**. Either way, **Build again…** starts over. `labctl image build win11-24h2 --keep-vm-on-failure` keeps the failed build machine to look at.
 
 ## First build (Ubuntu Desktop)
 
@@ -62,6 +62,6 @@ About 30 minutes, most of it installing the desktop's packages: the build machin
 
 ## Deleting an image
 
-Delete images on the Images page (`labctl image delete <id>`). Testlab refuses while machines are linked copies of it ("is the base of 3 machines"): delete those machines first. A file you added from the host is only forgotten, never deleted.
+Delete images on the Images page (`labctl image delete <id>`). Testlab refuses while machines are linked copies of it and names them ("is the base of 3 machines: a, b, c"): delete those machines first. A file you added from the host is only forgotten, never deleted.
 
 Golden-image backups (admins, command line only): `labctl image backup`, `labctl image backups`, `labctl image restore`. See [storage](/docs/admin/storage/).

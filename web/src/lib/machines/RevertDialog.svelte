@@ -73,7 +73,7 @@
 	</label>
 	{#if !keepNow}<p class="sm" style="color:var(--status-error-text);font-weight:600" role="status">You can’t undo this.</p>{/if}
 	{#snippet actions()}
-		<button type="button" class="btn btn-gh" onclick={() => (open = false)}>Keep current state</button>
+		<button type="button" class="btn btn-gh" onclick={() => (open = false)}>Cancel</button>
 		<button
 			type="button"
 			class="btn {keepNow ? 'btn-pri' : 'btn-des'}"

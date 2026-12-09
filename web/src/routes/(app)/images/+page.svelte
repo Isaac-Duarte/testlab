@@ -6,8 +6,8 @@
 	import { sentence } from '#lib/api/errors.js';
 	import type { Image } from '#lib/api/types/Image.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { capacityQuery, catalogQuery, getSession, imagesQuery, machinesQuery } from '#lib/data/queries.svelte.js';
-	import { osSetup, fileSize, usedByLine, deleteBlocker } from '#lib/domain/images.js';
+	import { capacityQuery, catalogQuery, getSession, imagesQuery } from '#lib/data/queries.svelte.js';
+	import { osSetup, fileSize, usedByLine, deleteBlocker, wasCancelled } from '#lib/domain/images.js';
 	import { tick } from 'svelte';
 	import DeleteImageDialog from '#lib/images/DeleteImageDialog.svelte';
 	import EditImageDialog from '#lib/images/EditImageDialog.svelte';
@@ -26,7 +26,6 @@
 	const cat = catalogQuery();
 	const imgs = imagesQuery();
 	const cap = capacityQuery();
-	const machines = machinesQuery(session);
 
 	const catalog = $derived(cat.data);
 	// Base images made from machines (WP-21) have their own section; the table lists the rest.
@@ -48,10 +47,14 @@
 	const totalBytes = $derived((imgs.data ?? []).reduce((n, i) => n + (i.size_bytes ?? 0), 0));
 
 	const catalogName = (id: string) => cat.data?.os.find((o) => o.id === id)?.name ?? cat.data?.media.find((m) => m.id === id)?.name ?? id;
+	/** The agent in a base image: registers on each machine's first boot, or already started on the source (WP-27). */
+	const agentNote = (c: NonNullable<Image['custom']>) =>
+		c.agent_first_boot === true ? ' (starts on first boot)' : c.agent_first_boot === false ? ` (already started on ${c.source_machine_name})` : '';
 	const kindLabel = (i: Image) => (i.kind === 'golden' ? 'Base image' : 'Installer or driver disc');
 
 	function look(i: Image): StatusLook {
 		if (i.state === 'ready') return { tone: 'run', shape: 'circle', label: 'Ready' };
+		if (wasCancelled(i, i.job_id ? jobs.byId[i.job_id]?.state : undefined)) return { tone: 'stop', shape: 'square', label: 'Cancelled' };
 		if (i.state === 'failed') return { tone: 'err', shape: 'triangle', label: 'Didn’t work' };
 		const kind = i.job_id ? jobs.byId[i.job_id]?.kind : undefined;
 		return { tone: 'busy', shape: 'ring', label: kind === 'build_golden' || (i.kind === 'golden' && cat.data?.os.find((o) => o.id === i.catalog_id)?.setup === 'build') ? 'Building' : !i.managed ? 'Checking' : 'Downloading' };
@@ -59,9 +62,6 @@
 
 	let toDelete = $state<Image | null>(null);
 	let deleteOpen = $state(false);
-	const users = $derived(
-		toDelete?.kind === 'golden' && !toDelete.custom ? (machines.data ?? []).filter((m) => m.os_variant === toDelete?.catalog_id).map((m) => m.name) : []
-	);
 
 	// Arriving from the wizard ("Build the Windows 11 base image first"): scroll to that OS.
 	$effect(() => {
@@ -123,7 +123,7 @@
 								{#if c.description}<span class="sm" style="overflow-wrap:anywhere">{c.description}</span>{/if}
 								<span class="xs muted" style="overflow-wrap:anywhere">
 									{catalogName(i.catalog_id)}, from {c.source_machine_name}, by {session.nameOf(c.created_by, c.created_by_login)}, {dateTime(i.created_at)}.
-									{c.disk_gib} GB disk{c.agent_version ? `, ControlUp agent ${c.agent_version} (starts on first boot)` : ''}.
+									{c.disk_gib} GB disk{c.agent_version ? `, ControlUp agent ${c.agent_version}${agentNote(c)}` : ''}.
 								</span>
 								{#if i.state === 'pending' && j}
 									<Progress size="hair" value={j.state === 'queued' ? null : j.progress} label="{i.name}: {j.message}" />
@@ -235,7 +235,7 @@
 	{/if}
 </div>
 
-{#if toDelete && mayChange(toDelete)}<DeleteImageDialog bind:open={deleteOpen} img={toDelete} {users} />{/if}
+{#if toDelete && mayChange(toDelete)}<DeleteImageDialog bind:open={deleteOpen} img={toDelete} />{/if}
 {#if toEdit && mayChange(toEdit)}<EditImageDialog bind:open={editOpen} img={toEdit} />{/if}
 
 <style>

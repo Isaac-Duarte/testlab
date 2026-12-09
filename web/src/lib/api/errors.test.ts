@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { api, errorFromResponse, LabApiError, queryString, request, setFetch } from './client.js';
-import { sentence, toUiError } from './errors.js';
+import { joinSentences, sentence, toUiError } from './errors.js';
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
@@ -18,6 +18,22 @@ describe('sentence', () => {
 		expect(sentence('/srv/iso/x.iso: not found')).toBe('/srv/iso/x.iso: not found.');
 		expect(sentence('win11 is busy')).toBe('win11 is busy.');
 		expect(sentence('the machine is busy')).toBe('The machine is busy.');
+		expect(sentence('msiexec shows its help dialog')).toBe('msiexec shows its help dialog.');
+		expect(sentence('labctl doctor says why')).toBe('labctl doctor says why.');
+	});
+	it('doesn’t add a stop after one inside quotes or brackets', () => {
+		expect(sentence('It said “done.”')).toBe('It said “done.”');
+		expect(sentence('Run it (as root.)')).toBe('Run it (as root.)');
+	});
+});
+
+describe('joinSentences', () => {
+	it('ends each part with exactly one stop', () => {
+		expect(joinSentences('Couldn’t save “Lab”', '"x" is neither an option nor a NAME=value property.', 'msiexec shows its help dialog')).toBe(
+			'Couldn’t save “Lab”. "x" is neither an option nor a NAME=value property. msiexec shows its help dialog.'
+		);
+		expect(joinSentences('Done!', '', null, undefined, 'Next?')).toBe('Done! Next?');
+		expect(joinSentences()).toBe('');
 	});
 });
 
@@ -27,6 +43,11 @@ describe('errorFromResponse', () => {
 		expect(e).toBeInstanceOf(LabApiError);
 		expect(e.status).toBe(409);
 		expect(e.body).toEqual({ code: 'conflict', message: 'machine is busy', hint: 'wait for the job' });
+	});
+	it('keeps the field a validation error is about (WP-27)', async () => {
+		const e = await errorFromResponse(json(400, { code: 'invalid', message: 'bad tenant', hint: null, field: 'tenant' }));
+		expect(e.body.field).toBe('tenant');
+		expect(toUiError(e, 'Couldn’t save').field).toBe('tenant');
 	});
 	it('treats a proxy page on 502–504 as “couldn’t reach”', async () => {
 		const e = await errorFromResponse(new Response('<html>Bad gateway</html>', { status: 502 }));
@@ -53,6 +74,11 @@ describe('toUiError', () => {
 		expect(toUiError(new LabApiError(500, { code: 'internal', message: 'x', hint: null })).retryable).toBe(true);
 		expect(toUiError(new LabApiError(0, { code: 'network', message: 'x', hint: null })).retryable).toBe(true);
 		expect(toUiError(new LabApiError(403, { code: 'forbidden', message: 'x', hint: 'ask Dana' })).hint).toBe('Ask Dana.');
+	});
+	it('keeps the field a validation error is about', () => {
+		const u = toUiError(new LabApiError(400, { code: 'invalid', message: 'bad command', hint: null, field: 'windows.command' }), 'Couldn’t save');
+		expect(u.field).toBe('windows.command');
+		expect(toUiError(new LabApiError(400, { code: 'invalid', message: 'x', hint: null })).field).toBeUndefined();
 	});
 	it('maps a failed job’s error (ApiError-shaped)', () => {
 		const u = toUiError({ code: 'backend', message: 'backend error: disk full', hint: null }, 'Couldn’t create x');

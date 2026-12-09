@@ -55,6 +55,12 @@ struct ImageRow {
     disk_gib: Option<i64>,
     agent_profile_id: Option<String>,
     agent_version: Option<String>,
+    #[sqlx(default)]
+    agent_first_boot: Option<bool>,
+    #[sqlx(default)]
+    used_by_machines: Option<String>,
+    #[sqlx(default)]
+    used_by_images: Option<String>,
 }
 
 /// `SELECT` of every image column plus `used_by`, followed by `$rest` (static SQL).
@@ -64,7 +70,11 @@ macro_rules! select {
             "SELECT i.*,
                 (SELECT u.login FROM users u WHERE u.id = i.created_by) AS created_by_login,
                 (SELECT COUNT(*) FROM machine_guest g WHERE g.image_id = i.id)
-              + (SELECT COUNT(*) FROM images x WHERE x.built_from = i.id) AS used_by
+              + (SELECT COUNT(*) FROM images x WHERE x.built_from = i.id) AS used_by,
+                (SELECT group_concat(m.name, char(10)) FROM machine_guest g
+                   JOIN machines m ON m.id = g.machine_id WHERE g.image_id = i.id) AS used_by_machines,
+                (SELECT group_concat(x.name, char(10)) FROM images x WHERE x.built_from = i.id)
+                  AS used_by_images
              FROM images i ",
             $rest
         )
@@ -101,6 +111,7 @@ impl ImageRow {
             disk_gib: self.disk_gib.unwrap_or(0).max(0) as u64,
             agent_profile_id: self.agent_profile_id.as_deref().map(uuid).transpose()?,
             agent_version: self.agent_version.clone(),
+            agent_first_boot: self.agent_first_boot,
         }))
     }
 
@@ -118,6 +129,15 @@ impl ImageRow {
                 sha256: self.sha256,
                 managed: self.managed,
                 used_by: self.used_by.max(0) as u32,
+                used_by_names: {
+                    let mut v: Vec<String> = [&self.used_by_machines, &self.used_by_images]
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|s| s.lines().map(str::to_owned))
+                        .collect();
+                    v.sort();
+                    v
+                },
                 job_id: self.job_id.as_deref().map(uuid).transpose()?,
                 error: self.error,
                 created_at: parse_ts(&self.created_at)?,
@@ -136,9 +156,10 @@ pub async fn insert_image(db: &Db, r: &ImageRecord) -> LabResult<()> {
         "INSERT INTO images (id, catalog_id, kind, name, path, managed, state, size_bytes, sha256,
                              source_url, built_from, job_id, error, created_at,
                              custom, description, os, created_by, source_machine_id,
-                             source_machine_name, disk_gib, agent_profile_id, agent_version)
+                             source_machine_name, disk_gib, agent_profile_id, agent_version,
+                             agent_first_boot)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
     )
     .bind(i.id.to_string())
     .bind(&i.catalog_id)
@@ -163,6 +184,7 @@ pub async fn insert_image(db: &Db, r: &ImageRecord) -> LabResult<()> {
     .bind(c.map(|c| c.disk_gib as i64))
     .bind(c.and_then(|c| c.agent_profile_id.map(|p| p.to_string())))
     .bind(c.and_then(|c| c.agent_version.clone()))
+    .bind(c.and_then(|c| c.agent_first_boot))
     .execute(db)
     .await
     .map_err(internal)?;

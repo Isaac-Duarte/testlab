@@ -15,6 +15,8 @@ export interface UiError {
 	status: number;
 	/** Trying the same thing again may work (network blips, busy, server errors). */
 	retryable: boolean;
+	/** The request field a validation error is about (`"tenant"`, `"windows.command"`), if any. */
+	field?: string;
 }
 
 const DEFAULT_HINTS: Record<string, string> = {
@@ -34,16 +36,35 @@ const RETRYABLE = new Set(['network', 'internal', 'backend', 'conflict', 'http']
 /** Server prefixes that read like log lines; the UI says the rest as a sentence. */
 const PREFIXES = [/^not enough capacity:\s*/i, /^backend error:\s*/i];
 
+/** Lower-case command names that stay lower-case at the start of a sentence. */
+const COMMANDS = new Set(['msiexec', 'labctl', 'sudo', 'sysprep', 'virsh', 'systemctl', 'journalctl', 'dpkg', 'apt']);
+
+/** Ends like a sentence (a closing quote or bracket after the stop counts). */
+const ENDED = /[.!?…]["'”’)\]]*$/;
+
 export function sentence(text: string): string {
 	let s = text.trim();
 	for (const p of PREFIXES) s = s.replace(p, '');
 	if (!s) return s;
-	// Not when it starts with a name, path or address ("win11-test isn't running"): those
-	// are case-sensitive.
+	// Not when it starts with a name, path, address or command ("win11-test isn't running",
+	// "msiexec shows its help"): those are case-sensitive.
 	const first = s.split(/\s/, 1)[0];
-	if (!/[-_./:@\d]/.test(first)) s = s.charAt(0).toUpperCase() + s.slice(1);
-	if (!/[.!?…]$/.test(s)) s += '.';
+	if (!/[-_./:@\d]/.test(first) && !COMMANDS.has(first.replace(/[^a-z]/gi, ''))) s = s.charAt(0).toUpperCase() + s.slice(1);
+	if (!ENDED.test(s)) s += '.';
 	return s;
+}
+
+/**
+ * Sentences (a title, a reason, a hint) as one line: each ends with exactly one stop and
+ * they're joined with a space. "Couldn’t save", "x is neither … property." and "msiexec
+ * shows …" become "Couldn’t save. x is neither … property. msiexec shows …", never "..".
+ */
+export function joinSentences(...parts: (string | null | undefined)[]): string {
+	return parts
+		.map((p) => (p ?? '').trim())
+		.filter(Boolean)
+		.map((p) => (ENDED.test(p) ? p : `${p}.`))
+		.join(' ');
 }
 
 function fromApiError(status: number, body: ApiError, context?: string): UiError {
@@ -51,8 +72,9 @@ function fromApiError(status: number, body: ApiError, context?: string): UiError
 	const msg = sentence(body.message);
 	const hint = body.hint ? sentence(body.hint) : (DEFAULT_HINTS[code] ?? DEFAULT_HINTS.internal);
 	const retryable = RETRYABLE.has(code) || status >= 500 || status === 0;
-	if (context) return { title: context, detail: msg, hint, code, status, retryable };
-	return { title: msg.replace(/\.$/, ''), detail: '', hint, code, status, retryable };
+	const field = body.field ?? undefined;
+	if (context) return { title: context, detail: msg, hint, code, status, retryable, field };
+	return { title: msg.replace(/\.$/, ''), detail: '', hint, code, status, retryable, field };
 }
 
 /**

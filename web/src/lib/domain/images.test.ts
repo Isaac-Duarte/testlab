@@ -39,6 +39,7 @@ function img(p: Partial<Image> = {}): Image {
 		sha256: null,
 		managed: false,
 		used_by: 0,
+		used_by_names: [],
 		job_id: null,
 		error: null,
 		created_at: `2026-12-08T10:00:0${n % 10}Z`,
@@ -131,8 +132,12 @@ describe('library helpers', () => {
 		expect(usedByLine({ kind: 'golden', used_by: 0 })).toBe('Not used');
 		expect(usedByLine({ kind: 'golden', used_by: 2 })).toBe('Used by 2 machines');
 		expect(usedByLine({ kind: 'iso', used_by: 1 })).toBe('Used by 1 base image');
-		expect(deleteBlocker(img({ kind: 'golden', used_by: 1 }))).toMatch(/Delete that machine first/);
-		expect(deleteBlocker(img({ kind: 'iso', used_by: 1 }))).toMatch(/base image/);
+		expect(deleteBlocker(img({ kind: 'golden', used_by: 1, used_by_names: ['win-a'] }))).toBe('A machine is linked to it (win-a). Delete it first.');
+		expect(deleteBlocker(img({ kind: 'golden', used_by: 2, used_by_names: ['a', 'b'] }))).toBe('2 machines are linked to it (a, b). Delete them first.');
+		expect(deleteBlocker(img({ kind: 'golden', used_by: 7, used_by_names: ['a', 'b', 'c', 'd', 'e', 'f', 'g'] }))).toMatch(/\(a, b, c, d, e and 2 more\)/);
+		expect(deleteBlocker(img({ kind: 'iso', used_by: 1, used_by_names: ['Windows 11 base image'] }))).toBe(
+			'A base image was built from it (Windows 11 base image). Delete it first.'
+		);
 		expect(deleteBlocker(img({ state: 'pending' }))).toMatch(/still being/);
 		expect(deleteBlocker(img())).toBeUndefined();
 		expect(deleteEffect(img({ managed: false }))).toMatch(/Removed from Testlab only\. The file stays on the host \(\/srv\/iso\/win.iso\)/);

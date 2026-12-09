@@ -256,22 +256,18 @@ async fn record_status(
     let linux = m.os == OsFamily::Linux;
     let (state, mut msg) = match (s.installed(), s.running()) {
         // Linux has no Agent Manager: the service is the agent itself.
+        // Short on purpose (WP-27): what's installed, then what happens next.
         (true, true) if linux => (
             AgentState::Installed,
-            format!("{product} is installed and its service is running."),
+            format!("{product} installed and running."),
         ),
         (true, true) => (
             AgentState::Installed,
-            format!(
-                "{product} is installed and its service is running. {}",
-                s.agent_summary()
-            ),
+            format!("{product} installed. {}", s.agent_summary()),
         ),
         (true, false) if expect_stopped && !s.services.is_empty() => (
             AgentState::Installed,
-            format!(
-                "Installed. {product} starts on the next restart (Start on first boot, ONLYSTARTONBOOT=1) and registers with ControlUp then. Make a base image from this machine now, or restart it to connect."
-            ),
+            format!("{product} installed. Starts and registers on the next restart."),
         ),
         (true, false) => (
             AgentState::Failed,
@@ -519,9 +515,8 @@ async fn install_inner(
     }
     // ONLYSTARTONBOOT=1 goes into the agent's settings; the Agent Manager 2.18 MSI still
     // starts its service, which then waits for the next boot to register.
-    let boot_note = (opts.start_on_first_boot && status.running()).then_some(
-        "Installed with ONLYSTARTONBOOT=1: it registers with the tenant on the machine's next boot, so this machine (or copies of it) connect then.",
-    );
+    let boot_note = (opts.start_on_first_boot && status.running())
+        .then_some("Registers on the next restart (Start on first boot).");
     let note = match (note, boot_note) {
         (Some(a), Some(b)) => Some(format!("{a} {b}")),
         (a, b) => a.or(b).map(str::to_owned),
@@ -1042,9 +1037,8 @@ pub async fn check(
         {
             on_boot = false;
         }
-        let note = (on_boot && s.running()).then_some(
-            "Installed with Start on first boot: it registers with ControlUp on the next restart.",
-        );
+        let note = (on_boot && s.running())
+            .then_some("Registers on the next restart (Start on first boot).");
         let (state, msg) = record_status(st, m, &s, note, on_boot).await?;
         crate::agent::set_start_on_boot(&st.db, m.id, on_boot && state == AgentState::Installed)
             .await?;

@@ -5,9 +5,9 @@
 //! named with the configured prefix, and file deletion is limited to the machine's own
 //! directory `<machines_dir>/<domain name>/`. Base images are never deleted.
 //!
-//! Several labd instances (production, dev instances of build agents) can share one
-//! libvirt host (WP-17). Every domain labd defines carries the instance id of that labd in
-//! its Testlab metadata, and [`classify`] sorts domains into [`DomainClass`]es: a labd
+//! Several `labd` instances (e.g. production and dev instances) can share one
+//! libvirt host. Every domain `labd` defines carries the instance id of that `labd` in
+//! its Testlab metadata, and [`classify`] sorts domains into [`DomainClass`]es: a `labd`
 //! never lists or touches another instance's domains, only *uses* (start, snapshot,
 //! guest agent, ...) its own and pre-existing ones, and only *destroys* its own.
 
@@ -60,9 +60,9 @@ pub enum DomainClass {
     Ours,
     /// Testlab metadata with another labd's instance id.
     Foreign { instance: String },
-    /// Made by a Testlab from before instance ids: Testlab metadata without an instance
-    /// id, or just the name prefix. Ours only once claimed (labd does that for machines
-    /// its database has); until then treated like a foreign domain.
+    /// Created by Testlab without an instance id (Testlab metadata without an `instance`
+    /// attribute, or carrying only the configured name prefix). Ours only once claimed
+    /// (`labd` claims machines tracked in its database); until then treated as read-only.
     Legacy,
     /// Not made by Testlab (no metadata, no prefix): the host's own VMs.
     PreExisting,

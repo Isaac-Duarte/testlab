@@ -1,5 +1,7 @@
-//! Disk image helpers. We shell out to `qemu-img` (as the ADR allows) instead of using
-//! libvirt storage pools, so overlays live in plain per-machine directories.
+//! Disk image helpers wrapping `qemu-img`.
+//!
+//! Shelling out to `qemu-img` instead of using libvirt storage pools keeps each machine's
+//! overlay disk and qcow2 NVRAM in a plain per-machine directory.
 
 use std::path::Path;
 use std::process::Command;

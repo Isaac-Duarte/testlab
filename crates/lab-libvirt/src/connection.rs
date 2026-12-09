@@ -1,0 +1,204 @@
+//! Shared libvirt connection lifecycle, domain lookup, ownership checks, and low-level
+//! domain queries.
+//!
+//! [`Inner`] holds one shared [`Connect`] handle behind a mutex. Because libvirtd can
+//! restart underneath a long-running `labd`, [`Inner::conn`] checks `virConnectIsAlive`
+//! before returning the handle and reconnects transparently if the connection dropped.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use lab_core::{LabError, LabResult};
+use virt::connect::Connect;
+use virt::domain::Domain;
+use virt::enumutil::Enum;
+use virt::error::ErrorNumber;
+use virt::sys;
+
+use crate::LibvirtConfig;
+use crate::error::{CONNECT_HINT, from_virt};
+use crate::firmware::FirmwareSet;
+use crate::guard::{self, Access, DomainClass};
+use crate::inspect::{self, DomainFacts};
+use crate::xml;
+
+/// Shared state behind [`crate::LibvirtProvider`].
+pub(crate) struct Inner {
+    pub(crate) uri: String,
+    pub(crate) cfg: LibvirtConfig,
+    pub(crate) firmware: FirmwareSet,
+    pub(crate) conn: Mutex<Option<Connect>>,
+}
+
+/// Open a new libvirt connection to `uri`.
+pub(crate) fn open(uri: &str) -> LabResult<Connect> {
+    Connect::open(Some(uri)).map_err(|e| {
+        LabError::backend(
+            format!("could not connect to libvirt at {uri}: {}", e.message()),
+            Some(CONNECT_HINT),
+        )
+    })
+}
+
+impl Inner {
+    /// Return a live libvirt connection, reconnecting if libvirtd restarted or dropped it.
+    pub(crate) fn conn(&self) -> LabResult<Connect> {
+        let mut slot = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(c) = slot.as_ref()
+            && c.is_alive().unwrap_or(false)
+        {
+            return Ok(c.clone());
+        }
+        tracing::info!(uri = %self.uri, "(re)connecting to libvirt");
+        let c = open(&self.uri)?;
+        *slot = Some(c.clone());
+        Ok(c)
+    }
+
+    /// Per-machine directory (`<machines_dir>/<name>/`) for disks, NVRAM, and snapshots.
+    pub(crate) fn machine_dir(&self, name: &str) -> PathBuf {
+        guard::machine_dir(&self.cfg.machines_dir, name)
+    }
+}
+
+/// Look up a domain by exact name, mapping `NoDomain` to [`LabError::NotFound`].
+pub(crate) fn lookup(conn: &Connect, name: &str) -> LabResult<Domain> {
+    conn.lookup_domain_by_name(name).map_err(|e| {
+        if e.code() == Enum::Known(ErrorNumber::NoDomain) {
+            LabError::not_found(format!("machine '{name}'"))
+        } else {
+            from_virt(e, &format!("look up '{name}'"))
+        }
+    })
+}
+
+/// Read and parse a domain's XML definition with the given `virDomainXMLFlags`.
+pub(crate) fn facts(
+    dom: &Domain,
+    flags: sys::virDomainXMLFlags,
+    name: &str,
+) -> LabResult<DomainFacts> {
+    let xml = dom
+        .xml_desc(flags)
+        .map_err(|e| from_virt(e, &format!("read the definition of '{name}'")))?;
+    inspect::parse_domain(&xml)
+}
+
+/// Classify `dom` relative to this instance's configured prefix and instance id.
+pub(crate) fn class_of(inner: &Inner, dom: &Domain, name: &str) -> LabResult<DomainClass> {
+    let f = facts(dom, 0, name)?;
+    Ok(guard::classify(
+        name,
+        f.testlab.as_ref(),
+        &inner.cfg.name_prefix,
+        &inner.cfg.instance_id,
+    ))
+}
+
+/// Look up `name` and verify this instance may perform `access` ([`guard::ensure_access`]).
+///
+/// For [`Access::Destroy`], the name-prefix check runs before any libvirt call so unmanaged
+/// domains fail fast even if the host is unreachable.
+pub(crate) fn lookup_for(
+    inner: &Inner,
+    conn: &Connect,
+    name: &str,
+    access: Access,
+) -> LabResult<Domain> {
+    if access == Access::Destroy {
+        guard::ensure_managed(name, &inner.cfg.name_prefix)?;
+    }
+    let dom = lookup(conn, name)?;
+    guard::ensure_access(name, &class_of(inner, &dom, name)?, access)?;
+    Ok(dom)
+}
+
+/// Write this instance's id into the domain's Testlab metadata (preserving existing
+/// attributes), updating the persistent definition and, when running, the live one.
+pub(crate) fn stamp(inner: &Inner, dom: &Domain, name: &str) -> LabResult<()> {
+    let f = facts(dom, sys::VIR_DOMAIN_XML_INACTIVE, name)?;
+    let existing = f
+        .testlab
+        .as_ref()
+        .map(|t| t.attributes.clone())
+        .unwrap_or_default();
+    let element = xml::render_claim_element(&existing, &f.os_hint(), &inner.cfg.instance_id);
+    let mut flags = sys::VIR_DOMAIN_AFFECT_CONFIG;
+    if is_active(dom, name)? {
+        flags |= sys::VIR_DOMAIN_AFFECT_LIVE;
+    }
+    dom.set_metadata(
+        sys::VIR_DOMAIN_METADATA_ELEMENT as i32,
+        Some(&element),
+        Some(xml::TESTLAB_KEY),
+        Some(xml::TESTLAB_NS),
+        flags,
+    )
+    .map_err(|e| from_virt(e, &format!("mark '{name}' as this labd's machine")))
+}
+
+/// Whether `dom` is currently running.
+pub(crate) fn is_active(dom: &Domain, name: &str) -> LabResult<bool> {
+    dom.is_active()
+        .map_err(|e| from_virt(e, &format!("check whether '{name}' is running")))
+}
+
+/// Standard error when an operation requires a running domain.
+pub(crate) fn not_running(name: &str) -> LabError {
+    LabError::invalid(
+        format!("'{name}' is not running"),
+        Some("Start the machine first."),
+    )
+}
+
+/// Map a blocking-pool join failure into a backend [`LabError`].
+pub(crate) fn join_err(e: tokio::task::JoinError) -> LabError {
+    LabError::backend(format!("libvirt worker thread failed: {e}"), None)
+}
+
+/// `(capacity, allocation)` of one disk via `virDomainGetBlockInfo`: the guest-visible size
+/// and the host bytes its top image takes (for a linked clone, the overlay only).
+///
+/// Calls the C API directly because `virt` 0.5's `Domain::block_info` ignores libvirt error
+/// return codes.
+pub(crate) fn block_info(dom: &Domain, target: &str) -> Option<(u64, u64)> {
+    let c = std::ffi::CString::new(target).ok()?;
+    let mut info = std::mem::MaybeUninit::<sys::virDomainBlockInfo>::zeroed();
+    // SAFETY: `dom` keeps the domain pointer alive for this call; `info` is a plain C
+    // struct we own, zero-initialised, written by libvirt only on success.
+    let rc = unsafe { sys::virDomainGetBlockInfo(dom.as_ptr(), c.as_ptr(), info.as_mut_ptr(), 0) };
+    if rc < 0 {
+        return None;
+    }
+    // SAFETY: zero-initialised POD, filled in by libvirt on success.
+    let info = unsafe { info.assume_init() };
+    Some((info.capacity, info.allocation))
+}
+
+/// Best guest IP address: prefers the guest agent, then DHCP leases, then the ARP table.
+pub(crate) fn guest_ip(dom: &Domain) -> Option<String> {
+    if !dom.is_active().unwrap_or(false) {
+        return None;
+    }
+    for src in [
+        sys::VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_AGENT,
+        sys::VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_LEASE,
+        sys::VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_ARP,
+    ] {
+        match dom.interface_addresses(src, 0) {
+            Ok(ifaces) => {
+                let ip = inspect::pick_ip(
+                    ifaces
+                        .iter()
+                        .filter(|i| i.name != "lo")
+                        .flat_map(|i| i.addrs.iter().map(|a| a.addr.as_str())),
+                );
+                if ip.is_some() {
+                    return ip;
+                }
+            }
+            Err(e) => tracing::debug!(source = src, "interface addresses: {}", e.message()),
+        }
+    }
+    None
+}

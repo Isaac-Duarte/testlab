@@ -1,0 +1,269 @@
+//! Domain creation and destruction on libvirt.
+//!
+//! Creation provisions a per-machine directory (`disk0.qcow2` overlay or blank image plus
+//! a qcow2 UEFI NVRAM copy), renders and validates domain XML via [`crate::plan`] and
+//! [`crate::xml`], and rolls back freshly created files on failure. Destruction refuses
+//! unmanaged domains, undefines the domain (optionally keeping TPM state when archiving),
+//! and removes only regular files verified to live inside the machine's own directory.
+
+use std::path::{Path, PathBuf};
+
+use lab_core::{CreateSpec, LabError, LabResult, OsFamily};
+use virt::connect::Connect;
+use virt::sys;
+
+use crate::connection::{Inner, facts, is_active, lookup_for};
+use crate::disk;
+use crate::error::from_virt;
+use crate::guard::{self, Access};
+use crate::inspect;
+use crate::plan;
+use crate::xml;
+
+fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+fn random_password() -> String {
+    // VNC passwords are limited to 8 characters.
+    uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
+}
+
+/// Create and define a new Testlab domain from `spec`, returning its backend domain name.
+pub(crate) fn create_blocking(
+    inner: &Inner,
+    conn: &Connect,
+    spec: &CreateSpec,
+) -> LabResult<String> {
+    let cfg = &inner.cfg;
+    let name = &spec.backend_name;
+    guard::validate_new_name(name, &cfg.name_prefix)?;
+    if spec.os == OsFamily::MacOs {
+        return Err(plan::macos_unsupported());
+    }
+    if conn.lookup_domain_by_name(name).is_ok() {
+        return Err(LabError::invalid(
+            format!("a machine called '{name}' already exists"),
+            Some("Pick another name."),
+        ));
+    }
+
+    let network = if spec.network.trim().is_empty() {
+        cfg.default_network.clone()
+    } else {
+        spec.network.clone()
+    };
+    match conn.lookup_network_by_name(&network) {
+        Ok(n) if n.is_active().unwrap_or(false) => {}
+        Ok(_) => {
+            return Err(LabError::invalid(
+                format!("the libvirt network '{network}' is not running"),
+                Some(&format!(
+                    "Start it on the host: `virsh -c qemu:///system net-start {network}` \
+                     (and `net-autostart {network}` so it survives reboots)."
+                )),
+            ));
+        }
+        Err(_) => {
+            return Err(LabError::invalid(
+                format!("there is no libvirt network called '{network}'"),
+                Some("Pick an existing network (`virsh -c qemu:///system net-list --all`)."),
+            ));
+        }
+    }
+
+    let existing_file = |p: &str, what: &str| -> LabResult<PathBuf> {
+        let path = Path::new(p);
+        match path.canonicalize() {
+            Ok(c) if c.is_file() => Ok(c),
+            _ => Err(LabError::invalid(
+                format!("{what} {p} does not exist on the host"),
+                Some("Download it again from the Images page, or pick another one."),
+            )),
+        }
+    };
+    let base = spec
+        .base_image
+        .as_deref()
+        .map(|b| existing_file(b, "base image"))
+        .transpose()?;
+    let media = spec
+        .install_media
+        .iter()
+        .map(|m| existing_file(m, "install medium"))
+        .collect::<LabResult<Vec<_>>>()?;
+
+    let mdir = inner.machine_dir(name);
+    let p = plan::plan(plan::PlanInputs {
+        spec,
+        network,
+        firmware: &inner.firmware,
+        machine_dir: &mdir,
+        render_node: cfg.render_node.clone(),
+        created: now_rfc3339(),
+        uuid: uuid::Uuid::new_v4(),
+        console_password: random_password(),
+        base_image: base.clone(),
+        install_media: media,
+        instance: cfg.instance_id.clone(),
+    })?;
+    // A base inside machines_dir would be another machine's disk, which deleting that
+    // machine would remove and break this clone. Golden images must live elsewhere.
+    let machines_root = cfg
+        .machines_dir
+        .canonicalize()
+        .unwrap_or_else(|_| cfg.machines_dir.clone());
+    if let Some(b) = &base
+        && b.starts_with(&machines_root)
+    {
+        return Err(LabError::invalid(
+            "the base image can't be inside the machines directory",
+            Some("Use a golden image from the images folder, not another machine's disk."),
+        ));
+    }
+
+    std::fs::create_dir_all(&cfg.machines_dir).map_err(|e| {
+        LabError::backend(
+            format!("can't create {}: {e}", cfg.machines_dir.display()),
+            Some("Make the machines directory writable by labd."),
+        )
+    })?;
+    if let Err(e) = std::fs::create_dir(&mdir) {
+        return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+            LabError::invalid(
+                format!(
+                    "leftover files from an earlier machine exist in {}",
+                    mdir.display()
+                ),
+                Some("Ask an admin to remove that folder, or pick another name."),
+            )
+        } else {
+            LabError::backend(format!("can't create {}: {e}", mdir.display()), None)
+        });
+    }
+
+    let build = || -> LabResult<()> {
+        match &base {
+            Some(b) => {
+                let info = disk::info(b)?;
+                let want = spec.resources.disk_gib.saturating_mul(1 << 30);
+                let grow = (want > info.virtual_size).then_some(want);
+                disk::create_overlay(b, &info.format, &p.disk_path, grow)?;
+            }
+            None => disk::create_blank(&p.disk_path, spec.resources.disk_gib)?,
+        }
+        disk::convert_to_qcow2(
+            &p.firmware.vars_template,
+            &p.firmware.vars_format,
+            &p.nvram_path,
+        )?;
+        let xml = xml::render_domain(&p);
+        tracing::debug!(%name, "defining domain:\n{xml}");
+        conn.define_domain_xml_flags(&xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+            .map_err(|e| from_virt(e, &format!("define '{name}'")))?;
+        Ok(())
+    };
+    if let Err(e) = build() {
+        // Roll back only what we just created inside the fresh machine directory.
+        for f in [&p.disk_path, &p.nvram_path] {
+            let _ = std::fs::remove_file(f);
+        }
+        let _ = std::fs::remove_dir(&mdir);
+        return Err(e);
+    }
+    tracing::info!(%name, os = ?spec.os, "created machine");
+    Ok(name.clone())
+}
+
+/// Power off, undefine, and remove files belonging to a Testlab-owned domain.
+///
+/// When `keep_tpm` is true (used when removing an exported machine for archiving), swtpm
+/// state is preserved on the host so BitLocker and Windows Hello keys survive a restore;
+/// see [`crate::storage::discard_blocking`] for cleanup when an archive is discarded.
+pub(crate) fn delete_blocking(
+    inner: &Inner,
+    conn: &Connect,
+    name: &str,
+    keep_tpm: bool,
+) -> LabResult<()> {
+    let dom = lookup_for(inner, conn, name, Access::Destroy)?;
+    let mdir = inner.machine_dir(name);
+
+    // Collect every file the domain references (live + persistent XML + snapshots).
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut protected: Vec<PathBuf> = Vec::new();
+    for flags in [0, sys::VIR_DOMAIN_XML_INACTIVE] {
+        let f = facts(&dom, flags, name)?;
+        for d in f.disks.iter().filter(|d| d.device == "disk") {
+            candidates.extend(d.source.iter().cloned());
+            candidates.extend(d.backing.iter().cloned());
+        }
+        candidates.extend(f.nvram.iter().cloned());
+        if let Some(b) = f.testlab.as_ref().and_then(|t| t.base.clone()) {
+            protected.push(PathBuf::from(b));
+        }
+    }
+    if let Ok(snaps) = dom.list_all_snapshots(0) {
+        for s in snaps {
+            if let Ok(x) = s.xml_desc(0)
+                && let Ok(sf) = inspect::parse_snapshot(&x)
+            {
+                candidates.extend(sf.files);
+            }
+        }
+    }
+
+    if is_active(&dom, name)? {
+        dom.destroy()
+            .map_err(|e| from_virt(e, &format!("power off '{name}'")))?;
+    }
+    let flags = sys::VIR_DOMAIN_UNDEFINE_MANAGED_SAVE
+        | sys::VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA
+        | sys::VIR_DOMAIN_UNDEFINE_CHECKPOINTS_METADATA
+        | sys::VIR_DOMAIN_UNDEFINE_NVRAM
+        | if keep_tpm {
+            sys::VIR_DOMAIN_UNDEFINE_KEEP_TPM
+        } else {
+            sys::VIR_DOMAIN_UNDEFINE_TPM
+        };
+    dom.undefine_flags(flags)
+        .map_err(|e| from_virt(e, &format!("remove '{name}'")))?;
+
+    for f in guard::deletable_files(&candidates, &mdir, &protected) {
+        match std::fs::remove_file(&f) {
+            Ok(()) => tracing::info!(file = %f.display(), "deleted"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(LabError::backend(
+                    format!(
+                        "machine removed, but {} could not be deleted: {e}",
+                        f.display()
+                    ),
+                    Some("Ask an admin to delete the file manually."),
+                ));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(mdir.join("snapshots"));
+    if mdir.exists()
+        && let Err(e) = std::fs::remove_dir(&mdir)
+    {
+        tracing::warn!(dir = %mdir.display(), "machine directory not empty after delete: {e}");
+    }
+    tracing::info!(%name, "deleted machine");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwords_are_vnc_sized() {
+        let p = random_password();
+        assert_eq!(p.len(), 8);
+        assert_ne!(p, random_password());
+    }
+}

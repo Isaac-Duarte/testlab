@@ -14,7 +14,8 @@ pub struct TestlabFacts {
     pub os: Option<OsFamily>,
     pub variant: Option<String>,
     pub base: Option<String>,
-    /// The labd instance that defined the domain; None for domains made before WP-17.
+    /// The `labd` instance that defined the domain; `None` for legacy domains lacking an
+    /// `instance` attribute.
     pub instance: Option<String>,
     /// Every attribute of the element (kept when a legacy domain is claimed).
     pub attributes: Vec<(String, String)>,

@@ -1,4 +1,4 @@
-//! Moving and archiving machines' files (WP-18).
+//! Moving, flattening, and archiving machine disk files and libvirt definitions.
 //!
 //! * Pure helpers: [`rewrite_paths`] (move every path under one folder to another in a
 //!   domain or snapshot XML, leaving everything else, `<metadata>` included, byte for
@@ -8,7 +8,7 @@
 //! * [`Host`]: a plain libvirt connection for `labd migrate-storage`, which runs while labd
 //!   is stopped: list domains, read a definition (with its snapshots), and define it again
 //!   with new paths.
-//! * Archive export/import for [`crate::LibvirtProvider`] (see `Provider::export`).
+//! * Archive export/import for [`crate::LibvirtProvider`] (see [`lab_core::Provider::export`]).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use virt::connect::Connect;
 use virt::domain::Domain;
 use virt::sys;
 
+use crate::connection::{Inner, facts, is_active, lookup, lookup_for, open};
 use crate::error::from_virt;
 use crate::xml::esc;
 
@@ -311,7 +312,7 @@ fn snapshot_created(xml: &str) -> i64 {
 }
 
 pub(crate) fn read_definition(conn: &Connect, name: &str) -> LabResult<SavedDefinition> {
-    let dom = crate::lookup(conn, name)?;
+    let dom = lookup(conn, name)?;
     let xml = dom
         .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE)
         .map_err(|e| from_virt(e, &format!("read the definition of '{name}'")))?;
@@ -374,9 +375,7 @@ pub struct Host {
 impl Host {
     pub fn connect(uri: &str) -> LabResult<Host> {
         virt::error::clear_error_callback();
-        Ok(Host {
-            conn: crate::open(uri)?,
-        })
+        Ok(Host { conn: open(uri)? })
     }
 
     /// Every domain: `(name, running or paused)`.
@@ -406,8 +405,8 @@ impl Host {
         prefix: &str,
         instance: &str,
     ) -> LabResult<crate::guard::DomainClass> {
-        let dom = crate::lookup(&self.conn, name)?;
-        let f = crate::facts(&dom, sys::VIR_DOMAIN_XML_INACTIVE, name)?;
+        let dom = lookup(&self.conn, name)?;
+        let f = facts(&dom, sys::VIR_DOMAIN_XML_INACTIVE, name)?;
         Ok(crate::guard::classify(
             name,
             f.testlab.as_ref(),
@@ -418,7 +417,7 @@ impl Host {
 
     /// Define `def` again (see [`SavedDefinition::rewritten`]). Refuses running domains.
     pub fn apply_definition(&self, def: &SavedDefinition) -> LabResult<()> {
-        let dom = crate::lookup(&self.conn, &def.name)?;
+        let dom = lookup(&self.conn, &def.name)?;
         if dom.is_active().unwrap_or(true) {
             return Err(LabError::conflict(
                 format!("'{}' is running", def.name),
@@ -481,14 +480,14 @@ pub(crate) fn export_plan(xml: &str, machine_dir: &Path) -> LabResult<ExportPlan
 }
 
 pub(crate) fn export_blocking(
-    inner: &crate::Inner,
+    inner: &Inner,
     conn: &Connect,
     name: &str,
     dest: &Path,
     progress: &(dyn Fn(f32) + Send + Sync),
 ) -> LabResult<MachineExport> {
-    let dom = crate::lookup_for(inner, conn, name, crate::guard::Access::Use)?;
-    if crate::is_active(&dom, name)? {
+    let dom = lookup_for(inner, conn, name, crate::guard::Access::Use)?;
+    if is_active(&dom, name)? {
         return Err(LabError::conflict(
             format!("'{name}' is running"),
             Some("Stop it first."),
@@ -555,17 +554,17 @@ pub(crate) fn system_disk(xml: &str, machine_dir: &Path) -> LabResult<PathBuf> {
         })
 }
 
-/// [`crate::LibvirtProvider`]'s `flatten_disk` (WP-21): the stopped domain's system disk,
-/// backing chain flattened into one uncompressed qcow2 at `dest`.
+/// Flatten a stopped domain's system disk (and backing chain) into one uncompressed qcow2
+/// at `dest`. Implements [`lab_core::Provider::flatten_disk`] for [`crate::LibvirtProvider`].
 pub(crate) fn flatten_disk_blocking(
-    inner: &crate::Inner,
+    inner: &Inner,
     conn: &Connect,
     name: &str,
     dest: &Path,
     progress: &(dyn Fn(f32) + Send + Sync),
 ) -> LabResult<u64> {
-    let dom = crate::lookup_for(inner, conn, name, crate::guard::Access::Use)?;
-    if crate::is_active(&dom, name)? {
+    let dom = lookup_for(inner, conn, name, crate::guard::Access::Use)?;
+    if is_active(&dom, name)? {
         return Err(LabError::conflict(
             format!("'{name}' is running"),
             Some("Stop it first."),
@@ -581,11 +580,7 @@ pub(crate) fn flatten_disk_blocking(
     Ok(allocated_bytes(dest))
 }
 
-pub(crate) fn export_size_blocking(
-    inner: &crate::Inner,
-    conn: &Connect,
-    name: &str,
-) -> LabResult<u64> {
+pub(crate) fn export_size_blocking(inner: &Inner, conn: &Connect, name: &str) -> LabResult<u64> {
     let mdir = inner.machine_dir(name);
     let def = read_definition(conn, name)?;
     let (files, _) = export_plan(&def.xml, &mdir)?;
@@ -597,7 +592,7 @@ pub(crate) fn export_size_blocking(
 }
 
 pub(crate) fn import_blocking(
-    inner: &crate::Inner,
+    inner: &Inner,
     conn: &Connect,
     src: &Path,
     export: &MachineExport,
@@ -689,7 +684,7 @@ pub(crate) fn import_blocking(
 /// Remove the TPM state libvirt kept for an exported domain: define it briefly from its
 /// definition (nothing is started) and undefine it with `VIR_DOMAIN_UNDEFINE_TPM`.
 pub(crate) fn discard_blocking(
-    inner: &crate::Inner,
+    inner: &Inner,
     conn: &Connect,
     export: &MachineExport,
 ) -> LabResult<()> {

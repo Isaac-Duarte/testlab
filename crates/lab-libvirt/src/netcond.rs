@@ -1,4 +1,4 @@
-//! Network conditions on libvirt (WP-15, ADR-0005).
+//! Network conditions on libvirt (see ADR-0005).
 //!
 //! * **Offline**: the interface's link state (`<link state='down'/>`), changed with
 //!   `virDomainUpdateDeviceFlags` on the live domain and its persistent definition. The guest
@@ -25,6 +25,12 @@ use std::process::Command;
 
 use lab_core::{LabError, LabResult, NetShaping};
 use roxmltree::Document;
+use virt::connect::Connect;
+use virt::sys;
+
+use crate::connection::{Inner, class_of, is_active, lookup_for};
+use crate::error::from_virt;
+use crate::guard::{Access, DomainClass};
 
 /// The libvirt network filter for isolated machines. Versioned: a change to the rules gets a
 /// new name, so labds of different versions on one host never fight over its definition.
@@ -38,7 +44,7 @@ pub const PEERS_PARAM: &str = "PEERS";
 pub fn isolated_filter_xml() -> String {
     format!(
         "<filter name='{ISOLATED_FILTER}' chain='root'>
-  <!-- Testlab (WP-15): isolated machines reach their group's MACs only. Defined by labd. -->
+  <!-- Testlab: isolated machines reach their group's MACs only. Defined by labd. -->
   <rule action='accept' direction='inout' priority='100'>
     <mac protocolid='arp'/>
   </rule>
@@ -371,6 +377,126 @@ pub fn has_shaping(qdiscs: &str) -> bool {
     qdiscs
         .split_whitespace()
         .any(|w| matches!(w, "netem" | "tbf" | "ingress"))
+}
+
+// --------------------------------------------------------------- libvirt ---
+
+/// Define [`ISOLATED_FILTER`] unless libvirt already has an equivalent definition.
+fn ensure_isolated_filter(conn: &Connect) -> LabResult<()> {
+    let want = isolated_filter_xml();
+    let existing = conn
+        .list_all_nw_filters(0)
+        .map_err(|e| from_virt(e, "list the network filters"))?
+        .into_iter()
+        .find(|f| f.name().ok().as_deref() == Some(ISOLATED_FILTER));
+    if let Some(f) = existing {
+        // Same rules (libvirt adds a <uuid> and reformats): nothing to do.
+        let have = f.xml_desc(0).unwrap_or_default();
+        let norm = |x: &str| -> String {
+            x.lines()
+                .map(str::trim)
+                .filter(|l| !l.starts_with("<uuid>") && !l.starts_with("<!--"))
+                .collect::<Vec<_>>()
+                .join("")
+                .replace('"', "'")
+        };
+        if norm(&have) == norm(&want) {
+            return Ok(());
+        }
+    }
+    let c = std::ffi::CString::new(want)
+        .map_err(|_| LabError::backend("the network filter has a NUL byte", None))?;
+    // SAFETY: the connection pointer is valid for this call; libvirt copies the XML. The
+    // returned filter object is freed right away (dropping the wrapper unrefs it).
+    let ptr = unsafe { sys::virNWFilterDefineXML(conn.as_ptr(), c.as_ptr()) };
+    if ptr.is_null() {
+        let e = virt::error::Error::last_error();
+        return Err(LabError::backend(
+            format!(
+                "couldn't define the network filter {ISOLATED_FILTER}: {}",
+                e.message()
+            ),
+            Some("Isolated machines need libvirt's network filter driver (nwfilter) on the host."),
+        ));
+    }
+    // SAFETY: `ptr` is a new reference returned by libvirt; the wrapper frees it on drop.
+    drop(unsafe { virt::nwfilter::NWFilter::from_ptr(ptr) });
+    Ok(())
+}
+
+/// Apply `plan` (link state, isolation filter, and host-side `tc` shaping) to a domain
+/// owned by this instance. See [`lab_core::Provider::apply_network`].
+pub(crate) fn apply_network_blocking(
+    inner: &Inner,
+    conn: &Connect,
+    name: &str,
+    plan: &lab_core::NetworkPlan,
+) -> LabResult<lab_core::NicInfo> {
+    let dom = lookup_for(inner, conn, name, Access::Use)?;
+    if class_of(inner, &dom, name)? != DomainClass::Ours {
+        return Err(LabError::forbidden(
+            format!("'{name}' wasn't created by this Testlab, so its network is left alone"),
+            None,
+        ));
+    }
+    let read = |flags| {
+        dom.xml_desc(flags)
+            .map_err(|e| from_virt(e, &format!("read the definition of '{name}'")))
+    };
+    let inactive = read(sys::VIR_DOMAIN_XML_INACTIVE)?;
+    let active = is_active(&dom, name)?;
+    let config_nic = nics(&inactive)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| LabError::invalid(format!("'{name}' has no network card"), None))?;
+    if plan.isolate_peers.is_some() {
+        ensure_isolated_filter(conn)?;
+    }
+    let peers = plan.isolate_peers.as_deref();
+    let update = |xml: &str, flags: u32, what: &str| {
+        dom.update_device_flags(xml, flags)
+            .map_err(|e| from_virt(e, &format!("change the network of '{name}' ({what})")))
+    };
+    // Update the persistent definition first so the next boot inherits it, then the live VM.
+    let new_config = rewrite_interface(&config_nic.xml, plan.link_up, peers)?;
+    if new_config != config_nic.xml {
+        update(&new_config, sys::VIR_DOMAIN_AFFECT_CONFIG, "definition")?;
+    }
+    let mut info = lab_core::NicInfo {
+        mac: config_nic.mac.clone(),
+        tap: None,
+    };
+    if !active {
+        return Ok(info);
+    }
+    let live = nics(&read(0)?)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| LabError::invalid(format!("'{name}' has no network card"), None))?;
+    let new_live = rewrite_interface(&live.xml, plan.link_up, peers)?;
+    if new_live != live.xml {
+        update(&new_live, sys::VIR_DOMAIN_AFFECT_LIVE, "running machine")?;
+    }
+    info.mac = live.mac.clone().or(info.mac);
+    if let Some(tap) = live.tap {
+        // When clearing shaping, skip running `tc` if the tap has no shaping qdiscs
+        // (a fresh tap after boot has none, and reading qdiscs needs no privilege).
+        let clear_needed = plan.shaping.is_some()
+            || show_qdiscs(&inner.cfg.tc_command, &tap)
+                .map(|q| has_shaping(&q))
+                .unwrap_or(true);
+        if clear_needed {
+            let cmds = tc_commands(&tap, plan.shaping.as_ref())?;
+            run_tc(&inner.cfg.tc_command, &cmds)?;
+        }
+        info.tap = Some(tap);
+    } else if plan.shaping.is_some() {
+        return Err(LabError::backend(
+            format!("'{name}' has no host network device to slow down"),
+            None,
+        ));
+    }
+    Ok(info)
 }
 
 #[cfg(test)]

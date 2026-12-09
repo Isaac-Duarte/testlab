@@ -331,7 +331,7 @@ mod tests {
         // Round-trip through our own parser: identifiable + inferred as Windows.
         let f = parse_domain(&xml).unwrap();
         assert_eq!(f.os_hint(), OsFamily::Windows);
-        // WP-17: the defining labd's instance id round-trips.
+        // The defining labd's instance id round-trips through metadata.
         assert_eq!(
             f.testlab.as_ref().unwrap().instance.as_deref(),
             Some("0f0e0d0c-test-inst")

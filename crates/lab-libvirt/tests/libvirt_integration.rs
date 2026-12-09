@@ -18,7 +18,7 @@ use lab_core::{
 use lab_libvirt::{LibvirtConfig, LibvirtProvider};
 
 const URI: &str = "qemu:///system";
-/// The labd instance id these tests act as (WP-17).
+/// The `labd` instance id these tests act as.
 const TEST_INSTANCE: &str = "lab-libvirt-integration-tests";
 const ALPINE_URL: &str =
     "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/cloud/alpine-3.25.0-x86_64-tiny-r0.qcow2";
@@ -657,9 +657,9 @@ async fn delete_refuses_foreign_domains() {
     assert!(names.contains(&"win11-controlup".to_owned()));
 }
 
-/// WP-17: two labds share the host. Each lists and acts on only its own `tl-test-*`
-/// domain; a legacy (pre-instance-id) domain can be claimed by one of them, after which the
-/// other no longer sees it. Nothing boots: blank disks, define/undefine only.
+/// Two `labd` instances share the host: each lists and acts on only its own `tl-test-*`
+/// domain, and a legacy (no instance id) domain can be claimed by one of them, after which
+/// the other no longer sees it. Nothing boots: blank disks, define/undefine only.
 #[tokio::test]
 #[ignore = "needs libvirt on the host"]
 async fn two_instances_never_see_or_touch_each_others_domains() {
@@ -792,7 +792,7 @@ fn tc_show(dev: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// WP-15: link state, the isolation filter and tc on a running blank domain (it boots
+/// Link state, the isolation filter, and `tc` shaping on a running blank domain (it boots
 /// nothing, but QEMU runs its NIC). Only this test's own tap is ever shaped: it comes from
 /// the domain's live definition, and the test checks it belongs to no other domain.
 #[tokio::test]

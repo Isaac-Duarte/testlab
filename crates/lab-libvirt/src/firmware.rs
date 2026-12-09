@@ -94,9 +94,9 @@ impl FirmwareSet {
     }
 
     /// If the Secure Boot firmware's VARS template has no keys, use a copy with Microsoft's
-    /// keys enrolled (`crate::secureboot`), made once in `dir` (named after the template's
-    /// hash, so a firmware update makes a new one). Machines that exist keep their own NVRAM.
-    /// On error the set is unchanged and the error says why.
+    /// keys enrolled ([`crate::secureboot`]), made once in `dir` (named after the template's
+    /// hash, so a firmware update makes a new one). Existing machines keep their own NVRAM.
+    /// On error the set is unchanged and the error explains why.
     pub fn with_testlab_keys(self, dir: &Path) -> (FirmwareSet, Option<String>) {
         let Some(sec) = self.secure.clone() else {
             return (self, None);

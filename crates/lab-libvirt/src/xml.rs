@@ -56,8 +56,7 @@ pub struct TestlabMeta {
     pub base: Option<String>,
     pub created: String,
     pub gpu: bool,
-    /// The labd instance that defined the domain (WP-17); only that labd adopts or acts
-    /// on it.
+    /// The `labd` instance that defined the domain; only that instance adopts or acts on it.
     pub instance: String,
 }
 
@@ -576,7 +575,7 @@ mod tests {
     #[test]
     fn claim_element_keeps_attributes_and_sets_instance() {
         use crate::inspect::parse_domain;
-        // A pre-WP-17 Testlab domain: metadata without an instance.
+        // A legacy Testlab domain: metadata without an instance id.
         let old = format!(
             "<domain><name>tl-old</name><metadata><testlab:machine xmlns:testlab='{TESTLAB_NS}' \
              os='windows' variant='win11-24h2' created='2026-01-01T00:00:00Z' gpu='no' \

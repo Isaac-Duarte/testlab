@@ -1,4 +1,4 @@
-//! Secure Boot keys for Windows machines (WP-24).
+//! Secure Boot key enrollment for Windows UEFI NVRAM templates.
 //!
 //! Distros ship the Secure Boot OVMF build with an *empty* NVRAM template: a VM booted from
 //! it is in Secure Boot "setup mode" (no Platform Key), so Secure Boot isn't enforced and

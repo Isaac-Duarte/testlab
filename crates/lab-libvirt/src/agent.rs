@@ -1,9 +1,8 @@
 //! QEMU guest agent (QGA) protocol helpers: command execution and chunked file copy.
 //!
-//! Ported from `/srv/controlup/scripts/vm-copy.py`: files move as base64 in
-//! `guest-file-read` / `guest-file-write` calls. Everything here is synchronous and talks
-//! to an [`AgentTransport`] so it can be unit-tested with a fake agent; the provider runs
-//! it on a blocking thread.
+//! Files move as base64 in `guest-file-read` / `guest-file-write` calls. Everything here is
+//! synchronous and talks to an [`AgentTransport`] so it can be unit-tested with a fake
+//! agent; [`crate::LibvirtProvider`] runs it on a blocking thread over libvirt's QGA channel.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,9 +13,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::{ExecOutput, LabError, LabResult};
 use serde_json::{Value, json};
 
-/// Bytes requested per `guest-file-read` call (same as vm-copy.py).
+/// Bytes requested per `guest-file-read` call.
 pub const READ_CHUNK: usize = 1 << 20;
-/// Bytes sent per `guest-file-write` call (same as vm-copy.py; keeps each message small).
+/// Bytes sent per `guest-file-write` call (keeps each QGA JSON message small).
 pub const WRITE_CHUNK: usize = 64 << 10;
 
 pub const AGENT_HINT: &str = "Install the QEMU guest agent inside the VM (Windows: run \
@@ -37,7 +36,7 @@ pub fn command_json(execute: &str, arguments: Option<Value>) -> String {
     msg.to_string()
 }
 
-/// Extract `return` from an agent reply (or turn an `error` reply into a LabError).
+/// Extract `return` from an agent reply (or turn an `error` reply into a [`LabError`]).
 pub fn parse_reply(execute: &str, reply: &str) -> LabResult<Value> {
     let v: Value = serde_json::from_str(reply).map_err(|e| {
         LabError::backend(

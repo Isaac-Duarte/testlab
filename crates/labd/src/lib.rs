@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod config;
 pub mod console;
 pub mod db;
+pub mod docs;
 pub mod error;
 pub mod events;
 pub mod fake;
@@ -37,10 +38,14 @@ use tower_http::trace::TraceLayer;
 
 pub use state::{AppState, Deps};
 
-/// The whole HTTP app: `/api/*` plus the SPA on everything else.
+/// The whole HTTP app: `/api/*`, the docs under `/docs/`, and the SPA on everything else.
 pub fn app(state: AppState) -> Router {
+    use axum::routing::get;
     Router::new()
         .nest("/api", api::router(state.clone()))
+        .route("/docs", get(docs::redirect_root))
+        .route("/docs/", get(docs::index))
+        .route("/docs/{*path}", get(docs::serve))
         .fallback(spa::serve)
         .layer(TraceLayer::new_for_http())
         .with_state(state)

@@ -17,6 +17,7 @@ use crate::reconciler::{self, IMPORT_NOTE};
 use crate::test_support::*;
 
 mod agent;
+mod api_reference;
 mod archive;
 mod console;
 mod images;
@@ -854,6 +855,64 @@ async fn tour_is_seen_once_per_person() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn docs_are_served_under_docs() {
+    let app = test_app().await;
+    let req = |uri: &str| {
+        app.router
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+    };
+    let resp = req("/docs").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(resp.headers()["location"], "/docs/");
+    let resp = req("/docs/").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    // Unknown docs paths are 404s, never the SPA's index.html.
+    for uri in [
+        "/docs/nope.js",
+        "/docs/no/such/page/",
+        "/docs/a/../../Cargo.toml",
+    ] {
+        assert_eq!(
+            req(uri).await.unwrap().status(),
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+    let built = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs-site/dist/quick-start/index.html"
+    ))
+    .exists();
+    if built {
+        let resp = req("/docs/quick-start").await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(resp.headers()["location"], "/docs/quick-start/");
+        let resp = req("/docs/quick-start/").await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["cache-control"], "no-cache");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("/docs/_astro/"));
+    } else {
+        let body = req("/docs/")
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("docs weren't built"));
+    }
 }
 
 #[tokio::test]

@@ -78,7 +78,7 @@ DROPIN_DIR=$UNIT_DIR/labd.service.d
 if [[ -t 1 ]]; then B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' D=$'\e[2m' N=$'\e[0m'; else B= G= Y= R= D= N=; fi
 STEPS=(
   "Preflight: tools, root, repository"
-  "Build the web UI and release binaries"
+  "Build the web UI, docs and release binaries"
   "Check the host (labctl doctor)"
   "Install labd and labctl"
   "Service user"
@@ -186,17 +186,21 @@ step
 if ((SKIP_BUILD)); then
   info "--skip-build: using the binaries already in target/release"
 else
-  # labd embeds web/build at compile time (rust-embed, crates/labd/src/spa.rs), so the UI is
-  # built first. Without it labd still runs but shows "UI not built yet".
+  # labd embeds web/build and docs-site/dist at compile time (rust-embed, crates/labd/src/spa.rs
+  # and docs.rs), so they are built first. Without them labd still runs but shows "not built".
   as_builder npm --prefix web ci --no-audit --no-fund
   as_builder npm --prefix web run build
+  # The docs (served under /docs/), embedded the same way (crates/labd/src/docs.rs).
+  as_builder npm --prefix docs-site ci --no-audit --no-fund
+  as_builder env ASTRO_TELEMETRY_DISABLED=1 npm --prefix docs-site run build
   as_builder cargo build --release --locked -p labd -p labctl
 fi
 if ((!DRY_RUN)); then
   for b in labd labctl; do
-    [[ -x "$REPO/target/release/$b" ]] || die "target/release/$b wasn't built." "cargo build --release -p labd -p labctl (after npm --prefix web ci && npm --prefix web run build)"
+    [[ -x "$REPO/target/release/$b" ]] || die "target/release/$b wasn't built." "cargo build --release -p labd -p labctl (after building web/ and docs-site/: npm ci && npm run build in each)"
   done
   [[ -f "$REPO/web/build/index.html" ]] || warn "web/build/index.html is missing: the portal will show 'UI not built yet'."
+  [[ -f "$REPO/docs-site/dist/index.html" ]] || warn "docs-site/dist/index.html is missing: /docs/ will say the docs weren't built."
   ok "built $("$REPO/target/release/labd" --version)"
 fi
 

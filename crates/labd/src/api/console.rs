@@ -22,11 +22,11 @@ use std::time::Duration;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
-use crate::api::machines::{audit, can_use, provider_for};
 use crate::auth::CurrentUser;
 use crate::console::{RedeemError, Ticket};
 use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppError};
+use crate::services::machines::{audit, can_use, provider_for};
 use crate::state::AppState;
 
 pub const WS_PATH: &str = "/api/console/ws";

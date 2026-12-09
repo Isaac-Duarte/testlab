@@ -26,9 +26,9 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use crate::api::machines::{emit_machine, provider_for};
 use crate::db;
 use crate::jobs::JobCtx;
+use crate::services::machines::{emit_machine, provider_for};
 use crate::state::AppState;
 
 /// What labd last applied to a machine (memory only: after a restart of labd the
@@ -48,12 +48,15 @@ pub struct NetState {
 
 impl NetState {
     fn lock_for(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
-        self.locks.lock().unwrap().entry(id).or_default().clone()
+        crate::lock_unpoison(&self.locks)
+            .entry(id)
+            .or_default()
+            .clone()
     }
 
     fn forget(&self, id: Uuid) {
-        self.applied.lock().unwrap().remove(&id);
-        self.locks.lock().unwrap().remove(&id);
+        crate::lock_unpoison(&self.applied).remove(&id);
+        crate::lock_unpoison(&self.locks).remove(&id);
     }
 }
 
@@ -214,7 +217,7 @@ pub async fn apply(st: &AppState, id: Uuid) -> LabResult<()> {
     .await;
     let error = match &result {
         Ok((plan, nic)) => {
-            st.net.applied.lock().unwrap().insert(
+            crate::lock_unpoison(&st.net.applied).insert(
                 id,
                 Applied {
                     tap: nic.tap.clone(),
@@ -224,7 +227,7 @@ pub async fn apply(st: &AppState, id: Uuid) -> LabResult<()> {
             None
         }
         Err(e) => {
-            st.net.applied.lock().unwrap().remove(&id);
+            crate::lock_unpoison(&st.net.applied).remove(&id);
             Some(match e.hint() {
                 Some(h) => format!("{e}. {h}"),
                 None => e.to_string(),
@@ -258,7 +261,7 @@ pub async fn after_boot(
     }
     let normal = m.network_condition.is_normal();
     if normal && !definition_may_differ {
-        st.net.applied.lock().unwrap().remove(&id);
+        crate::lock_unpoison(&st.net.applied).remove(&id);
         return;
     }
     match apply(st, id).await {
@@ -357,7 +360,7 @@ pub async fn reapply_drifted(st: &AppState) -> LabResult<usize> {
         let Ok(nic) = provider.nic(&m.backend_ref).await else {
             continue;
         };
-        let last = st.net.applied.lock().unwrap().get(&m.id).cloned();
+        let last = crate::lock_unpoison(&st.net.applied).get(&m.id).cloned();
         if last.is_some_and(|a| a.tap == nic.tap && nic.tap.is_some()) {
             continue;
         }

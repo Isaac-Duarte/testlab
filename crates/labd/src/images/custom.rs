@@ -30,10 +30,10 @@ use uuid::Uuid;
 use super::golden::{self, ps};
 use super::seed;
 use super::store::{self, ImageRecord};
-use crate::api::machines::{admit, provider_for, refresh_state};
 use crate::catalog::InstallMethod;
 use crate::db;
 use crate::jobs::JobCtx;
+use crate::services::machines::{admit, provider_for, refresh_state};
 use crate::state::AppState;
 
 /// The snapshot the job takes first and goes back to at the end.
@@ -103,7 +103,7 @@ pub async fn start(
     let lib = st.images.library().ok_or_else(|| {
         LabError::unsupported("Making base images (this labd runs without an image library)")
     })?;
-    crate::api::machines::not_archived(&m)?;
+    crate::services::machines::not_archived(&m)?;
     if m.os != OsFamily::Windows {
         return Err(LabError::invalid(
             format!("{} machines can't become base images yet", os_name(m.os)),
@@ -125,7 +125,7 @@ pub async fn start(
         MachineState::Stopped => false,
         other => {
             return Err(LabError::conflict(
-                format!("{} is {}", m.name, db::enc(&other)),
+                format!("{} is {}", m.name, db::enc(&other)?),
                 Some("Start or stop it first, then try again."),
             ));
         }
@@ -362,7 +362,7 @@ async fn make(
     let state = provider.state(vm).await?;
     if state != MachineState::Running && state != MachineState::Stopped {
         return Err(LabError::conflict(
-            format!("{} is {}", p.m.name, db::enc(&state)),
+            format!("{} is {}", p.m.name, db::enc(&state)?),
             Some("Start or stop it, then try again."),
         ));
     }
@@ -546,7 +546,7 @@ async fn make(
     ctx.step(4, None).await?;
     let part = part_path(&p.dest);
     let _ = tokio::fs::remove_file(&part).await;
-    let (report, reporting) = crate::api::archive::reporter(ctx, 4, MAKE_STEPS.len());
+    let (report, reporting) = crate::services::archive::reporter(ctx, 4, MAKE_STEPS.len());
     let flattened = provider.flatten_disk(vm, &part, &report).await;
     reporting.finish().await;
     let size = flattened?;
@@ -601,7 +601,7 @@ async fn put_back(
         .log(format!(
             "{} is back as it was ({})",
             p.m.name,
-            db::enc(&m.state)
+            db::enc(&m.state)?
         ))
         .await;
     if m.state == MachineState::Running {

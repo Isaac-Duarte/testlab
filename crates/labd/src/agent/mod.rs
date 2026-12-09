@@ -416,11 +416,11 @@ pub fn apply_input(
     os: &OsFamily,
     input: &AgentOsMethodInput,
 ) -> LabResult<AgentOsMethod> {
+    let prefix = crate::db::enc(os)?;
     apply_input_checked(current, os, input).map_err(|e| {
         let field = e.field().map(str::to_owned);
         e.on_field(&format!(
-            "{}.{}",
-            crate::db::enc(os),
+            "{prefix}.{}",
             field.as_deref().unwrap_or("method")
         ))
     })
@@ -1065,8 +1065,12 @@ pub async fn machine_agent(db: &Db, m: &Machine) -> LabResult<MachineAgent> {
         checked_at: d.checked_at.as_deref().map(parse_ts).transpose()?,
         logs,
         starts_on_next_boot: d.start_on_boot && m.agent_state == AgentState::Installed,
-        clean_has_agent: db::snapshot_agent_state(db, m.id, crate::api::machines::CLEAN_SNAPSHOT)
-            .await?
+        clean_has_agent: db::snapshot_agent_state(
+            db,
+            m.id,
+            crate::services::machines::CLEAN_SNAPSHOT,
+        )
+        .await?
             == Some(AgentState::Installed),
     })
 }
@@ -1079,7 +1083,9 @@ pub async fn after_revert(db: &Db, machine: Uuid, snap: &str) -> LabResult<()> {
     let state = match recorded {
         Some(AgentState::Installing) => Some(AgentState::NotInstalled),
         Some(s) => Some(s),
-        None if snap == BEFORE_AGENT_SNAPSHOT || snap == crate::api::machines::CLEAN_SNAPSHOT => {
+        None if snap == BEFORE_AGENT_SNAPSHOT
+            || snap == crate::services::machines::CLEAN_SNAPSHOT =>
+        {
             Some(AgentState::NotInstalled)
         }
         None => None,

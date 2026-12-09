@@ -9,11 +9,11 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use crate::api::machines::{load_manageable, load_usable};
 use crate::auth::CurrentUser;
 use crate::db;
 use crate::error::{ApiJson, ApiPath, AppResult};
 use crate::images::{ImageLibrary, store};
+use crate::services::machines::{self, load_manageable, load_usable};
 use crate::state::AppState;
 
 fn library(st: &AppState) -> LabResult<&ImageLibrary> {
@@ -263,7 +263,7 @@ pub async fn make_image(
 ) -> AppResult<(StatusCode, ApiJson<MakeImageResponse>)> {
     let m = load_manageable(&st, &user, id, "make a base image from it").await?;
     let (image, job) = crate::images::custom::start(&st, &user.0, m.clone(), &req).await?;
-    crate::api::machines::audit(
+    machines::audit(
         &st,
         &user,
         "image.create_from_machine",
@@ -324,7 +324,7 @@ pub async fn machine_login(
         )
         .into());
     }
-    crate::api::machines::audit(
+    machines::audit(
         &st,
         &user,
         "machine.login.reveal",

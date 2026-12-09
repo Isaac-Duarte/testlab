@@ -21,11 +21,11 @@ use super::{
     display_command, installer, installer_dir, installer_path, method_for, os_label, render,
     set_details,
 };
-use crate::api::machines::emit_machine;
 use crate::db;
 use crate::images::golden::ps;
 use crate::jobs::JobCtx;
 use crate::secrets::{redact, redact_error};
+use crate::services::machines::emit_machine;
 use crate::state::AppState;
 
 /// How long the silent install may run.
@@ -343,26 +343,39 @@ pub async fn take_before_agent(
     .await
 }
 
-/// Install the agent from `profile` on `m` (Windows). Steps start at `step_base` (the
-/// create job runs this after its own steps). Returns the outcome in plain words.
-#[allow(clippy::too_many_arguments)]
-pub async fn install(
-    st: &AppState,
-    ctx: &JobCtx,
-    provider: &Arc<dyn Provider>,
-    m: &Machine,
-    profile: &ProfileRecord,
-    by: &User,
-    step_base: usize,
+/// Parameters for installing the ControlUp agent on a machine via [`install`].
+pub struct InstallRequest<'a> {
+    pub provider: &'a Arc<dyn Provider>,
+    pub machine: &'a Machine,
+    pub profile: &'a ProfileRecord,
+    pub by: &'a User,
+    pub step_base: usize,
+    pub opts: InstallOpts,
+}
+
+struct InstallExec<'a> {
+    ctx: &'a JobCtx,
+    provider: &'a Arc<dyn Provider>,
+    machine: &'a Machine,
+    profile: &'a ProfileRecord,
+    method: &'a AgentOsMethod,
+    installer: &'a InstallerFile,
+    local: &'a Path,
+    code: &'a str,
+    scrub: &'a Scrub,
     opts: InstallOpts,
-) -> LabResult<String> {
+}
+
+/// Install the agent from `req.profile` on `req.machine` (Windows or Linux). Steps start at
+/// `req.step_base` (the create job runs this after its own steps). Returns the outcome in
+/// plain words.
+pub async fn install(st: &AppState, ctx: &JobCtx, req: InstallRequest<'_>) -> LabResult<String> {
+    let m = req.machine;
+    let profile = req.profile;
     check_profile(profile, m)?;
     let code = profile.open_code(&st.secrets)?;
     let scrub = Scrub::new([profile.tenant.clone(), code.clone()]);
-    let result = install_inner(
-        st, ctx, provider, m, profile, by, step_base, opts, &code, &scrub,
-    )
-    .await;
+    let result = install_inner(st, ctx, &req, &code, &scrub).await;
     match result {
         Ok(msg) => Ok(msg),
         Err(e) => {
@@ -382,19 +395,21 @@ pub async fn install(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn install_inner(
     st: &AppState,
     ctx: &JobCtx,
-    provider: &Arc<dyn Provider>,
-    m: &Machine,
-    profile: &ProfileRecord,
-    by: &User,
-    step_base: usize,
-    opts: InstallOpts,
+    req: &InstallRequest<'_>,
     code: &str,
     scrub: &Scrub,
 ) -> LabResult<String> {
+    let InstallRequest {
+        provider,
+        machine: m,
+        profile,
+        by,
+        step_base,
+        opts,
+    } = *req;
     let mut method = method_for(&profile.methods, &m.os).clone();
     let mut i = step_base;
     if opts.snapshot {
@@ -478,19 +493,21 @@ async fn install_inner(
             Some("Upload it again (or download the latest) on the Agent profiles page."),
         ));
     }
+    let exec = InstallExec {
+        ctx,
+        provider,
+        machine: m,
+        profile,
+        method: &method,
+        installer: &installer,
+        local: &local,
+        code,
+        scrub,
+        opts,
+    };
     let note = match m.os {
-        OsFamily::Linux => {
-            run_linux(
-                ctx, provider, m, profile, &method, &installer, &local, code, scrub, &mut i,
-            )
-            .await?
-        }
-        _ => {
-            run_windows(
-                ctx, provider, m, profile, &method, &installer, &local, code, scrub, opts, &mut i,
-            )
-            .await?
-        }
+        OsFamily::Linux => run_linux(&exec, &mut i).await?,
+        _ => run_windows(&exec, &mut i).await?,
     };
 
     // Checking the agent service
@@ -550,20 +567,19 @@ async fn install_inner(
 
 /// Windows: copy the MSI in and run the command (msiexec from PowerShell with an exact
 /// command line). Returns a note about the outcome (e.g. a restart is needed).
-#[allow(clippy::too_many_arguments)]
-async fn run_windows(
-    ctx: &JobCtx,
-    provider: &Arc<dyn Provider>,
-    m: &Machine,
-    profile: &ProfileRecord,
-    method: &AgentOsMethod,
-    installer: &InstallerFile,
-    local: &Path,
-    code: &str,
-    scrub: &Scrub,
-    opts: InstallOpts,
-    i: &mut usize,
-) -> LabResult<Option<&'static str>> {
+async fn run_windows(exec: &InstallExec<'_>, i: &mut usize) -> LabResult<Option<&'static str>> {
+    let InstallExec {
+        ctx,
+        provider,
+        machine: m,
+        profile,
+        method,
+        installer,
+        local,
+        code,
+        scrub,
+        opts,
+    } = *exec;
     let prep = ps(
         provider,
         &m.backend_ref,
@@ -669,22 +685,22 @@ async fn run_windows(
     Ok(note)
 }
 
-/// Linux (WP-12): copy the installer in and run the command through `/bin/sh` (no shell
-/// parsing of the command itself: every word is one argument). The install script gets the
-/// profile's group and proxy as -g, -p and -x.
-#[allow(clippy::too_many_arguments)]
-async fn run_linux(
-    ctx: &JobCtx,
-    provider: &Arc<dyn Provider>,
-    m: &Machine,
-    profile: &ProfileRecord,
-    method: &AgentOsMethod,
-    installer: &InstallerFile,
-    local: &Path,
-    code: &str,
-    scrub: &Scrub,
-    i: &mut usize,
-) -> LabResult<Option<&'static str>> {
+/// Linux: copy the installer in and run the command through `/bin/sh` (no shell parsing of
+/// the command itself: every word is one argument). The install script gets the profile's
+/// group and proxy as `-g`, `-p`, and `-x`.
+async fn run_linux(exec: &InstallExec<'_>, i: &mut usize) -> LabResult<Option<&'static str>> {
+    let InstallExec {
+        ctx,
+        provider,
+        machine: m,
+        profile,
+        method,
+        installer,
+        local,
+        code,
+        scrub,
+        opts: _,
+    } = *exec;
     // Profiles saved before the check existed: fail now with the reason.
     let template = super::tokenize(&method.command)?;
     super::check_linux_template(&m.os, &template).map_err(|e| {

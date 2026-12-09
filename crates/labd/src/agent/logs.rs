@@ -207,7 +207,7 @@ async fn collect_inner(
     {
         let _ = tokio::fs::remove_file(logs_zip(&st.config.data_dir, m.id, old)).await;
     }
-    crate::api::machines::emit_machine(st, m.id).await?;
+    crate::services::machines::emit_machine(st, m.id).await?;
     Ok(format!(
         "Collected {} file(s) into a {:.1} MB zip",
         files.iter().filter(|f| f.error.is_none()).count(),

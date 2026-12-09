@@ -1070,7 +1070,7 @@ async fn w26_win11() {
     eprintln!("clean snapshot: {}", clean["description"]);
     assert_eq!(
         clean["description"],
-        labd::api::machines::CLEAN_DESCRIPTION_WITH_AGENT
+        labd::services::machines::CLEAN_DESCRIPTION_WITH_AGENT
     );
     let agent = api(
         &l.router,

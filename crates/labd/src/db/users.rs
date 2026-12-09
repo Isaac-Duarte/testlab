@@ -1,0 +1,163 @@
+//! User account and quota persistence (`users` table).
+
+use lab_core::{LabError, LabResult, Quota, Role, User};
+use sqlx::FromRow;
+use uuid::Uuid;
+
+use super::settings::default_quota;
+use super::{Db, DbExt, dec, enc, fmt_ts, now, parse_ts, uuid};
+
+#[derive(FromRow)]
+struct UserRow {
+    id: String,
+    login: String,
+    display_name: String,
+    role: String,
+    quota_max_vcpus: i64,
+    quota_max_memory_mib: i64,
+    quota_max_disk_gib: i64,
+    quota_max_running: i64,
+    created_at: String,
+}
+
+impl TryFrom<UserRow> for User {
+    type Error = LabError;
+    fn try_from(r: UserRow) -> LabResult<User> {
+        Ok(User {
+            id: uuid(&r.id)?,
+            login: r.login,
+            display_name: r.display_name,
+            role: dec(&r.role)?,
+            quota: Quota {
+                max_vcpus: r.quota_max_vcpus as u32,
+                max_memory_mib: r.quota_max_memory_mib as u64,
+                max_disk_gib: r.quota_max_disk_gib as u64,
+                max_running: r.quota_max_running as u32,
+            },
+            created_at: parse_ts(&r.created_at)?,
+        })
+    }
+}
+
+pub async fn get_user(db: &Db, id: Uuid) -> LabResult<Option<User>> {
+    sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE id = ?1")
+        .bind(id.to_string())
+        .fetch_optional(db)
+        .await
+        .db()?
+        .map(User::try_from)
+        .transpose()
+}
+
+pub async fn get_user_by_login(db: &Db, login: &str) -> LabResult<Option<User>> {
+    sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE login = ?1")
+        .bind(login)
+        .fetch_optional(db)
+        .await
+        .db()?
+        .map(User::try_from)
+        .transpose()
+}
+
+/// Find-or-create the user for a Tailscale login; `.1` is `true` if this call created it.
+///
+/// The very first user becomes admin, decided inside a single `INSERT` statement so two
+/// simultaneous first requests cannot both win.
+pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<(User, bool)> {
+    let login = login.trim().to_lowercase();
+    if let Some(u) = get_user_by_login(db, &login).await? {
+        if u.display_name != display_name && !display_name.is_empty() {
+            sqlx::query("UPDATE users SET display_name = ?2, last_seen_at = ?3 WHERE id = ?1")
+                .bind(u.id.to_string())
+                .bind(display_name)
+                .bind(fmt_ts(now()))
+                .execute(db)
+                .await
+                .db()?;
+            return Ok((
+                User {
+                    display_name: display_name.to_owned(),
+                    ..u
+                },
+                false,
+            ));
+        }
+        return Ok((u, false));
+    }
+    let q = default_quota(db).await?;
+    let ts = fmt_ts(now());
+    let display = if display_name.is_empty() {
+        login.split('@').next().unwrap_or(&login).to_owned()
+    } else {
+        display_name.to_owned()
+    };
+    let res = sqlx::query(
+        "INSERT INTO users (id, login, display_name, role, quota_max_vcpus, quota_max_memory_mib,
+                            quota_max_disk_gib, quota_max_running, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3,
+                 CASE WHEN EXISTS (SELECT 1 FROM users) THEN 'member' ELSE 'admin' END,
+                 ?4, ?5, ?6, ?7, ?8, ?8)
+         ON CONFLICT(login) DO NOTHING",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&login)
+    .bind(&display)
+    .bind(q.max_vcpus as i64)
+    .bind(q.max_memory_mib as i64)
+    .bind(q.max_disk_gib as i64)
+    .bind(q.max_running as i64)
+    .bind(ts)
+    .execute(db)
+    .await
+    .db()?;
+    let user = get_user_by_login(db, &login)
+        .await?
+        .ok_or_else(|| LabError::Other("user vanished after insert".into()))?;
+    Ok((user, res.rows_affected() == 1))
+}
+
+pub async fn list_users(db: &Db) -> LabResult<Vec<User>> {
+    sqlx::query_as::<_, UserRow>("SELECT * FROM users ORDER BY created_at")
+        .fetch_all(db)
+        .await
+        .db()?
+        .into_iter()
+        .map(User::try_from)
+        .collect()
+}
+
+pub async fn update_user(db: &Db, id: Uuid, role: &Role, quota: &Quota) -> LabResult<()> {
+    sqlx::query(
+        "UPDATE users SET role = ?2, quota_max_vcpus = ?3, quota_max_memory_mib = ?4,
+                          quota_max_disk_gib = ?5, quota_max_running = ?6 WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .bind(enc(role)?)
+    .bind(quota.max_vcpus as i64)
+    .bind(quota.max_memory_mib as i64)
+    .bind(quota.max_disk_gib as i64)
+    .bind(quota.max_running as i64)
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+pub async fn count_admins(db: &Db) -> LabResult<i64> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
+        .fetch_one(db)
+        .await
+        .db()
+}
+
+/// The earliest admin: owner of machines the reconciler imports.
+pub async fn first_admin(db: &Db) -> LabResult<Option<User>> {
+    sqlx::query_as::<_, UserRow>(
+        "SELECT * FROM users WHERE role = 'admin' ORDER BY created_at LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .db()?
+    .map(User::try_from)
+    .transpose()
+}

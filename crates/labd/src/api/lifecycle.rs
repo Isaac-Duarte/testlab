@@ -8,13 +8,13 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use super::machines::{audit, emit_machine, load_manageable};
 use crate::auth::CurrentUser;
 use crate::db;
 use crate::error::{ApiJson, ApiPath, AppResult};
 use crate::events::Event;
 use crate::lifecycle::{self, MAX_IDLE_HOURS};
 use crate::reconciler::was_adopted;
+use crate::services::machines::{audit, emit_machine, load_manageable};
 use crate::state::AppState;
 
 /// What labd does on its own with expired and idle machines. Everyone can read it.

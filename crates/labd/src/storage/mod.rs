@@ -20,7 +20,7 @@
 //! in its first second with "needs X, has Y" rather than 17 minutes in.
 //!
 //! All filesystem access goes through [`Fs`], so tests can fake mounts, free space and
-//! `/sys/block` ([`FakeFs`]).
+//! `/sys/block` (`FakeFs`, available under `test` / `test-support`).
 
 pub mod copy;
 pub mod fs;
@@ -33,7 +33,9 @@ use lab_core::{LabError, LabResult, StorageKind, StorageLocation};
 
 use crate::config::Config;
 use crate::images::download::human_bytes;
-pub use fs::{FakeFs, Fs, MountEntry, RealFs};
+#[cfg(any(test, feature = "test-support"))]
+pub use fs::FakeFs;
+pub use fs::{Fs, MountEntry, RealFs};
 
 /// Extra room every space check keeps free on top of what the work needs.
 pub const MARGIN_BYTES: u64 = 2 << 30;
@@ -121,11 +123,11 @@ impl Storage {
 
     /// Swap the filesystem view (tests).
     pub fn replace_fs(&self, fs: Arc<dyn Fs>) {
-        *self.fs.write().unwrap() = fs;
+        *crate::write_unpoison(&self.fs) = fs;
     }
 
     fn fs(&self) -> Arc<dyn Fs> {
-        self.fs.read().unwrap().clone()
+        crate::read_unpoison(&self.fs).clone()
     }
 
     pub fn location(&self, kind: StorageKind) -> &Location {
@@ -397,12 +399,13 @@ pub fn check(fs: &dyn Fs, loc: &Location) -> Status {
         st.free = Some(free);
     }
     let canon = fs.canonicalize(&probe).unwrap_or(probe.clone());
-    if let Some(m) = fs::mount_for(&fs.mounts().unwrap_or_default(), &canon) {
-        let (device, rotational, usb) = fs::block_device(fs, &m);
+    let mounts = fs.mounts().unwrap_or_default();
+    if let Some(m) = fs::mount_for(&mounts, &canon) {
+        let (device, rotational, usb) = fs::block_device(fs, m);
         st.device = device;
         st.rotational = rotational;
         st.usb = usb;
-        st.mount = Some(m);
+        st.mount = Some(m.clone());
     }
     if !fs.writable(&probe) {
         let what = if probe == loc.path {

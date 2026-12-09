@@ -4,9 +4,9 @@ use axum::extract::State;
 use lab_core::{LabError, Machine, MachineState, NetworkCondition, NetworkOptions};
 use uuid::Uuid;
 
-use super::machines::{audit, load_usable};
 use crate::auth::CurrentUser;
 use crate::error::{ApiJson, ApiPath, AppResult};
+use crate::services::machines::{audit, load_usable};
 use crate::state::AppState;
 
 /// Presets, bounds of custom values, and which conditions this host can apply.

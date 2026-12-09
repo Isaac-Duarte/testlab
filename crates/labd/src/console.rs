@@ -56,7 +56,7 @@ impl ConsoleTickets {
     pub fn issue(&self, t: Ticket) -> String {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let now = Instant::now();
-        let mut map = self.map.lock().unwrap();
+        let mut map = crate::lock_unpoison(&self.map);
         map.retain(|_, (exp, _)| *exp > now);
         if map.len() >= MAX_TICKETS
             && let Some(oldest) = map
@@ -72,10 +72,7 @@ impl ConsoleTickets {
 
     /// Take the ticket for `token`; it can't be redeemed twice, whatever the outcome.
     pub fn redeem(&self, token: &str) -> Result<Ticket, RedeemError> {
-        let (exp, t) = self
-            .map
-            .lock()
-            .unwrap()
+        let (exp, t) = crate::lock_unpoison(&self.map)
             .remove(token)
             .ok_or(RedeemError::Unknown)?;
         if Instant::now() >= exp {
@@ -85,7 +82,7 @@ impl ConsoleTickets {
     }
 
     pub fn len(&self) -> usize {
-        self.map.lock().unwrap().len()
+        crate::lock_unpoison(&self.map).len()
     }
 
     pub fn is_empty(&self) -> bool {

@@ -22,6 +22,7 @@ pub mod netcond;
 pub mod providers;
 pub mod reconciler;
 pub mod secrets;
+pub mod services;
 pub mod spa;
 pub mod state;
 pub mod storage;
@@ -40,6 +41,21 @@ use axum::Router;
 use tower_http::trace::TraceLayer;
 
 pub use state::{AppState, Deps};
+
+/// Acquire a [`std::sync::Mutex`], recovering the inner guard if a prior holder panicked.
+pub(crate) fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Acquire a [`std::sync::RwLock`] for reading, recovering the inner guard if poisoned.
+pub(crate) fn read_unpoison<T>(m: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Acquire a [`std::sync::RwLock`] for writing, recovering the inner guard if poisoned.
+pub(crate) fn write_unpoison<T>(m: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// The whole HTTP app: `/api/*`, the docs under `/docs/`, and the SPA on everything else.
 pub fn app(state: AppState) -> Router {

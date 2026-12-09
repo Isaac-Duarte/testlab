@@ -127,7 +127,7 @@ impl IdentityResolver for TailscaleIdentity {
     ) -> LabResult<Option<Identity>> {
         let Some(peer) = peer else { return Ok(None) };
         let (ip, port) = client_addr(peer, headers, &self.trusted_proxies);
-        if let Some((at, id)) = self.cache.lock().unwrap().get(&ip).cloned() {
+        if let Some((at, id)) = crate::lock_unpoison(&self.cache).get(&ip).cloned() {
             let ttl = if id.is_some() {
                 POSITIVE_TTL
             } else {
@@ -141,7 +141,7 @@ impl IdentityResolver for TailscaleIdentity {
         // IP first, so port 0 works.
         let addr = SocketAddr::new(ip, port.unwrap_or(0)).to_string();
         let id = self.whois(&addr).await?;
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = crate::lock_unpoison(&self.cache);
         cache.retain(|_, (at, _)| at.elapsed() < POSITIVE_TTL);
         cache.insert(ip, (Instant::now(), id.clone()));
         Ok(id)

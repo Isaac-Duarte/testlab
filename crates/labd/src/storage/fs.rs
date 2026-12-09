@@ -1,22 +1,16 @@
 //! The filesystem as storage checks see it ([`Fs`]): the real one ([`RealFs`]) and a fake
-//! for tests ([`FakeFs`]). Plus the pure bits: parsing `/proc/self/mountinfo`, finding the
-//! mount a path is on, and reading `/sys/block` for "is it a spinning disk / on USB".
+//! for tests (`FakeFs`, enabled under `test` or `feature = "test-support"`). Delegates
+//! `/proc/self/mountinfo` parsing to [`lab_core::procfs`], and reads `/sys/block` for
+//! rotational / USB disk facts.
 
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::Mutex;
 
-/// One line of `/proc/self/mountinfo`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MountEntry {
-    pub mount_point: PathBuf,
-    /// "major:minor" of the filesystem's device (`0:N` for btrfs/zfs/tmpfs).
-    pub majmin: String,
-    pub fstype: String,
-    /// e.g. "/dev/sda1"
-    pub source: String,
-}
+pub use lab_core::procfs::{MountEntry, mount_for, parse_mountinfo};
 
 pub trait Fs: Send + Sync {
     fn is_dir(&self, p: &Path) -> bool;
@@ -84,60 +78,6 @@ impl Fs for RealFs {
     }
 }
 
-/// Undo mountinfo's octal escapes (`\040` = space).
-fn unescape(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\'
-            && i + 3 < b.len()
-            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
-        {
-            let v = (b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0');
-            out.push(v);
-            i += 4;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Parse `/proc/self/mountinfo`.
-pub fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
-    text.lines()
-        .filter_map(|l| {
-            let (left, right) = l.split_once(" - ")?;
-            let f: Vec<&str> = left.split(' ').collect();
-            let r: Vec<&str> = right.split(' ').collect();
-            Some(MountEntry {
-                majmin: f.get(2)?.to_string(),
-                mount_point: PathBuf::from(unescape(f.get(4)?)),
-                fstype: r.first()?.to_string(),
-                source: unescape(r.get(1).copied().unwrap_or("")),
-            })
-        })
-        .collect()
-}
-
-/// The mount `path` (canonical) is on: the longest mount point containing it (the last one
-/// listed wins for stacked mounts).
-pub fn mount_for(mounts: &[MountEntry], path: &Path) -> Option<MountEntry> {
-    let mut best: Option<&MountEntry> = None;
-    for m in mounts {
-        if path.starts_with(&m.mount_point)
-            && best.is_none_or(|b| {
-                m.mount_point.components().count() >= b.mount_point.components().count()
-            })
-        {
-            best = Some(m);
-        }
-    }
-    best.cloned()
-}
-
 /// `(device name, rotational, on USB)` of a mount, from `/sys/dev/block/<maj:min>` (or the
 /// source device for btrfs and friends), following device-mapper/RAID to the first disk.
 pub fn block_device(fs: &dyn Fs, m: &MountEntry) -> (Option<String>, Option<bool>, Option<bool>) {
@@ -177,11 +117,13 @@ fn disk_facts(fs: &dyn Fs, dir: &Path, depth: u8) -> (Option<bool>, Option<bool>
 
 /// An in-memory filesystem for tests: folders, mounts (each its own device with fixed
 /// size/free), read-only folders and `/sys/block` entries. Records what was created.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct FakeFs {
     s: Mutex<FakeState>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 struct FakeState {
     dirs: BTreeSet<PathBuf>,
@@ -195,6 +137,7 @@ struct FakeState {
     files: BTreeMap<PathBuf, String>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl FakeFs {
     fn add_dir(s: &mut FakeState, p: &Path) {
         for a in p.ancestors() {
@@ -283,6 +226,7 @@ impl FakeFs {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Fs for FakeFs {
     fn is_dir(&self, p: &Path) -> bool {
         self.s.lock().unwrap().dirs.contains(p)
@@ -359,7 +303,7 @@ mod tests {
     #[test]
     fn finds_the_most_specific_mount() {
         let m = parse_mountinfo(MOUNTINFO);
-        let f = |p: &str| mount_for(&m, Path::new(p)).unwrap().mount_point;
+        let f = |p: &str| mount_for(&m, Path::new(p)).unwrap().mount_point.clone();
         assert_eq!(
             f("/srv/controlup/testlab-data/machines"),
             PathBuf::from("/srv/controlup")
@@ -376,6 +320,6 @@ mod tests {
         assert_eq!(root.mount_point, PathBuf::from("/"));
         assert!(fs.statvfs(Path::new("/")).unwrap().0 > 0);
         // Whatever the root disk is, this must not panic.
-        let _ = block_device(&fs, &root);
+        let _ = block_device(&fs, root);
     }
 }

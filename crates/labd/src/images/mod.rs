@@ -263,7 +263,7 @@ struct BusyGuard {
 impl Drop for BusyGuard {
     fn drop(&mut self) {
         if let Some(lib) = self.st.images.library() {
-            lib.busy.lock().unwrap().remove(&self.id);
+            crate::lock_unpoison(&lib.busy).remove(&self.id);
         }
     }
 }
@@ -302,7 +302,7 @@ impl ImageLibrary {
     }
 
     fn claim(&self, st: &AppState, id: &str, what: Activity) -> LabResult<BusyGuard> {
-        let mut busy = self.busy.lock().unwrap();
+        let mut busy = crate::lock_unpoison(&self.busy);
         if busy.contains_key(id) {
             return Err(LabError::conflict(
                 format!("\"{id}\" is already being downloaded, checked or built"),
@@ -317,7 +317,7 @@ impl ImageLibrary {
     }
 
     pub fn activity(&self, id: &str) -> Option<Activity> {
-        self.busy.lock().unwrap().get(id).copied()
+        crate::lock_unpoison(&self.busy).get(id).copied()
     }
 
     pub async fn list(&self, db: &Db) -> LabResult<Vec<Image>> {
@@ -773,7 +773,7 @@ impl ImageLibrary {
             crate::storage::golden_build_need(expected),
             &format!("Building the {} base image", o.name),
         )?;
-        crate::api::machines::admit(st, golden::BUILD_RESOURCES.memory_mib, None).await?;
+        crate::services::machines::admit(st, golden::BUILD_RESOURCES.memory_mib, None).await?;
         let guard = self.claim(st, catalog_id, Activity::Building)?;
         let id = Uuid::new_v4();
         let rec = ImageRecord {
@@ -884,7 +884,7 @@ impl ImageLibrary {
             &format!("Building the {} base image", o.name),
         )?;
         let resources = desktop::build_resources(o);
-        crate::api::machines::admit(st, resources.memory_mib, None).await?;
+        crate::services::machines::admit(st, resources.memory_mib, None).await?;
         let guard = self.claim(st, &o.id, Activity::Building)?;
         let id = Uuid::new_v4();
         let rec = ImageRecord {

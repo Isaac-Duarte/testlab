@@ -8,10 +8,12 @@ use axum::http::StatusCode;
 use lab_core::{CreateSnapshotRequest, Job, JobKind, LabError, LabResult, MachineState, Snapshot};
 use uuid::Uuid;
 
-use super::machines::{emit_machine, load_manageable, load_usable, load_visible, provider_for};
 use crate::auth::CurrentUser;
 use crate::db;
 use crate::error::{ApiJson, ApiPath, AppResult};
+use crate::services::machines::{
+    self, AuditedJobSpec, emit_machine, load_manageable, load_usable, load_visible, provider_for,
+};
 use crate::state::AppState;
 
 fn validate_snapshot_name(name: &str) -> LabResult<()> {
@@ -33,7 +35,7 @@ fn validate_snapshot_name(name: &str) -> LabResult<()> {
 /// back to, so nobody deletes it through Testlab, admins included (ADR-0002 has no admin
 /// override for it). Deleting the machine removes it with the rest.
 fn refuse_clean(name: &str) -> LabResult<()> {
-    if name == super::machines::CLEAN_SNAPSHOT {
+    if name == machines::CLEAN_SNAPSHOT {
         return Err(LabError::invalid(
             "The \"clean\" snapshot can't be deleted: Reset to clean needs it",
             Some(
@@ -94,15 +96,17 @@ pub async fn create_snapshot(
         m.backend_ref.clone(),
     );
     let (st2, login, variant) = (st.clone(), user.0.login.clone(), m.os_variant.clone());
-    let job = super::machines::audited_job(
+    let job = machines::audited_job(
         &st,
         &user,
-        JobKind::Snapshot,
-        &m,
-        format!("Waiting to snapshot {}", m.name),
-        vec![],
-        "snapshot.create",
-        serde_json::json!({ "snapshot": &req.name }),
+        AuditedJobSpec {
+            kind: JobKind::Snapshot,
+            machine: &m,
+            message: format!("Waiting to snapshot {}", m.name),
+            steps: vec![],
+            action: "snapshot.create",
+            detail: serde_json::json!({ "snapshot": &req.name }),
+        },
         move |ctx| async move {
             ctx.time_as(crate::estimates::SNAPSHOT, variant);
             ctx.update(format!("Taking snapshot \"{name}\""), Some(0.2))
@@ -128,25 +132,27 @@ pub async fn revert_snapshot(
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     validate_snapshot_name(&name)?;
     let m = load_manageable(&st, &user, id, "go back to a snapshot").await?;
-    super::machines::not_archived(&m)?;
+    machines::not_archived(&m)?;
     // A snapshot taken while the machine ran brings it back running: on a stopped machine
     // that's a start, so Start's checks apply (unknown snapshots are treated the same way).
-    if !super::machines::is_active(&m.state)
+    if !machines::is_active(&m.state)
         && db::snapshot_was_running(&st.db, id, &name).await? != Some(false)
     {
-        super::machines::check_can_run(&st, &user, &m).await?;
+        machines::check_can_run(&st, &user, &m).await?;
     }
     let provider = provider_for(&st, &m.provider)?;
     let (st2, snap, backend_ref) = (st.clone(), name.clone(), m.backend_ref.clone());
-    let job = super::machines::audited_job(
+    let job = machines::audited_job(
         &st,
         &user,
-        JobKind::Revert,
-        &m,
-        format!("Waiting to revert {}", m.name),
-        vec![],
-        "snapshot.revert",
-        serde_json::json!({ "snapshot": &name }),
+        AuditedJobSpec {
+            kind: JobKind::Revert,
+            machine: &m,
+            message: format!("Waiting to revert {}", m.name),
+            steps: vec![],
+            action: "snapshot.revert",
+            detail: serde_json::json!({ "snapshot": &name }),
+        },
         move |ctx| async move {
             ctx.update(format!("Reverting to \"{snap}\""), Some(0.2))
                 .await?;
@@ -179,19 +185,21 @@ pub async fn delete_snapshot(
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     validate_snapshot_name(&name)?;
     let m = load_manageable(&st, &user, id, "delete snapshots").await?;
-    super::machines::not_archived(&m)?;
+    machines::not_archived(&m)?;
     refuse_clean(&name)?;
     let provider = provider_for(&st, &m.provider)?;
     let (st2, snap, backend_ref) = (st.clone(), name.clone(), m.backend_ref.clone());
-    let job = super::machines::audited_job(
+    let job = machines::audited_job(
         &st,
         &user,
-        JobKind::DeleteSnapshot,
-        &m,
-        format!("Waiting to delete snapshot \"{name}\""),
-        vec![],
-        "snapshot.delete",
-        serde_json::json!({ "snapshot": &name }),
+        AuditedJobSpec {
+            kind: JobKind::DeleteSnapshot,
+            machine: &m,
+            message: format!("Waiting to delete snapshot \"{name}\""),
+            steps: vec![],
+            action: "snapshot.delete",
+            detail: serde_json::json!({ "snapshot": &name }),
+        },
         move |ctx| async move {
             ctx.update(format!("Deleting snapshot \"{snap}\""), Some(0.2))
                 .await?;

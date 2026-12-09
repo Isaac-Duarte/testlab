@@ -163,11 +163,11 @@ pub async fn insert_image(db: &Db, r: &ImageRecord) -> LabResult<()> {
     )
     .bind(i.id.to_string())
     .bind(&i.catalog_id)
-    .bind(enc(&i.kind))
+    .bind(enc(&i.kind)?)
     .bind(&i.name)
     .bind(&i.path)
     .bind(i.managed)
-    .bind(enc(&i.state))
+    .bind(enc(&i.state)?)
     .bind(i.size_bytes.map(|s| s as i64))
     .bind(&i.sha256)
     .bind(&r.source_url)
@@ -177,7 +177,7 @@ pub async fn insert_image(db: &Db, r: &ImageRecord) -> LabResult<()> {
     .bind(fmt_ts(i.created_at))
     .bind(c.is_some())
     .bind(c.map(|c| c.description.clone()))
-    .bind(c.map(|c| enc(&c.os)))
+    .bind(c.map(|c| enc(&c.os)).transpose()?)
     .bind(c.map(|c| c.created_by.to_string()))
     .bind(c.map(|c| c.source_machine_id.to_string()))
     .bind(c.map(|c| c.source_machine_name.clone()))
@@ -253,8 +253,8 @@ pub async fn find_image(
          ORDER BY i.created_at DESC LIMIT 1"
     ))
     .bind(catalog_id)
-    .bind(enc(&kind))
-    .bind(enc(&state))
+    .bind(enc(&kind)?)
+    .bind(enc(&state)?)
     .fetch_optional(db)
     .await
     .map_err(internal)?;
@@ -276,7 +276,7 @@ pub async fn set_image_result(
          WHERE id = ?1",
     )
     .bind(id.to_string())
-    .bind(enc(&state))
+    .bind(enc(&state)?)
     .bind(size_bytes.map(|s| s as i64))
     .bind(sha256)
     .bind(error)

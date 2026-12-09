@@ -406,17 +406,16 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
         index: 0,
     };
     let mut created = false;
+    let run = BuildRun {
+        st: &st,
+        provider: &provider,
+        b: &b,
+        vm: &vm,
+        work: &work,
+        log: &log,
+    };
     let result = tokio::select! {
-        r = build_steps(
-            &st,
-            &provider,
-            &b,
-            &vm,
-            &work,
-            &log,
-            &mut steps,
-            &mut created,
-        ) => r,
+        r = build_steps(&run, &mut steps, &mut created) => r,
         _ = token.cancelled() => Err(LabError::conflict(
             "the build was cancelled",
             Some("Start the build again."),
@@ -454,17 +453,28 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+struct BuildRun<'a> {
+    st: &'a AppState,
+    provider: &'a Arc<dyn Provider>,
+    b: &'a WindowsBuild,
+    vm: &'a str,
+    work: &'a Path,
+    log: &'a BuildLog<'a>,
+}
+
 async fn build_steps(
-    st: &AppState,
-    provider: &Arc<dyn Provider>,
-    b: &WindowsBuild,
-    vm: &str,
-    work: &Path,
-    log: &BuildLog<'_>,
+    run: &BuildRun<'_>,
     steps: &mut Steps<'_>,
     created: &mut bool,
 ) -> LabResult<()> {
+    let BuildRun {
+        st,
+        provider,
+        b,
+        vm,
+        work,
+        log,
+    } = *run;
     let win = b.entry.windows.as_ref().ok_or_else(|| {
         LabError::invalid(format!("{} has no Windows settings", b.entry.id), None)
     })?;

@@ -587,7 +587,7 @@ pub fn rewrite_manifests(root: &Path, map: &[(PathBuf, PathBuf)]) -> anyhow::Res
             continue;
         };
         for e in rd.flatten() {
-            let f = e.path().join(crate::api::archive::MANIFEST);
+            let f = e.path().join(crate::services::archive::MANIFEST);
             let Ok(text) = std::fs::read_to_string(&f) else {
                 continue;
             };

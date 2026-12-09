@@ -88,7 +88,7 @@ async fn archive_then_restore_round_trip() {
     assert!(dir.join("manifest.json").is_file());
     assert!(dir.join("disk0.qcow2").is_file());
     assert_eq!(m["archive"]["snapshots"], json!(["before"]));
-    let man = crate::api::archive::read_manifest(&dir).await.unwrap();
+    let man = crate::services::archive::read_manifest(&dir).await.unwrap();
     assert_eq!(man.machine.name, "keeper");
     assert_eq!(man.snapshots.len(), 1);
 

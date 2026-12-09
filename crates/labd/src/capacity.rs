@@ -57,15 +57,9 @@ pub async fn hostname() -> String {
     "localhost".into()
 }
 
-/// `(MemTotal, MemAvailable)` in MiB.
+/// `(MemTotal, MemAvailable)` in MiB, parsed via [`lab_core::procfs::parse_meminfo`].
 pub fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
-    let field = |name: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
-            .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
-            .map(|kib| kib / 1024)
-    };
-    Some((field("MemTotal")?, field("MemAvailable")?))
+    lab_core::procfs::parse_meminfo(text).map(|m| (m.total_mib(), m.available_mib()))
 }
 
 /// `(total, free-for-unprivileged)` GiB of the filesystem holding `dir` (or its nearest
@@ -165,14 +159,14 @@ impl FixedProbe {
         Self(std::sync::Mutex::new(cap))
     }
     pub fn set_available(&self, mib: u64) {
-        self.0.lock().unwrap().memory_available_mib = mib;
+        crate::lock_unpoison(&self.0).memory_available_mib = mib;
     }
 }
 
 #[async_trait]
 impl HostProbe for FixedProbe {
     async fn capacity(&self) -> LabResult<HostCapacity> {
-        Ok(self.0.lock().unwrap().clone())
+        Ok(crate::lock_unpoison(&self.0).clone())
     }
 }
 

@@ -54,11 +54,11 @@ use lab_core::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::api::machines::{provider_for, run_delete, run_stop};
 use crate::db;
 use crate::error::{BusyBackoff, is_db_busy};
 use crate::events::Event;
 use crate::reconciler::was_adopted;
+use crate::services::machines::{provider_for, run_delete, run_stop};
 use crate::state::AppState;
 
 /// How often the background pass runs.
@@ -170,27 +170,27 @@ impl Lifecycle {
     }
 
     pub fn settings(&self) -> LifecycleSettings {
-        self.settings.read().unwrap().clone()
+        crate::read_unpoison(&self.settings).clone()
     }
 
     fn set_settings(&self, s: LifecycleSettings) {
-        *self.settings.write().unwrap() = s;
+        *crate::write_unpoison(&self.settings) = s;
     }
 
     /// Idle time never starts before this.
     pub fn idle_floor(&self) -> OffsetDateTime {
-        self.clocks.lock().unwrap().floor
+        crate::lock_unpoison(&self.clocks).floor
     }
 
     /// Move the idle floor (tests and E2E fake mode, to simulate a labd that has been up
     /// for a while).
     pub fn set_idle_floor(&self, at: OffsetDateTime) {
-        self.clocks.lock().unwrap().floor = at;
+        crate::lock_unpoison(&self.clocks).floor = at;
     }
 
     /// A console session on `id` is open until the guard is dropped.
     pub fn console_opened(&self, id: Uuid) -> ConsoleGuard {
-        *self.consoles.lock().unwrap().entry(id).or_default() += 1;
+        *crate::lock_unpoison(&self.consoles).entry(id).or_default() += 1;
         ConsoleGuard {
             id,
             consoles: self.consoles.clone(),
@@ -198,9 +198,7 @@ impl Lifecycle {
     }
 
     pub fn console_open(&self, id: Uuid) -> bool {
-        self.consoles
-            .lock()
-            .unwrap()
+        crate::lock_unpoison(&self.consoles)
             .get(&id)
             .is_some_and(|n| *n > 0)
     }
@@ -225,7 +223,7 @@ pub struct ConsoleGuard {
 
 impl Drop for ConsoleGuard {
     fn drop(&mut self) {
-        let mut map = self.consoles.lock().unwrap();
+        let mut map = crate::lock_unpoison(&self.consoles);
         if let Some(n) = map.get_mut(&self.id) {
             *n = n.saturating_sub(1);
             if *n == 0 {
@@ -366,7 +364,7 @@ async fn ours(st: &AppState) -> HashSet<(ProviderKind, String)> {
 pub async fn sweep(st: &AppState, now: Now) -> LabResult<Report> {
     let mut report = Report::default();
     {
-        let mut c = st.lifecycle.clocks.lock().unwrap();
+        let mut c = crate::lock_unpoison(&st.lifecycle.clocks);
         if let Some(last) = c.last {
             let wall = (now.wall - last.wall).as_seconds_f64();
             let mono = now.mono.saturating_sub(last.mono).as_secs_f64();
@@ -414,7 +412,7 @@ pub async fn sweep(st: &AppState, now: Now) -> LabResult<Report> {
             .iter()
             .map(|m| m.id)
             .collect();
-        let mut c = st.lifecycle.clocks.lock().unwrap();
+        let mut c = crate::lock_unpoison(&st.lifecycle.clocks);
         c.expired_seen.retain(|id, _| ids.contains(id));
         c.dry_run_logged.retain(|id| ids.contains(id));
     }
@@ -430,10 +428,7 @@ async fn expiry(
     report: &mut Report,
 ) -> LabResult<()> {
     let forget = || {
-        st.lifecycle
-            .clocks
-            .lock()
-            .unwrap()
+        crate::lock_unpoison(&st.lifecycle.clocks)
             .expired_seen
             .remove(&m.id);
     };
@@ -473,11 +468,7 @@ async fn expiry(
         return Ok(());
     }
     // Expired. Wait out the grace period on the monotonic clock.
-    let seen = *st
-        .lifecycle
-        .clocks
-        .lock()
-        .unwrap()
+    let seen = *crate::lock_unpoison(&st.lifecycle.clocks)
         .expired_seen
         .entry(m.id)
         .or_insert(now.mono);
@@ -492,11 +483,7 @@ async fn expiry(
         return Ok(());
     }
     if !settings.expiry_enabled {
-        let first = st
-            .lifecycle
-            .clocks
-            .lock()
-            .unwrap()
+        let first = crate::lock_unpoison(&st.lifecycle.clocks)
             .dry_run_logged
             .insert(m.id);
         if first {

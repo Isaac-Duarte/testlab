@@ -1,0 +1,469 @@
+//! Machine record persistence (`machines` table).
+
+use lab_core::{LabError, LabResult, Machine, MachineState, Resources};
+use serde::Serialize;
+use sqlx::FromRow;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::{Db, DbExt, dec, enc, fmt_ts, is_unique_violation, now, parse_ts, uuid};
+use crate::error::internal;
+
+#[derive(FromRow)]
+struct MachineRow {
+    id: String,
+    name: String,
+    owner_id: String,
+    owner_login: String,
+    os: String,
+    os_variant: String,
+    provider: String,
+    backend_ref: String,
+    state: String,
+    vcpus: i64,
+    memory_mib: i64,
+    disk_gib: i64,
+    gpu: bool,
+    agent_profile_id: Option<String>,
+    agent_installed: bool,
+    agent_state: String,
+    agent_version: Option<String>,
+    ip_address: Option<String>,
+    notes: String,
+    shared: bool,
+    imported: bool,
+    created_at: String,
+    expires_at: Option<String>,
+    state_changed_at: Option<String>,
+    disk_used_bytes: Option<i64>,
+    #[sqlx(default)]
+    archive_path: Option<String>,
+    #[sqlx(default)]
+    archive_bytes: Option<i64>,
+    #[sqlx(default)]
+    archived_at: Option<String>,
+    #[sqlx(default)]
+    archive_snapshots: Option<String>,
+    #[sqlx(default)]
+    keep_running: bool,
+    #[sqlx(default)]
+    last_activity_at: Option<String>,
+    #[sqlx(default)]
+    idle_stopped_hours: Option<i64>,
+    #[sqlx(default)]
+    network_condition: Option<String>,
+    #[sqlx(default)]
+    network_error: Option<String>,
+}
+
+/// Bytes -> GiB, rounded to 0.1.
+fn bytes_to_gib(b: i64) -> f64 {
+    (b as f64 / (1u64 << 30) as f64 * 10.0).round() / 10.0
+}
+
+impl TryFrom<MachineRow> for Machine {
+    type Error = LabError;
+    fn try_from(r: MachineRow) -> LabResult<Self> {
+        Ok(Machine {
+            id: uuid(&r.id)?,
+            name: r.name,
+            owner_id: uuid(&r.owner_id)?,
+            owner_login: r.owner_login,
+            os: dec(&r.os)?,
+            os_variant: r.os_variant,
+            provider: dec(&r.provider)?,
+            backend_ref: r.backend_ref,
+            state: dec(&r.state)?,
+            resources: Resources {
+                vcpus: r.vcpus as u32,
+                memory_mib: r.memory_mib as u64,
+                disk_gib: r.disk_gib as u64,
+            },
+            agent_profile_id: r.agent_profile_id.as_deref().map(uuid).transpose()?,
+            agent_installed: r.agent_installed,
+            agent_state: dec(&r.agent_state)?,
+            agent_version: r.agent_version,
+            ip_address: r.ip_address,
+            notes: r.notes,
+            shared: r.shared,
+            gpu: r.gpu,
+            imported: r.imported,
+            state_changed_at: parse_ts(r.state_changed_at.as_deref().unwrap_or(&r.created_at))?,
+            created_at: parse_ts(&r.created_at)?,
+            expires_at: r.expires_at.as_deref().map(parse_ts).transpose()?,
+            keep_running: r.keep_running,
+            last_activity_at: r.last_activity_at.as_deref().map(parse_ts).transpose()?,
+            idle_stop_at: None,
+            idle_stopped_hours: r.idle_stopped_hours.map(|h| h.max(0) as u32),
+            disk_used_gib: r.disk_used_bytes.map(bytes_to_gib),
+            archive: match (r.archive_path, r.archived_at) {
+                (Some(path), Some(at)) => Some(lab_core::MachineArchive {
+                    path,
+                    size_bytes: r.archive_bytes.unwrap_or(0).max(0) as u64,
+                    archived_at: parse_ts(&at)?,
+                    snapshots: r
+                        .archive_snapshots
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default(),
+                }),
+                _ => None,
+            },
+            // Unreadable condition (e.g. written by a newer labd) falls back to normal.
+            network_condition: r
+                .network_condition
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
+            network_error: r.network_error,
+        })
+    }
+}
+
+fn machines(rows: Vec<MachineRow>) -> LabResult<Vec<Machine>> {
+    rows.into_iter().map(Machine::try_from).collect()
+}
+
+/// The stored form of a network condition: `NULL` for normal.
+fn network_json(c: &lab_core::NetworkCondition) -> Option<String> {
+    (!c.is_normal()).then(|| enc_json(c))
+}
+
+fn enc_json<T: Serialize>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
+/// Insert a machine row; `owner_login` is ignored and resolved via the `users` join on read.
+pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
+    let res = sqlx::query(
+        "INSERT INTO machines (id, name, owner_id, os, os_variant, provider, backend_ref, state,
+                               vcpus, memory_mib, disk_gib, gpu, agent_profile_id, agent_installed,
+                               ip_address, notes, shared, imported, created_at, expires_at,
+                               state_changed_at, agent_state, agent_version, keep_running,
+                               last_activity_at, expires_set_at, network_condition)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+                 ?24, ?25, CASE WHEN ?20 IS NULL THEN NULL ELSE ?19 END, ?26)",
+    )
+    .bind(m.id.to_string())
+    .bind(&m.name)
+    .bind(m.owner_id.to_string())
+    .bind(enc(&m.os)?)
+    .bind(&m.os_variant)
+    .bind(enc(&m.provider)?)
+    .bind(&m.backend_ref)
+    .bind(enc(&m.state)?)
+    .bind(m.resources.vcpus as i64)
+    .bind(m.resources.memory_mib as i64)
+    .bind(m.resources.disk_gib as i64)
+    .bind(m.gpu)
+    .bind(m.agent_profile_id.map(|u| u.to_string()))
+    .bind(m.agent_installed)
+    .bind(&m.ip_address)
+    .bind(&m.notes)
+    .bind(m.shared)
+    .bind(m.imported)
+    .bind(fmt_ts(m.created_at))
+    .bind(m.expires_at.map(fmt_ts))
+    .bind(fmt_ts(m.state_changed_at))
+    .bind(enc(&m.agent_state)?)
+    .bind(&m.agent_version)
+    .bind(m.keep_running)
+    .bind(m.last_activity_at.map(fmt_ts))
+    .bind(network_json(&m.network_condition))
+    .execute(db)
+    .await;
+    match res {
+        Ok(_) => Ok(()),
+        Err(e) if is_unique_violation(&e) => Err(LabError::invalid(
+            format!("There's already a machine called \"{}\"", m.name),
+            Some("Pick a different name."),
+        )),
+        Err(e) => Err(internal(e)),
+    }
+}
+
+pub async fn get_machine(db: &Db, id: Uuid) -> LabResult<Option<Machine>> {
+    sqlx::query_as::<_, MachineRow>(
+        "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
+                a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
+         FROM machines m JOIN users u ON u.id = m.owner_id
+         LEFT JOIN machine_archives a ON a.machine_id = m.id
+         WHERE m.id = ?1",
+    )
+    .bind(id.to_string())
+    .fetch_optional(db)
+    .await
+    .db()?
+    .map(Machine::try_from)
+    .transpose()
+}
+
+pub async fn machine_name_taken(db: &Db, owner: Uuid, name: &str) -> LabResult<bool> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM machines WHERE owner_id = ?1 AND name = ?2 COLLATE NOCASE",
+    )
+    .bind(owner.to_string())
+    .bind(name)
+    .fetch_one(db)
+    .await
+    .db()?;
+    Ok(n > 0)
+}
+
+pub async fn list_machines(db: &Db) -> LabResult<Vec<Machine>> {
+    machines(
+        sqlx::query_as::<_, MachineRow>(
+            "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
+                a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
+         FROM machines m JOIN users u ON u.id = m.owner_id
+         LEFT JOIN machine_archives a ON a.machine_id = m.id
+             ORDER BY m.created_at",
+        )
+        .fetch_all(db)
+        .await
+        .db()?,
+    )
+}
+
+pub async fn list_owned_machines(db: &Db, owner: Uuid) -> LabResult<Vec<Machine>> {
+    machines(
+        sqlx::query_as::<_, MachineRow>(
+            "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
+                a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
+         FROM machines m JOIN users u ON u.id = m.owner_id
+         LEFT JOIN machine_archives a ON a.machine_id = m.id
+             WHERE m.owner_id = ?1 ORDER BY m.created_at",
+        )
+        .bind(owner.to_string())
+        .fetch_all(db)
+        .await
+        .db()?,
+    )
+}
+
+pub async fn set_machine_state(
+    db: &Db,
+    id: Uuid,
+    state: &MachineState,
+    ip: Option<&str>,
+) -> LabResult<()> {
+    sqlx::query(
+        "UPDATE machines SET ip_address = ?3,
+             state_changed_at = CASE WHEN state = ?2 THEN state_changed_at ELSE ?4 END,
+             idle_stopped_hours = CASE WHEN ?2 IN ('stopped', 'stopping')
+                                       THEN idle_stopped_hours ELSE NULL END,
+             state = ?2
+         WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .bind(enc(state)?)
+    .bind(ip)
+    .bind(fmt_ts(now()))
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+/// Store best-effort disk usage; returns `true` if the stored value changed.
+pub async fn set_machine_disk_used(db: &Db, id: Uuid, bytes: Option<u64>) -> LabResult<bool> {
+    let res = sqlx::query(
+        "UPDATE machines SET disk_used_bytes = ?2 WHERE id = ?1 AND disk_used_bytes IS NOT ?2",
+    )
+    .bind(id.to_string())
+    .bind(bytes.map(|b| b as i64))
+    .execute(db)
+    .await
+    .db()?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Set (or clear) when a machine deletes itself. Restarts the expiry safety clock
+/// (`expires_set_at`) and allows a fresh warning.
+pub async fn set_machine_expiry(db: &Db, id: Uuid, at: Option<OffsetDateTime>) -> LabResult<()> {
+    sqlx::query(
+        "UPDATE machines SET expires_at = ?2, expires_set_at = ?3, expiry_warned_at = NULL
+         WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .bind(at.map(fmt_ts))
+    .bind(at.map(|_| fmt_ts(now())))
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+/// Expiry bookkeeping of one machine: `(expires_set_at, expiry_warned_at)`.
+/// Older rows without `expires_set_at` fall back to `created_at`.
+pub async fn machine_expiry_meta(
+    db: &Db,
+    id: Uuid,
+) -> LabResult<(Option<OffsetDateTime>, Option<OffsetDateTime>)> {
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT COALESCE(expires_set_at, created_at), expiry_warned_at FROM machines WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .fetch_optional(db)
+    .await
+    .db()?;
+    let (set, warned) = row.unwrap_or_default();
+    Ok((
+        set.as_deref().map(parse_ts).transpose()?,
+        warned.as_deref().map(parse_ts).transpose()?,
+    ))
+}
+
+/// Record that the owner was warned about upcoming automatic deletion.
+pub async fn set_expiry_warned(db: &Db, id: Uuid, at: OffsetDateTime) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET expiry_warned_at = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(fmt_ts(at))
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// Record that `labd` is stopping `id` after `hours` of idleness; cleared by
+/// [`set_machine_state`] when the machine leaves `stopping`/`stopped`.
+pub async fn set_idle_stopped(db: &Db, id: Uuid, hours: Option<u32>) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET idle_stopped_hours = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(hours.map(i64::from))
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+pub async fn set_keep_running(db: &Db, id: Uuid, on: bool) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET keep_running = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(on)
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// Note activity on a machine (restarts its idle clock). Returns `false` if no row matched.
+pub async fn touch_machine(db: &Db, id: Uuid, at: OffsetDateTime) -> LabResult<bool> {
+    let res = sqlx::query("UPDATE machines SET last_activity_at = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(fmt_ts(at))
+        .execute(db)
+        .await
+        .db()?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Store a machine's desired network condition (applying it is [`crate::netcond`]'s job).
+pub async fn set_network_condition(
+    db: &Db,
+    id: Uuid,
+    c: &lab_core::NetworkCondition,
+) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET network_condition = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(network_json(c))
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// Store why a network condition could not be applied (`None` clears it); returns `true` if changed.
+pub async fn set_network_error(db: &Db, id: Uuid, error: Option<&str>) -> LabResult<bool> {
+    let res = sqlx::query(
+        "UPDATE machines SET network_error = ?2 WHERE id = ?1 AND network_error IS NOT ?2",
+    )
+    .bind(id.to_string())
+    .bind(error)
+    .execute(db)
+    .await
+    .db()?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn set_machine_backend_ref(db: &Db, id: Uuid, backend_ref: &str) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET backend_ref = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(backend_ref)
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+pub async fn update_machine_meta(
+    db: &Db,
+    id: Uuid,
+    name: &str,
+    notes: &str,
+    shared: bool,
+) -> LabResult<()> {
+    let res = sqlx::query("UPDATE machines SET name = ?2, notes = ?3, shared = ?4 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(name)
+        .bind(notes)
+        .bind(shared)
+        .execute(db)
+        .await;
+    match res {
+        Ok(_) => Ok(()),
+        Err(e) if is_unique_violation(&e) => Err(LabError::invalid(
+            format!("There's already a machine called \"{name}\""),
+            Some("Pick a different name."),
+        )),
+        Err(e) => Err(internal(e)),
+    }
+}
+
+pub async fn delete_machine(db: &Db, id: Uuid) -> LabResult<()> {
+    sqlx::query("DELETE FROM machines WHERE id = ?1")
+        .bind(id.to_string())
+        .execute(db)
+        .await
+        .db()?;
+    sqlx::query("DELETE FROM snapshot_meta WHERE machine_id = ?1")
+        .bind(id.to_string())
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// Set the machine's agent state (and `agent_installed` with it). `version`: `None` keeps
+/// the stored version, `Some(v)` replaces it.
+pub async fn set_agent_state(
+    db: &Db,
+    id: Uuid,
+    state: lab_core::AgentState,
+    version: Option<Option<&str>>,
+) -> LabResult<()> {
+    sqlx::query(
+        "UPDATE machines SET agent_state = ?2, agent_installed = ?3,
+                agent_version = CASE WHEN ?4 THEN ?5 ELSE agent_version END
+         WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .bind(enc(&state)?)
+    .bind(state == lab_core::AgentState::Installed)
+    .bind(version.is_some())
+    .bind(version.flatten())
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+pub async fn set_agent_profile(db: &Db, id: Uuid, profile: Option<Uuid>) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET agent_profile_id = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(profile.map(|p| p.to_string()))
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}

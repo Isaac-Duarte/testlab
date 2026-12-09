@@ -607,7 +607,7 @@ async fn copy_progress_is_a_throttled_percentage() {
             vec!["Saving the base image".to_owned()],
             move |ctx| async move {
                 ctx.step(0, None).await?;
-                let (report, reporting) = crate::api::archive::reporter(&ctx, 0, 1);
+                let (report, reporting) = crate::services::archive::reporter(&ctx, 0, 1);
                 // qemu-img reports many times a second, for about 4 s here.
                 for i in 0..=80 {
                     report(i as f32 / 80.0);
@@ -704,7 +704,7 @@ async fn a_clone_of_an_image_with_the_agent_says_clean_has_it() {
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
     assert_eq!(
         clean_of(&c).description,
-        crate::api::machines::CLEAN_DESCRIPTION_WITH_AGENT
+        crate::services::machines::CLEAN_DESCRIPTION_WITH_AGENT
     );
     let (_, a) = get(
         &l.app,
@@ -743,7 +743,7 @@ async fn a_clone_of_an_image_with_the_agent_says_clean_has_it() {
     .await;
     assert_eq!(
         clean_of(&d).description,
-        crate::api::machines::CLEAN_DESCRIPTION
+        crate::services::machines::CLEAN_DESCRIPTION
     );
     let (_, a) = get(
         &l.app,

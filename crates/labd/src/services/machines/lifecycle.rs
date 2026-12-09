@@ -1,0 +1,310 @@
+//! Machine lifecycle service operations (list, get, create, batch create, update, start,
+//! stop, reboot, delete).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use lab_core::{
+    CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
+    DeleteMachineRequest, Job, JobKind, LabError, LabResult, Machine, MachineState, StopRequest,
+    UpdateMachineRequest,
+};
+use uuid::Uuid;
+
+use super::admission::{batch_names, check_can_run, check_create, validate_name};
+use super::jobs::{run_delete, run_reboot, run_stop, submit_create};
+use super::{
+    AuditedJobSpec, audit, audited_job, emit_machine, load_manageable, load_usable, load_visible,
+    machine_job, not_while_transient, provider_for, refresh_state, set_state,
+};
+use crate::auth::CurrentUser;
+use crate::db;
+use crate::state::AppState;
+
+/// Minimum and maximum number of machines allowed in a single batch creation request.
+pub const BATCH_MIN: u32 = 2;
+pub const BATCH_MAX: u32 = 10;
+
+pub async fn list_machines(st: &AppState) -> LabResult<Vec<Machine>> {
+    let mut ms = db::list_machines(&st.db).await?;
+    ms.iter_mut()
+        .for_each(|m| crate::lifecycle::decorate(st, m));
+    Ok(ms)
+}
+
+pub async fn get_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
+    let mut m = load_visible(st, user, id).await?;
+    crate::lifecycle::decorate(st, &mut m);
+    Ok(m)
+}
+
+pub async fn create_machine(
+    st: &AppState,
+    user: &CurrentUser,
+    req: &CreateMachineRequest,
+) -> LabResult<CreateMachineResponse> {
+    let name = validate_name(&req.name)?;
+    let checked = check_create(st, user, req, std::slice::from_ref(&name)).await?;
+    submit_create(st, user, req, &checked, &name, None, None).await
+}
+
+pub async fn create_machines(
+    st: &AppState,
+    user: &CurrentUser,
+    batch: &CreateMachinesRequest,
+) -> LabResult<CreateMachinesResponse> {
+    let count = batch.count;
+    if !(BATCH_MIN..=BATCH_MAX).contains(&count) {
+        return Err(LabError::invalid(
+            format!("A batch is {BATCH_MIN} to {BATCH_MAX} machines (asked for {count})"),
+            Some("Create one machine with POST /api/machines, or pick 2 to 10."),
+        )
+        .on_field("count"));
+    }
+    let req = &batch.machine;
+    let names = batch_names(&req.name, count)?;
+    let checked = check_create(st, user, req, &names).await?;
+    // At most half the workers (at least one) run this batch's jobs so other jobs keep moving.
+    let gate = Arc::new(tokio::sync::Semaphore::new(
+        (st.config.job_workers / 2).max(1),
+    ));
+    let mut machines = Vec::with_capacity(names.len());
+    for (i, name) in names.iter().enumerate() {
+        match submit_create(
+            st,
+            user,
+            req,
+            &checked,
+            name,
+            Some(gate.clone()),
+            Some((i as u32 + 1, count)),
+        )
+        .await
+        {
+            Ok(c) => machines.push(c),
+            Err(e) if !machines.is_empty() => {
+                return Err(LabError::backend(
+                    format!("Created {} of {count} machines, then: {e}", machines.len()),
+                    Some("Create the rest again with a different name."),
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(CreateMachinesResponse { machines })
+}
+
+pub async fn update_machine(
+    st: &AppState,
+    user: &CurrentUser,
+    id: Uuid,
+    req: &UpdateMachineRequest,
+) -> LabResult<Machine> {
+    let m = if req.shared.is_some() {
+        load_manageable(st, user, id, "change who can use this machine").await?
+    } else {
+        load_manageable(st, user, id, "rename this machine or edit its notes").await?
+    };
+    let name = match &req.name {
+        Some(n) => validate_name(n)?,
+        None => m.name.clone(),
+    };
+    let notes = req.notes.clone().unwrap_or_else(|| m.notes.clone());
+    if notes.len() > 4000 {
+        return Err(LabError::invalid(
+            "Notes are limited to 4000 characters",
+            None,
+        ));
+    }
+    let shared = req.shared.unwrap_or(m.shared);
+    db::update_machine_meta(&st.db, id, &name, &notes, shared).await?;
+    audit(
+        st,
+        user,
+        "machine.update",
+        &m,
+        serde_json::to_value(req).unwrap_or_default(),
+    )
+    .await?;
+    let mut m = emit_machine(st, id).await?;
+    crate::lifecycle::decorate(st, &mut m);
+    Ok(m)
+}
+
+pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Job> {
+    let m = load_usable(st, user, id).await?;
+    st.jobs.ensure_idle(id)?;
+    not_while_transient(&m)?;
+    let provider = provider_for(st, &m.provider)?;
+    if m.state == MachineState::Running {
+        return machine_job(
+            st,
+            user,
+            JobKind::StartMachine,
+            &m,
+            format!("Starting {}", m.name),
+            |ctx| async move { ctx.update("Already running", Some(1.0)).await },
+        )
+        .await;
+    }
+    check_can_run(st, user, &m).await?;
+
+    // Mark starting before queueing so concurrent admissions count its RAM.
+    let previous = m.state;
+    set_state(st, id, MachineState::Starting, None).await?;
+    let st2 = st.clone();
+    let m2 = m.clone();
+    let res = audited_job(
+        st,
+        user,
+        AuditedJobSpec {
+            kind: JobKind::StartMachine,
+            machine: &m,
+            message: format!("Waiting to start {}", m.name),
+            steps: vec![],
+            action: "machine.start",
+            detail: serde_json::json!({}),
+        },
+        move |ctx| async move {
+            ctx.update(format!("Starting {}", m2.name), Some(0.3))
+                .await?;
+            if let Err(e) = provider.start(&m2.backend_ref).await {
+                let _ = refresh_state(&st2, &provider, &m2, previous).await;
+                return Err(e);
+            }
+            refresh_state(&st2, &provider, &m2, MachineState::Running).await?;
+            // A fresh boot creates a new host-side TAP device; reapply network conditions.
+            crate::netcond::after_boot(&st2, m2.id, Some(&ctx), false).await;
+            crate::agent::set_start_on_boot(&st2.db, m2.id, false).await?;
+            // Wait until the guest agent answers so subsequent agent actions work immediately.
+            let limit = Duration::from_secs(st2.config.ready_timeout_secs);
+            if !limit.is_zero() && crate::guest::expects_agent(&st2, &m2).await {
+                let took = crate::guest::wait_up(&ctx, &provider, &m2, limit, None, 0.6).await?;
+                let _ = refresh_state(&st2, &provider, &m2, MachineState::Running).await;
+                ctx.log(format!(
+                    "{} answered after {} s",
+                    crate::guest::os_word(m2.os),
+                    took.as_secs()
+                ))
+                .await?;
+            }
+            ctx.update(format!("{} is running", m2.name), Some(1.0))
+                .await
+        },
+    )
+    .await;
+    match res {
+        Ok(job) => Ok(job),
+        Err(e) => {
+            set_state(st, id, previous, m.ip_address.as_deref()).await?;
+            Err(e)
+        }
+    }
+}
+
+pub async fn stop_machine(
+    st: &AppState,
+    user: &CurrentUser,
+    id: Uuid,
+    req: StopRequest,
+) -> LabResult<Job> {
+    let m = load_usable(st, user, id).await?;
+    st.jobs.ensure_idle(id)?;
+    not_while_transient(&m)?;
+    let provider = provider_for(st, &m.provider)?;
+    if m.state == MachineState::Stopped {
+        return machine_job(
+            st,
+            user,
+            JobKind::StopMachine,
+            &m,
+            format!("Stopping {}", m.name),
+            |ctx| async move { ctx.update("Already stopped", Some(1.0)).await },
+        )
+        .await;
+    }
+    let (st2, m2, force) = (st.clone(), m.clone(), req.force);
+    let limit = Duration::from_secs(st.config.stop_timeout_secs);
+    audited_job(
+        st,
+        user,
+        AuditedJobSpec {
+            kind: JobKind::StopMachine,
+            machine: &m,
+            message: format!("Waiting to stop {}", m.name),
+            steps: vec![],
+            action: "machine.stop",
+            detail: serde_json::json!({ "force": req.force }),
+        },
+        move |ctx| async move { run_stop(st2, ctx, provider, m2, force, limit).await },
+    )
+    .await
+}
+
+pub async fn reboot_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Job> {
+    let m = load_usable(st, user, id).await?;
+    st.jobs.ensure_idle(id)?;
+    if m.state != MachineState::Running {
+        return Err(LabError::conflict(
+            "This machine isn't running",
+            Some("Start it instead."),
+        ));
+    }
+    let provider = provider_for(st, &m.provider)?;
+    let (st2, m2) = (st.clone(), m.clone());
+    audited_job(
+        st,
+        user,
+        AuditedJobSpec {
+            kind: JobKind::RebootMachine,
+            machine: &m,
+            message: format!("Waiting to reboot {}", m.name),
+            steps: vec![],
+            action: "machine.reboot",
+            detail: serde_json::json!({}),
+        },
+        move |ctx| run_reboot(st2, ctx, provider, m2),
+    )
+    .await
+}
+
+pub async fn delete_machine(
+    st: &AppState,
+    user: &CurrentUser,
+    id: Uuid,
+    req: &DeleteMachineRequest,
+) -> LabResult<Job> {
+    let m = load_manageable(st, user, id, "delete this machine").await?;
+    if m.state == MachineState::Archived {
+        // Its archive is removed too: ensure the archive drive is mounted.
+        st.storage.require(lab_core::StorageKind::Archive)?;
+    }
+    if req.confirm_name != m.name {
+        return Err(LabError::invalid(
+            "The name you typed doesn't match the machine's name",
+            Some(&format!("Type \"{}\" exactly to confirm.", m.name)),
+        ));
+    }
+    if m.imported {
+        return Err(LabError::forbidden(
+            "Imported machines can't be deleted from Testlab",
+            Some("Delete it on the host with virt-manager or virsh."),
+        ));
+    }
+    let provider = provider_for(st, &m.provider)?;
+    let (st2, m2) = (st.clone(), m.clone());
+    audited_job(
+        st,
+        user,
+        AuditedJobSpec {
+            kind: JobKind::DeleteMachine,
+            machine: &m,
+            message: format!("Waiting to delete {}", m.name),
+            steps: vec![],
+            action: "machine.delete",
+            detail: serde_json::json!({}),
+        },
+        move |ctx| run_delete(st2, ctx, m2, provider),
+    )
+    .await
+}

@@ -1,7 +1,7 @@
 //! labd configuration: a TOML file (`--config`, default `/etc/labd/labd.toml`) plus
 //! `LABD_*` environment overrides. Every field has a default, so an empty file is valid.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -84,7 +84,10 @@ impl Default for Config {
             archive_mount: None,
             db_path: None,
             memory_reserve_mib: 16384,
-            trusted_proxies: vec![IpAddr::from([127, 0, 0, 1]), "::1".parse().unwrap()],
+            trusted_proxies: vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ],
             dev_user: None,
             dev_fake_provider: false,
             tailscale_socket: PathBuf::from("/var/run/tailscale/tailscaled.sock"),

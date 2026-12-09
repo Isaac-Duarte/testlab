@@ -48,6 +48,16 @@ impl Active {
 /// An entry may go this long without a task (normally it gets one at once).
 const NO_TASK_GRACE: Duration = Duration::from_secs(60);
 
+/// Parameters for submitting a job via [`JobManager::submit_gated`].
+pub struct JobSpec {
+    pub kind: JobKind,
+    pub machine_id: Option<Uuid>,
+    pub user_id: Uuid,
+    pub message: String,
+    pub steps: Vec<String>,
+    pub gate: Option<Arc<Semaphore>>,
+}
+
 #[derive(Clone)]
 pub struct JobManager {
     db: Db,
@@ -71,7 +81,7 @@ pub struct JobCtx {
 
 impl JobCtx {
     pub fn id(&self) -> Uuid {
-        self.job.lock().unwrap().id
+        crate::lock_unpoison(&self.job).id
     }
 
     /// Set the human-readable message and (optionally) 0.0..=1.0 progress. A new message
@@ -79,7 +89,7 @@ impl JobCtx {
     pub async fn update(&self, message: impl Into<String>, progress: Option<f32>) -> LabResult<()> {
         let message = message.into();
         let (snapshot, changed) = {
-            let mut j = self.job.lock().unwrap();
+            let mut j = crate::lock_unpoison(&self.job);
             let changed = j.message != message;
             j.message = message;
             if progress.is_some() {
@@ -96,7 +106,7 @@ impl JobCtx {
     /// (Use [`update`](Self::update) afterwards for finer-grained messages within a step.)
     pub async fn step(&self, index: usize, progress: Option<f32>) -> LabResult<()> {
         let snapshot = {
-            let mut j = self.job.lock().unwrap();
+            let mut j = crate::lock_unpoison(&self.job);
             let count = j.steps.len().max(1);
             let index = index.min(count - 1);
             let label = j.steps.get(index).cloned().unwrap_or_default();
@@ -122,7 +132,7 @@ impl JobCtx {
         progress: Option<f32>,
     ) -> LabResult<()> {
         let snapshot = {
-            let mut j = self.job.lock().unwrap();
+            let mut j = crate::lock_unpoison(&self.job);
             j.message = message.into();
             if progress.is_some() {
                 j.progress = progress.map(|p| p.clamp(0.0, 1.0));
@@ -135,9 +145,7 @@ impl JobCtx {
 
     /// Label of step `index` of the plan given at submit time.
     pub fn step_label(&self, index: usize) -> String {
-        self.job
-            .lock()
-            .unwrap()
+        crate::lock_unpoison(&self.job)
             .steps
             .get(index)
             .cloned()
@@ -163,14 +171,14 @@ impl JobCtx {
         progress: Option<f32>,
         eta_seconds: Option<u64>,
     ) -> LabResult<()> {
-        self.job.lock().unwrap().eta_seconds = eta_seconds;
+        crate::lock_unpoison(&self.job).eta_seconds = eta_seconds;
         self.update(message, progress).await
     }
 
     /// Record how long this job ran, if it succeeds, as a run of `kind` for `key` (an OS
     /// variant): what estimates are made from (`crate::estimates`).
     pub fn time_as(&self, kind: &'static str, key: impl Into<String>) {
-        *self.timing.lock().unwrap() = Some((kind, key.into()));
+        *crate::lock_unpoison(&self.timing) = Some((kind, key.into()));
     }
 
     /// For work that wants to stop cleanly at its own checkpoints.
@@ -198,9 +206,7 @@ impl JobManager {
 
     /// Is a queued/running job attached to this machine?
     pub fn machine_busy(&self, machine_id: Uuid) -> bool {
-        self.active
-            .lock()
-            .unwrap()
+        crate::lock_unpoison(&self.active)
             .values()
             .any(|a| a.machine_id == Some(machine_id))
     }
@@ -216,7 +222,7 @@ impl JobManager {
     }
 
     pub fn active_count(&self) -> usize {
-        self.active.lock().unwrap().len()
+        crate::lock_unpoison(&self.active).len()
     }
 
     /// Queue `work` as a job. At most one job per machine runs at a time; a second one is
@@ -252,32 +258,40 @@ impl JobManager {
         F: FnOnce(JobCtx) -> Fut + Send + 'static,
         Fut: Future<Output = LabResult<()>> + Send + 'static,
     {
-        self.submit_gated(kind, machine_id, user_id, message, steps, None, work)
-            .await
+        self.submit_gated(
+            JobSpec {
+                kind,
+                machine_id,
+                user_id,
+                message: message.into(),
+                steps,
+                gate: None,
+            },
+            work,
+        )
+        .await
     }
 
-    /// [`submit_with_steps`](Self::submit_with_steps), and the job also waits (queued) for a
-    /// permit of `gate` before it takes a worker: e.g. a bulk create (WP-15) lets only a
-    /// few of its jobs run at a time, so the other jobs aren't stuck behind it.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn submit_gated<F, Fut>(
-        &self,
-        kind: JobKind,
-        machine_id: Option<Uuid>,
-        user_id: Uuid,
-        message: impl Into<String>,
-        steps: Vec<String>,
-        gate: Option<Arc<Semaphore>>,
-        work: F,
-    ) -> LabResult<Job>
+    /// Submit a job from a [`JobSpec`], optionally waiting on `spec.gate` before taking a
+    /// worker permit (e.g., bulk creation limits its own concurrency so other jobs are not
+    /// starved).
+    pub async fn submit_gated<F, Fut>(&self, spec: JobSpec, work: F) -> LabResult<Job>
     where
         F: FnOnce(JobCtx) -> Fut + Send + 'static,
         Fut: Future<Output = LabResult<()>> + Send + 'static,
     {
+        let JobSpec {
+            kind,
+            machine_id,
+            user_id,
+            message,
+            steps,
+            gate,
+        } = spec;
         let id = Uuid::new_v4();
         let token = CancellationToken::new();
         {
-            let mut active = self.active.lock().unwrap();
+            let mut active = crate::lock_unpoison(&self.active);
             if let Some(m) = machine_id
                 && active.values().any(|a| a.machine_id == Some(m))
             {
@@ -303,7 +317,7 @@ impl JobManager {
             state: JobState::Queued,
             machine_id,
             user_id,
-            message: message.into(),
+            message,
             progress: None,
             eta_seconds: None,
             step_index: None,
@@ -314,15 +328,15 @@ impl JobManager {
             created_at: now,
             updated_at: now,
         };
-        // Cancel safety (WP-25): the caller (an HTTP handler) may be dropped at any await,
-        // e.g. when the client gives up on a slow request. So the row is written, and the
-        // job run, by a task of its own; the caller only waits for the row. Dropping the
-        // caller can't leave a queued row with nothing working on it, nor a busy machine.
+        // Cancel safety: the caller (an HTTP handler) may be dropped at any await, e.g. when
+        // the client gives up on a slow request. So the row is written, and the job run, by
+        // a task of its own; the caller only waits for the row. Dropping the caller can't
+        // leave a queued row with nothing working on it, nor a busy machine.
         let (queued_tx, queued_rx) = oneshot::channel();
         let this = self.clone();
         let task = tokio::spawn(async move {
             if let Err(e) = db::insert_job(&this.db, &job).await {
-                this.active.lock().unwrap().remove(&id);
+                crate::lock_unpoison(&this.active).remove(&id);
                 let _ = queued_tx.send(Err(e));
                 return;
             }
@@ -334,7 +348,7 @@ impl JobManager {
             this.run(job, token, gate, work).await
         });
         // No await between inserting the entry and this, so nothing can drop us in between.
-        if let Some(a) = self.active.lock().unwrap().get_mut(&id) {
+        if let Some(a) = crate::lock_unpoison(&self.active).get_mut(&id) {
             a.task = Some(task.abort_handle());
         }
         queued_rx
@@ -347,7 +361,7 @@ impl JobManager {
     /// Returns the jobs freed.
     pub async fn reap_orphans(&self) -> Vec<Uuid> {
         let orphans: Vec<(Uuid, Active)> = {
-            let mut active = self.active.lock().unwrap();
+            let mut active = crate::lock_unpoison(&self.active);
             let ids: Vec<Uuid> = active
                 .iter()
                 .filter(|(_, a)| a.orphaned())
@@ -386,7 +400,7 @@ impl JobManager {
 
     /// Request cancellation. `Ok(false)` if the job isn't queued/running any more.
     pub fn cancel(&self, job_id: Uuid) -> bool {
-        match self.active.lock().unwrap().get(&job_id) {
+        match crate::lock_unpoison(&self.active).get(&job_id) {
             Some(a) => {
                 a.token.cancel();
                 true
@@ -397,7 +411,7 @@ impl JobManager {
 
     /// Cancel everything (shutdown).
     pub fn cancel_all(&self) {
-        for a in self.active.lock().unwrap().values() {
+        for a in crate::lock_unpoison(&self.active).values() {
             a.token.cancel();
         }
     }
@@ -441,7 +455,7 @@ impl JobManager {
             None => Outcome::Cancelled,
             Some(_) => {
                 let running = {
-                    let mut j = shared.lock().unwrap();
+                    let mut j = crate::lock_unpoison(&shared);
                     j.state = JobState::Running;
                     j.updated_at = db::now();
                     j.clone()
@@ -463,10 +477,10 @@ impl JobManager {
             }
         };
         let done = {
-            let mut j = shared.lock().unwrap();
+            let mut j = crate::lock_unpoison(&shared);
             // Free the machine before anyone can see the job as finished: a client that
             // waits for "succeeded" and immediately acts must not get "busy".
-            self.active.lock().unwrap().remove(&j.id);
+            crate::lock_unpoison(&self.active).remove(&j.id);
             j.updated_at = db::now();
             j.eta_seconds = None;
             match &outcome {
@@ -522,8 +536,8 @@ impl JobManager {
                 }
             }
         }
-        // WP-26: how long it took, for estimates.
-        let timed = timing.lock().unwrap().take();
+        // Record how long this run took for duration estimates.
+        let timed = crate::lock_unpoison(&timing).take();
         if let (JobState::Succeeded, Some((kind, key))) = (&done.state, timed)
             && let Err(e) = crate::estimates::record(&self.db, kind, &key, ran_for.as_secs()).await
         {

@@ -5,10 +5,10 @@ use axum::http::StatusCode;
 use lab_core::{Job, JobLogLine, JobLogQuery, JobsQuery, LabError};
 use uuid::Uuid;
 
-use super::machines::{can_manage, load_visible};
 use crate::auth::CurrentUser;
 use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
+use crate::services::machines::{can_manage, load_visible};
 use crate::state::AppState;
 
 /// May `user` see `job`? Admins: all. Members: jobs they started, and every job on a

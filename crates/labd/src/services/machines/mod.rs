@@ -1,0 +1,281 @@
+//! Machine domain services: access control, validation/admission, lifecycle actions, and
+//! background job execution.
+//!
+//! Access rules: every signed-in user can view every machine. Using a machine (start, stop,
+//! restart, console, taking snapshots) is allowed for its owner, admins, and any member when
+//! shared. Managing a machine (delete, revert/delete snapshot, rename, notes, sharing) stays
+//! with its owner and admins.
+
+pub mod admission;
+pub mod jobs;
+pub mod lifecycle;
+
+pub use admission::{
+    CheckedCreate, admit, batch_names, check_can_run, check_create, check_disk_quota,
+    check_minimum, check_running_quota, check_running_quota_n, is_active, quota_applies,
+    validate_name,
+};
+pub use jobs::{CLEAN_DESCRIPTION, CLEAN_DESCRIPTION_WITH_AGENT, CLEAN_SNAPSHOT, create_steps};
+pub(crate) use jobs::{run_delete, run_stop};
+pub use lifecycle::{
+    BATCH_MAX, BATCH_MIN, create_machine, create_machines, delete_machine, get_machine,
+    list_machines, reboot_machine, start_machine, stop_machine, update_machine,
+};
+
+use std::sync::Arc;
+
+use lab_core::{Job, JobKind, LabError, LabResult, Machine, MachineState, Provider, ProviderKind};
+use uuid::Uuid;
+
+use crate::auth::CurrentUser;
+use crate::db;
+use crate::events::Event;
+use crate::jobs::JobCtx;
+use crate::state::AppState;
+
+/// Hint shown when a graceful shutdown times out or fails to power off the guest.
+pub const FORCE_STOP_HINT: &str = "Use Force stop.";
+
+// ---------- access helpers ----------
+
+/// Whether `user` may use `m` (start, stop, restart, console, take snapshots).
+pub fn can_use(user: &CurrentUser, m: &Machine) -> bool {
+    user.is_admin() || m.owner_id == user.0.id || m.shared
+}
+
+/// Whether `user` may manage `m` (delete, revert/delete snapshot, rename, notes, sharing).
+pub fn can_manage(user: &CurrentUser, m: &Machine) -> bool {
+    user.is_admin() || m.owner_id == user.0.id
+}
+
+/// Load a machine visible to any signed-in user; returns `NotFound` if absent.
+pub async fn load_visible(st: &AppState, _user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
+    db::get_machine(&st.db, id)
+        .await?
+        .ok_or_else(|| LabError::not_found("That machine"))
+}
+
+/// Refuse operations on an archived machine (its VM and disk live in the archive until restored).
+pub fn not_archived(m: &Machine) -> LabResult<()> {
+    if m.state == MachineState::Archived {
+        return Err(LabError::conflict(
+            format!("{} is archived", m.name),
+            Some("Restore it first (Archived filter on the Machines page, or `labctl restore`)."),
+        ));
+    }
+    Ok(())
+}
+
+/// Load a machine if `user` may use it (see [`can_use`]) and it is not archived.
+pub async fn load_usable(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
+    let m = load_visible(st, user, id).await?;
+    not_archived(&m)?;
+    if !can_use(user, &m) {
+        return Err(LabError::forbidden(
+            format!(
+                "Only {} (the owner) or an admin can use {}; it isn't shared",
+                m.owner_login, m.name
+            ),
+            Some(&format!(
+                "Ask {} to share it, or create your own machine.",
+                m.owner_login
+            )),
+        ));
+    }
+    Ok(m)
+}
+
+/// Load a machine if `user` may manage it (see [`can_manage`]); `what` completes
+/// `"Only <owner> (the owner) or an admin can ..."`, e.g. `"delete this machine"`.
+pub async fn load_manageable(
+    st: &AppState,
+    user: &CurrentUser,
+    id: Uuid,
+    what: &str,
+) -> LabResult<Machine> {
+    let m = load_visible(st, user, id).await?;
+    if !can_manage(user, &m) {
+        let hint = if m.shared {
+            format!(
+                "{} is shared, so you can start, stop and open it and take snapshots. Deleting it, going back to a snapshot and changing its sharing stay with {} and admins.",
+                m.name, m.owner_login
+            )
+        } else {
+            format!("Ask {}, or create your own machine.", m.owner_login)
+        };
+        return Err(LabError::forbidden(
+            format!("Only {} (the owner) or an admin can {what}", m.owner_login),
+            Some(&hint),
+        ));
+    }
+    Ok(m)
+}
+
+/// Look up the registered backend [`Provider`] for `kind`.
+pub fn provider_for(st: &AppState, kind: &ProviderKind) -> LabResult<Arc<dyn Provider>> {
+    let kind_name = db::enc(kind)?;
+    st.providers.get(kind).cloned().ok_or_else(|| {
+        LabError::backend(
+            format!("No {kind_name} backend is set up on this host"),
+            Some("Ask an admin to run `labctl doctor` on the host."),
+        )
+    })
+}
+
+/// Reload a machine from SQLite and broadcast it on the event bus.
+pub async fn emit_machine(st: &AppState, id: Uuid) -> LabResult<Machine> {
+    let m = db::get_machine(&st.db, id)
+        .await?
+        .ok_or_else(|| LabError::not_found("That machine"))?;
+    st.events.send(Event::Machine(m.clone()));
+    Ok(m)
+}
+
+/// Persist a new power state and IP address, then broadcast the updated machine.
+pub async fn set_state(
+    st: &AppState,
+    id: Uuid,
+    state: MachineState,
+    ip: Option<&str>,
+) -> LabResult<Machine> {
+    db::set_machine_state(&st.db, id, &state, ip).await?;
+    emit_machine(st, id).await
+}
+
+/// Re-read state and IP from the backend (falling back to `fallback` if the backend fails).
+pub async fn refresh_state(
+    st: &AppState,
+    provider: &Arc<dyn Provider>,
+    m: &Machine,
+    fallback: MachineState,
+) -> LabResult<Machine> {
+    let state = provider.state(&m.backend_ref).await.unwrap_or(fallback);
+    let ip = if state == MachineState::Running {
+        provider.ip_address(&m.backend_ref).await.ok().flatten()
+    } else {
+        None
+    };
+    set_state(st, m.id, state, ip.as_deref()).await
+}
+
+/// Append a machine-scoped audit log entry, automatically attaching the machine's name.
+pub async fn audit(
+    st: &AppState,
+    user: &CurrentUser,
+    action: &str,
+    m: &Machine,
+    detail: serde_json::Value,
+) -> LabResult<()> {
+    let mut detail = detail;
+    if let Some(o) = detail.as_object_mut() {
+        o.insert("name".into(), m.name.clone().into());
+    }
+    db::audit(
+        &st.db,
+        Some(&user.0),
+        action,
+        "machine",
+        Some(m.id.to_string()),
+        detail,
+    )
+    .await
+}
+
+/// Parameters for submitting an audited machine job via [`audited_job`].
+pub(crate) struct AuditedJobSpec<'a> {
+    pub kind: JobKind,
+    pub machine: &'a Machine,
+    pub message: String,
+    pub steps: Vec<String>,
+    pub action: &'a str,
+    pub detail: serde_json::Value,
+}
+
+/// Submit a job on `spec.machine`, then write its audit entry.
+///
+/// The audit row is only written once the job exists so a rejected submission never leaves a
+/// phantom entry. The job waits on a oneshot gate until the audit write completes so the audit
+/// log reads in causal order (the action, then any entries written by the job).
+pub(crate) async fn audited_job<F, Fut>(
+    st: &AppState,
+    user: &CurrentUser,
+    spec: AuditedJobSpec<'_>,
+    work: F,
+) -> LabResult<Job>
+where
+    F: FnOnce(JobCtx) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = LabResult<()>> + Send + 'static,
+{
+    let AuditedJobSpec {
+        kind,
+        machine: m,
+        message,
+        steps,
+        action,
+        detail,
+    } = spec;
+    let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
+    let job = st
+        .jobs
+        .submit_with_steps(kind, Some(m.id), user.0.id, message, steps, move |ctx| {
+            async move {
+                // Dropped sender (the request went away): go ahead anyway.
+                let _ = audited_rx.await;
+                work(ctx).await
+            }
+        })
+        .await?;
+    audit_submitted(st, user, action, m, detail, job.id).await;
+    let _ = audited_tx.send(());
+    Ok(job)
+}
+
+/// Write the audit entry for an already-submitted job; logs failures rather than erroring out
+/// a job that is already running.
+pub(crate) async fn audit_submitted(
+    st: &AppState,
+    user: &CurrentUser,
+    action: &str,
+    m: &Machine,
+    detail: serde_json::Value,
+    job: Uuid,
+) {
+    if let Err(e) = audit(st, user, action, m, detail).await {
+        tracing::error!(
+            %job,
+            action,
+            machine = %m.id,
+            user = %user.0.login,
+            error = %e,
+            "couldn't write the audit entry of a submitted job; the job runs anyway"
+        );
+    }
+}
+
+pub(crate) fn not_while_transient(m: &Machine) -> LabResult<()> {
+    if matches!(m.state, MachineState::Creating | MachineState::Deleting) {
+        return Err(LabError::conflict(
+            "This machine is still being set up or removed",
+            Some("Wait for that to finish first."),
+        ));
+    }
+    Ok(())
+}
+
+/// Submit a non-audited machine job (e.g. idempotent start when already running).
+pub(crate) async fn machine_job<F, Fut>(
+    st: &AppState,
+    user: &CurrentUser,
+    kind: JobKind,
+    m: &Machine,
+    message: String,
+    work: F,
+) -> LabResult<Job>
+where
+    F: FnOnce(JobCtx) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = LabResult<()>> + Send + 'static,
+{
+    st.jobs
+        .submit(kind, Some(m.id), user.0.id, message, work)
+        .await
+}

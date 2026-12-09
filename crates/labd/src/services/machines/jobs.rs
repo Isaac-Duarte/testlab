@@ -1,0 +1,528 @@
+//! Asynchronous job bodies for machine creation, shutdown, reboot, and deletion.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use lab_core::{
+    CreateMachineRequest, CreateMachineResponse, CreateSpec, JobKind, LabError, LabResult, Machine,
+    MachineState, OsFamily, Provider, User,
+};
+use uuid::Uuid;
+
+use super::admission::CheckedCreate;
+use super::{FORCE_STOP_HINT, audit_submitted, refresh_state, set_state};
+use crate::auth::CurrentUser;
+use crate::db;
+use crate::events::Event;
+use crate::images::store as image_store;
+use crate::images::{NewMachine, Prepared};
+use crate::jobs::{JobCtx, JobSpec};
+use crate::state::AppState;
+
+/// Name and descriptions of the automatic "clean" snapshot taken during machine creation.
+pub const CLEAN_SNAPSHOT: &str = "clean";
+pub const CLEAN_DESCRIPTION: &str = "Right after setup, before the agent and your changes";
+/// Description used when the base image already carries the ControlUp agent so Reset to clean
+/// preserves it.
+pub const CLEAN_DESCRIPTION_WITH_AGENT: &str =
+    "Right after setup, with the ControlUp agent from the base image, before your changes";
+
+/// Polling interval while waiting for a newly created guest to report readiness.
+const READY_POLL: Duration = Duration::from_secs(2);
+
+fn backend_name(login: &str, name: &str, id: Uuid) -> String {
+    let clean = |s: &str| -> String {
+        s.to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_owned()
+    };
+    let user: String = clean(login.split('@').next().unwrap_or("user"))
+        .chars()
+        .take(16)
+        .collect();
+    let name: String = clean(name).chars().take(32).collect();
+    let tag = &id.simple().to_string()[..4];
+    format!("tl-{user}-{name}-{tag}")
+}
+
+/// Step labels for a create job. `wait` waits for guest readiness (clean snapshot and/or agent).
+pub fn create_steps(os: &OsFamily, wait: bool) -> Vec<String> {
+    create_steps_for(os, wait, wait)
+}
+
+fn create_steps_for(os: &OsFamily, wait: bool, clean: bool) -> Vec<String> {
+    let mut steps = vec![
+        "Copying the image".to_owned(),
+        "Starting the machine".to_owned(),
+    ];
+    if wait {
+        steps.push(match os {
+            OsFamily::Windows => "Waiting for Windows to finish setting up".to_owned(),
+            _ => "Waiting for the first boot to finish".to_owned(),
+        });
+    }
+    if clean {
+        steps.push("Taking the clean snapshot".to_owned());
+    }
+    steps
+}
+
+/// Insert machine `name` and submit its creation job.
+///
+/// `gate` limits concurrency for batch creations; `batch` records `(index_from_1, count)` in
+/// the audit entry.
+pub(crate) async fn submit_create(
+    st: &AppState,
+    user: &CurrentUser,
+    req: &CreateMachineRequest,
+    checked: &CheckedCreate,
+    name: &str,
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+    batch: Option<(u32, u32)>,
+) -> LabResult<CreateMachineResponse> {
+    let id = Uuid::new_v4();
+    let resources = checked.resources.clone();
+    let machine = Machine {
+        id,
+        name: name.to_owned(),
+        owner_id: user.0.id,
+        owner_login: user.0.login.clone(),
+        os: req.os,
+        os_variant: req.os_variant.clone(),
+        provider: checked.kind,
+        backend_ref: backend_name(&user.0.login, name, id),
+        state: MachineState::Creating,
+        resources: resources.clone(),
+        agent_profile_id: req.agent_profile_id,
+        agent_installed: false,
+        agent_state: lab_core::AgentState::NotInstalled,
+        agent_version: None,
+        ip_address: None,
+        notes: String::new(),
+        shared: false,
+        gpu: req.gpu,
+        imported: false,
+        created_at: db::now(),
+        expires_at: checked.expires_at,
+        keep_running: false,
+        last_activity_at: None,
+        idle_stop_at: None,
+        idle_stopped_hours: None,
+        state_changed_at: db::now(),
+        disk_used_gib: None,
+        archive: None,
+        network_condition: checked.network_condition.clone(),
+        network_error: None,
+    };
+    db::insert_machine(&st.db, &machine).await?;
+    // A ControlUp agent baked into a custom image registers on first boot.
+    if let Some(r) = &checked.custom
+        && let Some(c) = &r.image.custom
+        && let Some(p) = c.agent_profile_id
+    {
+        db::set_agent_profile(&st.db, id, Some(p)).await?;
+        db::set_agent_state(
+            &st.db,
+            id,
+            lab_core::AgentState::Installed,
+            Some(c.agent_version.as_deref()),
+        )
+        .await?;
+        crate::agent::set_details(
+            &st.db,
+            id,
+            Some(&if c.agent_first_boot == Some(false) {
+                format!(
+                    "Came with the base image \"{}\". The agent had already started on {} before the image was made, so it may not register as a new device.",
+                    r.image.name, c.source_machine_name
+                )
+            } else {
+                format!(
+                    "Came with the base image \"{}\". It registers with ControlUp on the machine's first boot.",
+                    r.image.name
+                )
+            }),
+            None,
+        )
+        .await?;
+    }
+    let spec = CreateSpec {
+        backend_name: machine.backend_ref.clone(),
+        os: req.os,
+        os_variant: req.os_variant.clone(),
+        resources,
+        base_image: None,
+        install_media: vec![],
+        network: checked.network.clone(),
+        gpu: req.gpu,
+    };
+    let new = NewMachine {
+        id,
+        name: name.to_owned(),
+        backend_ref: machine.backend_ref.clone(),
+        os: req.os,
+        os_variant: req.os_variant.clone(),
+        base_image: req.base_image_id,
+    };
+    let clean = req.take_clean_snapshot.then(|| user.0.clone());
+    let auto_agent = checked.agent_profile.clone().filter(|p| {
+        crate::agent::method_for(&p.methods, &req.os).method == lab_core::AgentMethod::Automatic
+    });
+    let mut steps = create_steps_for(
+        &req.os,
+        clean.is_some() || auto_agent.is_some(),
+        clean.is_some(),
+    );
+    if auto_agent.is_some() {
+        steps.extend(crate::agent::jobs::install_steps(clean.is_none()));
+    }
+    let agent = auto_agent.map(|p| (p, user.0.clone()));
+    let st2 = st.clone();
+    let provider = checked.provider.clone();
+    let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
+    let job = st
+        .jobs
+        .submit_gated(
+            JobSpec {
+                kind: JobKind::CreateMachine,
+                machine_id: Some(id),
+                user_id: user.0.id,
+                message: format!("Waiting to create {name}"),
+                steps,
+                gate,
+            },
+            move |ctx| async move {
+                let _ = audited_rx.await;
+                run_create(st2, ctx, new, provider, spec, clean, agent).await
+            },
+        )
+        .await;
+    let job = match job {
+        Ok(j) => j,
+        Err(e) => {
+            db::delete_machine(&st.db, id).await?;
+            return Err(e);
+        }
+    };
+    let mut detail = serde_json::to_value(req).unwrap_or_default();
+    if let (Some((index, count)), Some(o)) = (batch, detail.as_object_mut()) {
+        o.insert("name".into(), name.into());
+        o.insert(
+            "batch".into(),
+            serde_json::json!({ "index": index, "count": count, "base_name": req.name.trim() }),
+        );
+    }
+    audit_submitted(st, user, "machine.create", &machine, detail, job.id).await;
+    let _ = audited_tx.send(());
+    st.events.send(Event::Machine(machine.clone()));
+    Ok(CreateMachineResponse { machine, job })
+}
+
+async fn run_create(
+    st: AppState,
+    ctx: JobCtx,
+    new: NewMachine,
+    provider: Arc<dyn Provider>,
+    mut spec: CreateSpec,
+    clean: Option<User>,
+    agent: Option<(crate::agent::ProfileRecord, User)>,
+) -> LabResult<()> {
+    let id = new.id;
+    let mut prepared: Option<Prepared> = None;
+    let result = async {
+        ctx.step(0, Some(0.05)).await?;
+        let p = st.images.prepare(&st.db, &new).await?;
+        spec.base_image = p.media.base_image.clone();
+        spec.install_media = p.media.install_media.clone();
+        if let Some(g) = &p.guest {
+            image_store::insert_guest(&st.db, &st.secrets, g).await?;
+        }
+        prepared = Some(p);
+        let backend_ref = provider.create(&spec).await?;
+        if backend_ref != spec.backend_name {
+            db::set_machine_backend_ref(&st.db, id, &backend_ref).await?;
+        }
+        ctx.step(1, None).await?;
+        provider.start(&backend_ref).await?;
+        let mut done = "Machine created and started".to_owned();
+        if clean.is_some() || agent.is_some() {
+            ctx.time_as(crate::estimates::CREATE, new.os_variant.clone());
+            ctx.step(2, None).await?;
+            let limit = Duration::from_secs(st.config.ready_timeout_secs);
+            // Made from a golden image: ready once the guest reports its new hostname
+            // (Windows obtains an IP before sysprep specialize finishes renaming it).
+            let expect = prepared
+                .as_ref()
+                .and_then(|p| p.guest.as_ref())
+                .map(|g| (g.hostname.clone(), spec.os));
+            if !wait_ready(&ctx, &provider, &backend_ref, limit, expect).await? {
+                ctx.log(format!(
+                    "It didn't report a network address within {} minutes; taking the clean snapshot anyway.",
+                    limit.as_secs().div_ceil(60)
+                ))
+                .await?;
+            }
+        }
+        if let Some(by) = &clean {
+            ctx.step(3, None).await?;
+            let with_agent = db::get_machine(&st.db, id)
+                .await?
+                .is_some_and(|m| m.agent_state == lab_core::AgentState::Installed);
+            let description = if with_agent {
+                CLEAN_DESCRIPTION_WITH_AGENT
+            } else {
+                CLEAN_DESCRIPTION
+            };
+            done = match provider
+                .snapshot(&backend_ref, CLEAN_SNAPSHOT, description)
+                .await
+            {
+                Ok(()) => {
+                    db::record_snapshot(&st.db, id, CLEAN_SNAPSHOT, &by.login).await?;
+                    if let Some(m) = db::get_machine(&st.db, id).await? {
+                        db::audit(
+                            &st.db,
+                            Some(by),
+                            "snapshot.create",
+                            "machine",
+                            Some(id.to_string()),
+                            serde_json::json!({
+                                "name": m.name,
+                                "snapshot": CLEAN_SNAPSHOT,
+                                "automatic": true,
+                            }),
+                        )
+                        .await?;
+                    }
+                    "Machine ready, clean snapshot taken".to_owned()
+                }
+                Err(e) => {
+                    let line = format!(
+                        "The machine is ready, but the clean snapshot failed: {e}. Take one on its Snapshots tab."
+                    );
+                    ctx.log(line.clone()).await?;
+                    line
+                }
+            };
+        }
+        let state = provider
+            .state(&backend_ref)
+            .await
+            .unwrap_or(MachineState::Running);
+        let ip = provider.ip_address(&backend_ref).await.ok().flatten();
+        let m = set_state(&st, id, state, ip.as_deref()).await?;
+        if let Some((profile, by)) = &agent {
+            let base = if clean.is_some() { 4 } else { 3 };
+            done = match crate::agent::jobs::install(
+                &st,
+                &ctx,
+                crate::agent::jobs::InstallRequest {
+                    provider: &provider,
+                    machine: &m,
+                    profile,
+                    by,
+                    step_base: base,
+                    opts: crate::agent::jobs::InstallOpts {
+                        snapshot: clean.is_none(),
+                        start_on_first_boot: false,
+                    },
+                },
+            )
+            .await
+            {
+                Ok(msg) => format!("{done}; {msg}"),
+                Err(e) => {
+                    let line = format!(
+                        "The machine is ready, but installing the agent failed: {e}. See the Agent tab."
+                    );
+                    ctx.log(line.clone()).await?;
+                    line
+                }
+            };
+        }
+        crate::netcond::after_boot(&st, id, Some(&ctx), false).await;
+        ctx.update(done, Some(1.0)).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = set_state(&st, id, MachineState::Error, None).await;
+        if let Some(p) = &prepared
+            && provider.state(&spec.backend_name).await.is_err()
+        {
+            st.images.release(p.guest.as_ref()).await;
+        }
+    }
+    result
+}
+
+async fn wait_ready(
+    ctx: &JobCtx,
+    provider: &Arc<dyn Provider>,
+    backend_ref: &str,
+    limit: Duration,
+    expect_hostname: Option<(String, OsFamily)>,
+) -> LabResult<bool> {
+    let started = tokio::time::Instant::now();
+    let mut last_note = 0;
+    loop {
+        if let Ok(Some(ip)) = provider.ip_address(backend_ref).await {
+            match &expect_hostname {
+                None => {
+                    ctx.log(format!("It's up: network address {ip}")).await?;
+                    return Ok(true);
+                }
+                Some((want, os)) => {
+                    if guest_hostname_is(provider, backend_ref, want, os).await {
+                        ctx.log(format!("It's up as {want}: network address {ip}"))
+                            .await?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        let waited = started.elapsed();
+        if waited >= limit {
+            return Ok(false);
+        }
+        let minutes = waited.as_secs() / 60;
+        if minutes > last_note {
+            last_note = minutes;
+            ctx.log(format!("Still setting up ({minutes} min so far)"))
+                .await?;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(READY_POLL) => {}
+            _ = ctx.cancellation().cancelled() => return Ok(false),
+        }
+    }
+}
+
+async fn guest_hostname_is(
+    provider: &Arc<dyn Provider>,
+    backend_ref: &str,
+    want: &str,
+    os: &OsFamily,
+) -> bool {
+    let prog = match os {
+        OsFamily::Windows => r"C:\Windows\System32\hostname.exe",
+        _ => "hostname",
+    };
+    match provider
+        .exec(backend_ref, prog, &[], Some(Duration::from_secs(10)))
+        .await
+    {
+        Ok(o) if o.exit_code == 0 => o.stdout.trim().eq_ignore_ascii_case(want),
+        _ => false,
+    }
+}
+
+pub(crate) async fn run_stop(
+    st: AppState,
+    ctx: JobCtx,
+    provider: Arc<dyn Provider>,
+    m: Machine,
+    force: bool,
+    limit: Duration,
+) -> LabResult<()> {
+    let verb = if force {
+        "Powering off"
+    } else {
+        "Shutting down"
+    };
+    set_state(&st, m.id, MachineState::Stopping, m.ip_address.as_deref()).await?;
+    ctx.update(format!("{verb} {}", m.name), Some(0.2)).await?;
+    let result = if force {
+        provider.stop(&m.backend_ref, true).await
+    } else {
+        match tokio::time::timeout(limit, provider.stop(&m.backend_ref, false)).await {
+            Ok(r) => r,
+            Err(_) => Err(LabError::conflict(
+                format!("{} didn't shut down within {}s", m.name, limit.as_secs()),
+                Some(FORCE_STOP_HINT),
+            )),
+        }
+    };
+    let now = refresh_state(&st, &provider, &m, MachineState::Unknown).await?;
+    match result {
+        Ok(()) => {
+            ctx.update(format!("{} is stopped", m.name), Some(1.0))
+                .await
+        }
+        Err(e) if !force && now.state != MachineState::Stopped => Err(LabError::Conflict {
+            message: e.to_string(),
+            hint: Some(FORCE_STOP_HINT.into()),
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Restart a running machine and wait until its guest agent answers from the new boot.
+pub(crate) async fn run_reboot(
+    st: AppState,
+    ctx: JobCtx,
+    provider: Arc<dyn Provider>,
+    m: Machine,
+) -> LabResult<()> {
+    ctx.update(format!("Rebooting {}", m.name), Some(0.2))
+        .await?;
+    let has_agent = crate::guest::uptime(&provider, &m.backend_ref, m.os)
+        .await
+        .is_some();
+    let asked = std::time::Instant::now();
+    provider.reboot(&m.backend_ref).await?;
+    crate::agent::set_start_on_boot(&st.db, m.id, false).await?;
+    crate::netcond::after_boot(&st, m.id, Some(&ctx), false).await;
+    let limit = Duration::from_secs(st.config.ready_timeout_secs);
+    if !has_agent || limit.is_zero() {
+        return ctx
+            .update(format!("{} is rebooting", m.name), Some(1.0))
+            .await;
+    }
+    let took = crate::guest::wait_up(&ctx, &provider, &m, limit, Some(asked), 0.5).await?;
+    let _ = refresh_state(&st, &provider, &m, MachineState::Running).await;
+    ctx.update(
+        format!(
+            "{} restarted ({} answered after {} s)",
+            m.name,
+            crate::guest::os_word(m.os),
+            took.as_secs()
+        ),
+        Some(1.0),
+    )
+    .await
+}
+
+pub(crate) async fn run_delete(
+    st: AppState,
+    ctx: JobCtx,
+    m: Machine,
+    provider: Arc<dyn Provider>,
+) -> LabResult<()> {
+    set_state(&st, m.id, MachineState::Deleting, None).await?;
+    ctx.update(format!("Deleting {} and its disks", m.name), Some(0.2))
+        .await?;
+    let r = if m.state == MachineState::Archived {
+        crate::services::archive::discard_archive(&st, &provider, &m).await
+    } else {
+        provider.delete(&m.backend_ref).await
+    };
+    match r {
+        Ok(()) | Err(LabError::NotFound { .. }) => {}
+        Err(e) => {
+            let _ = refresh_state(&st, &provider, &m, MachineState::Error).await;
+            return Err(e);
+        }
+    }
+    let guest = image_store::get_guest(&st.db, &st.secrets, m.id)
+        .await
+        .ok()
+        .flatten();
+    db::delete_machine(&st.db, m.id).await?;
+    crate::netcond::forget(&st, &m).await;
+    st.images.release(guest.as_ref()).await;
+    st.events.send(Event::MachineDeleted { id: m.id });
+    ctx.update(format!("Deleted {}", m.name), Some(1.0)).await
+}

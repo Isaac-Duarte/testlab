@@ -368,7 +368,7 @@
 	.glow {
 		position: absolute;
 		inset: 0;
-		background: linear-gradient(160deg, #123a6b, #0a1c38 60%, #081428);
+		background: linear-gradient(160deg, #27272b, #161619 60%, #0d0d0f);
 		opacity: 0.9;
 	}
 	.screen-text {

@@ -236,10 +236,10 @@
 						style="height:20px;background:var(--console-toolbar);display:flex;align-items:center;gap:6px;padding-left:8px"
 					>
 						<span style="width:6px;height:6px;border-radius:9999px;background:#3CCB7F"></span><span
-							style="width:60px;height:5px;border-radius:2px;background:#C9D1E4;opacity:0.6"
+							style="width:60px;height:5px;border-radius:2px;background:var(--console-foreground);opacity:0.6"
 						></span>
 					</div>
-					<div style="flex:1;background:linear-gradient(160deg,#123a6b,#0a1c38 60%,#081428)"></div>
+					<div style="flex:1;background:linear-gradient(160deg,#27272b,#161619 60%,#0d0d0f)"></div>
 				</div>
 				<div class="row" style="gap:10px">
 					<span class="num-dot">2</span>
@@ -276,8 +276,8 @@
 			<div class="pad" style="padding-bottom:8px">
 				<h2 id="btns" class="sec-title">What does this button do?</h2>
 				<p class="sm muted" style="margin-top:2px">
-					Machine actions and whether they can be undone. The square shows the button colour: blue =
-					main action, grey = everyday, red = destructive.
+					Machine actions and whether they can be undone. The square shows the button style:
+					high-contrast = main action, grey = everyday, red = destructive.
 					<LearnMore page="snapshots" about="snapshots and Reset to clean" />
 				</p>
 			</div>

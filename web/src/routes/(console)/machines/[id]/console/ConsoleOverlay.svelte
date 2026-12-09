@@ -172,7 +172,7 @@
 		padding: 16px;
 	}
 	.overlay-c.translucent {
-		background: rgb(5 7 12 / 0.7);
+		background: rgb(7 7 8 / 0.72);
 	}
 	.panel {
 		background: var(--console-toolbar);

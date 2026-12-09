@@ -19,6 +19,7 @@ ol.plain {
 }
 a {
 	color: var(--primary);
+	text-underline-offset: 2px;
 }
 a:hover {
 	color: var(--primary-hover);
@@ -67,6 +68,7 @@ code,
 	font: inherit;
 	color: var(--primary);
 	text-decoration: underline;
+	text-underline-offset: 2px;
 	cursor: pointer;
 	white-space: nowrap;
 	flex: none;
@@ -644,6 +646,13 @@ html {
 	background-image: repeating-linear-gradient(
 		-45deg,
 		rgb(255 255 255 / 0.28) 0 4px,
+		transparent 4px 8px
+	);
+}
+.m-add.stripes {
+	background-image: repeating-linear-gradient(
+		-45deg,
+		color-mix(in srgb, var(--primary-foreground) 28%, transparent) 0 4px,
 		transparent 4px 8px
 	);
 }

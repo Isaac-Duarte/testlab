@@ -1,45 +1,45 @@
-/* Testlab design tokens v1.0.
+/* Testlab design tokens v1.1 (pure monochrome dark grey / neutral).
    Light is :root; dark is .dark on <html>. Dark is the default theme. */
 :root {
 	color-scheme: light;
 
 	/* Surfaces and text */
-	--background: #f6f7fa;
-	--foreground: #0f1322;
+	--background: #f6f6f7;
+	--foreground: #111113;
 	--card: #ffffff;
-	--card-foreground: #0f1322;
+	--card-foreground: #111113;
 	--popover: #ffffff;
-	--popover-foreground: #0f1322;
-	--muted: #eef1f6;
-	--muted-foreground: #576077;
-	--hover: rgb(15 19 34 / 0.05);
-	--overlay: rgb(15 19 34 / 0.5);
+	--popover-foreground: #111113;
+	--muted: #efeff1;
+	--muted-foreground: #5b5b60;
+	--hover: rgb(0 0 0 / 0.05);
+	--overlay: rgb(0 0 0 / 0.5);
 
 	/* Actions */
-	--primary: #2147d9;
-	--primary-hover: #1a3bbf;
-	--primary-foreground: #ffffff;
-	--secondary: #e9edf5;
-	--secondary-hover: #dde3ee;
-	--secondary-foreground: #1a2036;
-	--accent: #e7ecfd;
-	--accent-foreground: #1b2f8f;
+	--primary: #18181b;
+	--primary-hover: #2c2c31;
+	--primary-foreground: #fafafa;
+	--secondary: #ebebee;
+	--secondary-hover: #e1e1e5;
+	--secondary-foreground: #18181b;
+	--accent: #eaeaea;
+	--accent-foreground: #18181b;
 	--destructive: #c42b2b;
 	--destructive-hover: #a82222;
 	--destructive-foreground: #ffffff;
 
 	/* Lines and focus */
-	--border: #dce1eb;
-	--input: #7c8599;
-	--ring: #2147d9;
+	--border: #dedee3;
+	--input: #78787d;
+	--ring: #18181b;
 
 	/* Machine status: solid = dot, bar, icon; -text = label on -soft or card; -soft = tint */
 	--status-running: #14945a;
 	--status-running-text: #0b6a3d;
 	--status-running-soft: #e2f4ea;
-	--status-stopped: #7a8396;
-	--status-stopped-text: #4a5266;
-	--status-stopped-soft: #eef0f4;
+	--status-stopped: #78787d;
+	--status-stopped-text: #4b4b50;
+	--status-stopped-soft: #efeff1;
 	--status-busy: #b86e00;
 	--status-busy-text: #8a4b00;
 	--status-busy-soft: #fff0d4;
@@ -59,36 +59,36 @@
 	--os-macos-soft: #fbe5ef;
 
 	/* Capacity meters: track, existing use, then --primary (striped) for "this machine" */
-	--meter-track: #e3e7ef;
-	--meter-used: #6b7488;
+	--meter-track: #e4e4e8;
+	--meter-used: #717176;
 
 	/* Remote console chrome: always dark, in both themes */
-	--console-background: #05070c;
-	--console-toolbar: #10141f;
-	--console-surface: #161b2a;
-	--console-input-background: #121623;
-	--console-input-border: #5b6580;
-	--console-foreground: #c9d1e4;
-	--console-foreground-strong: #e6e9f2;
-	--console-muted: #99a2b8;
-	--console-subtle: #8d96ad;
-	--console-border: #232a3b;
-	--console-ring: #7d9bff;
+	--console-background: #070708;
+	--console-toolbar: #111113;
+	--console-surface: #18181b;
+	--console-input-background: #131316;
+	--console-input-border: #636368;
+	--console-foreground: #d4d4d8;
+	--console-foreground-strong: #f4f4f5;
+	--console-muted: #a1a1a6;
+	--console-subtle: #949499;
+	--console-border: #26262a;
+	--console-ring: #d4d4d8;
 	--console-status-busy: #f2b035;
 	--console-status-running: #3ccb7f;
 
 	/* Sidebar */
 	--sidebar: #ffffff;
-	--sidebar-foreground: #0f1322;
-	--sidebar-accent: #e7ecfd;
-	--sidebar-accent-foreground: #1b2f8f;
-	--sidebar-border: #dce1eb;
+	--sidebar-foreground: #111113;
+	--sidebar-accent: #eaeaea;
+	--sidebar-accent-foreground: #18181b;
+	--sidebar-border: #dedee3;
 
 	/* Elevation */
-	--shadow-xs: 0 1px 2px rgb(15 19 34 / 0.06);
-	--shadow-sm: 0 1px 2px rgb(15 19 34 / 0.06), 0 2px 6px rgb(15 19 34 / 0.06);
-	--shadow-md: 0 4px 12px rgb(15 19 34 / 0.08), 0 1px 3px rgb(15 19 34 / 0.06);
-	--shadow-lg: 0 16px 40px rgb(15 19 34 / 0.16), 0 2px 8px rgb(15 19 34 / 0.08);
+	--shadow-xs: 0 1px 2px rgb(0 0 0 / 0.06);
+	--shadow-sm: 0 1px 2px rgb(0 0 0 / 0.06), 0 2px 6px rgb(0 0 0 / 0.06);
+	--shadow-md: 0 4px 12px rgb(0 0 0 / 0.08), 0 1px 3px rgb(0 0 0 / 0.06);
+	--shadow-lg: 0 16px 40px rgb(0 0 0 / 0.16), 0 2px 8px rgb(0 0 0 / 0.08);
 
 	/* Type */
 	--font-sans:
@@ -156,39 +156,39 @@
 .dark {
 	color-scheme: dark;
 
-	--background: #0b0e17;
-	--foreground: #e6e9f2;
-	--card: #121623;
-	--card-foreground: #e6e9f2;
-	--popover: #161b2a;
-	--popover-foreground: #e6e9f2;
-	--muted: #1a1f2d;
-	--muted-foreground: #99a2b8;
-	--hover: rgb(255 255 255 / 0.05);
-	--overlay: rgb(0 0 0 / 0.6);
+	--background: #0b0b0c;
+	--foreground: #ececef;
+	--card: #131316;
+	--card-foreground: #ececef;
+	--popover: #18181b;
+	--popover-foreground: #ececef;
+	--muted: #1c1c20;
+	--muted-foreground: #a1a1a6;
+	--hover: rgb(255 255 255 / 0.06);
+	--overlay: rgb(0 0 0 / 0.65);
 
-	--primary: #7d9bff;
-	--primary-hover: #95aeff;
-	--primary-foreground: #0a1030;
-	--secondary: #1c2232;
-	--secondary-hover: #252c3f;
-	--secondary-foreground: #e6e9f2;
-	--accent: #1d2642;
-	--accent-foreground: #c9d5ff;
+	--primary: #f4f4f5;
+	--primary-hover: #ffffff;
+	--primary-foreground: #09090b;
+	--secondary: #202024;
+	--secondary-hover: #2a2a2f;
+	--secondary-foreground: #f4f4f5;
+	--accent: #222227;
+	--accent-foreground: #f4f4f5;
 	--destructive: #d63a40; /* fills only; red text uses --status-error-text */
 	--destructive-hover: #e5484d;
 	--destructive-foreground: #ffffff;
 
-	--border: #252b3b;
-	--input: #5b6580;
-	--ring: #7d9bff;
+	--border: #27272b;
+	--input: #636368;
+	--ring: #d4d4d8;
 
 	--status-running: #3ccb7f;
 	--status-running-text: #6ee0a3;
 	--status-running-soft: #0f2a1e;
-	--status-stopped: #8a93a8;
-	--status-stopped-text: #b4bbcb;
-	--status-stopped-soft: #1d2230;
+	--status-stopped: #8c8c91;
+	--status-stopped-text: #b8b8bd;
+	--status-stopped-soft: #222226;
 	--status-busy: #f2b035;
 	--status-busy-text: #f7c866;
 	--status-busy-soft: #2e2410;
@@ -206,14 +206,14 @@
 	--os-macos: #ff7fb8;
 	--os-macos-soft: #301726;
 
-	--meter-track: #222838;
-	--meter-used: #7a84a0;
+	--meter-track: #242428;
+	--meter-used: #717176;
 
-	--sidebar: #0e121c;
-	--sidebar-foreground: #e6e9f2;
-	--sidebar-accent: #1d2642;
-	--sidebar-accent-foreground: #c9d5ff;
-	--sidebar-border: #252b3b;
+	--sidebar: #0e0e10;
+	--sidebar-foreground: #ececef;
+	--sidebar-accent: #222227;
+	--sidebar-accent-foreground: #f4f4f5;
+	--sidebar-border: #27272b;
 
 	--shadow-xs: 0 1px 2px rgb(0 0 0 / 0.4);
 	--shadow-sm: 0 1px 2px rgb(0 0 0 / 0.4), 0 2px 6px rgb(0 0 0 / 0.3);

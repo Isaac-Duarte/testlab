@@ -154,7 +154,7 @@
 	.term span {
 		height: 5px;
 		border-radius: 2px;
-		background: rgb(201 209 228 / 0.45);
+		background: color-mix(in srgb, var(--console-foreground) 45%, transparent);
 	}
 	.term .t1 {
 		width: 46%;

@@ -568,10 +568,11 @@ pub async fn create_machine(
         None => None,
     };
     // 5. room on the data disk for the new linked clone, and RAM admission
-    st.storage.require_space(
+    st.storage.require_space_as(
         lab_core::StorageKind::Data,
         crate::storage::CLONE_NEED_BYTES,
         &format!("A new machine ({name})"),
+        user.is_admin(),
     )?;
     admit(&st, resources.memory_mib, None).await?;
 

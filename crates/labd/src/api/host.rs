@@ -21,10 +21,15 @@ pub async fn memory_reserve_mib(st: &AppState) -> LabResult<u64> {
 
 /// Host capacity as everything in labd should see it (with the reserve in effect).
 pub async fn capacity_now(st: &AppState) -> LabResult<HostCapacity> {
+    capacity_for(st, true).await
+}
+
+/// [`capacity_now`] as an admin (or a member: storage without host paths or commands).
+pub async fn capacity_for(st: &AppState, admin: bool) -> LabResult<HostCapacity> {
     let mut cap = st.probe.capacity().await?;
     cap.memory_reserved_mib = memory_reserve_mib(st).await?;
     let storage = st.storage.clone();
-    cap.storage = tokio::task::spawn_blocking(move || storage.report())
+    cap.storage = tokio::task::spawn_blocking(move || storage.report_for(admin))
         .await
         .map_err(crate::error::internal)?;
     Ok(cap)
@@ -32,13 +37,14 @@ pub async fn capacity_now(st: &AppState) -> LabResult<HostCapacity> {
 
 /// RAM, disk (of the data dir), CPU threads, GPU (if `nvidia-smi` is present), host name,
 /// and each storage location (data, library, archive): free space, whether it's usable
-/// now (e.g. its USB drive is mounted), and what kind of disk it's on.
+/// now (e.g. its USB drive is mounted), and what kind of disk it's on. Members get the
+/// locations without paths, devices or commands (an unusable one says to ask an admin).
 #[utoipa::path(get, path = "/api/host/capacity", tag = "host", responses((status = 200, body = HostCapacity)))]
 pub async fn capacity(
     State(st): State<AppState>,
-    _user: CurrentUser,
+    user: CurrentUser,
 ) -> AppResult<ApiJson<HostCapacity>> {
-    Ok(ApiJson(capacity_now(&st).await?))
+    Ok(ApiJson(capacity_for(&st, user.is_admin()).await?))
 }
 
 /// Admins: change how much RAM is always left free for non-lab services. Kept in the

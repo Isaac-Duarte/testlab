@@ -53,6 +53,8 @@ pub struct Status {
     pub location: Location,
     /// `Err((reason, hint))` when it can't be used.
     pub usable: Result<(), (String, String)>,
+    /// Unusable because its removable drive isn't there (vs. not writable).
+    pub drive_missing: bool,
     pub total: Option<u64>,
     pub free: Option<u64>,
     pub mount: Option<MountEntry>,
@@ -61,6 +63,22 @@ pub struct Status {
     pub usb: Option<bool>,
     /// st_dev of the folder (or its nearest existing parent).
     pub dev: Option<u64>,
+}
+
+/// What members are told when a location can't be used: no host paths or commands, only
+/// that an admin can fix it (WP-23). Admins get the full reason and fix.
+pub fn member_text(kind: StorageKind, drive_missing: bool) -> (String, String) {
+    if drive_missing {
+        (
+            format!("The drive for {} isn't connected", label(kind)),
+            "Ask an admin to connect it.".to_owned(),
+        )
+    } else {
+        (
+            format!("{} can't be used right now", capitalize(label(kind))),
+            "Ask an admin to check the host's storage.".to_owned(),
+        )
+    }
 }
 
 pub fn label(kind: StorageKind) -> &'static str {
@@ -137,6 +155,12 @@ impl Storage {
 
     /// Every location, for `GET /api/host/capacity`.
     pub fn report(&self) -> Vec<StorageLocation> {
+        self.report_for(true)
+    }
+
+    /// Every location as `admin` (or not) may see it: members get no host paths, devices
+    /// or commands (see [`member_text`]).
+    pub fn report_for(&self, admin: bool) -> Vec<StorageLocation> {
         let all: Vec<Status> = self.locations.iter().map(|l| self.status(l.kind)).collect();
         all.iter()
             .map(|s| {
@@ -146,15 +170,36 @@ impl Storage {
                     .filter(|o| s.dev.is_some() && o.dev == s.dev)
                     .map(|o| o.location.kind)
                     .collect();
-                to_api(s, same)
+                let mut loc = to_api(s, same);
+                if !admin {
+                    loc.path = String::new();
+                    loc.required_mount = None;
+                    loc.mount_point = None;
+                    loc.device = None;
+                    if s.usable.is_err() {
+                        let (r, h) = member_text(s.location.kind, s.drive_missing);
+                        loc.reason = Some(r);
+                        loc.hint = Some(h);
+                    }
+                }
+                loc
             })
             .collect()
     }
 
     /// The location's folder, created if needed, or an error saying why it can't be used.
     pub fn require(&self, kind: StorageKind) -> LabResult<PathBuf> {
+        self.require_as(kind, true)
+    }
+
+    /// [`Storage::require`], worded for an admin or a member (see [`member_text`]).
+    pub fn require_as(&self, kind: StorageKind, admin: bool) -> LabResult<PathBuf> {
         let st = self.status(kind);
         if let Err((reason, hint)) = st.usable {
+            if !admin {
+                let (r, h) = member_text(kind, st.drive_missing);
+                return Err(LabError::conflict(r, Some(&h)));
+            }
             return Err(LabError::conflict(reason, Some(&hint)));
         }
         let p = st.location.path.clone();
@@ -170,14 +215,40 @@ impl Storage {
     /// Fail unless `kind` has `need` bytes (+ [`MARGIN_BYTES`]) free. `what` completes
     /// "not enough free space for ...", e.g. "the Windows 11 base image".
     pub fn require_space(&self, kind: StorageKind, need: u64, what: &str) -> LabResult<()> {
+        self.require_space_as(kind, need, what, true)
+    }
+
+    /// [`Storage::require_space`], worded for an admin or a member (no host path).
+    pub fn require_space_as(
+        &self,
+        kind: StorageKind,
+        need: u64,
+        what: &str,
+        admin: bool,
+    ) -> LabResult<()> {
         let st = self.status(kind);
         if let Err((reason, hint)) = &st.usable {
+            if !admin {
+                let (r, h) = member_text(kind, st.drive_missing);
+                return Err(LabError::conflict(r, Some(&h)));
+            }
             return Err(LabError::conflict(reason.clone(), Some(hint)));
         }
         let free = st.free.unwrap_or(u64::MAX);
         let want = need.saturating_add(MARGIN_BYTES);
         if free >= want {
             return Ok(());
+        }
+        if !admin {
+            return Err(LabError::Capacity {
+                message: format!(
+                    "{what} needs about {} free on {}, but only {} is free there",
+                    human_bytes(want),
+                    label(kind),
+                    human_bytes(free),
+                ),
+                hint: Some("Ask an admin to free up space there.".to_owned()),
+            });
         }
         Err(LabError::Capacity {
             message: format!(
@@ -198,10 +269,20 @@ impl Storage {
     /// Fail if `path` is in an unavailable location (e.g. an ISO on a drive that's
     /// unplugged), with that location's reason and hint.
     pub fn require_readable(&self, path: &Path) -> LabResult<()> {
-        if let Some(kind) = self.kind_of(path)
-            && let Err((reason, hint)) = self.status(kind).usable
-        {
-            return Err(LabError::conflict(reason, Some(&hint)));
+        self.require_readable_as(path, true)
+    }
+
+    /// [`Storage::require_readable`], worded for an admin or a member.
+    pub fn require_readable_as(&self, path: &Path, admin: bool) -> LabResult<()> {
+        if let Some(kind) = self.kind_of(path) {
+            let st = self.status(kind);
+            if let Err((reason, hint)) = st.usable {
+                if !admin {
+                    let (r, h) = member_text(kind, st.drive_missing);
+                    return Err(LabError::conflict(r, Some(&h)));
+                }
+                return Err(LabError::conflict(reason, Some(&hint)));
+            }
         }
         Ok(())
     }
@@ -269,6 +350,7 @@ pub fn check(fs: &dyn Fs, loc: &Location) -> Status {
     let mut st = Status {
         location: loc.clone(),
         usable: Ok(()),
+        drive_missing: false,
         total: None,
         free: None,
         mount: None,
@@ -278,6 +360,7 @@ pub fn check(fs: &dyn Fs, loc: &Location) -> Status {
         dev: None,
     };
     if let Some(m) = &loc.mount {
+        st.drive_missing = !fs.is_dir(m) || !is_mount_point(fs, m);
         if !fs.is_dir(m) {
             st.usable = Err((
                 format!(

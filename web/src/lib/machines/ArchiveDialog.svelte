@@ -32,7 +32,7 @@
 <Dialog bind:open alert title="Archive {m.name}?" description="Moves the machine to the archive drive. Restore it later exactly as it is now.">
 	<ol class="steps sm">
 		<li>{running ? 'Stops the machine first. Save any open work.' : 'The machine is already stopped.'}</li>
-		<li>Copies the machine, compressed, to the archive drive{#if where}&nbsp;(<span class="mono" style="overflow-wrap:anywhere">{where.path}</span>){/if}.</li>
+		<li>Copies the machine, compressed, to the archive drive{#if where?.path}&nbsp;(<span class="mono" style="overflow-wrap:anywhere">{where.path}</span>){/if}.</li>
 		<li>Removes its disk from the host, freeing {frees} on the host and in your disk quota.</li>
 	</ol>
 	<p class="sm">{snapshotFate(snapshots?.map((s) => s.name))}</p>

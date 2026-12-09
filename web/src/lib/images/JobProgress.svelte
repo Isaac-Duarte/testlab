@@ -97,7 +97,7 @@
 			<Icon name="info" />
 			<span>
 				{#if isBuild}
-					Unattended Windows install, about {minutes ?? 15} minutes. Progress can stall for several minutes; that’s normal.
+					Unattended install. Progress can stall for several minutes; that’s normal.
 					<b style="font-weight:600">You can close this tab</b>; the build continues on the server.
 				{:else}
 					You can close this tab; it continues on the server.

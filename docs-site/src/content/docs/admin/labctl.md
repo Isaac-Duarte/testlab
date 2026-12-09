@@ -39,6 +39,21 @@ Machines are named by name, id or id prefix. `--json` prints raw JSON. Commands 
 
 Admin-only commands (images, backups) need an admin's identity, like the web UI.
 
+### Resize a machine (`labctl resize`)
+
+Change a machine's vCPUs, memory, and/or disk size using a size preset (`--size small|medium|large`) or individual flags (`--cpus`, `--memory-gib`, `--disk-gib`). Disks are grow-only; picking a preset with a smaller disk keeps the machine's current disk size. Running machines require `--restart` (which stops, resizes, and starts the machine again):
+
+```sh
+# Jump to a preset (wait until finished)
+labctl resize win11-test --size large --wait
+
+# Override specific resources on a running machine
+labctl resize ubuntu-1 --cpus 4 --memory-gib 8 --restart --wait
+
+# Grow only the disk
+labctl resize ubuntu-1 --disk-gib 80 --wait
+```
+
 ## Guest commands (`exec`, `screenshot`, `cp`)
 
 On any running Testlab-created machine with the guest agent ready, you can run commands, capture the screen, and copy files directly from the CLI (all command executions and file transfers are audited).
@@ -89,7 +104,7 @@ labctl cp ubuntu-1:/var/log/syslog - --max-bytes 65536
 
 ## MCP server (`labctl mcp`)
 
-`labctl mcp` runs a stdio Model Context Protocol (MCP) server so AI coding agents can drive Testlab end to end: inspect capacity and catalog entries, create and manage VMs, take and revert snapshots, make base images, shape network conditions, install/check/collect logs/uninstall the ControlUp agent, run commands inside guests, transfer files, and capture PNG screenshots.
+`labctl mcp` runs a stdio Model Context Protocol (MCP) server so AI coding agents can drive Testlab end to end: inspect capacity and catalog entries, create, resize, and manage VMs, take and revert snapshots, make base images, shape network conditions, install/check/collect logs/uninstall the ControlUp agent, run commands inside guests, transfer files, and capture PNG screenshots.
 
 Pass `--prefix` (for example `--prefix e2e-`) to isolate the AI agent to its own machines: `create_machine` refuses names without the prefix, every machine-targeting tool refuses non-prefixed or imported machines, and `list_machines` filters to prefixed machines by default.
 

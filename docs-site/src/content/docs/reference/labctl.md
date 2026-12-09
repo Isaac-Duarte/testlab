@@ -27,6 +27,7 @@ Commands:
   start            Start a machine
   stop             Shut a machine down (asks the guest OS; --force powers it off)
   reboot           Reboot a running machine
+  resize           Change a machine's vCPUs, memory, and/or disk size (disk is grow-only). The machine must be stopped unless `--restart` is passed. Examples: `labctl resize web-1 --size medium --wait`, `labctl resize web-1 --cpus 4 --memory-gib 8 --restart --wait`, `labctl resize web-1 --disk-gib 80 --wait`
   archive          Archive a machine: stop it, copy it (compressed, self-contained) into the archive folder, and remove it from the host. It stays listed as archived until restored
   restore          Bring an archived machine back onto the host (the archive copy is then removed)
   make-image       Make a base image from a Windows or Linux machine (its owner or an admin). The machine is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put back as it was; the new image shows up in `labctl images` and the New machine wizard
@@ -391,6 +392,51 @@ Options:
 
       --json
           Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl resize
+
+```text
+Change a machine's vCPUs, memory, and/or disk size (disk is grow-only). The machine must be stopped unless `--restart` is passed. Examples: `labctl resize web-1 --size medium --wait`, `labctl resize web-1 --cpus 4 --memory-gib 8 --restart --wait`, `labctl resize web-1 --disk-gib 80 --wait`
+
+Usage: labctl resize [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --size <SIZE>
+          Size preset: small, medium, or large (keeps current disk if the preset's disk is smaller; see `labctl catalog`)
+          
+          [possible values: small, medium, large]
+
+      --url <URL>
+          labd's base URL
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --cpus <CPUS>
+          New vCPU count (overrides --size if both given)
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+      --memory-gib <MEMORY_GIB>
+          New memory in GiB (overrides --size if both given)
+
+      --disk-gib <DISK_GIB>
+          New disk size in GiB, grow-only (overrides --size if both given)
+
+      --restart
+          If the machine is running, stop it first, apply the new size, and start it again
+
+      --wait
+          Wait for the resize to finish
 
   -h, --help
           Print help

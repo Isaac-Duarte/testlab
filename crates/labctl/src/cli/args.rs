@@ -170,6 +170,34 @@ pub enum Command {
         /// Machine name, id, or id prefix.
         machine: String,
     },
+    /// Change a machine's vCPUs, memory, and/or disk size (disk is grow-only). The machine must
+    /// be stopped unless `--restart` is passed. Examples:
+    /// `labctl resize web-1 --size medium --wait`,
+    /// `labctl resize web-1 --cpus 4 --memory-gib 8 --restart --wait`,
+    /// `labctl resize web-1 --disk-gib 80 --wait`.
+    Resize {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Size preset: small, medium, or large (keeps current disk if the preset's disk is
+        /// smaller; see `labctl catalog`).
+        #[arg(long, value_parser = ["small", "medium", "large"])]
+        size: Option<String>,
+        /// New vCPU count (overrides --size if both given).
+        #[arg(long)]
+        cpus: Option<u32>,
+        /// New memory in GiB (overrides --size if both given).
+        #[arg(long)]
+        memory_gib: Option<u64>,
+        /// New disk size in GiB, grow-only (overrides --size if both given).
+        #[arg(long)]
+        disk_gib: Option<u64>,
+        /// If the machine is running, stop it first, apply the new size, and start it again.
+        #[arg(long)]
+        restart: bool,
+        /// Wait for the resize to finish.
+        #[arg(long)]
+        wait: bool,
+    },
     /// Archive a machine: stop it, copy it (compressed, self-contained) into the archive
     /// folder, and remove it from the host. It stays listed as archived until restored.
     Archive {
@@ -503,5 +531,64 @@ mod tests {
             !help.contains("/srv/labstore") && !help.contains("docs/storage.md"),
             "{help}"
         );
+    }
+
+    #[test]
+    fn resize_arg_parsing() {
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "resize",
+            "web-1",
+            "--size",
+            "large",
+            "--cpus",
+            "6",
+            "--memory-gib",
+            "12",
+            "--disk-gib",
+            "100",
+            "--restart",
+            "--wait",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Resize {
+                machine,
+                size,
+                cpus,
+                memory_gib,
+                disk_gib,
+                restart,
+                wait,
+            } => {
+                assert_eq!(machine, "web-1");
+                assert_eq!(size.as_deref(), Some("large"));
+                assert_eq!(cpus, Some(6));
+                assert_eq!(memory_gib, Some(12));
+                assert_eq!(disk_gib, Some(100));
+                assert!(restart);
+                assert!(wait);
+            }
+            other => panic!("expected Resize, got {other:?}"),
+        }
+
+        // Single-field resize without --size is accepted by clap.
+        let cli = Cli::try_parse_from(["labctl", "resize", "web-1", "--disk-gib", "64"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Resize {
+                size: None,
+                cpus: None,
+                memory_gib: None,
+                disk_gib: Some(64),
+                restart: false,
+                wait: false,
+                ..
+            }
+        ));
+
+        // Invalid --size preset is rejected by clap.
+        assert!(Cli::try_parse_from(["labctl", "resize", "web-1", "--size", "xlarge"]).is_err());
+        assert!(Cli::try_parse_from(["labctl", "resize", "web-1", "--size", "custom"]).is_err());
     }
 }

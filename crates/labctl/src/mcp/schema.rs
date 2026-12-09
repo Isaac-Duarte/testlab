@@ -284,6 +284,47 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "resize_machine",
+            description: "Change a machine's vCPU count, memory, and/or disk size (disk is grow-only). The machine must be stopped unless restart=true.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "size": {
+                        "type": "string",
+                        "enum": ["small", "medium", "large"],
+                        "description": "Optional size preset ('small', 'medium', or 'large'). Preserves the machine's current disk size if the preset's disk is smaller. Individual vcpus/memory_mib/disk_gib fields override the preset."
+                    },
+                    "vcpus": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 64,
+                        "description": "New virtual CPU count (1-64). Overrides size preset if both given."
+                    },
+                    "memory_mib": {
+                        "type": "integer",
+                        "minimum": 512,
+                        "maximum": 262_144,
+                        "description": "New memory allocation in MiB (512-262144). Overrides size preset if both given."
+                    },
+                    "disk_gib": {
+                        "type": "integer",
+                        "minimum": 8,
+                        "description": "New virtual disk size in GiB (grow-only; shrinking is refused). Overrides size preset if both given."
+                    },
+                    "restart": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "If the machine is running, stop it first, apply the new size, and start it again (default: false)."
+                    },
+                    "wait": wait_prop(),
+                    "timeout_secs": timeout_prop(600)
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "delete_machine",
             description: "Permanently delete a machine along with its disks and snapshots.",
             input_schema: json!({

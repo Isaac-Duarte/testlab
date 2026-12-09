@@ -10,8 +10,8 @@ use lab_core::{
     AgentProfile, ApiError, CatalogResponse, CreateMachineRequest, CreateMachineResponse,
     GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
     GuestPushFileRequest, HostCapacity, Image, Job, JobLogLine, Machine, MachineAgent,
-    MachineLogin, MakeImageRequest, MakeImageResponse, NetworkCondition, NetworkOptions, Snapshot,
-    UpdateMachineRequest, User,
+    MachineLogin, MakeImageRequest, MakeImageResponse, NetworkCondition, NetworkOptions,
+    ResizeMachineRequest, Snapshot, UpdateMachineRequest, User,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -458,6 +458,17 @@ impl Client {
 
     pub async fn reboot(&self, id: Uuid) -> ClientResult<(Job, Value)> {
         self.post(&format!("/api/machines/{id}/reboot"), None).await
+    }
+
+    pub async fn resize_machine(
+        &self,
+        id: Uuid,
+        req: &ResizeMachineRequest,
+    ) -> ClientResult<(Job, Value)> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.post(&format!("/api/machines/{id}/resize"), Some(body))
+            .await
     }
 
     pub async fn snapshot(
@@ -948,5 +959,79 @@ pub(crate) mod tests {
     fn segment_encoding() {
         assert_eq!(encode_segment("before-agent_1.0"), "before-agent_1.0");
         assert_eq!(encode_segment("a b/c"), "a%20b%2Fc");
+    }
+
+    #[tokio::test]
+    async fn resize_machine_posts_expected_payload_and_decodes_job() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::extract::{Path, State};
+        use axum::http::StatusCode;
+        use axum::{Json, Router, routing::post};
+        use lab_core::{JobKind, JobState};
+
+        type CapturedResize = Arc<Mutex<Option<(Uuid, ResizeMachineRequest)>>>;
+
+        let captured: CapturedResize = Arc::new(Mutex::new(None));
+        let job_id = Uuid::new_v4();
+        let machine_id = Uuid::new_v4();
+        let captured_clone = Arc::clone(&captured);
+
+        let app = Router::new()
+            .route(
+                "/api/machines/{id}/resize",
+                post(
+                    move |Path(id): Path<Uuid>,
+                          State(cap): State<CapturedResize>,
+                          Json(req): Json<ResizeMachineRequest>| async move {
+                        *cap.lock().unwrap() = Some((id, req));
+                        let job = Job {
+                            id: job_id,
+                            kind: JobKind::ResizeMachine,
+                            state: JobState::Queued,
+                            machine_id: Some(id),
+                            user_id: Uuid::nil(),
+                            message: "Resizing machine".into(),
+                            progress: None,
+                            eta_seconds: None,
+                            step_index: None,
+                            step_count: None,
+                            step_label: None,
+                            steps: vec![],
+                            error: None,
+                            created_at: time::OffsetDateTime::UNIX_EPOCH,
+                            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+                        };
+                        (StatusCode::ACCEPTED, Json(job))
+                    },
+                ),
+            )
+            .with_state(captured_clone);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = Client::new(&format!("http://{addr}")).unwrap();
+        let req = ResizeMachineRequest {
+            vcpus: Some(4),
+            memory_mib: Some(8192),
+            disk_gib: Some(80),
+            restart: true,
+        };
+        let (job, raw) = client.resize_machine(machine_id, &req).await.unwrap();
+        assert_eq!(job.id, job_id);
+        assert_eq!(job.kind, JobKind::ResizeMachine);
+        assert_eq!(job.machine_id, Some(machine_id));
+        assert_eq!(raw["kind"], "resize_machine");
+
+        let (seen_id, seen_req) = captured.lock().unwrap().take().unwrap();
+        assert_eq!(seen_id, machine_id);
+        assert_eq!(seen_req.vcpus, Some(4));
+        assert_eq!(seen_req.memory_mib, Some(8192));
+        assert_eq!(seen_req.disk_gib, Some(80));
+        assert!(seen_req.restart);
     }
 }

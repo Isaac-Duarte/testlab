@@ -284,7 +284,7 @@ async fn handshake_protocol_negotiation_and_tool_schemas() {
     // Every tool in tools/list has valid JSON Schema type:"object" and declared required fields.
     let list = mcp.request("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 29);
+    assert_eq!(tools.len(), 30);
 
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
@@ -772,6 +772,10 @@ async fn prefix_isolation_and_imported_machine_refusal() {
             json!({ "machine": "personal-vm", "command": "id" }),
         ),
         ("delete_machine", json!({ "machine": "personal-vm" })),
+        (
+            "resize_machine",
+            json!({ "machine": "personal-vm", "vcpus": 4 }),
+        ),
         ("get_machine", json!({ "machine": "personal-vm" })),
         ("get_machine", json!({ "machine": "prod-vm" })),
         ("get_machine", json!({ "machine": personal_uuid })),
@@ -815,6 +819,10 @@ async fn prefix_isolation_and_imported_machine_refusal() {
             json!({ "machine": "e2e-imported", "command": "id" }),
         ),
         ("delete_machine", json!({ "machine": "e2e-imported" })),
+        (
+            "resize_machine",
+            json!({ "machine": "e2e-imported", "vcpus": 4 }),
+        ),
         ("guest_screenshot", json!({ "machine": "e2e-imported" })),
     ] {
         let res = mcp.call_tool(tool, args).await;

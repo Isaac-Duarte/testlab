@@ -2,7 +2,10 @@
 
 use std::io::IsTerminal;
 
-use lab_core::{CatalogOs, CatalogResponse, JobState, OsFamily, Resources, SizePreset};
+use lab_core::{
+    CatalogOs, CatalogResponse, JobState, Machine, OsFamily, ResizeMachineRequest, Resources,
+    SizePreset,
+};
 use serde_json::Value;
 
 use super::agent::resolve_profile;
@@ -26,6 +29,115 @@ pub(crate) struct CreateArgs {
     pub net: String,
     pub count: Option<u32>,
     pub wait: bool,
+}
+
+/// Parsed arguments for `labctl resize`.
+pub(crate) struct ResizeArgs {
+    pub machine: String,
+    pub size: Option<String>,
+    pub cpus: Option<u32>,
+    pub memory_gib: Option<u64>,
+    pub disk_gib: Option<u64>,
+    pub restart: bool,
+    pub wait: bool,
+}
+
+/// Desired resource changes for [`resolve_resize_request`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResizeSpec {
+    pub size: Option<SizePreset>,
+    pub vcpus: Option<u32>,
+    pub memory_mib: Option<u64>,
+    pub disk_gib: Option<u64>,
+    pub restart: bool,
+}
+
+/// Parse a CLI size preset name (`"small"`, `"medium"`, or `"large"`).
+pub fn parse_size_preset(s: &str) -> Result<SizePreset, ClientError> {
+    match s {
+        "small" => Ok(SizePreset::Small),
+        "medium" => Ok(SizePreset::Medium),
+        "large" => Ok(SizePreset::Large),
+        other => Err(ClientError::local(
+            format!("unknown size preset \"{other}\""),
+            Some("Use small, medium, or large."),
+        )),
+    }
+}
+
+/// Resolve a size preset plus optional per-field overrides into a [`ResizeMachineRequest`] and
+/// the resulting target [`Resources`] for `machine`.
+///
+/// When a preset is selected, its disk size is floored at `machine.resources.disk_gib` so presets
+/// work smoothly on machines whose disk has already been grown. Explicit `vcpus`, `memory_mib`,
+/// or `disk_gib` overrides always win over the preset.
+pub fn resolve_resize_request(
+    machine: &Machine,
+    catalog: Option<&CatalogResponse>,
+    spec: ResizeSpec,
+) -> Result<(ResizeMachineRequest, Resources), ClientError> {
+    if spec.size == Some(SizePreset::Custom) {
+        return Err(ClientError::local(
+            "size must be small, medium, or large",
+            Some("Omit size to change individual vCPU, memory, or disk values."),
+        ));
+    }
+    if spec.size.is_none()
+        && spec.vcpus.is_none()
+        && spec.memory_mib.is_none()
+        && spec.disk_gib.is_none()
+    {
+        return Err(ClientError::local(
+            "say what to change: --size, --cpus, --memory-gib, or --disk-gib",
+            Some("Example: `labctl resize <machine> --size medium --wait`."),
+        ));
+    }
+
+    let preset_res = match spec.size {
+        Some(preset) => {
+            let preset_os = match machine.os {
+                OsFamily::Windows => OsFamily::Windows,
+                _ => OsFamily::Linux,
+            };
+            let res = catalog
+                .and_then(|c| {
+                    c.presets
+                        .iter()
+                        .find(|p| p.id == preset && p.os == preset_os)
+                        .map(|p| Resources {
+                            vcpus: p.vcpus,
+                            memory_mib: p.memory_mib,
+                            disk_gib: p.disk_gib,
+                        })
+                })
+                .or_else(|| Resources::preset(&preset, &machine.os))
+                .ok_or_else(|| {
+                    ClientError::local(
+                        "size must be small, medium, or large",
+                        Some("Omit size to change individual vCPU, memory, or disk values."),
+                    )
+                })?;
+            Some(res)
+        }
+        None => None,
+    };
+
+    let req = ResizeMachineRequest {
+        vcpus: spec.vcpus.or(preset_res.as_ref().map(|p| p.vcpus)),
+        memory_mib: spec
+            .memory_mib
+            .or(preset_res.as_ref().map(|p| p.memory_mib)),
+        disk_gib: spec.disk_gib.or(preset_res
+            .as_ref()
+            .map(|p| p.disk_gib.max(machine.resources.disk_gib))),
+        restart: spec.restart,
+    };
+    let target = Resources {
+        vcpus: req.vcpus.unwrap_or(machine.resources.vcpus),
+        memory_mib: req.memory_mib.unwrap_or(machine.resources.memory_mib),
+        disk_gib: req.disk_gib.unwrap_or(machine.resources.disk_gib),
+    };
+    Ok((req, target))
 }
 
 /// Pick the smallest standard size preset (`Small`, `Medium`, `Large`) that satisfies `entry`'s
@@ -313,6 +425,61 @@ pub(crate) async fn reboot(ctx: &mut Context<'_>, machine: &str) -> Result<(), C
     ctx.finish_job(PendingJob::new(job, raw, &what, true)).await
 }
 
+pub(crate) async fn resize(ctx: &mut Context<'_>, args: ResizeArgs) -> Result<(), ClientError> {
+    let ResizeArgs {
+        machine,
+        size,
+        cpus,
+        memory_gib,
+        disk_gib,
+        restart,
+        wait,
+    } = args;
+    let preset = size.as_deref().map(parse_size_preset).transpose()?;
+    let memory_mib = match memory_gib {
+        Some(g) => Some(g.checked_mul(1024).ok_or_else(|| {
+            ClientError::local(
+                format!("--memory-gib {g} is too large"),
+                Some("Pass memory in GiB (e.g. --memory-gib 8)."),
+            )
+        })?),
+        None => None,
+    };
+    if preset.is_none() && cpus.is_none() && memory_mib.is_none() && disk_gib.is_none() {
+        return Err(ClientError::local(
+            "say what to change: --size, --cpus, --memory-gib, or --disk-gib",
+            Some("Example: `labctl resize <machine> --size medium --wait`."),
+        ));
+    }
+
+    let m = ctx.client.resolve(&machine).await?;
+    let catalog = if preset.is_some() {
+        Some(ctx.client.catalog().await?.0)
+    } else {
+        None
+    };
+    let (req, target) = resolve_resize_request(
+        &m,
+        catalog.as_ref(),
+        ResizeSpec {
+            size: preset,
+            vcpus: cpus,
+            memory_mib,
+            disk_gib,
+            restart,
+        },
+    )?;
+    let (job, raw) = ctx.client.resize_machine(m.id, &req).await?;
+    let what = format!(
+        "Resize {} ({} vCPUs, {} RAM, {} GiB disk)",
+        m.name,
+        target.vcpus,
+        render::mib(target.memory_mib),
+        target.disk_gib
+    );
+    ctx.finish_job(PendingJob::new(job, raw, &what, wait)).await
+}
+
 pub(crate) async fn snapshot(
     ctx: &mut Context<'_>,
     machine: &str,
@@ -575,5 +742,274 @@ mod tests {
             default_size_for(&empty_cat, &ubuntu_desktop),
             SizePreset::Medium
         );
+    }
+
+    #[test]
+    fn resolve_resize_presets_overrides_and_grown_disk() {
+        use crate::client::tests::machine as sample_machine;
+
+        let cat = sample_catalog();
+
+        // 1. Linux preset upgrade (small -> medium) grows disk normally.
+        let linux = sample_machine("web-1", "3f2a0000-0000-4000-8000-000000000001");
+        let (req, target) = resolve_resize_request(
+            &linux,
+            Some(&cat),
+            ResizeSpec {
+                size: Some(SizePreset::Medium),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(req.vcpus, Some(4));
+        assert_eq!(req.memory_mib, Some(4096));
+        assert_eq!(req.disk_gib, Some(40));
+        assert!(!req.restart);
+        assert_eq!(
+            target,
+            Resources {
+                vcpus: 4,
+                memory_mib: 4096,
+                disk_gib: 40,
+            }
+        );
+
+        // 2. Grown disk is preserved when selecting a preset with a smaller disk.
+        let mut grown = sample_machine("web-grown", "3f2a0000-0000-4000-8000-000000000002");
+        grown.resources = Resources {
+            vcpus: 4,
+            memory_mib: 8192,
+            disk_gib: 60,
+        };
+        let (req, target) = resolve_resize_request(
+            &grown,
+            Some(&cat),
+            ResizeSpec {
+                size: Some(SizePreset::Small),
+                restart: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(req.vcpus, Some(2));
+        assert_eq!(req.memory_mib, Some(2048));
+        assert_eq!(req.disk_gib, Some(60));
+        assert!(req.restart);
+        assert_eq!(target.disk_gib, 60);
+
+        // 3. Explicit field overrides win over the preset (including Windows presets).
+        let mut win = sample_machine("win11-1", "3f2a0000-0000-4000-8000-000000000003");
+        win.os = OsFamily::Windows;
+        win.resources = Resources {
+            vcpus: 2,
+            memory_mib: 4096,
+            disk_gib: 64,
+        };
+        let (req, target) = resolve_resize_request(
+            &win,
+            None, // falls back to Resources::preset
+            ResizeSpec {
+                size: Some(SizePreset::Large),
+                vcpus: Some(6),
+                disk_gib: Some(200),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(req.vcpus, Some(6));
+        assert_eq!(req.memory_mib, Some(16384));
+        assert_eq!(req.disk_gib, Some(200));
+        assert_eq!(target.vcpus, 6);
+        assert_eq!(target.memory_mib, 16384);
+        assert_eq!(target.disk_gib, 200);
+
+        // 4. Single-field override leaves other fields None in the request.
+        let (req, target) = resolve_resize_request(
+            &linux,
+            None,
+            ResizeSpec {
+                vcpus: Some(4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(req.vcpus, Some(4));
+        assert_eq!(req.memory_mib, None);
+        assert_eq!(req.disk_gib, None);
+        assert_eq!(target.vcpus, 4);
+        assert_eq!(target.memory_mib, 2048);
+        assert_eq!(target.disk_gib, 24);
+
+        // 5. Empty spec and SizePreset::Custom are rejected locally.
+        let err = resolve_resize_request(&linux, None, ResizeSpec::default()).unwrap_err();
+        assert!(err.message().contains("--size"), "{err}");
+        let err = resolve_resize_request(
+            &linux,
+            None,
+            ResizeSpec {
+                size: Some(SizePreset::Custom),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.message().contains("small, medium, or large"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn resize_cli_validates_locally_and_runs_against_mock_server() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::extract::{Path, State};
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use clap::Parser;
+        use lab_core::{Job, JobKind};
+        use uuid::Uuid;
+
+        use crate::cli::{Cli, run};
+        use crate::client::tests::machine as sample_machine;
+
+        // Local validation fails without hitting the network (closed port 9).
+        let cli = Cli::try_parse_from(["labctl", "--url", "http://127.0.0.1:9", "resize", "web-1"])
+            .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(cli, &mut out, &mut err).await;
+        assert_eq!(code, 1);
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stderr.contains("--size"), "{stderr}");
+        assert!(out.is_empty());
+
+        // Mock server handling machines list, catalog, POST /resize, and GET /jobs/{id}.
+        let mut m = sample_machine("web-1", "3f2a0000-0000-4000-8000-000000000001");
+        m.resources.disk_gib = 60;
+        let machine_id = m.id;
+        let job_id = Uuid::new_v4();
+        let captured: Arc<Mutex<Option<ResizeMachineRequest>>> = Arc::new(Mutex::new(None));
+        let cap_clone = Arc::clone(&captured);
+        let m_for_list = m.clone();
+
+        let router = Router::new()
+            .route(
+                "/api/machines",
+                get(move || {
+                    let list = vec![m_for_list.clone()];
+                    async move { Json(list) }
+                }),
+            )
+            .route("/api/catalog", get(|| async { Json(sample_catalog()) }))
+            .route(
+                "/api/machines/{id}/resize",
+                post(
+                    move |Path(id): Path<Uuid>,
+                          State(cap): State<Arc<Mutex<Option<ResizeMachineRequest>>>>,
+                          Json(req): Json<ResizeMachineRequest>| async move {
+                        assert_eq!(id, machine_id);
+                        *cap.lock().unwrap() = Some(req);
+                        let job = Job {
+                            id: job_id,
+                            kind: JobKind::ResizeMachine,
+                            state: JobState::Queued,
+                            machine_id: Some(id),
+                            user_id: Uuid::nil(),
+                            message: "Resizing".into(),
+                            progress: None,
+                            eta_seconds: None,
+                            step_index: None,
+                            step_count: None,
+                            step_label: None,
+                            steps: vec![],
+                            error: None,
+                            created_at: time::OffsetDateTime::UNIX_EPOCH,
+                            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+                        };
+                        (StatusCode::ACCEPTED, Json(job))
+                    },
+                ),
+            )
+            .route(
+                "/api/jobs/{id}",
+                get(move |Path(id): Path<Uuid>| async move {
+                    assert_eq!(id, job_id);
+                    Json(Job {
+                        id,
+                        kind: JobKind::ResizeMachine,
+                        state: JobState::Succeeded,
+                        machine_id: Some(machine_id),
+                        user_id: Uuid::nil(),
+                        message: "Resized".into(),
+                        progress: Some(1.0),
+                        eta_seconds: None,
+                        step_index: None,
+                        step_count: None,
+                        step_label: None,
+                        steps: vec![],
+                        error: None,
+                        created_at: time::OffsetDateTime::UNIX_EPOCH,
+                        updated_at: time::OffsetDateTime::UNIX_EPOCH,
+                    })
+                }),
+            )
+            .with_state(cap_clone);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let url = format!("http://{addr}");
+
+        // Queued without --wait, preset 'small' preserves grown 60 GiB disk, --cpus overrides preset.
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "--url",
+            &url,
+            "resize",
+            "web-1",
+            "--size",
+            "small",
+            "--cpus",
+            "3",
+            "--restart",
+        ])
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(cli, &mut out, &mut err).await;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(
+            stdout.contains("Resize web-1 (3 vCPUs, 2 GiB RAM, 60 GiB disk): queued as job"),
+            "{stdout}"
+        );
+        let req = captured.lock().unwrap().take().unwrap();
+        assert_eq!(req.vcpus, Some(3));
+        assert_eq!(req.memory_mib, Some(2048));
+        assert_eq!(req.disk_gib, Some(60));
+        assert!(req.restart);
+
+        // With --wait and --json: waits for Succeeded job and prints JSON.
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "--url",
+            &url,
+            "--json",
+            "resize",
+            "web-1",
+            "--memory-gib",
+            "8",
+            "--wait",
+        ])
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(cli, &mut out, &mut err).await;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["kind"], "resize_machine");
+        assert_eq!(v["state"], "succeeded");
+        let req = captured.lock().unwrap().take().unwrap();
+        assert_eq!(req.vcpus, None);
+        assert_eq!(req.memory_mib, Some(8192));
+        assert_eq!(req.disk_gib, None);
+        assert!(!req.restart);
     }
 }

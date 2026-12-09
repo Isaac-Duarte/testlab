@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::McpConfig;
 use super::protocol::{CallToolResult, ContentBlock};
-use crate::cli::{parse_condition, resolve_profile};
+use crate::cli::{ResizeSpec, parse_condition, resolve_profile, resolve_resize_request};
 use crate::client::{Client, ClientError, is_finished, resolve_image};
 use crate::render;
 
@@ -72,6 +72,7 @@ pub(crate) async fn dispatch(
         "start_machine" => start_machine(client, config, args).await,
         "stop_machine" => stop_machine(client, config, args).await,
         "restart_machine" => restart_machine(client, config, args).await,
+        "resize_machine" => resize_machine(client, config, args).await,
         "delete_machine" => delete_machine(client, config, args).await,
         // Snapshots & Base Images
         "list_snapshots" => list_snapshots(client, config, args).await,
@@ -709,6 +710,77 @@ async fn restart_machine(client: &Client, config: &McpConfig, args: Value) -> Ca
         Err(r) => return r,
     };
     let (job, _) = match client.reboot(m.id).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    finish_machine_job(client, m.id, job, args.wait, timeout, true).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResizeMachineArgs {
+    machine: String,
+    size: Option<SizePreset>,
+    vcpus: Option<u32>,
+    memory_mib: Option<u64>,
+    disk_gib: Option<u64>,
+    #[serde(default)]
+    restart: bool,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+}
+
+async fn resize_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+    let args: ResizeMachineArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if args.size == Some(SizePreset::Custom) {
+        return CallToolResult::error(
+            "size must be 'small', 'medium', or 'large' (omit size to set individual vcpus, memory_mib, or disk_gib fields).",
+        );
+    }
+    if args.size.is_none()
+        && args.vcpus.is_none()
+        && args.memory_mib.is_none()
+        && args.disk_gib.is_none()
+    {
+        return CallToolResult::error(
+            "Specify at least one of size, vcpus, memory_mib, or disk_gib.",
+        );
+    }
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let catalog = if args.size.is_some() {
+        match client.catalog().await {
+            Ok((cat, _)) => Some(cat),
+            Err(e) => return CallToolResult::from_client_error(&e),
+        }
+    } else {
+        None
+    };
+    let (req, _) = match resolve_resize_request(
+        &m,
+        catalog.as_ref(),
+        ResizeSpec {
+            size: args.size,
+            vcpus: args.vcpus,
+            memory_mib: args.memory_mib,
+            disk_gib: args.disk_gib,
+            restart: args.restart,
+        },
+    ) {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    let (job, _) = match client.resize_machine(m.id, &req).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -1486,4 +1558,267 @@ async fn guest_pull_file(client: &Client, config: &McpConfig, args: Value) -> Ca
         "encoding": "base64",
         "content_base64": resp.content_base64,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use lab_core::{CatalogResponse, JobKind, ResizeMachineRequest};
+
+    use super::*;
+    use crate::client::tests::machine as sample_machine;
+    use crate::mcp::schema::tool_definitions;
+
+    fn extract_text(res: &CallToolResult) -> &str {
+        match &res.content[0] {
+            ContentBlock::Text { text } => text,
+            ContentBlock::Image { .. } => panic!("expected text content block"),
+        }
+    }
+
+    #[test]
+    fn resize_machine_schema_declares_expected_fields() {
+        let defs = tool_definitions();
+        let tool = defs
+            .iter()
+            .find(|t| t.name == "resize_machine")
+            .expect("resize_machine tool must be registered in schema");
+        let schema = &tool.input_schema;
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["required"], json!(["machine"]));
+        let props = schema["properties"].as_object().unwrap();
+        for field in [
+            "machine",
+            "size",
+            "vcpus",
+            "memory_mib",
+            "disk_gib",
+            "restart",
+            "wait",
+            "timeout_secs",
+        ] {
+            assert!(props.contains_key(field), "missing property {field}");
+        }
+        assert_eq!(props["size"]["enum"], json!(["small", "medium", "large"]));
+        assert_eq!(props["restart"]["default"], json!(false));
+        assert_eq!(props["wait"]["default"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn resize_machine_validates_args_and_enforces_prefix() {
+        let client = Client::new("http://127.0.0.1:9").unwrap();
+        let config = McpConfig::new(Some("e2e-".into())).unwrap();
+
+        // Missing resize fields returns tool error before hitting labd.
+        let DispatchOutcome::Result(res) = dispatch(
+            &client,
+            &config,
+            "resize_machine",
+            json!({ "machine": "e2e-box" }),
+        )
+        .await
+        else {
+            panic!("expected DispatchOutcome::Result");
+        };
+        assert!(res.is_error);
+        assert!(
+            extract_text(&res).contains("Specify at least one"),
+            "{res:?}"
+        );
+
+        // size='custom' is rejected.
+        let DispatchOutcome::Result(res) = dispatch(
+            &client,
+            &config,
+            "resize_machine",
+            json!({ "machine": "e2e-box", "size": "custom" }),
+        )
+        .await
+        else {
+            panic!("expected DispatchOutcome::Result");
+        };
+        assert!(res.is_error);
+        assert!(extract_text(&res).contains("small"), "{res:?}");
+
+        // Out-of-prefix machine name is refused locally without hitting labd.
+        let DispatchOutcome::Result(res) = dispatch(
+            &client,
+            &config,
+            "resize_machine",
+            json!({ "machine": "personal-vm", "vcpus": 4 }),
+        )
+        .await
+        else {
+            panic!("expected DispatchOutcome::Result");
+        };
+        assert!(res.is_error);
+        assert!(
+            extract_text(&res).contains("outside the allowed --prefix 'e2e-'"),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resize_machine_preserves_grown_disk_polls_job_and_returns_machine() {
+        type ResizeMockState = (
+            Arc<Mutex<Option<ResizeMachineRequest>>>,
+            Arc<Mutex<Machine>>,
+        );
+
+        let mut initial = sample_machine("e2e-box", "3f2a0000-0000-4000-8000-000000000001");
+        initial.resources = Resources {
+            vcpus: 4,
+            memory_mib: 8192,
+            disk_gib: 60,
+        };
+        let machine_id = initial.id;
+        let job_id = Uuid::new_v4();
+
+        let state_machine = Arc::new(Mutex::new(initial));
+        let captured: Arc<Mutex<Option<ResizeMachineRequest>>> = Arc::new(Mutex::new(None));
+
+        let m_list = Arc::clone(&state_machine);
+        let m_get = Arc::clone(&state_machine);
+        let m_resize = Arc::clone(&state_machine);
+        let cap_resize = Arc::clone(&captured);
+
+        let router = Router::new()
+            .route(
+                "/api/machines",
+                get(move || {
+                    let list = vec![m_list.lock().unwrap().clone()];
+                    async move { Json(list) }
+                }),
+            )
+            .route(
+                "/api/machines/{id}",
+                get(move |Path(id): Path<Uuid>| {
+                    assert_eq!(id, machine_id);
+                    let m = m_get.lock().unwrap().clone();
+                    async move { Json(m) }
+                }),
+            )
+            .route(
+                "/api/catalog",
+                get(|| async {
+                    Json(CatalogResponse {
+                        os: vec![],
+                        presets: vec![],
+                        media: vec![],
+                    })
+                }),
+            )
+            .route(
+                "/api/machines/{id}/resize",
+                post(
+                    move |Path(id): Path<Uuid>,
+                          State((cap, m_arc)): State<ResizeMockState>,
+                          Json(req): Json<ResizeMachineRequest>| async move {
+                        assert_eq!(id, machine_id);
+                        {
+                            let mut m = m_arc.lock().unwrap();
+                            if let Some(v) = req.vcpus {
+                                m.resources.vcpus = v;
+                            }
+                            if let Some(mem) = req.memory_mib {
+                                m.resources.memory_mib = mem;
+                            }
+                            if let Some(d) = req.disk_gib {
+                                m.resources.disk_gib = d;
+                            }
+                        }
+                        *cap.lock().unwrap() = Some(req);
+                        let job = Job {
+                            id: job_id,
+                            kind: JobKind::ResizeMachine,
+                            state: JobState::Queued,
+                            machine_id: Some(id),
+                            user_id: Uuid::nil(),
+                            message: "Resizing".into(),
+                            progress: None,
+                            eta_seconds: None,
+                            step_index: None,
+                            step_count: None,
+                            step_label: None,
+                            steps: vec![],
+                            error: None,
+                            created_at: time::OffsetDateTime::UNIX_EPOCH,
+                            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+                        };
+                        (StatusCode::ACCEPTED, Json(job))
+                    },
+                ),
+            )
+            .route(
+                "/api/jobs/{id}",
+                get(move |Path(id): Path<Uuid>| async move {
+                    assert_eq!(id, job_id);
+                    Json(Job {
+                        id,
+                        kind: JobKind::ResizeMachine,
+                        state: JobState::Succeeded,
+                        machine_id: Some(machine_id),
+                        user_id: Uuid::nil(),
+                        message: "Resized".into(),
+                        progress: Some(1.0),
+                        eta_seconds: None,
+                        step_index: None,
+                        step_count: None,
+                        step_label: None,
+                        steps: vec![],
+                        error: None,
+                        created_at: time::OffsetDateTime::UNIX_EPOCH,
+                        updated_at: time::OffsetDateTime::UNIX_EPOCH,
+                    })
+                }),
+            )
+            .route(
+                "/api/jobs/{id}/log",
+                get(|| async { Json(Vec::<JobLogLine>::new()) }),
+            )
+            .with_state((cap_resize, m_resize));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = Client::new(&format!("http://{addr}")).unwrap();
+        let config = McpConfig::new(Some("e2e-".into())).unwrap();
+
+        let DispatchOutcome::Result(res) = dispatch(
+            &client,
+            &config,
+            "resize_machine",
+            json!({
+                "machine": "e2e-box",
+                "size": "small",
+                "vcpus": 3,
+                "restart": true
+            }),
+        )
+        .await
+        else {
+            panic!("expected DispatchOutcome::Result");
+        };
+        assert!(!res.is_error, "{res:?}");
+        let body: Value = serde_json::from_str(extract_text(&res)).unwrap();
+        assert_eq!(body["job"]["state"], "succeeded");
+        assert_eq!(body["job"]["kind"], "resize_machine");
+        assert_eq!(body["machine"]["resources"]["vcpus"], 3);
+        assert_eq!(body["machine"]["resources"]["memory_mib"], 2048);
+        assert_eq!(body["machine"]["resources"]["disk_gib"], 60);
+
+        let seen = captured.lock().unwrap().take().unwrap();
+        assert_eq!(seen.vcpus, Some(3));
+        assert_eq!(seen.memory_mib, Some(2048));
+        assert_eq!(seen.disk_gib, Some(60));
+        assert!(seen.restart);
+    }
 }

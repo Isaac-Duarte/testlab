@@ -179,6 +179,29 @@ pub(crate) async fn dispatch_api(
         Command::Start { machine } => machines::start(ctx, &machine).await?,
         Command::Stop { machine, force } => machines::stop(ctx, &machine, force).await?,
         Command::Reboot { machine } => machines::reboot(ctx, &machine).await?,
+        Command::Resize {
+            machine,
+            size,
+            cpus,
+            memory_gib,
+            disk_gib,
+            restart,
+            wait,
+        } => {
+            machines::resize(
+                ctx,
+                machines::ResizeArgs {
+                    machine,
+                    size,
+                    cpus,
+                    memory_gib,
+                    disk_gib,
+                    restart,
+                    wait,
+                },
+            )
+            .await?;
+        }
         Command::Snapshot {
             machine,
             name,

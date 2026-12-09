@@ -59,6 +59,9 @@ describe('catalog choices', () => {
 describe('machine labels', () => {
 	it('names known variants and falls back to the family', () => {
 		expect(osLabel({ os: 'windows', os_variant: 'win11-24h2' })).toBe('Windows 11');
+		expect(osLabel({ os: 'windows', os_variant: 'win10-22h2' })).toBe('Windows 10');
+		expect(osLabel({ os: 'windows', os_variant: 'winsrv-2022' })).toBe('Windows Server 2022');
+		expect(osLabel({ os: 'windows', os_variant: 'winsrv-2025' })).toBe('Windows Server 2025');
 		expect(osLabel({ os: 'linux', os_variant: 'debian-13' })).toBe('Linux (debian-13)');
 		expect(osLabel({ os: 'linux', os_variant: 'unknown' })).toBe('Linux');
 		expect(opensTerminal({ os_variant: 'ubuntu-24.04-server' })).toBe(true);

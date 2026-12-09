@@ -180,6 +180,21 @@ pub enum LabdProbe {
     Unreachable(String),
 }
 
+/// The Secure Boot NVRAM template new Windows machines start from (WP-24).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecureBootVars {
+    /// A firmware descriptor lists a template with Microsoft's keys enrolled.
+    Distro(PathBuf),
+    /// Only an empty template (setup mode): labd enrolls Microsoft's keys into a copy in
+    /// `<data_dir>/firmware` when it starts; `made` is that copy if it exists already.
+    Testlab {
+        template: PathBuf,
+        made: Option<PathBuf>,
+    },
+    /// No Secure Boot firmware descriptor.
+    Missing,
+}
+
 /// Everything doctor learned about the host, raw. Produced by [`probe::gather`], consumed by
 /// [`checks::evaluate`]. Tests build this by hand from fixture strings.
 #[derive(Debug, Clone)]
@@ -208,6 +223,8 @@ pub struct Facts {
     pub swtpm_ldd: Cmd,
     /// Candidate OVMF firmware files that exist, in preference order.
     pub firmware: Vec<PathBuf>,
+    /// Where new Windows machines' Secure Boot keys come from (WP-24).
+    pub secure_boot_vars: SecureBootVars,
     pub qemu_img: Option<PathBuf>,
     pub xorriso: Option<PathBuf>,
     pub docker_bin: Option<PathBuf>,

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use super::parse::{self, CpuVendor, Distro};
-use super::{Bootloader, CheckResult, Cmd, DevAccess, Facts, LabdProbe, Status};
+use super::{Bootloader, CheckResult, Cmd, DevAccess, Facts, LabdProbe, SecureBootVars, Status};
 
 pub const GIB: u64 = 1 << 30;
 /// Free space on the data dir below which doctor warns.
@@ -24,6 +24,7 @@ pub const CHECK_IDS: &[&str] = &[
     "libvirt-network",
     "swtpm",
     "uefi-firmware",
+    "secure-boot-keys",
     "qemu-img",
     "xorriso",
     "docker-forward",
@@ -136,6 +137,7 @@ pub fn evaluate(f: &Facts) -> Vec<CheckResult> {
         libvirt_network(f, libvirt_ok),
         swtpm(f),
         uefi_firmware(f),
+        secure_boot_keys(f),
         tool(
             f,
             "qemu-img",
@@ -541,6 +543,47 @@ pub fn uefi_firmware(f: &Facts) -> CheckResult {
             T,
             "No OVMF UEFI firmware found. Modern VMs (Windows 11, most Linux) need it to boot.",
             pkgs,
+        ),
+    }
+}
+
+/// WP-24: do new Windows machines get Secure Boot with Microsoft's keys?
+pub fn secure_boot_keys(f: &Facts) -> CheckResult {
+    const ID: &str = "secure-boot-keys";
+    const T: &str = "Secure Boot keys";
+    match &f.secure_boot_vars {
+        SecureBootVars::Distro(p) => pass(
+            ID,
+            T,
+            format!(
+                "The firmware package has a template with Microsoft's keys ({}): new Windows machines boot with Secure Boot on.",
+                p.display()
+            ),
+        ),
+        SecureBootVars::Testlab { made: Some(p), .. } => pass(
+            ID,
+            T,
+            format!(
+                "labd made a template with Microsoft's keys ({}): new Windows machines boot with Secure Boot on. Machines created before keep Secure Boot in setup mode.",
+                p.display()
+            ),
+        ),
+        SecureBootVars::Testlab {
+            template,
+            made: None,
+        } => pass(
+            ID,
+            T,
+            format!(
+                "The firmware package's template ({}) has no keys; labd adds Microsoft's keys to a copy in its data folder when it starts (secure_boot_keys = true, the default).",
+                template.display()
+            ),
+        ),
+        SecureBootVars::Missing => warn(
+            ID,
+            T,
+            "No Secure Boot firmware template found, so Windows machines can't boot with Secure Boot.",
+            install(f.distro, "edk2-ovmf", "ovmf", "edk2-ovmf"),
         ),
     }
 }
@@ -1245,6 +1288,7 @@ mod tests {
             swtpm_setup: Some("/usr/bin/swtpm_setup".into()),
             swtpm_ldd: Cmd::ok("\tlibcrypto.so.4 => /usr/lib/libcrypto.so.4 (0x1)\n"),
             firmware: vec!["/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd".into()],
+            secure_boot_vars: SecureBootVars::Distro("/usr/share/OVMF/OVMF_VARS_4M.ms.fd".into()),
             qemu_img: Some("/usr/bin/qemu-img".into()),
             xorriso: Some("/usr/bin/xorriso".into()),
             docker_bin: Some("/usr/bin/docker".into()),
@@ -1642,6 +1686,32 @@ mod tests {
         assert_eq!(one(&f, "uefi-firmware").status, Status::Warn);
         f.firmware.clear();
         assert_eq!(one(&f, "uefi-firmware").status, Status::Fail);
+    }
+
+    #[test]
+    fn secure_boot_keys_cases() {
+        let mut f = healthy();
+        let r = one(&f, "secure-boot-keys");
+        assert_eq!(r.status, Status::Pass);
+        assert!(r.detail.contains("OVMF_VARS_4M.ms.fd"), "{}", r.detail);
+        f.secure_boot_vars = SecureBootVars::Testlab {
+            template: "/usr/share/edk2/x64/OVMF_VARS.4m.fd".into(),
+            made: None,
+        };
+        let r = one(&f, "secure-boot-keys");
+        assert_eq!(r.status, Status::Pass);
+        assert!(r.detail.contains("when it starts"), "{}", r.detail);
+        f.secure_boot_vars = SecureBootVars::Testlab {
+            template: "/usr/share/edk2/x64/OVMF_VARS.4m.fd".into(),
+            made: Some("/data/firmware/OVMF_VARS.testlab-ms-v1.abc.fd".into()),
+        };
+        let r = one(&f, "secure-boot-keys");
+        assert!(r.detail.contains("/data/firmware/"), "{}", r.detail);
+        assert!(r.detail.contains("setup mode"), "{}", r.detail);
+        f.secure_boot_vars = SecureBootVars::Missing;
+        let r = one(&f, "secure-boot-keys");
+        assert_eq!(r.status, Status::Warn);
+        assert_eq!(r.fix.as_deref(), Some("sudo pacman -S --needed edk2-ovmf"));
     }
 
     #[test]

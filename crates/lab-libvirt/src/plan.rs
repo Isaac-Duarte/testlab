@@ -140,6 +140,7 @@ mod tests {
                 vars_format: "raw".into(),
                 secure_boot: false,
                 enrolled_keys: false,
+                generated_keys: false,
             }),
             secure: Some(Firmware {
                 code: "/fw/OVMF_CODE.secboot.4m.fd".into(),
@@ -148,6 +149,7 @@ mod tests {
                 vars_format: "raw".into(),
                 secure_boot: true,
                 enrolled_keys: true,
+                generated_keys: false,
             }),
         }
     }
@@ -197,6 +199,40 @@ mod tests {
 
     fn all<'a, 'i>(doc: &'a Document<'i>, tag: &str) -> Vec<Node<'a, 'i>> {
         doc.descendants().filter(|n| n.has_tag_name(tag)).collect()
+    }
+
+    #[test]
+    fn testlab_enrolled_keys_dont_ask_libvirt_for_them() {
+        let mut fw = fwset();
+        if let Some(s) = fw.secure.as_mut() {
+            s.generated_keys = true;
+            s.vars_template = "/data/firmware/OVMF_VARS.testlab-ms-v1.x.fd".into();
+        }
+        let s = spec(OsFamily::Windows, false, false);
+        let p = plan(PlanInputs {
+            spec: &s,
+            network: "default".into(),
+            firmware: &fw,
+            machine_dir: Path::new("/m/tl-alice-box-3f2a"),
+            render_node: None,
+            created: "2026-12-08T00:00:00Z".into(),
+            uuid: uuid::Uuid::nil(),
+            console_password: "pw".into(),
+            base_image: None,
+            install_media: vec![],
+            instance: "0f0e0d0c-test-inst".into(),
+        })
+        .unwrap();
+        let xml = render_domain(&p);
+        assert!(
+            xml.contains("<feature enabled='no' name='enrolled-keys'/>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<feature enabled='yes' name='secure-boot'/>"));
+        assert_eq!(
+            p.firmware.vars_template,
+            Path::new("/data/firmware/OVMF_VARS.testlab-ms-v1.x.fd")
+        );
     }
 
     #[test]

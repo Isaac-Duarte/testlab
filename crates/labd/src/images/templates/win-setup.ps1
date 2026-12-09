@@ -67,7 +67,11 @@ Step 'no new-network prompt' {
 Step 'no device encryption' {
     New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker' -Force | Out-Null
     Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker' -Name PreventDeviceEncryption -Value 1 -Type DWord
-    $v = Get-BitLockerVolume -MountPoint 'C:' -ErrorAction SilentlyContinue
+    # Windows Server has no BitLocker cmdlets unless the feature is installed.
+    $v = $null
+    if (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue) {
+        $v = Get-BitLockerVolume -MountPoint 'C:' -ErrorAction SilentlyContinue
+    }
     if ($v -and $v.VolumeStatus -ne 'FullyDecrypted') { Disable-BitLocker -MountPoint 'C:' | Out-Null; Say 'BitLocker was on; decrypting' }
 }
 Step 'clone first-boot script' {

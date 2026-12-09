@@ -31,7 +31,7 @@
 		{ label: 'Take snapshot', kind: 'sec', what: 'Saves disk and memory as they are now, so you can return to this point.', safe: 'Always safe', s: 'ok' },
 		{ label: 'Go back to this', kind: 'sec', what: 'Returns the machine to a snapshot. Later changes are lost unless you snapshot first (offered in the dialog).', safe: 'Undo by snapshotting first', s: 'mid' },
 		{ label: 'Reset to clean', kind: 'sec', what: 'Returns to clean: the machine right after setup, before the agent and your changes. Other snapshots are kept.', safe: 'Undo by snapshotting first', s: 'mid' },
-		{ label: 'Make base image', kind: 'sec', what: 'Windows only. Generalizes the machine with sysprep and saves it as a base image anyone can create machines from, with its apps and settings. About 15 minutes; the machine is then put back as it was.', safe: 'Safe. The machine comes back unchanged', s: 'ok' },
+		{ label: 'Make base image', kind: 'sec', what: 'Windows only. Generalizes the machine with sysprep and saves it as a base image anyone can create machines from, with its apps and settings (Store apps too: they don’t update on their own, so sysprep keeps them). About 15 minutes; the machine is then put back as it was.', safe: 'Safe. The machine comes back unchanged', s: 'ok' },
 		{ label: 'Share', kind: 'sec', what: `${SHARE_HELP} Deleting, going back to a snapshot and unsharing stay with you and admins.`, safe: 'Turn it off any time', s: 'ok' },
 		{ label: 'Delete machine', kind: 'red', what: 'Permanently removes the machine, its disk and snapshots. Requires typing its name.', safe: 'Can’t be undone', s: 'care' }
 	];

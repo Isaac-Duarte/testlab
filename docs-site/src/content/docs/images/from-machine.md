@@ -5,7 +5,7 @@ description: Turn a Windows machine you've set up into a base image that new mac
 
 Set up a Windows machine the way you need it (apps, settings, files, the ControlUp agent) and make a **base image** from it. New machines can then start from that image instead of a fresh install. Each new machine still gets its own name, password and Windows identity.
 
-Only **Windows** machines can become base images for now. You need to own the machine (or be an admin). Everyone can create machines from the image.
+Only **Windows** machines (10, 11, Server 2022 and 2025) can become base images for now. You need to own the machine (or be an admin). Everyone can create machines from the image.
 
 ## Make the image
 
@@ -18,13 +18,26 @@ labctl make-image win11-test "Win11 + Office" -d "Office 2024 and the test docum
 Testlab then:
 
 1. takes a safety snapshot of the machine (`before-base-image`), with its memory if it's running;
-2. starts it if it was stopped, waits for Windows, signs everyone out, removes Store apps installed or updated for one user only (sysprep refuses them), and generalizes Windows with sysprep;
+2. starts it if it was stopped, waits for Windows, signs everyone out, removes any Store apps updated for one user only (sysprep refuses them; normally there are none, see below), and generalizes Windows with sysprep;
 3. saves the disk as a new, independent base image (it doesn't depend on the catalog image the machine came from);
 4. goes back to the safety snapshot and deletes it, so the machine is exactly as it was: running if it was running.
 
 It takes about 15 minutes. The machine can't be used meanwhile, and open consoles disconnect. The image takes up to the machine's disk size on the host (usually much less), plus the machine's memory size while the job runs.
 
-Store apps that the Store updated after setup count as installed for one user, so Notepad, Calculator, Photos, Terminal and the Store itself are usually missing on machines made from the image (the source machine keeps them). Desktop apps (installed with an .exe or .msi) aren't affected.
+### Store apps
+
+Store apps (Notepad, Calculator, Terminal, Photos, the Store itself) are kept in the image. sysprep refuses a Store app that was updated for one user only, and the Store updates the inbox apps within minutes of a machine going online, so Windows machines in Testlab don't update Store apps automatically: they have the machine policy *Turn off Automatic Download and Install of updates* (`HKLM\SOFTWARE\Policies\Microsoft\WindowsStore`, `AutoDownload` = 2), plus the Store's own setting and no suggested apps. Updating an app by hand in the Store still works.
+
+If a Store app was updated anyway (by hand, or on a machine created before this policy), the job removes it so sysprep can run: machines made from the image lack it, and the job log lists it. The source machine keeps it. Desktop apps (installed with an .exe or .msi) aren't affected.
+
+To let the Store update apps on one machine, run as administrator:
+
+```powershell
+reg delete HKLM\SOFTWARE\Policies\Microsoft\WindowsStore /v AutoDownload /f
+reg delete HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsStore\WindowsUpdate /v AutoDownload /f
+```
+
+A base image made from that machine then loses the apps the Store updated.
 
 If anything fails or you cancel, the machine is put back the same way and no image is kept. The job log has sysprep's own error, for example a Store app it couldn't remove, or updates waiting for a restart (restart the machine, let them finish, then try again).
 
@@ -36,7 +49,7 @@ If the machine is stopped, it has to boot for sysprep, and the agent starts then
 
 ## Use it
 
-On **New machine**, pick **Windows 11**: base images made from machines are listed under **Start from**. Or press **New machine from it** on **Images**. A new machine's disk is at least the size of the image's source machine; the system's minimum size applies as for a fresh install.
+On **New machine**, pick the system the machine runs (for example **Windows 11**): base images made from machines are listed under **Start from**. Or press **New machine from it** on **Images**. A new machine's disk is at least the size of the image's source machine; the system's minimum size applies as for a fresh install.
 
 ## Rename or delete
 

@@ -45,7 +45,9 @@ export interface OsChoice {
 /** Presentation for the catalog ids we know; anything else gets sensible defaults. */
 const KNOWN: Record<string, { name: string; kind: OsKind; prefix: string; terminal?: boolean; gpu?: boolean }> = {
 	'win11-24h2': { name: 'Windows 11', kind: 'win', prefix: 'win11' },
-	'winsrv-2025': { name: 'Windows Server 2025', kind: 'win', prefix: 'winsrv' },
+	'win10-22h2': { name: 'Windows 10', kind: 'win', prefix: 'win10' },
+	'winsrv-2025': { name: 'Windows Server 2025', kind: 'win', prefix: 'srv2025' },
+	'winsrv-2022': { name: 'Windows Server 2022', kind: 'win', prefix: 'srv2022' },
 	'ubuntu-24.04-desktop': { name: 'Ubuntu Desktop 24.04', kind: 'linux', prefix: 'ubuntu-desk' },
 	'ubuntu-24.04-server': { name: 'Ubuntu Server 24.04', kind: 'linux', prefix: 'ubuntu-srv', terminal: true },
 	'fedora-45-workstation': { name: 'Fedora 45 Workstation', kind: 'linux', prefix: 'fedora' },

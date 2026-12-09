@@ -18,6 +18,11 @@
 #                   page                a web page where an admin downloads it by hand
 #                   url + file          a download; checked against `sha256`, or against the
 #                                       `file` line of the checksum list at `sha256_url`
+#   windows       (autounattend) image_name: the edition's NAME inside install.wim/.esd;
+#                 product_key: Microsoft's public generic/KMS client setup key for it (installs
+#                 without activating), left out for evaluation media; drivers: the virtio-win
+#                 folder for this version (w10, w11, 2k22, 2k25); server: Windows Server
+#                 (clones also set the built-in Administrator's password); locale
 #   needs         other catalog/media ids the build needs (e.g. virtio-win; for cloud_build,
 #                 exactly one cloud_init entry: the image it's built on)
 #   build         cloud_build only: what the build installs (`desktop`: Ubuntu's GNOME desktop)
@@ -44,12 +49,90 @@ os:
       image_name: Windows 11 Pro
       product_key: VK7JG-NPHTM-C97JM-9MPGT-3V66T
       locale: en-US
+      drivers: w11
     needs: [virtio-win]
     min: { vcpus: 2, memory_mib: 4096, disk_gib: 64 }
     # Measured: a clone is a signed-in desktop in ~8 min (one automatic restart); a golden
     # build takes ~15 min on this host.
     minutes: 8
     build_minutes: 15
+
+  - id: win10-22h2
+    os: windows
+    name: Windows 10
+    variant: Pro 22H2
+    description: Windows 10 Pro. Older-client and agent compatibility testing.
+    install: autounattend
+    source:
+      provide: iso
+      page: https://www.microsoft.com/software-download/windows10ISO
+      # The download page shows SHA-256 hashes per language for the current ISO only, and
+      # they change with each refresh, so none is pinned here.
+      hint: >-
+        Download the Windows 10 (22H2, 64-bit) ISO from https://www.microsoft.com/software-download/windows10ISO,
+        copy it to the host, then run `labctl image add win10-22h2 /path/to/Win10.iso`.
+    windows:
+      # Consumer ISO (Home, Pro, Education...): install Pro with its generic setup key.
+      image_name: Windows 10 Pro
+      product_key: VK7JG-NPHTM-C97JM-9MPGT-3V66T
+      locale: en-US
+      drivers: w10
+    needs: [virtio-win]
+    # The golden image's disk is 64 GB, so no clone can be smaller.
+    min: { vcpus: 2, memory_mib: 4096, disk_gib: 64 }
+    minutes: 8
+    build_minutes: 20
+
+  - id: winsrv-2025
+    os: windows
+    name: Windows Server 2025
+    variant: Datacenter evaluation
+    description: Desktop Experience. AD, RDS and server roles. 180-day evaluation.
+    install: autounattend
+    source:
+      provide: iso
+      page: https://www.microsoft.com/evalcenter/download-windows-server-2025
+      # Microsoft publishes no checksums for evaluation ISOs and refreshes them.
+      hint: >-
+        Download the Windows Server 2025 evaluation ISO (64-bit, English) from
+        https://www.microsoft.com/evalcenter/download-windows-server-2025, copy it to the host,
+        then run `labctl image add winsrv-2025 /path/to/SERVER_EVAL_x64FRE_en-us.iso`.
+    windows:
+      # Index 4 of the evaluation ISO's install.wim (Datacenter, Desktop Experience; checked
+      # on 26100.1742). Evaluation media installs without a key; it runs for 180 days. To
+      # keep it, convert it with `DISM /Online /Set-Edition:ServerDatacenter` and a licence key.
+      image_name: Windows Server 2025 SERVERDATACENTER
+      locale: en-US
+      drivers: 2k25
+      server: true
+    needs: [virtio-win]
+    min: { vcpus: 2, memory_mib: 4096, disk_gib: 64 }
+    minutes: 6
+    build_minutes: 20
+
+  - id: winsrv-2022
+    os: windows
+    name: Windows Server 2022
+    variant: Datacenter evaluation
+    description: Desktop Experience. AD, RDS and server roles. 180-day evaluation.
+    install: autounattend
+    source:
+      provide: iso
+      page: https://www.microsoft.com/evalcenter/download-windows-server-2022
+      hint: >-
+        Download the Windows Server 2022 evaluation ISO (64-bit, English) from
+        https://www.microsoft.com/evalcenter/download-windows-server-2022, copy it to the host,
+        then run `labctl image add winsrv-2022 /path/to/SERVER_EVAL_x64FRE_en-us.iso`.
+    windows:
+      # Index 4 of the evaluation ISO's install.wim (Datacenter, Desktop Experience).
+      image_name: Windows Server 2022 SERVERDATACENTER
+      locale: en-US
+      drivers: 2k22
+      server: true
+    needs: [virtio-win]
+    min: { vcpus: 2, memory_mib: 4096, disk_gib: 64 }
+    minutes: 6
+    build_minutes: 20
 
   - id: ubuntu-24.04-server
     os: linux
@@ -80,16 +163,6 @@ os:
     # desktop install 26 min, whole build 28 min; a clone is ready in about 2.5 min.
     minutes: 3
     build_minutes: 30
-
-  - id: winsrv-2025
-    os: windows
-    name: Windows Server 2025
-    variant: Datacenter
-    description: Datacenter. AD, RDS and server roles.
-    install: manual
-    min: { vcpus: 2, memory_mib: 4096, disk_gib: 64 }
-    minutes: 4
-    unavailable: Windows Server isn't in the image library yet.
 
   - id: fedora-45-workstation
     os: linux

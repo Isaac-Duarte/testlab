@@ -41,6 +41,9 @@ pub async fn build(
         // labd's stop job enforces the same limit; both fail with "Use Force stop".
         cfg.shutdown_timeout = Duration::from_secs(config.stop_timeout_secs);
         cfg.instance_id = instance_id.to_owned();
+        if config.secure_boot_keys {
+            cfg.secure_boot_keys_dir = Some(config.data_dir.join("firmware"));
+        }
         match lab_libvirt::LibvirtProvider::connect(&config.libvirt_uri, cfg).await {
             Ok(p) => {
                 tracing::info!(uri = %config.libvirt_uri, "libvirt backend connected");

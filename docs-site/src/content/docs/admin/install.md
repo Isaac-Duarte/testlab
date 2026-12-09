@@ -79,5 +79,6 @@ Uninstall never stops or deletes a machine. `--purge` refuses while any Testlab 
 | `guacd_addr` | `127.0.0.1:4822` | The console service. |
 | `stop_timeout_secs` | `180` | How long Stop waits for a clean shutdown. |
 | `import_existing_vms` | `false` | Show VMs that were on the host before Testlab (read only). |
+| `secure_boot_keys` | `true` | New Windows machines boot with Secure Boot enforced (Microsoft's keys). See [Secure Boot](/docs/images/catalog/#secure-boot). |
 
 The commented example lists every key. `dev_user` and `dev_fake_provider` are for development only; the installer refuses to go live with them set.

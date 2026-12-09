@@ -5,6 +5,7 @@
 #    WP-21): Windows Setup then keeps the account and its profile and sets its password from
 #    the answer file in the oobeSystem pass (seen live). Changing it here doesn't work: the
 #    Workstation service isn't running yet in this pass,
+#  * sets machine policies: no automatic Store app updates, no Server Manager at sign-in,
 #  * puts that answer file where Windows Setup looks for the oobeSystem pass (skip the setup
 #    screens, create the local account, sign it in once). Setup rewrites
 #    C:\Windows\Panther\unattend.xml at the end of this pass, so the file goes to
@@ -51,6 +52,26 @@ if ($x) {
             }
         }
     } catch { Log "Couldn't look up the local account: $_" }
+}
+
+# Machine policies (WP-24), also for clones of images made before they were in the golden
+# build: no automatic Store app updates (sysprep refuses Store apps updated for one user, so
+# "Make base image" would have to remove them), no suggested Store apps, no Server Manager
+# at sign-in on Windows Server. To let the Store update apps on one machine, delete the
+# AutoDownload values (see Testlab's docs: Images > Base image from a machine).
+$policies = @(
+    @('HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore', 'AutoDownload', 2),
+    @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsStore\WindowsUpdate', 'AutoDownload', 2),
+    @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent', 'DisableWindowsConsumerFeatures', 1),
+    @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\Server\ServerManager', 'DoNotOpenAtLogon', 1)
+)
+foreach ($p in $policies) {
+    try {
+        # New-Item -Force on a key that exists would empty it.
+        if (-not (Test-Path $p[0])) { New-Item -Path $p[0] -Force -ErrorAction Stop | Out-Null }
+        New-ItemProperty -Path $p[0] -Name $p[1] -Value $p[2] -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+        Log "Policy $($p[0]) $($p[1]) = $($p[2])"
+    } catch { Log "Couldn't set $($p[0]) $($p[1]): $_" }
 }
 
 $dir = 'C:\Windows\Panther\Unattend'

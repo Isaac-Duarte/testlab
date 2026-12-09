@@ -67,14 +67,31 @@ impl Source {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowsSettings {
+    /// Edition to install: the image's NAME inside `sources/install.wim` (or `.esd`).
     pub image_name: String,
-    pub product_key: String,
+    /// Setup key for that edition (Microsoft's public generic or KMS client key: installs
+    /// without activating). None for evaluation media, which installs without a key (and
+    /// refuses one that doesn't match).
+    #[serde(default)]
+    pub product_key: Option<String>,
     #[serde(default = "default_locale")]
     pub locale: String,
+    /// Folder of the virtio-win drivers for this Windows version (`w10`, `w11`, `2k22`,
+    /// `2k25`: `viostor\<drivers>\amd64` on the virtio-win disc).
+    #[serde(default = "default_drivers")]
+    pub drivers: String,
+    /// Windows Server: OOBE needs the built-in Administrator's password, which clones get
+    /// set to the machine's password.
+    #[serde(default)]
+    pub server: bool,
 }
 
 fn default_locale() -> String {
     "en-US".into()
+}
+
+fn default_drivers() -> String {
+    "w11".into()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -223,6 +240,27 @@ impl Catalog {
                     ));
                 }
             }
+            if let Some(w) = &o.windows {
+                let ok = !w.drivers.is_empty()
+                    && w.drivers
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '.');
+                let key_ok = w.product_key.as_deref().is_none_or(|k| {
+                    k.len() == 29
+                        && k.split('-').count() == 5
+                        && k.split('-')
+                            .all(|g| g.len() == 5 && g.chars().all(|c| c.is_ascii_alphanumeric()))
+                });
+                if !ok || !key_ok || w.image_name.trim().is_empty() {
+                    return Err(LabError::invalid(
+                        format!(
+                            "catalog entry {} has invalid `windows:` settings (image_name, product_key XXXXX-XXXXX-XXXXX-XXXXX-XXXXX, drivers)",
+                            o.id
+                        ),
+                        None,
+                    ));
+                }
+            }
             if o.install == InstallMethod::CloudInit && !o.source.downloadable() {
                 return Err(LabError::invalid(
                     format!("catalog entry {} (cloud_init) has no download url", o.id),
@@ -309,9 +347,48 @@ mod tests {
         assert!(desk.unavailable.is_none());
         assert!(desk.min.memory_mib >= 4096);
         // Same ids the web UI's static list uses.
-        for id in ["winsrv-2025", "chromeos-flex", "macos-15"] {
+        for id in ["chromeos-flex", "macos-15"] {
             assert!(c.os_entry(id).unwrap().unavailable.is_some(), "{id}");
         }
+        // WP-24: more Windows versions, built like Windows 11.
+        for (id, drivers, key, server) in [
+            ("win11-24h2", "w11", true, false),
+            ("win10-22h2", "w10", true, false),
+            ("winsrv-2025", "2k25", false, true),
+            ("winsrv-2022", "2k22", false, true),
+        ] {
+            let o = c.os_entry(id).unwrap();
+            assert_eq!(o.install, InstallMethod::Autounattend, "{id}");
+            assert!(o.unavailable.is_none(), "{id}");
+            assert!(o.source.page.is_some() && o.source.hint.is_some(), "{id}");
+            assert_eq!(o.needs, ["virtio-win"], "{id}");
+            // Clones can't be smaller than the 64 GB build disk.
+            assert!(o.min.disk_gib >= 64 && o.min.memory_mib >= 4096, "{id}");
+            let w = o.windows.as_ref().unwrap();
+            assert_eq!(w.drivers, drivers);
+            assert_eq!(w.product_key.is_some(), key, "{id}");
+            assert_eq!(w.server, server, "{id}");
+        }
+        let srv = c.os_entry("winsrv-2025").unwrap();
+        assert_eq!(
+            srv.windows.as_ref().unwrap().image_name,
+            "Windows Server 2025 SERVERDATACENTER"
+        );
+    }
+
+    #[test]
+    fn windows_settings_are_checked() {
+        let entry = |w: &str| {
+            format!(
+                "os:\n  - {{id: w, os: windows, name: W, install: autounattend, windows: {w}, min: {{vcpus: 1, memory_mib: 512, disk_gib: 8}}, minutes: 1}}\n"
+            )
+        };
+        assert!(Catalog::parse(&entry("{image_name: Windows 10 Pro}")).is_ok());
+        let ok = "{image_name: Windows 10 Pro, product_key: VK7JG-NPHTM-C97JM-9MPGT-3V66T, drivers: w10}";
+        assert!(Catalog::parse(&entry(ok)).is_ok());
+        assert!(Catalog::parse(&entry("{image_name: X, product_key: ABC}")).is_err());
+        assert!(Catalog::parse(&entry("{image_name: X, drivers: ../w11}")).is_err());
+        assert!(Catalog::parse(&entry("{image_name: ' '}")).is_err());
     }
 
     #[test]

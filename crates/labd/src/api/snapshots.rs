@@ -31,6 +31,21 @@ fn validate_snapshot_name(name: &str) -> LabResult<()> {
     Ok(())
 }
 
+/// The "clean" snapshot (taken when the machine is created) is what "Reset to clean" goes
+/// back to, so nobody deletes it through Testlab, admins included (ADR-0002 has no admin
+/// override for it). Deleting the machine removes it with the rest.
+fn refuse_clean(name: &str) -> LabResult<()> {
+    if name == super::machines::CLEAN_SNAPSHOT {
+        return Err(LabError::invalid(
+            "The \"clean\" snapshot can't be deleted: Reset to clean needs it",
+            Some(
+                "Delete other snapshots to free space, or delete the machine to remove all of them.",
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Audit a snapshot action; the detail carries the machine's name (as machine entries do).
 async fn audit(
     st: &AppState,
@@ -133,6 +148,13 @@ pub async fn revert_snapshot(
     validate_snapshot_name(&name)?;
     let m = load_manageable(&st, &user, id, "go back to a snapshot").await?;
     super::machines::not_archived(&m)?;
+    // A snapshot taken while the machine ran brings it back running: on a stopped machine
+    // that's a start, so Start's checks apply (unknown snapshots are treated the same way).
+    if !super::machines::is_active(&m.state)
+        && db::snapshot_was_running(&st.db, id, &name).await? != Some(false)
+    {
+        super::machines::check_can_run(&st, &user, &m).await?;
+    }
     let provider = provider_for(&st, &m.provider)?;
     let (st2, snap, backend_ref) = (st.clone(), name.clone(), m.backend_ref.clone());
     let job = st
@@ -174,6 +196,7 @@ pub async fn delete_snapshot(
     validate_snapshot_name(&name)?;
     let m = load_manageable(&st, &user, id, "delete snapshots").await?;
     super::machines::not_archived(&m)?;
+    refuse_clean(&name)?;
     let provider = provider_for(&st, &m.provider)?;
     let (st2, snap, backend_ref) = (st.clone(), name.clone(), m.backend_ref.clone());
     let job = st

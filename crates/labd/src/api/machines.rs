@@ -259,7 +259,7 @@ fn provider_kind_for(os: &OsFamily) -> ProviderKind {
 }
 
 /// States that hold (or are about to hold) host RAM and count against `max_running`.
-fn is_active(s: &MachineState) -> bool {
+pub fn is_active(s: &MachineState) -> bool {
     matches!(
         s,
         MachineState::Running
@@ -379,6 +379,17 @@ pub fn check_running_quota(
         )));
     }
     Ok(())
+}
+
+/// What Start checks before a stopped machine runs (also going back to a snapshot taken
+/// while it was running, which starts it): the owner's running quotas and free host RAM.
+pub async fn check_can_run(st: &AppState, user: &CurrentUser, m: &Machine) -> LabResult<()> {
+    let owner = db::get_user(&st.db, m.owner_id)
+        .await?
+        .ok_or_else(|| LabError::not_found("The machine's owner"))?;
+    let owned = db::list_owned_machines(&st.db, owner.id).await?;
+    check_running_quota(&owner, user, &owned, Some(m.id), &m.resources)?;
+    admit(st, m.resources.memory_mib, Some(m.id)).await
 }
 
 /// RAM admission control at start time.
@@ -919,12 +930,7 @@ pub async fn start_machine(
         )
         .await;
     }
-    let owner = db::get_user(&st.db, m.owner_id)
-        .await?
-        .ok_or_else(|| LabError::not_found("The machine's owner"))?;
-    let owned = db::list_owned_machines(&st.db, owner.id).await?;
-    check_running_quota(&owner, &user, &owned, Some(id), &m.resources)?;
-    admit(&st, m.resources.memory_mib, Some(id)).await?;
+    check_can_run(&st, &user, &m).await?;
 
     audit(&st, &user, "machine.start", &m, serde_json::json!({})).await?;
     // Mark it starting before queueing, so concurrent admissions count its RAM.

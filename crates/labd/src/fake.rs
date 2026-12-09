@@ -18,6 +18,9 @@ pub struct FakeVm {
     pub resources: Resources,
     pub os: Option<OsFamily>,
     pub snapshots: Vec<Snapshot>,
+    /// Names of the snapshots taken while it ran: going back to one of them leaves it
+    /// running (with its memory), to any other leaves it shut off, as with libvirt.
+    pub running_snapshots: Vec<String>,
     /// Whose VM it is, like the libvirt provider's classes (WP-17): `create()` makes `Ours`,
     /// `add_existing` `Unmanaged`, `add_legacy` `Legacy`.
     pub ownership: Ownership,
@@ -165,6 +168,7 @@ impl FakeProvider {
                 resources,
                 os: None,
                 snapshots: vec![],
+                running_snapshots: vec![],
                 ownership,
                 foreign,
             },
@@ -327,6 +331,7 @@ impl Provider for FakeProvider {
                 resources: spec.resources.clone(),
                 os: Some(spec.os),
                 snapshots: vec![],
+                running_snapshots: vec![],
                 ownership: Ownership::Ours,
                 foreign: false,
             },
@@ -399,6 +404,9 @@ impl Provider for FakeProvider {
             for s in &mut vm.snapshots {
                 s.is_current = false;
             }
+            if vm.state == MachineState::Running {
+                vm.running_snapshots.push(name.to_owned());
+            }
             vm.snapshots.push(Snapshot {
                 name: name.to_owned(),
                 description: description.to_owned(),
@@ -421,6 +429,11 @@ impl Provider for FakeProvider {
             for s in &mut vm.snapshots {
                 s.is_current = s.name == name;
             }
+            vm.state = if vm.running_snapshots.iter().any(|s| s == name) {
+                MachineState::Running
+            } else {
+                MachineState::Stopped
+            };
             Ok(())
         })
     }
@@ -431,6 +444,7 @@ impl Provider for FakeProvider {
         self.with_vm(backend_ref, |vm| {
             let before = vm.snapshots.len();
             vm.snapshots.retain(|s| s.name != name);
+            vm.running_snapshots.retain(|s| s != name);
             if vm.snapshots.len() == before {
                 return Err(LabError::not_found(format!("Snapshot \"{name}\"")));
             }
@@ -647,6 +661,7 @@ impl Provider for FakeProvider {
                 resources,
                 os: serde_json::from_value(def["os"].clone()).unwrap_or(None),
                 snapshots: vec![],
+                running_snapshots: vec![],
                 ownership: Ownership::Ours,
                 foreign: false,
             },

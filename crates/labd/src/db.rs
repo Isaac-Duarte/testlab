@@ -799,14 +799,17 @@ pub async fn clear_archive(db: &Db, id: Uuid, state: &MachineState) -> LabResult
 
 // ---------- snapshot metadata ----------
 
-/// Remember who took a snapshot (replaces an older record with the same name), and the
-/// machine's agent state at that moment (restored when going back to it).
+/// Remember who took a snapshot (replaces an older record with the same name), the
+/// machine's agent state at that moment (restored when going back to it) and whether it was
+/// running (going back to it then starts the machine).
 pub async fn record_snapshot(db: &Db, machine_id: Uuid, name: &str, by: &str) -> LabResult<()> {
     sqlx::query(
-        "INSERT INTO snapshot_meta (machine_id, name, created_by, created_at, agent_state)
-         VALUES (?1, ?2, ?3, ?4, (SELECT agent_state FROM machines WHERE id = ?1))
+        "INSERT INTO snapshot_meta (machine_id, name, created_by, created_at, agent_state, running)
+         VALUES (?1, ?2, ?3, ?4, (SELECT agent_state FROM machines WHERE id = ?1),
+                 (SELECT state IN ('running', 'paused', 'starting', 'creating') FROM machines WHERE id = ?1))
          ON CONFLICT(machine_id, name) DO UPDATE SET created_by = excluded.created_by,
-             created_at = excluded.created_at, agent_state = excluded.agent_state",
+             created_at = excluded.created_at, agent_state = excluded.agent_state,
+             running = excluded.running",
     )
     .bind(machine_id.to_string())
     .bind(name)
@@ -816,6 +819,23 @@ pub async fn record_snapshot(db: &Db, machine_id: Uuid, name: &str, by: &str) ->
     .await
     .db()?;
     Ok(())
+}
+
+/// Whether the machine was running when the snapshot was taken through Testlab; None when
+/// unknown (taken outside Testlab, or before WP-23).
+pub async fn snapshot_was_running(
+    db: &Db,
+    machine_id: Uuid,
+    name: &str,
+) -> LabResult<Option<bool>> {
+    let v: Option<Option<bool>> =
+        sqlx::query_scalar("SELECT running FROM snapshot_meta WHERE machine_id = ?1 AND name = ?2")
+            .bind(machine_id.to_string())
+            .bind(name)
+            .fetch_optional(db)
+            .await
+            .db()?;
+    Ok(v.flatten())
 }
 
 /// The agent state recorded with a snapshot (None if it wasn't taken through Testlab).

@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { attempt, setShared } from '#lib/data/actions.js';
 	import { agentProfilesQuery, checkAgent } from '#lib/data/agent.svelte.js';
@@ -28,6 +27,7 @@
 	import GuestLogin from './GuestLogin.svelte';
 	import LifecycleControls from './LifecycleControls.svelte';
 	import NetworkControl from './NetworkControl.svelte';
+	import { createLiveScreenshot } from './screenshot.svelte.js';
 	import { clock } from '#lib/data/clock.svelte.js';
 	import { lifecycleQuery } from '#lib/data/queries.svelte.js';
 	import { expiryDetail, idleDetail } from '#lib/domain/lifecycle.js';
@@ -68,111 +68,11 @@
 	);
 	const resizeWhy = $derived(resizeBlocker(m, !!jobs.activeFor(m.id)));
 
-	const SCREENSHOT_INTERVAL_MS = 15_000;
-	const machineId = $derived(m.id);
 	const livePreview = $derived(m.state === 'running' && canUse && !m.imported);
-	let previewUrl = $state<string | null>(null);
-	let refreshing = $state(false);
-	let refreshPreview: (() => void) | null = null;
-
-	function preloadImage(url: string, signal: AbortSignal): Promise<boolean> {
-		return new Promise((resolve) => {
-			if (signal.aborted) {
-				resolve(false);
-				return;
-			}
-			const img = new Image();
-			const finish = (ok: boolean) => {
-				signal.removeEventListener('abort', onAbort);
-				img.onload = null;
-				img.onerror = null;
-				resolve(ok);
-			};
-			const onAbort = () => finish(false);
-			signal.addEventListener('abort', onAbort, { once: true });
-			img.onload = () => finish(true);
-			img.onerror = () => finish(false);
-			img.src = url;
-		});
-	}
-
-	$effect(() => {
-		const id = machineId;
-		if (!livePreview) return;
-
-		let inflight: AbortController | null = null;
-		let disposed = false;
-
-		async function load() {
-			if (disposed) return;
-			inflight?.abort();
-			const ctrl = new AbortController();
-			inflight = ctrl;
-			refreshing = true;
-			try {
-				const res = await fetch(`/api/machines/${encodeURIComponent(id)}/screenshot`, {
-					cache: 'no-store',
-					signal: ctrl.signal
-				});
-				if (!res.ok) {
-					if (!disposed && !ctrl.signal.aborted) {
-						const prev = untrack(() => previewUrl);
-						previewUrl = null;
-						if (prev) URL.revokeObjectURL(prev);
-					}
-					return;
-				}
-				const blob = await res.blob();
-				if (disposed || ctrl.signal.aborted) return;
-				const nextUrl = URL.createObjectURL(blob);
-				const loaded = await preloadImage(nextUrl, ctrl.signal);
-				if (!loaded || disposed || ctrl.signal.aborted) {
-					URL.revokeObjectURL(nextUrl);
-					return;
-				}
-				const prev = untrack(() => previewUrl);
-				previewUrl = nextUrl;
-				if (prev) URL.revokeObjectURL(prev);
-			} catch {
-				// Aborted or unreachable: keep placeholder (or clear stale frame on real error).
-				if (!disposed && !ctrl.signal.aborted) {
-					const prev = untrack(() => previewUrl);
-					previewUrl = null;
-					if (prev) URL.revokeObjectURL(prev);
-				}
-			} finally {
-				if (inflight === ctrl) {
-					inflight = null;
-					refreshing = false;
-				}
-			}
-		}
-
-		const trigger = () => void load();
-		refreshPreview = trigger;
-		if (document.visibilityState === 'visible') trigger();
-
-		const timer = setInterval(() => {
-			if (document.visibilityState === 'visible') trigger();
-		}, SCREENSHOT_INTERVAL_MS);
-
-		const onVisibility = () => {
-			if (document.visibilityState === 'visible') trigger();
-		};
-		document.addEventListener('visibilitychange', onVisibility);
-
-		return () => {
-			disposed = true;
-			refreshPreview = null;
-			clearInterval(timer);
-			document.removeEventListener('visibilitychange', onVisibility);
-			inflight?.abort();
-			inflight = null;
-			refreshing = false;
-			const prev = untrack(() => previewUrl);
-			previewUrl = null;
-			if (prev) URL.revokeObjectURL(prev);
-		};
+	const screenshot = createLiveScreenshot({
+		machineId: () => m.id,
+		enabled: () => livePreview,
+		intervalMs: 15_000
 	});
 
 	const specs = $derived([
@@ -247,8 +147,8 @@
 					href="/machines/{m.id}/console"
 					aria-label={terminal ? `Open terminal for ${m.name}` : `Open desktop for ${m.name}`}
 				>
-					{#if previewUrl}
-						<img src={previewUrl} alt="Live screen preview of {m.name}" class="screen-img" />
+					{#if screenshot.url}
+						<img src={screenshot.url} alt="Live screen preview of {m.name}" class="screen-img" />
 					{:else}
 						<div class="glow" aria-hidden="true"></div>
 						<span class="screen-text" aria-hidden="true">{terminal ? '>_' : ''}</span>
@@ -279,10 +179,10 @@
 							<button
 								type="button"
 								class="link-btn sm refresh-btn"
-								disabled={refreshing}
-								onclick={() => refreshPreview?.()}
+								disabled={screenshot.refreshing}
+								onclick={() => screenshot.refresh()}
 							>
-								{refreshing ? 'Refreshing…' : 'Refresh'}
+								{screenshot.refreshing ? 'Refreshing…' : 'Refresh'}
 							</button>
 						{/if}
 					</span>

@@ -4,6 +4,7 @@
 	import type { OsKind } from '#lib/domain/catalog.js';
 	import type { Tone } from '#lib/domain/status.js';
 	import Icon from '#lib/ui/Icon.svelte';
+	import { createLiveScreenshot } from './screenshot.svelte.js';
 
 	let {
 		busy,
@@ -11,7 +12,9 @@
 		tone,
 		terminal,
 		kind,
-		pct
+		pct,
+		machineId = '',
+		live = false
 	}: {
 		busy: boolean;
 		archived: boolean;
@@ -19,7 +22,17 @@
 		terminal: boolean;
 		kind: OsKind;
 		pct: number | null;
+		machineId?: string;
+		live?: boolean;
 	} = $props();
+
+	let container = $state<HTMLDivElement | undefined>(undefined);
+	const screenshot = createLiveScreenshot({
+		machineId: () => machineId,
+		enabled: () => live && !busy && tone === 'run',
+		intervalMs: 30_000,
+		element: () => container
+	});
 
 	const pvClass = $derived(
 		busy
@@ -32,12 +45,14 @@
 	);
 </script>
 
-<div aria-hidden="true" class="pv {pvClass}">
+<div bind:this={container} aria-hidden="true" class="pv {pvClass}">
 	{#if busy}
 		<div class="fill" style:height="{pct ?? 30}%"></div>
 		{#if pct !== null}<span class="num pct">{pct}%</span>{/if}
 	{:else if tone === 'run'}
-		{#if terminal}
+		{#if screenshot.url}
+			<img class="pv-img" src={screenshot.url} alt="" />
+		{:else if terminal}
 			<div class="term">
 				<span class="t1"></span><span class="t2"></span><span class="t3"></span><span class="t4"
 				></span><span class="t5"></span>
@@ -71,6 +86,15 @@
 		display: grid;
 		place-items: center;
 		color: var(--muted-foreground);
+	}
+	.pv-img {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+		object-position: top center;
+		display: block;
 	}
 	.pv-arch {
 		background: repeating-linear-gradient(

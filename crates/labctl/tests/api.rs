@@ -1301,3 +1301,117 @@ async fn create_picks_smallest_fitting_size_and_honors_explicit_small() {
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("needs at least"), "{}", o.stderr);
 }
+
+#[tokio::test]
+async fn resize_stopped_and_running_with_restart() {
+    let (_app, url) = labd_as_alice().await;
+    create(&url, "resize-box").await;
+
+    // 1. Resizing a running machine without --restart is rejected by labd.
+    let o = labctl(&url, &["resize", "resize-box", "--cpus", "4", "--wait"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("running") || o.stderr.contains("Stop"),
+        "{}",
+        o.stderr
+    );
+
+    // 2. Disk shrink is rejected by labd.
+    let o = labctl(
+        &url,
+        &[
+            "resize",
+            "resize-box",
+            "--disk-gib",
+            "16",
+            "--restart",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.to_lowercase().contains("shrink") || o.stderr.to_lowercase().contains("grow"),
+        "{}",
+        o.stderr
+    );
+
+    // 3. Resize while running with --restart: stops, resizes, and starts again.
+    let o = labctl(
+        &url,
+        &[
+            "resize",
+            "resize-box",
+            "--cpus",
+            "4",
+            "--memory-gib",
+            "6",
+            "--disk-gib",
+            "40",
+            "--restart",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(
+        o.stdout,
+        "Resize resize-box (4 vCPUs, 6 GiB RAM, 40 GiB disk): done.\n"
+    );
+    let o = labctl(&url, &["--json", "machine", "resize-box"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(m["state"], "running");
+    assert_eq!(m["resources"]["vcpus"], 4);
+    assert_eq!(m["resources"]["memory_mib"], 6144);
+    assert_eq!(m["resources"]["disk_gib"], 40);
+
+    // 4. Stop the machine and resize while stopped (no --restart).
+    let o = labctl(&url, &["stop", "resize-box", "--force"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+
+    // Preset downgrade (`--size small`) preserves the already-grown 40 GiB disk.
+    let o = labctl(&url, &["resize", "resize-box", "--size", "small", "--wait"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(
+        o.stdout,
+        "Resize resize-box (2 vCPUs, 2 GiB RAM, 40 GiB disk): done.\n"
+    );
+    let o = labctl(&url, &["--json", "machine", "resize-box"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(m["state"], "stopped");
+    assert_eq!(m["resources"]["vcpus"], 2);
+    assert_eq!(m["resources"]["memory_mib"], 2048);
+    assert_eq!(m["resources"]["disk_gib"], 40);
+
+    // Explicit flags while stopped with --json + --wait return the succeeded job JSON.
+    let o = labctl(
+        &url,
+        &[
+            "--json",
+            "resize",
+            "resize-box",
+            "--cpus",
+            "3",
+            "--memory-gib",
+            "4",
+            "--disk-gib",
+            "50",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let job: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(job["kind"], "resize_machine");
+    assert_eq!(job["state"], "succeeded");
+
+    let o = labctl(&url, &["--json", "machine", "resize-box"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(m["state"], "stopped");
+    assert_eq!(m["resources"]["vcpus"], 3);
+    assert_eq!(m["resources"]["memory_mib"], 4096);
+    assert_eq!(m["resources"]["disk_gib"], 50);
+}

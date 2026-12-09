@@ -449,7 +449,7 @@ pub fn rewrite_resources(xml: &str, vcpus: u32, memory_mib: u64) -> lab_core::La
     let mut saw_memory = false;
     let mut saw_vcpu = false;
 
-    for child in root.children().filter(|n| n.is_element()) {
+    for child in root.children().filter(roxmltree::Node::is_element) {
         match child.tag_name().name() {
             "memory" => {
                 saw_memory = true;
@@ -495,7 +495,7 @@ pub fn rewrite_resources(xml: &str, vcpus: u32, memory_mib: u64) -> lab_core::La
         ));
     }
 
-    edits.sort_by(|a, b| b.0.start.cmp(&a.0.start));
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0.start));
     let mut out = xml.to_owned();
     for (range, replacement) in edits {
         out.replace_range(range, &replacement);
@@ -645,9 +645,7 @@ mod tests {
         assert_eq!(parsed.memory_mib, 12288);
         assert!(updated.contains("<currentMemory unit='MiB'>12288</currentMemory>"));
         assert!(
-            updated.contains(
-                "<topology sockets='1' dies='1' clusters='1' cores='6' threads='1'/>"
-            ),
+            updated.contains("<topology sockets='1' dies='1' clusters='1' cores='6' threads='1'/>"),
             "{updated}"
         );
         // Preserves unrelated attributes.

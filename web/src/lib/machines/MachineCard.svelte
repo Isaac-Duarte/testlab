@@ -94,7 +94,16 @@
 	class:card-err={!fresh && look.tone === 'err'}
 	aria-labelledby="m-{m.id}"
 >
-	<MachinePreview {busy} {archived} tone={look.tone} {terminal} {kind} {pct} />
+	<MachinePreview
+		{busy}
+		{archived}
+		tone={look.tone}
+		{terminal}
+		{kind}
+		{pct}
+		machineId={m.id}
+		live={!m.imported && canAct && m.state === 'running' && !busy}
+	/>
 
 	<div class="head-row">
 		<OsIcon {kind} size="sm" />

@@ -567,18 +567,16 @@ pub async fn uninstall(
     let r = async {
         ctx.step(0, None).await?;
         let s = query_status(provider, m, &scrub).await?;
-        let Some(product_code) = s.msi_product_code().map(str::to_owned) else {
+        let products = s.uninstall_order();
+        if products.is_empty() {
             let (_, msg) = record_status(st, m, &s, None, false).await?;
             ctx.log("The agent isn't installed: nothing to uninstall.")
                 .await?;
             return Ok(msg);
-        };
-        ctx.log(format!(
-            "Found {} {} ({product_code})",
-            s.product.as_deref().unwrap_or("the agent"),
-            s.version.as_deref().unwrap_or("")
-        ))
-        .await?;
+        }
+        for (name, code) in &products {
+            ctx.log(format!("Found {name} ({code})")).await?;
+        }
         ctx.step(1, None).await?;
         ps(
             provider,
@@ -587,59 +585,80 @@ pub async fn uninstall(
             SCRIPT_TIMEOUT,
         )
         .await?;
-        let args: Vec<String> = [
-            "/x",
-            &product_code,
-            "/qn",
-            "/norestart",
-            "/l*v",
-            windows::UNINSTALL_LOG,
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        ctx.log(format!(
-            "Running: {}",
-            display_command(windows::MSIEXEC, &args)
-        ))
-        .await?;
-        let out = provider
-            .exec(
-                &m.backend_ref,
-                windows::MSIEXEC,
-                &args,
-                Some(INSTALL_TIMEOUT),
-            )
+        // The Agent Manager first: while it runs, it reinstalls the agent it manages.
+        // One log for all of them (`/l*v+` appends).
+        let mut note = None;
+        for (name, code) in &products {
+            let args: Vec<String> = [
+                "/x",
+                code.as_str(),
+                "/qn",
+                "/norestart",
+                "/l*v+",
+                windows::UNINSTALL_LOG,
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            ctx.log(format!(
+                "Removing {name}: {}",
+                display_command(windows::MSIEXEC, &args)
+            ))
             .await?;
-        ctx.log(format!("msiexec exited with code {}", out.exit_code))
-            .await?;
-        let note = match windows::msi_exit(out.exit_code) {
-            Ok(n) => n,
-            Err((msg, hint)) => {
-                let msg = msg.replace("installer", "uninstaller");
-                set_details(
-                    &st.db,
-                    m.id,
-                    Some(&format!("Uninstall failed: {msg}")),
-                    None,
+            let out = provider
+                .exec(
+                    &m.backend_ref,
+                    windows::MSIEXEC,
+                    &args,
+                    Some(INSTALL_TIMEOUT),
                 )
                 .await?;
-                return Err(LabError::backend(
-                    msg,
-                    Some(if hint.contains("install.log") {
-                        "Use Collect logs and read uninstall.log for the reason."
-                    } else {
-                        hint
-                    }),
-                ));
+            ctx.log(format!("msiexec exited with code {}", out.exit_code))
+                .await?;
+            // 1605: not installed (any more), e.g. removed along with the Manager.
+            if out.exit_code == 1605 {
+                continue;
             }
-        };
+            match windows::msi_exit(out.exit_code) {
+                Ok(n) => note = note.or(n),
+                Err((msg, hint)) => {
+                    let msg = msg.replace("installer", "uninstaller");
+                    let msg = format!("{name}: {msg}");
+                    set_details(
+                        &st.db,
+                        m.id,
+                        Some(&format!("Uninstall failed: {msg}")),
+                        None,
+                    )
+                    .await?;
+                    return Err(LabError::backend(
+                        msg,
+                        Some(if hint.contains("install.log") {
+                            "Use Collect logs and read uninstall.log for the reason."
+                        } else {
+                            hint
+                        }),
+                    ));
+                }
+            }
+        }
         ctx.step(2, None).await?;
         let s = query_status(provider, m, &scrub).await?;
         let (state, _msg) = record_status(st, m, &s, note, false).await?;
         if state != AgentState::NotInstalled {
+            let left = s
+                .uninstall_order()
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let left = if left.is_empty() {
+                "the agent".to_owned()
+            } else {
+                left
+            };
             return Err(LabError::backend(
-                "msiexec finished, but the agent is still installed",
+                format!("msiexec finished, but this is still installed: {left}"),
                 Some("Use Collect logs and read uninstall.log; restart the machine and try again."),
             ));
         }

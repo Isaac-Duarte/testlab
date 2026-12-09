@@ -1,121 +1,99 @@
-// Real people have long names, logins, machine names, tenants and notes: with the `long`
-// fixture, nothing may overflow its card, row, button or badge, or scroll the page sideways,
-// at desktop and phone widths, on every page that shows them.
-import { expect, expectNoOverflow, loginAs, resetFixture, test, WIDTHS, type Seeded } from '../support';
+// Long, realistic values (fixtures/long-values.json): names, logins, machine names, tenants,
+// profile fields, notes. Each test guards a layout fix; screenshots.spec.ts has the pictures.
+// Layout checks measure elements, so some select by class (see README.md).
 import type { Page } from '@playwright/test';
+import { LONG, SCREENS, WIDTHS, signIn } from '../screens';
+import { expect, findOverflow, loginAs, resetFixture, test } from '../support';
 
-const ADMIN = 'bartholomew.fitzgerald-montgomery@engineering.example-corporation.com';
-const MEMBER = 'maximiliane.oberhauser-wittgenstein@field-services.example-corporation.com';
-const SHARED = 'customer-acceptance-win11-intune-gpo-baseline-01';
-const STOPPED = 'field-engineering.emea.customer-demo-ubuntu-2404';
-const PROFILE = 'EMEA field engineering: customer-facing demo tenant (verbose)';
+/** How far the page scrolls sideways (0 = not at all). */
+const sideScroll = (page: Page) => page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth));
 
-let seeded: Seeded;
-test.beforeEach(async ({ request }) => {
-	seeded = await resetFixture(request, 'long');
+test('long values: nothing overflows on any long-values screen, desktop or phone', async ({ page, request }) => {
+	test.setTimeout(90_000);
+	const seeded = await resetFixture(request, 'long-values');
+	for (const w of WIDTHS) {
+		await page.setViewportSize({ width: w.width, height: w.height });
+		for (const s of SCREENS.filter((x) => x.fixture === 'long-values')) {
+			await signIn(page, s.who);
+			await s.open(page, seeded);
+			expect(await findOverflow(page), `${s.name} at ${w.width}px`).toEqual([]);
+		}
+	}
 });
 
-const main = (page: Page) => page.getByRole('main');
+test('a long unbroken machine name ends in an ellipsis in the breadcrumb (phone)', async ({ page, request }) => {
+	const seeded = await resetFixture(request, 'long-values');
+	await page.setViewportSize({ width: 390, height: 844 });
+	await loginAs(page, LONG.owner);
+	await page.goto(`/machines/${seeded.machines[LONG.unbroken]}`);
+	const current = page.getByRole('navigation', { name: 'Breadcrumb' }).locator('[aria-current="page"]');
+	await expect(current).toHaveText(LONG.unbroken);
+	await expect(current).toHaveAttribute('title', LONG.unbroken);
+	const m = await current.evaluate((el) => ({
+		cut: el.scrollWidth > el.clientWidth,
+		ellipsis: getComputedStyle(el).textOverflow,
+		right: el.getBoundingClientRect().right,
+		vw: document.documentElement.clientWidth
+	}));
+	expect(m).toMatchObject({ cut: true, ellipsis: 'ellipsis' });
+	expect(m.right).toBeLessThanOrEqual(m.vw);
+	expect(await sideScroll(page)).toBe(0);
+});
 
-for (const width of WIDTHS) {
-	test.describe(`at ${width}px`, () => {
-		test.beforeEach(async ({ page }) => {
-			await page.setViewportSize({ width, height: 900 });
-		});
+test('read-only notes with a long URL wrap inside their card (phone)', async ({ page, request }) => {
+	const seeded = await resetFixture(request, 'long-values');
+	await page.setViewportSize({ width: 390, height: 844 });
+	await loginAs(page, LONG.viewer);
+	await page.goto(`/machines/${seeded.machines[LONG.shared]}`);
+	const notes = page.getByText(/^Repro for the proxy regression/);
+	await expect(notes).toBeVisible();
+	const m = await notes.evaluate((el) => ({
+		fits: el.scrollWidth <= el.clientWidth,
+		right: el.getBoundingClientRect().right,
+		cardRight: el.closest('.card')!.getBoundingClientRect().right
+	}));
+	expect(m.fits).toBe(true);
+	expect(m.right).toBeLessThanOrEqual(m.cardRight);
+});
 
-		test('Machines list: cards, tabs and the shell', async ({ page }) => {
-			await loginAs(page, MEMBER);
-			await page.goto('/');
-			await expect(main(page).getByRole('link', { name: SHARED })).toBeVisible();
-			await expectNoOverflow(page);
-			await page.getByRole('group', { name: 'Whose machines' }).getByRole('button', { name: /^Team/ }).click();
-			await expect(main(page).getByRole('link', { name: 'platform-engineering-observability-pipeline-02' })).toBeVisible();
-			await expectNoOverflow(page);
-		});
+test('a long display name in the sidebar is one line with an ellipsis, full name and login on hover', async ({ page, request }) => {
+	await resetFixture(request, 'long-values');
+	await loginAs(page, LONG.owner);
+	await page.goto('/');
+	const name = page.getByText('Maximiliane Alexandra Theodora von Hohenzollern-Sigmaringen', { exact: true }).and(page.locator('[title]'));
+	await expect(name).toHaveAttribute('title', `Maximiliane Alexandra Theodora von Hohenzollern-Sigmaringen (${LONG.owner})`);
+	const m = await name.evaluate((el) => ({
+		cut: el.scrollWidth > el.clientWidth,
+		ellipsis: getComputedStyle(el).textOverflow,
+		lines: Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight))
+	}));
+	expect(m).toEqual({ cut: true, ellipsis: 'ellipsis', lines: 1 });
+});
 
-		test('Machine page: every tab', async ({ page }) => {
-			await loginAs(page, MEMBER);
-			// A long snapshot description too.
-			const id = seeded.machines[SHARED];
-			const r = await page.request.post(`/api/machines/${id}/snapshots`, {
-				headers: { 'x-testlab-test-user': MEMBER },
-				data: { name: 'after-agent-install-and-first-successful-registration', description: 'Agent installed from https://downloads.example.com/agents/windows/agent-manager-setup-very-long-file-name-v9.9.9.msi, registered and verified in the console.' }
-			});
-			expect(r.ok()).toBe(true);
-			await page.goto(`/machines/${id}`);
-			await expect(page.getByRole('heading', { level: 1, name: SHARED })).toBeVisible();
-			await expectNoOverflow(page);
-			for (const tab of ['Snapshots', 'Agent', 'Activity']) {
-				await page.getByRole('tab', { name: new RegExp(`^${tab}`) }).click();
-				await expect(page.getByRole('tab', { name: new RegExp(`^${tab}`) })).toHaveAttribute('aria-selected', 'true');
-				await page.waitForTimeout(200);
-				await expectNoOverflow(page);
-			}
-		});
+test('Team storage: on a phone the free space wraps below instead of squeezing the path and help text', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	await loginAs(page, 'admin');
+	await page.goto('/team');
+	const rows = page.locator('ul.locs > li');
+	await expect(rows).toHaveCount(3);
+	for (const row of await rows.all()) {
+		const text = row.locator('.what');
+		const box = (await text.boundingBox())!;
+		const rowBox = (await row.boundingBox())!;
+		// Before the fix the text column was about 90px wide (one word per line).
+		expect(box.width).toBeGreaterThan(rowBox.width * 0.6);
+	}
+});
 
-		test('Machine page: a stopped machine, as the admin', async ({ page }) => {
-			await loginAs(page, ADMIN);
-			await page.goto(`/machines/${seeded.machines[STOPPED]}`);
-			await expect(page.getByRole('heading', { level: 1, name: STOPPED })).toBeVisible();
-			await expectNoOverflow(page);
-		});
-
-		test('New machine wizard: every step', async ({ page }) => {
-			await loginAs(page, MEMBER);
-			await page.goto('/machines/new');
-			await expect(page.getByRole('heading', { name: 'Choose an operating system' })).toBeVisible();
-			await expectNoOverflow(page);
-			await page.getByRole('button', { name: 'Next: size' }).click();
-			await expectNoOverflow(page);
-			await page.getByRole('button', { name: 'Next: agent' }).click();
-			await expect(page.getByRole('heading', { name: 'ControlUp agent' })).toBeVisible();
-			await page.getByRole('radio', { name: new RegExp(PROFILE.replace(/[()]/g, '\\$&')) }).check();
-			await expectNoOverflow(page);
-			await page.getByRole('button', { name: 'Next: review and name' }).click();
-			await page.getByLabel(/Machine name/).fill('quality-assurance-regression-ubuntu-noble-2404-x');
-			await expectNoOverflow(page);
-		});
-
-		test('Agent profiles: list and editor (admin), list (member)', async ({ page }) => {
-			await loginAs(page, ADMIN);
-			await page.goto('/agents');
-			await expect(page.getByRole('heading', { name: `Edit “${PROFILE}”` })).toBeVisible();
-			await expectNoOverflow(page);
-			await page.getByRole('button', { name: 'Show' }).click();
-			await expect(page.getByRole('textbox', { name: 'Registration code' })).toHaveValue(/^E2E-FAKE-CODE-/);
-			await expectNoOverflow(page);
-
-			await loginAs(page, MEMBER);
-			await page.reload();
-			await expect(page.getByRole('list', { name: 'Profiles' }).getByText(PROFILE)).toBeVisible();
-			await expectNoOverflow(page);
-		});
-
-		test('Team and capacity: people, quotas, audit log', async ({ page }) => {
-			await loginAs(page, ADMIN);
-			await page.goto('/team');
-			await expect(page.getByRole('table', { name: 'People and quotas' })).toBeVisible();
-			await expect(page.getByRole('table', { name: 'Audit log' })).toBeVisible();
-			await expectNoOverflow(page);
-			await page.getByRole('button', { name: /^Edit Maximiliane Kristina Oberhauser-Wittgenstein/ }).click();
-			await expectNoOverflow(page);
-		});
-
-		test('Images and Help', async ({ page }) => {
-			await loginAs(page, ADMIN);
-			await page.goto('/images');
-			await expect(page.getByRole('heading', { name: 'Files in the library' })).toBeVisible();
-			await expectNoOverflow(page);
-			await page.goto('/help');
-			await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
-			await expectNoOverflow(page);
-		});
-
-		test('Console toolbar with a long machine name', async ({ page }) => {
-			await loginAs(page, MEMBER);
-			await page.goto(`/machines/${seeded.machines[STOPPED]}/console`);
-			await expect(page.getByRole('alert').getByRole('heading', { name: `${STOPPED} isn’t running` })).toBeVisible();
-			await expectNoOverflow(page);
-		});
-	});
-}
+test('phone top bar keeps its height on a short page', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	await loginAs(page, 'member');
+	await page.goto('/agents');
+	await expect(page.getByRole('heading', { level: 1, name: 'Agent profiles' })).toBeVisible();
+	// The page is shorter than the viewport; the bar used to take a share of the spare height.
+	const m = await page.evaluate(() => ({
+		rail: document.querySelector('.side-rail')!.getBoundingClientRect().height,
+		bar: document.querySelector('.side-rail > .side')!.getBoundingClientRect().height
+	}));
+	expect(m.rail).toBeLessThanOrEqual(m.bar + 1);
+});

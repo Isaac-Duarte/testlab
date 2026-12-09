@@ -293,7 +293,9 @@
 			{:else if rows.length === 0}
 				<p class="pad sm muted" style="padding-top:0">Nothing here yet.</p>
 			{:else}
-				<div class="scroll">
+				<!-- Focusable so keyboard users can scroll it sideways on narrow screens (it has no controls). -->
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div class="scroll" tabindex="0" role="region" aria-label="Audit log, scrolls sideways">
 					<div role="table" aria-label="Audit log" style="min-width:880px">
 						<div role="row" class="trow head" style={acols}>
 							<span role="columnheader">When</span><span role="columnheader">Who</span><span role="columnheader">What</span><span role="columnheader">On</span><span role="columnheader">Details</span>

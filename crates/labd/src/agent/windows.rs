@@ -136,10 +136,12 @@ pub fn status_script() -> String {
         r#"$ErrorActionPreference = 'SilentlyContinue'
 $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-$p = Get-ItemProperty $keys | Where-Object {{ $_.DisplayName -like '{PRODUCT_PATTERN}' }} | Select-Object -First 1
+$all = @(Get-ItemProperty $keys | Where-Object {{ $_.DisplayName -like '{PRODUCT_PATTERN}' }})
+$p = $all | Select-Object -First 1
+$pr = @($all | ForEach-Object {{ [ordered]@{{ name = $_.DisplayName; version = $_.DisplayVersion; code = $_.PSChildName }} }})
 $s = @(Get-Service | Where-Object {{ $_.Name -like '*ControlUp*' -or $_.DisplayName -like '*ControlUp*' }} |
   ForEach-Object {{ [ordered]@{{ name = $_.Name; display = $_.DisplayName; status = "$($_.Status)" }} }})
-$o = [ordered]@{{ product = $p.DisplayName; version = $p.DisplayVersion; product_code = $p.PSChildName; services = $s }}
+$o = [ordered]@{{ product = $p.DisplayName; version = $p.DisplayVersion; product_code = $p.PSChildName; products = $pr; services = $s }}
 $o | ConvertTo-Json -Compress -Depth 4
 "#
     )
@@ -160,20 +162,48 @@ pub struct Status {
     pub product: Option<String>,
     pub version: Option<String>,
     pub product_code: Option<String>,
+    /// Every installed ControlUp product: the Agent Manager and the agent it downloads
+    /// (e.g. "ControlUp Edge DX - SIP Agent") are separate MSI products.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub products: Vec<Product>,
     #[serde(default, deserialize_with = "one_or_many")]
     pub services: Vec<Service>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct Product {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+/// Product codes look like `{GUID}`; anything else isn't one we'll pass to msiexec /x.
+fn is_product_code(c: &str) -> bool {
+    c.len() == 38
+        && c.starts_with('{')
+        && c.ends_with('}')
+        && c[1..37]
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() || ch == '-')
+}
+
 /// PowerShell 5 turns a one-element array into a bare object (and an empty one into null).
-fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Service>, D::Error> {
+fn one_or_many<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum OneOrMany {
-        Many(Vec<Service>),
-        One(Service),
+    enum OneOrMany<T> {
+        Many(Vec<T>),
+        One(T),
         None(()),
     }
-    Ok(match Option::<OneOrMany>::deserialize(d)? {
+    Ok(match Option::<OneOrMany<T>>::deserialize(d)? {
         Some(OneOrMany::Many(v)) => v,
         Some(OneOrMany::One(s)) => vec![s],
         _ => vec![],
@@ -247,14 +277,29 @@ impl Status {
 
     /// Product codes look like `{GUID}`; anything else isn't one we'll pass to msiexec /x.
     pub fn msi_product_code(&self) -> Option<&str> {
-        self.product_code.as_deref().filter(|c| {
-            c.len() == 38
-                && c.starts_with('{')
-                && c.ends_with('}')
-                && c[1..37]
-                    .chars()
-                    .all(|ch| ch.is_ascii_hexdigit() || ch == '-')
-        })
+        self.product_code.as_deref().filter(|c| is_product_code(c))
+    }
+
+    /// What to remove, in order: (name, product code). The Agent Manager goes first:
+    /// while it runs it reinstalls the agent it manages as soon as that is removed.
+    /// Falls back to `product_code` when the guest didn't report `products`.
+    pub fn uninstall_order(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = self
+            .products
+            .iter()
+            .filter_map(|p| {
+                let code = p.code.as_deref().filter(|c| is_product_code(c))?;
+                Some((p.name.clone().unwrap_or_default(), code.to_owned()))
+            })
+            .collect();
+        if v.is_empty()
+            && let Some(c) = self.msi_product_code()
+        {
+            v.push((self.product.clone().unwrap_or_default(), c.to_owned()));
+        }
+        v.sort_by_key(|(name, _)| !name.contains("Manager"));
+        v.dedup_by(|a, b| a.1 == b.1);
+        v
     }
 
     /// e.g. "ControlUp Agent Manager (cuAgentManager): Running".
@@ -442,6 +487,33 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bad_code.msi_product_code(), None);
+    }
+
+    #[test]
+    fn uninstall_removes_the_manager_first() {
+        // As a real Windows 11 guest reports it: the agent before the Manager.
+        let s = Status::parse(
+            r#"{"product":"ControlUp Edge DX - SIP Agent","version":"2.18.2.10071","product_code":"{0EE8541E-2D9F-4382-820F-DE7B93F7ED53}","products":[{"name":"ControlUp Edge DX - SIP Agent","version":"2.18.2.10071","code":"{0EE8541E-2D9F-4382-820F-DE7B93F7ED53}"},{"name":"ControlUp Agent Manager","version":"2.18.1.411","code":"{2AE0BDC4-26B3-4352-81EA-F4811B5B9B60}"}],"services":[]}"#,
+        )
+        .unwrap();
+        let order: Vec<_> = s.uninstall_order().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(
+            order,
+            ["ControlUp Agent Manager", "ControlUp Edge DX - SIP Agent"]
+        );
+        // PowerShell 5 sends a one-element array as a bare object; older guests send none.
+        let one = Status::parse(
+            r#"{"product":"ControlUp Agent Manager","product_code":"{2AE0BDC4-26B3-4352-81EA-F4811B5B9B60}","products":{"name":"ControlUp Agent Manager","code":"{2AE0BDC4-26B3-4352-81EA-F4811B5B9B60}"}}"#,
+        )
+        .unwrap();
+        assert_eq!(one.uninstall_order().len(), 1);
+        let legacy = Status::parse(
+            r#"{"product":"ControlUp Agent Manager","product_code":"{2AE0BDC4-26B3-4352-81EA-F4811B5B9B60}"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.uninstall_order().len(), 1);
+        let bad = Status::parse(r#"{"products":[{"name":"x","code":"{x}; calc"}]}"#).unwrap();
+        assert!(bad.uninstall_order().is_empty());
     }
 
     #[test]

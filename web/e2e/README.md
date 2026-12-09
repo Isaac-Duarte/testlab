@@ -22,7 +22,7 @@ npm run e2e -- --debug            # step through with the inspector
 npx playwright show-trace e2e/test-results/<test>/trace.zip   # after a failure
 ```
 
-`./ci.sh` runs them after the web build (about 20 s for the suite, plus building
+`./ci.sh` runs them after the web build (about 75 s for the suite, plus building
 `labd-e2e`). Skip them for a quick local run with `./ci.sh --no-e2e` or `CI_SKIP_E2E=1`.
 
 First time only, install the browser (no sudo needed; this host already has its system
@@ -158,13 +158,14 @@ profile, "Lab tenant" (Windows automatic, Linux off).
 
 An admin and a member; no images, profiles or machines (first-run screens).
 
-### `long`
+### `long-values`
 
-Realistic long values: logins like
-`maximiliane.oberhauser-wittgenstein@field-services.example-corporation.com`, display
-names, 48-character machine names, a 62-character snapshot name, a profile with a long
-name, tenant, device group, proxy and guided steps with unbroken URLs, Markdown notes.
-Used by `long-values.spec.ts` to check every page for overflow.
+Realistic long values in every user-entered field: display names and e-mail-style logins
+(a member, an admin and a member who owns nothing), 47-character machine names (one with
+dashes, one a single unbreakable word), a 64-character snapshot name, notes with a long URL
+and path, and an agent profile with a 64-character name, long tenant, code, device group
+and proxy. Logins and names are in `LONG` in `e2e/screens.ts`. Used by
+`tests/long-values.spec.ts` and the `long-*` screenshots.
 
 ### `archive-drive`
 
@@ -217,18 +218,66 @@ reload.
     answers the test header and cookie with an error and creates no user, and
     `POST /__test/reset` resets nothing.
 
-## For the next flows: screenshots and accessibility
+## Screenshots and accessibility
 
-- **Golden screenshots** (`expect(page).toHaveScreenshot()`): stable already: fonts,
-  viewport, scale, locale, timezone, theme, reduced motion. Still varying between runs:
-  times ("Today 01:05", "just now": labd stamps them with the real clock, so freezing the
-  browser's clock with `page.clock` isn't enough; mask them), machine ids and host names (`tl-admin-ada-server-6ad0`), fake IP
-  addresses (derived from the host name) and image paths (temp folder). Mask those
-  (`mask: [locator]`) or keep them off the screenshot. Snapshots
-  are per platform (`-linux`); generate them on this host.
-- **Accessibility checks**: add `@axe-core/playwright` (`npm i -D @axe-core/playwright`)
-  and run `new AxeBuilder({ page }).analyze()` on each page after it has loaded. The flows
-  here already reach every main page as both roles.
+The key screens are listed once, in `e2e/screens.ts` (`SCREENS`: fixture, user, how to open
+it and what to wait for). Two specs use that list:
+
+- `tests/screenshots.spec.ts`: a full-page golden of every screen at desktop (1280×800)
+  and phone (390×844) width, dark theme: Machines (Team view: running, stopped, shared,
+  someone else's unshared), Machines empty, New machine (system and size steps), machine
+  page, Images, Agent profiles (member list, admin form), Team, Help, signed out, plus the
+  `long-*` screens from the `long-values` fixture.
+- `tests/a11y.spec.ts`: axe (`@axe-core/playwright`, WCAG 2.0/2.1 A and AA tags) on the same
+  screens, desktop and phone, dark and light theme. One test per theme and width; it lists
+  every violation as `screen: rule (impact) help: selector`.
+
+Goldens are in `e2e/screenshots/screenshots.spec.ts/<screen>-<desktop|phone>-linux.png`
+(`pathTemplate` in `playwright.config.ts`), compared with **zero tolerance**
+(`maxDiffPixels: 0`): the run is deterministic on this host, so any changed pixel is a real
+change. They're per platform: generate them on the lab host, not on a laptop.
+
+What would vary is neutralised, not masked, so the layout around it stays real:
+`normaliseVaryingText` (in `screens.ts`) rewrites, in the page and in everything rendered
+later, times ("Today 12:00", "just now"; labd stamps with the real clock), fake IPs, the
+random part of host names (`tl-…-0000`, same length), labd-e2e's temp-folder paths and the
+real free space under it ("20 GB free of 40 GB"). The Team storage meters (real disk usage)
+are masked. Animations are off and the caret is hidden.
+
+### Updating goldens
+
+```sh
+npm run build
+npm run e2e -- screenshots --update-snapshots            # all of them
+npm run e2e -- screenshots -g "team" --update-snapshots  # some
+```
+
+Then open the changed PNGs (`git status web/e2e/screenshots`) and look at each one before
+committing it. Updating is legitimate when the change is intended: a UI or copy change, a
+fixture change, a new screen, a Playwright or Chromium upgrade, fonts. It isn't when you
+don't know why the pixels moved: then the diff (`e2e/test-results/<test>/…-diff.png`, or
+`npx playwright show-report`) is the bug report. A golden that differs on every run means
+something nondeterministic got onto the screen: neutralise it in `normaliseVaryingText`
+or mask it in the screen's `mask`, don't add tolerance.
+
+### axe exceptions
+
+There are none. If a rule is a false positive or a deliberate design choice, disable it
+for that element only, in the markup, with a comment saying why (axe's
+`.exclude(selector)` in `a11y.spec.ts` for that screen is the fallback, also with the
+reason). Fixed so far: the sideways-scrolling audit and activity tables are focusable
+regions (`scrollable-region-focusable`), so keyboard users can scroll them on phones.
+
+### Long values
+
+`tests/long-values.spec.ts` checks with measurements, not pictures: nothing overflows
+(`findOverflow`, below) on any `long-values` screen at either width, and one test per fix (breadcrumb ellipsis for a
+long unbroken machine name, read-only notes wrapping long URLs, one-line sidebar name with
+the full name and login on hover, Team storage text not squeezed on phones, phone top bar
+height on short pages). `tests/long-pages.spec.ts` goes further with the same fixture:
+every tab of the machine page (with a long snapshot description), each wizard step, the
+agent profile editor with the code shown, Team with a quota being edited, Images, Help and
+the console toolbar, all through `expectNoOverflow` at 1280 and 390 px.
 
 ## Helpers for layout and second users (support.ts)
 

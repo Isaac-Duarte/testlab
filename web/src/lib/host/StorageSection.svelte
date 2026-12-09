@@ -29,7 +29,7 @@
 				<li class="loc {loc.available ? '' : 'off'}">
 					<div class="head">
 						<span class="ico" aria-hidden="true"><Icon name={loc.kind === 'archive' ? 'archive' : 'drive'} size={18} /></span>
-						<div class="stack" style="gap:2px;min-width:0;flex:1">
+						<div class="stack what" style="gap:2px;min-width:0">
 							<div class="row" style="gap:8px">
 								<span style="font-weight:600">{STORAGE_LABELS[loc.kind]}</span>
 								{#if !loc.available}<span class="badge s-err" style="height:22px"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M5 0.6L9.6 9H0.4Z" fill="currentColor" /></svg>Not available</span>{/if}
@@ -39,7 +39,7 @@
 							<span class="mono xs" style="overflow-wrap:anywhere">{loc.path}</span>
 							<span class="xs muted">{STORAGE_HELP[loc.kind]}{same ? ` ${same}` : ''}{loc.required_mount ? ` Must be on the drive mounted at ${loc.required_mount}.` : ''}</span>
 						</div>
-						{#if use}<span class="sm num nowrap" style="align-self:flex-start">{diskSize(use.free)} free of {diskSize(use.total)}</span>{/if}
+						{#if use}<span class="sm num nowrap free">{diskSize(use.free)} free of {diskSize(use.total)}</span>{/if}
 					</div>
 					{#if use}
 						<Meter
@@ -95,8 +95,17 @@
 	}
 	.head {
 		display: flex;
-		gap: 12px;
+		flex-wrap: wrap;
+		gap: 4px 12px;
 		align-items: center;
+	}
+	/* On phones the free space wraps under the text (right-aligned) instead of squeezing it. */
+	.what {
+		flex: 1 1 200px;
+	}
+	.free {
+		align-self: flex-start;
+		margin-left: auto;
 	}
 	.ico {
 		display: grid;

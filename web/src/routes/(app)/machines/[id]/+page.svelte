@@ -133,7 +133,7 @@
 		</section>
 	{:else if m && look}
 		<div class="stack" style="gap:14px">
-			<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a><span aria-hidden="true">/</span><span aria-current="page">{m.name}</span></nav>
+			<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a><span aria-hidden="true">/</span><span aria-current="page" title={m.name}>{m.name}</span></nav>
 			<div class="ph" style="align-items:center">
 				<div style="display:flex;gap:16px;align-items:center;min-width:0">
 					<OsIcon kind={kindOf(m.os, m.gpu)} size="lg" />

@@ -39,7 +39,20 @@ export default defineConfig({
 	forbidOnly: !!process.env.CI,
 	retries: 0,
 	timeout: 30_000,
-	expect: { timeout: 7_000 },
+	expect: {
+		timeout: 7_000,
+		toHaveScreenshot: {
+			// e2e/screenshots/<spec>/<name>-<platform>.png: goldens are committed, per platform
+			// (fonts render differently elsewhere); generate them on the lab host.
+			pathTemplate: '{testDir}/../screenshots/{testFileName}/{arg}-{platform}{ext}',
+			// No tolerance: the run is deterministic (same host, fonts, viewport, scale, varying
+			// text normalised) and 5 runs in a row gave identical pixels.
+			maxDiffPixels: 0,
+			animations: 'disabled',
+			caret: 'hide',
+			scale: 'css'
+		}
+	},
 	reporter: [['list']],
 	use: {
 		baseURL,

@@ -392,23 +392,29 @@ async fn make(
     }
     let started = Instant::now();
     loop {
-        let ver = ["/c".to_owned(), "ver".to_owned()];
-        if provider
+        // Ready once the guest agent answers and Windows setup has finished: a machine
+        // created moments ago may still be in its own first-boot setup, and sysprep must not
+        // run then.
+        let query = [
+            "/c".to_owned(),
+            r"reg query HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State /v ImageState"
+                .to_owned(),
+        ];
+        let answer = provider
             .exec(
                 vm,
                 r"C:\Windows\System32\cmd.exe",
-                &ver,
+                &query,
                 Some(Duration::from_secs(20)),
             )
-            .await
-            .is_ok()
-        {
+            .await;
+        if answer.is_ok_and(|out| setup_finished(&out.stdout)) {
             break;
         }
         if started.elapsed() > p.ready_timeout {
             return Err(LabError::backend(
                 format!(
-                    "Windows didn't answer through the guest agent within {} minutes",
+                    "Windows didn't finish starting up (guest agent and setup) within {} minutes",
                     p.ready_timeout.as_secs() / 60
                 ),
                 Some("Open the machine's console to see where it is stuck, then try again."),
@@ -452,7 +458,19 @@ async fn make(
         if provider.state(vm).await? == MachineState::Stopped {
             break;
         }
-        // sysprep stops on an error without shutting down: notice that early.
+        // sysprep stops on an error without shutting down (and may stay open): its log says
+        // so. Notice that early and say why.
+        if started.elapsed() > Duration::from_secs(20)
+            && let Some(why) = sysprep_failure(provider, vm).await
+        {
+            log_sysprep_errors(ctx, provider, vm).await;
+            return Err(LabError::backend(
+                format!("sysprep stopped with an error instead of shutting Windows down: {why}"),
+                Some(
+                    "Read the sysprep log lines in the job log. Fix that in the machine (it is put back as it was), then try again.",
+                ),
+            ));
+        }
         if started.elapsed() > Duration::from_secs(60) {
             let tl = [
                 "/c".to_owned(),
@@ -589,6 +607,41 @@ async fn put_back(
     Ok(())
 }
 
+/// sysprep's log says it gave up: the first error worth showing, else a generic reason.
+async fn sysprep_failure(provider: &Arc<dyn Provider>, vm: &str) -> Option<String> {
+    let args = [
+        "/c".to_owned(),
+        r"type C:\Windows\System32\Sysprep\Panther\setupact.log".to_owned(),
+    ];
+    let o = provider
+        .exec(
+            vm,
+            r"C:\Windows\System32\cmd.exe",
+            &args,
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .ok()?;
+    sysprep_failure_in(&o.stdout)
+}
+
+fn sysprep_failure_in(log: &str) -> Option<String> {
+    let failed = log.lines().any(|l| {
+        l.contains("SYSPRP")
+            && (l.contains("halting sysprep execution") || l.contains("Hit failure"))
+    });
+    if !failed {
+        return None;
+    }
+    let first = log
+        .lines()
+        .filter(|l| l.contains(", Error") && l.contains("SYSPRP"))
+        .map(|l| l.split("SYSPRP").nth(1).unwrap_or(l).trim().to_owned())
+        .next()
+        .unwrap_or_else(|| "see the job log".to_owned());
+    Some(first)
+}
+
 async fn log_sysprep_errors(ctx: &JobCtx, provider: &Arc<dyn Provider>, vm: &str) {
     for f in [
         r"C:\Windows\System32\Sysprep\Panther\setuperr.log",
@@ -619,6 +672,12 @@ fn b64(s: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
 }
 
+/// Windows has finished its own setup (`ImageState` is `IMAGE_STATE_COMPLETE`). An answer
+/// without the value (older builds, the fake provider) counts as finished.
+fn setup_finished(reg_query: &str) -> bool {
+    !reg_query.contains("IMAGE_STATE_") || reg_query.contains("IMAGE_STATE_COMPLETE")
+}
+
 /// Runs in the machine: put this labd's clone first-boot files in place (the same ones a
 /// catalog golden build bakes in), clear what blocks or confuses sysprep, start
 /// `sysprep /generalize /oobe /shutdown`. Exit 4: updates wait for a restart.
@@ -643,13 +702,25 @@ Set-Content -Path 'C:\Windows\Setup\Scripts\SetupComplete.cmd' -Value $grow -Enc
 Remove-Item -Force -Path 'C:\Windows\Panther\unattend.xml', 'C:\Windows\Panther\autounattend.xml', 'C:\Windows\Panther\Unattend\*', 'C:\Windows\System32\Sysprep\unattend.xml'
 Remove-ItemProperty -Path 'HKLM:\SYSTEM\Setup' -Name UnattendFile
 Remove-Item -Force -Path 'C:\Windows\System32\Sysprep\Panther\setupact.log', 'C:\Windows\System32\Sysprep\Panther\setuperr.log'
+# Sign everyone out: a Store app can't be removed for a signed-in user (it stays "pending
+# removal" and sysprep still refuses it). The safety snapshot brings the session back.
+foreach ($line in @(query session 2>$null)) {{
+    if ($line -match '\s(\d+)\s+(Active|Disc)') {{
+        if ([int]$Matches[1] -gt 0) {{ logoff $Matches[1]; "Signed out session $($Matches[1]) (Store apps can't be removed while it's signed in)" }}
+    }}
+}}
+Start-Sleep -Seconds 10
 # Store apps installed or updated for one user but not provisioned for all make sysprep fail.
 $prov = @(Get-AppxProvisionedPackage -Online | ForEach-Object {{ $_.PackageName }})
 Get-AppxPackage -AllUsers | Where-Object {{
     -not $_.NonRemovable -and -not $_.IsFramework -and $_.SignatureKind -eq 'Store' -and $prov -notcontains $_.PackageFullName
 }} | ForEach-Object {{
-    Remove-AppxPackage -Package $_.PackageFullName -AllUsers
-    "Removed Store app $($_.Name) (installed for one user only; sysprep refuses those)"
+    try {{
+        Remove-AppxPackage -Package $_.PackageFullName -AllUsers -ErrorAction Stop
+        "Removed Store app $($_.Name) (installed for one user only; sysprep refuses those)"
+    }} catch {{
+        "Couldn't remove Store app $($_.Name): $($_.Exception.Message)"
+    }}
 }}
 Start-Process -FilePath 'C:\Windows\System32\Sysprep\sysprep.exe' -ArgumentList '/generalize', '/oobe', '/shutdown', '/quiet', '/mode:vm', '/unattend:C:\Windows\System32\Sysprep\testlab-generalize.xml'
 'sysprep started'
@@ -662,6 +733,36 @@ Start-Process -FilePath 'C:\Windows\System32\Sysprep\sysprep.exe' -ArgumentList 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_state() {
+        assert!(setup_finished(""));
+        assert!(setup_finished(
+            "    ImageState    REG_SZ    IMAGE_STATE_COMPLETE"
+        ));
+        assert!(!setup_finished(
+            "    ImageState    REG_SZ    IMAGE_STATE_UNDEPLOYABLE"
+        ));
+        assert!(!setup_finished(
+            "    ImageState    REG_SZ    IMAGE_STATE_SPECIALIZE_RESEAL_TO_OOBE"
+        ));
+    }
+
+    #[test]
+    fn sysprep_log_failures() {
+        assert_eq!(sysprep_failure_in(""), None);
+        assert_eq!(
+            sysprep_failure_in("2026-12-08 19:24:43, Info  SYSPRP Shutting down SysPrep log"),
+            None
+        );
+        let log = "2026-12-08 19:24:43, Error                 SYSPRP Package Microsoft.RawImageExtension_2.5.24.0_x64__8wekyb3d8bbwe was installed for a user, but not provisioned for all users. This package will not function properly in the sysprep image.\n\
+                   2026-12-08 19:24:43, Error      [0x0f0070] SYSPRP RunDlls:An error occurred while running registry sysprep DLLs, halting sysprep execution. dwRet = 0x3cf2";
+        let why = sysprep_failure_in(log).unwrap();
+        assert!(
+            why.starts_with("Package Microsoft.RawImageExtension"),
+            "{why}"
+        );
+    }
 
     #[test]
     fn names() {

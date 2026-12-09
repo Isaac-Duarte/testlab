@@ -360,6 +360,32 @@ async fn delete_machine(l: &Live, m: &Value) {
     assert_eq!(job["state"], "succeeded", "{job}");
 }
 
+/// Wait until explorer runs as `user` (signed in to a desktop), up to 15 minutes.
+async fn wait_desktop(l: &Live, vm: &str, user: &str) {
+    let start = Instant::now();
+    loop {
+        let who = guest_ps(
+            l,
+            vm,
+            "(Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Select-Object -First 1).UserName",
+            Duration::from_secs(600),
+        )
+        .await;
+        if who
+            .to_ascii_lowercase()
+            .contains(&user.to_ascii_lowercase())
+        {
+            eprintln!("desktop signed in as {}", who.trim());
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(900),
+            "no signed-in desktop: {who:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+}
+
 const MARKER_FILE: &str = r"C:\testlab-wp21-marker.txt";
 const MARKER_KEY: &str = r"HKLM:\SOFTWARE\TestlabWP21";
 
@@ -376,8 +402,9 @@ async fn windows_machine_to_base_image() {
     // 1. A Windows machine, changed in visible ways.
     let (src, secs) = create(
         &l,
+        // The clean snapshot makes the create job wait until Windows has its new name.
         json!({ "name": "src", "os": "windows", "os_variant": CATALOG_ID, "size": "small",
-                "take_clean_snapshot": false }),
+                "take_clean_snapshot": true }),
     )
     .await;
     eprintln!("source machine ready in {:.1} min", secs / 60.0);
@@ -391,6 +418,11 @@ async fn windows_machine_to_base_image() {
     )
     .await;
     let src_host = src_login["hostname"].as_str().unwrap().to_owned();
+    wait_desktop(&l, &svm, src_login["username"].as_str().unwrap()).await;
+    eprintln!(
+        "source desktop signed in after {:.1} min",
+        t0.elapsed().as_secs_f64() / 60.0
+    );
     guest_ps(
         &l,
         &svm,
@@ -580,28 +612,12 @@ async fn windows_machine_to_base_image() {
     .await;
     assert_eq!(key.trim(), "21");
     // Signed in to a desktop as the clone's account (auto sign-in used the clone's password).
-    let start = Instant::now();
-    loop {
-        let who = guest_ps(
-            &l,
-            &cvm,
-            "(Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Select-Object -First 1).UserName",
-            Duration::from_secs(120),
-        )
-        .await;
-        if who
-            .to_ascii_lowercase()
-            .contains(login["username"].as_str().unwrap())
-        {
-            eprintln!("desktop signed in as {}", who.trim());
-            break;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(600),
-            "no signed-in desktop: {who:?}"
-        );
-        tokio::time::sleep(Duration::from_secs(15)).await;
-    }
+    let t = Instant::now();
+    wait_desktop(&l, &cvm, login["username"].as_str().unwrap()).await;
+    eprintln!(
+        "clone desktop after {:.1} min more",
+        t.elapsed().as_secs_f64() / 60.0
+    );
     let spec_log = guest_ps(
         &l,
         &cvm,

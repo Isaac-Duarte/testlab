@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Let libvirt VM traffic through Docker's firewall.
 #
 # Docker sets the iptables FORWARD policy to DROP. Traffic from libvirt's NAT bridges (virbr0
@@ -13,27 +13,54 @@
 # Idempotent: a rule is added only if `iptables -C` doesn't already find it.
 #   testlab-docker-user           add the rules
 #   testlab-docker-user --remove  delete them (uninstall.sh leaves them; see deploy/README.md)
-set -eu
+set -euo pipefail
+
+mode="add"
+if (($# > 1)); then
+  echo "Usage: $0 [--remove]" >&2
+  exit 64
+fi
+case "${1:-}" in
+  "") ;;
+  --remove) mode="remove" ;;
+  -h | --help)
+    echo "Usage: $0 [--remove]"
+    echo "Add (default) or remove DOCKER-USER ACCEPT rules for libvirt bridges (TESTLAB_BRIDGE_PATTERN, default: virbr+)."
+    exit 0
+    ;;
+  *)
+    echo "testlab-docker-user: unknown option '$1' (expected --remove or --help)" >&2
+    exit 64
+    ;;
+esac
 
 IFACE="${TESTLAB_BRIDGE_PATTERN:-virbr+}"
-mode="add"
-[ "${1:-}" = "--remove" ] && mode="remove"
+if [[ -z "$IFACE" || "$IFACE" == *[[:space:]]* ]]; then
+  echo "testlab-docker-user: invalid TESTLAB_BRIDGE_PATTERN: '$IFACE'" >&2
+  exit 64
+fi
+
+if [[ $EUID -ne 0 ]]; then
+  echo "testlab-docker-user: must be run as root (iptables requires CAP_NET_ADMIN)" >&2
+  exit 1
+fi
 
 apply() { # $1 = iptables or ip6tables
-  command -v "$1" >/dev/null 2>&1 || return 0
+  local cmd="$1" dir
+  command -v "$cmd" >/dev/null 2>&1 || return 0
   # No DOCKER-USER chain: Docker doesn't manage this table, so it can't be blocking anything.
-  "$1" -w -n -L DOCKER-USER >/dev/null 2>&1 || return 0
+  "$cmd" -w -n -L DOCKER-USER >/dev/null 2>&1 || return 0
   for dir in -i -o; do
-    if [ "$mode" = add ]; then
-      "$1" -w -C DOCKER-USER "$dir" "$IFACE" -j ACCEPT 2>/dev/null ||
-        "$1" -w -I DOCKER-USER "$dir" "$IFACE" -j ACCEPT
+    if [[ "$mode" == add ]]; then
+      "$cmd" -w -C DOCKER-USER "$dir" "$IFACE" -j ACCEPT 2>/dev/null ||
+        "$cmd" -w -I DOCKER-USER "$dir" "$IFACE" -j ACCEPT
     else
-      while "$1" -w -C DOCKER-USER "$dir" "$IFACE" -j ACCEPT 2>/dev/null; do
-        "$1" -w -D DOCKER-USER "$dir" "$IFACE" -j ACCEPT
+      while "$cmd" -w -C DOCKER-USER "$dir" "$IFACE" -j ACCEPT 2>/dev/null; do
+        "$cmd" -w -D DOCKER-USER "$dir" "$IFACE" -j ACCEPT
       done
     fi
   done
-  echo "$1: DOCKER-USER $mode -i/-o $IFACE -j ACCEPT"
+  echo "$cmd: DOCKER-USER $mode -i/-o $IFACE -j ACCEPT"
 }
 
 apply iptables

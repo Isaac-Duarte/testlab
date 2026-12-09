@@ -1,4 +1,5 @@
 # guacd: the Guacamole proxy daemon labd tunnels browser consoles through (ADR-0001).
+# Image version 1.6.0 matches guacamole-common-js 1.6.0 in web/package.json.
 #
 #   docker compose -f deploy/guacd/compose.yaml up -d
 #
@@ -19,6 +20,7 @@ services:
     environment:
       LOG_LEVEL: info
     restart: unless-stopped
+    init: true
     cap_drop:
       - ALL
     security_opt:
@@ -28,6 +30,7 @@ services:
       interval: 60s
       timeout: 5s
       retries: 3
+      start_period: 10s
     logging:
       driver: json-file
       options:

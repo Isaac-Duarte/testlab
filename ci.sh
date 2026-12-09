@@ -17,6 +17,16 @@ for arg in "$@"; do
 done
 [[ "${CI_SKIP_E2E:-}" == 1 ]] && e2e=0
 
+# Shell scripts checked by `bash -n` and `shellcheck`.
+SHELL_SCRIPTS=(ci.sh deploy/install.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user)
+
+for s in "${SHELL_SCRIPTS[@]}"; do
+  bash -n "$s"
+done
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck "${SHELL_SCRIPTS[@]}"
+fi
+
 # Markers of E2E fake mode (crates/labd/src/e2e.rs). The production binary must have none.
 FAKE_MODE_MARKERS=(TESTLAB-E2E-FAKE-MODE x-testlab-test-user testlab_test_user /__test/reset)
 

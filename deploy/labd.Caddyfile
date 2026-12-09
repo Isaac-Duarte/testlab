@@ -8,8 +8,8 @@
 #      (Caddy on the host, or a container with network_mode: host), not behind Docker's
 #      port publishing or another proxy; and
 #   2. Caddy reaches labd from loopback (127.0.0.1:7610), so labd trusts its X-Forwarded-For.
-# A Caddy container on a Docker bridge network (like the media-stack one on this host) meets
-# neither: it can't reach the host's 127.0.0.1, and it sees the bridge gateway, not the client.
+# A Caddy container on a Docker bridge network meets neither: it can't reach the host's
+# 127.0.0.1, and it sees the bridge gateway, not the client.
 #
 # Caddy's reverse_proxy replaces X-Forwarded-For with the TCP peer unless the peer is in
 # Caddy's own trusted_proxies, so a client can't spoof it. WebSockets (browser consoles)

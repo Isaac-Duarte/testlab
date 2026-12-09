@@ -78,6 +78,11 @@ docs-ci:
     npm --prefix docs-site run format:check
     ASTRO_TELEMETRY_DISABLED=1 npm --prefix docs-site run build
 
+# Syntax-check and lint shell scripts with bash -n and shellcheck
+shellcheck:
+    for s in ci.sh deploy/install.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user; do bash -n "$s"; done
+    shellcheck ci.sh deploy/install.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user
+
 # Run Rust, web, and docs checks (fast CI gate, no Playwright E2E)
 ci-all: fmt-check clippy doc test test-doc web-ci docs-ci
 

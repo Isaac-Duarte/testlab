@@ -1,10 +1,13 @@
 # Deploying Testlab
 
-One host runs `labd` (API + web UI, one binary), `guacd` (browser consoles, a Docker
-container) and libvirt VMs. Teammates open the portal over Tailscale, which also tells
+One host runs `labd` (API, web UI, and docs in one binary), `guacd` (browser consoles, a
+Docker container) and libvirt VMs. Teammates open the portal over Tailscale, which also tells
 labd who each person is, so there are no passwords.
 
 ## Install
+
+Building from source requires Rust >= 1.94 and Node.js >= 24 (or pass `--skip-build` if
+`target/release/{labd,labctl}` are already built).
 
 ```sh
 git clone <repo> && cd lab
@@ -95,8 +98,8 @@ starts.
 
 labd never creates a new key over an existing one. If the file is missing labd (or
 install.sh) creates a new one and logs where; if it's damaged labd refuses to start and
-says so. The first upgrade to a labd with WP-11 encrypts the passwords already in the
-database at startup (logged as "encrypted guest passwords stored in plain text").
+says so. Upgrading from an older installation with plaintext guest passwords encrypts them
+automatically at startup (logged as "encrypted guest passwords stored in plain text").
 
 `uninstall.sh --purge` deletes `/etc/labd`, the key included.
 
@@ -133,15 +136,15 @@ HTTPS with the tailnet's certificate and proxies to `127.0.0.1:7610`. It **sets*
 `X-Forwarded-For` to the caller's tailnet IP, so a client can't inject its own. labd trusts it
 because the request comes from 127.0.0.1, and then asks whois as usual. No labd change is
 needed. labd ignores the `Tailscale-User-Login` headers that serve also adds. WebSockets
-(consoles) and SSE (live updates) pass through. This host already serves its other apps the
-same way (`tailscale serve status`): one HTTPS port per app.
+(consoles) and SSE (live updates) pass through. One host can serve multiple apps this way
+on separate HTTPS ports (`tailscale serve status`).
 
 **Option B, Caddy.** Only if Caddy can see the tailnet client's IP *and* reach labd on
 loopback: Caddy on the host, or in a container with `network_mode: host`. Add
 `/usr/local/share/testlab/labd.Caddyfile` to your Caddyfile, and install with `--expose caddy`.
-The media-stack Caddy on this host doesn't qualify. It's on a Docker bridge network behind
-`tailscale serve`, so it can't reach the host's 127.0.0.1, and labd would see a Docker
-gateway address instead of the person.
+A Caddy container on a Docker bridge network (for example, behind `tailscale serve`) doesn't
+qualify: it can't reach the host's 127.0.0.1, and labd would see a Docker gateway address
+instead of the caller.
 
 ## Why it runs this way
 
@@ -152,10 +155,10 @@ gateway address instead of the person.
   membership is root-equivalent, as it is for anything that manages system VMs.
 - **Hardened unit.** `ProtectSystem=strict` (only data_dir, and library/archive folders outside it, are writable), `NoNewPrivileges`,
   `PrivateTmp`, one capability, `@system-service` syscalls, and more. Each directive was
-  checked against what labd does: socket connects, `qemu-img`, `nvidia-smi`, `tc`,
+  checked against what labd does: socket connects, `qemu-img`, `xorriso`, `nvidia-smi`, `tc`,
   `/proc/meminfo`, `/dev/dri`. `PrivateUsers`, `PrivateDevices` and `ProcSubset=pid` would
   break it; `labd.service` says why.
-- **`CAP_NET_ADMIN`, nothing else.** Slow networks (WP-15) run `tc` on the host-side
+- **`CAP_NET_ADMIN`, nothing else.** Slow networks run `tc` on the host-side
   device (`vnetN`) of labd's own running machines. The unit grants exactly that capability
   (`CapabilityBoundingSet=` and `AmbientCapabilities=CAP_NET_ADMIN`, so the `tc` labd runs
   inherits it); labd is still the `labd` user with `NoNewPrivileges`. Without it, slow
@@ -181,4 +184,4 @@ gateway address instead of the person.
 | VMs have an IP but no internet | `sudo systemctl restart testlab-docker-user`, then `sudo labctl doctor`. |
 | Consoles: "console service (guacd) isn't reachable" | `docker compose -f /usr/local/share/testlab/guacd/compose.yaml up -d`. See `guacd/README.md`. |
 | The wrong person is admin (e.g. `dev@example.com` from a dev run on the same data_dir) | `sudo systemctl stop labd`, then `sudo sqlite3 <data_dir>/labd.sqlite "UPDATE users SET role='admin' WHERE login='you@example.com'"`, then start labd again. |
-| Port 7610 is taken | Set `listen` in `/etc/labd/labd.toml` and re-run install.sh (it serves the same port on the tailnet; `--https-port` to differ). Port 7600 is used by another service on this host. |
+| Port 7610 is taken | Set `listen` in `/etc/labd/labd.toml` and re-run install.sh (it serves the same port on the tailnet; `--https-port` to differ). |

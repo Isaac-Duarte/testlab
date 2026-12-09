@@ -13,6 +13,17 @@ env:
   CARGO_BUILD_WARNINGS: deny
 
 jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check and ShellCheck
+        run: |
+          for s in ci.sh deploy/install.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user; do
+            bash -n "$s"
+          done
+          shellcheck ci.sh deploy/install.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user
+
   rust:
     runs-on: ubuntu-latest
     steps:

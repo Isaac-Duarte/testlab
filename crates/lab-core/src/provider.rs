@@ -6,6 +6,8 @@
 //! ownership claiming) provide sensible defaults that return [`crate::LabError::Unsupported`]
 //! or no-op where a backend does not implement them.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +57,19 @@ pub struct ExecOutput {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// Point-in-time CPU and memory reading for a running backend machine.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DomainSample {
+    /// Cumulative guest CPU time in nanoseconds.
+    pub cpu_time_ns: u64,
+    /// Allocated virtual CPUs.
+    pub vcpus: u32,
+    /// Live guest RAM used in MiB when reported by balloon/guest stats (`None` if unavailable).
+    pub memory_used_mib: Option<u64>,
+    /// Guest allocated RAM in MiB.
+    pub memory_total_mib: u64,
 }
 
 /// A machine backend. Implementations must be cheap to clone/share (`Arc<dyn Provider>`)
@@ -203,6 +218,12 @@ pub trait Provider: Send + Sync {
     /// database already has. Backends without instance ownership have nothing to do.
     async fn claim(&self, _backend_ref: &str) -> LabResult<()> {
         Ok(())
+    }
+
+    /// Live CPU and memory counters for running [`Ownership::Ours`] machines, keyed by
+    /// `backend_ref`. Backends that do not collect guest stats return an empty map.
+    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
+        Ok(HashMap::new())
     }
 }
 

@@ -77,11 +77,12 @@ export function imagesQuery() {
 	}));
 }
 
-/** Every machine: everyone sees the whole team's. */
+/** Every machine: everyone sees the whole team's. Polls every 15 s while any machine runs so live stats stay fresh. */
 export function machinesQuery(_session?: Session) {
 	return createQuery(() => ({
 		queryKey: keys.machines,
-		queryFn: ({ signal }) => api.machines({ all: false }, signal)
+		queryFn: ({ signal }) => api.machines({ all: false }, signal),
+		refetchInterval: (q) => (q.state.data?.some((m) => m.state === 'running') ? 15_000 : false)
 	}));
 }
 
@@ -109,6 +110,8 @@ export function machineQuery(
 						initialDataUpdatedAt: () => queryClient.getQueryState(keys.machines)?.dataUpdatedAt
 					}
 				: {}),
+			refetchInterval: (q: { state: { data?: Machine } }) =>
+				q.state.data?.state === 'running' ? 15_000 : false,
 			enabled: !!mid && (opts?.enabled ? opts.enabled() : true)
 		};
 	});

@@ -122,6 +122,7 @@ pub mod users;
         lab_core::Quota,
         lab_core::Machine,
         lab_core::MachineState,
+        lab_core::MachineStats,
         lab_core::OsFamily,
         lab_core::ProviderKind,
         lab_core::Resources,

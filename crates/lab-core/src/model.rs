@@ -43,6 +43,18 @@ api_type! {
         pub disk_gib: u64,
     }
 
+    /// Live resource usage of a running machine (in-memory, sampled from the hypervisor).
+    pub struct MachineStats {
+        /// Guest CPU utilization (`0.0..=100.0`), normalized to allocated vCPUs so 1 busy
+        /// core on a 2-vCPU VM reports `50.0`.
+        pub cpu_pct: f32,
+        /// Live guest RAM used in MiB when reported by balloon/guest stats (`None` if
+        /// unavailable).
+        pub memory_used_mib: Option<u64>,
+        /// Guest allocated RAM in MiB.
+        pub memory_total_mib: u64,
+    }
+
     pub struct User {
         pub id: Uuid,
         /// Tailscale login name, e.g. alice@example.com
@@ -146,6 +158,11 @@ api_type! {
         /// effect, or the machine isn't running).
         #[serde(default)]
         pub network_error: Option<String>,
+        /// Live guest CPU and RAM usage while running (in-memory; omitted when not running
+        /// or not yet sampled).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub stats: Option<MachineStats>,
     }
 
     pub struct Snapshot {

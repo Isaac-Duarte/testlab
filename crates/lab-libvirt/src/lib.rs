@@ -90,6 +90,7 @@ pub mod screenshot;
 pub mod secureboot;
 mod snapshots;
 mod state;
+pub mod stats;
 pub mod storage;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

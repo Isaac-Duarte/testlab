@@ -2,6 +2,7 @@
 import type { AgentState } from "./AgentState.js";
 import type { MachineArchive } from "./MachineArchive.js";
 import type { MachineState } from "./MachineState.js";
+import type { MachineStats } from "./MachineStats.js";
 import type { NetworkCondition } from "./NetworkCondition.js";
 import type { OsFamily } from "./OsFamily.js";
 import type { ProviderKind } from "./ProviderKind.js";
@@ -95,4 +96,9 @@ network_condition: NetworkCondition,
  * Why the condition couldn't be applied the last time labd tried (None = it is in
  * effect, or the machine isn't running).
  */
-network_error: string | null, };
+network_error: string | null, 
+/**
+ * Live guest CPU and RAM usage while running (in-memory; omitted when not running
+ * or not yet sampled).
+ */
+stats?: MachineStats, };

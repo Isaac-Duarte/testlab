@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine, ExecOutput,
-    LabError, LabResult, MachineState, OsFamily, Ownership, Provider, ProviderKind, Resources,
-    Snapshot,
+    ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine, DomainSample,
+    ExecOutput, LabError, LabResult, MachineState, OsFamily, Ownership, Provider, ProviderKind,
+    Resources, Snapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -67,6 +67,9 @@ pub struct FakeProvider {
     pub guest_files: Mutex<HashMap<String, Vec<u8>>>,
     /// Optional custom PNG bytes returned by `screenshot` (default: valid 1x1 RGB PNG).
     pub screenshot_bytes: Mutex<Option<Vec<u8>>>,
+    /// Optional per-VM [`DomainSample`] returned by `domain_stats` for running `Ours` VMs
+    /// (default: empty so existing tests and E2E fixtures see no stats).
+    pub domain_samples: Mutex<HashMap<String, DomainSample>>,
 }
 
 /// See [`FakeProvider::guest_handler`]: (`backend_ref`, program, args).
@@ -147,6 +150,7 @@ impl FakeProvider {
             guest_handler: Mutex::new(None),
             guest_files: Mutex::default(),
             screenshot_bytes: Mutex::new(None),
+            domain_samples: Mutex::default(),
         }
     }
 
@@ -233,6 +237,19 @@ impl FakeProvider {
         if let Some(vm) = self.vms.lock().unwrap().get_mut(backend_ref) {
             vm.state = state;
         }
+    }
+
+    /// Inject a [`DomainSample`] reading returned by `domain_stats` for `backend_ref`.
+    pub fn set_domain_sample(&self, backend_ref: &str, sample: DomainSample) {
+        self.domain_samples
+            .lock()
+            .unwrap()
+            .insert(backend_ref.to_owned(), sample);
+    }
+
+    /// Remove any injected [`DomainSample`] reading for `backend_ref`.
+    pub fn clear_domain_sample(&self, backend_ref: &str) {
+        self.domain_samples.lock().unwrap().remove(backend_ref);
     }
 
     /// Every method called so far, as `"name"` or `"name:backend_ref"`.
@@ -853,6 +870,21 @@ impl Provider for FakeProvider {
     async fn discard_export(&self, export: &lab_core::MachineExport) -> LabResult<()> {
         self.record("discard_export", &export.backend_ref);
         Ok(())
+    }
+
+    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
+        self.record("domain_stats", "");
+        let vms = self.vms.lock().unwrap();
+        let samples = self.domain_samples.lock().unwrap();
+        let mut out = HashMap::new();
+        for (backend_ref, sample) in samples.iter() {
+            if vms.get(backend_ref).is_some_and(|vm| {
+                !vm.foreign && vm.ownership == Ownership::Ours && vm.state == MachineState::Running
+            }) {
+                out.insert(backend_ref.clone(), *sample);
+            }
+        }
+        Ok(out)
     }
 }
 

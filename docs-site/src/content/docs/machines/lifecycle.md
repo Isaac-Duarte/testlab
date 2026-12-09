@@ -25,10 +25,11 @@ A machine counts as **in use** while:
 
 - its console is open;
 - a job runs on it (creating, snapshot, agent install, …);
-- someone acts on it in Testlab or with labctl (start, snapshot, rename, …).
+- someone acts on it in Testlab or with labctl (start, snapshot, rename, …);
+- the guest itself is doing sustained work (5% or higher average CPU across the minute-long check interval).
 
-Activity inside the machine (CPU, a test running unattended) does **not** count. Idle time never counts from before labd last started. From an hour before, the card says when it stops if still idle.
+Sustained guest CPU activity resets the idle countdown automatically, so unattended builds and tests keep running while they're active. Idle time never counts from before labd last started. From an hour before, the card says when it stops if still idle.
 
-For long unattended tests, turn on **Keep running** on the machine page, or `labctl keep-running win11-test on`. Owner or admin.
+For long unattended tests that may sit below 5% CPU (such as waiting on timers or external events), turn on **Keep running** on the machine page, or `labctl keep-running win11-test on`. Owner or admin.
 
 Admins set the hours (0 = never) on **Team and capacity → Automatic cleanup**.

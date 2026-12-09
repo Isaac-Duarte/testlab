@@ -10,7 +10,7 @@
 	import { lifecycleQuery } from '#lib/data/queries.svelte.js';
 	import { archiveBlocker } from '#lib/domain/archive.js';
 	import { kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
-	import { ago, diskSize, initials, sizeLine, timeLeft } from '#lib/domain/format.js';
+	import { ago, diskSize, initials, sizeLine, statsLine, timeLeft } from '#lib/domain/format.js';
 	import { expiryChip, idleWarning, stoppedText } from '#lib/domain/lifecycle.js';
 	import { machineStatus, TRANSIENT_STATES } from '#lib/domain/status.js';
 	import type { MenuItem } from '#lib/ui/menu.js';
@@ -134,6 +134,9 @@
 			<span class="mono">{m.ip_address ?? 'Getting an address…'}</span>
 			<span class="ta-r">Agent: {m.agent_installed ? 'installed' : 'not installed'}</span>
 		</div>
+		{#if m.state === 'running' && m.stats}
+			<div class="stats-line num">{statsLine(m.stats)}</div>
+		{/if}
 	{:else if look.tone === 'err'}
 		<p class="err-copy">Something went wrong. See details; starting it again often fixes it.</p>
 	{:else if archived}
@@ -230,6 +233,11 @@
 	}
 	.run-line {
 		color: var(--muted-foreground);
+	}
+	.stats-line {
+		font-size: 12px;
+		color: var(--muted-foreground);
+		margin-top: -6px;
 	}
 	.err-copy {
 		font-size: 13px;

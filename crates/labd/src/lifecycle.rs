@@ -32,11 +32,12 @@
 //! 0 = off): an API action on it (any successful non-GET request under
 //! `/api/machines/{id}`, see [`track_activity`]), an open console session (idle never counts
 //! while one is open; closing it counts as activity), a job on it (none may be running; its
-//! end counts as activity), the machine starting. Idle time also never starts before labd
-//! itself started ([`Lifecycle::idle_floor`]), so a restart doesn't stop everything at once.
-//! Guest activity (CPU) isn't looked at yet. "Keep running" (`keep_running`) opts a machine
-//! out. The stop is the normal one: a graceful shutdown, then power off if it doesn't finish
-//! within `stop_timeout_secs`.
+//! end counts as activity), sustained guest CPU activity (sweep-interval average CPU
+//! utilization `>=` [`GUEST_ACTIVE_CPU_PCT`]), or the machine starting. Idle time also never
+//! starts before labd itself started ([`Lifecycle::idle_floor`]), so a restart doesn't stop
+//! everything at once. "Keep running" (`keep_running`) opts a machine out. The stop is the
+//! normal one: a graceful shutdown, then power off if it doesn't finish within
+//! `stop_timeout_secs`.
 //!
 //! Time comes in as [`Now`] (wall clock + monotonic), so tests drive hours in microseconds.
 
@@ -49,7 +50,8 @@ use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::Response;
 use lab_core::{
-    JobKind, LabError, LabResult, LifecycleSettings, Machine, MachineState, Ownership, ProviderKind,
+    DomainSample, JobKind, LabError, LabResult, LifecycleSettings, Machine, MachineState,
+    MachineStats, Ownership, ProviderKind,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -63,6 +65,11 @@ use crate::state::AppState;
 
 /// How often the background pass runs.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// How often live VM CPU/RAM stats are sampled for the UI between lifecycle sweeps.
+pub const STATS_SAMPLE_EVERY: Duration = Duration::from_secs(15);
+/// Sweep-interval average guest CPU utilization (`0.0..=100.0`) at or above which a running
+/// machine is treated as actively in use and its idle auto-stop clock resets.
+pub const GUEST_ACTIVE_CPU_PCT: f32 = 5.0;
 /// An expired machine is deleted only after labd has seen it expired for this long
 /// (monotonic time), and only if its date was set at least this long ago.
 pub const EXPIRY_GRACE: Duration = Duration::from_mins(10);
@@ -133,12 +140,25 @@ struct Clocks {
     dry_run_logged: HashSet<Uuid>,
 }
 
+#[derive(Default)]
+struct Stats {
+    /// Previous `(mono, sample)` per running machine for fast live UI CPU% deltas.
+    live_prev: HashMap<Uuid, (Duration, DomainSample)>,
+    /// Latest live CPU/RAM usage per running machine, attached by [`decorate`].
+    current: HashMap<Uuid, MachineStats>,
+    /// Previous `(mono, sample)` per running `Ours` machine for sweep-interval average CPU%.
+    sweep_prev: HashMap<Uuid, (Duration, DomainSample)>,
+    /// Last wall-clock time a sweep observed guest CPU `>= GUEST_ACTIVE_CPU_PCT`.
+    guest_activity: HashMap<Uuid, OffsetDateTime>,
+}
+
 /// In-memory lifecycle state, one per labd (in [`AppState`]).
 pub struct Lifecycle {
     origin: Instant,
     settings: RwLock<LifecycleSettings>,
     consoles: Arc<Mutex<HashMap<Uuid, usize>>>,
     clocks: Mutex<Clocks>,
+    stats: Mutex<Stats>,
 }
 
 impl Default for Lifecycle {
@@ -159,6 +179,7 @@ impl Lifecycle {
                 expired_seen: HashMap::new(),
                 dry_run_logged: HashSet::new(),
             }),
+            stats: Mutex::new(Stats::default()),
         }
     }
 
@@ -204,15 +225,113 @@ impl Lifecycle {
             .is_some_and(|n| *n > 0)
     }
 
-    /// When `m`'s idle time started: its last activity, its last state change (e.g. it
-    /// started), or the idle floor, whichever is latest.
+    /// Latest live CPU/RAM usage for a running machine, if sampled.
+    pub fn stats_for(&self, id: Uuid) -> Option<MachineStats> {
+        crate::lock_unpoison(&self.stats).current.get(&id).cloned()
+    }
+
+    /// Drop cached live stats and guest-activity baselines for a machine that is no longer
+    /// running.
+    pub fn clear_stats(&self, id: Uuid) {
+        let mut s = crate::lock_unpoison(&self.stats);
+        s.live_prev.remove(&id);
+        s.current.remove(&id);
+        s.sweep_prev.remove(&id);
+        s.guest_activity.remove(&id);
+    }
+
+    /// Last wall-clock time sustained guest CPU activity was observed on `id`.
+    pub fn guest_activity_at(&self, id: Uuid) -> Option<OffsetDateTime> {
+        crate::lock_unpoison(&self.stats)
+            .guest_activity
+            .get(&id)
+            .copied()
+    }
+
+    /// Update the live UI CPU/RAM sample for `id` at monotonic time `mono`.
+    fn record_live_sample(&self, id: Uuid, mono: Duration, sample: DomainSample) {
+        let mut s = crate::lock_unpoison(&self.stats);
+        let prev = s.live_prev.get(&id).copied();
+        match prev {
+            Some((prev_mono, prev_sample)) => {
+                if sample.cpu_time_ns < prev_sample.cpu_time_ns {
+                    // Counter reset after VM reboot: reset baseline and drop stale reading.
+                    s.live_prev.insert(id, (mono, sample));
+                    s.current.remove(&id);
+                    return;
+                }
+                let elapsed = mono.saturating_sub(prev_mono);
+                if let Some(cpu_pct) = lab_libvirt::stats::cpu_pct(
+                    prev_sample.cpu_time_ns,
+                    sample.cpu_time_ns,
+                    elapsed,
+                    sample.vcpus,
+                ) {
+                    s.current.insert(
+                        id,
+                        MachineStats {
+                            cpu_pct,
+                            memory_used_mib: sample.memory_used_mib,
+                            memory_total_mib: sample.memory_total_mib,
+                        },
+                    );
+                    s.live_prev.insert(id, (mono, sample));
+                }
+            }
+            None => {
+                s.live_prev.insert(id, (mono, sample));
+            }
+        }
+    }
+
+    /// Update the sweep-interval CPU baseline for a running `Ours` machine; if the average
+    /// CPU% across the sweep interval is at least [`GUEST_ACTIVE_CPU_PCT`], records
+    /// `now.wall` as guest activity so the idle clock resets.
+    fn record_sweep_sample(&self, id: Uuid, now: Now, sample: DomainSample) {
+        let mut s = crate::lock_unpoison(&self.stats);
+        let prev = s.sweep_prev.get(&id).copied();
+        match prev {
+            Some((prev_mono, prev_sample)) => {
+                if sample.cpu_time_ns < prev_sample.cpu_time_ns {
+                    // Counter reset after VM reboot: reset baseline without marking active.
+                    s.sweep_prev.insert(id, (now.mono, sample));
+                    return;
+                }
+                let elapsed = now.mono.saturating_sub(prev_mono);
+                if let Some(cpu_pct) = lab_libvirt::stats::cpu_pct(
+                    prev_sample.cpu_time_ns,
+                    sample.cpu_time_ns,
+                    elapsed,
+                    sample.vcpus,
+                ) {
+                    s.sweep_prev.insert(id, (now.mono, sample));
+                    if cpu_pct >= GUEST_ACTIVE_CPU_PCT {
+                        s.guest_activity.insert(id, now.wall);
+                    }
+                }
+            }
+            None => {
+                s.sweep_prev.insert(id, (now.mono, sample));
+            }
+        }
+    }
+
+    /// When `m`'s idle time started: its last API/console/job activity, its last sustained
+    /// guest CPU activity, its last state change (e.g. it started), or the idle floor,
+    /// whichever is latest.
     pub fn idle_since(&self, m: &Machine) -> OffsetDateTime {
         let floor = self.idle_floor();
-        [Some(floor), Some(m.state_changed_at), m.last_activity_at]
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap_or(floor)
+        let guest = self.guest_activity_at(m.id);
+        [
+            Some(floor),
+            Some(m.state_changed_at),
+            m.last_activity_at,
+            guest,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(floor)
     }
 }
 
@@ -272,9 +391,15 @@ pub fn idle_stop_at(st: &AppState, m: &Machine) -> Option<OffsetDateTime> {
     Some(st.lifecycle.idle_since(m) + time::Duration::hours(hours.into()))
 }
 
-/// Fill in the derived lifecycle fields of a machine on its way out of the API.
+/// Fill in the derived lifecycle fields and live stats of a machine on its way out of the API.
 pub fn decorate(st: &AppState, m: &mut Machine) {
     m.idle_stop_at = idle_stop_at(st, m);
+    if m.state == MachineState::Running {
+        m.stats = st.lifecycle.stats_for(m.id);
+    } else {
+        st.lifecycle.clear_stats(m.id);
+        m.stats = None;
+    }
 }
 
 /// Note activity on a machine now and tell the UI (its idle countdown restarts).
@@ -313,30 +438,91 @@ pub async fn track_activity(State(st): State<AppState>, req: Request, next: Next
     resp
 }
 
-/// Run [`sweep`] every [`SWEEP_EVERY`] until shutdown.
+/// Collect live domain samples from every registered provider. A provider whose stats call
+/// fails is logged and skipped.
+async fn collect_domain_stats(st: &AppState) -> HashMap<(ProviderKind, String), DomainSample> {
+    let mut out = HashMap::new();
+    for (kind, provider) in &st.providers {
+        match provider.domain_stats().await {
+            Ok(samples) => {
+                for (backend_ref, sample) in samples {
+                    out.insert((*kind, backend_ref), sample);
+                }
+            }
+            Err(e) => {
+                tracing::debug!(?kind, error = %e, "lifecycle: domain_stats failed");
+            }
+        }
+    }
+    out
+}
+
+/// Sample live CPU/RAM stats for running machines (for UI display; does not advance the
+/// sweep-interval idle-detection baseline).
+pub async fn sample_stats(st: &AppState, now: Now) -> LabResult<()> {
+    let machines = db::list_machines(&st.db).await?;
+    let has_running = machines.iter().any(|m| m.state == MachineState::Running);
+    let samples = if has_running {
+        collect_domain_stats(st).await
+    } else {
+        HashMap::new()
+    };
+    let mut ids = HashSet::with_capacity(machines.len());
+    for m in &machines {
+        ids.insert(m.id);
+        if m.state == MachineState::Running {
+            if let Some(&sample) = samples.get(&(m.provider, m.backend_ref.clone())) {
+                st.lifecycle.record_live_sample(m.id, now.mono, sample);
+            }
+        } else {
+            st.lifecycle.clear_stats(m.id);
+        }
+    }
+    let mut s = crate::lock_unpoison(&st.lifecycle.stats);
+    s.live_prev.retain(|id, _| ids.contains(id));
+    s.current.retain(|id, _| ids.contains(id));
+    Ok(())
+}
+
+/// Run [`sweep`] every [`SWEEP_EVERY`] and [`sample_stats`] every [`STATS_SAMPLE_EVERY`]
+/// until shutdown.
 pub fn spawn(st: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff = BusyBackoff::new("lifecycle", SWEEP_EVERY, Duration::from_secs(600));
-        let mut wait = SWEEP_EVERY;
+        let mut next_sweep = tokio::time::Instant::now() + SWEEP_EVERY;
+        let mut next_stats = tokio::time::Instant::now() + STATS_SAMPLE_EVERY;
         loop {
             tokio::select! {
-                () = tokio::time::sleep(wait) => {}
+                () = tokio::time::sleep_until(next_sweep) => {
+                    let now = st.lifecycle.now();
+                    let wait = match sweep(&st, now).await {
+                        Err(e) if is_db_busy(&e) => backoff.busy(&e),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "lifecycle pass failed");
+                            backoff.ok()
+                        }
+                        Ok(r) => {
+                            if r != Report::default() {
+                                tracing::info!(?r, "lifecycle pass");
+                            }
+                            backoff.ok()
+                        }
+                    };
+                    let t = tokio::time::Instant::now();
+                    next_sweep = t + wait;
+                    next_stats = t + STATS_SAMPLE_EVERY;
+                }
+                () = tokio::time::sleep_until(next_stats) => {
+                    let now = st.lifecycle.now();
+                    if let Err(e) = sample_stats(&st, now).await
+                        && !is_db_busy(&e)
+                    {
+                        tracing::debug!(error = %e, "stats sampling failed");
+                    }
+                    next_stats = tokio::time::Instant::now() + STATS_SAMPLE_EVERY;
+                }
                 () = st.shutdown.cancelled() => break,
             }
-            let now = st.lifecycle.now();
-            wait = match sweep(&st, now).await {
-                Err(e) if is_db_busy(&e) => backoff.busy(&e),
-                Err(e) => {
-                    tracing::warn!(error = %e, "lifecycle pass failed");
-                    backoff.ok()
-                }
-                Ok(r) => {
-                    if r != Report::default() {
-                        tracing::info!(?r, "lifecycle pass");
-                    }
-                    backoff.ok()
-                }
-            };
         }
         tracing::debug!("lifecycle stopped");
     })
@@ -377,6 +563,9 @@ pub async fn sweep(st: &AppState, now: Now) -> LabResult<Report> {
                 );
                 c.floor = c.floor.max(now.wall);
                 c.expired_seen.clear();
+                crate::lock_unpoison(&st.lifecycle.stats)
+                    .guest_activity
+                    .clear();
                 report.clock_jump = true;
             }
         }
@@ -384,8 +573,24 @@ pub async fn sweep(st: &AppState, now: Now) -> LabResult<Report> {
     }
     let settings = st.lifecycle.settings();
     let ours = ours(st).await;
-    for m in db::list_machines(&st.db).await? {
+    let machines = db::list_machines(&st.db).await?;
+    let samples = if machines.iter().any(|m| m.state == MachineState::Running) {
+        collect_domain_stats(st).await
+    } else {
+        HashMap::new()
+    };
+    for m in machines {
         let is_ours = !was_adopted(&m) && ours.contains(&(m.provider, m.backend_ref.clone()));
+        if m.state == MachineState::Running {
+            if let Some(&sample) = samples.get(&(m.provider, m.backend_ref.clone())) {
+                st.lifecycle.record_live_sample(m.id, now.mono, sample);
+                if is_ours {
+                    st.lifecycle.record_sweep_sample(m.id, now, sample);
+                }
+            }
+        } else {
+            st.lifecycle.clear_stats(m.id);
+        }
         // A busy database ends the pass (the loop backs off); other errors skip one machine.
         if let Err(e) = expiry(st, &m, is_ours, &settings, now, &mut report).await {
             if is_db_busy(&e) {
@@ -416,6 +621,11 @@ pub async fn sweep(st: &AppState, now: Now) -> LabResult<Report> {
         let mut c = crate::lock_unpoison(&st.lifecycle.clocks);
         c.expired_seen.retain(|id, _| ids.contains(id));
         c.dry_run_logged.retain(|id| ids.contains(id));
+        let mut s = crate::lock_unpoison(&st.lifecycle.stats);
+        s.live_prev.retain(|id, _| ids.contains(id));
+        s.current.retain(|id, _| ids.contains(id));
+        s.sweep_prev.retain(|id, _| ids.contains(id));
+        s.guest_activity.retain(|id, _| ids.contains(id));
     }
     Ok(report)
 }
@@ -587,6 +797,7 @@ async fn stop_idle(st: &AppState, m: &Machine, since: OffsetDateTime, hours: u32
                     .ok_or_else(|| LabError::not_found("That machine"))?;
                 if now.keep_running
                     || now.last_activity_at != m2.last_activity_at
+                    || st2.lifecycle.idle_since(&now) > since
                     || now.state != MachineState::Running
                     || st2.lifecycle.console_open(now.id)
                 {

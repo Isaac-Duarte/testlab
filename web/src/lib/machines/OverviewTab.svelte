@@ -11,9 +11,18 @@
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { osLabel, opensTerminal } from '#lib/domain/catalog.js';
 	import { SHARE_HELP } from '#lib/domain/sharing.js';
-	import { ago, dateTime, gb, plural, utcTitle } from '#lib/domain/format.js';
+	import {
+		ago,
+		dateTime,
+		formatCpuPct,
+		formatRamUsage,
+		gb,
+		plural,
+		utcTitle
+	} from '#lib/domain/format.js';
 	import { machineStatus } from '#lib/domain/status.js';
 	import Icon from '#lib/ui/Icon.svelte';
+	import Meter from '#lib/ui/Meter.svelte';
 	import GuestLogin from './GuestLogin.svelte';
 	import LifecycleControls from './LifecycleControls.svelte';
 	import NetworkControl from './NetworkControl.svelte';
@@ -278,6 +287,43 @@
 
 	<section class="card pad side-col stack" style="gap:2px" aria-labelledby="det-t">
 		<h2 id="det-t" class="sec-title" style="margin-bottom:8px">Details</h2>
+		{#if m.state === 'running' && m.stats}
+			{@const stats = m.stats}
+			{@const cpuVal = Math.min(100, Math.max(0, Math.round(stats.cpu_pct)))}
+			<div class="usage-box stack" style="gap:10px" aria-label="Live usage">
+				<div class="stack" style="gap:4px">
+					<div class="usage-row">
+						<span class="muted">CPU</span>
+						<span class="num">{formatCpuPct(stats.cpu_pct)}</span>
+					</div>
+					<Meter
+						size="thin"
+						label="Guest CPU usage"
+						total={100}
+						valueText={formatCpuPct(stats.cpu_pct)}
+						segments={[{ value: cpuVal, kind: cpuVal >= 90 ? 'warn' : 'used' }]}
+					/>
+				</div>
+				{#if stats.memory_used_mib !== null && stats.memory_used_mib !== undefined}
+					{@const memUsed = stats.memory_used_mib}
+					{@const memTotal = stats.memory_total_mib}
+					{@const memPct = memTotal > 0 ? (memUsed / memTotal) * 100 : 0}
+					<div class="stack" style="gap:4px">
+						<div class="usage-row">
+							<span class="muted">RAM</span>
+							<span class="num">{formatRamUsage(memUsed, memTotal)}</span>
+						</div>
+						<Meter
+							size="thin"
+							label="Guest RAM usage"
+							total={memTotal}
+							valueText={formatRamUsage(memUsed, memTotal)}
+							segments={[{ value: memUsed, kind: memPct >= 90 ? 'warn' : 'used' }]}
+						/>
+					</div>
+				{/if}
+			</div>
+		{/if}
 		<dl style="margin:0">
 			{#each specs as [k, v, cls, title], i (k)}
 				<div
@@ -329,5 +375,15 @@
 		position: relative;
 		font: 600 28px var(--font-mono);
 		color: var(--console-foreground);
+	}
+	.usage-box {
+		padding: 4px 0 12px;
+		border-bottom: 1px solid var(--border);
+	}
+	.usage-row {
+		display: flex;
+		justify-content: space-between;
+		gap: 12px;
+		font-size: 13px;
 	}
 </style>

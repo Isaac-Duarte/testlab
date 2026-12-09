@@ -666,3 +666,255 @@ async fn restart_does_not_stop_everything_at_once() {
     want.sort();
     assert_eq!(stopped, want);
 }
+
+#[tokio::test]
+async fn guest_cpu_activity_delays_idle_stop_and_quiet_guest_stops() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let busy = create_ready(&app, ALICE, "busy-vm").await;
+    let quiet = create_ready(&app, ALICE, "quiet-vm").await;
+    let busy_id = id_of(&busy);
+    let quiet_id = id_of(&quiet);
+    let busy_ref = busy["backend_ref"].as_str().unwrap().to_owned();
+    let quiet_ref = quiet["backend_ref"].as_str().unwrap().to_owned();
+
+    let t0 = app.state.lifecycle.now();
+    // Initial baseline at t0 (2 vCPUs, 2048 MiB total).
+    app.provider.set_domain_sample(
+        &busy_ref,
+        lab_core::DomainSample {
+            cpu_time_ns: 1_000_000_000,
+            vcpus: 2,
+            memory_used_mib: Some(1024),
+            memory_total_mib: 2048,
+        },
+    );
+    app.provider.set_domain_sample(
+        &quiet_ref,
+        lab_core::DomainSample {
+            cpu_time_ns: 1_000_000_000,
+            vcpus: 2,
+            memory_used_mib: Some(512),
+            memory_total_mib: 2048,
+        },
+    );
+    let r = lifecycle::sweep(&app.state, t0).await.unwrap();
+    assert!(r.stopped.is_empty(), "{r:?}");
+
+    // 3 hours later: busy-vm runs at 25% average across 2 vCPUs (= 0.5 cores * 3h),
+    // quiet-vm runs at 1% average (< 5% threshold).
+    let t1 = t0.after(3 * HOUR);
+    let three_h_ns = (3 * HOUR).as_nanos() as u64;
+    // 25% across 2 vCPUs => delta_cpu = 0.25 * 2 * three_h_ns
+    let busy_cpu_1 = 1_000_000_000 + three_h_ns / 2;
+    // 1% across 2 vCPUs => delta_cpu = 0.01 * 2 * three_h_ns
+    let quiet_cpu_1 = 1_000_000_000 + three_h_ns / 50;
+    app.provider.set_domain_sample(
+        &busy_ref,
+        lab_core::DomainSample {
+            cpu_time_ns: busy_cpu_1,
+            vcpus: 2,
+            memory_used_mib: Some(1536),
+            memory_total_mib: 2048,
+        },
+    );
+    app.provider.set_domain_sample(
+        &quiet_ref,
+        lab_core::DomainSample {
+            cpu_time_ns: quiet_cpu_1,
+            vcpus: 2,
+            memory_used_mib: Some(512),
+            memory_total_mib: 2048,
+        },
+    );
+    let r = lifecycle::sweep(&app.state, t1).await.unwrap();
+    assert!(r.stopped.is_empty(), "{r:?}");
+
+    // busy-vm's idle_stop_at was pushed forward to t1 + 4h; quiet-vm's was not.
+    let (_, busy_json) = get(&app, &format!("/api/machines/{busy_id}"), ALICE).await;
+    let busy_stop_at = db::parse_ts(busy_json["idle_stop_at"].as_str().unwrap()).unwrap();
+    assert_eq!(busy_stop_at, t1.wall + time::Duration::hours(4));
+
+    // At t0 + 4h 1m: both are quiet over the last 1h 1m, so quiet-vm stops while busy-vm
+    // still has ~3h left from t1!
+    let t2 = t0.after(4 * HOUR + MIN);
+    app.provider.set_domain_sample(
+        &busy_ref,
+        lab_core::DomainSample {
+            cpu_time_ns: busy_cpu_1,
+            vcpus: 2,
+            memory_used_mib: Some(1024),
+            memory_total_mib: 2048,
+        },
+    );
+    app.provider.set_domain_sample(
+        &quiet_ref,
+        lab_core::DomainSample {
+            cpu_time_ns: quiet_cpu_1,
+            vcpus: 2,
+            memory_used_mib: Some(512),
+            memory_total_mib: 2048,
+        },
+    );
+    let r = lifecycle::sweep(&app.state, t2).await.unwrap();
+    assert_eq!(r.stopped, vec![quiet_id], "{r:?}");
+    wait_idle(&app, quiet_id).await;
+    assert_eq!(
+        machine(&app, busy_id).await.unwrap().state,
+        MachineState::Running
+    );
+
+    // Once busy-vm stays quiet for 4 hours past t1, it stops too.
+    let t3 = t1.after(4 * HOUR + MIN);
+    let r = lifecycle::sweep(&app.state, t3).await.unwrap();
+    assert_eq!(r.stopped, vec![busy_id], "{r:?}");
+    wait_idle(&app, busy_id).await;
+    assert_eq!(
+        machine(&app, busy_id).await.unwrap().state,
+        MachineState::Stopped
+    );
+}
+
+#[tokio::test]
+async fn api_machines_attaches_live_stats_for_running_and_omits_for_stopped() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let running = create_ready(&app, ALICE, "stats-run").await;
+    let stopped = create_ready(&app, ALICE, "stats-off").await;
+    let running_id = id_of(&running);
+    let stopped_id = id_of(&stopped);
+    let running_ref = running["backend_ref"].as_str().unwrap().to_owned();
+    let stopped_ref = stopped["backend_ref"].as_str().unwrap().to_owned();
+
+    act(
+        &app,
+        &format!("/api/machines/{stopped_id}/stop"),
+        ALICE,
+        json!({ "force": true }),
+    )
+    .await;
+
+    // Before sampling, stats is omitted from JSON.
+    let (_, list) = get(&app, "/api/machines", ALICE).await;
+    for m in list.as_array().unwrap() {
+        assert!(m.get("stats").is_none(), "no stats yet: {m}");
+    }
+
+    let t0 = app.state.lifecycle.now();
+    app.provider.set_domain_sample(
+        &running_ref,
+        lab_core::DomainSample {
+            cpu_time_ns: 10_000_000_000,
+            vcpus: 2,
+            memory_used_mib: Some(1500),
+            memory_total_mib: 4096,
+        },
+    );
+    app.provider.set_domain_sample(
+        &stopped_ref,
+        lab_core::DomainSample {
+            cpu_time_ns: 10_000_000_000,
+            vcpus: 2,
+            memory_used_mib: Some(500),
+            memory_total_mib: 4096,
+        },
+    );
+    lifecycle::sample_stats(&app.state, t0).await.unwrap();
+
+    // 15s later: 15s CPU across 2 vCPUs = 50.0%
+    let t1 = t0.after(Duration::from_secs(15));
+    app.provider.set_domain_sample(
+        &running_ref,
+        lab_core::DomainSample {
+            cpu_time_ns: 25_000_000_000,
+            vcpus: 2,
+            memory_used_mib: Some(2048),
+            memory_total_mib: 4096,
+        },
+    );
+    lifecycle::sample_stats(&app.state, t1).await.unwrap();
+
+    let (_, list) = get(&app, "/api/machines", ALICE).await;
+    let items = list.as_array().unwrap();
+    let run_item = items
+        .iter()
+        .find(|m| m["id"] == running_id.to_string())
+        .unwrap();
+    let stop_item = items
+        .iter()
+        .find(|m| m["id"] == stopped_id.to_string())
+        .unwrap();
+    let cpu = run_item["stats"]["cpu_pct"].as_f64().unwrap();
+    assert!((cpu - 50.0).abs() < 1e-3, "{run_item}");
+    assert_eq!(run_item["stats"]["memory_used_mib"], 2048);
+    assert_eq!(run_item["stats"]["memory_total_mib"], 4096);
+    assert!(stop_item.get("stats").is_none(), "{stop_item}");
+
+    // Stopping the running machine clears its cached stats and omits stats from API.
+    act(
+        &app,
+        &format!("/api/machines/{running_id}/stop"),
+        ALICE,
+        json!({ "force": true }),
+    )
+    .await;
+    let (_, after_stop) = get(&app, &format!("/api/machines/{running_id}"), ALICE).await;
+    assert!(after_stop.get("stats").is_none(), "{after_stop}");
+    assert!(app.state.lifecycle.stats_for(running_id).is_none());
+}
+
+#[tokio::test]
+async fn cpu_counter_reset_after_reboot_resets_baseline_safely() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let m = create_ready(&app, ALICE, "reboot-vm").await;
+    let id = id_of(&m);
+    let backend_ref = m["backend_ref"].as_str().unwrap().to_owned();
+
+    let t0 = app.state.lifecycle.now();
+    app.provider.set_domain_sample(
+        &backend_ref,
+        lab_core::DomainSample {
+            cpu_time_ns: 50_000_000_000,
+            vcpus: 2,
+            memory_used_mib: None,
+            memory_total_mib: 2048,
+        },
+    );
+    lifecycle::sweep(&app.state, t0).await.unwrap();
+
+    // 1 minute later, counter went backwards (VM rebooted).
+    let t1 = t0.after(MIN);
+    app.provider.set_domain_sample(
+        &backend_ref,
+        lab_core::DomainSample {
+            cpu_time_ns: 1_000_000_000,
+            vcpus: 2,
+            memory_used_mib: None,
+            memory_total_mib: 2048,
+        },
+    );
+    lifecycle::sweep(&app.state, t1).await.unwrap();
+    // Reboot reset did NOT falsely record guest activity or produce a bogus CPU%.
+    assert!(app.state.lifecycle.guest_activity_at(id).is_none());
+    assert!(app.state.lifecycle.stats_for(id).is_none());
+
+    // Next sample 1 minute later with 20% CPU across 2 vCPUs (= 24s CPU time in 60s):
+    // baseline was reset cleanly so CPU% is accurate and guest activity is recorded.
+    let t2 = t1.after(MIN);
+    app.provider.set_domain_sample(
+        &backend_ref,
+        lab_core::DomainSample {
+            cpu_time_ns: 25_000_000_000,
+            vcpus: 2,
+            memory_used_mib: None,
+            memory_total_mib: 2048,
+        },
+    );
+    lifecycle::sweep(&app.state, t2).await.unwrap();
+    assert_eq!(app.state.lifecycle.guest_activity_at(id), Some(t2.wall));
+    let stats = app.state.lifecycle.stats_for(id).unwrap();
+    assert!((stats.cpu_pct - 20.0).abs() < 1e-3, "{stats:?}");
+    assert_eq!(stats.memory_used_mib, None);
+    assert_eq!(stats.memory_total_mib, 2048);
+}

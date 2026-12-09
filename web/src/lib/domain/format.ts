@@ -1,4 +1,5 @@
 // Numbers with units, dates people read, and times left (Voice page: house rules).
+import type { MachineStats } from '#lib/api/types/MachineStats.js';
 import type { Resources } from '#lib/api/types/Resources.js';
 
 /** MiB → "8 GB" / "3.5 GB" / "512 MB". The UI says GB (binary under the hood, like labd). */
@@ -121,4 +122,32 @@ export function diskSize(bytes: number): string {
 export function retentionText(days: number): string {
 	if (days % 365 === 0) return days === 365 ? '1 year' : `${days / 365} years`;
 	return days === 1 ? '1 day' : `${days} days`;
+}
+
+/** Guest CPU utilization (0..100) → "14%". */
+export function formatCpuPct(cpuPct: number): string {
+	const clamped = Math.min(100, Math.max(0, Number.isFinite(cpuPct) ? cpuPct : 0));
+	return `${Math.round(clamped)}%`;
+}
+
+/** Live guest RAM used/total → "2.1 / 4 GB", "512 MB / 4 GB", or "256 / 512 MB". */
+export function formatRamUsage(usedMib: number, totalMib: number): string {
+	const used = gb(usedMib);
+	const total = gb(totalMib);
+	if (used.endsWith(' GB') && total.endsWith(' GB')) {
+		return `${used.slice(0, -3)} / ${total}`;
+	}
+	if (used.endsWith(' MB') && total.endsWith(' MB')) {
+		return `${used.slice(0, -3)} / ${total}`;
+	}
+	return `${used} / ${total}`;
+}
+
+/** Compact live usage line for a running machine: "CPU 14% · RAM 2.1 / 4 GB" or "CPU 14%". */
+export function statsLine(stats: MachineStats): string {
+	const cpu = `CPU ${formatCpuPct(stats.cpu_pct)}`;
+	if (stats.memory_used_mib === null || stats.memory_used_mib === undefined) {
+		return cpu;
+	}
+	return `${cpu} · RAM ${formatRamUsage(stats.memory_used_mib, stats.memory_total_mib)}`;
 }

@@ -329,7 +329,10 @@ pub fn render_domain(d: &DomainPlan) -> String {
       <model type='virtio' heads='1' primary='yes'/>
     </video>"
     );
-    let _ = writeln!(w, "    <memballoon model='virtio'/>");
+    let _ = writeln!(
+        w,
+        "    <memballoon model='virtio'>\n      <stats period='5'/>\n    </memballoon>"
+    );
     let _ = writeln!(
         w,
         "    <rng model='virtio'>\n      <backend model='random'>/dev/urandom</backend>\n    </rng>"

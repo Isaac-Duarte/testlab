@@ -110,6 +110,7 @@ pub(crate) async fn submit_create(
         archive: None,
         network_condition: checked.network_condition.clone(),
         network_error: None,
+        stats: None,
     };
     db::insert_machine(&st.db, &machine).await?;
     // A ControlUp agent baked into a custom image registers on first boot.

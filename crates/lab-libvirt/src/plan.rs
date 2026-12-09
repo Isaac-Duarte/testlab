@@ -292,6 +292,10 @@ mod tests {
         );
         let ch = find(&doc, &["devices", "channel", "target"]).unwrap();
         assert_eq!(ch.attribute("name"), Some("org.qemu.guest_agent.0"));
+        let balloon = find(&doc, &["devices", "memballoon"]).unwrap();
+        assert_eq!(balloon.attribute("model"), Some("virtio"));
+        let bstats = find(&doc, &["devices", "memballoon", "stats"]).unwrap();
+        assert_eq!(bstats.attribute("period"), Some("5"));
         assert_eq!(
             find(&doc, &["devices", "interface", "model"])
                 .unwrap()

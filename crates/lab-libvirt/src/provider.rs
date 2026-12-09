@@ -5,14 +5,15 @@
 //! snapshots, network conditions, guest-agent commands, and archive/storage operations to
 //! their respective modules.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ConsoleEndpoint, CreateSpec, DiscoveredMachine, ExecOutput, LabError, LabResult, MachineState,
-    Ownership, Provider, ProviderKind, Resources, Snapshot,
+    ConsoleEndpoint, CreateSpec, DiscoveredMachine, DomainSample, ExecOutput, LabError, LabResult,
+    MachineState, Ownership, Provider, ProviderKind, Resources, Snapshot,
 };
 use virt::connect::Connect;
 use virt::domain::Domain;
@@ -34,6 +35,7 @@ use crate::qga::DomainAgent;
 use crate::screenshot;
 use crate::snapshots;
 use crate::state::domain_state;
+use crate::stats;
 use crate::storage;
 
 /// libvirt/KVM [`Provider`]. Cheap to clone; all clones share one connection.
@@ -583,6 +585,10 @@ impl Provider for LibvirtProvider {
         let export = export.clone();
         self.blocking(move |inner, conn| storage::discard_blocking(inner, conn, &export))
             .await
+    }
+
+    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
+        self.blocking(stats::collect_blocking).await
     }
 }
 

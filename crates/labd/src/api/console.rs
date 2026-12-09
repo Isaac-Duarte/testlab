@@ -500,6 +500,7 @@ mod tests {
             archive: None,
             network_condition: lab_core::NetworkCondition::default(),
             network_error: None,
+            stats: None,
         }
     }
 

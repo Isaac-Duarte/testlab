@@ -16,7 +16,7 @@ use super::{CheckResult, Facts, Status};
 
 pub use host::{docker, labd, memory, memory_status};
 pub use network::{cloudflare, docker_forward, libvirt_network};
-pub use storage::{disk_space, disk_status, filesystem, storage};
+pub use storage::{disk_space, disk_status, filesystem, hibernate_save, storage};
 pub use virtualization::{
     cpu_virtualization, is_secure_boot_firmware, kvm, libvirt, libvirt_group, secure_boot_keys,
     swtpm, uefi_firmware,
@@ -54,6 +54,7 @@ pub const CHECK_IDS: &[&str] = &[
     "storage-data",
     "storage-library",
     "storage-archive",
+    "hibernate-save",
     "memory",
     "labd",
 ];
@@ -159,6 +160,7 @@ pub fn evaluate(f: &Facts) -> Vec<CheckResult> {
         filesystem(f),
     ];
     out.extend(storage(f));
+    out.push(hibernate_save(f));
     out.push(memory(f));
     out.push(labd(f));
     out
@@ -212,6 +214,13 @@ pub(super) mod tests {
                 probed: "/srv/data".into(),
                 free_bytes: 500 * GIB,
                 total_bytes: 1000 * GIB,
+            }),
+            hibernate_save: Some(DiskFacts {
+                data_dir: "/var/lib/libvirt/qemu/save".into(),
+                exists: true,
+                probed: "/var/lib/libvirt/qemu/save".into(),
+                free_bytes: 200 * GIB,
+                total_bytes: 500 * GIB,
             }),
             storage: vec![],
             mounts: Some("/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /srv xfs rw 0 0\n".into()),

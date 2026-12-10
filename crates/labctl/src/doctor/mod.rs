@@ -238,6 +238,9 @@ pub struct Facts {
     /// `systemctl is-active cloudflared-testlab` (or `cloudflared`).
     pub cloudflared_service: Cmd,
     pub disk: Result<DiskFacts, String>,
+    /// Free space where libvirt saves hibernated VM memory (`/var/lib/libvirt/qemu/save`),
+    /// or `None` if inaccessible.
+    pub hibernate_save: Option<DiskFacts>,
     /// Configured `data_dir`, `library_dir`, and `archive_dir` storage locations.
     pub storage: Vec<StorageFacts>,
     /// `/proc/mounts`

@@ -412,7 +412,7 @@ async fn settings_switch_and_dry_run() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         v,
-        json!({ "expiry_enabled": true, "idle_stop_hours": 4, "idle_action": "stop" }),
+        json!({ "expiry_enabled": true, "idle_stop_hours": 4, "idle_action": "hibernate" }),
         "defaults"
     );
 
@@ -429,7 +429,7 @@ async fn settings_switch_and_dry_run() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
         v,
-        json!({ "expiry_enabled": false, "idle_stop_hours": 0, "idle_action": "stop" })
+        json!({ "expiry_enabled": false, "idle_stop_hours": 0, "idle_action": "hibernate" })
     );
     let (_, v) = get(&app, "/api/host/lifecycle", BOB).await;
     assert_eq!(v["expiry_enabled"], false);
@@ -466,6 +466,8 @@ async fn settings_switch_and_dry_run() {
 async fn idle_stop_after_the_set_hours() {
     let app = test_app().await;
     get(&app, "/api/me", ALICE).await;
+    let (s, v) = patch_lifecycle(&app, ALICE, json!({ "idle_action": "stop" })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     let m = id_of(&create_ready(&app, ALICE, "idler").await);
     let stopped_one = id_of(&create_ready(&app, ALICE, "already-off").await);
     act(
@@ -563,19 +565,19 @@ async fn each_idle_signal_keeps_it_running() {
         Value::Null,
         "no countdown while a console is open"
     );
-    assert!(sweep_now().await.stopped.is_empty());
+    assert!(sweep_now().await.hibernated.is_empty());
     drop(console);
 
     // 2. A running job.
     let release = hold_busy(&app, m, alice_id).await;
-    assert!(sweep_now().await.stopped.is_empty());
+    assert!(sweep_now().await.hibernated.is_empty());
     release.notify_one();
     wait_idle(&app, m).await;
     // ...and its end counts as activity.
     let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;
     let last = db::parse_ts(v["last_activity_at"].as_str().unwrap()).unwrap();
     assert!(db::now() - last < time::Duration::minutes(1));
-    assert!(sweep_now().await.stopped.is_empty());
+    assert!(sweep_now().await.hibernated.is_empty());
 
     // 3. An API action on it (here: editing its notes).
     backdate(&app, m, 5 * HOUR).await;
@@ -588,7 +590,7 @@ async fn each_idle_signal_keeps_it_running() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    assert!(sweep_now().await.stopped.is_empty());
+    assert!(sweep_now().await.hibernated.is_empty());
     // A failed or read-only request isn't activity.
     backdate(&app, m, 5 * HOUR).await;
     get(&app, &format!("/api/machines/{m}"), ALICE).await;
@@ -597,25 +599,27 @@ async fn each_idle_signal_keeps_it_running() {
 
     // 4. Keep running.
     db::set_keep_running(&app.state.db, m, true).await.unwrap();
-    assert!(sweep_now().await.stopped.is_empty());
+    assert!(sweep_now().await.hibernated.is_empty());
     db::set_keep_running(&app.state.db, m, false).await.unwrap();
 
     // 5. Not ours (a legacy VM this labd can't claim, say): never touched.
     let backend_ref = machine(&app, m).await.unwrap().backend_ref;
     app.provider
         .set_ownership(&backend_ref, Ownership::Legacy, false);
-    assert!(sweep_now().await.stopped.is_empty());
+    assert!(sweep_now().await.hibernated.is_empty());
     app.provider
         .set_ownership(&backend_ref, Ownership::Ours, false);
 
-    // With none of them, it stops.
-    assert_eq!(sweep_now().await.stopped, vec![m]);
+    // With none of them, it hibernates (the default idle action).
+    assert_eq!(sweep_now().await.hibernated, vec![m]);
 }
 
 #[tokio::test]
 async fn idle_stop_powers_off_when_shutdown_hangs() {
     let app = test_app_custom(Arc::new(FakeImages), |c| c.stop_timeout_secs = 1).await;
     get(&app, "/api/me", ALICE).await;
+    let (s, v) = patch_lifecycle(&app, ALICE, json!({ "idle_action": "stop" })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     let m = id_of(&create_ready(&app, ALICE, "stubborn").await);
     app.provider.ignore_shutdown.store(true, Ordering::SeqCst);
     backdate(&app, m, 5 * HOUR).await;
@@ -651,7 +655,7 @@ async fn restart_does_not_stop_everything_at_once() {
     let t = app.state.lifecycle.now();
     let r = lifecycle::sweep(&app.state, t).await.unwrap();
     assert!(
-        r.stopped.is_empty(),
+        r.hibernated.is_empty() && r.stopped.is_empty(),
         "idle time starts at labd's start: {r:?}"
     );
     let (_, v) = get(&app, &format!("/api/machines/{a}"), ALICE).await;
@@ -663,11 +667,11 @@ async fn restart_does_not_stop_everything_at_once() {
     let r = lifecycle::sweep(&app.state, t.after(4 * HOUR + MIN))
         .await
         .unwrap();
-    let mut stopped = r.stopped;
-    stopped.sort();
+    let mut hibernated = r.hibernated;
+    hibernated.sort();
     let mut want = vec![a, b];
     want.sort();
-    assert_eq!(stopped, want);
+    assert_eq!(hibernated, want);
 }
 
 #[tokio::test]
@@ -702,7 +706,7 @@ async fn guest_cpu_activity_delays_idle_stop_and_quiet_guest_stops() {
         },
     );
     let r = lifecycle::sweep(&app.state, t0).await.unwrap();
-    assert!(r.stopped.is_empty(), "{r:?}");
+    assert!(r.hibernated.is_empty(), "{r:?}");
 
     // 3 hours later: busy-vm runs at 25% average across 2 vCPUs (= 0.5 cores * 3h),
     // quiet-vm runs at 1% average (< 5% threshold).
@@ -731,14 +735,14 @@ async fn guest_cpu_activity_delays_idle_stop_and_quiet_guest_stops() {
         },
     );
     let r = lifecycle::sweep(&app.state, t1).await.unwrap();
-    assert!(r.stopped.is_empty(), "{r:?}");
+    assert!(r.hibernated.is_empty(), "{r:?}");
 
     // busy-vm's idle_stop_at was pushed forward to t1 + 4h; quiet-vm's was not.
     let (_, busy_json) = get(&app, &format!("/api/machines/{busy_id}"), ALICE).await;
     let busy_stop_at = db::parse_ts(busy_json["idle_stop_at"].as_str().unwrap()).unwrap();
     assert_eq!(busy_stop_at, t1.wall + time::Duration::hours(4));
 
-    // At t0 + 4h 1m: both are quiet over the last 1h 1m, so quiet-vm stops while busy-vm
+    // At t0 + 4h 1m: both are quiet over the last 1h 1m, so quiet-vm hibernates while busy-vm
     // still has ~3h left from t1!
     let t2 = t0.after(4 * HOUR + MIN);
     app.provider.set_domain_sample(
@@ -760,21 +764,21 @@ async fn guest_cpu_activity_delays_idle_stop_and_quiet_guest_stops() {
         },
     );
     let r = lifecycle::sweep(&app.state, t2).await.unwrap();
-    assert_eq!(r.stopped, vec![quiet_id], "{r:?}");
+    assert_eq!(r.hibernated, vec![quiet_id], "{r:?}");
     wait_idle(&app, quiet_id).await;
     assert_eq!(
         machine(&app, busy_id).await.unwrap().state,
         MachineState::Running
     );
 
-    // Once busy-vm stays quiet for 4 hours past t1, it stops too.
+    // Once busy-vm stays quiet for 4 hours past t1, it hibernates too.
     let t3 = t1.after(4 * HOUR + MIN);
     let r = lifecycle::sweep(&app.state, t3).await.unwrap();
-    assert_eq!(r.stopped, vec![busy_id], "{r:?}");
+    assert_eq!(r.hibernated, vec![busy_id], "{r:?}");
     wait_idle(&app, busy_id).await;
     assert_eq!(
         machine(&app, busy_id).await.unwrap().state,
-        MachineState::Stopped
+        MachineState::Hibernated
     );
 }
 
@@ -1270,4 +1274,288 @@ async fn idle_hibernate_after_configured_hours() {
     let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;
     assert_eq!(v["state"], "running", "{v}");
     assert_eq!(v["idle_stopped_hours"], Value::Null, "{v}");
+}
+
+#[tokio::test]
+async fn migration_0020_upgrades_untouched_default_and_preserves_admin_stop() {
+    let upto19 = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            db::MIGRATOR
+                .migrations
+                .iter()
+                .filter(|m| m.version <= 19)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+
+    // 1. Untouched DB: 0016 seeded `"stop"` at epoch with NULL `updated_by` -> 0020 upgrades it.
+    let db_untouched = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    upto19.run(&db_untouched).await.unwrap();
+    let before: Option<lab_core::IdleAction> =
+        db::get_setting(&db_untouched, lifecycle::IDLE_ACTION_KEY)
+            .await
+            .unwrap();
+    assert_eq!(before, Some(lab_core::IdleAction::Stop));
+    db::MIGRATOR.run(&db_untouched).await.unwrap();
+    let after: Option<lab_core::IdleAction> =
+        db::get_setting(&db_untouched, lifecycle::IDLE_ACTION_KEY)
+            .await
+            .unwrap();
+    assert_eq!(after, Some(lab_core::IdleAction::Hibernate));
+
+    // 2. Admin explicitly chose `"stop"` via `set_setting_by` -> 0020 preserves `"stop"`.
+    let db_admin_stop = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    upto19.run(&db_admin_stop).await.unwrap();
+    db::set_setting_by(
+        &db_admin_stop,
+        lifecycle::IDLE_ACTION_KEY,
+        &lab_core::IdleAction::Stop,
+        ALICE,
+    )
+    .await
+    .unwrap();
+    db::MIGRATOR.run(&db_admin_stop).await.unwrap();
+    let after: Option<lab_core::IdleAction> =
+        db::get_setting(&db_admin_stop, lifecycle::IDLE_ACTION_KEY)
+            .await
+            .unwrap();
+    assert_eq!(after, Some(lab_core::IdleAction::Stop));
+
+    // 3. Explicit `"stop"` with non-epoch `updated_at` and NULL `updated_by` -> preserved.
+    let db_ts_stop = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    upto19.run(&db_ts_stop).await.unwrap();
+    db::set_setting(
+        &db_ts_stop,
+        lifecycle::IDLE_ACTION_KEY,
+        &lab_core::IdleAction::Stop,
+    )
+    .await
+    .unwrap();
+    db::MIGRATOR.run(&db_ts_stop).await.unwrap();
+    let after: Option<lab_core::IdleAction> =
+        db::get_setting(&db_ts_stop, lifecycle::IDLE_ACTION_KEY)
+            .await
+            .unwrap();
+    assert_eq!(after, Some(lab_core::IdleAction::Stop));
+}
+
+#[tokio::test]
+async fn idle_hibernate_falls_back_to_stop_on_unsupported() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let m = id_of(&create_ready(&app, ALICE, "tart-idle").await);
+
+    *app.provider.fail_method_error.lock().unwrap() = Some((
+        "hibernate".into(),
+        lab_core::LabError::unsupported("Hibernating a machine"),
+    ));
+    backdate(&app, m, 5 * HOUR).await;
+    let r = lifecycle::sweep(&app.state, app.state.lifecycle.now())
+        .await
+        .unwrap();
+    assert_eq!(r.hibernated, vec![m], "{r:?}");
+
+    let (_, jobs) = get(&app, &format!("/api/jobs?machine_id={m}"), ALICE).await;
+    let job = wait_job(&app, jobs[0]["id"].as_str().unwrap()).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+
+    let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;
+    assert_eq!(v["state"], "stopped", "{v}");
+    assert_eq!(v["idle_stopped_hours"], 4, "{v}");
+
+    let (_, log) = get(&app, &format!("/api/jobs/{}/log", job.id), ALICE).await;
+    assert!(
+        log.to_string().contains("stopping it instead"),
+        "expected fallback note in job log: {log}"
+    );
+
+    let audit = audit_for(&app, m).await;
+    assert!(
+        !audit.iter().any(|e| e["action"] == "machine.hibernate"),
+        "must not record machine.hibernate when it fell back to stop: {audit:?}"
+    );
+    let stop = audit
+        .iter()
+        .find(|e| e["action"] == "machine.stop")
+        .expect("expected machine.stop audit entry");
+    assert_eq!(stop["user_login"], "system");
+    assert_eq!(stop["detail"]["reason"], "idle");
+    assert_eq!(stop["detail"]["idle_hours"], 4);
+    assert_eq!(stop["detail"]["force"], false);
+    assert_eq!(stop["detail"]["fallback_from"], "hibernate");
+    assert_eq!(stop["detail"]["fallback_reason"], "unsupported");
+}
+
+#[tokio::test]
+async fn idle_hibernate_falls_back_to_force_stop_on_capacity_and_hanging_shutdown() {
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.stop_timeout_secs = 1).await;
+    get(&app, "/api/me", ALICE).await;
+    let m = id_of(&create_ready(&app, ALICE, "disk-full-idle").await);
+
+    *app.provider.fail_method_error.lock().unwrap() = Some((
+        "hibernate".into(),
+        lab_core::LabError::Capacity {
+            message: "not enough disk space to hibernate 'disk-full-idle'".into(),
+            hint: Some("Free space under /var/lib/libvirt/qemu/save.".into()),
+        },
+    ));
+    app.provider.ignore_shutdown.store(true, Ordering::SeqCst);
+    backdate(&app, m, 5 * HOUR).await;
+    let r = lifecycle::sweep(&app.state, app.state.lifecycle.now())
+        .await
+        .unwrap();
+    assert_eq!(r.hibernated, vec![m], "{r:?}");
+
+    let (_, jobs) = get(&app, &format!("/api/jobs?machine_id={m}"), ALICE).await;
+    let job = wait_job(&app, jobs[0]["id"].as_str().unwrap()).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+
+    let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;
+    assert_eq!(v["state"], "stopped", "{v}");
+    assert_eq!(v["idle_stopped_hours"], 4, "{v}");
+
+    let (_, log) = get(&app, &format!("/api/jobs/{}/log", job.id), ALICE).await;
+    let log_str = log.to_string();
+    assert!(log_str.contains("stopping it instead"), "{log_str}");
+    assert!(log_str.contains("powering it off"), "{log_str}");
+
+    let audit = audit_for(&app, m).await;
+    assert!(!audit.iter().any(|e| e["action"] == "machine.hibernate"));
+    let stop = audit
+        .iter()
+        .find(|e| e["action"] == "machine.stop")
+        .expect("expected machine.stop audit entry");
+    assert_eq!(stop["user_login"], "system");
+    assert_eq!(stop["detail"]["reason"], "idle");
+    assert_eq!(stop["detail"]["force"], true);
+    assert_eq!(stop["detail"]["fallback_from"], "hibernate");
+    assert_eq!(stop["detail"]["fallback_reason"], "capacity");
+}
+
+#[tokio::test]
+async fn resume_from_hibernation_syncs_guest_clock_and_cold_start_does_not() {
+    // 1. Standard path (ready_timeout_secs > 0, waits for guest agent).
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let created = create_ready(&app, ALICE, "clock-box").await;
+    let m = id_of(&created);
+    let backend_ref = created["backend_ref"].as_str().unwrap().to_owned();
+
+    // Cold start from Stopped must NOT call sync_time.
+    act(
+        &app,
+        &format!("/api/machines/{m}/stop"),
+        ALICE,
+        json!({ "force": true }),
+    )
+    .await;
+    app.provider.clear_calls();
+    let job = act(&app, &format!("/api/machines/{m}/start"), ALICE, json!({})).await;
+    assert_eq!(job.state, JobState::Succeeded);
+    assert!(
+        !app.provider
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("sync_time:")),
+        "cold start must not call sync_time: {:?}",
+        app.provider.calls()
+    );
+
+    // Resume from Hibernated MUST call sync_time.
+    act(
+        &app,
+        &format!("/api/machines/{m}/hibernate"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    app.provider.clear_calls();
+    let job = act(&app, &format!("/api/machines/{m}/start"), ALICE, json!({})).await;
+    assert_eq!(job.state, JobState::Succeeded);
+    assert!(
+        app.provider
+            .calls()
+            .iter()
+            .any(|c| c == &format!("sync_time:{backend_ref}")),
+        "resume must call sync_time: {:?}",
+        app.provider.calls()
+    );
+    let (_, log) = get(&app, &format!("/api/jobs/{}/log", job.id), ALICE).await;
+    assert!(log.to_string().contains("Synced guest clock"), "{log}");
+
+    // If sync_time fails on resume, the start job still succeeds (non-fatal) and logs it.
+    act(
+        &app,
+        &format!("/api/machines/{m}/hibernate"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    app.provider.clear_calls();
+    *app.provider.fail_method.lock().unwrap() = Some((
+        "sync_time".into(),
+        "guest agent did not respond in time".into(),
+    ));
+    let job = act(&app, &format!("/api/machines/{m}/start"), ALICE, json!({})).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert_eq!(machine(&app, m).await.unwrap().state, MachineState::Running);
+    assert!(
+        app.provider
+            .calls()
+            .iter()
+            .any(|c| c == &format!("sync_time:{backend_ref}")),
+        "resume must attempt sync_time: {:?}",
+        app.provider.calls()
+    );
+    let (_, log) = get(&app, &format!("/api/jobs/{}/log", job.id), ALICE).await;
+    assert!(
+        log.to_string().contains("Couldn't sync guest clock"),
+        "{log}"
+    );
+
+    // 2. Best-effort path when ready_timeout_secs == 0.
+    let fast_app = test_app_custom(Arc::new(FakeImages), |c| c.ready_timeout_secs = 0).await;
+    get(&fast_app, "/api/me", ALICE).await;
+    let fast = create_ready(&fast_app, ALICE, "fast-clock").await;
+    let fm = id_of(&fast);
+    let fast_ref = fast["backend_ref"].as_str().unwrap().to_owned();
+    act(
+        &fast_app,
+        &format!("/api/machines/{fm}/hibernate"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    fast_app.provider.clear_calls();
+    let job = act(
+        &fast_app,
+        &format!("/api/machines/{fm}/start"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert!(
+        fast_app
+            .provider
+            .calls()
+            .iter()
+            .any(|c| c == &format!("sync_time:{fast_ref}")),
+        "best-effort resume with ready_timeout_secs=0 must call sync_time: {:?}",
+        fast_app.provider.calls()
+    );
 }

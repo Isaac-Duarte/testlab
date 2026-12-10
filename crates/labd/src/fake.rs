@@ -46,6 +46,8 @@ pub struct FakeProvider {
     pub fail_next: Mutex<Option<String>>,
     /// If set, the next call of this method (e.g. "snapshot") fails with this message.
     pub fail_method: Mutex<Option<(String, String)>>,
+    /// If set, the next call of this method fails with the exact [`LabError`].
+    pub fail_method_error: Mutex<Option<(String, LabError)>>,
     /// Guests never report a network address (e.g. still installing).
     pub no_ip: std::sync::atomic::AtomicBool,
     /// Guests ignore graceful shutdown: `stop(force = false)` never returns.
@@ -115,6 +117,7 @@ pub const MUTATING_METHODS: &[&str] = &[
     "stop",
     "hibernate",
     "discard_saved_state",
+    "sync_time",
     "reboot",
     "delete",
     "snapshot",
@@ -152,6 +155,7 @@ impl FakeProvider {
             op_delay: Mutex::new(Duration::ZERO),
             fail_next: Mutex::new(None),
             fail_method: Mutex::new(None),
+            fail_method_error: Mutex::new(None),
             no_ip: std::sync::atomic::AtomicBool::default(),
             ignore_shutdown: std::sync::atomic::AtomicBool::default(),
             consoles: Mutex::new(None),
@@ -293,6 +297,13 @@ impl FakeProvider {
         if fm.as_ref().is_some_and(|(m, _)| m == method) {
             let (_, msg) = fm.take().unwrap_or_default();
             return Err(LabError::backend(msg, Some("This is the fake provider.")));
+        }
+        drop(fm);
+        let mut fme = self.fail_method_error.lock().unwrap();
+        if fme.as_ref().is_some_and(|(m, _)| m == method)
+            && let Some((_, err)) = fme.take()
+        {
+            return Err(err);
         }
         Ok(())
     }
@@ -591,6 +602,19 @@ impl Provider for FakeProvider {
             return Ok(next);
         }
         self.with_vm(backend_ref, |vm| Ok(vm.state == MachineState::Running))
+    }
+
+    async fn sync_time(&self, backend_ref: &str) -> LabResult<()> {
+        self.mutate("sync_time", backend_ref)?;
+        self.with_vm(backend_ref, |vm| {
+            if vm.state != MachineState::Running {
+                return Err(LabError::invalid(
+                    format!("'{backend_ref}' is not running"),
+                    Some("Start the machine first."),
+                ));
+            }
+            Ok(())
+        })
     }
 
     async fn exec(

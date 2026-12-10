@@ -232,6 +232,46 @@ fn storage_location(s: &StorageFacts) -> CheckResult {
     pass(&id, &t, format!("{dir}: writable by {who}.{facts}"))
 }
 
+/// Non-blocking free-space hint for libvirt's managed-save directory (`/var/lib/libvirt/qemu/save`).
+pub fn hibernate_save(f: &Facts) -> CheckResult {
+    const ID: &str = "hibernate-save";
+    const T: &str = "Hibernation save space";
+    let Some(d) = &f.hibernate_save else {
+        return pass(
+            ID,
+            T,
+            "Couldn't read /var/lib/libvirt/qemu/save (informational; run as root or a libvirt group member to check).",
+        );
+    };
+    let dir = d.data_dir.display();
+    let detail = if d.exists {
+        format!(
+            "{} free of {} for hibernated VM memory in {dir}.",
+            fmt_bytes(d.free_bytes),
+            fmt_bytes(d.total_bytes)
+        )
+    } else {
+        format!(
+            "{} free of {} on {} ({dir} doesn't exist yet).",
+            fmt_bytes(d.free_bytes),
+            fmt_bytes(d.total_bytes),
+            d.probed.display()
+        )
+    };
+    if d.free_bytes < STORAGE_WARN_BYTES {
+        warn(
+            ID,
+            T,
+            format!(
+                "{detail} Under 20 GiB is tight for hibernating multiple VMs (idle hibernation falls back to stop if space runs low)."
+            ),
+            "Free space on that filesystem, or bind-mount /var/lib/libvirt/qemu/save onto your data_dir disk (docs/storage.md)",
+        )
+    } else {
+        pass(ID, T, detail)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +391,29 @@ mod tests {
         let r = one(&f, "disk-space");
         assert_eq!(r.status, Status::Warn);
         assert_eq!(r.fix.as_deref(), Some("sudo install -d -o alice /srv/data"));
+    }
+
+    #[test]
+    fn hibernate_save_is_non_blocking_and_warns_when_tight() {
+        let mut f = healthy();
+        let r = one(&f, "hibernate-save");
+        assert_eq!(r.status, Status::Pass, "{r:?}");
+
+        // Tight save space (< 20 GiB): warn (never fail) with actionable hint.
+        f.hibernate_save = Some(DiskFacts {
+            data_dir: "/var/lib/libvirt/qemu/save".into(),
+            exists: true,
+            probed: "/var/lib/libvirt/qemu/save".into(),
+            free_bytes: 12 * GIB,
+            total_bytes: 50 * GIB,
+        });
+        let r = one(&f, "hibernate-save");
+        assert_eq!(r.status, Status::Warn, "{r:?}");
+        assert!(r.fix.as_deref().unwrap().contains("docs/storage.md"));
+
+        // Inaccessible save directory: informational pass (non-blocking).
+        f.hibernate_save = None;
+        let r = one(&f, "hibernate-save");
+        assert_eq!(r.status, Status::Pass, "{r:?}");
     }
 }

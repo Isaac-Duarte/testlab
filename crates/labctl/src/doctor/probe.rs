@@ -17,6 +17,7 @@ pub const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub const DEFAULT_DATA_DIR: &str = "/srv/controlup/testlab-data";
 pub const LIBVIRT_HOOK: &str = "/etc/libvirt/hooks/network";
+pub const LIBVIRT_SAVE_DIR: &str = "/var/lib/libvirt/qemu/save";
 
 /// Multiply two filesystem counter integers into `u64` portably across Linux (`u64`) and
 /// macOS (`u32` `fsblkcnt_t`).
@@ -214,6 +215,34 @@ pub fn disk(data_dir: &Path) -> Result<DiskFacts, String> {
         total_bytes: mul_u64(st.f_blocks, st.f_frsize),
         probed,
     })
+}
+
+/// Free space for libvirt's managed-save directory (`/var/lib/libvirt/qemu/save`).
+///
+/// Walks up ancestors only on `ENOENT`; returns `None` on permission or other errors so
+/// doctor never misreports `/` when `save` is restricted or bind-mounted elsewhere.
+pub fn hibernate_save_disk(save_dir: &Path) -> Option<DiskFacts> {
+    let mut cur = Some(save_dir);
+    while let Some(p) = cur {
+        match rustix::fs::statvfs(p) {
+            Ok(st) => {
+                let exists = p == save_dir;
+                let probed = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                return Some(DiskFacts {
+                    data_dir: save_dir.to_owned(),
+                    exists,
+                    free_bytes: mul_u64(st.f_bavail, st.f_frsize),
+                    total_bytes: mul_u64(st.f_blocks, st.f_frsize),
+                    probed,
+                });
+            }
+            Err(rustix::io::Errno::NOENT) => {
+                cur = p.parent();
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// `GET https://<team_domain>/cdn-cgi/access/certs`.
@@ -586,6 +615,7 @@ pub async fn gather(opts: &Options) -> Facts {
         cloudflared_bin,
         cloudflared_service,
         disk: disk(&opts.data_dir),
+        hibernate_save: hibernate_save_disk(Path::new(LIBVIRT_SAVE_DIR)),
         storage,
         mounts,
         meminfo: read("/proc/meminfo"),

@@ -1224,6 +1224,7 @@ dependencies = [
  "lab-core",
  "lab-libvirt",
  "roxmltree",
+ "rustix",
  "serde_json",
  "sha2",
  "tempfile",

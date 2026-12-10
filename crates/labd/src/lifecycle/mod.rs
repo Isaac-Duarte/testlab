@@ -90,7 +90,7 @@ pub fn default_settings() -> LifecycleSettings {
     LifecycleSettings {
         expiry_enabled: true,
         idle_stop_hours: DEFAULT_IDLE_HOURS,
-        idle_action: IdleAction::Stop,
+        idle_action: IdleAction::Hibernate,
     }
 }
 

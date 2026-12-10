@@ -291,9 +291,9 @@ api_type! {
     #[serde(rename_all = "snake_case")]
     pub enum IdleAction {
         /// Shut the machine down (graceful shutdown, then power off on timeout).
-        #[default]
         Stop,
         /// Save the machine's memory state to disk so it resumes where it left off.
+        #[default]
         Hibernate,
     }
 

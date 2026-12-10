@@ -213,12 +213,17 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
                     took.as_secs()
                 ))
                 .await?;
+                if resuming {
+                    sync_guest_clock(&ctx, &provider, &m2).await;
+                }
                 if db::get_disk_expand_pending(&st2.db, m2.id).await? {
                     ctx.update("Expanding disk", Some(0.85)).await?;
                     if crate::guest::expand_disk(&ctx, &provider, &m2).await? {
                         db::set_disk_expand_pending(&st2.db, m2.id, false).await?;
                     }
                 }
+            } else if resuming {
+                sync_guest_clock(&ctx, &provider, &m2).await;
             }
             ctx.update(format!("{} is running", m2.name), Some(1.0))
                 .await
@@ -230,6 +235,31 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
         Err(e) => {
             set_state(st, id, previous, m.ip_address.as_deref()).await?;
             Err(e)
+        }
+    }
+}
+
+async fn sync_guest_clock(
+    ctx: &crate::jobs::JobCtx,
+    provider: &Arc<dyn lab_core::Provider>,
+    m: &Machine,
+) {
+    match provider.sync_time(&m.backend_ref).await {
+        Ok(()) => {
+            let _ = ctx.log("Synced guest clock").await;
+        }
+        Err(e) => {
+            tracing::warn!(
+                machine = %m.name,
+                backend_ref = %m.backend_ref,
+                error = %e,
+                "failed to sync guest clock after resuming from hibernation"
+            );
+            let _ = ctx
+                .log(format!(
+                    "Couldn't sync guest clock after resume ({e}); continuing"
+                ))
+                .await;
         }
     }
 }

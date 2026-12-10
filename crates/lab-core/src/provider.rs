@@ -134,6 +134,15 @@ pub trait Provider: Send + Sync {
         Ok(true)
     }
 
+    /// Synchronize the guest OS clock to the host's current UTC time (used after resuming from
+    /// hibernation so TLS, auth tokens, and agents don't experience clock skew).
+    ///
+    /// Backends without a guest-time API no-op and return `Ok(())`.
+    async fn sync_time(&self, backend_ref: &str) -> LabResult<()> {
+        let _ = backend_ref;
+        Ok(())
+    }
+
     /// Run a command in the guest (guest agent / docker exec / tart exec).
     /// `timeout`: how long to wait for it to finish (None = the provider's default).
     async fn exec(

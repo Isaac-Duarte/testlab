@@ -40,6 +40,72 @@ use crate::state::domain_state;
 use crate::stats;
 use crate::storage;
 
+/// Default libvirt QEMU directory for managed-save (hibernation) memory images.
+const LIBVIRT_SAVE_DIR: &str = "/var/lib/libvirt/qemu/save";
+/// Extra free space required above a VM's RAM so hibernation never fills the host root disk
+/// (matches Testlab's standard 2 GiB storage safety margin).
+const SAVE_SPACE_MARGIN_BYTES: u64 = 2 << 30;
+
+/// Multiply two filesystem counter integers into `u64` portably across Linux (`u64`) and
+/// macOS (`u32` `fsblkcnt_t`).
+fn mul_u64(a: impl Into<u64>, b: impl Into<u64>) -> u64 {
+    a.into().saturating_mul(b.into())
+}
+
+/// Probe available bytes on `dir`, walking up ancestors only on `ENOENT`.
+///
+/// Any permission or other error returns `None` so callers fall through to libvirt rather
+/// than misreporting free space from a parent filesystem (e.g. when `save` is bind-mounted).
+fn probe_avail_bytes(dir: &Path) -> Option<(PathBuf, u64)> {
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        match rustix::fs::statvfs(p) {
+            Ok(st) => {
+                return Some((p.to_path_buf(), mul_u64(st.f_bavail, st.f_frsize)));
+            }
+            Err(rustix::io::Errno::NOENT) => {
+                cur = p.parent();
+            }
+            Err(e) => {
+                tracing::debug!(
+                    path = %p.display(),
+                    error = %e,
+                    "skipping hibernate save-dir free-space preflight"
+                );
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort free-space preflight before `virDomainManagedSave`.
+fn check_save_space(save_dir: &Path, name: &str, memory_kib: u64) -> LabResult<()> {
+    if memory_kib == 0 {
+        return Ok(());
+    }
+    let Some((probed, avail)) = probe_avail_bytes(save_dir) else {
+        return Ok(());
+    };
+    let ram_bytes = memory_kib.saturating_mul(1024);
+    let required = ram_bytes.saturating_add(SAVE_SPACE_MARGIN_BYTES);
+    if avail < required {
+        return Err(LabError::Capacity {
+            message: format!(
+                "not enough disk space to hibernate '{name}' ({:.1} GiB free in {}, need ~{:.1} GiB)",
+                avail as f64 / (1u64 << 30) as f64,
+                probed.display(),
+                required as f64 / (1u64 << 30) as f64,
+            ),
+            hint: Some(
+                "Free disk space on the host (libvirt saves memory under /var/lib/libvirt/qemu/save), or stop the machine instead."
+                    .into(),
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// libvirt/KVM [`Provider`]. Cheap to clone; all clones share one connection.
 #[derive(Clone)]
 pub struct LibvirtProvider {
@@ -354,6 +420,11 @@ impl Provider for LibvirtProvider {
                 }
                 return Err(not_running(&name));
             }
+            if inner.uri.starts_with("qemu:///")
+                && let Ok(info) = dom.info()
+            {
+                check_save_space(Path::new(LIBVIRT_SAVE_DIR), &name, info.memory)?;
+            }
             dom.managed_save(0).map_err(|e| {
                 let m = e.message();
                 if m.contains("No space left on device") || m.contains("ENOSPC") {
@@ -468,6 +539,22 @@ impl Provider for LibvirtProvider {
                 timeout_secs: 3,
             };
             Ok(agent::ping(&t))
+        })
+        .await
+    }
+
+    async fn sync_time(&self, backend_ref: &str) -> LabResult<()> {
+        let name = backend_ref.to_owned();
+        self.on_running(backend_ref, Access::Use, move |_, dom| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| {
+                    LabError::backend(format!("host clock is before Unix epoch: {e}"), None)
+                })?;
+            let seconds = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+            let nseconds = now.subsec_nanos() as i32;
+            dom.set_time(seconds, nseconds, 0)
+                .map_err(|e| from_virt(&e, &format!("sync guest clock on '{name}'")))
         })
         .await
     }
@@ -748,5 +835,43 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn save_space_preflight_checks_capacity_and_handles_missing_and_unreadable_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        // Zero memory skips the check.
+        check_save_space(dir.path(), "tl-zero", 0).unwrap();
+
+        // Impossibly huge RAM requirement returns LabError::Capacity.
+        let err = check_save_space(dir.path(), "tl-huge", u64::MAX / 2048).unwrap_err();
+        assert_eq!(err.code(), "capacity", "{err:?}");
+        assert!(err.to_string().contains("not enough disk space"), "{err}");
+
+        // Nonexistent leaf under an existing directory walks up on ENOENT.
+        let missing = dir.path().join("does-not-exist").join("save");
+        let err = check_save_space(&missing, "tl-huge", u64::MAX / 2048).unwrap_err();
+        assert_eq!(err.code(), "capacity", "{err:?}");
+
+        // Unreadable parent (EACCES) falls through to Ok(()) rather than spuriously failing
+        // (skip assertion if running as root, which bypasses chmod 000).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            let inner = locked.join("save");
+            std::fs::create_dir(&inner).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let enforced = std::fs::read_dir(&locked).is_err();
+            let res = check_save_space(&inner, "tl-locked", u64::MAX / 2048);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if enforced {
+                assert!(
+                    res.is_ok(),
+                    "EACCES must fall through to libvirt, got {res:?}"
+                );
+            }
+        }
     }
 }

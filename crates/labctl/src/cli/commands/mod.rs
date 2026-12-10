@@ -252,6 +252,33 @@ pub(crate) async fn dispatch_api(
             delay_ms,
             keys,
         } => guest::send_keys(ctx, &machine, keys, text, delay_ms).await?,
+        Command::Mouse {
+            machine,
+            action,
+            x,
+            y,
+            to_x,
+            to_y,
+            scroll_delta,
+            screen_width,
+            screen_height,
+        } => {
+            guest::mouse(
+                ctx,
+                guest::MouseArgs {
+                    machine,
+                    action,
+                    x,
+                    y,
+                    to_x,
+                    to_y,
+                    scroll_delta,
+                    screen_width,
+                    screen_height,
+                },
+            )
+            .await?;
+        }
         Command::Net {
             machine,
             condition,

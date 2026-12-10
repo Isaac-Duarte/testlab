@@ -72,6 +72,8 @@ pub struct FakeProvider {
     pub domain_samples: Mutex<HashMap<String, DomainSample>>,
     /// Every `send_key` call: (`backend_ref`, keycodes).
     pub sent_keys: Mutex<Vec<(String, Vec<u32>)>>,
+    /// Every `send_mouse` call: (`backend_ref`, pointer event batch).
+    pub sent_mouse: Mutex<Vec<(String, Vec<lab_core::MouseInputEvent>)>>,
 }
 
 /// See [`FakeProvider::guest_handler`]: (`backend_ref`, program, args).
@@ -118,6 +120,7 @@ pub const MUTATING_METHODS: &[&str] = &[
     "push_file",
     "pull_file",
     "send_key",
+    "send_mouse",
     "export",
     "remove_exported",
     "import_export",
@@ -156,6 +159,7 @@ impl FakeProvider {
             screenshot_bytes: Mutex::new(None),
             domain_samples: Mutex::default(),
             sent_keys: Mutex::default(),
+            sent_mouse: Mutex::default(),
         }
     }
 
@@ -728,6 +732,36 @@ impl Provider for FakeProvider {
             .lock()
             .unwrap()
             .push((backend_ref.to_owned(), keycodes.to_vec()));
+        Ok(())
+    }
+
+    async fn send_mouse(
+        &self,
+        backend_ref: &str,
+        events: &[lab_core::MouseInputEvent],
+    ) -> LabResult<()> {
+        self.mutate("send_mouse", backend_ref)?;
+        self.with_vm(backend_ref, |vm| {
+            if vm.ownership != Ownership::Ours {
+                return Err(LabError::forbidden(
+                    format!(
+                        "'{backend_ref}' wasn't created by this Testlab, so mouse input can't be sent to it"
+                    ),
+                    None,
+                ));
+            }
+            if vm.state != MachineState::Running {
+                return Err(LabError::invalid(
+                    format!("'{backend_ref}' is not running"),
+                    Some("Start the machine first."),
+                ));
+            }
+            Ok(())
+        })?;
+        self.sent_mouse
+            .lock()
+            .unwrap()
+            .push((backend_ref.to_owned(), events.to_vec()));
         Ok(())
     }
 

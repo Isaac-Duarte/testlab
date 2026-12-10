@@ -7,8 +7,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::{
     CreateMachineRequest, GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest, Job,
-    JobLogLine, JobState, Machine, MachineState, MakeImageRequest, NetShaping, NetworkCondition,
-    NetworkMode, Resources, SendKeysRequest, SizePreset,
+    JobLogLine, JobState, Machine, MachineState, MakeImageRequest, MouseAction, MouseRequest,
+    NetShaping, NetworkCondition, NetworkMode, Resources, SendKeysRequest, SizePreset,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -110,6 +110,7 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "guest_pull_file" => guest_pull_file(client, config, args).await,
         "guest_unlock" => guest_unlock(client, config, args).await,
         "guest_send_keys" => guest_send_keys(client, config, args).await,
+        "guest_mouse" => guest_mouse(client, config, args).await,
         other => return DispatchOutcome::UnknownTool(other.to_owned()),
     };
 
@@ -1569,18 +1570,24 @@ async fn guest_screenshot<T: ApiTransport + ?Sized>(
         Err(e) => return CallToolResult::from_client_error(&e),
     };
     let data = B64.encode(&png);
+    let summary = match lab_core::mouse::png_dimensions(&png) {
+        Some((w, h)) => format!(
+            "Captured PNG screenshot of '{}' ({w}x{h} px, {} bytes). Pass pixel coordinates in this {w}x{h} space to guest_mouse.",
+            m.name,
+            png.len()
+        ),
+        None => format!(
+            "Captured PNG screenshot of '{}' ({} bytes).",
+            m.name,
+            png.len()
+        ),
+    };
     CallToolResult::blocks(vec![
         ContentBlock::Image {
             data,
             mime_type: "image/png".to_owned(),
         },
-        ContentBlock::Text {
-            text: format!(
-                "Captured PNG screenshot of '{}' ({} bytes).",
-                m.name,
-                png.len()
-            ),
-        },
+        ContentBlock::Text { text: summary },
     ])
 }
 
@@ -1743,6 +1750,49 @@ async fn guest_send_keys<T: ApiTransport + ?Sized>(
         delay_ms: args.delay_ms,
     };
     match client.guest_send_keys(m.id, &req).await {
+        Ok(resp) => CallToolResult::json(&resp),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestMouseArgs {
+    machine: String,
+    action: MouseAction,
+    x: u32,
+    y: u32,
+    to_x: Option<u32>,
+    to_y: Option<u32>,
+    scroll_delta: Option<i32>,
+    screen_width: Option<u32>,
+    screen_height: Option<u32>,
+}
+
+async fn guest_mouse<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: GuestMouseArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = MouseRequest {
+        action: args.action,
+        x: args.x,
+        y: args.y,
+        to_x: args.to_x,
+        to_y: args.to_y,
+        scroll_delta: args.scroll_delta,
+        screen_width: args.screen_width,
+        screen_height: args.screen_height,
+    };
+    match client.guest_mouse(m.id, &req).await {
         Ok(resp) => CallToolResult::json(&resp),
         Err(e) => CallToolResult::from_client_error(&e),
     }

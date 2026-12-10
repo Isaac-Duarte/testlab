@@ -235,6 +235,7 @@ describe('describeAudit', () => {
 		'machine.file_pull',
 		'machine.unlock',
 		'machine.send_keys',
+		'machine.mouse',
 		'console.open',
 		'console.close',
 		'snapshot.create',
@@ -333,6 +334,17 @@ describe('describeAudit', () => {
 			what: 'Sent console keys',
 			on: 'win11',
 			details: '2 keys, 5 characters',
+			group: 'machines',
+			tone: 'neutral'
+		});
+		expect(
+			describeAudit(
+				entry('machine.mouse', { name: 'win11', action: 'double_click', x: 640, y: 360 })
+			)
+		).toMatchObject({
+			what: 'Sent mouse input',
+			on: 'win11',
+			details: 'Double-click at (640, 360)',
 			group: 'machines',
 			tone: 'neutral'
 		});

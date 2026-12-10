@@ -23,7 +23,7 @@ Open the configured address (like `https://testlab.example.com`) and sign in thr
 | `crates/lab-core` | Domain model + `Provider` trait (the contract every backend implements) |
 | `crates/lab-libvirt` | KVM/libvirt backend |
 | `crates/lab-guac` | Guacamole client for browser consoles |
-| `crates/lab-mcp` | Shared MCP protocol, schema, and 32 tools used by `labd` (`/mcp`) and `labctl mcp` |
+| `crates/lab-mcp` | Shared MCP protocol, schema, and 33 tools used by `labd` (`/mcp`) and `labctl mcp` |
 | `crates/labd` | Daemon: JSON API, Streamable HTTP `/mcp`, jobs, Cloudflare Access + scoped token auth; serves the web UI and the docs |
 | `crates/labctl` | CLI + `doctor` + local stdio `mcp` |
 | `web/` | Svelte 5 + SvelteKit 3 static SPA (`ts-rs` types in `web/src/lib/api/types`); Vitest unit tests and Playwright E2E in `web/e2e` |

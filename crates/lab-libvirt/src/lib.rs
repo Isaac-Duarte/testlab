@@ -82,6 +82,7 @@ pub mod firmware;
 pub mod guard;
 pub mod inspect;
 mod lifecycle;
+pub mod mouse;
 pub mod netcond;
 pub mod plan;
 mod provider;

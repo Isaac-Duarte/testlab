@@ -28,6 +28,7 @@ pub mod error;
 pub mod images;
 pub mod keymap;
 pub mod model;
+pub mod mouse;
 pub mod network;
 pub mod procfs;
 pub mod provider;
@@ -38,6 +39,7 @@ pub use api::*;
 pub use error::{LabError, LabResult};
 pub use images::*;
 pub use model::*;
+pub use mouse::{MouseButton, MouseInputEvent};
 pub use network::{
     NetAvailability, NetLimits, NetPreset, NetShaping, NetworkCondition, NetworkMode,
     NetworkOptions,

@@ -71,7 +71,7 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         }
         // Guest Inspection & Assertions
         "guest_exec" | "guest_screenshot" | "guest_push_file" | "guest_pull_file"
-        | "guest_unlock" | "guest_send_keys" => Some(TokenScope::Guest),
+        | "guest_unlock" | "guest_send_keys" | "guest_mouse" => Some(TokenScope::Guest),
         _ => None,
     }
 }
@@ -777,6 +777,59 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "guest_mouse",
+            description: "Send pointer actions (click, double_click, right_click, middle_click, move, drag, scroll) in native framebuffer pixel coordinates to a running guest's virtual USB tablet. Use the width/height reported by guest_screenshot.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine", "action", "x", "y"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "action": {
+                        "type": "string",
+                        "enum": ["click", "double_click", "right_click", "middle_click", "move", "drag", "scroll"],
+                        "description": "Pointer action to perform at (x, y)."
+                    },
+                    "x": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Target X coordinate in framebuffer pixels (0..screen_width)."
+                    },
+                    "y": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Target Y coordinate in framebuffer pixels (0..screen_height)."
+                    },
+                    "to_x": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Destination X coordinate in pixels (required when action='drag')."
+                    },
+                    "to_y": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Destination Y coordinate in pixels (required when action='drag')."
+                    },
+                    "scroll_delta": {
+                        "type": "integer",
+                        "minimum": -20,
+                        "maximum": 20,
+                        "description": "Scroll wheel ticks (positive = up, negative = down, non-zero; required when action='scroll')."
+                    },
+                    "screen_width": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional framebuffer width in pixels (omit along with screen_height to auto-detect from the display)."
+                    },
+                    "screen_height": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional framebuffer height in pixels (omit along with screen_width to auto-detect from the display)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -787,7 +840,7 @@ mod tests {
     #[test]
     fn every_defined_tool_has_a_scope() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 32);
+        assert_eq!(defs.len(), 33);
         for d in &defs {
             assert!(
                 required_scope(d.name).is_some(),

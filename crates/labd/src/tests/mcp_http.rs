@@ -190,7 +190,7 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::ACCEPTED);
     assert!(body.is_empty());
 
-    // 3. tools/list only advertises lab:read + lab:vm tools (22 of 32; no guest/agent tools)
+    // 3. tools/list only advertises lab:read + lab:vm tools (22 of 33; no guest/agent tools)
     let (s, _, body) = mcp_post(
         &router,
         &secret,
@@ -385,6 +385,10 @@ async fn mcp_http_guest_unlock_and_send_keys_enforce_scope_and_prefix() {
             "guest_send_keys",
             json!({ "machine": "ai-win-1", "keys": ["Enter"] }),
         ),
+        (
+            "guest_mouse",
+            json!({ "machine": "ai-win-1", "action": "click", "x": 0, "y": 0 }),
+        ),
     ] {
         let (s, _, body) = mcp_post(
             &router,
@@ -418,6 +422,10 @@ async fn mcp_http_guest_unlock_and_send_keys_enforce_scope_and_prefix() {
         (
             format!("/api/machines/{ai_id}/keys"),
             json!({ "keys": ["Enter"] }),
+        ),
+        (
+            format!("/api/machines/{ai_id}/mouse"),
+            json!({ "action": "click", "x": 0, "y": 0 }),
         ),
     ] {
         let req = Request::builder()
@@ -462,13 +470,18 @@ async fn mcp_http_guest_unlock_and_send_keys_enforce_scope_and_prefix() {
         .collect();
     assert!(names.contains(&"guest_unlock"));
     assert!(names.contains(&"guest_send_keys"));
+    assert!(names.contains(&"guest_mouse"));
 
-    // Targeting machine outside `ai-` prefix fails for both tools.
+    // Targeting machine outside `ai-` prefix fails for all guest tools.
     for (tool, args) in [
         ("guest_unlock", json!({ "machine": other_id })),
         (
             "guest_send_keys",
             json!({ "machine": other_id, "keys": ["Enter"] }),
+        ),
+        (
+            "guest_mouse",
+            json!({ "machine": other_id, "action": "click", "x": 0, "y": 0 }),
         ),
     ] {
         let (s, _, body) = mcp_post(
@@ -531,4 +544,54 @@ async fn mcp_http_guest_unlock_and_send_keys_enforce_scope_and_prefix() {
     let keys_json: Value =
         serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(keys_json["events_sent"], 5);
+
+    // guest_screenshot reports native pixel dimensions for guest_mouse.
+    *provider.screenshot_bytes.lock().unwrap() = Some(
+        lab_libvirt::screenshot::encode_rgb8_png(640, 480, &vec![0u8; 640 * 480 * 3]).unwrap(),
+    );
+    let (s, _, body) = mcp_post(
+        &router,
+        &guest_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": { "name": "guest_screenshot", "arguments": { "machine": "ai-win-1" } }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+    let text = v["result"]["content"][1]["text"].as_str().unwrap();
+    assert!(text.contains("640x480 px"), "{text}");
+    assert!(text.contains("guest_mouse"), "{text}");
+
+    // guest_mouse succeeds on `ai-win-1` and returns resolved framebuffer dimensions.
+    let (s, _, body) = mcp_post(
+        &router,
+        &guest_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "guest_mouse",
+                "arguments": { "machine": "ai-win-1", "action": "click", "x": 320, "y": 240 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+    let mouse_json: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mouse_json["action"], "click");
+    assert_eq!(mouse_json["x"], 320);
+    assert_eq!(mouse_json["y"], 240);
+    assert_eq!(mouse_json["screen_width"], 640);
+    assert_eq!(mouse_json["screen_height"], 480);
 }

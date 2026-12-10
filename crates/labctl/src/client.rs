@@ -11,9 +11,9 @@ use lab_core::{
     AgentProfile, ApiError, CatalogResponse, CreateMachineRequest, CreateMachineResponse,
     GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
     GuestPushFileRequest, HostCapacity, Image, Job, JobLogLine, Machine, MachineAgent,
-    MachineLogin, MakeImageRequest, MakeImageResponse, NetworkCondition, NetworkOptions,
-    ResizeMachineRequest, SendKeysRequest, SendKeysResponse, Snapshot, UnlockGuestResponse,
-    UpdateMachineRequest, User,
+    MachineLogin, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
+    NetworkCondition, NetworkOptions, ResizeMachineRequest, SendKeysRequest, SendKeysResponse,
+    Snapshot, UnlockGuestResponse, UpdateMachineRequest, User,
 };
 pub use lab_mcp::error::{ClientError, ClientResult};
 pub use lab_mcp::helpers::{encode_segment, is_finished, resolve_image, resolve_machine};
@@ -574,6 +574,26 @@ impl Client {
             .call_with_timeout(
                 reqwest::Method::POST,
                 &format!("/api/machines/{id_seg}/keys"),
+                Some(body),
+                Some(Duration::from_secs(60)),
+            )
+            .await?;
+        Ok(resp)
+    }
+
+    /// Send pointer actions in framebuffer pixel coordinates to a running guest (`POST /api/machines/{id}/mouse`).
+    pub async fn guest_mouse(
+        &self,
+        id: impl fmt::Display,
+        req: &MouseRequest,
+    ) -> ClientResult<MouseResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let id_seg = encode_segment(&id.to_string());
+        let (resp, _) = self
+            .call_with_timeout(
+                reqwest::Method::POST,
+                &format!("/api/machines/{id_seg}/mouse"),
                 Some(body),
                 Some(Duration::from_secs(60)),
             )

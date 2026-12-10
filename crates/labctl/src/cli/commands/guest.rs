@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use lab_core::{GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest, SendKeysRequest};
+use lab_core::{
+    GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest, MouseAction, MouseRequest,
+    SendKeysRequest,
+};
 use serde_json::json;
 
 use super::Context;
@@ -359,6 +362,59 @@ pub(crate) async fn send_keys(
     ctx.emit(
         &raw,
         format!("Sent {} key event(s) to {}\n", resp.events_sent, m.name),
+    );
+    Ok(())
+}
+
+/// Parameters for `labctl mouse`.
+pub(crate) struct MouseArgs {
+    pub machine: String,
+    pub action: String,
+    pub x: u32,
+    pub y: u32,
+    pub to_x: Option<u32>,
+    pub to_y: Option<u32>,
+    pub scroll_delta: Option<i32>,
+    pub screen_width: Option<u32>,
+    pub screen_height: Option<u32>,
+}
+
+/// Send pointer actions in framebuffer pixel coordinates to a running guest (`labctl mouse`).
+pub(crate) async fn mouse(ctx: &mut Context<'_>, args: MouseArgs) -> Result<(), ClientError> {
+    let action = match args.action.as_str() {
+        "click" => MouseAction::Click,
+        "double_click" => MouseAction::DoubleClick,
+        "right_click" => MouseAction::RightClick,
+        "middle_click" => MouseAction::MiddleClick,
+        "move" => MouseAction::Move,
+        "drag" => MouseAction::Drag,
+        "scroll" => MouseAction::Scroll,
+        other => {
+            return Err(ClientError::local(
+                format!("unknown mouse action \"{other}\""),
+                Some("Use click, double_click, right_click, middle_click, move, drag, or scroll."),
+            ));
+        }
+    };
+    let m = ctx.client.resolve(&args.machine).await?;
+    let req = MouseRequest {
+        action,
+        x: args.x,
+        y: args.y,
+        to_x: args.to_x,
+        to_y: args.to_y,
+        scroll_delta: args.scroll_delta,
+        screen_width: args.screen_width,
+        screen_height: args.screen_height,
+    };
+    let resp = ctx.client.guest_mouse(m.id, &req).await?;
+    let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+    ctx.emit(
+        &raw,
+        format!(
+            "Sent {} at ({}, {}) on {} ({}x{})\n",
+            args.action, resp.x, resp.y, m.name, resp.screen_width, resp.screen_height
+        ),
     );
     Ok(())
 }

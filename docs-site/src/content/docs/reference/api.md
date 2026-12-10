@@ -54,6 +54,7 @@ Test machines.
 | `PUT` | `/api/machines/{id}/keep-running` | Owner or admin: never stop this machine for being idle (for long-running tests), or allow it again. Audited (`machine.keep_running`). |
 | `POST` | `/api/machines/{id}/keys` | Send named keyboard chords and/or printable ASCII text to a running machine's virtual keyboard. |
 | `GET` | `/api/machines/{id}/login` | The local account inside the machine, for anyone who may use it (owner, admins, and everyone when it is shared). Every reveal is audited; the password is never logged. |
+| `POST` | `/api/machines/{id}/mouse` | Send virtual pointer actions (click, double-click, right/middle-click, move, drag, scroll) in framebuffer pixel coordinates to a running machine's console. |
 | `PUT` | `/api/machines/{id}/network` | Change a machine's network condition: normal, offline (cable unplugged), isolated (reaches its group only) or slow (latency, loss, bandwidth). Takes effect at once, no restart; a stopped machine gets it when it starts. Anyone who can use the machine. |
 | `POST` | `/api/machines/{id}/reboot` |  |
 | `POST` | `/api/machines/{id}/resize` | Resize a machine's vCPUs, memory, or virtual disk (grow-only). Stopped machines resize immediately; running machines require `restart: true` to stop, resize, and start again. |

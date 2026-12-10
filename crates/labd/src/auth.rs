@@ -819,7 +819,8 @@ pub fn check_api_token_route(
         // Guest inspection & execution (`lab:guest`).
         (
             "POST",
-            ["machines", _, "exec" | "unlock" | "keys"] | ["machines", _, "files", "push" | "pull"],
+            ["machines", _, "exec" | "unlock" | "keys" | "mouse"]
+            | ["machines", _, "files", "push" | "pull"],
         )
         | ("GET", ["machines", _, "screenshot"]) => Some(TokenScope::Guest),
 
@@ -962,7 +963,8 @@ pub async fn require_user(
         if norm_path.starts_with("/machines/")
             && (norm_path.ends_with("/exec")
                 || norm_path.ends_with("/unlock")
-                || norm_path.ends_with("/keys"))
+                || norm_path.ends_with("/keys")
+                || norm_path.ends_with("/mouse"))
             && let Err(retry) = st.ratelimit.guest_exec.check(&actor_key)
         {
             return Ok(too_many_requests(
@@ -1242,7 +1244,9 @@ mod tests {
         assert!(check_api_token_route(&Method::GET, "/machines/1/screenshot", &guest_only).is_ok());
         assert!(check_api_token_route(&Method::POST, "/machines/1/unlock", &guest_only).is_ok());
         assert!(check_api_token_route(&Method::POST, "/machines/1/keys", &guest_only).is_ok());
+        assert!(check_api_token_route(&Method::POST, "/machines/1/mouse", &guest_only).is_ok());
         assert!(check_api_token_route(&Method::POST, "/machines/1/unlock", &read_only).is_err());
         assert!(check_api_token_route(&Method::POST, "/machines/1/keys", &read_only).is_err());
+        assert!(check_api_token_route(&Method::POST, "/machines/1/mouse", &read_only).is_err());
     }
 }

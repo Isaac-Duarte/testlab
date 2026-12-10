@@ -413,6 +413,39 @@ pub enum Command {
         /// Named keys or `+`-joined chords to press (e.g. `Enter`, `Escape`, `Ctrl+Alt+Delete`, `Win+R`).
         keys: Vec<String>,
     },
+    /// Send mouse actions (`click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, `scroll`)
+    /// in framebuffer pixel coordinates to a running machine's console.
+    ///
+    /// Examples:
+    ///   `labctl mouse win11-1 click 640 400`
+    ///   `labctl mouse win11-1 drag 100 100 --to-x 400 --to-y 300`
+    ///   `labctl mouse win11-1 scroll 500 500 --scroll-delta -3`
+    Mouse {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Pointer action: `click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, or `scroll`.
+        #[arg(value_parser = ["click", "double_click", "right_click", "middle_click", "move", "drag", "scroll"])]
+        action: String,
+        /// Target X coordinate in framebuffer pixels.
+        x: u32,
+        /// Target Y coordinate in framebuffer pixels.
+        y: u32,
+        /// Destination X coordinate in pixels (required for `drag`).
+        #[arg(long)]
+        to_x: Option<u32>,
+        /// Destination Y coordinate in pixels (required for `drag`).
+        #[arg(long)]
+        to_y: Option<u32>,
+        /// Scroll ticks: positive = up, negative = down, non-zero in -20..=20 (required for `scroll`).
+        #[arg(long, allow_hyphen_values = true, value_parser = clap::value_parser!(i32).range(-20..=20))]
+        scroll_delta: Option<i32>,
+        /// Optional framebuffer width in pixels (omit with --screen-height to auto-detect).
+        #[arg(long)]
+        screen_width: Option<u32>,
+        /// Optional framebuffer height in pixels (omit with --screen-width to auto-detect).
+        #[arg(long)]
+        screen_height: Option<u32>,
+    },
     /// The ControlUp agent on a machine: install, uninstall, status, logs.
     Agent {
         #[command(subcommand)]

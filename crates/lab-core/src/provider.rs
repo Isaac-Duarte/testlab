@@ -135,6 +135,17 @@ pub trait Provider: Send + Sync {
         Err(crate::LabError::unsupported("Sending keyboard input"))
     }
 
+    /// Deliver one atomic batch of virtual pointer events (`0..=32767` tablet coordinates and
+    /// mouse buttons / wheel ticks) to a running machine.
+    async fn send_mouse(
+        &self,
+        backend_ref: &str,
+        events: &[crate::MouseInputEvent],
+    ) -> LabResult<()> {
+        let _ = (backend_ref, events);
+        Err(crate::LabError::unsupported("Sending mouse input"))
+    }
+
     // ---- archiving. Defaults: not supported by this backend. ----
 
     /// Bytes a flattened copy of this (stopped) machine's disks needs at most, before

@@ -47,6 +47,7 @@ Commands:
   cp               Copy a single file between this computer and a running machine (up to 16 MiB)
   unlock           Unlock or sign into a running machine's graphical console desktop server-side
   send-keys        Send named keyboard chords and/or printable ASCII text to a running machine's console
+  mouse            Send mouse actions (`click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, `scroll`) in framebuffer pixel coordinates to a running machine's console
   agent            The ControlUp agent on a machine: install, uninstall, status, logs
   agent-profiles   List agent profiles (members see names and methods; the tenant is admins only)
   migrate-storage  Move `data_dir`, `library_dir` or `archive_dir` to another folder or disk (runs `labd migrate-storage`; stop labd first and run with sudo). Example: `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`. See /docs/admin/storage/ on your Testlab
@@ -1796,6 +1797,74 @@ Options:
 
       --json
           Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## labctl mouse
+
+```text
+Send mouse actions (`click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, `scroll`) in framebuffer pixel coordinates to a running machine's console.
+
+Examples: `labctl mouse win11-1 click 640 400` `labctl mouse win11-1 drag 100 100 --to-x 400 --to-y 300` `labctl mouse win11-1 scroll 500 500 --scroll-delta -3`
+
+Usage: labctl mouse [OPTIONS] <MACHINE> <ACTION> <X> <Y>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+  <ACTION>
+          Pointer action: `click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, or `scroll`
+          
+          [possible values: click, double_click, right_click, middle_click, move, drag, scroll]
+
+  <X>
+          Target X coordinate in framebuffer pixels
+
+  <Y>
+          Target Y coordinate in framebuffer pixels
+
+Options:
+      --to-x <TO_X>
+          Destination X coordinate in pixels (required for `drag`)
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --to-y <TO_Y>
+          Destination Y coordinate in pixels (required for `drag`)
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --scroll-delta <SCROLL_DELTA>
+          Scroll ticks: positive = up, negative = down, non-zero in -20..=20 (required for `scroll`)
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --screen-width <SCREEN_WIDTH>
+          Optional framebuffer width in pixels (omit with --screen-height to auto-detect)
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+      --screen-height <SCREEN_HEIGHT>
+          Optional framebuffer height in pixels (omit with --screen-width to auto-detect)
 
   -h, --help
           Print help (see a summary with '-h')

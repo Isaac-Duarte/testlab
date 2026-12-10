@@ -458,6 +458,64 @@ api_type! {
         pub events_sent: u32,
     }
 
+    /// Pointer operation performed by `POST /api/machines/{id}/mouse`.
+    #[derive(Copy, Eq, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MouseAction {
+        Click,
+        DoubleClick,
+        RightClick,
+        MiddleClick,
+        Move,
+        Drag,
+        Scroll,
+    }
+
+    /// `POST /api/machines/{id}/mouse`: send pointer actions in framebuffer pixel coordinates to a
+    /// running guest's virtual USB tablet.
+    pub struct MouseRequest {
+        /// Pointer action to perform at `(x, y)`.
+        pub action: MouseAction,
+        /// Target X coordinate in framebuffer pixels (`0..screen_width`).
+        pub x: u32,
+        /// Target Y coordinate in framebuffer pixels (`0..screen_height`).
+        pub y: u32,
+        /// Destination X coordinate in pixels (required when `action` is `drag`).
+        #[serde(default)]
+        #[ts(optional)]
+        pub to_x: Option<u32>,
+        /// Destination Y coordinate in pixels (required when `action` is `drag`).
+        #[serde(default)]
+        #[ts(optional)]
+        pub to_y: Option<u32>,
+        /// Scroll wheel ticks (positive = up, negative = down; non-zero in `-20..=20`, required when `action` is `scroll`).
+        #[serde(default)]
+        #[ts(optional)]
+        pub scroll_delta: Option<i32>,
+        /// Optional framebuffer width in pixels (paired with `screen_height`; omitted = auto-detect from live screenshot).
+        #[serde(default)]
+        #[ts(optional)]
+        pub screen_width: Option<u32>,
+        /// Optional framebuffer height in pixels (paired with `screen_width`; omitted = auto-detect from live screenshot).
+        #[serde(default)]
+        #[ts(optional)]
+        pub screen_height: Option<u32>,
+    }
+
+    /// Response of `POST /api/machines/{id}/mouse`.
+    pub struct MouseResponse {
+        /// Action performed.
+        pub action: MouseAction,
+        /// X coordinate in pixels.
+        pub x: u32,
+        /// Y coordinate in pixels.
+        pub y: u32,
+        /// Framebuffer width used to scale coordinates.
+        pub screen_width: u32,
+        /// Framebuffer height used to scale coordinates.
+        pub screen_height: u32,
+    }
+
     /// `GET /api/health`
     pub struct Health {
         pub status: String,

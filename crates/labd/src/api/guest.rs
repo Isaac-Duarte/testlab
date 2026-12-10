@@ -18,10 +18,12 @@ use axum::response::IntoResponse;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::keymap::{self, code as keycode};
+use lab_core::mouse::{png_dimensions, scale_to_tablet};
 use lab_core::{
     GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
-    GuestPushFileRequest, LabError, LabResult, Machine, MachineState, OsFamily, Provider,
-    SendKeysRequest, SendKeysResponse, UnlockGuestResponse,
+    GuestPushFileRequest, LabError, LabResult, Machine, MachineState, MouseAction, MouseButton,
+    MouseInputEvent, MouseRequest, MouseResponse, OsFamily, Provider, SendKeysRequest,
+    SendKeysResponse, UnlockGuestResponse,
 };
 use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
@@ -59,6 +61,38 @@ const MAX_TEXT_LEN: usize = 256;
 const DEFAULT_KEY_DELAY_MS: u32 = 40;
 /// Maximum delay between keyboard events (milliseconds).
 const MAX_KEY_DELAY_MS: u32 = 500;
+/// Maximum scroll wheel ticks per `POST /api/machines/{id}/mouse` call.
+const MAX_SCROLL_DELTA: i32 = 20;
+
+#[cfg(not(test))]
+const MOUSE_MOVE_SETTLE_MS: u64 = 30;
+#[cfg(test)]
+const MOUSE_MOVE_SETTLE_MS: u64 = 0;
+
+#[cfg(not(test))]
+const MOUSE_CLICK_HOLD_MS: u64 = 40;
+#[cfg(test)]
+const MOUSE_CLICK_HOLD_MS: u64 = 0;
+
+#[cfg(not(test))]
+const MOUSE_DOUBLE_CLICK_GAP_MS: u64 = 80;
+#[cfg(test)]
+const MOUSE_DOUBLE_CLICK_GAP_MS: u64 = 0;
+
+#[cfg(not(test))]
+const MOUSE_DRAG_STEP_MS: u64 = 20;
+#[cfg(test)]
+const MOUSE_DRAG_STEP_MS: u64 = 0;
+
+#[cfg(not(test))]
+const MOUSE_DRAG_RELEASE_SETTLE_MS: u64 = 50;
+#[cfg(test)]
+const MOUSE_DRAG_RELEASE_SETTLE_MS: u64 = 0;
+
+#[cfg(not(test))]
+const MOUSE_SCROLL_GAP_MS: u64 = 25;
+#[cfg(test)]
+const MOUSE_SCROLL_GAP_MS: u64 = 0;
 
 #[cfg(not(test))]
 const UNLOCK_CURTAIN_SETTLE_MS: u64 = 800;
@@ -995,6 +1029,258 @@ pub async fn send_keys(
     .await?;
 
     Ok(ApiJson(SendKeysResponse { events_sent }))
+}
+
+async fn mouse_pause(ms: u64) {
+    if ms > 0 {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+}
+
+async fn mouse_click_once(
+    provider: &dyn Provider,
+    backend_ref: &str,
+    button: MouseButton,
+) -> LabResult<()> {
+    provider
+        .send_mouse(
+            backend_ref,
+            &[MouseInputEvent::Button { button, down: true }],
+        )
+        .await?;
+    mouse_pause(MOUSE_CLICK_HOLD_MS).await;
+    provider
+        .send_mouse(
+            backend_ref,
+            &[MouseInputEvent::Button {
+                button,
+                down: false,
+            }],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Send virtual pointer actions (click, double-click, right/middle-click, move, drag, scroll)
+/// in framebuffer pixel coordinates to a running machine's console.
+#[utoipa::path(
+    post,
+    path = "/api/machines/{id}/mouse",
+    tag = "machines",
+    params(("id" = Uuid, Path, description = "Machine id")),
+    request_body = MouseRequest,
+    responses(
+        (status = 200, body = MouseResponse),
+        (status = 400, body = lab_core::ApiError, description = "Invalid coordinates, screen dimensions, drag target, or scroll_delta"),
+        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
+        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
+        (status = 409, body = lab_core::ApiError, description = "Machine is archived or not running"),
+    )
+)]
+pub async fn mouse(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<MouseRequest>,
+) -> AppResult<ApiJson<MouseResponse>> {
+    // Validate optional screen dimensions pairing upfront.
+    let explicit_dims = match (req.screen_width, req.screen_height) {
+        (Some(w), Some(h)) => {
+            if w == 0 {
+                return Err(LabError::invalid("screen_width must be at least 1", None)
+                    .on_field("screen_width")
+                    .into());
+            }
+            if h == 0 {
+                return Err(LabError::invalid("screen_height must be at least 1", None)
+                    .on_field("screen_height")
+                    .into());
+            }
+            Some((w, h))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(LabError::invalid(
+                "Provide both screen_width and screen_height, or omit both to auto-detect from the display",
+                None,
+            )
+            .on_field("screen_width")
+            .into());
+        }
+    };
+
+    if req.action == MouseAction::Drag && (req.to_x.is_none() || req.to_y.is_none()) {
+        return Err(LabError::invalid(
+            "Both to_x and to_y are required for drag",
+            Some("Provide destination pixel coordinates in to_x and to_y."),
+        )
+        .on_field("to_x")
+        .into());
+    }
+
+    let scroll_delta = if req.action == MouseAction::Scroll {
+        let Some(delta) = req.scroll_delta else {
+            return Err(LabError::invalid(
+                "scroll_delta is required for scroll",
+                Some("Pass a non-zero integer in -20..=20 (positive = up, negative = down)."),
+            )
+            .on_field("scroll_delta")
+            .into());
+        };
+        if delta == 0 || !(-MAX_SCROLL_DELTA..=MAX_SCROLL_DELTA).contains(&delta) {
+            return Err(LabError::invalid(
+                format!("scroll_delta must be non-zero and between -{MAX_SCROLL_DELTA} and {MAX_SCROLL_DELTA}"),
+                None,
+            )
+            .on_field("scroll_delta")
+            .into());
+        }
+        Some(delta)
+    } else {
+        None
+    };
+
+    let m = load_running_guest(&st, &user, id).await?;
+    let provider = provider_for(&st, &m.provider)?;
+
+    let (screen_width, screen_height) = if let Some(dims) = explicit_dims {
+        dims
+    } else {
+        let png = provider.screenshot(&m.backend_ref).await?;
+        png_dimensions(&png).ok_or_else(|| {
+            LabError::backend(
+                "Couldn't determine guest screen dimensions from screenshot",
+                Some("Pass screen_width and screen_height explicitly."),
+            )
+        })?
+    };
+
+    let tx = scale_to_tablet(req.x, screen_width).map_err(|e| e.on_field("x"))?;
+    let ty = scale_to_tablet(req.y, screen_height).map_err(|e| e.on_field("y"))?;
+    let drag_target = match req.action {
+        MouseAction::Drag => {
+            let to_x = req.to_x.unwrap_or(req.x);
+            let to_y = req.to_y.unwrap_or(req.y);
+            let t2x = scale_to_tablet(to_x, screen_width).map_err(|e| e.on_field("to_x"))?;
+            let t2y = scale_to_tablet(to_y, screen_height).map_err(|e| e.on_field("to_y"))?;
+            Some((t2x, t2y))
+        }
+        _ => None,
+    };
+
+    // Move to the target coordinate first for every action.
+    provider
+        .send_mouse(&m.backend_ref, &[MouseInputEvent::AbsMove { x: tx, y: ty }])
+        .await?;
+
+    match req.action {
+        MouseAction::Move => {}
+        MouseAction::Click => {
+            mouse_pause(MOUSE_MOVE_SETTLE_MS).await;
+            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Left).await?;
+        }
+        MouseAction::RightClick => {
+            mouse_pause(MOUSE_MOVE_SETTLE_MS).await;
+            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Right).await?;
+        }
+        MouseAction::MiddleClick => {
+            mouse_pause(MOUSE_MOVE_SETTLE_MS).await;
+            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Middle).await?;
+        }
+        MouseAction::DoubleClick => {
+            mouse_pause(MOUSE_MOVE_SETTLE_MS).await;
+            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Left).await?;
+            mouse_pause(MOUSE_DOUBLE_CLICK_GAP_MS).await;
+            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Left).await?;
+        }
+        MouseAction::Drag => {
+            const STEPS: u32 = 4;
+            let (t2x, t2y) = drag_target.unwrap_or((tx, ty));
+            mouse_pause(MOUSE_MOVE_SETTLE_MS).await;
+            provider
+                .send_mouse(
+                    &m.backend_ref,
+                    &[MouseInputEvent::Button {
+                        button: MouseButton::Left,
+                        down: true,
+                    }],
+                )
+                .await?;
+            mouse_pause(MOUSE_CLICK_HOLD_MS).await;
+            for step in 1..=STEPS {
+                let ix = (i64::from(tx)
+                    + (i64::from(t2x) - i64::from(tx)) * i64::from(step) / i64::from(STEPS))
+                    as u32;
+                let iy = (i64::from(ty)
+                    + (i64::from(t2y) - i64::from(ty)) * i64::from(step) / i64::from(STEPS))
+                    as u32;
+                provider
+                    .send_mouse(&m.backend_ref, &[MouseInputEvent::AbsMove { x: ix, y: iy }])
+                    .await?;
+                if step < STEPS {
+                    mouse_pause(MOUSE_DRAG_STEP_MS).await;
+                }
+            }
+            mouse_pause(MOUSE_DRAG_RELEASE_SETTLE_MS).await;
+            provider
+                .send_mouse(
+                    &m.backend_ref,
+                    &[MouseInputEvent::Button {
+                        button: MouseButton::Left,
+                        down: false,
+                    }],
+                )
+                .await?;
+        }
+        MouseAction::Scroll => {
+            let delta = scroll_delta.unwrap_or(0);
+            let button = if delta > 0 {
+                MouseButton::WheelUp
+            } else {
+                MouseButton::WheelDown
+            };
+            let ticks = delta.unsigned_abs();
+            mouse_pause(MOUSE_MOVE_SETTLE_MS).await;
+            for i in 0..ticks {
+                provider
+                    .send_mouse(
+                        &m.backend_ref,
+                        &[
+                            MouseInputEvent::Button { button, down: true },
+                            MouseInputEvent::Button {
+                                button,
+                                down: false,
+                            },
+                        ],
+                    )
+                    .await?;
+                if i + 1 < ticks {
+                    mouse_pause(MOUSE_SCROLL_GAP_MS).await;
+                }
+            }
+        }
+    }
+
+    audit(
+        &st,
+        &user,
+        "machine.mouse",
+        &m,
+        serde_json::json!({
+            "action": req.action,
+            "x": req.x,
+            "y": req.y,
+        }),
+    )
+    .await?;
+
+    Ok(ApiJson(MouseResponse {
+        action: req.action,
+        x: req.x,
+        y: req.y,
+        screen_width,
+        screen_height,
+    }))
 }
 
 #[cfg(test)]

@@ -386,7 +386,8 @@ impl InProcessTransport {
             if path_only.starts_with("/machines/")
                 && (path_only.ends_with("/exec")
                     || path_only.ends_with("/unlock")
-                    || path_only.ends_with("/keys"))
+                    || path_only.ends_with("/keys")
+                    || path_only.ends_with("/mouse"))
                 && let Err(retry) = self.state.ratelimit.guest_exec.check(&actor_key)
             {
                 return Err(ClientError::Api {

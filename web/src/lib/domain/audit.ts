@@ -298,6 +298,26 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				tone: 'neutral'
 			};
 		}
+		case 'machine.mouse': {
+			const actionLabels: Record<string, string> = {
+				click: 'Click',
+				double_click: 'Double-click',
+				right_click: 'Right-click',
+				middle_click: 'Middle-click',
+				move: 'Move',
+				drag: 'Drag',
+				scroll: 'Scroll'
+			};
+			const action = actionLabels[str(d.action)] ?? str(d.action);
+			const coords = typeof d.x === 'number' && typeof d.y === 'number' ? `(${d.x}, ${d.y})` : '';
+			return {
+				what: 'Sent mouse input',
+				on: name,
+				details: [action, coords].filter(Boolean).join(' at '),
+				group: 'machines',
+				tone: 'neutral'
+			};
+		}
 		case 'snapshot.create':
 			return {
 				what: 'Took snapshot',

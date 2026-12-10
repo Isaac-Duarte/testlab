@@ -30,6 +30,7 @@ use crate::firmware::FirmwareSet;
 use crate::guard::{self, Access, DomainClass};
 use crate::inspect;
 use crate::lifecycle;
+use crate::mouse;
 use crate::netcond;
 use crate::qga::DomainAgent;
 use crate::screenshot;
@@ -457,6 +458,17 @@ impl Provider for LibvirtProvider {
 
     async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
         Self::send_key(self, backend_ref, keycodes).await
+    }
+
+    async fn send_mouse(
+        &self,
+        backend_ref: &str,
+        events: &[lab_core::MouseInputEvent],
+    ) -> LabResult<()> {
+        let name = backend_ref.to_owned();
+        let events = events.to_vec();
+        self.blocking(move |inner, conn| mouse::send_blocking(inner, conn, &name, &events))
+            .await
     }
 
     async fn nic(&self, backend_ref: &str) -> LabResult<lab_core::NicInfo> {

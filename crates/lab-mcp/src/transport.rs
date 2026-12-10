@@ -10,8 +10,8 @@ use lab_core::{
     AgentProfile, CatalogResponse, CreateMachineRequest, CreateMachineResponse, GuestExecRequest,
     GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest,
     HostCapacity, Image, Job, JobLogLine, Machine, MachineAgent, MakeImageRequest,
-    MakeImageResponse, NetworkCondition, NetworkOptions, ResizeMachineRequest, SendKeysRequest,
-    SendKeysResponse, Snapshot, UnlockGuestResponse, User,
+    MakeImageResponse, MouseRequest, MouseResponse, NetworkCondition, NetworkOptions,
+    ResizeMachineRequest, SendKeysRequest, SendKeysResponse, Snapshot, UnlockGuestResponse, User,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -389,6 +389,18 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         self.decode(
             HttpMethod::Post,
             &format!("/api/machines/{id}/keys"),
+            Some(body),
+            Some(Duration::from_secs(60)),
+        )
+        .await
+    }
+
+    pub async fn guest_mouse(&self, id: Uuid, req: &MouseRequest) -> ClientResult<MouseResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/mouse"),
             Some(body),
             Some(Duration::from_secs(60)),
         )

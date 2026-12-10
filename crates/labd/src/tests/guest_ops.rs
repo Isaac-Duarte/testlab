@@ -641,6 +641,16 @@ async fn imported_machines_refuse_all_guest_operations() {
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert_api_error(&v, "forbidden");
+
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{imported_id}/mouse"),
+        ALICE,
+        json!({ "action": "click", "x": 10, "y": 10, "screen_width": 800, "screen_height": 600 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_api_error(&v, "forbidden");
 }
 
 // ---------- POST /api/machines/{id}/unlock & /keys ----------
@@ -933,6 +943,188 @@ async fn guest_send_keys_validation_execution_and_audit_redaction() {
         let (s, v) = post(
             &app,
             &format!("/api/machines/{id}/keys"),
+            ALICE,
+            bad.clone(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "payload={bad}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn guest_mouse_all_actions_validation_and_audit() {
+    use lab_core::{MouseButton, MouseInputEvent};
+
+    let app = test_app().await;
+    users(&app).await;
+    let m = create_windows_ready(&app, ALICE, "mouse-box").await;
+    let id = m["id"].as_str().unwrap().to_owned();
+
+    // Configure a 1280x800 PNG so auto-detection returns realistic dimensions.
+    let png =
+        lab_libvirt::screenshot::encode_rgb8_png(1280, 800, &vec![0u8; 1280 * 800 * 3]).unwrap();
+    *app.provider.screenshot_bytes.lock().unwrap() = Some(png);
+
+    // 1. Click with auto-detected screen dimensions.
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/mouse"),
+        ALICE,
+        json!({ "action": "click", "x": 640, "y": 400 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["action"], "click");
+    assert_eq!(v["x"], 640);
+    assert_eq!(v["y"], 400);
+    assert_eq!(v["screen_width"], 1280);
+    assert_eq!(v["screen_height"], 800);
+    {
+        let mut sent = app.provider.sent_mouse.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert!(matches!(sent[0].1[0], MouseInputEvent::AbsMove { .. }));
+        assert_eq!(
+            sent[1].1,
+            vec![MouseInputEvent::Button {
+                button: MouseButton::Left,
+                down: true,
+            }]
+        );
+        assert_eq!(
+            sent[2].1,
+            vec![MouseInputEvent::Button {
+                button: MouseButton::Left,
+                down: false,
+            }]
+        );
+        sent.clear();
+    }
+
+    // 2. Double-click, right-click, middle-click, move.
+    for (action, expected_batches) in [
+        ("double_click", 5usize),
+        ("right_click", 3),
+        ("middle_click", 3),
+        ("move", 1),
+    ] {
+        let (s, v) = post(
+            &app,
+            &format!("/api/machines/{id}/mouse"),
+            ALICE,
+            json!({
+                "action": action,
+                "x": 100,
+                "y": 200,
+                "screen_width": 1280,
+                "screen_height": 800
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "action={action}: {v}");
+        let mut sent = app.provider.sent_mouse.lock().unwrap();
+        assert_eq!(sent.len(), expected_batches, "action={action}");
+        sent.clear();
+    }
+
+    // 3. Drag from (0, 0) to (1279, 799) -> AbsMove(0,0), Left down, 4 interpolated moves ending at (32767, 32767), Left up.
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/mouse"),
+        ALICE,
+        json!({
+            "action": "drag",
+            "x": 0,
+            "y": 0,
+            "to_x": 1279,
+            "to_y": 799,
+            "screen_width": 1280,
+            "screen_height": 800
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    {
+        let mut sent = app.provider.sent_mouse.lock().unwrap();
+        assert_eq!(sent.len(), 7);
+        assert_eq!(sent[0].1, vec![MouseInputEvent::AbsMove { x: 0, y: 0 }]);
+        assert_eq!(
+            sent[5].1,
+            vec![MouseInputEvent::AbsMove {
+                x: lab_core::mouse::TABLET_MAX,
+                y: lab_core::mouse::TABLET_MAX,
+            }]
+        );
+        assert_eq!(
+            sent[6].1,
+            vec![MouseInputEvent::Button {
+                button: MouseButton::Left,
+                down: false,
+            }]
+        );
+        sent.clear();
+    }
+
+    // 4. Scroll down (-3 ticks) and up (+2 ticks).
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/mouse"),
+        ALICE,
+        json!({
+            "action": "scroll",
+            "x": 500,
+            "y": 400,
+            "scroll_delta": -3,
+            "screen_width": 1280,
+            "screen_height": 800
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    {
+        let mut sent = app.provider.sent_mouse.lock().unwrap();
+        // 1 move + 3 wheel-down pulses.
+        assert_eq!(sent.len(), 4);
+        assert_eq!(
+            sent[1].1,
+            vec![
+                MouseInputEvent::Button {
+                    button: MouseButton::WheelDown,
+                    down: true,
+                },
+                MouseInputEvent::Button {
+                    button: MouseButton::WheelDown,
+                    down: false,
+                },
+            ]
+        );
+        sent.clear();
+    }
+
+    // 5. Audit log recorded machine.mouse.
+    let (_, audit) = get(&app, "/api/audit?limit=30", ALICE).await;
+    assert!(audit.as_array().unwrap().iter().any(|e| {
+        e["action"] == "machine.mouse"
+            && e["detail"]["action"] == "scroll"
+            && e["detail"]["x"] == 500
+            && e["detail"]["y"] == 400
+    }));
+
+    // 6. Validation errors -> 400.
+    for bad in [
+        json!({ "action": "click", "x": 1280, "y": 10, "screen_width": 1280, "screen_height": 800 }),
+        json!({ "action": "click", "x": 10, "y": 800, "screen_width": 1280, "screen_height": 800 }),
+        json!({ "action": "click", "x": 10, "y": 10, "screen_width": 1280 }),
+        json!({ "action": "click", "x": 0, "y": 0, "screen_width": 0, "screen_height": 800 }),
+        json!({ "action": "drag", "x": 10, "y": 10, "screen_width": 1280, "screen_height": 800 }),
+        json!({ "action": "drag", "x": 10, "y": 10, "to_x": 1280, "to_y": 10, "screen_width": 1280, "screen_height": 800 }),
+        json!({ "action": "scroll", "x": 10, "y": 10, "screen_width": 1280, "screen_height": 800 }),
+        json!({ "action": "scroll", "x": 10, "y": 10, "scroll_delta": 0, "screen_width": 1280, "screen_height": 800 }),
+        json!({ "action": "scroll", "x": 10, "y": 10, "scroll_delta": 21, "screen_width": 1280, "screen_height": 800 }),
+        json!({ "action": "scroll", "x": 10, "y": 10, "scroll_delta": -21, "screen_width": 1280, "screen_height": 800 }),
+    ] {
+        let (s, v) = post(
+            &app,
+            &format!("/api/machines/{id}/mouse"),
             ALICE,
             bad.clone(),
         )

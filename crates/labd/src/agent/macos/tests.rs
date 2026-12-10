@@ -77,6 +77,15 @@ fn command_validation_accepts_installer_and_rejects_shell_ops() {
 
 #[test]
 fn run_script_traps_cleanup_for_config_and_pkg() {
+    let sec = secure_config_script();
+    assert!(sec.starts_with(SECURE_CONFIG_MARKER));
+    assert!(
+        sec.contains(&format!(
+            "sudo chmod 0600 '{CONFIG_JSON_PATH}' 2>/dev/null || chmod 0600 '{CONFIG_JSON_PATH}'"
+        )),
+        "{sec}"
+    );
+
     let s = run_script();
     assert!(s.starts_with(RUN_MARKER));
     assert!(s.contains("trap cleanup EXIT"));

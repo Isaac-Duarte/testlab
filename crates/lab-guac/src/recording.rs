@@ -10,8 +10,10 @@
 //!   `max_bytes` or ends abruptly remains syntactically valid.
 //! - Buffered data is flushed both on explicit [`GuacRecorder::finish`] and on [`Drop`].
 //! - Non-display / sensitive instructions (`nop`, `disconnect`, `ready`, `clipboard`, `file`,
-//!   and internal empty-opcode tunnel pings) are excluded.
+//!   `pipe`, `argv`, their follow-up `blob`/`ack`/`end` stream packets, and internal empty-opcode
+//!   tunnel pings) are excluded.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -58,16 +60,24 @@ pub struct RecordingOutcome {
     pub io_error: Option<String>,
 }
 
-/// Whether a server-to-client instruction should be included in a `.guac` recording.
+/// Whether a server-to-client instruction opcode is never recorded on its own.
 ///
 /// Excludes tunnel-internal instructions (`""`), handshake (`ready`), keepalives (`nop`),
 /// `disconnect` (which would stop `Guacamole.SessionRecording`'s internal playback client),
-/// and sensitive/non-visual channels (`clipboard`, `file`).
+/// and sensitive/non-visual stream openers (`clipboard`, `file`, `pipe`, `argv`). Follow-up
+/// `blob`/`ack`/`end` packets belonging to those streams are also suppressed by
+/// [`GuacRecorder`].
 pub fn should_record_instruction(opcode: &str) -> bool {
     !matches!(
         opcode,
-        "" | "ready" | "nop" | "disconnect" | "clipboard" | "file"
+        "" | "ready" | "nop" | "disconnect" | "clipboard" | "file" | "pipe" | "argv"
     )
+}
+
+/// Whether `opcode` opens a non-visual/sensitive Guacamole stream whose `args[0]` stream index
+/// should have its follow-up `blob`, `ack`, and `end` instructions suppressed.
+fn is_suppressed_stream_open(opcode: &str) -> bool {
+    matches!(opcode, "clipboard" | "file" | "pipe" | "argv")
 }
 
 /// Streams complete Guacamole server-to-client instructions into a bounded `.guac` file.
@@ -80,6 +90,7 @@ pub struct GuacRecorder {
     last_sync_ms: Option<u64>,
     capped: bool,
     io_error: Option<String>,
+    suppressed_streams: HashSet<String>,
     scratch: String,
     path: PathBuf,
 }
@@ -104,6 +115,7 @@ impl GuacRecorder {
             last_sync_ms: None,
             capped: false,
             io_error: None,
+            suppressed_streams: HashSet::new(),
             scratch: String::with_capacity(1024),
             path,
         })
@@ -111,6 +123,26 @@ impl GuacRecorder {
 
     /// Tee one complete server-to-client instruction into the recording.
     pub fn record(&mut self, instr: &Instruction) {
+        if is_suppressed_stream_open(&instr.opcode) {
+            if let Some(stream_idx) = instr.args.first() {
+                self.suppressed_streams.insert(stream_idx.clone());
+            }
+            return;
+        }
+        if matches!(instr.opcode.as_str(), "blob" | "ack" | "end")
+            && let Some(stream_idx) = instr.args.first()
+            && self.suppressed_streams.contains(stream_idx)
+        {
+            if instr.opcode == "end" {
+                self.suppressed_streams.remove(stream_idx);
+            }
+            return;
+        }
+        if matches!(instr.opcode.as_str(), "img" | "audio" | "video")
+            && let Some(stream_idx) = instr.args.first()
+        {
+            self.suppressed_streams.remove(stream_idx);
+        }
         if self.capped || self.io_error.is_some() || !should_record_instruction(&instr.opcode) {
             return;
         }
@@ -267,5 +299,69 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed = parse_all(&text, LengthUnit::CodePoints).unwrap();
         assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn suppresses_clipboard_and_file_stream_blobs_while_preserving_visual_img_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streams.guac");
+        let mut rec = GuacRecorder::create(&path, 1024 * 1024).unwrap();
+
+        rec.record(&Instruction::new("size", ["0", "800", "600"]));
+        // Clipboard on stream 1: header + blob + ack + end must all be suppressed.
+        rec.record(&Instruction::new("clipboard", ["1", "text/plain"]));
+        rec.record(&Instruction::new("blob", ["1", "c2VjcmV0LXBhc3N3b3Jk"]));
+        rec.record(&Instruction::new("ack", ["1", "OK", "0"]));
+        // Interleaved visual image on stream 2 must be preserved completely.
+        rec.record(&Instruction::new(
+            "img",
+            ["2", "14", "0", "image/png", "0", "0"],
+        ));
+        rec.record(&Instruction::new("blob", ["2", "iVBORw0KGgo="]));
+        rec.record(&Instruction::new("end", ["1"]));
+        rec.record(&Instruction::new("end", ["2"]));
+        // Reusing stream 1 after `end` for a visual image must now be recorded.
+        rec.record(&Instruction::new(
+            "img",
+            ["1", "14", "0", "image/png", "10", "10"],
+        ));
+        rec.record(&Instruction::new("blob", ["1", "AAAA"]));
+        rec.record(&Instruction::new("end", ["1"]));
+        // File/pipe/argv streams are also suppressed.
+        rec.record(&Instruction::new(
+            "file",
+            ["3", "application/octet-stream", "secret.txt"],
+        ));
+        rec.record(&Instruction::new("blob", ["3", "c2VjcmV0"]));
+        rec.record(&Instruction::new("end", ["3"]));
+        rec.record(&Instruction::new("sync", ["1000"]));
+
+        let out = rec.finish();
+        assert_eq!(out.frames, 1);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("c2VjcmV0LXBhc3N3b3Jk"),
+            "clipboard secret leaked"
+        );
+        assert!(!text.contains("c2VjcmV0"), "file secret leaked");
+        let parsed = parse_all(&text, LengthUnit::CodePoints).unwrap();
+        let summary: Vec<(&str, Option<&str>)> = parsed
+            .iter()
+            .map(|i| (i.opcode.as_str(), i.args.first().map(String::as_str)))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("size", Some("0")),
+                ("img", Some("2")),
+                ("blob", Some("2")),
+                ("end", Some("2")),
+                ("img", Some("1")),
+                ("blob", Some("1")),
+                ("end", Some("1")),
+                ("sync", Some("1000")),
+            ]
+        );
     }
 }

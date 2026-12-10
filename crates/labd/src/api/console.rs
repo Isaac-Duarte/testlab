@@ -289,9 +289,9 @@ pub async fn open_console(
         None
     };
     let endpoint = pick_endpoint(&m, &endpoints, req.protocol, req.read_only)?;
-    let (join_connection_id, protocol, joined) = match join_target {
-        Some((conn_id, active_proto)) => (Some(conn_id), active_proto, true),
-        None => (None, endpoint.protocol, false),
+    let (protocol, joined) = match &join_target {
+        Some((_, active_proto)) => (*active_proto, true),
+        None => (endpoint.protocol, false),
     };
     let recording_id = req.record.then(Uuid::new_v4);
 
@@ -308,7 +308,7 @@ pub async fn open_console(
             ..ClientInfo::default()
         },
         read_only: req.read_only,
-        join_connection_id,
+        join_target,
         record: req.record,
         recording_id,
     });
@@ -451,7 +451,7 @@ async fn run_tunnel(
 
     let mut protocol = ticket.endpoint.protocol;
     let mut joined = false;
-    let session = if let Some(ref conn_id) = ticket.join_connection_id {
+    let session = if let Some((ref conn_id, joined_proto)) = ticket.join_target {
         let join_cfg = lab_guac::join_config(conn_id, ticket.read_only);
         match lab_guac::connect(
             &st.config.guacd_addr,
@@ -463,6 +463,7 @@ async fn run_tunnel(
         {
             Ok(s) => {
                 joined = true;
+                protocol = joined_proto;
                 Ok(s)
             }
             Err(GuacError::Closed(_) | GuacError::Upstream { .. }) => {
@@ -517,9 +518,6 @@ async fn run_tunnel(
             return lab_guac::reject(&mut tx, status, &message).await;
         }
     };
-    if joined && let Some((_, active_proto)) = st.active_consoles.joinable_connection(m.id, None) {
-        protocol = active_proto;
-    }
 
     let started_at = db::now();
     let recording_setup = if ticket.record {

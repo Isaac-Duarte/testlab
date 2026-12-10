@@ -26,9 +26,10 @@ pub struct Ticket {
     pub client: ClientInfo,
     /// Open in read-only watch mode (`read-only=true`, client input dropped).
     pub read_only: bool,
-    /// When `Some`, join this active `guacd` connection id (`select,<id>;`) instead of opening
-    /// a brand-new connection; falls back to `endpoint` if the session closed before upgrade.
-    pub join_connection_id: Option<String>,
+    /// When `Some`, join this active `guacd` connection id (`select,<id>;`) and keep its
+    /// protocol instead of opening a brand-new connection; falls back to `endpoint` if the
+    /// session closed before upgrade.
+    pub join_target: Option<(String, ConsoleProtocol)>,
     /// Record the server-to-client Guacamole stream to `<data_dir>/recordings/<recording_id>.guac`.
     pub record: bool,
     /// Pre-allocated recording UUID when `record` is true.
@@ -232,7 +233,7 @@ mod tests {
             },
             client: ClientInfo::default(),
             read_only: false,
-            join_connection_id: None,
+            join_target: None,
             record: false,
             recording_id: None,
         }

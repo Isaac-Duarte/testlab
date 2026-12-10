@@ -245,6 +245,13 @@ pub(crate) async fn dispatch_api(
             dst,
             max_bytes,
         } => guest::cp(ctx, &src, &dst, max_bytes).await?,
+        Command::Unlock { machine } => guest::unlock(ctx, &machine).await?,
+        Command::SendKeys {
+            machine,
+            text,
+            delay_ms,
+            keys,
+        } => guest::send_keys(ctx, &machine, keys, text, delay_ms).await?,
         Command::Net {
             machine,
             condition,

@@ -70,9 +70,8 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
             Some(TokenScope::Agent)
         }
         // Guest Inspection & Assertions
-        "guest_exec" | "guest_screenshot" | "guest_push_file" | "guest_pull_file" => {
-            Some(TokenScope::Guest)
-        }
+        "guest_exec" | "guest_screenshot" | "guest_push_file" | "guest_pull_file"
+        | "guest_unlock" | "guest_send_keys" => Some(TokenScope::Guest),
         _ => None,
     }
 }
@@ -98,6 +97,7 @@ pub fn is_long_running_tool(tool_name: &str) -> bool {
             | "collect_agent_logs"
             | "uninstall_agent"
             | "guest_exec"
+            | "guest_unlock"
     )
 }
 
@@ -734,6 +734,49 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "guest_unlock",
+            description: "Unlock or sign into a running guest's graphical console desktop server-side (reattaching disconnected Windows sessions or signing in via virtual keyboard without exposing credentials) so guest_screenshot shows the desktop.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop()
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "guest_send_keys",
+            description: "Send named keyboard chords (e.g. 'Enter', 'Escape', 'Ctrl+Alt+Delete', 'Win+R', 'Alt+F4') and/or printable ASCII text to a running guest's console virtual keyboard.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "keys": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 64,
+                        "default": [],
+                        "description": "Named keys or '+'-joined chords to press in order (e.g. ['Win+R'], ['Ctrl+Alt+Delete'], ['Enter'])."
+                    },
+                    "text": {
+                        "type": "string",
+                        "maxLength": 256,
+                        "description": "Printable US-ASCII text (plus \\n and \\t) to type after keys."
+                    },
+                    "delay_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 500,
+                        "default": 40,
+                        "description": "Milliseconds between keyboard events (0-500, default: 40)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -744,7 +787,7 @@ mod tests {
     #[test]
     fn every_defined_tool_has_a_scope() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 30);
+        assert_eq!(defs.len(), 32);
         for d in &defs {
             assert!(
                 required_scope(d.name).is_some(),

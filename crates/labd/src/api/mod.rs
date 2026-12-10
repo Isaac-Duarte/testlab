@@ -87,6 +87,8 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         guest::screenshot,
         guest::push_file,
         guest::pull_file,
+        guest::unlock,
+        guest::send_keys,
         snapshots::list_snapshots,
         snapshots::create_snapshot,
         snapshots::revert_snapshot,
@@ -182,6 +184,9 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         lab_core::GuestPushFileRequest,
         lab_core::GuestPullFileRequest,
         lab_core::GuestPullFileResponse,
+        lab_core::UnlockGuestResponse,
+        lab_core::SendKeysRequest,
+        lab_core::SendKeysResponse,
         lab_core::CatalogResponse,
         lab_core::CatalogOs,
         lab_core::CatalogPreset,
@@ -312,6 +317,8 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
             )),
         )
         .route("/machines/{id}/files/pull", post(guest::pull_file))
+        .route("/machines/{id}/unlock", post(guest::unlock))
+        .route("/machines/{id}/keys", post(guest::send_keys))
         .route(
             "/machines/{id}/snapshots",
             get(snapshots::list_snapshots).post(snapshots::create_snapshot),

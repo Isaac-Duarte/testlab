@@ -266,6 +266,38 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				group: 'machines',
 				tone: 'neutral'
 			};
+		case 'machine.unlock': {
+			const methodLabels: Record<string, string> = {
+				already_unlocked: 'Already unlocked',
+				tscon: 'Reattached console session',
+				loginctl: 'Unlocked session',
+				send_key: 'Console sign-in'
+			};
+			const method = methodLabels[str(d.method)] ?? str(d.method);
+			return {
+				what: d.unlocked === false ? 'Tried to unlock the desktop' : 'Unlocked the desktop',
+				on: name,
+				details: [method, d.unlocked === false ? 'still locked' : ''].filter(Boolean).join('; '),
+				group: 'machines',
+				tone: d.unlocked === false ? 'err' : 'neutral'
+			};
+		}
+		case 'machine.send_keys': {
+			const parts: string[] = [];
+			if (typeof d.key_count === 'number' && d.key_count > 0)
+				parts.push(`${d.key_count} ${d.key_count === 1 ? 'key' : 'keys'}`);
+			if (typeof d.text_len === 'number' && d.text_len > 0)
+				parts.push(`${d.text_len} ${d.text_len === 1 ? 'character' : 'characters'}`);
+			if (parts.length === 0 && typeof d.events_sent === 'number')
+				parts.push(`${d.events_sent} ${d.events_sent === 1 ? 'event' : 'events'}`);
+			return {
+				what: 'Sent console keys',
+				on: name,
+				details: parts.join(', '),
+				group: 'machines',
+				tone: 'neutral'
+			};
+		}
 		case 'snapshot.create':
 			return {
 				what: 'Took snapshot',

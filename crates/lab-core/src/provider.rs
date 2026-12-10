@@ -128,6 +128,13 @@ pub trait Provider: Send + Sync {
         Err(crate::LabError::unsupported("Screenshots"))
     }
 
+    /// Press simultaneous Linux evdev keycodes (`VIR_KEYCODE_SET_LINUX`) on a running machine's
+    /// virtual keyboard.
+    async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
+        let _ = (backend_ref, keycodes);
+        Err(crate::LabError::unsupported("Sending keyboard input"))
+    }
+
     // ---- archiving. Defaults: not supported by this backend. ----
 
     /// Bytes a flattened copy of this (stopped) machine's disks needs at most, before

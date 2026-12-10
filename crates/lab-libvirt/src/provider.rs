@@ -455,6 +455,10 @@ impl Provider for LibvirtProvider {
             .await
     }
 
+    async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
+        Self::send_key(self, backend_ref, keycodes).await
+    }
+
     async fn nic(&self, backend_ref: &str) -> LabResult<lab_core::NicInfo> {
         let name = backend_ref.to_owned();
         self.blocking(move |inner, conn| {

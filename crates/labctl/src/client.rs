@@ -12,7 +12,8 @@ use lab_core::{
     GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
     GuestPushFileRequest, HostCapacity, Image, Job, JobLogLine, Machine, MachineAgent,
     MachineLogin, MakeImageRequest, MakeImageResponse, NetworkCondition, NetworkOptions,
-    ResizeMachineRequest, Snapshot, UpdateMachineRequest, User,
+    ResizeMachineRequest, SendKeysRequest, SendKeysResponse, Snapshot, UnlockGuestResponse,
+    UpdateMachineRequest, User,
 };
 pub use lab_mcp::error::{ClientError, ClientResult};
 pub use lab_mcp::helpers::{encode_segment, is_finished, resolve_image, resolve_machine};
@@ -541,6 +542,40 @@ impl Client {
                 &format!("/api/machines/{id_seg}/files/pull"),
                 Some(body),
                 Some(Duration::from_secs(120)),
+            )
+            .await?;
+        Ok(resp)
+    }
+
+    /// Unlock or sign into a running guest's console desktop (`POST /api/machines/{id}/unlock`).
+    pub async fn guest_unlock(&self, id: impl fmt::Display) -> ClientResult<UnlockGuestResponse> {
+        let id_seg = encode_segment(&id.to_string());
+        let (resp, _) = self
+            .call_with_timeout(
+                reqwest::Method::POST,
+                &format!("/api/machines/{id_seg}/unlock"),
+                None,
+                Some(Duration::from_secs(60)),
+            )
+            .await?;
+        Ok(resp)
+    }
+
+    /// Send named keyboard chords and/or text to a running guest (`POST /api/machines/{id}/keys`).
+    pub async fn guest_send_keys(
+        &self,
+        id: impl fmt::Display,
+        req: &SendKeysRequest,
+    ) -> ClientResult<SendKeysResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let id_seg = encode_segment(&id.to_string());
+        let (resp, _) = self
+            .call_with_timeout(
+                reqwest::Method::POST,
+                &format!("/api/machines/{id_seg}/keys"),
+                Some(body),
+                Some(Duration::from_secs(60)),
             )
             .await?;
         Ok(resp)

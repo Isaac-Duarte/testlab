@@ -386,6 +386,33 @@ pub enum Command {
         )]
         max_bytes: Option<u32>,
     },
+    /// Unlock or sign into a running machine's graphical console desktop server-side.
+    ///
+    /// Reattaches disconnected Windows sessions via `tscon`, unlocks Linux sessions via
+    /// `loginctl`, or signs in via the virtual keyboard using labd's stored guest credentials
+    /// (without exposing the password).
+    Unlock {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// Send named keyboard chords and/or printable ASCII text to a running machine's console.
+    ///
+    /// Examples:
+    ///   `labctl send-keys win11-1 Enter`
+    ///   `labctl send-keys win11-1 Ctrl+Alt+Delete`
+    ///   `labctl send-keys win11-1 Win+R --text "notepad.exe\n"`
+    SendKeys {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Printable US-ASCII text to type after any named keys.
+        #[arg(long)]
+        text: Option<String>,
+        /// Milliseconds between keyboard events (0..=500, default 40).
+        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u32).range(0..=500))]
+        delay_ms: Option<u32>,
+        /// Named keys or `+`-joined chords to press (e.g. `Enter`, `Escape`, `Ctrl+Alt+Delete`, `Win+R`).
+        keys: Vec<String>,
+    },
     /// The ControlUp agent on a machine: install, uninstall, status, logs.
     Agent {
         #[command(subcommand)]

@@ -621,4 +621,322 @@ async fn imported_machines_refuse_all_guest_operations() {
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert_api_error(&v, "forbidden");
+
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{imported_id}/unlock"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_api_error(&v, "forbidden");
+
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{imported_id}/keys"),
+        ALICE,
+        json!({ "keys": ["Enter"] }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_api_error(&v, "forbidden");
+}
+
+// ---------- POST /api/machines/{id}/unlock & /keys ----------
+
+async fn seed_guest_password(app: &TestApp, machine_id: &str, password: &str) {
+    let id = machine_id.parse::<uuid::Uuid>().unwrap();
+    crate::images::store::insert_guest(
+        &app.state.db,
+        &app.state.secrets,
+        &crate::images::store::GuestRecord {
+            machine_id: id,
+            image_id: None,
+            hostname: "test-host".into(),
+            username: "labadmin".into(),
+            password: password.into(),
+            seed_path: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn guest_unlock_windows_already_unlocked_tscon_and_send_key() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let app = test_app().await;
+    users(&app).await;
+    let m = create_windows_ready(&app, ALICE, "win-unlock-1").await;
+    let id = m["id"].as_str().unwrap().to_owned();
+    let secret_pw = "SecretPass42";
+    seed_guest_password(&app, &id, secret_pw).await;
+
+    // 1. Already unlocked -> no keys sent.
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(|_prog, _args| {
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: "EXPLORER=1;LOGONUI=0;DISC=\n".into(),
+            stderr: String::new(),
+        })
+    }));
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/unlock"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["unlocked"], true);
+    assert_eq!(v["method"], "already_unlocked");
+    assert!(app.provider.sent_keys.lock().unwrap().is_empty());
+
+    // 2. Disconnected RDP session -> tscon reattaches without sending keys.
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_c = step.clone();
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |prog, args| {
+        if prog.ends_with("tscon.exe") {
+            assert_eq!(args, &["2", "/dest:console"]);
+            step_c.store(1, Ordering::SeqCst);
+            return Some(ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        let stdout = if step_c.load(Ordering::SeqCst) == 0 {
+            "EXPLORER=1;LOGONUI=1;DISC=2\n"
+        } else {
+            "EXPLORER=1;LOGONUI=0;DISC=\n"
+        };
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        })
+    }));
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/unlock"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["unlocked"], true);
+    assert_eq!(v["method"], "tscon");
+    assert!(app.provider.sent_keys.lock().unwrap().is_empty());
+
+    // 3. Locked fresh boot -> send_key types password and unlocks; never leaks password.
+    let probes = Arc::new(AtomicUsize::new(0));
+    let probes_c = probes.clone();
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |_prog, _args| {
+        let n = probes_c.fetch_add(1, Ordering::SeqCst);
+        let stdout = if n == 0 {
+            "EXPLORER=0;LOGONUI=1;DISC=\n"
+        } else {
+            "EXPLORER=1;LOGONUI=0;DISC=\n"
+        };
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        })
+    }));
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/unlock"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["unlocked"], true);
+    assert_eq!(v["method"], "send_key");
+    assert!(!v.to_string().contains(secret_pw));
+
+    let sent = app.provider.sent_keys.lock().unwrap().clone();
+    // Expect Ctrl+Alt+Del, Space, Ctrl+A, Backspace, 12 password chars, Enter = 17 events.
+    assert_eq!(sent.len(), 4 + secret_pw.len() + 1);
+    assert_eq!(
+        sent[0].1,
+        vec![
+            lab_core::keymap::code::LEFTCTRL,
+            lab_core::keymap::code::LEFTALT,
+            lab_core::keymap::code::DELETE,
+        ]
+    );
+    assert_eq!(sent.last().unwrap().1, vec![lab_core::keymap::code::ENTER]);
+
+    // Audit entries must record machine.unlock and never contain the password.
+    let (_, audit) = get(&app, "/api/audit?limit=50", ALICE).await;
+    assert!(!audit.to_string().contains(secret_pw));
+    assert!(
+        audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action"] == "machine.unlock" && e["detail"]["method"] == "send_key")
+    );
+}
+
+#[tokio::test]
+async fn guest_unlock_linux_loginctl_and_send_key() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let app = test_app().await;
+    users(&app).await;
+    let m = create_ready(&app, ALICE, "lin-unlock-1").await;
+    let id = m["id"].as_str().unwrap().to_owned();
+    let secret_pw = "LinuxSecret9";
+    seed_guest_password(&app, &id, secret_pw).await;
+
+    // 1. Locked session -> loginctl unlock-sessions succeeds without send_key.
+    let unlocked_flag = Arc::new(AtomicUsize::new(0));
+    let u_c = unlocked_flag.clone();
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |_prog, args| {
+        if args.iter().any(|a| a.contains("loginctl unlock-sessions")) {
+            u_c.store(1, Ordering::SeqCst);
+            return Some(ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        let stdout = if u_c.load(Ordering::SeqCst) == 0 {
+            "UNLOCKED=0;LOCKED=1;GREETER=0\n"
+        } else {
+            "UNLOCKED=1;LOCKED=0;GREETER=0\n"
+        };
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        })
+    }));
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/unlock"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["unlocked"], true);
+    assert_eq!(v["method"], "loginctl");
+    assert!(app.provider.sent_keys.lock().unwrap().is_empty());
+
+    // 2. Greeter screen -> loginctl alone isn't enough, falls back to send_key.
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_c = polls.clone();
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |_prog, args| {
+        if args.iter().any(|a| a.contains("loginctl unlock-sessions")) {
+            return Some(ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        // First 2 probes (initial + after loginctl) show greeter; poll after send_key shows unlocked.
+        let n = polls_c.fetch_add(1, Ordering::SeqCst);
+        let stdout = if n < 2 {
+            "UNLOCKED=0;LOCKED=0;GREETER=1\n"
+        } else {
+            "UNLOCKED=1;LOCKED=0;GREETER=0\n"
+        };
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        })
+    }));
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/unlock"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["unlocked"], true);
+    assert_eq!(v["method"], "send_key");
+    assert!(!v.to_string().contains(secret_pw));
+    assert!(!app.provider.sent_keys.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn guest_send_keys_validation_execution_and_audit_redaction() {
+    let app = test_app().await;
+    users(&app).await;
+    let m = create_windows_ready(&app, ALICE, "keys-box").await;
+    let id = m["id"].as_str().unwrap().to_owned();
+
+    // Valid chords + text
+    let secret_text = "SuperSecretText!";
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/keys"),
+        ALICE,
+        json!({
+            "keys": ["Ctrl+Alt+Delete", "Win+R"],
+            "text": secret_text,
+            "delay_ms": 10
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["events_sent"], 2 + secret_text.len());
+
+    let sent = app.provider.sent_keys.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2 + secret_text.len());
+    assert_eq!(
+        sent[0].1,
+        vec![
+            lab_core::keymap::code::LEFTCTRL,
+            lab_core::keymap::code::LEFTALT,
+            lab_core::keymap::code::DELETE,
+        ]
+    );
+    assert_eq!(
+        sent[1].1,
+        vec![lab_core::keymap::code::LEFTMETA, lab_core::keymap::code::R]
+    );
+
+    // Audit log records counts only — never raw text or key names.
+    let (_, audit) = get(&app, "/api/audit?limit=20", ALICE).await;
+    let audit_str = audit.to_string();
+    assert!(!audit_str.contains(secret_text));
+    assert!(!audit_str.contains("Win+R"));
+    let row = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["action"] == "machine.send_keys")
+        .expect("machine.send_keys audit entry");
+    assert_eq!(row["detail"]["key_count"], 2);
+    assert_eq!(row["detail"]["text_len"], secret_text.len());
+    assert_eq!(row["detail"]["events_sent"], 2 + secret_text.len());
+
+    // Validation rejections -> 400
+    for bad in [
+        json!({}),
+        json!({ "keys": [], "text": "" }),
+        json!({ "keys": ["NotARealKey"] }),
+        json!({ "text": "café" }),
+        json!({ "keys": ["Enter"], "delay_ms": 501 }),
+        json!({ "keys": vec!["Enter"; 65] }),
+        json!({ "text": "a".repeat(257) }),
+    ] {
+        let (s, v) = post(
+            &app,
+            &format!("/api/machines/{id}/keys"),
+            ALICE,
+            bad.clone(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "payload={bad}: {v}");
+    }
 }

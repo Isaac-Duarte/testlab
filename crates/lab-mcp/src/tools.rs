@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::{
     CreateMachineRequest, GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest, Job,
     JobLogLine, JobState, Machine, MachineState, MakeImageRequest, NetShaping, NetworkCondition,
-    NetworkMode, Resources, SizePreset,
+    NetworkMode, Resources, SendKeysRequest, SizePreset,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -108,6 +108,8 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "guest_screenshot" => guest_screenshot(client, config, args).await,
         "guest_push_file" => guest_push_file(client, config, args).await,
         "guest_pull_file" => guest_pull_file(client, config, args).await,
+        "guest_unlock" => guest_unlock(client, config, args).await,
+        "guest_send_keys" => guest_send_keys(client, config, args).await,
         other => return DispatchOutcome::UnknownTool(other.to_owned()),
     };
 
@@ -1688,4 +1690,60 @@ async fn guest_pull_file<T: ApiTransport + ?Sized>(
         "encoding": "base64",
         "content_base64": resp.content_base64,
     }))
+}
+
+async fn guest_unlock<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: MachineOnlyArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    match client.guest_unlock(m.id).await {
+        Ok(resp) => CallToolResult::json(&resp),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestSendKeysArgs {
+    machine: String,
+    #[serde(default)]
+    keys: Vec<String>,
+    text: Option<String>,
+    delay_ms: Option<u32>,
+}
+
+async fn guest_send_keys<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: GuestSendKeysArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if args.keys.is_empty() && args.text.as_deref().is_none_or(str::is_empty) {
+        return CallToolResult::error("Provide at least one key in 'keys' or non-empty 'text'.");
+    }
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = SendKeysRequest {
+        keys: args.keys,
+        text: args.text,
+        delay_ms: args.delay_ms,
+    };
+    match client.guest_send_keys(m.id, &req).await {
+        Ok(resp) => CallToolResult::json(&resp),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
 }

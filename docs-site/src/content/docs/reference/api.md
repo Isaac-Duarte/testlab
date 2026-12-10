@@ -52,6 +52,7 @@ Test machines.
 | `POST` | `/api/machines/{id}/files/pull` | Read a file from a running machine via the guest agent, returning base64 contents. |
 | `POST` | `/api/machines/{id}/files/push` | Write a base64-encoded file into a running machine via the guest agent (max 16 MiB decoded). |
 | `PUT` | `/api/machines/{id}/keep-running` | Owner or admin: never stop this machine for being idle (for long-running tests), or allow it again. Audited (`machine.keep_running`). |
+| `POST` | `/api/machines/{id}/keys` | Send named keyboard chords and/or printable ASCII text to a running machine's virtual keyboard. |
 | `GET` | `/api/machines/{id}/login` | The local account inside the machine, for anyone who may use it (owner, admins, and everyone when it is shared). Every reveal is audited; the password is never logged. |
 | `PUT` | `/api/machines/{id}/network` | Change a machine's network condition: normal, offline (cable unplugged), isolated (reaches its group only) or slow (latency, loss, bandwidth). Takes effect at once, no restart; a stopped machine gets it when it starts. Anyone who can use the machine. |
 | `POST` | `/api/machines/{id}/reboot` |  |
@@ -60,6 +61,7 @@ Test machines.
 | `GET` | `/api/machines/{id}/screenshot` | Capture a PNG screenshot of a running machine's graphical display. |
 | `POST` | `/api/machines/{id}/start` | Start a stopped machine (subject to your running-machine limit and free host RAM). |
 | `POST` | `/api/machines/{id}/stop` | Shut down (`force: true` = power off). Body is optional. A graceful stop that takes longer than `stop_timeout_secs` fails with the hint "Use Force stop." |
+| `POST` | `/api/machines/{id}/unlock` | Unlock or sign into a running machine's graphical console desktop server-side without exposing guest credentials to the caller. |
 | `GET` | `/api/network-conditions` | Presets, bounds of custom values, and which conditions this host can apply. |
 
 ## snapshots

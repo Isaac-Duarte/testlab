@@ -233,6 +233,8 @@ describe('describeAudit', () => {
 		'machine.exec',
 		'machine.file_push',
 		'machine.file_pull',
+		'machine.unlock',
+		'machine.send_keys',
 		'console.open',
 		'console.close',
 		'snapshot.create',
@@ -301,6 +303,38 @@ describe('describeAudit', () => {
 			details: 'lab_0123abcd',
 			group: 'admin',
 			tone: 'admin'
+		});
+	});
+
+	it('describes guest unlock and console key sends in words', () => {
+		expect(
+			describeAudit(entry('machine.unlock', { name: 'win11', unlocked: true, method: 'tscon' }))
+		).toMatchObject({
+			what: 'Unlocked the desktop',
+			on: 'win11',
+			details: 'Reattached console session',
+			group: 'machines',
+			tone: 'neutral'
+		});
+		expect(
+			describeAudit(entry('machine.unlock', { name: 'win11', unlocked: false, method: 'send_key' }))
+		).toMatchObject({
+			what: 'Tried to unlock the desktop',
+			on: 'win11',
+			details: 'Console sign-in; still locked',
+			group: 'machines',
+			tone: 'err'
+		});
+		expect(
+			describeAudit(
+				entry('machine.send_keys', { name: 'win11', key_count: 2, text_len: 5, events_sent: 7 })
+			)
+		).toMatchObject({
+			what: 'Sent console keys',
+			on: 'win11',
+			details: '2 keys, 5 characters',
+			group: 'machines',
+			tone: 'neutral'
 		});
 	});
 

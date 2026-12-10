@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use lab_core::{GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest};
+use lab_core::{GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest, SendKeysRequest};
 use serde_json::json;
 
 use super::Context;
@@ -311,6 +311,54 @@ pub(crate) async fn screenshot(
     ctx.emit(
         &json!({ "path": path.to_string_lossy(), "bytes": png.len() }),
         format!("Saved {} ({} bytes)\n", path.display(), png.len()),
+    );
+    Ok(())
+}
+
+/// Unlock or sign into a running guest's console desktop (`labctl unlock`).
+pub(crate) async fn unlock(ctx: &mut Context<'_>, machine: &str) -> Result<(), ClientError> {
+    let m = ctx.client.resolve(machine).await?;
+    let resp = ctx.client.guest_unlock(m.id).await?;
+    let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+    let status = if resp.unlocked {
+        "Unlocked"
+    } else {
+        "Unlock attempted (still locked)"
+    };
+    ctx.emit(
+        &raw,
+        format!("{status} {} ({}): {}\n", m.name, resp.method, resp.detail),
+    );
+    Ok(())
+}
+
+/// Send named keyboard chords and/or printable ASCII text to a running guest (`labctl send-keys`).
+pub(crate) async fn send_keys(
+    ctx: &mut Context<'_>,
+    machine: &str,
+    keys: Vec<String>,
+    text: Option<String>,
+    delay_ms: Option<u32>,
+) -> Result<(), ClientError> {
+    if keys.is_empty() && text.as_deref().is_none_or(str::is_empty) {
+        return Err(ClientError::local(
+            "provide at least one key chord or --text",
+            Some(
+                "Example: `labctl send-keys myvm Enter` or `labctl send-keys myvm --text \"hello\"`.",
+            ),
+        ));
+    }
+    let m = ctx.client.resolve(machine).await?;
+    let req = SendKeysRequest {
+        keys,
+        text,
+        delay_ms,
+    };
+    let resp = ctx.client.guest_send_keys(m.id, &req).await?;
+    let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+    ctx.emit(
+        &raw,
+        format!("Sent {} key event(s) to {}\n", resp.events_sent, m.name),
     );
     Ok(())
 }

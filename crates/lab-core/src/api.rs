@@ -425,6 +425,39 @@ api_type! {
         pub truncated: bool,
     }
 
+    /// Response of `POST /api/machines/{id}/unlock`.
+    pub struct UnlockGuestResponse {
+        /// `true` if the guest's graphical console session is verified unlocked / signed in.
+        pub unlocked: bool,
+        /// Mechanism used (`"already_unlocked"`, `"tscon"`, `"loginctl"`, `"send_key"`, or `"failed"`).
+        pub method: String,
+        /// Human-readable status summary (never contains guest credentials).
+        pub detail: String,
+    }
+
+    /// `POST /api/machines/{id}/keys`: send keyboard chords and/or ASCII text to a running guest's console.
+    #[derive(Default)]
+    pub struct SendKeysRequest {
+        /// Named keys or `+`-joined chords (e.g. `"Enter"`, `"Ctrl+Alt+Delete"`, `"Win+R"`). At most 64.
+        #[serde(default)]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        pub keys: Vec<String>,
+        /// Printable ASCII text to type after `keys` (at most 256 characters; US QWERTY layout).
+        #[serde(default)]
+        #[ts(optional)]
+        pub text: Option<String>,
+        /// Delay in milliseconds between key events (default 40, max 500).
+        #[serde(default)]
+        #[ts(optional)]
+        pub delay_ms: Option<u32>,
+    }
+
+    /// Response of `POST /api/machines/{id}/keys`.
+    pub struct SendKeysResponse {
+        /// Total keyboard events (chords + typed characters) delivered to the guest console.
+        pub events_sent: u32,
+    }
+
     /// `GET /api/health`
     pub struct Health {
         pub status: String,

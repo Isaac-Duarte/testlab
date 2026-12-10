@@ -32,7 +32,13 @@ fn sign_human_jwt(kp: &RsaKeyPair, email: &str) -> String {
     )
 }
 
-async fn mcp_app() -> (axum::Router, AppState, RsaKeyPair, tempfile::TempDir) {
+async fn mcp_app_with_provider() -> (
+    axum::Router,
+    AppState,
+    Arc<FakeProvider>,
+    RsaKeyPair,
+    tempfile::TempDir,
+) {
     let dir = tempfile::tempdir().unwrap();
     let (kp, jwk) = make_cf_keys();
     let cf_cfg = CloudflareAccessConfig {
@@ -52,7 +58,7 @@ async fn mcp_app() -> (axum::Router, AppState, RsaKeyPair, tempfile::TempDir) {
     let db = db::open(&config.db_path()).await.unwrap();
     let provider = Arc::new(FakeProvider::new());
     let mut providers = Registry::new();
-    crate::providers::register(&mut providers, provider);
+    crate::providers::register(&mut providers, provider.clone());
     let mut keys = HashMap::new();
     keys.insert("k1".to_owned(), jwk);
     let cf = CloudflareAccessAuth::with_static_keys(cf_cfg, keys);
@@ -67,7 +73,12 @@ async fn mcp_app() -> (axum::Router, AppState, RsaKeyPair, tempfile::TempDir) {
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
     });
     crate::lifecycle::init(&state).await.unwrap();
-    (crate::app(state.clone()), state, kp, dir)
+    (crate::app(state.clone()), state, provider, kp, dir)
+}
+
+async fn mcp_app() -> (axum::Router, AppState, RsaKeyPair, tempfile::TempDir) {
+    let (router, state, _provider, kp, dir) = mcp_app_with_provider().await;
+    (router, state, kp, dir)
 }
 
 async fn mcp_post(
@@ -179,7 +190,7 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::ACCEPTED);
     assert!(body.is_empty());
 
-    // 3. tools/list only advertises lab:read + lab:vm tools (22 of 30; no guest/agent tools)
+    // 3. tools/list only advertises lab:read + lab:vm tools (22 of 32; no guest/agent tools)
     let (s, _, body) = mcp_post(
         &router,
         &secret,
@@ -280,4 +291,244 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     let created: Value = serde_json::from_str(payload_text).unwrap();
     assert_eq!(created["machine"]["name"], "ai-box-1");
     assert_eq!(created["job"]["state"], "succeeded");
+}
+
+#[tokio::test]
+async fn mcp_http_guest_unlock_and_send_keys_enforce_scope_and_prefix() {
+    use lab_core::ExecOutput;
+
+    let (router, state, provider, kp, _dir) = mcp_app_with_provider().await;
+    let jwt = sign_human_jwt(&kp, ALICE);
+
+    let mut ids = Vec::new();
+    for name in ["ai-win-1", "corp-win-1"] {
+        let req = Request::post("/api/machines")
+            .header(header::HOST, "testlab.example.com")
+            .header(CF_ACCESS_JWT_HEADER, &jwt)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": name,
+                    "os": "windows",
+                    "os_variant": "win11-24h2",
+                    "size": "medium",
+                    "take_clean_snapshot": false
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let job_id: uuid::Uuid = v["job"]["id"].as_str().unwrap().parse().unwrap();
+        for _ in 0..100 {
+            let job = crate::db::get_job(&state.db, job_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if job.state == JobState::Succeeded {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        ids.push(v["machine"]["id"].as_str().unwrap().to_owned());
+    }
+    let (ai_id, other_id) = (ids[0].clone(), ids[1].clone());
+
+    for mid in [&ai_id, &other_id] {
+        crate::images::store::insert_guest(
+            &state.db,
+            &state.secrets,
+            &crate::images::store::GuestRecord {
+                machine_id: mid.parse().unwrap(),
+                image_id: None,
+                hostname: "win-host".into(),
+                username: "labadmin".into(),
+                password: "WinPassword99".into(),
+                seed_path: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    *provider.exec_handler.lock().unwrap() = Some(Arc::new(|_prog, _args| {
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: "EXPLORER=1;LOGONUI=0;DISC=\n".into(),
+            stderr: String::new(),
+        })
+    }));
+
+    let alice = crate::db::get_user_by_login(&state.db, ALICE)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 1. Token without `lab:guest` (only `lab:read` + `lab:vm`) is denied on both MCP and REST.
+    let (_tok_no_guest, no_guest_secret) = crate::db::create_token(
+        &state.db,
+        alice.id,
+        "no-guest",
+        &[TokenScope::Read, TokenScope::Vm],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    for (tool, args) in [
+        ("guest_unlock", json!({ "machine": "ai-win-1" })),
+        (
+            "guest_send_keys",
+            json!({ "machine": "ai-win-1", "keys": ["Enter"] }),
+        ),
+    ] {
+        let (s, _, body) = mcp_post(
+            &router,
+            &no_guest_secret,
+            "application/json",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["result"]["isError"], true,
+            "{tool} must require lab:guest"
+        );
+        assert!(
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("lab:guest")
+        );
+    }
+
+    // Direct REST routes also reject token lacking `lab:guest` with 403.
+    for (path, payload) in [
+        (format!("/api/machines/{ai_id}/unlock"), json!({})),
+        (
+            format!("/api/machines/{ai_id}/keys"),
+            json!({ "keys": ["Enter"] }),
+        ),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header(header::HOST, "testlab.example.com")
+            .header(header::AUTHORIZATION, format!("Bearer {no_guest_secret}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "path={path}");
+    }
+
+    // 2. Token with `lab:read` + `lab:guest` + `machine_prefix: Some("ai-")`:
+    let (_tok_guest, guest_secret) = crate::db::create_token(
+        &state.db,
+        alice.id,
+        "guest-scoped",
+        &[TokenScope::Read, TokenScope::Guest],
+        Some("ai-"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // tools/list includes both new guest tools.
+    let (s, _, body) = mcp_post(
+        &router,
+        &guest_secret,
+        "application/json",
+        json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/list" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let names: Vec<&str> = v["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"guest_unlock"));
+    assert!(names.contains(&"guest_send_keys"));
+
+    // Targeting machine outside `ai-` prefix fails for both tools.
+    for (tool, args) in [
+        ("guest_unlock", json!({ "machine": other_id })),
+        (
+            "guest_send_keys",
+            json!({ "machine": other_id, "keys": ["Enter"] }),
+        ),
+    ] {
+        let (s, _, body) = mcp_post(
+            &router,
+            &guest_secret,
+            "application/json",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["isError"], true, "{tool} must enforce prefix");
+    }
+
+    // Targeting `ai-win-1` succeeds for both `guest_unlock` and `guest_send_keys`!
+    let (s, _, body) = mcp_post(
+        &router,
+        &guest_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": { "name": "guest_unlock", "arguments": { "machine": "ai-win-1" } }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+    let unlock_json: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(unlock_json["unlocked"], true);
+    assert_eq!(unlock_json["method"], "already_unlocked");
+    assert!(!body.contains("WinPassword99"));
+
+    let (s, _, body) = mcp_post(
+        &router,
+        &guest_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "guest_send_keys",
+                "arguments": { "machine": "ai-win-1", "keys": ["Win+R"], "text": "cmd\n" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+    let keys_json: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(keys_json["events_sent"], 5);
 }

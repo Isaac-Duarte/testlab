@@ -384,14 +384,16 @@ impl InProcessTransport {
                 });
             }
             if path_only.starts_with("/machines/")
-                && path_only.ends_with("/exec")
+                && (path_only.ends_with("/exec")
+                    || path_only.ends_with("/unlock")
+                    || path_only.ends_with("/keys"))
                 && let Err(retry) = self.state.ratelimit.guest_exec.check(&actor_key)
             {
                 return Err(ClientError::Api {
                     status: StatusCode::TOO_MANY_REQUESTS.as_u16(),
                     error: ApiError {
                         code: "rate_limited".into(),
-                        message: "Too many guest exec requests".into(),
+                        message: "Too many guest interaction requests".into(),
                         hint: Some(format!("Try again in {retry} seconds.")),
                         field: None,
                     },

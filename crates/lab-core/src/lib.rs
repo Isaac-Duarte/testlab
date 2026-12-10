@@ -26,6 +26,7 @@ pub mod agent;
 pub mod api;
 pub mod error;
 pub mod images;
+pub mod keymap;
 pub mod model;
 pub mod network;
 pub mod procfs;

@@ -45,6 +45,8 @@ Commands:
   exec             Run a command inside a running machine via the guest agent
   screenshot       Capture a PNG screenshot of a running machine's display
   cp               Copy a single file between this computer and a running machine (up to 16 MiB)
+  unlock           Unlock or sign into a running machine's graphical console desktop server-side
+  send-keys        Send named keyboard chords and/or printable ASCII text to a running machine's console
   agent            The ControlUp agent on a machine: install, uninstall, status, logs
   agent-profiles   List agent profiles (members see names and methods; the tenant is admins only)
   migrate-storage  Move `data_dir`, `library_dir` or `archive_dir` to another folder or disk (runs `labd migrate-storage`; stop labd first and run with sudo). Example: `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`. See /docs/admin/storage/ on your Testlab
@@ -1683,6 +1685,99 @@ Options:
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## labctl unlock
+
+```text
+Unlock or sign into a running machine's graphical console desktop server-side.
+
+Reattaches disconnected Windows sessions via `tscon`, unlocks Linux sessions via `loginctl`, or signs in via the virtual keyboard using labd's stored guest credentials (without exposing the password).
+
+Usage: labctl unlock [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## labctl send-keys
+
+```text
+Send named keyboard chords and/or printable ASCII text to a running machine's console.
+
+Examples: `labctl send-keys win11-1 Enter` `labctl send-keys win11-1 Ctrl+Alt+Delete` `labctl send-keys win11-1 Win+R --text "notepad.exe\n"`
+
+Usage: labctl send-keys [OPTIONS] <MACHINE> [KEYS]...
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+  [KEYS]...
+          Named keys or `+`-joined chords to press (e.g. `Enter`, `Escape`, `Ctrl+Alt+Delete`, `Win+R`)
+
+Options:
+      --text <TEXT>
+          Printable US-ASCII text to type after any named keys
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --delay-ms <MS>
+          Milliseconds between keyboard events (0..=500, default 40)
 
       --token <TOKEN>
           Scoped Bearer API token (`Authorization: Bearer ...`)

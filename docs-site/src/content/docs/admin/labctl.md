@@ -67,9 +67,9 @@ labctl resize ubuntu-1 --cpus 4 --memory-gib 8 --restart --wait
 labctl resize ubuntu-1 --disk-gib 80 --wait
 ```
 
-## Guest commands (`exec`, `screenshot`, `cp`)
+## Guest commands (`exec`, `screenshot`, `cp`, `unlock`, `send-keys`)
 
-On any running Testlab-created machine with the guest agent ready, you can run commands, capture the screen, and copy files directly from the CLI (requires `lab:guest`; all command executions and file transfers are audited).
+On any running Testlab-created machine with the guest agent ready, you can run commands, capture the screen, copy files, unlock the console desktop, and send keyboard input directly from the CLI (requires `lab:guest`; all operations are audited without logging passwords or typed text).
 
 ### Run commands (`labctl exec`)
 
@@ -115,9 +115,28 @@ labctl cp 'win11-1:C:\Temp\out.txt' ./out.txt
 labctl cp ubuntu-1:/var/log/syslog - --max-bytes 65536
 ```
 
+### Unlock the console (`labctl unlock`)
+
+Unlocks or signs into a running machine's graphical console desktop server-side so `labctl screenshot` (or MCP `guest_screenshot`) captures the logged-in desktop instead of a login or lock screen. `labd` reattaches disconnected Windows sessions (`tscon`), unlocks Linux sessions (`loginctl`), or signs in via the virtual keyboard using stored guest credentials without exposing the password:
+
+```sh
+labctl unlock win11-1
+labctl unlock ubuntu-desktop-1
+```
+
+### Send keyboard input (`labctl send-keys`)
+
+Sends named keys/chords (such as `Enter`, `Escape`, `Ctrl+Alt+Delete`, `Win+R`, `Alt+F4`) and/or printable US-ASCII text to a running machine's virtual keyboard (optional `--delay-ms`, 0–500 ms, default 40):
+
+```sh
+labctl send-keys win11-1 Enter
+labctl send-keys win11-1 Ctrl+Alt+Delete
+labctl send-keys win11-1 Win+R --text 'notepad.exe\n'
+```
+
 ## Remote HTTP MCP (`/mcp`)
 
-`labd` exposes a native **Streamable HTTP** Model Context Protocol (MCP) server at `POST https://testlab.example.com/mcp` with all 30 tools: inspect capacity and catalog entries, create, resize, and manage VMs, take and revert snapshots, make base images, shape network conditions, install/check/collect logs/uninstall the ControlUp agent, run commands inside guests, transfer files, and capture PNG screenshots.
+`labd` exposes a native **Streamable HTTP** Model Context Protocol (MCP) server at `POST https://testlab.example.com/mcp` with all 32 tools: inspect capacity and catalog entries, create, resize, and manage VMs, take and revert snapshots, make base images, shape network conditions, install/check/collect logs/uninstall the ControlUp agent, run commands inside guests, transfer files, capture PNG screenshots, unlock the console desktop (`guest_unlock`, server-side without exposing passwords), and send keyboard input (`guest_send_keys`).
 
 - **Authentication:** `Authorization: Bearer lab_...` only (cookies and query parameters are rejected with `401`), plus `CF-Access-Client-Id` and `CF-Access-Client-Secret` at the Cloudflare Access edge.
 - **Prefix isolation:** mint the token with `--prefix claude-` (for example) so `labd` enforces on the server that the agent can only create, list, or touch machines starting with `claude-` and never touches imported VMs.
@@ -175,7 +194,7 @@ Use a local `headersHelper` script so neither your Cloudflare Service Token nor 
 
 ## Local stdio MCP (`labctl mcp`)
 
-For MCP clients that only speak stdio, `labctl mcp` runs the same 30 tools locally over stdin/stdout and forwards API calls to `labd` using `~/.config/labctl/config.toml` or `LABCTL_URL`, `LABCTL_TOKEN`, `CF_ACCESS_CLIENT_ID`, and `CF_ACCESS_CLIENT_SECRET`.
+For MCP clients that only speak stdio, `labctl mcp` runs the same 32 tools locally over stdin/stdout and forwards API calls to `labd` using `~/.config/labctl/config.toml` or `LABCTL_URL`, `LABCTL_TOKEN`, `CF_ACCESS_CLIENT_ID`, and `CF_ACCESS_CLIENT_SECRET`.
 
 Pass `--prefix` (for example `--prefix e2e-`) to restrict the client on the CLI side as well (any server-side `--prefix` on the API token is always enforced regardless):
 

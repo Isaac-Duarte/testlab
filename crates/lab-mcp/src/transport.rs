@@ -7,14 +7,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    AgentProfile, CatalogResponse, ClipboardRequest, ClipboardResponse, CreateMachineRequest,
-    CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse, GuestExecRequest,
-    GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest,
-    HostCapacity, Image, Job, JobLogLine, KeepRunningRequest, Machine, MachineAgent,
-    MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse, NetworkCondition,
-    NetworkOptions, ResizeMachineRequest, SendKeysRequest, SendKeysResponse, SetExpiryRequest,
-    Snapshot, UiTreeRequest, UiTreeResponse, UnlockGuestResponse, User, WaitGuestRequest,
-    WaitGuestResponse,
+    AgentProfile, CatalogResponse, ClipboardRequest, ClipboardResponse, CloneMachineRequest,
+    CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
+    GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
+    GuestPushFileRequest, HostCapacity, Image, Job, JobLogLine, KeepRunningRequest, Machine,
+    MachineAgent, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
+    NetworkCondition, NetworkOptions, ResizeMachineRequest, SendKeysRequest, SendKeysResponse,
+    SetExpiryRequest, Snapshot, UiTreeRequest, UiTreeResponse, UnlockGuestResponse, User,
+    WaitGuestRequest, WaitGuestResponse,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -249,6 +249,22 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         self.decode(
             HttpMethod::Post,
             &format!("/api/machines/{id}/resize"),
+            Some(body),
+            None,
+        )
+        .await
+    }
+
+    pub async fn clone_machine(
+        &self,
+        id: Uuid,
+        req: &CloneMachineRequest,
+    ) -> ClientResult<CreateMachineResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/clone"),
             Some(body),
             None,
         )

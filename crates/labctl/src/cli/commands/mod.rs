@@ -202,6 +202,29 @@ pub(crate) async fn dispatch_api(
             )
             .await?;
         }
+        Command::Clone {
+            source,
+            name,
+            snapshot,
+            start,
+            notes,
+            expires,
+            wait,
+        } => {
+            machines::clone(
+                ctx,
+                machines::CloneArgs {
+                    source,
+                    name,
+                    snapshot,
+                    start,
+                    notes,
+                    expires,
+                    wait,
+                },
+            )
+            .await?;
+        }
         Command::Snapshot {
             machine,
             name,

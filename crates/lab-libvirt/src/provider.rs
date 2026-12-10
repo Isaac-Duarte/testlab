@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ConsoleEndpoint, CreateSpec, DiscoveredMachine, DomainSample, ExecOutput, LabError, LabResult,
-    MachineState, Ownership, Provider, ProviderKind, Resources, Snapshot,
+    CloneSpec, ConsoleEndpoint, CreateSpec, DiscoveredMachine, DomainSample, ExecOutput, LabError,
+    LabResult, MachineState, Ownership, Provider, ProviderKind, Resources, Snapshot,
 };
 use virt::connect::Connect;
 use virt::domain::Domain;
@@ -21,6 +21,7 @@ use virt::sys;
 
 use crate::LibvirtConfig;
 use crate::agent;
+use crate::clone;
 use crate::connection::{
     Inner, block_info, class_of, facts, guest_ip, is_active, join_err, lookup, lookup_for,
     not_running, open, stamp,
@@ -628,6 +629,21 @@ impl Provider for LibvirtProvider {
         let resources = resources.clone();
         self.blocking(move |inner, conn| lifecycle::resize_blocking(inner, conn, &name, &resources))
             .await
+    }
+
+    async fn clone_machine(
+        &self,
+        spec: &CloneSpec,
+        progress: lab_core::ProgressFn<'_>,
+    ) -> LabResult<String> {
+        let (tx, mut rx) = tokio::sync::watch::channel(0f32);
+        let spec = spec.clone();
+        let work = self.blocking(move |inner, conn| {
+            clone::clone_blocking(inner, conn, &spec, &move |p| {
+                let _ = tx.send(p);
+            })
+        });
+        with_progress(work, &mut rx, progress).await
     }
 }
 

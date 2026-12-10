@@ -334,6 +334,37 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "clone_machine",
+            description: "Fork/clone an existing machine (running or stopped) or one of its snapshots into a new independent copy-on-write machine.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine", "name"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "name": {
+                        "type": "string",
+                        "description": "Name for the new forked machine (1-48 chars, [A-Za-z0-9._-], starting with a letter or digit; must match any token --prefix)."
+                    },
+                    "snapshot": {
+                        "type": "string",
+                        "description": "Optional snapshot name on the source machine to fork from. Omit to fork its current state."
+                    },
+                    "start": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Start the forked machine automatically once disk cloning finishes (default: false)."
+                    },
+                    "notes": {
+                        "type": "string",
+                        "description": "Optional notes for the forked machine."
+                    },
+                    "wait": wait_prop(),
+                    "timeout_secs": timeout_prop(600)
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "delete_machine",
             description: "Permanently delete a machine along with its disks and snapshots.",
             input_schema: json!({

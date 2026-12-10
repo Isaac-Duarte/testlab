@@ -193,6 +193,12 @@ pub struct ConvertOpts<'a> {
     pub compress: bool,
     /// Write only what differs from this base (`-B`, `-F`): the output is a linked clone.
     pub backing: Option<(&'a Path, &'a str)>,
+    /// Open source image in shared mode (`-U`): required when extracting from a running VM.
+    pub force_share: bool,
+    /// Explicit source format (`-f <fmt>`), avoiding format probing.
+    pub src_format: Option<&'a str>,
+    /// Extract a specific internal snapshot (`-l snapshot.name=<snap>`).
+    pub snapshot: Option<&'a str>,
 }
 
 /// `qemu-img convert -p -O qcow2` `src` → `dest` (flattens any backing chain unless
@@ -210,7 +216,17 @@ pub fn convert(
         ));
     }
     let mut cmd = Command::new("qemu-img");
-    cmd.args(["convert", "-p", "-O", "qcow2"]);
+    cmd.args(["convert", "-p"]);
+    if opts.force_share {
+        cmd.arg("-U");
+    }
+    if let Some(fmt) = opts.src_format {
+        cmd.arg("-f").arg(fmt);
+    }
+    if let Some(snap) = opts.snapshot {
+        cmd.arg("-l").arg(format!("snapshot.name={snap}"));
+    }
+    cmd.args(["-O", "qcow2"]);
     if opts.compress {
         cmd.arg("-c");
     }
@@ -262,6 +278,36 @@ pub fn convert(
         ));
     }
     progress(1.0);
+    Ok(())
+}
+
+/// Copy `src` to `dest` using filesystem copy-on-write reflinks when supported (`cp --reflink=auto`),
+/// falling back to a sparse-preserving independent copy on filesystems without reflink support.
+/// `dest` must not already exist; partial files are removed on failure.
+pub fn reflink_or_copy(src: &Path, dest: &Path) -> LabResult<()> {
+    if dest.exists() {
+        return Err(LabError::backend(
+            format!("{} already exists", dest.display()),
+            None,
+        ));
+    }
+    let out = Command::new("cp")
+        .args(["--reflink=auto", "--sparse=always", "--"])
+        .arg(src)
+        .arg(dest)
+        .output()
+        .map_err(|e| LabError::backend(format!("could not run cp: {e}"), None))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(dest);
+        return Err(LabError::backend(
+            format!(
+                "copying {} failed: {}",
+                src.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            Some("Check free disk space and that the source image is readable."),
+        ));
+    }
     Ok(())
 }
 
@@ -515,6 +561,7 @@ pub(crate) fn export_blocking(
             &ConvertOpts {
                 compress: true,
                 backing: None,
+                ..Default::default()
             },
             &|p| progress((before as f64 + f64::from(p) * *size as f64) as f32 / total as f32),
         );
@@ -658,6 +705,7 @@ pub(crate) fn import_blocking(
                 &ConvertOpts {
                     compress: false,
                     backing,
+                    ..Default::default()
                 },
                 &|p| progress((before as f64 + f64::from(p) * *size as f64) as f32 / total as f32),
             )?;

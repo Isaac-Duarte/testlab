@@ -52,7 +52,8 @@ export const JOB_VERBS: Partial<Record<JobKind, string>> = {
 	archive_machine: 'Archiving',
 	restore_machine: 'Restoring',
 	make_image: 'Making base image',
-	resize_machine: 'Resizing'
+	resize_machine: 'Resizing',
+	clone: 'Cloning'
 };
 
 export function isActiveJob(j: Pick<Job, 'state'>): boolean {
@@ -88,7 +89,9 @@ export function machineStatus(state: MachineState, job?: Job | null): StatusLook
 				: JOB_VERBS[job.kind];
 		if (verb) {
 			const pct =
-				job.progress !== null && job.progress !== undefined && job.kind === 'create_machine'
+				job.progress !== null &&
+				job.progress !== undefined &&
+				(job.kind === 'create_machine' || job.kind === 'clone')
 					? ` ${Math.round(job.progress * 100)}%`
 					: '';
 			return { tone: 'busy', shape: 'ring', label: verb + pct };
@@ -134,7 +137,8 @@ export const JOB_NAMES: Record<JobKind, string> = {
 	backup_image: 'Back up image',
 	restore_image: 'Restore image from backup',
 	make_image: 'Make base image',
-	resize_machine: 'Resize machine'
+	resize_machine: 'Resize machine',
+	clone: 'Clone machine'
 };
 
 /** Machine states that hold host RAM and count as "running" for quotas (labd's `is_active`). */

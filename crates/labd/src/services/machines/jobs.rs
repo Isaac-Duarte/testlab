@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lab_core::{
-    CreateMachineRequest, CreateMachineResponse, CreateSpec, JobKind, LabError, LabResult, Machine,
-    MachineState, OsFamily, Provider, Resources, User,
+    CloneMachineRequest, CloneSpec, CreateMachineRequest, CreateMachineResponse, CreateSpec,
+    JobKind, LabError, LabResult, Machine, MachineState, OsFamily, Provider, Resources, User,
 };
 use uuid::Uuid;
 
@@ -111,6 +111,9 @@ pub(crate) async fn submit_create(
         network_condition: checked.network_condition.clone(),
         network_error: None,
         stats: None,
+        forked_from_machine_id: None,
+        forked_from_machine_name: None,
+        forked_from_snapshot: None,
     };
     db::insert_machine(&st.db, &machine).await?;
     // A ControlUp agent baked into a custom image registers on first boot.
@@ -632,5 +635,195 @@ pub(crate) async fn run_resize(
     }
 
     ctx.update(format!("Resized and restarted {}", m.name), Some(1.0))
+        .await
+}
+
+/// Insert the forked child machine row and enqueue its durable `JobKind::Clone` job.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper separating validated clone inputs cleanly"
+)]
+pub(crate) async fn submit_clone(
+    st: &AppState,
+    user: &CurrentUser,
+    source: &Machine,
+    provider: Arc<dyn Provider>,
+    name: &str,
+    snapshot: Option<String>,
+    start: bool,
+    notes: String,
+    req: &CloneMachineRequest,
+) -> LabResult<CreateMachineResponse> {
+    let id = Uuid::new_v4();
+    let now = db::now();
+    // Preserve installed agent metadata from the source disk; never carry over a transient
+    // `Installing` state from a source machine.
+    let agent_state = match source.agent_state {
+        lab_core::AgentState::Installing => lab_core::AgentState::NotInstalled,
+        other => other,
+    };
+    let agent_installed = agent_state == lab_core::AgentState::Installed;
+    // Forked machines default to `Normal` network condition so forks of offline/isolated VMs
+    // do not silently inherit stale `nwfilter` peer lists or disconnected links.
+    let child = Machine {
+        id,
+        name: name.to_owned(),
+        owner_id: user.0.id,
+        owner_login: user.0.login.clone(),
+        os: source.os,
+        os_variant: source.os_variant.clone(),
+        provider: source.provider,
+        backend_ref: backend_name(&user.0.login, name, id),
+        state: MachineState::Creating,
+        resources: source.resources.clone(),
+        agent_profile_id: source.agent_profile_id,
+        agent_installed,
+        agent_state,
+        agent_version: source.agent_version.clone(),
+        ip_address: None,
+        notes,
+        shared: false,
+        imported: false,
+        created_at: now,
+        expires_at: req.expires_at,
+        keep_running: false,
+        last_activity_at: None,
+        idle_stop_at: None,
+        idle_stopped_hours: None,
+        state_changed_at: now,
+        disk_used_gib: None,
+        archive: None,
+        network_condition: lab_core::NetworkCondition::normal(),
+        network_error: None,
+        stats: None,
+        forked_from_machine_id: Some(source.id),
+        forked_from_machine_name: Some(source.name.clone()),
+        forked_from_snapshot: snapshot.clone(),
+    };
+    db::insert_machine(&st.db, &child).await?;
+
+    let spec = CloneSpec {
+        source_backend_ref: source.backend_ref.clone(),
+        target_backend_name: child.backend_ref.clone(),
+        snapshot: snapshot.clone(),
+        resources: None,
+        network: None,
+    };
+    let mut steps = vec!["Cloning disk".to_owned()];
+    if start {
+        steps.push("Starting machine".to_owned());
+    }
+
+    let st2 = st.clone();
+    let child_for_job = child.clone();
+    let source_id = source.id;
+    let source_name = source.name.clone();
+    let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
+    let job = st
+        .jobs
+        .submit_with_steps(
+            JobKind::Clone,
+            Some(id),
+            user.0.id,
+            format!("Waiting to clone {source_name} into {name}"),
+            steps,
+            move |ctx| async move {
+                let _ = audited_rx.await;
+                run_clone(st2, ctx, source_id, child_for_job, provider, spec, start).await
+            },
+        )
+        .await;
+    let job = match job {
+        Ok(j) => j,
+        Err(e) => {
+            let _ = db::delete_machine(&st.db, id).await;
+            return Err(e);
+        }
+    };
+
+    let detail = serde_json::json!({
+        "source_machine_id": source.id,
+        "source_machine_name": source.name,
+        "snapshot": snapshot,
+        "start": start,
+        "expires_at": req.expires_at.map(db::fmt_ts),
+    });
+    audit_submitted(st, user, "machine.clone", &child, detail, job.id).await;
+    let _ = audited_tx.send(());
+    st.events.send(Event::Machine(child.clone()));
+    Ok(CreateMachineResponse {
+        machine: child,
+        job,
+    })
+}
+
+async fn run_clone(
+    st: AppState,
+    ctx: JobCtx,
+    source_id: Uuid,
+    mut child: Machine,
+    provider: Arc<dyn Provider>,
+    spec: CloneSpec,
+    start: bool,
+) -> LabResult<()> {
+    let step_count = if start { 2 } else { 1 };
+    ctx.step(0, Some(0.05)).await?;
+    let (report, reporting) = crate::services::archive::reporter(&ctx, 0, step_count);
+    let clone_res = provider.clone_machine(&spec, &report).await;
+    reporting.finish().await;
+
+    let backend_ref = match clone_res {
+        Ok(r) => r,
+        Err(e) => {
+            // Backend rolled back partial disk files; remove the placeholder DB row so no
+            // broken ghost machine remains.
+            let _ = db::delete_machine(&st.db, child.id).await;
+            st.events.send(Event::MachineDeleted { id: child.id });
+            return Err(e);
+        }
+    };
+
+    if backend_ref != child.backend_ref {
+        db::set_machine_backend_ref(&st.db, child.id, &backend_ref).await?;
+        child.backend_ref = backend_ref;
+    }
+
+    // Copy stored guest credentials from the source machine (clearing seed_path so deleting
+    // the fork never touches the source's seed ISO).
+    if let Ok(Some(mut guest)) = image_store::get_guest(&st.db, &st.secrets, source_id).await {
+        guest.machine_id = child.id;
+        guest.seed_path = None;
+        if let Err(e) = image_store::insert_guest(&st.db, &st.secrets, &guest).await {
+            tracing::warn!(machine = %child.id, error = %e, "failed to copy guest login to forked machine");
+        }
+    }
+
+    if !start {
+        set_state(&st, child.id, MachineState::Stopped, None).await?;
+        return ctx
+            .update(format!("Cloned {} (stopped)", child.name), Some(1.0))
+            .await;
+    }
+
+    ctx.step(1, None).await?;
+    set_state(&st, child.id, MachineState::Starting, None).await?;
+    if let Err(e) = provider.start(&child.backend_ref).await {
+        let _ = refresh_state(&st, &provider, &child, MachineState::Stopped).await;
+        return Err(e);
+    }
+    refresh_state(&st, &provider, &child, MachineState::Running).await?;
+    crate::netcond::after_boot(&st, child.id, Some(&ctx), false).await;
+    let limit = Duration::from_secs(st.config.ready_timeout_secs);
+    if !limit.is_zero() && crate::guest::expects_agent(&st, &child).await {
+        let took = crate::guest::wait_up(&ctx, &provider, &child, limit, None, 0.85).await?;
+        let _ = refresh_state(&st, &provider, &child, MachineState::Running).await;
+        ctx.log(format!(
+            "{} answered after {} s",
+            crate::guest::os_word(child.os),
+            took.as_secs()
+        ))
+        .await?;
+    }
+    ctx.update(format!("Cloned and started {}", child.name), Some(1.0))
         .await
 }

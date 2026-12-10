@@ -201,7 +201,7 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::OK);
     let v: Value = serde_json::from_str(&body).unwrap();
     let tools = v["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 27);
+    assert_eq!(tools.len(), 28);
     assert!(!tools.iter().any(|t| t["name"] == "guest_exec"));
     assert!(!tools.iter().any(|t| t["name"] == "install_agent"));
 

@@ -7,9 +7,9 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use lab_core::{
-    CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
-    DeleteMachineRequest, Job, LabError, ListMachinesQuery, Machine, ResizeMachineRequest,
-    StopRequest, UpdateMachineRequest,
+    CloneMachineRequest, CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest,
+    CreateMachinesResponse, DeleteMachineRequest, Job, LabError, ListMachinesQuery, Machine,
+    ResizeMachineRequest, StopRequest, UpdateMachineRequest,
 };
 use uuid::Uuid;
 
@@ -164,6 +164,28 @@ pub async fn resize_machine(
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     let job = svc::resize_machine(&st, &user, id, &req).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
+}
+
+/// Fork/clone a machine (or one of its snapshots) into a new independent machine owned by the
+/// caller. Returns 202 Accepted with the new machine and clone job.
+#[utoipa::path(post, path = "/api/machines/{id}/clone", tag = "machines",
+    params(("id" = Uuid, Path, description = "Source machine id")),
+    request_body = CloneMachineRequest,
+    responses(
+        (status = 202, body = CreateMachineResponse),
+        (status = 400, body = lab_core::ApiError, description = "Invalid name, notes, snapshot, or expiry"),
+        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared or token prefix mismatch"),
+        (status = 404, body = lab_core::ApiError, description = "Source machine or snapshot not found"),
+        (status = 409, body = lab_core::ApiError, description = "Source busy/archived, over quota, or insufficient host RAM/disk"),
+    ))]
+pub async fn clone_machine(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CloneMachineRequest>,
+) -> AppResult<(StatusCode, ApiJson<CreateMachineResponse>)> {
+    let created = svc::clone_machine(&st, &user, id, &req).await?;
+    Ok((StatusCode::ACCEPTED, ApiJson(created)))
 }
 
 /// Delete a machine and its disks. `confirm_name` must equal the machine's name.

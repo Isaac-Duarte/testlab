@@ -28,6 +28,7 @@ Commands:
   stop             Shut a machine down (asks the guest OS; --force powers it off)
   reboot           Reboot a running machine
   resize           Change a machine's vCPUs, memory, and/or disk size (disk is grow-only). The machine must be stopped unless `--restart` is passed. Examples: `labctl resize web-1 --size medium --wait`, `labctl resize web-1 --cpus 4 --memory-gib 8 --restart --wait`, `labctl resize web-1 --disk-gib 80 --wait`
+  clone            Fork/clone an existing machine (running or stopped) or one of its snapshots into a new independent copy-on-write machine. Examples: `labctl clone win11-base win11-repro --wait`, `labctl clone win11-base win11-clean --snapshot clean --start --wait`
   archive          Archive a machine: stop it, copy it (compressed, self-contained) into the archive folder, and remove it from the host. It stays listed as archived until restored
   restore          Bring an archived machine back onto the host (the archive copy is then removed)
   make-image       Make a base image from a Windows or Linux machine (its owner or an admin). The machine is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put back as it was; the new image shows up in `labctl images` and the New machine wizard
@@ -617,6 +618,64 @@ Options:
 
       --wait
           Wait for the resize to finish
+
+  -h, --help
+          Print help
+```
+
+## labctl clone
+
+```text
+Fork/clone an existing machine (running or stopped) or one of its snapshots into a new independent copy-on-write machine. Examples: `labctl clone win11-base win11-repro --wait`, `labctl clone win11-base win11-clean --snapshot clean --start --wait`
+
+Usage: labctl clone [OPTIONS] <SOURCE> <NAME>
+
+Arguments:
+  <SOURCE>
+          Source machine name, id, or id prefix
+
+  <NAME>
+          Name for the new forked machine (1-48 chars, [A-Za-z0-9._-])
+
+Options:
+      --snapshot <SNAPSHOT>
+          Optional snapshot name on the source machine to fork from
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --start
+          Start the forked machine once disk cloning finishes
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --notes <NOTES>
+          Optional notes for the forked machine
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --expires <EXPIRES>
+          Auto-delete after this many days (1d-365d, or `never`)
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+      --wait
+          Wait for the clone job to finish
 
   -h, --help
           Print help

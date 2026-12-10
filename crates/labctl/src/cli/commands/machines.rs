@@ -39,6 +39,17 @@ pub(crate) struct ResizeArgs {
     pub wait: bool,
 }
 
+/// Parsed arguments for `labctl clone`.
+pub(crate) struct CloneArgs {
+    pub source: String,
+    pub name: String,
+    pub snapshot: Option<String>,
+    pub start: bool,
+    pub notes: Option<String>,
+    pub expires: Option<String>,
+    pub wait: bool,
+}
+
 pub use lab_mcp::helpers::{
     ResizeSpec, default_size_for, parse_size_preset, resolve_resize_request,
 };
@@ -348,6 +359,82 @@ pub(crate) async fn resize(ctx: &mut Context<'_>, args: ResizeArgs) -> Result<()
         target.disk_gib
     );
     ctx.finish_job(PendingJob::new(job, raw, &what, wait)).await
+}
+
+pub(crate) async fn clone(ctx: &mut Context<'_>, args: CloneArgs) -> Result<(), ClientError> {
+    let CloneArgs {
+        source,
+        name,
+        snapshot,
+        start,
+        notes,
+        expires,
+        wait,
+    } = args;
+    let expires_at = match expires.as_deref() {
+        Some(s) => parse_days(s)?
+            .map(|d| time::OffsetDateTime::now_utc() + time::Duration::days(i64::from(d))),
+        None => None,
+    };
+    let m = ctx.client.resolve(&source).await?;
+    let req = lab_core::CloneMachineRequest {
+        name: name.clone(),
+        snapshot: snapshot.clone(),
+        start: Some(start),
+        notes,
+        expires_at,
+    };
+    let (resp, raw) = ctx.client.clone_machine(m.id, &req).await?;
+    let what = match &snapshot {
+        Some(snap) => format!("Clone {} @ {snap} into {name}", m.name),
+        None => format!("Clone {} into {name}", m.name),
+    };
+    if !wait {
+        let text = format!(
+            "{what}: queued as job {} (machine {}). Follow it with `labctl jobs`, or pass --wait.\n",
+            render::short_id(&resp.job.id),
+            render::short_id(&resp.machine.id),
+        );
+        ctx.emit(&raw, text);
+        return Ok(());
+    }
+    let job = ctx
+        .client
+        .wait_job(resp.job.id, super::WAIT_TIMEOUT)
+        .await?;
+    let machine = ctx
+        .client
+        .machine(resp.machine.id)
+        .await
+        .map(|(m, _)| m)
+        .unwrap_or(resp.machine);
+    let final_raw = serde_json::json!({ "machine": machine, "job": job });
+    if job.state == JobState::Succeeded {
+        ctx.emit(
+            &final_raw,
+            format!(
+                "{what}: done (machine {}, {}).\n",
+                render::short_id(&machine.id),
+                render::label(&machine.state)
+            ),
+        );
+        Ok(())
+    } else {
+        if ctx.json {
+            ctx.emit(&final_raw, String::new());
+        }
+        let (message, hint) = match &job.error {
+            Some(e) => (e.message.clone(), e.hint.clone()),
+            None => (
+                format!("the job ended as {}", render::label(&job.state)),
+                None,
+            ),
+        };
+        Err(ClientError::Local {
+            message: format!("{what} failed: {message}"),
+            hint,
+        })
+    }
 }
 
 pub(crate) async fn snapshot(

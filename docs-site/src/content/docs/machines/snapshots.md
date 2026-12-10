@@ -33,11 +33,21 @@ Only the owner and admins can go back to a snapshot or delete one.
 
 Delete snapshots you no longer need from the **Snapshots** tab (owner and admins). **clean** can't be deleted, by anyone: Reset to clean needs it. It goes when the machine is deleted.
 
+## Clone or fork a machine or snapshot
+
+Use **More actions → Clone / Fork…** on a machine page (or **Fork** next to any snapshot on the **Snapshots** tab) to create a separate, independent copy without rebuilding from scratch.
+
+- **Current state or snapshot:** works whether the source machine is running or stopped. Forking a running machine's current state uses a temporary internal snapshot and removes it automatically once the copy finishes.
+- **Fast and independent:** clones keep their copy-on-write link to the immutable golden base image (and use filesystem reflinks when available) while never linking to the source machine's mutable disk. Changing, snapshotting, or deleting the source machine never affects its forks.
+- **Fresh identity:** every fork gets its own domain UUID, MAC address, VNC password, and TPM state, starts stopped unless **Start after cloning** is checked, and defaults to **Normal** networking.
+- **Access and quotas:** anyone who can use the source machine (owner, admins, or any member if shared) can fork it; the caller owns the fork. Disk quota always applies; running quotas and host RAM admission apply when starting automatically.
+
 ## From the command line
 
 ```sh
 labctl snapshot win11-test before-update --wait
 labctl revert win11-test before-update --wait
+labctl clone win11-test win11-repro --snapshot before-update --start --wait
 ```
 
 `labctl revert` doesn't snapshot the current state first. See [labctl](/docs/reference/labctl/).

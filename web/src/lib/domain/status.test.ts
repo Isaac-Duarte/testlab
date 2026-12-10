@@ -11,6 +11,15 @@ describe('resize_machine status labels', () => {
 	});
 });
 
+describe('clone status labels', () => {
+	it('shows Cloning with progress while active and Clone machine in activity lists', () => {
+		const j = job({ kind: 'clone', state: 'running', progress: 0.45 });
+		expect(machineStatus('creating', j).label).toBe('Cloning 45%');
+		expect(jobTitle(j, 'win11-fork')).toBe('Cloning win11-fork');
+		expect(JOB_NAMES.clone).toBe('Clone machine');
+	});
+});
+
 describe('activeJobsSummary', () => {
 	it('counts running and waiting jobs separately', () => {
 		expect(activeJobsSummary([{ state: 'running' }, { state: 'running' }])).toBe('2 running');

@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine, DomainSample,
-    ExecOutput, LabError, LabResult, MachineState, OsFamily, Ownership, Provider, ProviderKind,
-    Resources, Snapshot,
+    CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine,
+    DomainSample, ExecOutput, LabError, LabResult, MachineState, OsFamily, Ownership, Provider,
+    ProviderKind, Resources, Snapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -130,6 +130,7 @@ pub const MUTATING_METHODS: &[&str] = &[
     "flatten_disk",
     "apply_network",
     "resize",
+    "clone_machine",
 ];
 
 /// The error the fake (like the libvirt provider) gives for another instance's VM.
@@ -1006,6 +1007,58 @@ impl Provider for FakeProvider {
             vm.resources = resources.clone();
             Ok(())
         })
+    }
+
+    async fn clone_machine(
+        &self,
+        spec: &CloneSpec,
+        progress: lab_core::ProgressFn<'_>,
+    ) -> LabResult<String> {
+        self.mutate("clone_machine", &spec.target_backend_name)?;
+        self.check_access(&spec.source_backend_ref, false)?;
+        self.pause().await;
+        let (src_resources, src_os) = {
+            let vms = self.vms.lock().unwrap();
+            if vms.contains_key(&spec.target_backend_name) {
+                return Err(LabError::conflict(
+                    format!(
+                        "a machine called '{}' already exists",
+                        spec.target_backend_name
+                    ),
+                    Some("Pick another name."),
+                ));
+            }
+            let src = vms
+                .get(&spec.source_backend_ref)
+                .ok_or_else(|| LabError::not_found(format!("VM {}", spec.source_backend_ref)))?;
+            if let Some(ref snap) = spec.snapshot
+                && !src.snapshots.iter().any(|s| s.name == *snap)
+            {
+                return Err(LabError::not_found(format!(
+                    "snapshot '{snap}' of '{}'",
+                    spec.source_backend_ref
+                )));
+            }
+            (src.resources.clone(), src.os)
+        };
+        progress(0.5);
+        let resources = spec.resources.clone().unwrap_or(src_resources);
+        self.vms.lock().unwrap().insert(
+            spec.target_backend_name.clone(),
+            FakeVm {
+                state: MachineState::Stopped,
+                resources,
+                os: src_os,
+                snapshots: vec![],
+                running_snapshots: vec![],
+                ownership: Ownership::Ours,
+                foreign: false,
+                net: lab_core::NetworkPlan::normal(),
+                boots: 0,
+            },
+        );
+        progress(1.0);
+        Ok(spec.target_backend_name.clone())
     }
 }
 

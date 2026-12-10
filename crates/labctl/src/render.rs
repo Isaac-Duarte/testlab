@@ -239,6 +239,21 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
         ),
         ("Idle stop", idle_stop(m)),
     ]);
+    if m.forked_from_machine_name.is_some() || m.forked_from_machine_id.is_some() {
+        let src = m
+            .forked_from_machine_name
+            .clone()
+            .or_else(|| m.forked_from_machine_id.map(|id| id.to_string()))
+            .unwrap_or_default();
+        match &m.forked_from_snapshot {
+            Some(snap) => {
+                let _ = writeln!(out, "Forked from: {src} (@ {snap})");
+            }
+            None => {
+                let _ = writeln!(out, "Forked from: {src}");
+            }
+        }
+    }
     if !m.notes.is_empty() {
         let _ = writeln!(out, "Notes:\n  {}", m.notes.replace('\n', "\n  "));
     }

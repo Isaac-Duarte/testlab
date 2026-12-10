@@ -97,7 +97,14 @@
 		],
 		['Owner', `${session.nameOf(m.owner_id, m.owner_login)}${isOwner ? ' (you)' : ''}`],
 		['Created', dateTime(m.created_at), '', utcTitle(m.created_at)],
-		['Came from', m.imported ? 'Found on the host (made outside Testlab)' : 'Created in Testlab'],
+		[
+			'Came from',
+			m.forked_from_machine_name || m.forked_from_machine_id
+				? `Forked from ${m.forked_from_machine_name ?? m.forked_from_machine_id}${m.forked_from_snapshot ? ` (@ ${m.forked_from_snapshot})` : ''}`
+				: m.imported
+					? 'Found on the host (made outside Testlab)'
+					: 'Created in Testlab'
+		],
 		[
 			'Deletes itself',
 			expiryDetail(m, lifecycle.data, clock.now),

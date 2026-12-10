@@ -1,8 +1,8 @@
 //! VM lifecycle MCP tool handlers.
 
 use lab_core::{
-    CreateMachineRequest, CreateMachinesRequest, JobState, KeepRunningRequest, Resources,
-    SetExpiryRequest, SizePreset,
+    CloneMachineRequest, CreateMachineRequest, CreateMachinesRequest, JobState, KeepRunningRequest,
+    Resources, SetExpiryRequest, SizePreset,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -625,6 +625,71 @@ pub(super) async fn resize_machine<T: ApiTransport + ?Sized>(
         Err(e) => return CallToolResult::from_client_error(&e),
     };
     finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloneMachineArgs {
+    machine: String,
+    name: String,
+    snapshot: Option<String>,
+    #[serde(default)]
+    start: bool,
+    notes: Option<String>,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+}
+
+pub(super) async fn clone_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+    progress: Option<&ProgressSink>,
+) -> CallToolResult {
+    let args: CloneMachineArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if let Err(r) = check_create_prefix(config, &args.name) {
+        return r;
+    }
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let source = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = CloneMachineRequest {
+        name: args.name,
+        snapshot: args.snapshot,
+        start: Some(args.start),
+        notes: args.notes,
+        expires_at: None,
+    };
+    let created = match client.clone_machine(source.id, &req).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    if !args.wait {
+        return CallToolResult::json(&created);
+    }
+    match poll_job(client, created.job.id, timeout, progress).await {
+        Ok((job, logs)) => {
+            let failed = job.state != JobState::Succeeded;
+            let machine = client
+                .machine(created.machine.id)
+                .await
+                .unwrap_or(created.machine);
+            CallToolResult::json_with_error(
+                &json!({ "machine": machine, "job": job, "logs": logs }),
+                failed,
+            )
+        }
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
 }
 
 pub(super) async fn delete_machine<T: ApiTransport + ?Sized>(

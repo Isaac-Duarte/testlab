@@ -129,6 +129,31 @@ api_type! {
         pub restart: bool,
     }
 
+    /// `POST /api/machines/{id}/clone`: fork a machine (or one of its snapshots) into a new
+    /// independent machine.
+    #[serde(deny_unknown_fields)]
+    pub struct CloneMachineRequest {
+        /// Letters, digits, `.`, `_`, `-` (max 48); unique among your machines.
+        pub name: String,
+        /// Optional snapshot name on the source machine to fork from; omit to fork current state.
+        #[serde(default)]
+        #[ts(optional)]
+        pub snapshot: Option<String>,
+        /// Start the forked machine once disk cloning finishes (default `false`: starts stopped).
+        #[serde(default)]
+        #[ts(optional)]
+        pub start: Option<bool>,
+        /// Optional notes for the forked machine (max 4000 chars).
+        #[serde(default)]
+        #[ts(optional)]
+        pub notes: Option<String>,
+        /// Optional RFC 3339 automatic deletion timestamp (1..=365 days in the future).
+        #[ts(type = "string | null", optional)]
+        #[schema(value_type = Option<String>)]
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub expires_at: Option<OffsetDateTime>,
+    }
+
     /// `POST /api/machines/{id}/snapshots`
     pub struct CreateSnapshotRequest {
         /// Letters, digits, `.`, `_`, `-` (max 64), e.g. "before-agent-install".

@@ -82,6 +82,7 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "stop_machine" => lifecycle::stop_machine(client, config, args, progress).await,
         "restart_machine" => lifecycle::restart_machine(client, config, args, progress).await,
         "resize_machine" => lifecycle::resize_machine(client, config, args, progress).await,
+        "clone_machine" => lifecycle::clone_machine(client, config, args, progress).await,
         "delete_machine" => lifecycle::delete_machine(client, config, args, progress).await,
         "set_expiry" => lifecycle::set_expiry(client, config, args).await,
         "keep_running" => lifecycle::keep_running(client, config, args).await,

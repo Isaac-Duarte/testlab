@@ -20,6 +20,7 @@ mod agent;
 mod api_reference;
 mod archive;
 mod auth_and_tokens;
+mod clone;
 mod console;
 mod custom_images;
 mod db_contention_and_cancel;

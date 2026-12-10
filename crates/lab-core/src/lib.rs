@@ -45,7 +45,7 @@ pub use network::{
     NetworkOptions,
 };
 pub use provider::{
-    ConsoleEndpoint, ConsoleScope, CreateSpec, DiscoveredMachine, DomainSample, ExecOutput,
-    MachineExport, NetworkPlan, NicInfo, Ownership, ProgressFn, Provider,
+    CloneSpec, ConsoleEndpoint, ConsoleScope, CreateSpec, DiscoveredMachine, DomainSample,
+    ExecOutput, MachineExport, NetworkPlan, NicInfo, Ownership, ProgressFn, Provider,
 };
 pub use storage::*;

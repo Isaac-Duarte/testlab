@@ -3,6 +3,7 @@
 import { goto } from '$app/navigation';
 import { api } from '#lib/api/client.js';
 import { toUiError } from '#lib/api/errors.js';
+import type { CloneMachineRequest } from '#lib/api/types/CloneMachineRequest.js';
 import type { CreateMachineRequest } from '#lib/api/types/CreateMachineRequest.js';
 import type { CreateMachineResponse } from '#lib/api/types/CreateMachineResponse.js';
 import type { CreateMachinesRequest } from '#lib/api/types/CreateMachinesRequest.js';
@@ -180,6 +181,29 @@ export async function resizeMachine(m: M, req: ResizeMachineRequest): Promise<Jo
 			retry: () => void resizeMachine(m, req)
 		});
 	return job;
+}
+
+/**
+ * Fork/clone a machine (or one of its snapshots) into a new independent machine.
+ * Throws on API error so the modal can display validation or capacity errors inline.
+ */
+export async function cloneMachine(m: M, req: CloneMachineRequest): Promise<CreateMachineResponse> {
+	const res = await api.cloneMachine(m.id, req);
+	void queryClient.invalidateQueries({ queryKey: keys.machines });
+	const start = req.start === true;
+	const newName = res.machine.name;
+	jobs.track(res.job, {
+		running: req.snapshot
+			? `Forking ${m.name} @ ${req.snapshot} into ${newName}`
+			: `Cloning ${m.name} into ${newName}`,
+		runningActions: [
+			{ label: 'Open machine', run: () => void goto(`/machines/${res.machine.id}`) }
+		],
+		done: start ? `${newName} is ready and running` : `${newName} is ready`,
+		doneBody: start ? undefined : 'Cloned and stopped.',
+		failed: `Couldn’t clone ${m.name} into ${newName}`
+	});
+	return res;
 }
 
 export async function takeSnapshot(

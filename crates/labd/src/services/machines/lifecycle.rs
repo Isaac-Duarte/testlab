@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lab_core::{
-    CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
-    DeleteMachineRequest, Job, JobKind, LabError, LabResult, Machine, MachineState,
-    ResizeMachineRequest, Resources, StopRequest, UpdateMachineRequest,
+    CloneMachineRequest, CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest,
+    CreateMachinesResponse, DeleteMachineRequest, Job, JobKind, LabError, LabResult, Machine,
+    MachineState, ResizeMachineRequest, Resources, StopRequest, UpdateMachineRequest,
 };
 use uuid::Uuid;
 
@@ -15,7 +15,7 @@ use super::admission::{
     admit, batch_names, check_can_run, check_create, check_disk_quota, check_minimum,
     check_running_quota, validate_name,
 };
-use super::jobs::{run_delete, run_reboot, run_resize, run_stop, submit_create};
+use super::jobs::{run_delete, run_reboot, run_resize, run_stop, submit_clone, submit_create};
 use super::{
     AuditedJobSpec, audit, audited_job, emit_machine, load_manageable, load_usable, load_visible,
     machine_job, not_archived, not_while_transient, provider_for, refresh_state, set_state,
@@ -478,6 +478,122 @@ pub async fn resize_machine(
                 stop_limit,
             )
         },
+    )
+    .await
+}
+
+fn validate_clone_snapshot(raw: &str) -> LabResult<String> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.len() > 64
+        || name.starts_with(['.', '-'])
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    {
+        return Err(LabError::invalid(
+            format!("\"{name}\" isn't a valid snapshot name"),
+            Some("Use up to 64 letters, numbers, dots, dashes or underscores."),
+        )
+        .on_field("snapshot"));
+    }
+    Ok(name.to_owned())
+}
+
+/// Fork/clone an existing machine (or one of its snapshots) into a new independent machine
+/// owned by the caller.
+pub async fn clone_machine(
+    st: &AppState,
+    user: &CurrentUser,
+    id: Uuid,
+    req: &CloneMachineRequest,
+) -> LabResult<CreateMachineResponse> {
+    let source = load_usable(st, user, id).await?;
+    st.jobs.ensure_idle(source.id)?;
+    not_while_transient(&source)?;
+
+    let name = validate_name(&req.name).map_err(|e| e.on_field("name"))?;
+    user.check_create_name(&name)?;
+    if db::machine_name_taken(&st.db, user.0.id, &name).await? {
+        return Err(LabError::invalid(
+            format!("You already have a machine called \"{name}\""),
+            Some("Pick a different name."),
+        )
+        .on_field("name"));
+    }
+
+    let notes = req.notes.clone().unwrap_or_default();
+    if notes.len() > 4000 {
+        return Err(
+            LabError::invalid("Notes are limited to 4000 characters", None).on_field("notes"),
+        );
+    }
+
+    if let Some(at) = req.expires_at {
+        let now = db::now();
+        if at <= now {
+            return Err(LabError::invalid(
+                "Automatic deletion time must be in the future",
+                Some("Pick a date after today, or leave expiry unset."),
+            )
+            .on_field("expires_at"));
+        }
+        if at > now + time::Duration::days(366) {
+            return Err(LabError::invalid(
+                "Automatic deletion must be at most 365 days away",
+                Some("Pick a date within the next 365 days, or leave expiry unset."),
+            )
+            .on_field("expires_at"));
+        }
+    }
+
+    let snapshot = req
+        .snapshot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_clone_snapshot)
+        .transpose()?;
+
+    let provider = provider_for(st, &source.provider)?;
+
+    // Fail fast if a named snapshot does not exist on the source machine.
+    if let Some(ref snap) = snapshot {
+        let snaps = provider.snapshots(&source.backend_ref).await?;
+        if !snaps.iter().any(|s| s.name == *snap) {
+            return Err(LabError::not_found(format!(
+                "Snapshot \"{snap}\" on {}",
+                source.name
+            )));
+        }
+    }
+
+    let start = req.start.unwrap_or(false);
+
+    // Enforce caller's quotas (disk always; CPU/RAM/max_running + host RAM admission if starting).
+    let owned = db::list_owned_machines(&st.db, user.0.id).await?;
+    check_disk_quota(&user.0, user, &owned, &source.resources)?;
+    if start {
+        check_running_quota(&user.0, user, &owned, None, &source.resources)?;
+        admit(st, source.resources.memory_mib, None).await?;
+    }
+
+    // Free-space preflight on the data disk (at least CLONE_NEED_BYTES or the source's used delta).
+    let need_bytes = source
+        .disk_used_gib
+        .map_or(crate::storage::CLONE_NEED_BYTES, |g| {
+            (g.ceil().max(0.0) as u64).saturating_mul(1 << 30)
+        })
+        .max(crate::storage::CLONE_NEED_BYTES);
+    st.storage.require_space_as(
+        lab_core::StorageKind::Data,
+        need_bytes,
+        &format!("Cloning {} into {name}", source.name),
+        user.is_admin(),
+    )?;
+
+    submit_clone(
+        st, user, &source, provider, &name, snapshot, start, notes, req,
     )
     .await
 }

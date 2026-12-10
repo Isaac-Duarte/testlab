@@ -225,6 +225,31 @@ pub enum Command {
         #[arg(long)]
         wait: bool,
     },
+    /// Fork/clone an existing machine (running or stopped) or one of its snapshots into a new
+    /// independent copy-on-write machine. Examples:
+    /// `labctl clone win11-base win11-repro --wait`,
+    /// `labctl clone win11-base win11-clean --snapshot clean --start --wait`.
+    Clone {
+        /// Source machine name, id, or id prefix.
+        source: String,
+        /// Name for the new forked machine (1-48 chars, [A-Za-z0-9._-]).
+        name: String,
+        /// Optional snapshot name on the source machine to fork from.
+        #[arg(long)]
+        snapshot: Option<String>,
+        /// Start the forked machine once disk cloning finishes.
+        #[arg(long)]
+        start: bool,
+        /// Optional notes for the forked machine.
+        #[arg(long)]
+        notes: Option<String>,
+        /// Auto-delete after this many days (1d-365d, or `never`).
+        #[arg(long)]
+        expires: Option<String>,
+        /// Wait for the clone job to finish.
+        #[arg(long)]
+        wait: bool,
+    },
     /// Archive a machine: stop it, copy it (compressed, self-contained) into the archive
     /// folder, and remove it from the host. It stays listed as archived until restored.
     Archive {

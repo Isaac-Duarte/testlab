@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::node::runner::TartRunner;
+use crate::node::runner::{TartRunner, create_private_file, ensure_private_dir};
 use crate::protocol::{
     MAX_STREAM_CHUNK_BYTES, NodeMessage, RpcError, StreamTarget, WsFrame, encode_stream_frame,
 };
@@ -185,35 +185,23 @@ async fn handle_push_file_stream(
     runner: &dyn TartRunner,
     cancel: CancellationToken,
 ) {
-    let stage_dir = runner.staging_dir(backend_ref);
-    if let Err(e) = tokio::fs::create_dir_all(&stage_dir).await {
-        let _ = send_stream_close(
-            outbound_tx,
-            stream_id,
-            None,
-            Some(RpcError::backend(
-                format!("Couldn't create staging dir: {e}"),
-                None,
-            )),
-        )
-        .await;
+    let stage_dir = match runner.checked_staging_dir(backend_ref) {
+        Ok(d) => d,
+        Err(err) => {
+            let _ = send_stream_close(outbound_tx, stream_id, None, Some(err)).await;
+            return;
+        }
+    };
+    if let Err(err) = ensure_private_dir(&stage_dir).await {
+        let _ = send_stream_close(outbound_tx, stream_id, None, Some(err)).await;
         return;
     }
 
     let tmp_path = stage_dir.join(format!("push-{}.tmp", Uuid::new_v4().simple()));
-    let mut file = match tokio::fs::File::create(&tmp_path).await {
+    let mut file = match create_private_file(&tmp_path).await {
         Ok(f) => f,
-        Err(e) => {
-            let _ = send_stream_close(
-                outbound_tx,
-                stream_id,
-                None,
-                Some(RpcError::backend(
-                    format!("Couldn't create staged file: {e}"),
-                    None,
-                )),
-            )
-            .await;
+        Err(err) => {
+            let _ = send_stream_close(outbound_tx, stream_id, None, Some(err)).await;
             return;
         }
     };
@@ -293,7 +281,17 @@ async fn handle_pull_file_stream(
     runner: &dyn TartRunner,
     cancel: CancellationToken,
 ) {
-    let stage_dir = runner.staging_dir(backend_ref);
+    let stage_dir = match runner.checked_staging_dir(backend_ref) {
+        Ok(d) => d,
+        Err(err) => {
+            let _ = send_stream_close(outbound_tx, stream_id, None, Some(err)).await;
+            return;
+        }
+    };
+    if let Err(err) = ensure_private_dir(&stage_dir).await {
+        let _ = send_stream_close(outbound_tx, stream_id, None, Some(err)).await;
+        return;
+    }
     let tmp_path = stage_dir.join(format!("pull-{}.tmp", Uuid::new_v4().simple()));
 
     let total = match runner

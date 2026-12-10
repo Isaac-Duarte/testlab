@@ -138,7 +138,8 @@ pub(super) fn map_tart_state(state: &str, running: bool) -> MachineState {
     }
 }
 
-pub(super) fn validate_safe_ident(value: &str, label: &str) -> Result<(), RpcError> {
+/// Validate that a VM name or snapshot identifier contains no path traversal or unsafe characters.
+pub fn validate_safe_ident(value: &str, label: &str) -> Result<(), RpcError> {
     let ok = !value.is_empty()
         && value.len() <= 128
         && !value.starts_with('.')

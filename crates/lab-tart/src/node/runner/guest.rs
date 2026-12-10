@@ -11,9 +11,10 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::parse::{snap_vm_name, validate_safe_ident};
-use super::process::{GUEST_VIRTIOFS_DIR, SnapMetadata};
+use super::process::{GUEST_VIRTIOFS_DIR, SnapMetadata, create_private_file, ensure_private_dir};
 use super::{RealTartRunner, TartRunner as _};
 use crate::protocol::RpcError;
+use tokio::io::AsyncWriteExt as _;
 
 /// Maximum file size for the base64 `tart exec` fallback when VirtioFS isn't mounted (16 MiB).
 const MAX_BASE64_FALLBACK_BYTES: u64 = 16 * 1024 * 1024;
@@ -187,58 +188,35 @@ impl RealTartRunner {
             return Ok(size);
         }
 
-        // Fallback for VMs started without VirtioFS: chunked base64 via `tart exec` (small files only).
+        // Fallback for VMs started without VirtioFS: pipe base64 via `tart exec -i` stdin
+        // so file contents (e.g. ControlUp registration secrets) never appear in host/guest argv.
         if cp_out.exit_code == 44 && size <= MAX_BASE64_FALLBACK_BYTES {
             let bytes = tokio::fs::read(staged_host_path)
                 .await
                 .map_err(|e| RpcError::backend(format!("Couldn't read staged file: {e}"), None))?;
-            let init = self
-                .exec(
-                    backend_ref,
-                    "/bin/sh",
-                    &[
-                        "-c".into(),
-                        "sudo sh -c ': > \"$1\"' sh \"$1\"".into(),
-                        "sh".into(),
-                        guest_path.to_owned(),
-                    ],
-                    30,
-                )
+            let encoded = B64.encode(&bytes);
+            let args = vec![
+                "exec".into(),
+                "-i".into(),
+                backend_ref.to_owned(),
+                "/bin/sh".into(),
+                "-c".into(),
+                "umask 077 && base64 -D | sudo sh -c 'cat > \"$1\" && chmod 0600 \"$1\"' sh \"$1\""
+                    .into(),
+                "sh".into(),
+                guest_path.to_owned(),
+            ];
+            let res = self
+                .run_tart_with_stdin(&args, encoded.as_bytes(), Duration::from_secs(120))
                 .await?;
-            if init.exit_code != 0 {
+            if res.exit_code != 0 {
                 return Err(RpcError::backend(
                     format!(
-                        "Couldn't create {guest_path} in guest: {}",
-                        init.stderr.trim()
+                        "Couldn't write {guest_path} in guest via stdin fallback: {}",
+                        res.stderr.trim()
                     ),
                     None,
                 ));
-            }
-            for chunk in bytes.chunks(48 * 1024) {
-                let encoded = B64.encode(chunk);
-                let append = self
-                    .exec(
-                        backend_ref,
-                        "/bin/sh",
-                        &[
-                            "-c".into(),
-                            "printf '%s' \"$1\" | base64 -D | sudo tee -a \"$2\" >/dev/null".into(),
-                            "sh".into(),
-                            encoded,
-                            guest_path.to_owned(),
-                        ],
-                        30,
-                    )
-                    .await?;
-                if append.exit_code != 0 {
-                    return Err(RpcError::backend(
-                        format!(
-                            "Couldn't append to {guest_path} in guest: {}",
-                            append.stderr.trim()
-                        ),
-                        None,
-                    ));
-                }
             }
             return Ok(size);
         }
@@ -261,9 +239,7 @@ impl RealTartRunner {
     ) -> Result<u64, RpcError> {
         validate_safe_ident(backend_ref, "VM name")?;
         if let Some(parent) = staged_host_path.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                RpcError::backend(format!("Couldn't create transfer dir: {e}"), None)
-            })?;
+            ensure_private_dir(parent).await?;
         }
         let file_name = staged_host_path
             .file_name()
@@ -277,7 +253,7 @@ impl RealTartRunner {
                 "/bin/sh",
                 &[
                     "-c".into(),
-                    "if [ -d \"$2\" ]; then sudo cp \"$1\" \"$3\" && sudo chmod 644 \"$3\" && exit 0; else exit 44; fi".into(),
+                    "if [ -d \"$2\" ]; then sudo cp \"$1\" \"$3\" && sudo chmod 600 \"$3\" && exit 0; else exit 44; fi".into(),
                     "sh".into(),
                     guest_path.to_owned(),
                     GUEST_VIRTIOFS_DIR.to_owned(),
@@ -326,9 +302,13 @@ impl RealTartRunner {
             let decoded = B64
                 .decode(compact.as_bytes())
                 .map_err(|e| RpcError::backend(format!("Invalid base64 from guest: {e}"), None))?;
-            tokio::fs::write(staged_host_path, &decoded)
+            let mut file = create_private_file(staged_host_path).await?;
+            file.write_all(&decoded)
                 .await
                 .map_err(|e| RpcError::backend(format!("Couldn't save pulled file: {e}"), None))?;
+            file.flush()
+                .await
+                .map_err(|e| RpcError::backend(format!("Couldn't flush pulled file: {e}"), None))?;
             return Ok(decoded.len() as u64);
         }
 
@@ -344,10 +324,8 @@ impl RealTartRunner {
 
     pub(super) async fn screenshot_impl(&self, backend_ref: &str) -> Result<Vec<u8>, RpcError> {
         validate_safe_ident(backend_ref, "VM name")?;
-        let dir = self.staging_dir(backend_ref);
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| RpcError::backend(format!("Couldn't create transfer dir: {e}"), None))?;
+        let dir = self.checked_staging_dir(backend_ref)?;
+        ensure_private_dir(&dir).await?;
         let fname = format!("shot-{}.png", Uuid::new_v4().simple());
         let host_file = dir.join(&fname);
         let guest_file = format!("{GUEST_VIRTIOFS_DIR}/{fname}");

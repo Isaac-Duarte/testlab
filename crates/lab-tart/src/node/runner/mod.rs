@@ -20,11 +20,12 @@ use tokio::process::Command;
 
 pub use parse::{
     SNAP_SEPARATOR, TartGetInfo, TartListEntry, is_snapshot_clone, is_vm_limit_error,
-    parse_vnc_url_line, snap_vm_name,
+    parse_vnc_url_line, snap_vm_name, validate_safe_ident,
 };
 
-use parse::{map_tart_state, validate_safe_ident};
+use parse::map_tart_state;
 use process::{VmMetadata, VncRuntime};
+pub(crate) use process::{create_private_file, ensure_private_dir};
 
 use crate::hub::lock_unpoison;
 use crate::node::config::{NetworkMode, NodeConfig, VncMode};
@@ -76,6 +77,10 @@ pub trait TartRunner: Send + Sync {
         staged_host_path: &Path,
     ) -> Result<u64, RpcError>;
     fn staging_dir(&self, backend_ref: &str) -> PathBuf;
+    fn checked_staging_dir(&self, backend_ref: &str) -> Result<PathBuf, RpcError> {
+        validate_safe_ident(backend_ref, "VM name")?;
+        Ok(self.staging_dir(backend_ref))
+    }
     async fn screenshot(&self, backend_ref: &str) -> Result<Vec<u8>, RpcError>;
     async fn resize(&self, backend_ref: &str, resources: &Resources) -> Result<(), RpcError>;
     async fn pre_pull(&self, oci_image: &str) -> Result<(), RpcError>;
@@ -336,7 +341,9 @@ impl TartRunner for RealTartRunner {
                 .status()
                 .await;
         }
-        let _ = tokio::fs::remove_dir_all(self.staging_dir(backend_ref)).await;
+        if let Ok(dir) = self.checked_staging_dir(backend_ref) {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
 
         if out.exit_code != 0 {
             if let Ok(st) = self.state(backend_ref).await
@@ -399,7 +406,9 @@ impl TartRunner for RealTartRunner {
             .await?;
         let _ = tokio::fs::remove_file(self.meta_path(backend_ref)).await;
         let _ = tokio::fs::remove_dir_all(self.snap_dir(backend_ref)).await;
-        let _ = tokio::fs::remove_dir_all(self.staging_dir(backend_ref)).await;
+        if let Ok(dir) = self.checked_staging_dir(backend_ref) {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
 
         if out.exit_code != 0 {
             let msg = out.stderr.trim();

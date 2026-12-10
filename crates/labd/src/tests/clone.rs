@@ -650,3 +650,102 @@ async fn clone_locks_source_machine_against_concurrent_mutations() {
     .await;
     assert_eq!(stop_j.state, JobState::Succeeded, "{stop_j:?}");
 }
+
+#[tokio::test]
+async fn clone_rejects_hibernated_source_machine() {
+    use lab_core::{CloneSpec, Provider as _};
+
+    let app = test_app().await;
+    let src = create_ready(&app, ALICE, "hib-src").await;
+    let src_id = src["id"].as_str().unwrap();
+    let backend_ref = src["backend_ref"].as_str().unwrap();
+
+    // Take a snapshot before hibernating so we test both current-state and snapshot clone rejection.
+    let snap_j = act(
+        &app,
+        &format!("/api/machines/{src_id}/snapshots"),
+        ALICE,
+        json!({ "name": "before-hib", "description": "baseline" }),
+    )
+    .await;
+    assert_eq!(snap_j.state, JobState::Succeeded, "{snap_j:?}");
+
+    // Hibernate the source machine.
+    let hib_j = act(
+        &app,
+        &format!("/api/machines/{src_id}/hibernate"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(hib_j.state, JobState::Succeeded, "{hib_j:?}");
+
+    // Cloning current state of a hibernated machine returns 409 Conflict with actionable hint.
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{src_id}/clone"),
+        ALICE,
+        json!({ "name": "hib-fork-1" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_api_error(&v, "conflict");
+    assert!(
+        v["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("Resume") && h.contains("Force stop")),
+        "{v}"
+    );
+
+    // Cloning a snapshot of a hibernated machine also returns 409 Conflict.
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{src_id}/clone"),
+        ALICE,
+        json!({ "name": "hib-fork-2", "snapshot": "before-hib" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_api_error(&v, "conflict");
+
+    // Provider-level guard (FakeProvider::clone_machine) also rejects hibernated source.
+    let err = app
+        .provider
+        .clone_machine(
+            &CloneSpec {
+                source_backend_ref: backend_ref.to_owned(),
+                target_backend_name: "tl-direct-hib-fork".into(),
+                snapshot: None,
+                resources: None,
+                network: None,
+            },
+            &|_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, lab_core::LabError::Conflict { .. }),
+        "expected Conflict from FakeProvider::clone_machine, got {err:?}"
+    );
+
+    // Discarding saved state via force stop unblocks cloning.
+    let stop_j = act(
+        &app,
+        &format!("/api/machines/{src_id}/stop"),
+        ALICE,
+        json!({ "force": true }),
+    )
+    .await;
+    assert_eq!(stop_j.state, JobState::Succeeded, "{stop_j:?}");
+
+    let (s, resp) = post(
+        &app,
+        &format!("/api/machines/{src_id}/clone"),
+        ALICE,
+        json!({ "name": "hib-fork-ok" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{resp}");
+    let j = wait_job(&app, resp["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(j.state, JobState::Succeeded, "{j:?}");
+}

@@ -788,3 +788,123 @@ async fn recording_preflight_blocks_when_disk_is_full() {
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_api_error(&v, "capacity");
 }
+
+#[tokio::test]
+async fn hibernated_machine_rejects_console_and_preserves_recordings_across_lifecycle() {
+    let (guacd, _seen) = fake_guacd().await;
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.guacd_addr = guacd).await;
+    let addr = serve(&app).await;
+
+    let m = create_ready(&app, ALICE, "hib-console").await;
+    let mid = id(&m);
+
+    // Record a short session while running.
+    let (s, v) = open(
+        &app,
+        &mid,
+        ALICE,
+        json!({ "width": 1024, "height": 768, "dpi": 96, "record": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let rec_id = v["recording_id"].as_str().unwrap().to_owned();
+    let mut ws = connect_ws(addr, v["token"].as_str().unwrap(), ALICE).await;
+    let mut got = vec![];
+    while got.len() < 4 {
+        got.extend(
+            lab_guac::protocol::parse_all(&next(&mut ws).await.unwrap(), LengthUnit::Utf16)
+                .unwrap(),
+        );
+    }
+    ws.send(Message::text("10.disconnect;")).await.unwrap();
+    let _ = next(&mut ws).await;
+    let _ = wait_audit(&app, "console.close").await;
+
+    // Wait for recording finalization.
+    for _ in 0..50 {
+        let (_, list) = get(&app, &format!("/api/machines/{mid}/recordings"), ALICE).await;
+        if list[0]["ended_at"].is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Hibernate the machine.
+    let hib_j = act(
+        &app,
+        &format!("/api/machines/{mid}/hibernate"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(hib_j.state, lab_core::JobState::Succeeded, "{hib_j:?}");
+
+    // Both interactive open_console and read_only watch-only reject Hibernated cleanly.
+    for body in [
+        json!({ "width": 1024, "height": 768, "dpi": 96 }),
+        json!({ "width": 1024, "height": 768, "dpi": 96, "read_only": true }),
+    ] {
+        let (s, v) = open(&app, &mid, ALICE, body).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert_api_error(&v, "conflict");
+        assert!(v["message"].as_str().unwrap().contains("hibernated"), "{v}");
+        assert!(
+            v["hint"].as_str().is_some_and(|h| h.contains("Resume")),
+            "{v}"
+        );
+    }
+
+    // Recordings remain accessible and streamable while hibernated.
+    let (s, list) = get(&app, &format!("/api/machines/{mid}/recordings"), ALICE).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], rec_id);
+
+    // Resume the machine -> recordings stay intact, active_consoles empty, and cloning produces
+    // an independent fork with no inherited recordings.
+    let start_j = act(
+        &app,
+        &format!("/api/machines/{mid}/start"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(start_j.state, lab_core::JobState::Succeeded, "{start_j:?}");
+
+    let (s, fork_resp) = post(
+        &app,
+        &format!("/api/machines/{mid}/clone"),
+        ALICE,
+        json!({ "name": "hib-console-fork" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{fork_resp}");
+    let fork_id = fork_resp["machine"]["id"].as_str().unwrap().to_owned();
+    let fork_j = wait_job(&app, fork_resp["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(fork_j.state, lab_core::JobState::Succeeded, "{fork_j:?}");
+
+    let (_, fork_recs) = get(&app, &format!("/api/machines/{fork_id}/recordings"), ALICE).await;
+    assert!(fork_recs.as_array().unwrap().is_empty(), "{fork_recs}");
+
+    // Deleting the fork leaves parent's recording file and row completely untouched.
+    let (s, del_j) = call(
+        &app,
+        "DELETE",
+        &format!("/api/machines/{fork_id}"),
+        Some(ALICE),
+        Some(json!({ "confirm_name": "hib-console-fork" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{del_j}");
+    let done = wait_job(&app, del_j["id"].as_str().unwrap()).await;
+    assert_eq!(done.state, lab_core::JobState::Succeeded, "{done:?}");
+
+    let rec_path = app
+        .state
+        .config
+        .recordings_dir()
+        .join(format!("{rec_id}.guac"));
+    assert!(rec_path.exists());
+    let (_, parent_recs) = get(&app, &format!("/api/machines/{mid}/recordings"), ALICE).await;
+    assert_eq!(parent_recs.as_array().unwrap().len(), 1);
+}

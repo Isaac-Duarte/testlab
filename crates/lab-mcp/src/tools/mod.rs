@@ -1,6 +1,7 @@
 //! MCP tool dispatch, scope/prefix/safety guardrails, job polling, and zip extraction.
 
 mod agent;
+mod create;
 mod discovery;
 mod guest;
 mod lifecycle;
@@ -77,8 +78,8 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "wait_for_job" => discovery::wait_for_job(client, config, args, progress).await,
         "cancel_job" => discovery::cancel_job(client, config, args).await,
         // VM Lifecycle
-        "create_machine" => lifecycle::create_machine(client, config, args, progress).await,
-        "create_machines" => lifecycle::create_machines(client, config, args, progress).await,
+        "create_machine" => create::create_machine(client, config, args, progress).await,
+        "create_machines" => create::create_machines(client, config, args, progress).await,
         "start_machine" => lifecycle::start_machine(client, config, args, progress).await,
         "stop_machine" => lifecycle::stop_machine(client, config, args, progress).await,
         "hibernate_machine" => lifecycle::hibernate_machine(client, config, args, progress).await,

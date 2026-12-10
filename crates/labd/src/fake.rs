@@ -1092,6 +1092,12 @@ impl Provider for FakeProvider {
             let src = vms
                 .get(&spec.source_backend_ref)
                 .ok_or_else(|| LabError::not_found(format!("VM {}", spec.source_backend_ref)))?;
+            if src.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{}' is hibernated", spec.source_backend_ref),
+                    Some("Resume it or use Force stop to discard its saved state before cloning."),
+                ));
+            }
             if let Some(ref snap) = spec.snapshot
                 && !src.snapshots.iter().any(|s| s.name == *snap)
             {

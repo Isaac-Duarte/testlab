@@ -226,14 +226,22 @@
 							{#if canUse || canManage}
 								<div class="row" style="gap:6px">
 									{#if canUse && onfork}
-										<button
-											type="button"
-											class="btn btn-sec btn-sm"
-											disabled={working || blocked}
-											onclick={() => onfork(s.name)}
-										>
-											<Icon name="fork" size={14} />Fork
-										</button>
+										{#if m.state === 'hibernated'}
+											<Tip text="Resume or discard saved state before forking.">
+												<button type="button" class="btn btn-sec btn-sm" disabled>
+													<Icon name="fork" size={14} />Fork
+												</button>
+											</Tip>
+										{:else}
+											<button
+												type="button"
+												class="btn btn-sec btn-sm"
+												disabled={working || blocked}
+												onclick={() => onfork(s.name)}
+											>
+												<Icon name="fork" size={14} />Fork
+											</button>
+										{/if}
 									{/if}
 									{#if canManage}
 										<button

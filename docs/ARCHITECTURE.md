@@ -44,9 +44,9 @@ The Rust workspace contains six crates under `crates/`:
 | Crate | Role | Key dependencies |
 |---|---|---|
 | `lab-core` | Leaf contract crate: domain models, API request/response types, `TokenScope`, `LabError`, `Provider` trait, `utoipa::ToSchema`, and `ts-rs` TypeScript exports | `serde`, `uuid`, `time`, `utoipa`, `ts-rs`, `thiserror` |
-| `lab-guac` | Guacamole client: maps `ConsoleEndpoint` to `guacd` parameters, runs the `guacd` TCP handshake, and relays instructions to/from WebSockets | `lab-core`, `tokio` |
-| `lab-libvirt` | KVM/libvirt backend implementing `Provider` over `qemu:///system`: domain XML generation, qcow2 linked clones, UEFI NVRAM, snapshots, QEMU Guest Agent exec/file transfer, ownership guards, and NIC/nwfilter control | `lab-core`, `virt`, `tokio`, `roxmltree` |
-| `lab-mcp` | Transport-agnostic MCP JSON-RPC 2.0 protocol, schema, and 40 tools behind `ApiTransport`, enforcing token scopes, optional `machine_prefix`, progress streaming, and sync wait caps | `lab-core`, `serde`, `serde_json` |
+| `lab-guac` | Guacamole client: maps `ConsoleEndpoint` to `guacd` parameters (including read-only live joins), runs the `guacd` TCP handshake, relays instructions to/from WebSockets, and tees bounded `.guac` session recordings | `lab-core`, `tokio` |
+| `lab-libvirt` | KVM/libvirt backend implementing `Provider` over `qemu:///system`: domain XML generation, qcow2 linked clones and independent CoW forks (`clone.rs`, `clone_xml.rs`), UEFI NVRAM, snapshots, `managedSave` hibernation, QEMU Guest Agent exec/file transfer, ownership guards, and NIC/nwfilter control | `lab-core`, `virt`, `tokio`, `roxmltree` |
+| `lab-mcp` | Transport-agnostic MCP JSON-RPC 2.0 protocol, schema, and 43 tools behind `ApiTransport`, enforcing token scopes, optional `machine_prefix`, progress streaming, and sync wait caps | `lab-core`, `serde`, `serde_json` |
 | `labd` | HTTP daemon: Axum routes, Streamable HTTP `/mcp`, Cloudflare Access JWKS/RS256 + scoped API token auth, HTTP hardening and rate limiting, SQLite persistence (`sqlx`), durable `JobManager`, reconciler, lifecycle sweep, image catalog/builds, ControlUp agent orchestration, network shaping, SSE bus, and embedded web/docs serving. Also builds `labd-e2e` behind `--features e2e` for browser tests | `lab-core`, `lab-guac`, `lab-libvirt`, `lab-mcp`, `axum`, `sqlx`, `aws-lc-rs`, `rust-embed` |
 | `labctl` | CLI client for `labd`'s HTTP API, table renderer, guided storage migration, local stdio `mcp` wrapper over `lab-mcp`, and `labctl doctor` host readiness checks | `lab-core`, `lab-mcp`, `clap`, `reqwest` |
 
@@ -54,7 +54,7 @@ The Rust workspace contains six crates under `crates/`:
 
 - **`lab-core` owns shared contracts.** Domain models, wire payloads, errors, and the `Provider` trait live in `lab-core` so `labd`, `labctl`, `lab-mcp`, and backends share zero HTTP, SQLite, or hypervisor dependencies.
 - **Adapters stay isolated.** `lab-libvirt` and `lab-guac` depend only on `lab-core`, never on `labd` or each other.
-- **`lab-mcp` eliminates MCP drift.** All 40 MCP tools live once in `lab-mcp` over `ApiTransport`. `labd`'s `POST /mcp` implements `ApiTransport` in-process via `tower::ServiceExt::oneshot` against `api::protected_routes`, so RBAC, validation, prefix guards, rate limits, and audit logs match the REST API identically; `labctl mcp` implements `ApiTransport` over `reqwest`.
+- **`lab-mcp` eliminates MCP drift.** All 43 MCP tools live once in `lab-mcp` over `ApiTransport`. `labd`'s `POST /mcp` implements `ApiTransport` in-process via `tower::ServiceExt::oneshot` against `api::protected_routes`, so RBAC, validation, prefix guards, rate limits, and audit logs match the REST API identically; `labctl mcp` implements `ApiTransport` over `reqwest`.
 - **Daemon talks to backends via `Provider`.** `labd` dispatches machine, snapshot, guest-agent, and network operations through `Provider` implementations (`LibvirtProvider` in production; fake providers in tests and E2E mode).
 - **Production binaries exclude test/E2E fakes.** E2E fake mode (`labd-e2e`, synthetic identities, `/__test/reset`) is gated behind `--features e2e`. CI verifies that no fake-mode markers exist in the default `labd` binary.
 - **`labctl` is an HTTP client.** All portal mutations go through `labd`'s `/api/*` endpoints; only `doctor` probes and offline storage migration touch the local host directly.
@@ -91,16 +91,18 @@ The Rust workspace contains six crates under `crates/`:
   - `Foreign` — stamped by another `labd` instance; hidden from listings and refused on every operation.
 - **Reconciler (`crates/labd/src/reconciler.rs`).** Runs on a timer and after job completion. It is strictly read-only toward backends (apart from claiming this instance's own legacy domains), refreshing state, IP addresses, and disk usage, reaping orphaned jobs, and removing adopted rows whose underlying VM disappeared.
 
-### Snapshots
+### Snapshots, Hibernation, and Instant CoW Forking
 
-- Testlab-created machines store UEFI NVRAM in qcow2 format (`VARS.qcow2`), enabling libvirt **internal snapshots** (`virDomainSnapshotCreateXML`) even for running Windows VMs with UEFI, Secure Boot, SMM, and TPM 2.0. Memory state and NVRAM are captured atomically in one file, and reverts work across running/stopped transitions.
-- Imported VMs with raw NVRAM fall back to external overlay snapshots stored under `<machines_dir>/<domain>/snapshots/`.
+- **Snapshots:** Testlab-created machines store UEFI NVRAM in qcow2 format (`VARS.qcow2`), enabling libvirt **internal snapshots** (`virDomainSnapshotCreateXML`) even for running Windows VMs with UEFI, Secure Boot, SMM, and TPM 2.0. Memory state and NVRAM are captured atomically in one file, and reverts work across running/stopped transitions. Imported VMs with raw NVRAM fall back to external overlay snapshots stored under `<machines_dir>/<domain>/snapshots/`.
+- **Hibernation (`managedSave`):** `POST /api/machines/{id}/hibernate` saves a running VM's memory state to disk and powers it off (`MachineState::Hibernated`), freeing RAM/vCPU quotas while keeping disk allocation. `start` resumes instantaneously, `stop --force` discards saved state, and mutating disk operations (`snapshot`, `clone`, `resize`, `export`, `archive`) guard against hibernated sources.
+- **Instant CoW forking (`crates/lab-libvirt/src/clone.rs`, `crates/labd/src/services/machines/clone.rs`):** `POST /api/machines/{id}/clone` forks a running/stopped machine or named internal snapshot into an independent machine (reflink copy or `qemu-img convert -B <golden_base>`). Forks never use another machine's mutable disk as a backing file, lock the source machine for the duration of the `Clone` job, and record nullable provenance metadata (`forked_from_machine_*`, `forked_from_snapshot`).
 
-### Browser Consoles
+### Browser Consoles, Read-Only Live Viewing, and Session Recording
 
-1. `POST /api/machines/{id}/console` (human Cloudflare Access session only) authorizes the caller, queries the provider for a `ConsoleEndpoint`, and issues a single-use 256-bit token stored in memory (`ConsoleTickets`, 60-second TTL, capped map size) bound to `user_id`.
-2. The browser upgrades `GET /api/console/ws` with that token. `labd` verifies the Cloudflare Access JWT, exact `Origin`, and `ticket.user_id == current_user.id`, redeems (and immediately consumes) the ticket, opens a session to `guacd` through `lab-guac`, and relays Guacamole instructions bidirectionally over the WebSocket.
-3. Active console sessions mark the machine active so idle auto-stop never interrupts an open console.
+1. `POST /api/machines/{id}/console` (`crates/labd/src/api/console/`, human Cloudflare Access session only) authorizes the caller, queries the provider for a `ConsoleEndpoint`, and issues a single-use 256-bit token stored in memory (`ConsoleTickets`, 60-second TTL, capped map size) bound to `user_id`.
+2. The browser upgrades `GET /api/console/ws` with that token. `labd` verifies the Cloudflare Access JWT, exact `Origin`, and `ticket.user_id == current_user.id`, redeems (and immediately consumes) the ticket, opens (or joins read-only via `ActiveConsoles` when `read_only: true`) a session to `guacd` through `lab-guac`, and relays Guacamole instructions bidirectionally over the WebSocket (dropping client input frames in read-only mode).
+3. When `record: true`, `lab-guac`'s `GuacRecorder` tees server-to-client visual frames (suppressing clipboard/file/pipe/argv streams and their payloads, bounded by `max_recording_mib`, mode `0600`) to `<data_dir>/recordings/<id>.guac`, served with HTTP `Range` support by `crates/labd/src/api/recordings.rs` (human-only stream/delete; read-only metadata listing via `GET /api/machines/{id}/recordings` and MCP `list_recordings`).
+4. Active console sessions mark the machine active so idle auto-stop/hibernate never interrupts an open console.
 
 ### Network Conditions
 
@@ -115,12 +117,12 @@ Each machine has a persisted `NetworkCondition` applied after initial setup and 
 
 Console traffic flows through libvirt/host VNC rather than the guest network, so consoles remain usable while a machine is `offline` or `isolated`.
 
-### Expiry and Idle Auto-Stop
+### Expiry and Idle Auto-Stop / Hibernate
 
-A background sweep (`crates/labd/src/lifecycle.rs`) manages only `Ours` machines that have no active job:
+A background sweep (`crates/labd/src/lifecycle/`) manages only `Ours` machines that have no active job:
 
 - **Expiry:** Logs `machine.expiry_warning` 24 hours before `expires_at` and deletes expired machines through normal delete jobs once monotonic grace periods pass (protecting against wall-clock jumps and restarts). Admins can switch automatic deletion off globally (`expiry_enabled`). Archived machines are never auto-deleted.
-- **Idle auto-stop:** Stops running machines that have seen no API mutations, open consoles, or jobs for `idle_stop_hours` (counted only after `labd` startup, skipped when `keep_running` is set).
+- **Idle auto-stop / hibernate:** Stops or hibernates (configurable via `idle_action`: `stop` default or `hibernate`) running machines that have seen no API mutations, open consoles, jobs, or sustained guest CPU activity for `idle_stop_hours` (counted only after `labd` startup, skipped when `keep_running` is set).
 
 ## Image Lifecycle
 
@@ -150,7 +152,7 @@ A background sweep (`crates/labd/src/lifecycle.rs`) manages only `Ours` machines
 
 | Role | Setting | Contents | Media expectation |
 |---|---|---|---|
-| Data | `data_dir` | Active VM disks, golden images, seed ISOs, build scratch, SQLite DB, agent installers | Fast local SSD/NVMe |
+| Data | `data_dir` | Active VM disks, golden images, seed ISOs, build scratch, SQLite DB, agent installers, `.guac` console recordings | Fast local SSD/NVMe |
 | Library | `library_dir` | Downloaded installer ISOs | Local or removable drive |
 | Archive | `archive_dir` | Archived machines and golden-image backups | Local or removable drive |
 

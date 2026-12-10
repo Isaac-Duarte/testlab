@@ -194,7 +194,8 @@
 		if (canUse) {
 			items.push({
 				label: 'Clone / Fork…',
-				aside: 'independent copy',
+				aside: m.state === 'hibernated' ? 'resume or force stop first' : 'independent copy',
+				disabled: m.state === 'hibernated',
 				run: () => openClone(null)
 			});
 		}

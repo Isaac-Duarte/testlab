@@ -7,22 +7,24 @@
 //! with its owner and admins.
 
 pub mod admission;
+pub mod clone;
 pub mod jobs;
 pub mod lifecycle;
+pub mod resize;
 
 pub use admission::{
     CheckedCreate, admit, batch_names, check_can_run, check_create, check_disk_quota,
     check_minimum, check_running_quota, check_running_quota_n, is_active, quota_applies,
     validate_name,
 };
+pub use clone::clone_machine;
 pub use jobs::{CLEAN_DESCRIPTION, CLEAN_DESCRIPTION_WITH_AGENT, CLEAN_SNAPSHOT, create_steps};
 pub(crate) use jobs::{run_delete, run_hibernate, run_stop};
 pub use lifecycle::{
-    BATCH_MAX, BATCH_MIN, clone_machine, create_machine, create_machines, delete_machine,
-    get_machine, hibernate_machine, list_machines, reboot_machine, resize_machine, start_machine,
-    stop_machine,
-    update_machine,
+    BATCH_MAX, BATCH_MIN, create_machine, create_machines, delete_machine, get_machine,
+    hibernate_machine, list_machines, reboot_machine, start_machine, stop_machine, update_machine,
 };
+pub use resize::resize_machine;
 
 use std::sync::Arc;
 

@@ -26,7 +26,7 @@ use virt::error::ErrorNumber;
 use virt::sys;
 
 use crate::clone_xml::{self, CloneXmlParams};
-use crate::connection::{Inner, is_active, lookup_for};
+use crate::connection::{Inner, has_managed_save, hibernated_conflict, is_active, lookup_for};
 use crate::disk::{self, DetailedImageInfo};
 use crate::error::from_virt;
 use crate::guard::{self, Access};
@@ -323,6 +323,12 @@ pub(crate) fn clone_blocking(
 
     let dom = lookup_for(inner, conn, src_name, Access::Use)?;
     let running = is_active(&dom, src_name)?;
+    if !running && has_managed_save(&dom) {
+        return Err(hibernated_conflict(
+            src_name,
+            "Resume it or use Force stop to discard its saved state before cloning.",
+        ));
+    }
 
     if let Some(net) = spec
         .network

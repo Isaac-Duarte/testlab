@@ -1,0 +1,40 @@
+# Example configuration for `lab-tart-node` on an Apple Silicon Mac.
+# Copy to ~/.config/lab-tart-node/config.toml (mode 0600) and fill in your secrets
+# or pass them via LAB_TART_* / CF_ACCESS_CLIENT_* environment variables.
+
+# Public WebSocket URL of your Testlab server (`https://...` also works and appends `/api/node/ws`).
+server_url = "wss://testlab.mrpete.dev/api/node/ws"
+
+# Must match `[tart].node_id` in labd.toml on the Linux host.
+node_id = "mac-node"
+node_name = "MacBook Pro (Apple Silicon)"
+
+# Path to a mode 0600 file containing the `labnode_...` secret minted via `labd node token-gen`.
+# Alternatively set `LAB_TART_TOKEN` in the environment.
+token_file = "/Users/you/.config/lab-tart-node/node.token"
+
+# Cloudflare Access Service Token headers (required when `labd` sits behind Cloudflare Access).
+# Alternatively set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` in the environment.
+# cf_client_id = "your-service-token-client-id.access"
+# cf_client_secret_file = "/Users/you/.config/lab-tart-node/cf-secret"
+
+# Maximum concurrent running macOS VMs (1 or 2; Apple Virtualization.framework caps macOS VMs at 2).
+max_vms = 1
+
+# RAM held back for macOS and your local desktop apps (MiB; 16384 = 16 GiB).
+memory_reserve_mib = 16384
+
+# Default virtual display resolution applied to new macOS VMs (`tart set --display`).
+display = "1440x900"
+
+# VNC backend: "experimental" (`--vnc-experimental`, recommended for guacd) or "screen_sharing" (`--vnc`).
+vnc_mode = "experimental"
+
+# Network mode: "nat" (default) or "softnet" (`--net-softnet`).
+network_mode = "nat"
+
+# Path to the Tart CLI binary (default: "tart" on PATH; on Apple Silicon Homebrew is /opt/homebrew/bin/tart).
+tart_bin = "tart"
+
+# Optional OCI base images to pre-pull on daemon startup so first VM creation is instant.
+pre_pull = ["ghcr.io/cirruslabs/macos-tahoe-base:latest"]

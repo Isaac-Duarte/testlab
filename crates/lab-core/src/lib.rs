@@ -30,6 +30,7 @@ pub mod keymap;
 pub mod model;
 pub mod mouse;
 pub mod network;
+pub mod node;
 pub mod procfs;
 pub mod provider;
 pub mod storage;
@@ -44,6 +45,7 @@ pub use network::{
     NetAvailability, NetLimits, NetPreset, NetShaping, NetworkCondition, NetworkMode,
     NetworkOptions,
 };
+pub use node::{NodeCapacity, NodeInfo, NodeStatus};
 pub use provider::{
     ConsoleEndpoint, ConsoleScope, CreateSpec, DiscoveredMachine, DomainSample, ExecOutput,
     MachineExport, NetworkPlan, NicInfo, Ownership, ProgressFn, Provider,

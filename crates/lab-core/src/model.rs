@@ -259,6 +259,9 @@ api_type! {
         /// location is usable right now (e.g. its USB drive is plugged in and mounted).
         #[serde(default)]
         pub storage: Vec<crate::StorageLocation>,
+        /// Remote compute nodes (e.g. Apple Silicon Mac Tart nodes) connected to this `labd`.
+        #[serde(default)]
+        pub nodes: Vec<crate::NodeInfo>,
     }
 
     /// One line of a job's log (`GET /api/jobs/{id}/log`).
@@ -272,24 +275,48 @@ api_type! {
 
 impl Resources {
     pub fn preset(p: &SizePreset, os: &OsFamily) -> Option<Self> {
-        let win = matches!(os, OsFamily::Windows);
-        Some(match p {
-            SizePreset::Small => Self {
+        Some(match (p, os) {
+            (SizePreset::Small, OsFamily::Windows) => Self {
                 vcpus: 2,
-                memory_mib: if win { 4096 } else { 2048 },
-                disk_gib: if win { 64 } else { 24 },
+                memory_mib: 4096,
+                disk_gib: 64,
             },
-            SizePreset::Medium => Self {
+            (SizePreset::Medium, OsFamily::Windows) => Self {
                 vcpus: 4,
-                memory_mib: if win { 8192 } else { 4096 },
-                disk_gib: if win { 80 } else { 40 },
+                memory_mib: 8192,
+                disk_gib: 80,
             },
-            SizePreset::Large => Self {
+            (SizePreset::Large, OsFamily::Windows) => Self {
                 vcpus: 8,
                 memory_mib: 16384,
-                disk_gib: if win { 128 } else { 80 },
+                disk_gib: 128,
             },
-            SizePreset::Custom => return None,
+            (SizePreset::Small, OsFamily::MacOs) => Self {
+                vcpus: 4,
+                memory_mib: 8192,
+                disk_gib: 50,
+            },
+            (SizePreset::Medium, OsFamily::MacOs) => Self {
+                vcpus: 6,
+                memory_mib: 12288,
+                disk_gib: 64,
+            },
+            (SizePreset::Small, OsFamily::Linux) => Self {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 24,
+            },
+            (SizePreset::Medium, OsFamily::Linux) => Self {
+                vcpus: 4,
+                memory_mib: 4096,
+                disk_gib: 40,
+            },
+            (SizePreset::Large, OsFamily::MacOs | OsFamily::Linux) => Self {
+                vcpus: 8,
+                memory_mib: 16384,
+                disk_gib: 80,
+            },
+            (SizePreset::Custom, _) => return None,
         })
     }
 }

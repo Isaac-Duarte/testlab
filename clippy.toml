@@ -11,6 +11,7 @@ disallowed-methods = [
 ]
 
 doc-valid-idents = [
+    "APFS",
     "AppDX",
     "BitLocker",
     "CSWSH",
@@ -26,6 +27,8 @@ doc-valid-idents = [
     "IPv4",
     "IPv6",
     "JWKS",
+    "LaunchAgent",
+    "LaunchDaemon",
     "LibVirt",
     "MiB",
     "NVMe",
@@ -47,6 +50,7 @@ doc-valid-idents = [
     "TypeScript",
     "VNC",
     "VirtIO",
+    "VirtioFS",
     "WebP",
     "WebSocket",
     "WinRM",

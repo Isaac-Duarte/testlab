@@ -216,6 +216,7 @@ describe('describeAudit', () => {
 		'machine.create',
 		'machine.start',
 		'machine.stop',
+		'machine.hibernate',
 		'machine.reboot',
 		'machine.delete',
 		'machine.expiry',
@@ -387,6 +388,51 @@ describe('describeAudit', () => {
 			details: '1 byte',
 			group: 'machines',
 			tone: 'neutral'
+		});
+	});
+
+	it('describes hibernation, resume, discard saved state, and idle action changes', () => {
+		expect(
+			describeAudit(
+				entry('machine.hibernate', { name: 'win11-dana', reason: 'idle', idle_hours: 4 })
+			)
+		).toMatchObject({
+			what: 'Hibernated machine',
+			on: 'win11-dana',
+			details: 'Idle for 4 h',
+			group: 'machines'
+		});
+		expect(
+			describeAudit(entry('machine.start', { name: 'win11-dana', resumed: true }))
+		).toMatchObject({
+			what: 'Resumed machine',
+			on: 'win11-dana',
+			details: 'From hibernation'
+		});
+		expect(
+			describeAudit(
+				entry('machine.stop', { name: 'win11-dana', force: true, discard_saved_state: true })
+			)
+		).toMatchObject({
+			what: 'Discarded saved state',
+			on: 'win11-dana'
+		});
+		expect(
+			describeAudit(
+				entry(
+					'host.lifecycle',
+					{
+						expiry_enabled: { before: true, after: true },
+						idle_stop_hours: { before: 4, after: 4 },
+						idle_action: { before: 'stop', after: 'hibernate' }
+					},
+					null
+				)
+			)
+		).toMatchObject({
+			what: 'Changed expiry and idle stop',
+			details: 'idle action hibernate',
+			group: 'admin'
 		});
 	});
 

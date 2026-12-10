@@ -113,6 +113,8 @@ pub const MUTATING_METHODS: &[&str] = &[
     "create",
     "start",
     "stop",
+    "hibernate",
+    "discard_saved_state",
     "reboot",
     "delete",
     "snapshot",
@@ -421,7 +423,42 @@ impl Provider for FakeProvider {
             std::future::pending::<()>().await;
         }
         self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated && !force {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is hibernated"),
+                    Some("Start it to resume, or use Force stop to discard its saved state."),
+                ));
+            }
             vm.state = MachineState::Stopped;
+            Ok(())
+        })
+    }
+
+    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
+        self.mutate("hibernate", backend_ref)?;
+        self.pause().await;
+        self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated {
+                return Ok(());
+            }
+            if vm.state != MachineState::Running {
+                return Err(LabError::invalid(
+                    format!("'{backend_ref}' is not running"),
+                    Some("Start the machine first."),
+                ));
+            }
+            vm.state = MachineState::Hibernated;
+            Ok(())
+        })
+    }
+
+    async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
+        self.mutate("discard_saved_state", backend_ref)?;
+        self.pause().await;
+        self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated {
+                vm.state = MachineState::Stopped;
+            }
             Ok(())
         })
     }
@@ -457,6 +494,12 @@ impl Provider for FakeProvider {
         self.mutate("snapshot", backend_ref)?;
         self.pause().await;
         self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is hibernated"),
+                    Some("Resume it or use Force stop to discard its saved state before taking a snapshot."),
+                ));
+            }
             if vm.snapshots.iter().any(|s| s.name == name) {
                 return Err(LabError::invalid(
                     format!("A snapshot called \"{name}\" already exists"),
@@ -839,6 +882,12 @@ impl Provider for FakeProvider {
     ) -> LabResult<lab_core::MachineExport> {
         self.mutate("export", backend_ref)?;
         let vm = self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is hibernated"),
+                    Some("Resume and stop it, or use Force stop to discard its saved state before archiving."),
+                ));
+            }
             if vm.state != MachineState::Stopped {
                 return Err(LabError::conflict(
                     format!("'{backend_ref}' is running"),
@@ -875,6 +924,12 @@ impl Provider for FakeProvider {
         self.mutate("flatten_disk", backend_ref)?;
         self.pause().await;
         self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is hibernated"),
+                    Some("Resume and stop it, or use Force stop to discard its saved state before making a base image."),
+                ));
+            }
             if vm.state != MachineState::Stopped {
                 return Err(LabError::conflict(
                     format!("'{backend_ref}' is running"),
@@ -985,6 +1040,12 @@ impl Provider for FakeProvider {
                         "'{backend_ref}' wasn't created by this Testlab, so it can't be resized"
                     ),
                     None,
+                ));
+            }
+            if vm.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is hibernated"),
+                    Some("Resume and stop it, or use Force stop to discard its saved state before resizing."),
                 ));
             }
             if vm.state != MachineState::Stopped {

@@ -89,6 +89,15 @@ pub async fn create_snapshot(
         )
         .into());
     }
+    if m.state == MachineState::Hibernated {
+        return Err(LabError::conflict(
+            format!("{} is hibernated", m.name),
+            Some(
+                "Resume it or use Force stop to discard its saved state before taking a snapshot.",
+            ),
+        )
+        .into());
+    }
     let provider = provider_for(&st, &m.provider)?;
     let (name, desc, backend_ref) = (
         req.name.clone(),

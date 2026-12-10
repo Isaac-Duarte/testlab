@@ -57,6 +57,13 @@
 	const names = $derived(list.map((s) => s.name));
 	const current = $derived(list.find((s) => s.is_current));
 	const blocked = $derived(m.state === 'creating' || m.state === 'deleting');
+	const blockedReason = $derived(
+		blocked
+			? 'Available once setup finishes.'
+			: m.state === 'hibernated'
+				? 'Resume or discard saved state before taking a snapshot.'
+				: ''
+	);
 	const working = $derived(!!jobs.activeFor(m.id));
 	const agentSnap = $derived(list.find((s) => s.name === BEFORE_AGENT));
 	const now = $derived(nowLines(current, list.length));
@@ -101,8 +108,8 @@
 				<p class="sm muted" style="margin-top:2px">Newest first.</p>
 			</div>
 			{#if canUse && !formOpen}
-				{#if blocked}
-					<Tip text="Available once setup finishes.">
+				{#if blockedReason}
+					<Tip text={blockedReason}>
 						<button type="button" class="btn btn-sec" disabled>
 							<Icon name="snapshot" />Take snapshot
 						</button>

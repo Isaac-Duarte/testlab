@@ -438,7 +438,9 @@ pub(crate) async fn run_stop(
     force: bool,
     limit: Duration,
 ) -> LabResult<()> {
-    let verb = if force {
+    let verb = if m.state == MachineState::Hibernated && force {
+        "Discarding saved state for"
+    } else if force {
         "Powering off"
     } else {
         "Shutting down"
@@ -466,6 +468,26 @@ pub(crate) async fn run_stop(
             message: e.to_string(),
             hint: Some(FORCE_STOP_HINT.into()),
         }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Save a running machine's memory state to disk (`managedSave`) and power it off.
+pub(crate) async fn run_hibernate(
+    st: AppState,
+    ctx: JobCtx,
+    provider: Arc<dyn Provider>,
+    m: Machine,
+) -> LabResult<()> {
+    ctx.update(format!("Hibernating {}", m.name), Some(0.2))
+        .await?;
+    let result = provider.hibernate(&m.backend_ref).await;
+    refresh_state(&st, &provider, &m, MachineState::Unknown).await?;
+    match result {
+        Ok(()) => {
+            ctx.update(format!("{} is hibernated", m.name), Some(1.0))
+                .await
+        }
         Err(e) => Err(e),
     }
 }

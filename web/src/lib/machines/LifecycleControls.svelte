@@ -43,14 +43,15 @@
 		);
 		if (r) {
 			queryClient.setQueryData(keys.machine(m.id), r);
-			toasts.success(on ? `${m.name} keeps running when idle` : `${m.name} stops when idle`);
+			const idleVerb = settings?.idle_action === 'hibernate' ? 'hibernates' : 'stops';
+			toasts.success(on ? `${m.name} keeps running when idle` : `${m.name} ${idleVerb} when idle`);
 		}
 	}
 
 	const idleHelp = $derived(
 		settings?.idle_stop_hours === 0
-			? 'Idle machines aren’t stopped on this host right now.'
-			: `Don’t stop it after ${settings?.idle_stop_hours ?? 4} h without use. For long-running tests.`
+			? 'Idle machines aren’t stopped or hibernated on this host right now.'
+			: `Don’t ${settings?.idle_action === 'hibernate' ? 'hibernate' : 'stop'} it after ${settings?.idle_stop_hours ?? 4} h without use. For long-running tests.`
 	);
 </script>
 

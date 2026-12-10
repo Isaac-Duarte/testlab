@@ -232,6 +232,7 @@ export const api = {
 	startMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/start`),
 	stopMachine: (id: string, req: StopRequest) =>
 		request<Job, StopRequest>('POST', `/machines/${enc(id)}/stop`, req),
+	hibernateMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/hibernate`),
 	rebootMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/reboot`),
 	/** Deletes itself this many days from now; null = never (owner or admin). */
 	setExpiry: (id: string, days: number | null) =>

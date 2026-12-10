@@ -11,6 +11,20 @@ describe('resize_machine status labels', () => {
 	});
 });
 
+describe('hibernated status and hibernate job labels', () => {
+	it('renders Hibernated with a moon shape and Hibernating while the job runs', () => {
+		expect(machineStatus('hibernated')).toEqual({
+			tone: 'pause',
+			shape: 'moon',
+			label: 'Hibernated'
+		});
+		const j = job({ kind: 'hibernate', state: 'running' });
+		expect(machineStatus('running', j).label).toBe('Hibernating');
+		expect(jobTitle(j, 'win11-dana')).toBe('Hibernating win11-dana');
+		expect(JOB_NAMES.hibernate).toBe('Hibernate');
+	});
+});
+
 describe('activeJobsSummary', () => {
 	it('counts running and waiting jobs separately', () => {
 		expect(activeJobsSummary([{ state: 'running' }, { state: 'running' }])).toBe('2 running');

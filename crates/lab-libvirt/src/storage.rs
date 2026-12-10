@@ -20,7 +20,9 @@ use virt::connect::Connect;
 use virt::domain::Domain;
 use virt::sys;
 
-use crate::connection::{Inner, facts, is_active, lookup, lookup_for, open};
+use crate::connection::{
+    Inner, facts, has_managed_save, hibernated_conflict, is_active, lookup, lookup_for, open,
+};
 use crate::error::from_virt;
 use crate::xml::esc;
 
@@ -416,13 +418,19 @@ impl Host {
         ))
     }
 
-    /// Define `def` again (see [`SavedDefinition::rewritten`]). Refuses running domains.
+    /// Define `def` again (see [`SavedDefinition::rewritten`]). Refuses running or hibernated domains.
     pub fn apply_definition(&self, def: &SavedDefinition) -> LabResult<()> {
         let dom = lookup(&self.conn, &def.name)?;
         if dom.is_active().unwrap_or(true) {
             return Err(LabError::conflict(
                 format!("'{}' is running", def.name),
                 Some("Stop it first."),
+            ));
+        }
+        if has_managed_save(&dom) {
+            return Err(hibernated_conflict(
+                &def.name,
+                "Resume and stop it, or discard its saved state first.",
             ));
         }
         apply_definition(&self.conn, def)
@@ -491,6 +499,12 @@ pub(crate) fn export_blocking(
         return Err(LabError::conflict(
             format!("'{name}' is running"),
             Some("Stop it first."),
+        ));
+    }
+    if has_managed_save(&dom) {
+        return Err(hibernated_conflict(
+            name,
+            "Resume and stop it, or use Force stop to discard its saved state before archiving.",
         ));
     }
     let mdir = inner.machine_dir(name);
@@ -568,6 +582,12 @@ pub(crate) fn flatten_disk_blocking(
         return Err(LabError::conflict(
             format!("'{name}' is running"),
             Some("Stop it first."),
+        ));
+    }
+    if has_managed_save(&dom) {
+        return Err(hibernated_conflict(
+            name,
+            "Resume and stop it, or use Force stop to discard its saved state before making a base image.",
         ));
     }
     let def = read_definition(conn, name)?;

@@ -5,7 +5,12 @@
 	import type { Job } from '#lib/api/types/Job.js';
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { Snapshot } from '#lib/api/types/Snapshot.js';
-	import { findCleanSnapshot, rebootMachine, stopMachine } from '#lib/data/actions.js';
+	import {
+		findCleanSnapshot,
+		hibernateMachine,
+		rebootMachine,
+		stopMachine
+	} from '#lib/data/actions.js';
 	import { clock } from '#lib/data/clock.svelte.js';
 	import { lifecycleQuery } from '#lib/data/queries.svelte.js';
 	import { archiveBlocker } from '#lib/domain/archive.js';
@@ -73,8 +78,15 @@
 	const menu: MenuItem[] = $derived.by(() => {
 		const items: MenuItem[] = [];
 		if (m.state === 'running') {
+			items.push({ label: 'Hibernate', run: () => void hibernateMachine(m) });
 			items.push({ label: 'Stop', run: () => void stopMachine(m) });
 			items.push({ label: 'Restart', run: () => void rebootMachine(m) });
+		} else if (m.state === 'hibernated') {
+			items.push({
+				label: 'Discard saved state',
+				aside: 'force stop',
+				run: () => void stopMachine(m, true)
+			});
 		}
 		if (canManage) items.push({ label: 'Reset to clean…', run: () => void openReset() });
 		if (canManage && !archiveBlocker(m))
@@ -82,10 +94,14 @@
 		items.push({ label: 'Snapshots and more', run: () => void goto(`${href}?tab=snapshots`) });
 		return items;
 	});
-	const hasMenu = $derived(canAct && !busy && (m.state === 'running' || m.state === 'stopped'));
+	const hasMenu = $derived(
+		canAct && !busy && (m.state === 'running' || m.state === 'stopped' || m.state === 'hibernated')
+	);
 	const lifecycle = lifecycleQuery();
 	const expiry = $derived(expiryChip(m, lifecycle.data, clock.now));
-	const idleSoon = $derived(busy ? null : idleWarning(m, clock.now));
+	const idleSoon = $derived(
+		busy ? null : idleWarning(m, clock.now, lifecycle.data?.idle_action ?? 'stop')
+	);
 </script>
 
 <article
@@ -97,6 +113,7 @@
 	<MachinePreview
 		{busy}
 		{archived}
+		hibernated={m.state === 'hibernated'}
 		tone={look.tone}
 		{terminal}
 		{kind}

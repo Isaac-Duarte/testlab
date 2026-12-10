@@ -50,8 +50,8 @@ use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::Response;
 use lab_core::{
-    DomainSample, JobKind, LabError, LabResult, LifecycleSettings, Machine, MachineState,
-    MachineStats, Ownership, ProviderKind,
+    DomainSample, IdleAction, JobKind, LabError, LabResult, LifecycleSettings, Machine,
+    MachineState, MachineStats, Ownership, ProviderKind,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -60,7 +60,7 @@ use crate::db;
 use crate::error::{BusyBackoff, is_db_busy};
 use crate::events::Event;
 use crate::reconciler::was_adopted;
-use crate::services::machines::{provider_for, run_delete, run_stop};
+use crate::services::machines::{provider_for, run_delete, run_hibernate, run_stop};
 use crate::state::AppState;
 
 /// How often the background pass runs.
@@ -85,11 +85,13 @@ pub const DEFAULT_IDLE_HOURS: u32 = 4;
 /// Settings-table keys (internal settings, not reachable through `/api/settings`).
 pub const EXPIRY_KEY: &str = "lifecycle.expiry_enabled";
 pub const IDLE_KEY: &str = "lifecycle.idle_stop_hours";
+pub const IDLE_ACTION_KEY: &str = "lifecycle.idle_action";
 
 pub fn default_settings() -> LifecycleSettings {
     LifecycleSettings {
         expiry_enabled: true,
         idle_stop_hours: DEFAULT_IDLE_HOURS,
+        idle_action: IdleAction::Stop,
     }
 }
 
@@ -124,6 +126,8 @@ pub struct Report {
     pub would_delete: Vec<Uuid>,
     /// Idle stop jobs submitted.
     pub stopped: Vec<Uuid>,
+    /// Idle hibernate jobs submitted.
+    pub hibernated: Vec<Uuid>,
     /// A wall-clock jump was detected in this pass.
     pub clock_jump: bool,
     /// Audit entries deleted for being older than the configured retention period.
@@ -364,6 +368,9 @@ pub async fn init(st: &AppState) -> LabResult<()> {
         idle_stop_hours: db::get_setting(&st.db, IDLE_KEY)
             .await?
             .unwrap_or(d.idle_stop_hours),
+        idle_action: db::get_setting(&st.db, IDLE_ACTION_KEY)
+            .await?
+            .unwrap_or(d.idle_action),
     });
     Ok(())
 }
@@ -372,6 +379,7 @@ pub async fn init(st: &AppState) -> LabResult<()> {
 pub async fn save_settings(st: &AppState, s: &LifecycleSettings, by: &str) -> LabResult<()> {
     db::set_setting_by(&st.db, EXPIRY_KEY, &s.expiry_enabled, by).await?;
     db::set_setting_by(&st.db, IDLE_KEY, &s.idle_stop_hours, by).await?;
+    db::set_setting_by(&st.db, IDLE_ACTION_KEY, &s.idle_action, by).await?;
     st.lifecycle.set_settings(s.clone());
     Ok(())
 }
@@ -774,9 +782,71 @@ async fn idle(
     if now.wall - since < limit {
         return Ok(());
     }
-    stop_idle(st, m, since, settings.idle_stop_hours).await?;
-    report.stopped.push(m.id);
+    match settings.idle_action {
+        IdleAction::Stop => {
+            stop_idle(st, m, since, settings.idle_stop_hours).await?;
+            report.stopped.push(m.id);
+        }
+        IdleAction::Hibernate => {
+            hibernate_idle(st, m, since, settings.idle_stop_hours).await?;
+            report.hibernated.push(m.id);
+        }
+    }
     Ok(())
+}
+
+async fn hibernate_idle(
+    st: &AppState,
+    m: &Machine,
+    since: OffsetDateTime,
+    hours: u32,
+) -> LabResult<()> {
+    let provider = provider_for(st, &m.provider)?;
+    let (st2, m2) = (st.clone(), m.clone());
+    let job = st
+        .jobs
+        .submit(
+            JobKind::Hibernate,
+            Some(m.id),
+            m.owner_id,
+            format!("Hibernating {}: idle for {hours} h", m.name),
+            move |ctx| async move {
+                // Someone may have used it, or switched Keep running on, since the pass.
+                let now = db::get_machine(&st2.db, m2.id)
+                    .await?
+                    .ok_or_else(|| LabError::not_found("That machine"))?;
+                if now.keep_running
+                    || now.last_activity_at != m2.last_activity_at
+                    || st2.lifecycle.idle_since(&now) > since
+                    || now.state != MachineState::Running
+                    || st2.lifecycle.console_open(now.id)
+                {
+                    return ctx
+                        .update(format!("Kept {} running: it's in use", now.name), Some(1.0))
+                        .await;
+                }
+                // Said on the card once it's hibernated; any other state change clears it.
+                db::set_idle_stopped(&st2.db, now.id, Some(hours)).await?;
+                run_hibernate(st2, ctx, provider, now).await
+            },
+        )
+        .await?;
+    tracing::info!(machine = %m.name, owner = %m.owner_login, idle_since = %db::fmt_ts(since), "hibernating an idle machine");
+    db::audit_system(
+        &st.db,
+        "machine.hibernate",
+        "machine",
+        Some(m.id.to_string()),
+        serde_json::json!({
+            "name": m.name,
+            "owner": m.owner_login,
+            "reason": "idle",
+            "idle_hours": hours,
+            "idle_since": db::fmt_ts(since),
+            "job_id": job.id,
+        }),
+    )
+    .await
 }
 
 async fn stop_idle(st: &AppState, m: &Machine, since: OffsetDateTime, hours: u32) -> LabResult<()> {

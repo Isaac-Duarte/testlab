@@ -2,6 +2,7 @@
 	// Team page (admins): automatic deletion of expired machines and idle auto-stop
 	// (GET/PATCH /api/host/lifecycle). Only machines Testlab created are ever touched.
 	import { api } from '#lib/api/client.js';
+	import type { IdleAction } from '#lib/api/types/IdleAction.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
 	import { lifecycleQuery } from '#lib/data/queries.svelte.js';
 	import { keys, queryClient } from '#lib/data/query.js';
@@ -16,6 +17,7 @@
 	let editing = $state(false);
 	let expiry = $state(true);
 	let hours = $state(4);
+	let idleAction = $state<IdleAction>('stop');
 	let saving = $state(false);
 	const problem = $derived(
 		!Number.isInteger(hours) || hours < 0 || hours > 720 ? 'Enter whole hours from 0 to 720.' : ''
@@ -25,7 +27,12 @@
 		if (problem) return;
 		saving = true;
 		const r = await attempt(
-			() => api.updateLifecycle({ expiry_enabled: expiry, idle_stop_hours: hours }),
+			() =>
+				api.updateLifecycle({
+					expiry_enabled: expiry,
+					idle_stop_hours: hours,
+					idle_action: idleAction
+				}),
 			'Couldn’t change automatic cleanup',
 			() => void save()
 		);
@@ -68,7 +75,9 @@
 				</span>
 			</label>
 			<div class="field" style="gap:4px">
-				<label class="label" for="idle-hours">Stop idle machines after (hours)</label>
+				<label class="label" for="idle-hours">
+					{idleAction === 'hibernate' ? 'Hibernate' : 'Stop'} idle machines after (hours)
+				</label>
 				<input
 					id="idle-hours"
 					class="input num sm"
@@ -84,6 +93,23 @@
 				<span id="idle-help" class="xs {problem ? 'err-text' : 'muted'}">
 					{problem ||
 						'Idle: no open console, no job and no action on it. 0 = never. Keep running on a machine opts it out.'}
+				</span>
+			</div>
+			<div class="field" style="gap:4px">
+				<label class="label" for="idle-action">Idle action</label>
+				<select
+					id="idle-action"
+					class="input sm"
+					style="max-width:260px"
+					bind:value={idleAction}
+					disabled={hours === 0}
+					aria-describedby="idle-action-help"
+				>
+					<option value="stop">Stop (shut down)</option>
+					<option value="hibernate">Hibernate (save memory to disk)</option>
+				</select>
+				<span id="idle-action-help" class="xs muted">
+					Hibernate frees RAM while keeping open windows and processes for the next resume.
 				</span>
 			</div>
 			<div class="row" style="gap:8px">
@@ -107,7 +133,9 @@
 				<div class="row" style="gap:6px">
 					<dt class="muted">Idle machines:</dt>
 					<dd style="margin:0">
-						{s.idle_stop_hours ? `stopped after ${s.idle_stop_hours} h` : 'never stopped'}
+						{s.idle_stop_hours
+							? `${s.idle_action === 'hibernate' ? 'hibernated' : 'stopped'} after ${s.idle_stop_hours} h`
+							: 'never stopped'}
 					</dd>
 				</div>
 			</dl>
@@ -117,6 +145,7 @@
 				onclick={() => {
 					expiry = s.expiry_enabled;
 					hours = s.idle_stop_hours;
+					idleAction = s.idle_action;
 					editing = true;
 				}}
 			>

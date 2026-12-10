@@ -233,6 +233,16 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         .await
     }
 
+    pub async fn hibernate(&self, id: Uuid) -> ClientResult<Job> {
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/hibernate"),
+            None,
+            None,
+        )
+        .await
+    }
+
     pub async fn reboot(&self, id: Uuid) -> ClientResult<Job> {
         self.decode(
             HttpMethod::Post,

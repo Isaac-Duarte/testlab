@@ -412,7 +412,7 @@ async fn settings_switch_and_dry_run() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         v,
-        json!({ "expiry_enabled": true, "idle_stop_hours": 4 }),
+        json!({ "expiry_enabled": true, "idle_stop_hours": 4, "idle_action": "stop" }),
         "defaults"
     );
 
@@ -427,7 +427,10 @@ async fn settings_switch_and_dry_run() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v, json!({ "expiry_enabled": false, "idle_stop_hours": 0 }));
+    assert_eq!(
+        v,
+        json!({ "expiry_enabled": false, "idle_stop_hours": 0, "idle_action": "stop" })
+    );
     let (_, v) = get(&app, "/api/host/lifecycle", BOB).await;
     assert_eq!(v["expiry_enabled"], false);
     // Kept in the database, so a restarted labd loads it.
@@ -917,4 +920,354 @@ async fn cpu_counter_reset_after_reboot_resets_baseline_safely() {
     assert!((stats.cpu_pct - 20.0).abs() < 1e-3, "{stats:?}");
     assert_eq!(stats.memory_used_mib, None);
     assert_eq!(stats.memory_total_mib, 2048);
+}
+
+#[tokio::test]
+async fn hibernate_resume_discard_and_guards() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    get(&app, "/api/me", BOB).await;
+    let m = id_of(&create_ready(&app, ALICE, "hib-box").await);
+
+    // Non-owner cannot hibernate an unshared machine.
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{m}/hibernate"),
+        BOB,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // Sharing lets BOB hibernate it (same RBAC as stop).
+    let (s, _) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{m}"),
+        Some(ALICE),
+        Some(json!({ "shared": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Set a non-normal network condition so we can verify resume reapplies it.
+    let (s, _) = put(
+        &app,
+        &format!("/api/machines/{m}/network"),
+        ALICE,
+        json!({ "mode": "offline" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Hibernate running machine.
+    let job = act(
+        &app,
+        &format!("/api/machines/{m}/hibernate"),
+        BOB,
+        json!({}),
+    )
+    .await;
+    assert_eq!(job.kind, lab_core::JobKind::Hibernate);
+    assert_eq!(job.state, JobState::Succeeded);
+    let rec = machine(&app, m).await.unwrap();
+    assert_eq!(rec.state, MachineState::Hibernated);
+    assert!(rec.ip_address.is_none());
+
+    // Audit log recorded machine.hibernate by BOB.
+    let audit = audit_for(&app, m).await;
+    assert!(
+        audit
+            .iter()
+            .any(|e| e["action"] == "machine.hibernate" && e["user_login"] == BOB),
+        "{audit:?}"
+    );
+
+    // Idempotent when already hibernated.
+    let job = act(
+        &app,
+        &format!("/api/machines/{m}/hibernate"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded);
+    assert_eq!(
+        machine(&app, m).await.unwrap().state,
+        MachineState::Hibernated
+    );
+
+    // Graceful stop (force: false) refuses hibernated machine with clear hint.
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{m}/stop"),
+        ALICE,
+        json!({ "force": false }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+
+    // Snapshot creation and resize are refused while hibernated.
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{m}/snapshots"),
+        ALICE,
+        json!({ "name": "while-hib", "description": "" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{m}/resize"),
+        ALICE,
+        json!({ "vcpus": 4 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+
+    // Resume via Start restores Running state and reapplies network condition.
+    app.provider.clear_calls();
+    let job = act(&app, &format!("/api/machines/{m}/start"), ALICE, json!({})).await;
+    assert_eq!(job.state, JobState::Succeeded);
+    assert_eq!(machine(&app, m).await.unwrap().state, MachineState::Running);
+    let calls = app.provider.calls();
+    assert!(
+        calls.iter().any(|c| c.starts_with("apply_network:")),
+        "expected network condition reapply on resume: {calls:?}"
+    );
+
+    // Hibernate again, then Force stop discards saved state -> Stopped.
+    act(
+        &app,
+        &format!("/api/machines/{m}/hibernate"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        machine(&app, m).await.unwrap().state,
+        MachineState::Hibernated
+    );
+
+    let job = act(
+        &app,
+        &format!("/api/machines/{m}/stop"),
+        ALICE,
+        json!({ "force": true }),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded);
+    assert_eq!(machine(&app, m).await.unwrap().state, MachineState::Stopped);
+
+    // Hibernating a stopped machine is rejected with 409 Conflict.
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{m}/hibernate"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+
+    // Reverting a hibernated machine to an existing snapshot succeeds.
+    act(&app, &format!("/api/machines/{m}/start"), ALICE, json!({})).await;
+    let job = act(
+        &app,
+        &format!("/api/machines/{m}/snapshots"),
+        ALICE,
+        json!({ "name": "before-hib", "description": "" }),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    act(
+        &app,
+        &format!("/api/machines/{m}/hibernate"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    let job = act(
+        &app,
+        &format!("/api/machines/{m}/snapshots/before-hib/revert"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert_eq!(machine(&app, m).await.unwrap().state, MachineState::Running);
+
+    // Deleting a hibernated machine succeeds cleanly.
+    act(
+        &app,
+        &format!("/api/machines/{m}/hibernate"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    let (s, v) = call(
+        &app,
+        "DELETE",
+        &format!("/api/machines/{m}"),
+        Some(ALICE),
+        Some(json!({ "confirm_name": "hib-box" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let job = wait_job(&app, v["id"].as_str().unwrap()).await;
+    assert_eq!(job.state, JobState::Succeeded);
+    assert!(machine(&app, m).await.is_none());
+}
+
+#[tokio::test]
+async fn hibernated_frees_running_quota_and_checks_admission_on_resume() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let (_, bob) = get(&app, "/api/me", BOB).await;
+    let bob_id = bob["id"].as_str().unwrap();
+
+    // Give BOB quota for 1 running machine (2 vCPUs, 2 GiB RAM) and 60 GiB disk.
+    let (s, v) = call(
+        &app,
+        "PATCH",
+        &format!("/api/users/{bob_id}"),
+        Some(ALICE),
+        Some(json!({
+            "quota": {
+                "max_vcpus": 2,
+                "max_memory_mib": 2048,
+                "max_disk_gib": 60,
+                "max_running": 1
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // BOB creates first small Linux VM (2 vCPU, 2 GiB RAM, 24 GiB disk).
+    let m1 = id_of(&create_ready(&app, BOB, "bob-1").await);
+
+    // Second VM fails running quota while bob-1 is running.
+    let (s, v) = post(
+        &app,
+        "/api/machines",
+        BOB,
+        json!({
+            "name": "bob-2",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04-server",
+            "size": "small",
+            "take_clean_snapshot": false
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+
+    // Hibernate bob-1: frees running quota (vCPU, RAM, max_running), keeps 24 GiB disk quota.
+    act(
+        &app,
+        &format!("/api/machines/{m1}/hibernate"),
+        BOB,
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        machine(&app, m1).await.unwrap().state,
+        MachineState::Hibernated
+    );
+
+    // Now bob-2 fits! (Total disk = 48 <= 60 GiB, running = 1 <= 1).
+    let m2 = id_of(&create_ready(&app, BOB, "bob-2").await);
+
+    // Resuming bob-1 while bob-2 is running fails running quota.
+    let (s, v) = post(&app, &format!("/api/machines/{m1}/start"), BOB, json!({})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+
+    // Stop bob-2, but drop host available RAM so host admission blocks resuming bob-1.
+    act(
+        &app,
+        &format!("/api/machines/{m2}/stop"),
+        BOB,
+        json!({ "force": true }),
+    )
+    .await;
+    app.probe.set_available(1024);
+    let (s, v) = post(&app, &format!("/api/machines/{m1}/start"), BOB, json!({})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+
+    // Restore host RAM: bob-1 resumes cleanly.
+    app.probe.set_available(48 * 1024);
+    let job = act(&app, &format!("/api/machines/{m1}/start"), BOB, json!({})).await;
+    assert_eq!(job.state, JobState::Succeeded);
+    assert_eq!(
+        machine(&app, m1).await.unwrap().state,
+        MachineState::Running
+    );
+}
+
+#[tokio::test]
+async fn idle_hibernate_after_configured_hours() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+
+    // Switch idle_action to hibernate and verify persistence + audit + reload.
+    let (s, v) = patch_lifecycle(
+        &app,
+        ALICE,
+        json!({ "idle_stop_hours": 2, "idle_action": "hibernate" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({ "expiry_enabled": true, "idle_stop_hours": 2, "idle_action": "hibernate" })
+    );
+    let stored: Option<lab_core::IdleAction> =
+        db::get_setting(&app.state.db, lifecycle::IDLE_ACTION_KEY)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(lab_core::IdleAction::Hibernate));
+    lifecycle::init(&app.state).await.unwrap();
+    assert_eq!(
+        app.state.lifecycle.settings().idle_action,
+        lab_core::IdleAction::Hibernate
+    );
+
+    let m = id_of(&create_ready(&app, ALICE, "idle-hib").await);
+    let t = app.state.lifecycle.now();
+
+    // Still active before 2 hours.
+    let r = lifecycle::sweep(&app.state, t.after(HOUR + 59 * MIN))
+        .await
+        .unwrap();
+    assert!(r.hibernated.is_empty(), "{r:?}");
+    assert!(r.stopped.is_empty(), "{r:?}");
+
+    // Past 2 hours: sweep hibernates it instead of stopping it.
+    let r = lifecycle::sweep(&app.state, t.after(2 * HOUR + MIN))
+        .await
+        .unwrap();
+    assert_eq!(r.hibernated, vec![m], "{r:?}");
+    assert!(r.stopped.is_empty(), "{r:?}");
+    wait_idle(&app, m).await;
+
+    let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;
+    assert_eq!(v["state"], "hibernated", "{v}");
+    assert_eq!(v["idle_stopped_hours"], 2, "{v}");
+
+    // System audit log recorded machine.hibernate with reason = idle.
+    let audit = audit_for(&app, m).await;
+    let hib = audit
+        .iter()
+        .find(|e| e["action"] == "machine.hibernate")
+        .unwrap();
+    assert_eq!(hib["user_login"], "system");
+    assert_eq!(hib["detail"]["reason"], "idle");
+    assert_eq!(hib["detail"]["idle_hours"], 2);
+
+    // Resuming clears idle_stopped_hours.
+    act(&app, &format!("/api/machines/{m}/start"), ALICE, json!({})).await;
+    let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;
+    assert_eq!(v["state"], "running", "{v}");
+    assert_eq!(v["idle_stopped_hours"], Value::Null, "{v}");
 }

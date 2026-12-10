@@ -24,8 +24,9 @@ Commands:
   create           Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota and host RAM are checked for all of them first). Example: `labctl create agent-test --os ubuntu-24.04-server --count 3 --net offline --wait`
   net              Show or change a machine's network condition, live (no restart). Examples: `labctl net web-1 offline`, `labctl net web-1 slow_wan`, `labctl net web-1 slow --delay 200 --loss 2 --rate 1000`, `labctl net web-1 isolated --group lab1`, `labctl net web-1 normal`
   net-conditions   The slow-network presets, the bounds of custom values, and what this host supports
-  start            Start a machine
-  stop             Shut a machine down (asks the guest OS; --force powers it off)
+  start            Start a stopped machine, or resume a hibernated machine
+  stop             Shut a machine down (asks the guest OS; --force powers it off or discards saved hibernation state)
+  hibernate        Hibernate a running machine: save its memory state to disk and power it off (holds no RAM or vCPUs). Start it again to resume where it left off, or use `labctl stop --force` to discard saved state
   reboot           Reboot a running machine
   resize           Change a machine's vCPUs, memory, and/or disk size (disk is grow-only). The machine must be stopped unless `--restart` is passed. Examples: `labctl resize web-1 --size medium --wait`, `labctl resize web-1 --cpus 4 --memory-gib 8 --restart --wait`, `labctl resize web-1 --disk-gib 80 --wait`
   archive          Archive a machine: stop it, copy it (compressed, self-contained) into the archive folder, and remove it from the host. It stays listed as archived until restored
@@ -442,7 +443,7 @@ Options:
 ## labctl start
 
 ```text
-Start a machine
+Start a stopped machine, or resume a hibernated machine
 
 Usage: labctl start [OPTIONS] <MACHINE>
 
@@ -482,7 +483,7 @@ Options:
 ## labctl stop
 
 ```text
-Shut a machine down (asks the guest OS; --force powers it off)
+Shut a machine down (asks the guest OS; --force powers it off or discards saved hibernation state)
 
 Usage: labctl stop [OPTIONS] <MACHINE>
 
@@ -492,8 +493,48 @@ Arguments:
 
 Options:
       --force
-          Power off immediately instead of a graceful shutdown
+          Power off immediately instead of a graceful shutdown (or discard saved hibernation state)
 
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl hibernate
+
+```text
+Hibernate a running machine: save its memory state to disk and power it off (holds no RAM or vCPUs). Start it again to resume where it left off, or use `labctl stop --force` to discard saved state
+
+Usage: labctl hibernate [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
       --url <URL>
           labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           

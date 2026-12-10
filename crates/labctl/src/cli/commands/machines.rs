@@ -288,6 +288,13 @@ pub(crate) async fn stop(
     ctx.finish_job(PendingJob::new(job, raw, &what, true)).await
 }
 
+pub(crate) async fn hibernate(ctx: &mut Context<'_>, machine: &str) -> Result<(), ClientError> {
+    let m = ctx.client.resolve(machine).await?;
+    let (job, raw) = ctx.client.hibernate(m.id).await?;
+    let what = format!("Hibernate {}", m.name);
+    ctx.finish_job(PendingJob::new(job, raw, &what, true)).await
+}
+
 pub(crate) async fn reboot(ctx: &mut Context<'_>, machine: &str) -> Result<(), ClientError> {
     let m = ctx.client.resolve(machine).await?;
     let (job, raw) = ctx.client.reboot(m.id).await?;

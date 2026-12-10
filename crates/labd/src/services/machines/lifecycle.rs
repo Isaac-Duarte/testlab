@@ -15,7 +15,7 @@ use super::admission::{
     admit, batch_names, check_can_run, check_create, check_disk_quota, check_minimum,
     check_running_quota, validate_name,
 };
-use super::jobs::{run_delete, run_reboot, run_resize, run_stop, submit_create};
+use super::jobs::{run_delete, run_hibernate, run_reboot, run_resize, run_stop, submit_create};
 use super::{
     AuditedJobSpec, audit, audited_job, emit_machine, load_manageable, load_usable, load_visible,
     machine_job, not_archived, not_while_transient, provider_for, refresh_state, set_state,
@@ -164,6 +164,7 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
 
     // Mark starting before queueing so concurrent admissions count its RAM.
     let previous = m.state;
+    let resuming = previous == MachineState::Hibernated;
     set_state(st, id, MachineState::Starting, None).await?;
     let st2 = st.clone();
     let m2 = m.clone();
@@ -173,14 +174,29 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
         AuditedJobSpec {
             kind: JobKind::StartMachine,
             machine: &m,
-            message: format!("Waiting to start {}", m.name),
+            message: if resuming {
+                format!("Waiting to resume {}", m.name)
+            } else {
+                format!("Waiting to start {}", m.name)
+            },
             steps: vec![],
             action: "machine.start",
-            detail: serde_json::json!({}),
+            detail: if resuming {
+                serde_json::json!({ "resumed": true })
+            } else {
+                serde_json::json!({})
+            },
         },
         move |ctx| async move {
-            ctx.update(format!("Starting {}", m2.name), Some(0.3))
-                .await?;
+            ctx.update(
+                if resuming {
+                    format!("Resuming {}", m2.name)
+                } else {
+                    format!("Starting {}", m2.name)
+                },
+                Some(0.3),
+            )
+            .await?;
             if let Err(e) = provider.start(&m2.backend_ref).await {
                 let _ = refresh_state(&st2, &provider, &m2, previous).await;
                 return Err(e);
@@ -242,6 +258,13 @@ pub async fn stop_machine(
         )
         .await;
     }
+    if m.state == MachineState::Hibernated && !req.force {
+        return Err(LabError::conflict(
+            format!("{} is hibernated", m.name),
+            Some("Start it to resume, or use Force stop to discard its saved state."),
+        ));
+    }
+    let discarding = m.state == MachineState::Hibernated && req.force;
     let (st2, m2, force) = (st.clone(), m.clone(), req.force);
     let limit = Duration::from_secs(st.config.stop_timeout_secs);
     audited_job(
@@ -250,12 +273,59 @@ pub async fn stop_machine(
         AuditedJobSpec {
             kind: JobKind::StopMachine,
             machine: &m,
-            message: format!("Waiting to stop {}", m.name),
+            message: if discarding {
+                format!("Waiting to discard saved state for {}", m.name)
+            } else {
+                format!("Waiting to stop {}", m.name)
+            },
             steps: vec![],
             action: "machine.stop",
-            detail: serde_json::json!({ "force": req.force }),
+            detail: if discarding {
+                serde_json::json!({ "force": true, "discard_saved_state": true })
+            } else {
+                serde_json::json!({ "force": req.force })
+            },
         },
         move |ctx| async move { run_stop(st2, ctx, provider, m2, force, limit).await },
+    )
+    .await
+}
+
+pub async fn hibernate_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Job> {
+    let m = load_usable(st, user, id).await?;
+    st.jobs.ensure_idle(id)?;
+    not_while_transient(&m)?;
+    let provider = provider_for(st, &m.provider)?;
+    if m.state == MachineState::Hibernated {
+        return machine_job(
+            st,
+            user,
+            JobKind::Hibernate,
+            &m,
+            format!("Hibernating {}", m.name),
+            |ctx| async move { ctx.update("Already hibernated", Some(1.0)).await },
+        )
+        .await;
+    }
+    if m.state != MachineState::Running {
+        return Err(LabError::conflict(
+            "This machine isn't running",
+            Some("Only running machines can be hibernated."),
+        ));
+    }
+    let (st2, m2) = (st.clone(), m.clone());
+    audited_job(
+        st,
+        user,
+        AuditedJobSpec {
+            kind: JobKind::Hibernate,
+            machine: &m,
+            message: format!("Waiting to hibernate {}", m.name),
+            steps: vec![],
+            action: "machine.hibernate",
+            detail: serde_json::json!({}),
+        },
+        move |ctx| run_hibernate(st2, ctx, provider, m2),
     )
     .await
 }
@@ -394,6 +464,14 @@ pub async fn resize_machine(
                 ));
             }
             true
+        }
+        MachineState::Hibernated => {
+            return Err(LabError::conflict(
+                format!("{} is hibernated", m.name),
+                Some(
+                    "Resume and stop it, or use Force stop to discard its saved state before resizing.",
+                ),
+            ));
         }
         _ => {
             return Err(LabError::conflict(

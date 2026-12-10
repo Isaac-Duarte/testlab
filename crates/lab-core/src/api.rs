@@ -238,15 +238,29 @@ api_type! {
         pub memory_reserve_mib: Option<u64>,
     }
 
+    /// Action labd takes when a running machine is idle for `idle_stop_hours`.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum IdleAction {
+        /// Shut the machine down (graceful shutdown, then power off on timeout).
+        #[default]
+        Stop,
+        /// Save the machine's memory state to disk so it resumes where it left off.
+        Hibernate,
+    }
+
     /// `GET /api/host/lifecycle` (everyone) and the response of `PATCH` (admins): automatic
     /// handling of expired and idle machines. Only machines labd created are ever touched.
     pub struct LifecycleSettings {
         /// Delete machines whose `expires_at` has passed (default on). Off: nothing is
         /// deleted, labd only logs what it would delete.
         pub expiry_enabled: bool,
-        /// Stop running machines after this many hours without activity (no open console,
-        /// no job, no API action on it). 0 = off. Default 4.
+        /// Stop or hibernate running machines after this many hours without activity (no open
+        /// console, no job, no API action on it). 0 = off. Default 4.
         pub idle_stop_hours: u32,
+        /// Action taken when a running machine reaches `idle_stop_hours` (`stop` or `hibernate`).
+        #[serde(default)]
+        pub idle_action: IdleAction,
     }
 
     /// `PATCH /api/host/lifecycle` (admins); omitted fields are unchanged.
@@ -259,6 +273,10 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub idle_stop_hours: Option<u32>,
+        /// Action taken when a running machine reaches `idle_stop_hours` (`stop` or `hibernate`).
+        #[serde(default)]
+        #[ts(optional)]
+        pub idle_action: Option<IdleAction>,
     }
 
     /// `PUT /api/machines/{id}/expiry` (owner or admin).
@@ -706,7 +724,7 @@ api_type! {
         /// Discovery, capacity, catalog, images, machines, snapshots, jobs, and logs read access.
         #[serde(rename = "lab:read")]
         Read,
-        /// Create, start, stop, reboot, resize, delete machines, snapshots, base images, and network shaping.
+        /// Create, start, stop, hibernate, reboot, resize, delete machines, snapshots, base images, and network shaping.
         #[serde(rename = "lab:vm")]
         Vm,
         /// Install, check, collect logs, and uninstall the ControlUp agent.

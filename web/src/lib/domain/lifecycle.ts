@@ -1,6 +1,7 @@
 // Expiry ("Deletes itself") and idle auto-stop, as people read them. labd does the
 // work; these only word it. `idle_stop_at` comes from labd (it knows about open consoles
 // and running jobs); `expires_at` is the stored date.
+import type { IdleAction } from '#lib/api/types/IdleAction.js';
 import type { LifecycleSettings } from '#lib/api/types/LifecycleSettings.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import { dateOnly, plural } from './format.js';
@@ -11,8 +12,16 @@ export const IDLE_WARN_MS = 60 * 60_000;
 /** Choices for "Deletes itself" on the machine page (days from now). */
 export const EXPIRY_CHOICES = [1, 3, 7, 14, 30, 90] as const;
 
-/** "Stopped after 4 h idle." when labd stopped it for being idle, else "Stopped.". */
+/**
+ * "Stopped after 4 h idle." / "Hibernated after 4 h idle." when labd acted for idleness,
+ * else "Hibernated." or "Stopped.".
+ */
 export function stoppedText(m: Pick<Machine, 'state' | 'idle_stopped_hours'>): string {
+	if (m.state === 'hibernated') {
+		return m.idle_stopped_hours !== null && m.idle_stopped_hours !== undefined
+			? `Hibernated after ${m.idle_stopped_hours} h idle.`
+			: 'Hibernated.';
+	}
 	return m.state === 'stopped' &&
 		m.idle_stopped_hours !== null &&
 		m.idle_stopped_hours !== undefined
@@ -92,15 +101,20 @@ function minutes(ms: number): string {
 	return `${h} h${rest ? ` ${rest} min` : ''}`;
 }
 
-/** "Stops in 25 min if idle" within the warning window, else null. */
-export function idleWarning(m: Machine, now = new Date()): string | null {
+/** "Stops in 25 min if idle" or "Hibernates in 25 min if idle" within the warning window, else null. */
+export function idleWarning(
+	m: Machine,
+	now = new Date(),
+	action: IdleAction = 'stop'
+): string | null {
 	if (!m.idle_stop_at) return null;
 	const left = Date.parse(m.idle_stop_at) - now.getTime();
 	if (Number.isNaN(left) || left > IDLE_WARN_MS) return null;
-	return left <= 0 ? 'Stops soon if idle' : `Stops in ${minutes(left)} if idle`;
+	const verb = action === 'hibernate' ? 'Hibernates' : 'Stops';
+	return left <= 0 ? `${verb} soon if idle` : `${verb} in ${minutes(left)} if idle`;
 }
 
-/** The "Stops when idle" detail row on the machine page. */
+/** The "Stops/Hibernates when idle" detail row on the machine page. */
 export function idleDetail(
 	m: Machine,
 	settings: LifecycleSettings | undefined,
@@ -110,7 +124,7 @@ export function idleDetail(
 	if (!settings) return '…';
 	if (settings.idle_stop_hours === 0) return 'Never (off for everyone)';
 	if (m.keep_running) return 'Never (Keep running is on)';
-	if (idleWarning(m, now) && m.idle_stop_at) {
+	if (idleWarning(m, now, settings.idle_action) && m.idle_stop_at) {
 		const left = Date.parse(m.idle_stop_at) - now.getTime();
 		return left <= 0 ? 'Soon, if still idle' : `In ${minutes(left)}, if still idle`;
 	}

@@ -1466,3 +1466,48 @@ async fn resize_stopped_and_running_with_restart() {
     assert_eq!(m["resources"]["memory_mib"], 4096);
     assert_eq!(m["resources"]["disk_gib"], 50);
 }
+
+#[tokio::test]
+async fn hibernate_resume_and_discard_via_cli() {
+    let (_app, url) = labd_as_alice().await;
+
+    let o = labctl(
+        &url,
+        &[
+            "create",
+            "hib-cli",
+            "--os",
+            "ubuntu-24.04-server",
+            "--no-clean-snapshot",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+
+    // Hibernate via CLI.
+    let o = labctl(&url, &["hibernate", "hib-cli"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "Hibernate hib-cli: done.\n");
+
+    let o = labctl(&url, &["--json", "machine", "hib-cli"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(m["state"], "hibernated");
+
+    // Resume via `labctl start`.
+    let o = labctl(&url, &["start", "hib-cli"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = labctl(&url, &["--json", "machine", "hib-cli"]).await;
+    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(m["state"], "running");
+
+    // Hibernate again, then discard saved state via `labctl stop --force`.
+    let o = labctl(&url, &["hibernate", "hib-cli"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = labctl(&url, &["stop", "--force", "hib-cli"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = labctl(&url, &["--json", "machine", "hib-cli"]).await;
+    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(m["state"], "stopped");
+}

@@ -510,6 +510,31 @@ pub(super) async fn stop_machine<T: ApiTransport + ?Sized>(
     finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
 }
 
+pub(super) async fn hibernate_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+    progress: Option<&ProgressSink>,
+) -> CallToolResult {
+    let args: MachineWaitArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let job = match client.hibernate(m.id).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
+}
+
 pub(super) async fn restart_machine<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,

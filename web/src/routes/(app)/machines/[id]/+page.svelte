@@ -4,7 +4,13 @@
 	import { Tabs } from 'bits-ui';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { rebootMachine, setShared, startMachine, stopMachine } from '#lib/data/actions.js';
+	import {
+		hibernateMachine,
+		rebootMachine,
+		setShared,
+		startMachine,
+		stopMachine
+	} from '#lib/data/actions.js';
 	import { agentProfilesQuery } from '#lib/data/agent.svelte.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { live } from '#lib/data/live.svelte.js';
@@ -249,6 +255,9 @@
 							<button type="button" class="btn btn-gh" onclick={takeSnapshot}>
 								<Icon name="snapshot" />Take snapshot
 							</button>
+							<button type="button" class="btn btn-sec" onclick={() => hibernateMachine(m)}>
+								<Icon name="moon" />Hibernate
+							</button>
 							<button type="button" class="btn btn-sec" onclick={() => stopMachine(m)}>
 								<Icon name="stop" />Stop
 							</button>
@@ -268,6 +277,13 @@
 										: 'Open desktop'}
 								</a>
 							{/if}
+						{:else if m.state === 'hibernated'}
+							<button type="button" class="btn btn-sec" onclick={() => stopMachine(m, true)}>
+								<Icon name="stop" />Discard saved state
+							</button>
+							<button type="button" class="btn btn-pri btn-lg" onclick={() => startMachine(m)}>
+								<Icon name="play" size={18} />Resume
+							</button>
 						{:else if m.state === 'stopped'}
 							<button type="button" class="btn btn-gh" onclick={takeSnapshot}>
 								<Icon name="snapshot" />Take snapshot

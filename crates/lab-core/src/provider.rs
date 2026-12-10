@@ -86,8 +86,18 @@ pub trait Provider: Send + Sync {
     /// Create (but don't necessarily start) a machine; returns its `backend_ref`.
     async fn create(&self, spec: &CreateSpec) -> LabResult<String>;
     async fn start(&self, backend_ref: &str) -> LabResult<()>;
-    /// Graceful shutdown; `force` = power off.
+    /// Graceful shutdown; `force` = power off (or discard saved state on a hibernated machine).
     async fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()>;
+    /// Save a running machine's memory state to disk and power it off (`managedSave`).
+    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
+        let _ = backend_ref;
+        Err(crate::LabError::unsupported("Hibernating a machine"))
+    }
+    /// Discard saved hibernation state on a hibernated machine so it returns to `Stopped`.
+    async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
+        let _ = backend_ref;
+        Ok(())
+    }
     async fn reboot(&self, backend_ref: &str) -> LabResult<()>;
     /// Remove the machine and its own disks (never base images).
     async fn delete(&self, backend_ref: &str) -> LabResult<()>;

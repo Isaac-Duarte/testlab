@@ -38,6 +38,8 @@ export function resizeBlocker(
 ): string | undefined {
 	if (m.imported) return 'Imported machines can’t be resized.';
 	if (m.state === 'archived') return 'Restore the machine before resizing it.';
+	if (m.state === 'hibernated')
+		return 'Resume and stop it, or discard saved state before resizing.';
 	if (busy) return 'Wait for the current job to finish.';
 	if (m.state !== 'running' && m.state !== 'stopped')
 		return 'Stop or start the machine before resizing it.';

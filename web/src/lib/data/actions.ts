@@ -35,10 +35,12 @@ export async function attempt<T>(
 	}
 }
 
-type M = Pick<Machine, 'id' | 'name'> & Partial<Pick<Machine, 'agent_installed' | 'archive'>>;
+type M = Pick<Machine, 'id' | 'name'> &
+	Partial<Pick<Machine, 'agent_installed' | 'archive' | 'state'>>;
 
 export async function startMachine(m: M): Promise<Job | undefined> {
-	const failed = `Couldn’t start ${m.name}`;
+	const resuming = m.state === 'hibernated';
+	const failed = resuming ? `Couldn’t resume ${m.name}` : `Couldn’t start ${m.name}`;
 	const job = await attempt(
 		() => api.startMachine(m.id),
 		failed,
@@ -46,7 +48,7 @@ export async function startMachine(m: M): Promise<Job | undefined> {
 	);
 	if (job)
 		jobs.track(job, {
-			running: `Starting ${m.name}`,
+			running: resuming ? `Resuming ${m.name}` : `Starting ${m.name}`,
 			done: `${m.name} is running`,
 			failed,
 			retry: () => void startMachine(m)
@@ -55,7 +57,12 @@ export async function startMachine(m: M): Promise<Job | undefined> {
 }
 
 export async function stopMachine(m: M, force = false): Promise<Job | undefined> {
-	const failed = force ? `Couldn’t force stop ${m.name}` : `Couldn’t stop ${m.name}`;
+	const discarding = m.state === 'hibernated' && force;
+	const failed = discarding
+		? `Couldn’t discard saved state for ${m.name}`
+		: force
+			? `Couldn’t force stop ${m.name}`
+			: `Couldn’t stop ${m.name}`;
 	const forceAction: ToastAction[] = force
 		? []
 		: [{ label: 'Force stop', run: () => void stopMachine(m, true) }];
@@ -66,11 +73,35 @@ export async function stopMachine(m: M, force = false): Promise<Job | undefined>
 	);
 	if (job)
 		jobs.track(job, {
-			running: force ? `Force stopping ${m.name}` : `Stopping ${m.name}`,
+			running: discarding
+				? `Discarding saved state for ${m.name}`
+				: force
+					? `Force stopping ${m.name}`
+					: `Stopping ${m.name}`,
 			done: `${m.name} is stopped`,
-			doneBody: 'Disk and snapshots kept. Uses no RAM while stopped.',
+			doneBody: discarding
+				? 'Saved memory state discarded. Uses no RAM while stopped.'
+				: 'Disk and snapshots kept. Uses no RAM while stopped.',
 			failed,
 			failActions: () => forceAction
+		});
+	return job;
+}
+
+export async function hibernateMachine(m: M): Promise<Job | undefined> {
+	const failed = `Couldn’t hibernate ${m.name}`;
+	const job = await attempt(
+		() => api.hibernateMachine(m.id),
+		failed,
+		() => void hibernateMachine(m)
+	);
+	if (job)
+		jobs.track(job, {
+			running: `Hibernating ${m.name}`,
+			done: `${m.name} is hibernated`,
+			doneBody: 'Memory saved to disk. Uses no RAM while hibernated.',
+			failed,
+			retry: () => void hibernateMachine(m)
 		});
 	return job;
 }

@@ -65,6 +65,7 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         | "create_machines"
         | "start_machine"
         | "stop_machine"
+        | "hibernate_machine"
         | "restart_machine"
         | "resize_machine"
         | "delete_machine"
@@ -98,6 +99,7 @@ pub fn is_long_running_tool(tool_name: &str) -> bool {
             | "create_machines"
             | "start_machine"
             | "stop_machine"
+            | "hibernate_machine"
             | "restart_machine"
             | "resize_machine"
             | "delete_machine"
@@ -129,7 +131,7 @@ pub fn tool_definitions_for(allowed_scopes: Option<&[TokenScope]>) -> Vec<ToolDe
 
 /// Return every tool advertised by the Testlab MCP server.
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(40);
+    let mut defs = Vec::with_capacity(41);
     defs.extend(discovery::defs());
     defs.extend(lifecycle::defs());
     defs.extend(snapshots_and_net::defs());
@@ -145,7 +147,7 @@ mod tests {
     #[test]
     fn every_defined_tool_has_a_scope() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 40);
+        assert_eq!(defs.len(), 41);
         for d in &defs {
             assert!(
                 required_scope(d.name).is_some(),

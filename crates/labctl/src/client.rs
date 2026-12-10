@@ -494,6 +494,11 @@ impl Client {
         .await
     }
 
+    pub async fn hibernate(&self, id: Uuid) -> ClientResult<(Job, Value)> {
+        self.post(&format!("/api/machines/{id}/hibernate"), None)
+            .await
+    }
+
     pub async fn reboot(&self, id: Uuid) -> ClientResult<(Job, Value)> {
         self.post(&format!("/api/machines/{id}/reboot"), None).await
     }

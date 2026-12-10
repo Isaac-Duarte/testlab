@@ -73,6 +73,7 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         machines::update_machine,
         machines::start_machine,
         machines::stop_machine,
+        machines::hibernate_machine,
         machines::reboot_machine,
         machines::resize_machine,
         machines::delete_machine,
@@ -222,6 +223,7 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         lab_core::UpdateImageRequest,
         lab_core::MachineLogin,
         lab_core::UpdateHostRequest,
+        lab_core::IdleAction,
         lab_core::LifecycleSettings,
         lab_core::UpdateLifecycleRequest,
         lab_core::SetExpiryRequest,
@@ -312,6 +314,10 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         )
         .route("/machines/{id}/start", post(machines::start_machine))
         .route("/machines/{id}/stop", post(machines::stop_machine))
+        .route(
+            "/machines/{id}/hibernate",
+            post(machines::hibernate_machine),
+        )
         .route("/machines/{id}/reboot", post(machines::reboot_machine))
         .route("/machines/{id}/resize", post(machines::resize_machine))
         .route(

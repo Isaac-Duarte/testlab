@@ -94,7 +94,7 @@ pub async fn update_machine(
     Ok(ApiJson(svc::update_machine(&st, &user, id, &req).await?))
 }
 
-/// Start a stopped machine (subject to your running-machine limit and free host RAM).
+/// Start a stopped or hibernated machine (subject to your running-machine limit and free host RAM).
 #[utoipa::path(post, path = "/api/machines/{id}/start", tag = "machines",
     params(("id" = Uuid, Path, description = "Machine id")),
     responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError, description = "Busy, not enough RAM, or over quota")))]
@@ -107,8 +107,8 @@ pub async fn start_machine(
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
-/// Shut down (`force: true` = power off). Body is optional. A graceful stop that takes
-/// longer than `stop_timeout_secs` fails with the hint "Use Force stop."
+/// Shut down (`force: true` = power off, or discard saved state on a hibernated machine). Body is
+/// optional. A graceful stop that takes longer than `stop_timeout_secs` fails with the hint "Use Force stop."
 #[utoipa::path(post, path = "/api/machines/{id}/stop", tag = "machines",
     params(("id" = Uuid, Path, description = "Machine id")),
     request_body(content = Option<StopRequest>, description = "Optional; defaults to a graceful shutdown"),
@@ -130,6 +130,20 @@ pub async fn stop_machine(
         })?
     };
     let job = svc::stop_machine(&st, &user, id, req).await?;
+    Ok((StatusCode::ACCEPTED, ApiJson(job)))
+}
+
+/// Hibernate a running machine: save its memory state to disk and power it off (`managedSave`).
+/// Starting it later resumes where it left off; Force stop discards the saved state.
+#[utoipa::path(post, path = "/api/machines/{id}/hibernate", tag = "machines",
+    params(("id" = Uuid, Path, description = "Machine id")),
+    responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError, description = "Not running, busy, or insufficient disk space")))]
+pub async fn hibernate_machine(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+) -> AppResult<(StatusCode, ApiJson<Job>)> {
+    let job = svc::hibernate_machine(&st, &user, id).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 

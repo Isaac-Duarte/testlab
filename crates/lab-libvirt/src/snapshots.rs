@@ -15,7 +15,9 @@ use virt::enumutil::Enum;
 use virt::error::ErrorNumber;
 use virt::sys;
 
-use crate::connection::{Inner, class_of, facts, is_active, lookup_for, stamp};
+use crate::connection::{
+    Inner, class_of, facts, has_managed_save, hibernated_conflict, is_active, lookup_for, stamp,
+};
 use crate::error::from_virt;
 use crate::guard::{self, Access, DomainClass};
 use crate::inspect;
@@ -73,6 +75,12 @@ pub(crate) fn create_blocking(
         ));
     }
     let active = is_active(&dom, name)?;
+    if !active && has_managed_save(&dom) {
+        return Err(hibernated_conflict(
+            name,
+            "Resume it or use Force stop to discard its saved state before taking a snapshot.",
+        ));
+    }
     let f = facts(&dom, 0, name)?;
     let what = format!("snapshot '{name}'");
     if f.supports_internal_snapshots() {
@@ -123,6 +131,12 @@ pub(crate) fn revert_blocking(
 ) -> LabResult<()> {
     let dom = lookup_for(inner, conn, dname, Access::Use)?;
     let s = find_snapshot(&dom, dname, snap)?;
+    // Reverting discards the current state; remove any managed save image first so libvirt
+    // doesn't refuse the revert on a hibernated domain.
+    if has_managed_save(&dom) {
+        dom.managed_save_remove(0)
+            .map_err(|e| from_virt(&e, &format!("discard saved state of '{dname}'")))?;
+    }
     let what = format!("revert '{dname}' to '{snap}'");
     let mut flags = 0;
     let mut collisions = 0;

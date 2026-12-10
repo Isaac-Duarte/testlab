@@ -63,14 +63,14 @@ keep_running: boolean,
  */
 last_activity_at: string | null, 
 /**
- * When labd stops it for being idle if nothing happens before then. None when
- * idle stop cannot trigger: idle stop is off, Keep running is on, it isn't
+ * When labd stops or hibernates it for being idle if nothing happens before then. None
+ * when idle action cannot trigger: idle stop is off, Keep running is on, it isn't
  * running, labd didn't create it, or a console is open or a job is running on it.
  */
 idle_stop_at: string | null, 
 /**
- * Set while stopped because labd automatically stopped it after this many idle
- * hours; `None` otherwise (manually stopped, never stopped, or running again).
+ * Set while stopped or hibernated because labd automatically stopped/hibernated it
+ * after this many idle hours; `None` otherwise (manual action or running again).
  */
 idle_stopped_hours: number | null, 
 /**

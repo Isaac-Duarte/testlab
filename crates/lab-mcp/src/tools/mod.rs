@@ -80,6 +80,7 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "create_machines" => lifecycle::create_machines(client, config, args, progress).await,
         "start_machine" => lifecycle::start_machine(client, config, args, progress).await,
         "stop_machine" => lifecycle::stop_machine(client, config, args, progress).await,
+        "hibernate_machine" => lifecycle::hibernate_machine(client, config, args, progress).await,
         "restart_machine" => lifecycle::restart_machine(client, config, args, progress).await,
         "resize_machine" => lifecycle::resize_machine(client, config, args, progress).await,
         "delete_machine" => lifecycle::delete_machine(client, config, args, progress).await,

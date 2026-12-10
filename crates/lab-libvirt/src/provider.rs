@@ -22,8 +22,8 @@ use virt::sys;
 use crate::LibvirtConfig;
 use crate::agent;
 use crate::connection::{
-    Inner, block_info, class_of, facts, guest_ip, is_active, join_err, lookup, lookup_for,
-    not_running, open, stamp,
+    Inner, block_info, class_of, facts, guest_ip, has_managed_save, hibernated_conflict, is_active,
+    join_err, lookup, lookup_for, not_running, open, stamp,
 };
 use crate::error::from_virt;
 use crate::firmware::FirmwareSet;
@@ -290,6 +290,18 @@ impl Provider for LibvirtProvider {
                 move |inner, conn| {
                     let dom = lookup_for(inner, conn, &name, Access::Use)?;
                     if !is_active(&dom, &name)? {
+                        if has_managed_save(&dom) {
+                            if force {
+                                dom.managed_save_remove(0).map_err(|e| {
+                                    from_virt(&e, &format!("discard saved state of '{name}'"))
+                                })?;
+                                return Ok(false);
+                            }
+                            return Err(hibernated_conflict(
+                                &name,
+                                "Start it to resume, or use Force stop to discard its saved state.",
+                            ));
+                        }
                         return Ok(false);
                     }
                     if force {
@@ -329,6 +341,47 @@ impl Provider for LibvirtProvider {
                 ));
             }
         }
+    }
+
+    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| {
+            let dom = lookup_for(inner, conn, &name, Access::Use)?;
+            if !is_active(&dom, &name)? {
+                if has_managed_save(&dom) {
+                    return Ok(());
+                }
+                return Err(not_running(&name));
+            }
+            dom.managed_save(0).map_err(|e| {
+                let m = e.message();
+                if m.contains("No space left on device") || m.contains("ENOSPC") {
+                    LabError::Capacity {
+                        message: format!("not enough disk space to hibernate '{name}'"),
+                        hint: Some(
+                            "Free disk space on the host (libvirt saves memory under /var/lib/libvirt/qemu/save), or stop the machine instead."
+                                .into(),
+                        ),
+                    }
+                } else {
+                    from_virt(&e, &format!("hibernate '{name}'"))
+                }
+            })
+        })
+        .await
+    }
+
+    async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| {
+            let dom = lookup_for(inner, conn, &name, Access::Use)?;
+            if has_managed_save(&dom) {
+                dom.managed_save_remove(0)
+                    .map_err(|e| from_virt(&e, &format!("discard saved state of '{name}'")))?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn reboot(&self, backend_ref: &str) -> LabResult<()> {

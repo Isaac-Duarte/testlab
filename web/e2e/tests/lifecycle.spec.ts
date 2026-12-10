@@ -148,3 +148,53 @@ test('a machine stopped for being idle says so until it starts again', async ({
 	await page.goto('/');
 	await expect(page.getByRole('article', { name: 'max-idle' })).not.toContainText('idle.');
 });
+
+test('hibernate, resume, and discard saved state on a machine', async ({ page, request }) => {
+	const ids = await resetFixture(request, 'lifecycle');
+	await loginAs(page, 'member');
+	await open(page, ids, 'max-expiring');
+
+	await page.getByRole('button', { name: 'Hibernate', exact: true }).click();
+	await expect(toast(page, 'max-expiring is hibernated')).toBeVisible({ timeout: 10_000 });
+	await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeVisible();
+	await expect(
+		page.getByRole('button', { name: 'Discard saved state', exact: true })
+	).toBeVisible();
+	await noAxeViolations(page);
+
+	await page.getByRole('button', { name: 'Resume', exact: true }).click();
+	await expect(toast(page, 'max-expiring is running')).toBeVisible({ timeout: 10_000 });
+	await expect(page.getByRole('button', { name: 'Hibernate', exact: true })).toBeVisible();
+
+	await page.getByRole('button', { name: 'Hibernate', exact: true }).click();
+	await expect(toast(page, 'max-expiring is hibernated')).toBeVisible({ timeout: 10_000 });
+	await page.getByRole('button', { name: 'Discard saved state', exact: true }).click();
+	await expect(toast(page, 'max-expiring is stopped')).toBeVisible({ timeout: 10_000 });
+	await expect(page.getByRole('button', { name: 'Start', exact: true })).toBeVisible();
+});
+
+test('admins switch idle action to hibernate and idle machines hibernate', async ({
+	page,
+	request
+}) => {
+	const ids = await resetFixture(request, 'machine-states');
+	await loginAs(page, 'admin');
+	await page.goto('/team');
+	const section = page.getByRole('region', { name: 'Automatic cleanup' });
+	await section.getByRole('button', { name: 'Change' }).click();
+	await section.getByLabel('Idle action').selectOption('hibernate');
+	await noAxeViolations(page);
+	await section.getByRole('button', { name: 'Save' }).click();
+	await expect(toast(page, 'Automatic cleanup saved')).toBeVisible();
+	await expect(section.getByText('hibernated after 4 h')).toBeVisible();
+
+	await runLifecyclePass(request);
+	await waitForJobs(request, 'admin');
+	await page.goto('/?view=team');
+	const cardEl = page.getByRole('article', { name: 'max-idle' });
+	await expect(cardEl.getByText('Hibernated after 4 h idle. Uses no RAM.')).toBeVisible({
+		timeout: 10_000
+	});
+	await open(page, ids, 'max-idle');
+	await expect(page.getByRole('main').getByText(/Hibernated after 4 h idle, since/)).toBeVisible();
+});

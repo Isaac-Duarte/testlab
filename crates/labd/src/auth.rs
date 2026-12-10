@@ -882,7 +882,7 @@ pub fn check_api_token_route(
             | [
                 "machines",
                 _,
-                "start" | "stop" | "reboot" | "resize" | "snapshots" | "make-image",
+                "start" | "stop" | "hibernate" | "reboot" | "resize" | "snapshots" | "make-image",
             ]
             | ["machines", _, "snapshots", _, "revert"]
             | ["jobs", _, "cancel"],
@@ -1274,7 +1274,15 @@ mod tests {
         };
         assert!(check_api_token_route(&Method::GET, "/machines", &read_only).is_ok());
         assert!(check_api_token_route(&Method::POST, "/machines", &read_only).is_err());
+        assert!(check_api_token_route(&Method::POST, "/machines/1/hibernate", &read_only).is_err());
         assert!(check_api_token_route(&Method::POST, "/machines/1/exec", &read_only).is_err());
+
+        // VM scope allows lifecycle actions including hibernate.
+        let vm_only = TokenClaims {
+            scopes: vec![TokenScope::Vm],
+            ..all_scopes.clone()
+        };
+        assert!(check_api_token_route(&Method::POST, "/machines/1/hibernate", &vm_only).is_ok());
 
         // Guest scope allows exec/screenshot/files/unlock/keys.
         let guest_only = TokenClaims {

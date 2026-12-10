@@ -179,18 +179,24 @@ pub enum Command {
     },
     /// The slow-network presets, the bounds of custom values, and what this host supports.
     NetConditions,
-    /// Start a machine.
+    /// Start a stopped machine, or resume a hibernated machine.
     Start {
         /// Machine name, id, or id prefix.
         machine: String,
     },
-    /// Shut a machine down (asks the guest OS; --force powers it off).
+    /// Shut a machine down (asks the guest OS; --force powers it off or discards saved hibernation state).
     Stop {
         /// Machine name, id, or id prefix.
         machine: String,
-        /// Power off immediately instead of a graceful shutdown.
+        /// Power off immediately instead of a graceful shutdown (or discard saved hibernation state).
         #[arg(long)]
         force: bool,
+    },
+    /// Hibernate a running machine: save its memory state to disk and power it off (holds no RAM or vCPUs).
+    /// Start it again to resume where it left off, or use `labctl stop --force` to discard saved state.
+    Hibernate {
+        /// Machine name, id, or id prefix.
+        machine: String,
     },
     /// Reboot a running machine.
     Reboot {

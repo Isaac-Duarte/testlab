@@ -105,10 +105,28 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				tone: 'neutral'
 			};
 		case 'machine.start':
-			return { what: 'Started machine', on: name, details: '', group: 'machines', tone: 'ok' };
+			return {
+				what: d.resumed ? 'Resumed machine' : 'Started machine',
+				on: name,
+				details: d.resumed ? 'From hibernation' : '',
+				group: 'machines',
+				tone: 'ok'
+			};
 		case 'machine.stop':
 			return {
-				what: d.force ? 'Force stopped machine' : 'Stopped machine',
+				what: d.discard_saved_state
+					? 'Discarded saved state'
+					: d.force
+						? 'Force stopped machine'
+						: 'Stopped machine',
+				on: name,
+				details: d.reason === 'idle' ? `Idle for ${str(d.idle_hours)} h` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
+		case 'machine.hibernate':
+			return {
+				what: 'Hibernated machine',
 				on: name,
 				details: d.reason === 'idle' ? `Idle for ${str(d.idle_hours)} h` : '',
 				group: 'machines',
@@ -474,10 +492,13 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 		case 'host.lifecycle': {
 			const e = d.expiry_enabled as { before?: boolean; after?: boolean } | undefined;
 			const h = d.idle_stop_hours as { before?: number; after?: number } | undefined;
+			const a = d.idle_action as { before?: string; after?: string } | undefined;
 			const parts: string[] = [];
 			if (e && e.before !== e.after) parts.push(`automatic deletion ${e.after ? 'on' : 'off'}`);
 			if (h && h.before !== h.after)
 				parts.push(h.after ? `idle stop after ${h.after} h` : 'idle stop off');
+			if (a && a.before !== a.after)
+				parts.push(`idle action ${a.after === 'hibernate' ? 'hibernate' : 'stop'}`);
 			return {
 				what: 'Changed expiry and idle stop',
 				on: 'The host',

@@ -248,7 +248,7 @@ pub async fn set_machine_state(
     sqlx::query(
         "UPDATE machines SET ip_address = ?3,
              state_changed_at = CASE WHEN state = ?2 THEN state_changed_at ELSE ?4 END,
-             idle_stopped_hours = CASE WHEN ?2 IN ('stopped', 'stopping')
+             idle_stopped_hours = CASE WHEN ?2 IN ('stopped', 'stopping', 'hibernated')
                                        THEN idle_stopped_hours ELSE NULL END,
              state = ?2
          WHERE id = ?1",

@@ -17,12 +17,14 @@ api_type! {
     #[serde(rename_all = "snake_case")]
     pub enum ProviderKind { Libvirt, Container, Tart }
 
-    /// Lifecycle state shown on every machine card. `Archived`: it only exists as a
-    /// self-contained copy in the archive (no VM, no RAM, not counted in the disk quota);
-    /// restore it to use it again.
+    /// Lifecycle state shown on every machine card. `Hibernated`: memory state was saved
+    /// to disk (no RAM or vCPUs held, still counts toward disk quota); starting resumes
+    /// where it left off, force-stopping discards the saved state. `Archived`: it only
+    /// exists as a self-contained copy in the archive (no VM, no RAM, not counted in the
+    /// disk quota); restore it to use it again.
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
-    pub enum MachineState { Creating, Stopped, Starting, Running, Paused, Stopping, Deleting, Error, Unknown, Archived }
+    pub enum MachineState { Creating, Stopped, Starting, Running, Paused, Hibernated, Stopping, Deleting, Error, Unknown, Archived }
 
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
@@ -127,15 +129,15 @@ api_type! {
         #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub last_activity_at: Option<OffsetDateTime>,
-        /// When labd stops it for being idle if nothing happens before then. None when
-        /// idle stop cannot trigger: idle stop is off, Keep running is on, it isn't
+        /// When labd stops or hibernates it for being idle if nothing happens before then. None
+        /// when idle action cannot trigger: idle stop is off, Keep running is on, it isn't
         /// running, labd didn't create it, or a console is open or a job is running on it.
         #[ts(type = "string | null")]
         #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub idle_stop_at: Option<OffsetDateTime>,
-        /// Set while stopped because labd automatically stopped it after this many idle
-        /// hours; `None` otherwise (manually stopped, never stopped, or running again).
+        /// Set while stopped or hibernated because labd automatically stopped/hibernated it
+        /// after this many idle hours; `None` otherwise (manual action or running again).
         #[serde(default)]
         pub idle_stopped_hours: Option<u32>,
         /// When `state` last changed (e.g. "running since").
@@ -183,7 +185,7 @@ api_type! {
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
     pub enum JobKind {
-        CreateMachine, DeleteMachine, StartMachine, StopMachine, RebootMachine,
+        CreateMachine, DeleteMachine, StartMachine, StopMachine, Hibernate, RebootMachine,
         DownloadImage, BuildGolden, InstallAgent, UninstallAgent, CollectLogs, CheckAgent,
         Snapshot, Revert, DeleteSnapshot,
         ArchiveMachine, RestoreMachine, BackupImage, RestoreImage,

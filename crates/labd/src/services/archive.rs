@@ -216,6 +216,14 @@ pub async fn archive_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> Lab
             Some("Wait for that to finish first."),
         ));
     }
+    if m.state == MachineState::Hibernated {
+        return Err(LabError::conflict(
+            format!("{} is hibernated", m.name),
+            Some(
+                "Resume and stop it, or use Force stop to discard its saved state before archiving.",
+            ),
+        ));
+    }
     st.jobs.ensure_idle(id)?;
     let provider = provider_for(st, &m.provider)?;
     let admin = user.is_admin();
@@ -265,6 +273,14 @@ async fn run_archive(
 ) -> LabResult<()> {
     ctx.step(0, None).await?;
     let state = provider.state(&m.backend_ref).await?;
+    if state == MachineState::Hibernated {
+        return Err(LabError::conflict(
+            format!("{} is hibernated", m.name),
+            Some(
+                "Resume and stop it, or use Force stop to discard its saved state before archiving.",
+            ),
+        ));
+    }
     if state != MachineState::Stopped {
         set_state(&st, m.id, MachineState::Stopping, m.ip_address.as_deref()).await?;
         let limit = Duration::from_secs(st.config.stop_timeout_secs);

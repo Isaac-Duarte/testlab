@@ -237,7 +237,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "start_machine",
-            description: "Start a stopped machine, optionally waiting until the QEMU guest agent responds.",
+            description: "Start a stopped machine or resume a hibernated machine, optionally waiting until the QEMU guest agent responds.",
             input_schema: json!({
                 "type": "object",
                 "required": ["machine"],
@@ -256,7 +256,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "stop_machine",
-            description: "Shut down a running machine (graceful by default, or immediate power-off with force=true).",
+            description: "Shut down a running machine (graceful by default, or immediate power-off with force=true). On a hibernated machine, force=true discards the saved state.",
             input_schema: json!({
                 "type": "object",
                 "required": ["machine"],
@@ -265,8 +265,22 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                     "force": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Power off immediately instead of requesting a graceful OS shutdown."
+                        "description": "Power off immediately instead of requesting a graceful OS shutdown (or discard saved hibernation state)."
                     },
+                    "wait": wait_prop(),
+                    "timeout_secs": timeout_prop(600)
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "hibernate_machine",
+            description: "Hibernate a running machine (libvirt managedSave): saves memory state to disk and powers off the VM so it holds no RAM or vCPUs. Call start_machine later to resume where it left off, or stop_machine with force=true to discard the saved state.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop(),
                     "wait": wait_prop(),
                     "timeout_secs": timeout_prop(600)
                 },

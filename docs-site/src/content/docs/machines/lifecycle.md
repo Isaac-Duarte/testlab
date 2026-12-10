@@ -17,9 +17,14 @@ A machine can have a date. When the date passes, the machine is deleted with its
 
 Admins can switch automatic deletion off on **Team and capacity → Automatic cleanup**. Expired machines are then kept, and labd only logs which ones it would delete. See [automatic cleanup](/docs/admin/cleanup/).
 
-## Idle stop
+## Idle stop and hibernate
 
-A running machine that nobody uses for a while (4 hours by default) is stopped: first a clean shutdown, then power off if it doesn't shut down. Its disk and snapshots are kept; start it again any time. Until then, its card and page say **Stopped after 4 h idle** (with the hours set at the time), so it's clear nobody stopped it by hand.
+A running machine that nobody uses for a while (4 hours by default) is either **stopped** or **hibernated**, depending on the host's idle action setting:
+
+- **Stop (default):** asks the guest OS for a clean shutdown, then powers off if it doesn't shut down. Disk and snapshots are kept; start it again any time.
+- **Hibernate:** saves the machine's memory state to disk (`managedSave`) and powers off the VM so it holds no host RAM or vCPUs (disk quota still applies). **Resume** (`Start`) restores the open windows and processes where they left off; **Discard saved state** (`Force stop`) removes the saved memory image and returns it to **Stopped**.
+
+You can also hibernate any running machine manually from its page, card menu, `labctl hibernate <machine>`, or the `hibernate_machine` MCP tool. Until it runs again, an automatically stopped or hibernated machine says **Stopped after 4 h idle** or **Hibernated after 4 h idle** on its card and page.
 
 A machine counts as **in use** while:
 
@@ -28,8 +33,8 @@ A machine counts as **in use** while:
 - someone acts on it in Testlab or with labctl (start, snapshot, rename, …);
 - the guest itself is doing sustained work (5% or higher average CPU across the minute-long check interval).
 
-Sustained guest CPU activity resets the idle countdown automatically, so unattended builds and tests keep running while they're active. Idle time never counts from before labd last started. From an hour before, the card says when it stops if still idle.
+Sustained guest CPU activity resets the idle countdown automatically, so unattended builds and tests keep running while they're active. Idle time never counts from before labd last started. From an hour before, the card says when it stops or hibernates if still idle.
 
 For long unattended tests that may sit below 5% CPU (such as waiting on timers or external events), turn on **Keep running** on the machine page, or `labctl keep-running win11-test on`. Owner or admin.
 
-Admins set the hours (0 = never) on **Team and capacity → Automatic cleanup**.
+Admins set the hours (0 = never) and idle action (**Stop** or **Hibernate**) on **Team and capacity → Automatic cleanup**.

@@ -187,7 +187,7 @@ pub struct FixtureMachine {
     pub os_variant: String,
     #[serde(default = "small")]
     pub size: SizePreset,
-    /// `running` (default) or `stopped`.
+    /// `running` (default), `stopped`, or `hibernated`.
     #[serde(default = "running")]
     pub state: String,
     #[serde(default)]
@@ -989,8 +989,19 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
                 .await?;
                 wait_job(st, &job["id"]).await?;
             }
+            "hibernated" => {
+                let job = ok(
+                    router,
+                    "POST",
+                    &format!("/api/machines/{id}/hibernate"),
+                    &owner,
+                    None,
+                )
+                .await?;
+                wait_job(st, &job["id"]).await?;
+            }
             other => anyhow::bail!(
-                "fixture machine {}: state {other:?} isn't supported (running, stopped)",
+                "fixture machine {}: state {other:?} isn't supported (running, stopped, hibernated)",
                 m.name
             ),
         }

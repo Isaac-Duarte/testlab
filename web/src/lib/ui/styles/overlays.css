@@ -1,0 +1,386 @@
+/* Overlays, inline notes, command blocks, skeletons, motion preferences, and responsive rules. */
+
+/* Overlays */
+.overlay {
+	position: fixed;
+	inset: 0;
+	background: var(--overlay);
+	z-index: var(--z-dialog);
+}
+.dialog {
+	position: fixed;
+	left: 50%;
+	top: 12vh;
+	transform: translateX(-50%);
+	z-index: var(--z-dialog);
+	background: var(--card);
+	color: var(--card-foreground);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-xl);
+	box-shadow: var(--shadow-lg);
+	width: min(500px, calc(100% - 32px));
+	max-height: 80vh;
+	overflow-y: auto;
+	padding: 24px;
+	display: flex;
+	flex-direction: column;
+	gap: 16px;
+}
+.dialog h2,
+.dialog .dialog-title {
+	font-size: 18px;
+	line-height: 26px;
+	font-weight: 600;
+	font-family: var(--font-sans);
+	letter-spacing: 0;
+}
+.dialog .body {
+	font-size: var(--text-md);
+	line-height: 24px;
+}
+.dialog .actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.loss {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	font-size: 14px;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+.loss li {
+	display: flex;
+	gap: 10px;
+}
+.loss li::before {
+	content: '–';
+	color: var(--status-error);
+}
+.menu {
+	z-index: var(--z-dropdown);
+	min-width: 220px;
+	background: var(--popover);
+	color: var(--popover-foreground);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md);
+	box-shadow: var(--shadow-md);
+	padding: 4px;
+	display: flex;
+	flex-direction: column;
+}
+.menu-item {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	height: 34px;
+	padding: 0 10px;
+	border-radius: 6px;
+	font: 500 14px var(--font-sans);
+	cursor: pointer;
+	color: var(--foreground);
+	outline: none;
+}
+.menu-item[data-highlighted] {
+	background: var(--hover);
+}
+.menu-item[data-disabled] {
+	opacity: 0.5;
+	cursor: not-allowed;
+}
+.menu-item.red {
+	color: var(--status-error-text);
+}
+.menu-item.red[data-highlighted] {
+	background: var(--status-error-soft);
+}
+.menu-item .aside {
+	margin-left: auto;
+	font-size: 12px;
+	font-weight: 400;
+	color: var(--muted-foreground);
+}
+.menu-sep {
+	height: 1px;
+	background: var(--border);
+	margin: 4px 0;
+}
+.tooltip {
+	z-index: var(--z-toast);
+	max-width: 320px;
+	background: var(--popover);
+	color: var(--popover-foreground);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md);
+	box-shadow: var(--shadow-md);
+	padding: 8px 10px;
+	font-size: 13px;
+	line-height: 1.45;
+}
+.popover {
+	z-index: var(--z-dropdown);
+	max-width: 320px;
+	background: var(--popover);
+	color: var(--popover-foreground);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-lg);
+	box-shadow: var(--shadow-md);
+	padding: 12px 14px;
+	font-size: 13px;
+	line-height: 1.5;
+}
+.hint-btn {
+	width: 20px;
+	height: 20px;
+	border-radius: 9999px;
+	border: 1px solid var(--input);
+	background: transparent;
+	color: var(--muted-foreground);
+	font: 700 11px/1 var(--font-sans);
+	display: inline-grid;
+	place-items: center;
+	cursor: pointer;
+	padding: 0;
+	vertical-align: middle;
+}
+.hint-btn:hover {
+	color: var(--foreground);
+	border-color: var(--foreground);
+}
+.toasts {
+	position: fixed;
+	right: 24px;
+	bottom: 24px;
+	z-index: var(--z-toast);
+	display: flex;
+	flex-direction: column-reverse;
+	gap: 10px;
+	align-items: flex-end;
+	pointer-events: none;
+}
+.toast {
+	pointer-events: auto;
+	background: var(--popover);
+	color: var(--popover-foreground);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-lg);
+	box-shadow: var(--shadow-md);
+	padding: 14px;
+	display: flex;
+	gap: 12px;
+	align-items: flex-start;
+	width: min(400px, calc(100vw - 32px));
+}
+
+/* Inline notes */
+.note {
+	display: flex;
+	gap: 10px;
+	align-items: flex-start;
+	padding: 12px 14px;
+	border-radius: var(--radius-lg);
+	background: var(--muted);
+	font-size: 13px;
+	line-height: 1.5;
+}
+.note svg {
+	flex: none;
+	margin-top: 1px;
+}
+.note.info {
+	background: var(--accent);
+	color: var(--accent-foreground);
+}
+.note.warn {
+	background: var(--status-busy-soft);
+	color: var(--status-busy-text);
+}
+.note.bad {
+	background: var(--status-error-soft);
+	color: var(--status-error-text);
+}
+/* Non-interactive button name, for help text that talks about a button */
+.btn-label {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	height: 26px;
+	padding: 0 9px;
+	border-radius: var(--radius-sm);
+	border: 1px dashed var(--input);
+	background: transparent;
+	color: var(--foreground);
+	font: 500 12.5px/1 var(--font-sans);
+	white-space: nowrap;
+}
+.btn-label::before {
+	content: '';
+	width: 8px;
+	height: 8px;
+	border-radius: 2px;
+	background: var(--lbl, var(--muted-foreground));
+}
+/* Command block with its own header row, so Copy never covers the command */
+.cmdbox {
+	border: 1px solid var(--console-border);
+	border-radius: var(--radius-md);
+	background: var(--console-background);
+	overflow: hidden;
+	min-width: 0;
+}
+.cmdbox-head {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 8px;
+	padding: 4px 6px 4px 12px;
+	border-bottom: 1px solid var(--console-border);
+	background: var(--console-toolbar);
+	color: var(--console-muted);
+	font-size: 12px;
+}
+.cmdbox .cmd {
+	border: 0;
+	border-radius: 0;
+	margin: 0;
+	padding: 10px 12px 12px;
+}
+.btn.cmdbox-copy {
+	background: transparent;
+	color: var(--console-foreground-strong);
+	border: 1px solid var(--console-border);
+	height: 26px;
+}
+.btn.cmdbox-copy:hover {
+	background: rgb(255 255 255 / 0.08);
+}
+code.mono {
+	font-size: 0.92em;
+	padding: 1px 5px;
+	border-radius: 4px;
+	background: color-mix(in srgb, var(--foreground) 8%, transparent);
+}
+/* Wizard footer stays in view so the next step is reachable without scrolling */
+.sticky-foot {
+	position: sticky;
+	bottom: 0;
+	z-index: 5;
+	background: var(--card);
+	border-top: 1px solid var(--border);
+	margin: 0 -24px -24px;
+	padding: 14px 24px;
+	border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+}
+.cmd {
+	font-family: var(--font-mono);
+	font-size: 12.5px;
+	line-height: 1.6;
+	background: var(--console-background);
+	color: var(--console-foreground);
+	border-radius: var(--radius-md);
+	padding: 10px 12px;
+	overflow-x: auto;
+	white-space: pre;
+	border: 1px solid var(--console-border);
+}
+
+/* Loading skeletons */
+.skel {
+	display: block;
+	border-radius: var(--radius-sm);
+	background: linear-gradient(
+		90deg,
+		var(--muted) 0%,
+		color-mix(in srgb, var(--muted) 55%, var(--card)) 50%,
+		var(--muted) 100%
+	);
+	background-size: 200% 100%;
+	animation: tlshimmer 1.4s linear infinite;
+}
+@keyframes tlshimmer {
+	from {
+		background-position: 200% 0;
+	}
+	to {
+		background-position: -200% 0;
+	}
+}
+
+@keyframes tlspin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+.spin {
+	animation: tlspin 0.9s linear infinite;
+	transform-origin: center;
+}
+@media (prefers-reduced-motion: reduce) {
+	.spin,
+	.skel,
+	.prog.indeterminate > span {
+		animation: none;
+	}
+	.prog > span,
+	.btn,
+	.tile,
+	.meter > span {
+		transition: none;
+	}
+}
+
+@media (max-width: 760px) {
+	/* The top bar keeps its own height on short pages (wrapped flex lines would share the spare height). */
+	.app {
+		align-content: flex-start;
+	}
+	.side-rail {
+		flex-basis: 100%;
+		max-width: none;
+		border-right: 0;
+		border-bottom: 1px solid var(--sidebar-border);
+	}
+	.side {
+		height: auto;
+		position: static;
+		flex-direction: row;
+		flex-wrap: wrap;
+		align-items: center;
+		padding: 10px 12px;
+		gap: 6px;
+	}
+	.tab {
+		padding: 0 10px;
+	}
+	.nav {
+		flex-direction: row;
+		flex-wrap: wrap;
+	}
+	.side .hide-sm,
+	.nav-label {
+		display: none;
+	}
+	.side .show-sm {
+		display: flex;
+	}
+	.page {
+		padding: 20px 16px 48px;
+	}
+	.ph h1 {
+		font-size: 24px;
+		line-height: 30px;
+	}
+	.toasts {
+		right: 16px;
+		bottom: 16px;
+	}
+}
+@media (min-width: 761px) {
+	.side .show-sm {
+		display: none;
+	}
+}

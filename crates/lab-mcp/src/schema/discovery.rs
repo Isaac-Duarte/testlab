@@ -1,0 +1,121 @@
+//! Discovery & job inspection MCP tool definitions.
+
+use serde_json::json;
+
+use super::{empty_object, machine_prop, timeout_prop};
+use crate::protocol::ToolDefinition;
+
+pub(super) fn defs() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "host_capacity",
+            description: "Inspect host CPU, RAM, disk, and storage capacity before creating VMs.",
+            input_schema: empty_object(),
+        },
+        ToolDefinition {
+            name: "list_catalog",
+            description: "List available OS catalog entries (with readiness status) and VM size presets.",
+            input_schema: empty_object(),
+        },
+        ToolDefinition {
+            name: "list_images",
+            description: "List installer ISOs, golden images, and reusable custom base images.",
+            input_schema: empty_object(),
+        },
+        ToolDefinition {
+            name: "list_agent_profiles",
+            description: "List configured ControlUp agent profiles (names, IDs, and per-OS install methods).",
+            input_schema: empty_object(),
+        },
+        ToolDefinition {
+            name: "list_machines",
+            description: "List Testlab machines, optionally filtered by power state or ownership. When a machine prefix is configured, results are scoped to that prefix by default.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "state": {
+                        "type": "string",
+                        "enum": ["creating", "stopped", "starting", "running", "paused", "stopping", "deleting", "error", "unknown", "archived"],
+                        "description": "Optional machine state filter."
+                    },
+                    "mine_only": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "If true, return only machines owned by the authenticated caller."
+                    },
+                    "in_prefix_only": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When a machine prefix is set, only return machines whose names start with the prefix (default: true). Set false for read-only visibility of all machines (ignored when the server enforces prefix isolation)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "get_machine",
+            description: "Get full details for one machine, including its snapshots and recent jobs.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop()
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "get_job",
+            description: "Get the current state, progress, and error details of a background job.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "Job UUID."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "get_job_logs",
+            description: "Read recent log lines for a job (oldest first).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "Job UUID."
+                    },
+                    "tail": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "default": 200,
+                        "description": "Maximum number of most-recent log lines to return (1-1000, default: 200)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "wait_for_job",
+            description: "Poll a job until it reaches a terminal state (succeeded, failed, or cancelled) and return the final job plus recent log lines.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "Job UUID."
+                    },
+                    "timeout_secs": timeout_prop(600)
+                },
+                "additionalProperties": false
+            }),
+        },
+    ]
+}

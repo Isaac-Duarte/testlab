@@ -1129,7 +1129,7 @@ async fn mcp_http_guest_wait_clean_exec_interactive_and_reboot_wait() {
     assert_eq!(restarted["guest_ready"]["ready"], true);
 
     *provider.exec_handler.lock().unwrap() = Some(Arc::new(|prog, args| {
-        if prog == crate::guest_session::CMD_EXE {
+        if prog == crate::services::guest::session::CMD_EXE {
             return Some(lab_core::ExecOutput {
                 exit_code: 0,
                 stdout: format!("cmd-ok:{}", args.join(" ")),
@@ -1337,7 +1337,10 @@ async fn mcp_http_ui_tree_clipboard_and_screenshot_grid_crop() {
         });
         Some(lab_core::ExecOutput {
             exit_code: 0,
-            stdout: format!("{}{wrap}\n", crate::guest_session::WIN_IX_RESULT_PREFIX),
+            stdout: format!(
+                "{}{wrap}\n",
+                crate::services::guest::session::WIN_IX_RESULT_PREFIX
+            ),
             stderr: String::new(),
         })
     }));
@@ -1374,7 +1377,10 @@ async fn mcp_http_ui_tree_clipboard_and_screenshot_grid_crop() {
         });
         Some(lab_core::ExecOutput {
             exit_code: 0,
-            stdout: format!("{}{wrap}\n", crate::guest_session::WIN_IX_RESULT_PREFIX),
+            stdout: format!(
+                "{}{wrap}\n",
+                crate::services::guest::session::WIN_IX_RESULT_PREFIX
+            ),
             stderr: String::new(),
         })
     }));

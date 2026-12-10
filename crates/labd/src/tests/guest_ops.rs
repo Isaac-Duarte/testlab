@@ -152,7 +152,7 @@ async fn exec_direct_and_shell_modes_on_linux_and_windows() {
         format!(
             "OUT:{}:-NoProfile|-NonInteractive|-OutputFormat|Text|-Command|{}Get-Service | Select-Object -First 1",
             crate::images::golden::POWERSHELL,
-            crate::guest_session::POWERSHELL_CLEAN_PRELUDE,
+            crate::services::guest::session::POWERSHELL_CLEAN_PRELUDE,
         )
     );
 
@@ -1273,7 +1273,10 @@ async fn exec_shell_cmd_clean_ps_stderr_os_validation_and_interactive() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
         v["stdout"],
-        format!("{}|/d|/s|/c|quser", crate::guest_session::CMD_EXE)
+        format!(
+            "{}|/d|/s|/c|quser",
+            crate::services::guest::session::CMD_EXE
+        )
     );
 
     // 3. Windows PowerShell cleans CLIXML + NativeCommandError boilerplate from stderr.
@@ -1315,7 +1318,10 @@ async fn exec_shell_cmd_clean_ps_stderr_os_validation_and_interactive() {
         });
         Some(ExecOutput {
             exit_code: 0,
-            stdout: format!("{}{payload}\n", crate::guest_session::WIN_IX_RESULT_PREFIX),
+            stdout: format!(
+                "{}{payload}\n",
+                crate::services::guest::session::WIN_IX_RESULT_PREFIX
+            ),
             stderr: String::new(),
         })
     }));
@@ -1341,8 +1347,8 @@ async fn exec_shell_cmd_clean_ps_stderr_os_validation_and_interactive() {
     // 5. Windows & Linux interactive=true return 409 Conflict with unlock hint when no session active.
     *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(|_, _| {
         Some(ExecOutput {
-            exit_code: crate::guest_session::NO_SESSION_EXIT_CODE,
-            stdout: format!("{}\n", crate::guest_session::NO_SESSION_MARKER),
+            exit_code: crate::services::guest::session::NO_SESSION_EXIT_CODE,
+            stdout: format!("{}\n", crate::services::guest::session::NO_SESSION_MARKER),
             stderr: String::new(),
         })
     }));
@@ -1444,7 +1450,10 @@ async fn ui_tree_and_clipboard_enforce_validation_audit_privacy_and_isolation() 
             });
             return Some(ExecOutput {
                 exit_code: 0,
-                stdout: format!("{}{wrap}\n", crate::guest_session::WIN_IX_RESULT_PREFIX),
+                stdout: format!(
+                    "{}{wrap}\n",
+                    crate::services::guest::session::WIN_IX_RESULT_PREFIX
+                ),
                 stderr: String::new(),
             });
         }
@@ -1497,7 +1506,10 @@ async fn ui_tree_and_clipboard_enforce_validation_audit_privacy_and_isolation() 
             });
             return Some(ExecOutput {
                 exit_code: 0,
-                stdout: format!("{}{wrap}\n", crate::guest_session::WIN_IX_RESULT_PREFIX),
+                stdout: format!(
+                    "{}{wrap}\n",
+                    crate::services::guest::session::WIN_IX_RESULT_PREFIX
+                ),
                 stderr: String::new(),
             });
         }

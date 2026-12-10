@@ -6,4 +6,5 @@
 
 pub mod agent;
 pub mod archive;
+pub mod guest;
 pub mod machines;

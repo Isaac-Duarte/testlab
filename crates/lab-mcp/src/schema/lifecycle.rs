@@ -1,0 +1,351 @@
+//! VM lifecycle and job cancellation MCP tool definitions.
+
+use serde_json::json;
+
+use super::{machine_prop, timeout_prop, wait_prop};
+use crate::protocol::ToolDefinition;
+
+pub(super) fn defs() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "create_machine",
+            description: "Create a new VM from an OS catalog entry or custom base image. Respects the configured machine prefix when set.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Machine name (letters, digits, '.', '_', '-'; max 48 chars). Must start with the configured prefix if set."
+                    },
+                    "os_variant": {
+                        "type": "string",
+                        "description": "OS catalog id (e.g. 'ubuntu-24.04-server', 'win11-24h2'). Required unless base_image_id is provided."
+                    },
+                    "base_image_id": {
+                        "type": "string",
+                        "description": "Optional custom base image name, UUID, or unique id prefix to clone instead of the catalog image."
+                    },
+                    "size": {
+                        "type": "string",
+                        "enum": ["small", "medium", "large", "custom"],
+                        "description": "Size preset ('small', 'medium', 'large', or 'custom'). When omitted, automatically picks the smallest preset that satisfies the OS minimum (e.g. 'small' for Ubuntu Server/Windows, 'medium' for Ubuntu Desktop)."
+                    },
+                    "vcpus": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Custom vCPU count (requires memory_mib and disk_gib)."
+                    },
+                    "memory_mib": {
+                        "type": "integer",
+                        "minimum": 512,
+                        "description": "Custom memory in MiB (requires vcpus and disk_gib)."
+                    },
+                    "disk_gib": {
+                        "type": "integer",
+                        "minimum": 8,
+                        "description": "Custom disk size in GiB (requires vcpus and memory_mib)."
+                    },
+                    "agent_profile_id": {
+                        "type": "string",
+                        "description": "Optional ControlUp agent profile UUID, prefix, or name to install automatically after creation."
+                    },
+                    "take_clean_snapshot": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Take a 'clean' snapshot once initial setup finishes (default: true)."
+                    },
+                    "expires_in_days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 365,
+                        "description": "Auto-delete the machine after this many days (1-365)."
+                    },
+                    "network_condition": {
+                        "description": "Optional initial network condition applied after setup: either a mode/preset string ('normal', 'offline', 'isolated', 'slow_wan', etc.) or a NetworkCondition object.",
+                        "oneOf": [
+                            { "type": "string" },
+                            {
+                                "type": "object",
+                                "required": ["mode"],
+                                "properties": {
+                                    "mode": { "type": "string", "enum": ["normal", "offline", "isolated", "slow"] },
+                                    "group": { "type": "string" },
+                                    "preset": { "type": "string" },
+                                    "shaping": {
+                                        "type": "object",
+                                        "properties": {
+                                            "delay_ms": { "type": "integer", "minimum": 0 },
+                                            "jitter_ms": { "type": "integer", "minimum": 0 },
+                                            "loss_pct": { "type": "number", "minimum": 0 },
+                                            "rate_kbit": { "type": "integer", "minimum": 1 }
+                                        }
+                                    }
+                                }
+                            }
+                        ]
+                    },
+                    "wait": wait_prop(),
+                    "timeout_secs": timeout_prop(600)
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "create_machines",
+            description: "Create a batch of 2-10 machines with identical OS, size, agent, and network choices (named <name>-1 through <name>-<count>). Quota and host RAM are checked up front for all machines.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["name", "count"],
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Base machine name; machines are created as <name>-1 through <name>-<count>. Must start with --prefix if configured."
+                    },
+                    "count": {
+                        "type": "integer",
+                        "minimum": 2,
+                        "maximum": 10,
+                        "description": "Number of machines to create (2-10)."
+                    },
+                    "os_variant": {
+                        "type": "string",
+                        "description": "Catalog OS id (e.g. 'ubuntu-24.04-server', 'win11-24h2'). Optional when base_image_id is provided."
+                    },
+                    "base_image_id": {
+                        "type": "string",
+                        "description": "Custom base image UUID, prefix, or name to clone instead of the catalog image."
+                    },
+                    "size": {
+                        "type": "string",
+                        "enum": ["small", "medium", "large", "custom"],
+                        "description": "Size preset ('small', 'medium', 'large', or 'custom'). Defaults to the smallest preset fitting the OS."
+                    },
+                    "vcpus": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Custom vCPU count (requires memory_mib and disk_gib)."
+                    },
+                    "memory_mib": {
+                        "type": "integer",
+                        "minimum": 512,
+                        "description": "Custom memory in MiB (requires vcpus and disk_gib)."
+                    },
+                    "disk_gib": {
+                        "type": "integer",
+                        "minimum": 8,
+                        "description": "Custom disk size in GiB (requires vcpus and memory_mib)."
+                    },
+                    "agent_profile_id": {
+                        "type": "string",
+                        "description": "Optional ControlUp agent profile UUID, prefix, or name to install automatically after creation."
+                    },
+                    "take_clean_snapshot": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Take a 'clean' snapshot once initial setup finishes (default: true)."
+                    },
+                    "expires_in_days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 365,
+                        "description": "Auto-delete the machines after this many days (1-365)."
+                    },
+                    "network_condition": {
+                        "description": "Optional initial network condition applied after setup: either a mode/preset string or a NetworkCondition object.",
+                        "oneOf": [
+                            { "type": "string" },
+                            {
+                                "type": "object",
+                                "required": ["mode"],
+                                "properties": {
+                                    "mode": { "type": "string", "enum": ["normal", "offline", "isolated", "slow"] },
+                                    "group": { "type": "string" },
+                                    "preset": { "type": "string" },
+                                    "shaping": {
+                                        "type": "object",
+                                        "properties": {
+                                            "delay_ms": { "type": "integer", "minimum": 0 },
+                                            "jitter_ms": { "type": "integer", "minimum": 0 },
+                                            "loss_pct": { "type": "number", "minimum": 0 },
+                                            "rate_kbit": { "type": "integer", "minimum": 1 }
+                                        }
+                                    }
+                                }
+                            }
+                        ]
+                    },
+                    "wait": wait_prop(),
+                    "timeout_secs": timeout_prop(600)
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "cancel_job",
+            description: "Request cancellation of a queued or running background job (clone, build, agent install, etc.).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "Job UUID to cancel."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "set_expiry",
+            description: "Set or clear a machine's automatic deletion date (1-365 days from now, or never=true to keep indefinitely).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "expires_in_days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 365,
+                        "description": "Days from now until automatic deletion (1-365; mutually exclusive with never=true)."
+                    },
+                    "never": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Clear automatic deletion so the machine is kept until deleted manually."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "keep_running",
+            description: "Toggle keep-running protection against idle auto-stop on a machine.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine", "keep_running"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "keep_running": {
+                        "type": "boolean",
+                        "description": "true to prevent idle auto-stop, false to re-enable normal idle auto-stop."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "start_machine",
+            description: "Start a stopped machine, optionally waiting until the QEMU guest agent responds.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "wait": wait_prop(),
+                    "wait_for_guest": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "After the start job completes, also wait until the QEMU guest agent answers guest-ping (requires wait=true)."
+                    },
+                    "timeout_secs": timeout_prop(600)
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "stop_machine",
+            description: "Shut down a running machine (graceful by default, or immediate power-off with force=true).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "force": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Power off immediately instead of requesting a graceful OS shutdown."
+                    },
+                    "wait": wait_prop(),
+                    "timeout_secs": timeout_prop(600)
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "restart_machine",
+            description: "Reboot a running machine, optionally waiting for the guest agent to drop and come back after reboot.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "wait": wait_prop(),
+                    "wait_for_guest": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "After rebooting, wait for the QEMU guest agent to disconnect and respond again (requires wait=true)."
+                    },
+                    "timeout_secs": timeout_prop(600)
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "resize_machine",
+            description: "Change a machine's vCPU count, memory, and/or disk size (disk is grow-only). The machine must be stopped unless restart=true.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "size": {
+                        "type": "string",
+                        "enum": ["small", "medium", "large"],
+                        "description": "Optional size preset ('small', 'medium', or 'large'). Preserves the machine's current disk size if the preset's disk is smaller. Individual vcpus/memory_mib/disk_gib fields override the preset."
+                    },
+                    "vcpus": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 64,
+                        "description": "New virtual CPU count (1-64). Overrides size preset if both given."
+                    },
+                    "memory_mib": {
+                        "type": "integer",
+                        "minimum": 512,
+                        "maximum": 262_144,
+                        "description": "New memory allocation in MiB (512-262144). Overrides size preset if both given."
+                    },
+                    "disk_gib": {
+                        "type": "integer",
+                        "minimum": 8,
+                        "description": "New virtual disk size in GiB (grow-only; shrinking is refused). Overrides size preset if both given."
+                    },
+                    "restart": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "If the machine is running, stop it first, apply the new size, and start it again (default: false)."
+                    },
+                    "wait": wait_prop(),
+                    "timeout_secs": timeout_prop(600)
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "delete_machine",
+            description: "Permanently delete a machine along with its disks and snapshots.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "wait": wait_prop(),
+                    "timeout_secs": timeout_prop(600)
+                },
+                "additionalProperties": false
+            }),
+        },
+    ]
+}

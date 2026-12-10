@@ -1,0 +1,254 @@
+//! MCP tool dispatch, scope/prefix/safety guardrails, job polling, and zip extraction.
+
+mod agent;
+mod discovery;
+mod guest;
+mod lifecycle;
+mod network;
+mod polling;
+mod snapshots;
+
+use std::time::Duration;
+
+use lab_core::Machine;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+pub use agent::{ExtractedZip, extract_logs_zip};
+
+use crate::McpConfig;
+use crate::error::ClientError;
+use crate::protocol::{CallToolResult, ProgressSink};
+use crate::schema::required_scope;
+use crate::transport::{ApiClient, ApiTransport};
+
+pub(super) const DEFAULT_WAIT_SECS: u64 = 600;
+const MAX_WAIT_SECS: u64 = 3600;
+
+/// Result of dispatching `tools/call`: either a normal MCP [`CallToolResult`] or an
+/// unknown-tool error that the JSON-RPC layer reports as `-32602 Invalid params`.
+pub(crate) enum DispatchOutcome {
+    Result(CallToolResult),
+    UnknownTool(String),
+}
+
+/// Dispatch one MCP tool call by name.
+pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    name: &str,
+    arguments: Value,
+    progress: Option<&ProgressSink>,
+) -> DispatchOutcome {
+    let Some(scope) = required_scope(name) else {
+        return DispatchOutcome::UnknownTool(name.to_owned());
+    };
+    if let Some(allowed) = config.allowed_scopes()
+        && !allowed.contains(&scope)
+    {
+        return DispatchOutcome::Result(CallToolResult::error(format!(
+            "Refused: tool '{name}' requires scope '{scope}', which is not granted to this token."
+        )));
+    }
+
+    let args = match arguments {
+        Value::Null => json!({}),
+        Value::Object(_) => arguments,
+        _ => {
+            return DispatchOutcome::Result(CallToolResult::error(
+                "Tool arguments must be a JSON object.",
+            ));
+        }
+    };
+
+    let result = match name {
+        // Discovery & Jobs
+        "host_capacity" => discovery::host_capacity(client, args).await,
+        "list_catalog" => discovery::list_catalog(client, args).await,
+        "list_images" => discovery::list_images(client, args).await,
+        "list_agent_profiles" => discovery::list_agent_profiles(client, args).await,
+        "list_machines" => discovery::list_machines(client, config, args).await,
+        "get_machine" => discovery::get_machine(client, config, args).await,
+        "get_job" => discovery::get_job(client, args).await,
+        "get_job_logs" => discovery::get_job_logs(client, args).await,
+        "wait_for_job" => discovery::wait_for_job(client, config, args, progress).await,
+        "cancel_job" => discovery::cancel_job(client, config, args).await,
+        // VM Lifecycle
+        "create_machine" => lifecycle::create_machine(client, config, args, progress).await,
+        "create_machines" => lifecycle::create_machines(client, config, args, progress).await,
+        "start_machine" => lifecycle::start_machine(client, config, args, progress).await,
+        "stop_machine" => lifecycle::stop_machine(client, config, args, progress).await,
+        "restart_machine" => lifecycle::restart_machine(client, config, args, progress).await,
+        "resize_machine" => lifecycle::resize_machine(client, config, args, progress).await,
+        "delete_machine" => lifecycle::delete_machine(client, config, args, progress).await,
+        "set_expiry" => lifecycle::set_expiry(client, config, args).await,
+        "keep_running" => lifecycle::keep_running(client, config, args).await,
+        // Snapshots & Base Images
+        "list_snapshots" => snapshots::list_snapshots(client, config, args).await,
+        "create_snapshot" => snapshots::create_snapshot(client, config, args, progress).await,
+        "revert_snapshot" => snapshots::revert_snapshot(client, config, args, progress).await,
+        "delete_snapshot" => snapshots::delete_snapshot(client, config, args, progress).await,
+        "make_base_image" => snapshots::make_base_image(client, config, args, progress).await,
+        // Network Conditions
+        "get_network_options" => network::get_network_options(client, args).await,
+        "set_network_condition" => network::set_network_condition(client, config, args).await,
+        // ControlUp Agent E2E
+        "install_agent" => agent::install_agent(client, config, args, progress).await,
+        "check_agent_status" => agent::check_agent_status(client, config, args, progress).await,
+        "collect_agent_logs" => agent::collect_agent_logs(client, config, args, progress).await,
+        "uninstall_agent" => agent::uninstall_agent(client, config, args, progress).await,
+        // Guest Inspection & Assertions
+        "guest_wait" => guest::guest_wait(client, config, args, progress).await,
+        "guest_exec" => guest::guest_exec(client, config, args, progress).await,
+        "guest_screenshot" => guest::guest_screenshot(client, config, args).await,
+        "guest_push_file" => guest::guest_push_file(client, config, args).await,
+        "guest_pull_file" => guest::guest_pull_file(client, config, args).await,
+        "guest_unlock" => guest::guest_unlock(client, config, args, progress).await,
+        "guest_send_keys" => guest::guest_send_keys(client, config, args).await,
+        "guest_mouse" => guest::guest_mouse(client, config, args).await,
+        "guest_ui_tree" => guest::guest_ui_tree(client, config, args).await,
+        "guest_clipboard" => guest::guest_clipboard(client, config, args).await,
+        other => return DispatchOutcome::UnknownTool(other.to_owned()),
+    };
+
+    DispatchOutcome::Result(result)
+}
+
+pub(super) fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, CallToolResult> {
+    serde_json::from_value(args)
+        .map_err(|e| CallToolResult::error(format!("Invalid arguments: {e}")))
+}
+
+pub(super) fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, CallToolResult> {
+    raw.trim().parse::<Uuid>().map_err(|_| {
+        CallToolResult::error(format!("Invalid {field}: '{raw}' is not a valid UUID."))
+    })
+}
+
+pub(super) fn wait_timeout(
+    config: &McpConfig,
+    timeout_secs: Option<u64>,
+    default_secs: u64,
+) -> Result<Duration, CallToolResult> {
+    let mut secs = timeout_secs.unwrap_or(default_secs);
+    if secs == 0 || secs > MAX_WAIT_SECS {
+        return Err(CallToolResult::error(format!(
+            "timeout_secs must be between 1 and {MAX_WAIT_SECS} (got {secs})."
+        )));
+    }
+    if let Some(cap) = config.max_sync_wait_secs() {
+        secs = secs.min(cap.max(1));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+pub(super) fn check_create_prefix(config: &McpConfig, name: &str) -> Result<(), CallToolResult> {
+    if let Some(prefix) = config.prefix()
+        && !name.starts_with(prefix)
+    {
+        return Err(CallToolResult::error(format!(
+            "Refused: machine name '{name}' does not start with the required --prefix '{prefix}'."
+        )));
+    }
+    Ok(())
+}
+
+/// True when `query` looks like a full UUID or a hex UUID prefix (at least 4 hex/dash
+/// characters, matching `resolve_machine`).
+fn looks_like_uuid_query(query: &str) -> bool {
+    if query.parse::<Uuid>().is_ok() {
+        return true;
+    }
+    query.len() >= 4 && query.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// Resolve a machine by name, UUID, or UUID prefix and enforce MCP safety guardrails:
+/// imported machines are always refused, and when `prefix` is set the machine's name
+/// must start with that prefix.
+pub(super) async fn resolve_target_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    query: &str,
+) -> Result<Machine, CallToolResult> {
+    if let Some(prefix) = config.prefix()
+        && !query.starts_with(prefix)
+        && !looks_like_uuid_query(query)
+    {
+        return Err(CallToolResult::error(format!(
+            "Refused: machine name '{query}' is outside the allowed --prefix '{prefix}' \
+             (this MCP server only operates on '{prefix}*' machines)."
+        )));
+    }
+    let machine = client.resolve(query).await.map_err(|e| {
+        if let Some(prefix) = config.prefix()
+            && !query.starts_with(prefix)
+            && matches!(
+                e,
+                ClientError::Local { .. } | ClientError::Api { status: 404, .. }
+            )
+        {
+            return CallToolResult::error(format!(
+                "{} (Note: this MCP server is scoped to --prefix '{prefix}' and only operates on '{prefix}*' machines.)",
+                e.message()
+            ));
+        }
+        CallToolResult::from_client_error(&e)
+    })?;
+    if machine.imported {
+        return Err(CallToolResult::error(format!(
+            "Refused: '{}' ({}) is an imported machine and cannot be targeted through labctl mcp.",
+            machine.name, machine.id
+        )));
+    }
+    if let Some(prefix) = config.prefix()
+        && !machine.name.starts_with(prefix)
+    {
+        return Err(CallToolResult::error(format!(
+            "Refused: target '{query}' is outside the allowed --prefix '{prefix}' \
+             (this MCP server only operates on '{prefix}*' machines)."
+        )));
+    }
+    Ok(machine)
+}
+
+pub(super) fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EmptyArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MachineOnlyArgs {
+    pub(super) machine: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MachineWaitArgs {
+    pub(super) machine: String,
+    #[serde(default = "default_true")]
+    pub(super) wait: bool,
+    pub(super) timeout_secs: Option<u64>,
+}
+
+/// Decode `bytes` as UTF-8 text when it contains no NUL bytes. If `was_truncated` is true and
+/// the cut landed inside a multi-byte UTF-8 sequence, trims the trailing incomplete bytes.
+pub(super) fn decode_utf8_prefix(bytes: &[u8], was_truncated: bool) -> Option<String> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Some(s.to_owned()),
+        Err(e) if was_truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()])
+                .ok()
+                .map(str::to_owned)
+        }
+        Err(_) => None,
+    }
+}

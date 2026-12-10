@@ -1,0 +1,137 @@
+/* App shell: sidebar + content, page header, and breadcrumbs. Wraps to a top bar below 760px. */
+
+.app {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: stretch;
+	min-height: 100vh;
+}
+.main {
+	flex: 999 1 560px;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+}
+.page {
+	width: 100%;
+	max-width: var(--content-max);
+	margin: 0 auto;
+	padding: 28px 32px 64px;
+	display: flex;
+	flex-direction: column;
+	gap: 24px;
+}
+html {
+	scrollbar-gutter: stable;
+}
+[hidden] {
+	display: none !important;
+}
+.side-foot {
+	margin-top: auto;
+	padding-top: 20px;
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	position: sticky;
+	bottom: 0;
+	padding-bottom: 4px;
+	background: var(--sidebar);
+}
+/* The rail is the flex item: it stretches to the full height of the page, so the sidebar
+   colour reaches the bottom however tall the page is. The sidebar inside sticks to the top. */
+.side-rail {
+	flex: 1 1 236px;
+	max-width: 280px;
+	min-width: 0;
+	background: var(--sidebar);
+	border-right: 1px solid var(--sidebar-border);
+}
+.side {
+	background: var(--sidebar);
+	color: var(--sidebar-foreground);
+	padding: 18px 12px;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	position: sticky;
+	top: 0;
+	height: 100vh;
+	height: 100dvh;
+	overflow-y: auto;
+}
+.nav {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+.nav a {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	height: 36px;
+	padding: 0 10px;
+	border-radius: var(--radius-md);
+	color: var(--sidebar-foreground);
+	text-decoration: none;
+	font-weight: 500;
+	transition: background var(--duration-instant) var(--ease-standard);
+}
+.nav a:hover {
+	background: var(--hover);
+	color: var(--sidebar-foreground);
+}
+.nav a[aria-current='page'] {
+	background: var(--sidebar-accent);
+	color: var(--sidebar-accent-foreground);
+}
+.nav svg {
+	flex: none;
+	opacity: 0.85;
+}
+.nav-label {
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--muted-foreground);
+	padding: 16px 10px 4px;
+}
+.ph {
+	display: flex;
+	justify-content: space-between;
+	align-items: flex-end;
+	gap: 16px;
+	flex-wrap: wrap;
+}
+.ph h1 {
+	font-size: var(--text-2xl);
+	line-height: 34px;
+}
+.lead {
+	font-size: 14px;
+	color: var(--muted-foreground);
+	max-width: 640px;
+	margin-top: 6px;
+}
+.crumb {
+	font-size: 13px;
+	color: var(--muted-foreground);
+	display: flex;
+	gap: 6px;
+	align-items: center;
+	min-width: 0;
+}
+/* A long machine name ends in an ellipsis here (the full name is the h1 below), never widens the page. */
+.crumb [aria-current] {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.crumb a {
+	color: var(--muted-foreground);
+	text-decoration: none;
+}
+.crumb a:hover {
+	color: var(--foreground);
+	text-decoration: underline;
+}

@@ -1,0 +1,278 @@
+//! Discovery and job inspection MCP tool handlers.
+
+use lab_core::{JobState, MachineState};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::polling::poll_job;
+use super::{
+    DEFAULT_WAIT_SECS, EmptyArgs, MachineOnlyArgs, default_true, parse_args, parse_uuid,
+    resolve_target_machine, wait_timeout,
+};
+use crate::McpConfig;
+use crate::protocol::{CallToolResult, ProgressSink};
+use crate::transport::{ApiClient, ApiTransport};
+
+const RECENT_MACHINE_JOBS_LIMIT: usize = 20;
+
+pub(super) async fn host_capacity<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
+    if let Err(r) = parse_args::<EmptyArgs>(args) {
+        return r;
+    }
+    match client.capacity().await {
+        Ok(cap) => CallToolResult::json(&cap),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+pub(super) async fn list_catalog<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
+    if let Err(r) = parse_args::<EmptyArgs>(args) {
+        return r;
+    }
+    match client.catalog().await {
+        Ok(cat) => CallToolResult::json(&cat),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+pub(super) async fn list_images<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
+    if let Err(r) = parse_args::<EmptyArgs>(args) {
+        return r;
+    }
+    match client.images().await {
+        Ok(imgs) => CallToolResult::json(&imgs),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+pub(super) async fn list_agent_profiles<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
+    if let Err(r) = parse_args::<EmptyArgs>(args) {
+        return r;
+    }
+    match client.agent_profiles().await {
+        Ok(profiles) => CallToolResult::json(&profiles),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListMachinesArgs {
+    state: Option<MachineState>,
+    #[serde(default)]
+    mine_only: bool,
+    #[serde(default = "default_true")]
+    in_prefix_only: bool,
+}
+
+pub(super) async fn list_machines<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: ListMachinesArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let mut machines = match client.machines(true).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    if args.mine_only {
+        let me = match client.me().await {
+            Ok(v) => v,
+            Err(e) => return CallToolResult::from_client_error(&e),
+        };
+        machines.retain(|m| m.owner_id == me.id);
+    }
+    if let Some(prefix) = config.prefix()
+        && (args.in_prefix_only || config.enforce_prefix_on_list())
+    {
+        machines.retain(|m| m.name.starts_with(prefix) && !m.imported);
+    }
+    if let Some(state) = args.state {
+        machines.retain(|m| m.state == state);
+    }
+    CallToolResult::json(&json!({
+        "prefix": config.prefix(),
+        "count": machines.len(),
+        "machines": machines,
+    }))
+}
+
+pub(super) async fn get_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: MachineOnlyArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let machine = match client.machine(m.id).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    let snapshots = match client.snapshots(m.id).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    let mut jobs = match client.jobs(Some(m.id)).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    jobs.truncate(RECENT_MACHINE_JOBS_LIMIT);
+    CallToolResult::json(&json!({
+        "machine": machine,
+        "snapshots": snapshots,
+        "recent_jobs": jobs,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetJobArgs {
+    job_id: String,
+}
+
+pub(super) async fn get_job<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
+    let args: GetJobArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let id = match parse_uuid(&args.job_id, "job_id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    match client.job(id).await {
+        Ok(job) => CallToolResult::json(&job),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetJobLogsArgs {
+    job_id: String,
+    tail: Option<u32>,
+}
+
+pub(super) async fn get_job_logs<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
+    let args: GetJobLogsArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let id = match parse_uuid(&args.job_id, "job_id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    if let Some(n) = args.tail
+        && !(1..=1000).contains(&n)
+    {
+        return CallToolResult::error(format!("tail must be between 1 and 1000 (got {n})."));
+    }
+    match client.job_log(id, args.tail).await {
+        Ok(logs) => CallToolResult::json(&json!({ "job_id": id, "logs": logs })),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaitForJobArgs {
+    job_id: String,
+    timeout_secs: Option<u64>,
+}
+
+pub(super) async fn wait_for_job<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+    progress: Option<&ProgressSink>,
+) -> CallToolResult {
+    let args: WaitForJobArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let id = match parse_uuid(&args.job_id, "job_id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    match poll_job(client, id, timeout, progress).await {
+        Ok((job, logs)) => {
+            let failed = job.state != JobState::Succeeded;
+            CallToolResult::json_with_error(&json!({ "job": job, "logs": logs }), failed)
+        }
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelJobArgs {
+    job_id: String,
+}
+
+pub(super) async fn cancel_job<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: CancelJobArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let id = match parse_uuid(&args.job_id, "job_id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    // Enforce --prefix / non-imported isolation even in stdio mode where labd may not see --prefix.
+    if let Some(prefix) = config.prefix() {
+        let job = match client.job(id).await {
+            Ok(j) => j,
+            Err(e) => return CallToolResult::from_client_error(&e),
+        };
+        match job.machine_id {
+            Some(mid) => {
+                if let Err(r) = resolve_target_machine(client, config, &mid.to_string()).await {
+                    return r;
+                }
+            }
+            None => {
+                return CallToolResult::error(format!(
+                    "Refused: job '{id}' is not associated with a '{prefix}*' machine."
+                ));
+            }
+        }
+    }
+    match client.cancel_job(id).await {
+        Ok(job) => CallToolResult::json(&job),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}

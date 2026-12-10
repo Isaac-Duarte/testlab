@@ -275,11 +275,12 @@ async fn bearer_token_enforces_scopes_prefix_and_hard_blocks() {
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 
-    // Out-of-prefix job read/log/cancel are also refused with 403 even for an admin's token.
+    // Out-of-prefix job read/log/cancel and paginated machine jobs are also refused with 403 even for an admin's token.
     for (method, path) in [
         ("GET", format!("/api/jobs/{prod_job_id}")),
         ("GET", format!("/api/jobs/{prod_job_id}/log")),
         ("POST", format!("/api/jobs/{prod_job_id}/cancel")),
+        ("GET", format!("/api/machines/{prod_id}/jobs")),
     ] {
         let (s, _) = bearer_call(&router, method, &path, &prefixed_secret, None).await;
         assert_eq!(
@@ -288,6 +289,18 @@ async fn bearer_token_enforces_scopes_prefix_and_hard_blocks() {
             "{method} {path} must be 403 for out-of-prefix token"
         );
     }
+
+    // In-prefix paginated machine jobs work with `lab:read`.
+    let (s, ai_jobs) = bearer_call(
+        &router,
+        "GET",
+        &format!("/api/machines/{ai_id}/jobs?limit=10&offset=0"),
+        &prefixed_secret,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{ai_jobs}");
+    assert!(ai_jobs["total"].as_u64().unwrap() >= 1);
 
     // `GET /api/jobs` omits out-of-prefix jobs for prefixed tokens.
     let (s, job_list) = bearer_call(&router, "GET", "/api/jobs", &prefixed_secret, None).await;
@@ -333,6 +346,7 @@ async fn bearer_token_enforces_scopes_prefix_and_hard_blocks() {
         ("POST", "/api/tokens"),
         ("GET", "/api/users"),
         ("GET", "/api/audit"),
+        ("GET", &format!("/api/machines/{ai_id}/audit")),
         ("PATCH", "/api/host"),
         ("GET", &format!("/api/machines/{ai_id}/login")),
         ("POST", &format!("/api/machines/{ai_id}/console")),

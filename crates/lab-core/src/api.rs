@@ -381,6 +381,10 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub limit: Option<u32>,
+        /// Number of rows to skip (default 0).
+        #[serde(default)]
+        #[ts(optional)]
+        pub offset: Option<u32>,
     }
 
     /// Query of `GET /api/audit`.
@@ -395,6 +399,54 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub limit: Option<u32>,
+        /// Number of rows to skip (default 0).
+        #[serde(default)]
+        #[ts(optional)]
+        pub offset: Option<u32>,
+    }
+
+    /// Offset-based pagination query (`GET /api/machines/{id}/jobs`, `GET /api/machines/{id}/audit`).
+    #[derive(Default, IntoParams)]
+    #[into_params(parameter_in = Query)]
+    pub struct PageQuery {
+        /// Max items per page (default 25, max 200).
+        #[serde(default)]
+        #[ts(optional)]
+        pub limit: Option<u32>,
+        /// Zero-based number of items to skip (default 0).
+        #[serde(default)]
+        #[ts(optional)]
+        pub offset: Option<u32>,
+    }
+
+    /// One page of jobs (`GET /api/machines/{id}/jobs`).
+    pub struct JobsPage {
+        /// Jobs in this page, newest first.
+        pub items: Vec<Job>,
+        /// Total matching jobs across all pages.
+        #[ts(type = "number")]
+        pub total: u64,
+        /// Effective page size applied (clamped to `1..=200`).
+        pub limit: u32,
+        /// Zero-based offset applied.
+        pub offset: u32,
+        /// Whether more items exist beyond this page (`offset + items.len() < total`).
+        pub has_more: bool,
+    }
+
+    /// One page of audit entries (`GET /api/machines/{id}/audit`).
+    pub struct AuditPage {
+        /// Audit entries in this page, newest first.
+        pub items: Vec<AuditEntry>,
+        /// Total matching audit entries across all pages.
+        #[ts(type = "number")]
+        pub total: u64,
+        /// Effective page size applied (clamped to `1..=200`).
+        pub limit: u32,
+        /// Zero-based offset applied.
+        pub offset: u32,
+        /// Whether more items exist beyond this page (`offset + items.len() < total`).
+        pub has_more: bool,
     }
 
     /// One row of the audit log (`GET /api/audit`).

@@ -1,12 +1,16 @@
 //! The current user, user admin, and the audit log.
 
 use axum::extract::State;
-use lab_core::{AuditEntry, AuditQuery, LabError, Role, UpdateUserRequest, User};
+use lab_core::{
+    AuditEntry, AuditPage, AuditQuery, LabError, PageQuery, Role, UpdateUserRequest, User,
+};
 use uuid::Uuid;
 
+use crate::api::jobs::{DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT};
 use crate::auth::CurrentUser;
 use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
+use crate::services::machines::load_visible;
 use crate::state::AppState;
 
 /// The signed-in user (created on first visit; the very first user is an admin).
@@ -81,7 +85,35 @@ pub async fn list_audit(
 ) -> AppResult<ApiJson<Vec<AuditEntry>>> {
     user.require_admin()?;
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    let offset = q.offset.unwrap_or(0);
     Ok(ApiJson(
-        db::list_audit(&st.db, q.target_id.as_deref(), limit).await?,
+        db::list_audit_offset(&st.db, q.target_id.as_deref(), limit, offset).await?,
+    ))
+}
+
+/// Admins: paginated audit entries for one machine, newest first.
+#[utoipa::path(get, path = "/api/machines/{id}/audit", tag = "admin",
+    params(("id" = Uuid, Path, description = "Machine id"), PageQuery),
+    responses(
+        (status = 200, body = AuditPage),
+        (status = 403, body = lab_core::ApiError),
+        (status = 404, body = lab_core::ApiError),
+    ))]
+pub async fn list_machine_audit(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<PageQuery>,
+) -> AppResult<ApiJson<AuditPage>> {
+    user.require_admin()?;
+    load_visible(&st, &user, id).await?;
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_PAGE_LIMIT)
+        .clamp(1, MAX_PAGE_LIMIT);
+    let offset = q.offset.unwrap_or(0);
+    let target = id.to_string();
+    Ok(ApiJson(
+        db::list_audit_page(&st.db, Some(&target), limit, offset).await?,
     ))
 }

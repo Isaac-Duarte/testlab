@@ -94,6 +94,7 @@ Long-running operations.
 | `GET` | `/api/jobs/{id}` |  |
 | `POST` | `/api/jobs/{id}/cancel` | Ask a queued or running job to stop. Returns 202; watch the job for `cancelled`. |
 | `GET` | `/api/jobs/{id}/log` | What a job reported, line by line: the most recent `limit` lines, oldest first. Kept after the job finishes (up to 500 lines per job). |
+| `GET` | `/api/machines/{id}/jobs` | Paginated jobs for one machine, newest first. |
 
 ## admin
 
@@ -102,6 +103,7 @@ Users, team defaults and the audit log (admins).
 | Method | Path | |
 |---|---|---|
 | `GET` | `/api/audit` | Admins: who did what. |
+| `GET` | `/api/machines/{id}/audit` | Admins: paginated audit entries for one machine, newest first. |
 | `GET` | `/api/team/settings` | The quota new members get and how long the audit log is kept. |
 | `PATCH` | `/api/team/settings` | Admins: change the default quota for new members and the audit log's retention. Audited (`team.settings`). |
 | `GET` | `/api/users` | Everyone who has used Testlab. |

@@ -11,4 +11,8 @@ machine_id?: string,
 /**
  * Max results (default 50, max 500). Newest first.
  */
-limit?: number, };
+limit?: number, 
+/**
+ * Number of rows to skip (default 0).
+ */
+offset?: number, };

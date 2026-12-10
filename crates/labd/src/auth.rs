@@ -847,7 +847,7 @@ pub fn check_api_token_route(
         | ("PATCH", ["host"] | ["host", "lifecycle"])
         | ("POST" | "PATCH" | "DELETE", ["agent-profiles", ..])
         | ("PUT", ["agent-profiles", _, "installers", _])
-        | ("GET", ["machines", _, "login"] | ["console", "ws"] | ["images", "logs", _])
+        | ("GET", ["machines", _, "login" | "audit"] | ["console", "ws"] | ["images", "logs", _])
         | (
             "POST",
             ["machines", _, "console" | "archive" | "restore"]
@@ -909,7 +909,7 @@ pub fn check_api_token_route(
             | ["me", "tour"]
             | ["host", "capacity" | "lifecycle"]
             | ["machines" | "jobs" | "agent-profiles", _]
-            | ["machines", _, "snapshots" | "agent" | "recordings"]
+            | ["machines", _, "snapshots" | "agent" | "recordings" | "jobs"]
             | ["jobs", _, "log"]
             | ["images", "backups"],
         ) => Some(TokenScope::Read),
@@ -1265,6 +1265,7 @@ mod tests {
             (Method::PATCH, "/host"),
             (Method::POST, "/agent-profiles/1/reveal-code"),
             (Method::GET, "/machines/1/login"),
+            (Method::GET, "/machines/1/audit"),
             (Method::POST, "/machines/1/console"),
             (Method::GET, "/console/ws"),
             (Method::GET, "/recordings/1/stream"),
@@ -1286,6 +1287,7 @@ mod tests {
         assert!(check_api_token_route(&Method::GET, "/machines", &read_only).is_ok());
         assert!(check_api_token_route(&Method::GET, "/nodes", &read_only).is_ok());
         assert!(check_api_token_route(&Method::GET, "/machines/1/recordings", &read_only).is_ok());
+        assert!(check_api_token_route(&Method::GET, "/machines/1/jobs", &read_only).is_ok());
         assert!(check_api_token_route(&Method::POST, "/machines", &read_only).is_err());
         assert!(check_api_token_route(&Method::POST, "/machines/1/hibernate", &read_only).is_err());
         assert!(check_api_token_route(&Method::POST, "/machines/1/exec", &read_only).is_err());

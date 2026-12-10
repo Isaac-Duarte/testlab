@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { pageOutOfRange, paginate } from './pagination.js';
+import {
+	clampPage,
+	pageCountFor,
+	pageOffset,
+	pageOutOfRange,
+	paginate,
+	serverPageMeta
+} from './pagination.js';
 
 const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
 
@@ -75,5 +82,90 @@ describe('pageOutOfRange', () => {
 		// Page 3 starts at index 50 (item 51).
 		expect(pageOutOfRange(51, 3, 25)).toBe(false);
 		expect(pageOutOfRange(50, 3, 25)).toBe(true);
+	});
+});
+
+describe('server pagination helpers', () => {
+	it('computes pageCountFor and pageOffset with safe lower bounds', () => {
+		expect(pageCountFor(0, 25)).toBe(1);
+		expect(pageCountFor(25, 25)).toBe(1);
+		expect(pageCountFor(26, 25)).toBe(2);
+		expect(pageCountFor(60, 25)).toBe(3);
+		expect(pageCountFor(-5, 25)).toBe(1);
+
+		expect(pageOffset(1, 25)).toBe(0);
+		expect(pageOffset(2, 25)).toBe(25);
+		expect(pageOffset(3, 50)).toBe(100);
+		expect(pageOffset(0, 25)).toBe(0);
+		expect(pageOffset(-2, 0)).toBe(0);
+	});
+
+	it('clamps out-of-range page numbers to the last valid page', () => {
+		expect(clampPage(1, 0, 25)).toBe(1);
+		expect(clampPage(4, 0, 25)).toBe(1);
+		expect(clampPage(5, 60, 25)).toBe(3);
+		expect(clampPage(2, 60, 25)).toBe(2);
+		expect(clampPage(0, 60, 25)).toBe(1);
+	});
+
+	it('derives display bounds and navigation flags from a server page', () => {
+		expect(
+			serverPageMeta({ items: range(25), total: 60, limit: 25, offset: 0, has_more: true })
+		).toEqual({
+			page: 1,
+			pageCount: 3,
+			start: 1,
+			end: 25,
+			total: 60,
+			hasPrev: false,
+			hasNext: true
+		});
+
+		expect(
+			serverPageMeta({ items: range(25), total: 60, limit: 25, offset: 25, has_more: true })
+		).toEqual({
+			page: 2,
+			pageCount: 3,
+			start: 26,
+			end: 50,
+			total: 60,
+			hasPrev: true,
+			hasNext: true
+		});
+
+		expect(
+			serverPageMeta({ items: range(10), total: 60, limit: 25, offset: 50, has_more: false })
+		).toEqual({
+			page: 3,
+			pageCount: 3,
+			start: 51,
+			end: 60,
+			total: 60,
+			hasPrev: true,
+			hasNext: false
+		});
+
+		expect(serverPageMeta({ items: [], total: 0, limit: 25, offset: 0, has_more: false })).toEqual({
+			page: 1,
+			pageCount: 1,
+			start: 0,
+			end: 0,
+			total: 0,
+			hasPrev: false,
+			hasNext: false
+		});
+
+		// Offset past total returns empty items with actual total.
+		expect(
+			serverPageMeta({ items: [], total: 20, limit: 25, offset: 50, has_more: false })
+		).toEqual({
+			page: 1,
+			pageCount: 1,
+			start: 0,
+			end: 0,
+			total: 20,
+			hasPrev: false,
+			hasNext: false
+		});
 	});
 });

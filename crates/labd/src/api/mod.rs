@@ -56,6 +56,7 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         users::list_users,
         users::update_user,
         users::list_audit,
+        users::list_machine_audit,
         team::get_team_settings,
         team::update_team_settings,
         host::capacity,
@@ -106,6 +107,7 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         snapshots::revert_snapshot,
         snapshots::delete_snapshot,
         jobs::list_jobs,
+        jobs::list_machine_jobs,
         jobs::get_job,
         jobs::job_log,
         jobs::cancel_job,
@@ -155,6 +157,7 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         lab_core::SizePreset,
         lab_core::Snapshot,
         lab_core::Job,
+        lab_core::JobsPage,
         lab_core::JobKind,
         lab_core::JobState,
         lab_core::HostCapacity,
@@ -169,6 +172,8 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         lab_core::RestoreImageRequest,
         lab_core::Event,
         lab_core::AuditEntry,
+        lab_core::AuditPage,
+        lab_core::PageQuery,
         lab_core::Health,
         lab_core::TokenScope,
         lab_core::ApiToken,
@@ -383,6 +388,8 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
             "/machines/{id}/snapshots/{name}/revert",
             post(snapshots::revert_snapshot),
         )
+        .route("/machines/{id}/jobs", get(jobs::list_machine_jobs))
+        .route("/machines/{id}/audit", get(users::list_machine_audit))
         .route("/jobs", get(jobs::list_jobs))
         .route("/jobs/{id}", get(jobs::get_job))
         .route("/jobs/{id}/log", get(jobs::job_log))

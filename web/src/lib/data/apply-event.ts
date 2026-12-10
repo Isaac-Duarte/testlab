@@ -3,6 +3,7 @@
 import type { QueryClient } from '@tanstack/svelte-query';
 import type { Event } from '#lib/api/types/Event.js';
 import type { Job } from '#lib/api/types/Job.js';
+import type { JobsPage } from '#lib/api/types/JobsPage.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import { keys } from './query.js';
 
@@ -60,6 +61,53 @@ export const IMAGE_JOBS = new Set<Job['kind']>([
 ]);
 const TERMINAL = new Set<Job['state']>(['succeeded', 'failed', 'cancelled']);
 
+function patchMachineJobPages(qc: QueryClient, mid: string, job: Job): void {
+	const cached = qc.getQueriesData<JobsPage>({ queryKey: keys.machineJobs(mid) });
+	if (cached.length === 0) return;
+
+	const existsAnywhere = cached.some(([, page]) => page?.items.some((j) => j.id === job.id));
+	if (existsAnywhere) {
+		qc.setQueriesData<JobsPage>({ queryKey: keys.machineJobs(mid) }, (page) => {
+			if (!page) return page;
+			const existing = page.items.find((j) => j.id === job.id);
+			if (!existing || !isNewerJob(job, existing)) return page;
+			return { ...page, items: upsertById(page.items, job) ?? page.items };
+		});
+		return;
+	}
+
+	let patchedFirstPage = false;
+	let hasLaterPage = false;
+	for (const [queryKey, page] of cached) {
+		if (!page) continue;
+		if (page.offset === 0) {
+			const nextItems = [job, ...page.items].slice(0, page.limit);
+			const total = page.total + 1;
+			qc.setQueryData<JobsPage>(queryKey, {
+				...page,
+				items: nextItems,
+				total,
+				has_more: nextItems.length < total
+			});
+			patchedFirstPage = true;
+		} else {
+			hasLaterPage = true;
+		}
+	}
+
+	// Non-first pages shifted by 1 when a brand-new job arrives. If page 1 isn't cached,
+	// skip invalidating on every running progress tick; refresh on queued/terminal transitions.
+	if (hasLaterPage && (patchedFirstPage || job.state === 'queued' || TERMINAL.has(job.state))) {
+		void qc.invalidateQueries({
+			queryKey: keys.machineJobs(mid),
+			predicate: (q) => {
+				const params = q.queryKey[2] as { offset?: number } | undefined;
+				return (params?.offset ?? 0) > 0;
+			}
+		});
+	}
+}
+
 export interface EventSinks {
 	/** Feed the global jobs store. */
 	job?(job: Job): void;
@@ -94,6 +142,8 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 			qc.setQueryData<Machine[]>(keys.machines, (list) => removeById(list, id));
 			qc.removeQueries({ queryKey: keys.snapshots(id) });
 			qc.removeQueries({ queryKey: keys.recordings(id) });
+			qc.removeQueries({ queryKey: keys.machineJobs(id) });
+			qc.removeQueries({ queryKey: keys.audit(id) });
 			sinks.machineDeleted?.(id);
 			void qc.invalidateQueries({ queryKey: keys.capacity });
 			break;
@@ -118,10 +168,7 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 					if (TERMINAL.has(job.state)) void qc.invalidateQueries({ queryKey: keys.images });
 				}
 				const mid = job.machine_id;
-				qc.setQueryData<Job[]>(keys.machineJobs(mid), (list) => {
-					const existing = list?.find((j) => j.id === job.id);
-					return isNewerJob(job, existing) ? upsertById(list, job, true) : list;
-				});
+				patchMachineJobPages(qc, mid, job);
 				if (TERMINAL.has(job.state)) {
 					if (SNAPSHOT_JOBS.has(job.kind))
 						void qc.invalidateQueries({ queryKey: keys.snapshots(mid) });

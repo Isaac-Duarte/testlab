@@ -8,6 +8,7 @@ import type { OpenConsoleRequest } from './types/OpenConsoleRequest.js';
 import type { OpenConsoleResponse } from './types/OpenConsoleResponse.js';
 import type { ConsoleRecording } from './types/ConsoleRecording.js';
 import type { AuditEntry } from './types/AuditEntry.js';
+import type { AuditPage } from './types/AuditPage.js';
 import type { AuditQuery } from './types/AuditQuery.js';
 import type { BuildImageRequest } from './types/BuildImageRequest.js';
 import type { CatalogResponse } from './types/CatalogResponse.js';
@@ -18,6 +19,7 @@ import type { CreateMachinesRequest } from './types/CreateMachinesRequest.js';
 import type { CreateMachinesResponse } from './types/CreateMachinesResponse.js';
 import type { NetworkCondition } from './types/NetworkCondition.js';
 import type { NetworkOptions } from './types/NetworkOptions.js';
+import type { PageQuery } from './types/PageQuery.js';
 import type { CreateSnapshotRequest } from './types/CreateSnapshotRequest.js';
 import type { DeleteMachineRequest } from './types/DeleteMachineRequest.js';
 import type { DownloadImageRequest } from './types/DownloadImageRequest.js';
@@ -27,6 +29,7 @@ import type { Image } from './types/Image.js';
 import type { Job } from './types/Job.js';
 import type { JobLogLine } from './types/JobLogLine.js';
 import type { JobLogQuery } from './types/JobLogQuery.js';
+import type { JobsPage } from './types/JobsPage.js';
 import type { JobsQuery } from './types/JobsQuery.js';
 import type { KeepRunningRequest } from './types/KeepRunningRequest.js';
 import type { LifecycleSettings } from './types/LifecycleSettings.js';
@@ -283,6 +286,10 @@ export const api = {
 		request<Job>('DELETE', `/machines/${enc(id)}/snapshots/${enc(name)}`),
 
 	jobs: (q: JobsQuery = {}, signal?: AbortSignal) => get<Job[]>(`/jobs${queryString(q)}`, signal),
+	machineJobs: (id: string, q: PageQuery = {}, signal?: AbortSignal) =>
+		get<JobsPage>(`/machines/${enc(id)}/jobs${queryString(q)}`, signal),
+	machineAudit: (id: string, q: PageQuery = {}, signal?: AbortSignal) =>
+		get<AuditPage>(`/machines/${enc(id)}/audit${queryString(q)}`, signal),
 	job: (id: string, signal?: AbortSignal) => get<Job>(`/jobs/${enc(id)}`, signal),
 	jobLog: (id: string, q: JobLogQuery = {}, signal?: AbortSignal) =>
 		get<JobLogLine[]>(`/jobs/${enc(id)}/log${queryString(q)}`, signal),

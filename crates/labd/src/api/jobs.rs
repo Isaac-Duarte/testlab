@@ -2,7 +2,7 @@
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use lab_core::{Job, JobLogLine, JobLogQuery, JobsQuery, LabError};
+use lab_core::{Job, JobLogLine, JobLogQuery, JobsPage, JobsQuery, LabError, PageQuery};
 use uuid::Uuid;
 
 use crate::auth::{AuthMethod, CurrentUser};
@@ -52,6 +52,11 @@ async fn check_job_token_access(
     }
 }
 
+/// Default page size for paginated machine activity endpoints.
+pub const DEFAULT_PAGE_LIMIT: u32 = 25;
+/// Maximum page size for paginated machine activity endpoints.
+pub const MAX_PAGE_LIMIT: u32 = 200;
+
 #[utoipa::path(get, path = "/api/jobs", tag = "jobs", params(JobsQuery),
     responses((status = 200, body = Vec<Job>)))]
 pub async fn list_jobs(
@@ -60,15 +65,18 @@ pub async fn list_jobs(
     ApiQuery(q): ApiQuery<JobsQuery>,
 ) -> AppResult<ApiJson<Vec<Job>>> {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0);
     if let Some(mid) = q.machine_id {
         load_visible(&st, &user, mid).await?;
-        return Ok(ApiJson(db::list_jobs(&st.db, Some(mid), limit).await?));
+        return Ok(ApiJson(
+            db::list_jobs_offset(&st.db, Some(mid), limit, offset).await?,
+        ));
     }
     let mut jobs = if user.is_admin() {
-        db::list_jobs(&st.db, None, limit).await?
+        db::list_jobs_offset(&st.db, None, limit, offset).await?
     } else {
-        // Filtered in SQL before the LIMIT, so members get `limit` visible jobs.
-        db::list_jobs_visible(&st.db, user.0.id, None, limit).await?
+        // Filtered in SQL before LIMIT/OFFSET, so members get up to `limit` visible jobs.
+        db::list_jobs_visible_offset(&st.db, user.0.id, None, limit, offset).await?
     };
     if matches!(user.auth_method(), AuthMethod::ApiToken(_)) {
         let mut filtered = Vec::with_capacity(jobs.len());
@@ -80,6 +88,30 @@ pub async fn list_jobs(
         jobs = filtered;
     }
     Ok(ApiJson(jobs))
+}
+
+/// Paginated jobs for one machine, newest first.
+#[utoipa::path(get, path = "/api/machines/{id}/jobs", tag = "jobs",
+    params(("id" = Uuid, Path, description = "Machine id"), PageQuery),
+    responses(
+        (status = 200, body = JobsPage),
+        (status = 404, body = lab_core::ApiError),
+    ))]
+pub async fn list_machine_jobs(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<PageQuery>,
+) -> AppResult<ApiJson<JobsPage>> {
+    load_visible(&st, &user, id).await?;
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_PAGE_LIMIT)
+        .clamp(1, MAX_PAGE_LIMIT);
+    let offset = q.offset.unwrap_or(0);
+    Ok(ApiJson(
+        db::list_machine_jobs_page(&st.db, id, limit, offset).await?,
+    ))
 }
 
 #[utoipa::path(get, path = "/api/jobs/{id}", tag = "jobs",

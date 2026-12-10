@@ -11,4 +11,8 @@ target_id?: string,
 /**
  * Max results (default 100, max 1000). Newest first.
  */
-limit?: number, };
+limit?: number, 
+/**
+ * Number of rows to skip (default 0).
+ */
+offset?: number, };

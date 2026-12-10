@@ -1,6 +1,6 @@
 import { QueryClient } from '@tanstack/query-core';
 import { describe, expect, it, vi } from 'vitest';
-import type { Job } from '#lib/api/types/Job.js';
+import type { JobsPage } from '#lib/api/types/JobsPage.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import { job, machine } from '#lib/test-fixtures.js';
 import { applyEvent, isNewerJob, parseEvent, removeById, upsertById } from './apply-event.js';
@@ -62,19 +62,79 @@ describe('applyEvent', () => {
 		expect(machineDeleted).toHaveBeenCalledWith('m1');
 	});
 
-	it('job: feeds the sink and the machine’s activity list, newest first, ignoring stale updates', () => {
+	it('job: feeds the sink and patches paginated machine activity, newest first, ignoring stale updates', () => {
 		const qc = client();
 		const first = job({ id: 'j1', created_at: '2026-12-08T09:00:00Z' });
-		qc.setQueryData<Job[]>(keys.machineJobs('m1'), [first]);
+		const page1Key = keys.machineJobsPage('m1', 2, 0);
+		const page2Key = keys.machineJobsPage('m1', 2, 2);
+		qc.setQueryData<JobsPage>(page1Key, {
+			items: [first],
+			total: 1,
+			limit: 2,
+			offset: 0,
+			has_more: false
+		});
+		qc.setQueryData<JobsPage>(page2Key, {
+			items: [],
+			total: 1,
+			limit: 2,
+			offset: 2,
+			has_more: false
+		});
+		const inv = vi.spyOn(qc, 'invalidateQueries');
 		const sink = vi.fn();
 		const fresh = job({ id: 'j2', created_at: '2026-12-08T10:00:00Z' });
 		applyEvent(qc, { type: 'job', data: fresh }, { job: sink });
 		expect(sink).toHaveBeenCalledWith(fresh);
-		expect(qc.getQueryData<Job[]>(keys.machineJobs('m1'))?.map((j) => j.id)).toEqual(['j2', 'j1']);
+		expect(qc.getQueryData<JobsPage>(page1Key)).toMatchObject({
+			total: 2,
+			has_more: false
+		});
+		expect(qc.getQueryData<JobsPage>(page1Key)?.items.map((j) => j.id)).toEqual(['j2', 'j1']);
+		expect(inv).toHaveBeenCalledWith(expect.objectContaining({ queryKey: keys.machineJobs('m1') }));
 
+		// A third job overflows page 1 (limit 2), setting has_more to true and clamping items.
+		const third = job({ id: 'j3', created_at: '2026-12-08T11:00:00Z' });
+		applyEvent(qc, { type: 'job', data: third });
+		expect(qc.getQueryData<JobsPage>(page1Key)).toMatchObject({
+			total: 3,
+			has_more: true
+		});
+		expect(qc.getQueryData<JobsPage>(page1Key)?.items.map((j) => j.id)).toEqual(['j3', 'j2']);
+
+		// Updating an existing job replaces in place without incrementing total or invalidating.
+		inv.mockClear();
+		const updated = job({
+			id: 'j2',
+			message: 'halfway',
+			updated_at: '2026-12-08T10:05:00Z'
+		});
+		applyEvent(qc, { type: 'job', data: updated });
+		expect(qc.getQueryData<JobsPage>(page1Key)?.total).toBe(3);
+		expect(qc.getQueryData<JobsPage>(page1Key)?.items[1]?.message).toBe('halfway');
+		expect(inv).not.toHaveBeenCalled();
+
+		// Stale update is ignored.
 		const stale = job({ id: 'j2', message: 'old', updated_at: '2026-12-08T09:59:59Z' });
 		applyEvent(qc, { type: 'job', data: stale });
-		expect(qc.getQueryData<Job[]>(keys.machineJobs('m1'))?.[0]?.message).toBe(fresh.message);
+		expect(qc.getQueryData<JobsPage>(page1Key)?.items[1]?.message).toBe('halfway');
+	});
+
+	it('job: when only a later page is cached, refreshes on queued/terminal jobs but not running ticks', () => {
+		const qc = client();
+		qc.setQueryData<JobsPage>(keys.machineJobsPage('m1', 25, 25), {
+			items: [job({ id: 'j-old' })],
+			total: 30,
+			limit: 25,
+			offset: 25,
+			has_more: false
+		});
+		const inv = vi.spyOn(qc, 'invalidateQueries');
+		applyEvent(qc, { type: 'job', data: job({ id: 'j-live', state: 'running', progress: 0.4 }) });
+		expect(inv).not.toHaveBeenCalled();
+
+		applyEvent(qc, { type: 'job', data: job({ id: 'j-live', state: 'queued' }) });
+		expect(inv).toHaveBeenCalledWith(expect.objectContaining({ queryKey: keys.machineJobs('m1') }));
 	});
 
 	it('job: a finished snapshot job refreshes the snapshots and the audit log', () => {

@@ -116,6 +116,8 @@ describe('request and HTTP verbs', () => {
 		await api.revertSnapshot('m/1', 'snap#2/clean');
 		await api.setting('help/contact');
 		await api.resizeMachine('m/1', { vcpus: 8, memory_mib: 16384, restart: true });
+		await api.machineJobs('m/1', { limit: 25, offset: 50 });
+		await api.machineAudit('m/1', { limit: 50, offset: 0 });
 
 		expect(fetchMock).toHaveBeenNthCalledWith(
 			1,
@@ -140,6 +142,16 @@ describe('request and HTTP verbs', () => {
 				headers: { 'content-type': 'application/json' },
 				body: JSON.stringify({ vcpus: 8, memory_mib: 16384, restart: true })
 			})
+		);
+		expect(fetchMock).toHaveBeenNthCalledWith(
+			5,
+			'/api/machines/m%2F1/jobs?limit=25&offset=50',
+			expect.objectContaining({ method: 'GET' })
+		);
+		expect(fetchMock).toHaveBeenNthCalledWith(
+			6,
+			'/api/machines/m%2F1/audit?limit=50&offset=0',
+			expect.objectContaining({ method: 'GET' })
 		);
 	});
 

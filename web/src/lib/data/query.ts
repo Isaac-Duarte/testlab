@@ -17,8 +17,12 @@ export const keys = {
 	snapshots: (id: string) => ['snapshots', id] as const,
 	recordings: (id: string) => ['recordings', id] as const,
 	machineJobs: (id: string) => ['jobs', id] as const,
+	machineJobsPage: (id: string, limit: number, offset: number) =>
+		['jobs', id, { limit, offset }] as const,
 	job: (id: string) => ['job', id] as const,
 	audit: (targetId?: string) => ['audit', targetId ?? 'all'] as const,
+	machineAuditPage: (id: string, limit: number, offset: number) =>
+		['audit', id, { limit, offset }] as const,
 	/** `GET /api/catalog`: what can be created, and why not. */
 	catalog: ['catalog'] as const,
 	/** `GET /api/images`: the image library. */

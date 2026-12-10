@@ -16,6 +16,7 @@ use crate::images::{FakeImages, NoImages};
 use crate::reconciler::{self, IMPORT_NOTE};
 use crate::test_support::*;
 
+mod activity_pagination;
 mod agent;
 mod api_reference;
 mod archive;

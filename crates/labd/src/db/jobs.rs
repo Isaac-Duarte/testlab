@@ -1,6 +1,6 @@
 //! Background job and job-log persistence (`jobs` and `job_log` tables).
 
-use lab_core::{ApiError, Job, JobLogLine, LabError, LabResult};
+use lab_core::{ApiError, Job, JobLogLine, JobsPage, LabError, LabResult};
 use sqlx::FromRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -200,12 +200,23 @@ pub async fn get_job(db: &Db, id: Uuid) -> LabResult<Option<Job>> {
 
 /// Newest first. `machine_id` filters to one machine.
 pub async fn list_jobs(db: &Db, machine_id: Option<Uuid>, limit: u32) -> LabResult<Vec<Job>> {
+    list_jobs_offset(db, machine_id, limit, 0).await
+}
+
+/// Newest first with offset. `machine_id` filters to one machine.
+pub async fn list_jobs_offset(
+    db: &Db,
+    machine_id: Option<Uuid>,
+    limit: u32,
+    offset: u32,
+) -> LabResult<Vec<Job>> {
     sqlx::query_as::<_, JobRow>(
         "SELECT * FROM jobs WHERE (?1 IS NULL OR machine_id = ?1)
-         ORDER BY created_at DESC LIMIT ?2",
+         ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3",
     )
     .bind(machine_id.map(|u| u.to_string()))
     .bind(i64::from(limit))
+    .bind(i64::from(offset))
     .fetch_all(db)
     .await
     .db()?
@@ -222,21 +233,77 @@ pub async fn list_jobs_visible(
     machine_id: Option<Uuid>,
     limit: u32,
 ) -> LabResult<Vec<Job>> {
+    list_jobs_visible_offset(db, user, machine_id, limit, 0).await
+}
+
+/// Jobs visible to a non-admin member with offset, newest first.
+pub async fn list_jobs_visible_offset(
+    db: &Db,
+    user: Uuid,
+    machine_id: Option<Uuid>,
+    limit: u32,
+    offset: u32,
+) -> LabResult<Vec<Job>> {
     sqlx::query_as::<_, JobRow>(
         "SELECT * FROM jobs
          WHERE (?1 IS NULL OR machine_id = ?1)
            AND (user_id = ?2 OR machine_id IS NOT NULL)
-         ORDER BY created_at DESC LIMIT ?3",
+         ORDER BY created_at DESC, id DESC LIMIT ?3 OFFSET ?4",
     )
     .bind(machine_id.map(|u| u.to_string()))
     .bind(user.to_string())
     .bind(i64::from(limit))
+    .bind(i64::from(offset))
     .fetch_all(db)
     .await
     .db()?
     .into_iter()
     .map(Job::try_from)
     .collect()
+}
+
+/// One page of jobs for a single machine, newest first (deterministic `id DESC` tie-breaker).
+///
+/// Runs `COUNT(*)` and `SELECT ... LIMIT ? OFFSET ?` inside a single SQLite read transaction
+/// so `total` and `items` come from the same WAL snapshot.
+pub async fn list_machine_jobs_page(
+    db: &Db,
+    machine_id: Uuid,
+    limit: u32,
+    offset: u32,
+) -> LabResult<JobsPage> {
+    let mid = machine_id.to_string();
+    let mut tx = db.begin().await.db()?;
+    let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE machine_id = ?1")
+        .bind(&mid)
+        .fetch_one(&mut *tx)
+        .await
+        .db()?;
+    let rows = sqlx::query_as::<_, JobRow>(
+        "SELECT * FROM jobs WHERE machine_id = ?1
+         ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+    )
+    .bind(&mid)
+    .bind(i64::from(limit))
+    .bind(i64::from(offset))
+    .fetch_all(&mut *tx)
+    .await
+    .db()?;
+    tx.commit().await.db()?;
+
+    let items: Vec<Job> = rows
+        .into_iter()
+        .map(Job::try_from)
+        .collect::<LabResult<_>>()?;
+    let total = total.max(0) as u64;
+    let has_more = u64::from(offset).saturating_add(items.len() as u64) < total;
+    Ok(JobsPage {
+        items,
+        total,
+        limit,
+        offset,
+        has_more,
+    })
 }
 
 /// Mark any jobs still queued or running at startup as interrupted by a restart.

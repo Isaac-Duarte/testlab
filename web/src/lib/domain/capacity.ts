@@ -7,6 +7,9 @@
 // (admission control still applies to them).
 import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 import type { Machine } from '#lib/api/types/Machine.js';
+import type { NodeCapacity } from '#lib/api/types/NodeCapacity.js';
+import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
+import type { ProviderKind } from '#lib/api/types/ProviderKind.js';
 import type { Resources } from '#lib/api/types/Resources.js';
 import type { User } from '#lib/api/types/User.js';
 import { ACTIVE_STATES } from './status.js';
@@ -24,6 +27,23 @@ export interface HostRam {
 	usedMib: number;
 }
 
+function ramFrom(
+	totalMib: number,
+	availableMib: number,
+	reservedMib: number,
+	pending = 0
+): HostRam {
+	const poolMib = Math.max(0, totalMib - reservedMib);
+	const freeMib = Math.min(poolMib, Math.max(0, availableMib - reservedMib - pending));
+	return {
+		totalMib,
+		reservedMib,
+		poolMib,
+		freeMib,
+		usedMib: poolMib - freeMib
+	};
+}
+
 /** RAM promised to machines that are creating or starting (not yet visible in MemAvailable). */
 export function pendingMib(machines: Machine[]): number {
 	return machines
@@ -31,19 +51,30 @@ export function pendingMib(machines: Machine[]): number {
 		.reduce((n, m) => n + m.resources.memory_mib, 0);
 }
 
+/** RAM promised to creating/starting machines on one provider (keeps Linux and Tart pools separate). */
+export function pendingMibFor(machines: Machine[], provider: ProviderKind): number {
+	return machines
+		.filter((m) => m.provider === provider && (m.state === 'creating' || m.state === 'starting'))
+		.reduce((n, m) => n + m.resources.memory_mib, 0);
+}
+
+/** Count of active (running/creating/starting/paused) machines on a specific provider. */
+export function activeProviderCount(machines: Machine[], provider: ProviderKind): number {
+	return machines.filter((m) => m.provider === provider && isActive(m)).length;
+}
+
 export function hostRam(cap: HostCapacity, pending = 0): HostRam {
-	const poolMib = Math.max(0, cap.memory_total_mib - cap.memory_reserved_mib);
-	const freeMib = Math.min(
-		poolMib,
-		Math.max(0, cap.memory_available_mib - cap.memory_reserved_mib - pending)
-	);
-	return {
-		totalMib: cap.memory_total_mib,
-		reservedMib: cap.memory_reserved_mib,
-		poolMib,
-		freeMib,
-		usedMib: poolMib - freeMib
-	};
+	return ramFrom(cap.memory_total_mib, cap.memory_available_mib, cap.memory_reserved_mib, pending);
+}
+
+/** Usable RAM pool on a remote compute node (e.g. an Apple Silicon Mac Tart node). */
+export function nodeRam(cap: NodeCapacity, pending = 0): HostRam {
+	return ramFrom(cap.memory_total_mib, cap.memory_available_mib, cap.memory_reserved_mib, pending);
+}
+
+/** First configured Tart remote node in `HostCapacity`, if any. */
+export function tartNode(cap: HostCapacity | null | undefined): NodeInfo | undefined {
+	return cap?.nodes?.find((n) => n.provider === 'tart');
 }
 
 export interface QuotaUse {
@@ -75,7 +106,14 @@ export function quotaUse(owned: Machine[]): QuotaUse {
 	return use;
 }
 
-export type ProblemKind = 'host-ram' | 'quota-ram' | 'quota-cpu' | 'quota-disk' | 'quota-running';
+export type ProblemKind =
+	| 'host-ram'
+	| 'node-offline'
+	| 'node-slots'
+	| 'quota-ram'
+	| 'quota-cpu'
+	| 'quota-disk'
+	| 'quota-running';
 
 export interface Problem {
 	kind: ProblemKind;
@@ -116,8 +154,81 @@ export interface CostContext {
 	me: User;
 	/** The user's own machines. */
 	owned: Machine[];
-	/** RAM promised to creating/starting machines (see `pendingMib`). */
+	/** RAM promised to creating/starting machines on the target host/node (`pendingMibFor`). */
 	pending?: number;
+	/**
+	 * When sizing a machine on a remote compute node (e.g. macOS on a Tart node), pass the
+	 * node record here (`null` if none is configured). Omit for machines on the main Linux host.
+	 */
+	node?: NodeInfo | null;
+	/** Active machines already tracked on `node` (combined with `node.capacity.running_vms`). */
+	nodeActive?: number;
+}
+
+interface TargetFit {
+	ram: HostRam | null;
+	fits: boolean;
+	targetLabel: string;
+	offline: boolean;
+}
+
+function evaluateTarget(
+	ctx: CostContext,
+	addMib: number,
+	count: number,
+	problems: Problem[]
+): TargetFit {
+	if (ctx.node === undefined) {
+		const ram = ctx.cap ? hostRam(ctx.cap, ctx.pending ?? 0) : null;
+		const fits = ram ? addMib <= ram.freeMib : true;
+		if (ram && !fits) {
+			problems.push({
+				kind: 'host-ram',
+				message: `Needs ${gb(addMib)}, but only ${gb(ram.freeMib)} is free on the host. Stop a machine to free RAM.`
+			});
+		}
+		return { ram, fits, targetLabel: 'the host', offline: false };
+	}
+
+	const node = ctx.node;
+	if (!node || node.status !== 'online') {
+		problems.push({
+			kind: 'node-offline',
+			message: node
+				? `${node.name} is offline. Reconnect the Mac node to create or start macOS machines.`
+				: 'No Mac node is connected. Connect a Tart Mac node to run macOS machines.'
+		});
+		return { ram: null, fits: false, targetLabel: node?.name ?? 'the Mac node', offline: true };
+	}
+
+	const ncap = node.capacity;
+	if (!ncap) {
+		return { ram: null, fits: true, targetLabel: node.name, offline: false };
+	}
+
+	const ram = nodeRam(ncap, ctx.pending ?? 0);
+	const running = Math.max(ncap.running_vms, ctx.nodeActive ?? 0);
+	const slotsFree = Math.max(0, ncap.max_vms - running);
+	const slotsFit = count <= slotsFree;
+	if (!slotsFit) {
+		problems.push({
+			kind: 'node-slots',
+			message:
+				slotsFree === 0
+					? `${node.name} already has ${running} of ${ncap.max_vms} macOS ${ncap.max_vms === 1 ? 'VM' : 'VMs'} running. Stop one first.`
+					: `${node.name} only has room for ${slotsFree} more macOS ${slotsFree === 1 ? 'VM' : 'VMs'} (${running} of ${ncap.max_vms} running).`
+		});
+	}
+
+	const ramFits = addMib <= ram.freeMib;
+	if (!ramFits) {
+		problems.push({
+			kind: 'host-ram',
+			message: `Needs ${gb(addMib)}, but only ${gb(ram.freeMib)} is free on ${node.name}. Stop a macOS machine or free RAM on the Mac.`
+		});
+	}
+
+	return { ram, fits: slotsFit && ramFits, targetLabel: node.name, offline: false };
 }
 
 /**
@@ -137,14 +248,8 @@ export function sizeCost(one: Resources, ctx: CostContext, count = 1): Cost {
 				};
 	const addMib = res.memory_mib;
 
-	const ram = ctx.cap ? hostRam(ctx.cap, ctx.pending ?? 0) : null;
-	const hostFits = ram ? addMib <= ram.freeMib : true;
-	if (ram && !hostFits) {
-		problems.push({
-			kind: 'host-ram',
-			message: `Needs ${gb(addMib)}, but only ${gb(ram.freeMib)} is free on the host. Stop a machine to free RAM.`
-		});
-	}
+	const target = evaluateTarget(ctx, addMib, count, problems);
+	const { ram, fits: hostFits } = target;
 
 	const exempt = ctx.me.role === 'admin';
 	const use = quotaUse(ctx.owned);
@@ -182,11 +287,17 @@ export function sizeCost(one: Resources, ctx: CostContext, count = 1): Cost {
 	}
 	const quotaFits = !problems.some((p) => p.kind.startsWith('quota'));
 	const fits = hostFits && quotaFits;
-	const tag = !hostFits ? 'Won’t fit' : !quotaFits ? 'Over your quota' : '';
+	const tag = target.offline
+		? 'Offline'
+		: !hostFits
+			? 'Won’t fit'
+			: !quotaFits
+				? 'Over your quota'
+				: '';
 	const line =
 		problems[0]?.message ??
 		(ram
-			? `Uses ${gb(addMib)} of ${gb(ram.freeMib)} free on the host`
+			? `Uses ${gb(addMib)} of ${gb(ram.freeMib)} free on ${target.targetLabel}`
 			: `Uses ${gb(addMib)} of RAM.`);
 
 	return {

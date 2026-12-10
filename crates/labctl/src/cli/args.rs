@@ -318,8 +318,10 @@ pub enum Command {
         #[arg(long)]
         machine: Option<String>,
     },
-    /// Host capacity: memory, disk, CPU.
+    /// Host capacity: memory, disk, CPU, and any connected remote compute nodes.
     Capacity,
+    /// Remote compute nodes (e.g. Apple Silicon Mac Tart nodes): status, RAM, disk, and VM slots.
+    Nodes,
     /// What can be created right now (and why not), with the size presets.
     Catalog,
     /// The image library: installer discs and golden images.

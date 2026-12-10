@@ -130,7 +130,7 @@ describe('catalog choices', () => {
 			entry({ id: 'win11-24h2', os: 'windows', name: 'Windows 11', available: false }),
 			entry({ id: 'ubuntu-24.04-desktop', os: 'linux', name: 'Ubuntu Desktop', available: false }),
 			entry({ id: 'ubuntu-24.04-server', os: 'linux', name: 'Ubuntu Server', available: true }),
-			entry({ id: 'macos-15', os: 'mac_os', name: 'macOS 15', available: false })
+			entry({ id: 'macos-26', os: 'mac_os', name: 'macOS 26', available: false })
 		]);
 		expect(availableGroups(list).map((g) => [g.group, g.choices.map((c) => c.id)])).toEqual([
 			['Linux', ['ubuntu-24.04-server']]
@@ -150,6 +150,7 @@ describe('machine labels', () => {
 		expect(osLabel({ os: 'windows', os_variant: 'win10-22h2' })).toBe('Windows 10');
 		expect(osLabel({ os: 'windows', os_variant: 'winsrv-2022' })).toBe('Windows Server 2022');
 		expect(osLabel({ os: 'windows', os_variant: 'winsrv-2025' })).toBe('Windows Server 2025');
+		expect(osLabel({ os: 'mac_os', os_variant: 'macos-26' })).toBe('macOS 26');
 		expect(osLabel({ os: 'linux', os_variant: 'debian-13' })).toBe('Linux (debian-13)');
 		expect(osLabel({ os: 'linux', os_variant: 'unknown' })).toBe('Linux');
 		expect(opensTerminal({ os_variant: 'ubuntu-24.04-server' })).toBe(true);
@@ -158,14 +159,35 @@ describe('machine labels', () => {
 });
 
 describe('presetResources', () => {
-	it('uses labd’s presets when given, Windows vs everything else', () => {
+	it('uses labd’s presets when given per OS family and falls back to lab_core defaults', () => {
 		const presets = [
-			{ id: 'medium' as const, os: 'linux' as const, vcpus: 3, memory_mib: 3072, disk_gib: 30 }
+			{ id: 'medium' as const, os: 'linux' as const, vcpus: 3, memory_mib: 3072, disk_gib: 30 },
+			{ id: 'medium' as const, os: 'mac_os' as const, vcpus: 6, memory_mib: 12288, disk_gib: 64 }
 		];
-		expect(presetResources('medium', 'mac_os', presets)).toEqual({
+		expect(presetResources('medium', 'linux', presets)).toEqual({
 			vcpus: 3,
 			memory_mib: 3072,
 			disk_gib: 30
+		});
+		expect(presetResources('medium', 'mac_os', presets)).toEqual({
+			vcpus: 6,
+			memory_mib: 12288,
+			disk_gib: 64
+		});
+		expect(presetResources('small', 'mac_os')).toEqual({
+			vcpus: 4,
+			memory_mib: 8192,
+			disk_gib: 50
+		});
+		expect(presetResources('medium', 'mac_os')).toEqual({
+			vcpus: 6,
+			memory_mib: 12288,
+			disk_gib: 64
+		});
+		expect(presetResources('large', 'mac_os')).toEqual({
+			vcpus: 8,
+			memory_mib: 16384,
+			disk_gib: 80
 		});
 		expect(presetResources('medium', 'windows', presets)).toEqual({
 			vcpus: 4,

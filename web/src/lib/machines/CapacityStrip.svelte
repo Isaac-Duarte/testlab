@@ -2,16 +2,20 @@
 	// The host's capacity at a glance: RAM (what machines can still take) and disk.
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { capacityQuery } from '#lib/data/queries.svelte.js';
-	import { hostRam, meterLevel, pendingMib } from '#lib/domain/capacity.js';
+	import { hostRam, meterLevel, pendingMibFor } from '#lib/domain/capacity.js';
 	import { gb } from '#lib/domain/format.js';
+	import RemoteNodeCard from '#lib/machines/RemoteNodeCard.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 
 	let { machines }: { machines: Machine[] | undefined } = $props();
 	const cap = capacityQuery();
 
-	const ram = $derived(cap.data ? hostRam(cap.data, pendingMib(machines ?? [])) : null);
+	const ram = $derived(
+		cap.data ? hostRam(cap.data, pendingMibFor(machines ?? [], 'libvirt')) : null
+	);
 	const diskUsed = $derived(cap.data ? cap.data.disk_total_gib - cap.data.disk_free_gib : 0);
+	const nodes = $derived(cap.data?.nodes ?? []);
 	const lvl = (l: 'ok' | 'warn' | 'err') => (l === 'ok' ? 'used' : l);
 </script>
 
@@ -53,6 +57,9 @@
 				{c.disk_free_gib} GB free for machines, snapshots and images.
 			</span>
 		</div>
+		{#each nodes as node (node.id)}
+			<RemoteNodeCard {node} pending={pendingMibFor(machines ?? [], node.provider)} />
+		{/each}
 	{:else if cap.isPending}
 		{#each [1, 2] as i (i)}
 			<div class="stack" style="gap:9px">

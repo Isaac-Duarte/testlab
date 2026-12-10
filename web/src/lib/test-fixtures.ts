@@ -2,6 +2,8 @@
 import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 import type { Job } from '#lib/api/types/Job.js';
 import type { Machine } from '#lib/api/types/Machine.js';
+import type { NodeCapacity } from '#lib/api/types/NodeCapacity.js';
+import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 import type { StorageLocation } from '#lib/api/types/StorageLocation.js';
 import type { User } from '#lib/api/types/User.js';
 
@@ -85,6 +87,36 @@ export function capacity(p: Partial<HostCapacity> = {}): HostCapacity {
 		disk_free_gib: 98,
 		cpu_threads: 24,
 		storage: [],
+		nodes: [],
+		...p
+	};
+}
+
+export function nodeCapacity(p: Partial<NodeCapacity> = {}): NodeCapacity {
+	return {
+		hostname: 'macbook-pro.local',
+		memory_total_mib: 48 * GIB,
+		memory_available_mib: 36 * GIB,
+		memory_reserved_mib: 16 * GIB,
+		disk_total_gib: 1000,
+		disk_free_gib: 420,
+		cpu_threads: 14,
+		max_vms: 1,
+		running_vms: 0,
+		cached_images: ['ghcr.io/cirruslabs/macos-tahoe-base:latest'],
+		...p
+	};
+}
+
+export function node(p: Partial<NodeInfo> = {}): NodeInfo {
+	return {
+		id: 'mac-node',
+		name: 'MacBook Pro',
+		provider: 'tart',
+		status: 'online',
+		version: '0.1.0',
+		last_seen_at: '2026-12-08T10:00:00Z',
+		capacity: nodeCapacity(),
 		...p
 	};
 }

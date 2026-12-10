@@ -1,5 +1,5 @@
-//! Host-level and operator commands: `doctor`, `migrate-storage`, `me`, `capacity`, `catalog`,
-//! and `jobs`.
+//! Host-level and operator commands: `doctor`, `migrate-storage`, `me`, `capacity`, `nodes`,
+//! `catalog`, and `jobs`.
 
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -84,6 +84,12 @@ pub(crate) async fn me(ctx: &mut Context<'_>) -> Result<(), ClientError> {
 pub(crate) async fn capacity(ctx: &mut Context<'_>) -> Result<(), ClientError> {
     let (c, raw) = ctx.client.capacity().await?;
     ctx.emit(&raw, render::capacity(&c));
+    Ok(())
+}
+
+pub(crate) async fn nodes(ctx: &mut Context<'_>) -> Result<(), ClientError> {
+    let (ns, raw) = ctx.client.nodes().await?;
+    ctx.emit(&raw, render::nodes(&ns));
     Ok(())
 }
 

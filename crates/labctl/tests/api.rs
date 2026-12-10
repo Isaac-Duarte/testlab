@@ -1466,3 +1466,94 @@ async fn resize_stopped_and_running_with_restart() {
     assert_eq!(m["resources"]["memory_mib"], 4096);
     assert_eq!(m["resources"]["disk_gib"], 50);
 }
+
+#[tokio::test]
+async fn nodes_command_and_capacity_with_nodes() {
+    use axum::Json;
+    use axum::routing::get;
+    use lab_core::{HostCapacity, NodeCapacity, NodeInfo, NodeStatus, ProviderKind};
+
+    let online = NodeInfo {
+        id: "mac-node".into(),
+        name: "MacBook Pro".into(),
+        provider: ProviderKind::Tart,
+        status: NodeStatus::Online,
+        version: Some("0.1.0".into()),
+        last_seen_at: Some(time::OffsetDateTime::UNIX_EPOCH),
+        capacity: Some(NodeCapacity {
+            hostname: "macbook-pro.local".into(),
+            memory_total_mib: 49_152,
+            memory_available_mib: 36_864,
+            memory_reserved_mib: 16_384,
+            disk_total_gib: 1000,
+            disk_free_gib: 420,
+            cpu_threads: 14,
+            max_vms: 2,
+            running_vms: 1,
+            cached_images: vec!["ghcr.io/cirruslabs/macos-tahoe-base:latest".into()],
+        }),
+    };
+    let nodes_payload = vec![online.clone()];
+    let cap_payload = HostCapacity {
+        hostname: "labhost".into(),
+        memory_total_mib: 65_536,
+        memory_available_mib: 49_152,
+        memory_reserved_mib: 16_384,
+        disk_total_gib: 2000,
+        disk_free_gib: 1500,
+        cpu_threads: 32,
+        storage: vec![],
+        nodes: vec![online],
+    };
+
+    let router = axum::Router::new()
+        .route(
+            "/api/nodes",
+            get(move || {
+                let ns = nodes_payload.clone();
+                async move { Json(ns) }
+            }),
+        )
+        .route(
+            "/api/host/capacity",
+            get(move || {
+                let cap = cap_payload.clone();
+                async move { Json(cap) }
+            }),
+        );
+    let url = serve(router).await;
+
+    let o = labctl(&url, &["nodes"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout
+            .starts_with("NAME         ID        PROVIDER  STATUS  VMS"),
+        "{}",
+        o.stdout
+    );
+    assert!(
+        o.stdout
+            .contains("MacBook Pro  mac-node  tart      online  1/2"),
+        "{}",
+        o.stdout
+    );
+
+    let o = labctl(&url, &["nodes", "--json"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v[0]["id"], "mac-node");
+    assert_eq!(v[0]["status"], "online");
+
+    let o = labctl(&url, &["capacity"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("\nNodes:\nNAME"), "{}", o.stdout);
+    assert!(o.stdout.contains("MacBook Pro"), "{}", o.stdout);
+
+    // Empty nodes response prints a plain message.
+    let empty_router =
+        axum::Router::new().route("/api/nodes", get(|| async { Json(Vec::<NodeInfo>::new()) }));
+    let empty_url = serve(empty_router).await;
+    let o = labctl(&empty_url, &["nodes"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "No remote compute nodes configured.\n");
+}

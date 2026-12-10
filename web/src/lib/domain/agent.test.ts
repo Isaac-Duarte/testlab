@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { AgentOsMethod } from '#lib/api/types/AgentOsMethod.js';
 import type { AgentProfile } from '#lib/api/types/AgentProfile.js';
 import {
+	DEFAULT_COMMANDS,
+	DEFAULT_MACOS_COMMAND,
 	agentLook,
 	draftOf,
 	draftProblem,
 	fileSize,
+	logsBlurb,
 	methodInput,
 	methodLabel,
 	moveItem,
@@ -160,5 +163,13 @@ describe('agent helpers', () => {
 		expect(fileSize(48.2 * 1024 * 1024)).toBe('48.2 MB');
 		expect(fileSize(150 * 1024 * 1024)).toBe('150 MB');
 		expect(shortSha('0123456789abcdef0123')).toBe('0123456789ab');
+	});
+
+	it('provides macOS automatic command and per-OS log blurbs', () => {
+		expect(DEFAULT_COMMANDS.mac_os).toBe('sudo installer -pkg "{installer}" -target /');
+		expect(DEFAULT_COMMANDS.mac_os).toBe(DEFAULT_MACOS_COMMAND);
+		expect(logsBlurb('mac_os')).toContain('/Library/Logs');
+		expect(logsBlurb('linux')).toContain('systemd');
+		expect(logsBlurb('windows')).toContain('Event Log');
 	});
 });

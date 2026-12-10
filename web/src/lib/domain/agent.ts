@@ -101,18 +101,26 @@ export const DEFAULT_WINDOWS_COMMAND =
 /** ControlUp's Linux install script, run as root. */
 export const DEFAULT_LINUX_COMMAND = '/bin/sh "{installer}" -t "{tenant}" -d "{code}"';
 
-/** What a method switched to Automatic starts with, per OS ('' = none). */
+/** ControlUp's macOS `.pkg` installer, run via macOS `installer(8)`. */
+export const DEFAULT_MACOS_COMMAND = 'sudo installer -pkg "{installer}" -target /';
+
+/** What a method switched to Automatic starts with, per OS. */
 export const DEFAULT_COMMANDS: Record<OsFamily, string> = {
 	windows: DEFAULT_WINDOWS_COMMAND,
 	linux: DEFAULT_LINUX_COMMAND,
-	mac_os: ''
+	mac_os: DEFAULT_MACOS_COMMAND
 };
 
 /** What "Collect logs" gathers, per OS. */
 export function logsBlurb(os: OsFamily): string {
-	return os === 'linux'
-		? 'Zips the agent’s log files and its systemd journal for download.'
-		: 'Zips the agent’s log folders and its Windows Event Log entries for download.';
+	switch (os) {
+		case 'linux':
+			return 'Zips the agent’s log files and its systemd journal for download.';
+		case 'mac_os':
+			return 'Zips the installer output and the agent’s log files from /Library/Logs and /var/log for download.';
+		case 'windows':
+			return 'Zips the agent’s log folders and its Windows Event Log entries for download.';
+	}
 }
 
 /** ControlUp's official downloads ("download latest"), as labd defaults them. */

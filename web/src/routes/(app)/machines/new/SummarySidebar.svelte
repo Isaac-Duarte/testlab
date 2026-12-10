@@ -34,6 +34,8 @@
 		capacityPending: boolean;
 		cost: Cost;
 	} = $props();
+
+	const isMac = $derived(os.os === 'mac_os');
 </script>
 
 <aside class="card pad side-col stack g-16" aria-label="Summary">
@@ -67,13 +69,15 @@
 	<hr class="rule" />
 	<div class="stack g-8">
 		<div class="between-base">
-			<span class="semi">RAM on the host</span>{#if ram}<span class="sm num">
+			<span class="semi">{isMac ? 'RAM on the Mac node' : 'RAM on the host'}</span>{#if ram}<span
+					class="sm num"
+				>
 					{gb(ram.usedMib + cost.host.addMib).replace(' GB', '')} of {gb(ram.poolMib)}
 				</span>{/if}
 		</div>
 		{#if ram}
 			<Meter
-				label="Host RAM after this machine"
+				label="{isMac ? 'Mac node' : 'Host'} RAM after this machine"
 				total={ram.poolMib}
 				valueText="{gb(ram.usedMib)} in use, this adds {gb(cost.host.addMib)}"
 				segments={[
@@ -84,8 +88,10 @@
 			<span class="xs {cost.host.fits ? 'muted' : 'err-text'}">
 				{cost.host.fits
 					? `Leaves ${gb(cost.host.freeAfterMib)} free of ${gb(ram.poolMib)} for machines.`
-					: `Doesn’t fit: only ${gb(ram.freeMib)} free.`}
+					: (cost.problems[0]?.message ?? `Doesn’t fit: only ${gb(ram.freeMib)} free.`)}
 			</span>
+		{:else if !cost.host.fits && cost.problems[0]}
+			<span class="xs err-text">{cost.problems[0].message}</span>
 		{:else if capacityPending}
 			<span class="xs muted">Checking the host…</span>
 		{/if}

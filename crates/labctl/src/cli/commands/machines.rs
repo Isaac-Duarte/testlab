@@ -592,7 +592,7 @@ mod tests {
         assert_eq!(default_size_for(&cat, &win11), SizePreset::Small);
 
         let macos = os_entry(
-            "macos-15",
+            "macos-26",
             OsFamily::MacOs,
             Some(Resources {
                 vcpus: 4,

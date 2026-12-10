@@ -3,9 +3,10 @@
 	// CPU threads, disk meters, and storage locations.
 	import { capacityQuery, getSession, machinesQuery } from '#lib/data/queries.svelte.js';
 	import { updateHostMemoryReserve } from '#lib/data/team-actions.js';
-	import { isActive } from '#lib/domain/capacity.js';
+	import { isActive, pendingMibFor } from '#lib/domain/capacity.js';
 	import { gb } from '#lib/domain/format.js';
 	import StorageSection from '#lib/host/StorageSection.svelte';
+	import RemoteNodeCard from '#lib/machines/RemoteNodeCard.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
@@ -16,13 +17,13 @@
 	const machines = machinesQuery(session);
 
 	const c = $derived(cap.data);
-	const machinesMib = $derived(
-		(machines.data ?? []).filter((m) => isActive(m)).reduce((s, m) => s + m.resources.memory_mib, 0)
+	const hostMachines = $derived(
+		(machines.data ?? []).filter((m) => isActive(m) && m.provider !== 'tart')
 	);
-	const vcpus = $derived(
-		(machines.data ?? []).filter((m) => isActive(m)).reduce((s, m) => s + m.resources.vcpus, 0)
-	);
+	const machinesMib = $derived(hostMachines.reduce((s, m) => s + m.resources.memory_mib, 0));
+	const vcpus = $derived(hostMachines.reduce((s, m) => s + m.resources.vcpus, 0));
 	const diskUsed = $derived(c ? c.disk_total_gib - c.disk_free_gib : 0);
+	const nodes = $derived(c?.nodes ?? []);
 
 	// RAM held back for other services (persisted by labd, overriding its config file).
 	let reserveEditing = $state(false);
@@ -186,6 +187,25 @@
 			</div>
 		</div>
 		<StorageSection storage={c.storage ?? []} />
+		{#if nodes.length > 0}
+			<div class="stack nodes-section">
+				<div>
+					<h3 class="nodes-title">Remote nodes</h3>
+					<p class="sm muted nodes-sub">
+						Connected compute nodes (e.g. Apple Silicon Macs running macOS VMs via Tart).
+					</p>
+				</div>
+				<ul class="nodes-list" aria-label="Remote compute nodes">
+					{#each nodes as node (node.id)}
+						<RemoteNodeCard
+							{node}
+							pending={pendingMibFor(machines.data ?? [], node.provider)}
+							detailed
+						/>
+					{/each}
+				</ul>
+			</div>
+		{/if}
 	{:else if cap.isPending}
 		<div class="cap-grid" aria-busy="true">
 			{#each [1, 2, 3] as i (i)}<div class="stack skel-col">
@@ -221,5 +241,29 @@
 	}
 	.reserve-help {
 		flex-basis: 100%;
+	}
+	.nodes-section {
+		gap: 10px;
+	}
+	.nodes-title {
+		font-size: 15px;
+		font-weight: 600;
+		font-family: var(--font-sans);
+		letter-spacing: 0;
+	}
+	.nodes-sub {
+		margin-top: 2px;
+	}
+	.nodes-list {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-direction: column;
+		border: 1px solid var(--border);
+		border-radius: 10px;
+	}
+	.nodes-list :global(.node-row + .node-row) {
+		border-top: 1px solid var(--border);
 	}
 </style>

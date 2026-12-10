@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::handshake::GuacdSession;
 use crate::protocol::{Instruction, LengthUnit, Parser};
+use crate::recording::{GuacRecorder, RecordingOutcome, RecordingTarget};
 use crate::status::Status;
 
 /// The WebSocket subprotocol guacamole-common-js asks for.
@@ -71,6 +72,11 @@ pub struct RelayConfig {
     pub client_lengths: LengthUnit,
     /// Batch guacd's instructions into text frames of about this many bytes.
     pub frame_bytes: usize,
+    /// Defense-in-depth read-only mode: only non-input client instructions (`sync`, `nop`,
+    /// `ack`, `disconnect`) are forwarded to `guacd`.
+    pub read_only: bool,
+    /// Optional bounded `.guac` file recording target for server-to-client instructions.
+    pub recording: Option<RecordingTarget>,
 }
 
 impl Default for RelayConfig {
@@ -82,8 +88,15 @@ impl Default for RelayConfig {
             inactivity_timeout: None,
             client_lengths: LengthUnit::Utf16,
             frame_bytes: 8192,
+            read_only: false,
+            recording: None,
         }
     }
+}
+
+/// Client-to-guacd opcodes permitted while [`RelayConfig::read_only`] is true.
+fn is_read_only_allowed_client_op(opcode: &str) -> bool {
+    matches!(opcode, "sync" | "nop" | "ack" | "disconnect")
 }
 
 /// Whether a browser-to-guacd instruction is genuine user activity that should reset
@@ -176,6 +189,8 @@ pub struct RelayStats {
     pub duration: Duration,
     pub to_client_bytes: u64,
     pub to_guacd_bytes: u64,
+    /// Present when [`RelayConfig::recording`] was configured.
+    pub recording: Option<RecordingOutcome>,
 }
 
 /// Tell a browser that's already upgraded why there will be no console: an `error`
@@ -218,11 +233,34 @@ where
     let unit = cfg.client_lengths;
     let (mut to_client_bytes, mut to_guacd_bytes) = (0u64, 0u64);
 
+    let mut recorder_create_err: Option<String> = None;
+    let mut recorder = match &cfg.recording {
+        Some(target) => match GuacRecorder::create(&target.path, target.max_bytes) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!(
+                    path = %target.path.display(),
+                    error = %e,
+                    "console recording could not be opened; continuing without recording"
+                );
+                recorder_create_err = Some(e.to_string());
+                None
+            }
+        },
+        None => None,
+    };
+
     // Tunnel UUID first, then guacd's `ready` (ignored by Guacamole.Client, but handy for
     // anyone debugging the tunnel), then whatever guacd sent right after `ready`.
     let mut out = Instruction::new("", [cfg.tunnel_id.to_string()]).encode(unit);
     Instruction::new("ready", [connection_id]).encode_into(&mut out, unit);
-    let first = drain(&mut from_guacd, &mut out, unit, usize::MAX);
+    let first = drain(
+        &mut from_guacd,
+        &mut out,
+        unit,
+        usize::MAX,
+        recorder.as_mut(),
+    );
 
     // A `disconnect` from either side ends the session right away: guacd keeps the TCP
     // connection open after its side has ended until the client writes or hangs up (its
@@ -268,7 +306,13 @@ where
                     from_guacd.push(&buf[..n]);
                     loop {
                         let mut frame = String::new();
-                        let d = match drain(&mut from_guacd, &mut frame, unit, cfg.frame_bytes) {
+                        let d = match drain(
+                            &mut from_guacd,
+                            &mut frame,
+                            unit,
+                            cfg.frame_bytes,
+                            recorder.as_mut(),
+                        ) {
                             Ok(d) => d,
                             Err(e) => break 'relay EndReason::GuacdProtocol(e),
                         };
@@ -311,6 +355,9 @@ where
                                 }
                             }
                             Ok(Some(i)) => {
+                                if cfg.read_only && !is_read_only_allowed_client_op(&i.opcode) {
+                                    continue;
+                                }
                                 if is_user_activity(&i.opcode) {
                                     user_active = true;
                                 }
@@ -369,11 +416,23 @@ where
     }
     let _ = tx.close().await;
 
+    let recording = match recorder {
+        Some(r) => Some(r.finish()),
+        None => recorder_create_err.map(|io_error| RecordingOutcome {
+            bytes_written: 0,
+            frames: 0,
+            duration_ms: None,
+            capped: false,
+            io_error: Some(io_error),
+        }),
+    };
+
     RelayStats {
         end,
         duration: started.elapsed(),
         to_client_bytes,
         to_guacd_bytes,
+        recording,
     }
 }
 
@@ -385,16 +444,21 @@ struct Drained {
 }
 
 /// Move complete instructions from `p` into `out` (re-encoded for the browser) until `out`
-/// reaches `limit` bytes or guacd says `disconnect`.
+/// reaches `limit` bytes or guacd says `disconnect`. When `recorder` is present, tees each
+/// complete server-to-client instruction into the `.guac` recording.
 fn drain(
     p: &mut Parser,
     out: &mut String,
     unit: LengthUnit,
     limit: usize,
+    mut recorder: Option<&mut GuacRecorder>,
 ) -> Result<Drained, String> {
     while out.len() < limit {
         match p.next_instruction() {
             Ok(Some(i)) => {
+                if let Some(rec) = recorder.as_deref_mut() {
+                    rec.record(&i);
+                }
                 i.encode_into(out, unit);
                 if i.opcode == "disconnect" {
                     return Ok(Drained {
@@ -792,5 +856,63 @@ mod tests {
             idle_timeout_message(None),
             "Disconnected due to inactivity."
         );
+    }
+
+    #[tokio::test]
+    async fn read_only_relay_drops_client_input_instructions() {
+        let (mut h, mut guacd) = start(RelayConfig {
+            read_only: true,
+            ..RelayConfig::default()
+        })
+        .await;
+        opened(&mut h).await;
+
+        // Input instructions are dropped; sync and disconnect still pass through.
+        h.to_relay
+            .unbounded_send(ClientFrame::Text(
+                "3.key,2.97,1.1;5.mouse,2.10,2.20,1.0;4.size,3.800,3.600;9.clipboard,2.hi;4.sync,2.99;10.disconnect;"
+                    .into(),
+            ))
+            .unwrap();
+
+        let mut p = Parser::new(LengthUnit::CodePoints);
+        let got = crate::handshake::tests::expect_n(&mut guacd, &mut p, 2).await;
+        let ops: Vec<&str> = got.iter().map(|i| i.opcode.as_str()).collect();
+        assert_eq!(ops, ["sync", "disconnect"]);
+        assert_eq!(h.relay.await.unwrap().end, EndReason::ClientDisconnected);
+    }
+
+    #[tokio::test]
+    async fn relay_tees_valid_guac_recording_and_respects_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_path = dir.path().join("session.guac");
+        let (mut h, mut guacd) = start(RelayConfig {
+            recording: Some(RecordingTarget::new(&rec_path, 4096)),
+            ..RelayConfig::default()
+        })
+        .await;
+        opened(&mut h).await;
+
+        guacd
+            .write_all(
+                b"4.rect,1.0,1.0,1.0,3.100,3.100;5.cfill,2.14,1.0,2.30,2.40,2.50,3.255;3.nop;4.sync,4.2234,1.0;10.disconnect;",
+            )
+            .await
+            .unwrap();
+
+        let _frames = h.from_relay.collect::<Vec<_>>().await;
+        let stats = h.relay.await.unwrap();
+        assert_eq!(stats.end, EndReason::GuacdClosed);
+        let outcome = stats.recording.expect("recording outcome");
+        assert!(!outcome.capped);
+        assert_eq!(outcome.io_error, None);
+        assert_eq!(outcome.frames, 2);
+        assert_eq!(outcome.duration_ms, Some(1000));
+
+        let data = std::fs::read_to_string(&rec_path).unwrap();
+        let parsed = parse_all(&data, LengthUnit::CodePoints).unwrap();
+        let ops: Vec<&str> = parsed.iter().map(|i| i.opcode.as_str()).collect();
+        // Initial size + sync from fake_guacd, plus rect + cfill + sync; nop & disconnect excluded.
+        assert_eq!(ops, ["size", "sync", "rect", "cfill", "sync"]);
     }
 }

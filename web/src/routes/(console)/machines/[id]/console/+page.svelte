@@ -39,7 +39,14 @@
 			const name = m?.name ?? machineId;
 			const requested =
 				(page.url.searchParams.get('protocol') as ConsoleProtocol | null) ?? undefined;
-			const s = new ConsoleSession(machineId, name, requested);
+			const readOnly =
+				page.url.searchParams.get('watch') === '1' ||
+				page.url.searchParams.get('read_only') === '1' ||
+				page.url.searchParams.get('read_only') === 'true';
+			const record =
+				page.url.searchParams.get('record') === '1' ||
+				page.url.searchParams.get('record') === 'true';
+			const s = new ConsoleSession(machineId, name, requested, undefined, { readOnly, record });
 			session = s;
 			return s.mount(el);
 		});
@@ -127,12 +134,15 @@
 		{phase}
 		live={!!session?.live}
 		fit={session?.fit ?? true}
+		readOnly={session?.readOnly ?? false}
+		recording={session?.record ?? false}
 		{statusText}
 		{fullscreen}
 		onctrlAltDel={() => session?.ctrlAltDel()}
 		ontype={typeIn}
 		ontoggleFit={() => session?.toggleFit()}
 		ontoggleFullscreen={toggleFullscreen}
+		ontoggleRecord={() => session?.toggleRecording()}
 		ondisconnect={() => session?.disconnect()}
 		onreconnect={() => session?.reconnect()}
 	/>
@@ -145,7 +155,9 @@
 			tabindex="0"
 			role="application"
 			aria-label={m
-				? `Remote ${what} of ${m.name}. Keys you press go to the machine.`
+				? session?.readOnly
+					? `Read-only remote ${what} of ${m.name}. Input is disabled.`
+					: `Remote ${what} of ${m.name}. Keys you press go to the machine.`
 				: 'Remote screen'}
 			class:dim={phase !== 'connected'}
 		></div>

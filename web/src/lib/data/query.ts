@@ -15,6 +15,7 @@ export const keys = {
 	machines: ['machines'] as const,
 	machine: (id: string) => ['machine', id] as const,
 	snapshots: (id: string) => ['snapshots', id] as const,
+	recordings: (id: string) => ['recordings', id] as const,
 	machineJobs: (id: string) => ['jobs', id] as const,
 	job: (id: string) => ['job', id] as const,
 	audit: (targetId?: string) => ['audit', targetId ?? 'all'] as const,

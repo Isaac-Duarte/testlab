@@ -111,6 +111,7 @@ pub(crate) async fn submit_create(
         network_condition: checked.network_condition.clone(),
         network_error: None,
         stats: None,
+        active_consoles: Vec::new(),
     };
     db::insert_machine(&st.db, &machine).await?;
     // A ControlUp agent baked into a custom image registers on first boot.
@@ -553,6 +554,7 @@ pub(crate) async fn run_delete(
         .await
         .ok()
         .flatten();
+    crate::api::recordings::cleanup_machine_recordings(&st, m.id).await;
     db::delete_machine(&st.db, m.id).await?;
     crate::netcond::forget(&st, &m).await;
     st.images.release(guest.as_ref()).await;

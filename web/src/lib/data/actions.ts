@@ -301,6 +301,23 @@ export async function deleteSnapshot(m: M, name: string): Promise<Job | undefine
 	return job;
 }
 
+/** Delete a console session recording (owner or admin). */
+export async function deleteRecording(machineId: string, recordingId: string): Promise<boolean> {
+	const ok = await attempt(
+		async () => {
+			await api.deleteRecording(recordingId);
+			return true;
+		},
+		'Couldn’t delete recording',
+		() => void deleteRecording(machineId, recordingId)
+	);
+	if (ok) {
+		void queryClient.invalidateQueries({ queryKey: keys.recordings(machineId) });
+		toasts.success('Recording deleted');
+	}
+	return !!ok;
+}
+
 /** Share with the whole team, or stop sharing (owner or admin). */
 export async function setShared(m: M, shared: boolean): Promise<boolean> {
 	const r = await attempt(

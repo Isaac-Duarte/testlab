@@ -54,6 +54,7 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         | "list_agent_profiles"
         | "list_machines"
         | "get_machine"
+        | "list_recordings"
         | "get_job"
         | "get_job_logs"
         | "wait_for_job"
@@ -156,7 +157,7 @@ mod tests {
             );
         }
         let read_only = tool_definitions_for(Some(&[TokenScope::Read]));
-        assert_eq!(read_only.len(), 12);
+        assert_eq!(read_only.len(), 13);
         assert!(
             read_only
                 .iter()

@@ -185,7 +185,13 @@ async fn fake_guacd() -> (String, Arc<Mutex<Vec<Instruction>>>) {
                     while let Some(i) = p.next_instruction().unwrap() {
                         seen.lock().unwrap().push(i.clone());
                         let reply: &[u8] = match i.opcode.as_str() {
-                            "select" => b"4.args,13.VERSION_1_5_0,8.hostname,4.port,8.password;",
+                            "select" => {
+                                if i.args.first().is_some_and(|a| a.starts_with('$')) {
+                                    b"4.args,13.VERSION_1_5_0,9.read-only;"
+                                } else {
+                                    b"4.args,13.VERSION_1_5_0,8.hostname,4.port,9.read-only,8.password;"
+                                }
+                            }
                             "connect" => {
                                 b"5.ready,5.$c0ff;4.size,1.0,4.1280,3.800;4.sync,2.42,1.0;"
                             }
@@ -298,7 +304,7 @@ async fn console_tunnel_end_to_end() {
         assert_eq!(by("name").args, [ALICE]);
         assert_eq!(
             by("connect").args,
-            ["VERSION_1_5_0", "127.0.0.1", "5900", ""]
+            ["VERSION_1_5_0", "127.0.0.1", "5900", "", ""]
         );
     }
     let open_row = wait_audit(&app, "console.open").await;
@@ -444,4 +450,341 @@ async fn console_tunnel_inactivity_timeout_disconnects_and_frees_guard() {
         !app.state.lifecycle.console_open(mid),
         "ConsoleGuard must be freed after inactivity disconnect"
     );
+}
+
+#[tokio::test]
+async fn read_only_live_join_and_fresh_watch() {
+    let (guacd, seen) = fake_guacd().await;
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.guacd_addr = guacd).await;
+    let addr = serve(&app).await;
+    get(&app, "/api/me", ALICE).await; // admin
+    get(&app, "/api/me", CAROL).await;
+    let m = create_ready(&app, BOB, "watch-desk").await;
+    let mid = id(&m);
+
+    // Private machine: CAROL cannot watch even with read_only: true.
+    let (s, _) = open(
+        &app,
+        &mid,
+        CAROL,
+        json!({ "width": 1024, "height": 768, "dpi": 96, "read_only": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Fresh read-only watch by BOB when no interactive session is open: joined == false, read-only=true.
+    let (s, v) = open(
+        &app,
+        &mid,
+        BOB,
+        json!({ "width": 1024, "height": 768, "dpi": 96, "read_only": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["read_only"], true);
+    assert_eq!(v["joined"], false);
+    let mut ws_fresh = connect_ws(addr, v["token"].as_str().unwrap(), BOB).await;
+    let mut got = vec![];
+    while got.len() < 4 {
+        got.extend(
+            lab_guac::protocol::parse_all(&next(&mut ws_fresh).await.unwrap(), LengthUnit::Utf16)
+                .unwrap(),
+        );
+    }
+    // Input instructions from read-only watcher must be dropped before reaching guacd.
+    ws_fresh
+        .send(Message::text("3.key,2.97,1.1;10.disconnect;"))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut ws_fresh).await, Err((1000, "0".into())));
+    {
+        let seen = seen.lock().unwrap();
+        let conn = seen.iter().find(|i| i.opcode == "connect").unwrap();
+        assert_eq!(
+            conn.args,
+            ["VERSION_1_5_0", "127.0.0.1", "5900", "true", ""]
+        );
+        assert!(
+            !seen.iter().any(|i| i.opcode == "key"),
+            "read-only leaked key"
+        );
+    }
+
+    // Share machine so CAROL can join an active interactive session by BOB.
+    let (s, _) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{mid}"),
+        Some(BOB),
+        Some(json!({ "shared": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // BOB opens interactive console.
+    let (s, v_primary) = open(&app, &mid, BOB, size()).await;
+    assert_eq!(s, StatusCode::OK);
+    let mut ws_primary = connect_ws(addr, v_primary["token"].as_str().unwrap(), BOB).await;
+    let mut got = vec![];
+    while got.len() < 4 {
+        got.extend(
+            lab_guac::protocol::parse_all(&next(&mut ws_primary).await.unwrap(), LengthUnit::Utf16)
+                .unwrap(),
+        );
+    }
+
+    // Machine endpoint reports 1 active interactive viewer.
+    let (s, m_live) = get(&app, &format!("/api/machines/{mid}"), CAROL).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(m_live["active_consoles"].as_array().unwrap().len(), 1);
+    assert_eq!(m_live["active_consoles"][0]["read_only"], false);
+
+    // CAROL opens read-only watch -> joins BOB's `$c0ff` session!
+    seen.lock().unwrap().clear();
+    let (s, v_join) = open(
+        &app,
+        &mid,
+        CAROL,
+        json!({ "width": 1024, "height": 768, "dpi": 96, "read_only": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v_join}");
+    assert_eq!(v_join["read_only"], true);
+    assert_eq!(v_join["joined"], true);
+    let mut ws_join = connect_ws(addr, v_join["token"].as_str().unwrap(), CAROL).await;
+    let mut got = vec![];
+    while got.len() < 4 {
+        got.extend(
+            lab_guac::protocol::parse_all(&next(&mut ws_join).await.unwrap(), LengthUnit::Utf16)
+                .unwrap(),
+        );
+    }
+    {
+        let seen = seen.lock().unwrap();
+        let sel = seen.iter().find(|i| i.opcode == "select").unwrap();
+        assert_eq!(sel.args, ["$c0ff"]);
+        let conn = seen.iter().find(|i| i.opcode == "connect").unwrap();
+        assert_eq!(conn.args, ["VERSION_1_5_0", "true"]);
+    }
+
+    // Machine endpoint now reports 2 active viewers.
+    let (s, m_live) = get(&app, &format!("/api/machines/{mid}"), BOB).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(m_live["active_consoles"].as_array().unwrap().len(), 2);
+
+    ws_join.send(Message::text("10.disconnect;")).await.unwrap();
+    let _ = next(&mut ws_join).await;
+    ws_primary
+        .send(Message::text("10.disconnect;"))
+        .await
+        .unwrap();
+    let _ = next(&mut ws_primary).await;
+}
+
+#[tokio::test]
+async fn console_recording_end_to_end_stream_rbac_and_cleanup() {
+    let (guacd, _seen) = fake_guacd().await;
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.guacd_addr = guacd).await;
+    let addr = serve(&app).await;
+    get(&app, "/api/me", ALICE).await; // admin
+    get(&app, "/api/me", CAROL).await;
+    let m = create_ready(&app, BOB, "rec-desk").await;
+    let mid = id(&m);
+
+    // Open with record: true.
+    let (s, v) = open(
+        &app,
+        &mid,
+        BOB,
+        json!({ "width": 1280, "height": 800, "dpi": 96, "record": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["recording"], true);
+    let rec_id = v["recording_id"].as_str().unwrap().to_owned();
+
+    let mut ws = connect_ws(addr, v["token"].as_str().unwrap(), BOB).await;
+    let mut got = vec![];
+    while got.len() < 4 {
+        got.extend(
+            lab_guac::protocol::parse_all(&next(&mut ws).await.unwrap(), LengthUnit::Utf16)
+                .unwrap(),
+        );
+    }
+
+    // Cannot delete while recording is still active (409 Conflict).
+    let (s, _) = call(
+        &app,
+        "DELETE",
+        &format!("/api/recordings/{rec_id}"),
+        Some(BOB),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    // Close the console cleanly so the recording finalizes.
+    ws.send(Message::text("10.disconnect;")).await.unwrap();
+    assert_eq!(next(&mut ws).await, Err((1000, "0".into())));
+    let _ = wait_audit(&app, "console.close").await;
+
+    // List recordings for the machine.
+    let (s, list) = get(&app, &format!("/api/machines/{mid}/recordings"), BOB).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let arr = list.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"], rec_id);
+    assert_eq!(arr[0]["started_by"], BOB);
+    assert_eq!(arr[0]["protocol"], "vnc");
+    assert!(arr[0]["ended_at"].is_string());
+    assert!(arr[0]["size_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(arr[0]["capped"], false);
+
+    // Private machine: CAROL cannot stream the recording (403).
+    let (s, _) = get(&app, &format!("/api/recordings/{rec_id}/stream"), CAROL).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Owner streams the `.guac` file and it parses cleanly as Guacamole protocol instructions.
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("/api/recordings/{rec_id}/stream"))
+        .header(TEST_USER_HEADER, BOB)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["accept-ranges"], "bytes");
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+    let instrs = lab_guac::protocol::parse_all(text, LengthUnit::CodePoints).unwrap();
+    let ops: Vec<&str> = instrs.iter().map(|i| i.opcode.as_str()).collect();
+    assert_eq!(ops, ["size", "sync"]);
+
+    // Range request returns 206 Partial Content.
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("/api/recordings/{rec_id}/stream"))
+        .header(TEST_USER_HEADER, BOB)
+        .header("range", "bytes=0-9")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    let partial = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(partial.len(), 10);
+    assert_eq!(&partial[..], &body[..10]);
+
+    // Non-owner member cannot delete even when machine is shared.
+    let (s, _) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{mid}"),
+        Some(BOB),
+        Some(json!({ "shared": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(
+        &app,
+        "DELETE",
+        &format!("/api/recordings/{rec_id}"),
+        Some(CAROL),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Owner deletes the recording -> 204, file gone, DB row gone, audit written.
+    let rec_path = app
+        .state
+        .config
+        .recordings_dir()
+        .join(format!("{rec_id}.guac"));
+    assert!(rec_path.exists());
+    let (s, _) = call(
+        &app,
+        "DELETE",
+        &format!("/api/recordings/{rec_id}"),
+        Some(BOB),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(!rec_path.exists());
+    let (_, list) = get(&app, &format!("/api/machines/{mid}/recordings"), BOB).await;
+    assert!(list.as_array().unwrap().is_empty());
+    let _ = wait_audit(&app, "recording.delete").await;
+
+    // Record another session and verify machine deletion removes the `.guac` file from disk.
+    let (_, v2) = open(
+        &app,
+        &mid,
+        BOB,
+        json!({ "width": 1280, "height": 800, "dpi": 96, "record": true }),
+    )
+    .await;
+    let rec2_id = v2["recording_id"].as_str().unwrap().to_owned();
+    let mut ws2 = connect_ws(addr, v2["token"].as_str().unwrap(), BOB).await;
+    let mut got = vec![];
+    while got.len() < 4 {
+        got.extend(
+            lab_guac::protocol::parse_all(&next(&mut ws2).await.unwrap(), LengthUnit::Utf16)
+                .unwrap(),
+        );
+    }
+    ws2.send(Message::text("10.disconnect;")).await.unwrap();
+    let _ = next(&mut ws2).await;
+    let rec2_path = app
+        .state
+        .config
+        .recordings_dir()
+        .join(format!("{rec2_id}.guac"));
+    for _ in 0..50 {
+        if rec2_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(rec2_path.exists());
+
+    let (s, del_job) = call(
+        &app,
+        "DELETE",
+        &format!("/api/machines/{mid}"),
+        Some(BOB),
+        Some(json!({ "confirm_name": "rec-desk" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{del_job}");
+    let done = wait_job(&app, del_job["id"].as_str().unwrap()).await;
+    assert_eq!(done.state, lab_core::JobState::Succeeded);
+    assert!(
+        !rec2_path.exists(),
+        "machine delete must remove .guac files"
+    );
+}
+
+#[tokio::test]
+async fn recording_preflight_blocks_when_disk_is_full() {
+    let app = test_app().await;
+    let m = create_ready(&app, ALICE, "full-disk").await;
+    let fs = Arc::new(crate::storage::FakeFs::default());
+    let data = app.state.config.data_dir.clone();
+    fs.mount("/", 1, "/dev/nvme0n1p1", "259:1", 100 << 30, 512 << 20);
+    fs.dir(data.to_str().unwrap());
+    app.state.storage.replace_fs(fs);
+
+    let (s, v) = open(
+        &app,
+        &id(&m),
+        ALICE,
+        json!({ "width": 1024, "height": 768, "dpi": 96, "record": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_api_error(&v, "capacity");
 }

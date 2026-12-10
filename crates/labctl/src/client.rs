@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    AgentProfile, ApiError, CatalogResponse, ClipboardRequest, ClipboardResponse,
+    AgentProfile, ApiError, CatalogResponse, ClipboardRequest, ClipboardResponse, ConsoleRecording,
     CreateMachineRequest, CreateMachineResponse, GuestExecRequest, GuestExecResponse,
     GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest, HostCapacity, Image, Job,
     JobLogLine, Machine, MachineAgent, MachineLogin, MakeImageRequest, MakeImageResponse,
@@ -482,6 +482,10 @@ impl Client {
         self.get(&format!("/api/machines/{id}/snapshots")).await
     }
 
+    pub async fn recordings(&self, id: Uuid) -> ClientResult<(Vec<ConsoleRecording>, Value)> {
+        self.get(&format!("/api/machines/{id}/recordings")).await
+    }
+
     pub async fn start(&self, id: Uuid) -> ClientResult<(Job, Value)> {
         self.post(&format!("/api/machines/{id}/start"), None).await
     }
@@ -880,6 +884,7 @@ pub(crate) mod tests {
             network_condition: lab_core::NetworkCondition::default(),
             network_error: None,
             stats: None,
+            active_consoles: Vec::new(),
         }
     }
 

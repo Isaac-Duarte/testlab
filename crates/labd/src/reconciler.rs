@@ -326,6 +326,7 @@ async fn import(
         network_condition: lab_core::NetworkCondition::default(),
         network_error: None,
         stats: None,
+        active_consoles: Vec::new(),
     };
     machine.ip_address = ip_of(provider, &machine, &d.state).await;
     db::insert_machine(&st.db, &machine).await?;

@@ -239,19 +239,38 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				group: 'machines',
 				tone: 'admin'
 			};
-		case 'console.open':
+		case 'console.open': {
+			const parts = [
+				str(d.protocol).toUpperCase(),
+				d.read_only ? (d.joined ? 'read-only (joined)' : 'read-only') : '',
+				d.recording_id ? 'recorded' : ''
+			].filter(Boolean);
 			return {
-				what: 'Opened the console',
+				what: d.read_only ? 'Watched the console' : 'Opened the console',
 				on: name,
-				details: str(d.protocol).toUpperCase(),
+				details: parts.join(', '),
 				group: 'machines',
 				tone: 'neutral'
 			};
-		case 'console.close':
+		}
+		case 'console.close': {
+			const parts = [
+				duration(d.duration_secs) ? `After ${duration(d.duration_secs)}` : '',
+				d.recording_id ? 'recorded' : ''
+			].filter(Boolean);
 			return {
 				what: 'Closed the console',
 				on: name,
-				details: duration(d.duration_secs) ? `After ${duration(d.duration_secs)}` : '',
+				details: parts.join(', '),
+				group: 'machines',
+				tone: 'neutral'
+			};
+		}
+		case 'recording.delete':
+			return {
+				what: 'Deleted a console recording',
+				on: name,
+				details: str(d.recording_id).slice(0, 8),
 				group: 'machines',
 				tone: 'neutral'
 			};

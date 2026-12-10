@@ -129,11 +129,13 @@ pub fn provider_for(st: &AppState, kind: &ProviderKind) -> LabResult<Arc<dyn Pro
     })
 }
 
-/// Reload a machine from SQLite and broadcast it on the event bus.
+/// Reload a machine from SQLite, decorate it with live runtime state, and broadcast it on
+/// the event bus.
 pub async fn emit_machine(st: &AppState, id: Uuid) -> LabResult<Machine> {
-    let m = db::get_machine(&st.db, id)
+    let mut m = db::get_machine(&st.db, id)
         .await?
         .ok_or_else(|| LabError::not_found("That machine"))?;
+    crate::lifecycle::decorate(st, &mut m);
     st.events.send(Event::Machine(m.clone()));
     Ok(m)
 }

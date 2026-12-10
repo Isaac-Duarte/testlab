@@ -120,6 +120,13 @@ pub(crate) async fn show(ctx: &mut Context<'_>, machine: &str) -> Result<(), Cli
     Ok(())
 }
 
+pub(crate) async fn recordings(ctx: &mut Context<'_>, machine: &str) -> Result<(), ClientError> {
+    let m = ctx.client.resolve(machine).await?;
+    let (recs, raw) = ctx.client.recordings(m.id).await?;
+    ctx.emit(&raw, render::recordings(&recs));
+    Ok(())
+}
+
 pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<(), ClientError> {
     let CreateArgs {
         name,

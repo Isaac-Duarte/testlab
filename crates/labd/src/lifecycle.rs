@@ -408,13 +408,15 @@ pub fn decorate(st: &AppState, m: &mut Machine) {
         st.lifecycle.clear_stats(m.id);
         m.stats = None;
     }
+    m.active_consoles = st.active_consoles.sessions_for(m.id);
 }
 
 /// Note activity on a machine now and tell the UI (its idle countdown restarts).
 pub async fn touch(st: &AppState, id: Uuid) {
     match db::touch_machine(&st.db, id, db::now()).await {
         Ok(true) => {
-            if let Ok(Some(m)) = db::get_machine(&st.db, id).await {
+            if let Ok(Some(mut m)) = db::get_machine(&st.db, id).await {
+                decorate(st, &mut m);
                 st.events.send(Event::Machine(m));
             }
         }

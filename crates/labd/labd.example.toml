@@ -60,6 +60,9 @@ guacd_addr = "127.0.0.1:4822"
 # disconnects (0 disables). Freeing idle consoles lets idle auto-stop shut down unused VMs.
 console_idle_timeout_secs = 1800
 
+# Maximum size (MiB) of a single .guac console session recording stored under <data_dir>/recordings/.
+max_recording_mib = 256
+
 # libvirt connection; "" disables the libvirt backend.
 libvirt_uri = "qemu:///system"
 

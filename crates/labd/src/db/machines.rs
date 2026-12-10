@@ -115,6 +115,7 @@ impl TryFrom<MachineRow> for Machine {
                 .unwrap_or_default(),
             network_error: r.network_error,
             stats: None,
+            active_consoles: Vec::new(),
         })
     }
 }

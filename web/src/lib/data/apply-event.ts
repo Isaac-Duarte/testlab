@@ -93,6 +93,7 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 			const { id } = ev.data;
 			qc.setQueryData<Machine[]>(keys.machines, (list) => removeById(list, id));
 			qc.removeQueries({ queryKey: keys.snapshots(id) });
+			qc.removeQueries({ queryKey: keys.recordings(id) });
 			sinks.machineDeleted?.(id);
 			void qc.invalidateQueries({ queryKey: keys.capacity });
 			break;

@@ -7,14 +7,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    AgentProfile, CatalogResponse, ClipboardRequest, ClipboardResponse, CreateMachineRequest,
-    CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse, GuestExecRequest,
-    GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest,
-    HostCapacity, Image, Job, JobLogLine, KeepRunningRequest, Machine, MachineAgent,
-    MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse, NetworkCondition,
-    NetworkOptions, ResizeMachineRequest, SendKeysRequest, SendKeysResponse, SetExpiryRequest,
-    Snapshot, UiTreeRequest, UiTreeResponse, UnlockGuestResponse, User, WaitGuestRequest,
-    WaitGuestResponse,
+    AgentProfile, CatalogResponse, ClipboardRequest, ClipboardResponse, ConsoleRecording,
+    CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
+    GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
+    GuestPushFileRequest, HostCapacity, Image, Job, JobLogLine, KeepRunningRequest, Machine,
+    MachineAgent, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
+    NetworkCondition, NetworkOptions, ResizeMachineRequest, SendKeysRequest, SendKeysResponse,
+    SetExpiryRequest, Snapshot, UiTreeRequest, UiTreeResponse, UnlockGuestResponse, User,
+    WaitGuestRequest, WaitGuestResponse,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -128,6 +128,16 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         self.decode(
             HttpMethod::Get,
             &format!("/api/machines/{id}/snapshots"),
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn recordings(&self, id: Uuid) -> ClientResult<Vec<ConsoleRecording>> {
+        self.decode(
+            HttpMethod::Get,
+            &format!("/api/machines/{id}/recordings"),
             None,
             None,
         )

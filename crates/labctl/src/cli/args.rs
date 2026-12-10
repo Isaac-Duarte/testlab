@@ -295,6 +295,11 @@ pub enum Command {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// List recorded console sessions for a machine (newest first).
+    Recordings {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
     /// Take a snapshot of a machine.
     Snapshot {
         /// Machine name, id, or id prefix.

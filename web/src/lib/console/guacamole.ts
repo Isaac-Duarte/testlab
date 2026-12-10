@@ -6,7 +6,7 @@ import * as ns from 'guacamole-common-js';
 const Guacamole = (ns as unknown as { default: typeof ns }).default;
 
 export default Guacamole;
-export type { Client, Mouse, Status } from 'guacamole-common-js';
+export type { Client, Mouse, SessionRecording, Status } from 'guacamole-common-js';
 
 /** X11 keysyms for the keys we send on the user's behalf. */
 export const KEYSYM = {

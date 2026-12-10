@@ -71,6 +71,7 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "list_agent_profiles" => discovery::list_agent_profiles(client, args).await,
         "list_machines" => discovery::list_machines(client, config, args).await,
         "get_machine" => discovery::get_machine(client, config, args).await,
+        "list_recordings" => discovery::list_recordings(client, config, args).await,
         "get_job" => discovery::get_job(client, args).await,
         "get_job_logs" => discovery::get_job_logs(client, args).await,
         "wait_for_job" => discovery::wait_for_job(client, config, args, progress).await,

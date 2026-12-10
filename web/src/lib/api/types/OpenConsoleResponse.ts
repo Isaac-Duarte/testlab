@@ -19,4 +19,20 @@ protocol: ConsoleProtocol,
 /**
  * WebSocket path (relative to the portal's origin), without the token.
  */
-ws_url: string, expires_in_secs: number, };
+ws_url: string, expires_in_secs: number, 
+/**
+ * Whether this console session is read-only.
+ */
+read_only: boolean, 
+/**
+ * Whether this console session is being recorded.
+ */
+recording: boolean, 
+/**
+ * Recording id if `recording` is true.
+ */
+recording_id?: string, 
+/**
+ * `true` if this read-only session is joining an already-active console session.
+ */
+joined: boolean, };

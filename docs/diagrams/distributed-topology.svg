@@ -1,0 +1,342 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 780" width="1320" height="780" role="img" aria-label="Testlab Distributed Architecture Topology">
+  <defs>
+    <style>
+      .sans { font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+      .mono { font-family: 'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'DejaVu Sans Mono', 'Adwaita Mono', monospace; }
+      .title { font-size: 20px; font-weight: 700; fill: #111113; letter-spacing: -0.02em; }
+      .subtitle { font-size: 12.5px; font-weight: 400; fill: #5b5b60; }
+      .zone-title { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; }
+      .card-title { font-size: 14px; font-weight: 700; fill: #111113; }
+      .card-sub { font-size: 11.5px; font-weight: 500; fill: #5b5b60; }
+      .body { font-size: 11.5px; font-weight: 400; fill: #2c2c31; }
+      .code { font-size: 11px; font-weight: 500; fill: #18181b; }
+      .pill-text { font-size: 10.5px; font-weight: 600; }
+      .small { font-size: 10.5px; font-weight: 500; fill: #5b5b60; }
+    </style>
+
+    <filter id="shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="#111113" flood-opacity="0.06"/>
+    </filter>
+
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1f72d6"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#14945a"/>
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7a5ad6"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#5b5b60"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="1" y="1" width="1318" height="778" rx="16" fill="#f6f6f7" stroke="#dedee3" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="42" class="sans title">Testlab Distributed Architecture — Central Controller &amp; Outbound Worker Nodes</text>
+  <text x="32" y="64" class="sans subtitle">Single-active pure controller (zero libvirt/KVM coupling)  •  Zero inbound ports on workers  •  Outbound WSS + Chunked HTTPS</text>
+
+  <!-- Legend -->
+  <g transform="translate(822, 24)">
+    <rect x="0" y="0" width="470" height="44" rx="10" fill="#ffffff" stroke="#dedee3" stroke-width="1"/>
+    <line x1="16" y1="22" x2="44" y2="22" stroke="#1f72d6" stroke-width="2" marker-end="url(#arrow-blue)"/>
+    <text x="52" y="26" class="sans small" fill="#18181b">Outbound WSS / RPC</text>
+
+    <line x1="184" y1="22" x2="212" y2="22" stroke="#14945a" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arrow-green)"/>
+    <text x="220" y="26" class="sans small" fill="#18181b">Chunked Artifacts</text>
+
+    <line x1="336" y1="22" x2="364" y2="22" stroke="#7a5ad6" stroke-width="2" stroke-dasharray="2 3" marker-end="url(#arrow-purple)"/>
+    <text x="372" y="26" class="sans small" fill="#18181b">RO Fast-Path</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- COLUMN 1: CLIENTS & INGRESS                                           -->
+  <!-- ===================================================================== -->
+  <g id="col-clients">
+    <rect x="28" y="88" width="248" height="618" rx="14" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.5"/>
+    <rect x="44" y="102" width="144" height="22" rx="11" fill="#efeff1"/>
+    <text x="56" y="117" class="sans zone-title" fill="#4b4b50">CLIENTS &amp; INGRESS</text>
+
+    <!-- Browser Card -->
+    <g filter="url(#shadow)">
+      <rect x="44" y="138" width="216" height="118" rx="10" fill="#ffffff" stroke="#dedee3" stroke-width="1.2"/>
+    </g>
+    <text x="58" y="160" class="sans card-title">Web Browser</text>
+    <rect x="174" y="146" width="74" height="18" rx="9" fill="#e3effd"/>
+    <text x="184" y="159" class="sans pill-text" fill="#144a8e">SvelteKit</text>
+    <text x="58" y="180" class="sans body">Invite-only Auth (+ opt. TOTP)</text>
+    <text x="58" y="200" class="sans small">Optional: CF Access / OIDC</text>
+    <text x="58" y="220" class="mono code" fill="#1f72d6">/api/events (SSE)</text>
+    <text x="58" y="238" class="mono code" fill="#1f72d6">/api/console/ws</text>
+
+    <!-- labctl Card -->
+    <g filter="url(#shadow)">
+      <rect x="44" y="272" width="216" height="106" rx="10" fill="#ffffff" stroke="#dedee3" stroke-width="1.2"/>
+    </g>
+    <text x="58" y="294" class="sans card-title">labctl CLI</text>
+    <rect x="192" y="280" width="56" height="18" rx="9" fill="#efeff1"/>
+    <text x="202" y="293" class="sans pill-text" fill="#4b4b50">Scoped</text>
+    <text x="58" y="314" class="sans body">Machines, snapshots, nodes</text>
+    <text x="58" y="334" class="mono code">Bearer lab_&lt;prefix&gt;_...</text>
+    <text x="58" y="354" class="sans small">labctl login • doctor • node</text>
+
+    <!-- Remote MCP Card -->
+    <g filter="url(#shadow)">
+      <rect x="44" y="394" width="216" height="106" rx="10" fill="#ffffff" stroke="#dedee3" stroke-width="1.2"/>
+    </g>
+    <text x="58" y="416" class="sans card-title">Remote MCP Clients</text>
+    <rect x="194" y="402" width="54" height="18" rx="9" fill="#efeafd"/>
+    <text x="204" y="415" class="sans pill-text" fill="#5634b0">44 tools</text>
+    <text x="58" y="436" class="mono code">POST /mcp (Streamable HTTP)</text>
+    <text x="58" y="456" class="sans small">Bearer lab_... + machine_prefix</text>
+    <text x="58" y="476" class="sans small">Admin/node mutations blocked</text>
+
+    <!-- Edge / Ingress Card -->
+    <rect x="44" y="518" width="216" height="172" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="5 3"/>
+    <text x="58" y="540" class="sans card-title">Caddy (Auto Let's Encrypt)</text>
+    <text x="58" y="559" class="sans card-sub">Ports 80/443 → 127.0.0.1:7610</text>
+    <line x1="58" y1="570" x2="246" y2="570" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="58" y="590" class="sans body">• Bundled TLS (no Nginx)</text>
+    <text x="58" y="610" class="sans body">• Trusted X-Forwarded-For</text>
+    <text x="58" y="630" class="sans body">• Strict public_origin + CSP</text>
+    <text x="58" y="650" class="sans body">• Origin rejected on /api/node</text>
+    <text x="58" y="672" class="sans small">Opt: --profile cloudflared / TS</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- GUTTER 1: CLIENTS -> CONTROLLER ARROWS                                -->
+  <!-- ===================================================================== -->
+  <g id="arrows-ingress">
+    <!-- Trunk at x=322 -->
+    <line x1="260" y1="196" x2="322" y2="196" stroke="#5b5b60" stroke-width="1.8"/>
+    <line x1="260" y1="324" x2="322" y2="324" stroke="#5b5b60" stroke-width="1.8"/>
+    <line x1="260" y1="446" x2="322" y2="446" stroke="#5b5b60" stroke-width="1.8"/>
+    <line x1="322" y1="196" x2="322" y2="446" stroke="#5b5b60" stroke-width="1.8"/>
+    <line x1="322" y1="244" x2="404" y2="244" stroke="#5b5b60" stroke-width="2" marker-end="url(#arrow-slate)"/>
+
+    <rect x="288" y="214" width="90" height="22" rx="11" fill="#ffffff" stroke="#d4d4dc" stroke-width="1"/>
+    <text x="333" y="229" text-anchor="middle" class="sans pill-text" fill="#4b4b50">HTTPS / WSS</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- COLUMN 2: CENTRAL CONTROLLER STACK                                    -->
+  <!-- ===================================================================== -->
+  <g id="col-controller">
+    <rect x="390" y="88" width="424" height="618" rx="14" fill="#f4f8fe" stroke="#93c5fd" stroke-width="1.5"/>
+    <rect x="406" y="102" width="214" height="22" rx="11" fill="#dbeafe"/>
+    <text x="513" y="117" text-anchor="middle" class="sans zone-title" fill="#144a8e">CENTRAL CONTROLLER STACK</text>
+    <rect x="626" y="102" width="172" height="22" rx="11" fill="#ffffff" stroke="#bfdbfe" stroke-width="1"/>
+    <text x="712" y="117" text-anchor="middle" class="sans pill-text" fill="#1f72d6">Compose / Bare-Metal</text>
+
+    <!-- labd Card -->
+    <g filter="url(#shadow)">
+      <rect x="406" y="138" width="392" height="202" rx="11" fill="#ffffff" stroke="#1f72d6" stroke-width="1.6"/>
+    </g>
+    <rect x="406" y="138" width="392" height="36" rx="11" fill="#e3effd"/>
+    <rect x="406" y="160" width="392" height="14" fill="#e3effd"/>
+    <text x="420" y="161" class="sans card-title" fill="#144a8e">labd — Pure Control-Plane Server</text>
+    <rect x="676" y="147" width="110" height="19" rx="9.5" fill="#1f72d6"/>
+    <text x="731" y="160" text-anchor="middle" class="sans pill-text" fill="#ffffff">Single-Active</text>
+
+    <text x="420" y="193" class="sans small">Zero libvirt.so / qemu-img / xorriso / CAP_NET_ADMIN coupling</text>
+
+    <!-- 2x3 module grid inside labd -->
+    <rect x="420" y="204" width="176" height="28" rx="6" fill="#f4f8fe" stroke="#bfdbfe" stroke-width="1"/>
+    <text x="508" y="222" text-anchor="middle" class="sans pill-text" fill="#144a8e">NodeRegistry (by NodeId)</text>
+
+    <rect x="608" y="204" width="176" height="28" rx="6" fill="#f4f8fe" stroke="#bfdbfe" stroke-width="1"/>
+    <text x="696" y="222" text-anchor="middle" class="sans pill-text" fill="#144a8e">JobManager &amp; EventBus</text>
+
+    <rect x="420" y="240" width="176" height="28" rx="6" fill="#f4f8fe" stroke="#bfdbfe" stroke-width="1"/>
+    <text x="508" y="258" text-anchor="middle" class="sans pill-text" fill="#144a8e">Atomic Scheduler Mutex</text>
+
+    <rect x="608" y="240" width="176" height="28" rx="6" fill="#f4f8fe" stroke="#bfdbfe" stroke-width="1"/>
+    <text x="696" y="258" text-anchor="middle" class="sans pill-text" fill="#144a8e">Artifact API (sep. sem.)</text>
+
+    <rect x="420" y="276" width="176" height="28" rx="6" fill="#f4f8fe" stroke="#bfdbfe" stroke-width="1"/>
+    <text x="508" y="294" text-anchor="middle" class="sans pill-text" fill="#144a8e">Lazy TcpBridge (127.0.0.1)</text>
+
+    <rect x="608" y="276" width="176" height="28" rx="6" fill="#f4f8fe" stroke="#bfdbfe" stroke-width="1"/>
+    <text x="696" y="294" text-anchor="middle" class="sans pill-text" fill="#144a8e">SecretBox (0600 key file)</text>
+
+    <text x="420" y="328" class="mono code" fill="#4b4b50">/api/node/join  •  /api/node/ws  •  /api/node/artifacts/*</text>
+
+    <!-- Internal vertical connectors from labd -->
+    <!-- labd <-> Postgres -->
+    <line x1="498" y1="340" x2="498" y2="366" stroke="#7a5ad6" stroke-width="1.8" marker-start="url(#arrow-purple)" marker-end="url(#arrow-purple)"/>
+    <!-- labd <-> guacd -->
+    <line x1="706" y1="340" x2="706" y2="366" stroke="#7a5ad6" stroke-width="1.8" marker-start="url(#arrow-purple)" marker-end="url(#arrow-purple)"/>
+    <!-- labd <-> Artifact Store (clean center channel at x=602) -->
+    <line x1="602" y1="340" x2="602" y2="534" stroke="#14945a" stroke-width="1.8" stroke-dasharray="4 3" marker-start="url(#arrow-green)" marker-end="url(#arrow-green)"/>
+
+    <!-- Postgres 17 Card -->
+    <g filter="url(#shadow)">
+      <rect x="406" y="368" width="184" height="146" rx="10" fill="#ffffff" stroke="#7a5ad6" stroke-width="1.4"/>
+    </g>
+    <rect x="406" y="368" width="184" height="30" rx="10" fill="#efeafd"/>
+    <rect x="406" y="386" width="184" height="12" fill="#efeafd"/>
+    <text x="418" y="388" class="sans card-title" fill="#5634b0">PostgreSQL 17</text>
+    <text x="418" y="416" class="mono code">pg_try_advisory_lock</text>
+    <text x="418" y="436" class="sans body">• nodes &amp; join_tokens</text>
+    <text x="418" y="454" class="sans body">• machines (node_id)</text>
+    <text x="418" y="472" class="sans body">• images, jobs, audit</text>
+    <text x="418" y="492" class="sans small">Online pg_dump / PITR</text>
+
+    <!-- guacd Card -->
+    <g filter="url(#shadow)">
+      <rect x="614" y="368" width="184" height="146" rx="10" fill="#ffffff" stroke="#7a5ad6" stroke-width="1.4"/>
+    </g>
+    <rect x="614" y="368" width="184" height="30" rx="10" fill="#efeafd"/>
+    <rect x="614" y="386" width="184" height="12" fill="#efeafd"/>
+    <text x="626" y="388" class="sans card-title" fill="#5634b0">guacd (service:labd)</text>
+    <text x="626" y="416" class="sans body">• Shared netns (off host-net)</text>
+    <text x="626" y="436" class="sans body">• Dials labd TcpBridge</text>
+    <text x="626" y="454" class="sans body">• VNC / RDP / SSH mux</text>
+    <text x="626" y="472" class="sans body">• Live read-only join</text>
+    <text x="626" y="492" class="sans small">Zero guest-subnet routes</text>
+
+    <!-- Central Artifact & Archive Store Card -->
+    <g filter="url(#shadow)">
+      <rect x="406" y="536" width="392" height="154" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
+    </g>
+    <rect x="406" y="536" width="392" height="32" rx="10" fill="#e2f4ea"/>
+    <rect x="406" y="556" width="392" height="12" fill="#e2f4ea"/>
+    <text x="420" y="557" class="sans card-title" fill="#0b6a3d">Central Artifact &amp; Archive Store</text>
+    <text x="656" y="557" class="sans pill-text" fill="#0b6a3d">Mandatory SHA-256</text>
+
+    <!-- 2x2 storage chips -->
+    <rect x="420" y="580" width="176" height="34" rx="6" fill="#f6f6f7" stroke="#dedee3" stroke-width="1"/>
+    <text x="430" y="595" class="mono code">goldens/</text>
+    <text x="430" y="609" class="sans small">Catalog &amp; custom .qcow2</text>
+
+    <rect x="608" y="580" width="176" height="34" rx="6" fill="#f6f6f7" stroke="#dedee3" stroke-width="1"/>
+    <text x="618" y="595" class="mono code">library/</text>
+    <text x="618" y="609" class="sans small">ISOs + mountinfo guard</text>
+
+    <rect x="420" y="622" width="176" height="34" rx="6" fill="#f6f6f7" stroke="#dedee3" stroke-width="1"/>
+    <text x="430" y="637" class="mono code">archive/</text>
+    <text x="430" y="651" class="sans small">VM archives + mount guard</text>
+
+    <rect x="608" y="622" width="176" height="34" rx="6" fill="#f6f6f7" stroke="#dedee3" stroke-width="1"/>
+    <text x="618" y="637" class="mono code">recordings/ &amp; agent/</text>
+    <text x="618" y="651" class="sans small">.guac sessions + installers</text>
+
+    <text x="420" y="677" class="sans small">Optional S3-compatible backend via 302 presigned redirects</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- GUTTER 2: OUTBOUND-ONLY TRANSPORT BUS                                 -->
+  <!-- ===================================================================== -->
+  <g id="arrows-workers">
+    <!-- Top callout badge -->
+    <rect x="822" y="96" width="132" height="36" rx="8" fill="#ffffff" stroke="#1f72d6" stroke-width="1.2"/>
+    <text x="888" y="112" text-anchor="middle" class="sans pill-text" fill="#144a8e">OUTBOUND ONLY</text>
+    <text x="888" y="125" text-anchor="middle" class="sans small">Zero inbound ports</text>
+
+    <!-- Blue WSS control bus (trunk at x=872) -->
+    <!-- Branch from Node 1 (Remote KVM) -->
+    <line x1="974" y1="204" x2="872" y2="204" stroke="#1f72d6" stroke-width="2"/>
+    <!-- Branch from Node 2 (Remote Tart) -->
+    <line x1="974" y1="396" x2="872" y2="396" stroke="#1f72d6" stroke-width="2"/>
+    <!-- Branch from Node 3 (Co-located KVM) -->
+    <line x1="974" y1="564" x2="872" y2="564" stroke="#1f72d6" stroke-width="2"/>
+    <!-- Vertical trunk -->
+    <line x1="872" y1="204" x2="872" y2="564" stroke="#1f72d6" stroke-width="2"/>
+    <!-- Arrow into labd (WSS) -->
+    <line x1="872" y1="204" x2="800" y2="204" stroke="#1f72d6" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+
+    <!-- Green Chunked Artifact bus (trunk at x=904) -->
+    <!-- Branch from Node 1 -->
+    <line x1="974" y1="264" x2="904" y2="264" stroke="#14945a" stroke-width="1.8" stroke-dasharray="5 3"/>
+    <!-- Branch from Node 3 -->
+    <line x1="974" y1="600" x2="904" y2="600" stroke="#14945a" stroke-width="1.8" stroke-dasharray="5 3"/>
+    <!-- Vertical trunk -->
+    <line x1="904" y1="264" x2="904" y2="600" stroke="#14945a" stroke-width="1.8" stroke-dasharray="5 3"/>
+    <!-- Arrow into labd (Artifact API) -->
+    <line x1="904" y1="264" x2="800" y2="264" stroke="#14945a" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arrow-green)"/>
+
+    <!-- Bus labels with clean pill backgrounds -->
+    <rect x="820" y="152" width="136" height="36" rx="8" fill="#e3effd" stroke="#93c5fd" stroke-width="1"/>
+    <text x="888" y="167" text-anchor="middle" class="mono pill-text" fill="#144a8e">/api/node/ws</text>
+    <text x="888" y="181" text-anchor="middle" class="sans small" fill="#144a8e">RPC + Console Mux</text>
+
+    <rect x="820" y="294" width="136" height="38" rx="8" fill="#e2f4ea" stroke="#86efac" stroke-width="1"/>
+    <text x="888" y="310" text-anchor="middle" class="mono pill-text" fill="#0b6a3d">/api/node/artifacts</text>
+    <text x="888" y="324" text-anchor="middle" class="sans small" fill="#0b6a3d">Range + ≤64 MiB chunks</text>
+
+    <!-- Dotted purple RO local_artifact_dir fast-path (horizontal, zero crossings!) -->
+    <line x1="798" y1="654" x2="972" y2="654" stroke="#7a5ad6" stroke-width="2" stroke-dasharray="2 3" marker-end="url(#arrow-purple)"/>
+    <rect x="820" y="636" width="136" height="36" rx="8" fill="#efeafd" stroke="#c4b5fd" stroke-width="1"/>
+    <text x="888" y="651" text-anchor="middle" class="sans pill-text" fill="#5634b0">RO hardlink / reflink</text>
+    <text x="888" y="664" text-anchor="middle" class="mono small" fill="#5634b0">local_artifact_dir</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- COLUMN 3: WORKER NODES (UNIFIED lab-node)                             -->
+  <!-- ===================================================================== -->
+  <g id="col-workers">
+    <rect x="960" y="88" width="332" height="618" rx="14" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.5"/>
+    <rect x="976" y="102" width="212" height="22" rx="11" fill="#e2f4ea"/>
+    <text x="988" y="117" class="sans zone-title" fill="#0b6a3d">WORKER NODES (lab-node)</text>
+
+    <!-- Node 1: Remote Linux KVM -->
+    <g filter="url(#shadow)">
+      <rect x="976" y="138" width="300" height="170" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.5"/>
+    </g>
+    <rect x="976" y="138" width="300" height="32" rx="10" fill="#e2f4ea"/>
+    <rect x="976" y="158" width="300" height="12" fill="#e2f4ea"/>
+    <text x="988" y="159" class="sans card-title" fill="#0b6a3d">Remote Linux KVM Node</text>
+    <rect x="1178" y="145" width="88" height="18" rx="9" fill="#14945a"/>
+    <text x="1222" y="158" text-anchor="middle" class="sans pill-text" fill="#ffffff">LAN/Tailscale</text>
+
+    <text x="988" y="190" class="sans body">• libvirtd / QEMU + swtpm + OVMF</text>
+    <text x="988" y="210" class="sans body">• Local NVMe SHA-256 cache (0444)</text>
+    <text x="988" y="230" class="sans body">• tc (CAP_NET_ADMIN) • pinned isolated</text>
+    <text x="988" y="250" class="sans body">• Local seed.iso (0640) • qemu/save</text>
+    <text x="988" y="272" class="mono code" fill="#0b6a3d">systemd lab-node.service</text>
+    <text x="988" y="294" class="sans small">Outbound WSS + chunked HTTPS</text>
+
+    <!-- Node 2: Remote Apple Silicon Tart -->
+    <g filter="url(#shadow)">
+      <rect x="976" y="324" width="300" height="168" rx="10" fill="#ffffff" stroke="#b86e00" stroke-width="1.5"/>
+    </g>
+    <rect x="976" y="324" width="300" height="32" rx="10" fill="#fff0d4"/>
+    <rect x="976" y="344" width="300" height="12" fill="#fff0d4"/>
+    <text x="988" y="345" class="sans card-title" fill="#8a4b00">Remote Apple Silicon Node</text>
+    <rect x="1180" y="331" width="86" height="18" rx="9" fill="#b86e00"/>
+    <text x="1223" y="344" text-anchor="middle" class="sans pill-text" fill="#ffffff">Remote WAN</text>
+
+    <text x="988" y="376" class="sans body">• macOS Tart (Virtualization.framework)</text>
+    <text x="988" y="396" class="sans body">• APFS CoW clones • OCI image cache</text>
+    <text x="988" y="416" class="sans body">• Suspendable state.vzvmsave</text>
+    <text x="988" y="436" class="sans body">• Zero libvirt deps in darwin-arm64 bin</text>
+    <text x="988" y="458" class="mono code" fill="#8a4b00">macOS LaunchAgent (lab-node)</text>
+    <text x="988" y="480" class="sans small">Behind NAT / Remote WAN (Outbound WSS)</text>
+
+    <!-- Node 3: Co-located Linux KVM -->
+    <g filter="url(#shadow)">
+      <rect x="976" y="508" width="300" height="182" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.5" stroke-dasharray="6 3"/>
+    </g>
+    <rect x="976" y="508" width="300" height="32" rx="10" fill="#e2f4ea"/>
+    <rect x="976" y="528" width="300" height="12" fill="#e2f4ea"/>
+    <text x="988" y="529" class="sans card-title" fill="#0b6a3d">Co-located Linux KVM Node</text>
+    <rect x="1192" y="515" width="74" height="18" rx="9" fill="#0b6a3d"/>
+    <text x="1229" y="528" text-anchor="middle" class="sans pill-text" fill="#ffffff">Same Host</text>
+
+    <text x="988" y="560" class="sans body">• Identical protocol — zero bit-rot</text>
+    <text x="988" y="580" class="mono code" fill="#144a8e">ws://127.0.0.1:7610/api/node/ws</text>
+    <text x="988" y="600" class="sans body">• Isolates libvirt &amp; CAP_NET_ADMIN</text>
+    <text x="988" y="620" class="sans body">• Auto-joined via labd init --all-in-one</text>
+    <text x="988" y="644" class="sans body">• Optional RO local_artifact_dir avoids</text>
+    <text x="998" y="661" class="sans small">double disk copy (SHA-256 + hardlink)</text>
+    <text x="988" y="680" class="mono code" fill="#0b6a3d">Unified lab-node binary</text>
+  </g>
+
+  <!-- Footer Invariants Strip -->
+  <rect x="28" y="722" width="1264" height="38" rx="9" fill="#ffffff" stroke="#dedee3" stroke-width="1.2"/>
+  <text x="44" y="745" class="sans pill-text" fill="#111113">CORE INVARIANTS:</text>
+  <text x="166" y="745" class="sans small" fill="#2c2c31">1) 3-way cred isolation (Session / lab_ / labnode_)   •   2) Welcome delivers labd_instance_id (ADR-0003 ownership guard)   •   3) Nodes never log plaintext secrets</text>
+</svg>

@@ -1,0 +1,268 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 860" width="1320" height="860" role="img" aria-label="Testlab Content-Addressed Image Caching and MakeImage Upload-Back Flows">
+  <defs>
+    <style>
+      .sans { font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+      .mono { font-family: 'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'DejaVu Sans Mono', 'Adwaita Mono', monospace; }
+      .title { font-size: 20px; font-weight: 700; fill: #111113; letter-spacing: -0.02em; }
+      .subtitle { font-size: 12.5px; font-weight: 400; fill: #5b5b60; }
+      .panel-title { font-size: 13.5px; font-weight: 700; letter-spacing: 0.02em; }
+      .step-title { font-size: 13px; font-weight: 700; fill: #111113; }
+      .body { font-size: 11.3px; font-weight: 400; fill: #2c2c31; }
+      .small { font-size: 10.5px; font-weight: 500; fill: #5b5b60; }
+      .code { font-size: 10.8px; font-weight: 600; }
+      .pill { font-size: 10.5px; font-weight: 600; }
+    </style>
+
+    <filter id="shadow" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2" flood-color="#111113" flood-opacity="0.06"/>
+    </filter>
+
+    <marker id="a-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1f72d6"/>
+    </marker>
+    <marker id="a-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#14945a"/>
+    </marker>
+    <marker id="a-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7a5ad6"/>
+    </marker>
+    <marker id="a-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#5b5b60"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="1" y="1" width="1318" height="858" rx="16" fill="#f6f6f7" stroke="#dedee3" stroke-width="1.5"/>
+
+  <!-- Page Header -->
+  <text x="32" y="42" class="sans title">Content-Addressed Image Caching, Provisioning &amp; MakeImage Upload-Back</text>
+  <text x="32" y="64" class="sans subtitle">Mandatory SHA-256 on all goldens &amp; custom images  •  Resumable ≤64 MiB chunked uploads (WAN &amp; CF-safe)  •  Zero plaintext secrets on labd disk</text>
+
+  <!-- ===================================================================== -->
+  <!-- PANEL A: PULL-ON-DEMAND VM PROVISIONING                               -->
+  <!-- ===================================================================== -->
+  <g id="panel-a">
+    <rect x="28" y="84" width="1264" height="364" rx="14" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.5"/>
+    <rect x="28" y="84" width="1264" height="38" rx="14" fill="#e3effd"/>
+    <rect x="28" y="108" width="1264" height="14" fill="#e3effd"/>
+    <text x="46" y="108" class="sans panel-title" fill="#144a8e">PANEL A  •  Pull-on-Demand VM Provisioning &amp; Node Image Cache</text>
+    <rect x="1008" y="93" width="268" height="20" rx="10" fill="#ffffff" stroke="#93c5fd" stroke-width="1"/>
+    <text x="1142" y="107" text-anchor="middle" class="sans pill" fill="#144a8e">Single-flight dedup  •  Safe LRU eviction</text>
+
+    <!-- Stage 1: Schedule & Admit -->
+    <g filter="url(#shadow)">
+      <rect x="48" y="144" width="212" height="154" rx="10" fill="#ffffff" stroke="#1f72d6" stroke-width="1.4"/>
+    </g>
+    <rect x="48" y="144" width="212" height="30" rx="10" fill="#e3effd"/>
+    <rect x="48" y="162" width="212" height="12" fill="#e3effd"/>
+    <text x="60" y="164" class="sans step-title" fill="#144a8e">1. Schedule &amp; Admit</text>
+    <text x="60" y="192" class="sans small" fill="#1f72d6">Central labd</text>
+    <text x="60" y="212" class="sans body">• Atomic scheduler Mutex</text>
+    <text x="60" y="230" class="sans body">• Check node RAM &amp; disk</text>
+    <text x="60" y="248" class="sans body">• Prefer node with cached</text>
+    <text x="70" y="264" class="mono code" fill="#144a8e">cached_images [sha256]</text>
+    <text x="60" y="284" class="sans body">• INSERT machine (Creating)</text>
+
+    <!-- Arrow 1 -> 2 -->
+    <line x1="260" y1="221" x2="292" y2="221" stroke="#1f72d6" stroke-width="2" marker-end="url(#a-blue)"/>
+
+    <!-- Stage 2: RPC Create -->
+    <g filter="url(#shadow)">
+      <rect x="296" y="144" width="212" height="154" rx="10" fill="#ffffff" stroke="#1f72d6" stroke-width="1.4"/>
+    </g>
+    <rect x="296" y="144" width="212" height="30" rx="10" fill="#e3effd"/>
+    <rect x="296" y="162" width="212" height="12" fill="#e3effd"/>
+    <text x="308" y="164" class="sans step-title" fill="#144a8e">2. RPC Create (WSS)</text>
+    <text x="308" y="192" class="sans small" fill="#1f72d6">labd → lab-node</text>
+    <text x="308" y="212" class="mono code">ImageRef { id, sha256 }</text>
+    <text x="308" y="232" class="mono code">SeedSpec { label, files }</text>
+    <text x="308" y="252" class="sans body">• Zero host paths sent</text>
+    <text x="308" y="270" class="sans body">• Guest password stays off</text>
+    <text x="318" y="286" class="sans small">labd disk (TLS/WSS only)</text>
+
+    <!-- Arrow 2 -> 3 -->
+    <line x1="508" y1="221" x2="540" y2="221" stroke="#14945a" stroke-width="2" marker-end="url(#a-green)"/>
+
+    <!-- Stage 3: Single-Flight Cache Check -->
+    <g filter="url(#shadow)">
+      <rect x="544" y="144" width="224" height="154" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.5"/>
+    </g>
+    <rect x="544" y="144" width="224" height="30" rx="10" fill="#e2f4ea"/>
+    <rect x="544" y="162" width="224" height="12" fill="#e2f4ea"/>
+    <text x="556" y="164" class="sans step-title" fill="#0b6a3d">3. Node Cache Check</text>
+    <text x="556" y="192" class="sans small" fill="#0b6a3d">lab-node (NVMe)</text>
+    <text x="556" y="212" class="sans body">• Single-flight lock (sha256)</text>
+    <text x="556" y="230" class="mono code">cache/sha256/&lt;hex&gt;.qcow2</text>
+    <text x="556" y="250" class="sans body">• Hit: instant reuse</text>
+    <text x="556" y="268" class="sans body">• Same host: RO hardlink</text>
+    <text x="556" y="286" class="sans body" fill="#1f72d6">• Miss: pull via HTTP ↓</text>
+
+    <!-- Arrow 3 -> 4 -->
+    <line x1="768" y1="221" x2="800" y2="221" stroke="#14945a" stroke-width="2" marker-end="url(#a-green)"/>
+
+    <!-- Stage 4: CoW Disk + Local Seed -->
+    <g filter="url(#shadow)">
+      <rect x="804" y="144" width="222" height="154" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
+    </g>
+    <rect x="804" y="144" width="222" height="30" rx="10" fill="#e2f4ea"/>
+    <rect x="804" y="162" width="222" height="12" fill="#e2f4ea"/>
+    <text x="816" y="164" class="sans step-title" fill="#0b6a3d">4. CoW Overlay &amp; Seed</text>
+    <text x="816" y="192" class="sans small" fill="#0b6a3d">lab-node (libvirt)</text>
+    <text x="816" y="212" class="mono code">qemu-img create -b cache</text>
+    <text x="816" y="230" class="sans body">• Read-only backing (0444)</text>
+    <text x="816" y="248" class="sans body">• Generate local seed.iso</text>
+    <text x="816" y="266" class="sans body">• Mode 0640 (owner/kvm)</text>
+    <text x="816" y="284" class="sans small">Never logs SeedSpec contents</text>
+
+    <!-- Arrow 4 -> 5 -->
+    <line x1="1026" y1="221" x2="1058" y2="221" stroke="#14945a" stroke-width="2" marker-end="url(#a-green)"/>
+
+    <!-- Stage 5: Boot & Clean Snapshot -->
+    <g filter="url(#shadow)">
+      <rect x="1062" y="144" width="210" height="154" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
+    </g>
+    <rect x="1062" y="144" width="210" height="30" rx="10" fill="#e2f4ea"/>
+    <rect x="1062" y="162" width="210" height="12" fill="#e2f4ea"/>
+    <text x="1074" y="164" class="sans step-title" fill="#0b6a3d">5. Boot &amp; Finalize</text>
+    <text x="1074" y="192" class="sans small" fill="#0b6a3d">Guest VM ready</text>
+    <text x="1074" y="212" class="sans body">• Stamp instance_id XML</text>
+    <text x="1074" y="230" class="sans body">• Start + wait QGA / boot</text>
+    <text x="1074" y="248" class="sans body">• Take "clean" snapshot</text>
+    <text x="1074" y="266" class="sans body">• Same-node fork = O(1)</text>
+    <text x="1074" y="284" class="sans small">Delete VM cleans seed.iso</text>
+
+    <!-- Cache Miss Loop from Stage 3 down to Miss Box -->
+    <line x1="628" y1="298" x2="628" y2="332" stroke="#1f72d6" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#a-blue)"/>
+    <line x1="684" y1="334" x2="684" y2="300" stroke="#14945a" stroke-width="1.8" marker-end="url(#a-green)"/>
+
+    <!-- Cache Miss Detail Box -->
+    <rect x="48" y="336" width="744" height="94" rx="10" fill="#f4f8fe" stroke="#1f72d6" stroke-width="1.3" stroke-dasharray="5 3"/>
+    <text x="64" y="358" class="sans step-title" fill="#144a8e">On Cache Miss — Resumable Pull (Dedicated Artifact Semaphore)</text>
+    <text x="64" y="379" class="mono code" fill="#111113">GET /api/node/artifacts/{sha256}  (HTTP Range resume  •  or 302 S3 presigned redirect)</text>
+    <text x="64" y="399" class="sans body">• Streams RpcProgress &amp; RpcLog back over WSS → Web UI &amp; MCP SSE (resilient over WAN / proxies)</text>
+    <text x="64" y="418" class="sans body">• Verifies SHA-256 on write → chmod 0444 → atomic rename → cancels cleanly on RpcCancel</text>
+
+    <!-- Safe Eviction Detail Box -->
+    <rect x="812" y="336" width="460" height="94" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3"/>
+    <text x="828" y="358" class="sans step-title" fill="#4b4b50">Safe Node Cache Eviction (Disk High-Water Mark)</text>
+    <text x="828" y="379" class="sans body">• Holds per-sha256 single-flight lock during eviction check</text>
+    <text x="828" y="398" class="sans body">• Scans local VM backing chains via qemu-img info</text>
+    <text x="828" y="417" class="sans body">• LRU-evicts unreferenced files only — never breaks stopped VMs</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- PANEL B: MAKEIMAGE & CATALOG BUILD UPLOAD-BACK                        -->
+  <!-- ===================================================================== -->
+  <g id="panel-b">
+    <rect x="28" y="466" width="1264" height="374" rx="14" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.5"/>
+    <rect x="28" y="466" width="1264" height="38" rx="14" fill="#fff0d4"/>
+    <rect x="28" y="490" width="1264" height="14" fill="#fff0d4"/>
+    <text x="46" y="490" class="sans panel-title" fill="#8a4b00">PANEL B  •  MakeImage / Catalog Build — Resumable Chunked Upload-Back (WAN &amp; CF-Safe)</text>
+    <rect x="974" y="475" width="302" height="20" rx="10" fill="#ffffff" stroke="#fcd34d" stroke-width="1"/>
+    <text x="1125" y="489" text-anchor="middle" class="sans pill" fill="#8a4b00">≤64 MiB resumable chunks  •  Source VM preserved</text>
+
+    <!-- Row 1: Steps 1 -> 2 -> 3 -> 4 -->
+    <!-- B1: Safety Snapshot -->
+    <g filter="url(#shadow)">
+      <rect x="48" y="524" width="224" height="132" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
+    </g>
+    <rect x="48" y="524" width="224" height="30" rx="10" fill="#e2f4ea"/>
+    <rect x="48" y="542" width="224" height="12" fill="#e2f4ea"/>
+    <text x="60" y="544" class="sans step-title" fill="#0b6a3d">1. Safety Snapshot</text>
+    <text x="60" y="572" class="sans small" fill="#0b6a3d">Owning lab-node</text>
+    <text x="60" y="592" class="mono code">before-base-image</text>
+    <text x="60" y="611" class="sans body">• Includes RAM if running</text>
+    <text x="60" y="629" class="sans body">• Preserves ONLYSTARTONBOOT</text>
+    <text x="60" y="646" class="sans small">ADR-0004 invariant</text>
+
+    <!-- Arrow B1 -> B2 -->
+    <line x1="272" y1="590" x2="302" y2="590" stroke="#14945a" stroke-width="2" marker-end="url(#a-green)"/>
+
+    <!-- B2: Generalize Guest -->
+    <g filter="url(#shadow)">
+      <rect x="306" y="524" width="224" height="132" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
+    </g>
+    <rect x="306" y="524" width="224" height="30" rx="10" fill="#e2f4ea"/>
+    <rect x="306" y="542" width="224" height="12" fill="#e2f4ea"/>
+    <text x="318" y="544" class="sans step-title" fill="#0b6a3d">2. Generalize Guest</text>
+    <text x="318" y="572" class="sans small" fill="#0b6a3d">Via QGA Provider::exec</text>
+    <text x="318" y="592" class="sans body">• Win: sysprep /generalize</text>
+    <text x="318" y="610" class="sans body">• Linux: cloud-init clean</text>
+    <text x="318" y="628" class="sans body">• Scrub machine-id &amp; agent</text>
+    <text x="318" y="646" class="sans body">• Clean guest poweroff</text>
+
+    <!-- Arrow B2 -> B3 -->
+    <line x1="530" y1="590" x2="560" y2="590" stroke="#14945a" stroke-width="2" marker-end="url(#a-green)"/>
+
+    <!-- B3: Local Flatten & Hash -->
+    <g filter="url(#shadow)">
+      <rect x="564" y="524" width="224" height="132" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
+    </g>
+    <rect x="564" y="524" width="224" height="30" rx="10" fill="#e2f4ea"/>
+    <rect x="564" y="542" width="224" height="12" fill="#e2f4ea"/>
+    <text x="576" y="544" class="sans step-title" fill="#0b6a3d">3. Flatten &amp; Hash</text>
+    <text x="576" y="572" class="sans small" fill="#0b6a3d">Local NVMe on lab-node</text>
+    <text x="576" y="592" class="mono code">qemu-img convert -O qcow2</text>
+    <text x="576" y="611" class="sans body">• Independent disk (no base)</text>
+    <text x="576" y="629" class="sans body">• Compute final SHA-256</text>
+    <text x="576" y="646" class="sans body">• Hardlink into local cache</text>
+
+    <!-- Arrow B3 -> B4 -->
+    <line x1="788" y1="590" x2="818" y2="590" stroke="#7a5ad6" stroke-width="2" marker-end="url(#a-purple)"/>
+
+    <!-- B4: Chunked Resumable Upload -->
+    <g filter="url(#shadow)">
+      <rect x="822" y="524" width="450" height="132" rx="10" fill="#f9f7ff" stroke="#7a5ad6" stroke-width="1.5"/>
+    </g>
+    <rect x="822" y="524" width="450" height="30" rx="10" fill="#efeafd"/>
+    <rect x="822" y="542" width="450" height="12" fill="#efeafd"/>
+    <text x="836" y="544" class="sans step-title" fill="#5634b0">4. Resumable Chunked Upload (WAN &amp; CF-Safe)</text>
+    <text x="836" y="573" class="mono code" fill="#5634b0">a) POST /api/node/artifacts/uploads { size, sha256 }</text>
+    <text x="850" y="590" class="sans small">Central space preflight + returns scoped upload session ID</text>
+    <text x="836" y="612" class="mono code" fill="#5634b0">b) PATCH .../uploads/{id}  (≤64 MiB chunks + offset)</text>
+    <text x="850" y="629" class="sans small">Dedicated upload semaphore • Resumes cleanly on disconnect</text>
+    <text x="836" y="648" class="sans small" fill="#18181b">Optional S3 multipart presigned URLs bypass labd data plane</text>
+
+    <!-- Vertical Arrow B4 -> B5 -->
+    <line x1="1047" y1="656" x2="1047" y2="690" stroke="#1f72d6" stroke-width="2" marker-end="url(#a-blue)"/>
+    <rect x="1056" y="663" width="166" height="18" rx="4" fill="#ffffff"/>
+    <text x="1062" y="676" class="mono small" fill="#144a8e">POST .../complete</text>
+
+    <!-- Row 2: B5 (right) -> B6 (mid), plus Reuse Callout B7 (left) -->
+    <!-- B5: Central Verify & Promote -->
+    <g filter="url(#shadow)">
+      <rect x="822" y="694" width="450" height="126" rx="10" fill="#f4f8fe" stroke="#1f72d6" stroke-width="1.5"/>
+    </g>
+    <rect x="822" y="694" width="450" height="30" rx="10" fill="#e3effd"/>
+    <rect x="822" y="712" width="450" height="12" fill="#e3effd"/>
+    <text x="836" y="714" class="sans step-title" fill="#144a8e">5. Central Verify &amp; Atomic Promote (labd)</text>
+    <text x="836" y="744" class="sans body">• Verify assembled file SHA-256 == declared digest</text>
+    <text x="836" y="764" class="mono code" fill="#144a8e">• Atomic rename → goldens/sha256/&lt;hex&gt;.qcow2 (0444)</text>
+    <text x="836" y="784" class="mono code" fill="#5634b0">• UPDATE images SET state = 'ready', sha256 = ...</text>
+    <text x="836" y="804" class="sans small">All other nodes can now pull on demand</text>
+
+    <!-- Arrow B5 -> B6 (left) -->
+    <line x1="822" y1="757" x2="790" y2="757" stroke="#14945a" stroke-width="2" marker-end="url(#a-green)"/>
+
+    <!-- B6: Restore Source VM -->
+    <g filter="url(#shadow)">
+      <rect x="442" y="694" width="344" height="126" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
+    </g>
+    <rect x="442" y="694" width="344" height="30" rx="10" fill="#e2f4ea"/>
+    <rect x="442" y="712" width="344" height="12" fill="#e2f4ea"/>
+    <text x="456" y="714" class="sans step-title" fill="#0b6a3d">6. Restore Source VM (lab-node)</text>
+    <text x="456" y="744" class="sans body">• Revert to before-base-image snapshot</text>
+    <text x="456" y="763" class="sans body">• Delete safety snapshot &amp; staging .part</text>
+    <text x="456" y="782" class="sans body">• Resync guest clock + reapply netcond</text>
+    <text x="456" y="803" class="sans small" fill="#8a4b00">On error / cancel / disconnect: revert still runs</text>
+
+    <!-- B7: Shared Upload Pipeline Callout (left) -->
+    <rect x="48" y="694" width="368" height="126" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="5 3"/>
+    <text x="64" y="718" class="sans step-title" fill="#4b4b50">Same Chunked Pipeline Reused For:</text>
+    <text x="64" y="742" class="sans body">• Catalog builds (Windows Autounattend &amp;</text>
+    <text x="74" y="758" class="sans body">Linux Desktop CloudBuild on any KVM node)</text>
+    <text x="64" y="780" class="sans body">• Machine Archives (compressed qcow2 +</text>
+    <text x="74" y="796" class="sans body">swtpm bundle; cross-node restore rewrites</text>
+    <text x="74" y="812" class="sans small">target node OVMF loader paths automatically)</text>
+  </g>
+</svg>

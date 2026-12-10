@@ -76,6 +76,7 @@
 
 pub mod agent;
 mod clone;
+pub mod clone_xml;
 mod connection;
 mod disk;
 mod error;

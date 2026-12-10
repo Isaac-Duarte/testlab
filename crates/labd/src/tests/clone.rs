@@ -584,3 +584,69 @@ async fn mcp_clone_machine_enforces_prefix_and_forks_snapshot() {
     assert_eq!(payload["machine"]["forked_from_machine_name"], "ai-parent");
     assert_eq!(payload["machine"]["forked_from_snapshot"], "clean");
 }
+
+#[tokio::test]
+async fn clone_locks_source_machine_against_concurrent_mutations() {
+    let app = test_app().await;
+    let src = create_ready(&app, ALICE, "busy-src").await;
+    let src_id = src["id"].as_str().unwrap();
+
+    // Slow down clone_machine so the job stays in flight while we probe concurrent mutations.
+    *app.provider.op_delay.lock().unwrap() = std::time::Duration::from_millis(250);
+
+    let (s, resp) = post(
+        &app,
+        &format!("/api/machines/{src_id}/clone"),
+        ALICE,
+        json!({ "name": "busy-fork-1" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{resp}");
+    let job_id = resp["job"]["id"].as_str().unwrap().to_owned();
+
+    // Concurrent stop, delete, and second clone on the source must all be refused with 409 Conflict.
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{src_id}/stop"),
+        ALICE,
+        json!({ "force": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_api_error(&v, "conflict");
+
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{src_id}/clone"),
+        ALICE,
+        json!({ "name": "busy-fork-2" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_api_error(&v, "conflict");
+
+    let (s, v) = call(
+        &app,
+        "DELETE",
+        &format!("/api/machines/{src_id}"),
+        Some(ALICE),
+        Some(json!({ "confirm_name": "busy-src" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_api_error(&v, "conflict");
+
+    // Once the clone finishes, source lock is released and actions succeed again.
+    let j = wait_job(&app, &job_id).await;
+    assert_eq!(j.state, JobState::Succeeded, "{j:?}");
+
+    *app.provider.op_delay.lock().unwrap() = std::time::Duration::ZERO;
+    let stop_j = act(
+        &app,
+        &format!("/api/machines/{src_id}/stop"),
+        ALICE,
+        json!({ "force": true }),
+    )
+    .await;
+    assert_eq!(stop_j.state, JobState::Succeeded, "{stop_j:?}");
+}

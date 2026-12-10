@@ -25,13 +25,14 @@ use virt::enumutil::Enum;
 use virt::error::ErrorNumber;
 use virt::sys;
 
+use crate::clone_xml::{self, CloneXmlParams};
 use crate::connection::{Inner, is_active, lookup_for};
 use crate::disk::{self, DetailedImageInfo};
 use crate::error::from_virt;
 use crate::guard::{self, Access};
 use crate::inspect;
 use crate::storage::{self, ConvertOpts};
-use crate::xml::{self, CloneXmlParams};
+use crate::xml;
 
 fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
@@ -44,15 +45,31 @@ fn random_password() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
 }
 
+/// Resolve a qcow2 `backing-filename` relative to the image's own parent directory (matching
+/// QEMU's backing-file resolution semantics, never process CWD).
+fn resolve_backing_path(img_path: &Path, raw_backing: &str) -> PathBuf {
+    let p = Path::new(raw_backing);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        img_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map_or_else(|| p.to_path_buf(), |dir| dir.join(p))
+    }
+}
+
 /// Determine if a disk's backing file is a safe, immutable golden base image outside
 /// `machines_root`. Returns `None` if there is no backing file, it doesn't exist, or it lives
 /// inside `machines_root` (e.g. another machine's disk or an external snapshot overlay).
 pub(crate) fn safe_golden_backing(
+    src_img: &Path,
     info: &DetailedImageInfo,
     machines_root: &Path,
 ) -> Option<(PathBuf, String)> {
     let raw = info.backing_filename.as_deref()?;
-    let canon = Path::new(raw).canonicalize().ok()?;
+    let resolved = resolve_backing_path(src_img, raw);
+    let canon = resolved.canonicalize().ok()?;
     if !canon.is_file() || canon.starts_with(machines_root) {
         return None;
     }
@@ -64,7 +81,7 @@ pub(crate) fn safe_golden_backing(
 }
 
 /// Belt-and-suspenders post-copy check: refuse any output disk whose backing chain points
-/// inside `machines_root`.
+/// inside `machines_root` or cannot be resolved to an existing absolute file outside it.
 pub(crate) fn assert_independent_backing(
     dst: &Path,
     machines_root: &Path,
@@ -72,10 +89,17 @@ pub(crate) fn assert_independent_backing(
     let Some((backing, _)) = storage::backing_of(dst)? else {
         return Ok(None);
     };
-    let canon = Path::new(&backing)
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from(&backing));
-    if canon.starts_with(machines_root) {
+    let resolved = resolve_backing_path(dst, &backing);
+    let canon = resolved.canonicalize().map_err(|e| {
+        LabError::backend(
+            format!(
+                "refused unsafe clone: {} references unresolvable backing file '{backing}': {e}",
+                dst.display()
+            ),
+            Some("Cloned disks must only reference an existing immutable base image outside the machines directory."),
+        )
+    })?;
+    if !canon.is_file() || canon.starts_with(machines_root) {
         return Err(LabError::backend(
             format!(
                 "refused unsafe clone: {} references backing file {} inside the machines directory",
@@ -101,7 +125,7 @@ pub(crate) fn clone_disk_file(
     progress: &dyn Fn(f32),
 ) -> LabResult<Option<PathBuf>> {
     let info = disk::detailed_info(src)?;
-    let safe_backing = safe_golden_backing(&info, machines_root);
+    let safe_backing = safe_golden_backing(src, &info, machines_root);
     let has_unsafe_backing = info.backing_filename.is_some() && safe_backing.is_none();
 
     if let Some(snap) = snapshot {
@@ -495,7 +519,7 @@ pub(crate) fn clone_blocking(
         let base_str = first_base
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
-        let child_xml = xml::rewrite_for_clone(
+        let child_xml = clone_xml::rewrite_for_clone(
             &src_xml,
             &CloneXmlParams {
                 target_name: dst_name,
@@ -756,5 +780,78 @@ mod tests {
         storage::check(&child_disk).unwrap();
         let child_info = disk::detailed_info(&child_disk).unwrap();
         assert_eq!(child_info.backing_filename, None);
+    }
+
+    #[test]
+    fn relative_backing_inside_machines_dir_is_rejected_and_flattened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let machines_dir = tmp.path().join("machines");
+        let other_dir = machines_dir.join("tl-other");
+        let parent_dir = machines_dir.join("tl-parent");
+        let child_dir = machines_dir.join("tl-child");
+        for d in [&other_dir, &parent_dir, &child_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let other_disk = other_dir.join("disk0.qcow2");
+        let parent_disk = parent_dir.join("disk0.qcow2");
+        let child_disk = child_dir.join("disk0.qcow2");
+
+        run_qemu_img(&["create", "-f", "qcow2", other_disk.to_str().unwrap(), "2M"]);
+        // Relative backing path pointing across sibling machine folders inside `machines_dir`.
+        run_qemu_img(&[
+            "create",
+            "-f",
+            "qcow2",
+            "-F",
+            "qcow2",
+            "-b",
+            "../tl-other/disk0.qcow2",
+            parent_disk.to_str().unwrap(),
+        ]);
+
+        let machines_root = machines_dir.canonicalize().unwrap();
+        let parent_info = disk::detailed_info(&parent_disk).unwrap();
+        assert_eq!(
+            safe_golden_backing(&parent_disk, &parent_info, &machines_root),
+            None
+        );
+
+        // Post-copy guard directly refuses a disk with a relative backing inside machines_dir.
+        assert!(assert_independent_backing(&parent_disk, &machines_root).is_err());
+
+        // Cloning flattens it cleanly into an independent disk with no backing file.
+        let base = clone_disk_file(
+            &parent_disk,
+            &child_disk,
+            &machines_root,
+            None,
+            false,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(base, None);
+        std::fs::remove_file(&parent_disk).unwrap();
+        std::fs::remove_file(&other_disk).unwrap();
+        storage::check(&child_disk).unwrap();
+        assert_eq!(
+            disk::detailed_info(&child_disk).unwrap().backing_filename,
+            None
+        );
+
+        // Post-copy guard also refuses an unresolvable/dangling relative backing file.
+        let broken_disk = child_dir.join("broken.qcow2");
+        run_qemu_img(&[
+            "create",
+            "-f",
+            "qcow2",
+            "-F",
+            "qcow2",
+            "-b",
+            "../tl-missing/disk0.qcow2",
+            "-u",
+            broken_disk.to_str().unwrap(),
+            "2M",
+        ]);
+        assert!(assert_independent_backing(&broken_disk, &machines_root).is_err());
     }
 }

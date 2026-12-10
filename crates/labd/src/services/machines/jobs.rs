@@ -182,6 +182,7 @@ pub(crate) async fn submit_create(
             JobSpec {
                 kind: JobKind::CreateMachine,
                 machine_id: Some(id),
+                extra_machines: Vec::new(),
                 user_id: user.0.id,
                 message: format!("Waiting to create {name}"),
                 steps,
@@ -721,12 +722,18 @@ pub(crate) async fn submit_clone(
     let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
     let job = st
         .jobs
-        .submit_with_steps(
-            JobKind::Clone,
-            Some(id),
-            user.0.id,
-            format!("Waiting to clone {source_name} into {name}"),
-            steps,
+        .submit_gated(
+            JobSpec {
+                kind: JobKind::Clone,
+                machine_id: Some(id),
+                // Lock the source machine for the duration of the clone so concurrent stop/
+                // delete/revert/resize/idle-stop/clone cannot mutate it mid-copy.
+                extra_machines: vec![source.id],
+                user_id: user.0.id,
+                message: format!("Waiting to clone {source_name} into {name}"),
+                steps,
+                gate: None,
+            },
             move |ctx| async move {
                 let _ = audited_rx.await;
                 run_clone(st2, ctx, source_id, child_for_job, provider, spec, start).await

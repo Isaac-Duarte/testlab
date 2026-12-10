@@ -445,6 +445,15 @@ impl TartRunner for MockTartRunner {
         staged_host_path: &Path,
         guest_path: &str,
     ) -> Result<u64, RpcError> {
+        if let Ok(meta) = tokio::fs::metadata(staged_host_path).await {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = meta.permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "staged push file must be 0600, got {mode:o}");
+            }
+            let _ = meta;
+        }
         let bytes = tokio::fs::read(staged_host_path)
             .await
             .map_err(|e| RpcError::backend(format!("read staged: {e}"), None))?;

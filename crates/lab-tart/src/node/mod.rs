@@ -13,5 +13,5 @@ pub use metrics::{
 };
 pub use runner::{
     RealTartRunner, SNAP_SEPARATOR, TartGetInfo, TartListEntry, TartRunner, is_snapshot_clone,
-    is_vm_limit_error, parse_vnc_url_line, snap_vm_name,
+    is_vm_limit_error, parse_vnc_url_line, snap_vm_name, validate_safe_ident,
 };

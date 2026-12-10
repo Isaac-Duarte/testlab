@@ -8,7 +8,7 @@ use std::time::Duration;
 use lab_core::ExecOutput;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, Command};
 
 use super::parse::{
@@ -26,6 +26,40 @@ pub(super) const GUEST_VIRTIOFS_DIR: &str = "/Volumes/My Shared Files/testlab-xf
 
 /// Maximum captured stdout/stderr bytes per `tart` invocation (256 KiB).
 const MAX_EXEC_CAPTURE_BYTES: usize = 256 * 1024;
+
+/// Create `dir` (and parents) and restrict `dir` itself to `0700` on Unix so staged guest
+/// files (such as ControlUp registration configs) are never readable by other local users.
+pub(crate) async fn ensure_private_dir(dir: &std::path::Path) -> Result<(), RpcError> {
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| RpcError::backend(format!("Couldn't create transfer dir: {e}"), None))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|e| {
+                RpcError::backend(
+                    format!("Couldn't set 0700 permissions on transfer dir: {e}"),
+                    None,
+                )
+            })?;
+    }
+    Ok(())
+}
+
+/// Create a brand-new staged file with mode `0600` on Unix.
+pub(crate) async fn create_private_file(
+    path: &std::path::Path,
+) -> Result<tokio::fs::File, RpcError> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(path)
+        .await
+        .map_err(|e| RpcError::backend(format!("Couldn't create staged file: {e}"), None))
+}
 
 pub(super) struct VncRuntime {
     pub(super) port: u16,
@@ -89,31 +123,61 @@ impl RealTartRunner {
         args: &[String],
         timeout: Duration,
     ) -> Result<ExecOutput, RpcError> {
+        self.run_tart_inner(args, None, timeout).await
+    }
+
+    pub(super) async fn run_tart_with_stdin(
+        &self,
+        args: &[String],
+        stdin_bytes: &[u8],
+        timeout: Duration,
+    ) -> Result<ExecOutput, RpcError> {
+        self.run_tart_inner(args, Some(stdin_bytes), timeout).await
+    }
+
+    async fn run_tart_inner(
+        &self,
+        args: &[String],
+        stdin_bytes: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<ExecOutput, RpcError> {
         let mut cmd = Command::new(&self.tart_bin);
         cmd.args(args)
-            .stdin(Stdio::null())
+            .stdin(if stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             RpcError::backend(
                 format!("Couldn't run `{}`: {e}", self.tart_bin),
                 Some("Ensure Cirrus Labs Tart is installed (`brew install cirruslabs/cli/tart`)."),
             )
         })?;
-        let out = tokio::time::timeout(timeout, child.wait_with_output())
-            .await
-            .map_err(|_| {
-                RpcError::timeout(
-                    format!(
-                        "`tart {}` timed out after {}s",
-                        args.first().map_or("", String::as_str),
-                        timeout.as_secs()
-                    ),
-                    None,
-                )
-            })?
-            .map_err(|e| RpcError::backend(format!("Failed waiting for tart: {e}"), None))?;
+        let stdin_pipe = child.stdin.take();
+        let out = tokio::time::timeout(timeout, async {
+            if let (Some(mut pipe), Some(bytes)) = (stdin_pipe, stdin_bytes) {
+                pipe.write_all(bytes).await?;
+                pipe.shutdown().await?;
+                drop(pipe);
+            }
+            child.wait_with_output().await
+        })
+        .await
+        .map_err(|_| {
+            RpcError::timeout(
+                format!(
+                    "`tart {}` timed out after {}s",
+                    args.first().map_or("", String::as_str),
+                    timeout.as_secs()
+                ),
+                None,
+            )
+        })?
+        .map_err(|e| RpcError::backend(format!("Failed waiting for tart: {e}"), None))?;
 
         let exit_code = out.status.code().unwrap_or(-1);
         let stdout =
@@ -179,10 +243,8 @@ impl RealTartRunner {
         &self,
         backend_ref: &str,
     ) -> Result<VncRuntime, RpcError> {
-        let xfer_dir = self.staging_dir(backend_ref);
-        tokio::fs::create_dir_all(&xfer_dir).await.map_err(|e| {
-            RpcError::backend(format!("Couldn't create VirtioFS transfer dir: {e}"), None)
-        })?;
+        let xfer_dir = self.checked_staging_dir(backend_ref)?;
+        ensure_private_dir(&xfer_dir).await?;
 
         let mut args = vec![
             "run".to_owned(),

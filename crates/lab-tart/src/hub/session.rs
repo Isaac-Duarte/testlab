@@ -18,12 +18,16 @@ use super::{
 };
 use crate::protocol::{NodeMessage, PROTOCOL_VERSION, RpcError, WsFrame, decode_stream_frame};
 
+/// Maximum time the hub waits for a local stream consumer (`VncBridge` or `pull_file`) to drain
+/// its bounded queue before failing and closing that stream.
+const STREAM_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl NodeHub {
     /// Run a full WebSocket session lifecycle for an authenticated remote node.
     ///
     /// Performs the `Hello` / `Welcome` handshake, atomically replaces any prior session for
-    /// this node, routes RPC responses and binary stream frames, enforces liveness timeouts,
-    /// and cleans up cleanly on disconnect or `shutdown`.
+    /// this node, routes RPC responses and binary stream frames with lossless backpressure,
+    /// enforces liveness timeouts, and cleans up cleanly on disconnect or `shutdown`.
     pub async fn accept_session<S, E>(
         &self,
         ws: S,
@@ -118,7 +122,7 @@ impl NodeHub {
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<WsFrame>(OUTBOUND_QUEUE_CAP);
         let session = ActiveSession {
             session_id,
-            outbound_tx,
+            outbound_tx: outbound_tx.clone(),
             pending_rpcs: Arc::new(Mutex::new(HashMap::new())),
             streams: Arc::new(Mutex::new(HashMap::new())),
             cancel: CancellationToken::new(),
@@ -151,70 +155,89 @@ impl NodeHub {
             "Mac node connected"
         );
 
-        // 4. Main bidirectional event loop with liveness timeout.
+        // 4. Drive outbound writer and inbound reader concurrently so lossless backpressure
+        // on inbound stream consumers never blocks outbound frames (Pong, RPCs, StreamClose).
         let liveness = self.config.liveness_timeout;
-        let mut last_activity = Instant::now();
-        let tick = (liveness / 3).max(Duration::from_millis(50));
-        let mut liveness_timer = tokio::time::interval(tick);
-        liveness_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let writer_fut = async {
+            while let Some(frame) = outbound_rx.recv().await {
+                if let Err(e) = ws_sink.send(frame).await {
+                    return format!("outbound send error: {e}");
+                }
+            }
+            "outbound channel closed".to_owned()
+        };
 
-        let disconnect_reason: String = loop {
-            tokio::select! {
-                () = shutdown.cancelled() => {
-                    let _ = ws_sink.send(WsFrame::Close(Some("server shutting down".into()))).await;
-                    break "server shutting down".to_owned();
-                }
-                () = session.cancel.cancelled() => {
-                    let _ = ws_sink.send(WsFrame::Close(Some("replaced by newer session".into()))).await;
-                    break "replaced by newer session".to_owned();
-                }
-                _ = liveness_timer.tick() => {
-                    if last_activity.elapsed() >= liveness {
-                        let _ = ws_sink.send(WsFrame::Close(Some("liveness timeout".into()))).await;
-                        break format!("liveness timeout ({}s without frames)", liveness.as_secs());
+        let reader_fut = async {
+            let mut last_activity = Instant::now();
+            let tick = (liveness / 3).max(Duration::from_millis(50));
+            let mut liveness_timer = tokio::time::interval(tick);
+            liveness_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => {
+                        break ("server shutting down".to_owned(), Some("server shutting down".to_owned()));
                     }
-                }
-                Some(frame) = outbound_rx.recv() => {
-                    if let Err(e) = ws_sink.send(frame).await {
-                        break format!("outbound send error: {e}");
+                    () = session.cancel.cancelled() => {
+                        break ("replaced by newer session".to_owned(), Some("replaced by newer session".to_owned()));
                     }
-                }
-                incoming = ws_stream.next() => {
-                    match incoming {
-                        Some(Ok(frame)) => {
-                            last_activity = Instant::now();
-                            self.touch_last_seen(session_id);
-                            match frame {
-                                WsFrame::Text(text) => {
-                                    self.handle_text(&session, session_id, &text);
-                                }
-                                WsFrame::Binary(bytes) => {
-                                    self.handle_binary(&session, &bytes);
-                                }
-                                WsFrame::Ping(payload) => {
-                                    if let Err(e) = ws_sink.send(WsFrame::Pong(payload)).await {
-                                        break format!("pong send error: {e}");
+                    _ = liveness_timer.tick() => {
+                        if last_activity.elapsed() >= liveness {
+                            break (
+                                format!("liveness timeout ({}s without frames)", liveness.as_secs()),
+                                Some("liveness timeout".to_owned()),
+                            );
+                        }
+                    }
+                    incoming = ws_stream.next() => {
+                        match incoming {
+                            Some(Ok(frame)) => {
+                                last_activity = Instant::now();
+                                self.touch_last_seen(session_id);
+                                match frame {
+                                    WsFrame::Text(text) => {
+                                        self.handle_text(&session, session_id, &text, &shutdown).await;
+                                    }
+                                    WsFrame::Binary(bytes) => {
+                                        self.handle_binary(&session, &bytes, &shutdown).await;
+                                    }
+                                    WsFrame::Ping(payload) => {
+                                        if outbound_tx.send(WsFrame::Pong(payload)).await.is_err() {
+                                            break ("outbound pong channel closed".to_owned(), None);
+                                        }
+                                    }
+                                    WsFrame::Pong(_) => {}
+                                    WsFrame::Close(reason) => {
+                                        break (
+                                            format!(
+                                                "peer closed connection ({})",
+                                                reason.unwrap_or_else(|| "normal".into())
+                                            ),
+                                            None,
+                                        );
                                     }
                                 }
-                                WsFrame::Pong(_) => {}
-                                WsFrame::Close(reason) => {
-                                    break format!(
-                                        "peer closed connection ({})",
-                                        reason.unwrap_or_else(|| "normal".into())
-                                    );
-                                }
                             }
-                        }
-                        Some(Err(e)) => {
-                            break format!("inbound read error: {e}");
-                        }
-                        None => {
-                            break "WebSocket stream ended".to_owned();
+                            Some(Err(e)) => {
+                                break (format!("inbound read error: {e}"), None);
+                            }
+                            None => {
+                                break ("WebSocket stream ended".to_owned(), None);
+                            }
                         }
                     }
                 }
             }
         };
+
+        let (disconnect_reason, close_notice) = tokio::select! {
+            reason = writer_fut => (reason, None),
+            res = reader_fut => res,
+        };
+
+        if let Some(reason) = close_notice {
+            let _ = ws_sink.send(WsFrame::Close(Some(reason))).await;
+        }
 
         // 5. Tear down this session cleanly without clobbering a newer replacement session.
         session.fail_all(&format!("Mac node disconnected: {disconnect_reason}"));
@@ -246,7 +269,53 @@ impl NodeHub {
         }
     }
 
-    fn handle_text(&self, session: &ActiveSession, session_id: u64, text: &str) {
+    async fn deliver_stream_event(
+        &self,
+        session: &ActiveSession,
+        stream_id: u32,
+        tx: mpsc::Sender<StreamEvent>,
+        event: StreamEvent,
+        shutdown: &CancellationToken,
+    ) {
+        let delivered = tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = session.cancel.cancelled() => return,
+            res = tokio::time::timeout(STREAM_DELIVERY_TIMEOUT, tx.send(event)) => res,
+        };
+        match delivered {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                // Local consumer dropped its receiver; ensure slot is cleaned up.
+                lock_unpoison(&session.streams).remove(&stream_id);
+            }
+            Err(_) => {
+                tracing::warn!(
+                    node_id = %self.config.node_id,
+                    stream_id,
+                    "closing stream whose local consumer stalled past backpressure timeout"
+                );
+                lock_unpoison(&session.streams).remove(&stream_id);
+                if let Ok(text) = serde_json::to_string(&NodeMessage::StreamClose {
+                    stream_id,
+                    bytes_transferred: None,
+                    error: Some(RpcError::timeout(
+                        "Stream receiver stalled while draining frames",
+                        None,
+                    )),
+                }) {
+                    let _ = session.outbound_tx.try_send(WsFrame::Text(text));
+                }
+            }
+        }
+    }
+
+    async fn handle_text(
+        &self,
+        session: &ActiveSession,
+        session_id: u64,
+        text: &str,
+        shutdown: &CancellationToken,
+    ) {
         let msg = match serde_json::from_str::<NodeMessage>(text) {
             Ok(m) => m,
             Err(e) => {
@@ -283,7 +352,8 @@ impl NodeHub {
                     .get(&stream_id)
                     .map(|s| s.events_tx.clone());
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(StreamEvent::Fin);
+                    self.deliver_stream_event(session, stream_id, tx, StreamEvent::Fin, shutdown)
+                        .await;
                 }
             }
             NodeMessage::StreamClose {
@@ -291,17 +361,25 @@ impl NodeHub {
                 bytes_transferred,
                 error,
             } => {
-                if let Some(mut slot) = lock_unpoison(&session.streams).remove(&stream_id) {
+                let removed = lock_unpoison(&session.streams).remove(&stream_id);
+                if let Some(mut slot) = removed {
                     if let Some(ready) = slot.ready_tx.take() {
                         let err = error.clone().unwrap_or_else(|| {
                             RpcError::backend("Stream closed before ready", None)
                         });
                         let _ = ready.send(Err(err));
                     }
-                    let _ = slot.events_tx.try_send(StreamEvent::Close {
-                        bytes_transferred,
-                        error,
-                    });
+                    self.deliver_stream_event(
+                        session,
+                        stream_id,
+                        slot.events_tx,
+                        StreamEvent::Close {
+                            bytes_transferred,
+                            error,
+                        },
+                        shutdown,
+                    )
+                    .await;
                 }
             }
             other => {
@@ -310,7 +388,12 @@ impl NodeHub {
         }
     }
 
-    fn handle_binary(&self, session: &ActiveSession, bytes: &[u8]) {
+    async fn handle_binary(
+        &self,
+        session: &ActiveSession,
+        bytes: &[u8],
+        shutdown: &CancellationToken,
+    ) {
         let Some((stream_id, payload)) = decode_stream_frame(bytes) else {
             tracing::warn!(node_id = %self.config.node_id, len = bytes.len(), "ignoring short binary frame");
             return;
@@ -318,15 +401,15 @@ impl NodeHub {
         let tx = lock_unpoison(&session.streams)
             .get(&stream_id)
             .map(|s| s.events_tx.clone());
-        if let Some(tx) = tx
-            && tx.try_send(StreamEvent::Data(payload.to_vec())).is_err()
-        {
-            tracing::warn!(
-                node_id = %self.config.node_id,
+        if let Some(tx) = tx {
+            self.deliver_stream_event(
+                session,
                 stream_id,
-                "dropping stream with saturated receiver"
-            );
-            lock_unpoison(&session.streams).remove(&stream_id);
+                tx,
+                StreamEvent::Data(payload.to_vec()),
+                shutdown,
+            )
+            .await;
         }
     }
 }

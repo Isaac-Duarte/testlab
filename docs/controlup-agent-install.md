@@ -174,21 +174,67 @@ not with ControlUp's installer, which needs a real tenant):
   log the agent writes contains the code encoded (not as typed), scrubbing can't catch it.
 - Start on first boot (an agent baked into a base image) is Windows-only for now.
 
-## macOS 13.7.2+ (not built yet)
+## macOS (automatic in Testlab)
 
-1. Write `/tmp/ControlUpEdgeDX.json`:
+| | |
+|---|---|
+| Supported | macOS 13.7.2+ (Apple Silicon via remote Tart node, e.g. macOS 26 Tahoe) |
+| Installer | `https://downloads.sip.controlup.com/ControlUp%20Agent%20Manager.pkg` |
+
+ControlUp's instructions:
+
+1. Write `/tmp/ControlUpEdgeDX.json` (mode `0600`):
 
    ```json
    {"Tenant": "<tenant>", "Device Registration Code": "<code>", "Device Group": "<group>"}
    ```
 
    `"Device Group"` is optional.
-2. Install the package, then delete it:
+2. Install the package, then delete both the JSON file and the `.pkg`:
 
    ```
    sudo installer -pkg "ControlUp Agent Manager.pkg" -target /
    ```
 
-The package is at `https://downloads.sip.controlup.com/ControlUp%20Agent%20Manager.pkg` (the
-profile's macOS download address defaults to it). The JSON file holds the code: write it with
-mode 0600 and delete it after the install.
+**How Testlab runs it** (the profile's macOS method set to Automatic; everything runs through
+the Tart guest agent via `/bin/sh -c` and passwordless `sudo`):
+
+1. Attempts the `before-agent` snapshot. When the provider doesn't support live snapshots of a
+   running macOS VM, Testlab logs that the snapshot was skipped and continues cleanly.
+2. The `.pkg` installer (uploaded to the profile, or downloaded on `labd` from the profile's
+   address, default the official URL above, verified against the `xar!` magic bytes) is copied
+   to `/var/tmp/testlab-agent/` (`0700`) in the guest.
+3. Testlab writes the registration JSON (`Tenant`, `Device Registration Code`, and optional
+   `Device Group`) to a `0600` temporary file on `labd`, transfers it via file push to
+   `/tmp/ControlUpEdgeDX.json`, and locks its permissions with `chmod 0600`. The tenant and
+   registration code never appear in guest process arguments (`ps`).
+4. The profile's install command runs (default `sudo installer -pkg "{installer}" -target /`),
+   wrapped with `trap ... EXIT` so both `/tmp/ControlUpEdgeDX.json` and the `.pkg` are always
+   deleted when the installer exits (even on failure). Output is saved to
+   `/var/tmp/testlab-agent/install-output.log` and scrubbed of secrets before being logged.
+5. A status check confirms the ControlUp package receipt and running daemon.
+
+Commands are checked when the profile is saved and again before an install: no shell operators
+(`|`, `&&`, `;`, `>`, `$(`, backticks), and when running `installer`, both `-pkg` and `-target`
+must be present with values.
+
+**Check status** reads, without changing anything:
+
+- package receipts matching `controlup`, `avacee` or `sip` (`pkgutil --pkgs` and
+  `pkgutil --pkg-info`, excluding `com.apple.*`), with their version;
+- launch daemons from `/Library/LaunchDaemons/*.plist` and `sudo launchctl list` (excluding
+  `com.apple.*`), reporting `Running` when a PID is present and `Stopped` otherwise;
+- known install folders (`/Library/Application Support/ControlUp`, `/usr/local/avacee`,
+  `/Applications/ControlUp*.app`).
+
+**Collect logs** stages files using BSD-safe `stat -f '%m\t%z\t%N'` into `/var/tmp/testlab-logs`
+(newest 200 files, last 20 MiB per large file, 300 MiB total, scrubbed of tenant, registration
+code and guest password) from `/var/tmp/testlab-agent/`, `/Library/Logs/ControlUp*`,
+`/Library/Application Support/ControlUp*`, and matching files under `/Library/Logs` and
+`/var/log`.
+
+**Uninstall** unloads matching `/Library/LaunchDaemons/*.plist` daemons (`launchctl bootout`),
+removes the plists and ControlUp/Avacee directories (`/Library/Application Support/ControlUp`,
+`/Library/Logs/ControlUp`, `/usr/local/avacee`, `/Applications/ControlUp*.app`), and forgets
+every matching package receipt with `sudo pkgutil --forget` (Agent Manager first), then checks
+status to confirm nothing remains. Start on first boot remains Windows-only.

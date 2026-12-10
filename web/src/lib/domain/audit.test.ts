@@ -260,13 +260,48 @@ describe('describeAudit', () => {
 		'agent.uninstall',
 		'agent.check',
 		'agent.collect_logs',
-		'agent.guided_complete'
+		'agent.guided_complete',
+		'token.create',
+		'token.revoke'
 	];
 	it.each(ACTIONS)('never shows %s raw', (action) => {
 		const l = describeAudit(entry(action, { name: 'x', key: 'team_contact' }));
 		expect(l.what).not.toBe(action);
 		expect(l.what).not.toMatch(/^[a-z_]+\.[a-z_.]+$/);
 		expect(l.details).not.toContain('{');
+	});
+
+	it('describes API token creation and revocation in words', () => {
+		const created = describeAudit(
+			entry(
+				'token.create',
+				{
+					name: 'claude-code',
+					token_prefix: 'lab_0123abcd',
+					scopes: ['lab:read', 'lab:vm'],
+					machine_prefix: 'ai-',
+					expires_in_days: 90
+				},
+				'tok-1'
+			)
+		);
+		expect(created).toMatchObject({
+			what: 'Created API token',
+			on: 'claude-code',
+			details: 'lab_0123abcd; lab:read, lab:vm; prefix ai-; 90 days',
+			group: 'admin',
+			tone: 'admin'
+		});
+		const revoked = describeAudit(
+			entry('token.revoke', { name: 'claude-code', token_prefix: 'lab_0123abcd' }, 'tok-1')
+		);
+		expect(revoked).toMatchObject({
+			what: 'Revoked API token',
+			on: 'claude-code',
+			details: 'lab_0123abcd',
+			group: 'admin',
+			tone: 'admin'
+		});
 	});
 
 	it('humanises an action it doesn’t know instead of showing it raw', () => {

@@ -17,31 +17,21 @@ deletes or undefines any VM.
 
   --dry-run            Print every step and command; change nothing (no root needed).
   --purge              Also delete /etc/labd, data_dir and the labd system user.
-  --https-port PORT    Tailnet HTTPS port to turn off (if install.sh used --https-port).
   -h, --help           This help.
 EOF
 }
 
 DRY_RUN=0
 PURGE=0
-HTTPS_PORT=
 while (($#)); do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
     --purge) PURGE=1 ;;
-    --https-port) HTTPS_PORT="${2:?--https-port needs a port}"; shift ;;
     -h | --help) usage; exit 0 ;;
     *) echo "Unknown option: $1 (see --help)" >&2; exit 64 ;;
   esac
   shift
 done
-
-if [[ -n "$HTTPS_PORT" ]]; then
-  if [[ ! "$HTTPS_PORT" =~ ^[0-9]+$ ]] || ((HTTPS_PORT < 1 || HTTPS_PORT > 65535)); then
-    echo "--https-port must be a TCP port number (1-65535), got: $HTTPS_PORT" >&2
-    exit 64
-  fi
-fi
 
 if [[ -t 1 ]]; then B=$'\e[1m' Y=$'\e[33m' R=$'\e[31m' D=$'\e[2m' N=$'\e[0m'; else B= Y= R= D= N=; fi
 info() { printf '  %s\n' "$*"; }
@@ -87,10 +77,6 @@ DATA_DIR="${DATA_DIR%/}"
 LIB_DIR="$(toml_get "$CONFIG" library_dir)"
 ARCH_DIR="$(toml_get "$CONFIG" archive_dir)"
 DB_PATH="$(toml_get "$CONFIG" db_path)"
-LISTEN="$(toml_get "$CONFIG" listen)"
-PORT="${LISTEN##*:}"
-PORT="${PORT:-7610}"
-HTTPS_PORT="${HTTPS_PORT:-$PORT}"
 SVC_USER="$(sed -n 's/^User=//p' /etc/systemd/system/labd.service.d/10-install.conf 2>/dev/null | tail -n 1 || true)"
 SVC_USER="${SVC_USER:-labd}"
 
@@ -134,16 +120,23 @@ if have systemctl; then
   run rm -rf /etc/systemd/system/labd.service.d
 fi
 
-printf '\n%s[2/5] Stop exposing it on the tailnet%s\n' "$B" "$N"
-serve_proxy=
-if have tailscale; then
-  serve_json="$(tailscale serve status --json 2>/dev/null || true)"
-  serve_proxy="$(awk -v p=":$HTTPS_PORT\"" 'index($0, p) {f=1} f && /"Proxy"/ {print; exit}' <<<"$serve_json")"
+printf '\n%s[2/5] Stop and remove the Cloudflare Tunnel service%s\n' "$B" "$N"
+cf_removed=0
+if have systemctl && [[ -f /etc/systemd/system/cloudflared-testlab.service || -d /etc/systemd/system/cloudflared-testlab.service.d ]]; then
+  try systemctl disable --now cloudflared-testlab.service
+  run rm -f /etc/systemd/system/cloudflared-testlab.service
+  run rm -rf /etc/systemd/system/cloudflared-testlab.service.d
+  cf_removed=1
 fi
-if [[ -n "$serve_proxy" && "$serve_proxy" == *"127.0.0.1:$PORT\""* ]]; then
-  try tailscale serve --https="$HTTPS_PORT" off
+if [[ -f /etc/cloudflared/testlab.env || -L /etc/cloudflared/testlab.env ]]; then
+  run rm -f /etc/cloudflared/testlab.env
+  cf_removed=1
+fi
+if ((cf_removed)); then
+  info "Removed Testlab's cloudflared-testlab.service and /etc/cloudflared/testlab.env (other cloudflared services were left untouched)."
+  info "If you no longer need it, remove the Cloudflare Tunnel, DNS CNAME, and Access apps in Cloudflare."
 else
-  info "tailscale serve has nothing on port $HTTPS_PORT for labd"
+  info "no cloudflared-testlab.service or /etc/cloudflared/testlab.env installed"
 fi
 info "If you added the Caddy snippet (labd.Caddyfile) to your Caddy config, remove it yourself."
 

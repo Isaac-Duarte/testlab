@@ -1,24 +1,19 @@
-# Testlab behind Caddy: Option B in deploy/README.md. The recommended setup is
-# `tailscale serve` (Option A), which install.sh does for you.
+# Testlab behind Caddy: Option B in deploy/README.md. The recommended default is a
+# Cloudflare Tunnel (`--expose cloudflared`), which deploy/install.sh sets up with
+# cloudflared-testlab.service.
 #
-# labd identifies each person by asking tailscaled who owns the *client's tailnet IP*. Behind a
-# proxy it takes that IP from X-Forwarded-For, but only when the proxy's own address is in
-# labd's trusted_proxies (default: 127.0.0.1 and ::1). So this only works if:
-#   1. Caddy itself sees the tailnet client's IP: it listens on the host's tailnet address
-#      (Caddy on the host, or a container with network_mode: host), not behind Docker's
-#      port publishing or another proxy; and
-#   2. Caddy reaches labd from loopback (127.0.0.1:7610), so labd trusts its X-Forwarded-For.
-# A Caddy container on a Docker bridge network meets neither: it can't reach the host's
-# 127.0.0.1, and it sees the bridge gateway, not the client.
+# Use this snippet if you expose Testlab directly on a custom domain with Caddy
+# (`sudo deploy/install.sh --expose caddy`). Caddy obtains and renews a Let's Encrypt TLS
+# certificate automatically and proxies to labd on loopback (127.0.0.1:7610).
 #
-# Caddy's reverse_proxy replaces X-Forwarded-For with the TCP peer unless the peer is in
-# Caddy's own trusted_proxies, so a client can't spoof it. WebSockets (browser consoles)
-# are proxied automatically. `flush_interval -1` sends Server-Sent Events (live updates)
-# immediately instead of buffering them.
+# WebSockets (browser consoles at /api/console/ws) are proxied automatically.
+# `flush_interval -1` streams Server-Sent Events (/api/events and /mcp) immediately instead
+# of buffering them.
+#
+# Remember to configure [auth.cloudflare_access] (if behind Cloudflare) or API tokens, plus
+# public_origin and allowed_hosts in /etc/labd/labd.toml to match your site hostname.
 
-testlab.example-tailnet.ts.net {
-	# Use the host's tailnet certificate. Caddy fetches it from tailscaled when the site name is
-	# a *.ts.net name, if Caddy can reach /var/run/tailscale/tailscaled.sock.
+testlab.example.com {
 	reverse_proxy 127.0.0.1:7610 {
 		flush_interval -1
 	}

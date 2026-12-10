@@ -15,6 +15,7 @@ use crate::events::EventBus;
 use crate::images::ImageCatalog;
 use crate::jobs::JobManager;
 use crate::providers::Registry;
+use crate::ratelimit::RateLimiters;
 use crate::secrets::SecretBox;
 use crate::storage::{RealFs, Storage};
 
@@ -43,6 +44,8 @@ pub struct Inner {
     pub lifecycle: crate::lifecycle::Lifecycle,
     /// Network conditions: what was applied, one apply at a time per machine.
     pub net: crate::netcond::NetState,
+    /// In-memory rate limiters (auth failures, machine create, guest exec).
+    pub ratelimit: Arc<RateLimiters>,
 }
 
 #[derive(Clone)]
@@ -94,6 +97,7 @@ impl AppState {
             consoles: ConsoleTickets::default(),
             lifecycle: crate::lifecycle::Lifecycle::new(),
             net: crate::netcond::NetState::default(),
+            ratelimit: Arc::new(RateLimiters::default()),
         }))
     }
 }

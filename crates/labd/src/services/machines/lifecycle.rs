@@ -38,6 +38,7 @@ pub async fn list_machines(st: &AppState) -> LabResult<Vec<Machine>> {
 
 pub async fn get_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
     let mut m = load_visible(st, user, id).await?;
+    user.check_machine_prefix(&m)?;
     crate::lifecycle::decorate(st, &mut m);
     Ok(m)
 }
@@ -48,6 +49,7 @@ pub async fn create_machine(
     req: &CreateMachineRequest,
 ) -> LabResult<CreateMachineResponse> {
     let name = validate_name(&req.name)?;
+    user.check_create_name(&name)?;
     let checked = check_create(st, user, req, std::slice::from_ref(&name)).await?;
     submit_create(st, user, req, &checked, &name, None, None).await
 }
@@ -67,6 +69,9 @@ pub async fn create_machines(
     }
     let req = &batch.machine;
     let names = batch_names(&req.name, count)?;
+    for name in &names {
+        user.check_create_name(name)?;
+    }
     let checked = check_create(st, user, req, &names).await?;
     // At most half the workers (at least one) run this batch's jobs so other jobs keep moving.
     let gate = Arc::new(tokio::sync::Semaphore::new(
@@ -110,7 +115,11 @@ pub async fn update_machine(
         load_manageable(st, user, id, "rename this machine or edit its notes").await?
     };
     let name = match &req.name {
-        Some(n) => validate_name(n)?,
+        Some(n) => {
+            let valid = validate_name(n)?;
+            user.check_create_name(&valid)?;
+            valid
+        }
         None => m.name.clone(),
     };
     let notes = req.notes.clone().unwrap_or_else(|| m.notes.clone());

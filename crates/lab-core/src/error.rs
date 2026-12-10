@@ -29,7 +29,7 @@ pub enum LabError {
         message: String,
         hint: Option<String>,
     },
-    /// We don't know who is asking (e.g. not coming through Tailscale).
+    /// We don't know who is asking (missing or invalid session / token).
     #[error("Couldn't identify you")]
     Unauthenticated { hint: String },
     #[error("{message}")]
@@ -156,9 +156,12 @@ mod tests {
 
     #[test]
     fn codes_and_hints() {
-        let e = LabError::unauthenticated("Open Testlab from a device on the tailnet");
+        let e = LabError::unauthenticated("Sign in through Cloudflare Access or pass an API token");
         assert_eq!(e.code(), "unauthenticated");
-        assert_eq!(e.hint(), Some("Open Testlab from a device on the tailnet"));
+        assert_eq!(
+            e.hint(),
+            Some("Sign in through Cloudflare Access or pass an API token")
+        );
         let e = LabError::conflict("busy", Some("wait"));
         assert_eq!(
             (e.code(), e.to_string().as_str(), e.hint()),

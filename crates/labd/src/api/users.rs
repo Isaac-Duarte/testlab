@@ -11,7 +11,7 @@ use crate::state::AppState;
 
 /// The signed-in user (created on first visit; the very first user is an admin).
 #[utoipa::path(get, path = "/api/me", tag = "me",
-    responses((status = 200, body = User), (status = 401, body = lab_core::ApiError, description = "Not on the tailnet")))]
+    responses((status = 200, body = User), (status = 401, body = lab_core::ApiError, description = "Unauthenticated")))]
 pub async fn me(user: CurrentUser) -> ApiJson<User> {
     ApiJson(user.0)
 }

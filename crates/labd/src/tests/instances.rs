@@ -28,14 +28,13 @@ fn assert_read_only(app: &TestApp) {
 }
 
 #[tokio::test]
-async fn health_reports_a_stable_instance_id() {
+async fn health_is_minimal_and_instance_id_is_stable() {
     let app = test_app().await;
     let (s, h) = call(&app, "GET", "/api/health", None, None).await;
     assert_eq!(s, StatusCode::OK);
-    let id = h["instance_id"].as_str().expect("instance_id").to_owned();
-    assert!(Uuid::parse_str(&id).is_ok(), "{h}");
-    let (_, again) = call(&app, "GET", "/api/health", None, None).await;
-    assert_eq!(again["instance_id"], id.as_str());
+    assert_eq!(h, json!({ "status": "ok" }));
+    let id = db::instance_id(&app.state.db).await.unwrap();
+    assert!(Uuid::parse_str(&id).is_ok(), "{id}");
     assert_eq!(db::instance_id(&app.state.db).await.unwrap(), id);
 }
 

@@ -14,6 +14,15 @@ export function meQuery() {
 	}));
 }
 
+/** The signed-in user's scoped Bearer API tokens (human sessions only). */
+export function tokensQuery() {
+	return createQuery(() => ({
+		queryKey: keys.tokens,
+		queryFn: ({ signal }) => api.tokens(signal),
+		staleTime: 30_000
+	}));
+}
+
 export function usersQuery() {
 	return createQuery(() => ({
 		queryKey: keys.users,

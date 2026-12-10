@@ -3,7 +3,7 @@ title: Quick start
 description: Open Testlab, create a machine, open it, take a snapshot and reset it.
 ---
 
-1. **Open Testlab.** Use the address your admin gave you, for example `https://testlab.example.ts.net:7610`, from a device on the tailnet. There's no account or password: Tailscale tells Testlab who you are.
+1. **Open Testlab.** Use the address your admin gave you, for example `https://testlab.example.com`, and sign in through Cloudflare Access. There is no separate Testlab password: your allowlisted email is your Testlab identity.
 
 2. **Create a machine.** On **Machines**, press **New machine**. Pick a system, keep the **Medium** size, skip the agent if you don't need it, name it and press **Create machine**. The wizard says how long it usually takes on this host: about a minute for Ubuntu Server and 8 for Windows 11 (it restarts once) when the host isn't busy. Only systems with a ready [base image](/docs/images/catalog/) appear in the wizard; if none are available yet, an admin prepares one on **Images** first.
 

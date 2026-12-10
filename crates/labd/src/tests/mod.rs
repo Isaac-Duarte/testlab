@@ -19,6 +19,7 @@ use crate::test_support::*;
 mod agent;
 mod api_reference;
 mod archive;
+mod auth_and_tokens;
 mod console;
 mod custom_images;
 mod db_contention_and_cancel;
@@ -30,6 +31,7 @@ mod instances;
 mod job_steps_and_metadata;
 mod lifecycle;
 mod linux_agent;
+mod mcp_http;
 mod network_conditions_and_batch;
 mod no_backdoor;
 mod resize;
@@ -160,10 +162,14 @@ async fn unauthenticated_gets_401_with_hint() {
     let (s, v) = call(&app, "GET", "/api/me", None, None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     assert_api_error(&v, "unauthenticated");
-    assert_eq!(v["hint"], "Open Testlab from a device on the tailnet");
-    // Health and the OpenAPI document are public.
-    let (s, _) = call(&app, "GET", "/api/health", None, None).await;
+    assert_eq!(v["hint"], crate::error::SIGN_IN_HINT);
+    // Health is public and minimal (no version or instance_id).
+    let (s, h) = call(&app, "GET", "/api/health", None, None).await;
     assert_eq!(s, StatusCode::OK);
+    assert_eq!(h, json!({ "status": "ok" }));
+    // OpenAPI requires authentication.
+    let (s, _) = call(&app, "GET", "/api/openapi.json", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -729,7 +735,9 @@ async fn host_capacity() {
 #[tokio::test]
 async fn openapi_is_valid_json_with_paths() {
     let app = test_app().await;
-    let (s, v) = call(&app, "GET", "/api/openapi.json", None, None).await;
+    let (s, _) = call(&app, "GET", "/api/openapi.json", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, v) = get(&app, "/api/openapi.json", ALICE).await;
     assert_eq!(s, StatusCode::OK);
     assert!(v["openapi"].as_str().unwrap().starts_with('3'));
     let paths = v["paths"].as_object().unwrap();

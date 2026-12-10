@@ -1,5 +1,5 @@
 //! Networking readiness checks: libvirt default NAT network, Docker `DOCKER-USER` forwarding
-//! rules for `virbr0`, and Tailscale tailnet connectivity.
+//! rules for `virbr0`, and Cloudflare Access / `cloudflared` tunnel readiness.
 
 use super::{fail, pass, warn};
 use crate::doctor::parse::{self, Distro};
@@ -159,107 +159,82 @@ pub fn docker_forward(f: &Facts) -> CheckResult {
     )
 }
 
-pub fn tailscale(f: &Facts) -> CheckResult {
-    const ID: &str = "tailscale";
-    const T: &str = "Tailscale";
-    let c = &f.tailscale_status;
-    let up = "sudo tailscale up";
-    match c {
-        Cmd::NotFound => fail(
+pub fn cloudflare(f: &Facts) -> CheckResult {
+    const ID: &str = "cloudflare";
+    const T: &str = "Cloudflare Access & Tunnel";
+
+    let Some(domain) = f.cf_team_domain.as_deref() else {
+        return warn(
             ID,
             T,
-            "Tailscale isn't installed. The portal is reached over it, and labd uses it to identify users.",
-            match f.distro {
-                Distro::Arch => {
-                    "sudo pacman -S --needed tailscale && sudo systemctl enable --now tailscaled && sudo tailscale up"
-                        .to_owned()
-                }
-                _ => "curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up"
-                    .to_owned(),
-            },
-        ),
-        Cmd::TimedOut => fail(
-            ID,
-            T,
-            "`tailscale status` didn't answer within 5 seconds.",
-            "sudo systemctl restart tailscaled",
-        ),
-        Cmd::SpawnError(e) => fail(
-            ID,
-            T,
-            format!("Couldn't run tailscale: {e}."),
-            "sudo systemctl enable --now tailscaled",
-        ),
-        Cmd::Exited { stdout, .. } => {
-            // `tailscale status --json` prints JSON even when it exits non-zero.
-            let Some(st) = parse::tailscale_status(stdout) else {
-                let text = c.text().to_ascii_lowercase();
-                return if text.contains("failed to connect")
-                    || text.contains("doesn't appear to be running")
-                    || text.contains("connection refused")
-                {
-                    fail(
-                        ID,
-                        T,
-                        "tailscaled (the Tailscale service) isn't running.",
-                        "sudo systemctl enable --now tailscaled",
-                    )
-                } else {
-                    fail(
-                        ID,
-                        T,
-                        format!("`tailscale status` failed: {}", c.first_error_line()),
-                        "sudo systemctl restart tailscaled",
-                    )
-                };
-            };
-            match st.backend_state.as_str() {
-                "Running" => {
-                    let host = st
-                        .self_node
-                        .as_ref()
-                        .map(|s| s.host_name.as_str())
-                        .filter(|h| !h.is_empty())
-                        .unwrap_or("this host");
-                    let ip = st
-                        .ips
-                        .iter()
-                        .flatten()
-                        .next()
-                        .map(|ip| format!(" ({ip})"))
-                        .unwrap_or_default();
-                    if f.tailscale_socket_present {
-                        pass(
-                            ID,
-                            T,
-                            format!(
-                                "Connected to the tailnet as {host}{ip}; labd can identify users via {}.",
-                                f.tailscale_socket.display()
-                            ),
-                        )
-                    } else {
-                        warn(
-                            ID,
-                            T,
-                            format!(
-                                "Tailscale is connected, but its LocalAPI socket {} is missing, so labd can't tell who is calling.",
-                                f.tailscale_socket.display()
-                            ),
-                            "If tailscaled uses another socket, set tailscale_socket in /etc/labd/labd.toml; otherwise sudo systemctl restart tailscaled",
-                        )
-                    }
-                }
-                "NeedsLogin" => fail(ID, T, "This host isn't logged in to Tailscale.", up),
-                "NeedsMachineAuth" => fail(
-                    ID,
-                    T,
-                    "This host is waiting for an admin to approve it on the tailnet.",
-                    "Approve it in the Tailscale admin console (Machines page)",
+            "auth.cloudflare_access isn't configured in /etc/labd/labd.toml; browser sessions won't authenticate.",
+            "Add [auth.cloudflare_access] (team_domain, aud, allowed_emails) to /etc/labd/labd.toml",
+        );
+    };
+
+    match &f.cf_jwks {
+        Some(crate::doctor::LabdProbe::Http { status: 200, body })
+            if parse::has_jwks_keys(body) => {}
+        Some(crate::doctor::LabdProbe::Http { status, .. }) => {
+            return fail(
+                ID,
+                T,
+                format!(
+                    "Cloudflare Access JWKS at https://{domain}/cdn-cgi/access/certs answered HTTP {status} (expected 200 with signing keys)."
                 ),
-                "Stopped" => fail(ID, T, "Tailscale is installed but switched off.", up),
-                other => warn(ID, T, format!("Tailscale is in state '{other}'."), up),
-            }
+                "Check auth.cloudflare_access.team_domain in /etc/labd/labd.toml",
+            );
         }
+        Some(crate::doctor::LabdProbe::Unreachable(e)) => {
+            return fail(
+                ID,
+                T,
+                format!(
+                    "Couldn't reach Cloudflare Access JWKS at https://{domain}/cdn-cgi/access/certs ({e})."
+                ),
+                "Check outbound HTTPS and DNS from this host, and verify team_domain in /etc/labd/labd.toml",
+            );
+        }
+        None => {
+            return warn(
+                ID,
+                T,
+                format!("Cloudflare Access team domain {domain} wasn't probed."),
+                "Re-run `labctl doctor` to verify JWKS reachability",
+            );
+        }
+    }
+
+    let tunnel_active = matches!(
+        &f.cloudflared_service,
+        Cmd::Exited { code: Some(0), stdout, .. } if stdout.trim() == "active"
+    );
+    if tunnel_active {
+        pass(
+            ID,
+            T,
+            format!(
+                "Cloudflare Access JWKS reachable ({domain}) and cloudflared tunnel is active."
+            ),
+        )
+    } else if f.cloudflared_bin.is_some() {
+        warn(
+            ID,
+            T,
+            format!(
+                "Cloudflare Access JWKS reachable ({domain}), but cloudflared-testlab.service isn't active (expected if using Caddy or another ingress)."
+            ),
+            "sudo systemctl enable --now cloudflared-testlab (or ignore if using --expose caddy|none)",
+        )
+    } else {
+        warn(
+            ID,
+            T,
+            format!(
+                "Cloudflare Access JWKS reachable ({domain}), but cloudflared isn't installed (expected if using Caddy or another ingress)."
+            ),
+            "Install cloudflared and run `sudo deploy/install.sh --tunnel-token-file ...` (or ignore if using --expose caddy|none)",
+        )
     }
 }
 
@@ -347,26 +322,20 @@ mod tests {
     }
 
     #[test]
-    fn tailscale_cases() {
+    fn cloudflare_cases() {
         let mut f = healthy();
-        f.tailscale_status = Cmd::Exited {
-            code: Some(1),
-            stdout: r#"{"BackendState":"NeedsLogin","TailscaleIPs":null,"Self":null}"#.into(),
-            stderr: String::new(),
-        };
-        let r = one(&f, "tailscale");
+        f.cf_team_domain = None;
+        let r = one(&f, "cloudflare");
+        assert_eq!(r.status, Status::Warn);
+
+        let mut f = healthy();
+        f.cf_jwks = Some(crate::doctor::LabdProbe::Unreachable("dns failed".into()));
+        let r = one(&f, "cloudflare");
         assert_eq!(r.status, Status::Fail);
-        assert_eq!(r.fix.as_deref(), Some("sudo tailscale up"));
-        f.tailscale_status = Cmd::err(
-            1,
-            "failed to connect to local tailscaled; it doesn't appear to be running",
-        );
-        assert_eq!(
-            one(&f, "tailscale").fix.as_deref(),
-            Some("sudo systemctl enable --now tailscaled")
-        );
+
         let mut f = healthy();
-        f.tailscale_socket_present = false;
-        assert_eq!(one(&f, "tailscale").status, Status::Warn);
+        f.cloudflared_service = Cmd::err(3, "inactive");
+        let r = one(&f, "cloudflare");
+        assert_eq!(r.status, Status::Warn);
     }
 }

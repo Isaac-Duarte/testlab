@@ -46,4 +46,4 @@ A shared machine still belongs to its owner: it counts against the owner's quota
 
 ## UI copy (2026-12-08)
 
-All user-facing copy follows [docs/voice.md](../voice.md): concise product voice for engineers; no "teammate"; infrastructure (Tailscale, labd) named only where the user must act on it.
+All user-facing copy follows [docs/voice.md](../voice.md): concise product voice for engineers; no "teammate"; infrastructure (originally Tailscale, later Cloudflare Access per [ADR-0006](0006-cloudflare-access-and-remote-mcp.md), and `labd`) named only where the user must act on it.

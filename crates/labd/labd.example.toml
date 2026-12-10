@@ -1,10 +1,17 @@
 # labd configuration. Copy to /etc/labd/labd.toml (production) or pass with --config.
 # Every key is optional; the values below are the defaults unless marked DEV.
 # Each key can also be overridden by an env var: LABD_<KEY IN UPPER CASE>,
-# e.g. LABD_LISTEN=127.0.0.1:7601, LABD_TRUSTED_PROXIES=127.0.0.1,::1
+# e.g. LABD_LISTEN=127.0.0.1:7610, LABD_PUBLIC_ORIGIN=https://testlab.example.com
 
-# Where the API listens. Keep it on loopback; Caddy (or `tailscale serve`) fronts it.
+# Where the API listens. Keep it on loopback; cloudflared (or Caddy) fronts it.
 listen = "127.0.0.1:7610"
+
+# Allowed HTTP Host header values (DNS rebinding defense). Include your public hostname
+# and loopback (for local health checks / labctl doctor).
+# allowed_hosts = ["testlab.example.com", "127.0.0.1:7610"]
+
+# Public browser origin used to validate Origin headers on /api/*, /mcp, and /api/console/ws.
+# public_origin = "https://testlab.example.com"
 
 # Hot data: machine disks, golden images, seed discs and (by default) the database. Keep it
 # on a fast SSD/NVMe. To move it later: `sudo labctl migrate-storage --data-dir <new path>`
@@ -31,12 +38,6 @@ data_dir = "/srv/controlup/testlab-data"
 # Admins can change it at runtime on the Team page (PATCH /api/host); that value is kept
 # in the database and wins over this one.
 memory_reserve_mib = 16384
-
-# TCP peers whose X-Forwarded-For header is trusted (Caddy on loopback).
-trusted_proxies = ["127.0.0.1", "::1"]
-
-# tailscaled LocalAPI socket used to ask "who is this?" for each request.
-tailscale_socket = "/var/run/tailscale/tailscaled.sock"
 
 # Background reconcile interval (seconds) and concurrent job workers.
 reconcile_interval_secs = 10
@@ -82,8 +83,18 @@ secure_boot_keys = true
 # own. labd needs CAP_NET_ADMIN for it; deploy/labd.service grants exactly that.
 tc_command = ["tc"]
 
+# ---- AUTHENTICATION (Cloudflare Access) -----------------------------------
+# Human browser sessions authenticate via Cloudflare Access JWTs (Cf-Access-Jwt-Assertion).
+# Remote MCP (/mcp) and CLI (labctl) authenticate via scoped Bearer API tokens minted from
+# the Web UI or via `labd token create`.
+#
+# [auth.cloudflare_access]
+# team_domain = "your-team.cloudflareaccess.com"
+# aud = ["<your-cloudflare-access-app-aud-tag>"]
+# allowed_emails = ["you@example.com"]
+
 # ---- DEV ONLY -------------------------------------------------------------
-# Every request is this user (no Tailscale needed). labd logs a loud warning.
+# Every request is this user (no Cloudflare Access or token check). labd logs a loud warning.
 # dev_user = "alice@example.com"
 
 # Register an in-memory fake provider so the UI can be developed without libvirt.

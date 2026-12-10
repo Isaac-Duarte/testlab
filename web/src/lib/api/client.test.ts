@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { api, LabApiError, NETWORK_ERROR, queryString, request, requestText } from './client.js';
+import {
+	api,
+	isUnauthenticated,
+	LabApiError,
+	NETWORK_ERROR,
+	queryString,
+	request,
+	requestText,
+	SESSION_EXPIRED_ERROR
+} from './client.js';
 
 const jsonRes = (status: number, body: unknown) =>
 	new Response(JSON.stringify(body), {
@@ -63,30 +72,35 @@ describe('request and HTTP verbs', () => {
 		expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/health', {
 			method: 'GET',
 			signal: undefined,
+			redirect: 'manual',
 			headers: undefined,
 			body: undefined
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/machines', {
 			method: 'POST',
 			signal: undefined,
+			redirect: 'manual',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ name: 'vm1' })
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/settings/help', {
 			method: 'PUT',
 			signal: undefined,
+			redirect: 'manual',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ value: 'hi' })
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/machines/m1', {
 			method: 'PATCH',
 			signal: undefined,
+			redirect: 'manual',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ shared: true })
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(5, '/api/images/img1', {
 			method: 'DELETE',
 			signal: undefined,
+			redirect: 'manual',
 			headers: undefined,
 			body: undefined
 		});
@@ -188,6 +202,74 @@ describe('request and HTTP verbs', () => {
 		expect(apiErr.status).toBe(0);
 		expect(apiErr.body).toEqual(NETWORK_ERROR);
 	});
+
+	it('treats opaqueredirect, HTTP 302, and non-JSON 401 as session expired', async () => {
+		const opaque = { type: 'opaqueredirect', status: 0, ok: false } as unknown as Response;
+		vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(opaque));
+		await expect(api.me()).rejects.toMatchObject({
+			status: 401,
+			body: SESSION_EXPIRED_ERROR
+		});
+
+		const redirect302 = { type: 'default', status: 302, ok: false } as unknown as Response;
+		vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(redirect302));
+		const err302 = await api.me().catch((e: unknown) => e);
+		expect(isUnauthenticated(err302)).toBe(true);
+		expect(err302).toMatchObject({ status: 401, body: SESSION_EXPIRED_ERROR });
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn<typeof fetch>().mockResolvedValue(new Response('Unauthorized', { status: 401 }))
+		);
+		const err401 = await api.me().catch((e: unknown) => e);
+		expect(isUnauthenticated(err401)).toBe(true);
+		expect(err401).toMatchObject({ status: 401, body: SESSION_EXPIRED_ERROR });
+	});
+
+	it('calls API token endpoints', async () => {
+		const fetchMock = vi.fn<typeof fetch>().mockImplementation((_url, init) => {
+			if (init?.method === 'DELETE') return Promise.resolve(new Response(null, { status: 204 }));
+			if (init?.method === 'POST') return Promise.resolve(jsonRes(201, { secret: 'lab_1234_xyz' }));
+			return Promise.resolve(jsonRes(200, []));
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		expect(await api.tokens()).toEqual([]);
+		expect(
+			await api.createToken({
+				name: 'claude',
+				scopes: ['lab:read', 'lab:vm'],
+				machine_prefix: 'ai-',
+				expires_in_days: 90
+			})
+		).toEqual({ secret: 'lab_1234_xyz' });
+		expect(await api.revokeToken('tok/1')).toBeUndefined();
+
+		expect(fetchMock).toHaveBeenNthCalledWith(
+			1,
+			'/api/tokens',
+			expect.objectContaining({ method: 'GET', redirect: 'manual' })
+		);
+		expect(fetchMock).toHaveBeenNthCalledWith(
+			2,
+			'/api/tokens',
+			expect.objectContaining({
+				method: 'POST',
+				redirect: 'manual',
+				body: JSON.stringify({
+					name: 'claude',
+					scopes: ['lab:read', 'lab:vm'],
+					machine_prefix: 'ai-',
+					expires_in_days: 90
+				})
+			})
+		);
+		expect(fetchMock).toHaveBeenNthCalledWith(
+			3,
+			'/api/tokens/tok%2F1',
+			expect.objectContaining({ method: 'DELETE', redirect: 'manual' })
+		);
+	});
 });
 
 describe('requestText', () => {
@@ -200,7 +282,8 @@ describe('requestText', () => {
 
 		expect(await api.buildLog('job/1', controller.signal)).toBe('step 1\nstep 2\n');
 		expect(fetchMock).toHaveBeenCalledWith('/api/images/logs/job%2F1', {
-			signal: controller.signal
+			signal: controller.signal,
+			redirect: 'manual'
 		});
 	});
 

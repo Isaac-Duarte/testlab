@@ -8,21 +8,19 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use crate::client::DEFAULT_URL;
-use crate::doctor::probe;
 
 const AUTH_HELP: &str = "\
 Authentication:
-  labd has no passwords or tokens: it identifies every caller by Tailscale identity
-  (it asks tailscaled who owns the connecting address). So:
-  - From your own computer on the tailnet, point --url at the portal's tailnet address,
-    e.g. --url https://testlab.<your-tailnet>.ts.net (or wherever Caddy/`tailscale serve`
-    exposes labd).
-  - On the host itself, requests to 127.0.0.1 carry no Tailscale identity and get
-    \"Couldn't identify you\". Either use the host's tailnet address (as above), or
-    run labd in dev mode (`dev_user = \"you@example.com\"` in labd.toml, or
-    LABD_DEV_USER=you@example.com), which treats every request as that user. Never use
-    dev mode in production.
-  Set LABCTL_URL once instead of passing --url every time.
+  labctl authenticates to labd using a scoped Bearer API token (minted in the Testlab web
+  portal or on the host via `labd token create`), plus Cloudflare Access Service Token headers
+  when labd sits behind Cloudflare Access:
+  - Pass --url / LABCTL_URL (e.g. https://testlab.example.com) and --token / LABCTL_TOKEN.
+  - When behind Cloudflare Access, also pass --cf-client-id / CF_ACCESS_CLIENT_ID and
+    --cf-client-secret / CF_ACCESS_CLIENT_SECRET.
+  - Or store defaults in ~/.config/labctl/config.toml (mode 0600) with keys `url`, `token`,
+    `cf_access_client_id`, and `cf_access_client_secret`.
+  - For local development without auth, run labd with `dev_user = \"you@example.com\"`
+    (LABD_DEV_USER=you@example.com). Never use dev mode in production.
 
   `labctl doctor` needs none of this: it checks the host directly (labd is optional).
 
@@ -34,9 +32,28 @@ Exit codes: 0 = OK. doctor: 1 = warnings only, 2 = at least one failure.
 #[derive(Debug, Parser)]
 #[command(name = "labctl", version, after_long_help = AUTH_HELP)]
 pub struct Cli {
-    /// labd's base URL.
+    /// labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`).
     #[arg(long, global = true, env = "LABCTL_URL", default_value = DEFAULT_URL)]
     pub url: String,
+    /// Scoped Bearer API token (`Authorization: Bearer ...`).
+    #[arg(long, global = true, env = "LABCTL_TOKEN", hide_env_values = true)]
+    pub token: Option<String>,
+    /// Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`).
+    #[arg(
+        long,
+        global = true,
+        env = "CF_ACCESS_CLIENT_ID",
+        hide_env_values = true
+    )]
+    pub cf_client_id: Option<String>,
+    /// Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`).
+    #[arg(
+        long,
+        global = true,
+        env = "CF_ACCESS_CLIENT_SECRET",
+        hide_env_values = true
+    )]
+    pub cf_client_secret: Option<String>,
     /// Print raw JSON instead of tables (for scripts).
     #[arg(long, global = true)]
     pub json: bool,
@@ -46,7 +63,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Check that this host is ready for Testlab (KVM, libvirt, TPM, Tailscale, disk...),
+    /// Check that this host is ready for Testlab (KVM, libvirt, TPM, Cloudflare Access, disk...),
     /// with a "Fix:" line for anything that isn't.
     ///
     /// Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run it with sudo
@@ -56,13 +73,10 @@ pub enum Command {
         /// --config, else /srv/controlup/testlab-data.
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// labd's config, read (if readable) for `data_dir`, `library_dir`, `archive_dir` and their
-        /// drives.
+        /// labd's config, read (if readable) for `data_dir`, `library_dir`, `archive_dir`,
+        /// their drives, and `[auth.cloudflare_access]`.
         #[arg(long, default_value = "/etc/labd/labd.toml")]
         config: PathBuf,
-        /// tailscaled's LocalAPI socket (labd's `tailscale_socket`).
-        #[arg(long, default_value = probe::DEFAULT_TAILSCALE_SOCKET)]
-        tailscale_socket: PathBuf,
     },
     /// Who labd thinks you are, and your quota.
     Me,

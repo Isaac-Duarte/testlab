@@ -1,11 +1,8 @@
 //! Fixture strings captured from real hosts, shared by the doctor unit tests.
 
-/// `tailscale status --json` (trimmed).
-pub(super) const TAILSCALE_RUNNING: &str = r#"{
-  "Version": "1.104.7",
-  "TUN": true,
-  "BackendState": "Running",
-  "TailscaleIPs": ["100.72.124.41", "fd7a:115c:a1e0::3133:7c2a"],
-  "Self": {"ID": "n1", "HostName": "tumbleweed", "DNSName": "tumbleweed.tail26e6c8.ts.net.", "Online": true},
-  "Peer": {}
+/// Cloudflare Access `/cdn-cgi/access/certs` JWKS response (trimmed).
+pub(super) const CF_JWKS_OK: &str = r#"{
+  "keys": [
+    {"kid": "k1", "kty": "RSA", "alg": "RS256", "use": "sig", "e": "AQAB", "n": "abcd"}
+  ]
 }"#;

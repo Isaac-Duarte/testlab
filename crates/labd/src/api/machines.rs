@@ -23,10 +23,13 @@ use crate::state::AppState;
     responses((status = 200, body = Vec<Machine>), (status = 401, body = lab_core::ApiError)))]
 pub async fn list_machines(
     State(st): State<AppState>,
-    _user: CurrentUser,
+    user: CurrentUser,
     ApiQuery(_q): ApiQuery<ListMachinesQuery>,
 ) -> AppResult<ApiJson<Vec<Machine>>> {
-    Ok(ApiJson(svc::list_machines(&st).await?))
+    let mut ms = svc::list_machines(&st).await?;
+    // Hide imported machines (and out-of-prefix machines) from Bearer API tokens, matching `load_visible`.
+    ms.retain(|m| user.check_machine_prefix(m).is_ok());
+    Ok(ApiJson(ms))
 }
 
 #[utoipa::path(get, path = "/api/machines/{id}", tag = "machines",

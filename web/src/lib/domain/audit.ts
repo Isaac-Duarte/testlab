@@ -543,6 +543,30 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				group: 'machines',
 				tone: 'ok'
 			};
+		case 'token.create': {
+			const scopes = Array.isArray(d.scopes) ? d.scopes.map(str).filter(Boolean).join(', ') : '';
+			const parts = [
+				str(d.token_prefix),
+				scopes,
+				str(d.machine_prefix) ? `prefix ${str(d.machine_prefix)}` : '',
+				typeof d.expires_in_days === 'number' ? `${d.expires_in_days} days` : ''
+			].filter(Boolean);
+			return {
+				what: 'Created API token',
+				on: name,
+				details: parts.join('; '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
+		case 'token.revoke':
+			return {
+				what: 'Revoked API token',
+				on: name,
+				details: str(d.token_prefix),
+				group: 'admin',
+				tone: 'admin'
+			};
 		default:
 			return {
 				what: humanize(a.action),

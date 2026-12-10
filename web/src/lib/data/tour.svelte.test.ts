@@ -93,6 +93,7 @@ describe('tour store', () => {
 		expect(fetchMock).toHaveBeenCalledWith('/api/me/tour', {
 			method: 'PUT',
 			signal: undefined,
+			redirect: 'manual',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ seen: true })
 		});

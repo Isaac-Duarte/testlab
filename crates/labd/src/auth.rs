@@ -1,35 +1,48 @@
-//! Authentication = Tailscale identity.
+//! Dual-layer authentication and authorization:
 //!
-//! For each request we find the client IP (the TCP peer, or the `X-Forwarded-For` client
-//! when the peer is a trusted proxy such as Caddy on loopback), ask tailscaled's LocalAPI
-//! `whois` who owns that tailnet address, and upsert that login as a labd user.
-//! The lookup is behind [`IdentityResolver`] so tests and dev mode can inject identities.
-//!
-//! Behind `tailscale serve` (the recommended deployment, see deploy/README.md) this needs no
-//! special handling: tailscaled connects from loopback and *sets* (replaces, never appends)
-//! `X-Forwarded-For` to the client's tailnet IP, so the whois above sees the real device.
-//! The `Tailscale-User-Login`/`-Name` headers it also sends are deliberately ignored: any
-//! local process can connect to loopback and send them, and they add nothing whois doesn't
-//! already give us. A local process can forge `X-Forwarded-For` too, but only to claim a
-//! tailnet IP; whois still decides who owns it.
+//! - **Human browser sessions**: verified Cloudflare Access RS256 JWTs from
+//!   `Cf-Access-Jwt-Assertion` against cached JWKS (`https://<team>/cdn-cgi/access/certs`)
+//!   with a mandatory `allowed_emails` allowlist. Never trusts `Cf-Access-Authenticated-User-Email`.
+//! - **Remote MCP & CLI (`labctl`)**: scoped Bearer API tokens (`Authorization: Bearer lab_...`)
+//!   backed by SHA-256 hashes in SQLite (`api_tokens`), with constant-time verification,
+//!   per-request revocation/expiry checks, granular scopes (`lab:read`, `lab:vm`, `lab:agent`,
+//!   `lab:guest`), server-enforced `machine_prefix`, and hard-blocked admin/sensitive routes.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::net::SocketAddr;
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
-use axum::http::{HeaderMap, StatusCode, request::Parts};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts};
 use axum::middleware::Next;
-use axum::response::Response;
-use lab_core::{LabError, LabResult, Role, User};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use lab_core::{ApiError, LabError, LabResult, Machine, Role, TokenScope, User};
 use serde::Deserialize;
+use serde_json::Value;
+use subtle::ConstantTimeEq as _;
+use time::OffsetDateTime;
+use uuid::Uuid;
 
-use crate::db;
+use crate::config::CloudflareAccessConfig;
+use crate::db::{self, Db};
 use crate::error::AppError;
+use crate::ratelimit::client_ip_key;
 use crate::state::AppState;
+
+/// Header populated by Cloudflare Access containing the signed RS256 identity JWT.
+pub const CF_ACCESS_JWT_HEADER: &str = "cf-access-jwt-assertion";
+
+/// JWKS cache TTL (24 hours).
+const JWKS_CACHE_TTL: Duration = Duration::from_hours(24);
+/// Minimum interval between outbound JWKS refreshes triggered by an unknown `kid`.
+const JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+/// Clock skew leeway for JWT `exp` / `iat` / `nbf` validation.
+const JWT_LEEWAY_SECS: i64 = 60;
 
 /// Who is making a request, as reported by the identity source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,14 +51,53 @@ pub struct Identity {
     pub display_name: String,
 }
 
-/// Turns a request (peer address + headers) into an identity, or `None` = unauthenticated.
+/// Verified claims of a Bearer API token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenClaims {
+    pub id: Uuid,
+    pub name: String,
+    pub token_prefix: String,
+    pub scopes: Vec<TokenScope>,
+    pub machine_prefix: Option<String>,
+}
+
+/// How the caller authenticated on this request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthMethod {
+    /// Human browser session verified via Cloudflare Access RS256 JWT.
+    CloudflareAccess,
+    /// Scoped Bearer API token (`Authorization: Bearer lab_...`).
+    ApiToken(TokenClaims),
+    /// Dev / test identity (`dev_user` or test harness).
+    Dev,
+}
+
+impl AuthMethod {
+    /// Short audit label for `audit_log.detail_json`.
+    pub const fn audit_label(&self) -> &'static str {
+        match self {
+            Self::CloudflareAccess => "cf_access",
+            Self::ApiToken(_) => "api_token",
+            Self::Dev => "dev",
+        }
+    }
+}
+
+/// Authenticated identity paired with the mechanism that proved it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAuth {
+    pub identity: Identity,
+    pub method: AuthMethod,
+}
+
+/// Turns a request (peer address + headers) into an authenticated identity, or `None` = unauthenticated.
 #[async_trait]
 pub trait IdentityResolver: Send + Sync {
     async fn identify(
         &self,
         peer: Option<SocketAddr>,
         headers: &HeaderMap,
-    ) -> LabResult<Option<Identity>>;
+    ) -> LabResult<Option<ResolvedAuth>>;
 }
 
 /// DEV ONLY: every request is this user.
@@ -64,161 +116,480 @@ impl DevIdentity {
 
 #[async_trait]
 impl IdentityResolver for DevIdentity {
-    async fn identify(&self, _: Option<SocketAddr>, _: &HeaderMap) -> LabResult<Option<Identity>> {
-        Ok(Some(self.0.clone()))
+    async fn identify(
+        &self,
+        _: Option<SocketAddr>,
+        _: &HeaderMap,
+    ) -> LabResult<Option<ResolvedAuth>> {
+        Ok(Some(ResolvedAuth {
+            identity: self.0.clone(),
+            method: AuthMethod::Dev,
+        }))
     }
 }
 
-/// The real thing: tailscaled LocalAPI whois over its unix socket, cached ~60s per IP.
-pub struct TailscaleIdentity {
-    socket: PathBuf,
-    trusted_proxies: Vec<IpAddr>,
-    cache: Mutex<HashMap<IpAddr, (Instant, Option<Identity>)>>,
+/// Decoded RSA public key components from a JWK (`kty: "RSA"`).
+#[derive(Debug, Clone)]
+pub struct RsaPublicKeyJwk {
+    pub n: Vec<u8>,
+    pub e: Vec<u8>,
 }
 
-const POSITIVE_TTL: Duration = Duration::from_secs(60);
-const NEGATIVE_TTL: Duration = Duration::from_secs(10);
+#[derive(Debug, Default)]
+struct JwksCache {
+    keys: HashMap<String, RsaPublicKeyJwk>,
+    fetched_at: Option<Instant>,
+    last_refresh_attempt: Option<Instant>,
+    static_only: bool,
+}
 
-impl TailscaleIdentity {
-    pub fn new(socket: PathBuf, trusted_proxies: Vec<IpAddr>) -> Self {
+/// Verifies Cloudflare Access RS256 JWTs from `Cf-Access-Jwt-Assertion` against cached JWKS.
+pub struct CloudflareAccessAuth {
+    team_domain: String,
+    expected_iss: String,
+    aud: Vec<String>,
+    allowed_emails: Vec<String>,
+    jwks_url: String,
+    client: reqwest::Client,
+    jwks: RwLock<JwksCache>,
+}
+
+impl CloudflareAccessAuth {
+    /// Construct a production Cloudflare Access JWT verifier fetching JWKS from
+    /// `https://<team_domain>/cdn-cgi/access/certs`.
+    pub fn new(cfg: CloudflareAccessConfig) -> anyhow::Result<Self> {
+        let team_domain = cfg.team_domain.trim().to_ascii_lowercase();
+        let expected_iss = format!("https://{team_domain}");
+        let jwks_url = format!("{expected_iss}/cdn-cgi/access/certs");
+        let allowed_emails = cfg
+            .allowed_emails
+            .into_iter()
+            .map(|e| e.trim().to_lowercase())
+            .collect();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(5))
+            .user_agent(concat!("labd/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Self {
+            team_domain,
+            expected_iss,
+            aud: cfg.aud,
+            allowed_emails,
+            jwks_url,
+            client,
+            jwks: RwLock::new(JwksCache::default()),
+        })
+    }
+
+    /// Construct a verifier pre-loaded with static RSA keys (no outbound JWKS network fetches;
+    /// intended for deterministic unit and security tests).
+    pub fn with_static_keys(
+        cfg: CloudflareAccessConfig,
+        keys: HashMap<String, RsaPublicKeyJwk>,
+    ) -> Self {
+        let team_domain = cfg.team_domain.trim().to_ascii_lowercase();
+        let expected_iss = format!("https://{team_domain}");
+        let jwks_url = format!("{expected_iss}/cdn-cgi/access/certs");
+        let allowed_emails = cfg
+            .allowed_emails
+            .into_iter()
+            .map(|e| e.trim().to_lowercase())
+            .collect();
         Self {
-            socket,
-            trusted_proxies,
-            cache: Mutex::new(HashMap::new()),
+            team_domain,
+            expected_iss,
+            aud: cfg.aud,
+            allowed_emails,
+            jwks_url,
+            client: reqwest::Client::new(),
+            jwks: RwLock::new(JwksCache {
+                keys,
+                fetched_at: Some(Instant::now()),
+                last_refresh_attempt: Some(Instant::now()),
+                static_only: true,
+            }),
         }
     }
 
-    async fn whois(&self, addr: &str) -> LabResult<Option<Identity>> {
-        let unreachable = |e: &dyn std::fmt::Display| {
-            tracing::warn!(error = %e, socket = %self.socket.display(), "tailscale whois failed");
-            LabError::backend(
-                "Couldn't ask Tailscale who you are",
-                Some("Check that tailscaled is running on the host (`tailscale status`)."),
-            )
+    async fn get_key(&self, kid: &str) -> LabResult<Option<RsaPublicKeyJwk>> {
+        let needs_refresh = {
+            let cache = crate::read_unpoison(&self.jwks);
+            let stale = cache
+                .fetched_at
+                .is_none_or(|t| t.elapsed() >= JWKS_CACHE_TTL);
+            if !stale && let Some(k) = cache.keys.get(kid) {
+                return Ok(Some(k.clone()));
+            }
+            if cache.static_only {
+                return Ok(cache.keys.get(kid).cloned());
+            }
+            cache
+                .last_refresh_attempt
+                .is_none_or(|t| t.elapsed() >= JWKS_REFRESH_COOLDOWN)
         };
-        let client = reqwest::Client::builder()
-            .unix_socket(self.socket.clone())
-            .timeout(Duration::from_secs(3))
-            .build()
-            .map_err(|e| unreachable(&e))?;
-        let resp = client
-            .get("http://local-tailscaled.sock/localapi/v0/whois")
-            .query(&[("addr", addr)])
-            .send()
-            .await
-            .map_err(|e| unreachable(&e))?;
-        let status = resp.status();
-        let body = resp.bytes().await.map_err(|e| unreachable(&e))?;
-        if status != StatusCode::OK {
-            // 404 etc: not a tailnet peer (or tailscaled doesn't know it).
-            tracing::debug!(%status, addr, "whois: no identity");
+
+        if needs_refresh {
+            self.refresh_jwks().await?;
+        }
+
+        let cache = crate::read_unpoison(&self.jwks);
+        Ok(cache.keys.get(kid).cloned())
+    }
+
+    async fn refresh_jwks(&self) -> LabResult<()> {
+        {
+            let mut cache = crate::write_unpoison(&self.jwks);
+            if cache.static_only {
+                return Ok(());
+            }
+            // Double-check cooldown under write lock so concurrent misses coalesce.
+            if let Some(last) = cache.last_refresh_attempt
+                && last.elapsed() < JWKS_REFRESH_COOLDOWN
+            {
+                return Ok(());
+            }
+            cache.last_refresh_attempt = Some(Instant::now());
+        }
+
+        let resp = self.client.get(&self.jwks_url).send().await.map_err(|e| {
+            tracing::warn!(error = %e, team = %self.team_domain, "Cloudflare Access JWKS fetch failed");
+            LabError::backend(
+                "Couldn't fetch Cloudflare Access signing keys",
+                Some("Check outbound HTTPS connectivity to your Cloudflare Access team domain."),
+            )
+        })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            tracing::warn!(%status, team = %self.team_domain, "Cloudflare Access JWKS non-200");
+            return Err(LabError::backend(
+                "Couldn't fetch Cloudflare Access signing keys",
+                Some("Verify auth.cloudflare_access.team_domain in labd.toml."),
+            ));
+        }
+        let doc: JwksDoc = resp.json().await.map_err(|e| {
+            tracing::warn!(error = %e, "Cloudflare Access JWKS decode failed");
+            LabError::backend("Cloudflare Access signing keys were invalid JSON", None)
+        })?;
+
+        let mut parsed = HashMap::new();
+        for jwk in doc.keys {
+            if jwk.kty != "RSA" {
+                continue;
+            }
+            let (Some(kid), Some(n_b64), Some(e_b64)) = (jwk.kid, jwk.n, jwk.e) else {
+                continue;
+            };
+            if let (Ok(n), Ok(e)) = (
+                URL_SAFE_NO_PAD.decode(&n_b64),
+                URL_SAFE_NO_PAD.decode(&e_b64),
+            ) {
+                parsed.insert(kid, RsaPublicKeyJwk { n, e });
+            }
+        }
+        let mut cache = crate::write_unpoison(&self.jwks);
+        if !parsed.is_empty() {
+            cache.keys = parsed;
+            cache.fetched_at = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    /// Validate a raw Cloudflare Access JWT string.
+    ///
+    /// Returns:
+    /// - `Ok(Some(ResolvedAuth))` on valid allowlisted human JWT
+    /// - `Ok(None)` on missing/malformed/invalid-signature/expired/service-token JWT (`401`)
+    /// - `Err(LabError::Forbidden)` when the JWT is cryptographically valid for an email not in
+    ///   `allowed_emails` (`403`)
+    pub async fn verify_jwt(&self, token: &str) -> LabResult<Option<ResolvedAuth>> {
+        let mut parts = token.trim().split('.');
+        let (Some(h_b64), Some(p_b64), Some(s_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Ok(None);
+        };
+
+        let Ok(h_bytes) = URL_SAFE_NO_PAD.decode(h_b64) else {
+            return Ok(None);
+        };
+        let Ok(header) = serde_json::from_slice::<JwtHeader>(&h_bytes) else {
+            return Ok(None);
+        };
+        // Reject alg=none, HS256, etc.: only RS256 is accepted.
+        if header.alg != "RS256" {
             return Ok(None);
         }
-        parse_whois(&body).map_err(|e| unreachable(&e))
+        let Some(kid) = header.kid.as_deref().filter(|k| !k.is_empty()) else {
+            return Ok(None);
+        };
+
+        let Some(key) = self.get_key(kid).await? else {
+            return Ok(None);
+        };
+
+        let Ok(sig) = URL_SAFE_NO_PAD.decode(s_b64) else {
+            return Ok(None);
+        };
+        let signing_input = format!("{h_b64}.{p_b64}");
+        let verifier = RsaPublicKeyComponents {
+            n: key.n.as_slice(),
+            e: key.e.as_slice(),
+        };
+        if verifier
+            .verify(&RSA_PKCS1_2048_8192_SHA256, signing_input.as_bytes(), &sig)
+            .is_err()
+        {
+            return Ok(None);
+        }
+
+        let Ok(p_bytes) = URL_SAFE_NO_PAD.decode(p_b64) else {
+            return Ok(None);
+        };
+        let Ok(claims) = serde_json::from_slice::<CfAccessClaims>(&p_bytes) else {
+            return Ok(None);
+        };
+
+        // Validate issuer.
+        if claims.iss.as_deref() != Some(self.expected_iss.as_str()) {
+            return Ok(None);
+        }
+        // Validate audience (string or array).
+        let aud_ok = match &claims.aud {
+            Some(AudClaim::One(a)) => self.aud.iter().any(|expected| expected == a),
+            Some(AudClaim::Many(list)) => list
+                .iter()
+                .any(|a| self.aud.iter().any(|expected| expected == a)),
+            None => false,
+        };
+        if !aud_ok {
+            return Ok(None);
+        }
+
+        // Validate exp / iat / nbf with 60s leeway.
+        let now_ts = OffsetDateTime::now_utc().unix_timestamp();
+        let Some(exp) = claims.exp else {
+            return Ok(None);
+        };
+        if now_ts > exp + JWT_LEEWAY_SECS {
+            return Ok(None);
+        }
+        let Some(iat) = claims.iat else {
+            return Ok(None);
+        };
+        if iat > now_ts + JWT_LEEWAY_SECS {
+            return Ok(None);
+        }
+        if let Some(nbf) = claims.nbf
+            && nbf > now_ts + JWT_LEEWAY_SECS
+        {
+            return Ok(None);
+        }
+
+        // Require human app JWT: reject Service Token JWTs (which lack `sub` and `email`).
+        if claims.token_type.as_deref() != Some("app") {
+            return Ok(None);
+        }
+        if claims.sub.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Ok(None);
+        }
+        let Some(email) = claims
+            .email
+            .as_deref()
+            .map(|e| e.trim().to_lowercase())
+            .filter(|e| !e.is_empty() && e.contains('@'))
+        else {
+            return Ok(None);
+        };
+
+        // Mandatory allowlist: no open signup.
+        if !self.allowed_emails.iter().any(|allowed| allowed == &email) {
+            return Err(LabError::forbidden(
+                "Your account is not authorized to use this Testlab instance",
+                Some("Ask the Testlab administrator to add your email to allowed_emails."),
+            ));
+        }
+
+        let display_name = email.split('@').next().unwrap_or(&email).to_owned();
+        Ok(Some(ResolvedAuth {
+            identity: Identity {
+                login: email,
+                display_name,
+            },
+            method: AuthMethod::CloudflareAccess,
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+struct JwksDoc {
+    #[serde(default)]
+    keys: Vec<JwkKey>,
+}
+
+#[derive(Deserialize)]
+struct JwkKey {
+    #[serde(default)]
+    kty: String,
+    kid: Option<String>,
+    n: Option<String>,
+    e: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct JwtHeader {
+    #[serde(default)]
+    alg: String,
+    kid: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AudClaim {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Deserialize)]
+struct CfAccessClaims {
+    iss: Option<String>,
+    aud: Option<AudClaim>,
+    exp: Option<i64>,
+    iat: Option<i64>,
+    nbf: Option<i64>,
+    #[serde(rename = "type")]
+    token_type: Option<String>,
+    sub: Option<String>,
+    email: Option<String>,
+}
+
+/// Authenticates `Authorization: Bearer lab_...` API tokens against SQLite `api_tokens`.
+pub struct ApiTokenAuth {
+    db: Db,
+}
+
+impl ApiTokenAuth {
+    pub const fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    /// Verify a raw Bearer token secret against `api_tokens`.
+    pub async fn verify_bearer(&self, raw_token: &str) -> LabResult<Option<ResolvedAuth>> {
+        let secret = raw_token.trim();
+        if secret.is_empty() || !secret.starts_with("lab_") {
+            return Ok(None);
+        }
+        let hash = db::hash_token(secret);
+        let Some((token, stored_hash)) = db::find_token_by_hash(&self.db, &hash).await? else {
+            return Ok(None);
+        };
+        // Constant-time digest comparison.
+        if !bool::from(hash.as_bytes().ct_eq(stored_hash.as_bytes())) {
+            return Ok(None);
+        }
+        if token.revoked_at.is_some() {
+            return Ok(None);
+        }
+        if let Some(exp) = token.expires_at
+            && OffsetDateTime::now_utc() >= exp
+        {
+            return Ok(None);
+        }
+        let Some(owner) = db::get_user(&self.db, token.user_id).await? else {
+            return Ok(None);
+        };
+        if let Err(e) = db::touch_token_last_used(&self.db, token.id).await {
+            tracing::warn!(error = %e, token_id = %token.id, "failed to update token last_used_at");
+        }
+        Ok(Some(ResolvedAuth {
+            identity: Identity {
+                login: owner.login,
+                display_name: owner.display_name,
+            },
+            method: AuthMethod::ApiToken(TokenClaims {
+                id: token.id,
+                name: token.name,
+                token_prefix: token.token_prefix,
+                scopes: token.scopes,
+                machine_prefix: token.machine_prefix,
+            }),
+        }))
+    }
+}
+
+/// Extract a Bearer token from `Authorization` if the header uses the `Bearer` scheme.
+pub fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    let val = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    if val.len() >= 7 && val[..7].eq_ignore_ascii_case("bearer ") {
+        Some(val[7..].trim())
+    } else {
+        None
+    }
+}
+
+/// Production composite resolver:
+/// 1. If `Authorization: Bearer ...` is present, authenticates strictly via [`ApiTokenAuth`]
+///    (never falls back to Cloudflare Access on a bad/revoked Bearer token).
+/// 2. Otherwise, if `Cf-Access-Jwt-Assertion` is present and [`CloudflareAccessAuth`] is
+///    configured, authenticates via Cloudflare Access JWT verification.
+pub struct CompositeAuth {
+    tokens: ApiTokenAuth,
+    cf_access: Option<CloudflareAccessAuth>,
+}
+
+impl CompositeAuth {
+    pub fn new(db: Db, cf_access: Option<CloudflareAccessAuth>) -> Self {
+        Self {
+            tokens: ApiTokenAuth::new(db),
+            cf_access,
+        }
     }
 }
 
 #[async_trait]
-impl IdentityResolver for TailscaleIdentity {
+impl IdentityResolver for CompositeAuth {
     async fn identify(
         &self,
-        peer: Option<SocketAddr>,
+        _: Option<SocketAddr>,
         headers: &HeaderMap,
-    ) -> LabResult<Option<Identity>> {
-        let Some(peer) = peer else { return Ok(None) };
-        let (ip, port) = client_addr(peer, headers, &self.trusted_proxies);
-        if let Some((at, id)) = crate::lock_unpoison(&self.cache).get(&ip).cloned() {
-            let ttl = if id.is_some() {
-                POSITIVE_TTL
-            } else {
-                NEGATIVE_TTL
-            };
-            if at.elapsed() < ttl {
-                return Ok(id);
-            }
+    ) -> LabResult<Option<ResolvedAuth>> {
+        if let Some(bearer) = extract_bearer(headers) {
+            return self.tokens.verify_bearer(bearer).await;
         }
-        // Behind a proxy we don't know the client's source port; tailscaled looks peers up by
-        // IP first, so port 0 works.
-        let addr = SocketAddr::new(ip, port.unwrap_or(0)).to_string();
-        let id = self.whois(&addr).await?;
-        let mut cache = crate::lock_unpoison(&self.cache);
-        cache.retain(|_, (at, _)| at.elapsed() < POSITIVE_TTL);
-        cache.insert(ip, (Instant::now(), id.clone()));
-        Ok(id)
-    }
-}
-
-#[derive(Deserialize)]
-struct WhoIs {
-    #[serde(rename = "UserProfile")]
-    user_profile: Option<UserProfile>,
-}
-
-#[derive(Deserialize)]
-struct UserProfile {
-    #[serde(rename = "LoginName", default)]
-    login_name: String,
-    #[serde(rename = "DisplayName", default)]
-    display_name: String,
-}
-
-/// Parse a LocalAPI whois response. Tagged devices (no human owner) don't count as users.
-pub fn parse_whois(body: &[u8]) -> Result<Option<Identity>, serde_json::Error> {
-    let w: WhoIs = serde_json::from_slice(body)?;
-    Ok(w.user_profile.and_then(|p| {
-        let login = p.login_name.trim().to_lowercase();
-        if login.is_empty() || login == "tagged-devices" {
-            return None;
-        }
-        let display_name = if p.display_name.trim().is_empty() {
-            login.split('@').next().unwrap_or(&login).to_owned()
-        } else {
-            p.display_name.trim().to_owned()
-        };
-        Some(Identity {
-            login,
-            display_name,
-        })
-    }))
-}
-
-/// The client address: the TCP peer, unless the peer is a trusted proxy, in which case the
-/// right-most `X-Forwarded-For` entry that isn't itself a trusted proxy.
-pub fn client_addr(
-    peer: SocketAddr,
-    headers: &HeaderMap,
-    trusted: &[IpAddr],
-) -> (IpAddr, Option<u16>) {
-    let peer_ip = peer.ip().to_canonical();
-    if trusted.iter().any(|t| t.to_canonical() == peer_ip) {
-        let forwarded = headers
-            .get_all("x-forwarded-for")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .map(str::trim)
-            .filter_map(|s| s.parse::<IpAddr>().ok())
-            .map(|ip| ip.to_canonical())
-            .collect::<Vec<_>>();
-        if let Some(ip) = forwarded
-            .iter()
-            .rev()
-            .find(|ip| !trusted.iter().any(|t| t.to_canonical() == **ip))
+        if let Some(cf) = &self.cf_access
+            && let Some(jwt) = headers
+                .get(CF_ACCESS_JWT_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
-            return (*ip, None);
+            return cf.verify_jwt(jwt).await;
         }
+        Ok(None)
     }
-    (peer_ip, Some(peer.port()))
 }
 
-/// The authenticated user, put in request extensions by [`require_user`].
+/// The authenticated user and auth context, put in request extensions by [`require_user`].
 #[derive(Debug, Clone)]
-pub struct CurrentUser(pub User);
+pub struct CurrentUser(pub User, pub AuthMethod, pub Option<String>);
 
 impl CurrentUser {
+    /// Construct a [`CurrentUser`] with no MCP client tag.
+    pub fn new(user: User, method: AuthMethod) -> Self {
+        Self(user, method, None)
+    }
+
+    /// Attach an MCP client name (from `initialize.clientInfo.name` or HTTP header) for audit logs.
+    #[must_use]
+    pub fn with_mcp_client(mut self, name: Option<String>) -> Self {
+        self.2 = name;
+        self
+    }
+
     pub fn is_admin(&self) -> bool {
         self.0.role == Role::Admin
     }
+
     pub fn require_admin(&self) -> LabResult<()> {
         if self.is_admin() {
             Ok(())
@@ -228,6 +599,91 @@ impl CurrentUser {
                 Some("Ask an admin for access."),
             ))
         }
+    }
+
+    /// How this request authenticated.
+    pub const fn auth_method(&self) -> &AuthMethod {
+        &self.1
+    }
+
+    /// Require a human browser session (Cloudflare Access or dev/test mode); refuses Bearer API tokens.
+    pub fn require_human_session(&self) -> LabResult<()> {
+        match &self.1 {
+            AuthMethod::ApiToken(_) => Err(LabError::forbidden(
+                "API tokens cannot access this endpoint",
+                Some("Sign in through the Testlab web portal instead."),
+            )),
+            AuthMethod::CloudflareAccess | AuthMethod::Dev => Ok(()),
+        }
+    }
+
+    /// Server-enforced machine-name prefix for Bearer API tokens, if set.
+    pub fn machine_prefix(&self) -> Option<&str> {
+        match &self.1 {
+            AuthMethod::ApiToken(claims) => claims.machine_prefix.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Enforce API token machine prefix and imported-machine refusal on an existing machine.
+    pub fn check_machine_prefix(&self, m: &Machine) -> LabResult<()> {
+        if let AuthMethod::ApiToken(claims) = &self.1 {
+            if m.imported {
+                return Err(LabError::forbidden(
+                    format!(
+                        "{} is an imported machine and cannot be accessed with an API token",
+                        m.name
+                    ),
+                    Some("Use a Testlab-created machine, or sign in through the web portal."),
+                ));
+            }
+            if let Some(prefix) = &claims.machine_prefix
+                && !m.name.starts_with(prefix)
+            {
+                return Err(LabError::forbidden(
+                    format!(
+                        "API token '{}' is restricted to machines starting with '{prefix}'",
+                        claims.name
+                    ),
+                    Some(&format!(
+                        "Target a machine whose name starts with '{prefix}'."
+                    )),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce API token machine prefix when creating or renaming a machine.
+    pub fn check_create_name(&self, name: &str) -> LabResult<()> {
+        if let AuthMethod::ApiToken(claims) = &self.1
+            && let Some(prefix) = &claims.machine_prefix
+            && !name.starts_with(prefix)
+        {
+            return Err(LabError::forbidden(
+                format!(
+                    "API token '{}' can only create or rename machines starting with '{prefix}'",
+                    claims.name
+                ),
+                Some(&format!("Choose a machine name starting with '{prefix}'.")),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enrich an audit log `detail_json` object with `auth_method` (and token/MCP metadata when applicable).
+    pub fn audit_detail(&self, mut detail: Value) -> Value {
+        if let Some(obj) = detail.as_object_mut() {
+            obj.insert("auth_method".into(), self.1.audit_label().into());
+            if let AuthMethod::ApiToken(claims) = &self.1 {
+                obj.insert("token_id".into(), claims.id.to_string().into());
+                obj.insert("token_name".into(), claims.name.clone().into());
+            }
+            if let Some(client) = &self.2 {
+                obj.insert("mcp_client".into(), client.clone().into());
+            }
+        }
+        detail
     }
 }
 
@@ -246,6 +702,119 @@ impl<S: Send + Sync> FromRequestParts<S> for CurrentUser {
     }
 }
 
+/// Determine the required [`TokenScope`] for a `/api/*` request when authenticated via a Bearer
+/// API token, or `Err(LabError::Forbidden)` if the route is hard-blocked for all API tokens.
+pub fn check_api_token_route(
+    method: &Method,
+    raw_path: &str,
+    claims: &TokenClaims,
+) -> LabResult<()> {
+    let path = raw_path.strip_prefix("/api").unwrap_or(raw_path);
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+    let blocked = || {
+        Err(LabError::forbidden(
+            "API tokens cannot access this endpoint",
+            Some("Sign in through the Testlab web portal instead."),
+        ))
+    };
+
+    let required: Option<TokenScope> = match (method.as_str(), segs.as_slice()) {
+        // Hard-blocked routes (never allowed for Bearer tokens, even for admins).
+        (_, ["tokens" | "users" | "team" | "settings" | "audit", ..])
+        | ("PATCH", ["host"] | ["host", "lifecycle"])
+        | ("POST" | "PATCH" | "DELETE", ["agent-profiles", ..])
+        | ("PUT", ["agent-profiles", _, "installers", _])
+        | ("GET", ["machines", _, "login"] | ["console", "ws"] | ["images", "logs", _])
+        | (
+            "POST",
+            ["machines", _, "console" | "archive" | "restore"]
+            | ["images", "download" | "register" | "build" | "restore"]
+            | ["images", _, "backup"],
+        )
+        | ("DELETE" | "PATCH", ["images", _]) => return blocked(),
+
+        // Guest inspection & execution (`lab:guest`).
+        ("POST", ["machines", _, "exec"] | ["machines", _, "files", "push" | "pull"])
+        | ("GET", ["machines", _, "screenshot"]) => Some(TokenScope::Guest),
+
+        // ControlUp agent actions (`lab:agent`).
+        (
+            "POST",
+            [
+                "machines",
+                _,
+                "agent",
+                "install" | "uninstall" | "check" | "logs" | "guided-step" | "guided-complete",
+            ],
+        )
+        | ("GET", ["machines", _, "agent", "logs", _]) => Some(TokenScope::Agent),
+
+        // VM lifecycle, snapshots, base image creation, network shaping (`lab:vm`).
+        (
+            "POST",
+            ["machines"]
+            | ["machines", "batch"]
+            | [
+                "machines",
+                _,
+                "start" | "stop" | "reboot" | "resize" | "snapshots" | "make-image",
+            ]
+            | ["machines", _, "snapshots", _, "revert"]
+            | ["jobs", _, "cancel"],
+        )
+        | ("PATCH" | "DELETE", ["machines", _])
+        | ("DELETE", ["machines", _, "snapshots", _])
+        | ("PUT", ["machines", _, "expiry" | "keep-running" | "network"]) => Some(TokenScope::Vm),
+
+        // Read-only discovery & inspection (`lab:read`).
+        (
+            "GET",
+            [
+                "me" | "network-conditions" | "machines" | "jobs" | "events" | "catalog" | "images"
+                | "agent-profiles" | "openapi.json",
+            ]
+            | ["me", "tour"]
+            | ["host", "capacity" | "lifecycle"]
+            | ["machines" | "jobs" | "agent-profiles", _]
+            | ["machines", _, "snapshots" | "agent"]
+            | ["jobs", _, "log"]
+            | ["images", "backups"],
+        ) => Some(TokenScope::Read),
+
+        // Default-deny for any other route when using an API token.
+        _ => None,
+    };
+
+    let Some(scope) = required else {
+        return blocked();
+    };
+    if !claims.scopes.contains(&scope) {
+        return Err(LabError::forbidden(
+            format!("API token '{}' lacks required scope '{scope}'", claims.name),
+            Some(&format!("Create a token with the '{scope}' scope.")),
+        ));
+    }
+    Ok(())
+}
+
+fn too_many_requests(retry_after_secs: u64, message: &str) -> Response {
+    let mut resp = (
+        StatusCode::TOO_MANY_REQUESTS,
+        axum::Json(ApiError {
+            code: "rate_limited".into(),
+            message: message.into(),
+            hint: Some(format!("Try again in {retry_after_secs} seconds.")),
+            field: None,
+        }),
+    )
+        .into_response();
+    if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
+}
+
 /// Middleware for every protected `/api` route.
 pub async fn require_user(
     State(st): State<AppState>,
@@ -256,10 +825,30 @@ pub async fn require_user(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    let Some(id) = st.auth.identify(peer, req.headers()).await? else {
+    let ip_key = client_ip_key(peer, req.headers());
+
+    if let Some(retry) = st.ratelimit.auth_failures.is_limited(&ip_key) {
+        return Ok(too_many_requests(
+            retry,
+            "Too many failed authentication attempts",
+        ));
+    }
+
+    let Some(resolved) = st.auth.identify(peer, req.headers()).await? else {
+        let _ = st.ratelimit.auth_failures.check(&ip_key);
         return Err(AppError::unauthenticated());
     };
-    let (user, created) = db::upsert_user(&st.db, &id.login, &id.display_name).await?;
+
+    if let AuthMethod::ApiToken(ref claims) = resolved.method {
+        check_api_token_route(req.method(), req.uri().path(), claims)?;
+    }
+
+    let (user, created) = db::upsert_user(
+        &st.db,
+        &resolved.identity.login,
+        &resolved.identity.display_name,
+    )
+    .await?;
     if created && user.role == Role::Admin {
         // The very first user: adopt existing backend VMs now (they need an admin owner),
         // so they're already listed on this person's first page load.
@@ -268,132 +857,207 @@ pub async fn require_user(
             tracing::warn!(error = %e, "initial reconcile failed");
         }
     }
-    req.extensions_mut().insert(CurrentUser(user));
+
+    // Per-actor rate limits on expensive mutations.
+    let actor_key = match &resolved.method {
+        AuthMethod::ApiToken(c) => format!("tok:{}", c.id),
+        _ => format!("usr:{}", user.id),
+    };
+    let path = req.uri().path();
+    let norm_path = path.strip_prefix("/api").unwrap_or(path);
+    if *req.method() == Method::POST {
+        if (norm_path == "/machines" || norm_path == "/machines/batch")
+            && let Err(retry) = st.ratelimit.machine_create.check(&actor_key)
+        {
+            return Ok(too_many_requests(
+                retry,
+                "Too many machine creation requests",
+            ));
+        }
+        if norm_path.starts_with("/machines/")
+            && norm_path.ends_with("/exec")
+            && let Err(retry) = st.ratelimit.guest_exec.check(&actor_key)
+        {
+            return Ok(too_many_requests(retry, "Too many guest exec requests"));
+        }
+    }
+
+    req.extensions_mut()
+        .insert(CurrentUser::new(user, resolved.method));
     Ok(next.run(req).await)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{sign_rs256_jwt as sign_jwt, test_rsa_keypair};
 
-    #[test]
-    fn whois_parsing() {
-        let body = br#"{"Node":{"ID":1},"UserProfile":{"ID":7,"LoginName":"Alice@Example.com","DisplayName":"Alice A","ProfilePicURL":""}}"#;
-        assert_eq!(
-            parse_whois(body).unwrap(),
-            Some(Identity {
-                login: "alice@example.com".into(),
-                display_name: "Alice A".into()
-            })
-        );
-        let tagged =
-            br#"{"UserProfile":{"LoginName":"tagged-devices","DisplayName":"Tagged Devices"}}"#;
-        assert_eq!(parse_whois(tagged).unwrap(), None);
-        assert_eq!(parse_whois(b"{}").unwrap(), None);
-    }
-
-    #[test]
-    fn forwarded_for_only_from_trusted_proxy() {
-        let trusted = vec!["127.0.0.1".parse().unwrap()];
-        let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", "1.2.3.4, 100.64.0.7".parse().unwrap());
-        // From Caddy on loopback: believe the header (right-most untrusted entry).
-        let (ip, port) = client_addr("127.0.0.1:5555".parse().unwrap(), &h, &trusted);
-        assert_eq!(ip.to_string(), "100.64.0.7");
-        assert_eq!(port, None);
-        // Directly from a tailnet peer: ignore the (spoofable) header.
-        let (ip, port) = client_addr("100.64.0.9:4444".parse().unwrap(), &h, &trusted);
-        assert_eq!(ip.to_string(), "100.64.0.9");
-        assert_eq!(port, Some(4444));
-        // IPv4-mapped IPv6 peers are normalised.
-        let (ip, _) = client_addr("[::ffff:127.0.0.1]:1".parse().unwrap(), &h, &trusted);
-        assert_eq!(ip.to_string(), "100.64.0.7");
-    }
-
-    /// What `tailscale serve --https=7610 http://127.0.0.1:7610` sends: a loopback peer, a
-    /// single-entry X-Forwarded-For with the client's tailnet IP (no port), and identity
-    /// headers that labd ignores.
-    #[test]
-    fn tailscale_serve_request_resolves_to_tailnet_client() {
-        let trusted: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()];
-        let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", "100.86.114.76".parse().unwrap());
-        h.insert("x-forwarded-proto", "https".parse().unwrap());
-        h.insert(
-            "tailscale-user-login",
-            "mallory@example.com".parse().unwrap(),
-        );
-        let (ip, port) = client_addr("127.0.0.1:40122".parse().unwrap(), &h, &trusted);
-        assert_eq!(ip.to_string(), "100.86.114.76");
-        assert_eq!(port, None);
-        // IPv6 tailnet client.
-        h.insert("x-forwarded-for", "fd7a:115c:a1e0::1".parse().unwrap());
-        let (ip, _) = client_addr("[::1]:40122".parse().unwrap(), &h, &trusted);
-        assert_eq!(ip.to_string(), "fd7a:115c:a1e0::1");
-        // Identity headers alone (no X-Forwarded-For) leave the loopback peer, which whois
-        // doesn't know, so the request stays unauthenticated.
-        let mut h = HeaderMap::new();
-        h.insert(
-            "tailscale-user-login",
-            "mallory@example.com".parse().unwrap(),
-        );
-        let (ip, _) = client_addr("127.0.0.1:40122".parse().unwrap(), &h, &trusted);
-        assert!(ip.is_loopback());
+    fn cf_auth(kid: &str, jwk: RsaPublicKeyJwk) -> CloudflareAccessAuth {
+        let mut keys = HashMap::new();
+        keys.insert(kid.to_owned(), jwk);
+        CloudflareAccessAuth::with_static_keys(
+            CloudflareAccessConfig {
+                team_domain: "your-team.cloudflareaccess.com".into(),
+                aud: vec!["aud-web-123".into()],
+                allowed_emails: vec!["isaac@example.com".into()],
+            },
+            keys,
+        )
     }
 
     #[tokio::test]
-    async fn whois_over_unix_socket_encodes_ipv6_addr() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn cloudflare_access_jwt_validation_cases() {
+        let (kp, jwk) = test_rsa_keypair();
+        let auth = cf_auth("k1", jwk);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
 
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("tailscaled.sock");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let srv = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
-            let n = stream.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let body = r#"{"UserProfile":{"LoginName":"alice@example.com","DisplayName":"Alice"}}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
+        // Valid human JWT succeeds.
+        let jwt = sign_jwt(
+            &kp,
+            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
+            &serde_json::json!({
+                "iss": "https://your-team.cloudflareaccess.com",
+                "aud": ["aud-web-123"],
+                "exp": now + 300,
+                "iat": now - 10,
+                "type": "app",
+                "sub": "user-sub-1",
+                "email": "Isaac@Example.com",
+            }),
+        );
+        let res = auth.verify_jwt(&jwt).await.unwrap().unwrap();
+        assert_eq!(res.identity.login, "isaac@example.com");
+        assert_eq!(res.method, AuthMethod::CloudflareAccess);
+
+        // Service Token JWT (sub: "", no email, only common_name) is rejected as None (401).
+        let svc_jwt = sign_jwt(
+            &kp,
+            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
+            &serde_json::json!({
+                "iss": "https://your-team.cloudflareaccess.com",
+                "aud": ["aud-web-123"],
+                "exp": now + 300,
+                "iat": now - 10,
+                "type": "app",
+                "sub": "",
+                "common_name": "client-id.access",
+            }),
+        );
+        assert!(auth.verify_jwt(&svc_jwt).await.unwrap().is_none());
+
+        // Valid JWT for an unlisted email returns 403 Forbidden (not 401).
+        let stranger_jwt = sign_jwt(
+            &kp,
+            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
+            &serde_json::json!({
+                "iss": "https://your-team.cloudflareaccess.com",
+                "aud": ["aud-web-123"],
+                "exp": now + 300,
+                "iat": now - 10,
+                "type": "app",
+                "sub": "stranger-1",
+                "email": "mallory@example.com",
+            }),
+        );
+        let err = auth.verify_jwt(&stranger_jwt).await.unwrap_err();
+        assert_eq!(err.code(), "forbidden");
+
+        // Wrong aud rejected.
+        let wrong_aud = sign_jwt(
+            &kp,
+            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
+            &serde_json::json!({
+                "iss": "https://your-team.cloudflareaccess.com",
+                "aud": ["other-aud"],
+                "exp": now + 300,
+                "iat": now - 10,
+                "type": "app",
+                "sub": "u1",
+                "email": "isaac@example.com",
+            }),
+        );
+        assert!(auth.verify_jwt(&wrong_aud).await.unwrap().is_none());
+
+        // Expired JWT rejected.
+        let expired = sign_jwt(
+            &kp,
+            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
+            &serde_json::json!({
+                "iss": "https://your-team.cloudflareaccess.com",
+                "aud": ["aud-web-123"],
+                "exp": now - 120,
+                "iat": now - 300,
+                "type": "app",
+                "sub": "u1",
+                "email": "isaac@example.com",
+            }),
+        );
+        assert!(auth.verify_jwt(&expired).await.unwrap().is_none());
+
+        // alg=none unsigned JWT rejected.
+        let unsigned = format!(
+            "{}.{}.",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"none","kid":"k1"}"#),
+            URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({
+                    "iss": "https://your-team.cloudflareaccess.com",
+                    "aud": ["aud-web-123"],
+                    "exp": now + 300,
+                    "iat": now - 10,
+                    "type": "app",
+                    "sub": "u1",
+                    "email": "isaac@example.com",
+                }))
+                .unwrap()
+            )
+        );
+        assert!(auth.verify_jwt(&unsigned).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn token_route_policy_blocks_admin_and_enforces_scopes() {
+        let all_scopes = TokenClaims {
+            id: Uuid::new_v4(),
+            name: "test".into(),
+            token_prefix: "lab_12345678".into(),
+            scopes: TokenScope::ALL.to_vec(),
+            machine_prefix: None,
+        };
+        // Hard-blocked even with all scopes.
+        for (m, p) in [
+            (Method::GET, "/tokens"),
+            (Method::POST, "/tokens"),
+            (Method::GET, "/users"),
+            (Method::GET, "/audit"),
+            (Method::PATCH, "/host"),
+            (Method::POST, "/agent-profiles/1/reveal-code"),
+            (Method::GET, "/machines/1/login"),
+            (Method::POST, "/machines/1/console"),
+            (Method::GET, "/console/ws"),
+            (Method::POST, "/machines/1/archive"),
+            (Method::POST, "/images/download"),
+        ] {
+            assert!(
+                check_api_token_route(&m, p, &all_scopes).is_err(),
+                "{m} {p} must be hard-blocked for API tokens"
             );
-            stream.write_all(resp.as_bytes()).await.unwrap();
-            req
-        });
-        let t = TailscaleIdentity::new(sock, vec![]);
-        let id = t
-            .identify(Some("[fd7a::1]:80".parse().unwrap()), &HeaderMap::new())
-            .await
-            .unwrap();
-        assert_eq!(
-            id,
-            Some(Identity {
-                login: "alice@example.com".into(),
-                display_name: "Alice".into(),
-            })
-        );
-        let req = srv.await.unwrap();
-        assert!(
-            req.starts_with("GET /localapi/v0/whois?addr=%5Bfd7a%3A%3A1%5D%3A80 HTTP/1.1\r\n"),
-            "{req}"
-        );
-        assert!(
-            req.to_ascii_lowercase()
-                .contains("host: local-tailscaled.sock\r\n"),
-            "{req}"
-        );
-    }
+        }
 
-    #[tokio::test]
-    async fn missing_socket_is_a_backend_error() {
-        let t = TailscaleIdentity::new("/nonexistent/tailscaled.sock".into(), vec![]);
-        let err = t
-            .identify(Some("100.64.0.1:1".parse().unwrap()), &HeaderMap::new())
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), "backend");
-        assert!(err.hint().unwrap().contains("tailscaled"));
+        // Read-only token can read, cannot create VM or exec.
+        let read_only = TokenClaims {
+            scopes: vec![TokenScope::Read],
+            ..all_scopes.clone()
+        };
+        assert!(check_api_token_route(&Method::GET, "/machines", &read_only).is_ok());
+        assert!(check_api_token_route(&Method::POST, "/machines", &read_only).is_err());
+        assert!(check_api_token_route(&Method::POST, "/machines/1/exec", &read_only).is_err());
+
+        // Guest scope allows exec/screenshot/files.
+        let guest_only = TokenClaims {
+            scopes: vec![TokenScope::Guest],
+            ..all_scopes
+        };
+        assert!(check_api_token_route(&Method::POST, "/machines/1/exec", &guest_only).is_ok());
+        assert!(check_api_token_route(&Method::GET, "/machines/1/screenshot", &guest_only).is_ok());
     }
 }

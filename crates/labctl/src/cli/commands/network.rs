@@ -17,53 +17,7 @@ pub(crate) struct NetArgs {
     pub rate: Option<u32>,
 }
 
-/// Parse a CLI network condition (`normal`, `offline`, `isolated`, `slow`, or a preset id)
-/// and validate that `--group` and custom shaping flags match the selected mode.
-pub fn parse_condition(
-    word: &str,
-    group: Option<String>,
-    shaping: Option<lab_core::NetShaping>,
-) -> Result<lab_core::NetworkCondition, ClientError> {
-    use lab_core::{NetworkCondition, NetworkMode};
-    let w = word.trim().to_ascii_lowercase().replace('-', "_");
-    let mut c = match w.as_str() {
-        "normal" => NetworkCondition::of(NetworkMode::Normal),
-        "offline" => NetworkCondition::of(NetworkMode::Offline),
-        "isolated" => NetworkCondition::of(NetworkMode::Isolated),
-        "slow" | "custom" => NetworkCondition::of(NetworkMode::Slow),
-        id => NetworkCondition {
-            preset: Some(id.to_owned()),
-            ..NetworkCondition::of(NetworkMode::Slow)
-        },
-    };
-    if group.is_some() && c.mode != NetworkMode::Isolated {
-        return Err(ClientError::local(
-            "--group only goes with isolated",
-            Some("Use `labctl net MACHINE isolated --group NAME`."),
-        ));
-    }
-    if shaping.is_some() && c.mode != NetworkMode::Slow {
-        return Err(ClientError::local(
-            "--delay, --jitter, --loss and --rate only go with slow",
-            Some("Use `labctl net MACHINE slow --delay 200 --loss 2`."),
-        ));
-    }
-    c.group = group;
-    if c.mode == NetworkMode::Slow && c.preset.is_none() {
-        c.shaping = Some(shaping.ok_or_else(|| {
-            ClientError::local(
-                "slow needs a preset or custom values",
-                Some("Name a preset (`labctl net-conditions`), or add --delay, --loss or --rate."),
-            )
-        })?);
-    } else if shaping.is_some() {
-        return Err(ClientError::local(
-            "a preset has its own values",
-            Some("Use `slow --delay ...` for custom values."),
-        ));
-    }
-    Ok(c)
-}
+pub use lab_mcp::helpers::parse_condition;
 
 pub(crate) async fn net(ctx: &mut Context<'_>, args: NetArgs) -> Result<(), ClientError> {
     let NetArgs {

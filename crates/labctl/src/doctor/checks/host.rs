@@ -123,7 +123,11 @@ pub fn labd(f: &Facts) -> CheckResult {
             let v = parse::labd_health(body)
                 .map(|h| h.version)
                 .unwrap_or_default();
-            pass(ID, T, format!("labd {v} is running at {url}."))
+            if v.is_empty() {
+                pass(ID, T, format!("labd is running at {url}."))
+            } else {
+                pass(ID, T, format!("labd {v} is running at {url}."))
+            }
         }
         LabdProbe::Http { status, .. } => warn(
             ID,

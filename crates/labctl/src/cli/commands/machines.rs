@@ -2,10 +2,7 @@
 
 use std::io::IsTerminal;
 
-use lab_core::{
-    CatalogOs, CatalogResponse, JobState, Machine, OsFamily, ResizeMachineRequest, Resources,
-    SizePreset,
-};
+use lab_core::{JobState, SizePreset};
 use serde_json::Value;
 
 use super::agent::resolve_profile;
@@ -42,136 +39,9 @@ pub(crate) struct ResizeArgs {
     pub wait: bool,
 }
 
-/// Desired resource changes for [`resolve_resize_request`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ResizeSpec {
-    pub size: Option<SizePreset>,
-    pub vcpus: Option<u32>,
-    pub memory_mib: Option<u64>,
-    pub disk_gib: Option<u64>,
-    pub restart: bool,
-}
-
-/// Parse a CLI size preset name (`"small"`, `"medium"`, or `"large"`).
-pub fn parse_size_preset(s: &str) -> Result<SizePreset, ClientError> {
-    match s {
-        "small" => Ok(SizePreset::Small),
-        "medium" => Ok(SizePreset::Medium),
-        "large" => Ok(SizePreset::Large),
-        other => Err(ClientError::local(
-            format!("unknown size preset \"{other}\""),
-            Some("Use small, medium, or large."),
-        )),
-    }
-}
-
-/// Resolve a size preset plus optional per-field overrides into a [`ResizeMachineRequest`] and
-/// the resulting target [`Resources`] for `machine`.
-///
-/// When a preset is selected, its disk size is floored at `machine.resources.disk_gib` so presets
-/// work smoothly on machines whose disk has already been grown. Explicit `vcpus`, `memory_mib`,
-/// or `disk_gib` overrides always win over the preset.
-pub fn resolve_resize_request(
-    machine: &Machine,
-    catalog: Option<&CatalogResponse>,
-    spec: ResizeSpec,
-) -> Result<(ResizeMachineRequest, Resources), ClientError> {
-    if spec.size == Some(SizePreset::Custom) {
-        return Err(ClientError::local(
-            "size must be small, medium, or large",
-            Some("Omit size to change individual vCPU, memory, or disk values."),
-        ));
-    }
-    if spec.size.is_none()
-        && spec.vcpus.is_none()
-        && spec.memory_mib.is_none()
-        && spec.disk_gib.is_none()
-    {
-        return Err(ClientError::local(
-            "say what to change: --size, --cpus, --memory-gib, or --disk-gib",
-            Some("Example: `labctl resize <machine> --size medium --wait`."),
-        ));
-    }
-
-    let preset_res = match spec.size {
-        Some(preset) => {
-            let preset_os = match machine.os {
-                OsFamily::Windows => OsFamily::Windows,
-                _ => OsFamily::Linux,
-            };
-            let res = catalog
-                .and_then(|c| {
-                    c.presets
-                        .iter()
-                        .find(|p| p.id == preset && p.os == preset_os)
-                        .map(|p| Resources {
-                            vcpus: p.vcpus,
-                            memory_mib: p.memory_mib,
-                            disk_gib: p.disk_gib,
-                        })
-                })
-                .or_else(|| Resources::preset(&preset, &machine.os))
-                .ok_or_else(|| {
-                    ClientError::local(
-                        "size must be small, medium, or large",
-                        Some("Omit size to change individual vCPU, memory, or disk values."),
-                    )
-                })?;
-            Some(res)
-        }
-        None => None,
-    };
-
-    let req = ResizeMachineRequest {
-        vcpus: spec.vcpus.or(preset_res.as_ref().map(|p| p.vcpus)),
-        memory_mib: spec
-            .memory_mib
-            .or(preset_res.as_ref().map(|p| p.memory_mib)),
-        disk_gib: spec.disk_gib.or(preset_res
-            .as_ref()
-            .map(|p| p.disk_gib.max(machine.resources.disk_gib))),
-        restart: spec.restart,
-    };
-    let target = Resources {
-        vcpus: req.vcpus.unwrap_or(machine.resources.vcpus),
-        memory_mib: req.memory_mib.unwrap_or(machine.resources.memory_mib),
-        disk_gib: req.disk_gib.unwrap_or(machine.resources.disk_gib),
-    };
-    Ok((req, target))
-}
-
-/// Pick the smallest standard size preset (`Small`, `Medium`, `Large`) that satisfies `entry`'s
-/// catalog minimums (`min`). Falls back to `Small` when `min` is unset, or `Large` if even
-/// `Large` falls short.
-pub fn default_size_for(catalog: &CatalogResponse, entry: &CatalogOs) -> SizePreset {
-    let Some(min) = entry.min.as_ref() else {
-        return SizePreset::Small;
-    };
-    let preset_os = match entry.os {
-        OsFamily::Windows => OsFamily::Windows,
-        _ => OsFamily::Linux,
-    };
-    for size in [SizePreset::Small, SizePreset::Medium, SizePreset::Large] {
-        let resources = catalog
-            .presets
-            .iter()
-            .find(|p| p.id == size && p.os == preset_os)
-            .map(|p| Resources {
-                vcpus: p.vcpus,
-                memory_mib: p.memory_mib,
-                disk_gib: p.disk_gib,
-            })
-            .or_else(|| Resources::preset(&size, &entry.os));
-        if let Some(r) = resources
-            && r.vcpus >= min.vcpus
-            && r.memory_mib >= min.memory_mib
-            && r.disk_gib >= min.disk_gib
-        {
-            return size;
-        }
-    }
-    SizePreset::Large
-}
+pub use lab_mcp::helpers::{
+    ResizeSpec, default_size_for, parse_size_preset, resolve_resize_request,
+};
 
 /// Parse an expiry duration argument for `labctl extend` / `create --expires`:
 /// `7d` or `7` → `Some(7)`, `never`/`none`/`off` → `None`.
@@ -632,7 +502,10 @@ pub(crate) async fn login(ctx: &mut Context<'_>, machine: &str) -> Result<(), Cl
 
 #[cfg(test)]
 mod tests {
-    use lab_core::{CatalogPreset, Estimate, ImageSetup};
+    use lab_core::{
+        CatalogOs, CatalogPreset, CatalogResponse, Estimate, ImageSetup, OsFamily,
+        ResizeMachineRequest, Resources,
+    };
 
     use super::*;
 

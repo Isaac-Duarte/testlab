@@ -26,18 +26,21 @@ describe('agentApi', () => {
 		expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/agent-profiles', {
 			method: 'GET',
 			signal,
+			redirect: 'manual',
 			headers: undefined,
 			body: undefined
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/agent-profiles/prof%2F1', {
 			method: 'GET',
 			signal,
+			redirect: 'manual',
 			headers: undefined,
 			body: undefined
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/machines/vm%2Falpha/agent', {
 			method: 'GET',
 			signal,
+			redirect: 'manual',
 			headers: undefined,
 			body: undefined
 		});
@@ -73,24 +76,28 @@ describe('agentApi', () => {
 		expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/agent-profiles', {
 			method: 'POST',
 			signal: undefined,
+			redirect: 'manual',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify(createBody)
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/agent-profiles/p%2F1', {
 			method: 'PATCH',
 			signal: undefined,
+			redirect: 'manual',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify(updateBody)
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/agent-profiles/p%2F1', {
 			method: 'DELETE',
 			signal: undefined,
+			redirect: 'manual',
 			headers: undefined,
 			body: undefined
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/agent-profiles/p%2F1/reveal-code', {
 			method: 'POST',
 			signal: undefined,
+			redirect: 'manual',
 			headers: undefined,
 			body: undefined
 		});
@@ -100,6 +107,7 @@ describe('agentApi', () => {
 			{
 				method: 'POST',
 				signal: undefined,
+				redirect: 'manual',
 				headers: undefined,
 				body: undefined
 			}
@@ -121,42 +129,49 @@ describe('agentApi', () => {
 		expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/machines/m%2F1/agent/install', {
 			method: 'POST',
 			signal: undefined,
+			redirect: 'manual',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ profile_id: 'p1', start_on_first_boot: false })
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/machines/m%2F1/agent/install', {
 			method: 'POST',
 			signal: undefined,
+			redirect: 'manual',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ profile_id: 'p1', start_on_first_boot: true })
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/machines/m%2F1/agent/uninstall', {
 			method: 'POST',
 			signal: undefined,
+			redirect: 'manual',
 			headers: undefined,
 			body: undefined
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/machines/m%2F1/agent/check', {
 			method: 'POST',
 			signal: undefined,
+			redirect: 'manual',
 			headers: undefined,
 			body: undefined
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(5, '/api/machines/m%2F1/agent/logs', {
 			method: 'POST',
 			signal: undefined,
+			redirect: 'manual',
 			headers: undefined,
 			body: undefined
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(6, '/api/machines/m%2F1/agent/guided-step', {
 			method: 'POST',
 			signal: undefined,
+			redirect: 'manual',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ profile_id: 'p1', index: 2, done: true })
 		});
 		expect(fetchMock).toHaveBeenNthCalledWith(7, '/api/machines/m%2F1/agent/guided-complete', {
 			method: 'POST',
 			signal: undefined,
+			redirect: 'manual',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ profile_id: 'p1' })
 		});

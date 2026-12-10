@@ -57,7 +57,7 @@ api_type! {
 
     pub struct User {
         pub id: Uuid,
-        /// Tailscale login name, e.g. alice@example.com
+        /// User email / login name, e.g. alice@example.com
         pub login: String,
         pub display_name: String,
         pub role: Role,
@@ -78,7 +78,7 @@ api_type! {
         pub id: Uuid,
         pub name: String,
         pub owner_id: Uuid,
-        /// Owner's Tailscale login, for display.
+        /// Owner's login email, for display.
         pub owner_login: String,
         pub os: OsFamily,
         /// Catalog id, e.g. "win11-24h2", "ubuntu-24.04-desktop"

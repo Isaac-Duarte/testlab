@@ -11,6 +11,7 @@ pub mod jobs;
 pub mod machines;
 pub mod settings;
 pub mod snapshots;
+pub mod tokens;
 pub mod users;
 
 pub use archives::*;
@@ -20,6 +21,7 @@ pub use jobs::*;
 pub use machines::*;
 pub use settings::*;
 pub use snapshots::*;
+pub use tokens::*;
 pub use users::*;
 
 use std::path::Path;

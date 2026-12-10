@@ -25,7 +25,7 @@ const DEFAULT_HINTS: Record<string, string> = {
 	network: NETWORK_ERROR.hint ?? FALLBACK_HINT,
 	internal: FALLBACK_HINT,
 	backend: 'Try again in a minute. If it keeps happening, ask an admin.',
-	unauthenticated: 'Open Testlab from a device on the tailnet.',
+	unauthenticated: 'Sign in through Cloudflare Access to continue.',
 	forbidden: 'Ask the owner or an admin.',
 	not_found: 'It may have been deleted. Refresh the page.',
 	conflict: 'Wait a moment, then try again.',

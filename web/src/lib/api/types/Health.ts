@@ -3,9 +3,12 @@
 /**
  * `GET /api/health`
  */
-export type Health = { status: string, version: string, 
+export type Health = { status: string, 
 /**
- * This labd's instance id (stamped into every VM it defines), or `None` when
- * unavailable.
+ * Optional server version (omitted from unauthenticated health responses).
  */
-instance_id: string | null, };
+version?: string, 
+/**
+ * This labd's instance id (omitted from unauthenticated health responses).
+ */
+instance_id?: string, };

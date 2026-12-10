@@ -1,5 +1,6 @@
-//! Tool catalog and JSON Schema definitions exposed by `labctl mcp` (`tools/list`).
+//! Tool catalog, JSON Schema definitions, and scope mapping exposed by MCP (`tools/list`).
 
+use lab_core::TokenScope;
 use serde_json::{Value, json};
 
 use super::protocol::ToolDefinition;
@@ -37,7 +38,81 @@ fn timeout_prop(default_secs: u64) -> Value {
     })
 }
 
-/// Return every tool advertised by `labctl mcp`.
+/// Required [`TokenScope`] for a given MCP tool name, or `None` if unknown.
+pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
+    match tool_name {
+        // Discovery & Jobs + Read-only
+        "host_capacity"
+        | "list_catalog"
+        | "list_images"
+        | "list_agent_profiles"
+        | "list_machines"
+        | "get_machine"
+        | "get_job"
+        | "get_job_logs"
+        | "wait_for_job"
+        | "list_snapshots"
+        | "get_network_options" => Some(TokenScope::Read),
+        // VM Lifecycle, Snapshots, Base Images, Network Conditions
+        "create_machine"
+        | "start_machine"
+        | "stop_machine"
+        | "restart_machine"
+        | "resize_machine"
+        | "delete_machine"
+        | "create_snapshot"
+        | "revert_snapshot"
+        | "delete_snapshot"
+        | "make_base_image"
+        | "set_network_condition" => Some(TokenScope::Vm),
+        // ControlUp Agent E2E
+        "install_agent" | "check_agent_status" | "collect_agent_logs" | "uninstall_agent" => {
+            Some(TokenScope::Agent)
+        }
+        // Guest Inspection & Assertions
+        "guest_exec" | "guest_screenshot" | "guest_push_file" | "guest_pull_file" => {
+            Some(TokenScope::Guest)
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` for tools that can block for tens of seconds or minutes (jobs or guest exec)
+/// and therefore benefit from SSE keep-alive streaming over Cloudflare Tunnel.
+pub fn is_long_running_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "wait_for_job"
+            | "create_machine"
+            | "start_machine"
+            | "stop_machine"
+            | "restart_machine"
+            | "resize_machine"
+            | "delete_machine"
+            | "create_snapshot"
+            | "revert_snapshot"
+            | "delete_snapshot"
+            | "make_base_image"
+            | "install_agent"
+            | "check_agent_status"
+            | "collect_agent_logs"
+            | "uninstall_agent"
+            | "guest_exec"
+    )
+}
+
+/// Return tools filtered by `allowed_scopes` (or every tool when `allowed_scopes` is `None`).
+pub fn tool_definitions_for(allowed_scopes: Option<&[TokenScope]>) -> Vec<ToolDefinition> {
+    let all = tool_definitions();
+    let Some(allowed) = allowed_scopes else {
+        return all;
+    };
+    all.into_iter()
+        .filter(|t| required_scope(t.name).is_some_and(|scope| allowed.contains(&scope)))
+        .collect()
+}
+
+/// Return every tool advertised by the Testlab MCP server.
 pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         // ---- Discovery & Jobs ----
@@ -63,7 +138,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "list_machines",
-            description: "List Testlab machines, optionally filtered by power state or ownership. When --prefix is configured, results are scoped to that prefix by default.",
+            description: "List Testlab machines, optionally filtered by power state or ownership. When a machine prefix is configured, results are scoped to that prefix by default.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -80,7 +155,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "in_prefix_only": {
                         "type": "boolean",
                         "default": true,
-                        "description": "When --prefix is set, only return machines whose names start with the prefix (default: true). Set false for read-only visibility of all machines."
+                        "description": "When a machine prefix is set, only return machines whose names start with the prefix (default: true). Set false for read-only visibility of all machines (ignored when the server enforces prefix isolation)."
                     }
                 },
                 "additionalProperties": false
@@ -154,14 +229,14 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         // ---- VM Lifecycle ----
         ToolDefinition {
             name: "create_machine",
-            description: "Create a new VM from an OS catalog entry or custom base image. Respects --prefix when configured.",
+            description: "Create a new VM from an OS catalog entry or custom base image. Respects the configured machine prefix when set.",
             input_schema: json!({
                 "type": "object",
                 "required": ["name"],
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "Machine name (letters, digits, '.', '_', '-'; max 48 chars). Must start with --prefix if configured."
+                        "description": "Machine name (letters, digits, '.', '_', '-'; max 48 chars). Must start with the configured prefix if set."
                     },
                     "os_variant": {
                         "type": "string",
@@ -660,4 +735,29 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_defined_tool_has_a_scope() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 30);
+        for d in &defs {
+            assert!(
+                required_scope(d.name).is_some(),
+                "tool '{}' is missing a TokenScope mapping",
+                d.name
+            );
+        }
+        let read_only = tool_definitions_for(Some(&[TokenScope::Read]));
+        assert_eq!(read_only.len(), 11);
+        assert!(
+            read_only
+                .iter()
+                .all(|t| required_scope(t.name) == Some(TokenScope::Read))
+        );
+    }
 }

@@ -8,6 +8,8 @@ describe('aliasFor', () => {
 		expect(aliasFor('/new-machine', '?os=win11-24h2')).toBe('/machines/new?os=win11-24h2');
 		expect(aliasFor('/machines')).toBe('/');
 		expect(aliasFor('/settings', '', '#storage')).toBe('/team#storage');
+		expect(aliasFor('/api-tokens')).toBe('/tokens');
+		expect(aliasFor('/account')).toBe('/tokens');
 	});
 	it('keeps a machine id from the singular path', () => {
 		expect(aliasFor('/machine/abc-123')).toBe('/machines/abc-123');

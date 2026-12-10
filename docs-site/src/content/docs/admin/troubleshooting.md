@@ -9,9 +9,13 @@ Start with `sudo labctl doctor` and `journalctl -u labd -n 50`. Every Testlab er
 
 | Symptom | Fix |
 |---|---|
-| "Couldn't identify you" | Not on the tailnet, a tagged device, or `http://127.0.0.1:7610` on the host (no tailnet identity there). Use the tailnet address. |
-| "Couldn't ask Tailscale who you are" | tailscaled is down on the host: `sudo systemctl restart tailscaled`. |
-| The portal address doesn't load | `tailscale serve status` should list the port → `http://127.0.0.1:7610`; HTTPS certificates must be on for the tailnet (Tailscale admin console → DNS). `curl http://127.0.0.1:7610/api/health` on the host checks labd itself. |
+| `401` / "Sign in required" in browser | Check `[auth.cloudflare_access]` in `/etc/labd/labd.toml` (`team_domain`, `aud`, `allowed_emails`). Open `https://testlab.example.com` through Cloudflare Access, not `http://127.0.0.1:7610`. |
+| Session expired in browser | Reload the page so Cloudflare Access can refresh your session. |
+| `403` from `labd` on browser, `labctl`, or `/mcp` | Email is not in `allowed_emails`, `Host`/`Origin` does not match `allowed_hosts`/`public_origin`, a Bearer token is missing a required scope or prefix, or a Bearer token hit a human-only admin route. |
+| `429` Too Many Requests | Rate limit hit (auth failures, `create_machine`, or `guest_exec`). Wait for `Retry-After` and verify token/Access credentials. |
+| `502` / `530` or the portal address doesn't load | Check `systemctl status cloudflared-testlab` and `journalctl -u cloudflared-testlab -n 50`. Confirm `curl -fsS http://127.0.0.1:7610/api/health` succeeds on the host and that the tunnel's remote ingress points to `http://127.0.0.1:7610`. |
+| `cloudflared-testlab` fails to start | Confirm `/etc/cloudflared/testlab.env` exists (`0600 root:root`) with `TUNNEL_TOKEN=...` and no extra spaces, and `which cloudflared` succeeds. Re-run `sudo deploy/install.sh --skip-build`. |
+| `413` uploading an agent installer | Cloudflare Free caps HTTP request bodies at 100 MiB. Use **Download latest** (`POST /api/agent-profiles/{id}/installers/{os}/download`) so the host downloads the installer directly. |
 | "Couldn't reach Testlab" in the browser | labd stopped or restarted: `systemctl status labd`. |
 | The wrong person is admin | Stop labd, then `sudo sqlite3 <data_dir>/labd.sqlite "UPDATE users SET role='admin' WHERE login='you@example.com'"`, start labd. |
 
@@ -23,7 +27,7 @@ Start with `sudo labctl doctor` and `journalctl -u labd -n 50`. Every Testlab er
 | "read-only file system" | A storage setting changed without re-running the installer: `sudo deploy/install.sh --skip-build`. |
 | "No libvirt backend is set up on this host" | `id labd` must list `libvirt`; `sudo systemctl restart labd`; `labctl doctor`. |
 | Jobs failed with "try again" after an upgrade | Expected: labd restarted. Run them again. |
-| Port 7610 is taken | Set `listen` in `labd.toml` and re-run the installer (`--https-port` to publish a different port). |
+| Port 7610 is taken | Set `listen` in `/etc/labd/labd.toml`, update the Cloudflare Tunnel remote ingress target port to match, and re-run `sudo deploy/install.sh --skip-build`. |
 
 ## Machines
 

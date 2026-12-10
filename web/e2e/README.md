@@ -2,7 +2,7 @@
 
 Playwright tests that open the real SPA, served by a real labd in **E2E fake mode**:
 the real API, jobs, database and permission checks, with fake machines (no libvirt),
-fake image files and identities taken from a test cookie instead of Tailscale.
+fake image files and identities taken from a test cookie instead of Cloudflare Access.
 
 They catch what the unit tests (vitest on `src/lib/domain`) can't: layout, wiring
 between components, `$effect`s, dialogs, what each role sees.
@@ -247,7 +247,7 @@ on five docs pages in both themes at both widths. Build the docs first:
 
 ## Identity
 
-There is no Tailscale in fake mode. `labd-e2e` takes the login from:
+There is no Cloudflare Access in fake mode. `labd-e2e` takes the login from:
 
 1. the header `X-Testlab-Test-User: member@example.com`, else
 2. the cookie `testlab_test_user=member@example.com`, else
@@ -274,7 +274,7 @@ reload.
   `/__test` route and never reads the test header. `deploy/install.sh` builds
   `cargo build --release -p labd -p labctl`, which has neither.
 - `labd-e2e` binds 127.0.0.1 whatever you pass, uses a temp folder, an in-memory
-  encryption key and no tailscaled, libvirt or production config.
+  encryption key and no cloudflared, libvirt or production config.
 - `./ci.sh` checks it on every run:
   - the `labd` binary of the default build contains none of the fake-mode markers
     (`TESTLAB-E2E-FAKE-MODE`, `x-testlab-test-user`, `testlab_test_user`, `/__test/reset`),

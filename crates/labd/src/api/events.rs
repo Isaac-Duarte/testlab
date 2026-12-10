@@ -6,8 +6,10 @@
 use std::convert::Infallible;
 
 use axum::extract::State;
+use axum::http::{HeaderName, HeaderValue};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use futures_util::{Stream, StreamExt};
+use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
@@ -26,10 +28,7 @@ fn visible(user: &CurrentUser, e: &Event) -> bool {
 #[utoipa::path(get, path = "/api/events", tag = "events",
     responses((status = 200, content_type = "text/event-stream", body = Event,
         description = "Stream of `data: {\"type\": ..., \"data\": ...}` messages")))]
-pub async fn events(
-    State(st): State<AppState>,
-    user: CurrentUser,
-) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+pub async fn events(State(st): State<AppState>, user: CurrentUser) -> Response {
     let rx = st.events.subscribe();
     let shutdown = st.shutdown.clone().cancelled_owned();
     let stream = BroadcastStream::new(rx)
@@ -39,7 +38,11 @@ pub async fn events(
             async move {
                 match item {
                     // Derived fields (idle countdown) as of now, like GET /api/machines.
+                    // Respect API token machine_prefix / non-imported isolation.
                     Ok(Event::Machine(mut m)) => {
+                        if user.check_machine_prefix(&m).is_err() {
+                            return None;
+                        }
                         crate::lifecycle::decorate(&st, &mut m);
                         Some(Event::Machine(m))
                     }
@@ -52,8 +55,15 @@ pub async fn events(
         .filter_map(|e| async move {
             let e = e?;
             let json = serde_json::to_string(&e).ok()?;
-            Some(Ok(SseEvent::default().data(json)))
+            Some(Ok::<_, Infallible>(SseEvent::default().data(json)))
         })
         .take_until(shutdown);
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    let mut resp = Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp
 }

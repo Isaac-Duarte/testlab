@@ -1,5 +1,5 @@
-//! labd: the Testlab daemon. JSON API under `/api`, background jobs and reconciler,
-//! Tailscale-identity auth, and the embedded web UI.
+//! labd: the Testlab daemon. JSON API under `/api`, Streamable HTTP MCP under `/mcp`,
+//! background jobs and reconciler, Cloudflare Access + Bearer token auth, and the embedded web UI.
 
 pub mod agent;
 pub mod api;
@@ -15,11 +15,13 @@ pub mod estimates;
 pub mod events;
 pub mod fake;
 pub mod guest;
+pub mod hardening;
 pub mod images;
 pub mod jobs;
 pub mod lifecycle;
 pub mod netcond;
 pub mod providers;
+pub mod ratelimit;
 pub mod reconciler;
 pub mod secrets;
 pub mod services;
@@ -57,15 +59,27 @@ pub(crate) fn write_unpoison<T>(m: &std::sync::RwLock<T>) -> std::sync::RwLockWr
     m.write().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The whole HTTP app: `/api/*`, the docs under `/docs/`, and the SPA on everything else.
+/// The whole HTTP app: `/api/*`, `/mcp`, the docs under `/docs/`, and the SPA on everything else.
 pub fn app(state: AppState) -> Router {
+    use axum::middleware::from_fn_with_state;
     use axum::routing::get;
     Router::new()
         .nest("/api", api::router(state.clone()))
+        .merge(api::mcp::router(state.clone()))
         .route("/docs", get(docs::redirect_root))
         .route("/docs/", get(docs::index))
         .route("/docs/{*path}", get(docs::serve))
         .fallback(spa::serve)
-        .layer(TraceLayer::new_for_http())
+        .layer(from_fn_with_state(state.clone(), hardening::harden))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+                // Log method and path only — never query strings (e.g. `?token=`) or auth headers.
+                tracing::info_span!(
+                    "http",
+                    method = %req.method(),
+                    path = %req.uri().path(),
+                )
+            }),
+        )
         .with_state(state)
 }

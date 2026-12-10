@@ -4,6 +4,7 @@ import { LabApiError } from '#lib/api/client.js';
 
 export const keys = {
 	me: ['me'] as const,
+	tokens: ['tokens'] as const,
 	users: ['users'] as const,
 	capacity: ['capacity'] as const,
 	/** `GET /api/host/lifecycle`: expiry on/off, idle stop hours. */

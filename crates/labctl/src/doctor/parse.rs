@@ -117,29 +117,14 @@ pub fn virsh_version(output: &str) -> (Option<String>, Option<String>) {
     (lib, get("Running hypervisor"))
 }
 
-// ---------- tailscale ----------
+// ---------- cloudflare access jwks ----------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct TailscaleStatus {
-    #[serde(rename = "BackendState", default)]
-    pub backend_state: String,
-    /// `null` when logged out.
-    #[serde(rename = "TailscaleIPs", default)]
-    pub ips: Option<Vec<String>>,
-    #[serde(rename = "Self", default)]
-    pub self_node: Option<TailscaleSelf>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct TailscaleSelf {
-    #[serde(rename = "HostName", default)]
-    pub host_name: String,
-    #[serde(rename = "DNSName", default)]
-    pub dns_name: String,
-}
-
-pub fn tailscale_status(json: &str) -> Option<TailscaleStatus> {
-    serde_json::from_str(json).ok()
+/// Check whether a Cloudflare Access `/cdn-cgi/access/certs` response contains at least one JWK.
+pub fn has_jwks_keys(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v.get("keys")?.as_array().map(|a| !a.is_empty()))
+        .unwrap_or(false)
 }
 
 // ---------- /proc/mounts ----------
@@ -410,7 +395,6 @@ pub fn secure_boot_vars<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doctor::fixtures::TAILSCALE_RUNNING;
 
     const CPUINFO_INTEL: &str = "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr vmx smx est tm2 ssse3\nbugs\t\t: spectre_v1\n\nprocessor\t: 1\nvendor_id\t: GenuineIntel\nflags\t\t: fpu vmx\n";
     const CPUINFO_AMD: &str =
@@ -473,20 +457,10 @@ mod tests {
     }
 
     #[test]
-    fn tailscale_parsing() {
-        let s = tailscale_status(TAILSCALE_RUNNING).unwrap();
-        assert_eq!(s.backend_state, "Running");
-        assert_eq!(s.ips.unwrap()[0], "100.72.124.41");
-        let me = s.self_node.unwrap();
-        assert_eq!(me.host_name, "tumbleweed");
-        assert_eq!(me.dns_name, "tumbleweed.tail26e6c8.ts.net.");
-
-        let s =
-            tailscale_status(r#"{"BackendState":"NeedsLogin","TailscaleIPs":null,"Self":null}"#)
-                .unwrap();
-        assert_eq!(s.backend_state, "NeedsLogin");
-        assert!(s.ips.is_none() && s.self_node.is_none());
-        assert!(tailscale_status("failed to connect to local tailscaled").is_none());
+    fn jwks_parsing() {
+        assert!(has_jwks_keys(crate::doctor::fixtures::CF_JWKS_OK));
+        assert!(!has_jwks_keys(r#"{"keys":[]}"#));
+        assert!(!has_jwks_keys("not json"));
     }
 
     #[test]

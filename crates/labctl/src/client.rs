@@ -6,6 +6,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use lab_core::{
     AgentProfile, ApiError, CatalogResponse, CreateMachineRequest, CreateMachineResponse,
     GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
@@ -13,6 +14,9 @@ use lab_core::{
     MachineLogin, MakeImageRequest, MakeImageResponse, NetworkCondition, NetworkOptions,
     ResizeMachineRequest, Snapshot, UpdateMachineRequest, User,
 };
+pub use lab_mcp::error::{ClientError, ClientResult};
+pub use lab_mcp::helpers::{encode_segment, is_finished, resolve_image, resolve_machine};
+use lab_mcp::{ApiTransport, HttpMethod};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -22,81 +26,30 @@ pub const DEFAULT_URL: &str = "http://127.0.0.1:7610";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum ClientError {
-    /// labd answered with a non-2xx status.
-    Api { status: u16, error: ApiError },
-    /// Couldn't talk to labd at all.
-    Unreachable { url: String, detail: String },
-    /// A problem on our side (bad input, unexpected response).
-    Local {
-        message: String,
-        hint: Option<String>,
-    },
+/// Optional authentication headers sent by [`Client`] on every request.
+#[derive(Debug, Clone, Default)]
+pub struct ClientAuth {
+    /// Bearer API token (`Authorization: Bearer <token>`).
+    pub token: Option<String>,
+    /// Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`).
+    pub cf_client_id: Option<String>,
+    /// Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`).
+    pub cf_client_secret: Option<String>,
 }
-
-impl ClientError {
-    pub fn local(message: impl Into<String>, hint: Option<&str>) -> Self {
-        Self::Local {
-            message: message.into(),
-            hint: hint.map(str::to_owned),
-        }
-    }
-
-    pub fn message(&self) -> String {
-        match self {
-            Self::Api { error, .. } => error.message.clone(),
-            Self::Unreachable { url, detail } => format!("can't reach labd at {url} ({detail})"),
-            Self::Local { message, .. } => message.clone(),
-        }
-    }
-
-    pub fn hint(&self) -> Option<String> {
-        match self {
-            Self::Api { error, .. } => error.hint.clone(),
-            Self::Unreachable { .. } => Some(
-                "Is labd running? `labctl doctor` checks it. Otherwise pass --url (or set LABCTL_URL)."
-                    .into(),
-            ),
-            Self::Local { hint, .. } => hint.clone(),
-        }
-    }
-
-    /// What `labctl` prints on stderr: the message, then the hint, then (for auth
-    /// failures) how CLI auth works.
-    pub fn render(&self) -> String {
-        let mut out = format!("error: {}\n", self.message());
-        if let Some(h) = self.hint() {
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("  hint: {h}\n"));
-        }
-        if matches!(self, Self::Api { status: 401, .. }) {
-            out.push_str(
-                "  note: labd knows you by your Tailscale identity, and requests from 127.0.0.1 have none. \
-                 Use the portal's tailnet address with --url, or run labd in dev mode. See `labctl --help`.\n",
-            );
-        }
-        out
-    }
-}
-
-impl fmt::Display for ClientError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message())
-    }
-}
-
-impl std::error::Error for ClientError {}
-
-pub type ClientResult<T> = Result<T, ClientError>;
 
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     base: String,
+    auth: ClientAuth,
 }
 
 impl Client {
     pub fn new(base_url: &str) -> ClientResult<Self> {
+        Self::with_auth(base_url, ClientAuth::default())
+    }
+
+    pub fn with_auth(base_url: &str, auth: ClientAuth) -> ClientResult<Self> {
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
@@ -106,7 +59,26 @@ impl Client {
         Ok(Self {
             http,
             base: base_url.trim_end_matches('/').to_owned(),
+            auth,
         })
+    }
+
+    fn apply_auth(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(tok) = self.auth.token.as_deref().filter(|s| !s.is_empty()) {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        if let Some(id) = self.auth.cf_client_id.as_deref().filter(|s| !s.is_empty()) {
+            req = req.header("CF-Access-Client-Id", id);
+        }
+        if let Some(secret) = self
+            .auth
+            .cf_client_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            req = req.header("CF-Access-Client-Secret", secret);
+        }
+        req
     }
 
     pub fn base_url(&self) -> &str {
@@ -131,7 +103,7 @@ impl Client {
         timeout: Option<Duration>,
     ) -> ClientResult<Value> {
         let url = format!("{}{path}", self.base);
-        let mut req = self.http.request(method, &url);
+        let mut req = self.apply_auth(self.http.request(method, &url));
         if let Some(t) = timeout {
             req = req.timeout(t);
         }
@@ -330,7 +302,7 @@ impl Client {
         timeout: Option<Duration>,
     ) -> ClientResult<Vec<u8>> {
         let url = format!("{}{path}", self.base);
-        let mut req = self.http.get(&url);
+        let mut req = self.apply_auth(self.http.get(&url));
         if let Some(t) = timeout {
             req = req.timeout(t);
         }
@@ -637,120 +609,28 @@ impl Client {
     }
 }
 
-pub fn is_finished(job: &Job) -> bool {
-    use lab_core::JobState::{Cancelled, Failed, Succeeded};
-    matches!(job.state, Succeeded | Failed | Cancelled)
-}
+#[async_trait]
+impl ApiTransport for Client {
+    async fn request_json(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        body: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> ClientResult<Value> {
+        let m = match method {
+            HttpMethod::Get => reqwest::Method::GET,
+            HttpMethod::Post => reqwest::Method::POST,
+            HttpMethod::Put => reqwest::Method::PUT,
+            HttpMethod::Patch => reqwest::Method::PATCH,
+            HttpMethod::Delete => reqwest::Method::DELETE,
+        };
+        self.request_with_timeout(m, path, body, timeout).await
+    }
 
-/// RFC 3986 unreserved characters left unencoded in a path segment.
-const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
-
-/// Percent-encode a path segment (snapshot names are restricted, but be safe).
-fn encode_segment(s: &str) -> String {
-    percent_encoding::utf8_percent_encode(s, SEGMENT).to_string()
-}
-
-/// Resolve an [`Image`] by exact id, exact or case-insensitive name, or unique id prefix.
-///
-/// Mirrors [`resolve_machine`] so `labctl create --image`, `labctl image delete/backup`, and
-/// `labctl mcp` all accept image names as advertised in `--help` while keeping UUID and unique
-/// prefix lookups working.
-pub fn resolve_image<'a>(images: &'a [Image], query: &str) -> ClientResult<&'a Image> {
-    if let Ok(id) = query.parse::<Uuid>()
-        && let Some(img) = images.iter().find(|i| i.id == id)
-    {
-        return Ok(img);
+    async fn get_bytes(&self, path: &str, timeout: Option<Duration>) -> ClientResult<Vec<u8>> {
+        self.download_with_timeout(path, timeout).await
     }
-    let by_name: Vec<&Image> = images.iter().filter(|i| i.name == query).collect();
-    match by_name.len() {
-        1 => return Ok(by_name[0]),
-        n if n > 1 => {
-            let ids: Vec<String> = by_name.iter().map(|i| i.id.to_string()).collect();
-            return Err(ClientError::local(
-                format!("{n} images are called '{query}'"),
-                Some(&format!("Use the id instead: {}", ids.join(", "))),
-            ));
-        }
-        _ => {}
-    }
-    let q_lower = query.to_lowercase();
-    let by_ci_name: Vec<&Image> = images
-        .iter()
-        .filter(|i| i.name.to_lowercase() == q_lower)
-        .collect();
-    match by_ci_name.len() {
-        1 => return Ok(by_ci_name[0]),
-        n if n > 1 => {
-            let ids: Vec<String> = by_ci_name.iter().map(|i| i.id.to_string()).collect();
-            return Err(ClientError::local(
-                format!("{n} images match the name '{query}'"),
-                Some(&format!("Use the id instead: {}", ids.join(", "))),
-            ));
-        }
-        _ => {}
-    }
-    let q_hex = query.to_ascii_lowercase();
-    if !q_hex.is_empty() && q_hex.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-        let by_id: Vec<&Image> = images
-            .iter()
-            .filter(|i| i.id.to_string().starts_with(&q_hex))
-            .collect();
-        match by_id.len() {
-            1 => return Ok(by_id[0]),
-            n if n > 1 => {
-                return Err(ClientError::local(
-                    format!("'{query}' matches {n} image ids"),
-                    Some("Type more of the id."),
-                ));
-            }
-            _ => {}
-        }
-    }
-    Err(ClientError::local(
-        format!("There's no image called '{query}'"),
-        Some("Run `labctl images` to list names and ids."),
-    ))
-}
-
-/// Resolve a [`Machine`] by exact name or unique id prefix (at least 4 hex characters).
-pub fn resolve_machine<'a>(machines: &'a [Machine], query: &str) -> ClientResult<&'a Machine> {
-    let by_name: Vec<&Machine> = machines.iter().filter(|m| m.name == query).collect();
-    match by_name.len() {
-        1 => return Ok(by_name[0]),
-        n if n > 1 => {
-            let ids: Vec<String> = by_name.iter().map(|m| m.id.to_string()).collect();
-            return Err(ClientError::local(
-                format!("{n} machines are called '{query}'"),
-                Some(&format!("Use the id instead: {}", ids.join(", "))),
-            ));
-        }
-        _ => {}
-    }
-    let q = query.to_ascii_lowercase();
-    if q.len() >= 4 && q.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-        let by_id: Vec<&Machine> = machines
-            .iter()
-            .filter(|m| m.id.to_string().starts_with(&q))
-            .collect();
-        match by_id.len() {
-            1 => return Ok(by_id[0]),
-            n if n > 1 => {
-                return Err(ClientError::local(
-                    format!("'{query}' matches {n} machine ids"),
-                    Some("Type more of the id."),
-                ));
-            }
-            _ => {}
-        }
-    }
-    Err(ClientError::local(
-        format!("There's no machine called '{query}' that you can see"),
-        Some("Run `labctl machines` to list names and ids."),
-    ))
 }
 
 #[cfg(test)]
@@ -940,13 +820,13 @@ pub(crate) mod tests {
             error: ApiError {
                 code: "unauthenticated".into(),
                 message: "Couldn't identify you".into(),
-                hint: Some("Open Testlab from a device on the tailnet".into()),
+                hint: Some("Sign in through Cloudflare Access or pass a Bearer API token".into()),
                 field: None,
             },
         };
         let r = e.render();
         assert!(r.starts_with(
-            "error: Couldn't identify you\n  hint: Open Testlab from a device on the tailnet\n  note: "
+            "error: Couldn't identify you\n  hint: Sign in through Cloudflare Access or pass a Bearer API token\n  note: "
         ));
         let e = ClientError::Unreachable {
             url: "http://127.0.0.1:1".into(),

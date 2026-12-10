@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Everything with the sidebar. Waits for "who am I" first: pages can rely on the session.
-	import { LabApiError } from '#lib/api/client.js';
+	import { isUnauthenticated, LabApiError, SESSION_EXPIRED_ERROR } from '#lib/api/client.js';
+	import { live } from '#lib/data/live.svelte.js';
 	import { meQuery } from '#lib/data/queries.svelte.js';
 	import Shell from '#lib/shell/Shell.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
@@ -10,10 +11,33 @@
 
 	let { children }: LayoutProps = $props();
 	const me = meQuery();
-	const signedOut = $derived(me.error instanceof LabApiError && me.error.status === 401);
+	const sessionExpired = $derived(
+		live.status === 'expired' ||
+			(me.error instanceof LabApiError && me.error.body.message === SESSION_EXPIRED_ERROR.message)
+	);
+	const signedOut = $derived(sessionExpired || isUnauthenticated(me.error));
 </script>
 
-{#if me.data}
+{#if signedOut}
+	<main
+		style="max-width:560px;margin:12vh auto;padding:0 16px;display:flex;flex-direction:column;gap:20px"
+	>
+		<div style="display:flex;gap:8px;align-items:center"><Logo /></div>
+		<h1 style="font-size:var(--text-3xl);line-height:40px">
+			{sessionExpired ? 'Your session expired' : 'Couldn’t identify you'}
+		</h1>
+		<p style="font-size:16px;line-height:24px" class="muted">
+			{sessionExpired
+				? 'Your Cloudflare Access session expired. Sign in again to continue using Testlab.'
+				: 'Sign in through Cloudflare Access to open Testlab.'}
+		</p>
+		<div class="row">
+			<button type="button" class="btn btn-pri" onclick={() => window.location.reload()}>
+				Sign in
+			</button>
+		</div>
+	</main>
+{:else if me.data}
 	<Shell me={me.data}>{@render children()}</Shell>
 {:else if me.isPending}
 	<div class="app" aria-busy="true">
@@ -35,16 +59,6 @@
 		style="max-width:560px;margin:12vh auto;padding:0 16px;display:flex;flex-direction:column;gap:20px"
 	>
 		<div style="display:flex;gap:8px;align-items:center"><Logo /></div>
-		{#if signedOut}
-			<h1 style="font-size:var(--text-3xl);line-height:40px">Couldn’t identify you</h1>
-			<p style="font-size:16px;line-height:24px" class="muted">
-				Open Testlab from a device on the tailnet, using the address your admin gave you.
-			</p>
-			<div class="row">
-				<button type="button" class="btn btn-pri" onclick={() => me.refetch()}>Try again</button>
-			</div>
-		{:else}
-			<ErrorNote error={me.error} context="Couldn’t open Testlab" onretry={() => me.refetch()} />
-		{/if}
+		<ErrorNote error={me.error} context="Couldn’t open Testlab" onretry={() => me.refetch()} />
 	</main>
 {/if}

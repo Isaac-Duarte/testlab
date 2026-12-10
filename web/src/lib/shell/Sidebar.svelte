@@ -27,6 +27,7 @@
 	const main: { href: string; icon: IconName; label: string; tour?: string }[] = [
 		{ href: '/', icon: 'machines', label: 'Machines', tour: 'machines' },
 		{ href: '/images', icon: 'images', label: 'Images', tour: 'images' },
+		{ href: '/tokens', icon: 'key', label: 'API tokens' },
 		{ href: '/help', icon: 'help', label: 'Help', tour: 'help' }
 	];
 	const admin: { href: string; icon: IconName; label: string }[] = [

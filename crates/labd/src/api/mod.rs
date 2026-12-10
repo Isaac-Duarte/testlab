@@ -21,18 +21,26 @@ pub mod images;
 pub mod jobs;
 pub mod lifecycle;
 pub mod machines;
+pub mod mcp;
 pub mod network;
 pub mod settings;
 pub mod snapshots;
 pub mod team;
+pub mod tokens;
 pub mod tour;
 pub mod users;
+
+/// Default body size cap for `/api/*` requests (1 MiB).
+const DEFAULT_API_BODY_LIMIT_BYTES: usize = 1024 * 1024;
+/// Explicit body size cap for agent installer uploads (100 MiB, matching Cloudflare Free limit).
+const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
 
 #[derive(OpenApi)]
 #[openapi(
     info(
         title = "Testlab API",
-        description = "labd JSON API. Every request is authenticated by Tailscale identity. \
+        description = "labd JSON API. Requests authenticate via Cloudflare Access JWT (human browser) \
+                       or scoped Bearer API tokens (CLI and remote MCP). \
                        Every non-2xx response body is an ApiError.",
     ),
     paths(
@@ -40,6 +48,9 @@ pub mod users;
         users::me,
         tour::get_tour,
         tour::put_tour,
+        tokens::list_tokens,
+        tokens::create_token,
+        tokens::revoke_token,
         users::list_users,
         users::update_user,
         users::list_audit,
@@ -142,6 +153,10 @@ pub mod users;
         lab_core::Event,
         lab_core::AuditEntry,
         lab_core::Health,
+        lab_core::TokenScope,
+        lab_core::ApiToken,
+        lab_core::CreateTokenRequest,
+        lab_core::CreateTokenResponse,
         lab_core::CreateMachineRequest,
         lab_core::CreateMachineResponse,
         lab_core::CreateMachinesRequest,
@@ -211,6 +226,7 @@ pub mod users;
     )),
     tags(
         (name = "me", description = "The signed-in user"),
+        (name = "tokens", description = "Scoped Bearer API tokens (human sessions only)"),
         (name = "machines", description = "Test machines"),
         (name = "snapshots", description = "Machine snapshots"),
         (name = "jobs", description = "Long-running operations"),
@@ -224,10 +240,20 @@ pub mod users;
 )]
 pub struct ApiDoc;
 
-pub fn router(state: AppState) -> Router<AppState> {
-    let protected = Router::new()
+/// Protected `/api/*` routes (without the outer `require_user` middleware).
+///
+/// Reused in-process by `POST /mcp` (`api::mcp::InProcessTransport`) after `/mcp` has already
+/// authenticated the caller and attached [`crate::auth::CurrentUser`] to request extensions.
+pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
+    Router::new()
         .route("/me", get(users::me))
         .route("/me/tour", get(tour::get_tour).put(tour::put_tour))
+        .route(
+            "/tokens",
+            get(tokens::list_tokens).post(tokens::create_token),
+        )
+        .route("/tokens/{id}", axum::routing::delete(tokens::revoke_token))
+        .route("/openapi.json", get(openapi_json))
         .route("/users", get(users::list_users))
         .route("/users/{id}", axum::routing::patch(users::update_user))
         .route("/audit", get(users::list_audit))
@@ -331,8 +357,9 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/agent-profiles/{id}/reveal-code", post(agent::reveal_code))
         .route(
             "/agent-profiles/{id}/installers/{os}",
-            axum::routing::put(agent::upload_installer)
-                .layer(axum::extract::DefaultBodyLimit::disable()),
+            axum::routing::put(agent::upload_installer).layer(
+                axum::extract::DefaultBodyLimit::max(INSTALLER_BODY_LIMIT_BYTES),
+            ),
         )
         .route(
             "/agent-profiles/{id}/installers/{os}/download",
@@ -356,16 +383,20 @@ pub fn router(state: AppState) -> Router<AppState> {
             post(agent::guided_complete),
         )
         // Inside require_user: only signed-in, successful actions count as activity.
-        .route_layer(from_fn_with_state(
-            state.clone(),
-            crate::lifecycle::track_activity,
+        .route_layer(from_fn_with_state(state, crate::lifecycle::track_activity))
+        .layer(axum::middleware::from_fn(run_to_completion))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            DEFAULT_API_BODY_LIMIT_BYTES,
         ))
+}
+
+pub fn router(state: AppState) -> Router<AppState> {
+    let protected = protected_routes(state.clone())
         .route_layer(from_fn_with_state(state, crate::auth::require_user));
 
     Router::new()
         .merge(protected)
         .route("/health", get(health))
-        .route("/openapi.json", get(openapi_json))
         .fallback(not_found)
         .layer(axum::middleware::from_fn(run_to_completion))
 }
@@ -395,14 +426,14 @@ async fn run_to_completion(
     }
 }
 
-/// Liveness check (no auth). Also names this labd's instance id, for telling
-/// several labds on one host apart.
+/// Minimal unauthenticated liveness check (omits `version` and `instance_id` to avoid leaking
+/// host metadata on internet-facing deployments).
 #[utoipa::path(get, path = "/api/health", tag = "host", responses((status = 200, body = Health)))]
-pub async fn health(axum::extract::State(st): axum::extract::State<AppState>) -> ApiJson<Health> {
+pub async fn health() -> ApiJson<Health> {
     ApiJson(Health {
         status: "ok".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
-        instance_id: crate::db::instance_id(&st.db).await.ok(),
+        version: None,
+        instance_id: None,
     })
 }
 

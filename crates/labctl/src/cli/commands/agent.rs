@@ -9,47 +9,7 @@ use crate::cli::args::AgentCommand;
 use crate::client::ClientError;
 use crate::render;
 
-/// Resolve an [`lab_core::AgentProfile`] by case-insensitive name, id, or unique id prefix.
-///
-/// When `query` is `None`, succeeds only if exactly one profile exists so callers do not need
-/// to pass `--profile` on single-profile hosts.
-pub fn resolve_profile<'a>(
-    ps: &'a [lab_core::AgentProfile],
-    query: Option<&str>,
-) -> Result<&'a lab_core::AgentProfile, ClientError> {
-    let Some(q) = query else {
-        return match ps {
-            [one] => Ok(one),
-            [] => Err(ClientError::local(
-                "there are no agent profiles yet",
-                Some("An admin creates one on the Agent profiles page."),
-            )),
-            _ => Err(ClientError::local(
-                "there's more than one agent profile",
-                Some("Pick one with --profile NAME (see `labctl agent-profiles`)."),
-            )),
-        };
-    };
-    let ql = q.to_lowercase();
-    if let Some(p) = ps.iter().find(|p| p.name.to_lowercase() == ql) {
-        return Ok(p);
-    }
-    let found: Vec<_> = ps
-        .iter()
-        .filter(|p| p.id.to_string().starts_with(&ql))
-        .collect();
-    match found.as_slice() {
-        [one] => Ok(one),
-        [] => Err(ClientError::local(
-            format!("no agent profile called \"{q}\""),
-            Some("See `labctl agent-profiles`."),
-        )),
-        _ => Err(ClientError::local(
-            format!("\"{q}\" matches more than one profile"),
-            Some("Type more of the id, or use the name."),
-        )),
-    }
-}
+pub use lab_mcp::helpers::resolve_profile;
 
 pub(crate) async fn profiles(ctx: &mut Context<'_>) -> Result<(), ClientError> {
     let (ps, raw) = ctx.client.agent_profiles().await?;

@@ -12,9 +12,11 @@ publish = false
 [workspace.dependencies]
 lab-core = { path = "crates/lab-core" }
 lab-libvirt = { path = "crates/lab-libvirt" }
+lab-mcp = { path = "crates/lab-mcp" }
 labd = { path = "crates/labd" }
 lab-guac = { path = "crates/lab-guac" }
 anyhow = "1"
+aws-lc-rs = { version = "1", default-features = false }
 thiserror = "2"
 async-trait = "0.1"
 tokio = { version = "1", default-features = false }
@@ -44,6 +46,7 @@ rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
 tokio-tungstenite = "0.29"
 sha2 = "0.11"
+subtle = "2"
 hex = "0.4"
 base64 = "0.23"
 roxmltree = "0.21"

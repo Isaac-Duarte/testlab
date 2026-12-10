@@ -17,7 +17,7 @@ Testlab command-line tool: check the host (`doctor`) and drive labd's API
 Usage: labctl [OPTIONS] <COMMAND>
 
 Commands:
-  doctor           Check that this host is ready for Testlab (KVM, libvirt, TPM, Tailscale, disk...), with a "Fix:" line for anything that isn't
+  doctor           Check that this host is ready for Testlab (KVM, libvirt, TPM, Cloudflare Access, disk...), with a "Fix:" line for anything that isn't
   me               Who labd thinks you are, and your quota
   machines         List the team's machines (everyone sees every machine)
   machine          Show one machine and its snapshots
@@ -53,10 +53,25 @@ Commands:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -68,17 +83,16 @@ Options:
           Print version
 
 Authentication:
-  labd has no passwords or tokens: it identifies every caller by Tailscale identity
-  (it asks tailscaled who owns the connecting address). So:
-  - From your own computer on the tailnet, point --url at the portal's tailnet address,
-    e.g. --url https://testlab.<your-tailnet>.ts.net (or wherever Caddy/`tailscale serve`
-    exposes labd).
-  - On the host itself, requests to 127.0.0.1 carry no Tailscale identity and get
-    "Couldn't identify you". Either use the host's tailnet address (as above), or
-    run labd in dev mode (`dev_user = "you@example.com"` in labd.toml, or
-    LABD_DEV_USER=you@example.com), which treats every request as that user. Never use
-    dev mode in production.
-  Set LABCTL_URL once instead of passing --url every time.
+  labctl authenticates to labd using a scoped Bearer API token (minted in the Testlab web
+  portal or on the host via `labd token create`), plus Cloudflare Access Service Token headers
+  when labd sits behind Cloudflare Access:
+  - Pass --url / LABCTL_URL (e.g. https://testlab.example.com) and --token / LABCTL_TOKEN.
+  - When behind Cloudflare Access, also pass --cf-client-id / CF_ACCESS_CLIENT_ID and
+    --cf-client-secret / CF_ACCESS_CLIENT_SECRET.
+  - Or store defaults in ~/.config/labctl/config.toml (mode 0600) with keys `url`, `token`,
+    `cf_access_client_id`, and `cf_access_client_secret`.
+  - For local development without auth, run labd with `dev_user = "you@example.com"`
+    (LABD_DEV_USER=you@example.com). Never use dev mode in production.
 
   `labctl doctor` needs none of this: it checks the host directly (labd is optional).
 
@@ -90,7 +104,7 @@ Exit codes: 0 = OK. doctor: 1 = warnings only, 2 = at least one failure.
 ## labctl doctor
 
 ```text
-Check that this host is ready for Testlab (KVM, libvirt, TPM, Tailscale, disk...), with a "Fix:" line for anything that isn't.
+Check that this host is ready for Testlab (KVM, libvirt, TPM, Cloudflare Access, disk...), with a "Fix:" line for anything that isn't.
 
 Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run it with sudo to also verify Docker's firewall rules.
 
@@ -101,23 +115,33 @@ Options:
           Where Testlab keeps VM disks and images (labd's `data_dir`). Default: `data_dir` from --config, else /srv/controlup/testlab-data
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
       --config <CONFIG>
-          labd's config, read (if readable) for `data_dir`, `library_dir`, `archive_dir` and their drives
+          labd's config, read (if readable) for `data_dir`, `library_dir`, `archive_dir`, their drives, and `[auth.cloudflare_access]`
           
           [default: /etc/labd/labd.toml]
 
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
       --json
           Print raw JSON instead of tables (for scripts)
-
-      --tailscale-socket <TAILSCALE_SOCKET>
-          tailscaled's LocalAPI socket (labd's `tailscale_socket`)
-          
-          [default: /var/run/tailscale/tailscaled.sock]
 
   -h, --help
           Print help (see a summary with '-h')
@@ -132,10 +156,25 @@ Usage: labctl me [OPTIONS]
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -153,10 +192,25 @@ Usage: labctl machines [OPTIONS]
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -178,10 +232,25 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -206,27 +275,42 @@ Options:
           Catalog id of the OS, e.g. ubuntu-24.04-server or win11-24h2 (see `labctl catalog`). Optional with --image
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
-
-      --json
-          Print raw JSON instead of tables (for scripts)
 
       --size <SIZE>
           Size preset: small, medium, or large (defaults to the smallest preset that fits the OS; see `labctl catalog`)
           
           [possible values: small, medium, large]
 
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
       --cpus <CPUS>
           Custom size: vCPUs (with --memory-gib and --disk-gib; overrides --size)
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --memory-gib <MEMORY_GIB>
           Custom size: memory in GiB
 
       --disk-gib <DISK_GIB>
           Custom size: disk in GiB
+
+      --json
+          Print raw JSON instead of tables (for scripts)
 
       --image <IMAGE>
           A base image made from a machine (name or id, see `labctl images`)
@@ -274,7 +358,7 @@ Options:
           isolated: machines with the same group reach each other (default: your other isolated machines without a group)
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
@@ -282,14 +366,29 @@ Options:
       --delay <DELAY>
           slow: added round-trip latency in ms
 
-      --json
-          Print raw JSON instead of tables (for scripts)
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
 
       --jitter <JITTER>
           slow: latency variation in ms
 
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
       --loss <LOSS>
           slow: packet loss in percent
+
+      --json
+          Print raw JSON instead of tables (for scripts)
 
       --rate <RATE>
           slow: bandwidth cap each way in kbit/s
@@ -307,10 +406,25 @@ Usage: labctl net-conditions [OPTIONS]
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -332,10 +446,25 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -360,10 +489,25 @@ Options:
           Power off immediately instead of a graceful shutdown
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -385,10 +529,25 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -415,7 +574,7 @@ Options:
           [possible values: small, medium, large]
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
@@ -423,14 +582,29 @@ Options:
       --cpus <CPUS>
           New vCPU count (overrides --size if both given)
 
-      --json
-          Print raw JSON instead of tables (for scripts)
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
 
       --memory-gib <MEMORY_GIB>
           New memory in GiB (overrides --size if both given)
 
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
       --disk-gib <DISK_GIB>
           New disk size in GiB, grow-only (overrides --size if both given)
+
+      --json
+          Print raw JSON instead of tables (for scripts)
 
       --restart
           If the machine is running, stop it first, apply the new size, and start it again
@@ -455,13 +629,28 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
       --wait
           Wait for the archive to finish
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -486,16 +675,31 @@ Options:
           Start it once it's back
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
-      --json
-          Print raw JSON instead of tables (for scripts)
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
 
       --wait
           Wait for the restore to finish
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
 
   -h, --help
           Print help
@@ -522,16 +726,31 @@ Options:
           [default: ""]
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
-      --json
-          Print raw JSON instead of tables (for scripts)
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
 
       --wait
           Wait for the image to be ready
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
 
   -h, --help
           Print help
@@ -550,7 +769,7 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
@@ -558,11 +777,26 @@ Options:
   -y, --yes
           Don't ask for confirmation
 
-      --json
-          Print raw JSON instead of tables (for scripts)
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
 
       --wait
           Wait for the delete to finish
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
 
   -h, --help
           Print help
@@ -584,10 +818,25 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -614,10 +863,25 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -647,16 +911,31 @@ Options:
           [default: ""]
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
-      --json
-          Print raw JSON instead of tables (for scripts)
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
 
       --wait
           Wait for the snapshot to finish
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
 
   -h, --help
           Print help
@@ -678,13 +957,28 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
       --wait
           Wait for the revert to finish
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -705,10 +999,25 @@ Options:
           Only jobs for this machine (name, id, or id prefix)
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -726,10 +1035,25 @@ Usage: labctl capacity [OPTIONS]
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -747,10 +1071,25 @@ Usage: labctl catalog [OPTIONS]
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -768,10 +1107,25 @@ Usage: labctl images [OPTIONS]
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -800,10 +1154,25 @@ Commands:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -828,13 +1197,28 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
       --wait
           Wait for the checksum to finish
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -856,13 +1240,28 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
       --wait
           Wait for the download to finish
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -884,7 +1283,7 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
@@ -892,11 +1291,26 @@ Options:
       --wait
           Wait for the build to finish (up to 3 hours)
 
-      --json
-          Print raw JSON instead of tables (for scripts)
-
       --keep-vm-on-failure
           If the build fails, keep the stopped build VM to look at
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
 
   -h, --help
           Print help
@@ -915,10 +1329,25 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -940,13 +1369,28 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
       --wait
           Wait for the backup to finish
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -964,10 +1408,25 @@ Usage: labctl image backups [OPTIONS]
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -989,13 +1448,28 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
       --wait
           Wait for the restore to finish
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -1017,10 +1491,25 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -1042,10 +1531,25 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -1077,16 +1581,31 @@ Options:
           Run the command through the guest OS shell (`/bin/sh -lc` on Linux, PowerShell on Windows)
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
-      --json
-          Print raw JSON instead of tables (for scripts)
-
       --timeout <SECS>
           Maximum seconds to wait for the command to finish (1..=600, default 60)
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
 
   -h, --help
           Print help (see a summary with '-h')
@@ -1110,10 +1629,25 @@ Options:
           Where to save the PNG (file, directory, or `-` for raw PNG bytes on stdout; default: <machine>-screenshot.png)
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -1145,10 +1679,25 @@ Options:
           Maximum bytes to pull from the guest (pull only; 1..=16777216, default 4 MiB)
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -1173,10 +1722,25 @@ Commands:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -1201,16 +1765,31 @@ Options:
           Agent profile name, id or id prefix (default: the only profile, if there's one)
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
-      --json
-          Print raw JSON instead of tables (for scripts)
-
       --start-on-first-boot
           ONLYSTARTONBOOT=1: the agent registers on the machine's next boot rather than now. For a machine you'll use as a base image
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
 
   -h, --help
           Print help
@@ -1229,10 +1808,25 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -1257,10 +1851,25 @@ Options:
           Show what Testlab last recorded, without asking the machine
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -1285,10 +1894,25 @@ Options:
           Where to save the zip: a file, or a folder to save agent-logs-<machine>.zip in (default: here)
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -1306,10 +1930,25 @@ Usage: labctl agent-profiles [OPTIONS]
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -1331,10 +1970,25 @@ Arguments:
 
 Options:
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -1354,10 +2008,25 @@ Options:
           Restrict creation and mutating/guest tools to machines whose names start with this prefix (e.g. `e2e-`). Also filters `list_machines` to matching machines by default
 
       --url <URL>
-          labd's base URL
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
 
       --json
           Print raw JSON instead of tables (for scripts)

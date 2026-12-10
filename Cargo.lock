@@ -1233,13 +1233,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "lab-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "lab-core",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zip",
+]
+
+[[package]]
 name = "labctl"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "clap",
  "lab-core",
+ "lab-mcp",
  "labd",
  "percent-encoding",
  "reqwest",
@@ -1249,6 +1266,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "toml",
  "uuid",
  "which",
  "zip",
@@ -1260,6 +1278,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "base64 0.23.1",
  "chacha20poly1305",
@@ -1269,6 +1288,7 @@ dependencies = [
  "lab-core",
  "lab-guac",
  "lab-libvirt",
+ "lab-mcp",
  "mime_guess",
  "percent-encoding",
  "reqwest",
@@ -1279,6 +1299,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx",
+ "subtle",
  "tempfile",
  "time",
  "tokio",

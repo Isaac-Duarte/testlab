@@ -1,4 +1,4 @@
-//! MCP tool dispatch, prefix/safety guardrails, job polling, and zip extraction.
+//! MCP tool dispatch, scope/prefix/safety guardrails, job polling, and zip extraction.
 
 use std::io::Read as _;
 use std::time::Duration;
@@ -16,10 +16,14 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::McpConfig;
+use super::error::{ClientError, ClientResult};
+use super::helpers::{
+    ResizeSpec, default_size_for, is_finished, job_state_label, parse_condition, resolve_image,
+    resolve_profile, resolve_resize_request,
+};
 use super::protocol::{CallToolResult, ContentBlock};
-use crate::cli::{ResizeSpec, parse_condition, resolve_profile, resolve_resize_request};
-use crate::client::{Client, ClientError, is_finished, resolve_image};
-use crate::render;
+use super::schema::required_scope;
+use super::transport::{ApiClient, ApiTransport};
 
 const DEFAULT_WAIT_SECS: u64 = 600;
 const DEFAULT_MAKE_IMAGE_WAIT_SECS: u64 = 1800;
@@ -40,12 +44,23 @@ pub(crate) enum DispatchOutcome {
 }
 
 /// Dispatch one MCP tool call by name.
-pub(crate) async fn dispatch(
-    client: &Client,
+pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
     config: &McpConfig,
     name: &str,
     arguments: Value,
 ) -> DispatchOutcome {
+    let Some(scope) = required_scope(name) else {
+        return DispatchOutcome::UnknownTool(name.to_owned());
+    };
+    if let Some(allowed) = config.allowed_scopes()
+        && !allowed.contains(&scope)
+    {
+        return DispatchOutcome::Result(CallToolResult::error(format!(
+            "Refused: tool '{name}' requires scope '{scope}', which is not granted to this token."
+        )));
+    }
+
     let args = match arguments {
         Value::Null => json!({}),
         Value::Object(_) => arguments,
@@ -66,7 +81,7 @@ pub(crate) async fn dispatch(
         "get_machine" => get_machine(client, config, args).await,
         "get_job" => get_job(client, args).await,
         "get_job_logs" => get_job_logs(client, args).await,
-        "wait_for_job" => wait_for_job(client, args).await,
+        "wait_for_job" => wait_for_job(client, config, args).await,
         // VM Lifecycle
         "create_machine" => create_machine(client, config, args).await,
         "start_machine" => start_machine(client, config, args).await,
@@ -110,12 +125,19 @@ fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, CallToolResult> {
     })
 }
 
-fn wait_timeout(timeout_secs: Option<u64>, default_secs: u64) -> Result<Duration, CallToolResult> {
-    let secs = timeout_secs.unwrap_or(default_secs);
+fn wait_timeout(
+    config: &McpConfig,
+    timeout_secs: Option<u64>,
+    default_secs: u64,
+) -> Result<Duration, CallToolResult> {
+    let mut secs = timeout_secs.unwrap_or(default_secs);
     if secs == 0 || secs > MAX_WAIT_SECS {
         return Err(CallToolResult::error(format!(
             "timeout_secs must be between 1 and {MAX_WAIT_SECS} (got {secs})."
         )));
+    }
+    if let Some(cap) = config.max_sync_wait_secs() {
+        secs = secs.min(cap.max(1));
     }
     Ok(Duration::from_secs(secs))
 }
@@ -132,7 +154,7 @@ fn check_create_prefix(config: &McpConfig, name: &str) -> Result<(), CallToolRes
 }
 
 /// True when `query` looks like a full UUID or a hex UUID prefix (at least 4 hex/dash
-/// characters, matching `client::resolve_machine`).
+/// characters, matching `resolve_machine`).
 fn looks_like_uuid_query(query: &str) -> bool {
     if query.parse::<Uuid>().is_ok() {
         return true;
@@ -141,17 +163,13 @@ fn looks_like_uuid_query(query: &str) -> bool {
 }
 
 /// Resolve a machine by name, UUID, or UUID prefix and enforce MCP safety guardrails:
-/// imported machines are always refused, and when `--prefix` is set the machine's name
+/// imported machines are always refused, and when `prefix` is set the machine's name
 /// must start with that prefix.
-async fn resolve_target_machine(
-    client: &Client,
+async fn resolve_target_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
     config: &McpConfig,
     query: &str,
 ) -> Result<Machine, CallToolResult> {
-    // When `--prefix` is active and the caller passes a plain name (not a UUID/hex prefix)
-    // that doesn't start with the prefix, refuse immediately before querying `labd`. This
-    // avoids returning a confusing generic "no machine called ..." error for out-of-scope
-    // names and avoids leaking whether non-prefixed machines exist.
     if let Some(prefix) = config.prefix()
         && !query.starts_with(prefix)
         && !looks_like_uuid_query(query)
@@ -195,20 +213,19 @@ async fn resolve_target_machine(
 
 /// Poll `job_id` with gentle backoff (500 ms -> 2 s) until it reaches a terminal state or
 /// `timeout` elapses, then fetch recent log lines.
-async fn poll_job(
-    client: &Client,
+async fn poll_job<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
     job_id: Uuid,
     timeout: Duration,
-) -> Result<(Job, Vec<JobLogLine>), ClientError> {
+) -> ClientResult<(Job, Vec<JobLogLine>)> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut delay = Duration::from_millis(POLL_INITIAL_MS);
     loop {
-        let (job, _) = client.job(job_id).await?;
+        let job = client.job(job_id).await?;
         if is_finished(&job) {
             let logs = client
                 .job_log(job_id, Some(RECENT_JOB_LOG_LINES))
                 .await
-                .map(|(l, _)| l)
                 .unwrap_or_default();
             return Ok((job, logs));
         }
@@ -217,7 +234,7 @@ async fn poll_job(
             return Err(ClientError::local(
                 format!(
                     "job {job_id} is still {} after {}s",
-                    render::label(&job.state),
+                    job_state_label(job.state),
                     timeout.as_secs()
                 ),
                 Some("The job is still running in labd; call wait_for_job to continue waiting."),
@@ -254,42 +271,54 @@ struct MachineWaitArgs {
 
 // ---- Discovery & Jobs ----
 
-async fn host_capacity(client: &Client, args: Value) -> CallToolResult {
+async fn host_capacity<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
     if let Err(r) = parse_args::<EmptyArgs>(args) {
         return r;
     }
     match client.capacity().await {
-        Ok((cap, _)) => CallToolResult::json(&cap),
+        Ok(cap) => CallToolResult::json(&cap),
         Err(e) => CallToolResult::from_client_error(&e),
     }
 }
 
-async fn list_catalog(client: &Client, args: Value) -> CallToolResult {
+async fn list_catalog<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
     if let Err(r) = parse_args::<EmptyArgs>(args) {
         return r;
     }
     match client.catalog().await {
-        Ok((cat, _)) => CallToolResult::json(&cat),
+        Ok(cat) => CallToolResult::json(&cat),
         Err(e) => CallToolResult::from_client_error(&e),
     }
 }
 
-async fn list_images(client: &Client, args: Value) -> CallToolResult {
+async fn list_images<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
     if let Err(r) = parse_args::<EmptyArgs>(args) {
         return r;
     }
     match client.images().await {
-        Ok((imgs, _)) => CallToolResult::json(&imgs),
+        Ok(imgs) => CallToolResult::json(&imgs),
         Err(e) => CallToolResult::from_client_error(&e),
     }
 }
 
-async fn list_agent_profiles(client: &Client, args: Value) -> CallToolResult {
+async fn list_agent_profiles<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
     if let Err(r) = parse_args::<EmptyArgs>(args) {
         return r;
     }
     match client.agent_profiles().await {
-        Ok((profiles, _)) => CallToolResult::json(&profiles),
+        Ok(profiles) => CallToolResult::json(&profiles),
         Err(e) => CallToolResult::from_client_error(&e),
     }
 }
@@ -304,24 +333,28 @@ struct ListMachinesArgs {
     in_prefix_only: bool,
 }
 
-async fn list_machines(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn list_machines<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: ListMachinesArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let (mut machines, _) = match client.machines(true).await {
+    let mut machines = match client.machines(true).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
     if args.mine_only {
-        let (me, _) = match client.me().await {
+        let me = match client.me().await {
             Ok(v) => v,
             Err(e) => return CallToolResult::from_client_error(&e),
         };
         machines.retain(|m| m.owner_id == me.id);
     }
     if let Some(prefix) = config.prefix()
-        && args.in_prefix_only
+        && (args.in_prefix_only || config.enforce_prefix_on_list())
     {
         machines.retain(|m| m.name.starts_with(prefix) && !m.imported);
     }
@@ -335,7 +368,11 @@ async fn list_machines(client: &Client, config: &McpConfig, args: Value) -> Call
     }))
 }
 
-async fn get_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn get_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: MachineOnlyArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
@@ -344,15 +381,15 @@ async fn get_machine(client: &Client, config: &McpConfig, args: Value) -> CallTo
         Ok(m) => m,
         Err(r) => return r,
     };
-    let (machine, _) = match client.machine(m.id).await {
+    let machine = match client.machine(m.id).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    let (snapshots, _) = match client.snapshots(m.id).await {
+    let snapshots = match client.snapshots(m.id).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    let (mut jobs, _) = match client.jobs(Some(m.id)).await {
+    let mut jobs = match client.jobs(Some(m.id)).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -370,7 +407,10 @@ struct GetJobArgs {
     job_id: String,
 }
 
-async fn get_job(client: &Client, args: Value) -> CallToolResult {
+async fn get_job<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
     let args: GetJobArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
@@ -380,7 +420,7 @@ async fn get_job(client: &Client, args: Value) -> CallToolResult {
         Err(r) => return r,
     };
     match client.job(id).await {
-        Ok((job, _)) => CallToolResult::json(&job),
+        Ok(job) => CallToolResult::json(&job),
         Err(e) => CallToolResult::from_client_error(&e),
     }
 }
@@ -392,7 +432,10 @@ struct GetJobLogsArgs {
     tail: Option<u32>,
 }
 
-async fn get_job_logs(client: &Client, args: Value) -> CallToolResult {
+async fn get_job_logs<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
     let args: GetJobLogsArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
@@ -407,7 +450,7 @@ async fn get_job_logs(client: &Client, args: Value) -> CallToolResult {
         return CallToolResult::error(format!("tail must be between 1 and 1000 (got {n})."));
     }
     match client.job_log(id, args.tail).await {
-        Ok((logs, _)) => CallToolResult::json(&json!({ "job_id": id, "logs": logs })),
+        Ok(logs) => CallToolResult::json(&json!({ "job_id": id, "logs": logs })),
         Err(e) => CallToolResult::from_client_error(&e),
     }
 }
@@ -419,7 +462,11 @@ struct WaitForJobArgs {
     timeout_secs: Option<u64>,
 }
 
-async fn wait_for_job(client: &Client, args: Value) -> CallToolResult {
+async fn wait_for_job<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: WaitForJobArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
@@ -428,7 +475,7 @@ async fn wait_for_job(client: &Client, args: Value) -> CallToolResult {
         Ok(id) => id,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -476,7 +523,11 @@ fn parse_network_condition_value(v: Value) -> Result<NetworkCondition, CallToolR
     }
 }
 
-async fn create_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn create_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: CreateMachineArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
@@ -484,14 +535,14 @@ async fn create_machine(client: &Client, config: &McpConfig, args: Value) -> Cal
     if let Err(r) = check_create_prefix(config, &args.name) {
         return r;
     }
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
 
     let base_image = match &args.base_image_id {
         Some(q) => {
-            let (images, _) = match client.images().await {
+            let images = match client.images().await {
                 Ok(v) => v,
                 Err(e) => return CallToolResult::from_client_error(&e),
             };
@@ -513,7 +564,7 @@ async fn create_machine(client: &Client, config: &McpConfig, args: Value) -> Cal
         }
     };
 
-    let (catalog, _) = match client.catalog().await {
+    let catalog = match client.catalog().await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -543,7 +594,7 @@ async fn create_machine(client: &Client, config: &McpConfig, args: Value) -> Cal
     } else {
         let size = args
             .size
-            .unwrap_or_else(|| crate::cli::default_size_for(&catalog, entry));
+            .unwrap_or_else(|| default_size_for(&catalog, entry));
         if size == SizePreset::Custom {
             return CallToolResult::error(
                 "size='custom' requires vcpus, memory_mib, and disk_gib.",
@@ -554,7 +605,7 @@ async fn create_machine(client: &Client, config: &McpConfig, args: Value) -> Cal
 
     let agent_profile_id = match &args.agent_profile_id {
         Some(q) => {
-            let (profiles, _) = match client.agent_profiles().await {
+            let profiles = match client.agent_profiles().await {
                 Ok(v) => v,
                 Err(e) => return CallToolResult::from_client_error(&e),
             };
@@ -589,7 +640,7 @@ async fn create_machine(client: &Client, config: &McpConfig, args: Value) -> Cal
         network_condition,
     };
 
-    let (created, _) = match client.create_machine(&req).await {
+    let created = match client.create_machine(&req).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -604,7 +655,6 @@ async fn create_machine(client: &Client, config: &McpConfig, args: Value) -> Cal
             let machine = client
                 .machine(created.machine.id)
                 .await
-                .map(|(m, _)| m)
                 .unwrap_or(created.machine);
             CallToolResult::json_with_error(
                 &json!({ "machine": machine, "job": job, "logs": logs }),
@@ -615,8 +665,8 @@ async fn create_machine(client: &Client, config: &McpConfig, args: Value) -> Cal
     }
 }
 
-async fn finish_machine_job(
-    client: &Client,
+async fn finish_machine_job<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
     machine_id: Uuid,
     job: Job,
     wait: bool,
@@ -631,7 +681,7 @@ async fn finish_machine_job(
             let failed = job.state != JobState::Succeeded;
             if refetch_machine
                 && !failed
-                && let Ok((machine, _)) = client.machine(machine_id).await
+                && let Ok(machine) = client.machine(machine_id).await
             {
                 return CallToolResult::json(&json!({
                     "machine": machine,
@@ -645,12 +695,16 @@ async fn finish_machine_job(
     }
 }
 
-async fn start_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn start_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: MachineWaitArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -658,7 +712,7 @@ async fn start_machine(client: &Client, config: &McpConfig, args: Value) -> Call
         Ok(m) => m,
         Err(r) => return r,
     };
-    let (job, _) = match client.start(m.id).await {
+    let job = match client.start(m.id).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -676,12 +730,16 @@ struct StopMachineArgs {
     timeout_secs: Option<u64>,
 }
 
-async fn stop_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn stop_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: StopMachineArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -689,19 +747,23 @@ async fn stop_machine(client: &Client, config: &McpConfig, args: Value) -> CallT
         Ok(m) => m,
         Err(r) => return r,
     };
-    let (job, _) = match client.stop(m.id, args.force).await {
+    let job = match client.stop(m.id, args.force).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
     finish_machine_job(client, m.id, job, args.wait, timeout, true).await
 }
 
-async fn restart_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn restart_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: MachineWaitArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -709,7 +771,7 @@ async fn restart_machine(client: &Client, config: &McpConfig, args: Value) -> Ca
         Ok(m) => m,
         Err(r) => return r,
     };
-    let (job, _) = match client.reboot(m.id).await {
+    let job = match client.reboot(m.id).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -731,12 +793,16 @@ struct ResizeMachineArgs {
     timeout_secs: Option<u64>,
 }
 
-async fn resize_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn resize_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: ResizeMachineArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -760,7 +826,7 @@ async fn resize_machine(client: &Client, config: &McpConfig, args: Value) -> Cal
     };
     let catalog = if args.size.is_some() {
         match client.catalog().await {
-            Ok((cat, _)) => Some(cat),
+            Ok(cat) => Some(cat),
             Err(e) => return CallToolResult::from_client_error(&e),
         }
     } else {
@@ -780,19 +846,23 @@ async fn resize_machine(client: &Client, config: &McpConfig, args: Value) -> Cal
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    let (job, _) = match client.resize_machine(m.id, &req).await {
+    let job = match client.resize_machine(m.id, &req).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
     finish_machine_job(client, m.id, job, args.wait, timeout, true).await
 }
 
-async fn delete_machine(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn delete_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: MachineWaitArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -800,7 +870,7 @@ async fn delete_machine(client: &Client, config: &McpConfig, args: Value) -> Cal
         Ok(m) => m,
         Err(r) => return r,
     };
-    let (job, _) = match client.delete_machine(m.id, &m.name).await {
+    let job = match client.delete_machine(m.id, &m.name).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -809,7 +879,11 @@ async fn delete_machine(client: &Client, config: &McpConfig, args: Value) -> Cal
 
 // ---- Snapshots & Base Images ----
 
-async fn list_snapshots(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn list_snapshots<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: MachineOnlyArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
@@ -819,7 +893,7 @@ async fn list_snapshots(client: &Client, config: &McpConfig, args: Value) -> Cal
         Err(r) => return r,
     };
     match client.snapshots(m.id).await {
-        Ok((snaps, _)) => CallToolResult::json(&json!({
+        Ok(snaps) => CallToolResult::json(&json!({
             "machine": m.name,
             "machine_id": m.id,
             "snapshots": snaps,
@@ -840,12 +914,16 @@ struct CreateSnapshotArgs {
     timeout_secs: Option<u64>,
 }
 
-async fn create_snapshot(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn create_snapshot<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: CreateSnapshotArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -853,7 +931,7 @@ async fn create_snapshot(client: &Client, config: &McpConfig, args: Value) -> Ca
         Ok(m) => m,
         Err(r) => return r,
     };
-    let (job, _) = match client.snapshot(m.id, &args.name, &args.description).await {
+    let job = match client.snapshot(m.id, &args.name, &args.description).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -871,12 +949,16 @@ struct RevertSnapshotArgs {
     timeout_secs: Option<u64>,
 }
 
-async fn revert_snapshot(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn revert_snapshot<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: RevertSnapshotArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -893,7 +975,7 @@ async fn revert_snapshot(client: &Client, config: &McpConfig, args: Value) -> Ca
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let (snap_job, _) = match client
+        let snap_job = match client
             .snapshot(
                 m.id,
                 keep_name,
@@ -923,7 +1005,7 @@ async fn revert_snapshot(client: &Client, config: &McpConfig, args: Value) -> Ca
         }
     }
 
-    let (job, _) = match client.revert(m.id, &args.snapshot).await {
+    let job = match client.revert(m.id, &args.snapshot).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -937,7 +1019,7 @@ async fn revert_snapshot(client: &Client, config: &McpConfig, args: Value) -> Ca
     match poll_job(client, job.id, remaining.max(Duration::from_secs(1))).await {
         Ok((job, logs)) => {
             let failed = job.state != JobState::Succeeded;
-            let machine = client.machine(m.id).await.ok().map(|(x, _)| x);
+            let machine = client.machine(m.id).await.ok();
             CallToolResult::json_with_error(
                 &json!({
                     "saved_snapshot": saved_snapshot,
@@ -962,12 +1044,16 @@ struct DeleteSnapshotArgs {
     timeout_secs: Option<u64>,
 }
 
-async fn delete_snapshot(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn delete_snapshot<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: DeleteSnapshotArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -975,7 +1061,7 @@ async fn delete_snapshot(client: &Client, config: &McpConfig, args: Value) -> Ca
         Ok(m) => m,
         Err(r) => return r,
     };
-    let (job, _) = match client.delete_snapshot(m.id, &args.snapshot).await {
+    let job = match client.delete_snapshot(m.id, &args.snapshot).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -994,12 +1080,16 @@ struct MakeBaseImageArgs {
     timeout_secs: Option<u64>,
 }
 
-async fn make_base_image(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn make_base_image<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: MakeBaseImageArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_MAKE_IMAGE_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_MAKE_IMAGE_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -1011,7 +1101,7 @@ async fn make_base_image(client: &Client, config: &McpConfig, args: Value) -> Ca
         name: args.name,
         description: args.description,
     };
-    let (resp, _) = match client.make_image(m.id, &req).await {
+    let resp = match client.make_image(m.id, &req).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -1025,7 +1115,7 @@ async fn make_base_image(client: &Client, config: &McpConfig, args: Value) -> Ca
                 .images()
                 .await
                 .ok()
-                .and_then(|(imgs, _)| imgs.into_iter().find(|i| i.id == resp.image.id))
+                .and_then(|imgs| imgs.into_iter().find(|i| i.id == resp.image.id))
                 .unwrap_or(resp.image);
             CallToolResult::json_with_error(
                 &json!({ "image": image, "job": job, "logs": logs }),
@@ -1038,12 +1128,15 @@ async fn make_base_image(client: &Client, config: &McpConfig, args: Value) -> Ca
 
 // ---- Network Conditions ----
 
-async fn get_network_options(client: &Client, args: Value) -> CallToolResult {
+async fn get_network_options<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
     if let Err(r) = parse_args::<EmptyArgs>(args) {
         return r;
     }
     match client.network_options().await {
-        Ok((opts, _)) => CallToolResult::json(&opts),
+        Ok(opts) => CallToolResult::json(&opts),
         Err(e) => CallToolResult::from_client_error(&e),
     }
 }
@@ -1061,7 +1154,11 @@ struct SetNetworkConditionArgs {
     rate_kbit: Option<u32>,
 }
 
-async fn set_network_condition(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn set_network_condition<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: SetNetworkConditionArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
@@ -1112,7 +1209,7 @@ async fn set_network_condition(client: &Client, config: &McpConfig, args: Value)
     };
 
     match client.set_network(m.id, &cond).await {
-        Ok((machine, _)) => CallToolResult::json(&machine),
+        Ok(machine) => CallToolResult::json(&machine),
         Err(e) => CallToolResult::from_client_error(&e),
     }
 }
@@ -1131,12 +1228,16 @@ struct InstallAgentArgs {
     timeout_secs: Option<u64>,
 }
 
-async fn install_agent(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn install_agent<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: InstallAgentArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -1144,7 +1245,7 @@ async fn install_agent(client: &Client, config: &McpConfig, args: Value) -> Call
         Ok(m) => m,
         Err(r) => return r,
     };
-    let (profiles, _) = match client.agent_profiles().await {
+    let profiles = match client.agent_profiles().await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -1152,7 +1253,7 @@ async fn install_agent(client: &Client, config: &McpConfig, args: Value) -> Call
         Ok(p) => p,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    let (job, _) = match client
+    let job = match client
         .agent_action(
             m.id,
             "install",
@@ -1169,12 +1270,16 @@ async fn install_agent(client: &Client, config: &McpConfig, args: Value) -> Call
     finish_agent_job(client, m.id, job, args.wait, timeout).await
 }
 
-async fn check_agent_status(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn check_agent_status<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: MachineWaitArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -1182,19 +1287,23 @@ async fn check_agent_status(client: &Client, config: &McpConfig, args: Value) ->
         Ok(m) => m,
         Err(r) => return r,
     };
-    let (job, _) = match client.agent_action(m.id, "check", None).await {
+    let job = match client.agent_action(m.id, "check", None).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
     finish_agent_job(client, m.id, job, args.wait, timeout).await
 }
 
-async fn uninstall_agent(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn uninstall_agent<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: MachineWaitArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -1202,15 +1311,15 @@ async fn uninstall_agent(client: &Client, config: &McpConfig, args: Value) -> Ca
         Ok(m) => m,
         Err(r) => return r,
     };
-    let (job, _) = match client.agent_action(m.id, "uninstall", None).await {
+    let job = match client.agent_action(m.id, "uninstall", None).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
     finish_agent_job(client, m.id, job, args.wait, timeout).await
 }
 
-async fn finish_agent_job(
-    client: &Client,
+async fn finish_agent_job<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
     machine_id: Uuid,
     job: Job,
     wait: bool,
@@ -1222,7 +1331,7 @@ async fn finish_agent_job(
     match poll_job(client, job.id, timeout).await {
         Ok((job, logs)) => {
             let failed = job.state != JobState::Succeeded;
-            let agent = client.machine_agent(machine_id).await.ok().map(|(a, _)| a);
+            let agent = client.machine_agent(machine_id).await.ok();
             CallToolResult::json_with_error(
                 &json!({ "job": job, "agent": agent, "logs": logs }),
                 failed,
@@ -1242,12 +1351,16 @@ struct CollectAgentLogsArgs {
     max_file_bytes: Option<usize>,
 }
 
-async fn collect_agent_logs(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn collect_agent_logs<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: CollectAgentLogsArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let timeout = match wait_timeout(args.timeout_secs, DEFAULT_WAIT_SECS) {
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -1261,7 +1374,7 @@ async fn collect_agent_logs(client: &Client, config: &McpConfig, args: Value) ->
         Ok(m) => m,
         Err(r) => return r,
     };
-    let (job, _) = match client.agent_action(m.id, "logs", None).await {
+    let job = match client.agent_action(m.id, "logs", None).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -1293,7 +1406,8 @@ async fn collect_agent_logs(client: &Client, config: &McpConfig, args: Value) ->
     }
 }
 
-pub(crate) struct ExtractedZip {
+/// Extracted UTF-8 files from a collected agent logs zip archive.
+pub struct ExtractedZip {
     pub files: Vec<Value>,
     pub total_bytes: usize,
     pub truncated: bool,
@@ -1301,7 +1415,7 @@ pub(crate) struct ExtractedZip {
 
 /// Extract UTF-8 text entries from a collected agent logs zip archive with strict per-file
 /// and total byte caps (using `Read::take` to guard against oversized entries).
-pub(crate) fn extract_logs_zip(
+pub fn extract_logs_zip(
     zip_bytes: &[u8],
     max_file_bytes: usize,
     max_total_bytes: usize,
@@ -1410,7 +1524,11 @@ struct GuestExecArgs {
     timeout_secs: Option<u32>,
 }
 
-async fn guest_exec(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn guest_exec<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: GuestExecArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
@@ -1431,7 +1549,11 @@ async fn guest_exec(client: &Client, config: &McpConfig, args: Value) -> CallToo
     }
 }
 
-async fn guest_screenshot(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn guest_screenshot<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: MachineOnlyArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
@@ -1469,7 +1591,11 @@ struct GuestPushFileArgs {
     content_base64: Option<String>,
 }
 
-async fn guest_push_file(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn guest_push_file<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: GuestPushFileArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
@@ -1522,7 +1648,11 @@ struct GuestPullFileArgs {
     max_bytes: Option<u32>,
 }
 
-async fn guest_pull_file(client: &Client, config: &McpConfig, args: Value) -> CallToolResult {
+async fn guest_pull_file<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
     let args: GuestPullFileArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
@@ -1558,267 +1688,4 @@ async fn guest_pull_file(client: &Client, config: &McpConfig, args: Value) -> Ca
         "encoding": "base64",
         "content_base64": resp.content_base64,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use axum::extract::{Path, State};
-    use axum::http::StatusCode;
-    use axum::routing::{get, post};
-    use axum::{Json, Router};
-    use lab_core::{CatalogResponse, JobKind, ResizeMachineRequest};
-
-    use super::*;
-    use crate::client::tests::machine as sample_machine;
-    use crate::mcp::schema::tool_definitions;
-
-    fn extract_text(res: &CallToolResult) -> &str {
-        match &res.content[0] {
-            ContentBlock::Text { text } => text,
-            ContentBlock::Image { .. } => panic!("expected text content block"),
-        }
-    }
-
-    #[test]
-    fn resize_machine_schema_declares_expected_fields() {
-        let defs = tool_definitions();
-        let tool = defs
-            .iter()
-            .find(|t| t.name == "resize_machine")
-            .expect("resize_machine tool must be registered in schema");
-        let schema = &tool.input_schema;
-        assert_eq!(schema["type"], "object");
-        assert_eq!(schema["required"], json!(["machine"]));
-        let props = schema["properties"].as_object().unwrap();
-        for field in [
-            "machine",
-            "size",
-            "vcpus",
-            "memory_mib",
-            "disk_gib",
-            "restart",
-            "wait",
-            "timeout_secs",
-        ] {
-            assert!(props.contains_key(field), "missing property {field}");
-        }
-        assert_eq!(props["size"]["enum"], json!(["small", "medium", "large"]));
-        assert_eq!(props["restart"]["default"], json!(false));
-        assert_eq!(props["wait"]["default"], json!(true));
-    }
-
-    #[tokio::test]
-    async fn resize_machine_validates_args_and_enforces_prefix() {
-        let client = Client::new("http://127.0.0.1:9").unwrap();
-        let config = McpConfig::new(Some("e2e-".into())).unwrap();
-
-        // Missing resize fields returns tool error before hitting labd.
-        let DispatchOutcome::Result(res) = dispatch(
-            &client,
-            &config,
-            "resize_machine",
-            json!({ "machine": "e2e-box" }),
-        )
-        .await
-        else {
-            panic!("expected DispatchOutcome::Result");
-        };
-        assert!(res.is_error);
-        assert!(
-            extract_text(&res).contains("Specify at least one"),
-            "{res:?}"
-        );
-
-        // size='custom' is rejected.
-        let DispatchOutcome::Result(res) = dispatch(
-            &client,
-            &config,
-            "resize_machine",
-            json!({ "machine": "e2e-box", "size": "custom" }),
-        )
-        .await
-        else {
-            panic!("expected DispatchOutcome::Result");
-        };
-        assert!(res.is_error);
-        assert!(extract_text(&res).contains("small"), "{res:?}");
-
-        // Out-of-prefix machine name is refused locally without hitting labd.
-        let DispatchOutcome::Result(res) = dispatch(
-            &client,
-            &config,
-            "resize_machine",
-            json!({ "machine": "personal-vm", "vcpus": 4 }),
-        )
-        .await
-        else {
-            panic!("expected DispatchOutcome::Result");
-        };
-        assert!(res.is_error);
-        assert!(
-            extract_text(&res).contains("outside the allowed --prefix 'e2e-'"),
-            "{res:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn resize_machine_preserves_grown_disk_polls_job_and_returns_machine() {
-        type ResizeMockState = (
-            Arc<Mutex<Option<ResizeMachineRequest>>>,
-            Arc<Mutex<Machine>>,
-        );
-
-        let mut initial = sample_machine("e2e-box", "3f2a0000-0000-4000-8000-000000000001");
-        initial.resources = Resources {
-            vcpus: 4,
-            memory_mib: 8192,
-            disk_gib: 60,
-        };
-        let machine_id = initial.id;
-        let job_id = Uuid::new_v4();
-
-        let state_machine = Arc::new(Mutex::new(initial));
-        let captured: Arc<Mutex<Option<ResizeMachineRequest>>> = Arc::new(Mutex::new(None));
-
-        let m_list = Arc::clone(&state_machine);
-        let m_get = Arc::clone(&state_machine);
-        let m_resize = Arc::clone(&state_machine);
-        let cap_resize = Arc::clone(&captured);
-
-        let router = Router::new()
-            .route(
-                "/api/machines",
-                get(move || {
-                    let list = vec![m_list.lock().unwrap().clone()];
-                    async move { Json(list) }
-                }),
-            )
-            .route(
-                "/api/machines/{id}",
-                get(move |Path(id): Path<Uuid>| {
-                    assert_eq!(id, machine_id);
-                    let m = m_get.lock().unwrap().clone();
-                    async move { Json(m) }
-                }),
-            )
-            .route(
-                "/api/catalog",
-                get(|| async {
-                    Json(CatalogResponse {
-                        os: vec![],
-                        presets: vec![],
-                        media: vec![],
-                    })
-                }),
-            )
-            .route(
-                "/api/machines/{id}/resize",
-                post(
-                    move |Path(id): Path<Uuid>,
-                          State((cap, m_arc)): State<ResizeMockState>,
-                          Json(req): Json<ResizeMachineRequest>| async move {
-                        assert_eq!(id, machine_id);
-                        {
-                            let mut m = m_arc.lock().unwrap();
-                            if let Some(v) = req.vcpus {
-                                m.resources.vcpus = v;
-                            }
-                            if let Some(mem) = req.memory_mib {
-                                m.resources.memory_mib = mem;
-                            }
-                            if let Some(d) = req.disk_gib {
-                                m.resources.disk_gib = d;
-                            }
-                        }
-                        *cap.lock().unwrap() = Some(req);
-                        let job = Job {
-                            id: job_id,
-                            kind: JobKind::ResizeMachine,
-                            state: JobState::Queued,
-                            machine_id: Some(id),
-                            user_id: Uuid::nil(),
-                            message: "Resizing".into(),
-                            progress: None,
-                            eta_seconds: None,
-                            step_index: None,
-                            step_count: None,
-                            step_label: None,
-                            steps: vec![],
-                            error: None,
-                            created_at: time::OffsetDateTime::UNIX_EPOCH,
-                            updated_at: time::OffsetDateTime::UNIX_EPOCH,
-                        };
-                        (StatusCode::ACCEPTED, Json(job))
-                    },
-                ),
-            )
-            .route(
-                "/api/jobs/{id}",
-                get(move |Path(id): Path<Uuid>| async move {
-                    assert_eq!(id, job_id);
-                    Json(Job {
-                        id,
-                        kind: JobKind::ResizeMachine,
-                        state: JobState::Succeeded,
-                        machine_id: Some(machine_id),
-                        user_id: Uuid::nil(),
-                        message: "Resized".into(),
-                        progress: Some(1.0),
-                        eta_seconds: None,
-                        step_index: None,
-                        step_count: None,
-                        step_label: None,
-                        steps: vec![],
-                        error: None,
-                        created_at: time::OffsetDateTime::UNIX_EPOCH,
-                        updated_at: time::OffsetDateTime::UNIX_EPOCH,
-                    })
-                }),
-            )
-            .route(
-                "/api/jobs/{id}/log",
-                get(|| async { Json(Vec::<JobLogLine>::new()) }),
-            )
-            .with_state((cap_resize, m_resize));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-
-        let client = Client::new(&format!("http://{addr}")).unwrap();
-        let config = McpConfig::new(Some("e2e-".into())).unwrap();
-
-        let DispatchOutcome::Result(res) = dispatch(
-            &client,
-            &config,
-            "resize_machine",
-            json!({
-                "machine": "e2e-box",
-                "size": "small",
-                "vcpus": 3,
-                "restart": true
-            }),
-        )
-        .await
-        else {
-            panic!("expected DispatchOutcome::Result");
-        };
-        assert!(!res.is_error, "{res:?}");
-        let body: Value = serde_json::from_str(extract_text(&res)).unwrap();
-        assert_eq!(body["job"]["state"], "succeeded");
-        assert_eq!(body["job"]["kind"], "resize_machine");
-        assert_eq!(body["machine"]["resources"]["vcpus"], 3);
-        assert_eq!(body["machine"]["resources"]["memory_mib"], 2048);
-        assert_eq!(body["machine"]["resources"]["disk_gib"], 60);
-
-        let seen = captured.lock().unwrap().take().unwrap();
-        assert_eq!(seen.vcpus, Some(3));
-        assert_eq!(seen.memory_mib, Some(2048));
-        assert_eq!(seen.disk_gib, Some(60));
-        assert!(seen.restart);
-    }
 }

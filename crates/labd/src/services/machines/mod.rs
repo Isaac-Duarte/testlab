@@ -49,10 +49,13 @@ pub fn can_manage(user: &CurrentUser, m: &Machine) -> bool {
 }
 
 /// Load a machine visible to any signed-in user; returns `NotFound` if absent.
-pub async fn load_visible(st: &AppState, _user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
-    db::get_machine(&st.db, id)
+/// Enforces server-side `machine_prefix` and non-imported restrictions for API tokens.
+pub async fn load_visible(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
+    let m = db::get_machine(&st.db, id)
         .await?
-        .ok_or_else(|| LabError::not_found("That machine"))
+        .ok_or_else(|| LabError::not_found("That machine"))?;
+    user.check_machine_prefix(&m)?;
+    Ok(m)
 }
 
 /// Refuse operations on an archived machine (its VM and disk live in the archive until restored).
@@ -67,8 +70,10 @@ pub fn not_archived(m: &Machine) -> LabResult<()> {
 }
 
 /// Load a machine if `user` may use it (see [`can_use`]) and it is not archived.
+/// Also enforces server-side `machine_prefix` and non-imported restrictions for API tokens.
 pub async fn load_usable(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
     let m = load_visible(st, user, id).await?;
+    user.check_machine_prefix(&m)?;
     not_archived(&m)?;
     if !can_use(user, &m) {
         return Err(LabError::forbidden(
@@ -94,6 +99,7 @@ pub async fn load_manageable(
     what: &str,
 ) -> LabResult<Machine> {
     let m = load_visible(st, user, id).await?;
+    user.check_machine_prefix(&m)?;
     if !can_manage(user, &m) {
         let hint = if m.shared {
             format!(
@@ -166,7 +172,7 @@ pub async fn audit(
     m: &Machine,
     detail: serde_json::Value,
 ) -> LabResult<()> {
-    let mut detail = detail;
+    let mut detail = user.audit_detail(detail);
     if let Some(o) = detail.as_object_mut() {
         o.insert("name".into(), m.name.clone().into());
     }

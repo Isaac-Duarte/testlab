@@ -16,8 +16,13 @@ pub const CMD_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub const DEFAULT_DATA_DIR: &str = "/srv/controlup/testlab-data";
-pub const DEFAULT_TAILSCALE_SOCKET: &str = "/var/run/tailscale/tailscaled.sock";
 pub const LIBVIRT_HOOK: &str = "/etc/libvirt/hooks/network";
+
+/// Multiply two filesystem counter integers into `u64` portably across Linux (`u64`) and
+/// macOS (`u32` `fsblkcnt_t`).
+fn mul_u64(a: impl Into<u64>, b: impl Into<u64>) -> u64 {
+    a.into().saturating_mul(b.into())
+}
 
 /// OVMF code images to look for, Secure Boot builds first (Arch, Debian/Ubuntu, Fedora).
 pub const FIRMWARE_CANDIDATES: &[&str] = &[
@@ -88,7 +93,7 @@ pub struct Options {
     pub archive_dir: Option<PathBuf>,
     pub archive_mount: Option<PathBuf>,
     pub labd_url: String,
-    pub tailscale_socket: PathBuf,
+    pub cf_team_domain: Option<String>,
 }
 
 impl Default for Options {
@@ -100,9 +105,21 @@ impl Default for Options {
             archive_dir: None,
             archive_mount: None,
             labd_url: crate::client::DEFAULT_URL.into(),
-            tailscale_socket: DEFAULT_TAILSCALE_SOCKET.into(),
+            cf_team_domain: None,
         }
     }
+}
+
+/// Extract `auth.cloudflare_access.team_domain` from a `labd.toml` document, if configured.
+pub fn cf_team_domain_from_toml(text: &str) -> Option<String> {
+    let doc: toml::Value = toml::from_str(text).ok()?;
+    doc.get("auth")?
+        .get("cloudflare_access")?
+        .get("team_domain")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn read(path: impl AsRef<Path>) -> Option<String> {
@@ -190,14 +207,34 @@ pub fn disk(data_dir: &Path) -> Result<DiskFacts, String> {
     let probed = probed.canonicalize().unwrap_or(probed);
     let st =
         rustix::fs::statvfs(&probed).map_err(|e| format!("statvfs {}: {e}", probed.display()))?;
-    let frag = st.f_frsize;
     Ok(DiskFacts {
         data_dir: data_dir.to_owned(),
         exists,
-        free_bytes: st.f_bavail * frag,
-        total_bytes: st.f_blocks * frag,
+        free_bytes: mul_u64(st.f_bavail, st.f_frsize),
+        total_bytes: mul_u64(st.f_blocks, st.f_frsize),
         probed,
     })
+}
+
+/// `GET https://<team_domain>/cdn-cgi/access/certs`.
+pub async fn cf_jwks(team_domain: &str) -> LabdProbe {
+    let client = match reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() {
+        Ok(c) => c,
+        Err(e) => return LabdProbe::Unreachable(e.to_string()),
+    };
+    let url = format!("https://{}/cdn-cgi/access/certs", team_domain.trim());
+    match client.get(&url).send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            LabdProbe::Http {
+                status,
+                body: resp.text().await.unwrap_or_default(),
+            }
+        }
+        Err(e) if e.is_timeout() => LabdProbe::Unreachable("no answer within 3s".into()),
+        Err(e) if e.is_connect() => LabdProbe::Unreachable("connection refused".into()),
+        Err(e) => LabdProbe::Unreachable(e.to_string()),
+    }
 }
 
 /// `GET <url>/api/health`.
@@ -432,8 +469,8 @@ pub fn storage(opts: &Options, mounts: Option<&str>) -> Vec<StorageFacts> {
                 ),
             };
             if let Ok(st) = rustix::fs::statvfs(&probe) {
-                f.free_bytes = Some(st.f_bavail * st.f_frsize);
-                f.total_bytes = Some(st.f_blocks * st.f_frsize);
+                f.free_bytes = Some(mul_u64(st.f_bavail, st.f_frsize));
+                f.total_bytes = Some(mul_u64(st.f_blocks, st.f_frsize));
             }
             let canon = probe.canonicalize().unwrap_or(probe);
             if let Some(m) = parsed_mounts
@@ -453,7 +490,8 @@ pub async fn gather(opts: &Options) -> Facts {
     let swtpm = which("swtpm");
     let docker_bin = which("docker");
     let iptables = which("iptables");
-    let tailscale = which("tailscale");
+    let cloudflared_bin = which("cloudflared");
+    let systemctl = which("systemctl");
     let ldd = which("ldd");
 
     let virsh_args = |extra: &'static [&'static str]| {
@@ -474,7 +512,8 @@ pub async fn gather(opts: &Options) -> Facts {
         docker_info,
         iptables_docker_user,
         iptables_forward,
-        tailscale_status,
+        cf_jwks_res,
+        cloudflared_service,
         labd,
     ) = tokio::join!(
         run_tool(virsh.as_deref(), &ver_args),
@@ -489,7 +528,25 @@ pub async fn gather(opts: &Options) -> Facts {
         run_tool(docker_bin.as_deref(), &docker_fmt),
         run_tool(iptables.as_deref(), &["-S", "DOCKER-USER"]),
         run_tool(iptables.as_deref(), &["-S", "FORWARD"]),
-        run_tool(tailscale.as_deref(), &["status", "--json"]),
+        async {
+            match opts.cf_team_domain.as_deref() {
+                Some(domain) => Some(cf_jwks(domain).await),
+                None => None,
+            }
+        },
+        async {
+            let res = run_tool(systemctl.as_deref(), &["is-active", "cloudflared-testlab"]).await;
+            if matches!(&res, Cmd::Exited { code: Some(0), .. }) {
+                res
+            } else {
+                let fallback = run_tool(systemctl.as_deref(), &["is-active", "cloudflared"]).await;
+                if matches!(&fallback, Cmd::Exited { code: Some(0), .. }) {
+                    fallback
+                } else {
+                    res
+                }
+            }
+        },
         labd_health(&opts.labd_url),
     );
 
@@ -524,9 +581,10 @@ pub async fn gather(opts: &Options) -> Facts {
         iptables_docker_user,
         iptables_forward,
         libvirt_hook: read(LIBVIRT_HOOK),
-        tailscale_status,
-        tailscale_socket: opts.tailscale_socket.clone(),
-        tailscale_socket_present: opts.tailscale_socket.exists(),
+        cf_team_domain: opts.cf_team_domain.clone(),
+        cf_jwks: cf_jwks_res,
+        cloudflared_bin,
+        cloudflared_service,
         disk: disk(&opts.data_dir),
         storage,
         mounts,

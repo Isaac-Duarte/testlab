@@ -5,8 +5,8 @@
 # this file; re-run `sudo deploy/install.sh --skip-build` after moving storage.
 #
 # Hardening: every directive below was checked against what labd does at runtime:
-# - connects to unix sockets: qemu:///system (/run/libvirt/libvirt-sock, authorised by polkit
-#   because the service user is in the `libvirt` group) and tailscaled's LocalAPI socket.
+# - connects to the libvirt unix socket qemu:///system (/run/libvirt/libvirt-sock,
+#   authorised by polkit because the service user is in the `libvirt` group).
 #   connect() on a socket doesn't need a writable filesystem, so ProtectSystem=strict is fine;
 # - runs qemu-img (disks under data_dir) and xorriso (unattended seed ISOs);
 # - reads /proc/meminfo and stats data_dir;
@@ -19,12 +19,13 @@
 # Deliberately NOT used:
 # - PrivateUsers=: libvirtd/polkit must see the real uid and its libvirt group membership.
 # - ProcSubset=pid: hides /proc/meminfo, which admission control reads.
-# - IPAddressDeny=: labd downloads ISOs and cloud images over HTTPS.
+# - IPAddressDeny=: labd fetches Cloudflare Access JWKS (/cdn-cgi/access/certs) and
+#   downloads ISOs and cloud images over HTTPS.
 [Unit]
 Description=Testlab portal daemon (labd)
 Documentation=file:///usr/local/share/testlab/README.md
 Wants=network-online.target
-After=network-online.target libvirtd.service virtqemud.service tailscaled.service docker.service testlab-docker-user.service
+After=network-online.target libvirtd.service virtqemud.service docker.service testlab-docker-user.service
 StartLimitIntervalSec=60s
 StartLimitBurst=5
 

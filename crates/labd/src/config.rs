@@ -1,7 +1,7 @@
 //! labd configuration: a TOML file (`--config`, default `/etc/labd/labd.toml`) plus
 //! `LABD_*` environment overrides. Every field has a default, so an empty file is valid.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -10,10 +10,30 @@ use serde::Deserialize;
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/labd/labd.toml";
 pub const DEFAULT_KEY_FILE: &str = "/etc/labd/key";
 
+/// Authentication configuration (`[auth]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthConfig {
+    /// Cloudflare Access JWT verification settings (`[auth.cloudflare_access]`).
+    pub cloudflare_access: Option<CloudflareAccessConfig>,
+}
+
+/// Cloudflare Access Zero Trust JWT authentication (`[auth.cloudflare_access]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CloudflareAccessConfig {
+    /// Cloudflare Access team domain, e.g. `your-team.cloudflareaccess.com`.
+    pub team_domain: String,
+    /// Expected JWT audience (`aud`) tags for allowed Access application(s).
+    pub aud: Vec<String>,
+    /// Mandatory non-empty email allowlist (lowercased). Unlisted emails are rejected with 403.
+    pub allowed_emails: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Address the HTTP API listens on. Keep it on loopback behind Caddy.
+    /// Address the HTTP API listens on. Keep it on loopback behind `cloudflared` or Caddy.
     pub listen: SocketAddr,
     /// Hot data that must sit on fast storage: machine disks, golden images, seed discs,
     /// build scratch and (by default) the database.
@@ -33,14 +53,19 @@ pub struct Config {
     pub db_path: Option<PathBuf>,
     /// RAM (MiB) that admission control always leaves free for non-lab services.
     pub memory_reserve_mib: u64,
-    /// TCP peers whose `X-Forwarded-For` header is believed (e.g. Caddy on loopback).
-    pub trusted_proxies: Vec<IpAddr>,
-    /// DEV ONLY: treat every request as this Tailscale login and skip whois.
+    /// Allowed HTTP `Host` header values (DNS rebinding defense). Empty disables the check
+    /// (for local tests); in production include your public hostname (e.g. `testlab.example.com`)
+    /// and `127.0.0.1:7610` for local health checks.
+    pub allowed_hosts: Vec<String>,
+    /// Public browser origin (e.g. `https://testlab.example.com`) used to validate `Origin`
+    /// headers on `/api/*`, `/mcp`, and `/api/console/ws`.
+    pub public_origin: Option<String>,
+    /// Authentication settings (`[auth.cloudflare_access]`).
+    pub auth: AuthConfig,
+    /// DEV ONLY: treat every request as this email and skip Cloudflare Access / token checks.
     pub dev_user: Option<String>,
     /// DEV ONLY: register an in-memory fake libvirt provider (no real VMs).
     pub dev_fake_provider: bool,
-    /// tailscaled LocalAPI socket.
-    pub tailscale_socket: PathBuf,
     /// Seconds between background reconcile passes.
     pub reconcile_interval_secs: u64,
     /// Jobs that may run at the same time; the rest wait in `queued`.
@@ -87,13 +112,11 @@ impl Default for Config {
             archive_mount: None,
             db_path: None,
             memory_reserve_mib: 16384,
-            trusted_proxies: vec![
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(Ipv6Addr::LOCALHOST),
-            ],
+            allowed_hosts: Vec::new(),
+            public_origin: None,
+            auth: AuthConfig::default(),
             dev_user: None,
             dev_fake_provider: false,
-            tailscale_socket: PathBuf::from("/var/run/tailscale/tailscaled.sock"),
             reconcile_interval_secs: 10,
             job_workers: 4,
             network: "default".into(),
@@ -172,13 +195,54 @@ impl Config {
         if let Some(v) = get("LABD_MEMORY_RESERVE_MIB") {
             self.memory_reserve_mib = parse("LABD_MEMORY_RESERVE_MIB", &v)?;
         }
-        if let Some(v) = get("LABD_TRUSTED_PROXIES") {
-            self.trusted_proxies = v
+        if let Some(v) = get("LABD_ALLOWED_HOSTS") {
+            self.allowed_hosts = v
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| parse("LABD_TRUSTED_PROXIES", s))
-                .collect::<anyhow::Result<_>>()?;
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(v) = get("LABD_PUBLIC_ORIGIN") {
+            let v = v.trim();
+            self.public_origin = (!v.is_empty()).then(|| v.trim_end_matches('/').to_owned());
+        }
+        if let Some(v) = get("LABD_CF_TEAM_DOMAIN") {
+            let domain = v.trim().to_owned();
+            if !domain.is_empty() {
+                self.auth
+                    .cloudflare_access
+                    .get_or_insert_with(CloudflareAccessConfig::default)
+                    .team_domain = domain;
+            }
+        }
+        if let Some(v) = get("LABD_CF_AUD") {
+            let aud: Vec<String> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if !aud.is_empty() {
+                self.auth
+                    .cloudflare_access
+                    .get_or_insert_with(CloudflareAccessConfig::default)
+                    .aud = aud;
+            }
+        }
+        if let Some(v) = get("LABD_ALLOWED_EMAILS") {
+            let emails: Vec<String> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            if !emails.is_empty() {
+                self.auth
+                    .cloudflare_access
+                    .get_or_insert_with(CloudflareAccessConfig::default)
+                    .allowed_emails = emails;
+            }
         }
         if let Some(v) = get("LABD_DEV_USER") {
             self.dev_user = if v.trim().is_empty() {
@@ -189,9 +253,6 @@ impl Config {
         }
         if let Some(v) = get("LABD_DEV_FAKE_PROVIDER") {
             self.dev_fake_provider = parse("LABD_DEV_FAKE_PROVIDER", &v)?;
-        }
-        if let Some(v) = get("LABD_TAILSCALE_SOCKET") {
-            self.tailscale_socket = v.into();
         }
         if let Some(v) = get("LABD_RECONCILE_INTERVAL_SECS") {
             self.reconcile_interval_secs = parse("LABD_RECONCILE_INTERVAL_SECS", &v)?;
@@ -289,10 +350,40 @@ impl Config {
                 }
             }
         }
+        if let Some(origin) = &self.public_origin {
+            let trimmed = origin.trim();
+            if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+                || trimmed.ends_with('/')
+            {
+                bail!(
+                    "public_origin must be an http(s) origin without trailing slash (got {origin:?})"
+                );
+            }
+        }
+        if let Some(cf) = &self.auth.cloudflare_access {
+            let domain = cf.team_domain.trim();
+            if domain.is_empty() || domain.contains('/') || domain.contains("://") {
+                bail!(
+                    "auth.cloudflare_access.team_domain must be a bare hostname like <team>.cloudflareaccess.com (got {:?})",
+                    cf.team_domain
+                );
+            }
+            if cf.aud.is_empty() || cf.aud.iter().any(|a| a.trim().is_empty()) {
+                bail!("auth.cloudflare_access.aud must list at least one non-empty AUD tag");
+            }
+            if cf.allowed_emails.is_empty()
+                || cf
+                    .allowed_emails
+                    .iter()
+                    .any(|e| e.trim().is_empty() || !e.contains('@'))
+            {
+                bail!("auth.cloudflare_access.allowed_emails must list at least one email address");
+            }
+        }
         if let Some(u) = &self.dev_user
             && !u.contains('@')
         {
-            bail!("dev_user must look like a Tailscale login, e.g. alice@example.com");
+            bail!("dev_user must look like an email address, e.g. alice@example.com");
         }
         Ok(())
     }
@@ -339,7 +430,11 @@ mod tests {
         let mut c = Config::from_toml("listen = \"0.0.0.0:1\"\nmemory_reserve_mib = 1\n").unwrap();
         c.apply_env(|k| match k {
             "LABD_LISTEN" => Some("127.0.0.1:9999".into()),
-            "LABD_TRUSTED_PROXIES" => Some("10.0.0.1, ::1".into()),
+            "LABD_ALLOWED_HOSTS" => Some("testlab.example.com, 127.0.0.1:9999".into()),
+            "LABD_PUBLIC_ORIGIN" => Some("https://testlab.example.com/".into()),
+            "LABD_CF_TEAM_DOMAIN" => Some("team.cloudflareaccess.com".into()),
+            "LABD_CF_AUD" => Some("aud1, aud2".into()),
+            "LABD_ALLOWED_EMAILS" => Some("Bob@Example.com".into()),
             "LABD_DEV_USER" => Some("bob@example.com".into()),
             "LABD_GUACD_ADDR" => Some(" 127.0.0.1:14822 ".into()),
             "LABD_CONSOLE_IDLE_TIMEOUT_SECS" => Some("600".into()),
@@ -357,7 +452,15 @@ mod tests {
         c.validate().unwrap();
         assert_eq!(c.listen.port(), 9999);
         assert_eq!(c.memory_reserve_mib, 1);
-        assert_eq!(c.trusted_proxies.len(), 2);
+        assert_eq!(c.allowed_hosts.len(), 2);
+        assert_eq!(
+            c.public_origin.as_deref(),
+            Some("https://testlab.example.com")
+        );
+        let cf = c.auth.cloudflare_access.as_ref().unwrap();
+        assert_eq!(cf.team_domain, "team.cloudflareaccess.com");
+        assert_eq!(cf.aud, vec!["aud1", "aud2"]);
+        assert_eq!(cf.allowed_emails, vec!["bob@example.com"]);
         assert_eq!(c.dev_user.as_deref(), Some("bob@example.com"));
     }
 

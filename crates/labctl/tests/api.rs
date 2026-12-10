@@ -21,7 +21,7 @@ async fn serve(router: axum::Router) -> String {
     format!("http://{addr}")
 }
 
-/// labd where every request is Alice (as if she came in over Tailscale).
+/// labd where every request is Alice.
 async fn labd_as_alice() -> (TestApp, String) {
     let app = test_app().await;
     let router = app.router.clone().layer(middleware::from_fn(
@@ -287,15 +287,64 @@ async fn api_errors_show_message_and_hint() {
 }
 
 #[tokio::test]
-async fn unauthenticated_explains_tailscale_auth() {
+async fn unauthenticated_explains_token_auth() {
     let app = test_app().await; // no identity header injected
     let url = serve(app.router.clone()).await;
     let o = labctl(&url, &["machines"]).await;
     assert_eq!(o.code, 1);
     assert!(
-        o.stderr.starts_with("error: Couldn't identify you\n  hint: Open Testlab from a device on the tailnet\n  note: labd knows you by your Tailscale identity"),
+        o.stderr.starts_with("error: Couldn't identify you\n  hint: Sign in through Cloudflare Access or pass a Bearer API token\n  note: pass an API token with --token / LABCTL_TOKEN"),
         "{}",
         o.stderr
+    );
+}
+
+#[tokio::test]
+async fn cli_sends_bearer_and_cf_service_token_headers() {
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let seen_c = std::sync::Arc::clone(&seen);
+    let router = axum::Router::new().route(
+        "/api/me",
+        get(move |req: Request| {
+            let mut v = seen_c.lock().unwrap();
+            for h in [
+                "authorization",
+                "cf-access-client-id",
+                "cf-access-client-secret",
+            ] {
+                if let Some(val) = req.headers().get(h).and_then(|x| x.to_str().ok()) {
+                    v.push((h.to_owned(), val.to_owned()));
+                }
+            }
+            async { (StatusCode::UNAUTHORIZED, "") }
+        }),
+    );
+    let url = serve(router).await;
+    let _ = labctl(
+        &url,
+        &[
+            "--token",
+            "lab_deadbeef_secret",
+            "--cf-client-id",
+            "cf-id-1",
+            "--cf-client-secret",
+            "cf-sec-2",
+            "me",
+        ],
+    )
+    .await;
+    let got = seen.lock().unwrap().clone();
+    assert_eq!(
+        got,
+        vec![
+            ("authorization".into(), "Bearer lab_deadbeef_secret".into()),
+            ("cf-access-client-id".into(), "cf-id-1".into()),
+            ("cf-access-client-secret".into(), "cf-sec-2".into()),
+        ]
     );
 }
 

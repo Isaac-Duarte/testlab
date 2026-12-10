@@ -2,7 +2,7 @@
 # Install or upgrade Testlab (labd + labctl) on this host. Safe to re-run: every step checks
 # what's already there, and an upgrade is just running it again from a newer checkout.
 #
-#   sudo deploy/install.sh             install / upgrade, expose over `tailscale serve`
+#   sudo deploy/install.sh             install / upgrade, expose via Cloudflare Tunnel
 #   deploy/install.sh --dry-run        print what it would do; changes nothing, no root needed
 #   deploy/install.sh --help           all options
 #
@@ -13,20 +13,31 @@ usage() {
   cat <<'EOF'
 Usage: sudo deploy/install.sh [options]
 
-  --dry-run            Print every step and command; change nothing (no root needed).
-  --user NAME          Run labd as NAME (default: labd, a system user created if missing).
-                       An existing login user works too (it's added to the libvirt group).
-  --expose MODE        tailscale (default): `tailscale serve` https://<host>.<tailnet>.ts.net:PORT
-                       caddy: don't expose; print the Caddy snippet to add yourself
-                       none:  don't expose (labd stays on 127.0.0.1 only)
-  --https-port PORT    tailnet HTTPS port for --expose tailscale (default: labd's listen port)
-  --skip-build         Install the binaries already in target/release (no npm/cargo run).
-  --skip-doctor        Don't run `labctl doctor` first.
-  --force              Continue even if `labctl doctor` reports failures, or dev settings
-                       are on in labd.toml.
-  --destdir DIR        Test install into DIR (a fake root): copies files only; no user,
-                       systemd, Docker, firewall or Tailscale changes; no root needed.
-  -h, --help           This help.
+  --dry-run                    Print every step and command; change nothing (no root needed).
+  --user NAME                  Run labd as NAME (default: labd, a system user created if missing).
+                               An existing login user works too (it's added to the libvirt group).
+  --expose MODE                cloudflared (default): Cloudflare Tunnel (cloudflared-testlab.service)
+                               caddy: don't expose; print the Caddy snippet to add yourself
+                               none:  don't expose (labd stays on 127.0.0.1 only)
+  --public-url URL             Public portal URL (e.g. https://testlab.example.com). Used to set
+                               public_origin and allowed_hosts in an initial /etc/labd/labd.toml.
+  --tunnel-token-file PATH     File containing the Cloudflare Tunnel token (raw token, or an env
+                               file with TUNNEL_TOKEN= / CF_TUNNEL_TOKEN=). Installed to
+                               /etc/cloudflared/testlab.env (mode 0600, root-owned) and enables
+                               cloudflared-testlab.service.
+  --cf-team-domain DOMAIN      Cloudflare Access team domain (e.g. team.cloudflareaccess.com)
+                               for an initial /etc/labd/labd.toml.
+  --cf-aud AUD                 Cloudflare Access application AUD tag for an initial
+                               /etc/labd/labd.toml (repeatable or comma-separated).
+  --allowed-email EMAIL        Allowlisted email for Cloudflare Access in an initial
+                               /etc/labd/labd.toml (repeatable or comma-separated).
+  --skip-build                 Install the binaries already in target/release (no npm/cargo run).
+  --skip-doctor                Don't run `labctl doctor` first.
+  --force                      Continue even if `labctl doctor` reports failures, or dev settings
+                               are on in labd.toml.
+  --destdir DIR                Test install into DIR (a fake root): copies files only; no user,
+                               systemd, Docker, firewall or tunnel service changes; no root needed.
+  -h, --help                   This help.
 EOF
 }
 
@@ -34,19 +45,55 @@ EOF
 ORIG_ARGS=("$@")
 DRY_RUN=0
 SVC_USER=labd
-EXPOSE=tailscale
-HTTPS_PORT=
+EXPOSE=cloudflared
+PUBLIC_URL=
+TUNNEL_TOKEN_FILE=
+CF_TEAM_DOMAIN=
+CF_AUDS=()
+ALLOWED_EMAILS=()
 SKIP_BUILD=0
 SKIP_DOCTOR=0
 FORCE=0
 DESTDIR=
 
+trim_ws() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+append_csv_items() { # array_name csv_string
+  local -n target_arr="$1"
+  local raw="$2" item existing found
+  local -a parts=()
+  IFS=',' read -r -a parts <<<"$raw"
+  for item in "${parts[@]}"; do
+    item="$(trim_ws "$item")"
+    [[ -n "$item" ]] || continue
+    found=0
+    if ((${#target_arr[@]})); then
+      for existing in "${target_arr[@]}"; do
+        if [[ "$existing" == "$item" ]]; then
+          found=1
+          break
+        fi
+      done
+    fi
+    ((found)) || target_arr+=("$item")
+  done
+}
+
 while (($#)); do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
     --user) SVC_USER="${2:?--user needs a name}"; shift ;;
-    --expose) EXPOSE="${2:?--expose needs tailscale|caddy|none}"; shift ;;
-    --https-port) HTTPS_PORT="${2:?--https-port needs a port}"; shift ;;
+    --expose) EXPOSE="${2:?--expose needs cloudflared|caddy|none}"; shift ;;
+    --public-url) PUBLIC_URL="${2:?--public-url needs a URL}"; shift ;;
+    --tunnel-token-file) TUNNEL_TOKEN_FILE="${2:?--tunnel-token-file needs a path}"; shift ;;
+    --cf-team-domain) CF_TEAM_DOMAIN="${2:?--cf-team-domain needs a domain}"; shift ;;
+    --cf-aud) append_csv_items CF_AUDS "${2:?--cf-aud needs an AUD tag}"; shift ;;
+    --allowed-email) append_csv_items ALLOWED_EMAILS "${2:?--allowed-email needs an email}"; shift ;;
     --skip-build) SKIP_BUILD=1 ;;
     --skip-doctor) SKIP_DOCTOR=1 ;;
     --force) FORCE=1 ;;
@@ -56,13 +103,30 @@ while (($#)); do
   esac
   shift
 done
-case "$EXPOSE" in tailscale | caddy | none) ;; *) echo "--expose must be tailscale, caddy or none" >&2; exit 64 ;; esac
-if [[ -n "$HTTPS_PORT" ]]; then
-  if [[ ! "$HTTPS_PORT" =~ ^[0-9]+$ ]] || ((HTTPS_PORT < 1 || HTTPS_PORT > 65535)); then
-    echo "--https-port must be a TCP port number (1-65535), got: $HTTPS_PORT" >&2
+
+case "$EXPOSE" in
+  cloudflared | caddy | none) ;;
+  *) echo "--expose must be cloudflared, caddy or none" >&2; exit 64 ;;
+esac
+
+if [[ -n "$PUBLIC_URL" ]]; then
+  PUBLIC_URL="${PUBLIC_URL%/}"
+  if [[ ! "$PUBLIC_URL" =~ ^https?://[A-Za-z0-9._:-]+$ ]]; then
+    echo "--public-url must be an origin like https://testlab.example.com (no path), got: $PUBLIC_URL" >&2
     exit 64
   fi
 fi
+
+if [[ -n "$CF_TEAM_DOMAIN" ]]; then
+  CF_TEAM_DOMAIN="${CF_TEAM_DOMAIN#https://}"
+  CF_TEAM_DOMAIN="${CF_TEAM_DOMAIN#http://}"
+  CF_TEAM_DOMAIN="${CF_TEAM_DOMAIN%/}"
+  if [[ ! "$CF_TEAM_DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    echo "--cf-team-domain must be a hostname like team.cloudflareaccess.com, got: $CF_TEAM_DOMAIN" >&2
+    exit 64
+  fi
+fi
+
 if [[ -n "$DESTDIR" ]]; then
   DESTDIR="$(realpath -m -- "$DESTDIR")"
   [[ "$DESTDIR" != / ]] || { echo "--destdir / is a real install; leave it out" >&2; exit 64; }
@@ -80,6 +144,10 @@ ETC_DIR=/etc/labd
 CONFIG=$ETC_DIR/labd.toml
 UNIT_DIR=/etc/systemd/system
 DROPIN_DIR=$UNIT_DIR/labd.service.d
+CF_ENV_DIR=/etc/cloudflared
+CF_ENV_FILE=$CF_ENV_DIR/testlab.env
+CF_UNIT=cloudflared-testlab.service
+CF_DROPIN_DIR=$UNIT_DIR/$CF_UNIT.d
 
 # ---------------------------------------------------------------- output ---
 if [[ -t 1 ]]; then B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' D=$'\e[2m' N=$'\e[0m'; else B= G= Y= R= D= N=; fi
@@ -93,7 +161,7 @@ STEPS=(
   "Firewall: let VM traffic through Docker (DOCKER-USER)"
   "guacd (browser consoles)"
   "systemd unit: enable and (re)start labd"
-  "Expose the portal on the tailnet"
+  "Expose the portal"
   "Health check"
 )
 STEP=0
@@ -122,7 +190,7 @@ run() {
   printf '  %s+ %s%s\n' "$D" "$(printf '%q ' "$@")" "$N"
   ((DRY_RUN)) || "$@"
 }
-# A command that changes system state (users, systemd, Docker, firewall, Tailscale):
+# A command that changes system state (users, systemd, Docker, firewall, tunnel service):
 # also skipped in a --destdir test install.
 sys() {
   if [[ -n "$DESTDIR" ]]; then
@@ -132,6 +200,7 @@ sys() {
   run "$@"
 }
 # Write stdin to a file atomically (shown, and skipped on --dry-run).
+# NEVER pass secrets through write_file: --dry-run prints the content.
 write_file() { # path mode
   local path="$1" mode="$2" content line tmp dir
   content="$(cat)"
@@ -206,6 +275,169 @@ toml_is_true() { # file key
   ' "$1"
 }
 
+# Escape a string for a TOML double-quoted literal.
+toml_quote() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '"%s"' "$s"
+}
+
+# Format a Bash array as a TOML array of double-quoted strings.
+toml_array() {
+  local out="[" first=1 item
+  for item in "$@"; do
+    ((first)) || out+=", "
+    first=0
+    out+="$(toml_quote "$item")"
+  done
+  out+="]"
+  printf '%s' "$out"
+}
+
+# Extract a Cloudflare Tunnel token from a file containing either:
+# - an env assignment (`TUNNEL_TOKEN=...` or `CF_TUNNEL_TOKEN=...`, with optional `export`), or
+# - a single raw token line.
+# Never prints the token on error.
+extract_tunnel_token() { # path
+  local path="$1" line stripped val="" raw_count=0 raw_line=""
+  [[ -r "$path" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    stripped="$(trim_ws "$line")"
+    [[ -n "$stripped" && "${stripped:0:1}" != "#" ]] || continue
+    stripped="${stripped#export }"
+    stripped="$(trim_ws "$stripped")"
+    if [[ "$stripped" == TUNNEL_TOKEN=* ]]; then
+      val="${stripped#TUNNEL_TOKEN=}"
+      break
+    elif [[ "$stripped" == CF_TUNNEL_TOKEN=* ]]; then
+      val="${stripped#CF_TUNNEL_TOKEN=}"
+      break
+    else
+      raw_count=$((raw_count + 1))
+      raw_line="$stripped"
+    fi
+  done <"$path"
+  if [[ -z "$val" && "$raw_count" -eq 1 ]]; then
+    val="$raw_line"
+  fi
+  val="$(trim_ws "$val")"
+  if [[ "${#val}" -ge 2 ]]; then
+    if [[ "${val:0:1}" == '"' && "${val: -1}" == '"' ]]; then
+      val="${val:1:${#val}-2}"
+    elif [[ "${val:0:1}" == "'" && "${val: -1}" == "'" ]]; then
+      val="${val:1:${#val}-2}"
+    fi
+  fi
+  [[ -n "$val" && "$val" != *[[:space:]]* ]] || return 1
+  printf '%s' "$val"
+}
+
+# Write /etc/cloudflared/testlab.env atomically with mode 0600, owned by root:root.
+# Never prints the token value (safe under --dry-run).
+write_tunnel_env() { # dest_path token
+  local path="$1" token="$2" dir tmp
+  printf '  %s+ write %s (mode 0600, TUNNEL_TOKEN=<redacted>)%s\n' "$D" "$path" "$N"
+  if ((DRY_RUN)); then
+    return 0
+  fi
+  dir="$(dirname "$path")"
+  install -d -m 755 "$dir"
+  tmp="$(umask 077 && mktemp "$dir/.tmp.XXXXXX")"
+  TMP_FILES+=("$tmp")
+  (umask 077 && printf 'TUNNEL_TOKEN=%s\n' "$token" >"$tmp")
+  chmod 600 "$tmp"
+  if [[ -z "$DESTDIR" ]]; then
+    chown root:root "$tmp"
+  fi
+  mv -f -- "$tmp" "$path"
+}
+
+# Render an initial labd.toml from labd.example.toml, applying any public URL and
+# Cloudflare Access settings without creating duplicate keys or duplicate TOML tables.
+render_initial_config() { # example_path
+  local example="$1"
+  local public_host="" set_pub=0 set_cf=0
+  local pub_origin_line="" allowed_hosts_line="" cf_block=""
+
+  if [[ -n "$PUBLIC_URL" ]]; then
+    local -a hosts=()
+    public_host="${PUBLIC_URL#*://}"
+    public_host="${public_host%%/*}"
+    hosts=("$public_host")
+    if [[ -n "${LISTEN:-}" && "$LISTEN" != "$public_host" ]]; then
+      hosts+=("$LISTEN")
+    fi
+    if [[ -n "${PORT:-}" && "127.0.0.1:$PORT" != "$public_host" && "127.0.0.1:$PORT" != "${LISTEN:-}" ]]; then
+      hosts+=("127.0.0.1:$PORT")
+    fi
+    pub_origin_line="public_origin = $(toml_quote "$PUBLIC_URL")"
+    allowed_hosts_line="allowed_hosts = $(toml_array "${hosts[@]}")"
+    set_pub=1
+  fi
+
+  if [[ -n "$CF_TEAM_DOMAIN" ]] || ((${#CF_AUDS[@]})) || ((${#ALLOWED_EMAILS[@]})); then
+    set_cf=1
+    cf_block=$'\n[auth.cloudflare_access]\n'
+    if [[ -n "$CF_TEAM_DOMAIN" ]]; then
+      cf_block+="team_domain = $(toml_quote "$CF_TEAM_DOMAIN")"$'\n'
+    else
+      cf_block+='# team_domain = "<team>.cloudflareaccess.com"'$'\n'
+    fi
+    if ((${#CF_AUDS[@]})); then
+      cf_block+="aud = $(toml_array "${CF_AUDS[@]}")"$'\n'
+    else
+      cf_block+='# aud = ["<app-aud-tag>"]'$'\n'
+    fi
+    if ((${#ALLOWED_EMAILS[@]})); then
+      cf_block+="allowed_emails = $(toml_array "${ALLOWED_EMAILS[@]}")"$'\n'
+    else
+      cf_block+='# allowed_emails = ["you@example.com"]'$'\n'
+    fi
+  fi
+
+  awk \
+    -v set_pub="$set_pub" \
+    -v pub_origin_line="$pub_origin_line" \
+    -v allowed_hosts_line="$allowed_hosts_line" \
+    -v set_cf="$set_cf" \
+    '
+    BEGIN { in_table = 0; skip_cf = 0; emitted_pub = 0 }
+    /^[[:space:]]*\[/ {
+      if (!in_table && set_pub && !emitted_pub) {
+        print ""
+        print "# Configured by deploy/install.sh"
+        print pub_origin_line
+        print allowed_hosts_line
+        print ""
+        emitted_pub = 1
+      }
+      in_table = 1
+      if (set_cf && $0 ~ /^[[:space:]]*\[auth\.cloudflare_access\][[:space:]]*(#.*)?$/) {
+        skip_cf = 1
+        next
+      }
+      skip_cf = 0
+    }
+    skip_cf { next }
+    !in_table && set_pub && $0 ~ /^[[:space:]]*(public_origin|allowed_hosts)[[:space:]]*=/ { next }
+    { print }
+    END {
+      if (!in_table && set_pub && !emitted_pub) {
+        print ""
+        print "# Configured by deploy/install.sh"
+        print pub_origin_line
+        print allowed_hosts_line
+      }
+    }
+    ' "$example"
+
+  if ((set_cf)); then
+    printf '%s' "$cf_block"
+  fi
+}
+
 # Compare dotted major.minor version strings: returns 0 if $1 >= $2.
 ver_ge() { # have want
   local h_maj h_min w_maj w_min
@@ -274,10 +506,21 @@ fi
 missing=()
 need=(install sed awk curl)
 [[ -z "$DESTDIR" ]] && need+=(systemctl docker iptables virsh)
-[[ -z "$DESTDIR" && "$EXPOSE" == tailscale ]] && need+=(tailscale)
+[[ -z "$DESTDIR" && "$EXPOSE" == cloudflared ]] && need+=(cloudflared)
 for t in "${need[@]}"; do have "$t" || missing+=("$t"); done
 if ((${#missing[@]})); then
-  die "Missing tools: ${missing[*]}" "Install them (Arch: sudo pacman -S --needed rust nodejs npm docker docker-compose libvirt tailscale iptables-nft curl), then re-run. labctl doctor explains each host requirement."
+  die "Missing tools: ${missing[*]}" "Install them (openSUSE Tumbleweed: sudo zypper install rust cargo nodejs npm docker docker-compose libvirt iptables curl cloudflared; Arch: sudo pacman -S --needed rust nodejs npm docker docker-compose libvirt iptables-nft curl cloudflared; or pass --expose caddy|none if not using cloudflared), then re-run."
+fi
+TUNNEL_TOKEN=""
+if [[ -n "$TUNNEL_TOKEN_FILE" ]]; then
+  if [[ "$EXPOSE" != cloudflared ]]; then
+    warn "--tunnel-token-file ignored because --expose is '$EXPOSE'"
+  else
+    [[ -r "$TUNNEL_TOKEN_FILE" ]] ||
+      die "Cannot read --tunnel-token-file: $TUNNEL_TOKEN_FILE" "Check the file path and permissions."
+    TUNNEL_TOKEN="$(extract_tunnel_token "$TUNNEL_TOKEN_FILE")" ||
+      die "No valid tunnel token found in $TUNNEL_TOKEN_FILE." "Put either the raw token on a single line or TUNNEL_TOKEN=<token> (or CF_TUNNEL_TOKEN=<token>) in the file."
+  fi
 fi
 if ((!SKIP_BUILD)); then
   builder_missing=()
@@ -301,7 +544,7 @@ if ((!SKIP_BUILD)); then
   fi
 fi
 if [[ -z "$DESTDIR" ]] && ! docker compose version >/dev/null 2>&1; then
-  die "The Docker Compose plugin is missing (needed for guacd)." "Arch: sudo pacman -S docker-compose"
+  die "The Docker Compose plugin is missing (needed for guacd)." "Install docker-compose (e.g. openSUSE: sudo zypper install docker-compose; Arch: sudo pacman -S docker-compose)"
 fi
 ok "tools present; building as '$BUILDER'"
 
@@ -338,9 +581,6 @@ DB_PATH="$(toml_get "$CFG_SRC" db_path)"
 LISTEN="$(toml_get "$CFG_SRC" listen)"
 LISTEN="${LISTEN:-127.0.0.1:7610}"
 PORT="${LISTEN##*:}"
-HTTPS_PORT="${HTTPS_PORT:-$PORT}"
-TS_SOCKET="$(toml_get "$CFG_SRC" tailscale_socket)"
-TS_SOCKET="${TS_SOCKET:-/var/run/tailscale/tailscaled.sock}"
 # An existing config with DEV ONLY settings must not go live by accident.
 if [[ "$CFG_SRC" == "${DESTDIR}$CONFIG" ]]; then
   if [[ -n "$(toml_get "$CFG_SRC" dev_user)" ]]; then
@@ -367,7 +607,7 @@ elif [[ -z "$LABCTL" || ! -x "$LABCTL" ]]; then
   info "(no labctl binary yet, so the doctor runs after the build on a real install)"
 else
   # Read-only, so it runs even on --dry-run. Run as root it can also read the firewall rules.
-  doctor_args=(doctor --config "$CFG_SRC" --data-dir "$DATA_DIR" --tailscale-socket "$TS_SOCKET" --url "http://$LISTEN")
+  doctor_args=(doctor --config "$CFG_SRC" --data-dir "$DATA_DIR" --url "http://$LISTEN")
   printf '  %s+ %s %s%s\n' "$D" "$LABCTL" "${doctor_args[*]}" "$N"
   "$LABCTL" "${doctor_args[@]}" | sed 's/^/  /' || true
   # Failures this installer fixes itself (firewall rules, labd not yet running, data_dir
@@ -398,12 +638,13 @@ run install -m 755 "$TARGET_DIR/release/labd" "$TARGET_DIR/release/labctl" "${DE
 run install -m 644 "$DEPLOY/README.md" "${DESTDIR}$SHARE_DIR/README.md"
 run install -m 644 "$DEPLOY/guacd/compose.yaml" "$DEPLOY/guacd/README.md" "${DESTDIR}$SHARE_DIR/guacd/"
 run install -m 644 "$DEPLOY/labd.Caddyfile" "${DESTDIR}$SHARE_DIR/labd.Caddyfile"
+run install -m 644 "$DEPLOY/cloudflared-testlab.service" "${DESTDIR}$SHARE_DIR/cloudflared-testlab.service"
 run install -m 755 "$DEPLOY/libexec/testlab-docker-user" "${DESTDIR}$LIBEXEC_DIR/testlab-docker-user"
 run install -m 755 "$DEPLOY/uninstall.sh" "${DESTDIR}$SHARE_DIR/uninstall.sh"
 
 # ---------------------------------------------------------------- 5 user ---
-# labd needs: qemu:///system (polkit grants it to the `libvirt` group: 50-libvirt.rules), the
-# tailscaled socket (mode 0666, any local user can ask whois), and its data_dir. It doesn't
+# labd needs: qemu:///system (polkit grants it to the `libvirt` group: 50-libvirt.rules),
+# outbound HTTPS (Cloudflare Access JWKS fetch and ISO downloads), and its data_dir. It doesn't
 # open /dev/kvm (QEMU does, as libvirt's qemu user), so it doesn't need `kvm`, and it doesn't
 # drive Docker (guacd is started here, as root), so it isn't in `docker` (root-equivalent).
 # Membership in `libvirt` is root-equivalent too: that is inherent to managing system VMs.
@@ -432,9 +673,56 @@ run install -d -m 750 "${DESTDIR}$ETC_DIR"
 sys chown "root:$SVC_GROUP" "$ETC_DIR"
 if [[ -e "${DESTDIR}$CONFIG" ]]; then
   ok "$CONFIG exists; kept as is (compare with $SHARE_DIR/labd.example.toml after upgrades)"
+  if [[ -n "$PUBLIC_URL" || -n "$CF_TEAM_DOMAIN" ]] || ((${#CF_AUDS[@]})) || ((${#ALLOWED_EMAILS[@]})); then
+    warn "Public URL / Cloudflare Access flags are only used when creating a new $CONFIG; edit $CONFIG directly to change them."
+  fi
 else
-  run install -m 640 "$REPO/crates/labd/labd.example.toml" "${DESTDIR}$CONFIG"
-  sys chown "root:$SVC_GROUP" "$CONFIG"
+  if [[ "$EXPOSE" == cloudflared && -z "$DESTDIR" && -t 0 && -t 1 ]] && ((!DRY_RUN)); then
+    if [[ -z "$PUBLIC_URL" ]]; then
+      read -r -p "  Public portal URL (e.g. https://testlab.example.com, Enter to skip): " reply || reply=""
+      reply="$(trim_ws "$reply")"
+      if [[ -n "$reply" ]]; then
+        reply="${reply%/}"
+        if [[ "$reply" =~ ^https?://[A-Za-z0-9._:-]+$ ]]; then
+          PUBLIC_URL="$reply"
+        else
+          warn "Ignoring invalid URL '$reply'; set public_origin and allowed_hosts in $CONFIG later."
+        fi
+      fi
+    fi
+    if [[ -z "$CF_TEAM_DOMAIN" ]]; then
+      read -r -p "  Cloudflare Access team domain (e.g. team.cloudflareaccess.com, Enter to skip): " reply || reply=""
+      reply="$(trim_ws "$reply")"
+      reply="${reply#https://}"
+      reply="${reply#http://}"
+      reply="${reply%/}"
+      if [[ "$reply" =~ ^[A-Za-z0-9.-]+$ ]]; then
+        CF_TEAM_DOMAIN="$reply"
+      elif [[ -n "$reply" ]]; then
+        warn "Ignoring invalid team domain '$reply'; set team_domain in $CONFIG later."
+      fi
+    fi
+    if ((!${#CF_AUDS[@]})); then
+      read -r -p "  Cloudflare Access AUD tag(s), comma-separated (Enter to skip): " reply || reply=""
+      append_csv_items CF_AUDS "$reply"
+    fi
+    if ((!${#ALLOWED_EMAILS[@]})); then
+      read -r -p "  Allowed email(s) for Cloudflare Access, comma-separated (Enter to skip): " reply || reply=""
+      append_csv_items ALLOWED_EMAILS "$reply"
+    fi
+  fi
+
+  if [[ -n "$PUBLIC_URL" || -n "$CF_TEAM_DOMAIN" ]] || ((${#CF_AUDS[@]})) || ((${#ALLOWED_EMAILS[@]})); then
+    render_initial_config "$REPO/crates/labd/labd.example.toml" | write_file "${DESTDIR}$CONFIG" 640
+    sys chown "root:$SVC_GROUP" "$CONFIG"
+    ok "wrote initial $CONFIG with Cloudflare Access / origin settings"
+  else
+    run install -m 640 "$REPO/crates/labd/labd.example.toml" "${DESTDIR}$CONFIG"
+    sys chown "root:$SVC_GROUP" "$CONFIG"
+    if [[ "$EXPOSE" == cloudflared ]]; then
+      warn "Edit $CONFIG to configure public_origin, allowed_hosts, and [auth.cloudflare_access] before signing in."
+    fi
+  fi
 fi
 run install -m 644 "$REPO/crates/labd/labd.example.toml" "${DESTDIR}$SHARE_DIR/labd.example.toml"
 # The key that encrypts registration codes and guest passwords (labd can't create it
@@ -561,28 +849,44 @@ sys systemctl restart labd.service
 
 # -------------------------------------------------------------- 10 expose ---
 step
-TS_URL=
-TS_HOST=
+CF_ENABLED=0
 case "$EXPOSE" in
-  tailscale)
-    # tailscaled terminates HTTPS with the tailnet's certificate and proxies to loopback,
-    # setting X-Forwarded-For to the caller's tailnet IP (labd trusts it from 127.0.0.1 and
-    # asks whois, as it would for a direct connection). WebSockets and SSE pass through.
-    if [[ -z "$DESTDIR" ]] && have tailscale; then
-      serve_json="$(tailscale serve status --json 2>/dev/null || true)"
-      current="$(awk -v p=":$HTTPS_PORT\"" 'index($0, p) {f=1} f && /"Proxy"/ {print; exit}' <<<"$serve_json")"
-      if [[ -n "$current" && "$current" != *"127.0.0.1:$PORT\""* ]]; then
-        die "tailnet port $HTTPS_PORT is already served by tailscale serve: $current" "Pick another: --https-port N (see: tailscale serve status)"
-      fi
-      ts_json="$(tailscale status --json 2>/dev/null || true)"
-      TS_HOST="$(sed -n '/"DNSName":[[:space:]]*"[^"]*\."/{s/.*"DNSName":[[:space:]]*"\([^"]*\)\.".*/\1/p;q;}' <<<"$ts_json")"
-      TS_URL="https://${TS_HOST:-<this-host>.<tailnet>.ts.net}"
-      [[ "$HTTPS_PORT" == 443 ]] || TS_URL="$TS_URL:$HTTPS_PORT"
+  cloudflared)
+    if [[ -n "$TUNNEL_TOKEN" ]]; then
+      write_tunnel_env "${DESTDIR}$CF_ENV_FILE" "$TUNNEL_TOKEN"
+    elif [[ -f "${DESTDIR}$CF_ENV_FILE" ]]; then
+      ok "$CF_ENV_FILE exists; kept as is"
     fi
-    sys tailscale serve --bg --https="$HTTPS_PORT" "http://127.0.0.1:$PORT"
+
+    if [[ -n "$TUNNEL_TOKEN" || -f "${DESTDIR}$CF_ENV_FILE" ]]; then
+      run install -m 644 "$DEPLOY/$CF_UNIT" "${DESTDIR}$UNIT_DIR/$CF_UNIT"
+      cf_bin="$(command -v cloudflared || true)"
+      if [[ -n "$cf_bin" && "$cf_bin" != /usr/bin/cloudflared ]]; then
+        {
+          echo "# Written by deploy/install.sh because cloudflared is at $cf_bin."
+          echo "[Service]"
+          echo "ExecStart="
+          echo "ExecStart=$cf_bin tunnel --no-autoupdate run"
+        } | write_file "${DESTDIR}$CF_DROPIN_DIR/10-exec.conf" 644
+      elif [[ -f "${DESTDIR}$CF_DROPIN_DIR/10-exec.conf" ]]; then
+        run rm -f "${DESTDIR}$CF_DROPIN_DIR/10-exec.conf"
+      fi
+      sys systemctl daemon-reload
+      sys systemctl enable "$CF_UNIT"
+      sys systemctl restart "$CF_UNIT"
+      CF_ENABLED=1
+    else
+      warn "No --tunnel-token-file given and $CF_ENV_FILE does not exist; skipping $CF_UNIT."
+      info "Next steps to enable Cloudflare Tunnel:"
+      info "  1. Save your Cloudflare Tunnel token to a file (mode 0600)."
+      info "  2. Run: sudo deploy/install.sh --skip-build --tunnel-token-file /path/to/token"
+      info "Or create $CF_ENV_FILE (mode 0600, root:root) with TUNNEL_TOKEN=<token>,"
+      info "copy $SHARE_DIR/$CF_UNIT to $UNIT_DIR/, then run:"
+      info "  sudo systemctl daemon-reload && sudo systemctl enable --now $CF_UNIT"
+    fi
     ;;
   caddy)
-    info "Not exposing. Add $SHARE_DIR/labd.Caddyfile to your Caddy config (see README: 'Option B: Caddy')."
+    info "Not exposing. Add $SHARE_DIR/labd.Caddyfile to your Caddy config (see $SHARE_DIR/README.md: 'Option B: Caddy')."
     ;;
   none)
     info "Not exposing: labd is reachable only on this host at http://$LISTEN"
@@ -596,28 +900,37 @@ if ((DRY_RUN)) || [[ -n "$DESTDIR" ]]; then
 else
   healthy=0
   for ((i = 0; i < 30; i++)); do
-    if body="$(curl -fsS --max-time 2 "http://$LISTEN/api/health" 2>/dev/null)"; then healthy=1; break; fi
+    if body="$(curl -fsS --max-time 2 "http://127.0.0.1:$PORT/api/health" 2>/dev/null)"; then healthy=1; break; fi
     sleep 1
   done
   if ((healthy)); then
-    ok "labd answers on http://$LISTEN: $body"
+    ok "labd answers on http://127.0.0.1:$PORT/api/health: $body"
   else
-    die "labd didn't answer on http://$LISTEN within 30 s." "journalctl -u labd -n 50 --no-pager"
+    die "labd didn't answer on http://127.0.0.1:$PORT/api/health within 30 s." "journalctl -u labd -n 50 --no-pager"
   fi
-  if [[ -n "$TS_HOST" && -n "$TS_URL" ]]; then
-    # From this host the caller is the host's own tailnet IP, so this is a real end-to-end
-    # request through tailscaled. The first one may wait for the TLS certificate.
-    if curl -fsS --max-time 30 "$TS_URL/api/health" >/dev/null 2>&1; then
-      ok "reachable over the tailnet at $TS_URL"
+  if [[ "$EXPOSE" == cloudflared ]]; then
+    if ((CF_ENABLED)); then
+      if systemctl is-active --quiet "$CF_UNIT"; then
+        ok "$CF_UNIT is active"
+      else
+        warn "$CF_UNIT is not active yet. Check: journalctl -u $CF_UNIT -n 50 --no-pager"
+      fi
     else
-      warn "$TS_URL didn't answer yet. Check: tailscale serve status; HTTPS certificates must be enabled for the tailnet (admin console > DNS)."
+      info "$CF_UNIT is not enabled yet (no tunnel token configured)."
     fi
   fi
 fi
 
-printf '\n%sDone.%s\n' "$B" "$N"
-if [[ -n "$TS_URL" ]]; then
-  info "Portal: $TS_URL  (from any device on the tailnet)"
+PORTAL_URL="$PUBLIC_URL"
+if [[ -z "$PORTAL_URL" && -r "${DESTDIR}$CONFIG" ]]; then
+  PORTAL_URL="$(toml_get "${DESTDIR}$CONFIG" public_origin)"
 fi
-info "The first person to sign in becomes the admin: open the portal yourself first."
-info "Logs: journalctl -u labd -f    Status: systemctl status labd    Upgrade: git pull && sudo deploy/install.sh"
+
+printf '\n%sDone.%s\n' "$B" "$N"
+if [[ -n "$PORTAL_URL" ]]; then
+  info "Portal: $PORTAL_URL"
+fi
+info "Sign in via Cloudflare Access with an allowlisted email (first sign-in becomes admin)."
+info "To mint a scoped API token for labctl or Claude Code MCP:"
+info "  sudo -u $SVC_USER labd --config $CONFIG token create --user <email> --name <name> --scopes lab:read,lab:vm"
+info "Logs: journalctl -u labd -f    Status: systemctl status labd $CF_UNIT    Upgrade: git pull && sudo deploy/install.sh"

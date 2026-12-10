@@ -4,6 +4,6 @@ import type { Role } from "./Role.js";
 
 export type User = { id: string, 
 /**
- * Tailscale login name, e.g. alice@example.com
+ * User email / login name, e.g. alice@example.com
  */
 login: string, display_name: string, role: Role, quota: Quota, created_at: string, };

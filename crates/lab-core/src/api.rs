@@ -428,11 +428,121 @@ api_type! {
     /// `GET /api/health`
     pub struct Health {
         pub status: String,
-        pub version: String,
-        /// This labd's instance id (stamped into every VM it defines), or `None` when
-        /// unavailable.
-        #[serde(default)]
+        /// Optional server version (omitted from unauthenticated health responses).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub version: Option<String>,
+        /// This labd's instance id (omitted from unauthenticated health responses).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
         pub instance_id: Option<String>,
+    }
+
+    /// Permission scope granted to a Bearer API token.
+    #[derive(Copy, Eq, Hash)]
+    pub enum TokenScope {
+        /// Discovery, capacity, catalog, images, machines, snapshots, jobs, and logs read access.
+        #[serde(rename = "lab:read")]
+        Read,
+        /// Create, start, stop, reboot, resize, delete machines, snapshots, base images, and network shaping.
+        #[serde(rename = "lab:vm")]
+        Vm,
+        /// Install, check, collect logs, and uninstall the ControlUp agent.
+        #[serde(rename = "lab:agent")]
+        Agent,
+        /// Execute guest commands, capture screenshots, and push/pull files inside guests.
+        #[serde(rename = "lab:guest")]
+        Guest,
+    }
+
+    /// Metadata for a user's API token (secret is never stored or returned after creation).
+    pub struct ApiToken {
+        pub id: Uuid,
+        pub user_id: Uuid,
+        pub name: String,
+        /// Non-secret identifier prefix (`lab_<8hex>`).
+        pub token_prefix: String,
+        pub scopes: Vec<TokenScope>,
+        /// Optional server-enforced machine-name prefix (e.g. `ai-`).
+        #[serde(default)]
+        #[ts(optional)]
+        pub machine_prefix: Option<String>,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
+        #[ts(type = "string | null")]
+        #[schema(value_type = Option<String>)]
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub expires_at: Option<OffsetDateTime>,
+        #[ts(type = "string | null")]
+        #[schema(value_type = Option<String>)]
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub last_used_at: Option<OffsetDateTime>,
+        #[ts(type = "string | null")]
+        #[schema(value_type = Option<String>)]
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub revoked_at: Option<OffsetDateTime>,
+    }
+
+    /// `POST /api/tokens`: create a new scoped Bearer API token (human session only).
+    #[serde(deny_unknown_fields)]
+    pub struct CreateTokenRequest {
+        /// Human-readable label, e.g. `work-laptop-claude-code` (1-64 chars).
+        pub name: String,
+        /// Granted permission scopes (at least one).
+        pub scopes: Vec<TokenScope>,
+        /// Optional server-enforced machine-name prefix (e.g. `ai-`).
+        #[serde(default)]
+        #[ts(optional)]
+        pub machine_prefix: Option<String>,
+        /// Days until expiration (default 90, max 365).
+        #[serde(default)]
+        #[ts(optional)]
+        pub expires_in_days: Option<u32>,
+    }
+
+    /// 201 response of `POST /api/tokens`: metadata plus the one-time plaintext token secret.
+    pub struct CreateTokenResponse {
+        pub token: ApiToken,
+        /// Plaintext secret (`lab_<8hex>_<base64url>`). Shown once; never stored in plaintext.
+        pub secret: String,
+    }
+}
+
+impl TokenScope {
+    /// All supported API token scopes.
+    pub const ALL: &[Self] = &[Self::Read, Self::Vm, Self::Agent, Self::Guest];
+
+    /// Wire string representation (e.g. `"lab:read"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "lab:read",
+            Self::Vm => "lab:vm",
+            Self::Agent => "lab:agent",
+            Self::Guest => "lab:guest",
+        }
+    }
+}
+
+impl std::fmt::Display for TokenScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TokenScope {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "lab:read" => Ok(Self::Read),
+            "lab:vm" => Ok(Self::Vm),
+            "lab:agent" => Ok(Self::Agent),
+            "lab:guest" => Ok(Self::Guest),
+            other => Err(format!(
+                "unknown scope '{other}' (expected one of: lab:read, lab:vm, lab:agent, lab:guest)"
+            )),
+        }
     }
 }
 

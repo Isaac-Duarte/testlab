@@ -1,21 +1,22 @@
 # Architecture
 
-Testlab is a self-hosted portal for creating, snapshotting, and managing Windows and Linux test VMs on a single KVM/libvirt host, reached over Tailscale.
+Testlab is a self-hosted portal for creating, snapshotting, and managing Windows and Linux test VMs on a single KVM/libvirt host, exposed through a Cloudflare Tunnel with Cloudflare Access for browser sessions and scoped API tokens for CLI and remote MCP access.
 
 ## System Overview
 
-Testlab deploys as one Rust binary (`labd`) on the host alongside `libvirtd`/QEMU and a local `guacd` container for browser consoles:
+Testlab deploys as one Rust binary (`labd`) on the host alongside `libvirtd`/QEMU, a local `guacd` container for browser consoles, and `cloudflared` (or Caddy):
 
 ```text
-Tailnet browser / labctl
-        │  HTTPS (Tailscale Serve / Caddy)
+Browser (Cloudflare Access) / labctl / Remote MCP (Bearer token)
+        │  HTTPS (Cloudflare Tunnel / Caddy)
         ▼
 ┌──────────────────────────────────────────────────────────┐
-│ labd (single Rust binary)                                │
+│ labd (single Rust binary, 127.0.0.1:7610)                │
 │  ├─ /api/*     Axum JSON API, SSE events, WS console     │
+│  ├─ /mcp       Streamable HTTP MCP (JSON / SSE)          │
 │  ├─ /docs/*    Embedded Astro Starlight docs             │
 │  ├─ /*         Embedded SvelteKit SPA                    │
-│  ├─ SQLite     State, jobs, audit log (WAL mode)         │
+│  ├─ SQLite     State, jobs, tokens, audit log (WAL mode) │
 │  └─ SecretBox  ChaCha20-Poly1305 key file (/etc/labd/key)│
 └───────────┬───────────────────────┬──────────────────────┘
             │ libvirt + QGA + tc    │ Guacamole protocol
@@ -28,41 +29,47 @@ There is no Node runtime in production and no separate database server. Both the
 
 ## Workspace Crate Map
 
-The Rust workspace contains five crates under `crates/`:
+The Rust workspace contains six crates under `crates/`:
 
 ```text
-              lab-core (domain types, Provider trait, API schemas)
-             ╱     │     ╲
-            ╱      │      ╲
-     lab-guac  lab-libvirt  labctl
-            ╲      │
-             ╲     │
-              labd (daemon, HTTP API, DB, jobs, embedded UI/docs)
+               lab-core (domain types, Provider trait, API schemas)
+              ╱     │      ╲        ╲
+             ╱      │       ╲        ╲
+      lab-guac  lab-libvirt  lab-mcp  │
+             ╲      │       ╱   ╲    ╱
+              ╲     │      ╱     ╲  ╱
+               labd (daemon)    labctl (CLI + doctor + stdio MCP)
 ```
 
 | Crate | Role | Key dependencies |
 |---|---|---|
-| `lab-core` | Leaf contract crate: domain models, API request/response types, `LabError`, `Provider` trait, `utoipa::ToSchema`, and `ts-rs` TypeScript exports | `serde`, `uuid`, `time`, `utoipa`, `ts-rs`, `thiserror` |
+| `lab-core` | Leaf contract crate: domain models, API request/response types, `TokenScope`, `LabError`, `Provider` trait, `utoipa::ToSchema`, and `ts-rs` TypeScript exports | `serde`, `uuid`, `time`, `utoipa`, `ts-rs`, `thiserror` |
 | `lab-guac` | Guacamole client: maps `ConsoleEndpoint` to `guacd` parameters, runs the `guacd` TCP handshake, and relays instructions to/from WebSockets | `lab-core`, `tokio` |
 | `lab-libvirt` | KVM/libvirt backend implementing `Provider` over `qemu:///system`: domain XML generation, qcow2 linked clones, UEFI NVRAM, snapshots, QEMU Guest Agent exec/file transfer, ownership guards, and NIC/nwfilter control | `lab-core`, `virt`, `tokio`, `roxmltree` |
-| `labd` | HTTP daemon: Axum routes, Tailscale `whois` auth, SQLite persistence (`sqlx`), durable `JobManager`, reconciler, lifecycle sweep, image catalog/builds, ControlUp agent orchestration, network shaping, SSE bus, and embedded web/docs serving. Also builds `labd-e2e` behind `--features e2e` for browser tests | `lab-core`, `lab-guac`, `lab-libvirt`, `axum`, `sqlx`, `rust-embed` |
-| `labctl` | CLI client for `labd`'s HTTP API, table renderer, guided storage migration, and `labctl doctor` host readiness checks | `lab-core`, `clap`, `reqwest` |
+| `lab-mcp` | Transport-agnostic MCP JSON-RPC 2.0 protocol, schema, and 30 tools behind `ApiTransport`, enforcing token scopes, optional `machine_prefix`, and sync wait caps | `lab-core`, `serde`, `serde_json` |
+| `labd` | HTTP daemon: Axum routes, Streamable HTTP `/mcp`, Cloudflare Access JWKS/RS256 + scoped API token auth, HTTP hardening and rate limiting, SQLite persistence (`sqlx`), durable `JobManager`, reconciler, lifecycle sweep, image catalog/builds, ControlUp agent orchestration, network shaping, SSE bus, and embedded web/docs serving. Also builds `labd-e2e` behind `--features e2e` for browser tests | `lab-core`, `lab-guac`, `lab-libvirt`, `lab-mcp`, `axum`, `sqlx`, `aws-lc-rs`, `rust-embed` |
+| `labctl` | CLI client for `labd`'s HTTP API, table renderer, guided storage migration, local stdio `mcp` wrapper over `lab-mcp`, and `labctl doctor` host readiness checks | `lab-core`, `lab-mcp`, `clap`, `reqwest` |
 
 ### Boundary Rules
 
-- **`lab-core` owns shared contracts.** Domain models, wire payloads, errors, and the `Provider` trait live in `lab-core` so `labd`, `labctl`, and backends share zero HTTP, SQLite, or hypervisor dependencies.
+- **`lab-core` owns shared contracts.** Domain models, wire payloads, errors, and the `Provider` trait live in `lab-core` so `labd`, `labctl`, `lab-mcp`, and backends share zero HTTP, SQLite, or hypervisor dependencies.
 - **Adapters stay isolated.** `lab-libvirt` and `lab-guac` depend only on `lab-core`, never on `labd` or each other.
+- **`lab-mcp` eliminates MCP drift.** All 30 MCP tools live once in `lab-mcp` over `ApiTransport`. `labd`'s `POST /mcp` implements `ApiTransport` in-process via `tower::ServiceExt::oneshot` against `api::protected_routes`, so RBAC, validation, prefix guards, rate limits, and audit logs match the REST API identically; `labctl mcp` implements `ApiTransport` over `reqwest`.
 - **Daemon talks to backends via `Provider`.** `labd` dispatches machine, snapshot, guest-agent, and network operations through `Provider` implementations (`LibvirtProvider` in production; fake providers in tests and E2E mode).
 - **Production binaries exclude test/E2E fakes.** E2E fake mode (`labd-e2e`, synthetic identities, `/__test/reset`) is gated behind `--features e2e`. CI verifies that no fake-mode markers exist in the default `labd` binary.
 - **`labctl` is an HTTP client.** All portal mutations go through `labd`'s `/api/*` endpoints; only `doctor` probes and offline storage migration touch the local host directly.
 
 ## Request, Auth, and Event Walkthrough
 
-1. **Identity (`crates/labd/src/auth.rs`).** Every `/api/*` request resolves the caller's client IP (from the TCP peer, or `X-Forwarded-For` when the peer is a configured trusted proxy such as `tailscale serve` or Caddy on loopback) and queries `tailscaled`'s LocalAPI `whois` endpoint over its Unix socket (cached briefly in memory). `Tailscale-User-*` headers are ignored so local processes cannot spoof identities.
-2. **User provisioning & RBAC.** Unknown tailnet logins are upserted automatically on first request. The very first user becomes an admin; everyone else is a member. All users can view every machine; owners, admins, and (when a machine is marked `shared`) other members can operate a machine (open console, start/stop/restart, take snapshots). Destructive and ownership actions (delete, revert/delete snapshot, rename, edit notes, toggle sharing) stay restricted to the owner and admins.
-3. **Admission & quotas.** Creating or starting machines checks per-user quotas (vCPU and RAM count running machines; disk counts all machines; admins are exempt) and host RAM admission control (applies to everyone).
-4. **Typed API & errors.** Every non-2xx API response serializes as `lab_core::ApiError` (with `503 db_busy` handling on SQLite lock contention). The OpenAPI schema is served at `/api/openapi.json` via `utoipa`, and `ts-rs` exports matching TypeScript types into `web/src/lib/api/types/`.
-5. **Live updates.** State transitions, job progress, and machine updates publish to an in-process `EventBus` (`tokio::sync::broadcast`) streamed to browsers via Server-Sent Events at `GET /api/events`.
+1. **Dual-layer Identity (`crates/labd/src/auth.rs`, `crates/labd/src/db/tokens.rs`).**
+   - **Human browser sessions (Cloudflare Access):** `labd` verifies the `Cf-Access-Jwt-Assertion` JWT using RS256 (`aws-lc-rs`) against Cloudflare Access JWKS (`https://<team_domain>/cdn-cgi/access/certs`, cached 24 hours with a 60-second refresh cooldown on unknown `kid`). It validates `iss`, `aud`, `exp`/`iat`/`nbf` (60s leeway), `type == "app"`, non-empty `sub` and `email`, and membership in `[auth.cloudflare_access].allowed_emails` (`403` otherwise). Cloudflare Access Service Token JWTs lack a human `sub`/`email` and can never authenticate as a human user in `labd`.
+   - **CLI and remote MCP (`Authorization: Bearer lab_...`):** Scoped API tokens are minted from the web UI (human session only) or on the host via `labd token create`, stored as SHA-256 hashes, verified in constant time, and checked for expiry and revocation on every request. Bearer tokens never fall back to Cloudflare Access. Each token enforces its granted scopes (`lab:read`, `lab:vm`, `lab:agent`, `lab:guest`), optional server-side `machine_prefix` isolation (blocking non-prefixed and imported VMs), and hard `403` blocks on human-only endpoints (`/api/tokens*`, `/api/users/*`, `/api/team/*`, `PATCH /api/host*`, `PUT /api/settings/*`, `/api/audit`, agent profile mutations/code reveals/installers, guest logins, consoles, archive/restore, and image mutations).
+2. **User provisioning & RBAC.** Allowlisted emails are upserted on first sign-in (or via `labd token create`). The very first user becomes an admin; everyone else is a member. All users can view every machine; owners, admins, and (when a machine is marked `shared`) other members can operate a machine (open console, start/stop/restart, take snapshots). Destructive and ownership actions (delete, revert/delete snapshot, rename, edit notes, toggle sharing) stay restricted to the owner and admins.
+3. **HTTP hardening & rate limiting (`crates/labd/src/hardening.rs`, `crates/labd/src/ratelimit.rs`).** `labd` enforces an explicit `Host` allowlist (`allowed_hosts`), exact `Origin` matching (`public_origin`), `Sec-Fetch-Site: cross-site` rejection on cookie-backed mutations, security response headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`), explicit body limits (`1 MiB` default, `24 MiB` on `files/push`, `100 MiB` on installer uploads), authenticated `/api/openapi.json`, minimal unauthenticated `/api/health`, and in-memory token-bucket rate limits for auth failures (keyed by loopback-trusted `CF-Connecting-IP`), `create_machine`, and `guest_exec`.
+4. **Native Streamable HTTP MCP (`crates/labd/src/api/mcp.rs`).** `POST /mcp` requires a scoped Bearer API token (never cookies or query parameters); `GET` and `DELETE` return `405 Method Not Allowed`; JSON-RPC notifications return `202 Accepted`. Long-running tool calls stream `text/event-stream` with 15-second `: keep-alive` comments when the caller sends `Accept: text/event-stream` (preventing Cloudflare's 100s idle timeout), while JSON-only callers cap synchronous waits at 60 seconds.
+5. **Admission & quotas.** Creating or starting machines checks per-user quotas (vCPU and RAM count running machines; disk counts all machines; admins are exempt) and host RAM admission control (applies to everyone).
+6. **Typed API & errors.** Every non-2xx API response serializes as `lab_core::ApiError` (with `503 db_busy` handling on SQLite lock contention). The OpenAPI schema is served at `/api/openapi.json` via `utoipa`, and `ts-rs` exports matching TypeScript types into `web/src/lib/api/types/`.
+7. **Live updates.** State transitions, job progress, and machine updates publish to an in-process `EventBus` (`tokio::sync::broadcast`) streamed to browsers via Server-Sent Events at `GET /api/events` (with 15-second keepalives and `X-Accel-Buffering: no`).
 
 ## Machine, Snapshot, Console, and Network Lifecycles
 
@@ -84,8 +91,8 @@ The Rust workspace contains five crates under `crates/`:
 
 ### Browser Consoles
 
-1. `POST /api/machines/{id}/console` authorizes the caller, queries the provider for a `ConsoleEndpoint`, and issues a single-use 256-bit token stored in memory (`ConsoleTickets`, 60-second TTL, capped map size).
-2. The browser upgrades `GET /api/console/ws` with that token. `labd` redeems (and immediately consumes) the ticket, opens a session to `guacd` through `lab-guac`, and relays Guacamole instructions bidirectionally over the WebSocket.
+1. `POST /api/machines/{id}/console` (human Cloudflare Access session only) authorizes the caller, queries the provider for a `ConsoleEndpoint`, and issues a single-use 256-bit token stored in memory (`ConsoleTickets`, 60-second TTL, capped map size) bound to `user_id`.
+2. The browser upgrades `GET /api/console/ws` with that token. `labd` verifies the Cloudflare Access JWT, exact `Origin`, and `ticket.user_id == current_user.id`, redeems (and immediately consumes) the ticket, opens a session to `guacd` through `lab-guac`, and relays Guacamole instructions bidirectionally over the WebSocket.
 3. Active console sessions mark the machine active so idle auto-stop never interrupts an open console.
 
 ### Network Conditions
@@ -154,9 +161,10 @@ A background sweep (`crates/labd/src/lifecycle.rs`) manages only `Ours` machines
 
 ## Embedded Web UI and Docs Serving
 
-`labd`'s root Axum router (`crates/labd/src/lib.rs`) mounts three surfaces on one listener:
+`labd`'s root Axum router (`crates/labd/src/lib.rs`) mounts four surfaces on one listener:
 
 - `/api/*` — JSON API, SSE stream, OpenAPI document, and WebSocket console relay.
+- `/mcp` — Native Streamable HTTP MCP endpoint (Bearer API tokens only; JSON and SSE responses).
 - `/docs` and `/docs/*` (`crates/labd/src/docs.rs`) — Astro Starlight documentation built into `docs-site/dist`, served with canonical trailing-slash redirects and Starlight's `404.html`.
 - `/*` fallback (`crates/labd/src/spa.rs`) — SvelteKit static SPA built into `web/build`; paths without a file extension fall back to `index.html` for client-side routing, while missing asset paths return `404`.
 

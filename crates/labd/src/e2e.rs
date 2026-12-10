@@ -10,7 +10,7 @@
 //! * the [`FakeProvider`] for machines and a fixture-backed image library (no libvirt,
 //!   no downloads);
 //! * identity from the [`TEST_USER_HEADER`] header or [`TEST_USER_COOKIE`] cookie instead
-//!   of Tailscale whois;
+//!   of Cloudflare Access / API tokens;
 //! * `POST /__test/reset` `{"fixture": "default"}`: throws the whole state away and seeds a
 //!   fresh one from `<fixtures dir>/<name>.json` (see [`Fixture`]).
 
@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use crate::auth::{Identity, IdentityResolver};
+use crate::auth::{AuthMethod, Identity, IdentityResolver, ResolvedAuth};
 use crate::capacity::FixedProbe;
 use crate::catalog::Catalog;
 use crate::config::Config;
@@ -322,7 +322,11 @@ pub fn identity_from(headers: &HeaderMap) -> Option<String> {
 
 #[async_trait]
 impl IdentityResolver for TestIdentity {
-    async fn identify(&self, _: Option<SocketAddr>, h: &HeaderMap) -> LabResult<Option<Identity>> {
+    async fn identify(
+        &self,
+        _: Option<SocketAddr>,
+        h: &HeaderMap,
+    ) -> LabResult<Option<ResolvedAuth>> {
         Ok(identity_from(h).map(|login| {
             let display_name = self
                 .names
@@ -331,9 +335,12 @@ impl IdentityResolver for TestIdentity {
                 .get(&login)
                 .cloned()
                 .unwrap_or_else(|| login.split('@').next().unwrap_or(&login).to_owned());
-            Identity {
-                login,
-                display_name,
+            ResolvedAuth {
+                identity: Identity {
+                    login,
+                    display_name,
+                },
+                method: AuthMethod::Dev,
             }
         }))
     }
@@ -709,9 +716,8 @@ async fn build_state(
         archive_dir: drive_dir.as_ref().map(|d| d.join("testlab-archive")),
         archive_mount: drive_dir.clone(),
         data_dir: dir.to_owned(),
-        // Never the production key or tailscaled: nothing here is read.
+        // Never the production key: nothing here is read.
         key_file: dir.join("key"),
-        tailscale_socket: dir.join("no-tailscaled.sock"),
         libvirt_uri: String::new(),
         // Never the host's guacd: it would open the fake console endpoint (127.0.0.1:5900),
         // which on a lab host can be a real VM's screen. A dead port: consoles fail fast.

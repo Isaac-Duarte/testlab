@@ -229,10 +229,14 @@ pub struct Facts {
     pub iptables_forward: Cmd,
     /// Contents of `/etc/libvirt/hooks/network`, if present.
     pub libvirt_hook: Option<String>,
-    /// `tailscale status --json`
-    pub tailscale_status: Cmd,
-    pub tailscale_socket: PathBuf,
-    pub tailscale_socket_present: bool,
+    /// Configured `auth.cloudflare_access.team_domain` from `labd.toml`, if any.
+    pub cf_team_domain: Option<String>,
+    /// Result of probing `https://<team_domain>/cdn-cgi/access/certs`, when configured.
+    pub cf_jwks: Option<LabdProbe>,
+    /// Path to `cloudflared` binary, if installed.
+    pub cloudflared_bin: Option<PathBuf>,
+    /// `systemctl is-active cloudflared-testlab` (or `cloudflared`).
+    pub cloudflared_service: Cmd,
     pub disk: Result<DiskFacts, String>,
     /// Configured `data_dir`, `library_dir`, and `archive_dir` storage locations.
     pub storage: Vec<StorageFacts>,

@@ -7,7 +7,7 @@ description: labd's JSON API, generated from its OpenAPI document.
 
 Everything the web UI does goes through this API. The full, machine-readable description (request and response shapes) is served by labd itself at [`/api/openapi.json`](/api/openapi.json).
 
-- **Authentication**: none to send. labd identifies every request by the caller's Tailscale identity, so call it through the tailnet address (for example `https://testlab.example.ts.net:7610/api/me`). Only `/api/health` and `/api/openapi.json` answer without it.
+- **Authentication**: human browser sessions authenticate via Cloudflare Access (`Cf-Access-Jwt-Assertion`), while CLI (`labctl`) and remote MCP (`/mcp`) clients authenticate via scoped Bearer API tokens (`Authorization: Bearer lab_...`). Only `/api/health` answers without authentication.
 - **Errors**: every non-2xx answer is `{"code", "message", "hint"}`.
 - **Jobs**: long operations answer with a job; follow it at `/api/jobs/{id}` or the live `/api/events` stream.
 - **labctl** wraps the common calls: see [labctl commands](/docs/reference/labctl/).
@@ -21,6 +21,16 @@ The signed-in user.
 | `GET` | `/api/me` | The signed-in user (created on first visit; the very first user is an admin). |
 | `GET` | `/api/me/tour` | Has the signed-in person seen the first-login tour? |
 | `PUT` | `/api/me/tour` | Mark the tour as seen (finished or skipped), or unseen to show it again. |
+
+## tokens
+
+Scoped Bearer API tokens (human sessions only).
+
+| Method | Path | |
+|---|---|---|
+| `GET` | `/api/tokens` | List the signed-in user's API tokens (human session only). |
+| `POST` | `/api/tokens` | Create a new scoped API token (human session only; plaintext secret returned once). |
+| `DELETE` | `/api/tokens/{id}` | Revoke an API token immediately (human session only; owner or admin). |
 
 ## machines
 
@@ -92,7 +102,7 @@ Host capacity, the RAM reserve, expiry and idle stop.
 
 | Method | Path | |
 |---|---|---|
-| `GET` | `/api/health` | Liveness check (no auth). Also names this labd's instance id, for telling several labds on one host apart. |
+| `GET` | `/api/health` | Minimal unauthenticated liveness check (omits `version` and `instance_id` to avoid leaking host metadata on internet-facing deployments). |
 | `PATCH` | `/api/host` | Admins: change how much RAM is always left free for non-lab services. Kept in the database (survives restarts) and wins over `memory_reserve_mib` in labd's config. |
 | `GET` | `/api/host/capacity` | RAM, disk (of the data dir), CPU threads, host name, and each storage location (data, library, archive): free space, whether it's usable now (e.g. its USB drive is mounted), and what kind of disk it's on. Members get the locations without paths, devices or commands (an unusable one says to ask an admin). |
 | `GET` | `/api/host/lifecycle` | What labd does on its own with expired and idle machines. Everyone can read it. |

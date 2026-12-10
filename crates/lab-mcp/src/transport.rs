@@ -1,0 +1,370 @@
+//! Transport abstraction and typed Testlab API client used by MCP tool handlers.
+//!
+//! - `labctl` implements [`ApiTransport`] over HTTP using `reqwest`.
+//! - `labd` implements [`ApiTransport`] in-process using `tower::ServiceExt::oneshot`.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use lab_core::{
+    AgentProfile, CatalogResponse, CreateMachineRequest, CreateMachineResponse, GuestExecRequest,
+    GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest,
+    HostCapacity, Image, Job, JobLogLine, Machine, MachineAgent, MakeImageRequest,
+    MakeImageResponse, NetworkCondition, NetworkOptions, ResizeMachineRequest, Snapshot, User,
+};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::error::{ClientError, ClientResult};
+use crate::helpers::{encode_segment, resolve_machine};
+
+/// HTTP method used by [`ApiTransport::request_json`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+/// Low-level request transport connecting MCP tool dispatch to `labd`'s `/api/*` surface.
+#[async_trait]
+pub trait ApiTransport: Send + Sync {
+    /// Send a JSON API request to `path` (e.g. `"/api/machines"`) and return the parsed JSON body
+    /// (or [`Value::Null`] for an empty 2xx response).
+    async fn request_json(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        body: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> ClientResult<Value>;
+
+    /// Perform a `GET` request to `path` returning raw response bytes (PNG screenshot, logs zip).
+    async fn get_bytes(&self, path: &str, timeout: Option<Duration>) -> ClientResult<Vec<u8>>;
+}
+
+/// Typed Testlab API wrapper backed by any [`ApiTransport`].
+pub struct ApiClient<'a, T: ApiTransport + ?Sized> {
+    transport: &'a T,
+}
+
+impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
+    /// Wrap a transport reference in a typed API client.
+    pub const fn new(transport: &'a T) -> Self {
+        Self { transport }
+    }
+
+    async fn decode<R: DeserializeOwned>(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        body: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> ClientResult<R> {
+        let raw = self
+            .transport
+            .request_json(method, path, body, timeout)
+            .await?;
+        serde_json::from_value(raw).map_err(|e| {
+            ClientError::local(format!("labd returned an unexpected shape: {e}"), None)
+        })
+    }
+
+    pub async fn me(&self) -> ClientResult<User> {
+        self.decode(HttpMethod::Get, "/api/me", None, None).await
+    }
+
+    pub async fn capacity(&self) -> ClientResult<HostCapacity> {
+        self.decode(HttpMethod::Get, "/api/host/capacity", None, None)
+            .await
+    }
+
+    pub async fn catalog(&self) -> ClientResult<CatalogResponse> {
+        self.decode(HttpMethod::Get, "/api/catalog", None, None)
+            .await
+    }
+
+    pub async fn images(&self) -> ClientResult<Vec<Image>> {
+        self.decode(HttpMethod::Get, "/api/images", None, None)
+            .await
+    }
+
+    pub async fn agent_profiles(&self) -> ClientResult<Vec<AgentProfile>> {
+        self.decode(HttpMethod::Get, "/api/agent-profiles", None, None)
+            .await
+    }
+
+    pub async fn machines(&self, all: bool) -> ClientResult<Vec<Machine>> {
+        let path = if all {
+            "/api/machines?all=true"
+        } else {
+            "/api/machines"
+        };
+        self.decode(HttpMethod::Get, path, None, None).await
+    }
+
+    pub async fn machine(&self, id: Uuid) -> ClientResult<Machine> {
+        self.decode(HttpMethod::Get, &format!("/api/machines/{id}"), None, None)
+            .await
+    }
+
+    /// Resolve a machine by full UUID, exact name, or unique UUID prefix.
+    pub async fn resolve(&self, query: &str) -> ClientResult<Machine> {
+        if let Ok(id) = query.parse::<Uuid>() {
+            return self.machine(id).await;
+        }
+        let list = self.machines(true).await?;
+        resolve_machine(&list, query).cloned()
+    }
+
+    pub async fn snapshots(&self, id: Uuid) -> ClientResult<Vec<Snapshot>> {
+        self.decode(
+            HttpMethod::Get,
+            &format!("/api/machines/{id}/snapshots"),
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn jobs(&self, machine_id: Option<Uuid>) -> ClientResult<Vec<Job>> {
+        let path = match machine_id {
+            Some(id) => format!("/api/jobs?machine_id={id}"),
+            None => "/api/jobs".to_owned(),
+        };
+        self.decode(HttpMethod::Get, &path, None, None).await
+    }
+
+    pub async fn job(&self, id: Uuid) -> ClientResult<Job> {
+        self.decode(HttpMethod::Get, &format!("/api/jobs/{id}"), None, None)
+            .await
+    }
+
+    pub async fn job_log(&self, id: Uuid, tail: Option<u32>) -> ClientResult<Vec<JobLogLine>> {
+        let path = match tail {
+            Some(n) => format!("/api/jobs/{id}/log?tail={n}"),
+            None => format!("/api/jobs/{id}/log"),
+        };
+        self.decode(HttpMethod::Get, &path, None, None).await
+    }
+
+    pub async fn create_machine(
+        &self,
+        req: &CreateMachineRequest,
+    ) -> ClientResult<CreateMachineResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.decode(HttpMethod::Post, "/api/machines", Some(body), None)
+            .await
+    }
+
+    pub async fn start(&self, id: Uuid) -> ClientResult<Job> {
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/start"),
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn stop(&self, id: Uuid, force: bool) -> ClientResult<Job> {
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/stop"),
+            Some(json!({ "force": force })),
+            None,
+        )
+        .await
+    }
+
+    pub async fn reboot(&self, id: Uuid) -> ClientResult<Job> {
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/reboot"),
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn resize_machine(&self, id: Uuid, req: &ResizeMachineRequest) -> ClientResult<Job> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/resize"),
+            Some(body),
+            None,
+        )
+        .await
+    }
+
+    pub async fn delete_machine(&self, id: Uuid, confirm_name: &str) -> ClientResult<Job> {
+        self.decode(
+            HttpMethod::Delete,
+            &format!("/api/machines/{id}"),
+            Some(json!({ "confirm_name": confirm_name })),
+            None,
+        )
+        .await
+    }
+
+    pub async fn snapshot(&self, id: Uuid, name: &str, description: &str) -> ClientResult<Job> {
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/snapshots"),
+            Some(json!({ "name": name, "description": description })),
+            None,
+        )
+        .await
+    }
+
+    pub async fn revert(&self, id: Uuid, name: &str) -> ClientResult<Job> {
+        let seg = encode_segment(name);
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/snapshots/{seg}/revert"),
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn delete_snapshot(&self, id: Uuid, name: &str) -> ClientResult<Job> {
+        let seg = encode_segment(name);
+        self.decode(
+            HttpMethod::Delete,
+            &format!("/api/machines/{id}/snapshots/{seg}"),
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn make_image(
+        &self,
+        id: Uuid,
+        req: &MakeImageRequest,
+    ) -> ClientResult<MakeImageResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/make-image"),
+            Some(body),
+            None,
+        )
+        .await
+    }
+
+    pub async fn network_options(&self) -> ClientResult<NetworkOptions> {
+        self.decode(HttpMethod::Get, "/api/network-conditions", None, None)
+            .await
+    }
+
+    pub async fn set_network(&self, id: Uuid, cond: &NetworkCondition) -> ClientResult<Machine> {
+        let body = serde_json::to_value(cond)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.decode(
+            HttpMethod::Put,
+            &format!("/api/machines/{id}/network"),
+            Some(body),
+            None,
+        )
+        .await
+    }
+
+    pub async fn machine_agent(&self, id: Uuid) -> ClientResult<MachineAgent> {
+        self.decode(
+            HttpMethod::Get,
+            &format!("/api/machines/{id}/agent"),
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn agent_action(
+        &self,
+        id: Uuid,
+        action: &str,
+        body: Option<Value>,
+    ) -> ClientResult<Job> {
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/agent/{action}"),
+            body,
+            None,
+        )
+        .await
+    }
+
+    pub async fn agent_logs_zip(&self, machine_id: Uuid, job_id: Uuid) -> ClientResult<Vec<u8>> {
+        self.transport
+            .get_bytes(
+                &format!("/api/machines/{machine_id}/agent/logs/{job_id}"),
+                Some(Duration::from_secs(120)),
+            )
+            .await
+    }
+
+    pub async fn guest_exec(
+        &self,
+        id: Uuid,
+        req: &GuestExecRequest,
+    ) -> ClientResult<GuestExecResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let timeout = Duration::from_secs(u64::from(req.timeout_secs.unwrap_or(60)) + 30);
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/exec"),
+            Some(body),
+            Some(timeout),
+        )
+        .await
+    }
+
+    pub async fn guest_screenshot(&self, id: Uuid) -> ClientResult<Vec<u8>> {
+        self.transport
+            .get_bytes(
+                &format!("/api/machines/{id}/screenshot"),
+                Some(Duration::from_secs(30)),
+            )
+            .await
+    }
+
+    pub async fn guest_push_file(&self, id: Uuid, req: &GuestPushFileRequest) -> ClientResult<()> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.transport
+            .request_json(
+                HttpMethod::Post,
+                &format!("/api/machines/{id}/files/push"),
+                Some(body),
+                Some(Duration::from_secs(120)),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn guest_pull_file(
+        &self,
+        id: Uuid,
+        req: &GuestPullFileRequest,
+    ) -> ClientResult<GuestPullFileResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/files/pull"),
+            Some(body),
+            Some(Duration::from_secs(120)),
+        )
+        .await
+    }
+}

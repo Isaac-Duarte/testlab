@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use lab_core::{Job, JobLogLine, JobLogQuery, JobsQuery, LabError};
 use uuid::Uuid;
 
-use crate::auth::CurrentUser;
+use crate::auth::{AuthMethod, CurrentUser};
 use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
 use crate::services::machines::{can_manage, load_visible};
@@ -16,6 +16,40 @@ use crate::state::AppState;
 /// since been deleted.
 pub fn can_view_job(user: &CurrentUser, job: &Job) -> bool {
     user.is_admin() || job.user_id == user.0.id || job.machine_id.is_some()
+}
+
+/// Enforce API token prefix & imported-machine isolation for a job.
+///
+/// When authenticated via an API token:
+/// - If the job targets an existing machine, that machine must satisfy
+///   [`CurrentUser::check_machine_prefix`].
+/// - If the token has a `machine_prefix` restriction, non-machine jobs (`machine_id == None`)
+///   are refused.
+async fn check_job_token_access(
+    st: &AppState,
+    user: &CurrentUser,
+    job: &Job,
+) -> lab_core::LabResult<()> {
+    let AuthMethod::ApiToken(claims) = user.auth_method() else {
+        return Ok(());
+    };
+    match job.machine_id {
+        Some(mid) => {
+            if let Some(m) = db::get_machine(&st.db, mid).await? {
+                user.check_machine_prefix(&m)?;
+            }
+            Ok(())
+        }
+        None if claims.machine_prefix.is_some() => Err(LabError::forbidden(
+            format!(
+                "API token '{}' is restricted to machines starting with '{}' and cannot access non-machine jobs",
+                claims.name,
+                claims.machine_prefix.as_deref().unwrap_or_default()
+            ),
+            None,
+        )),
+        None => Ok(()),
+    }
 }
 
 #[utoipa::path(get, path = "/api/jobs", tag = "jobs", params(JobsQuery),
@@ -30,13 +64,22 @@ pub async fn list_jobs(
         load_visible(&st, &user, mid).await?;
         return Ok(ApiJson(db::list_jobs(&st.db, Some(mid), limit).await?));
     }
-    if user.is_admin() {
-        return Ok(ApiJson(db::list_jobs(&st.db, None, limit).await?));
+    let mut jobs = if user.is_admin() {
+        db::list_jobs(&st.db, None, limit).await?
+    } else {
+        // Filtered in SQL before the LIMIT, so members get `limit` visible jobs.
+        db::list_jobs_visible(&st.db, user.0.id, None, limit).await?
+    };
+    if matches!(user.auth_method(), AuthMethod::ApiToken(_)) {
+        let mut filtered = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            if check_job_token_access(&st, &user, &job).await.is_ok() {
+                filtered.push(job);
+            }
+        }
+        jobs = filtered;
     }
-    // Filtered in SQL before the LIMIT, so members get `limit` visible jobs.
-    Ok(ApiJson(
-        db::list_jobs_visible(&st.db, user.0.id, None, limit).await?,
-    ))
+    Ok(ApiJson(jobs))
 }
 
 #[utoipa::path(get, path = "/api/jobs/{id}", tag = "jobs",
@@ -47,10 +90,12 @@ pub async fn get_job(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<ApiJson<Job>> {
-    match db::get_job(&st.db, id).await? {
-        Some(j) if can_view_job(&user, &j) => Ok(ApiJson(j)),
-        _ => Err(LabError::not_found("That job").into()),
-    }
+    let job = match db::get_job(&st.db, id).await? {
+        Some(j) if can_view_job(&user, &j) => j,
+        _ => return Err(LabError::not_found("That job").into()),
+    };
+    check_job_token_access(&st, &user, &job).await?;
+    Ok(ApiJson(job))
 }
 
 /// What a job reported, line by line: the most recent `limit` lines, oldest first. Kept
@@ -64,10 +109,11 @@ pub async fn job_log(
     ApiPath(id): ApiPath<Uuid>,
     ApiQuery(q): ApiQuery<JobLogQuery>,
 ) -> AppResult<ApiJson<Vec<JobLogLine>>> {
-    match db::get_job(&st.db, id).await? {
-        Some(j) if can_view_job(&user, &j) => {}
+    let job = match db::get_job(&st.db, id).await? {
+        Some(j) if can_view_job(&user, &j) => j,
         _ => return Err(LabError::not_found("That job").into()),
-    }
+    };
+    check_job_token_access(&st, &user, &job).await?;
     let limit = q.limit.unwrap_or(200).clamp(1, 1000);
     Ok(ApiJson(db::job_log(&st.db, id, limit).await?))
 }
@@ -85,6 +131,18 @@ pub async fn cancel_job(
         Some(j) if can_view_job(&user, &j) => j,
         _ => return Err(LabError::not_found("That job").into()),
     };
+    // For API tokens, enforce machine prefix / non-imported isolation before cancelling
+    // (even if the token owner is an admin).
+    if matches!(user.auth_method(), AuthMethod::ApiToken(_)) {
+        match job.machine_id {
+            Some(mid) => {
+                load_visible(&st, &user, mid).await?;
+            }
+            None => {
+                check_job_token_access(&st, &user, &job).await?;
+            }
+        }
+    }
     let allowed = user.is_admin()
         || job.user_id == user.0.id
         || match job.machine_id {
@@ -110,7 +168,7 @@ pub async fn cancel_job(
         "job.cancel",
         "job",
         Some(id.to_string()),
-        serde_json::json!({ "kind": job.kind }),
+        user.audit_detail(serde_json::json!({ "kind": job.kind })),
     )
     .await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))

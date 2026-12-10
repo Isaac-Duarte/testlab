@@ -3,7 +3,7 @@ title: Testlab docs
 description: Create Windows and Linux test machines, use them in the browser, snapshot and reset them, and install the ControlUp agent.
 ---
 
-Testlab runs test machines on one shared host. Open it in a browser on the tailnet, create a machine from a base image, use its screen in the browser, and reset it when a test is done. Everyone sees every machine; you use your own and shared ones.
+Testlab runs test machines on one shared host. Open it in a browser through Cloudflare Access, create a machine from a base image, use its screen in the browser, and reset it when a test is done. Everyone sees every machine; you use your own and shared ones.
 
 New here? Start with the [quick start](/docs/quick-start/): five steps, one screen.
 
@@ -21,9 +21,9 @@ New here? Start with the [quick start](/docs/quick-start/): five steps, one scre
 
 ## Running Testlab (admins)
 
-- [Install and upgrade](/docs/admin/install/), [access and roles](/docs/admin/access/).
+- [Install and upgrade](/docs/admin/install/), [access, tokens and roles](/docs/admin/access/).
 - [Base images](/docs/images/catalog/) and [your own ISOs](/docs/images/register-iso/).
 - [Agent profiles](/docs/agent/profiles/).
 - [Capacity and quotas](/docs/admin/capacity/), [automatic cleanup](/docs/admin/cleanup/), [storage](/docs/admin/storage/).
-- [labctl and doctor](/docs/admin/labctl/), [backups](/docs/admin/backups/), [troubleshooting](/docs/admin/troubleshooting/).
+- [labctl, doctor and MCP](/docs/admin/labctl/), [backups](/docs/admin/backups/), [troubleshooting](/docs/admin/troubleshooting/).
 - Reference: [labctl commands](/docs/reference/labctl/), [REST API](/docs/reference/api/).

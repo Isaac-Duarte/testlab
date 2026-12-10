@@ -1,9 +1,9 @@
 ---
-title: labctl and doctor
-description: Check the host, and drive Testlab from the command line.
+title: labctl, doctor and MCP
+description: Check the host, drive Testlab from the command line, and connect AI coding agents over remote HTTP MCP or local stdio MCP.
 ---
 
-`labctl` is installed next to `labd`. It does two things: `labctl doctor` checks the host directly, and every other command calls labd's API. The full list is in the [labctl reference](/docs/reference/labctl/).
+`labctl` is installed next to `labd` (and builds cleanly on macOS and Linux for remote use). It does two things: `labctl doctor` checks the host directly, and every other command calls labd's API. The full list is in the [labctl reference](/docs/reference/labctl/).
 
 ## labctl doctor
 
@@ -15,29 +15,42 @@ labctl --json doctor   # for scripts
 
 Exit code: 0 all passed, 1 warnings only, 2 at least one failure. `deploy/install.sh` runs it first and stops on failures.
 
-It checks: CPU virtualization and `/dev/kvm`; libvirt, the `libvirt` group and the default VM network; swtpm and UEFI firmware (Secure Boot); `qemu-img` and `xorriso`; the firewall rules that let machines reach the internet with Docker installed; Tailscale and Docker; free disk space and each storage location; host memory; and whether labd answers.
+It checks: CPU virtualization and `/dev/kvm`; libvirt, the `libvirt` group and the default VM network; swtpm and UEFI firmware (Secure Boot); `qemu-img` and `xorriso`; the firewall rules that let machines reach the internet with Docker installed; Cloudflare Access (`[auth.cloudflare_access]` JWKS reachability and `cloudflared-testlab`/`cloudflared` service status) and Docker; free disk space and each storage location; host memory; and whether labd answers.
 
-It reads `data_dir`, `library_dir` and `archive_dir` from `/etc/labd/labd.toml` (`--config` for another file).
+It reads `data_dir`, `library_dir`, `archive_dir`, and `[auth.cloudflare_access]` from `/etc/labd/labd.toml` (`--config` for another file).
 
 ## Using the API from labctl
 
-labd knows callers by their Tailscale identity, so labctl must reach it **through the tailnet address**:
+`labctl` authenticates with a **scoped Bearer API token** (`lab_...`) minted in the web portal or on the host with `sudo -u labd labd token create`. When Testlab sits behind Cloudflare Access, also supply a Cloudflare Access Service Token (`CF-Access-Client-Id` and `CF-Access-Client-Secret`):
 
 ```sh
-export LABCTL_URL=https://testlab.example.ts.net:7610
+export LABCTL_URL=https://testlab.example.com
+export LABCTL_TOKEN=lab_...
+export CF_ACCESS_CLIENT_ID=<client-id>.access
+export CF_ACCESS_CLIENT_SECRET=<client-secret>
+
 labctl me
 labctl machines
 labctl start win11-test
 labctl snapshot win11-test before-update --wait
 ```
 
-On the host itself, `http://127.0.0.1:7610` (the default) has no Tailscale identity and gets "Couldn't identify you"; use the tailnet address there too.
+Or save defaults in `~/.config/labctl/config.toml` (mode `0600`):
+
+```toml
+url = "https://testlab.example.com"
+token = "lab_..."
+cf_access_client_id = "<client-id>.access"
+cf_access_client_secret = "<client-secret>"
+```
+
+Flags (`--url`, `--token`, `--cf-client-id`, `--cf-client-secret`) override environment variables, which override `config.toml`.
 
 Machines are named by name, id or id prefix. `--json` prints raw JSON. Commands that start a job return once it's queued; `--wait` waits for it (up to 30 minutes, 3 hours for base image builds).
 
 `labctl delete win11-test` deletes a machine with its snapshots. Like the web UI, it asks you to type the machine's name; in a script, pass `--yes` instead (without a terminal and without `--yes` it refuses).
 
-Admin-only commands (images, backups) need an admin's identity, like the web UI.
+Scoped API tokens enforce their configured scopes (`lab:read`, `lab:vm`, `lab:agent`, `lab:guest`) and optional machine prefix. Human-only admin routes (users, team settings, API tokens, agent profile changes, registration-code reveals, browser consoles, guest passwords, archive/restore, image library admin) return `403` for Bearer tokens; use the web UI signed in via Cloudflare Access for those.
 
 ### Resize a machine (`labctl resize`)
 
@@ -56,7 +69,7 @@ labctl resize ubuntu-1 --disk-gib 80 --wait
 
 ## Guest commands (`exec`, `screenshot`, `cp`)
 
-On any running Testlab-created machine with the guest agent ready, you can run commands, capture the screen, and copy files directly from the CLI (all command executions and file transfers are audited).
+On any running Testlab-created machine with the guest agent ready, you can run commands, capture the screen, and copy files directly from the CLI (requires `lab:guest`; all command executions and file transfers are audited).
 
 ### Run commands (`labctl exec`)
 
@@ -102,23 +115,79 @@ labctl cp 'win11-1:C:\Temp\out.txt' ./out.txt
 labctl cp ubuntu-1:/var/log/syslog - --max-bytes 65536
 ```
 
-## MCP server (`labctl mcp`)
+## Remote HTTP MCP (`/mcp`)
 
-`labctl mcp` runs a stdio Model Context Protocol (MCP) server so AI coding agents can drive Testlab end to end: inspect capacity and catalog entries, create, resize, and manage VMs, take and revert snapshots, make base images, shape network conditions, install/check/collect logs/uninstall the ControlUp agent, run commands inside guests, transfer files, and capture PNG screenshots.
+`labd` exposes a native **Streamable HTTP** Model Context Protocol (MCP) server at `POST https://testlab.example.com/mcp` with all 30 tools: inspect capacity and catalog entries, create, resize, and manage VMs, take and revert snapshots, make base images, shape network conditions, install/check/collect logs/uninstall the ControlUp agent, run commands inside guests, transfer files, and capture PNG screenshots.
 
-Pass `--prefix` (for example `--prefix e2e-`) to isolate the AI agent to its own machines: `create_machine` refuses names without the prefix, every machine-targeting tool refuses non-prefixed or imported machines, and `list_machines` filters to prefixed machines by default.
+- **Authentication:** `Authorization: Bearer lab_...` only (cookies and query parameters are rejected with `401`), plus `CF-Access-Client-Id` and `CF-Access-Client-Secret` at the Cloudflare Access edge.
+- **Prefix isolation:** mint the token with `--prefix claude-` (for example) so `labd` enforces on the server that the agent can only create, list, or touch machines starting with `claude-` and never touches imported VMs.
+- **Long-running tools:** when the client sends `Accept: text/event-stream` (Claude Code does by default), `labd` streams SSE with 15-second `: keep-alive` comments so builds and machine creation stay well under Cloudflare's 100-second idle timeout. JSON-only callers cap synchronous waits at 60 seconds and return the running `job_id`.
+- `GET /mcp` and `DELETE /mcp` return `405 Method Not Allowed` (stateless server).
 
-Example MCP client configuration (Claude Code, Cursor, etc.):
+### Claude Code setup (`headersHelper`)
+
+Use a local `headersHelper` script so neither your Cloudflare Service Token nor your `lab_...` API token is ever written into project `.mcp.json` files or committed to git.
+
+1. Store credentials in `~/.config/testlab/` (directory `0700`, files `0600`):
+
+   ```sh
+   mkdir -p ~/.config/testlab && chmod 700 ~/.config/testlab
+
+   cat > ~/.config/testlab/cf-mcp.env <<'EOF'
+   CF_MCP_CLIENT_ID=<client-id>.access
+   CF_MCP_CLIENT_SECRET=<client-secret>
+   EOF
+
+   cat > ~/.config/testlab/mcp-token.env <<'EOF'
+   TESTLAB_TOKEN=lab_<prefix>_<secret>
+   EOF
+
+   chmod 600 ~/.config/testlab/cf-mcp.env ~/.config/testlab/mcp-token.env
+   ```
+
+2. Create `~/.config/testlab/mcp-headers.sh` (`chmod 700`):
+
+   ```sh
+   #!/usr/bin/env bash
+   set -euo pipefail
+   # shellcheck disable=SC1091
+   source "$HOME/.config/testlab/cf-mcp.env"
+   # shellcheck disable=SC1091
+   source "$HOME/.config/testlab/mcp-token.env"
+
+   printf '{"Authorization":"Bearer %s","CF-Access-Client-Id":"%s","CF-Access-Client-Secret":"%s"}\n' \
+     "$TESTLAB_TOKEN" "$CF_MCP_CLIENT_ID" "$CF_MCP_CLIENT_SECRET"
+   ```
+
+3. Configure Claude Code (in `~/.claude.json` or project `.mcp.json`):
+
+   ```json
+   {
+     "mcpServers": {
+       "testlab": {
+         "type": "http",
+         "url": "https://testlab.example.com/mcp",
+         "headersHelper": "~/.config/testlab/mcp-headers.sh"
+       }
+     }
+   }
+   ```
+
+## Local stdio MCP (`labctl mcp`)
+
+For MCP clients that only speak stdio, `labctl mcp` runs the same 30 tools locally over stdin/stdout and forwards API calls to `labd` using `~/.config/labctl/config.toml` or `LABCTL_URL`, `LABCTL_TOKEN`, `CF_ACCESS_CLIENT_ID`, and `CF_ACCESS_CLIENT_SECRET`.
+
+Pass `--prefix` (for example `--prefix e2e-`) to restrict the client on the CLI side as well (any server-side `--prefix` on the API token is always enforced regardless):
 
 ```json
 {
   "mcpServers": {
-    "controlup-lab": {
+    "testlab": {
       "command": "labctl",
-      "args": ["mcp", "--url", "https://testlab.example.ts.net:7610", "--prefix", "e2e-"]
+      "args": ["mcp", "--url", "https://testlab.example.com", "--prefix", "e2e-"]
     }
   }
 }
 ```
 
-Or omit `--url` and set `LABCTL_URL` in the server's `env`. Only JSON-RPC frames are written to stdout; diagnostics go to stderr.
+Only JSON-RPC frames are written to stdout; diagnostics go to stderr.

@@ -26,18 +26,59 @@ pub use commands::machines::{
 pub use commands::network::parse_condition;
 pub use commands::{BUILD_WAIT_TIMEOUT, WAIT_TIMEOUT};
 
-use crate::client::Client;
+use crate::client::{Client, ClientAuth, DEFAULT_URL};
 use crate::doctor::probe;
 use commands::Context;
 
+/// Optional user config file at `~/.config/labctl/config.toml` (mode 0600).
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct UserConfig {
+    url: Option<String>,
+    token: Option<String>,
+    cf_access_client_id: Option<String>,
+    cf_access_client_secret: Option<String>,
+}
+
+fn load_user_config() -> UserConfig {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    let Some(path) = base.map(|d| d.join("labctl").join("config.toml")) else {
+        return UserConfig::default();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn build_client(cli: &Cli) -> Result<Client, crate::client::ClientError> {
+    let file_cfg = load_user_config();
+    let url = if cli.url == DEFAULT_URL
+        && std::env::var_os("LABCTL_URL").is_none()
+        && let Some(u) = file_cfg.url
+        && !u.trim().is_empty()
+    {
+        u
+    } else {
+        cli.url.clone()
+    };
+    let auth = ClientAuth {
+        token: cli.token.clone().or(file_cfg.token),
+        cf_client_id: cli.cf_client_id.clone().or(file_cfg.cf_access_client_id),
+        cf_client_secret: cli
+            .cf_client_secret
+            .clone()
+            .or(file_cfg.cf_access_client_secret),
+    };
+    Client::with_auth(&url, auth)
+}
+
 /// Run a parsed [`Cli`] command and return the process exit code.
 pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    if let Command::Doctor {
-        data_dir,
-        config,
-        tailscale_socket,
-    } = &cli.command
-    {
+    if let Command::Doctor { data_dir, config } = &cli.command {
         let text = std::fs::read_to_string(config).unwrap_or_default();
         let get = |k: &str| probe::toml_get(&text, k).map(PathBuf::from);
         let opts = probe::Options {
@@ -50,22 +91,22 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             archive_dir: get("archive_dir"),
             archive_mount: get("archive_mount"),
             labd_url: cli.url.clone(),
-            tailscale_socket: tailscale_socket.clone(),
+            cf_team_domain: probe::cf_team_domain_from_toml(&text),
         };
         return commands::host::run_doctor(&opts, cli.json, out).await;
     }
     if let Command::MigrateStorage { args } = &cli.command {
         return commands::host::exec_migrate(args, err);
     }
-    if let Command::Mcp { prefix } = cli.command {
-        let config = match crate::mcp::McpConfig::new(prefix) {
+    if let Command::Mcp { prefix } = &cli.command {
+        let config = match crate::mcp::McpConfig::new(prefix.clone()) {
             Ok(c) => c,
             Err(e) => {
                 let _ = err.write_all(e.render().as_bytes());
                 return 1;
             }
         };
-        let client = match Client::new(&cli.url) {
+        let client = match build_client(&cli) {
             Ok(c) => c,
             Err(e) => {
                 let _ = err.write_all(e.render().as_bytes());
@@ -80,7 +121,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             }
         };
     }
-    let client = match Client::new(&cli.url) {
+    let client = match build_client(&cli) {
         Ok(c) => c,
         Err(e) => {
             let _ = err.write_all(e.render().as_bytes());

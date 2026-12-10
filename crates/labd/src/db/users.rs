@@ -59,7 +59,7 @@ pub async fn get_user_by_login(db: &Db, login: &str) -> LabResult<Option<User>> 
         .transpose()
 }
 
-/// Find-or-create the user for a Tailscale login; `.1` is `true` if this call created it.
+/// Find-or-create the user for a login email; `.1` is `true` if this call created it.
 ///
 /// The very first user becomes admin, decided inside a single `INSERT` statement so two
 /// simultaneous first requests cannot both win.

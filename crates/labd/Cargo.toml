@@ -26,14 +26,16 @@ required-features = ["e2e"]
 test-support = []
 # E2E FAKE MODE (`labd::e2e`, the `labd-e2e` binary). Tests and demos only; must never be
 # enabled for a production build. ./ci.sh checks the default build doesn't contain it.
-e2e = ["test-support", "dep:tower"]
+e2e = ["test-support"]
 
 [dependencies]
 lab-core.workspace = true
 lab-guac.workspace = true
 lab-libvirt.workspace = true
+lab-mcp.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
+aws-lc-rs.workspace = true
 axum.workspace = true
 base64.workspace = true
 chacha20poly1305.workspace = true
@@ -48,6 +50,7 @@ rustix = { workspace = true, features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 time.workspace = true
@@ -56,7 +59,7 @@ tokio-stream.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
-tower = { workspace = true, optional = true }
+tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

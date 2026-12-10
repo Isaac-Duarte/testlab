@@ -2,7 +2,7 @@
 //!
 //! Checks are organized by domain:
 //! - [`virtualization`]: CPU extensions, KVM, libvirt, swtpm, UEFI/Secure Boot, and host tools.
-//! - [`network`]: libvirt default NAT network, Docker `DOCKER-USER` forwarding, and Tailscale.
+//! - [`network`]: libvirt default NAT network, Docker `DOCKER-USER` forwarding, and Cloudflare Access/Tunnel.
 //! - [`mod@storage`]: data directory free space, filesystem reflink support, and storage locations.
 //! - [`host`]: Docker daemon, host RAM/KSM, and `labd` health.
 
@@ -15,7 +15,7 @@ use super::parse::Distro;
 use super::{CheckResult, Facts, Status};
 
 pub use host::{docker, labd, memory, memory_status};
-pub use network::{docker_forward, libvirt_network, tailscale};
+pub use network::{cloudflare, docker_forward, libvirt_network};
 pub use storage::{disk_space, disk_status, filesystem, storage};
 pub use virtualization::{
     cpu_virtualization, is_secure_boot_firmware, kvm, libvirt, libvirt_group, secure_boot_keys,
@@ -47,7 +47,7 @@ pub const CHECK_IDS: &[&str] = &[
     "qemu-img",
     "xorriso",
     "docker-forward",
-    "tailscale",
+    "cloudflare",
     "docker",
     "disk-space",
     "filesystem",
@@ -153,7 +153,7 @@ pub fn evaluate(f: &Facts) -> Vec<CheckResult> {
             ("xorriso", "xorriso", "xorriso"),
         ),
         docker_forward(f),
-        tailscale(f),
+        cloudflare(f),
         docker(f),
         disk_space(f),
         filesystem(f),
@@ -199,9 +199,13 @@ pub(super) mod tests {
             ),
             iptables_forward: Cmd::ok("-P FORWARD DROP\n"),
             libvirt_hook: Some("iptables -I DOCKER-USER $dir virbr0 -j ACCEPT".into()),
-            tailscale_status: Cmd::ok(crate::doctor::fixtures::TAILSCALE_RUNNING),
-            tailscale_socket: "/var/run/tailscale/tailscaled.sock".into(),
-            tailscale_socket_present: true,
+            cf_team_domain: Some("your-team.cloudflareaccess.com".into()),
+            cf_jwks: Some(LabdProbe::Http {
+                status: 200,
+                body: crate::doctor::fixtures::CF_JWKS_OK.into(),
+            }),
+            cloudflared_bin: Some("/usr/bin/cloudflared".into()),
+            cloudflared_service: Cmd::ok("active\n"),
             disk: Ok(DiskFacts {
                 data_dir: "/srv/data".into(),
                 exists: true,
@@ -247,9 +251,9 @@ pub(super) mod tests {
         }
         assert!(get(&rs, "filesystem").detail.starts_with("XFS on /srv"));
         assert!(
-            get(&rs, "tailscale")
+            get(&rs, "cloudflare")
                 .detail
-                .contains("tumbleweed (100.72.124.41)")
+                .contains("your-team.cloudflareaccess.com")
         );
     }
 
@@ -270,7 +274,10 @@ pub(super) mod tests {
         f.iptables_forward = Cmd::err(1, "Permission denied (you must be root)");
         f.libvirt_hook = None;
         f.docker_bin = None;
-        f.tailscale_status = Cmd::NotFound;
+        f.cf_team_domain = None;
+        f.cf_jwks = None;
+        f.cloudflared_bin = None;
+        f.cloudflared_service = Cmd::NotFound;
         f.disk = Ok(DiskFacts {
             free_bytes: 5 * GIB,
             ..f.disk.clone().unwrap()

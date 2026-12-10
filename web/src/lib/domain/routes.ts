@@ -18,6 +18,9 @@ const ALIASES: Record<string, string> = {
 	'/settings': '/team',
 	'/admin': '/team',
 	'/users': '/team',
+	'/api-tokens': '/tokens',
+	'/token': '/tokens',
+	'/account': '/tokens',
 	'/tour': '/help'
 };
 

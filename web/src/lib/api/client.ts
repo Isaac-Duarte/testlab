@@ -1,6 +1,9 @@
 // Typed client for labd's JSON API. Every shape comes from the generated types in ./types
 // (ts-rs, from lab-core): don't hand-write API types here.
 import type { ApiError } from './types/ApiError.js';
+import type { ApiToken } from './types/ApiToken.js';
+import type { CreateTokenRequest } from './types/CreateTokenRequest.js';
+import type { CreateTokenResponse } from './types/CreateTokenResponse.js';
 import type { OpenConsoleRequest } from './types/OpenConsoleRequest.js';
 import type { OpenConsoleResponse } from './types/OpenConsoleResponse.js';
 import type { AuditEntry } from './types/AuditEntry.js';
@@ -64,8 +67,22 @@ export class LabApiError extends Error {
 export const NETWORK_ERROR: ApiError = {
 	code: 'network',
 	message: 'Couldn’t reach Testlab',
-	hint: 'Check your network and Tailscale connection, then try again. If it keeps happening, ask an admin to check that labd is running.'
+	hint: 'Check your network connection, then try again. If it keeps happening, ask an admin to check that labd is running.'
 };
+
+export const SESSION_EXPIRED_ERROR: ApiError = {
+	code: 'unauthenticated',
+	message: 'Your session expired',
+	hint: 'Sign in through Cloudflare Access to continue.'
+};
+
+/** True when a request failed because the user is signed out or their CF Access session expired. */
+export function isUnauthenticated(err: unknown): boolean {
+	return (
+		err instanceof LabApiError &&
+		(err.status === 401 || err.status === 302 || err.body.code === 'unauthenticated')
+	);
+}
 
 type Fetch = typeof fetch;
 let fetchImpl: Fetch = (...args) => fetch(...args);
@@ -87,6 +104,11 @@ export function queryString(q: Query | undefined): string {
 
 /** Turn a non-2xx response into a LabApiError, tolerating bodies that aren't ApiError JSON. */
 export async function errorFromResponse(res: Response): Promise<LabApiError> {
+	// Cloudflare Access returns a 302 redirect (seen as opaqueredirect with redirect:'manual')
+	// when the browser's CF_Authorization cookie has expired.
+	if (res.type === 'opaqueredirect' || res.status === 302) {
+		return new LabApiError(401, { ...SESSION_EXPIRED_ERROR });
+	}
 	let body: ApiError | undefined;
 	try {
 		const json: unknown = await res.json();
@@ -106,13 +128,15 @@ export async function errorFromResponse(res: Response): Promise<LabApiError> {
 	}
 	if (!body) {
 		body =
-			res.status >= 502 && res.status <= 504
-				? { ...NETWORK_ERROR }
-				: {
-						code: 'http',
-						message: `Testlab answered with an unexpected error (HTTP ${res.status})`,
-						hint: 'Try again. If it keeps happening, ask an admin to check the labd logs.'
-					};
+			res.status === 401
+				? { ...SESSION_EXPIRED_ERROR }
+				: res.status >= 502 && res.status <= 504
+					? { ...NETWORK_ERROR }
+					: {
+							code: 'http',
+							message: `Testlab answered with an unexpected error (HTTP ${res.status})`,
+							hint: 'Try again. If it keeps happening, ask an admin to check the labd logs.'
+						};
 	}
 	return new LabApiError(res.status, body);
 }
@@ -128,6 +152,7 @@ export async function request<TRes, TReq = undefined>(
 		res = await fetchImpl(`/api${path}`, {
 			method,
 			signal,
+			redirect: 'manual',
 			headers: body === undefined ? undefined : { 'content-type': 'application/json' },
 			body: body === undefined ? undefined : JSON.stringify(body)
 		});
@@ -144,7 +169,7 @@ export async function request<TRes, TReq = undefined>(
 export async function requestText(path: string, signal?: AbortSignal): Promise<string> {
 	let res: Response;
 	try {
-		res = await fetchImpl(`/api${path}`, { signal });
+		res = await fetchImpl(`/api${path}`, { signal, redirect: 'manual' });
 	} catch (e) {
 		if (e instanceof DOMException && e.name === 'AbortError') throw e;
 		throw new LabApiError(0, { ...NETWORK_ERROR });
@@ -162,6 +187,10 @@ export const api = {
 	me: (signal?: AbortSignal) => get<User>('/me', signal),
 	tour: (signal?: AbortSignal) => get<TourState>('/me/tour', signal),
 	putTour: (req: SetTourRequest) => request<TourState, SetTourRequest>('PUT', '/me/tour', req),
+	tokens: (signal?: AbortSignal) => get<ApiToken[]>('/tokens', signal),
+	createToken: (req: CreateTokenRequest) =>
+		request<CreateTokenResponse, CreateTokenRequest>('POST', '/tokens', req),
+	revokeToken: (id: string) => request<void>('DELETE', `/tokens/${enc(id)}`),
 	users: (signal?: AbortSignal) => get<User[]>('/users', signal),
 	updateUser: (id: string, req: UpdateUserRequest) =>
 		request<User, UpdateUserRequest>('PATCH', `/users/${enc(id)}`, req),

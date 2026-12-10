@@ -6,7 +6,7 @@
 # Host networking is required: VNC/SPICE consoles listen on the host's 127.0.0.1 and
 # RDP/SSH consoles are guest IPs on virbr0; a bridged container could reach neither.
 # guacd must therefore bind to loopback only, so port 4822 is never exposed on the LAN or
-# the tailnet. The image has no env var for the bind address: its entrypoint runs
+# any external interface. The image has no env var for the bind address: its entrypoint runs
 # `guacd -f -b 0.0.0.0 -L $LOG_LEVEL "$@"`, and the `-b` given in `command` below comes
 # later on the command line, so it wins.
 name: testlab-guacd

@@ -10,7 +10,7 @@ import type { Resources } from "./Resources.js";
 
 export type Machine = { id: string, name: string, owner_id: string, 
 /**
- * Owner's Tailscale login, for display.
+ * Owner's login email, for display.
  */
 owner_login: string, os: OsFamily, 
 /**

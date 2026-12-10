@@ -1,13 +1,15 @@
 //! `labd` binary entrypoint: loads configuration, initializes SQLite and encryption keys,
 //! starts background reconciler/lifecycle/network tasks, and serves the HTTP API and embedded UI.
 
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
-use labd::auth::{DevIdentity, IdentityResolver, TailscaleIdentity};
+use lab_core::TokenScope;
+use labd::auth::{CloudflareAccessAuth, CompositeAuth, DevIdentity, IdentityResolver};
 use labd::capacity::SystemProbe;
 use labd::catalog::Catalog;
 use labd::config::{Config, DEFAULT_CONFIG_PATH};
@@ -17,7 +19,7 @@ use labd::secrets::{self, KeyOrigin, SecretBox};
 use labd::{AppState, Deps, db, providers, reconciler};
 use tracing_subscriber::EnvFilter;
 
-/// Testlab daemon: JSON API, jobs, Tailscale auth, embedded web UI.
+/// Testlab daemon: JSON API, Streamable HTTP MCP, jobs, Cloudflare Access & token auth, embedded web UI.
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
@@ -51,6 +53,40 @@ enum Cmd {
         /// Print what would happen; change nothing.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Manage scoped Bearer API tokens directly against the host database (for headless bootstrap).
+    Token {
+        #[command(subcommand)]
+        command: TokenCmd,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum TokenCmd {
+    /// Mint a new scoped Bearer API token and print its secret once.
+    Create {
+        /// Owner user email (auto-created as admin if this is the first user in the database).
+        #[arg(long)]
+        user: String,
+        /// Human-readable token label, e.g. `work-laptop-claude-code`.
+        #[arg(long)]
+        name: String,
+        /// Comma-separated scopes (`lab:read,lab:vm,lab:agent,lab:guest`).
+        #[arg(long, value_delimiter = ',')]
+        scopes: Vec<String>,
+        /// Optional server-enforced machine-name prefix (e.g. `ai-`).
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Days until expiration (default: 90, max: 365).
+        #[arg(long)]
+        expires_days: Option<u32>,
+    },
+    /// List all API tokens in the database (prefixes and metadata only; never secrets).
+    List,
+    /// Revoke an API token by UUID or `lab_<8hex>` prefix.
+    Revoke {
+        /// Token UUID or `lab_<8hex>` prefix.
+        id_or_prefix: String,
     },
 }
 
@@ -92,6 +128,9 @@ async fn main() -> anyhow::Result<()> {
         };
         return migrate_storage(req, config).await;
     }
+    if let Some(Cmd::Token { command }) = args.command {
+        return run_token_cmd(command, config).await;
+    }
     tracing::info!(version = env!("CARGO_PKG_VERSION"), listen = %config.listen, data_dir = %config.data_dir.display(), "starting labd");
 
     let db_path = config.db_path();
@@ -125,19 +164,23 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let auth: Arc<dyn IdentityResolver> = match &config.dev_user {
-        Some(login) => {
-            for _ in 0..3 {
-                tracing::warn!(
-                    "!!! DEV MODE: dev_user = {login:?}: EVERY request is treated as this user, with no Tailscale check. Never use this in production. !!!"
-                );
-            }
-            Arc::new(DevIdentity::new(login))
+    let auth: Arc<dyn IdentityResolver> = if let Some(login) = &config.dev_user {
+        for _ in 0..3 {
+            tracing::warn!(
+                "!!! DEV MODE: dev_user = {login:?}: EVERY request is treated as this user, with no Cloudflare Access or API token check. Never use this in production. !!!"
+            );
         }
-        None => Arc::new(TailscaleIdentity::new(
-            config.tailscale_socket.clone(),
-            config.trusted_proxies.clone(),
-        )),
+        Arc::new(DevIdentity::new(login))
+    } else {
+        let cf = if let Some(cf_cfg) = &config.auth.cloudflare_access {
+            Some(CloudflareAccessAuth::new(cf_cfg.clone())?)
+        } else {
+            tracing::warn!(
+                "auth.cloudflare_access is not configured: browser sessions will be rejected (only Bearer API tokens will authenticate)"
+            );
+            None
+        };
+        Arc::new(CompositeAuth::new(db.clone(), cf))
     };
     let stale = image_store::fail_interrupted_images(&db).await?;
     if stale > 0 {
@@ -278,5 +321,159 @@ async fn migrate_storage(
         &mut out,
     )
     .await?;
+    Ok(())
+}
+
+/// `labd token create|list|revoke`: local host CLI for bootstrapping and managing API tokens.
+async fn run_token_cmd(cmd: TokenCmd, config: Config) -> anyhow::Result<()> {
+    let db_path = config.db_path();
+    let db = db::open(&db_path)
+        .await
+        .with_context(|| format!("can't open database {}", db_path.display()))?;
+    let mut out = std::io::stdout();
+
+    match cmd {
+        TokenCmd::Create {
+            user,
+            name,
+            scopes,
+            prefix,
+            expires_days,
+        } => {
+            let email = user.trim().to_lowercase();
+            if email.is_empty() || !email.contains('@') {
+                anyhow::bail!("--user must be an email address, e.g. you@example.com");
+            }
+            let parsed_scopes: Vec<TokenScope> = scopes
+                .iter()
+                .map(|s| s.parse::<TokenScope>())
+                .collect::<Result<_, _>>()
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let (name, scopes, machine_prefix, days) = labd::api::tokens::validate_token_request(
+                &name,
+                &parsed_scopes,
+                prefix.as_deref(),
+                expires_days,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let display = email.split('@').next().unwrap_or(&email).to_owned();
+            let (owner, _) = db::upsert_user(&db, &email, &display).await?;
+            let expires_at = db::now() + time::Duration::days(i64::from(days));
+            let (token, secret) = db::create_token(
+                &db,
+                owner.id,
+                &name,
+                &scopes,
+                machine_prefix.as_deref(),
+                Some(expires_at),
+            )
+            .await?;
+            db::audit(
+                &db,
+                Some(&owner),
+                "token.create",
+                "token",
+                Some(token.id.to_string()),
+                serde_json::json!({
+                    "auth_method": "host_cli",
+                    "name": token.name,
+                    "token_prefix": token.token_prefix,
+                    "scopes": token.scopes,
+                    "machine_prefix": token.machine_prefix,
+                    "expires_in_days": days,
+                }),
+            )
+            .await?;
+            writeln!(
+                out,
+                "Token created (save this secret — it will not be shown again):"
+            )?;
+            writeln!(out, "  id:             {}", token.id)?;
+            writeln!(out, "  user:           {}", owner.login)?;
+            writeln!(out, "  name:           {}", token.name)?;
+            writeln!(out, "  prefix:         {}", token.token_prefix)?;
+            writeln!(
+                out,
+                "  scopes:         {}",
+                token
+                    .scopes
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )?;
+            if let Some(mp) = &token.machine_prefix {
+                writeln!(out, "  machine_prefix: {mp}")?;
+            }
+            writeln!(out, "  expires_days:   {days}")?;
+            writeln!(out, "  secret:         {secret}")?;
+        }
+        TokenCmd::List => {
+            let rows = db::list_all_tokens(&db).await?;
+            if rows.is_empty() {
+                writeln!(out, "No API tokens.")?;
+            } else {
+                for (t, login) in rows {
+                    let status = if t.revoked_at.is_some() {
+                        "revoked"
+                    } else if t
+                        .expires_at
+                        .is_some_and(|e| time::OffsetDateTime::now_utc() >= e)
+                    {
+                        "expired"
+                    } else {
+                        "active"
+                    };
+                    let scopes = t
+                        .scopes
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let mp = t.machine_prefix.as_deref().unwrap_or("-");
+                    writeln!(
+                        out,
+                        "{}  {}  {}  {}  [{}]  scopes={}  prefix={}",
+                        t.id, t.token_prefix, login, t.name, status, scopes, mp
+                    )?;
+                }
+            }
+        }
+        TokenCmd::Revoke { id_or_prefix } => {
+            let Some(token) = db::find_token_by_id_or_prefix(&db, &id_or_prefix).await? else {
+                anyhow::bail!("no API token matching '{id_or_prefix}'");
+            };
+            let owner = db::get_user(&db, token.user_id).await?;
+            let changed = db::revoke_token(&db, token.id).await?;
+            if changed {
+                db::audit(
+                    &db,
+                    owner.as_ref(),
+                    "token.revoke",
+                    "token",
+                    Some(token.id.to_string()),
+                    serde_json::json!({
+                        "auth_method": "host_cli",
+                        "name": token.name,
+                        "token_prefix": token.token_prefix,
+                    }),
+                )
+                .await?;
+                writeln!(
+                    out,
+                    "Revoked token {} ({}, {}).",
+                    token.id, token.token_prefix, token.name
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "Token {} ({}) was already revoked.",
+                    token.id, token.token_prefix
+                )?;
+            }
+        }
+    }
+
+    db.close().await;
     Ok(())
 }

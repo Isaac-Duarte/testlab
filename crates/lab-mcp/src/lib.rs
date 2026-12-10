@@ -16,6 +16,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 pub use error::{ClientError, ClientResult};
+pub use protocol::{
+    ProgressEvent, ProgressSink, extract_progress_token, progress_notification_json,
+};
 pub use transport::{ApiClient, ApiTransport, HttpMethod};
 
 use protocol::{
@@ -176,6 +179,17 @@ pub async fn handle_request<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     req: JsonRpcRequest,
 ) -> Option<JsonRpcResponse> {
+    handle_request_with_progress(transport, config, req, None).await
+}
+
+/// Dispatch one decoded JSON-RPC 2.0 MCP request or notification, optionally emitting live
+/// [`ProgressEvent`] updates to `progress` during long-running tool calls.
+pub async fn handle_request_with_progress<T: ApiTransport + ?Sized>(
+    transport: &T,
+    config: &McpConfig,
+    req: JsonRpcRequest,
+    progress: Option<ProgressSink>,
+) -> Option<JsonRpcResponse> {
     if req.jsonrpc != "2.0" {
         return req.id.map(|id| {
             JsonRpcResponse::err(
@@ -201,7 +215,7 @@ pub async fn handle_request<T: ApiTransport + ?Sized>(
         )),
         "tools/call" => {
             let client = ApiClient::new(transport);
-            Some(handle_tools_call(&client, config, id, req.params).await)
+            Some(handle_tools_call(&client, config, id, req.params, progress.as_ref()).await)
         }
         other => Some(JsonRpcResponse::err(
             id,
@@ -251,6 +265,7 @@ async fn handle_tools_call<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     id: Value,
     params: Option<Value>,
+    progress: Option<&ProgressSink>,
 ) -> JsonRpcResponse {
     let Some(Value::Object(mut obj)) = params else {
         return JsonRpcResponse::err(id, INVALID_PARAMS, "tools/call requires an object params");
@@ -267,7 +282,7 @@ async fn handle_tools_call<T: ApiTransport + ?Sized>(
     };
     let arguments = obj.remove("arguments").unwrap_or_else(|| json!({}));
 
-    match tools::dispatch(client, config, &name, arguments).await {
+    match tools::dispatch(client, config, &name, arguments, progress).await {
         DispatchOutcome::Result(res) => match serde_json::to_value(&res) {
             Ok(v) => JsonRpcResponse::ok(id, v),
             Err(e) => JsonRpcResponse::err(

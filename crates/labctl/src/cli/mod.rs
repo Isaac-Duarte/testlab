@@ -38,6 +38,7 @@ struct UserConfig {
     token: Option<String>,
     cf_access_client_id: Option<String>,
     cf_access_client_secret: Option<String>,
+    ca_cert: Option<PathBuf>,
 }
 
 fn load_user_config() -> UserConfig {
@@ -72,6 +73,7 @@ fn build_client(cli: &Cli) -> Result<Client, crate::client::ClientError> {
             .cf_client_secret
             .clone()
             .or(file_cfg.cf_access_client_secret),
+        ca_cert: file_cfg.ca_cert,
     };
     Client::with_auth(&url, auth)
 }

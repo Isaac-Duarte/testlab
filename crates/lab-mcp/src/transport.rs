@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    AgentProfile, CatalogResponse, CreateMachineRequest, CreateMachineResponse, GuestExecRequest,
-    GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest,
-    HostCapacity, Image, Job, JobLogLine, Machine, MachineAgent, MakeImageRequest,
-    MakeImageResponse, MouseRequest, MouseResponse, NetworkCondition, NetworkOptions,
-    ResizeMachineRequest, SendKeysRequest, SendKeysResponse, Snapshot, UnlockGuestResponse, User,
+    AgentProfile, CatalogResponse, CreateMachineRequest, CreateMachineResponse,
+    CreateMachinesRequest, CreateMachinesResponse, GuestExecRequest, GuestExecResponse,
+    GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest, HostCapacity, Image, Job,
+    JobLogLine, KeepRunningRequest, Machine, MachineAgent, MakeImageRequest, MakeImageResponse,
+    MouseRequest, MouseResponse, NetworkCondition, NetworkOptions, ResizeMachineRequest,
+    SendKeysRequest, SendKeysResponse, SetExpiryRequest, Snapshot, UnlockGuestResponse, User,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -146,10 +147,20 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
 
     pub async fn job_log(&self, id: Uuid, tail: Option<u32>) -> ClientResult<Vec<JobLogLine>> {
         let path = match tail {
-            Some(n) => format!("/api/jobs/{id}/log?tail={n}"),
+            Some(n) => format!("/api/jobs/{id}/log?limit={n}"),
             None => format!("/api/jobs/{id}/log"),
         };
         self.decode(HttpMethod::Get, &path, None, None).await
+    }
+
+    pub async fn cancel_job(&self, id: Uuid) -> ClientResult<Job> {
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/jobs/{id}/cancel"),
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn create_machine(
@@ -160,6 +171,44 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
             .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
         self.decode(HttpMethod::Post, "/api/machines", Some(body), None)
             .await
+    }
+
+    pub async fn create_machines(
+        &self,
+        req: &CreateMachinesRequest,
+    ) -> ClientResult<CreateMachinesResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.decode(HttpMethod::Post, "/api/machines/batch", Some(body), None)
+            .await
+    }
+
+    pub async fn set_expiry(&self, id: Uuid, req: &SetExpiryRequest) -> ClientResult<Machine> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.decode(
+            HttpMethod::Put,
+            &format!("/api/machines/{id}/expiry"),
+            Some(body),
+            None,
+        )
+        .await
+    }
+
+    pub async fn set_keep_running(
+        &self,
+        id: Uuid,
+        req: &KeepRunningRequest,
+    ) -> ClientResult<Machine> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.decode(
+            HttpMethod::Put,
+            &format!("/api/machines/{id}/keep-running"),
+            Some(body),
+            None,
+        )
+        .await
     }
 
     pub async fn start(&self, id: Uuid) -> ClientResult<Job> {

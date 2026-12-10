@@ -1,6 +1,6 @@
 //! Native Streamable HTTP MCP endpoint (`POST /mcp`).
 //!
-//! Stateless MCP server sharing all 30 tools from [`lab_mcp`] via an in-process
+//! Stateless MCP server sharing all 37 tools from [`lab_mcp`] via an in-process
 //! [`tower::ServiceExt::oneshot`] transport against [`crate::api::protected_routes`].
 //!
 //! - `POST /mcp`: requires Bearer API token authentication (or `dev_user` in local dev);
@@ -24,10 +24,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use lab_core::{ApiError, Role};
 use lab_mcp::protocol::{
-    INVALID_REQUEST, JsonRpcRequest, JsonRpcResponse, PARSE_ERROR, SUPPORTED_PROTOCOL_VERSIONS,
+    INVALID_REQUEST, JsonRpcRequest, JsonRpcResponse, PARSE_ERROR, ProgressEvent, ProgressSink,
+    SUPPORTED_PROTOCOL_VERSIONS, extract_progress_token, progress_notification_json,
 };
 use lab_mcp::schema::is_long_running_tool;
-use lab_mcp::{ApiTransport, ClientError, ClientResult, HttpMethod, McpConfig, handle_request};
+use lab_mcp::{
+    ApiTransport, ClientError, ClientResult, HttpMethod, McpConfig, handle_request,
+    handle_request_with_progress,
+};
 use serde_json::Value;
 use tower::ServiceExt as _;
 
@@ -120,6 +124,9 @@ fn valid_protocol_version_header(headers: &HeaderMap) -> bool {
 fn should_stream_sse(headers: &HeaderMap, req: &JsonRpcRequest) -> bool {
     if !accepts_sse(headers) || req.id.is_none() || req.method != "tools/call" {
         return false;
+    }
+    if extract_progress_token(req.params.as_ref()).is_some() {
+        return true;
     }
     req.params
         .as_ref()
@@ -294,9 +301,50 @@ async fn handle_mcp_post(
     let transport = InProcessTransport::new(st, current_user);
 
     if stream_sse {
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(2);
+        let progress_token = extract_progress_token(req.params.as_ref());
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(64);
         tokio::spawn(async move {
-            if let Some(resp) = handle_request(&transport, &mcp_cfg, req).await
+            if let Some(token) = progress_token {
+                let (prog_tx, mut prog_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<ProgressEvent>();
+                let mut fut = std::pin::pin!(handle_request_with_progress(
+                    &transport,
+                    &mcp_cfg,
+                    req,
+                    Some(ProgressSink::new(prog_tx)),
+                ));
+                let final_resp = loop {
+                    tokio::select! {
+                        biased;
+                        Some(ev) = prog_rx.recv() => {
+                            let notif = progress_notification_json(&token, &ev);
+                            if let Ok(json_str) = serde_json::to_string(&notif)
+                                && tx.send(Ok(SseEvent::default().data(json_str))).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                        resp = &mut fut => break resp,
+                    }
+                };
+                // Drain any remaining progress notifications buffered before the tool resolved.
+                while let Ok(ev) = prog_rx.try_recv() {
+                    let notif = progress_notification_json(&token, &ev);
+                    if let Ok(json_str) = serde_json::to_string(&notif)
+                        && tx
+                            .send(Ok(SseEvent::default().data(json_str)))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+                if let Some(resp) = final_resp
+                    && let Ok(json_str) = serde_json::to_string(&resp)
+                {
+                    let _ = tx.send(Ok(SseEvent::default().data(json_str))).await;
+                }
+            } else if let Some(resp) = handle_request(&transport, &mcp_cfg, req).await
                 && let Ok(json_str) = serde_json::to_string(&resp)
             {
                 let _ = tx.send(Ok(SseEvent::default().data(json_str))).await;

@@ -6,9 +6,10 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::{
-    CreateMachineRequest, GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest, Job,
-    JobLogLine, JobState, Machine, MachineState, MakeImageRequest, MouseAction, MouseRequest,
-    NetShaping, NetworkCondition, NetworkMode, Resources, SendKeysRequest, SizePreset,
+    CreateMachineRequest, CreateMachinesRequest, GuestExecRequest, GuestPullFileRequest,
+    GuestPushFileRequest, Job, JobLogLine, JobState, KeepRunningRequest, Machine, MachineState,
+    MakeImageRequest, MouseAction, MouseRequest, NetShaping, NetworkCondition, NetworkMode,
+    Resources, SendKeysRequest, SetExpiryRequest, SizePreset,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -21,7 +22,7 @@ use super::helpers::{
     ResizeSpec, default_size_for, is_finished, job_state_label, parse_condition, resolve_image,
     resolve_profile, resolve_resize_request,
 };
-use super::protocol::{CallToolResult, ContentBlock};
+use super::protocol::{CallToolResult, ContentBlock, ProgressSink};
 use super::schema::required_scope;
 use super::transport::{ApiClient, ApiTransport};
 
@@ -49,6 +50,7 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     name: &str,
     arguments: Value,
+    progress: Option<&ProgressSink>,
 ) -> DispatchOutcome {
     let Some(scope) = required_scope(name) else {
         return DispatchOutcome::UnknownTool(name.to_owned());
@@ -81,34 +83,38 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "get_machine" => get_machine(client, config, args).await,
         "get_job" => get_job(client, args).await,
         "get_job_logs" => get_job_logs(client, args).await,
-        "wait_for_job" => wait_for_job(client, config, args).await,
+        "wait_for_job" => wait_for_job(client, config, args, progress).await,
+        "cancel_job" => cancel_job(client, config, args).await,
         // VM Lifecycle
-        "create_machine" => create_machine(client, config, args).await,
-        "start_machine" => start_machine(client, config, args).await,
-        "stop_machine" => stop_machine(client, config, args).await,
-        "restart_machine" => restart_machine(client, config, args).await,
-        "resize_machine" => resize_machine(client, config, args).await,
-        "delete_machine" => delete_machine(client, config, args).await,
+        "create_machine" => create_machine(client, config, args, progress).await,
+        "create_machines" => create_machines(client, config, args, progress).await,
+        "start_machine" => start_machine(client, config, args, progress).await,
+        "stop_machine" => stop_machine(client, config, args, progress).await,
+        "restart_machine" => restart_machine(client, config, args, progress).await,
+        "resize_machine" => resize_machine(client, config, args, progress).await,
+        "delete_machine" => delete_machine(client, config, args, progress).await,
+        "set_expiry" => set_expiry(client, config, args).await,
+        "keep_running" => keep_running(client, config, args).await,
         // Snapshots & Base Images
         "list_snapshots" => list_snapshots(client, config, args).await,
-        "create_snapshot" => create_snapshot(client, config, args).await,
-        "revert_snapshot" => revert_snapshot(client, config, args).await,
-        "delete_snapshot" => delete_snapshot(client, config, args).await,
-        "make_base_image" => make_base_image(client, config, args).await,
+        "create_snapshot" => create_snapshot(client, config, args, progress).await,
+        "revert_snapshot" => revert_snapshot(client, config, args, progress).await,
+        "delete_snapshot" => delete_snapshot(client, config, args, progress).await,
+        "make_base_image" => make_base_image(client, config, args, progress).await,
         // Network Conditions
         "get_network_options" => get_network_options(client, args).await,
         "set_network_condition" => set_network_condition(client, config, args).await,
         // ControlUp Agent E2E
-        "install_agent" => install_agent(client, config, args).await,
-        "check_agent_status" => check_agent_status(client, config, args).await,
-        "collect_agent_logs" => collect_agent_logs(client, config, args).await,
-        "uninstall_agent" => uninstall_agent(client, config, args).await,
+        "install_agent" => install_agent(client, config, args, progress).await,
+        "check_agent_status" => check_agent_status(client, config, args, progress).await,
+        "collect_agent_logs" => collect_agent_logs(client, config, args, progress).await,
+        "uninstall_agent" => uninstall_agent(client, config, args, progress).await,
         // Guest Inspection & Assertions
         "guest_exec" => guest_exec(client, config, args).await,
         "guest_screenshot" => guest_screenshot(client, config, args).await,
         "guest_push_file" => guest_push_file(client, config, args).await,
         "guest_pull_file" => guest_pull_file(client, config, args).await,
-        "guest_unlock" => guest_unlock(client, config, args).await,
+        "guest_unlock" => guest_unlock(client, config, args, progress).await,
         "guest_send_keys" => guest_send_keys(client, config, args).await,
         "guest_mouse" => guest_mouse(client, config, args).await,
         other => return DispatchOutcome::UnknownTool(other.to_owned()),
@@ -214,22 +220,81 @@ async fn resolve_target_machine<T: ApiTransport + ?Sized>(
     Ok(machine)
 }
 
+fn emit_progress(progress: Option<&ProgressSink>, total: Option<f64>, message: impl Into<String>) {
+    if let Some(sink) = progress {
+        sink.emit(total, message);
+    }
+}
+
+/// Format a concise status line for a [`Job`].
+fn job_status_summary(job: &Job) -> String {
+    let label = job
+        .step_label
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!job.message.trim().is_empty()).then_some(job.message.as_str()));
+    match (job.progress, label) {
+        (Some(p), Some(msg)) => format!("[{:.0}%] {msg}", (p * 100.0).clamp(0.0, 100.0)),
+        (None, Some(msg)) => msg.to_owned(),
+        (Some(p), None) => format!(
+            "[{:.0}%] Job {}",
+            (p * 100.0).clamp(0.0, 100.0),
+            job_state_label(job.state)
+        ),
+        (None, None) => format!("Job {}", job_state_label(job.state)),
+    }
+}
+
 /// Poll `job_id` with gentle backoff (500 ms -> 2 s) until it reaches a terminal state or
-/// `timeout` elapses, then fetch recent log lines.
+/// `timeout` elapses, emitting incremental [`super::protocol::ProgressEvent`] updates when `progress` is set,
+/// then return the terminal [`Job`] and its recent log lines.
 async fn poll_job<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     job_id: Uuid,
     timeout: Duration,
+    progress: Option<&ProgressSink>,
 ) -> ClientResult<(Job, Vec<JobLogLine>)> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut delay = Duration::from_millis(POLL_INITIAL_MS);
+    let mut seen_logs: usize = 0;
+    let mut last_status: Option<String> = None;
     loop {
         let job = client.job(job_id).await?;
-        if is_finished(&job) {
-            let logs = client
+        let logs = if progress.is_some() || is_finished(&job) {
+            client
                 .job_log(job_id, Some(RECENT_JOB_LOG_LINES))
                 .await
-                .unwrap_or_default();
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        if let Some(sink) = progress {
+            let mut emitted_log = false;
+            if logs.len() > seen_logs {
+                for line in &logs[seen_logs..] {
+                    let msg = line.message.trim();
+                    if !msg.is_empty() {
+                        sink.emit(None, msg);
+                        emitted_log = true;
+                    }
+                }
+                seen_logs = logs.len();
+            }
+            let status = job_status_summary(&job);
+            if !emitted_log && last_status.as_deref() != Some(status.as_str()) {
+                sink.emit(None, status.clone());
+                last_status = Some(status);
+            }
+            if is_finished(&job) {
+                let done_msg = format!("Job {}", job_state_label(job.state));
+                if last_status.as_deref() != Some(done_msg.as_str()) {
+                    sink.emit(None, done_msg);
+                }
+            }
+        }
+
+        if is_finished(&job) {
             return Ok((job, logs));
         }
         let now = tokio::time::Instant::now();
@@ -469,6 +534,7 @@ async fn wait_for_job<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: WaitForJobArgs = match parse_args(args) {
         Ok(a) => a,
@@ -482,11 +548,55 @@ async fn wait_for_job<T: ApiTransport + ?Sized>(
         Ok(t) => t,
         Err(r) => return r,
     };
-    match poll_job(client, id, timeout).await {
+    match poll_job(client, id, timeout, progress).await {
         Ok((job, logs)) => {
             let failed = job.state != JobState::Succeeded;
             CallToolResult::json_with_error(&json!({ "job": job, "logs": logs }), failed)
         }
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelJobArgs {
+    job_id: String,
+}
+
+async fn cancel_job<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: CancelJobArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let id = match parse_uuid(&args.job_id, "job_id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    // Enforce --prefix / non-imported isolation even in stdio mode where labd may not see --prefix.
+    if let Some(prefix) = config.prefix() {
+        let job = match client.job(id).await {
+            Ok(j) => j,
+            Err(e) => return CallToolResult::from_client_error(&e),
+        };
+        match job.machine_id {
+            Some(mid) => {
+                if let Err(r) = resolve_target_machine(client, config, &mid.to_string()).await {
+                    return r;
+                }
+            }
+            None => {
+                return CallToolResult::error(format!(
+                    "Refused: job '{id}' is not associated with a '{prefix}*' machine."
+                ));
+            }
+        }
+    }
+    match client.cancel_job(id).await {
+        Ok(job) => CallToolResult::json(&job),
         Err(e) => CallToolResult::from_client_error(&e),
     }
 }
@@ -526,33 +636,19 @@ fn parse_network_condition_value(v: Value) -> Result<NetworkCondition, CallToolR
     }
 }
 
-async fn create_machine<T: ApiTransport + ?Sized>(
+async fn build_create_machine_request<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
-    config: &McpConfig,
-    args: Value,
-) -> CallToolResult {
-    let args: CreateMachineArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    if let Err(r) = check_create_prefix(config, &args.name) {
-        return r;
-    }
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-
+    args: CreateMachineArgs,
+) -> Result<CreateMachineRequest, CallToolResult> {
     let base_image = match &args.base_image_id {
         Some(q) => {
-            let images = match client.images().await {
-                Ok(v) => v,
-                Err(e) => return CallToolResult::from_client_error(&e),
-            };
-            match resolve_image(&images, q) {
-                Ok(img) => Some(img.clone()),
-                Err(e) => return CallToolResult::from_client_error(&e),
-            }
+            let images = client
+                .images()
+                .await
+                .map_err(|e| CallToolResult::from_client_error(&e))?;
+            let img =
+                resolve_image(&images, q).map_err(|e| CallToolResult::from_client_error(&e))?;
+            Some(img.clone())
         }
         None => None,
     };
@@ -561,20 +657,20 @@ async fn create_machine<T: ApiTransport + ?Sized>(
         (Some(v), _) => v.clone(),
         (None, Some(img)) => img.catalog_id.clone(),
         (None, None) => {
-            return CallToolResult::error(
+            return Err(CallToolResult::error(
                 "Specify os_variant (see list_catalog) or base_image_id (see list_images).",
-            );
+            ));
         }
     };
 
-    let catalog = match client.catalog().await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+    let catalog = client
+        .catalog()
+        .await
+        .map_err(|e| CallToolResult::from_client_error(&e))?;
     let Some(entry) = catalog.os.iter().find(|o| o.id == variant) else {
-        return CallToolResult::error(format!(
+        return Err(CallToolResult::error(format!(
             "Unknown os_variant '{variant}'. Call list_catalog to see valid catalog IDs."
-        ));
+        )));
     };
 
     let any_custom = args.vcpus.is_some() || args.memory_mib.is_some() || args.disk_gib.is_some();
@@ -589,9 +685,9 @@ async fn create_machine<T: ApiTransport + ?Sized>(
                 }),
             ),
             _ => {
-                return CallToolResult::error(
+                return Err(CallToolResult::error(
                     "Custom resources require all three fields: vcpus, memory_mib, and disk_gib.",
-                );
+                ));
             }
         }
     } else {
@@ -599,37 +695,35 @@ async fn create_machine<T: ApiTransport + ?Sized>(
             .size
             .unwrap_or_else(|| default_size_for(&catalog, entry));
         if size == SizePreset::Custom {
-            return CallToolResult::error(
+            return Err(CallToolResult::error(
                 "size='custom' requires vcpus, memory_mib, and disk_gib.",
-            );
+            ));
         }
         (size, None)
     };
 
     let agent_profile_id = match &args.agent_profile_id {
         Some(q) => {
-            let profiles = match client.agent_profiles().await {
-                Ok(v) => v,
-                Err(e) => return CallToolResult::from_client_error(&e),
-            };
-            match resolve_profile(&profiles, Some(q)) {
-                Ok(p) => Some(p.id),
-                Err(e) => return CallToolResult::from_client_error(&e),
-            }
+            let profiles = client
+                .agent_profiles()
+                .await
+                .map_err(|e| CallToolResult::from_client_error(&e))?;
+            let p = resolve_profile(&profiles, Some(q))
+                .map_err(|e| CallToolResult::from_client_error(&e))?;
+            Some(p.id)
         }
         None => None,
     };
 
     let network_condition = match args.network_condition {
-        Some(v) => match parse_network_condition_value(v) {
-            Ok(c) if c.is_normal() => None,
-            Ok(c) => Some(c),
-            Err(r) => return r,
+        Some(v) => match parse_network_condition_value(v)? {
+            c if c.is_normal() => None,
+            c => Some(c),
         },
         None => None,
     };
 
-    let req = CreateMachineRequest {
+    Ok(CreateMachineRequest {
         name: args.name,
         os: entry.os,
         os_variant: variant,
@@ -641,6 +735,30 @@ async fn create_machine<T: ApiTransport + ?Sized>(
         expires_in_days: args.expires_in_days,
         base_image_id: base_image.map(|i| i.id),
         network_condition,
+    })
+}
+
+async fn create_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+    progress: Option<&ProgressSink>,
+) -> CallToolResult {
+    let args: CreateMachineArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if let Err(r) = check_create_prefix(config, &args.name) {
+        return r;
+    }
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let wait = args.wait;
+    let req = match build_create_machine_request(client, args).await {
+        Ok(r) => r,
+        Err(r) => return r,
     };
 
     let created = match client.create_machine(&req).await {
@@ -648,11 +766,11 @@ async fn create_machine<T: ApiTransport + ?Sized>(
         Err(e) => return CallToolResult::from_client_error(&e),
     };
 
-    if !args.wait {
+    if !wait {
         return CallToolResult::json(&created);
     }
 
-    match poll_job(client, created.job.id, timeout).await {
+    match poll_job(client, created.job.id, timeout, progress).await {
         Ok((job, logs)) => {
             let failed = job.state != JobState::Succeeded;
             let machine = client
@@ -668,6 +786,236 @@ async fn create_machine<T: ApiTransport + ?Sized>(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateMachinesArgs {
+    name: String,
+    count: u32,
+    os_variant: Option<String>,
+    base_image_id: Option<String>,
+    size: Option<SizePreset>,
+    vcpus: Option<u32>,
+    memory_mib: Option<u64>,
+    disk_gib: Option<u64>,
+    agent_profile_id: Option<String>,
+    #[serde(default = "default_true")]
+    take_clean_snapshot: bool,
+    expires_in_days: Option<u32>,
+    network_condition: Option<Value>,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+}
+
+async fn create_machines<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+    progress: Option<&ProgressSink>,
+) -> CallToolResult {
+    let args: CreateMachinesArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if !(2..=10).contains(&args.count) {
+        return CallToolResult::error(format!(
+            "count must be between 2 and 10 (got {}).",
+            args.count
+        ));
+    }
+    if let Err(r) = check_create_prefix(config, &args.name) {
+        return r;
+    }
+    for i in 1..=args.count {
+        let generated = format!("{}-{i}", args.name);
+        if let Err(r) = check_create_prefix(config, &generated) {
+            return r;
+        }
+    }
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let count = args.count;
+    let wait = args.wait;
+    let base_req = match build_create_machine_request(
+        client,
+        CreateMachineArgs {
+            name: args.name,
+            os_variant: args.os_variant,
+            base_image_id: args.base_image_id,
+            size: args.size,
+            vcpus: args.vcpus,
+            memory_mib: args.memory_mib,
+            disk_gib: args.disk_gib,
+            agent_profile_id: args.agent_profile_id,
+            take_clean_snapshot: args.take_clean_snapshot,
+            expires_in_days: args.expires_in_days,
+            network_condition: args.network_condition,
+            wait,
+            timeout_secs: args.timeout_secs,
+        },
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+
+    let batch = match client
+        .create_machines(&CreateMachinesRequest {
+            machine: base_req,
+            count,
+        })
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+
+    if !wait {
+        return CallToolResult::json(&batch);
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let total = batch.machines.len();
+    emit_progress(
+        progress,
+        None,
+        format!("Queued {total} machine creation jobs"),
+    );
+
+    let mut results = Vec::with_capacity(total);
+    let mut any_failed = false;
+    for (idx, item) in batch.machines.into_iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return CallToolResult::error(format!(
+                "Timed out after {}s waiting for batch machine {} of {total} ('{}').",
+                timeout.as_secs(),
+                idx + 1,
+                item.machine.name
+            ));
+        }
+        emit_progress(
+            progress,
+            None,
+            format!(
+                "Waiting for machine {} of {total}: '{}'",
+                idx + 1,
+                item.machine.name
+            ),
+        );
+        match poll_job(client, item.job.id, remaining, progress).await {
+            Ok((job, logs)) => {
+                if job.state != JobState::Succeeded {
+                    any_failed = true;
+                }
+                let machine = client
+                    .machine(item.machine.id)
+                    .await
+                    .unwrap_or(item.machine);
+                results.push(json!({
+                    "machine": machine,
+                    "job": job,
+                    "logs": logs,
+                }));
+            }
+            Err(e) => return CallToolResult::from_client_error(&e),
+        }
+    }
+
+    CallToolResult::json_with_error(
+        &json!({
+            "count": results.len(),
+            "all_succeeded": !any_failed,
+            "machines": results,
+        }),
+        any_failed,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetExpiryArgs {
+    machine: String,
+    expires_in_days: Option<u32>,
+    #[serde(default)]
+    never: bool,
+}
+
+async fn set_expiry<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: SetExpiryArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if args.never && args.expires_in_days.is_some() {
+        return CallToolResult::error(
+            "Pass either expires_in_days (1-365) or never=true, not both.",
+        );
+    }
+    if !args.never && args.expires_in_days.is_none() {
+        return CallToolResult::error(
+            "Specify expires_in_days (1-365) or set never=true to clear automatic deletion.",
+        );
+    }
+    if let Some(d) = args.expires_in_days
+        && !(1..=365).contains(&d)
+    {
+        return CallToolResult::error(format!(
+            "expires_in_days must be between 1 and 365 (got {d})."
+        ));
+    }
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = SetExpiryRequest {
+        expires_in_days: if args.never {
+            None
+        } else {
+            args.expires_in_days
+        },
+    };
+    match client.set_expiry(m.id, &req).await {
+        Ok(machine) => CallToolResult::json(&machine),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeepRunningArgs {
+    machine: String,
+    keep_running: bool,
+}
+
+async fn keep_running<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: KeepRunningArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = KeepRunningRequest {
+        keep_running: args.keep_running,
+    };
+    match client.set_keep_running(m.id, &req).await {
+        Ok(machine) => CallToolResult::json(&machine),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
 async fn finish_machine_job<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     machine_id: Uuid,
@@ -675,11 +1023,12 @@ async fn finish_machine_job<T: ApiTransport + ?Sized>(
     wait: bool,
     timeout: Duration,
     refetch_machine: bool,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     if !wait {
         return CallToolResult::json(&json!({ "job": job }));
     }
-    match poll_job(client, job.id, timeout).await {
+    match poll_job(client, job.id, timeout, progress).await {
         Ok((job, logs)) => {
             let failed = job.state != JobState::Succeeded;
             if refetch_machine
@@ -702,6 +1051,7 @@ async fn start_machine<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: MachineWaitArgs = match parse_args(args) {
         Ok(a) => a,
@@ -719,7 +1069,7 @@ async fn start_machine<T: ApiTransport + ?Sized>(
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    finish_machine_job(client, m.id, job, args.wait, timeout, true).await
+    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
 }
 
 #[derive(Deserialize)]
@@ -737,6 +1087,7 @@ async fn stop_machine<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: StopMachineArgs = match parse_args(args) {
         Ok(a) => a,
@@ -754,13 +1105,14 @@ async fn stop_machine<T: ApiTransport + ?Sized>(
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    finish_machine_job(client, m.id, job, args.wait, timeout, true).await
+    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
 }
 
 async fn restart_machine<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: MachineWaitArgs = match parse_args(args) {
         Ok(a) => a,
@@ -778,7 +1130,7 @@ async fn restart_machine<T: ApiTransport + ?Sized>(
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    finish_machine_job(client, m.id, job, args.wait, timeout, true).await
+    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
 }
 
 #[derive(Deserialize)]
@@ -800,6 +1152,7 @@ async fn resize_machine<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: ResizeMachineArgs = match parse_args(args) {
         Ok(a) => a,
@@ -853,13 +1206,14 @@ async fn resize_machine<T: ApiTransport + ?Sized>(
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    finish_machine_job(client, m.id, job, args.wait, timeout, true).await
+    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
 }
 
 async fn delete_machine<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: MachineWaitArgs = match parse_args(args) {
         Ok(a) => a,
@@ -877,7 +1231,7 @@ async fn delete_machine<T: ApiTransport + ?Sized>(
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    finish_machine_job(client, m.id, job, args.wait, timeout, false).await
+    finish_machine_job(client, m.id, job, args.wait, timeout, false, progress).await
 }
 
 // ---- Snapshots & Base Images ----
@@ -921,6 +1275,7 @@ async fn create_snapshot<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: CreateSnapshotArgs = match parse_args(args) {
         Ok(a) => a,
@@ -938,7 +1293,7 @@ async fn create_snapshot<T: ApiTransport + ?Sized>(
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    finish_machine_job(client, m.id, job, args.wait, timeout, false).await
+    finish_machine_job(client, m.id, job, args.wait, timeout, false, progress).await
 }
 
 #[derive(Deserialize)]
@@ -956,6 +1311,7 @@ async fn revert_snapshot<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: RevertSnapshotArgs = match parse_args(args) {
         Ok(a) => a,
@@ -990,7 +1346,14 @@ async fn revert_snapshot<T: ApiTransport + ?Sized>(
             Err(e) => return CallToolResult::from_client_error(&e),
         };
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match poll_job(client, snap_job.id, remaining.max(Duration::from_secs(1))).await {
+        match poll_job(
+            client,
+            snap_job.id,
+            remaining.max(Duration::from_secs(1)),
+            progress,
+        )
+        .await
+        {
             Ok((job, logs)) if job.state == JobState::Succeeded => {
                 saved_snapshot = Some(json!({ "name": keep_name, "job": job, "logs": logs }));
             }
@@ -1019,7 +1382,14 @@ async fn revert_snapshot<T: ApiTransport + ?Sized>(
         }));
     }
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    match poll_job(client, job.id, remaining.max(Duration::from_secs(1))).await {
+    match poll_job(
+        client,
+        job.id,
+        remaining.max(Duration::from_secs(1)),
+        progress,
+    )
+    .await
+    {
         Ok((job, logs)) => {
             let failed = job.state != JobState::Succeeded;
             let machine = client.machine(m.id).await.ok();
@@ -1051,6 +1421,7 @@ async fn delete_snapshot<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: DeleteSnapshotArgs = match parse_args(args) {
         Ok(a) => a,
@@ -1068,7 +1439,7 @@ async fn delete_snapshot<T: ApiTransport + ?Sized>(
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    finish_machine_job(client, m.id, job, args.wait, timeout, false).await
+    finish_machine_job(client, m.id, job, args.wait, timeout, false, progress).await
 }
 
 #[derive(Deserialize)]
@@ -1087,6 +1458,7 @@ async fn make_base_image<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: MakeBaseImageArgs = match parse_args(args) {
         Ok(a) => a,
@@ -1111,7 +1483,7 @@ async fn make_base_image<T: ApiTransport + ?Sized>(
     if !args.wait {
         return CallToolResult::json(&resp);
     }
-    match poll_job(client, resp.job.id, timeout).await {
+    match poll_job(client, resp.job.id, timeout, progress).await {
         Ok((job, logs)) => {
             let failed = job.state != JobState::Succeeded;
             let image = client
@@ -1235,6 +1607,7 @@ async fn install_agent<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: InstallAgentArgs = match parse_args(args) {
         Ok(a) => a,
@@ -1270,13 +1643,14 @@ async fn install_agent<T: ApiTransport + ?Sized>(
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    finish_agent_job(client, m.id, job, args.wait, timeout).await
+    finish_agent_job(client, m.id, job, args.wait, timeout, progress).await
 }
 
 async fn check_agent_status<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: MachineWaitArgs = match parse_args(args) {
         Ok(a) => a,
@@ -1294,13 +1668,14 @@ async fn check_agent_status<T: ApiTransport + ?Sized>(
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    finish_agent_job(client, m.id, job, args.wait, timeout).await
+    finish_agent_job(client, m.id, job, args.wait, timeout, progress).await
 }
 
 async fn uninstall_agent<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: MachineWaitArgs = match parse_args(args) {
         Ok(a) => a,
@@ -1318,7 +1693,7 @@ async fn uninstall_agent<T: ApiTransport + ?Sized>(
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    finish_agent_job(client, m.id, job, args.wait, timeout).await
+    finish_agent_job(client, m.id, job, args.wait, timeout, progress).await
 }
 
 async fn finish_agent_job<T: ApiTransport + ?Sized>(
@@ -1327,11 +1702,12 @@ async fn finish_agent_job<T: ApiTransport + ?Sized>(
     job: Job,
     wait: bool,
     timeout: Duration,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     if !wait {
         return CallToolResult::json(&json!({ "job": job }));
     }
-    match poll_job(client, job.id, timeout).await {
+    match poll_job(client, job.id, timeout, progress).await {
         Ok((job, logs)) => {
             let failed = job.state != JobState::Succeeded;
             let agent = client.machine_agent(machine_id).await.ok();
@@ -1358,6 +1734,7 @@ async fn collect_agent_logs<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: CollectAgentLogsArgs = match parse_args(args) {
         Ok(a) => a,
@@ -1384,7 +1761,7 @@ async fn collect_agent_logs<T: ApiTransport + ?Sized>(
     if !args.wait {
         return CallToolResult::json(&json!({ "job": job }));
     }
-    let (job, job_logs) = match poll_job(client, job.id, timeout).await {
+    let (job, job_logs) = match poll_job(client, job.id, timeout, progress).await {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -1703,6 +2080,7 @@ async fn guest_unlock<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: MachineOnlyArgs = match parse_args(args) {
         Ok(a) => a,
@@ -1712,8 +2090,20 @@ async fn guest_unlock<T: ApiTransport + ?Sized>(
         Ok(m) => m,
         Err(r) => return r,
     };
+    emit_progress(
+        progress,
+        None,
+        format!("Unlocking console desktop for '{}'...", m.name),
+    );
     match client.guest_unlock(m.id).await {
-        Ok(resp) => CallToolResult::json(&resp),
+        Ok(resp) => {
+            emit_progress(
+                progress,
+                None,
+                format!("Unlock finished ({}): {}", resp.method, resp.detail),
+            );
+            CallToolResult::json(&resp)
+        }
         Err(e) => CallToolResult::from_client_error(&e),
     }
 }

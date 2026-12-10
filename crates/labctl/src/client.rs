@@ -4,6 +4,7 @@
 //! message and hint verbatim, while transport failures become [`ClientError::Unreachable`].
 
 use std::fmt;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -27,7 +28,7 @@ pub const DEFAULT_URL: &str = "http://127.0.0.1:7610";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Optional authentication headers sent by [`Client`] on every request.
+/// Optional authentication and TLS settings used by [`Client`] on every request.
 #[derive(Debug, Clone, Default)]
 pub struct ClientAuth {
     /// Bearer API token (`Authorization: Bearer <token>`).
@@ -36,6 +37,61 @@ pub struct ClientAuth {
     pub cf_client_id: Option<String>,
     /// Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`).
     pub cf_client_secret: Option<String>,
+    /// Optional path to an extra PEM CA bundle (merged with OS native roots via `rustls-platform-verifier`).
+    pub ca_cert: Option<PathBuf>,
+}
+
+/// Collect optional extra CA PEM bundle paths from config and standard corporate TLS env vars
+/// (`LABCTL_CA_CERT`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`).
+fn extra_ca_paths(explicit: Option<&PathBuf>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !paths.contains(&p) {
+            paths.push(p);
+        }
+    };
+    if let Some(p) = explicit {
+        push(p.clone());
+    }
+    for var in ["LABCTL_CA_CERT", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
+        if let Some(val) = std::env::var_os(var)
+            && !val.is_empty()
+        {
+            push(PathBuf::from(val));
+        }
+    }
+    paths
+}
+
+fn load_extra_ca_certs(explicit: Option<&PathBuf>) -> ClientResult<Vec<reqwest::Certificate>> {
+    let mut certs = Vec::new();
+    for path in extra_ca_paths(explicit) {
+        let pem = std::fs::read(&path).map_err(|e| {
+            ClientError::local(
+                format!("can't read CA certificate bundle {}: {e}", path.display()),
+                Some("Check LABCTL_CA_CERT, SSL_CERT_FILE, NODE_EXTRA_CA_CERTS, or ca_cert in ~/.config/labctl/config.toml."),
+            )
+        })?;
+        let parsed = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+            ClientError::local(
+                format!("invalid PEM CA certificate bundle {}: {e}", path.display()),
+                Some("Provide one or more PEM-encoded X.509 certificates (-----BEGIN CERTIFICATE-----)."),
+            )
+        })?;
+        if parsed.is_empty() {
+            return Err(ClientError::local(
+                format!(
+                    "invalid PEM CA certificate bundle {}: no PEM certificates found",
+                    path.display()
+                ),
+                Some(
+                    "Provide one or more PEM-encoded X.509 certificates (-----BEGIN CERTIFICATE-----).",
+                ),
+            ));
+        }
+        certs.extend(parsed);
+    }
+    Ok(certs)
 }
 
 #[derive(Clone)]
@@ -50,11 +106,19 @@ impl Client {
         Self::with_auth(base_url, ClientAuth::default())
     }
 
+    /// Construct an HTTP client using `rustls` with OS native root certificates
+    /// (`rustls-platform-verifier`), merged with any extra PEM CA bundles configured via
+    /// `auth.ca_cert`, `LABCTL_CA_CERT`, `SSL_CERT_FILE`, or `NODE_EXTRA_CA_CERTS`.
     pub fn with_auth(base_url: &str, auth: ClientAuth) -> ClientResult<Self> {
-        let http = reqwest::Client::builder()
+        let extra_certs = load_extra_ca_certs(auth.ca_cert.as_ref())?;
+        let mut builder = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
-            .user_agent(concat!("labctl/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("labctl/", env!("CARGO_PKG_VERSION")));
+        if !extra_certs.is_empty() {
+            builder = builder.tls_certs_merge(extra_certs);
+        }
+        let http = builder
             .build()
             .map_err(|e| ClientError::local(format!("can't set up HTTP: {e}"), None))?;
         Ok(Self {
@@ -969,4 +1033,61 @@ pub(crate) mod tests {
         assert_eq!(seen_req.disk_gib, Some(80));
         assert!(seen_req.restart);
     }
+
+    #[test]
+    fn client_validates_extra_ca_cert_bundle_and_merges_valid_pem() {
+        // Missing CA cert file returns an actionable error.
+        let Err(err) = Client::with_auth(
+            "https://testlab.example.com",
+            ClientAuth {
+                ca_cert: Some(PathBuf::from("/nonexistent/testlab-ca-bundle.pem")),
+                ..ClientAuth::default()
+            },
+        ) else {
+            panic!("missing CA cert file must fail");
+        };
+        assert!(err.message().contains("can't read CA certificate bundle"));
+
+        // Invalid PEM content returns an actionable error.
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.pem");
+        std::fs::write(&bad, "not a pem certificate").unwrap();
+        let Err(err) = Client::with_auth(
+            "https://testlab.example.com",
+            ClientAuth {
+                ca_cert: Some(bad),
+                ..ClientAuth::default()
+            },
+        ) else {
+            panic!("invalid PEM must fail");
+        };
+        assert!(err.message().contains("invalid PEM CA certificate bundle"));
+
+        // Valid self-signed test X.509 certificate merges cleanly with OS native roots.
+        let good = dir.path().join("good.pem");
+        std::fs::write(&good, TEST_ROOT_CA_PEM).unwrap();
+        Client::with_auth(
+            "https://testlab.example.com",
+            ClientAuth {
+                ca_cert: Some(good),
+                ..ClientAuth::default()
+            },
+        )
+        .expect("valid PEM CA bundle must merge cleanly with OS native roots");
+    }
+
+    // Minimal valid self-signed ECDSA P-256 test CA certificate (ephemeral public test fixture; private key discarded).
+    const TEST_ROOT_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBijCCAS+gAwIBAgIUXqddljxpkk3lutUWIeH6oNOY2pIwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPVGVzdGxhYiBUZXN0IENBMB4XDTI2MTIxMDA0NDcwOVoXDTM2
+MTIwNzA0NDcwOVowGjEYMBYGA1UEAwwPVGVzdGxhYiBUZXN0IENBMFkwEwYHKoZI
+zj0CAQYIKoZIzj0DAQcDQgAENqq38ZohVX7/GCujuFcNt2EsLng2nX+qJCYMk4dG
+g/AUPsmN8XOwBiiWeZFB9JHtYY5xglmQliPkk6TdYXkPW6NTMFEwHQYDVR0OBBYE
+FODg4RcIccUZ85V4koQoP2IuoC6SMB8GA1UdIwQYMBaAFODg4RcIccUZ85V4koQo
+P2IuoC6SMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhANkT/eZ0
+kwXxczDJjRmIWShvjgLlWqv5hj01iS6nemZJAiEAuqZUVKxQTpSLpSP75dxANCzL
+seHYILQzmBGncHf8j/o=
+-----END CERTIFICATE-----
+";
 }

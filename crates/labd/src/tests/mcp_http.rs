@@ -190,7 +190,7 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::ACCEPTED);
     assert!(body.is_empty());
 
-    // 3. tools/list only advertises lab:read + lab:vm tools (22 of 33; no guest/agent tools)
+    // 3. tools/list only advertises lab:read + lab:vm tools (26 of 37; no guest/agent tools)
     let (s, _, body) = mcp_post(
         &router,
         &secret,
@@ -201,7 +201,7 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::OK);
     let v: Value = serde_json::from_str(&body).unwrap();
     let tools = v["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 26);
     assert!(!tools.iter().any(|t| t["name"] == "guest_exec"));
     assert!(!tools.iter().any(|t| t["name"] == "install_agent"));
 
@@ -594,4 +594,372 @@ async fn mcp_http_guest_unlock_and_send_keys_enforce_scope_and_prefix() {
     assert_eq!(mouse_json["y"], 240);
     assert_eq!(mouse_json["screen_width"], 640);
     assert_eq!(mouse_json["screen_height"], 480);
+}
+
+#[tokio::test]
+async fn mcp_http_batch_lifecycle_cancel_and_progress_streaming() {
+    let (router, state, provider, kp, _dir) = mcp_app_with_provider().await;
+    let jwt = sign_human_jwt(&kp, ALICE);
+
+    // Create one machine outside the `ai-` prefix as Alice via Cloudflare Access JWT.
+    let req = Request::post("/api/machines")
+        .header(header::HOST, "testlab.example.com")
+        .header(CF_ACCESS_JWT_HEADER, &jwt)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "name": "corp-box",
+                "os": "linux",
+                "os_variant": "ubuntu-24.04-server",
+                "size": "small",
+                "take_clean_snapshot": false
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    let corp_id = v["machine"]["id"].as_str().unwrap().to_owned();
+    let corp_job_id: uuid::Uuid = v["job"]["id"].as_str().unwrap().parse().unwrap();
+    for _ in 0..100 {
+        let job = crate::db::get_job(&state.db, corp_job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        if job.state == JobState::Succeeded {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let alice = crate::db::get_user_by_login(&state.db, ALICE)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 1. Read-only token (`lab:read`) is denied for all 4 new `lab:vm` tools.
+    let (_ro_tok, ro_secret) = crate::db::create_token(
+        &state.db,
+        alice.id,
+        "read-only",
+        &[TokenScope::Read],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    for (tool, args) in [
+        (
+            "create_machines",
+            json!({ "name": "ai-x", "count": 2, "os_variant": "ubuntu-24.04-server" }),
+        ),
+        (
+            "set_expiry",
+            json!({ "machine": corp_id, "expires_in_days": 7 }),
+        ),
+        (
+            "keep_running",
+            json!({ "machine": corp_id, "keep_running": true }),
+        ),
+        ("cancel_job", json!({ "job_id": corp_job_id })),
+    ] {
+        let (s, _, body) = mcp_post(
+            &router,
+            &ro_secret,
+            "application/json",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["isError"], true, "{tool} must require lab:vm");
+        assert!(
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("lab:vm")
+        );
+    }
+
+    // 2. Prefix-scoped `lab:read + lab:vm` token (`ai-`):
+    let (_vm_tok, vm_secret) = crate::db::create_token(
+        &state.db,
+        alice.id,
+        "vm-scoped",
+        &[TokenScope::Read, TokenScope::Vm],
+        Some("ai-"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Batch create outside `ai-` prefix is refused.
+    let (s, _, body) = mcp_post(
+        &router,
+        &vm_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "create_machines",
+                "arguments": {
+                    "name": "not-prefixed",
+                    "count": 2,
+                    "os_variant": "ubuntu-24.04-server",
+                    "take_clean_snapshot": false
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["result"]["isError"], true);
+
+    // 3. Batch create inside `ai-` prefix with `_meta.progressToken` streams real
+    //    `notifications/progress` SSE frames BEFORE the final JSON-RPC response!
+    let (s, headers, body) = mcp_post(
+        &router,
+        &vm_secret,
+        "application/json, text/event-stream",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "create_machines",
+                "arguments": {
+                    "name": "ai-batch",
+                    "count": 2,
+                    "os_variant": "ubuntu-24.04-server",
+                    "take_clean_snapshot": false,
+                    "wait": true
+                },
+                "_meta": { "progressToken": "tok-batch-1" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    assert_eq!(headers.get("x-accel-buffering").unwrap(), "no");
+
+    let frames: Vec<Value> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|raw| serde_json::from_str::<Value>(raw).expect("valid JSON SSE frame"))
+        .collect();
+    assert!(
+        frames.len() >= 2,
+        "expected progress notification(s) + final response, got {}: {body}",
+        frames.len()
+    );
+
+    // Every frame before the last must be a `notifications/progress` with our token and monotonic progress.
+    let mut prev_progress = 0.0_f64;
+    for notif in &frames[..frames.len() - 1] {
+        assert_eq!(notif["jsonrpc"], "2.0");
+        assert_eq!(notif["method"], "notifications/progress");
+        assert_eq!(notif["params"]["progressToken"], "tok-batch-1");
+        let p = notif["params"]["progress"].as_f64().unwrap();
+        assert!(
+            p > prev_progress,
+            "progress must increase: {p} <= {prev_progress}"
+        );
+        prev_progress = p;
+        assert!(
+            notif["params"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty())
+        );
+    }
+
+    // Final frame is the JSON-RPC 2.0 response for id 22.
+    let final_rpc = frames.last().unwrap();
+    assert_eq!(final_rpc["id"], 22);
+    assert!(final_rpc["result"].get("isError").is_none(), "{final_rpc}");
+    let batch_json: Value =
+        serde_json::from_str(final_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch_json["count"], 2);
+    assert_eq!(batch_json["all_succeeded"], true);
+    assert_eq!(batch_json["machines"][0]["machine"]["name"], "ai-batch-1");
+    assert_eq!(batch_json["machines"][1]["machine"]["name"], "ai-batch-2");
+
+    // 4. `set_expiry` & `keep_running`: succeed on `ai-batch-1`, refused on `corp-box`.
+    let (s, _, body) = mcp_post(
+        &router,
+        &vm_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "set_expiry",
+                "arguments": { "machine": "ai-batch-1", "expires_in_days": 14 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+    let updated: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(updated["expires_at"].is_string());
+
+    let (s, _, body) = mcp_post(
+        &router,
+        &vm_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "tools/call",
+            "params": {
+                "name": "set_expiry",
+                "arguments": { "machine": "ai-batch-1", "never": true }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+    let updated: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(updated["expires_at"].is_null());
+
+    let (s, _, body) = mcp_post(
+        &router,
+        &vm_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 25,
+            "method": "tools/call",
+            "params": {
+                "name": "keep_running",
+                "arguments": { "machine": "ai-batch-1", "keep_running": true }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+    let updated: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(updated["keep_running"], true);
+
+    // Targeting `corp-box` outside `ai-` prefix is refused for set_expiry & keep_running.
+    for (tool, args) in [
+        ("set_expiry", json!({ "machine": corp_id, "never": true })),
+        (
+            "keep_running",
+            json!({ "machine": corp_id, "keep_running": true }),
+        ),
+    ] {
+        let (s, _, body) = mcp_post(
+            &router,
+            &vm_secret,
+            "application/json",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 26,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["isError"], true, "{tool} must enforce prefix");
+    }
+
+    // 5. `cancel_job`: start a slow create job inside `ai-` and cancel it via MCP; also verify
+    //    cancelling a job on `corp-box` is refused by prefix isolation.
+    *provider.create_delay.lock().unwrap() = std::time::Duration::from_secs(5);
+    let (s, _, body) = mcp_post(
+        &router,
+        &vm_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 27,
+            "method": "tools/call",
+            "params": {
+                "name": "create_machine",
+                "arguments": {
+                    "name": "ai-cancel-me",
+                    "os_variant": "ubuntu-24.04-server",
+                    "take_clean_snapshot": false,
+                    "wait": false
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let queued: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let cancel_id = queued["job"]["id"].as_str().unwrap().to_owned();
+
+    let (s, _, body) = mcp_post(
+        &router,
+        &vm_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 28,
+            "method": "tools/call",
+            "params": {
+                "name": "cancel_job",
+                "arguments": { "job_id": cancel_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+
+    // Cancelling a job belonging to `corp-box` (outside `ai-`) is refused.
+    let (s, _, body) = mcp_post(
+        &router,
+        &vm_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 29,
+            "method": "tools/call",
+            "params": {
+                "name": "cancel_job",
+                "arguments": { "job_id": corp_job_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["result"]["isError"], true);
 }

@@ -58,7 +58,7 @@ Run `labd token ...` as `sudo -u labd` so SQLite WAL files stay owned by `labd`.
 | Scope | Allows |
 |---|---|
 | `lab:read` | Read machines, snapshots, jobs, capacity, catalog, images, network conditions, agent profiles (names/methods), and agent status |
-| `lab:vm` | Create, start, stop, reboot, resize, rename, share, delete, snapshot/revert, set network conditions, and build custom base images |
+| `lab:vm` | Create (single or batch), start, stop, reboot, resize, rename, share, delete, set expiry (`set_expiry`), toggle keep-running (`keep_running`), cancel jobs (`cancel_job`), snapshot/revert, set network conditions, and build custom base images |
 | `lab:agent` | Install, check, collect logs, and uninstall the ControlUp agent |
 | `lab:guest` | Run guest commands (`exec`), transfer files (`cp`), capture screenshots, unlock the console desktop (`unlock`), send keyboard input (`send-keys`), and send pointer input (`mouse`) |
 

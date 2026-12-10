@@ -1,9 +1,79 @@
 //! JSON-RPC 2.0 and Model Context Protocol (MCP) message types.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::ClientError;
+
+/// Progress update emitted during a long-running MCP `tools/call`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProgressEvent {
+    /// Monotonically increasing progress value.
+    pub progress: f64,
+    /// Optional total matching `progress` units.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<f64>,
+    /// Short human-readable status message (latest job step or log line).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Unbounded channel sink used by long-running MCP tool handlers to emit strictly monotonically
+/// increasing [`ProgressEvent`]s across a single `tools/call` (including multi-job batches).
+#[derive(Debug, Clone)]
+pub struct ProgressSink {
+    tx: tokio::sync::mpsc::UnboundedSender<ProgressEvent>,
+    seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ProgressSink {
+    /// Wrap an unbounded channel sender with a shared monotonically increasing progress counter.
+    pub fn new(tx: tokio::sync::mpsc::UnboundedSender<ProgressEvent>) -> Self {
+        Self {
+            tx,
+            seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    /// Emit the next strictly increasing progress event with an optional `total` and `message`.
+    pub fn emit(&self, total: Option<f64>, message: impl Into<String>) {
+        let next = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let _ = self.tx.send(ProgressEvent {
+            progress: next as f64,
+            total,
+            message: Some(message.into()),
+        });
+    }
+}
+
+/// Extract `_meta.progressToken` (string or number per MCP 2025-03-26/2025-06-18) from `tools/call`
+/// `params`.
+pub fn extract_progress_token(params: Option<&Value>) -> Option<Value> {
+    let tok = params?.get("_meta")?.get("progressToken")?;
+    match tok {
+        Value::String(s) if !s.is_empty() => Some(tok.clone()),
+        Value::Number(_) => Some(tok.clone()),
+        _ => None,
+    }
+}
+
+/// Format an MCP `notifications/progress` JSON-RPC 2.0 notification payload.
+pub fn progress_notification_json(token: &Value, event: &ProgressEvent) -> Value {
+    let mut params = serde_json::Map::new();
+    params.insert("progressToken".into(), token.clone());
+    params.insert("progress".into(), json!(event.progress));
+    if let Some(total) = event.total {
+        params.insert("total".into(), json!(total));
+    }
+    if let Some(ref msg) = event.message {
+        params.insert("message".into(), Value::String(msg.clone()));
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": Value::Object(params),
+    })
+}
 
 /// MCP protocol versions negotiated by `initialize`.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];

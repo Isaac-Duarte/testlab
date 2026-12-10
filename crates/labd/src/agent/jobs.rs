@@ -1,9 +1,10 @@
-//! The agent jobs on a Windows or Linux machine: install (before-agent snapshot → copy the
-//! installer in → run the silent-install command → check the service), uninstall, check
-//! status. The OS specifics are in [`windows`] and [`linux`].
+//! The agent jobs on a Windows, Linux or macOS machine: install (before-agent snapshot →
+//! copy the installer in → run the silent-install command → check the service), uninstall,
+//! check status. The OS specifics are in [`windows`], [`linux`] and [`macos`].
 //!
-//! Secrets: the registration code is opened only here, substituted into the command right
-//! before it runs, and every line these jobs log or fail with goes through [`Scrub`].
+//! Secrets: the registration code is opened only here, substituted into the command (or
+//! macOS `0600` config JSON) right before it runs, and every line these jobs log or fail
+//! with goes through [`Scrub`].
 
 use std::path::Path;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use lab_core::{
 };
 
 use super::linux::{self, LinuxStatus};
+use super::macos;
 use super::windows::{self, Status};
 use super::{
     BEFORE_AGENT_DESCRIPTION, BEFORE_AGENT_SNAPSHOT, ProfileRecord, TemplateValues,
@@ -33,7 +35,7 @@ pub const INSTALL_TIMEOUT: Duration = Duration::from_mins(20);
 /// How long to wait for the agent's service to report Running after msiexec finishes.
 pub const SERVICE_WAIT: Duration = Duration::from_secs(90);
 const SERVICE_POLL: Duration = Duration::from_secs(5);
-const SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Known secret values, scrubbed from everything a job says.
 #[derive(Clone, Default)]
@@ -114,10 +116,10 @@ pub fn check_steps() -> Vec<String> {
 
 /// Checks before queueing an agent job on `m` (plain-English errors).
 pub fn check_can_run(m: &Machine) -> LabResult<()> {
-    if !matches!(m.os, OsFamily::Windows | OsFamily::Linux) {
+    if !matches!(m.os, OsFamily::Windows | OsFamily::Linux | OsFamily::MacOs) {
         return Err(LabError::unsupported_with_hint(
             format!("Installing the agent automatically on {}", os_label(&m.os)),
-            "Automatic installs support Windows and Linux for now. For other systems, set the profile's method to Guided and follow the steps on the Agent tab.",
+            "Automatic installs support Windows, Linux and macOS. For other systems, set the profile's method to Guided and follow the steps on the Agent tab.",
         ));
     }
     if m.state != MachineState::Running {
@@ -183,7 +185,11 @@ pub fn check_profile(p: &ProfileRecord, m: &Machine) -> LabResult<()> {
     Ok(())
 }
 
-fn status_unreadable(m: &Machine, out: &lab_core::ExecOutput, scrub: &Scrub) -> LabError {
+pub(super) fn status_unreadable(
+    m: &Machine,
+    out: &lab_core::ExecOutput,
+    scrub: &Scrub,
+) -> LabError {
     let detail: String = scrub
         .text(format!("{} {}", out.stdout.trim(), out.stderr.trim()).trim())
         .chars()
@@ -195,10 +201,12 @@ fn status_unreadable(m: &Machine, out: &lab_core::ExecOutput, scrub: &Scrub) -> 
             m.name
         ),
         Some(match m.os {
-            OsFamily::Linux => {
+            OsFamily::Linux | OsFamily::MacOs => {
                 "Check the machine is fully started (its guest agent answers), then use Check status."
             }
-            _ => "Check the machine is fully started (signed-in desktop), then use Check status.",
+            OsFamily::Windows => {
+                "Check the machine is fully started (signed-in desktop), then use Check status."
+            }
         }),
     )
 }
@@ -225,21 +233,24 @@ pub(crate) async fn query_status(
     m: &Machine,
     scrub: &Scrub,
 ) -> LabResult<Status> {
-    if m.os == OsFamily::Linux {
-        return Ok(query_linux(provider, m, scrub).await?.to_status());
+    match m.os {
+        OsFamily::Linux => Ok(query_linux(provider, m, scrub).await?.to_status()),
+        OsFamily::MacOs => Ok(macos::jobs::query(provider, m, scrub).await?.to_status()),
+        OsFamily::Windows => {
+            let out = ps(
+                provider,
+                &m.backend_ref,
+                &windows::status_script(),
+                SCRIPT_TIMEOUT,
+            )
+            .await?;
+            Status::parse(&out.stdout).ok_or_else(|| status_unreadable(m, &out, scrub))
+        }
     }
-    let out = ps(
-        provider,
-        &m.backend_ref,
-        &windows::status_script(),
-        SCRIPT_TIMEOUT,
-    )
-    .await?;
-    Status::parse(&out.stdout).ok_or_else(|| status_unreadable(m, &out, scrub))
 }
 
 /// Store what a status says about the agent; returns the plain-words summary.
-async fn record_status(
+pub(super) async fn record_status(
     st: &AppState,
     m: &Machine,
     s: &Status,
@@ -272,7 +283,7 @@ async fn record_status(
         (true, false) => (
             AgentState::Failed,
             match s.service_line() {
-                Some(l) if linux => format!(
+                Some(l) if matches!(m.os, OsFamily::Linux | OsFamily::MacOs) => format!(
                     "The agent is installed, but its service isn't running ({l}). Use Collect logs to see why."
                 ),
                 Some(l) => format!(
@@ -312,7 +323,18 @@ pub async fn take_before_agent(
     m: &Machine,
     by: &User,
 ) -> LabResult<()> {
-    let existing = provider.snapshots(&m.backend_ref).await?;
+    let existing = match provider.snapshots(&m.backend_ref).await {
+        Ok(s) => s,
+        Err(LabError::Unsupported { .. }) => {
+            ctx.log(format!(
+                "Skipping \"{BEFORE_AGENT_SNAPSHOT}\" snapshot (not supported while {} is running).",
+                m.name
+            ))
+            .await?;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     if existing.iter().any(|s| s.name == BEFORE_AGENT_SNAPSHOT) {
         ctx.log(format!(
             "Keeping the existing \"{BEFORE_AGENT_SNAPSHOT}\" snapshot (delete it on the Snapshots tab to take a new one)."
@@ -320,13 +342,25 @@ pub async fn take_before_agent(
         .await?;
         return Ok(());
     }
-    provider
+    match provider
         .snapshot(
             &m.backend_ref,
             BEFORE_AGENT_SNAPSHOT,
             BEFORE_AGENT_DESCRIPTION,
         )
-        .await?;
+        .await
+    {
+        Ok(()) => {}
+        Err(LabError::Unsupported { .. }) => {
+            ctx.log(format!(
+                "Skipping \"{BEFORE_AGENT_SNAPSHOT}\" snapshot (not supported while {} is running).",
+                m.name
+            ))
+            .await?;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    }
     db::record_snapshot(&st.db, m.id, BEFORE_AGENT_SNAPSHOT, &by.login).await?;
     db::audit(
         &st.db,
@@ -353,22 +387,22 @@ pub struct InstallRequest<'a> {
     pub opts: InstallOpts,
 }
 
-struct InstallExec<'a> {
-    ctx: &'a JobCtx,
-    provider: &'a Arc<dyn Provider>,
-    machine: &'a Machine,
-    profile: &'a ProfileRecord,
-    method: &'a AgentOsMethod,
-    installer: &'a InstallerFile,
-    local: &'a Path,
-    code: &'a str,
-    scrub: &'a Scrub,
-    opts: InstallOpts,
+pub(super) struct InstallExec<'a> {
+    pub(super) ctx: &'a JobCtx,
+    pub(super) provider: &'a Arc<dyn Provider>,
+    pub(super) machine: &'a Machine,
+    pub(super) profile: &'a ProfileRecord,
+    pub(super) method: &'a AgentOsMethod,
+    pub(super) installer: &'a InstallerFile,
+    pub(super) local: &'a Path,
+    pub(super) code: &'a str,
+    pub(super) scrub: &'a Scrub,
+    pub(super) opts: InstallOpts,
 }
 
-/// Install the agent from `req.profile` on `req.machine` (Windows or Linux). Steps start at
-/// `req.step_base` (the create job runs this after its own steps). Returns the outcome in
-/// plain words.
+/// Install the agent from `req.profile` on `req.machine` (Windows, Linux or macOS). Steps
+/// start at `req.step_base` (the create job runs this after its own steps). Returns the
+/// outcome in plain words.
 pub async fn install(st: &AppState, ctx: &JobCtx, req: InstallRequest<'_>) -> LabResult<String> {
     let m = req.machine;
     let profile = req.profile;
@@ -508,7 +542,8 @@ async fn install_inner(
     };
     let note = match m.os {
         OsFamily::Linux => run_linux(&exec, &mut i).await?,
-        _ => run_windows(&exec, &mut i).await?,
+        OsFamily::MacOs => macos::jobs::run_install(&exec, &mut i).await?,
+        OsFamily::Windows => run_windows(&exec, &mut i).await?,
     };
 
     // Checking the agent service
@@ -549,10 +584,12 @@ async fn install_inner(
     .await?;
     match state {
         AgentState::Installed => Ok(msg),
-        AgentState::NotInstalled if m.os == OsFamily::Linux => Err(LabError::backend(
-            "The installer finished, but the machine has no ControlUp agent or service",
-            Some("Use Collect logs and read install-output.log for the reason."),
-        )),
+        AgentState::NotInstalled if matches!(m.os, OsFamily::Linux | OsFamily::MacOs) => {
+            Err(LabError::backend(
+                "The installer finished, but the machine has no ControlUp agent or service",
+                Some("Use Collect logs and read install-output.log for the reason."),
+            ))
+        }
         AgentState::NotInstalled => Err(LabError::backend(
             "The installer finished, but Windows doesn't list the agent as installed",
             Some("Use Collect logs and read install.log for the reason."),
@@ -793,7 +830,7 @@ async fn run_linux(exec: &InstallExec<'_>, i: &mut usize) -> LabResult<Option<&'
     Ok(None)
 }
 
-/// Run a shell script in a Linux guest (`/bin/sh -c`), `args` as `$1...`.
+/// Run a shell script in a Linux or macOS guest (`/bin/sh -c`), `args` as `$1...`.
 pub(crate) async fn sh(
     provider: &Arc<dyn Provider>,
     vm: &str,
@@ -807,7 +844,8 @@ pub(crate) async fn sh(
 }
 
 /// Uninstall the agent (Windows: msiexec /x with the installed products' codes; Linux: the
-/// package manager, and the install script's files and service).
+/// package manager, and the install script's files and service; macOS: `launchctl bootout`,
+/// ControlUp files/plists and `pkgutil --forget`).
 pub async fn uninstall(
     st: &AppState,
     ctx: &JobCtx,
@@ -817,6 +855,11 @@ pub async fn uninstall(
     let scrub = all_secrets(st, Some(m.id)).await;
     if m.os == OsFamily::Linux {
         return uninstall_linux(st, ctx, provider, m, &scrub)
+            .await
+            .map_err(|e| scrub.err(e));
+    }
+    if m.os == OsFamily::MacOs {
+        return macos::jobs::uninstall(st, ctx, provider, m, &scrub)
             .await
             .map_err(|e| scrub.err(e));
     }

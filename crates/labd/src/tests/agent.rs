@@ -1405,3 +1405,679 @@ async fn custom_msiexec_command_gets_a_log_for_the_watchdog() {
     let n = args.len();
     assert_eq!(&args[n - 2..], ["/l*v", windows::INSTALL_LOG], "{args:?}");
 }
+
+/// Bytes that pass for a macOS `.pkg` (`xar!` magic header).
+fn fake_pkg() -> Vec<u8> {
+    let mut v = b"xar!\0\x1c".to_vec();
+    v.extend_from_slice(b"FAKE-MACOS-PKG-BYTES");
+    v
+}
+
+#[derive(Clone, Debug)]
+struct PushedFile {
+    path: String,
+    bytes: Vec<u8>,
+    mode: Option<u32>,
+}
+
+/// A fake Tart provider wrapping [`FakeProvider`] that rejects live snapshots (like Tart on
+/// a running macOS VM) and records pushed file contents + host permissions for assertions.
+struct TartFakeProvider {
+    inner: Arc<FakeProvider>,
+    pushed_files: Mutex<Vec<PushedFile>>,
+}
+
+impl TartFakeProvider {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(FakeProvider::with_kind(lab_core::ProviderKind::Tart)),
+            pushed_files: Mutex::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl lab_core::Provider for TartFakeProvider {
+    fn kind(&self) -> lab_core::ProviderKind {
+        self.inner.kind()
+    }
+    async fn list(&self) -> lab_core::LabResult<Vec<lab_core::DiscoveredMachine>> {
+        self.inner.list().await
+    }
+    async fn state(&self, backend_ref: &str) -> lab_core::LabResult<lab_core::MachineState> {
+        self.inner.state(backend_ref).await
+    }
+    async fn create(&self, spec: &lab_core::CreateSpec) -> lab_core::LabResult<String> {
+        self.inner.create(spec).await
+    }
+    async fn start(&self, backend_ref: &str) -> lab_core::LabResult<()> {
+        self.inner.start(backend_ref).await
+    }
+    async fn stop(&self, backend_ref: &str, force: bool) -> lab_core::LabResult<()> {
+        self.inner.stop(backend_ref, force).await
+    }
+    async fn reboot(&self, backend_ref: &str) -> lab_core::LabResult<()> {
+        self.inner.reboot(backend_ref).await
+    }
+    async fn delete(&self, backend_ref: &str) -> lab_core::LabResult<()> {
+        self.inner.delete(backend_ref).await
+    }
+    async fn snapshots(&self, _backend_ref: &str) -> lab_core::LabResult<Vec<lab_core::Snapshot>> {
+        Ok(vec![])
+    }
+    async fn snapshot(
+        &self,
+        _backend_ref: &str,
+        _name: &str,
+        _description: &str,
+    ) -> lab_core::LabResult<()> {
+        Err(lab_core::LabError::unsupported(
+            "Live snapshots while macOS is running",
+        ))
+    }
+    async fn revert(&self, backend_ref: &str, name: &str) -> lab_core::LabResult<()> {
+        self.inner.revert(backend_ref, name).await
+    }
+    async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> lab_core::LabResult<()> {
+        self.inner.delete_snapshot(backend_ref, name).await
+    }
+    async fn consoles(
+        &self,
+        backend_ref: &str,
+    ) -> lab_core::LabResult<Vec<lab_core::ConsoleEndpoint>> {
+        self.inner.consoles(backend_ref).await
+    }
+    async fn ip_address(&self, backend_ref: &str) -> lab_core::LabResult<Option<String>> {
+        self.inner.ip_address(backend_ref).await
+    }
+    async fn exec(
+        &self,
+        backend_ref: &str,
+        program: &str,
+        args: &[String],
+        timeout: Option<std::time::Duration>,
+    ) -> lab_core::LabResult<ExecOutput> {
+        self.inner.exec(backend_ref, program, args, timeout).await
+    }
+    async fn push_file(
+        &self,
+        backend_ref: &str,
+        local: &std::path::Path,
+        guest_path: &str,
+    ) -> lab_core::LabResult<u64> {
+        let bytes = std::fs::read(local).expect("read pushed file");
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(
+                std::fs::metadata(local)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+            )
+        };
+        #[cfg(not(unix))]
+        let mode = None;
+        self.pushed_files.lock().unwrap().push(PushedFile {
+            path: guest_path.to_owned(),
+            bytes,
+            mode,
+        });
+        self.inner.push_file(backend_ref, local, guest_path).await
+    }
+    async fn pull_file(
+        &self,
+        backend_ref: &str,
+        guest_path: &str,
+        local: &std::path::Path,
+    ) -> lab_core::LabResult<u64> {
+        self.inner.pull_file(backend_ref, guest_path, local).await
+    }
+}
+
+struct TartApp {
+    state: crate::state::AppState,
+    router: axum::Router,
+    tart: Arc<TartFakeProvider>,
+    _dir: tempfile::TempDir,
+}
+
+impl TartApp {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = crate::config::Config {
+            data_dir: dir.path().to_owned(),
+            ..crate::config::Config::default()
+        };
+        let db = crate::db::open(&config.db_path()).await.expect("open db");
+        let provider = Arc::new(FakeProvider::new());
+        let tart = Arc::new(TartFakeProvider::new());
+        let mut providers = crate::providers::Registry::new();
+        crate::providers::register(&mut providers, provider);
+        crate::providers::register(&mut providers, tart.clone());
+        let probe = Arc::new(crate::capacity::FixedProbe::new(
+            crate::test_support::roomy_host(),
+        ));
+        let state = crate::state::AppState::new(crate::state::Deps {
+            config,
+            db,
+            providers,
+            auth: Arc::new(crate::test_support::HeaderIdentity),
+            probe,
+            images: Arc::new(crate::images::FakeImages),
+            secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+        });
+        crate::lifecycle::init(&state)
+            .await
+            .expect("lifecycle settings");
+        let router = crate::app(state.clone());
+        Self {
+            state,
+            router,
+            tart,
+            _dir: dir,
+        }
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        uri: &str,
+        user: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, Vec<u8>) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(TEST_USER_HEADER, user)
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .unwrap();
+        let resp = self.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 10 << 20)
+            .await
+            .unwrap();
+        (status, bytes.to_vec())
+    }
+
+    async fn json(&self, method: &str, uri: &str, user: &str, body: Value) -> (StatusCode, Value) {
+        let (s, b) = self
+            .send(
+                method,
+                uri,
+                user,
+                "application/json",
+                serde_json::to_vec(&body).unwrap(),
+            )
+            .await;
+        let v = serde_json::from_slice(&b).unwrap_or_else(|_| json!(String::from_utf8_lossy(&b)));
+        (s, v)
+    }
+
+    async fn get(&self, uri: &str, user: &str) -> (StatusCode, Value) {
+        let (s, b) = self
+            .send("GET", uri, user, "application/json", vec![])
+            .await;
+        let v = serde_json::from_slice(&b).unwrap_or_else(|_| json!(String::from_utf8_lossy(&b)));
+        (s, v)
+    }
+
+    async fn act(&self, uri: &str, user: &str, body: Value) -> lab_core::Job {
+        let (s, v) = self.json("POST", uri, user, body).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{uri}: {v}");
+        let jid: Uuid = v["id"].as_str().unwrap().parse().unwrap();
+        for _ in 0..200 {
+            let j = db::get_job(&self.state.db, jid).await.unwrap().unwrap();
+            if matches!(
+                j.state,
+                JobState::Succeeded | JobState::Failed | JobState::Cancelled
+            ) {
+                return j;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("job {jid} didn't finish");
+    }
+
+    async fn job_log_text(&self, job: Uuid) -> String {
+        db::job_log(&self.state.db, job, 1000)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.message)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+struct MacGuest {
+    installed: AtomicBool,
+    running: AtomicBool,
+    exit_code: AtomicI32,
+    secured_config: AtomicBool,
+    cleaned_stage: AtomicBool,
+    forgotten_pkgs: Mutex<Vec<String>>,
+}
+
+fn macos_guest(tart: &TartFakeProvider) -> Arc<MacGuest> {
+    let g = Arc::new(MacGuest {
+        installed: AtomicBool::new(false),
+        running: AtomicBool::new(true),
+        exit_code: AtomicI32::new(0),
+        secured_config: AtomicBool::new(false),
+        cleaned_stage: AtomicBool::new(false),
+        forgotten_pkgs: Mutex::default(),
+    });
+    let g2 = g.clone();
+    *tart.inner.exec_handler.lock().unwrap() = Some(Arc::new(move |program, args| {
+        let (script, sargs) = crate::agent::macos::script_of(program, args)?;
+        let ok = |stdout: String| {
+            Some(ExecOutput {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            })
+        };
+        if script.starts_with(crate::agent::macos::PREPARE_MARKER) {
+            return ok("ok\n".into());
+        }
+        if script.starts_with(crate::agent::macos::SECURE_CONFIG_MARKER) {
+            g2.secured_config.store(true, Ordering::SeqCst);
+            return ok("ok\n".into());
+        }
+        if script.starts_with(crate::agent::macos::CLEANUP_CONFIG_MARKER) {
+            return ok("ok\n".into());
+        }
+        if script.starts_with(crate::agent::macos::RUN_MARKER) {
+            let code = g2.exit_code.load(Ordering::SeqCst);
+            if code == 0 {
+                g2.installed.store(true, Ordering::SeqCst);
+            }
+            return Some(ExecOutput {
+                exit_code: code,
+                stdout: format!(
+                    "installer: Package name is ControlUp Agent Manager (tenant={TENANT} code={CODE})\n"
+                ),
+                stderr: if code == 0 {
+                    String::new()
+                } else {
+                    format!("installer failed for tenant={TENANT} code={CODE}\n")
+                },
+            });
+        }
+        if script.starts_with(crate::agent::macos::STATUS_MARKER) {
+            if g2.installed.load(Ordering::SeqCst) {
+                let st = if g2.running.load(Ordering::SeqCst) {
+                    "Running"
+                } else {
+                    "Stopped"
+                };
+                return ok(format!(
+                    "os\tmacOS 26.0\n\
+                     pkg\tcom.controlup.agentmanager\t2.18.1.411\n\
+                     pkg\tcom.controlup.edgedx.agent\t2.19.0.100\n\
+                     daemon\tcom.controlup.agentmanager\t{st}\t/Library/LaunchDaemons/com.controlup.agentmanager.plist\n\
+                     daemon\tcom.controlup.edgedx.agent\t{st}\t/Library/LaunchDaemons/com.controlup.edgedx.agent.plist\n\
+                     path\t/Library/Application Support/ControlUp\n\
+                     end\n"
+                ));
+            }
+            return ok("os\tmacOS 26.0\nend\n".into());
+        }
+        if script.starts_with(crate::agent::macos::STAGE_MARKER) {
+            return ok(
+                "staged\t/var/tmp/testlab-agent/install-output.log\t/var/tmp/testlab-logs/0001.bin\t42\t42\t0\t\n\
+                 staged\t/Library/Application Support/ControlUp/agent.log\t/var/tmp/testlab-logs/0002.bin\t64\t64\t0\t\n\
+                 end\n"
+                    .into(),
+            );
+        }
+        if script.starts_with(crate::agent::macos::CLEANUP_MARKER) {
+            g2.cleaned_stage.store(true, Ordering::SeqCst);
+            return ok("ok\n".into());
+        }
+        if script.starts_with(crate::agent::macos::UNINSTALL_MARKER) {
+            *g2.forgotten_pkgs.lock().unwrap() = sargs.to_vec();
+            g2.installed.store(false, Ordering::SeqCst);
+            return ok("Uninstalled ControlUp agent on macOS\n".into());
+        }
+        ok("ok\n".into())
+    }));
+    g
+}
+
+#[tokio::test]
+async fn macos_pkg_install_status_logs_uninstall_and_no_secret_leaks() {
+    let app = TartApp::new().await;
+    let guest = macos_guest(&app.tart);
+
+    // First user becomes admin.
+    let (s, _) = app.get("/api/me", ALICE).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Create a profile with macOS set to automatic + upload (default command is auto-filled).
+    let (s, p) = app
+        .json(
+            "POST",
+            "/api/agent-profiles",
+            ALICE,
+            json!({
+                "name": "Mac Lab",
+                "tenant": TENANT,
+                "code": CODE,
+                "group": "Mac Group",
+                "mac_os": { "method": "automatic", "source": "upload" }
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{p}");
+    let pid = p["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        p["methods"]["mac_os"]["command"],
+        crate::agent::MACOS_DEFAULT_COMMAND
+    );
+
+    // Non-xar file is rejected; valid xar! .pkg is accepted.
+    let (s, _) = app
+        .send(
+            "PUT",
+            &format!(
+                "/api/agent-profiles/{pid}/installers/mac_os?file_name=ControlUp-Agent-Manager.pkg"
+            ),
+            ALICE,
+            "application/octet-stream",
+            b"not-a-pkg".to_vec(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let (s, _) = app
+        .send(
+            "PUT",
+            &format!(
+                "/api/agent-profiles/{pid}/installers/mac_os?file_name=ControlUp-Agent-Manager.pkg"
+            ),
+            ALICE,
+            "application/octet-stream",
+            fake_pkg(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Seed a running macOS VM on the Tart provider owned by Alice.
+    let (alice, _) = db::upsert_user(&app.state.db, ALICE, "alice")
+        .await
+        .unwrap();
+    let backend_ref = "tl-alice-mac-1";
+    let res = lab_core::Resources {
+        vcpus: 4,
+        memory_mib: 8192,
+        disk_gib: 50,
+    };
+    app.tart
+        .inner
+        .add_ours(backend_ref, lab_core::MachineState::Running, res.clone());
+    let mid = Uuid::new_v4();
+    let now = db::now();
+    db::insert_machine(
+        &app.state.db,
+        &lab_core::Machine {
+            id: mid,
+            name: "mac-tahoe".to_owned(),
+            owner_id: alice.id,
+            owner_login: alice.login.clone(),
+            os: lab_core::OsFamily::MacOs,
+            os_variant: "macos-26".to_owned(),
+            provider: lab_core::ProviderKind::Tart,
+            backend_ref: backend_ref.to_owned(),
+            state: lab_core::MachineState::Running,
+            resources: res,
+            agent_profile_id: None,
+            agent_installed: false,
+            agent_state: AgentState::NotInstalled,
+            agent_version: None,
+            ip_address: Some("192.168.64.5".to_owned()),
+            notes: String::new(),
+            shared: false,
+            imported: false,
+            created_at: now,
+            expires_at: None,
+            state_changed_at: now,
+            keep_running: false,
+            last_activity_at: None,
+            idle_stop_at: None,
+            idle_stopped_hours: None,
+            disk_used_gib: None,
+            archive: None,
+            network_condition: lab_core::NetworkCondition::default(),
+            network_error: None,
+            stats: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let base = format!("/api/machines/{mid}/agent");
+    let mut api_text = String::new();
+
+    // Start on first boot is refused on macOS.
+    let (s, v) = app
+        .json(
+            "POST",
+            &format!("{base}/install"),
+            ALICE,
+            json!({ "profile_id": pid, "start_on_first_boot": true }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("Windows"));
+
+    // Install succeeds even though live snapshot() returns Unsupported.
+    let job = app
+        .act(
+            &format!("{base}/install"),
+            ALICE,
+            json!({ "profile_id": pid }),
+        )
+        .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    let log = app.job_log_text(job.id).await;
+    assert!(
+        log.contains("Skipping \"before-agent\" snapshot"),
+        "live snapshot should be skipped cleanly: {log}"
+    );
+    assert_no_secret("macos install job log", &log);
+    api_text += &serde_json::to_string(&job).unwrap();
+
+    // Verify pushed files: .pkg and 0600 /tmp/ControlUpEdgeDX.json with exact JSON payload.
+    let pushed = app.tart.pushed_files.lock().unwrap().clone();
+    assert!(
+        pushed
+            .iter()
+            .any(|f| f.path == "/var/tmp/testlab-agent/ControlUp-Agent-Manager.pkg"),
+        "{pushed:?}"
+    );
+    let cfg = pushed
+        .iter()
+        .find(|f| f.path == crate::agent::macos::CONFIG_JSON_PATH)
+        .expect("ControlUpEdgeDX.json pushed");
+    #[cfg(unix)]
+    assert_eq!(cfg.mode, Some(0o600));
+    let cfg_val: Value = serde_json::from_slice(&cfg.bytes).unwrap();
+    assert_eq!(
+        cfg_val,
+        json!({
+            "Tenant": TENANT,
+            "Device Registration Code": CODE,
+            "Device Group": "Mac Group"
+        })
+    );
+    assert!(guest.secured_config.load(Ordering::SeqCst));
+
+    // Secrets must NEVER appear in any guest exec program or argv.
+    for (_, prog, args) in app.tart.inner.execs.lock().unwrap().iter() {
+        assert_no_secret("macos exec program", prog);
+        for a in args {
+            assert_no_secret("macos exec arg", a);
+        }
+    }
+
+    // Machine agent state is installed with version and launchd daemons.
+    let (s, a) = app.get(&base, ALICE).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert_eq!(a["state"], "installed");
+    assert_eq!(a["version"], "2.19.0.100");
+    assert!(
+        a["service"]
+            .as_str()
+            .unwrap()
+            .contains("ControlUp Edge DX Agent (com.controlup.edgedx.agent): Running")
+    );
+    api_text += &a.to_string();
+
+    // Check status: daemon stopped -> failed; daemon running -> installed.
+    guest.running.store(false, Ordering::SeqCst);
+    let job = app.act(&format!("{base}/check"), ALICE, json!({})).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    let (_, a) = app.get(&base, ALICE).await;
+    assert_eq!(a["state"], "failed");
+    assert!(!a["message"].as_str().unwrap().contains("first boot"));
+    api_text += &a.to_string();
+
+    guest.running.store(true, Ordering::SeqCst);
+    let job = app.act(&format!("{base}/check"), ALICE, json!({})).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    let (_, a) = app.get(&base, ALICE).await;
+    assert_eq!(a["state"], "installed");
+
+    // Collect logs: stages BSD paths, scrubs secrets in zip, cleans up staging dir.
+    app.tart.inner.guest_files.lock().unwrap().insert(
+        "/var/tmp/testlab-logs/0001.bin".to_owned(),
+        format!("install output tenant={TENANT} code={CODE}\n").into_bytes(),
+    );
+    app.tart.inner.guest_files.lock().unwrap().insert(
+        "/var/tmp/testlab-logs/0002.bin".to_owned(),
+        format!("agent log tenant={TENANT} code={CODE}\n").into_bytes(),
+    );
+    let job = app.act(&format!("{base}/logs"), ALICE, json!({})).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert!(guest.cleaned_stage.load(Ordering::SeqCst));
+    let (s, zip_bytes) = app
+        .send(
+            "GET",
+            &format!("{base}/logs/{}", job.id),
+            ALICE,
+            "application/octet-stream",
+            vec![],
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+    let mut names = Vec::new();
+    let mut manifest = String::new();
+    for idx in 0..z.len() {
+        let mut f = z.by_index(idx).unwrap();
+        let name = f.name().unwrap().into_owned();
+        let mut content = String::new();
+        f.read_to_string(&mut content).unwrap();
+        assert_no_secret(&name, &content);
+        if name == "MANIFEST.txt" {
+            manifest = content;
+        }
+        names.push(name);
+    }
+    assert!(
+        manifest.contains("Package: com.controlup.edgedx.agent"),
+        "{manifest}"
+    );
+    assert!(
+        names.iter().any(|n| n.ends_with("install-output.log")),
+        "{names:?}"
+    );
+    assert!(names.iter().any(|n| n.ends_with("agent.log")), "{names:?}");
+
+    // Failed install reports failed state and scrubs output/errors.
+    guest.exit_code.store(1, Ordering::SeqCst);
+    let job = app
+        .act(
+            &format!("{base}/install"),
+            ALICE,
+            json!({ "profile_id": pid }),
+        )
+        .await;
+    assert_eq!(job.state, JobState::Failed, "{job:?}");
+    let log = app.job_log_text(job.id).await;
+    assert_no_secret("failed macos install log", &log);
+    guest.exit_code.store(0, Ordering::SeqCst);
+
+    // Uninstall: forgets Agent Manager first, then Edge DX agent; status becomes not_installed.
+    let job = app
+        .act(&format!("{base}/uninstall"), ALICE, json!({}))
+        .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert_eq!(
+        *guest.forgotten_pkgs.lock().unwrap(),
+        vec!["com.controlup.agentmanager", "com.controlup.edgedx.agent"]
+    );
+    let (_, a) = app.get(&base, ALICE).await;
+    assert_eq!(a["state"], "not_installed");
+    api_text += &a.to_string();
+
+    // Sweep every job, job log, audit record, and API payload for leaked secrets.
+    for j in db::list_jobs(&app.state.db, None, 500).await.unwrap() {
+        assert_no_secret("macos job", &serde_json::to_string(&j).unwrap());
+        assert_no_secret("macos job log", &app.job_log_text(j.id).await);
+    }
+    let audit = db::list_audit(&app.state.db, None, 1000).await.unwrap();
+    assert_no_secret("macos audit log", &serde_json::to_string(&audit).unwrap());
+    assert_no_secret("macos API responses", &api_text);
+}
+
+#[tokio::test]
+async fn macos_check_create_choice_allows_download_source_without_cached_pkg() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let (s, p_dl) = post(
+        &app,
+        "/api/agent-profiles",
+        ALICE,
+        json!({
+            "name": "Mac Download",
+            "tenant": TENANT,
+            "code": CODE,
+            "mac_os": { "method": "automatic", "source": "download" }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{p_dl}");
+    let dl_id: Uuid = p_dl["id"].as_str().unwrap().parse().unwrap();
+    crate::services::agent::check_create_choice(&app.state, &lab_core::OsFamily::MacOs, dl_id)
+        .await
+        .expect("macOS automatic + download should be accepted without pre-cached .pkg");
+
+    let (s, p_up) = post(
+        &app,
+        "/api/agent-profiles",
+        ALICE,
+        json!({
+            "name": "Mac Upload Bare",
+            "tenant": TENANT,
+            "code": CODE,
+            "mac_os": { "method": "automatic", "source": "upload" }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{p_up}");
+    let up_id: Uuid = p_up["id"].as_str().unwrap().parse().unwrap();
+    let err =
+        crate::services::agent::check_create_choice(&app.state, &lab_core::OsFamily::MacOs, up_id)
+            .await
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("no macOS installer uploaded yet"),
+        "{err}"
+    );
+}

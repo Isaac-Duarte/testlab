@@ -745,23 +745,30 @@ pub async fn check_create_choice(
             ),
             Some("Pick \"No agent\", or ask an admin to set it up on the Agent profiles page."),
         )),
-        AgentMethod::Automatic if !matches!(os, OsFamily::Windows | OsFamily::Linux) => {
+        AgentMethod::Automatic
+            if !matches!(os, OsFamily::Windows | OsFamily::Linux | OsFamily::MacOs) =>
+        {
             Err(LabError::unsupported_with_hint(
                 format!(
                     "Installing the agent automatically on {}",
                     agent::os_label(os)
                 ),
-                "Automatic installs work on Windows and Linux machines for now. Pick \"No agent\", or a profile with guided steps.",
+                "Automatic installs work on Windows, Linux and macOS machines. Pick \"No agent\", or a profile with guided steps.",
             ))
         }
-        AgentMethod::Automatic if method.installer.is_none() => Err(LabError::invalid(
-            format!(
-                "Profile \"{}\" has no {} installer uploaded yet",
-                p.name,
-                agent::os_label(os)
-            ),
-            Some("Pick \"No agent\", or ask an admin to upload it on the Agent profiles page."),
-        )),
+        AgentMethod::Automatic
+            if method.installer.is_none()
+                && method.source != lab_core::InstallerSource::Download =>
+        {
+            Err(LabError::invalid(
+                format!(
+                    "Profile \"{}\" has no {} installer uploaded yet",
+                    p.name,
+                    agent::os_label(os)
+                ),
+                Some("Pick \"No agent\", or ask an admin to upload it on the Agent profiles page."),
+            ))
+        }
         _ => Ok(p),
     }
 }

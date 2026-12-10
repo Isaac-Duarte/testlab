@@ -1,7 +1,7 @@
-//! "Collect logs": the installer's and the agent's logs from a Windows or Linux machine, as
-//! one zip the user downloads (`<data_dir>/agent/logs/<machine>/<job>.zip`, newest only).
-//! Linux: the agent's log files and the systemd journal of its services
-//! (`journalctl -u`), staged by a shell script ([`linux::stage_logs_script`]).
+//! "Collect logs": the installer's and the agent's logs from a Windows, Linux or macOS
+//! machine, as one zip the user downloads (`<data_dir>/agent/logs/<machine>/<job>.zip`,
+//! newest only). Linux stages files and `journalctl -u` via [`linux::stage_logs_script`];
+//! macOS stages files with BSD `stat` via [`macos::stage_logs_script`].
 //!
 //! Like `/srv/controlup/scripts/vm-copy.py`, files move through the guest agent in chunks
 //! (`Provider::pull_file`: 1 MiB reads). To stay safe with big or busy files, a PowerShell
@@ -20,6 +20,7 @@ use zip::write::SimpleFileOptions;
 
 use super::jobs::{Scrub, all_secrets, query_status, sh};
 use super::linux;
+use super::macos;
 use super::windows;
 use super::{logs_dir, logs_zip, set_logs};
 use crate::error::internal;
@@ -66,7 +67,17 @@ pub async fn collect(
             )
             .await
         }
-        _ => {
+        OsFamily::MacOs => {
+            sh(
+                provider,
+                &m.backend_ref,
+                &macos::cleanup_stage_script(),
+                &[],
+                Duration::from_secs(60),
+            )
+            .await
+        }
+        OsFamily::Windows => {
             ps(
                 provider,
                 &m.backend_ref,
@@ -89,25 +100,39 @@ async fn collect_inner(
 ) -> LabResult<String> {
     ctx.step(0, None).await?;
     let status = query_status(provider, m, scrub).await.ok();
-    let files = if m.os == OsFamily::Linux {
-        let out = sh(
-            provider,
-            &m.backend_ref,
-            &linux::stage_logs_script(TAIL_BYTES, MAX_FILES, MAX_TOTAL),
-            &[],
-            STAGE_TIMEOUT,
-        )
-        .await?;
-        linux::parse_staged(&out.stdout)
-    } else {
-        let out = ps(
-            provider,
-            &m.backend_ref,
-            &windows::stage_logs_script(TAIL_BYTES, MAX_FILES, MAX_TOTAL),
-            STAGE_TIMEOUT,
-        )
-        .await?;
-        windows::parse_staged(&out.stdout)
+    let files = match m.os {
+        OsFamily::Linux => {
+            let out = sh(
+                provider,
+                &m.backend_ref,
+                &linux::stage_logs_script(TAIL_BYTES, MAX_FILES, MAX_TOTAL),
+                &[],
+                STAGE_TIMEOUT,
+            )
+            .await?;
+            linux::parse_staged(&out.stdout)
+        }
+        OsFamily::MacOs => {
+            let out = sh(
+                provider,
+                &m.backend_ref,
+                &macos::stage_logs_script(TAIL_BYTES, MAX_FILES, MAX_TOTAL),
+                &[],
+                STAGE_TIMEOUT,
+            )
+            .await?;
+            macos::parse_staged(&out.stdout)
+        }
+        OsFamily::Windows => {
+            let out = ps(
+                provider,
+                &m.backend_ref,
+                &windows::stage_logs_script(TAIL_BYTES, MAX_FILES, MAX_TOTAL),
+                STAGE_TIMEOUT,
+            )
+            .await?;
+            windows::parse_staged(&out.stdout)
+        }
     };
     let files = files.ok_or_else(|| {
         LabError::backend(
@@ -185,7 +210,7 @@ async fn collect_inner(
                 "\nAgent: {} {}\n{}: {}\nServices: {}\n",
                 s.product.as_deref().unwrap_or("not installed"),
                 s.version.as_deref().unwrap_or(""),
-                if m.os == OsFamily::Linux {
+                if matches!(m.os, OsFamily::Linux | OsFamily::MacOs) {
                     "Package"
                 } else {
                     "Product code"

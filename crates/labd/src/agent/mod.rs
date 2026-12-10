@@ -1,16 +1,18 @@
 //! ControlUp agent management: profiles (tenant, sealed registration code, per-OS
-//! install method), the per-machine agent state and guided checklists, and the Windows and
-//! Linux install/uninstall/check/collect-logs jobs (see [`jobs`], [`windows`], [`linux`]).
+//! install method), the per-machine agent state and guided checklists, and the Windows,
+//! Linux and macOS install/uninstall/check/collect-logs jobs (see [`jobs`], [`windows`],
+//! [`linux`], [`macos`]).
 //!
 //! Secrets: the registration code is sealed in the database (`crate::secrets`) and only
-//! opened inside a job (to fill in the install command) or by the audited, admin-only
-//! reveal endpoint. The tenant is treated as sensitive too: members never see it, and both
-//! are scrubbed from every job log line, error and collected log file.
+//! opened inside a job (to fill in the install command or macOS config file) or by the
+//! audited, admin-only reveal endpoint. The tenant is treated as sensitive too: members
+//! never see it, and both are scrubbed from every job log line, error and collected log file.
 
 pub mod installer;
 pub mod jobs;
 pub mod linux;
 pub mod logs;
+pub mod macos;
 pub mod windows;
 
 use std::path::PathBuf;
@@ -41,12 +43,16 @@ pub const WINDOWS_DEFAULT_COMMAND: &str =
 /// /bin/sh as root through the guest agent (so no sudo).
 pub const LINUX_DEFAULT_COMMAND: &str = linux::DEFAULT_COMMAND;
 
-/// The default install command for an OS (empty where there's none).
+/// macOS default: ControlUp's `.pkg` installer (`docs/controlup-agent-install.md`), with
+/// credentials passed via `/tmp/ControlUpEdgeDX.json` (`0600`) rather than process arguments.
+pub const MACOS_DEFAULT_COMMAND: &str = macos::DEFAULT_COMMAND;
+
+/// The default install command for an OS.
 pub fn default_command(os: &OsFamily) -> &'static str {
     match os {
         OsFamily::Windows => WINDOWS_DEFAULT_COMMAND,
         OsFamily::Linux => LINUX_DEFAULT_COMMAND,
-        OsFamily::MacOs => "",
+        OsFamily::MacOs => MACOS_DEFAULT_COMMAND,
     }
 }
 
@@ -96,9 +102,8 @@ pub fn parse_os(s: &str) -> LabResult<OsFamily> {
 pub fn default_method(os: &OsFamily) -> AgentOsMethod {
     let (method, command) = match os {
         OsFamily::Windows => (AgentMethod::Automatic, WINDOWS_DEFAULT_COMMAND.to_owned()),
-        // Linux: automatic is supported but stays opt-in until it has been tried with
-        // a real tenant; turning it on fills in [`LINUX_DEFAULT_COMMAND`]. macOS: no
-        // installer yet.
+        // Linux and macOS: automatic is supported and opt-in; turning it on fills in
+        // [`LINUX_DEFAULT_COMMAND`] or [`MACOS_DEFAULT_COMMAND`].
         OsFamily::Linux | OsFamily::MacOs => (AgentMethod::Off, String::new()),
     };
     let download_url = match os {
@@ -307,7 +312,8 @@ fn validate_command(os: OsFamily, cmd: &str) -> LabResult<String> {
     let label = os_label(&os);
     let example = match os {
         OsFamily::Linux => LINUX_DEFAULT_COMMAND,
-        _ => WINDOWS_DEFAULT_COMMAND,
+        OsFamily::MacOs => MACOS_DEFAULT_COMMAND,
+        OsFamily::Windows => WINDOWS_DEFAULT_COMMAND,
     };
     if cmd.is_empty() || cmd.len() > MAX_COMMAND_LEN || cmd.contains(['\n', '\r']) {
         return Err(LabError::invalid(
@@ -322,7 +328,8 @@ fn validate_command(os: OsFamily, cmd: &str) -> LabResult<String> {
             format!("The {label} install command doesn't use {{installer}}"),
             Some(&match os {
                 OsFamily::Linux => "Put {installer} where the installer path goes: /bin/sh \"{installer}\" -t ...".to_owned(),
-                _ => "Put {installer} where the installer path goes: msiexec /i \"{installer}\" /qn ...".to_owned(),
+                OsFamily::MacOs => "Put {installer} where the installer path goes: sudo installer -pkg \"{installer}\" -target /".to_owned(),
+                OsFamily::Windows => "Put {installer} where the installer path goes: msiexec /i \"{installer}\" /qn ...".to_owned(),
             }),
         ));
     }
@@ -343,7 +350,22 @@ fn validate_command(os: OsFamily, cmd: &str) -> LabResult<String> {
     let words = tokenize(cmd)?;
     check_msiexec_template(&os, &words)?;
     check_linux_template(&os, &words)?;
+    check_macos_template(&os, &words)?;
     Ok(cmd.to_owned())
+}
+
+/// A macOS command runs without a shell; one that runs `installer` must pass `-pkg` and
+/// `-target`.
+pub fn check_macos_template(os: &OsFamily, words: &[String]) -> LabResult<()> {
+    if *os != OsFamily::MacOs {
+        return Ok(());
+    }
+    macos::check_command(words).map_err(|why| {
+        LabError::invalid(
+            format!("The macOS install command won't work: {why}"),
+            Some(&format!("The default is: {MACOS_DEFAULT_COMMAND}")),
+        )
+    })
 }
 
 /// A Linux command runs without a shell; one that runs ControlUp's install script must pass
@@ -1182,8 +1204,41 @@ mod tests {
         assert!(e.to_string().contains("registration code"), "{e}");
         assert!(e.hint().unwrap().contains(LINUX_DEFAULT_COMMAND));
         assert!(validate_command(l, "dpkg -i {installer} && reboot").is_err());
-        // The msiexec check is Windows-only, the script check Linux-only.
+        // The msiexec check is Windows-only, the script check Linux-only, the installer check macOS-only.
         validate_command(w, "/bin/sh {installer} -t {tenant}").unwrap();
+        let m = OsFamily::MacOs;
+        validate_command(m, MACOS_DEFAULT_COMMAND).unwrap();
+        let e = validate_command(m, r#"sudo installer -pkg "{installer}""#).unwrap_err();
+        assert!(e.to_string().contains("-target"), "{e}");
+        assert!(e.hint().unwrap().contains(MACOS_DEFAULT_COMMAND));
+        assert!(
+            validate_command(
+                m,
+                r#"sudo installer -pkg "{installer}" -target / && reboot"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn automatic_macos_gets_the_default_command() {
+        let cur = default_method(&OsFamily::MacOs);
+        assert_eq!(cur.method, AgentMethod::Off);
+        let m = apply_input(
+            &cur,
+            &OsFamily::MacOs,
+            &AgentOsMethodInput {
+                method: AgentMethod::Automatic,
+                source: None,
+                download_url: None,
+                command: None,
+                steps: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(m.command, MACOS_DEFAULT_COMMAND);
+        assert_eq!(m.source, InstallerSource::Download);
+        assert_eq!(m.download_url, MAC_DOWNLOAD_URL);
     }
 
     #[test]

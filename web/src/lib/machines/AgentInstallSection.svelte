@@ -39,6 +39,7 @@
 	let pickedId = $state<string | null>(null);
 	let firstBoot = $state(false);
 	let saving = $state(false);
+	let installing = $state(false);
 
 	const profileId = $derived(
 		pickedId ??
@@ -55,6 +56,12 @@
 		saving = true;
 		await setGuidedStep(m, picked.id, 0, false);
 		saving = false;
+	}
+	async function startInstall() {
+		if (!picked || installing) return;
+		installing = true;
+		await installAgent(m, picked.id, picked.name, m.os === 'windows' && firstBoot);
+		installing = false;
 	}
 </script>
 
@@ -127,10 +134,14 @@
 				<button
 					type="button"
 					class="btn btn-pri"
-					onclick={() =>
-						void installAgent(m, picked.id, picked.name, m.os === 'windows' && firstBoot)}
+					disabled={installing}
+					onclick={() => void startInstall()}
 				>
-					{agentState === 'failed' ? 'Try installing again' : 'Install agent'}
+					{installing
+						? 'Starting…'
+						: agentState === 'failed'
+							? 'Try installing again'
+							: 'Install agent'}
 				</button>
 			{/if}
 		</div>

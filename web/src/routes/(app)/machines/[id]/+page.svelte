@@ -44,6 +44,7 @@
 	import RestoreDialog from '#lib/machines/RestoreDialog.svelte';
 	import RevertDialog from '#lib/machines/RevertDialog.svelte';
 	import SnapshotsTab from '#lib/machines/SnapshotsTab.svelte';
+	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Menu from '#lib/ui/Menu.svelte';
@@ -52,6 +53,7 @@
 	import Progress from '#lib/ui/Progress.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
+	import StatusShape from '#lib/ui/StatusShape.svelte';
 	import NetBadge from '#lib/machines/NetBadge.svelte';
 
 	const session = getSession();
@@ -78,20 +80,19 @@
 
 	type Tab = 'overview' | 'snapshots' | 'recordings' | 'agent' | 'activity';
 	const TABS: Tab[] = ['overview', 'snapshots', 'recordings', 'agent', 'activity'];
-	let tab = $state<Tab>(
-		TABS.includes(page.url.searchParams.get('tab') as Tab)
-			? (page.url.searchParams.get('tab') as Tab)
-			: 'overview'
-	);
-	$effect(() => {
-		const want = tab === 'overview' ? null : tab;
-		if (page.url.searchParams.get('tab') === want) return;
+	const tab = $derived.by<Tab>(() => {
+		const t = page.url.searchParams.get('tab') as Tab | null;
+		return t && TABS.includes(t) ? t : 'overview';
+	});
+
+	function setTab(next: Tab) {
+		if (next === tab) return;
 		const u = new URL(page.url.href);
-		if (want) u.searchParams.set('tab', want);
-		else u.searchParams.delete('tab');
+		if (next === 'overview') u.searchParams.delete('tab');
+		else u.searchParams.set('tab', next);
 		u.searchParams.delete('delete');
 		void goto(u, { replace: true, reset: false });
-	});
+	}
 
 	let deleteOpen = $state(page.url.searchParams.get('delete') === '1');
 	let snapFormOpen = $state(false);
@@ -103,6 +104,39 @@
 	let resizeOpen = $state(false);
 	let cloneOpen = $state(false);
 	let cloneSnapshot = $state<string | null>(null);
+	let forceStopOpen = $state(false);
+	let discardStateOpen = $state(false);
+	let powerBusy = $state(false);
+
+	async function runPower(fn: () => Promise<unknown>) {
+		if (powerBusy) return;
+		powerBusy = true;
+		try {
+			await fn();
+		} finally {
+			powerBusy = false;
+		}
+	}
+
+	// Reset dialog state when navigating between machines so nothing leaks across routes.
+	let lastId = page.params.id ?? '';
+	$effect(() => {
+		if (id === lastId) return;
+		lastId = id;
+		deleteOpen = page.url.searchParams.get('delete') === '1';
+		snapFormOpen = false;
+		resetOpen = false;
+		cancelOpen = false;
+		archiveOpen = false;
+		restoreOpen = false;
+		makeImageOpen = false;
+		resizeOpen = false;
+		cloneOpen = false;
+		cloneSnapshot = null;
+		forceStopOpen = false;
+		discardStateOpen = false;
+		powerBusy = false;
+	});
 
 	const m = $derived(machine.data);
 	const allMachines = machinesQuery();
@@ -155,7 +189,7 @@
 	);
 
 	function takeSnapshot() {
-		tab = 'snapshots';
+		setTab('snapshots');
 		snapFormOpen = true;
 	}
 
@@ -177,13 +211,13 @@
 			items.push({
 				label: 'Force stop',
 				aside: 'when Stop hangs',
-				run: () => void stopMachine(m, true)
+				run: () => (forceStopOpen = true)
 			});
 		} else if (m.state === 'error' || m.state === 'unknown' || m.state === 'paused') {
 			items.push({
 				label: 'Force stop',
 				aside: 'pulls the plug',
-				run: () => void stopMachine(m, true)
+				run: () => (forceStopOpen = true)
 			});
 		}
 		if (m.state === 'archived') {
@@ -227,7 +261,7 @@
 			});
 		if (m.imported)
 			items.push({
-				label: 'Can’t delete: not created by Testlab',
+				label: 'Can’t delete: imported machine',
 				sep: true,
 				disabled: true,
 				run: () => {}
@@ -246,285 +280,367 @@
 <svelte:head><title>{m?.name ?? 'Machine'} · Testlab</title></svelte:head>
 
 <div class="page">
-	{#if live.deleted[id]}
-		<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a></nav>
-		<section class="card pad stack" style="gap:12px;align-items:flex-start">
-			<h1 style="font-size:var(--text-xl)">This machine was deleted</h1>
-			<p class="muted">
-				{m
-					? `${m.name} and its disk and snapshots are gone.`
-					: 'It and its disk and snapshots are gone.'}
-			</p>
-			<a class="btn btn-pri" href="/">Back to machines</a>
-		</section>
-	{:else if m && look}
-		<div class="stack" style="gap:14px">
-			<nav class="crumb" aria-label="Breadcrumb">
-				<a href="/">Machines</a><span aria-hidden="true">/</span><span
-					aria-current="page"
-					title={m.name}
-				>
-					{m.name}
-				</span>
-			</nav>
-			<div class="ph" style="align-items:center">
-				<div style="display:flex;gap:16px;align-items:center;min-width:0">
-					<OsIcon kind={kindOf(m.os)} size="lg" />
-					<div class="stack" style="gap:6px;min-width:0">
-						<h1 style="overflow-wrap:anywhere">{m.name}</h1>
-						<div class="row">
-							<StatusBadge {look} />
-							<span class="sm muted">{osLabel(m)}, {sizeLine(m.resources)}.</span>
-							{#if m.imported}<span class="chip">Imported</span>{/if}
-							{#if m.shared}<span class="chip">Shared</span>{/if}
-							{#if m.forked_from_machine_id || m.forked_from_machine_name}
-								<span class="xs muted">
-									Forked from
-									{#if forkSourceExists && m.forked_from_machine_id}
-										<a href="/machines/{m.forked_from_machine_id}">{forkSourceLabel}</a>
-									{:else}
-										{forkSourceLabel}
-									{/if}{#if m.forked_from_snapshot}
-										<span> (@ <span class="mono">{m.forked_from_snapshot}</span>)</span>{/if}
-								</span>
-							{/if}
-							<NetBadge {m} />
-							{#if viewers}
-								<span class="chip accent" title={viewerTip}>
-									<Icon name="eye" size={13} />{viewers}
-								</span>
-							{/if}
-							{#if hasActiveRecording}
-								<span class="chip warn">Recording</span>
-							{/if}
+	{#key id}
+		{#if live.deleted[id]}
+			<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a></nav>
+			<section class="card pad stack" style="gap:12px;align-items:flex-start">
+				<h1 style="font-size:var(--text-xl)">This machine was deleted</h1>
+				<p class="muted">
+					{m
+						? `${m.name} and its disk and snapshots are gone.`
+						: 'It and its disk and snapshots are gone.'}
+				</p>
+				<a class="btn btn-pri" href="/">Back to machines</a>
+			</section>
+		{:else if m && look}
+			<div class="stack" style="gap:14px">
+				<nav class="crumb" aria-label="Breadcrumb">
+					<a href="/">Machines</a><span aria-hidden="true">/</span><span
+						aria-current="page"
+						title={m.name}
+					>
+						{m.name}
+					</span>
+				</nav>
+				<div class="ph" style="align-items:center">
+					<div style="display:flex;gap:16px;align-items:center;min-width:0">
+						<OsIcon kind={kindOf(m.os)} size="lg" />
+						<div class="stack" style="gap:6px;min-width:0">
+							<h1 style="overflow-wrap:anywhere">{m.name}</h1>
+							<div class="row">
+								<StatusBadge {look} />
+								<span class="sm muted">{osLabel(m)}, {sizeLine(m.resources)}.</span>
+								{#if m.imported}<span class="chip">Imported</span>{/if}
+								{#if m.shared}<span class="chip">Shared</span>{/if}
+								{#if m.forked_from_machine_id || m.forked_from_machine_name}
+									<span class="xs muted">
+										Forked from
+										{#if forkSourceExists && m.forked_from_machine_id}
+											<a href="/machines/{m.forked_from_machine_id}">{forkSourceLabel}</a>
+										{:else}
+											{forkSourceLabel}
+										{/if}{#if m.forked_from_snapshot}
+											<span> (@ <span class="mono">{m.forked_from_snapshot}</span>)</span>{/if}
+									</span>
+								{/if}
+								<NetBadge {m} />
+								{#if viewers}
+									<span class="chip accent" title={viewerTip}>
+										<Icon name="eye" size={13} />{viewers}
+									</span>
+								{/if}
+								{#if hasActiveRecording}
+									<span class="chip warn">
+										<StatusShape shape="circle" size={8} />Recording
+									</span>
+								{/if}
+							</div>
 						</div>
 					</div>
-				</div>
-				{#if canUse}
-					<div class="row">
-						{#if busy}
-							{#if job && creating && canManage}<button
+					{#if canUse}
+						<div class="row">
+							{#if busy}
+								{#if job && creating && canManage}<button
+										type="button"
+										class="btn btn-sec"
+										onclick={() => (cancelOpen = true)}
+									>
+										Cancel and delete…
+									</button>{/if}
+							{:else if archived}
+								{#if canManage}<button
+										type="button"
+										class="btn btn-pri btn-lg"
+										onclick={() => (restoreOpen = true)}
+									>
+										<Icon name="undo" size={18} />Restore…
+									</button>{/if}
+							{:else if m.state === 'running'}
+								<button type="button" class="btn btn-gh" onclick={takeSnapshot}>
+									<Icon name="snapshot" />Take snapshot
+								</button>
+								<button
 									type="button"
 									class="btn btn-sec"
-									onclick={() => (cancelOpen = true)}
+									disabled={powerBusy}
+									onclick={() => void runPower(() => hibernateMachine(m))}
 								>
-									Cancel and delete…
-								</button>{/if}
-						{:else if archived}
-							{#if canManage}<button
+									<Icon name="moon" />Hibernate
+								</button>
+								<button
+									type="button"
+									class="btn btn-sec"
+									disabled={powerBusy}
+									onclick={() => void runPower(() => stopMachine(m))}
+								>
+									<Icon name="stop" />Stop
+								</button>
+								<a class="btn btn-sec" href="/machines/{m.id}/console?watch=1">
+									<Icon name="eye" />Watch (read-only)
+								</a>
+								{#if agentFirst}
+									<a class="btn btn-sec" href="/machines/{m.id}/console">
+										<Icon name={terminal ? 'terminal' : 'desktop'} />{terminal
+											? 'Open terminal'
+											: 'Open desktop'}
+									</a>
+									<button type="button" class="btn btn-pri btn-lg" onclick={() => setTab('agent')}>
+										Install agent
+									</button>
+								{:else}
+									<a class="btn btn-pri btn-lg" href="/machines/{m.id}/console">
+										<Icon name={terminal ? 'terminal' : 'desktop'} size={18} />{terminal
+											? 'Open terminal'
+											: 'Open desktop'}
+									</a>
+								{/if}
+							{:else if m.state === 'hibernated'}
+								<button
+									type="button"
+									class="btn btn-sec"
+									disabled={powerBusy}
+									onclick={() => (discardStateOpen = true)}
+								>
+									<Icon name="stop" />Discard saved state
+								</button>
+								<button
 									type="button"
 									class="btn btn-pri btn-lg"
-									onclick={() => (restoreOpen = true)}
+									disabled={powerBusy}
+									onclick={() => void runPower(() => startMachine(m))}
 								>
-									<Icon name="undo" size={18} />Restore…
-								</button>{/if}
-						{:else if m.state === 'running'}
-							<button type="button" class="btn btn-gh" onclick={takeSnapshot}>
-								<Icon name="snapshot" />Take snapshot
-							</button>
-							<button type="button" class="btn btn-sec" onclick={() => hibernateMachine(m)}>
-								<Icon name="moon" />Hibernate
-							</button>
-							<button type="button" class="btn btn-sec" onclick={() => stopMachine(m)}>
-								<Icon name="stop" />Stop
-							</button>
-							<a class="btn btn-sec" href="/machines/{m.id}/console?watch=1">
-								<Icon name="eye" />Watch (read-only)
-							</a>
-							{#if agentFirst}
-								<a class="btn btn-sec" href="/machines/{m.id}/console">
-									<Icon name={terminal ? 'terminal' : 'desktop'} />{terminal
-										? 'Open terminal'
-										: 'Open desktop'}
-								</a>
-								<button type="button" class="btn btn-pri btn-lg" onclick={() => (tab = 'agent')}>
-									Install agent
+									<Icon name="play" size={18} />Resume
+								</button>
+							{:else if m.state === 'stopped'}
+								<button type="button" class="btn btn-gh" onclick={takeSnapshot}>
+									<Icon name="snapshot" />Take snapshot
+								</button>
+								<button
+									type="button"
+									class="btn btn-pri btn-lg"
+									disabled={powerBusy}
+									onclick={() => void runPower(() => startMachine(m))}
+								>
+									<Icon name="play" size={18} />Start
 								</button>
 							{:else}
-								<a class="btn btn-pri btn-lg" href="/machines/{m.id}/console">
-									<Icon name={terminal ? 'terminal' : 'desktop'} size={18} />{terminal
-										? 'Open terminal'
-										: 'Open desktop'}
-								</a>
+								<button
+									type="button"
+									class="btn btn-pri btn-lg"
+									disabled={powerBusy}
+									onclick={() => void runPower(() => startMachine(m))}
+								>
+									<Icon name="play" size={18} />Try starting it
+								</button>
 							{/if}
-						{:else if m.state === 'hibernated'}
-							<button type="button" class="btn btn-sec" onclick={() => stopMachine(m, true)}>
-								<Icon name="stop" />Discard saved state
-							</button>
-							<button type="button" class="btn btn-pri btn-lg" onclick={() => startMachine(m)}>
-								<Icon name="play" size={18} />Resume
-							</button>
-						{:else if m.state === 'stopped'}
-							<button type="button" class="btn btn-gh" onclick={takeSnapshot}>
-								<Icon name="snapshot" />Take snapshot
-							</button>
-							<button type="button" class="btn btn-pri btn-lg" onclick={() => startMachine(m)}>
-								<Icon name="play" size={18} />Start
-							</button>
-						{:else}
-							<button type="button" class="btn btn-pri btn-lg" onclick={() => startMachine(m)}>
-								<Icon name="play" size={18} />Try starting it
-							</button>
-						{/if}
-						{#if !busy && menu.length}<Menu label="More actions" items={menu} />{/if}
-					</div>
-				{:else}
-					<p class="sm muted" style="max-width:320px">
-						Not shared. Only {ownerFirst} and admins can open or use it.
-					</p>
-				{/if}
-			</div>
-			{#if m.shared && canUse && !canManage}
-				<div class="note info" role="note">
-					<Icon name="info" />
-					<span>
-						Shared by {ownerFirst}. You can open, start, stop and snapshot it. Deleting, going back
-						to a snapshot and sharing are limited to {ownerFirst} and admins.
-					</span>
+							{#if !busy && menu.length}<Menu label="More actions" items={menu} />{/if}
+						</div>
+					{:else}
+						<p class="sm muted" style="max-width:320px">
+							Not shared. Only {ownerFirst} and admins can open or use it.
+						</p>
+					{/if}
 				</div>
-			{/if}
-			{#if busy && !creating}
-				<div
-					class="card"
-					style="padding:12px 16px;display:flex;flex-direction:column;gap:8px"
-					role="status"
-				>
-					<div
-						class="sm"
-						style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap"
-					>
-						<span>{job?.message ?? `${look.label}…`}</span>
-						<span class="muted">
-							{job?.eta_seconds !== null && job?.eta_seconds !== undefined
-								? timeLeft(job.eta_seconds) + '. '
-								: ''}Safe to leave this page.
+				{#if m.shared && canUse && !canManage}
+					<div class="note info" role="note">
+						<Icon name="info" />
+						<span>
+							Shared by {ownerFirst}. You can open, start, stop and snapshot it. Deleting, going
+							back to a snapshot and sharing are limited to {ownerFirst} and admins.
 						</span>
 					</div>
-					<Progress
-						value={job && job.state !== 'queued' ? job.progress : null}
-						label={look.label}
-					/>
-				</div>
-			{:else if m.state === 'error'}
-				<div class="note bad" role="status">
-					<Icon name="warning" />
-					<span>
-						Something went wrong. See the Activity tab for the last event. Starting it again often
-						fixes it; if not, ask an admin.
-					</span>
-				</div>
+				{/if}
+				{#if busy && !creating}
+					<div
+						class="card"
+						style="padding:12px 16px;display:flex;flex-direction:column;gap:8px"
+						role="status"
+					>
+						<div
+							class="sm"
+							style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap"
+						>
+							<span>{job?.message ?? `${look.label}…`}</span>
+							<span class="muted">
+								{job?.eta_seconds !== null && job?.eta_seconds !== undefined
+									? timeLeft(job.eta_seconds) + '. '
+									: ''}Safe to leave this page.
+							</span>
+						</div>
+						<Progress
+							value={job && job.state !== 'queued' ? job.progress : null}
+							label={look.label}
+						/>
+					</div>
+				{:else if m.state === 'error'}
+					<div class="note bad" role="status">
+						<Icon name="warning" />
+						<span>
+							Something went wrong. See the Activity tab for the last event. Starting it again often
+							fixes it; if not, ask an admin.
+						</span>
+					</div>
+				{/if}
+			</div>
+
+			{#if creating}
+				<CreatingView {m} {job} canAct={canManage} bind:cancelOpen />
+			{:else if archived}
+				<ArchivedPanel
+					{m}
+					{canManage}
+					{busy}
+					onrestore={() => (restoreOpen = true)}
+					ondelete={() => (deleteOpen = true)}
+				/>
+				<ActivityTab {m} />
+			{:else}
+				<Tabs.Root value={tab} onValueChange={(v) => setTab(v as Tab)}>
+					<Tabs.List class="tabs" aria-label="Machine sections">
+						<Tabs.Trigger class="tab" value="overview">Overview</Tabs.Trigger>
+						<Tabs.Trigger class="tab" value="snapshots">
+							Snapshots{#if snapshots.data}<span class="count">{snapshots.data.length}</span>{/if}
+						</Tabs.Trigger>
+						<Tabs.Trigger class="tab" value="recordings">
+							Recordings{#if recordings.data?.length}<span class="count">
+									{recordings.data.length}
+								</span>{/if}
+						</Tabs.Trigger>
+						<Tabs.Trigger class="tab" value="agent">Agent</Tabs.Trigger>
+						<Tabs.Trigger class="tab" value="activity">Activity</Tabs.Trigger>
+					</Tabs.List>
+					<Tabs.Content value="overview" style="padding-top:24px">
+						<OverviewTab
+							{m}
+							{canUse}
+							{canManage}
+							snapshotCount={snapshots.data?.length}
+							ondelete={() => (deleteOpen = true)}
+							onarchive={archiveBlocker(m, busy) ? undefined : () => (archiveOpen = true)}
+							onresize={resizeBlocker(m, busy) ? undefined : () => (resizeOpen = true)}
+							onagent={() => setTab('agent')}
+						/>
+					</Tabs.Content>
+					<Tabs.Content value="snapshots" style="padding-top:24px">
+						<SnapshotsTab
+							{m}
+							{canUse}
+							{canManage}
+							query={snapshots}
+							bind:formOpen={snapFormOpen}
+							onfork={(snap: string) => openClone(snap)}
+						/>
+					</Tabs.Content>
+					<Tabs.Content value="recordings" style="padding-top:24px">
+						<RecordingsTab {m} {canUse} {canManage} query={recordings} />
+					</Tabs.Content>
+					<Tabs.Content value="agent" style="padding-top:24px">
+						<AgentTab
+							{m}
+							canAct={canUse}
+							onmakeimage={canMakeImage ? () => (makeImageOpen = true) : undefined}
+						/>
+					</Tabs.Content>
+					<Tabs.Content
+						value="activity"
+						style="padding-top:24px;display:flex;flex-direction:column;gap:20px"
+					>
+						<ActivityTab {m} />
+					</Tabs.Content>
+				</Tabs.Root>
 			{/if}
-		</div>
 
-		{#if creating}
-			<CreatingView {m} {job} canAct={canManage} bind:cancelOpen />
-		{:else if archived}
-			<ArchivedPanel
-				{m}
-				{canManage}
-				{busy}
-				onrestore={() => (restoreOpen = true)}
-				ondelete={() => (deleteOpen = true)}
-			/>
-			<ActivityTab {m} />
-		{:else}
-			<Tabs.Root bind:value={tab}>
-				<Tabs.List class="tabs" aria-label="Machine sections">
-					<Tabs.Trigger class="tab" value="overview">Overview</Tabs.Trigger>
-					<Tabs.Trigger class="tab" value="snapshots">
-						Snapshots{#if snapshots.data}<span class="count">{snapshots.data.length}</span>{/if}
-					</Tabs.Trigger>
-					<Tabs.Trigger class="tab" value="recordings">
-						Recordings{#if recordings.data?.length}<span class="count">
-								{recordings.data.length}
-							</span>{/if}
-					</Tabs.Trigger>
-					<Tabs.Trigger class="tab" value="agent">Agent</Tabs.Trigger>
-					<Tabs.Trigger class="tab" value="activity">Activity</Tabs.Trigger>
-				</Tabs.List>
-				<Tabs.Content value="overview" style="padding-top:24px">
-					<OverviewTab
-						{m}
-						{canUse}
-						{canManage}
-						snapshotCount={snapshots.data?.length}
-						ondelete={() => (deleteOpen = true)}
-						onarchive={archiveBlocker(m, busy) ? undefined : () => (archiveOpen = true)}
-						onresize={resizeBlocker(m, busy) ? undefined : () => (resizeOpen = true)}
-						onagent={() => (tab = 'agent')}
-					/>
-				</Tabs.Content>
-				<Tabs.Content value="snapshots" style="padding-top:24px">
-					<SnapshotsTab
-						{m}
-						{canUse}
-						{canManage}
-						query={snapshots}
-						bind:formOpen={snapFormOpen}
-						onfork={(snap: string) => openClone(snap)}
-					/>
-				</Tabs.Content>
-				<Tabs.Content value="recordings" style="padding-top:24px">
-					<RecordingsTab {m} {canUse} {canManage} query={recordings} />
-				</Tabs.Content>
-				<Tabs.Content value="agent" style="padding-top:24px">
-					<AgentTab
-						{m}
-						canAct={canUse}
-						onmakeimage={canMakeImage ? () => (makeImageOpen = true) : undefined}
-					/>
-				</Tabs.Content>
-				<Tabs.Content
-					value="activity"
-					style="padding-top:24px;display:flex;flex-direction:column;gap:20px"
+			{#if canManage && !m.imported}<DeleteDialog
+					bind:open={deleteOpen}
+					{m}
+					snapshots={snapshots.data}
+				/>{/if}
+			{#if clean && canManage}<RevertDialog bind:open={resetOpen} {m} snapshot={clean} />{/if}
+			{#if canManage && !archived && !m.imported}<ArchiveDialog
+					bind:open={archiveOpen}
+					{m}
+					snapshots={snapshots.data}
+				/>{/if}
+			{#if canManage && archived}<RestoreDialog bind:open={restoreOpen} {m} />{/if}
+			{#if canManage && !archived && !m.imported}<ResizeDialog bind:open={resizeOpen} {m} />{/if}
+			{#if canUse && !archived && !creating}<CloneDialog
+					bind:open={cloneOpen}
+					{m}
+					snapshot={cloneSnapshot}
+				/>{/if}
+			{#if canMakeImage}<MakeImageDialog bind:open={makeImageOpen} {m} />{/if}
+			{#if canUse}
+				<Dialog
+					bind:open={forceStopOpen}
+					alert
+					title="Force stop {m.name}?"
+					description="This pulls the power immediately without shutting down the OS. Unsaved work inside the machine will be lost."
 				>
-					<ActivityTab {m} />
-				</Tabs.Content>
-			</Tabs.Root>
-		{/if}
-
-		{#if canManage && !m.imported}<DeleteDialog
-				bind:open={deleteOpen}
-				{m}
-				snapshots={snapshots.data}
-			/>{/if}
-		{#if clean && canManage}<RevertDialog bind:open={resetOpen} {m} snapshot={clean} />{/if}
-		{#if canManage && !archived && !m.imported}<ArchiveDialog
-				bind:open={archiveOpen}
-				{m}
-				snapshots={snapshots.data}
-			/>{/if}
-		{#if canManage && archived}<RestoreDialog bind:open={restoreOpen} {m} />{/if}
-		{#if canManage && !archived && !m.imported}<ResizeDialog bind:open={resizeOpen} {m} />{/if}
-		{#if canUse && !archived && !creating}<CloneDialog
-				bind:open={cloneOpen}
-				{m}
-				snapshot={cloneSnapshot}
-			/>{/if}
-		{#if canMakeImage}<MakeImageDialog bind:open={makeImageOpen} {m} />{/if}
-	{:else if machine.isPending}
-		<div class="stack" style="gap:14px" aria-busy="true">
-			<Skeleton w="160px" h="14px" />
-			<div style="display:flex;gap:16px;align-items:center">
-				<Skeleton w="52px" h="52px" r="12px" />
-				<div class="stack" style="gap:8px;flex:1">
-					<Skeleton w="260px" h="30px" /><Skeleton w="340px" h="20px" />
+					{#snippet actions()}
+						<button type="button" class="btn btn-gh" onclick={() => (forceStopOpen = false)}>
+							Cancel
+						</button>
+						<button
+							type="button"
+							class="btn btn-des"
+							disabled={powerBusy}
+							onclick={() => {
+								forceStopOpen = false;
+								void runPower(() => stopMachine(m, true));
+							}}
+						>
+							Force stop
+						</button>
+					{/snippet}
+				</Dialog>
+				<Dialog
+					bind:open={discardStateOpen}
+					alert
+					title="Discard saved state for {m.name}?"
+					description="This discards the hibernated memory state and leaves the machine stopped. Open apps and unsaved work from before hibernation will be lost."
+				>
+					{#snippet actions()}
+						<button type="button" class="btn btn-gh" onclick={() => (discardStateOpen = false)}>
+							Cancel
+						</button>
+						<button
+							type="button"
+							class="btn btn-des"
+							disabled={powerBusy}
+							onclick={() => {
+								discardStateOpen = false;
+								void runPower(() => stopMachine(m, true));
+							}}
+						>
+							Discard saved state
+						</button>
+					{/snippet}
+				</Dialog>
+			{/if}
+		{:else if machine.isPending}
+			<div class="stack" style="gap:14px" aria-busy="true">
+				<Skeleton w="160px" h="14px" />
+				<div style="display:flex;gap:16px;align-items:center">
+					<Skeleton w="52px" h="52px" r="12px" />
+					<div class="stack" style="gap:8px;flex:1">
+						<Skeleton w="260px" h="30px" /><Skeleton w="340px" h="20px" />
+					</div>
+				</div>
+				<Skeleton h="42px" />
+				<div class="split">
+					<div class="grow"><Skeleton h="320px" r="10px" /></div>
+					<div class="side-col"><Skeleton h="320px" r="10px" /></div>
 				</div>
 			</div>
-			<Skeleton h="42px" />
-			<div class="split">
-				<div class="grow"><Skeleton h="320px" r="10px" /></div>
-				<div class="side-col"><Skeleton h="320px" r="10px" /></div>
-			</div>
-		</div>
-		<span class="sr-only" role="status">Loading the machine…</span>
-	{:else}
-		<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a></nav>
-		<ErrorNote
-			error={machine.error}
-			context="Couldn’t open this machine"
-			onretry={() => machine.refetch()}
-		/>
-		<a class="btn btn-sec" href="/" style="align-self:flex-start">Back to machines</a>
-	{/if}
+			<span class="sr-only" role="status">Loading the machine…</span>
+		{:else}
+			<nav class="crumb" aria-label="Breadcrumb"><a href="/">Machines</a></nav>
+			<ErrorNote
+				error={machine.error}
+				context="Couldn’t open this machine"
+				onretry={() => machine.refetch()}
+			/>
+			<a class="btn btn-sec" href="/" style="align-self:flex-start">Back to machines</a>
+		{/if}
+	{/key}
 </div>

@@ -6,6 +6,7 @@
 	import { auditTime, retentionText, utcTitle } from '#lib/domain/format.js';
 	import { pageOutOfRange, paginate } from '#lib/domain/pagination.js';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
+	import SearchBox from '#lib/ui/SearchBox.svelte';
 	import Segmented from '#lib/ui/Segmented.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 
@@ -16,18 +17,30 @@
 	const team = teamSettingsQuery();
 
 	let filter = $state<'all' | AuditGroup>('all');
+	let q = $state('');
+	let hideConsole = $state(false);
 	let page = $state(1);
 	let pageSize = $state<number>(PAGE_SIZES[0]);
 	let scrollEl = $state<HTMLDivElement>();
 
-	// Every machine entry carries the machine's name in its detail, deleted machines too.
-	const rows = $derived(
-		(audit.data ?? [])
-			.map((a) => ({ a, line: describeAudit(a) }))
-			.filter((r) => filter === 'all' || r.line.group === filter)
-	);
-	const paged = $derived(paginate(rows, page, pageSize));
 	const who = (a: AuditEntry) => (a.user_id ? session.nameOf(a.user_id, a.user_login) : 'Testlab');
+	const totalCount = $derived((audit.data ?? []).length);
+	// Every machine entry carries the machine's name in its detail, deleted machines too.
+	const rows = $derived.by(() => {
+		const needle = q.trim().toLowerCase();
+		return (audit.data ?? [])
+			.map((a) => ({ a, line: describeAudit(a) }))
+			.filter(({ a, line }) => {
+				if (filter !== 'all' && line.group !== filter) return false;
+				if (hideConsole && (a.action === 'console.open' || a.action === 'console.close'))
+					return false;
+				if (!needle) return true;
+				return [who(a), line.what, line.on, line.details].some((s) =>
+					s.toLowerCase().includes(needle)
+				);
+			});
+	});
+	const paged = $derived(paginate(rows, page, pageSize));
 
 	function scrollTop() {
 		if (scrollEl) scrollEl.scrollTop = 0;
@@ -46,11 +59,12 @@
 		scrollTop();
 	}
 
-	// Reset to page 1 when the filter changes or rows shrink below the current page start.
-	let lastFilter: 'all' | AuditGroup = 'all';
+	// Reset to page 1 when filters change or rows shrink below the current page start.
+	let lastFilterKey = 'all|false|';
 	$effect(() => {
-		if (filter !== lastFilter) {
-			lastFilter = filter;
+		const key = `${filter}|${hideConsole}|${q.trim().toLowerCase()}`;
+		if (key !== lastFilterKey) {
+			lastFilterKey = key;
 			page = 1;
 			scrollTop();
 			return;
@@ -86,7 +100,17 @@
 					)}.{/if}
 			</p>
 		</div>
-		<div class="row">
+		<div class="row audit-controls">
+			<SearchBox
+				bind:value={q}
+				label="Search audit log"
+				placeholder="Person, action or machine"
+				width="230px"
+			/>
+			<label class="row g-6 sm muted hide-console">
+				<input type="checkbox" bind:checked={hideConsole} />
+				<span>Hide console sessions</span>
+			</label>
 			<Segmented
 				label="Filter audit log"
 				bind:value={filter}
@@ -115,7 +139,9 @@
 			/>
 		</div>
 	{:else if rows.length === 0}
-		<p class="pad sm muted body-pad">Nothing here yet.</p>
+		<p class="pad sm muted body-pad">
+			{totalCount > 0 ? 'No audit entries match the current filters.' : 'Nothing here yet.'}
+		</p>
 	{:else}
 		<!-- Focusable so keyboard users can scroll vertically and sideways (it has no controls). -->
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -193,6 +219,15 @@
 		align-items: flex-end;
 		gap: 12px;
 		flex-wrap: wrap;
+	}
+	.audit-controls {
+		gap: 10px;
+		flex-wrap: wrap;
+	}
+	.hide-console {
+		cursor: pointer;
+		user-select: none;
+		white-space: nowrap;
 	}
 	.sub-note {
 		margin-top: 2px;

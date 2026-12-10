@@ -21,6 +21,14 @@
 		agentState: AgentState;
 		why: string;
 	} = $props();
+
+	let collecting = $state(false);
+	async function collect() {
+		if (collecting) return;
+		collecting = true;
+		await collectAgentLogs(m);
+		collecting = false;
+	}
 </script>
 
 <aside class="card pad side-col stack g-12" aria-labelledby="logs-t">
@@ -43,14 +51,18 @@
 			<Tip text={why}>
 				<button type="button" class="btn btn-sec" disabled>Collect logs</button>
 			</Tip>
+		{:else if agentState === 'not_installed'}
+			<Tip text="Install the agent first.">
+				<button type="button" class="btn btn-sec" disabled>Collect logs</button>
+			</Tip>
 		{:else}
 			<button
 				type="button"
 				class="btn btn-sec"
-				disabled={agentState === 'not_installed'}
-				onclick={() => void collectAgentLogs(m)}
+				disabled={collecting}
+				onclick={() => void collect()}
 			>
-				Collect logs
+				{collecting ? 'Collecting…' : 'Collect logs'}
 			</button>
 		{/if}
 	</div>

@@ -47,7 +47,10 @@ describe('storage locations', () => {
 			storageUse(storage({ available: false, total_bytes: null, free_bytes: null }))
 		).toBeNull();
 		expect(storageLevel(0.5)).toBe('ok');
+		expect(storageLevel(0.79)).toBe('ok');
+		expect(storageLevel(0.8)).toBe('warn');
 		expect(storageLevel(0.9)).toBe('warn');
+		expect(storageLevel(0.95)).toBe('err');
 		expect(storageLevel(0.97)).toBe('err');
 	});
 

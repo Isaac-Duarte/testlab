@@ -28,18 +28,20 @@
 	const archivedMine = $derived(session.mine(split.archived));
 
 	type View = 'mine' | 'team' | 'archived';
-	const fromUrl = page.url.searchParams.get('view');
-	// The view lives in the URL so Back and shared links keep it.
-	let view = $state<View>(fromUrl === 'team' || fromUrl === 'archived' ? fromUrl : 'mine');
-	let q = $state('');
-	$effect(() => {
-		const want = view === 'mine' ? null : view;
-		if (page.url.searchParams.get('view') === want) return;
-		const u = new URL(page.url.href);
-		if (want) u.searchParams.set('view', want);
-		else u.searchParams.delete('view');
-		void goto(u, { replace: true, reset: false });
+	// The view lives in the URL so sidebar links, Back/Forward, and shared links stay in sync.
+	const view = $derived.by<View>(() => {
+		const fromUrl = page.url.searchParams.get('view');
+		return fromUrl === 'team' || fromUrl === 'archived' ? fromUrl : 'mine';
 	});
+	let q = $state('');
+
+	function setView(next: View) {
+		if (next === view) return;
+		const u = new URL(page.url.href);
+		if (next === 'mine') u.searchParams.delete('view');
+		else u.searchParams.set('view', next);
+		void goto(u, { replace: true, reset: false });
+	}
 
 	const list = $derived(view === 'mine' ? mine : view === 'team' ? all : archivedAll);
 	const shown = $derived.by(() => {
@@ -97,7 +99,7 @@
 		<div class="row" style="gap:12px">
 			<Segmented
 				label="Whose machines"
-				bind:value={view}
+				bind:value={() => view, setView}
 				options={[
 					{ value: 'mine', label: 'Mine', count: mine.length },
 					{ value: 'team', label: 'Team', count: all.length },
@@ -145,12 +147,12 @@
 		<WelcomeEmpty
 			name={firstName(session.me.display_name)}
 			teamCount={all.length}
-			onteam={() => (view = 'team')}
+			onteam={() => setView('team')}
 		/>
 		{#if archivedMine.length}
 			<p class="sm muted">
 				You also have {plural(archivedMine.length, 'archived machine')} under
-				<button type="button" class="link-btn" onclick={() => (view = 'archived')}>
+				<button type="button" class="link-btn" onclick={() => setView('archived')}>
 					Archived
 				</button>.
 			</p>
@@ -197,7 +199,7 @@
 		{:else if view === 'mine' && all.length > mine.length}
 			<p class="sm muted">
 				{plural(all.length - mine.length, 'more machine')} under
-				<button type="button" class="link-btn" onclick={() => (view = 'team')}>Team</button>.
+				<button type="button" class="link-btn" onclick={() => setView('team')}>Team</button>.
 			</p>
 		{/if}
 	{/if}

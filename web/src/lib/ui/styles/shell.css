@@ -24,6 +24,36 @@
 html {
 	scrollbar-gutter: stable;
 }
+html.console-page {
+	scrollbar-gutter: auto;
+	background: var(--console-background);
+	color-scheme: dark;
+}
+html.console-page body {
+	background: var(--console-background);
+	color: var(--console-foreground);
+}
+.skip-link:focus,
+.skip-link:focus-visible {
+	position: fixed;
+	top: 12px;
+	left: 12px;
+	z-index: var(--z-toast);
+	width: auto;
+	height: auto;
+	margin: 0;
+	padding: 8px 14px;
+	overflow: visible;
+	clip: auto;
+	clip-path: none;
+	white-space: nowrap;
+	background: var(--primary);
+	color: var(--primary-foreground);
+	border-radius: var(--radius-md);
+	font-weight: 500;
+	text-decoration: none;
+	box-shadow: var(--shadow-md);
+}
 [hidden] {
 	display: none !important;
 }

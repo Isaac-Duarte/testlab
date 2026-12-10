@@ -74,6 +74,7 @@
 	let name = $state('');
 	let desc = $state('');
 	let touched = $state(false);
+	let saving = $state(false);
 	let nameInput = $state<HTMLInputElement>();
 	const check = $derived(checkSnapshotName(name, names));
 
@@ -89,8 +90,10 @@
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
 		touched = true;
-		if (!check.ok) return;
+		if (!check.ok || saving) return;
+		saving = true;
 		const job = await takeSnapshot(m, name.trim(), desc.trim());
+		saving = false;
 		if (job) formOpen = false;
 	}
 
@@ -167,8 +170,15 @@
 					/>
 				</div>
 				<div class="row" style="grid-column:1 / -1">
-					<button type="submit" class="btn btn-pri">Save snapshot</button>
-					<button type="button" class="btn btn-gh" onclick={() => (formOpen = false)}>
+					<button type="submit" class="btn btn-pri" disabled={saving}>
+						{saving ? 'Saving…' : 'Save snapshot'}
+					</button>
+					<button
+						type="button"
+						class="btn btn-gh"
+						disabled={saving}
+						onclick={() => (formOpen = false)}
+					>
 						Cancel
 					</button>
 					<span class="xs muted">Takes {snapTakes}. The machine keeps running.</span>

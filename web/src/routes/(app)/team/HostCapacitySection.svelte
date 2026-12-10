@@ -3,7 +3,7 @@
 	// CPU threads, disk meters, and storage locations.
 	import { capacityQuery, getSession, machinesQuery } from '#lib/data/queries.svelte.js';
 	import { updateHostMemoryReserve } from '#lib/data/team-actions.js';
-	import { isActive, pendingMibFor } from '#lib/domain/capacity.js';
+	import { isActive, meterKind, pendingMibFor } from '#lib/domain/capacity.js';
 	import { gb } from '#lib/domain/format.js';
 	import StorageSection from '#lib/host/StorageSection.svelte';
 	import RemoteNodeCard from '#lib/machines/RemoteNodeCard.svelte';
@@ -179,7 +179,7 @@
 					label="Disk on the host"
 					total={c.disk_total_gib}
 					valueText="{diskUsed} of {c.disk_total_gib} GB used"
-					segments={[{ value: diskUsed, kind: 'used' }]}
+					segments={[{ value: diskUsed, kind: meterKind(diskUsed, c.disk_total_gib) }]}
 				/>
 				<span class="sm muted">
 					{c.disk_free_gib} GB free for machines, snapshots and images.

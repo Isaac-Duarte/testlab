@@ -17,6 +17,7 @@
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Spinner from '#lib/ui/Spinner.svelte';
+	import StatusShape from '#lib/ui/StatusShape.svelte';
 
 	let {
 		recording,
@@ -123,7 +124,12 @@
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
-		if (e.target instanceof HTMLInputElement || e.target instanceof HTMLButtonElement) return;
+		if (
+			e.target instanceof HTMLInputElement ||
+			e.target instanceof HTMLButtonElement ||
+			e.target instanceof HTMLAnchorElement
+		)
+			return;
 		if (e.code === 'Space') {
 			e.preventDefault();
 			togglePlay();
@@ -221,8 +227,13 @@
 	});
 </script>
 
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<section class="card player-card" aria-label="Session recording player" onkeydown={handleKeydown}>
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
+<section
+	class="card player-card"
+	aria-label="Session recording player"
+	tabindex="0"
+	onkeydown={handleKeydown}
+>
 	<div class="player-head">
 		<div class="row g-8 min-0">
 			<span class="chip">{recording.protocol.toUpperCase()}</span>
@@ -230,7 +241,9 @@
 				{dateTime(recording.started_at)}
 			</span>
 			<span class="sm muted num">{diskSize(recording.size_bytes)}</span>
-			{#if recording.capped}<span class="chip warn">Size limit reached</span>{/if}
+			{#if recording.capped}<span class="chip warn">
+					<StatusShape shape="triangle" size={8} />Size limit reached
+				</span>{/if}
 		</div>
 		<div class="row g-6">
 			<a class="btn btn-gh btn-sm" href={api.recordingStreamUrl(recording.id, true)} download>
@@ -349,7 +362,7 @@
 		flex-wrap: wrap;
 		padding: 10px 14px;
 		border-top: 1px solid var(--border);
-		background: var(--surface);
+		background: var(--card);
 	}
 	.time {
 		font-size: 12.5px;

@@ -53,6 +53,18 @@
 	let clipText = $state('');
 	let clipOpen = $state(false);
 	let clipInline = $state(false);
+	let loginInline = $state(false);
+	let lastMachineId = $state('');
+
+	$effect(() => {
+		if (machineId !== lastMachineId) {
+			lastMachineId = machineId;
+			clipText = '';
+			clipOpen = false;
+			clipInline = false;
+			loginInline = false;
+		}
+	});
 
 	function sendClip() {
 		if (clipText) ontype(clipText);
@@ -61,13 +73,35 @@
 		clipInline = false;
 	}
 
+	const canSignIn = $derived(!readOnly && canAct && !!machineName && !imported);
+
 	const more: MenuItem[] = $derived([
 		...(readOnly || terminal
 			? []
 			: [{ label: 'Send Ctrl+Alt+Del', disabled: !live, run: onctrlAltDel }]),
+		...(canSignIn
+			? [
+					{
+						label: 'Sign-in details…',
+						run: () => {
+							clipInline = false;
+							loginInline = true;
+						}
+					}
+				]
+			: []),
 		...(readOnly
 			? []
-			: [{ label: 'Paste text…', disabled: !live, run: () => (clipInline = true) }]),
+			: [
+					{
+						label: 'Paste text…',
+						disabled: !live,
+						run: () => {
+							loginInline = false;
+							clipInline = true;
+						}
+					}
+				]),
 		{
 			label: recording ? 'Stop recording' : 'Record session',
 			run: ontoggleRecord
@@ -114,8 +148,8 @@
 					<Icon name="clipboard" size={15} />Clipboard
 				</Popover.Trigger>
 				<Popover.Portal>
-					<Popover.Content class="popover clip" sideOffset={8} align="end">
-						{@render clip('clip-in')}
+					<Popover.Content class="dark popover clip" sideOffset={8} align="end">
+						{@render clip('clip-in', false)}
 					</Popover.Content>
 				</Popover.Portal>
 			</Popover.Root>
@@ -135,24 +169,42 @@
 		<button type="button" class="btn btn-gh btn-sm" onclick={ontoggleFullscreen}>
 			<Icon name="fullscreen" size={15} />{fullscreen ? 'Leave fullscreen' : 'Fullscreen'}
 		</button>
-		<span aria-hidden="true" class="sep"></span>
+		{#if phase !== 'failed'}<span aria-hidden="true" class="sep"></span>{/if}
 	</span>
 	{#if phase === 'connected' || phase === 'connecting' || phase === 'reconnecting' || phase === 'requesting'}
 		<button type="button" class="btn btn-gh btn-sm" onclick={ondisconnect}>
 			<Icon name="unplug" size={15} />Disconnect
 		</button>
 	{:else if phase === 'lost' || phase === 'closed' || phase === 'idle'}
-		<button type="button" class="btn btn-pri btn-sm" onclick={onreconnect}>Reconnect</button>
+		<button type="button" class="btn btn-sec btn-sm" onclick={onreconnect}>Reconnect</button>
 	{/if}
-	<span class="narrow-flex"><Menu label="More console actions" items={more} size="sm" /></span>
+	<span class="narrow-flex">
+		<Menu label="More console actions" items={more} size="sm" dark />
+	</span>
 </div>
 
 {#if clipInline}
 	<!-- Small screens: the same panel, opened from "More". -->
-	<div class="narrow-block clip-inline">{@render clip('clip-in-sm')}</div>
+	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+	<div
+		class="narrow-block clip-inline"
+		role="region"
+		aria-label="Paste text into the machine"
+		onkeydown={(e) => {
+			if (e.key === 'Escape') clipInline = false;
+		}}
+	>
+		{@render clip('clip-in-sm', true)}
+	</div>
 {/if}
 
-{#snippet clip(inputId: string)}
+{#if loginInline && canSignIn}
+	<div class="narrow-block clip-inline">
+		<LoginPopover {machineId} {live} {ontype} inline onclose={() => (loginInline = false)} />
+	</div>
+{/if}
+
+{#snippet clip(inputId: string, inline: boolean)}
 	<form
 		class="stack g-8"
 		onsubmit={(e) => {
@@ -164,7 +216,14 @@
 		<textarea id={inputId} rows="3" bind:value={clipText} class="clip-ta"></textarea>
 		<div class="clip-foot">
 			<span class="clip-hint">Typed into the machine as keystrokes</span>
-			<button type="submit" class="btn btn-pri btn-sm" disabled={!clipText}>Send text</button>
+			<div class="clip-actions">
+				{#if inline}
+					<button type="button" class="btn btn-gh btn-sm" onclick={() => (clipInline = false)}>
+						Cancel
+					</button>
+				{/if}
+				<button type="submit" class="btn btn-pri btn-sm" disabled={!clipText}>Send text</button>
+			</div>
 		</div>
 	</form>
 {/snippet}
@@ -198,10 +257,13 @@
 		gap: 8px;
 		font-weight: 600;
 		margin-right: auto;
+		flex: 1 1 auto;
 		min-width: 0;
 	}
 	.machine-name {
 		font-size: 13.5px;
+		min-width: min(72px, 100%);
+		flex: 0 1 auto;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
@@ -210,6 +272,10 @@
 		font-weight: 400;
 		font-size: 12.5px;
 		color: var(--console-subtle);
+		min-width: 0;
+		flex: 0 2 auto;
+		overflow: hidden;
+		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
 	.pill {
@@ -223,23 +289,23 @@
 		white-space: nowrap;
 	}
 	.pill.ro {
-		background: rgb(59 130 246 / 0.18);
-		color: #93c5fd;
-		border: 1px solid rgb(59 130 246 / 0.35);
+		background: color-mix(in srgb, var(--os-windows) 18%, transparent);
+		color: var(--os-windows);
+		border: 1px solid color-mix(in srgb, var(--os-windows) 35%, transparent);
 	}
 	.pill.rec {
-		background: rgb(239 68 68 / 0.18);
-		color: #fca5a5;
-		border: 1px solid rgb(239 68 68 / 0.35);
+		background: var(--status-error-soft);
+		color: var(--status-error-text);
+		border: 1px solid color-mix(in srgb, var(--status-error) 35%, transparent);
 	}
 	.rec-dot {
 		width: 7px;
 		height: 7px;
 		border-radius: 50%;
-		background: #ef4444;
+		background: var(--status-error);
 	}
 	.bar :global(.btn-gh.rec-active) {
-		color: #fca5a5;
+		color: var(--status-error-text);
 	}
 	.wide-flex {
 		display: inline-flex;
@@ -280,6 +346,13 @@
 		justify-content: space-between;
 		align-items: center;
 		gap: 8px;
+		flex-wrap: wrap;
+	}
+	.clip-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		margin-left: auto;
 	}
 	.clip-hint {
 		font-size: 12px;

@@ -168,6 +168,10 @@ test('hibernate, resume, and discard saved state on a machine', async ({ page, r
 	await page.getByRole('button', { name: 'Hibernate', exact: true }).click();
 	await expect(toast(page, 'max-expiring is hibernated')).toBeVisible({ timeout: 10_000 });
 	await page.getByRole('button', { name: 'Discard saved state', exact: true }).click();
+	await page
+		.getByRole('alertdialog', { name: 'Discard saved state for max-expiring?' })
+		.getByRole('button', { name: 'Discard saved state', exact: true })
+		.click();
 	await expect(toast(page, 'max-expiring is stopped')).toBeVisible({ timeout: 10_000 });
 	await expect(page.getByRole('button', { name: 'Start', exact: true })).toBeVisible();
 });

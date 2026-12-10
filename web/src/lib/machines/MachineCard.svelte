@@ -128,9 +128,9 @@
 	<div class="head-row">
 		<OsIcon {kind} size="sm" />
 		<div class="head-text min-0">
-			<h3 id="m-{m.id}" class="card-name wrap-any">
+			<h2 id="m-{m.id}" class="card-name wrap-any">
 				<a {href} class="name-link">{m.name}</a>
-			</h3>
+			</h2>
 			<div class="meta-line">{osLabel(m)}, {sizeLine(m.resources)}</div>
 		</div>
 	</div>

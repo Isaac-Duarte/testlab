@@ -250,11 +250,15 @@
 					<div
 						style="height:20px;background:var(--console-toolbar);display:flex;align-items:center;gap:6px;padding-left:8px"
 					>
-						<span style="width:6px;height:6px;border-radius:9999px;background:#3CCB7F"></span><span
+						<span
+							style="width:6px;height:6px;border-radius:9999px;background:var(--console-status-running)"
+						></span><span
 							style="width:60px;height:5px;border-radius:2px;background:var(--console-foreground);opacity:0.6"
 						></span>
 					</div>
-					<div style="flex:1;background:linear-gradient(160deg,#27272b,#161619 60%,#0d0d0f)"></div>
+					<div
+						style="flex:1;background:linear-gradient(160deg,var(--console-border),var(--console-surface) 60%,var(--console-background))"
+					></div>
 				</div>
 				<div class="row" style="gap:10px">
 					<span class="num-dot">2</span>

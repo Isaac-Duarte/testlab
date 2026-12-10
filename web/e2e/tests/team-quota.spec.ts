@@ -82,6 +82,7 @@ test('one running machine at most: every size is over quota until one is stopped
 	await expect(
 		page
 			.getByRole('radio', { name: /^Small/ })
+			.locator('..')
 			.getByRole('link', { name: 'Show my running machines' })
 	).toBeVisible();
 

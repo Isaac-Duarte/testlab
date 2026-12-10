@@ -61,7 +61,7 @@
 		<div class="row" style="padding-top:4px">
 			{#if nothingYet && session.isAdmin}
 				<a class="btn btn-pri btn-lg" href="/images">Set up a base image</a>
-			{:else}
+			{:else if !nothingYet}
 				<a class="btn btn-pri btn-lg" href="/machines/new" data-tour="new-machine">
 					Create your first machine
 				</a>

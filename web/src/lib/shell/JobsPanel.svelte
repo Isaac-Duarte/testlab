@@ -7,7 +7,7 @@
 	import { activeJobsSummary, jobTitle, waitingLabel } from '#lib/domain/status.js';
 	import Progress from '#lib/ui/Progress.svelte';
 
-	let { machines }: { machines: Machine[] | undefined } = $props();
+	let { machines, bare = false }: { machines: Machine[] | undefined; bare?: boolean } = $props();
 
 	const names = $derived(new Map((machines ?? []).map((m) => [m.id, m.name])));
 	const active = $derived(jobs.active);
@@ -16,7 +16,9 @@
 {#if active.length}
 	<section
 		aria-label="Jobs on the server"
-		style="border:1px solid var(--border);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:10px"
+		style={bare
+			? 'display:flex;flex-direction:column;gap:10px'
+			: 'border:1px solid var(--border);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:10px'}
 	>
 		<div style="display:flex;justify-content:space-between;align-items:center">
 			<span class="xs" style="font-weight:600">Jobs on the server</span>

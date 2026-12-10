@@ -24,6 +24,7 @@
 	const opts = networkOptionsQuery();
 	const presets = $derived(opts.data?.presets ?? []);
 	const current = $derived(m.network_condition ?? { mode: 'normal' as const });
+	const isMac = $derived(m.os === 'mac_os' || m.provider === 'tart');
 
 	let editing = $state(false);
 	let choice = $state<NetChoice>('normal');
@@ -101,7 +102,11 @@
 			<Icon name="warning" /><span>Not in effect: {m.network_error}</span>
 		</div>
 	{/if}
-	{#if canUse}
+	{#if isMac}
+		<p class="xs muted">
+			Network conditions (offline, isolated, slow) aren’t supported on macOS machines.
+		</p>
+	{:else if canUse}
 		{#if editing}
 			<!-- novalidate: the bounds are checked (and said) by NetPicker; a browser's step check
 			     would block 512 kbit/s silently. -->

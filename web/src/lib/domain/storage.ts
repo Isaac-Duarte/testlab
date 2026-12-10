@@ -4,6 +4,7 @@
 import type { StorageKind } from '#lib/api/types/StorageKind.js';
 import type { StorageLocation } from '#lib/api/types/StorageLocation.js';
 import { sentence } from '#lib/api/errors.js';
+import { meterLevel } from './capacity.js';
 
 export const STORAGE_LABELS: Record<StorageKind, string> = {
 	data: 'Data folder (VM disks)',
@@ -59,9 +60,9 @@ export function storageUse(
 	return { used, total: loc.total_bytes, free, frac: used / loc.total_bytes };
 }
 
-/** Meter colour: amber from 85 % used, red from 95 %. */
+/** Meter colour: amber from 80 % used, red from 95 % (unified with `meterLevel`). */
 export function storageLevel(frac: number): 'ok' | 'warn' | 'err' {
-	return frac >= 0.95 ? 'err' : frac >= 0.85 ? 'warn' : 'ok';
+	return meterLevel(frac, 1);
 }
 
 /**

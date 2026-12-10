@@ -1,8 +1,10 @@
 <script lang="ts">
 	// Full-window pages without the sidebar (the console). Always dark.
+	import { onMount } from 'svelte';
 	import { isUnauthenticated, LabApiError, SESSION_EXPIRED_ERROR } from '#lib/api/client.js';
 	import { meQuery } from '#lib/data/queries.svelte.js';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
+	import Spinner from '#lib/ui/Spinner.svelte';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
@@ -11,6 +13,11 @@
 		me.error instanceof LabApiError && me.error.body.message === SESSION_EXPIRED_ERROR.message
 	);
 	const signedOut = $derived(sessionExpired || isUnauthenticated(me.error));
+
+	onMount(() => {
+		document.documentElement.classList.add('console-page');
+		return () => document.documentElement.classList.remove('console-page');
+	});
 </script>
 
 <div class="dark console-root">
@@ -35,7 +42,10 @@
 	{:else if me.data}
 		{@render children()}
 	{:else if me.isPending}
-		<p class="sr-only" role="status">Loading Testlab…</p>
+		<div class="console-loading" role="status">
+			<Spinner size={18} style="color:var(--console-status-busy)" />
+			<span>Loading Testlab…</span>
+		</div>
 	{:else}
 		<main
 			style="max-width:560px;margin:12vh auto;padding:0 16px;display:flex;flex-direction:column;gap:16px"
@@ -50,5 +60,14 @@
 		min-height: 100vh;
 		background: var(--console-background);
 		color: var(--console-foreground);
+	}
+	.console-loading {
+		min-height: 100vh;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 10px;
+		font-size: 14px;
+		color: var(--console-subtle);
 	}
 </style>

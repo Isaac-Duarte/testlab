@@ -139,6 +139,15 @@
 			toasts.success('Notes saved');
 		}
 	}
+	let sharingBusy = $state(false);
+	async function toggleShared(e: Event & { currentTarget: HTMLInputElement }) {
+		const el = e.currentTarget;
+		const next = el.checked;
+		sharingBusy = true;
+		const ok = await setShared(m, next);
+		sharingBusy = false;
+		if (!ok) el.checked = m.shared;
+	}
 </script>
 
 <div class="split">
@@ -240,7 +249,7 @@
 					{/if}
 					<button type="button" class="btn btn-gh btn-sm" onclick={onagent}>Manage agent</button>
 				{:else if m.agent_state !== 'installing' && agentPossible && canUse}
-					<button type="button" class="btn btn-pri" onclick={onagent}>
+					<button type="button" class="btn btn-sec" onclick={onagent}>
 						{m.agent_state === 'failed' ? 'See what happened' : 'Install agent…'}
 					</button>
 				{:else}
@@ -407,7 +416,8 @@
 				<input
 					type="checkbox"
 					checked={m.shared}
-					onchange={(e) => void setShared(m, e.currentTarget.checked)}
+					disabled={sharingBusy}
+					onchange={(e) => void toggleShared(e)}
 				/>
 				<span>
 					<span class="label">Share</span><span class="help" style="display:block;margin-top:2px">
@@ -434,7 +444,12 @@
 	.glow {
 		position: absolute;
 		inset: 0;
-		background: linear-gradient(160deg, #27272b, #161619 60%, #0d0d0f);
+		background: linear-gradient(
+			160deg,
+			var(--console-border),
+			var(--console-surface) 60%,
+			var(--console-background)
+		);
 		opacity: 0.9;
 	}
 	.screen-text {
@@ -466,7 +481,7 @@
 		gap: 6px;
 		padding: 5px 10px;
 		border-radius: var(--radius-md);
-		background: rgb(17 17 19 / 0.82);
+		background: color-mix(in srgb, var(--console-toolbar) 82%, transparent);
 		border: 1px solid var(--console-border);
 		color: var(--console-foreground-strong);
 		font: 500 12.5px var(--font-sans);

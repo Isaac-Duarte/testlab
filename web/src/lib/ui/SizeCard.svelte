@@ -16,6 +16,11 @@
 
 	const r = $derived(cost.resources);
 	const tag = $derived(cost.tag || (recommended ? 'Recommended' : ''));
+	const hostBlockedOnly = $derived(!cost.host.fits && cost.quota.fits);
+	const recoveryHref = $derived(hostBlockedOnly ? '/?view=team' : '/');
+	const recoveryLabel = $derived(
+		hostBlockedOnly ? 'Show team machines' : 'Show my running machines'
+	);
 </script>
 
 {#snippet body()}
@@ -51,12 +56,13 @@
 		{#if cost.host.known}
 			<Meter
 				size="mid"
+				decorative
 				label="Host RAM if you pick {name}"
 				total={cost.host.poolMib}
 				valueText="{gb(cost.host.usedMib)} in use, this adds {gb(cost.host.addMib)}"
 				segments={[
 					{ value: cost.host.usedMib, kind: 'used' },
-					{ value: cost.host.addMib, kind: cost.fits ? 'add' : 'err' }
+					{ value: cost.host.addMib, kind: cost.fits ? 'add' : 'err', striped: true }
 				]}
 			/>
 		{/if}
@@ -76,17 +82,30 @@
 		{@render body()}
 	</RadioGroup.Item>
 {:else}
-	<div
-		class="tile off"
-		role="radio"
-		aria-checked="false"
-		aria-disabled="true"
-		aria-describedby="size-cost-{value}"
-		style="gap:12px"
-	>
-		{@render body()}
-		<a class="btn btn-sec btn-sm" href="/" style="align-self:flex-start">
-			Show my running machines
+	<div class="tile off size-off">
+		<div
+			class="size-off-radio"
+			role="radio"
+			aria-checked="false"
+			aria-disabled="true"
+			aria-describedby="size-cost-{value}"
+		>
+			{@render body()}
+		</div>
+		<a class="btn btn-sec btn-sm" href={recoveryHref} style="align-self:flex-start">
+			{recoveryLabel}
 		</a>
 	</div>
 {/if}
+
+<style>
+	.size-off {
+		gap: 12px;
+	}
+	.size-off-radio {
+		display: flex;
+		flex-direction: column;
+		gap: 12px;
+		width: 100%;
+	}
+</style>

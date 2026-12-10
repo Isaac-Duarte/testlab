@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { Popover } from 'bits-ui';
 	import { page } from '$app/state';
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
@@ -71,12 +72,35 @@
 			</nav>
 		{/if}
 
-		<!-- Narrow screens: the sidebar is a top bar; jobs and theme collapse into compact controls. -->
+		<!-- Narrow screens: the sidebar is a top bar; jobs, reconnect notice, and theme collapse into compact controls. -->
 		<div class="show-sm row" style="margin-left:auto;gap:4px">
-			{#if activeJobs}<span class="badge s-busy" title="Jobs running on the server">
-					<StatusShape shape="ring" />{activeJobs}
-					{activeJobs === 1 ? 'job' : 'jobs'}
-				</span>{/if}
+			{#if live.status === 'reconnecting'}
+				<span
+					class="badge s-busy"
+					role="status"
+					title="Live updates paused. Reconnecting…"
+					aria-label="Live updates paused. Reconnecting…"
+				>
+					<Icon name="refresh" size={13} />Reconnecting…
+				</span>
+			{/if}
+			{#if activeJobs}
+				<Popover.Root>
+					<Popover.Trigger
+						class="badge s-busy jobs-trigger"
+						title="Jobs running on the server"
+						aria-label="{activeJobs} {activeJobs === 1 ? 'job' : 'jobs'} running on the server"
+					>
+						<StatusShape shape="ring" />{activeJobs}
+						{activeJobs === 1 ? 'job' : 'jobs'}
+					</Popover.Trigger>
+					<Popover.Portal>
+						<Popover.Content class="popover jobs-popover" align="end" sideOffset={8}>
+							<JobsPanel {machines} bare />
+						</Popover.Content>
+					</Popover.Portal>
+				</Popover.Root>
+			{/if}
 			<button
 				type="button"
 				class="btn btn-gh btn-icon btn-sm"
@@ -122,3 +146,14 @@
 		</div>
 	</aside>
 </div>
+
+<style>
+	:global(.jobs-trigger) {
+		border: 0;
+		cursor: pointer;
+		font-family: inherit;
+	}
+	:global(.popover.jobs-popover) {
+		width: min(300px, calc(100vw - 24px));
+	}
+</style>

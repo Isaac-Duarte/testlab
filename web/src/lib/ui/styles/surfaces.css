@@ -292,6 +292,24 @@
 .scroll {
 	overflow-x: auto;
 	position: relative;
+	background:
+		linear-gradient(to right, var(--card) 30%, transparent) left center / 32px 100%,
+		linear-gradient(to left, var(--card) 30%, transparent) right center / 32px 100%,
+		radial-gradient(
+				farthest-side at 0 50%,
+				color-mix(in srgb, var(--foreground) 14%, transparent),
+				transparent
+			)
+			left center / 14px 100%,
+		radial-gradient(
+				farthest-side at 100% 50%,
+				color-mix(in srgb, var(--foreground) 14%, transparent),
+				transparent
+			)
+			right center / 14px 100%;
+	background-color: var(--card);
+	background-repeat: no-repeat;
+	background-attachment: local, local, scroll, scroll;
 }
 /* Sideways-scrolling tables are focusable; keep the focus ring inside cards that clip. */
 .scroll:focus-visible {

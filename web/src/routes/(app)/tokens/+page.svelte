@@ -25,6 +25,7 @@
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
+	import StatusShape from '#lib/ui/StatusShape.svelte';
 
 	const tokens = tokensQuery();
 
@@ -375,11 +376,11 @@
 								<div class="row g-6">
 									<span class="semi wrap-any">{t.name}</span>
 									{#if st === 'active'}
-										<span class="chip ok">Active</span>
+										<span class="chip ok"><StatusShape shape="circle" size={8} />Active</span>
 									{:else if st === 'expired'}
-										<span class="chip warn">Expired</span>
+										<span class="chip warn"><StatusShape shape="triangle" size={8} />Expired</span>
 									{:else}
-										<span class="chip">Revoked</span>
+										<span class="chip"><StatusShape shape="square" size={8} />Revoked</span>
 									{/if}
 								</div>
 								<span class="xs muted mono">{t.token_prefix}…</span>

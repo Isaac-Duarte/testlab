@@ -104,7 +104,7 @@
 			<textarea
 				id="cmd-{osKey}"
 				class="input mono"
-				rows="2"
+				rows="3"
 				spellcheck="false"
 				bind:value={methodDraft.command}
 				aria-describedby="{cmdErr ? `cmd-${osKey}-err ` : ''}cmd-{osKey}-help"

@@ -4,6 +4,7 @@ import {
 	activeProviderCount,
 	howManyFit,
 	hostRam,
+	meterKind,
 	meterLevel,
 	nodeRam,
 	pendingMib,
@@ -244,5 +245,12 @@ describe('meterLevel', () => {
 		expect(meterLevel(80, 100)).toBe('warn');
 		expect(meterLevel(95, 100)).toBe('err');
 		expect(meterLevel(1, 0)).toBe('ok');
+	});
+
+	it('maps meterKind directly to Meter segment kinds', () => {
+		expect(meterKind(79, 100)).toBe('used');
+		expect(meterKind(80, 100)).toBe('warn');
+		expect(meterKind(95, 100)).toBe('err');
+		expect(meterKind(1, 0)).toBe('used');
 	});
 });

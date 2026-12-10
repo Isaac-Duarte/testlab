@@ -50,7 +50,9 @@
 			<span class="badge s-err self-start">
 				<StatusShape shape="triangle" />{job.state === 'failed' ? 'Didn’t work' : 'Cancelled'}
 			</span>
-			<h2 class="creating-title">Couldn’t create {machine.name}</h2>
+			<h2 id="wizard-step" tabindex="-1" class="creating-title">
+				Couldn’t create {machine.name}
+			</h2>
 			{#if job.error}<ErrorNote error={job.error} />{/if}
 			<div class="row">
 				<button type="button" class="btn btn-pri btn-lg" onclick={onbackToReview}>
@@ -62,7 +64,7 @@
 				{#if ready}<StatusShape shape="circle" />Ready
 				{:else}<StatusShape shape="ring" />Creating {createPct}%{/if}
 			</span>
-			<h2 class="creating-title">
+			<h2 id="wizard-step" tabindex="-1" class="creating-title">
 				{ready ? `${machine.name} is ready` : `Creating ${machine.name}`}
 			</h2>
 			<ol class="plain stack g-12">

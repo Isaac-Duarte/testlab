@@ -22,6 +22,7 @@
 	import { tick } from 'svelte';
 	import DeleteImageDialog from '#lib/images/DeleteImageDialog.svelte';
 	import EditImageDialog from '#lib/images/EditImageDialog.svelte';
+	import { meterKind } from '#lib/domain/capacity.js';
 	import { dateTime } from '#lib/domain/format.js';
 	import OsSetupCard from '#lib/images/OsSetupCard.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
@@ -280,7 +281,7 @@
 					label="Disk on the host"
 					total={cap.data.disk_total_gib}
 					valueText="{used} of {cap.data.disk_total_gib} GB used"
-					segments={[{ value: used, kind: 'used' }]}
+					segments={[{ value: used, kind: meterKind(used, cap.data.disk_total_gib) }]}
 				/>
 				<span class="xs muted">
 					{cap.data.disk_free_gib} GB free for images, machines and snapshots. The files below take {totalBytes

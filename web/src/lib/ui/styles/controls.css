@@ -82,7 +82,8 @@
 .btn-sm.btn-icon {
 	width: var(--control-height-sm);
 }
-.btn:focus-visible {
+.btn:focus-visible,
+.btn:has(:focus-visible) {
 	outline: none;
 	box-shadow:
 		0 0 0 2px var(--card),
@@ -151,8 +152,16 @@
 	border-color: var(--ring);
 	box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 28%, transparent);
 }
-.input.bad {
+.input.bad,
+.input[aria-invalid='true'] {
 	border-color: var(--status-error);
+}
+.input.bad:focus,
+.input.bad:focus-visible,
+.input[aria-invalid='true']:focus,
+.input[aria-invalid='true']:focus-visible {
+	border-color: var(--status-error);
+	box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-error) 28%, transparent);
 }
 .input[disabled] {
 	background: var(--muted);
@@ -357,4 +366,11 @@ textarea.input {
 .tab[data-state='active'] {
 	color: var(--foreground);
 	border-bottom-color: var(--primary);
+}
+@media (max-width: 760px) {
+	.tabs {
+		flex-wrap: nowrap;
+		overflow-x: auto;
+		scrollbar-width: none;
+	}
 }

@@ -190,7 +190,7 @@
 	}
 	.term .t1 {
 		width: 46%;
-		background: #3ccb7f;
+		background: var(--console-status-running);
 	}
 	.term .t2 {
 		width: 72%;
@@ -203,7 +203,7 @@
 	}
 	.term .t5 {
 		width: 52%;
-		background: #3ccb7f;
+		background: var(--console-status-running);
 	}
 	.fill {
 		position: absolute;

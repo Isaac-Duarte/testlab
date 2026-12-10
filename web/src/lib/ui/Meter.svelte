@@ -1,8 +1,10 @@
 <script lang="ts" module>
 	export interface MeterSegment {
 		value: number;
-		/** used = grey; held = held back (hatched); add = this request (striped primary); warn/err = over */
+		/** used = grey; held = held back (hatched); add = this request (striped primary); warn/err = solid over-threshold */
 		kind: 'used' | 'held' | 'add' | 'warn' | 'err';
+		/** Optional stripe overlay for speculative/request segments in warn/err states. */
+		striped?: boolean;
 	}
 </script>
 
@@ -14,13 +16,15 @@
 		total,
 		label,
 		valueText,
-		size = 'md'
+		size = 'md',
+		decorative = false
 	}: {
 		segments: MeterSegment[];
 		total: number;
 		label: string;
 		valueText?: string;
 		size?: 'thin' | 'mid' | 'md';
+		decorative?: boolean;
 	} = $props();
 
 	const shown = $derived.by(() => {
@@ -36,21 +40,35 @@
 		used: 'm-used',
 		held: 'm-held hatch',
 		add: 'm-add stripes',
-		warn: 'm-warn stripes',
-		err: 'm-err stripes'
+		warn: 'm-warn',
+		err: 'm-err'
 	};
 </script>
 
-<div
-	class="meter {size === 'md' ? '' : size}"
-	role="meter"
-	aria-label={label}
-	aria-valuemin={0}
-	aria-valuemax={Math.round(total)}
-	aria-valuenow={Math.round(Math.min(now, total))}
-	aria-valuetext={valueText}
->
-	{#each shown as s, i (i)}
-		<span class={CLS[s.kind]} style:width="{s.w}%"></span>
-	{/each}
-</div>
+{#if decorative}
+	<div class="meter {size === 'md' ? '' : size}" aria-hidden="true">
+		{#each shown as s, i (i)}
+			<span
+				class="{CLS[s.kind]}{s.striped && s.kind !== 'add' ? ' stripes' : ''}"
+				style:width="{s.w}%"
+			></span>
+		{/each}
+	</div>
+{:else}
+	<div
+		class="meter {size === 'md' ? '' : size}"
+		role="meter"
+		aria-label={label}
+		aria-valuemin={0}
+		aria-valuemax={Math.round(total)}
+		aria-valuenow={Math.round(Math.min(now, total))}
+		aria-valuetext={valueText}
+	>
+		{#each shown as s, i (i)}
+			<span
+				class="{CLS[s.kind]}{s.striped && s.kind !== 'add' ? ' stripes' : ''}"
+				style:width="{s.w}%"
+			></span>
+		{/each}
+	</div>
+{/if}

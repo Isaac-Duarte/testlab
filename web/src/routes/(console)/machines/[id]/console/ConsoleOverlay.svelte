@@ -49,9 +49,98 @@
 		oncancel: () => void;
 		onretryMachine: () => void;
 	} = $props();
+
+	const FOCUSABLE =
+		'button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+	function dialogFocus(node: HTMLElement, opts?: { onEscape?: () => void }) {
+		let currentOpts = opts;
+		const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+		function focusables() {
+			return Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+				(el) => el.offsetParent !== null
+			);
+		}
+
+		const initial =
+			node.querySelector<HTMLElement>('.btn-pri:not([disabled])') ?? focusables()[0] ?? node;
+		initial.focus();
+
+		function onKeydown(e: KeyboardEvent) {
+			if (e.key === 'Escape' && !e.defaultPrevented && currentOpts?.onEscape) {
+				e.preventDefault();
+				currentOpts.onEscape();
+				return;
+			}
+			if (e.key !== 'Tab') return;
+			const items = focusables();
+			if (items.length === 0) {
+				e.preventDefault();
+				node.focus();
+				return;
+			}
+			const first = items[0]!;
+			const last = items[items.length - 1]!;
+			const active = document.activeElement;
+			if (e.shiftKey) {
+				if (active === first || !node.contains(active)) {
+					e.preventDefault();
+					last.focus();
+				}
+			} else if (active === last || !node.contains(active)) {
+				e.preventDefault();
+				first.focus();
+			}
+		}
+
+		window.addEventListener('keydown', onKeydown);
+		return {
+			update(nextOpts?: { onEscape?: () => void }) {
+				currentOpts = nextOpts;
+			},
+			destroy() {
+				window.removeEventListener('keydown', onKeydown);
+				if (
+					prev &&
+					prev.isConnected &&
+					(document.activeElement === document.body || node.contains(document.activeElement))
+				) {
+					prev.focus();
+				}
+			}
+		};
+	}
+
+	const canStartAction = $derived(!!problem?.canStart && canAct && machine?.state !== 'running');
+	const isHibernated = $derived(machine?.state === 'hibernated');
 </script>
 
-{#if phase === 'requesting' || phase === 'connecting' || phase === 'reconnecting'}
+<svelte:window
+	onkeydown={(e: KeyboardEvent) => {
+		if (e.key === 'Escape' && !e.defaultPrevented && phase === 'reconnecting') {
+			e.preventDefault();
+			oncancel();
+		}
+	}}
+/>
+
+{#if machineError}
+	<div class="overlay-c">
+		<div class="panel" role="alert">
+			<h1 class="ptitle">Couldn’t open this machine</h1>
+			<p class="phint">{machineError.message}</p>
+			<div class="row">
+				<button type="button" class="btn btn-pri" onclick={onretryMachine}>Try again</button><a
+					class="btn btn-gh"
+					href="/"
+				>
+					Back to machines
+				</a>
+			</div>
+		</div>
+	</div>
+{:else if phase === 'requesting' || phase === 'connecting' || phase === 'reconnecting'}
 	<div class="overlay-c" role="status">
 		<div class="panel">
 			<div class="spin-row">
@@ -93,7 +182,15 @@
 	</div>
 {:else if phase === 'idle'}
 	<div class="overlay-c translucent">
-		<div class="panel" role="alertdialog" aria-labelledby="idle-t" aria-describedby="idle-d">
+		<div
+			class="panel"
+			role="alertdialog"
+			aria-modal="true"
+			tabindex="-1"
+			aria-labelledby="idle-t"
+			aria-describedby="idle-d"
+			use:dialogFocus
+		>
 			<h1 id="idle-t" class="ptitle lg">
 				{idleMessage || 'Disconnected due to inactivity'}
 			</h1>
@@ -114,14 +211,20 @@
 			{#if problem.detail}<p class="pbody">{problem.detail}</p>{/if}
 			{#if problem.hint}<p class="phint">{problem.hint}</p>{/if}
 			<div class="row action-row">
-				{#if problem.canStart && canAct && machine?.state !== 'running'}
+				{#if canStartAction}
 					<button type="button" class="btn btn-pri" disabled={starting} onclick={onstart}>
-						<Icon name="play" />{starting ? 'Starting…' : 'Start machine'}
+						<Icon name="play" />{starting
+							? isHibernated
+								? 'Resuming…'
+								: 'Starting…'
+							: isHibernated
+								? 'Resume machine'
+								: 'Start machine'}
 					</button>
 				{/if}
 				{#if problem.retryable}<button
 						type="button"
-						class="btn {problem.canStart && canAct ? 'btn-gh' : 'btn-pri'}"
+						class="btn {canStartAction ? 'btn-gh' : 'btn-pri'}"
 						onclick={onreconnect}
 					>
 						Try again
@@ -132,7 +235,15 @@
 	</div>
 {:else if phase === 'lost' || phase === 'closed'}
 	<div class="overlay-c translucent">
-		<div class="panel" role="alertdialog" aria-labelledby="dc-t" aria-describedby="dc-d">
+		<div
+			class="panel"
+			role="alertdialog"
+			aria-modal="true"
+			tabindex="-1"
+			aria-labelledby="dc-t"
+			aria-describedby="dc-d"
+			use:dialogFocus
+		>
 			<h1 id="dc-t" class="ptitle lg">Disconnected. The machine is still running.</h1>
 			<p id="dc-d" class="phint">
 				{phase === 'closed' ? 'You closed the console.' : `${lostReason} Reconnect to continue.`}
@@ -140,23 +251,6 @@
 			<div class="row action-row">
 				<button type="button" class="btn btn-pri" onclick={onreconnect}>Reconnect</button>
 				<a class="btn btn-gh" href="/machines/{machineId}">Back to machine</a>
-			</div>
-		</div>
-	</div>
-{/if}
-
-{#if machineError}
-	<div class="overlay-c">
-		<div class="panel" role="alert">
-			<h1 class="ptitle">Couldn’t open this machine</h1>
-			<p class="phint">{machineError.message}</p>
-			<div class="row">
-				<button type="button" class="btn btn-pri" onclick={onretryMachine}>Try again</button><a
-					class="btn btn-gh"
-					href="/"
-				>
-					Back to machines
-				</a>
 			</div>
 		</div>
 	</div>
@@ -172,7 +266,7 @@
 		padding: 16px;
 	}
 	.overlay-c.translucent {
-		background: rgb(7 7 8 / 0.72);
+		background: color-mix(in srgb, var(--console-background) 72%, transparent);
 	}
 	.panel {
 		background: var(--console-toolbar);
@@ -183,7 +277,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: 12px;
-		box-shadow: 0 20px 48px rgb(0 0 0 / 0.6);
+		box-shadow: var(--shadow-lg);
 	}
 	.spin-row {
 		display: flex;

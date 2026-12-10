@@ -276,8 +276,13 @@
 <style>
 	.grid-primary {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+		grid-template-columns: minmax(200px, 1fr) minmax(280px, 2fr);
 		gap: 14px;
+	}
+	@media (max-width: 640px) {
+		.grid-primary {
+			grid-template-columns: 1fr;
+		}
 	}
 	.grid-secondary {
 		display: grid;

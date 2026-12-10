@@ -260,6 +260,27 @@ describe('ConsoleSession', () => {
 		stop();
 	});
 
+	it('stops retrying and enables Resume when the machine enters hibernated', async () => {
+		const s = new ConsoleSession('m1', 'win11');
+		const stop = s.mount(makeHost());
+		await flush();
+
+		const c = mocks.clients.at(-1)!;
+		c.onerror?.({ code: GUAC_STATUS.UPSTREAM_ERROR });
+		c.onstatechange?.(5);
+		expect(s.phase).toBe('reconnecting');
+
+		s.stopForMachineState('hibernated');
+		expect(s.phase).toBe('failed');
+		expect(s.problem?.title).toBe('win11 is hibernated');
+		expect(s.problem?.hint).toContain('Resume');
+		expect(s.problem?.canStart).toBe(true);
+		expect(s.problem?.retryable).toBe(true);
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(mocks.openConsole).toHaveBeenCalledTimes(1);
+		stop();
+	});
+
 	it('transitions to idle without auto-reconnecting on backend inactivity timeout (522)', async () => {
 		const s = new ConsoleSession('m1', 'win11');
 		const stop = s.mount(makeHost());

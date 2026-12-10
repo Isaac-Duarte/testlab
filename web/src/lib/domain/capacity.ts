@@ -332,6 +332,12 @@ export function meterLevel(used: number, total: number): 'ok' | 'warn' | 'err' {
 	return f >= 0.95 ? 'err' : f >= 0.8 ? 'warn' : 'ok';
 }
 
+/** Map a meter fill ratio straight to a Meter segment kind ('used', 'warn', or 'err'). */
+export function meterKind(used: number, total: number): 'used' | 'warn' | 'err' {
+	const lvl = meterLevel(used, total);
+	return lvl === 'ok' ? 'used' : lvl;
+}
+
 /** Percent of `total` (0..100), safe for 0. */
 export function pct(part: number, total: number): number {
 	if (total <= 0) return 0;

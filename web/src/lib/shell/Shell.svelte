@@ -52,7 +52,7 @@
 	});
 </script>
 
-<a href="#main" class="sr-only" style="position:absolute">Skip to content</a>
+<a href="#main" class="sr-only skip-link">Skip to content</a>
 <div class="app">
 	<Sidebar {session} machines={machines.data} />
 	<main class="main" id="main" tabindex="-1">

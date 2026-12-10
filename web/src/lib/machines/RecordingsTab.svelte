@@ -13,6 +13,7 @@
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
+	import StatusShape from '#lib/ui/StatusShape.svelte';
 	import RecordingPlayer from './RecordingPlayer.svelte';
 
 	let {
@@ -102,12 +103,14 @@
 								</span>
 								<span class="chip">{r.protocol.toUpperCase()}</span>
 								{#if live}
-									<span class="chip accent">Recording</span>
+									<span class="chip accent"><StatusShape shape="circle" size={8} />Recording</span>
 								{:else}
 									<span class="sm muted num">{formatRecordingDuration(r.duration_secs)}</span>
 								{/if}
 								{#if r.capped}
-									<span class="chip warn">Size limit reached</span>
+									<span class="chip warn">
+										<StatusShape shape="triangle" size={8} />Size limit reached
+									</span>
 								{/if}
 							</div>
 							<div class="sm muted rec-sub">
@@ -120,7 +123,7 @@
 							{#if canUse && !live}
 								<button
 									type="button"
-									class={isPlaying ? 'btn btn-sec btn-sm' : 'btn btn-pri btn-sm'}
+									class="btn btn-sec btn-sm"
 									onclick={() => (active = isPlaying ? null : r)}
 								>
 									<Icon name="play" size={14} />{isPlaying ? 'Hide player' : 'Play'}
@@ -137,7 +140,7 @@
 							{#if canManage && !live}
 								<button
 									type="button"
-									class="btn btn-gh btn-sm danger-btn"
+									class="btn btn-red btn-sm"
 									onclick={() => {
 										deleting = r;
 										deleteOpen = true;
@@ -171,7 +174,7 @@
 		<button type="button" class="btn btn-sec" onclick={() => (deleteOpen = false)}>Cancel</button>
 		<button
 			type="button"
-			class="btn btn-danger"
+			class="btn btn-des"
 			disabled={busyDelete}
 			onclick={() => void confirmDelete()}
 		>
@@ -205,7 +208,7 @@
 		padding: 12px 14px;
 		border: 1px solid var(--border);
 		border-radius: 10px;
-		background: var(--surface);
+		background: var(--card);
 	}
 	.rec-row.selected {
 		border-color: var(--primary);
@@ -226,8 +229,5 @@
 	}
 	.rec-actions {
 		flex-shrink: 0;
-	}
-	.danger-btn {
-		color: var(--status-error);
 	}
 </style>

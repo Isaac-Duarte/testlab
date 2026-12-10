@@ -12,17 +12,54 @@
 	}
 
 	// Screen readers: announce each new toast once, through regions that exist before the
-	// text arrives (a role=status added together with its text is often not read), and never
-	// the job toasts' ticking progress.
-	const newest = $derived(toasts.list[toasts.list.length - 1]);
-	const say = (t: Toast | undefined) =>
-		t ? joinSentences(t.title, t.kind === 'job' ? '' : t.body, t.hint) : '';
-	const polite = $derived(newest && newest.kind !== 'error' ? say(newest) : '');
-	const assertive = $derived(newest?.kind === 'error' ? say(newest) : '');
+	// text arrives (a role=status added together with its text is often not read), never
+	// re-announcing older toasts on dismiss and still announcing identical repeat messages.
+	const say = (t: Toast) => joinSentences(t.title, t.kind === 'job' ? '' : t.body, t.hint);
+
+	let polite = $state('');
+	let assertive = $state('');
+	let politeSeq = $state(0);
+	let assertiveSeq = $state(0);
+	let lastAnnouncedId = 0;
+	let announcedKind: Record<number, Toast['kind']> = {};
+
+	$effect(() => {
+		const list = toasts.list;
+		const nextKinds: Record<number, Toast['kind']> = {};
+		let next: Toast | undefined;
+		for (const t of list) {
+			if (t.id > lastAnnouncedId) {
+				lastAnnouncedId = t.id;
+				nextKinds[t.id] = t.kind;
+				next = t;
+			} else {
+				const prevKind = announcedKind[t.id];
+				nextKinds[t.id] = t.kind;
+				if (prevKind && prevKind !== t.kind) {
+					next = t;
+				}
+			}
+		}
+		announcedKind = nextKinds;
+		if (!next) return;
+
+		const msg = say(next);
+		if (next.kind === 'error') {
+			assertive = msg;
+			assertiveSeq += 1;
+		} else {
+			polite = msg;
+			politeSeq += 1;
+		}
+	});
 </script>
 
-<div class="sr-only" aria-live="polite" aria-atomic="true">{polite}</div>
-<div class="sr-only" aria-live="assertive" aria-atomic="true">{assertive}</div>
+<div class="sr-only" aria-live="polite" aria-atomic="true">
+	{#key politeSeq}<span>{polite}</span>{/key}
+</div>
+<div class="sr-only" aria-live="assertive" aria-atomic="true">
+	{#key assertiveSeq}<span>{assertive}</span>{/key}
+</div>
 
 <section class="toasts" aria-label="Notifications">
 	{#each toasts.visible as t (t.id)}

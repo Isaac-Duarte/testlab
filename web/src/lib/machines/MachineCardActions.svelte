@@ -38,6 +38,14 @@
 		onrestore: () => void;
 		ondelete: () => void;
 	} = $props();
+
+	let starting = $state(false);
+	async function start() {
+		if (starting) return;
+		starting = true;
+		await startMachine(m);
+		starting = false;
+	}
 </script>
 
 <div class="card-actions">
@@ -60,17 +68,32 @@
 		</a>
 		<a class="btn btn-gh btn-sm" {href}>Details</a>
 	{:else if tone === 'err'}
-		<button type="button" class="btn btn-sec btn-sm" onclick={() => startMachine(m)}>
+		<button
+			type="button"
+			class="btn btn-sec btn-sm"
+			disabled={starting}
+			onclick={() => void start()}
+		>
 			Try again
 		</button>
 		<a class="btn btn-gh btn-sm" {href}>Show details</a>
 	{:else if m.state === 'hibernated'}
-		<button type="button" class="btn btn-pri btn-sm" onclick={() => startMachine(m)}>
+		<button
+			type="button"
+			class="btn btn-pri btn-sm"
+			disabled={starting}
+			onclick={() => void start()}
+		>
 			<Icon name="play" />Resume
 		</button>
 		<a class="btn btn-gh btn-sm" {href}>Details</a>
 	{:else if m.state === 'stopped'}
-		<button type="button" class="btn btn-pri btn-sm" onclick={() => startMachine(m)}>
+		<button
+			type="button"
+			class="btn btn-pri btn-sm"
+			disabled={starting}
+			onclick={() => void start()}
+		>
 			<Icon name="play" />Start
 		</button>
 		<a class="btn btn-gh btn-sm" {href}>Details</a>

@@ -147,12 +147,12 @@
 		onreconnect={() => session?.reconnect()}
 	/>
 
-	<div class="stage">
+	<main class="stage" id="main">
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 		<div
 			class="screen"
 			bind:this={host}
-			tabindex="0"
+			tabindex={phase === 'connected' ? 0 : -1}
 			role="application"
 			aria-label={m
 				? session?.readOnly
@@ -183,7 +183,7 @@
 			oncancel={() => session?.disconnect()}
 			onretryMachine={() => void machine.refetch()}
 		/>
-	</div>
+	</main>
 </div>
 
 <style>

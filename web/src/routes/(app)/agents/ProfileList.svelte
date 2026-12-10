@@ -51,6 +51,7 @@
 {:else}
 	<section aria-label="Profiles" class="stack g-10 admin-list">
 		{#each list as p (p.id)}
+			{@const sub = `${p.tenant ? `${p.tenant}, ` : ''}${tileLine(p)}`}
 			<button
 				type="button"
 				class="tile profile-tile"
@@ -58,9 +59,7 @@
 				onclick={() => onpick?.(p.id)}
 			>
 				<span class="tile-title">{p.name}</span>
-				<span class="sm muted wrap-any">
-					{p.tenant ? `${p.tenant}, ` : ''}{tileLine(p)}
-				</span>
+				<span class="sm muted tile-sub" title={sub}>{sub}</span>
 				<span class="xs muted">
 					{p.machines ? `Used by ${plural(p.machines, 'machine')}` : 'Not used yet'}
 				</span>
@@ -102,6 +101,14 @@
 	}
 	.profile-tile {
 		gap: 4px;
+		min-width: 0;
+		overflow: hidden;
+	}
+	.tile-sub {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		max-width: 100%;
 	}
 	.tile-title {
 		font-weight: 600;

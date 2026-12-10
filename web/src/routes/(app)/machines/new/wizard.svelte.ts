@@ -100,21 +100,28 @@ export class MachineWizard {
 	created = $state<{ machine: Machine; jobId: string } | null>(null);
 
 	constructor() {
-		$effect(() => {
-			if (!this.osId && this.usableOs.length) {
-				this.osId = firstUsable(this.usableOs, page.url.searchParams.get('os'))?.id ?? '';
-			}
-		});
+		// Resolve initial OS: if ?base= points to a custom image, prefer its OS over default.
 		$effect(() => {
 			const want = page.url.searchParams.get('base');
 			const img = want ? this.imgs.data?.find((i) => i.id === want && i.custom) : undefined;
-			if (
-				img &&
-				this.osId !== img.catalog_id &&
-				this.usableOs.some((c) => c.id === img.catalog_id)
-			) {
-				this.osId = img.catalog_id;
+			if (img && this.usableOs.some((c) => c.id === img.catalog_id)) {
+				if (!this.osId) this.osId = img.catalog_id;
+				return;
 			}
+			if (!this.osId && this.usableOs.length && (!want || this.imgs.data || this.imgs.isError)) {
+				this.osId = firstUsable(this.usableOs, page.url.searchParams.get('os'))?.id ?? '';
+			}
+		});
+		// Clear stale basePick when the user switches to an OS that doesn't own it.
+		let lastOsId = '';
+		$effect(() => {
+			const cur = this.osId;
+			if (!cur) return;
+			if (lastOsId && cur !== lastOsId && this.basePick) {
+				const match = this.imgs.data?.find((i) => i.id === this.basePick);
+				if (!match || match.catalog_id !== cur) this.basePick = '';
+			}
+			lastOsId = cur;
 		});
 		// Keep custom fields seeded from the selected preset so editing starts from its values.
 		$effect(() => {
@@ -375,7 +382,7 @@ export class MachineWizard {
 			} else {
 				const res = await createMachine(req, this.cleanSnap);
 				this.created = { machine: res.machine, jobId: res.job.id };
-				this.step = 5;
+				this.go(5);
 			}
 		} catch (e) {
 			this.submitError = e;

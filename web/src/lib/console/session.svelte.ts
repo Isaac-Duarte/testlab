@@ -154,6 +154,16 @@ export class ConsoleSession {
 				retryable: false,
 				canStart: false
 			};
+		} else if (state === 'hibernated') {
+			this.problem = {
+				title: `${this.machineName} is hibernated`,
+				detail: '',
+				hint: 'Resume it to continue where you left off.',
+				code: 'conflict',
+				status: 409,
+				retryable: true,
+				canStart: true
+			};
 		} else {
 			this.problem = {
 				title: `${this.machineName} isn’t running`,

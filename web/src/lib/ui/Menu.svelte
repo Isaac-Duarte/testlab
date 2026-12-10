@@ -7,8 +7,9 @@
 	let {
 		label,
 		items,
-		size = 'md'
-	}: { label: string; items: MenuItem[]; size?: 'sm' | 'md' } = $props();
+		size = 'md',
+		dark = false
+	}: { label: string; items: MenuItem[]; size?: 'sm' | 'md'; dark?: boolean } = $props();
 </script>
 
 <DropdownMenu.Root>
@@ -20,7 +21,7 @@
 		<Icon name="more" size={size === 'sm' ? 16 : 18} />
 	</DropdownMenu.Trigger>
 	<DropdownMenu.Portal>
-		<DropdownMenu.Content class="menu" align="end" sideOffset={6}>
+		<DropdownMenu.Content class="menu {dark ? 'dark' : ''}" align="end" sideOffset={6}>
 			{#each items as item (item.label)}
 				{#if item.sep}<DropdownMenu.Separator class="menu-sep" />{/if}
 				<DropdownMenu.Item

@@ -21,11 +21,12 @@ pub fn prepare_script() -> String {
 }
 
 /// Lock down `/tmp/ControlUpEdgeDX.json` to mode `0600` after it has been pushed into the guest.
+/// Uses `sudo chmod` first because `push_file` on Tart copies into `/tmp` as `root:wheel`.
 pub fn secure_config_script() -> String {
     format!(
         "{SECURE_CONFIG_MARKER}\n\
          set -e\n\
-         chmod 0600 '{CONFIG_JSON_PATH}'\n\
+         sudo chmod 0600 '{CONFIG_JSON_PATH}' 2>/dev/null || chmod 0600 '{CONFIG_JSON_PATH}'\n\
          echo ok\n"
     )
 }

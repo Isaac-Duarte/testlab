@@ -152,6 +152,7 @@ pub struct CloudflareAccessAuth {
     jwks_url: String,
     client: reqwest::Client,
     jwks: RwLock<JwksCache>,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl CloudflareAccessAuth {
@@ -179,6 +180,7 @@ impl CloudflareAccessAuth {
             jwks_url,
             client,
             jwks: RwLock::new(JwksCache::default()),
+            refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -209,10 +211,50 @@ impl CloudflareAccessAuth {
                 last_refresh_attempt: Some(Instant::now()),
                 static_only: true,
             }),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_jwks_url(cfg: CloudflareAccessConfig, jwks_url: String) -> Self {
+        let team_domain = cfg.team_domain.trim().to_ascii_lowercase();
+        let expected_iss = format!("https://{team_domain}");
+        let allowed_emails = cfg
+            .allowed_emails
+            .into_iter()
+            .map(|e| e.trim().to_lowercase())
+            .collect();
+        Self {
+            team_domain,
+            expected_iss,
+            aud: cfg.aud,
+            allowed_emails,
+            jwks_url,
+            client: reqwest::Client::new(),
+            jwks: RwLock::new(JwksCache::default()),
+            refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
     async fn get_key(&self, kid: &str) -> LabResult<Option<RsaPublicKeyJwk>> {
+        // Fast path: warm cache hit without contending on the refresh mutex.
+        {
+            let cache = crate::read_unpoison(&self.jwks);
+            let stale = cache
+                .fetched_at
+                .is_none_or(|t| t.elapsed() >= JWKS_CACHE_TTL);
+            if !stale && let Some(k) = cache.keys.get(kid) {
+                return Ok(Some(k.clone()));
+            }
+            if cache.static_only {
+                return Ok(cache.keys.get(kid).cloned());
+            }
+        }
+
+        // Slow path: serialize outbound JWKS refresh so concurrent cold-start / key-rotation
+        // requests wait for the in-flight fetch instead of observing an empty cache.
+        let _refresh_guard = self.refresh_lock.lock().await;
+
         let needs_refresh = {
             let cache = crate::read_unpoison(&self.jwks);
             let stale = cache
@@ -238,18 +280,17 @@ impl CloudflareAccessAuth {
     }
 
     async fn refresh_jwks(&self) -> LabResult<()> {
+        // Caller holds `self.refresh_lock`.
         {
-            let mut cache = crate::write_unpoison(&self.jwks);
+            let cache = crate::read_unpoison(&self.jwks);
             if cache.static_only {
                 return Ok(());
             }
-            // Double-check cooldown under write lock so concurrent misses coalesce.
             if let Some(last) = cache.last_refresh_attempt
                 && last.elapsed() < JWKS_REFRESH_COOLDOWN
             {
                 return Ok(());
             }
-            cache.last_refresh_attempt = Some(Instant::now());
         }
 
         let resp = self.client.get(&self.jwks_url).send().await.map_err(|e| {
@@ -287,10 +328,12 @@ impl CloudflareAccessAuth {
                 parsed.insert(kid, RsaPublicKeyJwk { n, e });
             }
         }
+        let now = Instant::now();
         let mut cache = crate::write_unpoison(&self.jwks);
+        cache.last_refresh_attempt = Some(now);
         if !parsed.is_empty() {
             cache.keys = parsed;
-            cache.fetched_at = Some(Instant::now());
+            cache.fetched_at = Some(now);
         }
         Ok(())
     }
@@ -307,28 +350,35 @@ impl CloudflareAccessAuth {
         let (Some(h_b64), Some(p_b64), Some(s_b64), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
+            tracing::debug!("Cloudflare Access JWT rejected: malformed segment count");
             return Ok(None);
         };
 
         let Ok(h_bytes) = URL_SAFE_NO_PAD.decode(h_b64) else {
+            tracing::debug!("Cloudflare Access JWT rejected: invalid header base64");
             return Ok(None);
         };
         let Ok(header) = serde_json::from_slice::<JwtHeader>(&h_bytes) else {
+            tracing::debug!("Cloudflare Access JWT rejected: invalid header JSON");
             return Ok(None);
         };
         // Reject alg=none, HS256, etc.: only RS256 is accepted.
         if header.alg != "RS256" {
+            tracing::warn!(alg = %header.alg, "Cloudflare Access JWT rejected: unsupported alg");
             return Ok(None);
         }
         let Some(kid) = header.kid.as_deref().filter(|k| !k.is_empty()) else {
+            tracing::debug!("Cloudflare Access JWT rejected: missing kid");
             return Ok(None);
         };
 
         let Some(key) = self.get_key(kid).await? else {
+            tracing::warn!(kid, "Cloudflare Access JWT rejected: unknown kid");
             return Ok(None);
         };
 
         let Ok(sig) = URL_SAFE_NO_PAD.decode(s_b64) else {
+            tracing::debug!("Cloudflare Access JWT rejected: invalid signature base64");
             return Ok(None);
         };
         let signing_input = format!("{h_b64}.{p_b64}");
@@ -340,18 +390,26 @@ impl CloudflareAccessAuth {
             .verify(&RSA_PKCS1_2048_8192_SHA256, signing_input.as_bytes(), &sig)
             .is_err()
         {
+            tracing::warn!(kid, "Cloudflare Access JWT rejected: invalid signature");
             return Ok(None);
         }
 
         let Ok(p_bytes) = URL_SAFE_NO_PAD.decode(p_b64) else {
+            tracing::debug!("Cloudflare Access JWT rejected: invalid payload base64");
             return Ok(None);
         };
         let Ok(claims) = serde_json::from_slice::<CfAccessClaims>(&p_bytes) else {
+            tracing::debug!("Cloudflare Access JWT rejected: invalid payload JSON");
             return Ok(None);
         };
 
         // Validate issuer.
         if claims.iss.as_deref() != Some(self.expected_iss.as_str()) {
+            tracing::warn!(
+                expected = %self.expected_iss,
+                got = ?claims.iss,
+                "Cloudflare Access JWT rejected: issuer mismatch"
+            );
             return Ok(None);
         }
         // Validate audience (string or array).
@@ -363,34 +421,53 @@ impl CloudflareAccessAuth {
             None => false,
         };
         if !aud_ok {
+            tracing::warn!("Cloudflare Access JWT rejected: audience mismatch");
             return Ok(None);
         }
 
         // Validate exp / iat / nbf with 60s leeway.
         let now_ts = OffsetDateTime::now_utc().unix_timestamp();
         let Some(exp) = claims.exp else {
+            tracing::warn!("Cloudflare Access JWT rejected: missing exp");
             return Ok(None);
         };
         if now_ts > exp + JWT_LEEWAY_SECS {
+            tracing::warn!(exp, now = now_ts, "Cloudflare Access JWT rejected: expired");
             return Ok(None);
         }
         let Some(iat) = claims.iat else {
+            tracing::warn!("Cloudflare Access JWT rejected: missing iat");
             return Ok(None);
         };
         if iat > now_ts + JWT_LEEWAY_SECS {
+            tracing::warn!(
+                iat,
+                now = now_ts,
+                "Cloudflare Access JWT rejected: iat in the future"
+            );
             return Ok(None);
         }
         if let Some(nbf) = claims.nbf
             && nbf > now_ts + JWT_LEEWAY_SECS
         {
+            tracing::warn!(
+                nbf,
+                now = now_ts,
+                "Cloudflare Access JWT rejected: nbf in the future"
+            );
             return Ok(None);
         }
 
         // Require human app JWT: reject Service Token JWTs (which lack `sub` and `email`).
         if claims.token_type.as_deref() != Some("app") {
+            tracing::warn!(
+                token_type = ?claims.token_type,
+                "Cloudflare Access JWT rejected: non-app token type"
+            );
             return Ok(None);
         }
         if claims.sub.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            tracing::warn!("Cloudflare Access JWT rejected: missing sub");
             return Ok(None);
         }
         let Some(email) = claims
@@ -399,11 +476,16 @@ impl CloudflareAccessAuth {
             .map(|e| e.trim().to_lowercase())
             .filter(|e| !e.is_empty() && e.contains('@'))
         else {
+            tracing::warn!("Cloudflare Access JWT rejected: missing or invalid email");
             return Ok(None);
         };
 
         // Mandatory allowlist: no open signup.
         if !self.allowed_emails.iter().any(|allowed| allowed == &email) {
+            tracing::warn!(
+                email = %email,
+                "Cloudflare Access JWT forbidden: email not in allowed_emails"
+            );
             return Err(LabError::forbidden(
                 "Your account is not authorized to use this Testlab instance",
                 Some("Ask the Testlab administrator to add your email to allowed_emails."),
@@ -1012,6 +1094,97 @@ mod tests {
             )
         );
         assert!(auth.verify_jwt(&unsigned).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_start_coalesces_single_jwks_fetch() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::routing::get;
+
+        let (kp, jwk) = test_rsa_keypair();
+        let jwks_body = serde_json::json!({
+            "keys": [{
+                "kty": "RSA",
+                "kid": "k1",
+                "n": URL_SAFE_NO_PAD.encode(&jwk.n),
+                "e": URL_SAFE_NO_PAD.encode(&jwk.e),
+            }]
+        })
+        .to_string();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let body_clone = jwks_body.clone();
+        let app = Router::new().route(
+            "/cdn-cgi/access/certs",
+            get(move || {
+                let hits = hits_clone.clone();
+                let body = body_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    // Simulate real HTTPS latency so concurrent callers pile up while in flight.
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    ([(header::CONTENT_TYPE, "application/json")], body)
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let auth = Arc::new(CloudflareAccessAuth::with_jwks_url(
+            CloudflareAccessConfig {
+                team_domain: "your-team.cloudflareaccess.com".into(),
+                aud: vec!["aud-web-123".into()],
+                allowed_emails: vec!["isaac@example.com".into()],
+            },
+            format!("http://{addr}/cdn-cgi/access/certs"),
+        ));
+
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let jwt = sign_jwt(
+            &kp,
+            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
+            &serde_json::json!({
+                "iss": "https://your-team.cloudflareaccess.com",
+                "aud": ["aud-web-123"],
+                "exp": now + 300,
+                "iat": now - 10,
+                "type": "app",
+                "sub": "user-123",
+                "email": "isaac@example.com",
+            }),
+        );
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let auth = auth.clone();
+            let jwt = jwt.clone();
+            tasks.push(tokio::spawn(async move { auth.verify_jwt(&jwt).await }));
+        }
+
+        for task in tasks {
+            let resolved = task
+                .await
+                .unwrap()
+                .expect("verify_jwt should not error")
+                .expect("concurrent cold-start caller must not return None (401)");
+            assert_eq!(resolved.identity.login, "isaac@example.com");
+            assert_eq!(resolved.method, AuthMethod::CloudflareAccess);
+        }
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "all concurrent cold-start callers must coalesce onto a single JWKS fetch"
+        );
+        server.abort();
     }
 
     #[test]

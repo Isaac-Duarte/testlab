@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { capacity, GIB, machine, user } from '#lib/test-fixtures.js';
-import { howManyFit, hostRam, meterLevel, pendingMib, quotaUse, sizeCost } from './capacity.js';
+import { capacity, GIB, machine, node, nodeCapacity, user } from '#lib/test-fixtures.js';
+import {
+	activeProviderCount,
+	howManyFit,
+	hostRam,
+	meterLevel,
+	nodeRam,
+	pendingMib,
+	pendingMibFor,
+	quotaUse,
+	sizeCost,
+	tartNode
+} from './capacity.js';
 
 describe('hostRam', () => {
 	it('takes the held-back RAM off the top and clamps free to the pool', () => {
@@ -115,6 +126,110 @@ describe('batch creation (several at once)', () => {
 		expect(four.host.addMib).toBe(16 * GIB);
 		expect(howManyFit(small, ctx, 4)).toBe(3);
 		expect(howManyFit(small, { ...ctx, me: user({ role: 'admin' }) }, 10)).toBe(6);
+	});
+	it('isolates pending RAM per provider so Linux and Tart pools do not interfere', () => {
+		const ms = [
+			machine({ id: 'm1', provider: 'libvirt', state: 'creating' }),
+			machine({
+				id: 'm2',
+				provider: 'tart',
+				os: 'mac_os',
+				os_variant: 'macos-26',
+				state: 'starting',
+				resources: { vcpus: 6, memory_mib: 12 * GIB, disk_gib: 64 }
+			}),
+			machine({ id: 'm3', provider: 'tart', os: 'mac_os', state: 'running' })
+		];
+		expect(pendingMibFor(ms, 'libvirt')).toBe(8 * GIB);
+		expect(pendingMibFor(ms, 'tart')).toBe(12 * GIB);
+		expect(activeProviderCount(ms, 'tart')).toBe(2);
+		expect(activeProviderCount(ms, 'libvirt')).toBe(1);
+	});
+});
+
+describe('remote Mac node capacity', () => {
+	const macMedium = { vcpus: 6, memory_mib: 12 * GIB, disk_gib: 64 };
+
+	it('computes nodeRam and locates the Tart node in HostCapacity', () => {
+		const n = node();
+		const cap = capacity({ nodes: [n] });
+		expect(tartNode(cap)?.id).toBe('mac-node');
+		expect(tartNode(capacity())).toBeUndefined();
+		const r = nodeRam(n.capacity!, 4 * GIB);
+		expect(r.poolMib).toBe(32 * GIB);
+		expect(r.freeMib).toBe(16 * GIB);
+		expect(r.usedMib).toBe(16 * GIB);
+	});
+
+	it('sizes a macOS machine against the online Tart node RAM and VM slot limit', () => {
+		const n = node({
+			capacity: nodeCapacity({
+				memory_total_mib: 48 * GIB,
+				memory_available_mib: 36 * GIB,
+				memory_reserved_mib: 16 * GIB,
+				max_vms: 2,
+				running_vms: 1
+			})
+		});
+		const fits = sizeCost(macMedium, {
+			cap: capacity({ nodes: [n] }),
+			me: user(),
+			owned: [],
+			node: n
+		});
+		expect(fits.fits).toBe(true);
+		expect(fits.line).toBe('Uses 12 GB of 20 GB free on MacBook Pro');
+		expect(fits.host.freeAfterMib).toBe(8 * GIB);
+
+		// Batch of 2 fails slot limit (1/2 running -> only 1 slot free).
+		const two = sizeCost(
+			macMedium,
+			{
+				cap: capacity({ nodes: [n] }),
+				me: user({ role: 'admin' }),
+				owned: [],
+				node: n
+			},
+			2
+		);
+		expect(two.fits).toBe(false);
+		expect(two.problems.map((p) => p.kind)).toContain('node-slots');
+		expect(
+			howManyFit(macMedium, { cap: capacity({ nodes: [n] }), me: user(), owned: [], node: n }, 2)
+		).toBe(1);
+	});
+
+	it('rejects when the Mac node is at its VM slot limit or offline', () => {
+		const full = node({ capacity: nodeCapacity({ max_vms: 1, running_vms: 1 }) });
+		const atCap = sizeCost(macMedium, {
+			cap: capacity({ nodes: [full] }),
+			me: user({ role: 'admin' }),
+			owned: [],
+			node: full
+		});
+		expect(atCap.fits).toBe(false);
+		expect(atCap.tag).toBe('Won’t fit');
+		expect(atCap.problems[0]?.kind).toBe('node-slots');
+
+		const off = node({ status: 'offline' });
+		const offlineCost = sizeCost(macMedium, {
+			cap: capacity({ nodes: [off] }),
+			me: user({ role: 'admin' }),
+			owned: [],
+			node: off
+		});
+		expect(offlineCost.fits).toBe(false);
+		expect(offlineCost.tag).toBe('Offline');
+		expect(offlineCost.problems[0]?.kind).toBe('node-offline');
+
+		const missing = sizeCost(macMedium, {
+			cap: capacity(),
+			me: user({ role: 'admin' }),
+			owned: [],
+			node: null
+		});
+		expect(missing.fits).toBe(false);
+		expect(missing.problems[0]?.kind).toBe('node-offline');
 	});
 });
 

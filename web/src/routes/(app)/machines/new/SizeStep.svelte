@@ -6,7 +6,7 @@
 	import type { NetShaping } from '#lib/api/types/NetShaping.js';
 	import type { NetworkOptions } from '#lib/api/types/NetworkOptions.js';
 	import type { SizePreset } from '#lib/api/types/SizePreset.js';
-	import type { Cost } from '#lib/domain/capacity.js';
+	import { tartNode, type Cost } from '#lib/domain/capacity.js';
 	import { CUSTOM_LIMITS, PRESETS, presetBlurb, type OsChoice } from '#lib/domain/catalog.js';
 	import { EXPIRY_LIMITS } from '#lib/domain/lifecycle.js';
 	import type { NetChoice } from '#lib/domain/network.js';
@@ -64,12 +64,17 @@
 		expiryProblem: string;
 		keptText: string;
 	} = $props();
+
+	const isMac = $derived(os.os === 'mac_os');
+	const macNode = $derived(tartNode(capacity));
 </script>
 
 <div>
 	<h2 id="wizard-step" tabindex="-1" class="step-heading">Choose a size</h2>
 	<p class="sm muted step-sub">
-		RAM comes from the shared host. Each bar shows what the size would take. <LearnMore
+		{isMac
+			? `RAM and VM slots come from ${macNode?.name ?? 'the connected Mac node'}.`
+			: 'RAM comes from the shared host.'} Each bar shows what the size would take. <LearnMore
 			page="sizes"
 			about="sizes and quotas"
 		/>
@@ -106,7 +111,11 @@
 </div>
 
 <div class="row legend">
-	<span><span class="key m-used"></span>Already in use on the host</span>
+	<span>
+		<span class="key m-used"></span>Already in use on {isMac
+			? (macNode?.name ?? 'the Mac node')
+			: 'the host'}
+	</span>
 	<span><span class="key m-add stripes"></span>This machine would add</span>
 	<span><span class="key free"></span>Free</span>
 </div>
@@ -170,23 +179,39 @@
 					{customProblem ||
 						[
 							minimum,
-							capacity
-								? `The host has ${capacity.cpu_threads} CPU threads, shared by all machines. 8 vCPU or less is a good limit.`
-								: ''
+							isMac
+								? macNode?.capacity
+									? `${macNode.name} has ${macNode.capacity.cpu_threads} CPU threads.`
+									: ''
+								: capacity
+									? `The host has ${capacity.cpu_threads} CPU threads, shared by all machines. 8 vCPU or less is a good limit.`
+									: ''
 						]
 							.filter(Boolean)
 							.join(' ')}
 				</p>
 			</fieldset>
 			<div class="span-full">
-				<NetPicker
-					id="net"
-					opts={netOptions}
-					bind:choice={netChoice}
-					bind:group={netGroup}
-					bind:shaping={netShaping}
-					label="Network"
-				/>
+				{#if isMac}
+					<div class="field">
+						<label class="label" for="net-mac">Network</label>
+						<select id="net-mac" class="input" disabled aria-describedby="net-mac-help">
+							<option value="normal" selected>Normal</option>
+						</select>
+						<span id="net-mac-help" class="help">
+							Network conditions (offline, isolated, slow) aren’t supported on macOS machines.
+						</span>
+					</div>
+				{:else}
+					<NetPicker
+						id="net"
+						opts={netOptions}
+						bind:choice={netChoice}
+						bind:group={netGroup}
+						bind:shaping={netShaping}
+						label="Network"
+					/>
+				{/if}
 			</div>
 			<div class="field">
 				<label class="label" for="exp">Delete automatically</label>

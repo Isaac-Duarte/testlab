@@ -1,6 +1,6 @@
 //! Domain-grouped subcommand handlers and shared execution context for `labctl`.
 //!
-//! - [`host`]: local doctor/migration commands and host-wide API views (`me`, `capacity`, `catalog`, `jobs`).
+//! - [`host`]: local doctor/migration commands and host-wide API views (`me`, `capacity`, `nodes`, `catalog`, `jobs`).
 //! - [`machines`]: machine creation, lifecycle, snapshots, archiving, expiry, and login reveal.
 //! - [`network`]: live network condition management and preset listing.
 //! - [`images`]: image library management and build logs.
@@ -137,6 +137,7 @@ pub(crate) async fn dispatch_api(
         }
         Command::Me => host::me(ctx).await?,
         Command::Capacity => host::capacity(ctx).await?,
+        Command::Nodes => host::nodes(ctx).await?,
         Command::Catalog => host::catalog(ctx).await?,
         Command::Jobs { machine } => host::jobs(ctx, machine).await?,
         Command::Machines { all } => machines::list(ctx, all).await?,

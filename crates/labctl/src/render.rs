@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use lab_core::{
     AgentMethod, AgentOsMethod, AgentProfile, CatalogResponse, HostCapacity, Image, ImageState,
-    InstallerSource, Job, Machine, MachineAgent, MachineLogin, Snapshot, User,
+    InstallerSource, Job, Machine, MachineAgent, MachineLogin, NodeInfo, Snapshot, User,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -363,7 +363,62 @@ pub fn capacity(c: &HostCapacity) -> String {
         out.push_str("\nStorage:\n");
         out.push_str(&storage(&c.storage));
     }
+    if !c.nodes.is_empty() {
+        out.push_str("\nNodes:\n");
+        out.push_str(&nodes(&c.nodes));
+    }
     out
+}
+
+/// Remote compute nodes (`labctl nodes` and the `Nodes:` section of `labctl capacity`).
+pub fn nodes(ns: &[NodeInfo]) -> String {
+    if ns.is_empty() {
+        return "No remote compute nodes configured.\n".into();
+    }
+    let rows: Vec<Vec<String>> = ns
+        .iter()
+        .map(|n| {
+            let (vms, ram, disk) = match &n.capacity {
+                Some(cap) => {
+                    let usable = cap
+                        .memory_available_mib
+                        .saturating_sub(cap.memory_reserved_mib);
+                    (
+                        format!("{}/{}", cap.running_vms, cap.max_vms),
+                        format!("{} free of {}", mib(usable), mib(cap.memory_total_mib)),
+                        format!(
+                            "{} GiB free of {} GiB",
+                            cap.disk_free_gib, cap.disk_total_gib
+                        ),
+                    )
+                }
+                None => ("-".into(), "-".into(), "-".into()),
+            };
+            vec![
+                n.name.clone(),
+                n.id.clone(),
+                label(&n.provider),
+                label(&n.status),
+                vms,
+                ram,
+                disk,
+                n.last_seen_at.as_ref().map_or_else(|| "-".into(), when),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "NAME",
+            "ID",
+            "PROVIDER",
+            "STATUS",
+            "VMS",
+            "RAM",
+            "DISK",
+            "LAST SEEN",
+        ],
+        &rows,
+    )
 }
 
 fn gb(b: u64) -> String {
@@ -752,10 +807,78 @@ Member since: 1970-01-01 00:00Z
             disk_free_gib: 155,
             cpu_threads: 48,
             storage: vec![],
+            nodes: vec![],
         };
         let text = capacity(&c);
         assert!(text.starts_with("Memory:      40 GiB available of 64 GiB (16 GiB kept back for other services, so 24 GiB for new machines)\n"), "{text}");
         assert!(text.contains("CPU threads: 48\n"));
+        assert!(!text.contains("Nodes:\n"), "{text}");
+    }
+
+    #[test]
+    fn nodes_table_and_capacity_with_nodes() {
+        use lab_core::{NodeCapacity, NodeStatus, ProviderKind};
+
+        assert_eq!(nodes(&[]), "No remote compute nodes configured.\n");
+
+        let online = NodeInfo {
+            id: "mac-node".into(),
+            name: "MacBook Pro".into(),
+            provider: ProviderKind::Tart,
+            status: NodeStatus::Online,
+            version: Some("0.1.0".into()),
+            last_seen_at: Some(OffsetDateTime::UNIX_EPOCH),
+            capacity: Some(NodeCapacity {
+                hostname: "macbook-pro.local".into(),
+                memory_total_mib: 49_152,
+                memory_available_mib: 36_864,
+                memory_reserved_mib: 16_384,
+                disk_total_gib: 1000,
+                disk_free_gib: 420,
+                cpu_threads: 14,
+                max_vms: 2,
+                running_vms: 1,
+                cached_images: vec!["ghcr.io/cirruslabs/macos-tahoe-base:latest".into()],
+            }),
+        };
+        let offline = NodeInfo {
+            id: "mac-mini".into(),
+            name: "Mac mini".into(),
+            provider: ProviderKind::Tart,
+            status: NodeStatus::Offline,
+            version: None,
+            last_seen_at: None,
+            capacity: None,
+        };
+
+        let table_out = nodes(&[online.clone(), offline]);
+        assert!(
+            table_out.starts_with("NAME         ID        PROVIDER  STATUS   VMS  RAM"),
+            "{table_out}"
+        );
+        assert!(
+            table_out.contains("MacBook Pro  mac-node  tart      online   1/2  20 GiB free of 48 GiB  420 GiB free of 1000 GiB  1970-01-01 00:00Z\n"),
+            "{table_out}"
+        );
+        assert!(
+            table_out.contains("Mac mini     mac-mini  tart      offline  -    -                      -                         -\n"),
+            "{table_out}"
+        );
+
+        let c = HostCapacity {
+            hostname: "labhost".into(),
+            memory_total_mib: 65536,
+            memory_available_mib: 40960,
+            memory_reserved_mib: 16384,
+            disk_total_gib: 228,
+            disk_free_gib: 155,
+            cpu_threads: 48,
+            storage: vec![],
+            nodes: vec![online],
+        };
+        let cap_out = capacity(&c);
+        assert!(cap_out.contains("\nNodes:\nNAME"), "{cap_out}");
+        assert!(cap_out.contains("MacBook Pro"), "{cap_out}");
     }
 
     #[test]

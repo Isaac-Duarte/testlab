@@ -13,7 +13,7 @@ use lab_core::{
     CreateMachineRequest, CreateMachineResponse, GuestExecRequest, GuestExecResponse,
     GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest, HostCapacity, Image, Job,
     JobLogLine, Machine, MachineAgent, MachineLogin, MakeImageRequest, MakeImageResponse,
-    MouseRequest, MouseResponse, NetworkCondition, NetworkOptions, ResizeMachineRequest,
+    MouseRequest, MouseResponse, NetworkCondition, NetworkOptions, NodeInfo, ResizeMachineRequest,
     SendKeysRequest, SendKeysResponse, Snapshot, UiTreeRequest, UiTreeResponse,
     UnlockGuestResponse, UpdateMachineRequest, User, WaitGuestRequest, WaitGuestResponse,
 };
@@ -775,6 +775,11 @@ impl Client {
 
     pub async fn capacity(&self) -> ClientResult<(HostCapacity, Value)> {
         self.get("/api/host/capacity").await
+    }
+
+    /// List configured remote compute nodes (`GET /api/nodes`).
+    pub async fn nodes(&self) -> ClientResult<(Vec<NodeInfo>, Value)> {
+        self.get("/api/nodes").await
     }
 
     /// Find a machine by id, unique id prefix (as shown by `labctl machines`) or name.

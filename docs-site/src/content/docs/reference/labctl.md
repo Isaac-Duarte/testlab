@@ -37,7 +37,8 @@ Commands:
   snapshot         Take a snapshot of a machine
   revert           Revert a machine to a snapshot
   jobs             Recent jobs (newest first)
-  capacity         Host capacity: memory, disk, CPU
+  capacity         Host capacity: memory, disk, CPU, and any connected remote compute nodes
+  nodes            Remote compute nodes (e.g. Apple Silicon Mac Tart nodes): status, RAM, disk, and VM slots
   catalog          What can be created right now (and why not), with the size presets
   images           The image library: installer discs and golden images
   image            Manage the image library (admins): add, download, build, delete
@@ -1035,9 +1036,45 @@ Options:
 ## labctl capacity
 
 ```text
-Host capacity: memory, disk, CPU
+Host capacity: memory, disk, CPU, and any connected remote compute nodes
 
 Usage: labctl capacity [OPTIONS]
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl nodes
+
+```text
+Remote compute nodes (e.g. Apple Silicon Mac Tart nodes): status, RAM, disk, and VM slots
+
+Usage: labctl nodes [OPTIONS]
 
 Options:
       --url <URL>

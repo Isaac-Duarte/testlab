@@ -57,7 +57,7 @@ const KNOWN: Record<string, { name: string; kind: OsKind; prefix: string; termin
 		prefix: 'ubuntu-srv',
 		terminal: true
 	},
-	'macos-15': { name: 'macOS 15', kind: 'mac', prefix: 'macos' }
+	'macos-26': { name: 'macOS 26', kind: 'mac', prefix: 'macos' }
 };
 
 const FAMILY_NAMES: Record<OsFamily, string> = {
@@ -209,8 +209,8 @@ export function presetBlurb(
 }
 
 /**
- * A preset's resources: labd's (`GET /api/catalog` presets, one set for Windows and one for
- * everything else) when loaded, else the same numbers as `lab_core::Resources::preset`.
+ * A preset's resources: labd's (`GET /api/catalog` presets) when loaded, else the same
+ * numbers as `lab_core::Resources::preset`.
  */
 export function presetResources(
 	size: SizePreset,
@@ -218,9 +218,19 @@ export function presetResources(
 	presets?: CatalogPreset[]
 ): Resources | null {
 	if (size === 'custom') return null;
-	const fam: OsFamily = os === 'windows' ? 'windows' : 'linux';
-	const p = presets?.find((x) => x.id === size && x.os === fam);
+	const p = presets?.find((x) => x.id === size && x.os === os);
 	if (p) return { vcpus: p.vcpus, memory_mib: p.memory_mib, disk_gib: p.disk_gib };
+	if (os === 'mac_os') {
+		switch (size) {
+			case 'small':
+				return { vcpus: 4, memory_mib: 8192, disk_gib: 50 };
+			case 'medium':
+				return { vcpus: 6, memory_mib: 12288, disk_gib: 64 };
+			case 'large':
+				return { vcpus: 8, memory_mib: 16384, disk_gib: 80 };
+		}
+		return null;
+	}
 	const win = os === 'windows';
 	switch (size) {
 		case 'small':

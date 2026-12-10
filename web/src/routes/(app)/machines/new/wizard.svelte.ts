@@ -3,6 +3,7 @@ import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { NetShaping } from '#lib/api/types/NetShaping.js';
+import type { ProviderKind } from '#lib/api/types/ProviderKind.js';
 import type { Resources } from '#lib/api/types/Resources.js';
 import type { SizePreset } from '#lib/api/types/SizePreset.js';
 import { createMachine, createMachinesBatch } from '#lib/data/actions.js';
@@ -17,7 +18,15 @@ import {
 	networkOptionsQuery
 } from '#lib/data/queries.svelte.js';
 import { usableProfiles } from '#lib/domain/agent.js';
-import { howManyFit, hostRam, pendingMib, sizeCost } from '#lib/domain/capacity.js';
+import {
+	activeProviderCount,
+	hostRam,
+	howManyFit,
+	nodeRam,
+	pendingMibFor,
+	sizeCost,
+	tartNode
+} from '#lib/domain/capacity.js';
 import {
 	CUSTOM_LIMITS,
 	PRESETS,
@@ -123,6 +132,12 @@ export class MachineWizard {
 				if (ok) this.preset = ok.p.id;
 			}
 		});
+		// Remote macOS (Tart) machines only support normal networking.
+		$effect(() => {
+			if (this.isMac && this.netChoice !== 'normal') {
+				this.netChoice = 'normal';
+			}
+		});
 	}
 
 	choices = $derived(choicesFrom(this.cat.data?.os));
@@ -137,14 +152,19 @@ export class MachineWizard {
 	base = $derived(this.bases.find((i) => i.id === this.basePick));
 	baseAgent = $derived(!!this.base?.custom?.agent_version);
 
+	isMac = $derived(this.os.os === 'mac_os');
+	macNode = $derived(tartNode(this.cap.data));
+	provider = $derived<ProviderKind>(this.isMac ? 'tart' : 'libvirt');
 	owned = $derived(this.session.mine(this.machines.data));
 	takenNames = $derived(this.owned.map((m) => m.name));
-	pending = $derived(pendingMib(this.machines.data ?? []));
+	pending = $derived(pendingMibFor(this.machines.data ?? [], this.provider));
+	activeTartVms = $derived(activeProviderCount(this.machines.data ?? [], 'tart'));
 	ctx = $derived({
 		cap: this.cap.data,
 		me: this.session.me,
 		owned: this.owned,
-		pending: this.pending
+		pending: this.pending,
+		...(this.isMac ? { node: this.macNode ?? null, nodeActive: this.activeTartVms } : {})
 	});
 	n = $derived(
 		Number.isInteger(this.count) && this.count >= 1 && this.count <= BATCH_MAX ? this.count : 1
@@ -198,8 +218,10 @@ export class MachineWizard {
 	);
 	netText = $derived(netLabel(this.netCondition, this.netOpts.data?.presets));
 	netProblem = $derived(
-		unavailable(this.netChoice, this.netOpts.data) ??
-			(this.netChoice === 'custom' ? shapingProblem(this.netShaping, this.netOpts.data) : '')
+		this.isMac && this.netChoice !== 'normal'
+			? 'Network conditions (offline, isolated, slow) are not supported on macOS machines.'
+			: (unavailable(this.netChoice, this.netOpts.data) ??
+					(this.netChoice === 'custom' ? shapingProblem(this.netShaping, this.netOpts.data) : ''))
 	);
 	expiryDays = $derived(
 		this.expiry === 'never'
@@ -306,7 +328,15 @@ export class MachineWizard {
 	);
 	createAt = $derived(planIndex(this.job, this.plan.length));
 	ready = $derived(this.job?.state === 'succeeded');
-	ram = $derived(this.cap.data ? hostRam(this.cap.data, this.pending) : null);
+	ram = $derived(
+		this.isMac
+			? this.macNode?.status === 'online' && this.macNode.capacity
+				? nodeRam(this.macNode.capacity, this.pending)
+				: null
+			: this.cap.data
+				? hostRam(this.cap.data, this.pending)
+				: null
+	);
 
 	go = (target: number) => {
 		this.step = target;
@@ -334,7 +364,7 @@ export class MachineWizard {
 			agent_profile_id: this.agentProfile?.id,
 			base_image_id: this.base?.id,
 			...(this.expiryDays !== null ? { expires_in_days: this.expiryDays } : {}),
-			...(this.netCondition.mode !== 'normal'
+			...(!this.isMac && this.netCondition.mode !== 'normal'
 				? { network_condition: $state.snapshot(this.netCondition) }
 				: {})
 		};

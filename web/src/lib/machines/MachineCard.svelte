@@ -102,7 +102,7 @@
 	const lifecycle = lifecycleQuery();
 	const expiry = $derived(expiryChip(m, lifecycle.data, clock.now));
 	const idleSoon = $derived(
-		busy ? null : idleWarning(m, clock.now, lifecycle.data?.idle_action ?? 'stop')
+		busy ? null : idleWarning(m, clock.now, lifecycle.data?.idle_action ?? 'hibernate')
 	);
 	const viewers = $derived(viewerCountLabel(m.active_consoles));
 </script>

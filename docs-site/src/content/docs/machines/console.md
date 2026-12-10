@@ -61,7 +61,7 @@ Console sessions can be recorded to `.guac` files stored under `<data_dir>/recor
 
 ## Inactivity timeout
 
-An open console disconnects automatically after 30 minutes with no keyboard, mouse, or clipboard input (admins can adjust `console_idle_timeout_secs` in `labd.toml`, or set `0` to disable it). After an inactivity disconnect, the console does not reconnect on its own so unused machines can be stopped by idle auto-stop. Press **Reconnect** whenever you are ready to continue.
+An open console disconnects automatically after 30 minutes with no keyboard, mouse, or clipboard input (admins can adjust `console_idle_timeout_secs` in `labd.toml`, or set `0` to disable it). After an inactivity disconnect, the console does not reconnect on its own so unused machines can be hibernated or stopped automatically. Press **Reconnect** whenever you are ready to continue.
 
 ## Troubleshooting messages
 

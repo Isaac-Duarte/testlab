@@ -26,4 +26,4 @@ New members get 16 vCPU, 32 GB RAM, 400 GB disk and 3 running machines unless an
 
 ## Machine sizes
 
-See [sizes](/docs/machines/create/#sizes). Windows Medium is 8 GB RAM, so a host with 64 GB and the default 16 GB reserve fits about five or six Windows machines running at once. [Idle stop](/docs/admin/cleanup/) frees RAM held by forgotten machines.
+See [sizes](/docs/machines/create/#sizes). Windows Medium is 8 GB RAM, so a host with 64 GB and the default 16 GB reserve fits about five or six Windows machines running at once. [Idle hibernation and stop](/docs/admin/cleanup/) frees RAM held by forgotten machines.

@@ -13,6 +13,6 @@ description: Open Testlab, create a machine, open it, take a snapshot and reset 
 
 5. **Reset.** To undo everything since setup, choose **More actions → Reset to clean…**. To return to your own snapshot, press **Go back to this** next to it. Both offer to snapshot the current state first, so you can change your mind.
 
-When you're done, **Stop** the machine: stopped machines use no RAM. Running machines nobody uses are [stopped automatically](/docs/machines/lifecycle/) after a few hours.
+When you're done, **Hibernate** or **Stop** the machine: neither uses RAM. Running machines nobody uses are [hibernated automatically](/docs/machines/lifecycle/) after a few hours.
 
 Next: [sizes and quotas](/docs/machines/create/), [snapshots](/docs/machines/snapshots/), [the console](/docs/machines/console/).

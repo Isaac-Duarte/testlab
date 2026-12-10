@@ -44,6 +44,12 @@ A shared machine still belongs to its owner: it counts against the owner's quota
 
 **Why:** RAM is the host's real limit (about 5-6 Windows machines), and forgotten machines hold it. A direct delete is what people expect from "Deletes itself"; archiving covers "keep it, but off the host".
 
+## Amendment to #3: idle hibernation as default (2026-12-10)
+
+**Decision:** `lifecycle.idle_action` defaults to `hibernate` instead of `stop` (still after `idle_stop_hours`, default 4; 0 = off). A database migration upgrades installations still on the untouched default to `hibernate` while preserving explicit admin `stop` choices. When idle hibernation cannot run because the backend does not support it (such as a macOS/Tart node with hibernation disabled) or the host save directory lacks free disk space (`ENOSPC` / capacity preflight), `labd` automatically falls back to stopping the machine instead of leaving it running. Resuming a hibernated machine runs a best-effort guest clock sync via QEMU Guest Agent so TLS, auth, and ControlUp agent telemetry do not suffer clock skew after long hibernation.
+
+**Why:** Idle hibernation frees the same host RAM and vCPU quotas as idle stop while preserving open windows and active sessions across breaks. Automatic fallback to `stop` ensures forgotten machines still release RAM on unsupported nodes or tight root filesystems, and clock sync on resume prevents stale guest clocks from breaking HTTPS or agent reporting.
+
 ## UI copy (2026-12-08)
 
 All user-facing copy follows [docs/voice.md](../voice.md): concise product voice for engineers; no "teammate"; infrastructure (originally Tailscale, later Cloudflare Access per [ADR-0006](0006-cloudflare-access-and-remote-mcp.md), and `labd`) named only where the user must act on it.

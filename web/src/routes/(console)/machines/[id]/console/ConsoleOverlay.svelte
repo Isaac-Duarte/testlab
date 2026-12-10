@@ -98,8 +98,8 @@
 				{idleMessage || 'Disconnected due to inactivity'}
 			</h1>
 			<p id="idle-d" class="phint">
-				The machine is still running, but it may stop automatically if it stays idle. Reconnect to
-				continue.
+				The machine is still running, but it may hibernate or stop automatically if it stays idle.
+				Reconnect to continue.
 			</p>
 			<div class="row action-row">
 				<button type="button" class="btn btn-pri" onclick={onreconnect}>Reconnect</button>

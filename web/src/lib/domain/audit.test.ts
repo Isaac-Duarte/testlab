@@ -454,6 +454,36 @@ describe('describeAudit', () => {
 		});
 		expect(
 			describeAudit(
+				entry('machine.stop', {
+					name: 'win11-dana',
+					reason: 'idle',
+					idle_hours: 4,
+					fallback_from: 'hibernate',
+					fallback_reason: 'capacity'
+				})
+			)
+		).toMatchObject({
+			what: 'Stopped machine',
+			on: 'win11-dana',
+			details: 'Idle for 4 h (fallback from hibernate: low save space)'
+		});
+		expect(
+			describeAudit(
+				entry('machine.stop', {
+					name: 'mac-dana',
+					reason: 'idle',
+					idle_hours: 4,
+					fallback_from: 'hibernate',
+					fallback_reason: 'unsupported'
+				})
+			)
+		).toMatchObject({
+			what: 'Stopped machine',
+			on: 'mac-dana',
+			details: 'Idle for 4 h (fallback from hibernate: hibernate unsupported)'
+		});
+		expect(
+			describeAudit(
 				entry(
 					'host.lifecycle',
 					{

@@ -156,6 +156,12 @@ The short version:
   then the same without `--dry-run`, then `sudo deploy/install.sh --skip-build`.
 - `labctl doctor` checks each location: it exists, `labd` can write to it, its drive is
   mounted, and there's free space. It warns if `data_dir` is on a spinning or USB disk.
+- **Hibernation save space (`/var/lib/libvirt/qemu/save`):** idle hibernation is on by default
+  (4 hours). Libvirt saves hibernated VM memory images under `/var/lib/libvirt/qemu/save`
+  (often on `/`, separate from `data_dir`). If `/` is small, bind-mount a directory on your
+  `data_dir` disk onto `/var/lib/libvirt/qemu/save` (see
+  [docs/storage.md](../docs/storage.md#hibernation-save-directory-varliblibvirtqemusave));
+  if save space runs low, idle hibernation automatically falls back to stopping the machine.
 
 ## Backing up the key
 

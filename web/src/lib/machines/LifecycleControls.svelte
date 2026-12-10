@@ -1,6 +1,6 @@
 <script lang="ts">
 	// Machine page (owner and admins): when it deletes itself, and Keep running (never
-	// stopped for being idle).
+	// hibernated or stopped for being idle).
 	import { api } from '#lib/api/client.js';
 	import type { LifecycleSettings } from '#lib/api/types/LifecycleSettings.js';
 	import type { Machine } from '#lib/api/types/Machine.js';
@@ -43,7 +43,7 @@
 		);
 		if (r) {
 			queryClient.setQueryData(keys.machine(m.id), r);
-			const idleVerb = settings?.idle_action === 'hibernate' ? 'hibernates' : 'stops';
+			const idleVerb = settings?.idle_action === 'stop' ? 'stops' : 'hibernates';
 			toasts.success(on ? `${m.name} keeps running when idle` : `${m.name} ${idleVerb} when idle`);
 		}
 	}
@@ -51,7 +51,7 @@
 	const idleHelp = $derived(
 		settings?.idle_stop_hours === 0
 			? 'Idle machines aren’t stopped or hibernated on this host right now.'
-			: `Don’t ${settings?.idle_action === 'hibernate' ? 'hibernate' : 'stop'} it after ${settings?.idle_stop_hours ?? 4} h without use. For long-running tests.`
+			: `Don’t ${settings?.idle_action === 'stop' ? 'stop' : 'hibernate'} it after ${settings?.idle_stop_hours ?? 4} h without use. For long-running tests.`
 	);
 </script>
 

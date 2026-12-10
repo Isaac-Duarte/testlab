@@ -1,4 +1,4 @@
-// Expiry ("Deletes itself") and idle auto-stop, as people read them. labd does the
+// Expiry ("Deletes itself") and idle hibernation / auto-stop, as people read them. labd does the
 // work; these only word it. `idle_stop_at` comes from labd (it knows about open consoles
 // and running jobs); `expires_at` is the stored date.
 import type { IdleAction } from '#lib/api/types/IdleAction.js';
@@ -6,7 +6,7 @@ import type { LifecycleSettings } from '#lib/api/types/LifecycleSettings.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import { dateOnly, plural } from './format.js';
 
-/** The card warns this long before an idle stop. */
+/** The card warns this long before an idle hibernate or stop. */
 export const IDLE_WARN_MS = 60 * 60_000;
 
 /** Choices for "Deletes itself" on the machine page (days from now). */
@@ -105,7 +105,7 @@ function minutes(ms: number): string {
 export function idleWarning(
 	m: Machine,
 	now = new Date(),
-	action: IdleAction = 'stop'
+	action: IdleAction = 'hibernate'
 ): string | null {
 	if (!m.idle_stop_at) return null;
 	const left = Date.parse(m.idle_stop_at) - now.getTime();

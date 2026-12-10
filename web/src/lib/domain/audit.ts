@@ -129,7 +129,20 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				group: 'machines',
 				tone: 'ok'
 			};
-		case 'machine.stop':
+		case 'machine.stop': {
+			let details = '';
+			if (d.reason === 'idle') {
+				details = `Idle for ${str(d.idle_hours)} h`;
+				if (d.fallback_from === 'hibernate') {
+					const why =
+						d.fallback_reason === 'capacity'
+							? 'low save space'
+							: d.fallback_reason === 'unsupported'
+								? 'hibernate unsupported'
+								: 'hibernate unavailable';
+					details += ` (fallback from hibernate: ${why})`;
+				}
+			}
 			return {
 				what: d.discard_saved_state
 					? 'Discarded saved state'
@@ -137,10 +150,11 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 						? 'Force stopped machine'
 						: 'Stopped machine',
 				on: name,
-				details: d.reason === 'idle' ? `Idle for ${str(d.idle_hours)} h` : '',
+				details,
 				group: 'machines',
 				tone: 'neutral'
 			};
+		}
 		case 'machine.hibernate':
 			return {
 				what: 'Hibernated machine',

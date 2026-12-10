@@ -56,6 +56,24 @@ labd refuses work that wouldn't fit, saying what's needed, what's free and where
 | New machine | data | 4 GB |
 | Archive a machine | archive | Its disk, flattened |
 | Restore a machine | data | Its own changes (if its base image exists), else the whole disk |
+| Hibernate a machine | `/var/lib/libvirt/qemu/save` | The machine's configured RAM size (idle hibernation falls back to stop if space is low) |
+
+## Hibernation save directory
+
+Libvirt writes hibernated VM memory images (`managedSave`) to `/var/lib/libvirt/qemu/save`, separate from `data_dir` and often on the `/` root filesystem. Each hibernated machine uses up to its configured RAM on disk until it is resumed or its saved state is discarded (`Force stop`).
+
+If `/` is small, bind-mount a directory on your `data_dir` filesystem onto `/var/lib/libvirt/qemu/save` (preferred over a symlink for AppArmor/SELinux compatibility):
+
+```sh
+sudo mkdir -p /srv/controlup/testlab-data/libvirt-save /var/lib/libvirt/qemu/save
+sudo rsync -a /var/lib/libvirt/qemu/save/ /srv/controlup/testlab-data/libvirt-save/
+sudo chown --reference=/var/lib/libvirt/qemu/save /srv/controlup/testlab-data/libvirt-save
+sudo chmod --reference=/var/lib/libvirt/qemu/save /srv/controlup/testlab-data/libvirt-save
+echo '/srv/controlup/testlab-data/libvirt-save /var/lib/libvirt/qemu/save none bind 0 0' | sudo tee -a /etc/fstab
+sudo systemctl daemon-reload && sudo mount /var/lib/libvirt/qemu/save
+```
+
+`labd` checks free space before hibernating (`labctl doctor` also warns if space is low); if save space runs out during idle cleanup, labd falls back to stopping the machine instead of leaving it running. Because libvirtd/QEMU writes the save files rather than `labd`, no `ReadWritePaths=` change is needed.
 
 ## Base image backups
 

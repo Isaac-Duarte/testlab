@@ -129,7 +129,7 @@ test('boot 515 auto-retries gently, connects once ready, and inactivity disconne
 		name: 'Disconnected after 30 minutes of inactivity'
 	});
 	await expect(idleDialog).toBeVisible();
-	await expect(idleDialog).toContainText('may stop automatically if it stays idle');
+	await expect(idleDialog).toContainText('may hibernate or stop automatically if it stays idle');
 	await expect(idleDialog.getByRole('button', { name: 'Reconnect' })).toBeVisible();
 	await expect(toolbar(page).getByRole('status')).toHaveText('Disconnected');
 	// Still only 2 WebSocket attempts (no auto-reconnect after idle timeout).

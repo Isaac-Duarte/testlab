@@ -11,7 +11,7 @@ import {
 	stoppedText
 } from './lifecycle.js';
 
-const on = { expiry_enabled: true, idle_stop_hours: 4, idle_action: 'stop' as const };
+const on = { expiry_enabled: true, idle_stop_hours: 4, idle_action: 'hibernate' as const };
 // Local time, so the calendar-day wording doesn't depend on the test machine's zone.
 const now = new Date(2026, 11, 8, 10, 0, 0);
 const at = (days: number, h = 10, min = 0) => new Date(2026, 11, 8 + days, h, min).toISOString();
@@ -46,19 +46,23 @@ describe('expiry wording', () => {
 	});
 });
 
-describe('idle stop wording', () => {
+describe('idle hibernate and stop wording', () => {
 	const stopIn = (min: number) => new Date(now.getTime() + min * 60_000).toISOString();
 
 	it('warns within the last hour only', () => {
-		expect(idleWarning(machine({ idle_stop_at: stopIn(25) }), now)).toBe('Stops in 25 min if idle');
-		expect(idleWarning(machine({ idle_stop_at: stopIn(60) }), now)).toBe('Stops in 1 h if idle');
-		expect(idleWarning(machine({ idle_stop_at: stopIn(61) }), now)).toBeNull();
-		expect(idleWarning(machine({ idle_stop_at: stopIn(-1) }), now)).toBe('Stops soon if idle');
-		expect(idleWarning(machine({ idle_stop_at: stopIn(25) }), now, 'hibernate')).toBe(
+		expect(idleWarning(machine({ idle_stop_at: stopIn(25) }), now)).toBe(
 			'Hibernates in 25 min if idle'
 		);
-		expect(idleWarning(machine({ idle_stop_at: stopIn(-1) }), now, 'hibernate')).toBe(
-			'Hibernates soon if idle'
+		expect(idleWarning(machine({ idle_stop_at: stopIn(60) }), now)).toBe(
+			'Hibernates in 1 h if idle'
+		);
+		expect(idleWarning(machine({ idle_stop_at: stopIn(61) }), now)).toBeNull();
+		expect(idleWarning(machine({ idle_stop_at: stopIn(-1) }), now)).toBe('Hibernates soon if idle');
+		expect(idleWarning(machine({ idle_stop_at: stopIn(25) }), now, 'stop')).toBe(
+			'Stops in 25 min if idle'
+		);
+		expect(idleWarning(machine({ idle_stop_at: stopIn(-1) }), now, 'stop')).toBe(
+			'Stops soon if idle'
 		);
 		expect(idleWarning(machine({ idle_stop_at: null }), now)).toBeNull();
 	});

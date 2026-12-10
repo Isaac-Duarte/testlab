@@ -115,8 +115,48 @@ free, and where:
 | Archive a machine | archive | Its disks flattened (`qemu-img measure`). The compressed copy is usually smaller |
 | Restore a machine | data | Its own changes (if its golden image still exists), else the whole flattened disk |
 | Golden backup / restore | archive / data | The image's size |
+| Hibernate a machine | libvirt save dir (`/var/lib/libvirt/qemu/save`) | The machine's configured RAM size (idle hibernation falls back to stop if space is low) |
 
 Every check adds a 2 GiB margin.
+
+## Hibernation save directory (`/var/lib/libvirt/qemu/save`)
+
+When a KVM/libvirt VM is hibernated (manually or by the default idle hibernation), libvirt
+writes its RAM image via `managedSave` to `/var/lib/libvirt/qemu/save`. That directory is
+managed by libvirt, separate from `data_dir`, and on many hosts sits on the `/` root
+filesystem rather than the larger NVMe/SSD holding `data_dir`.
+
+- **Sizing:** each hibernated machine uses up to its configured RAM on disk (for example,
+  five 8 GB Windows machines take up to ~40 GB while hibernated). Space is reclaimed as soon
+  as the machine resumes or its saved state is discarded (`stop --force`).
+- **Low-space behaviour:** `labd` checks free space in `/var/lib/libvirt/qemu/save` before
+  hibernating. Manual hibernation fails with a capacity error if space is short; idle
+  hibernation automatically falls back to stopping the machine so forgotten machines still
+  free host RAM. `labctl doctor` also reports low free space there.
+- **macOS Tart nodes:** `lab-tart-node` stores suspended RAM images under
+  `$TART_HOME/vms/<vm>/state.vzvmsave` (on the Mac node's disk) when `suspendable = true`,
+  and falls back to stop on idle if hibernation is disabled.
+
+If `/` is small, bind-mount a directory on your `data_dir` filesystem onto
+`/var/lib/libvirt/qemu/save` (preferred over a symlink for AppArmor/SELinux compatibility):
+
+```sh
+# Ensure no VMs are currently hibernating or saving state first.
+sudo mkdir -p /srv/controlup/testlab-data/libvirt-save /var/lib/libvirt/qemu/save
+# Copy any existing saved-state files (if any) and match libvirt's ownership/mode.
+sudo rsync -a /var/lib/libvirt/qemu/save/ /srv/controlup/testlab-data/libvirt-save/
+sudo chown --reference=/var/lib/libvirt/qemu/save /srv/controlup/testlab-data/libvirt-save
+sudo chmod --reference=/var/lib/libvirt/qemu/save /srv/controlup/testlab-data/libvirt-save
+
+# Persist the bind mount in /etc/fstab and mount it:
+echo '/srv/controlup/testlab-data/libvirt-save /var/lib/libvirt/qemu/save none bind 0 0' | sudo tee -a /etc/fstab
+sudo systemctl daemon-reload && sudo mount /var/lib/libvirt/qemu/save
+```
+
+A symlink (`ln -s /srv/controlup/testlab-data/libvirt-save /var/lib/libvirt/qemu/save`) works
+on hosts without strict path-based MAC confinement, though a bind mount avoids AppArmor or
+SELinux path mismatches. `labd` itself does not write to `/var/lib/libvirt/qemu/save` (QEMU
+and libvirtd do), so no `ReadWritePaths=` change in `labd.service` is needed.
 
 ## Archiving machines
 
@@ -204,7 +244,8 @@ If any step fails, it puts everything back: VM definitions, the database and lab
 removes the partial copy, and the old folder is never changed. The old copy stays until you
 remove it yourself.
 
-Not covered: TPM state lives in `/var/lib/libvirt/swtpm` and doesn't move. Files of other
+Not covered: TPM state lives in `/var/lib/libvirt/swtpm` and hibernated VM memory images live
+in `/var/lib/libvirt/qemu/save`; neither moves with `migrate-storage`. Files of other
 labd instances on this host are never touched; it refuses if one of their VMs uses a file
 that would move.
 

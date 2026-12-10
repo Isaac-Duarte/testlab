@@ -1,5 +1,5 @@
-// "Deletes itself" (expiry) and idle auto-stop, as people see them. The `lifecycle`
-// fixture has a machine that expires tomorrow, one idle for 3 h 35 min (stops in 25 min with
+// "Deletes itself" (expiry) and idle hibernation / auto-stop, as people see them. The `lifecycle`
+// fixture has a machine that expires tomorrow, one idle for 3 h 35 min (hibernates in 25 min with
 // the default 4 h), and one with Keep running on.
 import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
@@ -37,7 +37,7 @@ async function noAxeViolations(page: Page) {
 	);
 }
 
-test('cards warn before a machine deletes itself or stops for being idle', async ({
+test('cards warn before a machine deletes itself or hibernates for being idle', async ({
 	page,
 	request
 }) => {
@@ -45,7 +45,9 @@ test('cards warn before a machine deletes itself or stops for being idle', async
 	await loginAs(page, 'member');
 	await page.goto('/');
 	await expect(card(page, 'max-expiring').getByText('Deletes itself tomorrow')).toBeVisible();
-	await expect(card(page, 'max-idle').getByText(/^Stops in (24|25) min if idle$/)).toBeVisible();
+	await expect(
+		card(page, 'max-idle').getByText(/^Hibernates in (24|25) min if idle$/)
+	).toBeVisible();
 	// Keep running: no countdown; far from the limit: none either.
 	await expect(card(page, 'max-long-test').getByText(/if idle/)).toHaveCount(0);
 	await expect(card(page, 'max-expiring').getByText(/if idle/)).toHaveCount(0);
@@ -57,7 +59,7 @@ test('the owner changes and clears the date; the details say when', async ({ pag
 	await loginAs(page, 'member');
 	await open(page, ids, 'max-expiring');
 	await expect(detail(page, 'Deletes itself')).toContainText('tomorrow');
-	await expect(detail(page, 'Stops when idle')).toHaveText('After 4 h without use');
+	await expect(detail(page, 'Hibernates when idle')).toHaveText('After 4 h without use');
 
 	await page.getByRole('button', { name: 'Change deletion date' }).click();
 	await page.getByLabel('Delete it automatically').selectOption({ label: 'In 30 days' });
@@ -78,12 +80,12 @@ test('Keep running stops the idle countdown', async ({ page, request }) => {
 	const ids = await resetFixture(request, 'lifecycle');
 	await loginAs(page, 'member');
 	await open(page, ids, 'max-idle');
-	await expect(detail(page, 'Stops when idle')).toHaveText(/^In (24|25) min, if still idle$/);
+	await expect(detail(page, 'Hibernates when idle')).toHaveText(/^In (24|25) min, if still idle$/);
 	const keep = page.getByRole('checkbox', { name: /Keep running/ });
 	await expect(keep).not.toBeChecked();
 	await keep.check();
 	await expect(toast(page, 'max-idle keeps running when idle')).toBeVisible();
-	await expect(detail(page, 'Stops when idle')).toHaveText('Never (Keep running is on)');
+	await expect(detail(page, 'Hibernates when idle')).toHaveText('Never (Keep running is on)');
 	await page.goto('/');
 	await expect(card(page, 'max-idle').getByText(/if idle/)).toHaveCount(0);
 });
@@ -105,15 +107,15 @@ test('admins switch automatic cleanup on the Team page', async ({ page, request 
 	await loginAs(page, 'admin');
 	await page.goto('/team');
 	const section = page.getByRole('region', { name: 'Automatic cleanup' });
-	await expect(section.getByText('stopped after 4 h')).toBeVisible();
+	await expect(section.getByText('hibernated after 4 h')).toBeVisible();
 	await section.getByRole('button', { name: 'Change' }).click();
 	await section.getByRole('checkbox', { name: /Delete machines when their date passes/ }).uncheck();
-	await section.getByLabel('Stop idle machines after (hours)').fill('0');
+	await section.getByLabel('Hibernate idle machines after (hours)').fill('0');
 	await noAxeViolations(page);
 	await section.getByRole('button', { name: 'Save' }).click();
 	await expect(toast(page, 'Automatic cleanup saved')).toBeVisible();
 	await expect(section.getByText('kept (automatic deletion is off)')).toBeVisible();
-	await expect(section.getByText('never stopped')).toBeVisible();
+	await expect(section.getByText('never hibernated or stopped')).toBeVisible();
 
 	// Cards stop warning, and the machine page says why.
 	await page.goto('/?view=team');
@@ -121,27 +123,24 @@ test('admins switch automatic cleanup on the Team page', async ({ page, request 
 	await expect(card(page, 'max-idle').getByText(/if idle/)).toHaveCount(0);
 	await open(page, ids, 'max-expiring');
 	await expect(detail(page, 'Deletes itself')).toContainText('(automatic deletion is off)');
-	await expect(detail(page, 'Stops when idle')).toHaveText('Never (off for everyone)');
+	await expect(detail(page, 'Hibernates when idle')).toHaveText('Never (off for everyone)');
 });
 
-test('a machine stopped for being idle says so until it starts again', async ({
-	page,
-	request
-}) => {
+test('a machine hibernated for being idle says so until it resumes', async ({ page, request }) => {
 	const ids = await resetFixture(request, 'machine-states');
 	await runLifecyclePass(request);
 	await waitForJobs(request, 'member');
 	await loginAs(page, 'member');
 	await page.goto('/');
 	const cardEl = page.getByRole('article', { name: 'max-idle' });
-	await expect(cardEl.getByText('Stopped after 4 h idle. Uses no RAM.')).toBeVisible({
+	await expect(cardEl.getByText('Hibernated after 4 h idle. Uses no RAM.')).toBeVisible({
 		timeout: 10_000
 	});
 	// Someone else's stop doesn't claim idleness.
 	await expect(page.getByRole('article', { name: 'max-win-plain' })).not.toContainText('idle.');
 	await page.goto(`/machines/${ids.machines['max-idle']}`);
-	await expect(page.getByRole('main').getByText(/Stopped after 4 h idle, since/)).toBeVisible();
-	await page.getByRole('button', { name: 'Start', exact: true }).click();
+	await expect(page.getByRole('main').getByText(/Hibernated after 4 h idle, since/)).toBeVisible();
+	await page.getByRole('button', { name: 'Resume', exact: true }).click();
 	await expect(toast(page, 'max-idle is running')).toBeVisible({
 		timeout: 10_000
 	});
@@ -173,28 +172,25 @@ test('hibernate, resume, and discard saved state on a machine', async ({ page, r
 	await expect(page.getByRole('button', { name: 'Start', exact: true })).toBeVisible();
 });
 
-test('admins switch idle action to hibernate and idle machines hibernate', async ({
-	page,
-	request
-}) => {
+test('admins switch idle action to stop and idle machines stop', async ({ page, request }) => {
 	const ids = await resetFixture(request, 'machine-states');
 	await loginAs(page, 'admin');
 	await page.goto('/team');
 	const section = page.getByRole('region', { name: 'Automatic cleanup' });
 	await section.getByRole('button', { name: 'Change' }).click();
-	await section.getByLabel('Idle action').selectOption('hibernate');
+	await section.getByLabel('Idle action').selectOption('stop');
 	await noAxeViolations(page);
 	await section.getByRole('button', { name: 'Save' }).click();
 	await expect(toast(page, 'Automatic cleanup saved')).toBeVisible();
-	await expect(section.getByText('hibernated after 4 h')).toBeVisible();
+	await expect(section.getByText('stopped after 4 h')).toBeVisible();
 
 	await runLifecyclePass(request);
 	await waitForJobs(request, 'admin');
 	await page.goto('/?view=team');
 	const cardEl = page.getByRole('article', { name: 'max-idle' });
-	await expect(cardEl.getByText('Hibernated after 4 h idle. Uses no RAM.')).toBeVisible({
+	await expect(cardEl.getByText('Stopped after 4 h idle. Uses no RAM.')).toBeVisible({
 		timeout: 10_000
 	});
 	await open(page, ids, 'max-idle');
-	await expect(page.getByRole('main').getByText(/Hibernated after 4 h idle, since/)).toBeVisible();
+	await expect(page.getByRole('main').getByText(/Stopped after 4 h idle, since/)).toBeVisible();
 });

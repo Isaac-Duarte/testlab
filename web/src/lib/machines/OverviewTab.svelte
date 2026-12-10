@@ -112,7 +112,7 @@
 			m.expires_at ? utcTitle(m.expires_at) : undefined
 		],
 		[
-			lifecycle.data?.idle_action === 'hibernate' ? 'Hibernates when idle' : 'Stops when idle',
+			lifecycle.data?.idle_action === 'stop' ? 'Stops when idle' : 'Hibernates when idle',
 			idleDetail(m, lifecycle.data, clock.now),
 			'',
 			m.idle_stop_at ? utcTitle(m.idle_stop_at) : undefined

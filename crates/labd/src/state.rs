@@ -59,6 +59,10 @@ pub struct Inner {
     pub sse_concurrency: Arc<Semaphore>,
     /// Active `/api/console/ws` Guacamole tunnel concurrency cap.
     pub ws_concurrency: Arc<Semaphore>,
+    /// Remote Apple Silicon Tart node session hub (present when `[tart] enabled = true`).
+    pub tart_hub: Option<Arc<lab_tart::NodeHub>>,
+    /// Lowercase hex SHA-256 digest of the configured `labnode_...` secret for `/api/node/ws`.
+    pub tart_token_sha256: Option<String>,
 }
 
 #[derive(Clone)]
@@ -84,6 +88,16 @@ pub struct Deps {
 
 impl AppState {
     pub fn new(d: Deps) -> Self {
+        Self::with_tart(d, None, None)
+    }
+
+    /// Construct [`AppState`] with an optional remote Tart [`lab_tart::NodeHub`] and pre-resolved
+    /// SHA-256 node token digest.
+    pub fn with_tart(
+        d: Deps,
+        tart_hub: Option<Arc<lab_tart::NodeHub>>,
+        tart_token_sha256: Option<String>,
+    ) -> Self {
         let events = EventBus::default();
         let reconcile = Arc::new(Notify::new());
         let jobs = JobManager::new(
@@ -93,6 +107,8 @@ impl AppState {
             reconcile.clone(),
         );
         let storage = Arc::new(Storage::new(&d.config, Arc::new(RealFs)));
+        let tart_token_sha256 =
+            tart_token_sha256.or_else(|| d.config.tart.resolve_token_sha256().ok().flatten());
         Self(Arc::new(Inner {
             storage,
             config: d.config,
@@ -114,6 +130,8 @@ impl AppState {
             http_concurrency: Arc::new(Semaphore::new(MAX_HTTP_IN_FLIGHT)),
             sse_concurrency: Arc::new(Semaphore::new(MAX_SSE_STREAMS)),
             ws_concurrency: Arc::new(Semaphore::new(MAX_CONSOLE_WS)),
+            tart_hub,
+            tart_token_sha256,
         }))
     }
 }

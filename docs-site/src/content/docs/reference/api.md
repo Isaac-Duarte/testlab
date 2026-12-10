@@ -113,6 +113,7 @@ Host capacity, the RAM reserve, expiry and idle stop.
 | `GET` | `/api/host/capacity` | RAM, disk (of the data dir), CPU threads, host name, and each storage location (data, library, archive): free space, whether it's usable now (e.g. its USB drive is mounted), and what kind of disk it's on. Members get the locations without paths, devices or commands (an unusable one says to ask an admin). |
 | `GET` | `/api/host/lifecycle` | What labd does on its own with expired and idle machines. Everyone can read it. |
 | `PATCH` | `/api/host/lifecycle` | Admins: switch automatic deletion of expired machines on or off, and set after how many idle hours running machines are stopped (0 = never). Kept in the database; audited. |
+| `GET` | `/api/nodes` | Configured remote compute nodes (e.g. Apple Silicon Mac Tart nodes) with live online/offline status and reported hardware capacity. |
 
 ## settings
 

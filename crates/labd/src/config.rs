@@ -6,9 +6,165 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/labd/labd.toml";
 pub const DEFAULT_KEY_FILE: &str = "/etc/labd/key";
+
+/// Remote Apple Silicon Mac Tart node configuration (`[tart]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TartConfig {
+    /// Enable the remote Tart Mac node backend and `/api/node/ws` endpoint.
+    pub enabled: bool,
+    /// Configured node identifier expected in the remote node's `Hello` handshake.
+    pub node_id: String,
+    /// Human-friendly display name shown before the node connects.
+    pub node_name: String,
+    /// Lowercase hex SHA-256 digest (64 hex chars) of the remote node's `labnode_...` token.
+    pub token_sha256: Option<String>,
+    /// Absolute path to a mode `0600` file holding the raw `labnode_...` token (hashed in memory).
+    pub token_file: Option<PathBuf>,
+    /// Maximum concurrent macOS VMs allowed on this node (`1..=2`, Apple's Virtualization.framework limit).
+    pub max_vms: u32,
+    /// RAM (MiB) admission control always leaves free for macOS and non-lab apps on the Mac node.
+    pub memory_reserve_mib: u64,
+}
+
+impl Default for TartConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_id: "mac-node".into(),
+            node_name: "Mac node".into(),
+            token_sha256: None,
+            token_file: None,
+            max_vms: 1,
+            memory_reserve_mib: 16384,
+        }
+    }
+}
+
+impl TartConfig {
+    /// Validate `[tart]` settings (called from [`Config::validate`]).
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let max_allowed = lab_tart::MAX_MACOS_CONCURRENT_VMS;
+        if !(1..=max_allowed).contains(&self.max_vms) {
+            bail!(
+                "tart.max_vms must be between 1 and {max_allowed} (got {})",
+                self.max_vms
+            );
+        }
+        let id = self.node_id.trim();
+        let id_ok = !id.is_empty()
+            && id.len() <= 64
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+        if !id_ok {
+            bail!(
+                "tart.node_id must be 1..=64 letters, digits, '.', '_' or '-' (got {:?})",
+                self.node_id
+            );
+        }
+        if self.node_name.trim().is_empty() {
+            bail!("tart.node_name must not be empty");
+        }
+        if let Some(hex) = &self.token_sha256 {
+            let h = hex.trim();
+            if h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+                bail!(
+                    "tart.token_sha256 must be a 64-character hex SHA-256 digest (generate one with `labd node token-gen`)"
+                );
+            }
+        }
+        if let Some(p) = &self.token_file
+            && !p.is_absolute()
+        {
+            bail!(
+                "tart.token_file must be an absolute path (got {})",
+                p.display()
+            );
+        }
+        if self.enabled && self.token_sha256.is_none() && self.token_file.is_none() {
+            bail!(
+                "tart.enabled is true, so set tart.token_sha256 or tart.token_file (run `labd node token-gen`)"
+            );
+        }
+        Ok(())
+    }
+
+    /// Apply `LABD_TART_*` environment overrides.
+    pub fn apply_env(&mut self, get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<()> {
+        fn parse<T: std::str::FromStr>(key: &str, v: &str) -> anyhow::Result<T>
+        where
+            T::Err: std::fmt::Display,
+        {
+            v.trim()
+                .parse()
+                .map_err(|e| anyhow::anyhow!("{key}={v:?} is not valid: {e}"))
+        }
+        if let Some(v) = get("LABD_TART_ENABLED") {
+            self.enabled = parse("LABD_TART_ENABLED", &v)?;
+        }
+        if let Some(v) = get("LABD_TART_NODE_ID") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                trimmed.clone_into(&mut self.node_id);
+            }
+        }
+        if let Some(v) = get("LABD_TART_NODE_NAME") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                trimmed.clone_into(&mut self.node_name);
+            }
+        }
+        if let Some(v) = get("LABD_TART_TOKEN_SHA256") {
+            let trimmed = v.trim();
+            self.token_sha256 = (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase());
+        }
+        if let Some(v) = get("LABD_TART_TOKEN_FILE") {
+            let trimmed = v.trim();
+            self.token_file = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+        }
+        if let Some(v) = get("LABD_TART_MAX_VMS") {
+            self.max_vms = parse("LABD_TART_MAX_VMS", &v)?;
+        }
+        if let Some(v) = get("LABD_TART_MEMORY_RESERVE_MIB") {
+            self.memory_reserve_mib = parse("LABD_TART_MEMORY_RESERVE_MIB", &v)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve the expected lowercase hex SHA-256 digest for `/api/node/ws` authentication.
+    ///
+    /// Returns `Ok(None)` when `[tart]` is disabled. Prefers `token_sha256` over `token_file`
+    /// so `LABD_TART_TOKEN_SHA256` overrides cleanly.
+    pub fn resolve_token_sha256(&self) -> anyhow::Result<Option<String>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        if let Some(hex) = &self.token_sha256 {
+            return Ok(Some(hex.trim().to_ascii_lowercase()));
+        }
+        if let Some(path) = &self.token_file {
+            let raw = Zeroizing::new(
+                std::fs::read_to_string(path)
+                    .with_context(|| format!("can't read tart.token_file {}", path.display()))?,
+            );
+            let secret = raw.trim();
+            if !secret.starts_with(crate::api::nodes::NODE_TOKEN_PREFIX) {
+                bail!(
+                    "tart.token_file {} must contain a node token starting with `{}`",
+                    path.display(),
+                    crate::api::nodes::NODE_TOKEN_PREFIX
+                );
+            }
+            return Ok(Some(crate::db::hash_token(secret)));
+        }
+        bail!("tart.enabled is true, so set tart.token_sha256 or tart.token_file");
+    }
+}
 
 /// Authentication configuration (`[auth]`).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -99,6 +255,8 @@ pub struct Config {
     /// How labd runs `tc` for slow networks: the program, then arguments put before
     /// tc's own. labd needs `CAP_NET_ADMIN` for it (deploy/labd.service grants it).
     pub tc_command: Vec<String>,
+    /// Remote Apple Silicon Mac Tart node configuration (`[tart]`).
+    pub tart: TartConfig,
     /// Test-only hook allowing local `http://127.0.0.1` mock servers for download tests.
     /// Compiled out in non-test builds; production always enforces strict HTTPS + public-IP SSRF checks.
     #[cfg(test)]
@@ -134,6 +292,7 @@ impl Default for Config {
             console_idle_timeout_secs: 1800,
             key_file: PathBuf::from(DEFAULT_KEY_FILE),
             tc_command: vec!["tc".into()],
+            tart: TartConfig::default(),
             #[cfg(test)]
             allow_private_downloads: false,
         }
@@ -310,6 +469,7 @@ impl Config {
         if let Some(v) = get("LABD_TC_COMMAND") {
             self.tc_command = v.split_whitespace().map(str::to_owned).collect();
         }
+        self.tart.apply_env(&get)?;
         Ok(())
     }
 
@@ -405,6 +565,7 @@ impl Config {
         {
             bail!("dev_user must look like an email address, e.g. alice@example.com");
         }
+        self.tart.validate()?;
         Ok(())
     }
 
@@ -544,5 +705,72 @@ mod tests {
         let text = include_str!("../labd.example.toml");
         let c = Config::from_toml(text).unwrap();
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn tart_config_defaults_env_and_validation() {
+        let c = Config::from_toml("").unwrap();
+        assert!(!c.tart.enabled);
+        assert_eq!(c.tart.node_id, "mac-node");
+        assert_eq!(c.tart.node_name, "Mac node");
+        assert_eq!(c.tart.max_vms, 1);
+        assert_eq!(c.tart.memory_reserve_mib, 16384);
+        assert!(c.tart.resolve_token_sha256().unwrap().is_none());
+
+        // Enabled without token fails validation.
+        let bad_no_tok = Config::from_toml("[tart]\nenabled = true\n").unwrap();
+        assert!(bad_no_tok.validate().is_err());
+
+        // Out-of-range max_vms rejected (Apple Silicon allows at most 2 macOS VMs).
+        for max in [0, 3] {
+            let bad = Config::from_toml(&format!("[tart]\nmax_vms = {max}\n")).unwrap();
+            assert!(bad.validate().is_err(), "max_vms={max}");
+        }
+
+        // Invalid SHA-256 hex rejected.
+        let bad_hex =
+            Config::from_toml("[tart]\nenabled = true\ntoken_sha256 = \"not-hex\"\n").unwrap();
+        assert!(bad_hex.validate().is_err());
+
+        // Env overrides work and validate cleanly.
+        let digest = "a".repeat(64);
+        let mut env_cfg = Config::default();
+        env_cfg
+            .apply_env(|k| match k {
+                "LABD_TART_ENABLED" => Some("true".into()),
+                "LABD_TART_NODE_ID" => Some("macbook-pro".into()),
+                "LABD_TART_NODE_NAME" => Some("MacBook Pro M4".into()),
+                "LABD_TART_TOKEN_SHA256" => Some(digest.to_uppercase()),
+                "LABD_TART_MAX_VMS" => Some("2".into()),
+                "LABD_TART_MEMORY_RESERVE_MIB" => Some("12288".into()),
+                _ => None,
+            })
+            .unwrap();
+        env_cfg.validate().unwrap();
+        assert!(env_cfg.tart.enabled);
+        assert_eq!(env_cfg.tart.node_id, "macbook-pro");
+        assert_eq!(env_cfg.tart.node_name, "MacBook Pro M4");
+        assert_eq!(env_cfg.tart.max_vms, 2);
+        assert_eq!(env_cfg.tart.memory_reserve_mib, 12288);
+        assert_eq!(
+            env_cfg.tart.resolve_token_sha256().unwrap().as_deref(),
+            Some(digest.as_str())
+        );
+
+        // token_file reads and hashes raw labnode_ secret.
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("node.token");
+        let (secret, expected_hash) = crate::api::nodes::generate_node_token();
+        std::fs::write(&tok_path, format!("{secret}\n")).unwrap();
+        let file_cfg = Config::from_toml(&format!(
+            "[tart]\nenabled = true\ntoken_file = {:?}\n",
+            tok_path.display().to_string()
+        ))
+        .unwrap();
+        file_cfg.validate().unwrap();
+        assert_eq!(
+            file_cfg.tart.resolve_token_sha256().unwrap().as_deref(),
+            Some(expected_hash.as_str())
+        );
     }
 }

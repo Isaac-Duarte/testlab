@@ -124,7 +124,14 @@ pub fn uptime_command(os: OsFamily) -> (&'static str, Vec<String>) {
                 "[int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds".into(),
             ],
         ),
-        _ => ("/bin/cat", vec!["/proc/uptime".into()]),
+        OsFamily::MacOs => (
+            "/bin/sh",
+            vec![
+                "-c".into(),
+                "boot=$(sysctl -n kern.boottime | sed -n 's/.*sec = \\([0-9]*\\).*/\\1/p'); [ -n \"$boot\" ] && echo $(($(date +%s) - boot))".into(),
+            ],
+        ),
+        OsFamily::Linux => ("/bin/cat", vec!["/proc/uptime".into()]),
     }
 }
 
@@ -146,8 +153,13 @@ pub async fn uptime(provider: &Arc<dyn Provider>, backend_ref: &str, os: OsFamil
 /// (they have a `machine_guest` row: Windows goldens, Ubuntu cloud images) do. Imported
 /// machines and ones installed from an ISO by hand may not, and Start stays quick for them.
 pub async fn expects_agent(st: &AppState, m: &Machine) -> bool {
-    !m.imported
-        && matches!(m.os, OsFamily::Windows | OsFamily::Linux)
+    if m.imported {
+        return false;
+    }
+    if m.os == OsFamily::MacOs {
+        return true;
+    }
+    matches!(m.os, OsFamily::Windows | OsFamily::Linux)
         && crate::images::store::get_guest_raw(&st.db, m.id)
             .await
             .ok()
@@ -451,6 +463,9 @@ mod tests {
     fn uptime_commands() {
         assert_eq!(uptime_command(OsFamily::Linux).0, "/bin/cat");
         assert!(uptime_command(OsFamily::Windows).1[2].contains("LastBootUpTime"));
+        let mac = uptime_command(OsFamily::MacOs);
+        assert_eq!(mac.0, "/bin/sh");
+        assert!(mac.1[1].contains("sysctl -n kern.boottime"));
     }
 
     #[test]

@@ -1317,6 +1317,7 @@ dependencies = [
  "lab-guac",
  "lab-libvirt",
  "lab-mcp",
+ "lab-tart",
  "mime_guess",
  "percent-encoding",
  "reqwest",

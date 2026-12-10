@@ -15,6 +15,13 @@ pub fn register(registry: &mut Registry, provider: Arc<dyn Provider>) {
     registry.insert(provider.kind(), provider);
 }
 
+/// Outputs of [`build_with_tart`]: the provider registry plus handles needed by other `labd` subsystems.
+pub struct BuiltProviders {
+    pub registry: Registry,
+    pub libvirt: Option<lab_libvirt::LibvirtProvider>,
+    pub tart_hub: Option<Arc<lab_tart::NodeHub>>,
+}
+
 /// Build the registry from config. Called once at startup by `main`.
 ///
 /// A backend that can't be reached is logged (with a hint) and skipped, so labd still
@@ -23,7 +30,7 @@ pub fn register(registry: &mut Registry, provider: Arc<dyn Provider>) {
 /// `instance_id` is this labd's id ([`crate::db::instance_id`]): backends stamp it into the
 /// machines they define and leave machines with another id alone.
 pub async fn build_registry(config: &Config, instance_id: &str) -> anyhow::Result<Registry> {
-    Ok(build(config, instance_id).await?.0)
+    Ok(build_with_tart(config, instance_id).await?.registry)
 }
 
 /// Like [`build_registry`], also returning the libvirt backend itself (golden-image builds
@@ -32,8 +39,15 @@ pub async fn build(
     config: &Config,
     instance_id: &str,
 ) -> anyhow::Result<(Registry, Option<lab_libvirt::LibvirtProvider>)> {
+    let built = build_with_tart(config, instance_id).await?;
+    Ok((built.registry, built.libvirt))
+}
+
+/// Like [`build`], also returning the remote Tart [`lab_tart::NodeHub`] when `[tart]` is enabled.
+pub async fn build_with_tart(config: &Config, instance_id: &str) -> anyhow::Result<BuiltProviders> {
     let mut registry = Registry::new();
     let mut libvirt = None;
+    let mut tart_hub = None;
 
     if !config.libvirt_uri.is_empty() && !config.dev_fake_provider {
         let mut cfg = lab_libvirt::LibvirtConfig::new(config.data_dir.join("machines"));
@@ -67,10 +81,35 @@ pub async fn build(
         register(&mut registry, Arc::new(crate::fake::FakeProvider::new()));
     }
 
+    if config.tart.enabled {
+        let hub_cfg = lab_tart::NodeHubConfig::new(
+            config.tart.node_id.trim(),
+            config.tart.node_name.trim(),
+            instance_id,
+            config.tart.max_vms,
+        );
+        let hub = Arc::new(lab_tart::NodeHub::new(hub_cfg));
+        let provider = Arc::new(lab_tart::TartProvider::new(
+            hub.clone(),
+            config.stop_timeout_secs,
+        ));
+        tracing::info!(
+            node_id = %hub.node_id(),
+            max_vms = hub.effective_max_vms(),
+            "remote Tart Mac node backend enabled (awaiting connection on /api/node/ws)"
+        );
+        register(&mut registry, provider);
+        tart_hub = Some(hub);
+    }
+
     if registry.is_empty() {
         tracing::warn!(
             "no machine backends are registered: creating or starting machines will fail"
         );
     }
-    Ok((registry, libvirt))
+    Ok(BuiltProviders {
+        registry,
+        libvirt,
+        tart_hub,
+    })
 }

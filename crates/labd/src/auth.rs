@@ -896,8 +896,8 @@ pub fn check_api_token_route(
         | (
             "GET",
             [
-                "me" | "network-conditions" | "machines" | "jobs" | "events" | "catalog" | "images"
-                | "agent-profiles" | "openapi.json",
+                "me" | "nodes" | "network-conditions" | "machines" | "jobs" | "events" | "catalog"
+                | "images" | "agent-profiles" | "openapi.json",
             ]
             | ["me", "tour"]
             | ["host", "capacity" | "lifecycle"]
@@ -1273,6 +1273,7 @@ mod tests {
             ..all_scopes.clone()
         };
         assert!(check_api_token_route(&Method::GET, "/machines", &read_only).is_ok());
+        assert!(check_api_token_route(&Method::GET, "/nodes", &read_only).is_ok());
         assert!(check_api_token_route(&Method::POST, "/machines", &read_only).is_err());
         assert!(check_api_token_route(&Method::POST, "/machines/1/exec", &read_only).is_err());
 

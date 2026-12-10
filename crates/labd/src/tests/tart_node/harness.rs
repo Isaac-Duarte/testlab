@@ -1,0 +1,414 @@
+//! Shared WebSocket test harness and simulated remote Tart Mac node for `labd` integration tests.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::http::{StatusCode, header};
+use futures_util::{SinkExt as _, StreamExt as _};
+use lab_core::{
+    DiscoveredMachine, ExecOutput, MachineState, NodeCapacity, OsFamily, Ownership, Resources,
+};
+use lab_tart::{
+    NodeHub, NodeHubConfig, NodeMessage, NodeRpcOp, NodeRpcResult, PROTOCOL_VERSION, RpcError,
+    TartProvider,
+};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as TungMsg;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+use crate::api::nodes::generate_node_token;
+use crate::capacity::FixedProbe;
+use crate::catalog::Catalog;
+use crate::config::{Config, TartConfig};
+use crate::db;
+use crate::images::ImageLibrary;
+use crate::providers::Registry;
+use crate::state::{AppState, Deps};
+use crate::test_support::{FakeProvider, HeaderIdentity, TestApp, roomy_host};
+use crate::tests::{ALICE, get};
+
+pub(super) fn default_mac_capacity(max_vms: u32, running_vms: u32) -> NodeCapacity {
+    NodeCapacity {
+        hostname: "macbook-pro.local".into(),
+        memory_total_mib: 49_152,
+        memory_available_mib: 36_864,
+        memory_reserved_mib: 8_192,
+        disk_total_gib: 1000,
+        disk_free_gib: 300,
+        cpu_threads: 14,
+        max_vms,
+        running_vms,
+        cached_images: vec!["ghcr.io/cirruslabs/macos-tahoe-base:latest".into()],
+    }
+}
+
+pub(super) struct TartTestEnv {
+    pub(super) app: TestApp,
+    pub(super) hub: Arc<NodeHub>,
+    pub(super) node_token: String,
+    pub(super) ws_url: String,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TartTestEnv {
+    fn drop(&mut self) {
+        self.app.state.shutdown.cancel();
+        self.server.abort();
+    }
+}
+
+pub(super) async fn tart_env(max_vms: u32, memory_reserve_mib: u64) -> TartTestEnv {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (node_token, sha256) = generate_node_token();
+    let config = Config {
+        data_dir: dir.path().to_owned(),
+        tart: TartConfig {
+            enabled: true,
+            node_id: "mac-node".into(),
+            node_name: "MacBook Pro".into(),
+            token_sha256: Some(sha256.clone()),
+            token_file: None,
+            max_vms,
+            memory_reserve_mib,
+        },
+        ..Config::default()
+    };
+    let db = db::open(&config.db_path()).await.expect("open db");
+    let instance_id = db::instance_id(&db).await.expect("instance_id");
+
+    let hub = Arc::new(NodeHub::new(NodeHubConfig::new(
+        &config.tart.node_id,
+        &config.tart.node_name,
+        &instance_id,
+        config.tart.max_vms,
+    )));
+    let fake_libvirt = Arc::new(FakeProvider::new());
+    let tart_provider = Arc::new(TartProvider::new(hub.clone(), config.stop_timeout_secs));
+    let mut providers = Registry::new();
+    crate::providers::register(&mut providers, fake_libvirt.clone());
+    crate::providers::register(&mut providers, tart_provider);
+
+    let probe = Arc::new(FixedProbe::new(roomy_host()));
+    let images = Arc::new(
+        ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone(), None)
+            .with_tart_hub(Some(hub.clone())),
+    );
+    let state = AppState::with_tart(
+        Deps {
+            config,
+            db,
+            providers,
+            auth: Arc::new(HeaderIdentity),
+            probe: probe.clone(),
+            images,
+            secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+        },
+        Some(hub.clone()),
+        Some(sha256),
+    );
+    crate::lifecycle::init(&state)
+        .await
+        .expect("lifecycle init");
+
+    let router = crate::app(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let serve_router = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            serve_router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let app = TestApp::from_parts(state, fake_libvirt, probe, router, dir);
+    get(&app, "/api/me", ALICE).await;
+
+    TartTestEnv {
+        app,
+        hub,
+        node_token,
+        ws_url: format!("ws://{addr}/api/node/ws"),
+        server,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SimulatedMacNode {
+    pub(super) vms: HashMap<String, (MachineState, Resources, Option<String>)>,
+    pub(super) exec_log: Vec<(String, String, Vec<String>)>,
+    pub(super) clipboard: String,
+}
+
+pub(super) struct ConnectedNode {
+    pub(super) state: Arc<Mutex<SimulatedMacNode>>,
+    heartbeat_tx: mpsc::UnboundedSender<NodeCapacity>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ConnectedNode {
+    pub(super) async fn send_heartbeat(&self, cap: NodeCapacity) {
+        let _ = self.heartbeat_tx.send(cap);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    pub(super) async fn disconnect(self, hub: &NodeHub) {
+        self.task.abort();
+        for _ in 0..50 {
+            if !hub.is_online() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("hub did not transition offline after peer disconnect");
+    }
+}
+
+pub(super) async fn connect_fake_node(
+    env: &TartTestEnv,
+    initial_cap: NodeCapacity,
+) -> ConnectedNode {
+    let mut req = env.ws_url.as_str().into_client_request().expect("ws req");
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", env.node_token).parse().unwrap(),
+    );
+    let (ws, resp) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("connect /api/node/ws");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    let (mut sink, mut stream) = ws.split();
+    let hello = NodeMessage::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        node_id: "mac-node".into(),
+        node_name: "MacBook Pro M4".into(),
+        version: "0.1.0".into(),
+        capacity: initial_cap,
+    };
+    sink.send(TungMsg::Text(serde_json::to_string(&hello).unwrap().into()))
+        .await
+        .unwrap();
+
+    // Wait for Welcome so the hub is guaranteed Online before returning.
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("welcome timeout")
+        .expect("ws frame")
+        .expect("ws ok");
+    let TungMsg::Text(welcome_text) = first else {
+        panic!("expected text Welcome, got {first:?}");
+    };
+    let welcome: NodeMessage = serde_json::from_str(&welcome_text).unwrap();
+    assert!(matches!(
+        welcome,
+        NodeMessage::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            ..
+        }
+    ));
+
+    let state = Arc::new(Mutex::new(SimulatedMacNode::default()));
+    let state_clone = state.clone();
+    let (hb_tx, mut hb_rx) = mpsc::unbounded_channel::<NodeCapacity>();
+
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(cap) = hb_rx.recv() => {
+                    let msg = NodeMessage::Heartbeat { capacity: cap };
+                    if sink.send(TungMsg::Text(serde_json::to_string(&msg).unwrap().into())).await.is_err() {
+                        break;
+                    }
+                }
+                next = stream.next() => {
+                    let Some(Ok(msg)) = next else { break };
+                    match msg {
+                        TungMsg::Text(t) => {
+                            let Ok(NodeMessage::RpcRequest { id, op, .. }) = serde_json::from_str::<NodeMessage>(&t) else {
+                                continue;
+                            };
+                            let result = handle_rpc(&state_clone, op);
+                            let resp = NodeMessage::RpcResponse { id, result };
+                            if sink.send(TungMsg::Text(serde_json::to_string(&resp).unwrap().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        TungMsg::Ping(p) => {
+                            let _ = sink.send(TungMsg::Pong(p)).await;
+                        }
+                        TungMsg::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    for _ in 0..50 {
+        if env.hub.is_online() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(env.hub.is_online());
+
+    ConnectedNode {
+        state,
+        heartbeat_tx: hb_tx,
+        task,
+    }
+}
+
+fn handle_rpc(
+    state: &Arc<Mutex<SimulatedMacNode>>,
+    op: NodeRpcOp,
+) -> Result<NodeRpcResult, RpcError> {
+    let mut s = state.lock().unwrap();
+    match op {
+        NodeRpcOp::List => {
+            let list = s
+                .vms
+                .iter()
+                .map(|(name, (st, res, _))| DiscoveredMachine {
+                    backend_ref: name.clone(),
+                    os_hint: Some(OsFamily::MacOs),
+                    state: *st,
+                    resources: res.clone(),
+                    managed: true,
+                    ownership: Ownership::Ours,
+                    disk_used_bytes: Some(25 << 30),
+                })
+                .collect();
+            Ok(NodeRpcResult::Machines(list))
+        }
+        NodeRpcOp::State { backend_ref } => s
+            .vms
+            .get(&backend_ref)
+            .map(|(st, _, _)| NodeRpcResult::MachineState(*st))
+            .ok_or_else(|| RpcError::not_found(format!("VM {backend_ref} not found"))),
+        NodeRpcOp::Create { spec } => {
+            s.vms.insert(
+                spec.backend_name.clone(),
+                (MachineState::Stopped, spec.resources, spec.base_image),
+            );
+            Ok(NodeRpcResult::String(spec.backend_name))
+        }
+        NodeRpcOp::Start { backend_ref } => {
+            let entry = s
+                .vms
+                .get_mut(&backend_ref)
+                .ok_or_else(|| RpcError::not_found("VM not found"))?;
+            entry.0 = MachineState::Running;
+            Ok(NodeRpcResult::Unit)
+        }
+        NodeRpcOp::Stop { backend_ref, .. } => {
+            let entry = s
+                .vms
+                .get_mut(&backend_ref)
+                .ok_or_else(|| RpcError::not_found("VM not found"))?;
+            entry.0 = MachineState::Stopped;
+            Ok(NodeRpcResult::Unit)
+        }
+        NodeRpcOp::Delete { backend_ref } => {
+            s.vms.remove(&backend_ref);
+            Ok(NodeRpcResult::Unit)
+        }
+        NodeRpcOp::IpAddress { backend_ref } => {
+            let running = s
+                .vms
+                .get(&backend_ref)
+                .is_some_and(|(st, _, _)| *st == MachineState::Running);
+            Ok(NodeRpcResult::OptString(
+                running.then(|| "192.168.64.5".into()),
+            ))
+        }
+        NodeRpcOp::GuestPing { backend_ref } => {
+            let running = s
+                .vms
+                .get(&backend_ref)
+                .is_some_and(|(st, _, _)| *st == MachineState::Running);
+            Ok(NodeRpcResult::Bool(running))
+        }
+        NodeRpcOp::Snapshot { backend_ref, .. } => {
+            if s.vms
+                .get(&backend_ref)
+                .is_some_and(|(st, _, _)| *st == MachineState::Running)
+            {
+                Err(RpcError::unsupported(
+                    "Live snapshots while macOS is running",
+                    Some("Stop the macOS machine first to take a snapshot."),
+                ))
+            } else {
+                Ok(NodeRpcResult::Unit)
+            }
+        }
+        NodeRpcOp::Resize {
+            backend_ref,
+            resources,
+        } => {
+            let entry = s
+                .vms
+                .get_mut(&backend_ref)
+                .ok_or_else(|| RpcError::not_found("VM not found"))?;
+            if entry.0 != MachineState::Stopped {
+                return Err(RpcError::conflict("VM must be stopped to resize", None));
+            }
+            entry.1 = resources;
+            Ok(NodeRpcResult::Unit)
+        }
+        NodeRpcOp::Exec {
+            backend_ref,
+            program,
+            args,
+            ..
+        } => {
+            s.exec_log
+                .push((backend_ref, program.clone(), args.clone()));
+            let joined = args.join(" ");
+            if joined.contains("pbcopy") {
+                if let Some(after) = joined.split("printf '%s' '").nth(1)
+                    && let Some(b64) = after.split('\'').next()
+                {
+                    use base64::Engine as _;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .unwrap_or_default();
+                    s.clipboard = String::from_utf8_lossy(&bytes).into_owned();
+                }
+                return Ok(NodeRpcResult::Exec(ExecOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }));
+            }
+            if joined.contains("pbpaste") {
+                use base64::Engine as _;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(s.clipboard.as_bytes());
+                return Ok(NodeRpcResult::Exec(ExecOutput {
+                    exit_code: 0,
+                    stdout: format!("TESTLAB_CLIP_B64:{b64}\n"),
+                    stderr: String::new(),
+                }));
+            }
+            if joined.contains("kern.boottime") {
+                return Ok(NodeRpcResult::Exec(ExecOutput {
+                    exit_code: 0,
+                    stdout: "42\n".into(),
+                    stderr: String::new(),
+                }));
+            }
+            Ok(NodeRpcResult::Exec(ExecOutput {
+                exit_code: 0,
+                stdout: format!("ran:{program}:{joined}\n"),
+                stderr: String::new(),
+            }))
+        }
+        _ => Err(RpcError::unsupported("not needed in mock", None)),
+    }
+}

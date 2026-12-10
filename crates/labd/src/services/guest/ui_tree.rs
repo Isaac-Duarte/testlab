@@ -62,10 +62,13 @@ pub(crate) async fn ui_tree(
             ExecShell::PowerShell,
             build_windows_ui_tree_script(window_filter, max_depth, max_elements),
         ),
-        OsFamily::Linux | OsFamily::MacOs => (
+        OsFamily::Linux => (
             ExecShell::Sh,
             build_linux_ui_tree_script(window_filter, max_depth, max_elements),
         ),
+        OsFamily::MacOs => {
+            return Err(LabError::unsupported("UI tree inspection on macOS"));
+        }
     };
 
     let out = match session::run_interactive_script(

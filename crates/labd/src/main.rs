@@ -59,6 +59,17 @@ enum Cmd {
         #[command(subcommand)]
         command: TokenCmd,
     },
+    /// Manage remote compute node credentials (e.g. Apple Silicon Mac Tart nodes).
+    Node {
+        #[command(subcommand)]
+        command: NodeCmd,
+    },
+}
+
+#[derive(Clone, Copy, clap::Subcommand)]
+enum NodeCmd {
+    /// Generate a 256-bit remote node bearer token (`labnode_...`) and its SHA-256 digest for `labd.toml`.
+    TokenGen,
 }
 
 #[derive(clap::Subcommand)]
@@ -99,6 +110,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    if let Some(Cmd::Node { command }) = args.command {
+        return run_node_cmd(command);
+    }
     let (path, explicit) = match args.config {
         Some(p) => (p, true),
         None => (PathBuf::from(DEFAULT_CONFIG_PATH), false),
@@ -196,7 +210,11 @@ async fn main() -> anyhow::Result<()> {
     // Several labds may share this libvirt host; this id marks our machines.
     let instance_id = db::instance_id(&db).await?;
     tracing::info!(%instance_id, "labd instance");
-    let (registry, libvirt) = providers::build(&config, &instance_id).await?;
+    let tart_token_sha256 = config.tart.resolve_token_sha256()?;
+    let built = providers::build_with_tart(&config, &instance_id).await?;
+    let registry = built.registry;
+    let libvirt = built.libvirt;
+    let tart_hub = built.tart_hub;
     if stale > 0
         && let Some(p) = registry.get(&lab_core::ProviderKind::Libvirt)
     {
@@ -208,23 +226,26 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(FakeImages)
     } else {
         let keys = libvirt.map(|l| Arc::new(l) as Arc<dyn KeySender>);
-        Arc::new(ImageLibrary::new(
-            Catalog::embedded().clone(),
-            config.data_dir.clone(),
-            keys,
-        ))
+        Arc::new(
+            ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone(), keys)
+                .with_tart_hub(tart_hub.clone()),
+        )
     };
     let listen = config.listen;
 
-    let state = AppState::new(Deps {
-        config,
-        db,
-        providers: registry,
-        auth,
-        probe,
-        images,
-        secrets: Arc::new(secret_box),
-    });
+    let state = AppState::with_tart(
+        Deps {
+            config,
+            db,
+            providers: registry,
+            auth,
+            probe,
+            images,
+            secrets: Arc::new(secret_box),
+        },
+        tart_hub,
+        tart_token_sha256,
+    );
     let reconciler = reconciler::spawn(state.clone());
     labd::lifecycle::init(&state).await?;
     let lifecycle = labd::lifecycle::spawn(state.clone());
@@ -475,5 +496,22 @@ async fn run_token_cmd(cmd: TokenCmd, config: Config) -> anyhow::Result<()> {
     }
 
     db.close().await;
+    Ok(())
+}
+
+/// `labd node token-gen`: generate a 256-bit remote node bearer token and its SHA-256 digest.
+fn run_node_cmd(cmd: NodeCmd) -> anyhow::Result<()> {
+    let mut out = std::io::stdout();
+    match cmd {
+        NodeCmd::TokenGen => {
+            let (secret, sha256) = labd::api::nodes::generate_node_token();
+            writeln!(
+                out,
+                "Remote node token generated (save the token on your Mac; put token_sha256 in labd.toml):"
+            )?;
+            writeln!(out, "  token:        {secret}")?;
+            writeln!(out, "  token_sha256: {sha256}")?;
+        }
+    }
     Ok(())
 }

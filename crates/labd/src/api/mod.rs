@@ -23,6 +23,7 @@ pub mod lifecycle;
 pub mod machines;
 pub mod mcp;
 pub mod network;
+pub mod nodes;
 pub mod settings;
 pub mod snapshots;
 pub mod team;
@@ -58,6 +59,7 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         team::update_team_settings,
         host::capacity,
         host::update_host,
+        nodes::list_nodes,
         lifecycle::get_lifecycle,
         lifecycle::update_lifecycle,
         lifecycle::set_expiry,
@@ -150,6 +152,9 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         lab_core::JobKind,
         lab_core::JobState,
         lab_core::HostCapacity,
+        lab_core::NodeStatus,
+        lab_core::NodeCapacity,
+        lab_core::NodeInfo,
         lab_core::StorageLocation,
         lab_core::StorageKind,
         lab_core::MachineArchive,
@@ -286,6 +291,7 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         )
         .route("/host", axum::routing::patch(host::update_host))
         .route("/host/capacity", get(host::capacity))
+        .route("/nodes", get(nodes::list_nodes))
         .route(
             "/host/lifecycle",
             get(lifecycle::get_lifecycle).patch(lifecycle::update_lifecycle),
@@ -426,6 +432,7 @@ pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .merge(protected)
         .route("/health", get(health))
+        .route("/node/ws", get(nodes::node_ws))
         .fallback(not_found)
         .layer(axum::middleware::from_fn(run_to_completion))
 }

@@ -201,7 +201,7 @@ async fn run_interactive_payload(
                 .await?;
             parse_windows_interactive_output(user, timeout_secs, &out, scrub_ps)
         }
-        OsFamily::Linux | OsFamily::MacOs => {
+        OsFamily::Linux => {
             let script = build_linux_interactive_script(user, &run_id, payload);
             let argv = vec!["-c".into(), script];
             let out = provider
@@ -211,6 +211,21 @@ async fn run_interactive_payload(
                 return Err(no_active_desktop_error(user));
             }
             Ok(out)
+        }
+        OsFamily::MacOs => {
+            // `tart-guest-agent` runs as a LaunchAgent inside the logged-in `admin` Aqua GUI
+            // session, so direct `provider.exec` already executes interactively.
+            let (program, argv) = match payload {
+                GuestPayload::Shell { shell, command } => {
+                    build_direct_invocation(command, &[], Some(shell))
+                }
+                GuestPayload::Direct { program, args } => {
+                    build_direct_invocation(program, args, None)
+                }
+            };
+            provider
+                .exec(&m.backend_ref, &program, &argv, Some(timeout))
+                .await
         }
     }
 }

@@ -33,6 +33,7 @@ lab-core.workspace = true
 lab-guac.workspace = true
 lab-libvirt.workspace = true
 lab-mcp.workspace = true
+lab-tart.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 aws-lc-rs.workspace = true

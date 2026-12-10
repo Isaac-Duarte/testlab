@@ -12,7 +12,7 @@ use lab_core::{
 use uuid::Uuid;
 
 use super::admission::{
-    admit, batch_names, check_can_run, check_create, check_disk_quota, check_minimum,
+    admit_for, batch_names, check_can_run, check_create, check_disk_quota, check_minimum,
     check_running_quota, validate_name,
 };
 use super::jobs::{run_delete, run_reboot, run_resize, run_stop, submit_create};
@@ -418,7 +418,14 @@ pub async fn resize_machine(
         if restart {
             check_running_quota(&owner, user, &owned, Some(m.id), &target)?;
             if target.memory_mib > m.resources.memory_mib {
-                admit(st, target.memory_mib - m.resources.memory_mib, Some(m.id)).await?;
+                admit_for(
+                    st,
+                    m.provider,
+                    target.memory_mib - m.resources.memory_mib,
+                    0,
+                    Some(m.id),
+                )
+                .await?;
             }
         }
     }

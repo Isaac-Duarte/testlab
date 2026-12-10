@@ -93,6 +93,21 @@ tc_command = ["tc"]
 # aud = ["<your-cloudflare-access-app-aud-tag>"]
 # allowed_emails = ["you@example.com"]
 
+# ---- REMOTE MAC NODE (Apple Silicon Tart) ---------------------------------
+# Run macOS 26 (Tahoe) VMs on a remote Apple Silicon Mac connected outbound over WebSocket
+# to /api/node/ws. Generate a 256-bit node token and digest with `labd node token-gen`,
+# paste `token_sha256` here (or point `token_file` at a mode-0600 file holding the raw
+# `labnode_...` secret), and configure `lab-tart-node` on the Mac.
+#
+# [tart]
+# enabled = true
+# node_id = "mac-node"
+# node_name = "MacBook Pro"
+# token_sha256 = "<64-hex-sha256-from-labd-node-token-gen>"
+# # token_file = "/etc/labd/tart-node.token"
+# max_vms = 1              # 1 or 2 (Apple Virtualization.framework allows at most 2)
+# memory_reserve_mib = 16384
+
 # ---- DEV ONLY -------------------------------------------------------------
 # Every request is this user (no Cloudflare Access or token check). labd logs a loud warning.
 # dev_user = "alice@example.com"

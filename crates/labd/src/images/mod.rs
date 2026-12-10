@@ -117,7 +117,7 @@ pub trait ImageCatalog: Send + Sync {
 
 fn presets() -> Vec<CatalogPreset> {
     let mut out = Vec::new();
-    for os in [OsFamily::Windows, OsFamily::Linux] {
+    for os in [OsFamily::Windows, OsFamily::Linux, OsFamily::MacOs] {
         for id in [SizePreset::Small, SizePreset::Medium, SizePreset::Large] {
             if let Some(r) = Resources::preset(&id, &os) {
                 out.push(CatalogPreset {
@@ -145,7 +145,7 @@ fn catalog_os(o: &OsEntry, reason: Option<String>) -> CatalogOs {
         minutes: o.minutes,
         variant: o.variant.clone(),
         setup: match (o.unavailable.is_some(), o.install) {
-            (true, _) | (_, InstallMethod::Manual) => ImageSetup::Manual,
+            (true, _) | (_, InstallMethod::Manual | InstallMethod::Tart) => ImageSetup::Manual,
             (_, InstallMethod::CloudInit) => ImageSetup::Download,
             (_, InstallMethod::Autounattend | InstallMethod::CloudBuild) => ImageSetup::Build,
         },
@@ -244,6 +244,8 @@ pub struct ImageLibrary {
     /// Name prefix of golden-build VMs (default [`golden::GOLDEN_PREFIX`]). The reconciler
     /// never adopts domains with this prefix.
     pub build_prefix: String,
+    /// Optional remote Tart Mac node hub used to determine availability of `install = "tart"` images.
+    tart_hub: Option<Arc<lab_tart::NodeHub>>,
 }
 
 /// What a busy catalog id is doing.
@@ -282,7 +284,16 @@ impl ImageLibrary {
             timeouts: BuildTimeouts::default(),
             ssh_keys: vec![],
             build_prefix: golden::GOLDEN_PREFIX.to_owned(),
+            tart_hub: None,
         }
+    }
+
+    /// Attach the remote Tart Mac node [`lab_tart::NodeHub`] so `install = "tart"` catalog
+    /// entries reflect live online/offline status.
+    #[must_use]
+    pub fn with_tart_hub(mut self, hub: Option<Arc<lab_tart::NodeHub>>) -> Self {
+        self.tart_hub = hub;
+        self
     }
 
     pub fn catalog_def(&self) -> &Catalog {
@@ -337,12 +348,28 @@ impl ImageLibrary {
         if let Some(r) = &o.unavailable {
             return Ok(Some(r.clone()));
         }
+        if o.install == InstallMethod::Tart {
+            return Ok(match &self.tart_hub {
+                Some(hub) if hub.is_online() => None,
+                Some(hub) => Some(format!(
+                    "The Mac node ({}) is offline. Start lab-tart-node on your Mac to create {} machines.",
+                    hub.node_info().name,
+                    o.name
+                )),
+                None => Some(format!(
+                    "No Mac node is configured on this host. Enable [tart] in labd.toml to create {} machines.",
+                    o.name
+                )),
+            });
+        }
         if self.ready(db, &o.id, ImageKind::Golden).await?.is_some() {
             return Ok(None);
         }
         let activity = self.activity(&o.id);
         Ok(Some(match (o.install, activity) {
-            (InstallMethod::Manual, _) => format!("{} isn't automated yet.", o.name),
+            (InstallMethod::Manual | InstallMethod::Tart, _) => {
+                format!("{} isn't automated yet.", o.name)
+            }
             (InstallMethod::CloudInit, Some(_)) => format!(
                 "The {} image is being downloaded. Try again in a few minutes.",
                 o.name
@@ -716,6 +743,17 @@ impl ImageLibrary {
                     .start_cloud_build(st, user, &o, keep_vm_on_failure)
                     .await;
             }
+            InstallMethod::Tart => {
+                return Err(LabError::invalid(
+                    format!(
+                        "{} uses a Tart OCI base image on the Mac node and doesn't need a local build",
+                        o.name
+                    ),
+                    Some(
+                        "Pre-pull the base image on your Mac with `tart pull` if you want faster first creates.",
+                    ),
+                ));
+            }
             InstallMethod::Manual => {
                 return Err(LabError::invalid(
                     format!("{} can't be built automatically yet", o.name),
@@ -1071,7 +1109,7 @@ impl ImageLibrary {
                 )
                 .await?;
             }
-            InstallMethod::Manual => return Err(no_image(&o.id)),
+            InstallMethod::Manual | InstallMethod::Tart => return Err(no_image(&o.id)),
         }
         let _ = db;
         Ok(Prepared {
@@ -1090,12 +1128,37 @@ impl ImageLibrary {
         })
     }
 
-    async fn os_and_golden(
+    fn prepare_tart(o: &OsEntry, m: &NewMachine) -> LabResult<Prepared> {
+        let oci = o
+            .source
+            .oci
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| no_image(&o.id))?;
+        let hostname = seed::guest_hostname(&m.name, m.id, false);
+        Ok(Prepared {
+            media: ResolvedMedia {
+                base_image: Some(oci.to_owned()),
+                install_media: vec![],
+            },
+            guest: Some(GuestRecord {
+                machine_id: m.id,
+                image_id: None,
+                hostname,
+                username: "admin".into(),
+                password: "admin".into(),
+                seed_path: None,
+            }),
+        })
+    }
+
+    async fn resolve_os_entry(
         &self,
         db: &Db,
         os: &OsFamily,
         os_variant: &str,
-    ) -> LabResult<(&OsEntry, ImageRecord)> {
+    ) -> LabResult<&OsEntry> {
         let o = self.catalog.os_entry(os_variant).ok_or_else(|| {
             LabError::invalid(
                 format!("\"{os_variant}\" isn't in the OS catalog"),
@@ -1114,18 +1177,24 @@ impl ImageLibrary {
                 Some(&reason),
             ));
         }
-        let golden = self
-            .ready(db, &o.id, ImageKind::Golden)
-            .await?
-            .ok_or_else(|| no_image(os_variant))?;
-        Ok((o, golden))
+        Ok(o)
     }
 }
 
 #[async_trait]
 impl ImageCatalog for ImageLibrary {
     async fn check(&self, db: &Db, os: &OsFamily, os_variant: &str) -> LabResult<()> {
-        self.os_and_golden(db, os, os_variant).await.map(|_| ())
+        let o = self.resolve_os_entry(db, os, os_variant).await?;
+        if o.install == InstallMethod::Tart {
+            if o.source.oci.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                return Err(no_image(os_variant));
+            }
+            return Ok(());
+        }
+        self.ready(db, &o.id, ImageKind::Golden)
+            .await?
+            .ok_or_else(|| no_image(os_variant))?;
+        Ok(())
     }
 
     async fn prepare(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared> {
@@ -1138,8 +1207,17 @@ impl ImageCatalog for ImageLibrary {
                 .ok_or_else(|| no_image(&m.os_variant))?;
             return self.prepare_clone(db, &o, golden, m).await;
         }
-        let (o, golden) = self.os_and_golden(db, &m.os, &m.os_variant).await?;
-        let o = o.clone();
+        let o = self
+            .resolve_os_entry(db, &m.os, &m.os_variant)
+            .await?
+            .clone();
+        if o.install == InstallMethod::Tart {
+            return Self::prepare_tart(&o, m);
+        }
+        let golden = self
+            .ready(db, &o.id, ImageKind::Golden)
+            .await?
+            .ok_or_else(|| no_image(&m.os_variant))?;
         self.prepare_clone(db, &o, golden, m).await
     }
 

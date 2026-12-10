@@ -107,13 +107,26 @@ async fn catalog_explains_what_is_missing() {
         ubu["reason"].as_str().unwrap().contains("download"),
         "{ubu}"
     );
-    assert_eq!(os_entry(&cat, "macos-15")["available"], false);
+    assert_eq!(os_entry(&cat, "macos-26")["available"], false);
+    assert!(
+        os_entry(&cat, "macos-26")["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Mac node"),
+        "{}",
+        os_entry(&cat, "macos-26")
+    );
     let presets = cat["presets"].as_array().unwrap();
-    assert_eq!(presets.len(), 6);
+    assert_eq!(presets.len(), 9);
     assert!(presets.iter().any(|p| p["id"] == "medium"
         && p["os"] == "windows"
         && p["memory_mib"] == 8192
         && p["disk_gib"] == 80));
+    assert!(presets.iter().any(|p| p["id"] == "medium"
+        && p["os"] == "mac_os"
+        && p["vcpus"] == 6
+        && p["memory_mib"] == 12288
+        && p["disk_gib"] == 64));
 
     // Creating is refused up front with the same reason.
     let (s, v) = post(
@@ -154,8 +167,8 @@ async fn catalog_says_how_each_base_image_is_made() {
     assert_eq!(ubu["setup"], "download");
     assert_eq!(ubu["downloadable"], true);
     assert_eq!(ubu["source_page"], Value::Null);
-    // Entries marked unavailable in the catalog are manual, whatever their install method.
-    assert_eq!(os_entry(&cat, "macos-15")["setup"], "manual");
+    // Tart entries use remote OCI images and don't have a local Linux image setup step.
+    assert_eq!(os_entry(&cat, "macos-26")["setup"], "manual");
     let media = cat["media"].as_array().unwrap();
     assert!(
         media
@@ -295,12 +308,12 @@ async fn build_needs_iso_and_drivers_and_explains() {
             .contains("build the Windows 11 base image")
     );
 
-    // Unautomated entries say so.
+    // Tart OCI entries don't need a local build.
     let (s, v) = post(
         &l.app,
         "/api/images/build",
         ALICE,
-        json!({ "catalog_id": "macos-15" }),
+        json!({ "catalog_id": "macos-26" }),
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");

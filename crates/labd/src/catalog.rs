@@ -23,6 +23,8 @@ pub enum InstallMethod {
     CloudInit,
     /// A golden built by booting another entry's cloud image with a build seed.
     CloudBuild,
+    /// Remote Apple Silicon Mac node cloning a Tart OCI base image.
+    Tart,
     Manual,
 }
 
@@ -56,6 +58,9 @@ pub struct Source {
     /// A `SHA256SUMS`-style list (`<hex>  [*]<file>` per line).
     #[serde(default)]
     pub sha256_url: Option<String>,
+    /// OCI image reference pulled/cloned by Tart on a remote Mac node.
+    #[serde(default)]
+    pub oci: Option<String>,
 }
 
 impl Source {
@@ -272,6 +277,17 @@ impl Catalog {
                     None,
                 ));
             }
+            if o.install == InstallMethod::Tart
+                && o.source.oci.as_deref().is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(LabError::invalid(
+                    format!(
+                        "catalog entry {} (tart) has no `source.oci` image reference",
+                        o.id
+                    ),
+                    None,
+                ));
+            }
         }
         for s in self
             .os
@@ -353,7 +369,24 @@ mod tests {
         assert!(desk.min.memory_mib >= 4096);
         // Same ids the web UI's static list uses.
         assert!(c.os_entry("fedora-45-workstation").is_none());
-        assert!(c.os_entry("macos-15").unwrap().unavailable.is_some());
+        assert!(c.os_entry("macos-15").is_none());
+        let mac = c.os_entry("macos-26").unwrap();
+        assert_eq!(mac.os, OsFamily::MacOs);
+        assert_eq!(mac.install, InstallMethod::Tart);
+        assert_eq!(mac.variant, "Tahoe (Apple Silicon)");
+        assert!(mac.unavailable.is_none());
+        assert_eq!(
+            mac.source.oci.as_deref(),
+            Some("ghcr.io/cirruslabs/macos-tahoe-base:latest")
+        );
+        assert_eq!(
+            mac.min,
+            Resources {
+                vcpus: 4,
+                memory_mib: 8192,
+                disk_gib: 50,
+            }
+        );
         // Additional Windows editions built with the same autounattend flow as Windows 11.
         for (id, drivers, key, server) in [
             ("win11-24h2", "w11", true, false),
@@ -471,6 +504,16 @@ source = { url = \"https://x/y\", file = \"../etc/passwd\" }
 ";
         assert!(Catalog::parse(path).is_err());
         assert!(Catalog::parse("os = [").is_err());
+        let bad_tart = "\
+[[os]]
+id = \"macos-26\"
+os = \"mac_os\"
+name = \"macOS 26\"
+install = \"tart\"
+min = { vcpus = 4, memory_mib = 8192, disk_gib = 50 }
+minutes = 2
+";
+        assert!(Catalog::parse(bad_tart).is_err());
     }
 
     #[test]

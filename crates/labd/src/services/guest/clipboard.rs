@@ -81,12 +81,19 @@ pub(crate) async fn clipboard(
             ExecShell::PowerShell,
             build_windows_clipboard_set_script(req.text.as_deref().unwrap_or("")),
         ),
-        (OsFamily::Linux | OsFamily::MacOs, ClipboardAction::Get) => {
+        (OsFamily::Linux, ClipboardAction::Get) => {
             (ExecShell::Sh, build_linux_clipboard_get_script())
         }
-        (OsFamily::Linux | OsFamily::MacOs, ClipboardAction::Set) => (
+        (OsFamily::Linux, ClipboardAction::Set) => (
             ExecShell::Sh,
             build_linux_clipboard_set_script(req.text.as_deref().unwrap_or("")),
+        ),
+        (OsFamily::MacOs, ClipboardAction::Get) => {
+            (ExecShell::Sh, build_macos_clipboard_get_script())
+        }
+        (OsFamily::MacOs, ClipboardAction::Set) => (
+            ExecShell::Sh,
+            build_macos_clipboard_set_script(req.text.as_deref().unwrap_or("")),
         ),
     };
 
@@ -214,6 +221,19 @@ else
 fi
 "#
     )
+}
+
+fn build_macos_clipboard_get_script() -> String {
+    format!(
+        r#"DATA=$(pbpaste 2>/dev/null | head -c {MAX_CLIPBOARD_BYTES} | base64 | tr -d '\r\n')
+printf '{CLIPBOARD_B64_PREFIX}%s\n' "$DATA"
+"#
+    )
+}
+
+fn build_macos_clipboard_set_script(text: &str) -> String {
+    let b64 = B64.encode(text.as_bytes());
+    format!("printf '%s' '{b64}' | base64 -D | pbcopy\n")
 }
 
 fn parse_clipboard_get_output(stdout: &str) -> LabResult<String> {

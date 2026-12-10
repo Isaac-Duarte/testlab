@@ -113,6 +113,7 @@ pub fn roomy_host() -> HostCapacity {
         disk_free_gib: 1500,
         cpu_threads: 32,
         storage: vec![],
+        nodes: vec![],
     }
 }
 
@@ -122,6 +123,25 @@ pub struct TestApp {
     pub probe: Arc<FixedProbe>,
     pub router: axum::Router,
     _dir: tempfile::TempDir,
+}
+
+impl TestApp {
+    /// Assemble a [`TestApp`] from custom state, providers, probe, router, and temp dir.
+    pub fn from_parts(
+        state: AppState,
+        provider: Arc<FakeProvider>,
+        probe: Arc<FixedProbe>,
+        router: axum::Router,
+        dir: tempfile::TempDir,
+    ) -> Self {
+        Self {
+            state,
+            provider,
+            probe,
+            router,
+            _dir: dir,
+        }
+    }
 }
 
 /// A full labd (temp SQLite, `FakeProvider` for libvirt, header identities, fixed host).

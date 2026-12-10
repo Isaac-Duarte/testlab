@@ -260,6 +260,9 @@ pub fn check_running_quota_n(
     Ok(())
 }
 
+/// Minimum free disk space (GiB) required on the remote Mac node before creating or starting a Tart VM.
+const TART_MIN_DISK_FREE_GIB: u64 = 20;
+
 /// Check owner running quotas and host RAM before starting a stopped machine (or reverting
 /// to a running snapshot).
 pub async fn check_can_run(st: &AppState, user: &CurrentUser, m: &Machine) -> LabResult<()> {
@@ -268,21 +271,146 @@ pub async fn check_can_run(st: &AppState, user: &CurrentUser, m: &Machine) -> La
         .ok_or_else(|| LabError::not_found("The machine's owner"))?;
     let owned = db::list_owned_machines(&st.db, owner.id).await?;
     check_running_quota(&owner, user, &owned, Some(m.id), &m.resources)?;
-    admit(st, m.resources.memory_mib, Some(m.id)).await
+    admit_for(st, m.provider, m.resources.memory_mib, 1, Some(m.id)).await
 }
 
-/// Host RAM admission control at start time, accounting for machines currently starting.
+/// Local Linux host RAM admission control (convenience wrapper for [`admit_for`] with `Libvirt`).
 pub async fn admit(st: &AppState, need_mib: u64, except: Option<Uuid>) -> LabResult<()> {
+    admit_for(st, ProviderKind::Libvirt, need_mib, 1, except).await
+}
+
+/// Provider-aware admission control at create, start, or resize-restart time.
+///
+/// - For [`ProviderKind::Libvirt`]: checks Linux host RAM minus reserve and pending non-Tart VMs.
+/// - For [`ProviderKind::Tart`]: checks that the remote Mac node is online, enforces the
+///   concurrent VM slot cap (`1..=2`), Mac node available RAM minus reserve and pending Tart VMs,
+///   and minimum free disk space (`20 GiB`).
+///
+/// `count` is the number of *additional* concurrent VM slots needed (`0` for an in-place resize
+/// restart of an already-running VM).
+pub async fn admit_for(
+    st: &AppState,
+    provider: ProviderKind,
+    need_mib: u64,
+    count: u32,
+    except: Option<Uuid>,
+) -> LabResult<()> {
+    match provider {
+        ProviderKind::Tart => admit_tart(st, need_mib, count, except).await,
+        _ => admit_local_host(st, need_mib, except).await,
+    }
+}
+
+async fn admit_local_host(st: &AppState, need_mib: u64, except: Option<Uuid>) -> LabResult<()> {
     let cap = crate::api::host::capacity_now(st).await?;
-    // Machines being created/started don't show in MemAvailable yet; count them as taken.
+    // Machines being created/started don't show in MemAvailable yet; count local-host ones as taken.
     let pending: u64 = db::list_machines(&st.db)
         .await?
         .iter()
-        .filter(|m| Some(m.id) != except)
+        .filter(|m| m.provider != ProviderKind::Tart && Some(m.id) != except)
         .filter(|m| matches!(m.state, MachineState::Creating | MachineState::Starting))
         .map(|m| m.resources.memory_mib)
         .sum();
     admit_memory(&cap, need_mib, pending)
+}
+
+async fn admit_tart(
+    st: &AppState,
+    need_mib: u64,
+    count: u32,
+    except: Option<Uuid>,
+) -> LabResult<()> {
+    let Some(hub) = st.tart_hub.as_ref() else {
+        return Err(LabError::backend(
+            "No tart backend is set up on this host",
+            Some("Enable [tart] in labd.toml and connect lab-tart-node from your Mac."),
+        ));
+    };
+    if !hub.is_online() {
+        return Err(LabError::backend(
+            "The Mac node is offline",
+            Some("Start lab-tart-node on your Mac and wait a few seconds for it to reconnect."),
+        ));
+    }
+    let Some(node_cap) = hub.capacity() else {
+        return Err(LabError::backend(
+            "The Mac node hasn't reported its capacity yet",
+            Some("Wait a few seconds for the Mac node handshake to complete and try again."),
+        ));
+    };
+
+    let all = db::list_machines(&st.db).await?;
+    let mut db_active_tart: u32 = 0;
+    let mut pending_tart_mib: u64 = 0;
+    for m in &all {
+        if m.provider != ProviderKind::Tart || Some(m.id) == except {
+            continue;
+        }
+        if is_active(&m.state) {
+            db_active_tart = db_active_tart.saturating_add(1);
+        }
+        if matches!(m.state, MachineState::Creating | MachineState::Starting) {
+            pending_tart_mib = pending_tart_mib.saturating_add(m.resources.memory_mib);
+        }
+    }
+
+    let max_vms = st
+        .config
+        .tart
+        .max_vms
+        .min(node_cap.max_vms)
+        .min(lab_tart::MAX_MACOS_CONCURRENT_VMS);
+    let used_slots = db_active_tart.max(node_cap.running_vms);
+    if count > 0 && used_slots.saturating_add(count) > max_vms {
+        return Err(LabError::Capacity {
+            message: format!(
+                "the Mac node can run at most {max_vms} macOS machine(s) at a time ({used_slots} already active)"
+            ),
+            hint: Some(
+                "Stop a running macOS machine first (Apple Silicon allows at most 2 concurrent macOS VMs)."
+                    .into(),
+            ),
+        });
+    }
+
+    let reserve = st
+        .config
+        .tart
+        .memory_reserve_mib
+        .max(node_cap.memory_reserved_mib);
+    let usable = node_cap
+        .memory_available_mib
+        .saturating_sub(reserve)
+        .saturating_sub(pending_tart_mib);
+    if usable < need_mib {
+        let short = need_mib - usable;
+        return Err(LabError::Capacity {
+            message: format!(
+                "the Mac node can't fit {} of RAM right now (only {} free after the {} reserved for macOS)",
+                gib(need_mib),
+                gib(usable),
+                gib(reserve),
+            ),
+            hint: Some(format!(
+                "Free at least {} of RAM on the Mac node: stop a running macOS machine, or pick a smaller size.",
+                gib(short)
+            )),
+        });
+    }
+
+    if node_cap.disk_free_gib < TART_MIN_DISK_FREE_GIB {
+        return Err(LabError::Capacity {
+            message: format!(
+                "the Mac node only has {} GiB of free disk space (needs at least {TART_MIN_DISK_FREE_GIB} GiB)",
+                node_cap.disk_free_gib
+            ),
+            hint: Some(
+                "Free disk space on the Mac node or delete unused macOS machines/snapshots.".into(),
+            ),
+        });
+    }
+
+    Ok(())
 }
 
 /// Generate the machine names of a batch: `<base>-1` through `<base>-<count>`.
@@ -401,7 +529,7 @@ pub async fn check_create(
         None => lab_core::NetworkCondition::normal(),
         Some(c) => {
             let c = lab_core::network::normalize(c).map_err(|e| e.on_field("network_condition"))?;
-            crate::netcond::check_available(st, &c)?;
+            crate::netcond::check_available_for(st, kind, &c)?;
             c
         }
     };
@@ -430,7 +558,7 @@ pub async fn check_create(
         };
         check_disk_quota(&user.0, user, &owned, &disk)?;
         check_running_quota_n(&user.0, user, &owned, None, &resources, n)?;
-        admit(st, resources.memory_mib * u64::from(n), None).await
+        admit_for(st, kind, resources.memory_mib * u64::from(n), n, None).await
     };
     if let Err(e) = fits(count).await {
         if count == 1 || !matches!(e, LabError::Capacity { .. }) {
@@ -456,17 +584,19 @@ pub async fn check_create(
         Some(pid) => Some(crate::services::agent::check_create_choice(st, &req.os, pid).await?),
         None => None,
     };
-    let what = if count == 1 {
-        format!("A new machine ({})", names[0])
-    } else {
-        format!("{count} new machines")
-    };
-    st.storage.require_space_as(
-        lab_core::StorageKind::Data,
-        crate::storage::CLONE_NEED_BYTES * u64::from(count),
-        &what,
-        user.is_admin(),
-    )?;
+    if kind != ProviderKind::Tart {
+        let what = if count == 1 {
+            format!("A new machine ({})", names[0])
+        } else {
+            format!("{count} new machines")
+        };
+        st.storage.require_space_as(
+            lab_core::StorageKind::Data,
+            crate::storage::CLONE_NEED_BYTES * u64::from(count),
+            &what,
+            user.is_admin(),
+        )?;
+    }
     Ok(CheckedCreate {
         resources,
         kind,

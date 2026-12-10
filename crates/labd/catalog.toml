@@ -11,6 +11,7 @@
 #                 cloud_build  (Linux: a build VM boots the cloud image named in `needs`,
 #                              cloud-init installs more on it (`build` below), and the result
 #                              is the golden image; clones get a NoCloud seed like cloud_init)
+#                 tart         (macOS: OCI base image cloned on the remote Apple Silicon Mac node)
 #                 manual       (not automated yet)
 #   source        where the installer/image comes from:
 #                   provide = "iso"     an admin registers an ISO they downloaded (Microsoft
@@ -18,6 +19,7 @@
 #                   page                a web page where an admin downloads it by hand
 #                   url + file          a download; checked against `sha256`, or against the
 #                                       `file` line of the checksum list at `sha256_url`
+#                   oci                 OCI image reference pulled/cloned by Tart on the Mac node
 #   windows       (autounattend) image_name: the edition's NAME inside install.wim/.esd;
 #                 product_key: Microsoft's public generic/KMS client setup key for it (installs
 #                 without activating), left out for evaluation media; drivers: the virtio-win
@@ -170,15 +172,17 @@ minutes = 3
 build_minutes = 30
 
 [[os]]
-id = "macos-15"
+id = "macos-26"
 os = "mac_os"
-name = "macOS 15"
-variant = "Sequoia"
-description = "Runs on the Mac node, 2 at a time."
-install = "manual"
-min = { vcpus = 4, memory_mib = 8192, disk_gib = 64 }
-minutes = 10
-unavailable = "Not available yet: the Mac node arrives in a later release."
+name = "macOS 26"
+variant = "Tahoe (Apple Silicon)"
+description = "Runs on the remote Mac node via Tart (up to 2 at a time)."
+install = "tart"
+min = { vcpus = 4, memory_mib = 8192, disk_gib = 50 }
+minutes = 2
+
+[os.source]
+oci = "ghcr.io/cirruslabs/macos-tahoe-base:latest"
 
 [[media]]
 id = "virtio-win"

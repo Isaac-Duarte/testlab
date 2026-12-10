@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use lab_core::{
     LabError, LabResult, Machine, MachineState, NetAvailability, NetworkCondition, NetworkMode,
-    NetworkOptions, NetworkPlan,
+    NetworkOptions, NetworkPlan, ProviderKind,
 };
 use uuid::Uuid;
 
@@ -125,6 +125,24 @@ pub fn options(st: &AppState) -> NetworkOptions {
             none(SLOW_UNAVAILABLE)
         },
     }
+}
+
+/// Check that this host and `provider` can apply `c` (already normalized).
+pub fn check_available_for(
+    st: &AppState,
+    provider: ProviderKind,
+    c: &NetworkCondition,
+) -> LabResult<()> {
+    if c.is_normal() {
+        return Ok(());
+    }
+    if provider == ProviderKind::Tart {
+        return Err(LabError::unsupported_with_hint(
+            format!("{} networks on macOS (Tart) machines", c.label()),
+            "Remote Mac node machines always use normal networking.",
+        ));
+    }
+    check_available(st, c)
 }
 
 /// Check that this host can apply `c` (already normalized).
@@ -319,6 +337,7 @@ pub async fn forget(st: &AppState, m: &Machine) {
 /// update the isolated groups it left or joined. If it can't be applied, the old one is
 /// put back and the error returned.
 pub async fn set(st: &AppState, m: &Machine, new: NetworkCondition) -> LabResult<Machine> {
+    check_available_for(st, m.provider, &new)?;
     let old = m.network_condition.clone();
     db::set_network_condition(&st.db, m.id, &new).await?;
     let mut updated = m.clone();

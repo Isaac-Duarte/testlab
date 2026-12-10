@@ -32,6 +32,7 @@ pub async fn capacity_for(st: &AppState, admin: bool) -> LabResult<HostCapacity>
     cap.storage = tokio::task::spawn_blocking(move || storage.report_for(admin))
         .await
         .map_err(crate::error::internal)?;
+    cap.nodes = crate::api::nodes::current_nodes(st);
     Ok(cap)
 }
 

@@ -37,6 +37,7 @@ mod no_backdoor;
 mod resize;
 mod security_and_hardening;
 mod sharing_quotas;
+mod tart_node;
 
 const ALICE: &str = "alice@example.com";
 const BOB: &str = "bob@example.com";

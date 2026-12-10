@@ -241,14 +241,21 @@ async fn run_create(
         ctx.time_as(crate::estimates::CREATE, new.os_variant.clone());
         ctx.step(2, None).await?;
         let limit = Duration::from_secs(st.config.ready_timeout_secs);
-        // Made from a golden image: ready once the guest reports its new hostname
-        // (Windows obtains an IP before sysprep specialize finishes renaming it).
-        let expect = prepared
+        // Made from a golden image: Windows/Linux report their renamed hostname once first-boot
+        // setup completes; macOS (Tart) is ready once IP + tart-guest-agent ping succeed.
+        let desired_hostname = prepared
             .as_ref()
             .and_then(|p| p.guest.as_ref())
-            .map(|g| (g.hostname.clone(), spec.os));
+            .map(|g| g.hostname.clone());
+        let ready_check = if spec.os == OsFamily::MacOs {
+            ReadyCheck::MacOsGuest { desired_hostname }
+        } else if let Some(want) = desired_hostname {
+            ReadyCheck::Hostname { want, os: spec.os }
+        } else {
+            ReadyCheck::IpOnly
+        };
         let wait_desktop = crate::guest::is_linux_desktop(spec.os, &spec.os_variant);
-        if !wait_ready(&ctx, &provider, &backend_ref, limit, expect, wait_desktop).await? {
+        if !wait_ready(&ctx, &provider, &backend_ref, limit, ready_check, wait_desktop).await? {
             let suffix = if clean.is_some() {
                 "taking the clean snapshot anyway."
             } else {
@@ -292,6 +299,13 @@ async fn run_create(
                         .await?;
                     }
                     "Machine ready, clean snapshot taken".to_owned()
+                }
+                Err(LabError::Unsupported { .. }) => {
+                    ctx.log(
+                        "Skipped the automatic clean snapshot (live snapshots aren't supported while macOS is running; stop the machine first to take a snapshot).",
+                    )
+                    .await?;
+                    "Machine created and started".to_owned()
                 }
                 Err(e) => {
                     let line = format!(
@@ -352,27 +366,65 @@ async fn run_create(
     result
 }
 
+enum ReadyCheck {
+    IpOnly,
+    Hostname { want: String, os: OsFamily },
+    MacOsGuest { desired_hostname: Option<String> },
+}
+
 async fn wait_ready(
     ctx: &JobCtx,
     provider: &Arc<dyn Provider>,
     backend_ref: &str,
     limit: Duration,
-    expect_hostname: Option<(String, OsFamily)>,
+    check: ReadyCheck,
     wait_desktop: bool,
 ) -> LabResult<bool> {
     let started = tokio::time::Instant::now();
     let mut last_note = 0;
     loop {
         if let Ok(Some(ip)) = provider.ip_address(backend_ref).await {
-            let ready = match &expect_hostname {
-                None => {
+            let ready = match &check {
+                ReadyCheck::IpOnly => {
                     ctx.log(format!("It's up: network address {ip}")).await?;
                     true
                 }
-                Some((want, os)) => {
+                ReadyCheck::Hostname { want, os } => {
                     if guest_hostname_is(provider, backend_ref, want, os).await {
                         ctx.log(format!("It's up as {want}: network address {ip}"))
                             .await?;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ReadyCheck::MacOsGuest { desired_hostname } => {
+                    if provider.guest_ping(backend_ref).await.unwrap_or(false) {
+                        if let Some(host) = desired_hostname {
+                            let args = vec![
+                                "scutil".to_owned(),
+                                "--set".to_owned(),
+                                "LocalHostName".to_owned(),
+                                host.clone(),
+                            ];
+                            if let Err(e) = provider
+                                .exec(
+                                    backend_ref,
+                                    "/usr/bin/sudo",
+                                    &args,
+                                    Some(Duration::from_secs(10)),
+                                )
+                                .await
+                            {
+                                tracing::debug!(
+                                    backend_ref,
+                                    hostname = %host,
+                                    error = %e,
+                                    "best-effort macOS LocalHostName update failed"
+                                );
+                            }
+                        }
+                        ctx.log(format!("It's up: network address {ip}")).await?;
                         true
                     } else {
                         false

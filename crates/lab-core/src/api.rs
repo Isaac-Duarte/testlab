@@ -8,7 +8,10 @@ use time::OffsetDateTime;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
-use crate::{ConsoleProtocol, Job, Machine, OsFamily, Quota, Resources, Role, SizePreset};
+use crate::{
+    ConsoleProtocol, Job, LabError, LabResult, Machine, OsFamily, Quota, Resources, Role,
+    SizePreset,
+};
 
 api_type! {
     /// `POST /api/machines`
@@ -366,23 +369,74 @@ api_type! {
         Resync,
     }
 
+    /// Shell interpreter used by `POST /api/machines/{id}/exec`.
+    #[derive(Copy, Eq, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ExecShell {
+        /// Windows PowerShell (`powershell.exe -NoProfile -NonInteractive -OutputFormat Text`).
+        #[serde(rename = "powershell")]
+        PowerShell,
+        /// Windows Command Prompt (`cmd.exe /d /s /c`).
+        Cmd,
+        /// POSIX shell (`/bin/sh -lc`).
+        Sh,
+    }
+
+    /// `shell` parameter for `POST /api/machines/{id}/exec`: either a boolean (`true` = OS default
+    /// shell, `false` = direct argv execution) or an explicit [`ExecShell`] (`"powershell"`,
+    /// `"cmd"`, `"sh"`).
+    #[derive(Copy, Eq, Hash)]
+    #[serde(untagged)]
+    pub enum ExecShellOption {
+        Bool(bool),
+        Shell(ExecShell),
+    }
+
     /// `POST /api/machines/{id}/exec`: run a command inside a running guest via the guest agent.
     pub struct GuestExecRequest {
-        /// Executable path when `shell` is `false`, or the shell command string when `shell` is `true`.
+        /// Executable path when `shell` is `false`, or the shell command string when `shell` is enabled.
         pub command: String,
         /// Arguments passed directly to `command` when `shell` is `false`.
         #[serde(default)]
         #[ts(as = "Option<Vec<String>>", optional)]
         pub args: Vec<String>,
-        /// When `true`, run `command` through the guest OS shell (`sh -lc` on Linux,
-        /// `powershell.exe -NoProfile -NonInteractive -Command` on Windows).
+        /// Shell execution mode: `false` (default) for direct argv, `true` for the guest OS default
+        /// shell (`sh` on Linux, `powershell` on Windows), or an explicit `"powershell"`, `"cmd"`,
+        /// or `"sh"`.
+        #[serde(default)]
+        #[ts(as = "Option<ExecShellOption>", optional)]
+        pub shell: ExecShellOption,
+        /// When `true`, execute inside the active logged-in desktop session (e.g. `labadmin`)
+        /// instead of the background guest-agent service session (`SYSTEM` / `root`).
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
-        pub shell: bool,
+        pub interactive: bool,
         /// Maximum seconds to wait for the command to exit (default 60, range 1..=600).
         #[serde(default)]
         #[ts(optional)]
         pub timeout_secs: Option<u32>,
+    }
+
+    /// `POST /api/machines/{id}/wait-guest`: wait until the machine's QEMU guest agent answers.
+    #[derive(Default)]
+    pub struct WaitGuestRequest {
+        /// Maximum seconds to wait for the guest agent to answer (default 120, range 1..=600).
+        #[serde(default)]
+        #[ts(optional)]
+        pub timeout_secs: Option<u32>,
+        /// When `true`, wait up to 25s for the guest agent to stop responding first (reboot in
+        /// progress), then wait until it responds again.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pub wait_for_reboot: bool,
+    }
+
+    /// Response of `POST /api/machines/{id}/wait-guest`.
+    pub struct WaitGuestResponse {
+        /// `true` if the guest agent responded before `timeout_secs` elapsed.
+        pub ready: bool,
+        /// Elapsed wait time in milliseconds.
+        pub elapsed_ms: u64,
     }
 
     /// Response of `POST /api/machines/{id}/exec`.
@@ -639,4 +693,140 @@ impl std::str::FromStr for TokenScope {
 
 fn default_true() -> bool {
     true
+}
+
+impl Default for ExecShellOption {
+    fn default() -> Self {
+        Self::Bool(false)
+    }
+}
+
+impl From<bool> for ExecShellOption {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<ExecShell> for ExecShellOption {
+    fn from(value: ExecShell) -> Self {
+        Self::Shell(value)
+    }
+}
+
+impl ExecShell {
+    /// Wire name (`"powershell"`, `"cmd"`, or `"sh"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PowerShell => "powershell",
+            Self::Cmd => "cmd",
+            Self::Sh => "sh",
+        }
+    }
+}
+
+impl std::fmt::Display for ExecShell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ExecShell {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "powershell" | "ps" => Ok(Self::PowerShell),
+            "cmd" => Ok(Self::Cmd),
+            "sh" => Ok(Self::Sh),
+            other => Err(format!(
+                "unknown shell '{other}' (expected powershell, cmd, or sh)"
+            )),
+        }
+    }
+}
+
+impl ExecShellOption {
+    /// Whether this request runs through a shell interpreter rather than direct argv.
+    pub const fn is_shell(self) -> bool {
+        !matches!(self, Self::Bool(false))
+    }
+
+    /// Resolve to the concrete [`ExecShell`] for `os` (or `None` for direct argv), rejecting
+    /// incompatible OS/shell combinations with a field-scoped `400` validation error.
+    pub fn resolve(self, os: OsFamily) -> LabResult<Option<ExecShell>> {
+        match (self, os) {
+            (Self::Bool(false), _) => Ok(None),
+            (Self::Bool(true), OsFamily::Windows) => Ok(Some(ExecShell::PowerShell)),
+            (Self::Bool(true), OsFamily::Linux | OsFamily::MacOs) => Ok(Some(ExecShell::Sh)),
+            (Self::Shell(sh @ (ExecShell::PowerShell | ExecShell::Cmd)), OsFamily::Windows) => {
+                Ok(Some(sh))
+            }
+            (Self::Shell(ExecShell::Sh), OsFamily::Linux | OsFamily::MacOs) => {
+                Ok(Some(ExecShell::Sh))
+            }
+            (Self::Shell(sh @ (ExecShell::PowerShell | ExecShell::Cmd)), _) => {
+                Err(LabError::invalid(
+                    format!("shell '{sh}' is only supported on Windows machines"),
+                    Some("Use shell: \"sh\" (or shell: true) on Linux/macOS machines."),
+                )
+                .on_field("shell"))
+            }
+            (Self::Shell(ExecShell::Sh), OsFamily::Windows) => Err(LabError::invalid(
+                "shell 'sh' is not supported on Windows machines",
+                Some("Use shell: \"powershell\" or shell: \"cmd\" on Windows machines."),
+            )
+            .on_field("shell")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod exec_shell_tests {
+    use super::*;
+
+    #[test]
+    fn exec_shell_option_serde_and_os_resolution() {
+        let direct: GuestExecRequest = serde_json::from_str(r#"{"command":"/bin/true"}"#).unwrap();
+        assert_eq!(direct.shell, ExecShellOption::Bool(false));
+        assert!(!direct.interactive);
+        assert_eq!(direct.shell.resolve(OsFamily::Linux).unwrap(), None);
+        assert_eq!(direct.shell.resolve(OsFamily::Windows).unwrap(), None);
+
+        let legacy_true: GuestExecRequest =
+            serde_json::from_str(r#"{"command":"whoami","shell":true}"#).unwrap();
+        assert_eq!(
+            legacy_true.shell.resolve(OsFamily::Linux).unwrap(),
+            Some(ExecShell::Sh)
+        );
+        assert_eq!(
+            legacy_true.shell.resolve(OsFamily::Windows).unwrap(),
+            Some(ExecShell::PowerShell)
+        );
+
+        let cmd: GuestExecRequest =
+            serde_json::from_str(r#"{"command":"quser","shell":"cmd","interactive":true}"#)
+                .unwrap();
+        assert!(cmd.interactive);
+        assert_eq!(
+            cmd.shell.resolve(OsFamily::Windows).unwrap(),
+            Some(ExecShell::Cmd)
+        );
+        assert!(cmd.shell.resolve(OsFamily::Linux).is_err());
+
+        let ps: GuestExecRequest =
+            serde_json::from_str(r#"{"command":"Get-Date","shell":"powershell"}"#).unwrap();
+        assert_eq!(
+            ps.shell.resolve(OsFamily::Windows).unwrap(),
+            Some(ExecShell::PowerShell)
+        );
+        assert!(ps.shell.resolve(OsFamily::Linux).is_err());
+
+        let sh: GuestExecRequest =
+            serde_json::from_str(r#"{"command":"id","shell":"sh"}"#).unwrap();
+        assert_eq!(
+            sh.shell.resolve(OsFamily::Linux).unwrap(),
+            Some(ExecShell::Sh)
+        );
+        assert!(sh.shell.resolve(OsFamily::Windows).is_err());
+    }
 }

@@ -1,6 +1,6 @@
 //! Native Streamable HTTP MCP endpoint (`POST /mcp`).
 //!
-//! Stateless MCP server sharing all 37 tools from [`lab_mcp`] via an in-process
+//! Stateless MCP server sharing all 38 tools from [`lab_mcp`] via an in-process
 //! [`tower::ServiceExt::oneshot`] transport against [`crate::api::protected_routes`].
 //!
 //! - `POST /mcp`: requires Bearer API token authentication (or `dev_user` in local dev);

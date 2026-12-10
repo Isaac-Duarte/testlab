@@ -138,7 +138,7 @@ async fn exec_direct_and_shell_modes_on_linux_and_windows() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["stdout"], "OUT:/bin/sh:-lc|echo hi | tr a-z A-Z");
 
-    // 3. Windows shell mode (powershell.exe -NoProfile -NonInteractive -Command)
+    // 3. Windows shell mode (powershell.exe -NoProfile -NonInteractive -OutputFormat Text -Command)
     let (s, v) = post(
         &app,
         &format!("/api/machines/{win_id}/exec"),
@@ -150,8 +150,9 @@ async fn exec_direct_and_shell_modes_on_linux_and_windows() {
     assert_eq!(
         v["stdout"],
         format!(
-            "OUT:{}:-NoProfile|-NonInteractive|-Command|Get-Service | Select-Object -First 1",
-            crate::images::golden::POWERSHELL
+            "OUT:{}:-NoProfile|-NonInteractive|-OutputFormat|Text|-Command|{}Get-Service | Select-Object -First 1",
+            crate::images::golden::POWERSHELL,
+            crate::guest_session::POWERSHELL_CLEAN_PRELUDE,
         )
     );
 
@@ -167,6 +168,8 @@ async fn exec_direct_and_shell_modes_on_linux_and_windows() {
             && a.starts_with(&[
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
+                "-OutputFormat".into(),
+                "Text".into(),
                 "-Command".into(),
             ])
     }));
@@ -1130,5 +1133,228 @@ async fn guest_mouse_all_actions_validation_and_audit() {
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "payload={bad}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn wait_guest_readiness_reboot_timeout_and_permissions() {
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.import_existing_vms = true).await;
+    users(&app).await;
+
+    let vm = create_ready(&app, BOB, "wait-box").await;
+    let id = vm["id"].as_str().unwrap();
+
+    // 1. Immediate ready with empty JSON body.
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/wait-guest"),
+        BOB,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ready"], true);
+    assert!(v["elapsed_ms"].is_u64());
+
+    // 2. wait_for_reboot=true waits for guest_ping to drop (`false`) then recover (`true`).
+    {
+        let mut q = app.provider.ping_responses.lock().unwrap();
+        q.extend([true, true, false, false, true]);
+    }
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/wait-guest"),
+        BOB,
+        json!({ "timeout_secs": 10, "wait_for_reboot": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ready"], true);
+    assert!(
+        app.provider.ping_responses.lock().unwrap().is_empty(),
+        "must consume the drop + recovery pings"
+    );
+
+    // 3. Timeout returns 200 OK with ready=false (never 502).
+    {
+        let mut q = app.provider.ping_responses.lock().unwrap();
+        q.extend(std::iter::repeat_n(false, 400));
+    }
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/wait-guest"),
+        BOB,
+        json!({ "timeout_secs": 1 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ready"], false);
+    app.provider.ping_responses.lock().unwrap().clear();
+
+    // 4. Validation + permission + imported + stopped checks.
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{id}/wait-guest"),
+        BOB,
+        json!({ "timeout_secs": 0 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["field"], "timeout_secs");
+
+    let (s, _) = post(
+        &app,
+        &format!("/api/machines/{id}/wait-guest"),
+        CAROL,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let imported_id = make_imported_running(&app).await;
+    let (s, _) = post(
+        &app,
+        &format!("/api/machines/{imported_id}/wait-guest"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    act(&app, &format!("/api/machines/{id}/stop"), BOB, json!({})).await;
+    let (s, _) = post(
+        &app,
+        &format!("/api/machines/{id}/wait-guest"),
+        BOB,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn exec_shell_cmd_clean_ps_stderr_os_validation_and_interactive() {
+    let app = test_app().await;
+    users(&app).await;
+
+    let lin = create_ready(&app, BOB, "ix-lin").await;
+    let lin_id = lin["id"].as_str().unwrap();
+    let win = create_windows_ready(&app, BOB, "ix-win").await;
+    let win_id = win["id"].as_str().unwrap();
+
+    // 1. OS/shell validation rejects incompatible combinations with 400.
+    for (id, bad_shell) in [(lin_id, "cmd"), (lin_id, "powershell"), (win_id, "sh")] {
+        let (s, v) = post(
+            &app,
+            &format!("/api/machines/{id}/exec"),
+            BOB,
+            json!({ "command": "whoami", "shell": bad_shell }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad_shell}: {v}");
+        assert_eq!(v["field"], "shell");
+    }
+
+    // 2. Windows shell="cmd" invokes cmd.exe /d /s /c directly.
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(|prog, args| {
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: format!("{prog}|{}", args.join("|")),
+            stderr: String::new(),
+        })
+    }));
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{win_id}/exec"),
+        BOB,
+        json!({ "command": "quser", "shell": "cmd" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["stdout"],
+        format!("{}|/d|/s|/c|quser", crate::guest_session::CMD_EXE)
+    );
+
+    // 3. Windows PowerShell cleans CLIXML + NativeCommandError boilerplate from stderr.
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(|_, _| {
+        Some(ExecOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "#< CLIXML\r\n<Objs Version=\"1.1.0.1\">\
+<S S=\"Error\">quser.exe : No User exists for *_x000D__x000A_</S>\
+<S S=\"Error\">At line:1 char:1_x000D__x000A_</S>\
+<S S=\"Error\">+ quser.exe_x000D__x000A_</S>\
+<S S=\"Error\">+ ~~~~~~~~~_x000D__x000A_</S>\
+<S S=\"Error\">    + CategoryInfo          : NotSpecified: (No User exists for *:String) [], RemoteException_x000D__x000A_</S>\
+<S S=\"Error\">    + FullyQualifiedErrorId : NativeCommandError_x000D__x000A_</S>\
+</Objs>"
+                .into(),
+        })
+    }));
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{win_id}/exec"),
+        BOB,
+        json!({ "command": "quser.exe", "shell": "powershell" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["stderr"], "quser.exe : No User exists for *\n");
+
+    // 4. Windows interactive=true: active session returns decoded stdout/stderr/exit_code.
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(|prog, args| {
+        assert_eq!(prog, crate::images::golden::POWERSHELL);
+        let decoded = crate::fake::decode_powershell(args).expect("EncodedCommand");
+        assert!(decoded.contains("New-ScheduledTaskPrincipal"));
+        let payload = json!({
+            "timed_out": false,
+            "exit_code": 0,
+            "stdout_b64": B64.encode("desktop-ok\n"),
+            "stderr_b64": B64.encode(""),
+        });
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: format!("{}{payload}\n", crate::guest_session::WIN_IX_RESULT_PREFIX),
+            stderr: String::new(),
+        })
+    }));
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{win_id}/exec"),
+        BOB,
+        json!({ "command": "Get-Process explorer", "shell": "powershell", "interactive": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["exit_code"], 0);
+    assert_eq!(v["stdout"], "desktop-ok\n");
+
+    // Audit entry records both `shell` and `interactive`.
+    let (_, audit) = get(&app, "/api/audit?limit=10", ALICE).await;
+    assert!(audit.as_array().unwrap().iter().any(|e| {
+        e["action"] == "machine.exec"
+            && e["detail"]["shell"] == "powershell"
+            && e["detail"]["interactive"] == true
+    }));
+
+    // 5. Windows & Linux interactive=true return 409 Conflict with unlock hint when no session active.
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(|_, _| {
+        Some(ExecOutput {
+            exit_code: crate::guest_session::NO_SESSION_EXIT_CODE,
+            stdout: format!("{}\n", crate::guest_session::NO_SESSION_MARKER),
+            stderr: String::new(),
+        })
+    }));
+    for (id, sh) in [(win_id, "powershell"), (lin_id, "sh")] {
+        let (s, v) = post(
+            &app,
+            &format!("/api/machines/{id}/exec"),
+            BOB,
+            json!({ "command": "whoami", "shell": sh, "interactive": true }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT, "{sh}: {v}");
+        assert!(v["hint"].as_str().unwrap().contains("guest_unlock"), "{v}");
     }
 }

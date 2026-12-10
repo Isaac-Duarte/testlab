@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::{
-    GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest, MouseAction, MouseRequest,
-    SendKeysRequest,
+    ExecShell, ExecShellOption, GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest,
+    MouseAction, MouseRequest, SendKeysRequest, WaitGuestRequest,
 };
 use serde_json::json;
 
 use super::Context;
+use crate::cli::args::CliExecShell;
 use crate::client::ClientError;
 
 /// Maximum decoded file size accepted by `labd` for guest file push and pull (16 MiB).
@@ -232,11 +233,19 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ClientError> {
 pub(crate) async fn exec(
     ctx: &mut Context<'_>,
     machine: &str,
-    shell: bool,
+    shell: Option<CliExecShell>,
+    interactive: bool,
     timeout: Option<u32>,
     command: Vec<String>,
 ) -> Result<i32, ClientError> {
-    let (cmd, args) = if shell {
+    let shell_opt = match shell {
+        None => ExecShellOption::Bool(false),
+        Some(CliExecShell::Default) => ExecShellOption::Bool(true),
+        Some(CliExecShell::Powershell) => ExecShellOption::Shell(ExecShell::PowerShell),
+        Some(CliExecShell::Cmd) => ExecShellOption::Shell(ExecShell::Cmd),
+        Some(CliExecShell::Sh) => ExecShellOption::Shell(ExecShell::Sh),
+    };
+    let (cmd, args) = if shell_opt.is_shell() {
         (command.join(" "), Vec::new())
     } else {
         let mut iter = command.into_iter();
@@ -259,7 +268,8 @@ pub(crate) async fn exec(
     let req = GuestExecRequest {
         command: cmd,
         args,
-        shell,
+        shell: shell_opt,
+        interactive,
         timeout_secs: timeout,
     };
     let resp = ctx.client.guest_exec(m.id, &req).await?;
@@ -286,6 +296,33 @@ pub(crate) async fn exec(
     }
 
     Ok(exit_code)
+}
+
+/// Wait until a running guest's QEMU guest agent answers `guest-ping` (`labctl wait-guest`).
+pub(crate) async fn wait_guest(
+    ctx: &mut Context<'_>,
+    machine: &str,
+    timeout: Option<u32>,
+    wait_for_reboot: bool,
+) -> Result<i32, ClientError> {
+    let m = ctx.client.resolve(machine).await?;
+    let req = WaitGuestRequest {
+        timeout_secs: timeout,
+        wait_for_reboot,
+    };
+    let resp = ctx.client.wait_guest(m.id, &req).await?;
+    let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+    let secs = resp.elapsed_ms as f64 / 1000.0;
+    let text = if resp.ready {
+        format!("Guest agent on {} is ready ({secs:.1}s).\n", m.name)
+    } else {
+        format!(
+            "Guest agent on {} did not respond within {secs:.1}s.\n",
+            m.name
+        )
+    };
+    ctx.emit(&raw, text);
+    Ok(i32::from(!resp.ready))
 }
 
 /// Capture a PNG screenshot of a running guest (`labctl screenshot`).
@@ -792,13 +829,66 @@ mod tests {
             Command::Exec {
                 machine,
                 shell,
+                interactive,
                 timeout,
                 command,
             } => {
                 assert_eq!(machine, "web-1");
-                assert!(shell);
+                assert_eq!(shell, Some(CliExecShell::Default));
+                assert!(!interactive);
                 assert_eq!(timeout, Some(120));
                 assert_eq!(command, vec!["ls", "-la"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Explicit --shell cmd and --interactive parse cleanly.
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "exec",
+            "win11-1",
+            "--shell",
+            "cmd",
+            "--interactive",
+            "--",
+            "quser",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Exec {
+                machine,
+                shell,
+                interactive,
+                command,
+                ..
+            } => {
+                assert_eq!(machine, "win11-1");
+                assert_eq!(shell, Some(CliExecShell::Cmd));
+                assert!(interactive);
+                assert_eq!(command, vec!["quser"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // wait-guest parses timeout and wait-for-reboot flags cleanly.
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "wait-guest",
+            "win11-1",
+            "--timeout",
+            "90",
+            "--wait-for-reboot",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::WaitGuest {
+                machine,
+                timeout,
+                wait_for_reboot,
+            } => {
+                assert_eq!(machine, "win11-1");
+                assert_eq!(timeout, Some(90));
+                assert!(wait_for_reboot);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -808,8 +898,14 @@ mod tests {
             Cli::try_parse_from(["labctl", "exec", "web-1", "ip", "--json", "-s", "addr"]).unwrap();
         assert!(!cli.json);
         match cli.command {
-            Command::Exec { shell, command, .. } => {
-                assert!(!shell);
+            Command::Exec {
+                shell,
+                interactive,
+                command,
+                ..
+            } => {
+                assert_eq!(shell, None);
+                assert!(!interactive);
                 assert_eq!(command, vec!["ip", "--json", "-s", "addr"]);
             }
             other => panic!("unexpected command: {other:?}"),

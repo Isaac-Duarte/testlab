@@ -6,10 +6,11 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::{
-    CreateMachineRequest, CreateMachinesRequest, GuestExecRequest, GuestPullFileRequest,
-    GuestPushFileRequest, Job, JobLogLine, JobState, KeepRunningRequest, Machine, MachineState,
-    MakeImageRequest, MouseAction, MouseRequest, NetShaping, NetworkCondition, NetworkMode,
-    Resources, SendKeysRequest, SetExpiryRequest, SizePreset,
+    CreateMachineRequest, CreateMachinesRequest, ExecShellOption, GuestExecRequest,
+    GuestPullFileRequest, GuestPushFileRequest, Job, JobLogLine, JobState, KeepRunningRequest,
+    Machine, MachineState, MakeImageRequest, MouseAction, MouseRequest, NetShaping,
+    NetworkCondition, NetworkMode, Resources, SendKeysRequest, SetExpiryRequest, SizePreset,
+    WaitGuestRequest, WaitGuestResponse,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -110,7 +111,8 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "collect_agent_logs" => collect_agent_logs(client, config, args, progress).await,
         "uninstall_agent" => uninstall_agent(client, config, args, progress).await,
         // Guest Inspection & Assertions
-        "guest_exec" => guest_exec(client, config, args).await,
+        "guest_wait" => guest_wait(client, config, args, progress).await,
+        "guest_exec" => guest_exec(client, config, args, progress).await,
         "guest_screenshot" => guest_screenshot(client, config, args).await,
         "guest_push_file" => guest_push_file(client, config, args).await,
         "guest_pull_file" => guest_pull_file(client, config, args).await,
@@ -1047,16 +1049,104 @@ async fn finish_machine_job<T: ApiTransport + ?Sized>(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartOrRestartArgs {
+    machine: String,
+    #[serde(default = "default_true")]
+    wait: bool,
+    #[serde(default)]
+    wait_for_guest: bool,
+    timeout_secs: Option<u64>,
+}
+
+struct BootWaitOptions {
+    wait: bool,
+    wait_for_guest: bool,
+    wait_for_reboot: bool,
+    timeout: Duration,
+}
+
+async fn finish_boot_job<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    machine: &Machine,
+    job: Job,
+    opts: BootWaitOptions,
+    progress: Option<&ProgressSink>,
+) -> CallToolResult {
+    if !opts.wait {
+        return CallToolResult::json(&json!({ "job": job }));
+    }
+    let started = tokio::time::Instant::now();
+    match poll_job(client, job.id, opts.timeout, progress).await {
+        Ok((job, logs)) => {
+            let failed = job.state != JobState::Succeeded;
+            let refreshed = if !failed {
+                client.machine(machine.id).await.ok()
+            } else {
+                None
+            };
+            if failed || !opts.wait_for_guest {
+                if let Some(m) = refreshed {
+                    return CallToolResult::json(&json!({
+                        "machine": m,
+                        "job": job,
+                        "logs": logs,
+                    }));
+                }
+                return CallToolResult::json_with_error(
+                    &json!({ "job": job, "logs": logs }),
+                    failed,
+                );
+            }
+            let remaining_secs = opts
+                .timeout
+                .saturating_sub(started.elapsed())
+                .as_secs()
+                .clamp(1, 600) as u32;
+            let guest_budget = match config.max_sync_wait_secs() {
+                Some(cap) => remaining_secs.min(cap.clamp(1, 600) as u32),
+                None => remaining_secs.min(180),
+            };
+            let guest_ready = match wait_for_guest_with_progress(
+                client,
+                machine.id,
+                &machine.name,
+                guest_budget,
+                opts.wait_for_reboot,
+                progress,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => return CallToolResult::from_client_error(&e),
+            };
+            let refreshed = client.machine(machine.id).await.ok().or(refreshed);
+            CallToolResult::json(&json!({
+                "machine": refreshed,
+                "job": job,
+                "logs": logs,
+                "guest_ready": guest_ready,
+            }))
+        }
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
 async fn start_machine<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
 ) -> CallToolResult {
-    let args: MachineWaitArgs = match parse_args(args) {
+    let args: StartOrRestartArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
+    if args.wait_for_guest && !args.wait {
+        return CallToolResult::error("wait_for_guest=true requires wait=true.");
+    }
     let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
@@ -1069,7 +1159,20 @@ async fn start_machine<T: ApiTransport + ?Sized>(
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
+    finish_boot_job(
+        client,
+        config,
+        &m,
+        job,
+        BootWaitOptions {
+            wait: args.wait,
+            wait_for_guest: args.wait_for_guest,
+            wait_for_reboot: false,
+            timeout,
+        },
+        progress,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1114,10 +1217,13 @@ async fn restart_machine<T: ApiTransport + ?Sized>(
     args: Value,
     progress: Option<&ProgressSink>,
 ) -> CallToolResult {
-    let args: MachineWaitArgs = match parse_args(args) {
+    let args: StartOrRestartArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
+    if args.wait_for_guest && !args.wait {
+        return CallToolResult::error("wait_for_guest=true requires wait=true.");
+    }
     let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,
@@ -1130,7 +1236,20 @@ async fn restart_machine<T: ApiTransport + ?Sized>(
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
+    finish_boot_job(
+        client,
+        config,
+        &m,
+        job,
+        BootWaitOptions {
+            wait: args.wait,
+            wait_for_guest: args.wait_for_guest,
+            wait_for_reboot: true,
+            timeout,
+        },
+        progress,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1892,6 +2011,155 @@ fn decode_utf8_prefix(bytes: &[u8], was_truncated: bool) -> Option<String> {
 
 // ---- Guest Inspection & Assertions ----
 
+const DEFAULT_GUEST_WAIT_SECS: u32 = 120;
+const MAX_GUEST_WAIT_SECS: u32 = 600;
+const GUEST_WAIT_PROGRESS_CHUNK_SECS: u32 = 10;
+const GUEST_WAIT_REBOOT_FIRST_CHUNK_SECS: u32 = 30;
+
+async fn wait_for_guest_with_progress<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    machine_id: Uuid,
+    machine_name: &str,
+    total_timeout_secs: u32,
+    wait_for_reboot: bool,
+    progress: Option<&ProgressSink>,
+) -> ClientResult<WaitGuestResponse> {
+    let started = tokio::time::Instant::now();
+    let total_budget = Duration::from_secs(u64::from(total_timeout_secs));
+    let deadline = started + total_budget;
+
+    if wait_for_reboot {
+        emit_progress(
+            progress,
+            None,
+            format!("Waiting for '{machine_name}' to reboot and QEMU guest agent to respond..."),
+        );
+    } else {
+        emit_progress(
+            progress,
+            None,
+            format!("Waiting for QEMU guest agent on '{machine_name}'..."),
+        );
+    }
+
+    let mut first = true;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(WaitGuestResponse {
+                ready: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+        let rem_secs = remaining.as_secs().clamp(1, u64::from(MAX_GUEST_WAIT_SECS)) as u32;
+        let chunk_secs = if progress.is_some() {
+            let max_chunk = if first && wait_for_reboot {
+                GUEST_WAIT_REBOOT_FIRST_CHUNK_SECS
+            } else {
+                GUEST_WAIT_PROGRESS_CHUNK_SECS
+            };
+            rem_secs.min(max_chunk)
+        } else {
+            rem_secs
+        };
+
+        let resp = client
+            .wait_guest(
+                machine_id,
+                &WaitGuestRequest {
+                    timeout_secs: Some(chunk_secs),
+                    wait_for_reboot: first && wait_for_reboot,
+                },
+            )
+            .await?;
+        first = false;
+
+        if resp.ready {
+            emit_progress(
+                progress,
+                None,
+                format!("QEMU guest agent on '{machine_name}' is ready."),
+            );
+            return Ok(WaitGuestResponse {
+                ready: true,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            emit_progress(
+                progress,
+                None,
+                format!(
+                    "Timed out after {total_timeout_secs}s waiting for QEMU guest agent on '{machine_name}'."
+                ),
+            );
+            return Ok(WaitGuestResponse {
+                ready: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+        emit_progress(
+            progress,
+            None,
+            format!(
+                "Waiting for QEMU guest agent on '{machine_name}' ({}s / {total_timeout_secs}s)...",
+                started.elapsed().as_secs()
+            ),
+        );
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestWaitArgs {
+    machine: String,
+    timeout_secs: Option<u32>,
+    #[serde(default)]
+    wait_for_reboot: bool,
+}
+
+async fn guest_wait<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+    progress: Option<&ProgressSink>,
+) -> CallToolResult {
+    let args: GuestWaitArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let mut timeout_secs = args.timeout_secs.unwrap_or(DEFAULT_GUEST_WAIT_SECS);
+    if !(1..=MAX_GUEST_WAIT_SECS).contains(&timeout_secs) {
+        return CallToolResult::error(format!(
+            "timeout_secs must be between 1 and {MAX_GUEST_WAIT_SECS} (got {timeout_secs})."
+        ));
+    }
+    if let Some(cap) = config.max_sync_wait_secs() {
+        timeout_secs = timeout_secs.min(cap.clamp(1, u64::from(MAX_GUEST_WAIT_SECS)) as u32);
+    }
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    match wait_for_guest_with_progress(
+        client,
+        m.id,
+        &m.name,
+        timeout_secs,
+        args.wait_for_reboot,
+        progress,
+    )
+    .await
+    {
+        Ok(resp) => CallToolResult::json(&resp),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+fn default_shell_true() -> ExecShellOption {
+    ExecShellOption::Bool(true)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GuestExecArgs {
@@ -1899,8 +2167,12 @@ struct GuestExecArgs {
     command: String,
     #[serde(default)]
     args: Vec<String>,
-    #[serde(default = "default_true")]
-    shell: bool,
+    #[serde(default = "default_shell_true")]
+    shell: ExecShellOption,
+    #[serde(default)]
+    interactive: bool,
+    #[serde(default)]
+    wait_for_guest: bool,
     timeout_secs: Option<u32>,
 }
 
@@ -1908,6 +2180,7 @@ async fn guest_exec<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
+    progress: Option<&ProgressSink>,
 ) -> CallToolResult {
     let args: GuestExecArgs = match parse_args(args) {
         Ok(a) => a,
@@ -1917,10 +2190,28 @@ async fn guest_exec<T: ApiTransport + ?Sized>(
         Ok(m) => m,
         Err(r) => return r,
     };
+    if args.wait_for_guest {
+        let mut wait_secs = DEFAULT_GUEST_WAIT_SECS;
+        if let Some(cap) = config.max_sync_wait_secs() {
+            wait_secs = wait_secs.min(cap.clamp(1, u64::from(MAX_GUEST_WAIT_SECS)) as u32);
+        }
+        match wait_for_guest_with_progress(client, m.id, &m.name, wait_secs, false, progress).await
+        {
+            Ok(resp) if resp.ready => {}
+            Ok(resp) => {
+                return CallToolResult::error(format!(
+                    "QEMU guest agent on '{}' did not become ready within {}ms.",
+                    m.name, resp.elapsed_ms
+                ));
+            }
+            Err(e) => return CallToolResult::from_client_error(&e),
+        }
+    }
     let req = GuestExecRequest {
         command: args.command,
         args: args.args,
         shell: args.shell,
+        interactive: args.interactive,
         timeout_secs: args.timeout_secs,
     };
     match client.guest_exec(m.id, &req).await {

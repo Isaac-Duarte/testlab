@@ -854,7 +854,8 @@ pub fn check_api_token_route(
         | ("PUT", ["machines", _, "expiry" | "keep-running" | "network"]) => Some(TokenScope::Vm),
 
         // Read-only discovery & inspection (`lab:read`).
-        (
+        ("POST", ["machines", _, "wait-guest"])
+        | (
             "GET",
             [
                 "me" | "network-conditions" | "machines" | "jobs" | "events" | "catalog" | "images"

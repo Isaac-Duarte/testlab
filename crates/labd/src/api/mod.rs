@@ -90,6 +90,7 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         guest::unlock,
         guest::send_keys,
         guest::mouse,
+        guest::wait_guest,
         snapshots::list_snapshots,
         snapshots::create_snapshot,
         snapshots::revert_snapshot,
@@ -180,8 +181,12 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         lab_core::ConsoleProtocol,
         lab_core::OpenConsoleRequest,
         lab_core::OpenConsoleResponse,
+        lab_core::ExecShell,
+        lab_core::ExecShellOption,
         lab_core::GuestExecRequest,
         lab_core::GuestExecResponse,
+        lab_core::WaitGuestRequest,
+        lab_core::WaitGuestResponse,
         lab_core::GuestPushFileRequest,
         lab_core::GuestPullFileRequest,
         lab_core::GuestPullFileResponse,
@@ -324,6 +329,7 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .route("/machines/{id}/unlock", post(guest::unlock))
         .route("/machines/{id}/keys", post(guest::send_keys))
         .route("/machines/{id}/mouse", post(guest::mouse))
+        .route("/machines/{id}/wait-guest", post(guest::wait_guest))
         .route(
             "/machines/{id}/snapshots",
             get(snapshots::list_snapshots).post(snapshots::create_snapshot),

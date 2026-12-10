@@ -63,6 +63,7 @@ Test machines.
 | `POST` | `/api/machines/{id}/start` | Start a stopped machine (subject to your running-machine limit and free host RAM). |
 | `POST` | `/api/machines/{id}/stop` | Shut down (`force: true` = power off). Body is optional. A graceful stop that takes longer than `stop_timeout_secs` fails with the hint "Use Force stop." |
 | `POST` | `/api/machines/{id}/unlock` | Unlock or sign into a running machine's graphical console desktop server-side without exposing guest credentials to the caller. |
+| `POST` | `/api/machines/{id}/wait-guest` | Wait until a running machine's QEMU guest agent answers `guest-ping`. |
 | `GET` | `/api/network-conditions` | Presets, bounds of custom values, and which conditions this host can apply. |
 
 ## snapshots

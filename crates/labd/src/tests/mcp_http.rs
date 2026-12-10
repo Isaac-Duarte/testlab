@@ -190,7 +190,7 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::ACCEPTED);
     assert!(body.is_empty());
 
-    // 3. tools/list only advertises lab:read + lab:vm tools (26 of 37; no guest/agent tools)
+    // 3. tools/list only advertises lab:read + lab:vm tools (27 of 38; no guest/agent tools)
     let (s, _, body) = mcp_post(
         &router,
         &secret,
@@ -201,7 +201,7 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::OK);
     let v: Value = serde_json::from_str(&body).unwrap();
     let tools = v["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 26);
+    assert_eq!(tools.len(), 27);
     assert!(!tools.iter().any(|t| t["name"] == "guest_exec"));
     assert!(!tools.iter().any(|t| t["name"] == "install_agent"));
 
@@ -962,4 +962,206 @@ async fn mcp_http_batch_lifecycle_cancel_and_progress_streaming() {
     assert_eq!(s, StatusCode::OK, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["result"]["isError"], true);
+}
+
+#[tokio::test]
+async fn mcp_http_guest_wait_clean_exec_interactive_and_reboot_wait() {
+    let (router, state, provider, kp, _dir) = mcp_app_with_provider().await;
+    let jwt = sign_human_jwt(&kp, ALICE);
+
+    // Create one Windows machine inside `ai-` and one Linux machine outside `ai-`.
+    let mut created_ids = Vec::new();
+    for (name, os, variant) in [
+        ("ai-win", "windows", "win11-24h2"),
+        ("corp-lin", "linux", "ubuntu-24.04-server"),
+    ] {
+        let req = Request::post("/api/machines")
+            .header(header::HOST, "testlab.example.com")
+            .header(CF_ACCESS_JWT_HEADER, &jwt)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": name,
+                    "os": os,
+                    "os_variant": variant,
+                    "size": "medium",
+                    "take_clean_snapshot": false
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let jid: uuid::Uuid = v["job"]["id"].as_str().unwrap().parse().unwrap();
+        for _ in 0..100 {
+            let job = crate::db::get_job(&state.db, jid).await.unwrap().unwrap();
+            if job.state == JobState::Succeeded {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        created_ids.push(v["machine"]["id"].as_str().unwrap().to_owned());
+    }
+    let corp_id = &created_ids[1];
+
+    let alice = crate::db::get_user_by_login(&state.db, ALICE)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 1. Read-only (`lab:read`) prefix-scoped token CAN call `guest_wait` on `ai-win`,
+    //    streams `notifications/progress` over SSE, and is refused on `corp-lin`.
+    let (_ro_tok, ro_secret) = crate::db::create_token(
+        &state.db,
+        alice.id,
+        "ro-ai",
+        &[TokenScope::Read],
+        Some("ai-"),
+        None,
+    )
+    .await
+    .unwrap();
+    {
+        let mut q = provider.ping_responses.lock().unwrap();
+        q.extend([false, true]);
+    }
+    let (s, hdrs, body) = mcp_post(
+        &router,
+        &ro_secret,
+        "text/event-stream",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": {
+                "name": "guest_wait",
+                "arguments": { "machine": "ai-win", "timeout_secs": 30 },
+                "_meta": { "progressToken": "wait-tok-1" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let ct = hdrs[header::CONTENT_TYPE].to_str().unwrap();
+    assert!(ct.starts_with("text/event-stream"), "{ct}");
+    let frames: Vec<Value> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    assert!(
+        frames.len() >= 2,
+        "expected progress frames before final result: {body}"
+    );
+    assert_eq!(frames[0]["method"], "notifications/progress");
+    assert_eq!(frames[0]["params"]["progressToken"], "wait-tok-1");
+    let final_frame = frames.last().unwrap();
+    assert_eq!(final_frame["id"], 40);
+    let wait_res: Value = serde_json::from_str(
+        final_frame["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wait_res["ready"], true);
+
+    // Prefix enforcement blocks `corp-lin`.
+    let (s, _, body) = mcp_post(
+        &router,
+        &ro_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {
+                "name": "guest_wait",
+                "arguments": { "machine": corp_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["result"]["isError"], true);
+
+    // 2. Full `lab:read + lab:vm + lab:guest` token: `restart_machine(wait_for_guest=true)`
+    //    and `guest_exec(shell="cmd", wait_for_guest=true)`.
+    let (_full_tok, full_secret) = crate::db::create_token(
+        &state.db,
+        alice.id,
+        "full-ai",
+        &[TokenScope::Read, TokenScope::Vm, TokenScope::Guest],
+        Some("ai-"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    {
+        let mut q = provider.ping_responses.lock().unwrap();
+        q.extend([true, false, true]);
+    }
+    let (s, _, body) = mcp_post(
+        &router,
+        &full_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "restart_machine",
+                "arguments": { "machine": "ai-win", "wait_for_guest": true }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+    let restarted: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(restarted["guest_ready"]["ready"], true);
+
+    *provider.exec_handler.lock().unwrap() = Some(Arc::new(|prog, args| {
+        if prog == crate::guest_session::CMD_EXE {
+            return Some(lab_core::ExecOutput {
+                exit_code: 0,
+                stdout: format!("cmd-ok:{}", args.join(" ")),
+                stderr: String::new(),
+            });
+        }
+        None
+    }));
+    let (s, _, body) = mcp_post(
+        &router,
+        &full_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 43,
+            "method": "tools/call",
+            "params": {
+                "name": "guest_exec",
+                "arguments": {
+                    "machine": "ai-win",
+                    "command": "quser",
+                    "shell": "cmd",
+                    "wait_for_guest": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+    let exec_res: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(exec_res["stdout"], "cmd-ok:/d /s /c quser");
 }

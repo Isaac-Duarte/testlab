@@ -402,6 +402,22 @@ impl Provider for LibvirtProvider {
         .await
     }
 
+    async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| {
+            let dom = lookup_for(inner, conn, &name, Access::Read)?;
+            if !is_active(&dom, &name)? {
+                return Ok(false);
+            }
+            let t = DomainAgent {
+                dom: &dom,
+                timeout_secs: 3,
+            };
+            Ok(agent::ping(&t))
+        })
+        .await
+    }
+
     async fn exec(
         &self,
         backend_ref: &str,

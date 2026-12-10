@@ -23,7 +23,7 @@ use lab_core::{
     GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
     GuestPushFileRequest, LabError, LabResult, Machine, MachineState, MouseAction, MouseButton,
     MouseInputEvent, MouseRequest, MouseResponse, OsFamily, Provider, SendKeysRequest,
-    SendKeysResponse, UnlockGuestResponse,
+    SendKeysResponse, UnlockGuestResponse, WaitGuestRequest, WaitGuestResponse,
 };
 use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
@@ -118,6 +118,19 @@ const UNLOCK_POLL_INTERVAL_MS: u64 = 5;
 const UNLOCK_POLL_ATTEMPTS: usize = 15;
 #[cfg(test)]
 const UNLOCK_POLL_ATTEMPTS: usize = 3;
+
+/// Default timeout for `POST /api/machines/{id}/wait-guest` when omitted.
+const DEFAULT_WAIT_GUEST_TIMEOUT_SECS: u32 = 120;
+
+#[cfg(not(test))]
+const WAIT_GUEST_POLL_MS: u64 = 1000;
+#[cfg(test)]
+const WAIT_GUEST_POLL_MS: u64 = 5;
+
+#[cfg(not(test))]
+const WAIT_GUEST_REBOOT_DROP_MS: u64 = 25_000;
+#[cfg(test)]
+const WAIT_GUEST_REBOOT_DROP_MS: u64 = 100;
 
 /// Suffix appended by `lab-libvirt`'s QGA runner when QEMU itself truncated output.
 const QGA_TRUNCATED_MARKER: &str = "[output truncated by the guest agent]";
@@ -258,9 +271,10 @@ pub async fn exec_command(
             .on_field("command")
             .into());
     }
-    if req.shell && !req.args.is_empty() {
+    let is_shell = req.shell.is_shell();
+    if is_shell && !req.args.is_empty() {
         return Err(LabError::invalid(
-            "Do not pass `args` when `shell` is true",
+            "Do not pass `args` when `shell` is enabled",
             Some("Include arguments inside `command`, or set `shell` to false."),
         )
         .on_field("args")
@@ -277,35 +291,20 @@ pub async fn exec_command(
     }
 
     let m = load_running_guest(&st, &user, id).await?;
+    let resolved_shell = req.shell.resolve(m.os)?;
     let provider = provider_for(&st, &m.provider)?;
 
-    let (program, args): (&str, Vec<String>) = if req.shell {
-        match m.os {
-            OsFamily::Windows => (
-                crate::images::golden::POWERSHELL,
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-Command".into(),
-                    req.command.clone(),
-                ],
-            ),
-            OsFamily::Linux | OsFamily::MacOs => {
-                ("/bin/sh", vec!["-lc".into(), req.command.clone()])
-            }
-        }
-    } else {
-        (req.command.as_str(), req.args.clone())
-    };
-
-    let out = match provider
-        .exec(
-            &m.backend_ref,
-            program,
-            &args,
-            Some(Duration::from_secs(u64::from(timeout_secs))),
-        )
-        .await
+    let out = match crate::guest_session::run_guest_command(
+        &st,
+        &m,
+        provider.as_ref(),
+        &req.command,
+        &req.args,
+        resolved_shell,
+        req.interactive,
+        Duration::from_secs(u64::from(timeout_secs)),
+    )
+    .await
     {
         Ok(out) => out,
         Err(e) => return Err(crate::guest::explain_no_agent(&st, &m, e).await.into()),
@@ -323,8 +322,9 @@ pub async fn exec_command(
         "machine.exec",
         &m,
         serde_json::json!({
-            "command": preview_command(&req.command, &req.args, req.shell),
-            "shell": req.shell,
+            "command": preview_command(&req.command, &req.args, is_shell),
+            "shell": resolved_shell.map_or("direct", lab_core::ExecShell::as_str),
+            "interactive": req.interactive,
             "exit_code": out.exit_code,
             "truncated": truncated,
         }),
@@ -1281,6 +1281,87 @@ pub async fn mouse(
         screen_width,
         screen_height,
     }))
+}
+
+/// Wait until a running machine's QEMU guest agent answers `guest-ping`.
+#[utoipa::path(
+    post,
+    path = "/api/machines/{id}/wait-guest",
+    tag = "machines",
+    params(("id" = Uuid, Path, description = "Machine id")),
+    request_body(content = Option<WaitGuestRequest>, description = "Optional timeout and wait_for_reboot settings"),
+    responses(
+        (status = 200, body = WaitGuestResponse),
+        (status = 400, body = lab_core::ApiError, description = "Invalid timeout_secs"),
+        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
+        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
+        (status = 409, body = lab_core::ApiError, description = "Machine is archived or not running"),
+    )
+)]
+pub async fn wait_guest(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+    body: axum::body::Bytes,
+) -> AppResult<ApiJson<WaitGuestResponse>> {
+    let req: WaitGuestRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        WaitGuestRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            LabError::invalid(
+                format!("Invalid request body: {e}"),
+                Some("Send {\"timeout_secs\": 120, \"wait_for_reboot\": false}."),
+            )
+        })?
+    };
+    let timeout_secs = req.timeout_secs.unwrap_or(DEFAULT_WAIT_GUEST_TIMEOUT_SECS);
+    if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&timeout_secs) {
+        return Err(LabError::invalid(
+            format!("timeout_secs must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}"),
+            None,
+        )
+        .on_field("timeout_secs")
+        .into());
+    }
+
+    let m = load_running_guest(&st, &user, id).await?;
+    let provider = provider_for(&st, &m.provider)?;
+
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(u64::from(timeout_secs));
+    let poll = Duration::from_millis(WAIT_GUEST_POLL_MS);
+
+    if req.wait_for_reboot {
+        let drop_deadline =
+            deadline.min(started + Duration::from_millis(WAIT_GUEST_REBOOT_DROP_MS));
+        loop {
+            if !provider.guest_ping(&m.backend_ref).await? {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= drop_deadline {
+                break;
+            }
+            tokio::time::sleep(poll.min(drop_deadline.saturating_duration_since(now))).await;
+        }
+    }
+
+    loop {
+        if provider.guest_ping(&m.backend_ref).await? {
+            return Ok(ApiJson(WaitGuestResponse {
+                ready: true,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            }));
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(ApiJson(WaitGuestResponse {
+                ready: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            }));
+        }
+        tokio::time::sleep(poll.min(deadline.saturating_duration_since(now))).await;
+    }
 }
 
 #[cfg(test)]

@@ -71,25 +71,38 @@ labctl resize ubuntu-1 --cpus 4 --memory-gib 8 --restart --wait
 labctl resize ubuntu-1 --disk-gib 80 --wait
 ```
 
-## Guest commands (`exec`, `screenshot`, `cp`, `unlock`, `send-keys`, `mouse`)
+## Guest commands (`exec`, `wait-guest`, `screenshot`, `cp`, `unlock`, `send-keys`, `mouse`)
 
-On any running Testlab-created machine with the guest agent ready, you can run commands, capture the screen, copy files, unlock the console desktop, and send keyboard or mouse input directly from the CLI (requires `lab:guest`; all operations are audited without logging passwords or typed text).
+On any running Testlab-created machine with the guest agent ready, you can probe guest readiness (`lab:read`), run commands (including inside the active desktop session), capture the screen, copy files, unlock the console desktop, and send keyboard or mouse input directly from the CLI (`lab:guest`; all operations are audited without logging passwords or typed text). Newly provisioned Windows clones also standardize on UTC (`RealTimeIsUniversal = 1`) so timestamps match Linux guests and `labd`.
 
 ### Run commands (`labctl exec`)
 
-Without `--shell`, the first token after `--` is the executable and the rest are passed verbatim as arguments. With `-s` / `--shell`, the command is run through `/bin/sh -lc` on Linux or `powershell.exe -NoProfile -NonInteractive -Command` on Windows. `labctl exec` writes guest stdout/stderr verbatim and exits with the guest command's exit code, so shell scripts can branch on it directly:
+Without `--shell`, the first token after `--` is the executable and the rest are passed verbatim as arguments. With `-s` / `--shell`, the command runs through the OS default shell (`/bin/sh -lc` on Linux, `powershell.exe` on Windows with clean plain-text stderr instead of CLIXML), or pass an explicit shell (`--shell powershell`, `--shell cmd` for direct `cmd.exe /d /s /c` on Windows, or `--shell sh` on Linux). Pass `-i` / `--interactive` to run inside `labadmin`'s active logged-in desktop session instead of the background service session (call `labctl unlock` first if no desktop session is active). `labctl exec` writes guest stdout/stderr verbatim and exits with the guest command's exit code, so shell scripts can branch on it directly:
 
 ```sh
 # Linux (direct exec and shell pipeline)
 labctl exec ubuntu-1 -- uname -a
 labctl exec ubuntu-1 -s -- "systemctl is-active ssh && uptime"
 
-# Windows (PowerShell via --shell)
+# Windows (PowerShell default or clean cmd.exe)
 labctl exec win11-1 -s -- "Get-Service 'ControlUp Agent Manager' | Select-Object Status"
+labctl exec win11-1 --shell cmd -- "where notepad.exe"
+
+# Run inside the logged-in desktop session (GUI apps, desktop state)
+labctl exec win11-1 --interactive -s -- "Start-Process notepad.exe"
 
 # Custom timeout (1..=600 seconds) and JSON output
 labctl exec ubuntu-1 --timeout 120 -s -- "apt-get update"
 labctl --json exec ubuntu-1 -- /bin/hostname
+```
+
+### Wait for guest agent (`labctl wait-guest`)
+
+Polls QGA `guest-ping` until the guest agent is ready (requires `lab:read`; exits `0` when ready or `1` on timeout). Pass `--wait-for-reboot` after triggering a reboot so `labd` waits up to 25s for the guest agent to drop before waiting for it to come back:
+
+```sh
+labctl wait-guest win11-1 --timeout 180
+labctl wait-guest win11-1 --wait-for-reboot --timeout 240
 ```
 
 ### Capture a screenshot (`labctl screenshot`)
@@ -151,7 +164,7 @@ labctl mouse win11-1 scroll 640 360 --scroll-delta -3
 
 ## Remote HTTP MCP (`/mcp`)
 
-`labd` exposes a native **Streamable HTTP** Model Context Protocol (MCP) server at `POST https://testlab.example.com/mcp` with all 37 tools: inspect capacity and catalog entries, create single or batch VMs (`create_machine`, `create_machines`), resize and manage VMs, set expiry (`set_expiry`), toggle idle-stop protection (`keep_running`), cancel running jobs (`cancel_job`), take and revert snapshots, make base images, shape network conditions, install/check/collect logs/uninstall the ControlUp agent, run commands inside guests, transfer files, capture PNG screenshots (including pixel dimensions), unlock the console desktop (`guest_unlock`, server-side without exposing passwords), send keyboard input (`guest_send_keys`), and send pointer clicks, drags, and scrolls (`guest_mouse`).
+`labd` exposes a native **Streamable HTTP** Model Context Protocol (MCP) server at `POST https://testlab.example.com/mcp` with all 38 tools: inspect capacity and catalog entries, create single or batch VMs (`create_machine`, `create_machines`), resize and manage VMs (with optional `wait_for_guest` on `start_machine`, `restart_machine`, and `guest_exec`), wait for QEMU Guest Agent readiness (`guest_wait`), set expiry (`set_expiry`), toggle idle-stop protection (`keep_running`), cancel running jobs (`cancel_job`), take and revert snapshots, make base images, shape network conditions, install/check/collect logs/uninstall the ControlUp agent, run commands inside guests (`guest_exec` with `shell: "powershell" | "cmd" | "sh"` and `interactive: true` desktop sessions), transfer files, capture PNG screenshots (including pixel dimensions), unlock the console desktop (`guest_unlock`, server-side without exposing passwords), send keyboard input (`guest_send_keys`), and send pointer clicks, drags, and scrolls (`guest_mouse`).
 
 - **Authentication:** `Authorization: Bearer lab_...` only (cookies and query parameters are rejected with `401`), plus `CF-Access-Client-Id` and `CF-Access-Client-Secret` at the Cloudflare Access edge.
 - **Prefix isolation:** mint the token with `--prefix claude-` (for example) so `labd` enforces on the server that the agent can only create, list, or touch machines starting with `claude-` (including batch names generated by `create_machines`) and never touches imported VMs.
@@ -209,7 +222,7 @@ Use a local `headersHelper` script so neither your Cloudflare Service Token nor 
 
 ## Local stdio MCP (`labctl mcp`)
 
-For MCP clients that only speak stdio, `labctl mcp` runs the same 37 tools locally over stdin/stdout and forwards API calls to `labd` using `~/.config/labctl/config.toml` or `LABCTL_URL`, `LABCTL_TOKEN`, `CF_ACCESS_CLIENT_ID`, and `CF_ACCESS_CLIENT_SECRET`.
+For MCP clients that only speak stdio, `labctl mcp` runs the same 38 tools locally over stdin/stdout and forwards API calls to `labd` using `~/.config/labctl/config.toml` or `LABCTL_URL`, `LABCTL_TOKEN`, `CF_ACCESS_CLIENT_ID`, and `CF_ACCESS_CLIENT_SECRET`.
 
 Pass `--prefix` (for example `--prefix e2e-`) to restrict the client on the CLI side as well (any server-side `--prefix` on the API token is always enforced regardless):
 

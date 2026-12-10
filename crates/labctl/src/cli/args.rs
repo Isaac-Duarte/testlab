@@ -61,6 +61,19 @@ pub struct Cli {
     pub command: Command,
 }
 
+/// Value accepted by `labctl exec --shell [SHELL]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliExecShell {
+    /// Guest OS default shell (`/bin/sh` on Linux, PowerShell on Windows).
+    Default,
+    /// Windows PowerShell.
+    Powershell,
+    /// Windows Command Prompt (`cmd.exe`).
+    Cmd,
+    /// POSIX `/bin/sh`.
+    Sh,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Check that this host is ready for Testlab (KVM, libvirt, TPM, Cloudflare Access, disk...),
@@ -324,26 +337,51 @@ pub enum Command {
     /// Run a command inside a running machine via the guest agent.
     ///
     /// Without `--shell`, the first token is the executable and the rest are its arguments.
-    /// With `--shell` (`-s`), tokens are joined with spaces and run via `/bin/sh -lc` on Linux
-    /// or `powershell.exe -NoProfile -NonInteractive -Command` on Windows.
+    /// With `--shell` (`-s`), tokens are joined with spaces and run via the guest OS default shell
+    /// (`/bin/sh -lc` on Linux, PowerShell on Windows), or pass an explicit interpreter
+    /// (`--shell powershell`, `--shell cmd`, `--shell sh`).
+    /// Pass `--interactive` (`-i`) to run inside the active logged-in desktop session (`labadmin`).
     /// Exits with the guest command's exit code so scripts can branch on it directly.
     ///
     /// Examples:
     ///   `labctl exec web-1 -- uname -a`
     ///   `labctl exec web-1 -s -- "systemctl status nginx | head -n 5"`
-    ///   `labctl exec win11-1 -s -- "Get-Service 'ControlUp Agent Manager'"`
+    ///   `labctl exec win11-1 --shell cmd -- "quser"`
+    ///   `labctl exec win11-1 -s --interactive -- "Get-Process explorer"`
     Exec {
         /// Machine name, id, or id prefix.
         machine: String,
-        /// Run the command through the guest OS shell (`/bin/sh -lc` on Linux, PowerShell on Windows).
+        /// Run the command through a guest shell (omit value for OS default, or pass `powershell`, `cmd`, or `sh`).
+        #[arg(
+            short,
+            long,
+            value_name = "SHELL",
+            num_args = 0..=1,
+            default_missing_value = "default"
+        )]
+        shell: Option<CliExecShell>,
+        /// Run inside the active logged-in desktop session (e.g. `labadmin`) instead of the background service session.
         #[arg(short, long)]
-        shell: bool,
+        interactive: bool,
         /// Maximum seconds to wait for the command to finish (1..=600, default 60).
         #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u32).range(1..=600))]
         timeout: Option<u32>,
         /// Command and arguments to run inside the guest (separate from labctl options with `--`).
         #[arg(required = true, trailing_var_arg = true, num_args = 1..)]
         command: Vec<String>,
+    },
+    /// Wait until a running machine's QEMU guest agent answers `guest-ping`.
+    ///
+    /// Exits `0` when the guest agent is ready, or `1` if the timeout expires first.
+    WaitGuest {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Maximum seconds to wait for the guest agent to respond (1..=600, default 120).
+        #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u32).range(1..=600))]
+        timeout: Option<u32>,
+        /// Wait up to 25s for the guest agent to drop first (reboot in progress), then wait until it responds again.
+        #[arg(long)]
+        wait_for_reboot: bool,
     },
     /// Capture a PNG screenshot of a running machine's display.
     ///

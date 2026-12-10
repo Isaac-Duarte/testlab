@@ -15,6 +15,7 @@ pub mod estimates;
 pub mod events;
 pub mod fake;
 pub mod guest;
+pub mod guest_session;
 pub mod hardening;
 pub mod images;
 pub mod jobs;

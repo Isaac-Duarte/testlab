@@ -284,7 +284,7 @@ async fn handshake_protocol_negotiation_and_tool_schemas() {
     // Every tool in tools/list has valid JSON Schema type:"object" and declared required fields.
     let list = mcp.request("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 38);
 
     for tool in tools {
         let name = tool["name"].as_str().unwrap();

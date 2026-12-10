@@ -686,7 +686,8 @@ async fn client_guest_ops_and_extended_methods() {
             &GuestExecRequest {
                 command: "echo hello-mcp".into(),
                 args: vec![],
-                shell: true,
+                shell: true.into(),
+                interactive: false,
                 timeout_secs: Some(30),
             },
         )
@@ -702,7 +703,8 @@ async fn client_guest_ops_and_extended_methods() {
             &GuestExecRequest {
                 command: "/bin/true".into(),
                 args: vec![],
-                shell: false,
+                shell: false.into(),
+                interactive: false,
                 timeout_secs: None,
             },
         )

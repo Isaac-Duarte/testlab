@@ -236,9 +236,15 @@ pub(crate) async fn dispatch_api(
         Command::Exec {
             machine,
             shell,
+            interactive,
             timeout,
             command,
-        } => return guest::exec(ctx, &machine, shell, timeout, command).await,
+        } => return guest::exec(ctx, &machine, shell, interactive, timeout, command).await,
+        Command::WaitGuest {
+            machine,
+            timeout,
+            wait_for_reboot,
+        } => return guest::wait_guest(ctx, &machine, timeout, wait_for_reboot).await,
         Command::Screenshot { machine, output } => guest::screenshot(ctx, &machine, output).await?,
         Command::Cp {
             src,

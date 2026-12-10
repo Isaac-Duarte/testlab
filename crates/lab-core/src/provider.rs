@@ -100,6 +100,15 @@ pub trait Provider: Send + Sync {
     async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>>;
     async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>>;
 
+    /// Lightweight guest-agent readiness probe (QGA `guest-ping`).
+    ///
+    /// Returns `Ok(true)` if the guest agent responded, or `Ok(false)` if the machine is still
+    /// booting or its guest agent is not answering yet.
+    async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
+        let _ = backend_ref;
+        Ok(true)
+    }
+
     /// Run a command in the guest (guest agent / docker exec / tart exec).
     /// `timeout`: how long to wait for it to finish (None = the provider's default).
     async fn exec(

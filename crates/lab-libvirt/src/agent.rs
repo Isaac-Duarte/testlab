@@ -69,6 +69,11 @@ fn b64_field(v: &Value, key: &str) -> LabResult<Vec<u8>> {
     }
 }
 
+/// Lightweight QGA `guest-ping` check: `true` if the guest agent responded cleanly.
+pub fn ping(t: &impl AgentTransport) -> bool {
+    t.call("guest-ping", None).is_ok()
+}
+
 /// Run `program args...` in the guest, wait for it (polling `guest-exec-status`) and
 /// collect stdout/stderr.
 pub fn exec(

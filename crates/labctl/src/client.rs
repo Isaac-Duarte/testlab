@@ -14,7 +14,7 @@ use lab_core::{
     GuestPushFileRequest, HostCapacity, Image, Job, JobLogLine, Machine, MachineAgent,
     MachineLogin, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
     NetworkCondition, NetworkOptions, ResizeMachineRequest, SendKeysRequest, SendKeysResponse,
-    Snapshot, UnlockGuestResponse, UpdateMachineRequest, User,
+    Snapshot, UnlockGuestResponse, UpdateMachineRequest, User, WaitGuestRequest, WaitGuestResponse,
 };
 pub use lab_mcp::error::{ClientError, ClientResult};
 pub use lab_mcp::helpers::{encode_segment, is_finished, resolve_image, resolve_machine};
@@ -660,6 +660,28 @@ impl Client {
                 &format!("/api/machines/{id_seg}/mouse"),
                 Some(body),
                 Some(Duration::from_secs(60)),
+            )
+            .await?;
+        Ok(resp)
+    }
+
+    /// Wait until a running guest's QEMU guest agent answers `guest-ping` (`POST /api/machines/{id}/wait-guest`).
+    pub async fn wait_guest(
+        &self,
+        id: impl fmt::Display,
+        req: &WaitGuestRequest,
+    ) -> ClientResult<WaitGuestResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let http_timeout =
+            Duration::from_secs(u64::from(req.timeout_secs.unwrap_or(120)).clamp(1, 600) + 30);
+        let id_seg = encode_segment(&id.to_string());
+        let (resp, _) = self
+            .call_with_timeout(
+                reqwest::Method::POST,
+                &format!("/api/machines/{id_seg}/wait-guest"),
+                Some(body),
+                Some(http_timeout),
             )
             .await?;
         Ok(resp)

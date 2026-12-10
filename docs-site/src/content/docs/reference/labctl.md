@@ -43,6 +43,7 @@ Commands:
   image            Manage the image library (admins): add, download, build, delete
   login            Show the local account inside a machine (anyone who can use it: owner, admins, everyone if shared; the reveal is audited)
   exec             Run a command inside a running machine via the guest agent
+  wait-guest       Wait until a running machine's QEMU guest agent answers `guest-ping`
   screenshot       Capture a PNG screenshot of a running machine's display
   cp               Copy a single file between this computer and a running machine (up to 16 MiB)
   unlock           Unlock or sign into a running machine's graphical console desktop server-side
@@ -1566,9 +1567,9 @@ Options:
 ```text
 Run a command inside a running machine via the guest agent.
 
-Without `--shell`, the first token is the executable and the rest are its arguments. With `--shell` (`-s`), tokens are joined with spaces and run via `/bin/sh -lc` on Linux or `powershell.exe -NoProfile -NonInteractive -Command` on Windows. Exits with the guest command's exit code so scripts can branch on it directly.
+Without `--shell`, the first token is the executable and the rest are its arguments. With `--shell` (`-s`), tokens are joined with spaces and run via the guest OS default shell (`/bin/sh -lc` on Linux, PowerShell on Windows), or pass an explicit interpreter (`--shell powershell`, `--shell cmd`, `--shell sh`). Pass `--interactive` (`-i`) to run inside the active logged-in desktop session (`labadmin`). Exits with the guest command's exit code so scripts can branch on it directly.
 
-Examples: `labctl exec web-1 -- uname -a` `labctl exec web-1 -s -- "systemctl status nginx | head -n 5"` `labctl exec win11-1 -s -- "Get-Service 'ControlUp Agent Manager'"`
+Examples: `labctl exec web-1 -- uname -a` `labctl exec web-1 -s -- "systemctl status nginx | head -n 5"` `labctl exec win11-1 --shell cmd -- "quser"` `labctl exec win11-1 -s --interactive -- "Get-Process explorer"`
 
 Usage: labctl exec [OPTIONS] <MACHINE> <COMMAND>...
 
@@ -1580,8 +1581,14 @@ Arguments:
           Command and arguments to run inside the guest (separate from labctl options with `--`)
 
 Options:
-  -s, --shell
-          Run the command through the guest OS shell (`/bin/sh -lc` on Linux, PowerShell on Windows)
+  -s, --shell [<SHELL>]
+          Run the command through a guest shell (omit value for OS default, or pass `powershell`, `cmd`, or `sh`)
+
+          Possible values:
+          - default:    Guest OS default shell (`/bin/sh` on Linux, PowerShell on Windows)
+          - powershell: Windows PowerShell
+          - cmd:        Windows Command Prompt (`cmd.exe`)
+          - sh:         POSIX `/bin/sh`
 
       --url <URL>
           labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
@@ -1589,13 +1596,64 @@ Options:
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
-      --timeout <SECS>
-          Maximum seconds to wait for the command to finish (1..=600, default 60)
+  -i, --interactive
+          Run inside the active logged-in desktop session (e.g. `labadmin`) instead of the background service session
 
       --token <TOKEN>
           Scoped Bearer API token (`Authorization: Bearer ...`)
           
           [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --timeout <SECS>
+          Maximum seconds to wait for the command to finish (1..=600, default 60)
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## labctl wait-guest
+
+```text
+Wait until a running machine's QEMU guest agent answers `guest-ping`.
+
+Exits `0` when the guest agent is ready, or `1` if the timeout expires first.
+
+Usage: labctl wait-guest [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --timeout <SECS>
+          Maximum seconds to wait for the guest agent to respond (1..=600, default 120)
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --wait-for-reboot
+          Wait up to 25s for the guest agent to drop first (reboot in progress), then wait until it responds again
 
       --cf-client-id <CF_CLIENT_ID>
           Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)

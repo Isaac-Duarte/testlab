@@ -52,7 +52,8 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         | "get_job_logs"
         | "wait_for_job"
         | "list_snapshots"
-        | "get_network_options" => Some(TokenScope::Read),
+        | "get_network_options"
+        | "guest_wait" => Some(TokenScope::Read),
         // VM Lifecycle, Snapshots, Base Images, Network Conditions, Job Cancel
         "create_machine"
         | "create_machines"
@@ -103,6 +104,7 @@ pub fn is_long_running_tool(tool_name: &str) -> bool {
             | "uninstall_agent"
             | "guest_exec"
             | "guest_unlock"
+            | "guest_wait"
     )
 }
 
@@ -462,13 +464,18 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "start_machine",
-            description: "Start a stopped machine.",
+            description: "Start a stopped machine, optionally waiting until the QEMU guest agent responds.",
             input_schema: json!({
                 "type": "object",
                 "required": ["machine"],
                 "properties": {
                     "machine": machine_prop(),
                     "wait": wait_prop(),
+                    "wait_for_guest": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "After the start job completes, also wait until the QEMU guest agent answers guest-ping (requires wait=true)."
+                    },
                     "timeout_secs": timeout_prop(600)
                 },
                 "additionalProperties": false
@@ -495,13 +502,18 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "restart_machine",
-            description: "Reboot a running machine.",
+            description: "Reboot a running machine, optionally waiting for the guest agent to drop and come back after reboot.",
             input_schema: json!({
                 "type": "object",
                 "required": ["machine"],
                 "properties": {
                     "machine": machine_prop(),
                     "wait": wait_prop(),
+                    "wait_for_guest": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "After rebooting, wait for the QEMU guest agent to disconnect and respond again (requires wait=true)."
+                    },
                     "timeout_secs": timeout_prop(600)
                 },
                 "additionalProperties": false
@@ -787,8 +799,32 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         // ---- Guest Inspection & Assertions ----
         ToolDefinition {
+            name: "guest_wait",
+            description: "Wait until a running machine's QEMU guest agent answers guest-ping (read-only readiness probe). Set wait_for_reboot=true after initiating a reboot to wait for the agent to drop and come back.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 600,
+                        "default": 120,
+                        "description": "Maximum seconds to wait for the guest agent to respond (1-600, default: 120)."
+                    },
+                    "wait_for_reboot": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Wait up to 25s for the guest agent to go away first (reboot in progress), then wait until it responds again."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "guest_exec",
-            description: "Execute a command inside a running guest via the QEMU guest agent and return exit_code, stdout, stderr, and truncated.",
+            description: "Execute a command inside a running guest via the QEMU guest agent and return exit_code, stdout, stderr, and truncated. Supports explicit shell ('powershell', 'cmd', 'sh', or boolean) and interactive desktop execution (interactive=true).",
             input_schema: json!({
                 "type": "object",
                 "required": ["machine", "command"],
@@ -796,7 +832,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "machine": machine_prop(),
                     "command": {
                         "type": "string",
-                        "description": "Shell command string (when shell=true) or executable path (when shell=false)."
+                        "description": "Shell command string (when shell is enabled) or executable path (when shell=false)."
                     },
                     "args": {
                         "type": "array",
@@ -805,9 +841,22 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Direct executable arguments (used when shell=false)."
                     },
                     "shell": {
-                        "type": "boolean",
+                        "oneOf": [
+                            { "type": "boolean" },
+                            { "type": "string", "enum": ["powershell", "cmd", "sh"] }
+                        ],
                         "default": true,
-                        "description": "Run command through the guest OS shell (sh -lc on Linux, PowerShell on Windows). Default: true."
+                        "description": "Shell mode: true (default: sh on Linux, PowerShell with clean stderr on Windows), false (direct argv), or explicit 'powershell', 'cmd', or 'sh'."
+                    },
+                    "interactive": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Run inside the active logged-in desktop session (e.g. labadmin) instead of the background service session (SYSTEM/root). Requires an unlocked desktop (call guest_unlock first)."
+                    },
+                    "wait_for_guest": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Wait until the QEMU guest agent answers guest-ping before executing the command."
                     },
                     "timeout_secs": {
                         "type": "integer",
@@ -989,7 +1038,7 @@ mod tests {
     #[test]
     fn every_defined_tool_has_a_scope() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 37);
+        assert_eq!(defs.len(), 38);
         for d in &defs {
             assert!(
                 required_scope(d.name).is_some(),
@@ -998,7 +1047,7 @@ mod tests {
             );
         }
         let read_only = tool_definitions_for(Some(&[TokenScope::Read]));
-        assert_eq!(read_only.len(), 11);
+        assert_eq!(read_only.len(), 12);
         assert!(
             read_only
                 .iter()

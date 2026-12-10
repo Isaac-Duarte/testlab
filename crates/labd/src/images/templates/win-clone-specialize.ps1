@@ -65,7 +65,8 @@ $policies = @(
     @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent', 'DisableWindowsConsumerFeatures', 1),
     @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\Server\ServerManager', 'DoNotOpenAtLogon', 1),
     @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization', 'NoLockScreen', 1),
-    @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System', 'DisableCAD', 1)
+    @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System', 'DisableCAD', 1),
+    @('HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation', 'RealTimeIsUniversal', 1)
 )
 foreach ($p in $policies) {
     try {
@@ -75,6 +76,10 @@ foreach ($p in $policies) {
         Log "Policy $($p[0]) $($p[1]) = $($p[2])"
     } catch { Log "Couldn't set $($p[0]) $($p[1]): $_" }
 }
+try {
+    & tzutil.exe /s 'UTC'
+    Log 'Timezone set to UTC'
+} catch { Log "Couldn't set timezone to UTC: $_" }
 
 $dir = 'C:\Windows\Panther\Unattend'
 New-Item -Path $dir -ItemType Directory -Force | Out-Null

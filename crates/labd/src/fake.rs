@@ -1,7 +1,7 @@
 //! An in-memory [`Provider`] for tests and UI development (`dev_fake_provider = true`).
 //! It records every call so tests can assert which methods were (not) used.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -74,6 +74,8 @@ pub struct FakeProvider {
     pub sent_keys: Mutex<Vec<(String, Vec<u32>)>>,
     /// Every `send_mouse` call: (`backend_ref`, pointer event batch).
     pub sent_mouse: Mutex<Vec<(String, Vec<lab_core::MouseInputEvent>)>>,
+    /// Queued boolean answers returned by `guest_ping` before falling back to VM running state.
+    pub ping_responses: Mutex<VecDeque<bool>>,
 }
 
 /// See [`FakeProvider::guest_handler`]: (`backend_ref`, program, args).
@@ -160,6 +162,7 @@ impl FakeProvider {
             domain_samples: Mutex::default(),
             sent_keys: Mutex::default(),
             sent_mouse: Mutex::default(),
+            ping_responses: Mutex::default(),
         }
     }
 
@@ -535,6 +538,15 @@ impl Provider for FakeProvider {
             let no_ip = self.no_ip.load(std::sync::atomic::Ordering::SeqCst);
             Ok((vm.state == MachineState::Running && !no_ip).then(|| Self::fake_ip(backend_ref)))
         })
+    }
+
+    async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
+        self.record("guest_ping", backend_ref);
+        self.check_access(backend_ref, false)?;
+        if let Some(next) = self.ping_responses.lock().unwrap().pop_front() {
+            return Ok(next);
+        }
+        self.with_vm(backend_ref, |vm| Ok(vm.state == MachineState::Running))
     }
 
     async fn exec(

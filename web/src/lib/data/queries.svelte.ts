@@ -141,6 +141,20 @@ export function snapshotsQuery(id: () => string, enabled: () => boolean = () => 
 	}));
 }
 
+/** Recorded browser console sessions for one machine (newest first). */
+export function recordingsQuery(id: () => string, enabled: () => boolean = () => true) {
+	return createQuery(() => {
+		const mid = id();
+		return {
+			queryKey: keys.recordings(mid),
+			queryFn: ({ signal }: { signal: AbortSignal }) => api.recordings(mid, signal),
+			refetchInterval: (q: { state: { data?: { ended_at: string | null }[] } }) =>
+				q.state.data?.some((r) => r.ended_at === null) ? 5_000 : false,
+			enabled: !!mid && enabled()
+		};
+	});
+}
+
 /** Admin audit log (newest first). */
 export function auditQuery(enabled: () => boolean, limit = 500) {
 	return createQuery(() => ({

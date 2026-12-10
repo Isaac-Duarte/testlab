@@ -65,6 +65,18 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "list_recordings",
+            description: "List recorded browser console sessions (.guac) for a machine (metadata only; playback requires a human browser session).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop()
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "get_job",
             description: "Get the current state, progress, and error details of a background job.",
             input_schema: json!({

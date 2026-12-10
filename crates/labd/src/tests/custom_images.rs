@@ -337,6 +337,7 @@ async fn refusals_explain_themselves() {
             network_condition: lab_core::NetworkCondition::normal(),
             network_error: None,
             stats: None,
+            active_consoles: Vec::new(),
         },
     )
     .await

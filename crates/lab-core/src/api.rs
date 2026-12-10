@@ -141,7 +141,8 @@ api_type! {
     pub struct OpenConsoleRequest {
         /// Which console to open; omit to get the best one for this machine (Windows: RDP
         /// when the guest has an IP and RDP credentials, otherwise VNC; everything else:
-        /// the graphical display).
+        /// the graphical display). When `read_only` is true with no active session to join,
+        /// defaults to VNC first so watching an automated/MCP session does not disrupt it.
         #[serde(default)]
         #[ts(optional)]
         pub protocol: Option<ConsoleProtocol>,
@@ -155,6 +156,15 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub timezone: Option<String>,
+        /// Open in read-only watch mode (joins an active console session if one exists, or
+        /// opens a fresh read-only connection so you can watch without sending input).
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pub read_only: bool,
+        /// Record this console session's Guacamole display stream to a `.guac` file on disk.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pub record: bool,
     }
 
     /// Response of `POST /api/machines/{id}/console`.
@@ -169,6 +179,19 @@ api_type! {
         /// WebSocket path (relative to the portal's origin), without the token.
         pub ws_url: String,
         pub expires_in_secs: u32,
+        /// Whether this console session is read-only.
+        #[serde(default)]
+        pub read_only: bool,
+        /// Whether this console session is being recorded.
+        #[serde(default)]
+        pub recording: bool,
+        /// Recording id if `recording` is true.
+        #[serde(default)]
+        #[ts(optional)]
+        pub recording_id: Option<Uuid>,
+        /// `true` if this read-only session is joining an already-active console session.
+        #[serde(default)]
+        pub joined: bool,
     }
 
     /// `PATCH /api/users/{id}` (admins); omitted fields are unchanged.

@@ -55,6 +55,46 @@ api_type! {
         pub memory_total_mib: u64,
     }
 
+    /// One live browser console session connected to a machine (in-memory).
+    pub struct ActiveConsoleSession {
+        pub session_id: Uuid,
+        pub user_login: String,
+        pub read_only: bool,
+        pub protocol: ConsoleProtocol,
+        /// Recording id when this session is being captured to a `.guac` file.
+        #[serde(default)]
+        pub recording_id: Option<Uuid>,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub started_at: OffsetDateTime,
+    }
+
+    /// A recorded browser console session (`.guac` Guacamole instruction stream stored on disk).
+    pub struct ConsoleRecording {
+        pub id: Uuid,
+        pub machine_id: Uuid,
+        pub machine_name: String,
+        /// Login of the user who started the recorded console session.
+        pub started_by: String,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub started_at: OffsetDateTime,
+        /// When the recorded session ended (`None` while still recording).
+        #[ts(type = "string | null")]
+        #[schema(value_type = Option<String>)]
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub ended_at: Option<OffsetDateTime>,
+        /// Duration in seconds (`None` while still recording).
+        #[serde(default)]
+        pub duration_secs: Option<u64>,
+        /// Size of the `.guac` file on disk in bytes.
+        pub size_bytes: u64,
+        pub protocol: ConsoleProtocol,
+        /// `true` if capture stopped early upon reaching the configured maximum recording size.
+        #[serde(default)]
+        pub capped: bool,
+    }
+
     pub struct User {
         pub id: Uuid,
         /// User email / login name, e.g. alice@example.com
@@ -163,6 +203,11 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub stats: Option<MachineStats>,
+        /// Active browser console sessions connected to this machine (in-memory; omitted when
+        /// no console is open).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<ActiveConsoleSession>>", optional)]
+        pub active_consoles: Vec<ActiveConsoleSession>,
     }
 
     pub struct Snapshot {

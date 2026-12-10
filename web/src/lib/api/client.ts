@@ -6,6 +6,7 @@ import type { CreateTokenRequest } from './types/CreateTokenRequest.js';
 import type { CreateTokenResponse } from './types/CreateTokenResponse.js';
 import type { OpenConsoleRequest } from './types/OpenConsoleRequest.js';
 import type { OpenConsoleResponse } from './types/OpenConsoleResponse.js';
+import type { ConsoleRecording } from './types/ConsoleRecording.js';
 import type { AuditEntry } from './types/AuditEntry.js';
 import type { AuditQuery } from './types/AuditQuery.js';
 import type { BuildImageRequest } from './types/BuildImageRequest.js';
@@ -178,6 +179,19 @@ export async function requestText(path: string, signal?: AbortSignal): Promise<s
 	return res.text();
 }
 
+/** GET a binary Blob body (e.g. a `.guac` session recording). */
+export async function requestBlob(path: string, signal?: AbortSignal): Promise<Blob> {
+	let res: Response;
+	try {
+		res = await fetchImpl(`/api${path}`, { signal, redirect: 'manual' });
+	} catch (e) {
+		if (e instanceof DOMException && e.name === 'AbortError') throw e;
+		throw new LabApiError(0, { ...NETWORK_ERROR });
+	}
+	if (!res.ok) throw await errorFromResponse(res);
+	return res.blob();
+}
+
 const get = <T>(path: string, signal?: AbortSignal) => request<T>('GET', path, undefined, signal);
 const enc = encodeURIComponent;
 
@@ -269,6 +283,14 @@ export const api = {
 		get<JobLogLine[]>(`/jobs/${enc(id)}/log${queryString(q)}`, signal),
 	openConsole: (id: string, req: OpenConsoleRequest) =>
 		request<OpenConsoleResponse, OpenConsoleRequest>('POST', `/machines/${enc(id)}/console`, req),
+	recordings: (machineId: string, signal?: AbortSignal) =>
+		get<ConsoleRecording[]>(`/machines/${enc(machineId)}/recordings`, signal),
+	recordingStreamUrl: (recordingId: string, download = false) =>
+		`/api/recordings/${enc(recordingId)}/stream${download ? '?download=true' : ''}`,
+	recordingBlob: (recordingId: string, signal?: AbortSignal) =>
+		requestBlob(`/recordings/${enc(recordingId)}/stream`, signal),
+	deleteRecording: (recordingId: string) =>
+		request<void>('DELETE', `/recordings/${enc(recordingId)}`),
 	cancelJob: (id: string) => request<Job>('POST', `/jobs/${enc(id)}/cancel`),
 
 	/** What can be created right now (with the reason when not), size presets, supporting discs. */

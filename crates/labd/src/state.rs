@@ -16,7 +16,7 @@ pub const MAX_CONSOLE_WS: usize = 16;
 use crate::auth::IdentityResolver;
 use crate::capacity::HostProbe;
 use crate::config::Config;
-use crate::console::ConsoleTickets;
+use crate::console::{ActiveConsoles, ConsoleTickets};
 use crate::db::Db;
 use crate::events::EventBus;
 use crate::images::ImageCatalog;
@@ -45,6 +45,8 @@ pub struct Inner {
     pub shutdown: CancellationToken,
     /// Unredeemed console tokens (memory only).
     pub consoles: ConsoleTickets,
+    /// Active browser console sessions per machine (memory only).
+    pub active_consoles: ActiveConsoles,
     /// Storage locations (data, library, archive): availability and free space.
     pub storage: Arc<Storage>,
     /// Expiry and idle auto-stop: settings, console sessions, clocks.
@@ -108,6 +110,7 @@ impl AppState {
             reconcile_lock: tokio::sync::Mutex::new(()),
             shutdown: CancellationToken::new(),
             consoles: ConsoleTickets::default(),
+            active_consoles: ActiveConsoles::default(),
             lifecycle: crate::lifecycle::Lifecycle::new(),
             net: crate::netcond::NetState::default(),
             ratelimit: Arc::new(RateLimiters::default()),

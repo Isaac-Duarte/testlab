@@ -1,0 +1,35 @@
+{
+	"job_delay_ms": 100,
+	"users": [
+		{ "login": "admin@example.com", "name": "Ada Admin", "role": "admin" },
+		{ "login": "member@example.com", "name": "Max Member", "role": "member" }
+	],
+	"images": [{ "catalog_id": "ubuntu-24.04-server" }],
+	"machines": [
+		{
+			"owner": "admin@example.com",
+			"name": "ai-runner",
+			"os_variant": "ubuntu-24.04-server",
+			"shared": true,
+			"recordings": [
+				{
+					"started_by": "admin@example.com",
+					"duration_secs": 12,
+					"protocol": "vnc",
+					"minutes_ago": 10
+				},
+				{
+					"started_by": "member@example.com",
+					"duration_secs": 45,
+					"protocol": "vnc",
+					"minutes_ago": 60,
+					"capped": true
+				}
+			],
+			"active_consoles": [
+				{ "user": "admin@example.com", "read_only": false, "protocol": "vnc" },
+				{ "user": "member@example.com", "read_only": true, "protocol": "vnc" }
+			]
+		}
+	]
+}

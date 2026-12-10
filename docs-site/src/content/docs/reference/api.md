@@ -58,6 +58,7 @@ Test machines.
 | `POST` | `/api/machines/{id}/mouse` | Send virtual pointer actions (click, double-click, right/middle-click, move, drag, scroll) in framebuffer pixel coordinates to a running machine's console. |
 | `PUT` | `/api/machines/{id}/network` | Change a machine's network condition: normal, offline (cable unplugged), isolated (reaches its group only) or slow (latency, loss, bandwidth). Takes effect at once, no restart; a stopped machine gets it when it starts. Anyone who can use the machine. |
 | `POST` | `/api/machines/{id}/reboot` |  |
+| `GET` | `/api/machines/{id}/recordings` | List recorded console sessions for a machine, newest first. |
 | `POST` | `/api/machines/{id}/resize` | Resize a machine's vCPUs, memory, or virtual disk (grow-only). Stopped machines resize immediately; running machines require `restart: true` to stop, resize, and start again. |
 | `POST` | `/api/machines/{id}/restore` | Put an archived machine back: copy it to the data disk, define it, and start it if asked. The archive copy is removed once it's back. |
 | `GET` | `/api/machines/{id}/screenshot` | Capture a PNG screenshot of a running machine's graphical display, with optional cropping and full-screen coordinate grid overlay. |
@@ -67,6 +68,8 @@ Test machines.
 | `POST` | `/api/machines/{id}/unlock` | Unlock or sign into a running machine's graphical console desktop server-side without exposing guest credentials to the caller. |
 | `POST` | `/api/machines/{id}/wait-guest` | Wait until a running machine's QEMU guest agent answers `guest-ping`. |
 | `GET` | `/api/network-conditions` | Presets, bounds of custom values, and which conditions this host can apply. |
+| `DELETE` | `/api/recordings/{id}` | Delete a console recording (owner of the machine or admin; human session only). |
+| `GET` | `/api/recordings/{id}/stream` | Stream a recorded `.guac` session for in-browser playback or download. Restricted to human browser sessions and callers permitted to open the machine's console (owner, admin, or any member when the machine is shared). Supports HTTP `Range` requests. |
 
 ## snapshots
 

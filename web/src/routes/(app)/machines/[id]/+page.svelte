@@ -12,8 +12,10 @@
 		catalogQuery,
 		getSession,
 		machineQuery,
+		recordingsQuery,
 		snapshotsQuery
 	} from '#lib/data/queries.svelte.js';
+	import { viewerCountLabel, viewerSummaryTooltip } from '#lib/console/recording-player.js';
 	import { usableProfiles } from '#lib/domain/agent.js';
 	import { about, kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
 	import { firstName, sizeLine, timeLeft } from '#lib/domain/format.js';
@@ -29,6 +31,7 @@
 	import DeleteDialog from '#lib/machines/DeleteDialog.svelte';
 	import MakeImageDialog from '#lib/machines/MakeImageDialog.svelte';
 	import OverviewTab from '#lib/machines/OverviewTab.svelte';
+	import RecordingsTab from '#lib/machines/RecordingsTab.svelte';
 	import ResizeDialog from '#lib/machines/ResizeDialog.svelte';
 	import RestoreDialog from '#lib/machines/RestoreDialog.svelte';
 	import RevertDialog from '#lib/machines/RevertDialog.svelte';
@@ -60,9 +63,13 @@
 			machine.data.state !== 'archived' &&
 			!live.deleted[id]
 	);
+	const recordings = recordingsQuery(
+		() => id,
+		() => !!machine.data && machine.data.state !== 'creating' && !live.deleted[id]
+	);
 
-	type Tab = 'overview' | 'snapshots' | 'agent' | 'activity';
-	const TABS: Tab[] = ['overview', 'snapshots', 'agent', 'activity'];
+	type Tab = 'overview' | 'snapshots' | 'recordings' | 'agent' | 'activity';
+	const TABS: Tab[] = ['overview', 'snapshots', 'recordings', 'agent', 'activity'];
 	let tab = $state<Tab>(
 		TABS.includes(page.url.searchParams.get('tab') as Tab)
 			? (page.url.searchParams.get('tab') as Tab)
@@ -108,6 +115,11 @@
 			(look?.tone === 'busy' || ['creating', 'starting', 'stopping', 'deleting'].includes(m.state))
 	);
 	const terminal = $derived(m ? opensTerminal(m) : false);
+	const viewers = $derived(viewerCountLabel(m?.active_consoles));
+	const viewerTip = $derived(
+		viewerSummaryTooltip(m?.active_consoles, (l) => session.nameOfLogin(l))
+	);
+	const hasActiveRecording = $derived(!!m?.active_consoles?.some((s) => s.recording_id !== null));
 	const clean = $derived(snapshots.data?.find((s) => s.name === 'clean'));
 	// Right after a reset to clean the agent is gone, so Install agent is promoted to
 	// the main action, when some profile can install it on this system.
@@ -128,7 +140,17 @@
 		if (!m) return [];
 		const items: MenuItem[] = [];
 		if (m.state === 'running') {
-			items.push({ label: 'Restart', run: () => void rebootMachine(m) });
+			items.push({
+				label: 'Record session',
+				aside: 'opens console',
+				run: () => void goto(`/machines/${m.id}/console?record=1`)
+			});
+			items.push({
+				label: 'Watch and record',
+				aside: 'read-only',
+				run: () => void goto(`/machines/${m.id}/console?watch=1&record=1`)
+			});
+			items.push({ label: 'Restart', sep: true, run: () => void rebootMachine(m) });
 			items.push({
 				label: 'Force stop',
 				aside: 'when Stop hangs',
@@ -224,6 +246,14 @@
 							{#if m.imported}<span class="chip">Imported</span>{/if}
 							{#if m.shared}<span class="chip">Shared</span>{/if}
 							<NetBadge {m} />
+							{#if viewers}
+								<span class="chip accent" title={viewerTip}>
+									<Icon name="eye" size={13} />{viewers}
+								</span>
+							{/if}
+							{#if hasActiveRecording}
+								<span class="chip warn">Recording</span>
+							{/if}
 						</div>
 					</div>
 				</div>
@@ -252,6 +282,9 @@
 							<button type="button" class="btn btn-sec" onclick={() => stopMachine(m)}>
 								<Icon name="stop" />Stop
 							</button>
+							<a class="btn btn-sec" href="/machines/{m.id}/console?watch=1">
+								<Icon name="eye" />Watch (read-only)
+							</a>
 							{#if agentFirst}
 								<a class="btn btn-sec" href="/machines/{m.id}/console">
 									<Icon name={terminal ? 'terminal' : 'desktop'} />{terminal
@@ -348,6 +381,11 @@
 					<Tabs.Trigger class="tab" value="snapshots">
 						Snapshots{#if snapshots.data}<span class="count">{snapshots.data.length}</span>{/if}
 					</Tabs.Trigger>
+					<Tabs.Trigger class="tab" value="recordings">
+						Recordings{#if recordings.data?.length}<span class="count">
+								{recordings.data.length}
+							</span>{/if}
+					</Tabs.Trigger>
 					<Tabs.Trigger class="tab" value="agent">Agent</Tabs.Trigger>
 					<Tabs.Trigger class="tab" value="activity">Activity</Tabs.Trigger>
 				</Tabs.List>
@@ -365,6 +403,9 @@
 				</Tabs.Content>
 				<Tabs.Content value="snapshots" style="padding-top:24px">
 					<SnapshotsTab {m} {canUse} {canManage} query={snapshots} bind:formOpen={snapFormOpen} />
+				</Tabs.Content>
+				<Tabs.Content value="recordings" style="padding-top:24px">
+					<RecordingsTab {m} {canUse} {canManage} query={recordings} />
 				</Tabs.Content>
 				<Tabs.Content value="agent" style="padding-top:24px">
 					<AgentTab

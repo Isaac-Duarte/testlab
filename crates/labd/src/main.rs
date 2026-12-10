@@ -226,6 +226,7 @@ async fn main() -> anyhow::Result<()> {
         secrets: Arc::new(secret_box),
     });
     let reconciler = reconciler::spawn(state.clone());
+    labd::api::recordings::finalize_stale_recordings(&state).await;
     labd::lifecycle::init(&state).await?;
     let lifecycle = labd::lifecycle::spawn(state.clone());
     let _netcond = labd::netcond::spawn(state.clone());

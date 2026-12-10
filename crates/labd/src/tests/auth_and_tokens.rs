@@ -209,6 +209,7 @@ async fn bearer_token_enforces_scopes_prefix_and_hard_blocks() {
             network_condition: lab_core::NetworkCondition::default(),
             network_error: None,
             stats: None,
+            active_consoles: Vec::new(),
         },
     )
     .await

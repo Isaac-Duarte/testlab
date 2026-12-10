@@ -99,6 +99,36 @@ impl ConnectionConfig {
         }
     }
 
+    /// Join an existing `guacd` connection (`select,<connection_id>;`).
+    ///
+    /// When `read_only` is true, passes `read-only=true` in the `connect` arguments so
+    /// `guacd` suppresses keyboard and pointer input for this viewer.
+    pub fn join(connection_id: impl Into<String>, read_only: bool) -> Self {
+        let mut cfg = Self::new(connection_id);
+        if read_only {
+            cfg = cfg.set("read-only", "true");
+        }
+        cfg
+    }
+
+    /// Whether this config joins an existing `guacd` connection (`$<uuid>`) rather than
+    /// opening a fresh protocol plugin session.
+    pub fn is_join(&self) -> bool {
+        self.protocol.starts_with('$')
+    }
+
+    /// Mark the connection read-only (`read-only=true`) when `read_only` is true.
+    #[must_use]
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        if read_only {
+            self.params
+                .insert("read-only".to_owned(), "true".to_owned());
+        } else {
+            self.params.remove("read-only");
+        }
+        self
+    }
+
     #[must_use]
     pub fn set(mut self, key: &str, value: impl Into<String>) -> Self {
         self.params.insert(key.to_owned(), value.into());
@@ -173,7 +203,11 @@ where
                 i.opcode
             )));
         }
-        // guacd drops the connection right after `select` when it has no such plugin.
+        // guacd drops the connection right after `select` when it has no such plugin, or when
+        // joining an existing connection id that has already ended.
+        None if config.is_join() => {
+            return Err(GuacError::Closed("joining console session"));
+        }
         None => {
             return Err(GuacError::ProtocolUnavailable {
                 protocol: config.protocol.clone(),
@@ -519,5 +553,58 @@ pub(crate) mod tests {
         assert_eq!(ProtocolVersion::parse("VERSION_1_5_0_1"), None);
         assert_eq!(ProtocolVersion::V1_1_0.to_string(), "VERSION_1_1_0");
         assert!(ProtocolVersion::V1_5_0 > ProtocolVersion::V1_1_0);
+    }
+
+    #[tokio::test]
+    async fn join_handshake_selects_connection_id_and_sends_read_only() {
+        let (client, mut server) = duplex(4096);
+        let guacd = tokio::spawn(async move {
+            let mut parser = Parser::new(LengthUnit::CodePoints);
+            let select = expect_n(&mut server, &mut parser, 1).await;
+            assert_eq!(select[0], Instruction::new("select", ["$primary-123"]));
+            server
+                .write_all(b"4.args,13.VERSION_1_5_0,9.read-only;")
+                .await
+                .unwrap();
+            let mut seen = vec![];
+            loop {
+                let instr = expect_n(&mut server, &mut parser, 1).await.remove(0);
+                let done = instr.opcode == "connect";
+                seen.push(instr);
+                if done {
+                    break;
+                }
+            }
+            server.write_all(b"5.ready,12.$primary-123;").await.unwrap();
+            seen
+        });
+
+        let cfg = ConnectionConfig::join("$primary-123", true);
+        assert!(cfg.is_join());
+        let sess = handshake(client, &cfg, &ClientInfo::default())
+            .await
+            .unwrap();
+        assert_eq!(sess.connection_id, "$primary-123");
+        let seen = guacd.await.unwrap();
+        let connect = seen.iter().find(|i| i.opcode == "connect").unwrap();
+        assert_eq!(connect.args, ["VERSION_1_5_0", "true"]);
+    }
+
+    #[tokio::test]
+    async fn join_closed_session_returns_closed_error() {
+        let (client, mut server) = duplex(4096);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ = server.read(&mut buf).await;
+            drop(server);
+        });
+        let err = handshake(
+            client,
+            &ConnectionConfig::join("$gone", true),
+            &ClientInfo::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, GuacError::Closed(_)), "{err:?}");
     }
 }

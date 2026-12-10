@@ -202,6 +202,7 @@ pub(crate) async fn dispatch_api(
             )
             .await?;
         }
+        Command::Recordings { machine } => machines::recordings(ctx, &machine).await?,
         Command::Snapshot {
             machine,
             name,

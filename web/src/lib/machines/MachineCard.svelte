@@ -6,6 +6,7 @@
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { Snapshot } from '#lib/api/types/Snapshot.js';
 	import { findCleanSnapshot, rebootMachine, stopMachine } from '#lib/data/actions.js';
+	import { viewerCountLabel } from '#lib/console/recording-player.js';
 	import { clock } from '#lib/data/clock.svelte.js';
 	import { lifecycleQuery } from '#lib/data/queries.svelte.js';
 	import { archiveBlocker } from '#lib/domain/archive.js';
@@ -14,6 +15,7 @@
 	import { expiryChip, idleWarning, stoppedText } from '#lib/domain/lifecycle.js';
 	import { machineStatus, TRANSIENT_STATES } from '#lib/domain/status.js';
 	import type { MenuItem } from '#lib/ui/menu.js';
+	import Icon from '#lib/ui/Icon.svelte';
 	import OsIcon from '#lib/ui/OsIcon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
@@ -86,6 +88,7 @@
 	const lifecycle = lifecycleQuery();
 	const expiry = $derived(expiryChip(m, lifecycle.data, clock.now));
 	const idleSoon = $derived(busy ? null : idleWarning(m, clock.now));
+	const viewers = $derived(viewerCountLabel(m.active_consoles));
 </script>
 
 <article
@@ -121,6 +124,7 @@
 		{#if m.imported}<span class="chip">Imported</span>{/if}
 		{#if m.shared}<span class="chip">Shared</span>{/if}
 		<NetBadge {m} />
+		{#if viewers}<span class="chip accent"><Icon name="eye" size={12} />{viewers}</span>{/if}
 		{#if expiry}<span class="chip warn">{expiry}</span>{/if}
 		{#if idleSoon}<span class="chip warn">{idleSoon}</span>{/if}
 	</div>

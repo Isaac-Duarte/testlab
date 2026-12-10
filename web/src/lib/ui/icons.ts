@@ -11,6 +11,10 @@ export const ICONS = {
 	plus: 'M12 5v14M5 12h14',
 	search: 'M11 4.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13ZM16 16l4 4',
 	play: 'M7 5l12 7-12 7Z',
+	pause: 'M7 5h3.5v14H7ZM13.5 5H17v14h-3.5Z',
+	record: 'M12 6a6 6 0 1 1 0 12 6 6 0 0 1 0-12Z',
+	video:
+		'M3.5 7.5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2ZM16.5 10l4-2.5v9l-4-2.5Z',
 	stop: 'M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z',
 	desktop: 'M3 4h18v13H3ZM8 21h8M12 17v4',
 	terminal: 'M5 7l5 5-5 5M12.5 17.5H19',

@@ -28,8 +28,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use lab_core::{
-    CatalogResponse, CustomImageInfo, Image, ImageKind, ImageState, JobState, LabResult, OsFamily,
-    Quota, Role, SizePreset,
+    CatalogResponse, ConsoleProtocol, ConsoleRecording, CustomImageInfo, Image, ImageKind,
+    ImageState, JobState, LabResult, OsFamily, Quota, Role, SizePreset,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -221,6 +221,56 @@ pub struct FixtureMachine {
     /// `{"mode": "offline"}` or `{"mode": "slow", "preset": "slow_wan"}`.
     #[serde(default)]
     pub network: Option<Value>,
+    /// Pre-seeded `.guac` session recordings for E2E playback tests.
+    #[serde(default)]
+    pub recordings: Vec<FixtureRecording>,
+    /// Simulated live console viewers (e.g. to verify active viewer badges in E2E tests).
+    #[serde(default)]
+    pub active_consoles: Vec<FixtureActiveConsole>,
+}
+
+/// A seeded `.guac` session recording on a fixture machine.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureRecording {
+    /// Login of the user who recorded the session (defaults to machine owner).
+    #[serde(default)]
+    pub started_by: Option<String>,
+    /// Duration in seconds (default 12).
+    #[serde(default = "default_rec_duration")]
+    pub duration_secs: u64,
+    /// Protocol (`vnc`, `rdp`, `ssh`; default `vnc`).
+    #[serde(default = "default_vnc")]
+    pub protocol: ConsoleProtocol,
+    /// Minutes ago when the recording started (default 15).
+    #[serde(default = "default_rec_ago")]
+    pub minutes_ago: u64,
+    /// Whether the recording hit the size cap.
+    #[serde(default)]
+    pub capped: bool,
+}
+
+fn default_rec_duration() -> u64 {
+    12
+}
+
+fn default_vnc() -> ConsoleProtocol {
+    ConsoleProtocol::Vnc
+}
+
+fn default_rec_ago() -> u64 {
+    15
+}
+
+/// A simulated active console viewer on a fixture machine (kept alive until next reset).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureActiveConsole {
+    pub user: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default = "default_vnc")]
+    pub protocol: ConsoleProtocol,
 }
 
 /// An installed agent on a fixture machine.
@@ -416,6 +466,8 @@ struct Current {
     lifecycle: tokio::task::JoinHandle<()>,
     /// The simulated archive drive's state, when the fixture has one.
     drive: Option<Arc<RwLock<DriveState>>>,
+    /// Holds RAII guards for fixture-seeded simulated active console sessions.
+    _console_guards: Vec<crate::console::ActiveConsoleGuard>,
 }
 
 pub struct FakeLab {
@@ -472,7 +524,7 @@ impl FakeLab {
             })
             .collect();
         let router = crate::app(state.clone());
-        let mut seeded = seed(&state, &router, &fixture).await?;
+        let (mut seeded, console_guards) = seed(&state, &router, &fixture).await?;
         seeded.fixture = name.to_owned();
         // Seeding's instant fake jobs aren't durations to estimate from: the screens
         // start with the catalog's figures.
@@ -496,6 +548,7 @@ impl FakeLab {
             reconciler,
             lifecycle,
             drive,
+            _console_guards: console_guards,
         });
         if let Some(old) = old {
             // Ends its SSE streams (browsers reconnect to the new state), reconciler and jobs.
@@ -838,11 +891,16 @@ async fn wait_job(st: &AppState, id: &Value) -> anyhow::Result<()> {
     anyhow::bail!("seeding: job {id} didn't finish")
 }
 
-async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<Seeded> {
+async fn seed(
+    st: &AppState,
+    router: &Router,
+    f: &Fixture,
+) -> anyhow::Result<(Seeded, Vec<crate::console::ActiveConsoleGuard>)> {
     let mut out = Seeded {
         marker: FAKE_MODE_MARKER,
         ..Seeded::default()
     };
+    let mut console_guards = Vec::new();
     // Users, in order, with the fixture's roles and quotas.
     for u in &f.users {
         let login = u.login.trim().to_lowercase();
@@ -1061,7 +1119,50 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
                 .execute(&st.db)
                 .await?;
         }
-        out.machines.insert(m.name.clone(), id.parse()?);
+        let mid: Uuid = id.parse()?;
+        for rec in &m.recordings {
+            let rec_id = Uuid::new_v4();
+            let path = crate::api::recordings::recording_file_path(st, rec_id);
+            let guac_bytes = sample_guac_recording(rec.duration_secs);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, &guac_bytes)?;
+            let started_at = db::now() - time::Duration::minutes(rec.minutes_ago as i64);
+            let ended_at = started_at + time::Duration::seconds(rec.duration_secs as i64);
+            let row = ConsoleRecording {
+                id: rec_id,
+                machine_id: mid,
+                machine_name: m.name.clone(),
+                started_by: rec
+                    .started_by
+                    .as_deref()
+                    .map_or_else(|| owner.clone(), |s| s.trim().to_lowercase()),
+                started_at,
+                ended_at: Some(ended_at),
+                duration_secs: Some(rec.duration_secs),
+                size_bytes: guac_bytes.len() as u64,
+                protocol: rec.protocol,
+                capped: rec.capped,
+            };
+            db::insert_recording(&st.db, &row, &path.to_string_lossy()).await?;
+        }
+        for viewer in &m.active_consoles {
+            let guard = st
+                .active_consoles
+                .register(crate::console::LiveConsoleEntry {
+                    session_id: Uuid::new_v4(),
+                    machine_id: mid,
+                    user_login: viewer.user.trim().to_lowercase(),
+                    guacd_connection_id: format!("$e2e-{}", Uuid::new_v4()),
+                    protocol: viewer.protocol,
+                    read_only: viewer.read_only,
+                    recording_id: None,
+                    started_at: db::now(),
+                });
+            console_guards.push(guard);
+        }
+        out.machines.insert(m.name.clone(), mid);
     }
 
     if let Some(body) = &f.lifecycle {
@@ -1157,5 +1258,45 @@ async fn seed(st: &AppState, router: &Router, f: &Fixture) -> anyhow::Result<See
         )
         .await?;
     }
-    Ok(out)
+    Ok((out, console_guards))
+}
+
+/// Build a valid, multi-frame `.guac` recording stream so `Guacamole.SessionRecording` in
+/// E2E browser tests renders crisp frames and supports play/pause/scrubbing.
+fn sample_guac_recording(duration_secs: u64) -> Vec<u8> {
+    use lab_guac::{Instruction, LengthUnit};
+
+    let dur_ms = duration_secs.max(2) * 1000;
+    let t0 = 1_700_000_000_000u64;
+    let t1 = t0 + dur_ms / 3;
+    let t2 = t0 + (dur_ms * 2) / 3;
+    let t3 = t0 + dur_ms;
+
+    let instructions = [
+        // 640x400 dark slate desktop background + top bar
+        Instruction::new("size", ["0", "640", "400"]),
+        Instruction::new("rect", ["0", "0", "0", "640", "400"]),
+        Instruction::new("cfill", ["14", "0", "15", "23", "42", "255"]),
+        Instruction::new("rect", ["0", "0", "0", "640", "32"]),
+        Instruction::new("cfill", ["14", "0", "30", "41", "59", "255"]),
+        Instruction::new("sync", [t0.to_string()]),
+        // Frame 1: blue window appears
+        Instruction::new("rect", ["0", "48", "64", "260", "180"]),
+        Instruction::new("cfill", ["14", "0", "37", "99", "235", "255"]),
+        Instruction::new("sync", [t1.to_string()]),
+        // Frame 2: green status card appears
+        Instruction::new("rect", ["0", "336", "64", "256", "180"]),
+        Instruction::new("cfill", ["14", "0", "16", "185", "129", "255"]),
+        Instruction::new("sync", [t2.to_string()]),
+        // Frame 3: bottom progress bar
+        Instruction::new("rect", ["0", "48", "276", "544", "64"]),
+        Instruction::new("cfill", ["14", "0", "99", "102", "241", "255"]),
+        Instruction::new("sync", [t3.to_string()]),
+    ];
+
+    let mut out = String::new();
+    for instr in &instructions {
+        instr.encode_into(&mut out, LengthUnit::CodePoints);
+    }
+    out.into_bytes()
 }

@@ -13,25 +13,31 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use lab_core::{
-    ApiError, ConsoleEndpoint, ConsoleProtocol, LabError, LabResult, Machine, MachineState,
-    OpenConsoleRequest, OpenConsoleResponse, OsFamily,
+    ApiError, ConsoleEndpoint, ConsoleProtocol, ConsoleRecording, LabError, LabResult, Machine,
+    MachineState, OpenConsoleRequest, OpenConsoleResponse, OsFamily, StorageKind,
 };
-use lab_guac::{ClientFrame, ClientInfo, GuacError, RelayConfig, ServerFrame, Status};
+use lab_guac::{
+    ClientFrame, ClientInfo, GuacError, RecordingTarget, RelayConfig, ServerFrame, Status,
+};
 use serde::Deserialize;
 use std::time::Duration;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
+use crate::api::recordings::recording_file_path;
 use crate::auth::CurrentUser;
-use crate::console::{RedeemError, Ticket};
+use crate::console::{LiveConsoleEntry, RedeemError, Ticket};
 use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppError};
-use crate::services::machines::{audit, can_use, provider_for};
+use crate::services::machines::{audit, can_use, emit_machine, provider_for};
 use crate::state::AppState;
 
 pub const WS_PATH: &str = "/api/console/ws";
 /// Connecting to guacd plus the whole handshake.
 const GUACD_TIMEOUT: Duration = Duration::from_secs(15);
+/// Minimum free space required on `data_dir` (on top of `Storage::MARGIN_BYTES`) before
+/// starting a recorded console session.
+const RECORDING_PREFLIGHT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Who may open a machine's console: whoever may use it (owner, everyone when it's shared
 /// with the team, admins). Same rule as start/stop, see [`can_use`].
@@ -94,14 +100,19 @@ fn has_rdp_credentials(ep: &ConsoleEndpoint) -> bool {
 
 /// Pick the console to open.
 ///
-/// Requested protocol: that one, if the machine has it. Otherwise Windows prefers RDP when
-/// the guest has an IP (an RDP endpoint exists) and RDP credentials are configured, then
-/// VNC; everything else gets its graphical display (VNC, then SPICE), with SSH as the last
-/// resort for headless Linux. SPICE can't go through guacd 1.6, hence the hint.
+/// Requested protocol: that one, if the machine has it. Otherwise:
+/// - When `read_only` is true (watching live without joining an existing session), prefers
+///   VNC first even on Windows so watching an AI/MCP run never kicks the active local console
+///   session off into an RDP session.
+/// - Otherwise Windows prefers RDP when the guest has an IP (an RDP endpoint exists) and RDP
+///   credentials are configured, then VNC; everything else gets its graphical display (VNC,
+///   then SPICE), with SSH as the last resort for headless Linux. SPICE can't go through
+///   guacd 1.6, hence the hint.
 pub fn pick_endpoint(
     m: &Machine,
     endpoints: &[ConsoleEndpoint],
     requested: Option<ConsoleProtocol>,
+    read_only: bool,
 ) -> Result<ConsoleEndpoint, ConsoleError> {
     let find = |p: ConsoleProtocol| endpoints.iter().find(|e| e.protocol == p);
     let picked = if let Some(p) = requested {
@@ -121,6 +132,20 @@ pub fn pick_endpoint(
                 hint: Some(hint),
             }
         })?
+    } else if read_only {
+        let rdp = endpoints
+            .iter()
+            .find(|e| e.protocol == ConsoleProtocol::Rdp && has_rdp_credentials(e));
+        find(ConsoleProtocol::Vnc)
+            .or_else(|| find(ConsoleProtocol::Spice))
+            .or(rdp)
+            .or_else(|| find(ConsoleProtocol::Ssh))
+            .ok_or_else(|| {
+                LabError::conflict(
+                    format!("{} has no console that can be shown right now", m.name),
+                    Some("Wait until it has finished starting, then try again."),
+                )
+            })?
     } else {
         let rdp = endpoints
             .iter()
@@ -143,7 +168,9 @@ pub fn pick_endpoint(
             })?
     };
     // Rejects what guacd can't show (SPICE, WebRTC), with a specific hint.
-    if let Err(e @ GuacError::Unsupported { .. }) = lab_guac::connection_config(picked) {
+    if let Err(e @ GuacError::Unsupported { .. }) =
+        lab_guac::connection_config_with_options(picked, read_only)
+    {
         return Err(ConsoleError::Unsupported {
             message: e.to_string(),
             hint: e.hint().to_owned(),
@@ -206,6 +233,7 @@ pub async fn open_console(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<OpenConsoleRequest>,
 ) -> Result<ApiJson<OpenConsoleResponse>, ConsoleError> {
+    user.require_human_session()?;
     validate(&req)?;
     let m = db::get_machine(&st.db, id)
         .await?
@@ -230,6 +258,16 @@ pub async fn open_console(
         )
         .into());
     }
+    if req.record {
+        let need = RECORDING_PREFLIGHT_BYTES.min(st.config.max_recording_bytes());
+        st.storage.require_space_as(
+            StorageKind::Data,
+            need,
+            "recording this console session",
+            user.is_admin(),
+        )?;
+    }
+
     let provider = provider_for(&st, &m.provider)?;
     let mut endpoints = provider.consoles(&m.backend_ref).await?;
     // When offline or isolated, the host can't reach the guest's own RDP/SSH: only the
@@ -244,8 +282,19 @@ pub async fn open_console(
     if let Some(g) = crate::images::store::get_guest(&st.db, &st.secrets, m.id).await? {
         add_guest_credentials(&mut endpoints, &g.username, &g.password);
     }
-    let endpoint = pick_endpoint(&m, &endpoints, req.protocol)?;
-    let protocol = endpoint.protocol;
+
+    let join_target = if req.read_only {
+        st.active_consoles.joinable_connection(m.id, req.protocol)
+    } else {
+        None
+    };
+    let endpoint = pick_endpoint(&m, &endpoints, req.protocol, req.read_only)?;
+    let (join_connection_id, protocol, joined) = match join_target {
+        Some((conn_id, active_proto)) => (Some(conn_id), active_proto, true),
+        None => (None, endpoint.protocol, false),
+    };
+    let recording_id = req.record.then(Uuid::new_v4);
+
     let token = st.consoles.issue(Ticket {
         user_id: user.0.id,
         machine_id: m.id,
@@ -258,12 +307,20 @@ pub async fn open_console(
             name: Some(user.0.login.clone()),
             ..ClientInfo::default()
         },
+        read_only: req.read_only,
+        join_connection_id,
+        record: req.record,
+        recording_id,
     });
     Ok(ApiJson(OpenConsoleResponse {
         token,
         protocol,
         ws_url: WS_PATH.into(),
         expires_in_secs: st.consoles.ttl().as_secs() as u32,
+        read_only: req.read_only,
+        recording: req.record,
+        recording_id,
+        joined,
     }))
 }
 
@@ -289,6 +346,7 @@ pub async fn console_ws(
     ApiQuery(q): ApiQuery<ConsoleWsQuery>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, AppError> {
+    user.require_human_session()?;
     let Ok(ws_permit) = st.ws_concurrency.clone().try_acquire_owned() else {
         return Ok(crate::hardening::service_unavailable_json(
             "Too many active console sessions",
@@ -391,12 +449,52 @@ async fn run_tunnel(
         }
     };
 
-    let protocol = ticket.endpoint.protocol;
-    let session = match lab_guac::connection_config(&ticket.endpoint) {
-        Ok(cfg) => {
-            lab_guac::connect(&st.config.guacd_addr, &cfg, &ticket.client, GUACD_TIMEOUT).await
+    let mut protocol = ticket.endpoint.protocol;
+    let mut joined = false;
+    let session = if let Some(ref conn_id) = ticket.join_connection_id {
+        let join_cfg = lab_guac::join_config(conn_id, ticket.read_only);
+        match lab_guac::connect(
+            &st.config.guacd_addr,
+            &join_cfg,
+            &ticket.client,
+            GUACD_TIMEOUT,
+        )
+        .await
+        {
+            Ok(s) => {
+                joined = true;
+                Ok(s)
+            }
+            Err(GuacError::Closed(_) | GuacError::Upstream { .. }) => {
+                // Primary session ended between ticket issue and WS upgrade: fall back to a fresh
+                // read-only connection so watching still succeeds cleanly.
+                tracing::debug!(
+                    machine = %m.name,
+                    conn_id,
+                    "console: join target closed; opening fresh read-only connection"
+                );
+                match lab_guac::connection_config_with_options(&ticket.endpoint, ticket.read_only) {
+                    Ok(cfg) => {
+                        lab_guac::connect(
+                            &st.config.guacd_addr,
+                            &cfg,
+                            &ticket.client,
+                            GUACD_TIMEOUT,
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
         }
-        Err(e) => Err(e),
+    } else {
+        match lab_guac::connection_config_with_options(&ticket.endpoint, ticket.read_only) {
+            Ok(cfg) => {
+                lab_guac::connect(&st.config.guacd_addr, &cfg, &ticket.client, GUACD_TIMEOUT).await
+            }
+            Err(e) => Err(e),
+        }
     };
     let session = match session {
         Ok(s) => s,
@@ -419,48 +517,154 @@ async fn run_tunnel(
             return lab_guac::reject(&mut tx, status, &message).await;
         }
     };
+    if joined && let Some((_, active_proto)) = st.active_consoles.joinable_connection(m.id, None) {
+        protocol = active_proto;
+    }
+
+    let started_at = db::now();
+    let recording_setup = if ticket.record {
+        let rec_id = ticket.recording_id.unwrap_or_else(Uuid::new_v4);
+        let rec_path = recording_file_path(&st, rec_id);
+        let rec_row = ConsoleRecording {
+            id: rec_id,
+            machine_id: m.id,
+            machine_name: m.name.clone(),
+            started_by: user.0.login.clone(),
+            started_at,
+            ended_at: None,
+            duration_secs: None,
+            size_bytes: 0,
+            protocol,
+            capped: false,
+        };
+        match db::insert_recording(&st.db, &rec_row, &rec_path.to_string_lossy()).await {
+            Ok(()) => Some((rec_id, rec_path)),
+            Err(e) => {
+                tracing::warn!(machine = %m.name, error = %e, "console: failed to insert recording row; continuing unrecorded");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let recording_id = recording_setup.as_ref().map(|(id, _)| *id);
+    let recording_target = recording_setup
+        .as_ref()
+        .map(|(_, path)| RecordingTarget::new(path, st.config.max_recording_bytes()));
 
     let cfg = RelayConfig {
-        inactivity_timeout: (st.config.console_idle_timeout_secs > 0)
+        // Read-only viewers don't send keyboard/mouse input, so disable inactivity disconnect.
+        inactivity_timeout: (!ticket.read_only && st.config.console_idle_timeout_secs > 0)
             .then(|| Duration::from_secs(st.config.console_idle_timeout_secs)),
+        read_only: ticket.read_only,
+        recording: recording_target,
         ..RelayConfig::default()
     };
     let tunnel_id = cfg.tunnel_id;
     let guacd_connection = session.connection_id.clone();
-    tracing::info!(machine = %m.name, user = %user.0.login, protocol = label(protocol), %tunnel_id, %guacd_connection, "console opened");
-    if let Err(e) = audit(
-        &st,
-        &user,
-        "console.open",
-        &m,
-        serde_json::json!({
-            "protocol": protocol,
-            "tunnel_id": tunnel_id,
-            "guacd_connection": guacd_connection,
-        }),
-    )
-    .await
-    {
+    tracing::info!(
+        machine = %m.name,
+        user = %user.0.login,
+        protocol = label(protocol),
+        read_only = ticket.read_only,
+        joined,
+        ?recording_id,
+        %tunnel_id,
+        %guacd_connection,
+        "console opened"
+    );
+    let mut open_detail = serde_json::json!({
+        "protocol": protocol,
+        "tunnel_id": tunnel_id,
+        "guacd_connection": guacd_connection,
+        "read_only": ticket.read_only,
+        "joined": joined,
+    });
+    if let Some(rec_id) = recording_id {
+        open_detail["recording_id"] = rec_id.to_string().into();
+    }
+    if let Err(e) = audit(&st, &user, "console.open", &m, open_detail).await {
         tracing::warn!(error = %e, "console: audit failed");
     }
 
+    // Track active session in memory so viewers see live badge & can join read-only.
+    let active_guard = st.active_consoles.register(LiveConsoleEntry {
+        session_id: tunnel_id,
+        machine_id: m.id,
+        user_login: user.0.login.clone(),
+        guacd_connection_id: guacd_connection,
+        protocol,
+        read_only: ticket.read_only,
+        recording_id,
+        started_at,
+    });
     // An open console keeps the machine from counting as idle; closing it counts as activity.
     let open = st.lifecycle.console_opened(m.id);
-    crate::lifecycle::touch(&st, m.id).await;
-    let stats = lab_guac::relay(session, rx, tx, &cfg, st.shutdown.clone().cancelled_owned()).await;
-    drop(open);
+    let _ = emit_machine(&st, m.id).await;
     crate::lifecycle::touch(&st, m.id).await;
 
+    let stats = lab_guac::relay(session, rx, tx, &cfg, st.shutdown.clone().cancelled_owned()).await;
+
+    drop(active_guard);
+    drop(open);
+    let _ = emit_machine(&st, m.id).await;
+    crate::lifecycle::touch(&st, m.id).await;
+
+    // Finalize recording row (or clean up empty file if session ended before any frame arrived).
+    if let Some((rec_id, rec_path)) = recording_setup {
+        match &stats.recording {
+            Some(outcome) if outcome.bytes_written > 0 => {
+                let ended_at = db::now();
+                let duration_secs = outcome
+                    .duration_ms
+                    .map_or_else(|| stats.duration.as_secs(), |ms| ms.div_ceil(1000))
+                    .max(stats.duration.as_secs());
+                if let Err(e) = db::finish_recording(
+                    &st.db,
+                    rec_id,
+                    ended_at,
+                    duration_secs,
+                    outcome.bytes_written,
+                    outcome.capped,
+                )
+                .await
+                {
+                    tracing::warn!(error = %e, recording_id = %rec_id, "console: failed to finalize recording row");
+                }
+            }
+            _ => {
+                let _ = tokio::fs::remove_file(&rec_path).await;
+                let _ = db::delete_recording(&st.db, rec_id).await;
+            }
+        }
+    }
+
     let secs = (stats.duration.as_secs_f64() * 1000.0).round() / 1000.0;
-    tracing::info!(machine = %m.name, user = %user.0.login, %tunnel_id, end = stats.end.as_str(), duration_secs = secs, "console closed");
+    tracing::info!(
+        machine = %m.name,
+        user = %user.0.login,
+        %tunnel_id,
+        read_only = ticket.read_only,
+        end = stats.end.as_str(),
+        duration_secs = secs,
+        "console closed"
+    );
     let mut detail = serde_json::json!({
         "protocol": protocol,
         "tunnel_id": tunnel_id,
         "duration_secs": secs,
         "reason": stats.end.as_str(),
+        "read_only": ticket.read_only,
+        "joined": joined,
         "bytes_to_browser": stats.to_client_bytes,
         "bytes_to_guacd": stats.to_guacd_bytes,
     });
+    if let (Some(rec_id), Some(outcome)) = (recording_id, &stats.recording) {
+        detail["recording_id"] = rec_id.to_string().into();
+        detail["recording_bytes"] = outcome.bytes_written.into();
+        detail["recording_capped"] = outcome.capped.into();
+    }
     if let lab_guac::EndReason::ClientProtocol(e)
     | lab_guac::EndReason::GuacdProtocol(e)
     | lab_guac::EndReason::ClientIo(e)
@@ -514,6 +718,7 @@ mod tests {
             network_condition: lab_core::NetworkCondition::default(),
             network_error: None,
             stats: None,
+            active_consoles: Vec::new(),
         }
     }
 
@@ -536,7 +741,7 @@ mod tests {
         eps: &[ConsoleEndpoint],
         req: Option<ConsoleProtocol>,
     ) -> ConsoleProtocol {
-        match pick_endpoint(&machine(os), eps, req) {
+        match pick_endpoint(&machine(os), eps, req, false) {
             Ok(e) => e.protocol,
             Err(e) => panic!("{e:?}"),
         }
@@ -552,6 +757,14 @@ mod tests {
         assert_eq!(pick(w, &[ep(Vnc, false)], None), Vnc);
         // Asked for explicitly: allowed even without stored credentials.
         assert_eq!(pick(w, &[ep(Vnc, false), ep(Rdp, false)], Some(Rdp)), Rdp);
+        // Read-only watch prefers VNC over RDP even on Windows so watching AI/MCP runs doesn't
+        // hijack the active desktop session.
+        assert_eq!(
+            pick_endpoint(&machine(w), &[ep(Vnc, false), ep(Rdp, true)], None, true)
+                .unwrap()
+                .protocol,
+            Vnc
+        );
     }
 
     #[test]
@@ -570,7 +783,7 @@ mod tests {
 
     #[test]
     fn spice_only_is_unsupported_with_hint() {
-        match pick_endpoint(&machine(OsFamily::Linux), &[ep(Spice, false)], None) {
+        match pick_endpoint(&machine(OsFamily::Linux), &[ep(Spice, false)], None, false) {
             Err(ConsoleError::Unsupported { hint, message }) => {
                 assert_eq!(hint, lab_guac::SPICE_HINT);
                 assert!(message.contains("SPICE"));
@@ -581,14 +794,19 @@ mod tests {
 
     #[test]
     fn missing_console_is_a_conflict_with_alternatives() {
-        match pick_endpoint(&machine(OsFamily::Linux), &[ep(Vnc, false)], Some(Ssh)) {
+        match pick_endpoint(
+            &machine(OsFamily::Linux),
+            &[ep(Vnc, false)],
+            Some(Ssh),
+            false,
+        ) {
             Err(ConsoleError::App(AppError(LabError::Conflict { hint, .. }))) => {
                 assert_eq!(hint.as_deref(), Some("Open it with VNC instead."));
             }
             other => panic!("{other:?}"),
         }
         assert!(matches!(
-            pick_endpoint(&machine(OsFamily::Linux), &[], None),
+            pick_endpoint(&machine(OsFamily::Linux), &[], None, false),
             Err(ConsoleError::App(AppError(LabError::Conflict { .. })))
         ));
     }

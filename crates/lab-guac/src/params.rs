@@ -22,8 +22,16 @@ pub fn supported(protocol: ConsoleProtocol) -> bool {
     )
 }
 
-/// The guacd connection for `ep`.
+/// The guacd connection for `ep` (interactive).
 pub fn connection_config(ep: &ConsoleEndpoint) -> GuacResult<ConnectionConfig> {
+    connection_config_with_options(ep, false)
+}
+
+/// The guacd connection for `ep`, optionally in read-only watch mode (`read-only=true`).
+pub fn connection_config_with_options(
+    ep: &ConsoleEndpoint,
+    read_only: bool,
+) -> GuacResult<ConnectionConfig> {
     let base = |proto: &str| {
         ConnectionConfig::new(proto)
             .set("hostname", ep.host.clone())
@@ -38,7 +46,7 @@ pub fn connection_config(ep: &ConsoleEndpoint) -> GuacResult<ConnectionConfig> {
         }
         c
     };
-    Ok(match ep.protocol {
+    let cfg = match ep.protocol {
         ConsoleProtocol::Vnc => {
             let mut c = base("vnc");
             if let Some(p) = &ep.password {
@@ -64,7 +72,13 @@ pub fn connection_config(ep: &ConsoleEndpoint) -> GuacResult<ConnectionConfig> {
                 hint: WEBRTC_HINT,
             });
         }
-    })
+    };
+    Ok(cfg.read_only(read_only))
+}
+
+/// Build a `guacd` config that joins an active `guacd` session by its connection id.
+pub fn join_config(connection_id: impl Into<String>, read_only: bool) -> ConnectionConfig {
+    ConnectionConfig::join(connection_id, read_only)
 }
 
 #[cfg(test)]
@@ -150,5 +164,34 @@ mod tests {
         assert!(connection_config(&ep(ConsoleProtocol::Webrtc, None, None)).is_err());
         assert!(!supported(ConsoleProtocol::Spice));
         assert!(supported(ConsoleProtocol::Vnc));
+    }
+
+    #[test]
+    fn read_only_and_join_configs() {
+        let vnc = connection_config_with_options(&ep(ConsoleProtocol::Vnc, None, Some("pw")), true)
+            .unwrap();
+        assert_eq!(
+            params(&vnc),
+            [
+                ("hostname", "10.0.0.5"),
+                ("password", "pw"),
+                ("port", "4000"),
+                ("read-only", "true"),
+            ]
+        );
+        let rdp = connection_config_with_options(
+            &ep(ConsoleProtocol::Rdp, Some("lab"), Some("pw")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            rdp.params.get("read-only").map(String::as_str),
+            Some("true")
+        );
+
+        let j = join_config("$abc-123", true);
+        assert!(j.is_join());
+        assert_eq!(j.protocol, "$abc-123");
+        assert_eq!(params(&j), [("read-only", "true")]);
     }
 }

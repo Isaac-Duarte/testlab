@@ -1,13 +1,17 @@
-//! Console tickets: the single-use tokens `POST /api/machines/{id}/console` hands out and
-//! `GET /api/console/ws` redeems. In memory only (a labd restart just means "open the
-//! console again"), each bound to one user, one machine and one endpoint, valid 60 s.
+//! Console tickets and in-memory active session tracking.
+//!
+//! * [`ConsoleTickets`]: single-use 60 s tokens handed out by `POST /api/machines/{id}/console`
+//!   and redeemed once by `GET /api/console/ws`.
+//! * [`ActiveConsoles`]: live console sessions per machine (their `guacd` connection id for
+//!   read-only live join, viewer list, and active recording ids).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lab_core::ConsoleEndpoint;
+use lab_core::{ActiveConsoleSession, ConsoleEndpoint, ConsoleProtocol};
 use lab_guac::ClientInfo;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub const TICKET_TTL: Duration = Duration::from_secs(60);
@@ -20,6 +24,15 @@ pub struct Ticket {
     pub machine_id: Uuid,
     pub endpoint: ConsoleEndpoint,
     pub client: ClientInfo,
+    /// Open in read-only watch mode (`read-only=true`, client input dropped).
+    pub read_only: bool,
+    /// When `Some`, join this active `guacd` connection id (`select,<id>;`) instead of opening
+    /// a brand-new connection; falls back to `endpoint` if the session closed before upgrade.
+    pub join_connection_id: Option<String>,
+    /// Record the server-to-client Guacamole stream to `<data_dir>/recordings/<recording_id>.guac`.
+    pub record: bool,
+    /// Pre-allocated recording UUID when `record` is true.
+    pub recording_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +103,116 @@ impl ConsoleTickets {
     }
 }
 
+/// One live console connection currently being relayed by `labd`.
+#[derive(Debug, Clone)]
+pub struct LiveConsoleEntry {
+    pub session_id: Uuid,
+    pub machine_id: Uuid,
+    pub user_login: String,
+    pub guacd_connection_id: String,
+    pub protocol: ConsoleProtocol,
+    pub read_only: bool,
+    pub recording_id: Option<Uuid>,
+    pub started_at: OffsetDateTime,
+}
+
+impl LiveConsoleEntry {
+    fn to_api(&self) -> ActiveConsoleSession {
+        ActiveConsoleSession {
+            session_id: self.session_id,
+            user_login: self.user_login.clone(),
+            read_only: self.read_only,
+            protocol: self.protocol,
+            recording_id: self.recording_id,
+            started_at: self.started_at,
+        }
+    }
+}
+
+/// Tracks active console sessions per machine in memory.
+#[derive(Clone, Default)]
+pub struct ActiveConsoles {
+    by_machine: Arc<Mutex<HashMap<Uuid, Vec<LiveConsoleEntry>>>>,
+}
+
+/// RAII guard that removes a console session from [`ActiveConsoles`] on drop.
+pub struct ActiveConsoleGuard {
+    by_machine: Arc<Mutex<HashMap<Uuid, Vec<LiveConsoleEntry>>>>,
+    machine_id: Uuid,
+    session_id: Uuid,
+}
+
+impl Drop for ActiveConsoleGuard {
+    fn drop(&mut self) {
+        let mut map = crate::lock_unpoison(&self.by_machine);
+        if let Some(list) = map.get_mut(&self.machine_id) {
+            list.retain(|e| e.session_id != self.session_id);
+            if list.is_empty() {
+                map.remove(&self.machine_id);
+            }
+        }
+    }
+}
+
+impl ActiveConsoles {
+    /// Register an active console session; removed automatically when the returned guard drops.
+    pub fn register(&self, entry: LiveConsoleEntry) -> ActiveConsoleGuard {
+        let machine_id = entry.machine_id;
+        let session_id = entry.session_id;
+        let mut map = crate::lock_unpoison(&self.by_machine);
+        map.entry(machine_id).or_default().push(entry);
+        ActiveConsoleGuard {
+            by_machine: self.by_machine.clone(),
+            machine_id,
+            session_id,
+        }
+    }
+
+    /// Find an active `guacd` connection id on `machine_id` that a read-only viewer can join.
+    ///
+    /// Prefers an active interactive session first (so watchers share the operator's live
+    /// VNC/RDP session without disconnecting them), then falls back to any active session.
+    /// If `requested` is `Some`, only sessions matching that protocol are considered.
+    pub fn joinable_connection(
+        &self,
+        machine_id: Uuid,
+        requested: Option<ConsoleProtocol>,
+    ) -> Option<(String, ConsoleProtocol)> {
+        let map = crate::lock_unpoison(&self.by_machine);
+        let list = map.get(&machine_id)?;
+        let matches_proto = |e: &&LiveConsoleEntry| {
+            !e.guacd_connection_id.is_empty() && requested.is_none_or(|want| e.protocol == want)
+        };
+        list.iter()
+            .filter(matches_proto)
+            .find(|e| !e.read_only)
+            .or_else(|| list.iter().find(matches_proto))
+            .map(|e| (e.guacd_connection_id.clone(), e.protocol))
+    }
+
+    /// Snapshot of all active console sessions on `machine_id`, for `Machine::active_consoles`.
+    pub fn sessions_for(&self, machine_id: Uuid) -> Vec<ActiveConsoleSession> {
+        let map = crate::lock_unpoison(&self.by_machine);
+        map.get(&machine_id)
+            .map(|list| list.iter().map(LiveConsoleEntry::to_api).collect())
+            .unwrap_or_default()
+    }
+
+    /// Total active viewers (interactive + read-only) on `machine_id`.
+    pub fn viewer_count(&self, machine_id: Uuid) -> usize {
+        let map = crate::lock_unpoison(&self.by_machine);
+        map.get(&machine_id).map_or(0, Vec::len)
+    }
+
+    /// Whether `recording_id` is currently being written by an active console session.
+    pub fn is_recording_active(&self, recording_id: Uuid) -> bool {
+        let map = crate::lock_unpoison(&self.by_machine);
+        map.values()
+            .flatten()
+            .any(|e| e.recording_id == Some(recording_id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +231,10 @@ mod tests {
                 username: None,
             },
             client: ClientInfo::default(),
+            read_only: false,
+            join_connection_id: None,
+            record: false,
+            recording_id: None,
         }
     }
 
@@ -147,5 +274,58 @@ mod tests {
         let a = store.issue(ticket());
         let b = store.issue(ticket());
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn active_consoles_tracks_viewers_and_prefers_interactive_for_join() {
+        let active = ActiveConsoles::default();
+        let mid = Uuid::new_v4();
+        let rec_id = Uuid::new_v4();
+
+        let g1 = active.register(LiveConsoleEntry {
+            session_id: Uuid::new_v4(),
+            machine_id: mid,
+            user_login: "bob@example.com".into(),
+            guacd_connection_id: "$watcher".into(),
+            protocol: ConsoleProtocol::Vnc,
+            read_only: true,
+            recording_id: None,
+            started_at: crate::db::now(),
+        });
+        assert_eq!(active.viewer_count(mid), 1);
+        assert_eq!(
+            active.joinable_connection(mid, None),
+            Some(("$watcher".into(), ConsoleProtocol::Vnc))
+        );
+
+        let g2 = active.register(LiveConsoleEntry {
+            session_id: Uuid::new_v4(),
+            machine_id: mid,
+            user_login: "alice@example.com".into(),
+            guacd_connection_id: "$primary".into(),
+            protocol: ConsoleProtocol::Rdp,
+            read_only: false,
+            recording_id: Some(rec_id),
+            started_at: crate::db::now(),
+        });
+        assert_eq!(active.viewer_count(mid), 2);
+        assert!(active.is_recording_active(rec_id));
+        // Prefers the interactive session when no protocol was requested.
+        assert_eq!(
+            active.joinable_connection(mid, None),
+            Some(("$primary".into(), ConsoleProtocol::Rdp))
+        );
+        // Respects explicit protocol filter.
+        assert_eq!(
+            active.joinable_connection(mid, Some(ConsoleProtocol::Vnc)),
+            Some(("$watcher".into(), ConsoleProtocol::Vnc))
+        );
+
+        drop(g2);
+        assert!(!active.is_recording_active(rec_id));
+        assert_eq!(active.viewer_count(mid), 1);
+        drop(g1);
+        assert_eq!(active.viewer_count(mid), 0);
+        assert!(active.sessions_for(mid).is_empty());
     }
 }

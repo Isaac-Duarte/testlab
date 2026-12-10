@@ -15,6 +15,7 @@ pub mod error;
 pub mod handshake;
 pub mod params;
 pub mod protocol;
+pub mod recording;
 pub mod relay;
 pub mod status;
 
@@ -22,8 +23,14 @@ pub use error::{GuacError, GuacResult};
 pub use handshake::{
     ClientInfo, ConnectionConfig, GuacdSession, ProtocolVersion, connect, handshake,
 };
-pub use params::{SPICE_HINT, connection_config, supported};
+pub use params::{
+    SPICE_HINT, connection_config, connection_config_with_options, join_config, supported,
+};
 pub use protocol::{Instruction, LengthUnit, ParseError, Parser};
+pub use recording::{
+    DEFAULT_MAX_RECORDING_BYTES, GuacRecorder, RecordingOutcome, RecordingTarget,
+    should_record_instruction,
+};
 pub use relay::{
     ClientFrame, EndReason, RelayConfig, RelayStats, SUBPROTOCOL, ServerFrame, reject, relay,
 };

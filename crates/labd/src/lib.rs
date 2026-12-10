@@ -28,6 +28,7 @@ pub mod screenshot;
 pub mod secrets;
 pub mod services;
 pub mod spa;
+pub mod ssrf;
 pub mod state;
 pub mod storage;
 

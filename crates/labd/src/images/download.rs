@@ -109,12 +109,15 @@ pub async fn hash_file(ctx: Option<&JobCtx>, path: &Path, what: &str) -> LabResu
 }
 
 pub fn client() -> LabResult<reqwest::Client> {
-    reqwest::Client::builder()
-        .user_agent(concat!("testlab-labd/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(20))
-        .read_timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| LabError::backend(format!("can't set up downloads: {e}"), None))
+    client_with_policy(false)
+}
+
+pub(crate) fn client_with_policy(allow_private: bool) -> LabResult<reqwest::Client> {
+    crate::ssrf::build_download_client(
+        allow_private,
+        Duration::from_secs(20),
+        Duration::from_secs(60),
+    )
 }
 
 /// The size the server announces for `url` (a quick HEAD request), if it says.

@@ -350,35 +350,49 @@ impl CloudflareAccessAuth {
         let (Some(h_b64), Some(p_b64), Some(s_b64), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
-            tracing::debug!("Cloudflare Access JWT rejected: malformed segment count");
+            tracing::debug!(reason = "malformed_jwt", "Cloudflare Access JWT rejected");
             return Ok(None);
         };
 
         let Ok(h_bytes) = URL_SAFE_NO_PAD.decode(h_b64) else {
-            tracing::debug!("Cloudflare Access JWT rejected: invalid header base64");
+            tracing::debug!(
+                reason = "invalid_header_b64",
+                "Cloudflare Access JWT rejected"
+            );
             return Ok(None);
         };
         let Ok(header) = serde_json::from_slice::<JwtHeader>(&h_bytes) else {
-            tracing::debug!("Cloudflare Access JWT rejected: invalid header JSON");
+            tracing::debug!(
+                reason = "invalid_header_json",
+                "Cloudflare Access JWT rejected"
+            );
             return Ok(None);
         };
         // Reject alg=none, HS256, etc.: only RS256 is accepted.
         if header.alg != "RS256" {
-            tracing::warn!(alg = %header.alg, "Cloudflare Access JWT rejected: unsupported alg");
+            tracing::warn!(
+                reason = "unsupported_alg",
+                alg = %header.alg,
+                "Cloudflare Access JWT rejected"
+            );
             return Ok(None);
         }
         let Some(kid) = header.kid.as_deref().filter(|k| !k.is_empty()) else {
-            tracing::debug!("Cloudflare Access JWT rejected: missing kid");
+            tracing::debug!(reason = "missing_kid", "Cloudflare Access JWT rejected");
             return Ok(None);
         };
 
         let Some(key) = self.get_key(kid).await? else {
-            tracing::warn!(kid, "Cloudflare Access JWT rejected: unknown kid");
+            tracing::warn!(
+                reason = "kid_not_found",
+                kid,
+                "Cloudflare Access JWT rejected"
+            );
             return Ok(None);
         };
 
         let Ok(sig) = URL_SAFE_NO_PAD.decode(s_b64) else {
-            tracing::debug!("Cloudflare Access JWT rejected: invalid signature base64");
+            tracing::debug!(reason = "invalid_sig_b64", "Cloudflare Access JWT rejected");
             return Ok(None);
         };
         let signing_input = format!("{h_b64}.{p_b64}");
@@ -390,25 +404,36 @@ impl CloudflareAccessAuth {
             .verify(&RSA_PKCS1_2048_8192_SHA256, signing_input.as_bytes(), &sig)
             .is_err()
         {
-            tracing::warn!(kid, "Cloudflare Access JWT rejected: invalid signature");
+            tracing::warn!(
+                reason = "bad_signature",
+                kid,
+                "Cloudflare Access JWT rejected"
+            );
             return Ok(None);
         }
 
         let Ok(p_bytes) = URL_SAFE_NO_PAD.decode(p_b64) else {
-            tracing::debug!("Cloudflare Access JWT rejected: invalid payload base64");
+            tracing::debug!(
+                reason = "invalid_payload_b64",
+                "Cloudflare Access JWT rejected"
+            );
             return Ok(None);
         };
         let Ok(claims) = serde_json::from_slice::<CfAccessClaims>(&p_bytes) else {
-            tracing::debug!("Cloudflare Access JWT rejected: invalid payload JSON");
+            tracing::debug!(
+                reason = "invalid_payload_json",
+                "Cloudflare Access JWT rejected"
+            );
             return Ok(None);
         };
 
         // Validate issuer.
         if claims.iss.as_deref() != Some(self.expected_iss.as_str()) {
             tracing::warn!(
+                reason = "iss_mismatch",
                 expected = %self.expected_iss,
                 got = ?claims.iss,
-                "Cloudflare Access JWT rejected: issuer mismatch"
+                "Cloudflare Access JWT rejected"
             );
             return Ok(None);
         }
@@ -421,29 +446,35 @@ impl CloudflareAccessAuth {
             None => false,
         };
         if !aud_ok {
-            tracing::warn!("Cloudflare Access JWT rejected: audience mismatch");
+            tracing::warn!(reason = "aud_mismatch", "Cloudflare Access JWT rejected");
             return Ok(None);
         }
 
         // Validate exp / iat / nbf with 60s leeway.
         let now_ts = OffsetDateTime::now_utc().unix_timestamp();
         let Some(exp) = claims.exp else {
-            tracing::warn!("Cloudflare Access JWT rejected: missing exp");
+            tracing::warn!(reason = "missing_exp", "Cloudflare Access JWT rejected");
             return Ok(None);
         };
         if now_ts > exp + JWT_LEEWAY_SECS {
-            tracing::warn!(exp, now = now_ts, "Cloudflare Access JWT rejected: expired");
+            tracing::warn!(
+                reason = "expired",
+                exp,
+                now = now_ts,
+                "Cloudflare Access JWT rejected"
+            );
             return Ok(None);
         }
         let Some(iat) = claims.iat else {
-            tracing::warn!("Cloudflare Access JWT rejected: missing iat");
+            tracing::warn!(reason = "missing_iat", "Cloudflare Access JWT rejected");
             return Ok(None);
         };
         if iat > now_ts + JWT_LEEWAY_SECS {
             tracing::warn!(
+                reason = "iat_future",
                 iat,
                 now = now_ts,
-                "Cloudflare Access JWT rejected: iat in the future"
+                "Cloudflare Access JWT rejected"
             );
             return Ok(None);
         }
@@ -451,9 +482,10 @@ impl CloudflareAccessAuth {
             && nbf > now_ts + JWT_LEEWAY_SECS
         {
             tracing::warn!(
+                reason = "nbf_future",
                 nbf,
                 now = now_ts,
-                "Cloudflare Access JWT rejected: nbf in the future"
+                "Cloudflare Access JWT rejected"
             );
             return Ok(None);
         }
@@ -461,13 +493,14 @@ impl CloudflareAccessAuth {
         // Require human app JWT: reject Service Token JWTs (which lack `sub` and `email`).
         if claims.token_type.as_deref() != Some("app") {
             tracing::warn!(
+                reason = "non_app_token",
                 token_type = ?claims.token_type,
-                "Cloudflare Access JWT rejected: non-app token type"
+                "Cloudflare Access JWT rejected"
             );
             return Ok(None);
         }
         if claims.sub.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            tracing::warn!("Cloudflare Access JWT rejected: missing sub");
+            tracing::warn!(reason = "missing_sub", "Cloudflare Access JWT rejected");
             return Ok(None);
         }
         let Some(email) = claims
@@ -476,15 +509,16 @@ impl CloudflareAccessAuth {
             .map(|e| e.trim().to_lowercase())
             .filter(|e| !e.is_empty() && e.contains('@'))
         else {
-            tracing::warn!("Cloudflare Access JWT rejected: missing or invalid email");
+            tracing::warn!(reason = "missing_email", "Cloudflare Access JWT rejected");
             return Ok(None);
         };
 
         // Mandatory allowlist: no open signup.
         if !self.allowed_emails.iter().any(|allowed| allowed == &email) {
             tracing::warn!(
+                reason = "email_not_allowed",
                 email = %email,
-                "Cloudflare Access JWT forbidden: email not in allowed_emails"
+                "Cloudflare Access JWT forbidden"
             );
             return Err(LabError::forbidden(
                 "Your account is not authorized to use this Testlab instance",

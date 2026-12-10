@@ -99,6 +99,11 @@ pub struct Config {
     /// How labd runs `tc` for slow networks: the program, then arguments put before
     /// tc's own. labd needs `CAP_NET_ADMIN` for it (deploy/labd.service grants it).
     pub tc_command: Vec<String>,
+    /// Test-only hook allowing local `http://127.0.0.1` mock servers for download tests.
+    /// Compiled out in non-test builds; production always enforces strict HTTPS + public-IP SSRF checks.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub allow_private_downloads: bool,
 }
 
 impl Default for Config {
@@ -129,11 +134,26 @@ impl Default for Config {
             console_idle_timeout_secs: 1800,
             key_file: PathBuf::from(DEFAULT_KEY_FILE),
             tc_command: vec!["tc".into()],
+            #[cfg(test)]
+            allow_private_downloads: false,
         }
     }
 }
 
 impl Config {
+    /// Whether outbound downloads may contact private/HTTP test servers (always `false` outside tests).
+    #[must_use]
+    pub const fn allow_private_downloads_enabled(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.allow_private_downloads
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     /// Load `path` (if `explicit`, it must exist; the default path may be absent) and then
     /// apply `LABD_*` environment overrides.
     pub fn load(path: &Path, explicit: bool) -> anyhow::Result<Self> {

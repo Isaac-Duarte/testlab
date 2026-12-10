@@ -120,7 +120,12 @@ pub async fn create_profile(
         (OsFamily::MacOs, &req.mac_os),
     ] {
         if let Some(i) = input {
-            let m = agent::apply_input(agent::method_for(&methods, &os), &os, i)?;
+            let m = agent::apply_input_with_policy(
+                agent::method_for(&methods, &os),
+                os,
+                i,
+                st.config.allow_private_downloads_enabled(),
+            )?;
             *agent::method_for_mut(&mut methods, &os) = m;
         }
     }
@@ -196,7 +201,12 @@ pub async fn update_profile(
         (OsFamily::MacOs, &req.mac_os),
     ] {
         if let Some(i) = input {
-            let m = agent::apply_input(agent::method_for(&p.methods, &os), &os, i)?;
+            let m = agent::apply_input_with_policy(
+                agent::method_for(&p.methods, &os),
+                os,
+                i,
+                st.config.allow_private_downloads_enabled(),
+            )?;
             *agent::method_for_mut(&mut p.methods, &os) = m;
         }
     }
@@ -385,9 +395,16 @@ pub async fn download_installer(
             Some("Upload the installer instead."),
         ));
     }
-    let (mut p2, file) =
-        agent::installer::download(&st.db, &st.config.data_dir, id, &os, &url, &user.0.login)
-            .await?;
+    let (mut p2, file) = agent::installer::download(
+        &st.db,
+        &st.config.data_dir,
+        id,
+        &os,
+        &url,
+        &user.0.login,
+        st.config.allow_private_downloads_enabled(),
+    )
+    .await?;
     agent::method_for_mut(&mut p2.methods, &os)
         .download_url
         .clone_from(&url);

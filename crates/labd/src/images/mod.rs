@@ -427,8 +427,13 @@ impl ImageLibrary {
         } else {
             st.storage.require(StorageKind::Library)?
         };
+        let allow_private = st.config.allow_private_downloads_enabled();
+        crate::ssrf::validate_url_syntax(&url, allow_private)?;
+        if let Some(sha_url) = src.sha256_url.as_deref() {
+            crate::ssrf::validate_url_syntax(sha_url, allow_private)?;
+        }
         // Free space before anything starts: what the server says the file is.
-        let client = download::client()?;
+        let client = download::client_with_policy(allow_private)?;
         if let Some(size) = download::content_length(&client, &url).await {
             st.storage
                 .require_space(loc, size, &format!("Downloading {}", entry.name()))?;
@@ -478,7 +483,9 @@ impl ImageLibrary {
                         ctx.time_as(crate::estimates::BUILD, id);
                     }
                     let r = async {
-                        let client = download::client()?;
+                        let client = download::client_with_policy(
+                            st2.config.allow_private_downloads_enabled(),
+                        )?;
                         ctx.step(0, Some(0.0)).await?;
                         let expected = download::expected_sha256(
                             &client,

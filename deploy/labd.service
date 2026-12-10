@@ -16,6 +16,11 @@
 #   ambient capability so the tc it runs gets it too. Nothing else changes: labd stays the
 #   unprivileged `labd` user, NoNewPrivileges stays on, and it gets no other capability.
 #   Offline and isolated networks need none (libvirtd applies them).
+# - PrivateDevices=yes is safe: labd never opens /dev/kvm or physical block devices (libvirtd
+#   spawns QEMU/swtpm itself), tc uses AF_NETLINK + CAP_NET_ADMIN (PrivateDevices only drops
+#   CAP_MKNOD/CAP_SYS_RAWIO and blocks @raw-io), and qemu-img/xorriso use regular files.
+#   (On btrfs mounts, storage/fs.rs's optional /dev/* fallback for informational SSD/USB
+#   badges degrades gracefully to unknown; ext4/xfs use /sys/dev/block/<maj:min>.)
 # Deliberately NOT used:
 # - PrivateUsers=: libvirtd/polkit must see the real uid and its libvirt group membership.
 # - ProcSubset=pid: hides /proc/meminfo, which admission control reads.
@@ -52,6 +57,7 @@ ReadWritePaths=/srv/controlup/testlab-data
 # Read-only rather than hidden, so ISOs kept in a home directory can still be read.
 ProtectHome=read-only
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

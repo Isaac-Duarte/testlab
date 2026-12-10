@@ -21,14 +21,22 @@ pub(super) struct Lib {
     pub(super) dir: tempfile::TempDir,
 }
 
-async fn lib_app_with(catalog: Catalog) -> Lib {
+async fn lib_app_with_policy(catalog: Catalog, allow_private_downloads: bool) -> Lib {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().to_owned();
     let lib = ImageLibrary::new(catalog, data.clone(), None);
-    let app = test_app_custom(Arc::new(lib), move |c| c.data_dir = data).await;
+    let app = test_app_custom(Arc::new(lib), move |c| {
+        c.data_dir = data;
+        c.allow_private_downloads = allow_private_downloads;
+    })
+    .await;
     get(&app, "/api/me", ALICE).await; // first user = admin
     get(&app, "/api/me", BOB).await;
     Lib { app, dir }
+}
+
+async fn lib_app_with(catalog: Catalog) -> Lib {
+    lib_app_with_policy(catalog, false).await
 }
 
 pub(super) async fn lib_app() -> Lib {
@@ -618,7 +626,7 @@ async fn downloads_verify_resume_and_explain_mismatches() {
     )
     .unwrap();
     let base = serve(www.path()).await;
-    let l = lib_app_with(download_catalog(&base)).await;
+    let l = lib_app_with_policy(download_catalog(&base), true).await;
 
     // A partial file from an earlier, interrupted attempt is resumed.
     let golden_dir = l.dir.path().join("images/golden");

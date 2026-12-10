@@ -446,6 +446,7 @@ async fn install_inner(
             &m.os,
             &method.download_url,
             installer::DOWNLOADED_BY,
+            st.config.allow_private_downloads_enabled(),
         )
         .await
         {

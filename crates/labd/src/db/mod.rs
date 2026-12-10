@@ -55,7 +55,37 @@ pub async fn open(path: &Path) -> anyhow::Result<Db> {
         .connect_with(connect_options(path))
         .await?;
     MIGRATOR.run(&pool).await?;
+    tighten_sqlite_permissions(path)?;
     Ok(pool)
+}
+
+/// Enforce `0600` permissions on the SQLite database file and its `-wal`/`-shm` sidecars so
+/// non-service local users (including QEMU) cannot read database contents.
+#[cfg(unix)]
+fn tighten_sqlite_permissions(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let raw = path.to_string_lossy();
+    if raw == ":memory:" || raw.starts_with("file::memory:") {
+        return Ok(());
+    }
+    let perms = std::fs::Permissions::from_mode(0o600);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut os = path.as_os_str().to_owned();
+        os.push(suffix);
+        let p = std::path::PathBuf::from(os);
+        match std::fs::set_permissions(&p, perms.clone()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn tighten_sqlite_permissions(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// How long a statement waits for another connection's write lock before failing with
@@ -163,6 +193,53 @@ mod tests {
         assert_eq!(enc(&Role::Admin).unwrap(), "admin");
         // Non-string values return a typed error instead of panicking.
         assert!(enc(&42u32).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_sets_sqlite_permissions_to_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("labd.sqlite");
+        let _pool = open(&db_path).await.unwrap();
+        let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 on labd.sqlite, got {mode:o}");
+        for suffix in ["-wal", "-shm"] {
+            let p = dir.path().join(format!("labd.sqlite{suffix}"));
+            if p.exists() {
+                let m = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(m, 0o600, "expected 0600 on {p:?}, got {m:o}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn touch_token_last_used_debounces_within_60_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(&dir.path().join("labd.sqlite")).await.unwrap();
+        let (u, _) = upsert_user(&pool, "alice@example.com", "alice")
+            .await
+            .unwrap();
+        let (tok, _) = create_token(
+            &pool,
+            u.id,
+            "debounce-test",
+            &[lab_core::TokenScope::Read],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            touch_token_last_used(&pool, tok.id).await.unwrap(),
+            "first touch should update last_used_at"
+        );
+        assert!(
+            !touch_token_last_used(&pool, tok.id).await.unwrap(),
+            "second touch within 60s should be debounced"
+        );
     }
 
     #[test]

@@ -64,9 +64,23 @@ Run `labd token ...` as `sudo -u labd` so SQLite WAL files stay owned by `labd`.
 
 - **Server-enforced prefix (`--prefix`):** when set, `labd` refuses to create, view, or touch machines whose name does not start with that prefix, and always hides imported VMs.
 - **Human-only routes (always `403` for Bearer tokens, even for an admin's token):** `/api/tokens*`, `/api/users/*`, `/api/team/*`, `PATCH /api/host*`, `PUT /api/settings/*`, `/api/audit`, agent profile mutations, registration-code reveals, installer uploads/downloads, guest logins (`/api/machines/{id}/login`), browser consoles (`/api/machines/{id}/console`, `/api/console/ws`), archive/restore, and image library mutations (except `make-image` under `lab:vm`).
-- **No fallback:** Bearer tokens never fall back to Cloudflare Access.
+- **No fallback:** Bearer tokens never fall back to Cloudflare Access. `/mcp` `401` responses include `WWW-Authenticate: Bearer`.
 
 See [labctl, doctor and MCP](/docs/admin/labctl/) for configuring `labctl` and Claude Code.
+
+## HTTP and host security controls
+
+`labd` applies defense-in-depth headers and runtime guards on every deployment:
+
+- **Three-profile `Content-Security-Policy`:**
+  - `/api/*` and `/mcp`: `default-src 'none'; frame-ancestors 'none'; sandbox` plus `Cache-Control: no-store` (`no-cache, no-store` on SSE) so decrypted passwords, registration codes, and minted Bearer secrets are never cached.
+  - Web UI (`/`): strict `script-src 'self' 'sha256-...'` hashed from SvelteKit's bootstrap script at startup (theme initialization is loaded from static `/theme-init.js`, with zero `'unsafe-inline'` scripts) and `connect-src 'self' wss:` when `public_origin` uses `https://`.
+  - Built-in docs (`/docs/*`): Starlight + Pagefind WASM policy (`'wasm-unsafe-eval'`) with `frame-ancestors 'none'`.
+- **Browser isolation headers:** `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
+- **WebSocket & CSRF protection:** when `public_origin` is configured, `/api/console/ws` requires a present, exact-matching `Origin` header (`403` if missing or mismatched), and cookie-backed mutations reject `Sec-Fetch-Site: cross-site`.
+- **Bounded concurrency & rate limits:** hard caps fail fast with `503` (256 in-flight HTTP requests, 32 active `/api/events` SSE streams, 16 active `/api/console/ws` consoles), paired with per-IP auth failure limits and per-actor `create_machine` / `guest_exec` limits.
+- **Outbound download SSRF guard:** agent installer and image downloads require `https://` and block loopback, private, link-local, metadata, and DNS-rebound IP addresses across redirects.
+- **Host file & service isolation:** `labd` and `deploy/install.sh` enforce `0600` permissions on `labd.sqlite`, `-wal`, and `-shm` (matching `/etc/labd/key`), and `labd.service` runs hardened with `PrivateDevices=yes`, `ProtectSystem=strict`, `NoNewPrivileges`, and `CAP_NET_ADMIN` only.
 
 ## Roles
 

@@ -52,6 +52,8 @@ The installer builds the web UI, the docs and the binaries (as you, not root), r
 | guacd container | `testlab-guacd`, on `127.0.0.1:4822` |
 | Cloudflare Tunnel service + secret env file (`0600 root:root`) | `cloudflared-testlab.service` + `/etc/cloudflared/testlab.env` |
 
+Both `install.sh` and `labd` enforce `0600` permissions on the SQLite database files, and `labd.service` runs hardened with `PrivateDevices=yes`, `ProtectSystem=strict`, and `CAP_NET_ADMIN` only.
+
 Open `https://testlab.example.com` and sign in through Cloudflare Access. **The first allowlisted person to sign in becomes the admin.** Then [back up the key](/docs/admin/backups/) and mint scoped API tokens for `labctl` and remote MCP ([access, tokens and roles](/docs/admin/access/#scoped-api-tokens-cli-and-remote-mcp)).
 
 Options: `--user NAME`, `--expose cloudflared|caddy|none`, `--public-url URL`, `--tunnel-token-file PATH`, `--cf-team-domain DOMAIN`, `--cf-aud AUD`, `--allowed-email EMAIL`, `--skip-build`, `--skip-doctor`, `--force`, `--destdir DIR` (test into a fake root). `deploy/install.sh --help` explains each.

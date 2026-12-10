@@ -234,10 +234,12 @@ docker logs -f testlab-guacd            # consoles
   Docker (`install.sh` starts `guacd` as root), so it isn't in `docker`. Note that `libvirt`
   membership is root-equivalent, as it is for anything that manages system VMs.
 - **Hardened `labd.service`.** `ProtectSystem=strict` (only `data_dir`, and library/archive
-  folders outside it, are writable), `NoNewPrivileges`, `PrivateTmp`, one capability,
-  `@system-service` syscalls, and more. Each directive was checked against what `labd` does:
-  socket connects, `qemu-img`, `xorriso`, `tc`, `/proc/meminfo`. `PrivateUsers` and
-  `ProcSubset=pid` would break it; `labd.service` says why.
+  folders outside it, are writable), `NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, one
+  capability (`CAP_NET_ADMIN`), `@system-service` syscalls, and more. Each directive was
+  checked against what `labd` does: socket connects, `qemu-img`, `xorriso`, `tc`,
+  `/proc/meminfo`. `PrivateUsers` and `ProcSubset=pid` would break it; `labd.service` says
+  why. Existing `labd.sqlite` (and `-wal`/`-shm`) files are tightened to mode `0600` on
+  install/upgrade so only the `labd` user can read the database.
 - **Hardened `cloudflared-testlab.service`.** Runs as `DynamicUser=yes` with zero
   capabilities, `ProtectSystem=strict`, `ProtectHome=yes`, and `PrivateDevices=yes`.
   `TUNNEL_TOKEN` is read by systemd from `/etc/cloudflared/testlab.env` (`0600 root:root`) via

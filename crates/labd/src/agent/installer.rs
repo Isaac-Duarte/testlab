@@ -125,8 +125,10 @@ pub async fn download(
     os: &OsFamily,
     url: &str,
     by: &str,
+    allow_private_downloads: bool,
 ) -> LabResult<(ProfileRecord, InstallerFile)> {
-    let client = crate::images::download::client()?;
+    crate::ssrf::validate_url_syntax(url, allow_private_downloads)?;
+    let client = crate::images::download::client_with_policy(allow_private_downloads)?;
     let file_name = file_name_from_url(url, os);
     let dir = installer_dir(data_dir, profile, os);
     tokio::fs::create_dir_all(&dir).await.map_err(internal)?;

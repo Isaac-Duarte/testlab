@@ -277,22 +277,28 @@ pub fn check_proxy_pair(proxy: Option<&str>, test_ip: Option<&str>) -> LabResult
 }
 
 pub fn validate_download_url(os: &OsFamily, raw: &str) -> LabResult<String> {
+    validate_download_url_with_policy(*os, raw, false)
+}
+
+pub(crate) fn validate_download_url_with_policy(
+    os: OsFamily,
+    raw: &str,
+    allow_private: bool,
+) -> LabResult<String> {
     let v = raw.trim();
-    let ok = reqwest::Url::parse(v)
-        .is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.host_str().is_some());
-    if !ok {
-        return Err(LabError::invalid(
-            format!("The {} download address isn't a web address", os_label(os)),
+    crate::ssrf::validate_url_syntax(v, allow_private).map_err(|e| {
+        let example = match os {
+            OsFamily::Windows => WINDOWS_DOWNLOAD_URL,
+            OsFamily::Linux => LINUX_DOWNLOAD_URL,
+            OsFamily::MacOs => MAC_DOWNLOAD_URL,
+        };
+        LabError::invalid(
+            format!("Invalid {} download address: {e}", os_label(&os)),
             Some(&format!(
-                "Example: {}",
-                match os {
-                    OsFamily::Windows => WINDOWS_DOWNLOAD_URL,
-                    OsFamily::Linux => LINUX_DOWNLOAD_URL,
-                    OsFamily::MacOs => MAC_DOWNLOAD_URL,
-                }
+                "Use an https:// URL on a public host. Example: {example}"
             )),
-        ));
-    }
+        )
+    })?;
     Ok(v.to_owned())
 }
 
@@ -407,8 +413,17 @@ pub fn apply_input(
     os: &OsFamily,
     input: &AgentOsMethodInput,
 ) -> LabResult<AgentOsMethod> {
-    let prefix = crate::db::enc(os)?;
-    apply_input_checked(current, *os, input).map_err(|e| {
+    apply_input_with_policy(current, *os, input, false)
+}
+
+pub(crate) fn apply_input_with_policy(
+    current: &AgentOsMethod,
+    os: OsFamily,
+    input: &AgentOsMethodInput,
+    allow_private_downloads: bool,
+) -> LabResult<AgentOsMethod> {
+    let prefix = crate::db::enc(&os)?;
+    apply_input_checked(current, os, input, allow_private_downloads).map_err(|e| {
         let field = e.field().map(str::to_owned);
         e.on_field(&format!(
             "{prefix}.{}",
@@ -422,6 +437,7 @@ fn apply_input_checked(
     current: &AgentOsMethod,
     os: OsFamily,
     input: &AgentOsMethodInput,
+    allow_private_downloads: bool,
 ) -> LabResult<AgentOsMethod> {
     let mut m = current.clone();
     m.method = input.method;
@@ -443,7 +459,8 @@ fn apply_input_checked(
             .on_field("download_url"));
         }
         m.download_url =
-            validate_download_url(&os, &m.download_url).map_err(|e| e.on_field("download_url"))?;
+            validate_download_url_with_policy(os, &m.download_url, allow_private_downloads)
+                .map_err(|e| e.on_field("download_url"))?;
     }
     if let Some(c) = &input.command {
         m.command.clone_from(c);

@@ -775,6 +775,16 @@ if [[ -n "$DB_PATH" && "$DB_PATH" != "$DATA_DIR"/* ]]; then
   add_rw_path "$db_dir"
   warn "db_path is outside data_dir; $db_dir is made writable for labd too"
 fi
+# Tighten existing SQLite database files to 0600 owned by the service user: QEMU only needs
+# directory traversal for VM disks and must never be able to read labd.sqlite (API token
+# hashes, encrypted registration codes and guest passwords).
+RESOLVED_DB_PATH="${DB_PATH:-$DATA_DIR/labd.sqlite}"
+for db_file in "$RESOLVED_DB_PATH" "$RESOLVED_DB_PATH-wal" "$RESOLVED_DB_PATH-shm"; do
+  if [[ -f "${DESTDIR}$db_file" ]]; then
+    run chmod 600 "${DESTDIR}$db_file"
+    sys chown "$SVC_USER:$SVC_GROUP" "$db_file"
+  fi
+done
 # Storage locations outside data_dir (see docs/storage.md): library_dir (ISOs) and
 # archive_dir (archives, golden backups). One on a removable drive (library_mount /
 # archive_mount) is made writable through its mountpoint, with systemd's "-" prefix: labd

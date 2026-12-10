@@ -19,7 +19,7 @@
 			"linux": {
 				"method": "automatic",
 				"source": "download",
-				"download_url": "http://127.0.0.1:9/sip-install-v2.sh"
+				"download_url": "https://downloads.example.invalid/sip-install-v2.sh"
 			}
 		}
 	],

@@ -289,6 +289,12 @@ pub async fn console_ws(
     ApiQuery(q): ApiQuery<ConsoleWsQuery>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, AppError> {
+    let Ok(ws_permit) = st.ws_concurrency.clone().try_acquire_owned() else {
+        return Ok(crate::hardening::service_unavailable_json(
+            "Too many active console sessions",
+            "Close an existing console tab and try again.",
+        ));
+    };
     let ws = ws.map_err(|r| {
         LabError::invalid(
             format!("This endpoint needs a WebSocket: {}", r.body_text()),
@@ -299,7 +305,10 @@ pub async fn console_ws(
     let ticket = st.consoles.redeem(&q.token);
     Ok(ws
         .protocols([lab_guac::SUBPROTOCOL])
-        .on_upgrade(move |socket| run_tunnel(st, user, ticket, socket)))
+        .on_upgrade(move |socket| async move {
+            let _ws_permit = ws_permit;
+            run_tunnel(st, user, ticket, socket).await;
+        }))
 }
 
 async fn run_tunnel(

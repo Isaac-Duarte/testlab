@@ -342,3 +342,238 @@ async fn production_app_has_no_test_reset_route() {
     }
     assert_eq!(db::list_users(&state.db).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf() {
+    use axum::http::header;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (kp, jwk) = test_rsa_keypair();
+    let cf_cfg = CloudflareAccessConfig {
+        team_domain: "your-team.cloudflareaccess.com".into(),
+        aud: vec!["aud-prod-1".into()],
+        allowed_emails: vec!["owner@example.com".into()],
+    };
+    let config = Config {
+        data_dir: dir.path().to_owned(),
+        allowed_hosts: vec!["testlab.example.com".into()],
+        public_origin: Some("https://testlab.example.com".into()),
+        auth: AuthConfig {
+            cloudflare_access: Some(cf_cfg.clone()),
+        },
+        ..Config::default()
+    };
+    let db = crate::db::open(&config.db_path()).await.unwrap();
+    let mut providers = Registry::new();
+    crate::providers::register(&mut providers, Arc::new(FakeProvider::new()));
+    let mut keys = HashMap::new();
+    keys.insert("kid-1".to_owned(), jwk);
+    let cf = CloudflareAccessAuth::with_static_keys(cf_cfg, keys);
+    let auth = Arc::new(CompositeAuth::new(db.clone(), Some(cf)));
+    let state = AppState::new(Deps {
+        config,
+        db,
+        providers,
+        auth,
+        probe: Arc::new(FixedProbe::new(roomy_host())),
+        images: Arc::new(FakeImages),
+        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+    });
+    let router = crate::app(state.clone());
+
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let valid_jwt = sign_jwt(
+        &kp,
+        &json!({ "alg": "RS256", "kid": "kid-1" }),
+        &json!({
+            "iss": "https://your-team.cloudflareaccess.com",
+            "aud": ["aud-prod-1"],
+            "exp": now + 300,
+            "iat": now - 10,
+            "type": "app",
+            "sub": "user-uuid-1",
+            "email": "owner@example.com"
+        }),
+    );
+
+    // Helper to send a request to production_app and return full response headers.
+    let send = |mut req: Request<Body>| {
+        let r = router.clone();
+        async move {
+            req.headers_mut().insert(
+                "cf-connecting-ip",
+                axum::http::HeaderValue::from_static("198.51.100.77"),
+            );
+            req.headers_mut().insert(
+                header::HOST,
+                axum::http::HeaderValue::from_static("testlab.example.com"),
+            );
+            r.oneshot(req).await.unwrap()
+        }
+    };
+
+    // 1. Profile 1 (API/MCP): strict API CSP, Cache-Control: no-store, global security headers.
+    let resp = send(
+        Request::get("/api/me")
+            .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()[header::CONTENT_SECURITY_POLICY],
+        crate::hardening::API_CSP
+    );
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        resp.headers()["permissions-policy"],
+        crate::hardening::PERMISSIONS_POLICY
+    );
+    assert_eq!(resp.headers()["cross-origin-opener-policy"], "same-origin");
+    assert_eq!(
+        resp.headers()["cross-origin-resource-policy"],
+        "same-origin"
+    );
+
+    // /mcp 401 emits WWW-Authenticate: Bearer + Cache-Control: no-store + API CSP.
+    let resp = send(
+        Request::post("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.headers()[header::WWW_AUTHENTICATE], "Bearer");
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        resp.headers()[header::CONTENT_SECURITY_POLICY],
+        crate::hardening::API_CSP
+    );
+
+    // 2. Profile 2 (SPA): hashed script-src (no unsafe-inline in script-src), wss: only for https origin.
+    let resp = send(Request::get("/").body(Body::empty()).unwrap()).await;
+    let spa_csp = resp.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    let script_dir = spa_csp
+        .split(';')
+        .find(|d| d.trim().starts_with("script-src "))
+        .unwrap();
+    assert!(!script_dir.contains("unsafe-inline"), "{spa_csp}");
+    assert!(script_dir.contains("'sha256-"), "{spa_csp}");
+    assert!(spa_csp.contains("connect-src 'self' wss:;"), "{spa_csp}");
+
+    // 3. Profile 3 (Docs): Starlight CSP with wasm-unsafe-eval.
+    let resp = send(Request::get("/docs/").body(Body::empty()).unwrap()).await;
+    assert_eq!(
+        resp.headers()[header::CONTENT_SECURITY_POLICY],
+        crate::hardening::DOCS_CSP
+    );
+
+    // 4. WebSocket CSWSH defense: missing or mismatched Origin on `/api/console/ws` -> 403.
+    let resp = send(
+        Request::get("/api/console/ws?token=abc")
+            .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "missing Origin on /api/console/ws must be blocked"
+    );
+
+    let resp = send(
+        Request::get("/api/console/ws?token=abc")
+            .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+            .header(header::ORIGIN, "https://evil.example")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 5. Bounded concurrency caps return 503 when saturated.
+    {
+        let _held = state
+            .http_concurrency
+            .clone()
+            .acquire_many_owned(crate::state::MAX_HTTP_IN_FLIGHT as u32)
+            .await
+            .unwrap();
+        let resp = send(Request::get("/api/health").body(Body::empty()).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    {
+        let _held = state
+            .sse_concurrency
+            .clone()
+            .acquire_many_owned(crate::state::MAX_SSE_STREAMS as u32)
+            .await
+            .unwrap();
+        let resp = send(
+            Request::get("/api/events")
+                .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    {
+        let _held = state
+            .ws_concurrency
+            .clone()
+            .acquire_many_owned(crate::state::MAX_CONSOLE_WS as u32)
+            .await
+            .unwrap();
+        let resp = send(
+            Request::get("/api/console/ws?token=abc")
+                .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+                .header(header::ORIGIN, "https://testlab.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    // 6. SSRF defense: agent profile creation rejects http:// and private/metadata URLs with 400.
+    for bad_url in [
+        "http://downloads.controlup.com/agent.msi",
+        "https://127.0.0.1/agent.msi",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/agent.msi",
+        "https://localhost/agent.msi",
+    ] {
+        let resp = send(
+            Request::post("/api/agent-profiles")
+                .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+                .header(header::ORIGIN, "https://testlab.example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "SSRF Test",
+                        "tenant": "acme",
+                        "code": "abc123",
+                        "windows": {
+                            "method": "automatic",
+                            "source": "download",
+                            "download_url": bad_url
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "bad download_url {bad_url} must be rejected"
+        );
+    }
+}

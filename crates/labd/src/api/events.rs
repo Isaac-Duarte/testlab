@@ -4,19 +4,37 @@
 //! can see (see [`can_view_job`]).
 
 use std::convert::Infallible;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 use super::jobs::can_view_job;
 use crate::auth::CurrentUser;
 use crate::events::Event;
+use crate::hardening::service_unavailable_json;
 use crate::state::AppState;
+
+/// Wrapper holding a concurrency semaphore permit for the exact lifetime of an SSE stream.
+struct PermitStream<S> {
+    inner: Pin<Box<S>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl<S: Stream> Stream for PermitStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
 
 fn visible(user: &CurrentUser, e: &Event) -> bool {
     match e {
@@ -29,6 +47,12 @@ fn visible(user: &CurrentUser, e: &Event) -> bool {
     responses((status = 200, content_type = "text/event-stream", body = Event,
         description = "Stream of `data: {\"type\": ..., \"data\": ...}` messages")))]
 pub async fn events(State(st): State<AppState>, user: CurrentUser) -> Response {
+    let Ok(permit) = st.sse_concurrency.clone().try_acquire_owned() else {
+        return service_unavailable_json(
+            "Too many active event streams",
+            "Close unused Testlab tabs or try again shortly.",
+        );
+    };
     let rx = st.events.subscribe();
     let shutdown = st.shutdown.clone().cancelled_owned();
     let stream = BroadcastStream::new(rx)
@@ -58,6 +82,10 @@ pub async fn events(State(st): State<AppState>, user: CurrentUser) -> Response {
             Some(Ok::<_, Infallible>(SseEvent::default().data(json)))
         })
         .take_until(shutdown);
+    let stream = PermitStream {
+        inner: Box::pin(stream),
+        _permit: permit,
+    };
     let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response();

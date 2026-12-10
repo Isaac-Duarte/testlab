@@ -220,15 +220,27 @@ pub async fn find_token_by_id_or_prefix(db: &Db, query: &str) -> LabResult<Optio
     row.map(|r| r.into_api_token().map(|(t, _)| t)).transpose()
 }
 
-/// Record `last_used_at = now` for a token.
-pub async fn touch_token_last_used(db: &Db, id: Uuid) -> LabResult<()> {
-    sqlx::query("UPDATE api_tokens SET last_used_at = ?2 WHERE id = ?1")
-        .bind(id.to_string())
-        .bind(fmt_ts(now()))
-        .execute(db)
-        .await
-        .db()?;
-    Ok(())
+/// Minimum interval (seconds) between `last_used_at` SQLite updates for the same token.
+pub const LAST_USED_DEBOUNCE_SECS: i64 = 60;
+
+/// Record `last_used_at = now` for a token, debounced to at most once every 60 seconds so rapid
+/// MCP call bursts do not hammer SQLite writes on every request.
+///
+/// Returns `true` when the row was updated and `false` when skipped within the debounce window.
+pub async fn touch_token_last_used(db: &Db, id: Uuid) -> LabResult<bool> {
+    let current = now();
+    let cutoff = current - time::Duration::seconds(LAST_USED_DEBOUNCE_SECS);
+    let res = sqlx::query(
+        "UPDATE api_tokens SET last_used_at = ?2 \
+         WHERE id = ?1 AND (last_used_at IS NULL OR last_used_at < ?3)",
+    )
+    .bind(id.to_string())
+    .bind(fmt_ts(current))
+    .bind(fmt_ts(cutoff))
+    .execute(db)
+    .await
+    .db()?;
+    Ok(res.rows_affected() > 0)
 }
 
 /// Revoke a token (`revoked_at = now`). Returns `true` if a non-revoked token was updated.

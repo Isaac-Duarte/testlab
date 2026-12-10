@@ -213,8 +213,8 @@ the space it needs). The field works in any fixture.
 The ControlUp agent on Linux, used by `tests/linux-agent.spec.ts`. An admin and Max
 (member); the Ubuntu Server base image; Max owns `max-ubuntu` (running). Two agent profiles
 with fake tenants and codes, Linux automatic: "Linux tenant" (uploaded installer; the test
-uploads a stand-in script first) and "Linux download" (its download address is a closed
-local port, so the install fails the same way every time). labd-e2e answers the Linux
+uploads a stand-in script first) and "Linux download" (its download address uses RFC 2606
+`.invalid`, so the install fails the same way every time). labd-e2e answers the Linux
 agent's commands in the guest with a fake (`FakeLinuxAgent` in `crates/labd/src/fake.rs`).
 
 ### `machine-states`

@@ -87,7 +87,7 @@ test('Linux: a failed install says why and can be tried again', async ({ page, r
 			.getByRole('status')
 			.filter({
 				hasText:
-					/^The install failed: .*Couldn't download the agent installer from http:\/\/127\.0\.0\.1:9\//
+					/^The install failed: .*Couldn't download the agent installer from https:\/\/downloads\.example\.invalid\//
 			})
 	).toBeVisible({ timeout: 15_000 });
 	await expect(

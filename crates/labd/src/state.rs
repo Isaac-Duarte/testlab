@@ -3,8 +3,15 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+/// Maximum concurrent in-flight HTTP requests before shedding load with `503`.
+pub const MAX_HTTP_IN_FLIGHT: usize = 256;
+/// Maximum concurrent `/api/events` SSE connections before returning `503`.
+pub const MAX_SSE_STREAMS: usize = 32;
+/// Maximum concurrent `/api/console/ws` Guacamole WebSocket tunnels before returning `503`.
+pub const MAX_CONSOLE_WS: usize = 16;
 
 use crate::auth::IdentityResolver;
 use crate::capacity::HostProbe;
@@ -46,6 +53,12 @@ pub struct Inner {
     pub net: crate::netcond::NetState,
     /// In-memory rate limiters (auth failures, machine create, guest exec).
     pub ratelimit: Arc<RateLimiters>,
+    /// Global in-flight HTTP request concurrency cap.
+    pub http_concurrency: Arc<Semaphore>,
+    /// Active `/api/events` SSE stream concurrency cap.
+    pub sse_concurrency: Arc<Semaphore>,
+    /// Active `/api/console/ws` Guacamole tunnel concurrency cap.
+    pub ws_concurrency: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -98,6 +111,9 @@ impl AppState {
             lifecycle: crate::lifecycle::Lifecycle::new(),
             net: crate::netcond::NetState::default(),
             ratelimit: Arc::new(RateLimiters::default()),
+            http_concurrency: Arc::new(Semaphore::new(MAX_HTTP_IN_FLIGHT)),
+            sse_concurrency: Arc::new(Semaphore::new(MAX_SSE_STREAMS)),
+            ws_concurrency: Arc::new(Semaphore::new(MAX_CONSOLE_WS)),
         }))
     }
 }

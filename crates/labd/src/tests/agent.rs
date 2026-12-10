@@ -1151,7 +1151,7 @@ async fn migration_upgrades_an_existing_database() {
 
 #[tokio::test]
 async fn download_latest_and_start_on_first_boot() {
-    let app = test_app().await;
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.allow_private_downloads = true).await;
     let guest = windows_guest(&app);
     let (site, hits) = download_site().await;
     get(&app, "/api/me", ALICE).await;

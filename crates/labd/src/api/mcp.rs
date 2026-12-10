@@ -163,7 +163,7 @@ async fn handle_mcp_post(
             AuthMethod::ApiToken(_) | AuthMethod::Dev => r,
             AuthMethod::CloudflareAccess => {
                 let _ = st.ratelimit.auth_failures.check(&ip_key);
-                return json_error(
+                let mut resp = json_error(
                     StatusCode::UNAUTHORIZED,
                     "unauthenticated",
                     "MCP endpoint requires a Bearer API token",
@@ -171,16 +171,22 @@ async fn handle_mcp_post(
                         "Send Authorization: Bearer lab_... (browser sessions are not accepted on /mcp).",
                     ),
                 );
+                resp.headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                return resp;
             }
         },
         Ok(None) => {
             let _ = st.ratelimit.auth_failures.check(&ip_key);
-            return json_error(
+            let mut resp = json_error(
                 StatusCode::UNAUTHORIZED,
                 "unauthenticated",
                 "Missing or invalid Bearer API token",
                 Some("Send Authorization: Bearer lab_..."),
             );
+            resp.headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            return resp;
         }
         Err(e) => {
             return crate::error::AppError(e).into_response();

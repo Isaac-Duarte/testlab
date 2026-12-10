@@ -5,13 +5,7 @@
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<meta name="color-scheme" content="dark light" />
 		<title>Testlab</title>
-		<script>
-			// Apply the remembered theme before first paint (dark is the default).
-			try {
-				if (localStorage.getItem('testlab-theme') === 'light')
-					document.documentElement.classList.remove('dark');
-			} catch (e) {}
-		</script>
+		<script src="/theme-init.js"></script>
 		%sveltekit.head%
 	</head>
 	<body data-sveltekit-preload-data="hover">

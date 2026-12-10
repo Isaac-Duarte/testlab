@@ -2,14 +2,97 @@
 //! debug builds read them from disk. Unknown non-file paths fall back to `index.html` so
 //! client-side routes work.
 
+use std::sync::OnceLock;
+
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use rust_embed::RustEmbed;
+use sha2::{Digest, Sha256};
 
 #[derive(RustEmbed)]
 #[folder = "../../web/build"]
 #[allow_missing = true]
 struct Assets;
+
+static INDEX_SCRIPT_HASHES: OnceLock<Vec<String>> = OnceLock::new();
+
+/// SHA-256 CSP source expressions (`'sha256-...'`) for every inline `<script>` tag in the
+/// embedded `web/build/index.html`, computed once at startup.
+pub(crate) fn index_inline_script_hashes() -> &'static [String] {
+    INDEX_SCRIPT_HASHES.get_or_init(|| {
+        let Some(f) = Assets::get("index.html") else {
+            return Vec::new();
+        };
+        let Ok(html) = std::str::from_utf8(f.data.as_ref()) else {
+            return Vec::new();
+        };
+        extract_inline_script_hashes(html)
+    })
+}
+
+/// Parse all inline `<script>...</script>` blocks (ignoring `<script src="...">`) in `html`
+/// and return their `'sha256-<base64>'` CSP hashes in document order.
+pub(crate) fn extract_inline_script_hashes(html: &str) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut hashes = Vec::new();
+    let mut pos = 0;
+
+    while let Some(rel_start) = lower[pos..].find("<script") {
+        let tag_start = pos + rel_start;
+        let after_name = tag_start + "<script".len();
+        // Ensure `<script` is followed by whitespace, `>`, or `/` (not e.g. `<scripting>`).
+        let next_byte = lower.as_bytes().get(after_name).copied();
+        if !matches!(next_byte, Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')) {
+            pos = after_name;
+            continue;
+        }
+        let Some(rel_tag_end) = lower[after_name..].find('>') else {
+            break;
+        };
+        let body_start = after_name + rel_tag_end + 1;
+        let attrs = &lower[after_name..body_start - 1];
+        let Some(rel_close) = lower[body_start..].find("</script") else {
+            break;
+        };
+        let body_end = body_start + rel_close;
+        let close_gt = lower[body_end..]
+            .find('>')
+            .map_or(html.len(), |i| body_end + i + 1);
+
+        // Skip external `<script src="...">` tags; only hash inline script bodies.
+        if !has_src_attribute(attrs) {
+            let body = &html[body_start..body_end];
+            if !body.is_empty() {
+                let digest = Sha256::digest(body.as_bytes());
+                hashes.push(format!("'sha256-{}'", B64.encode(digest)));
+            }
+        }
+        pos = close_gt;
+    }
+
+    hashes
+}
+
+fn has_src_attribute(lower_attrs: &str) -> bool {
+    let bytes = lower_attrs.as_bytes();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"src" {
+            let before_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if before_ok && bytes.get(j) == Some(&b'=') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
 
 const NOT_BUILT: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Testlab</title>
@@ -70,4 +153,26 @@ pub(crate) fn respond(path: &str, f: rust_embed::EmbeddedFile, immutable: bool) 
         r.headers_mut().insert(header::ETAG, etag);
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_inline_script_hashes_skips_external_and_hashes_inline() {
+        let html = r#"<!doctype html><html><head>
+            <script src="/theme-init.js"></script>
+            <script type="module" src="/app.js"></script>
+        </head><body>
+            <script>console.log("hi");</script>
+        </body></html>"#;
+        let hashes = extract_inline_script_hashes(html);
+        assert_eq!(hashes.len(), 1);
+        let expected = format!(
+            "'sha256-{}'",
+            B64.encode(Sha256::digest(br#"console.log("hi");"#))
+        );
+        assert_eq!(hashes[0], expected);
+    }
 }

@@ -132,7 +132,7 @@ pub(super) fn map_tart_state(state: &str, running: bool) -> MachineState {
     match state.trim().to_ascii_lowercase().as_str() {
         "running" => MachineState::Running,
         "stopped" => MachineState::Stopped,
-        "suspended" => MachineState::Paused,
+        "suspended" => MachineState::Hibernated,
         _ if running => MachineState::Running,
         _ => MachineState::Stopped,
     }
@@ -217,5 +217,18 @@ mod tests {
         assert_eq!(snap, "tl-alice-mac-1234--snap--clean");
         assert!(is_snapshot_clone(&snap));
         assert!(!is_snapshot_clone("tl-alice-mac-1234"));
+    }
+
+    #[test]
+    fn maps_tart_states_including_suspended_as_hibernated() {
+        assert_eq!(map_tart_state("running", true), MachineState::Running);
+        assert_eq!(map_tart_state("stopped", false), MachineState::Stopped);
+        assert_eq!(map_tart_state("suspended", false), MachineState::Hibernated);
+        assert_eq!(
+            map_tart_state("  SUSPENDED ", false),
+            MachineState::Hibernated
+        );
+        assert_eq!(map_tart_state("", true), MachineState::Running);
+        assert_eq!(map_tart_state("", false), MachineState::Stopped);
     }
 }

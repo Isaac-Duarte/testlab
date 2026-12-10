@@ -11,10 +11,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::{Sink, Stream};
 use lab_core::{
-    CreateSpec, DiscoveredMachine, ExecOutput, MachineState, NodeCapacity, OsFamily, Ownership,
-    Resources, Snapshot,
+    CloneSpec, CreateSpec, DiscoveredMachine, ExecOutput, MachineState, NodeCapacity, OsFamily,
+    Ownership, Resources, Snapshot,
 };
-use lab_tart::node::{HostMetrics, NetworkMode, NodeConfig, TartRunner, VncMode, run_session};
+use lab_tart::node::{
+    HostMetrics, NetworkMode, NodeConfig, TartRunner, VncMode, run_session, validate_safe_ident,
+};
 use lab_tart::{ConsoleInfo, NodeHub, NodeHubConfig, RpcError, TartProvider, WsFrame};
 use tempfile::TempDir;
 use time::OffsetDateTime;
@@ -107,6 +109,7 @@ pub(crate) struct MockTartRunner {
     staging_root: TempDir,
     vms: Mutex<HashMap<String, MockVm>>,
     cached_images: Vec<String>,
+    suspendable: bool,
     /// Optional barrier to pause `exec` calls so tests can observe in-flight RPCs during reconnect.
     pub block_exec: Arc<Notify>,
     pub pause_exec: std::sync::atomic::AtomicBool,
@@ -114,6 +117,10 @@ pub(crate) struct MockTartRunner {
 
 impl MockTartRunner {
     pub(crate) fn new() -> Self {
+        Self::with_suspendable(true)
+    }
+
+    pub(crate) fn with_suspendable(suspendable: bool) -> Self {
         let mut vms = HashMap::new();
         // Pre-populate a VM belonging to a DIFFERENT labd instance to verify ADR-0003 isolation.
         vms.insert(
@@ -154,6 +161,7 @@ impl MockTartRunner {
             staging_root: TempDir::new().unwrap(),
             vms: Mutex::new(vms),
             cached_images: vec!["ghcr.io/cirruslabs/macos-tahoe-base:latest".into()],
+            suspendable,
             block_exec: Arc::new(Notify::new()),
             pause_exec: std::sync::atomic::AtomicBool::new(false),
         }
@@ -262,6 +270,63 @@ impl TartRunner for MockTartRunner {
         Ok(spec.backend_name.clone())
     }
 
+    async fn clone_machine(
+        &self,
+        spec: &CloneSpec,
+        labd_instance_id: &str,
+    ) -> Result<String, RpcError> {
+        validate_safe_ident(&spec.source_backend_ref, "source VM name")?;
+        validate_safe_ident(&spec.target_backend_name, "target VM name")?;
+        if let Some(snap) = spec.snapshot.as_deref() {
+            validate_safe_ident(snap, "snapshot name")?;
+        }
+        let mut map = self.vms.lock().unwrap();
+        let src = map
+            .get(&spec.source_backend_ref)
+            .ok_or_else(|| RpcError::not_found(&spec.source_backend_ref))?;
+        if let Some(snap) = spec.snapshot.as_deref() {
+            if !src.snapshots.contains_key(snap) {
+                return Err(RpcError::not_found(format!(
+                    "Snapshot {snap:?} for {}",
+                    spec.source_backend_ref
+                )));
+            }
+        } else if src.state == MachineState::Hibernated {
+            return Err(RpcError::conflict(
+                format!(
+                    "{} is hibernated and can't be cloned right now",
+                    spec.source_backend_ref
+                ),
+                Some(
+                    "Resume and stop it, use Force stop to discard its saved state, or clone from an offline snapshot.",
+                ),
+            ));
+        } else if src.state != MachineState::Stopped {
+            return Err(RpcError::conflict(
+                format!("{} must be stopped before cloning", spec.source_backend_ref),
+                Some("Stop the macOS machine first, or clone from an offline snapshot."),
+            ));
+        }
+        let resources = spec
+            .resources
+            .clone()
+            .unwrap_or_else(|| src.resources.clone());
+        let guest_files = src.guest_files.clone();
+        map.insert(
+            spec.target_backend_name.clone(),
+            MockVm {
+                owner_instance: Some(labd_instance_id.to_owned()),
+                state: MachineState::Stopped,
+                resources,
+                vnc_addr: None,
+                vnc_password: None,
+                snapshots: HashMap::new(),
+                guest_files,
+            },
+        );
+        Ok(spec.target_backend_name.clone())
+    }
+
     async fn start(&self, backend_ref: &str, max_vms: u32) -> Result<(), RpcError> {
         {
             let map = self.vms.lock().unwrap();
@@ -296,16 +361,62 @@ impl TartRunner for MockTartRunner {
     async fn stop(
         &self,
         backend_ref: &str,
-        _force: bool,
+        force: bool,
         _timeout_secs: u64,
     ) -> Result<(), RpcError> {
         let mut map = self.vms.lock().unwrap();
         let vm = map
             .get_mut(backend_ref)
             .ok_or_else(|| RpcError::not_found(backend_ref))?;
+        if vm.state == MachineState::Hibernated && !force {
+            return Err(RpcError::conflict(
+                format!("{backend_ref} is hibernated"),
+                Some("Start it to resume, or use Force stop to discard its saved state."),
+            ));
+        }
         vm.state = MachineState::Stopped;
         vm.vnc_addr = None;
         vm.vnc_password = None;
+        Ok(())
+    }
+
+    async fn hibernate(&self, backend_ref: &str) -> Result<(), RpcError> {
+        validate_safe_ident(backend_ref, "VM name")?;
+        if !self.suspendable {
+            return Err(RpcError::unsupported(
+                "Hibernating macOS VMs",
+                Some("Enable suspendable = true in lab-tart-node.toml."),
+            ));
+        }
+        let mut map = self.vms.lock().unwrap();
+        let vm = map
+            .get_mut(backend_ref)
+            .ok_or_else(|| RpcError::not_found(backend_ref))?;
+        match vm.state {
+            MachineState::Hibernated => Ok(()),
+            MachineState::Running => {
+                vm.state = MachineState::Hibernated;
+                vm.vnc_addr = None;
+                vm.vnc_password = None;
+                Ok(())
+            }
+            _ => Err(RpcError::conflict(
+                format!("{backend_ref} is not running"),
+                Some("Only running macOS machines can be hibernated."),
+            )),
+        }
+    }
+
+    async fn discard_saved_state(&self, backend_ref: &str) -> Result<(), RpcError> {
+        validate_safe_ident(backend_ref, "VM name")?;
+        let mut map = self.vms.lock().unwrap();
+        if let Some(vm) = map.get_mut(backend_ref)
+            && vm.state == MachineState::Hibernated
+        {
+            vm.state = MachineState::Stopped;
+            vm.vnc_addr = None;
+            vm.vnc_password = None;
+        }
         Ok(())
     }
 
@@ -535,6 +646,7 @@ pub(crate) fn test_node_config(max_vms: u32) -> NodeConfig {
         display: "1440x900".into(),
         vnc_mode: VncMode::Experimental,
         network_mode: NetworkMode::default(),
+        suspendable: true,
         pre_pull: Vec::new(),
     }
 }
@@ -548,12 +660,20 @@ pub(crate) struct ConnectedHarness {
 }
 
 pub(crate) async fn spawn_connected_pair(max_vms: u32) -> ConnectedHarness {
+    spawn_connected_pair_with_suspendable(max_vms, true).await
+}
+
+pub(crate) async fn spawn_connected_pair_with_suspendable(
+    max_vms: u32,
+    suspendable: bool,
+) -> ConnectedHarness {
     let hub_cfg = NodeHubConfig::new("mac-node", "MacBook Pro", "labd-instance-a", max_vms);
     let hub = Arc::new(NodeHub::new(hub_cfg));
     let provider = TartProvider::new(hub.clone(), 30);
-    let runner = Arc::new(MockTartRunner::new());
+    let runner = Arc::new(MockTartRunner::with_suspendable(suspendable));
     let metrics: Arc<dyn HostMetrics> = Arc::new(MockMetrics);
-    let node_cfg = test_node_config(max_vms);
+    let mut node_cfg = test_node_config(max_vms);
+    node_cfg.suspendable = suspendable;
 
     let (server_ws, client_ws) = ws_pair();
     let server_shutdown = CancellationToken::new();

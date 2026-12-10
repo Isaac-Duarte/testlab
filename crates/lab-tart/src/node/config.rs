@@ -75,6 +75,10 @@ pub struct NodeConfig {
     pub vnc_mode: VncMode,
     /// Virtual network mode (`nat` default, or `softnet`).
     pub network_mode: NetworkMode,
+    /// Pass `--suspendable` to `tart run` so running macOS VMs can be hibernated via `tart suspend`
+    /// (default `true`; set `false` as an escape hatch if a macOS/Tart release has issues with
+    /// `--suspendable` + VirtioFS `--dir`).
+    pub suspendable: bool,
     /// Path or binary name for the Tart CLI (default `"tart"`).
     pub tart_bin: String,
     /// Directory for node metadata sidecars, snapshot metadata, and VirtioFS transfer staging.
@@ -102,6 +106,7 @@ impl fmt::Debug for NodeConfig {
             .field("display", &self.display)
             .field("vnc_mode", &self.vnc_mode)
             .field("network_mode", &self.network_mode)
+            .field("suspendable", &self.suspendable)
             .field("tart_bin", &self.tart_bin)
             .field("data_dir", &self.data_dir)
             .field("pre_pull", &self.pre_pull)
@@ -129,6 +134,7 @@ impl Default for NodeConfig {
             display: "1440x900".into(),
             vnc_mode: VncMode::Experimental,
             network_mode: NetworkMode::Nat,
+            suspendable: true,
             tart_bin: "tart".into(),
             data_dir,
             pre_pull: Vec::new(),
@@ -222,6 +228,15 @@ impl NodeConfig {
                 "softnet" => NetworkMode::Softnet,
                 other => {
                     bail!("LAB_TART_NETWORK_MODE={other:?} is invalid (use 'nat' or 'softnet')")
+                }
+            };
+        }
+        if let Some(v) = get("LAB_TART_SUSPENDABLE").and_then(non_empty) {
+            self.suspendable = match v.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => true,
+                "false" | "0" | "no" | "off" => false,
+                other => {
+                    bail!("LAB_TART_SUSPENDABLE={other:?} is invalid (use 'true' or 'false')")
                 }
             };
         }
@@ -408,6 +423,38 @@ display = "1920x1080"
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("labnode_12345678_secret"));
         assert!(!dbg.contains("csec"));
+        assert!(cfg.suspendable);
+    }
+
+    #[test]
+    fn suspendable_config_and_env_override() {
+        let mut cfg = NodeConfig::from_toml(
+            r#"
+server_url = "wss://testlab.mrpete.dev/api/node/ws"
+"#,
+        )
+        .unwrap();
+        assert!(cfg.suspendable);
+
+        cfg.apply_env(|k| match k {
+            "LAB_TART_SUSPENDABLE" => Some("false".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!cfg.suspendable);
+
+        cfg.apply_env(|k| match k {
+            "LAB_TART_SUSPENDABLE" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(cfg.suspendable);
+
+        let err = cfg.apply_env(|k| match k {
+            "LAB_TART_SUSPENDABLE" => Some("maybe".into()),
+            _ => None,
+        });
+        assert!(err.is_err());
     }
 
     #[test]

@@ -9,11 +9,13 @@ use axum::http::{StatusCode, header};
 use futures_util::{SinkExt as _, StreamExt as _};
 use lab_core::{
     DiscoveredMachine, ExecOutput, MachineState, NodeCapacity, OsFamily, Ownership, Resources,
+    Snapshot,
 };
 use lab_tart::{
     NodeHub, NodeHubConfig, NodeMessage, NodeRpcOp, NodeRpcResult, PROTOCOL_VERSION, RpcError,
     TartProvider,
 };
+use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -138,11 +140,24 @@ pub(super) async fn tart_env(max_vms: u32, memory_reserve_mib: u64) -> TartTestE
     }
 }
 
-#[derive(Default)]
 pub(super) struct SimulatedMacNode {
     pub(super) vms: HashMap<String, (MachineState, Resources, Option<String>)>,
+    pub(super) snapshots: HashMap<String, Vec<Snapshot>>,
+    pub(super) suspendable: bool,
     pub(super) exec_log: Vec<(String, String, Vec<String>)>,
     pub(super) clipboard: String,
+}
+
+impl Default for SimulatedMacNode {
+    fn default() -> Self {
+        Self {
+            vms: HashMap::new(),
+            snapshots: HashMap::new(),
+            suspendable: true,
+            exec_log: Vec::new(),
+            clipboard: String::new(),
+        }
+    }
 }
 
 pub(super) struct ConnectedNode {
@@ -299,6 +314,47 @@ fn handle_rpc(
             );
             Ok(NodeRpcResult::String(spec.backend_name))
         }
+        NodeRpcOp::Clone { spec } => {
+            let Some((st, res, base)) = s.vms.get(&spec.source_backend_ref).cloned() else {
+                return Err(RpcError::not_found(format!(
+                    "VM {} not found",
+                    spec.source_backend_ref
+                )));
+            };
+            if let Some(snap) = spec.snapshot.as_deref() {
+                let has_snap = s
+                    .snapshots
+                    .get(&spec.source_backend_ref)
+                    .is_some_and(|list| list.iter().any(|x| x.name == snap));
+                if !has_snap {
+                    return Err(RpcError::not_found(format!(
+                        "Snapshot {snap:?} for {}",
+                        spec.source_backend_ref
+                    )));
+                }
+            } else if st == MachineState::Hibernated {
+                return Err(RpcError::conflict(
+                    format!(
+                        "{} is hibernated and can't be cloned right now",
+                        spec.source_backend_ref
+                    ),
+                    Some(
+                        "Resume and stop it, use Force stop to discard its saved state, or clone from an offline snapshot.",
+                    ),
+                ));
+            } else if st != MachineState::Stopped {
+                return Err(RpcError::conflict(
+                    format!("{} must be stopped before cloning", spec.source_backend_ref),
+                    Some("Stop the macOS machine first, or clone from an offline snapshot."),
+                ));
+            }
+            let target_res = spec.resources.unwrap_or(res);
+            s.vms.insert(
+                spec.target_backend_name.clone(),
+                (MachineState::Stopped, target_res, base),
+            );
+            Ok(NodeRpcResult::String(spec.target_backend_name))
+        }
         NodeRpcOp::Start { backend_ref } => {
             let entry = s
                 .vms
@@ -307,18 +363,61 @@ fn handle_rpc(
             entry.0 = MachineState::Running;
             Ok(NodeRpcResult::Unit)
         }
-        NodeRpcOp::Stop { backend_ref, .. } => {
+        NodeRpcOp::Stop {
+            backend_ref, force, ..
+        } => {
             let entry = s
                 .vms
                 .get_mut(&backend_ref)
                 .ok_or_else(|| RpcError::not_found("VM not found"))?;
+            if entry.0 == MachineState::Hibernated && !force {
+                return Err(RpcError::conflict(
+                    format!("{backend_ref} is hibernated"),
+                    Some("Start it to resume, or use Force stop to discard its saved state."),
+                ));
+            }
             entry.0 = MachineState::Stopped;
+            Ok(NodeRpcResult::Unit)
+        }
+        NodeRpcOp::Hibernate { backend_ref } => {
+            if !s.suspendable {
+                return Err(RpcError::unsupported(
+                    "Hibernating macOS VMs",
+                    Some("Enable suspendable = true in lab-tart-node.toml."),
+                ));
+            }
+            let entry = s
+                .vms
+                .get_mut(&backend_ref)
+                .ok_or_else(|| RpcError::not_found("VM not found"))?;
+            match entry.0 {
+                MachineState::Hibernated => Ok(NodeRpcResult::Unit),
+                MachineState::Running => {
+                    entry.0 = MachineState::Hibernated;
+                    Ok(NodeRpcResult::Unit)
+                }
+                _ => Err(RpcError::conflict(
+                    format!("{backend_ref} is not running"),
+                    Some("Only running macOS machines can be hibernated."),
+                )),
+            }
+        }
+        NodeRpcOp::DiscardSavedState { backend_ref } => {
+            if let Some(entry) = s.vms.get_mut(&backend_ref)
+                && entry.0 == MachineState::Hibernated
+            {
+                entry.0 = MachineState::Stopped;
+            }
             Ok(NodeRpcResult::Unit)
         }
         NodeRpcOp::Delete { backend_ref } => {
             s.vms.remove(&backend_ref);
+            s.snapshots.remove(&backend_ref);
             Ok(NodeRpcResult::Unit)
         }
+        NodeRpcOp::Snapshots { backend_ref } => Ok(NodeRpcResult::Snapshots(
+            s.snapshots.get(&backend_ref).cloned().unwrap_or_default(),
+        )),
         NodeRpcOp::IpAddress { backend_ref } => {
             let running = s
                 .vms
@@ -335,7 +434,11 @@ fn handle_rpc(
                 .is_some_and(|(st, _, _)| *st == MachineState::Running);
             Ok(NodeRpcResult::Bool(running))
         }
-        NodeRpcOp::Snapshot { backend_ref, .. } => {
+        NodeRpcOp::Snapshot {
+            backend_ref,
+            name,
+            description,
+        } => {
             if s.vms
                 .get(&backend_ref)
                 .is_some_and(|(st, _, _)| *st == MachineState::Running)
@@ -345,6 +448,14 @@ fn handle_rpc(
                     Some("Stop the macOS machine first to take a snapshot."),
                 ))
             } else {
+                s.snapshots.entry(backend_ref).or_default().push(Snapshot {
+                    name,
+                    description,
+                    created_at: OffsetDateTime::now_utc(),
+                    is_current: false,
+                    created_by: None,
+                    size_bytes: None,
+                });
                 Ok(NodeRpcResult::Unit)
             }
         }

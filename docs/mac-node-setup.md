@@ -143,6 +143,9 @@ vnc_mode = "experimental"
 # Network mode: "nat" (default) or "softnet" (`--net-softnet`).
 network_mode = "nat"
 
+# Pass `--suspendable` to `tart run` so running macOS VMs can be hibernated (`tart suspend`).
+suspendable = true
+
 # Full path to the Homebrew Tart binary (important under launchd where PATH is minimal).
 tart_bin = "/opt/homebrew/bin/tart"
 
@@ -172,6 +175,7 @@ Every setting can also be overridden via environment variables:
 | `LAB_TART_DISPLAY` | `display` | `"1440x900"` |
 | `LAB_TART_VNC_MODE` | `vnc_mode` | `"experimental"` |
 | `LAB_TART_NETWORK_MODE` | `network_mode` | `"nat"` |
+| `LAB_TART_SUSPENDABLE` | `suspendable` | `true` |
 | `LAB_TART_BIN` | `tart_bin` | `"tart"` |
 | `LAB_TART_DATA_DIR` | `data_dir` | `~/.local/share/lab-tart-node` |
 
@@ -287,6 +291,8 @@ When the MacBook sleeps, loses Wi-Fi, or switches networks, `labd` marks the nod
 ## Behavior differences & troubleshooting
 
 - **Snapshots require a stopped macOS VM**: Tart does not support live VM memory snapshots. Stop a macOS machine first to take, revert, or delete APFS copy-on-write snapshots (`<vm>--snap--<name>`). During machine creation or ControlUp agent installation on a running macOS VM, Testlab automatically skips the live clean/before-agent snapshot cleanly.
+- **Copy-on-write cloning**: Cloning a stopped macOS VM (or cloning from an offline APFS snapshot, even while the source VM is running) uses APFS `clonefile` via `tart clone` and completes near-instantly with minimal extra disk usage. Cloning a running macOS VM without selecting a snapshot requires stopping it first.
+- **VM hibernation (`tart suspend`)**: `lab-tart-node` launches VMs with `--suspendable` by default (`suspendable = true`). Hibernating saves guest RAM to `$TART_HOME/vms/<vm>/state.vzvmsave` (freeing the Mac's RAM and concurrent VM slot) so **Resume** (`start`) brings macOS back without a full boot, and **Discard saved state** (`stop --force`) removes `state.vzvmsave` to return the VM to `stopped`. Set `suspendable = false` (or `LAB_TART_SUSPENDABLE=false`) as an escape hatch if a macOS/Tart release ever has issues with `--suspendable` + VirtioFS `--dir`.
 - **Network conditions**: `offline`, `isolated`, and `slow` network conditions are Linux/libvirt-only; macOS machines always use normal networking.
 - **Browser console (VNC) issues**: `vnc_mode = "experimental"` (`tart run --no-graphics --vnc-experimental`) uses Apple's `Virtualization.framework` RFB server and works best with `guacd` (including early boot). If you hit an upstream Tart issue with `--vnc-experimental`, switch to `vnc_mode = "screen_sharing"` (`--vnc`) in `config.toml` and restart the LaunchAgent.
 - **Screenshots**: `screencapture` inside a macOS guest can be blocked by macOS TCC Screen Recording permissions; if so, Testlab reports a clear hint and you can use the browser VNC console instead.

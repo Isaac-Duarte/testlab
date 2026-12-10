@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 
 use super::parse::{
     TartGetInfo, TartListEntry, is_vm_limit_error, parse_vnc_url_line, validate_safe_ident,
@@ -65,6 +66,7 @@ pub(super) struct VncRuntime {
     pub(super) port: u16,
     pub(super) password: String,
     pub(super) child_pid: Option<u32>,
+    pub(super) exit_rx: watch::Receiver<bool>,
 }
 
 /// Ownership metadata sidecar stored at `<data_dir>/meta/<backend_ref>.json`.
@@ -98,6 +100,34 @@ impl RealTartRunner {
 
     pub(super) fn snap_meta_path(&self, backend_ref: &str, name: &str) -> PathBuf {
         self.snap_dir(backend_ref).join(format!("{name}.json"))
+    }
+
+    /// Resolve Tart's root home directory (`$TART_HOME`, falling back to `$HOME/.tart`).
+    pub(super) fn tart_home_dir(&self) -> Result<PathBuf, RpcError> {
+        if let Some(dir) = &self.tart_home {
+            return Ok(dir.clone());
+        }
+        if let Some(dir) = std::env::var_os("TART_HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(dir));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(home).join(".tart"));
+        }
+        Err(RpcError::backend(
+            "Neither TART_HOME nor HOME is set in the node environment",
+            None,
+        ))
+    }
+
+    /// Checked path to a Tart VM's saved hibernation memory image
+    /// (`$TART_HOME/vms/<backend_ref>/state.vzvmsave`).
+    pub(super) fn saved_state_path(&self, backend_ref: &str) -> Result<PathBuf, RpcError> {
+        validate_safe_ident(backend_ref, "VM name")?;
+        Ok(self
+            .tart_home_dir()?
+            .join("vms")
+            .join(backend_ref)
+            .join("state.vzvmsave"))
     }
 
     pub(super) fn read_meta(&self, backend_ref: &str) -> Option<VmMetadata> {
@@ -255,6 +285,9 @@ impl RealTartRunner {
         if self.network_mode == NetworkMode::Softnet {
             args.push("--net-softnet".to_owned());
         }
+        if self.suspendable {
+            args.push("--suspendable".to_owned());
+        }
         args.push(backend_ref.to_owned());
 
         let mut child = Command::new(&self.tart_bin)
@@ -338,12 +371,14 @@ impl RealTartRunner {
 
         match wait_vnc {
             Ok(Ok((port, password))) => {
+                let (exit_tx, exit_rx) = watch::channel(false);
                 let runtime = VncRuntime {
                     port,
                     password,
                     child_pid,
+                    exit_rx,
                 };
-                self.watch_child(backend_ref.to_owned(), child, port);
+                self.watch_child(backend_ref.to_owned(), child, port, exit_tx);
                 Ok(runtime)
             }
             Ok(Err(stderr_text)) => {
@@ -370,7 +405,13 @@ impl RealTartRunner {
         }
     }
 
-    fn watch_child(&self, backend_ref: String, mut child: Child, expected_port: u16) {
+    fn watch_child(
+        &self,
+        backend_ref: String,
+        mut child: Child,
+        expected_port: u16,
+        exit_tx: watch::Sender<bool>,
+    ) {
         let running = self.running.clone();
         tokio::spawn(async move {
             let status = child.wait().await;
@@ -382,6 +423,7 @@ impl RealTartRunner {
             {
                 map.remove(&backend_ref);
             }
+            let _ = exit_tx.send(true);
         });
     }
 }

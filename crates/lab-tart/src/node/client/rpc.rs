@@ -22,6 +22,10 @@ pub(super) async fn dispatch_rpc(
             .create(&spec, labd_instance_id)
             .await
             .map(NodeRpcResult::String),
+        NodeRpcOp::Clone { spec } => runner
+            .clone_machine(&spec, labd_instance_id)
+            .await
+            .map(NodeRpcResult::String),
         NodeRpcOp::Start { backend_ref } => runner
             .start(&backend_ref, effective_max_vms)
             .await
@@ -32,6 +36,14 @@ pub(super) async fn dispatch_rpc(
             timeout_secs,
         } => runner
             .stop(&backend_ref, force, timeout_secs)
+            .await
+            .map(|()| NodeRpcResult::Unit),
+        NodeRpcOp::Hibernate { backend_ref } => runner
+            .hibernate(&backend_ref)
+            .await
+            .map(|()| NodeRpcResult::Unit),
+        NodeRpcOp::DiscardSavedState { backend_ref } => runner
+            .discard_saved_state(&backend_ref)
             .await
             .map(|()| NodeRpcResult::Unit),
         NodeRpcOp::Reboot { backend_ref } => runner

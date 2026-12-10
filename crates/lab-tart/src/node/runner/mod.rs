@@ -1,6 +1,7 @@
 //! Cirrus Labs Tart CLI runner trait and Apple Silicon macOS implementation.
 
 mod guest;
+mod lifecycle;
 mod parse;
 mod process;
 
@@ -12,11 +13,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    CreateSpec, DiscoveredMachine, ExecOutput, MachineState, OsFamily, Ownership, Resources,
-    Snapshot,
+    CloneSpec, CreateSpec, DiscoveredMachine, ExecOutput, MachineState, OsFamily, Ownership,
+    Resources, Snapshot,
 };
-use time::OffsetDateTime;
-use tokio::process::Command;
 
 pub use parse::{
     SNAP_SEPARATOR, TartGetInfo, TartListEntry, is_snapshot_clone, is_vm_limit_error,
@@ -24,7 +23,7 @@ pub use parse::{
 };
 
 use parse::map_tart_state;
-use process::{VmMetadata, VncRuntime};
+use process::VncRuntime;
 pub(crate) use process::{create_private_file, ensure_private_dir};
 
 use crate::hub::lock_unpoison;
@@ -39,9 +38,16 @@ pub trait TartRunner: Send + Sync {
     async fn running_vm_count(&self) -> u32;
     async fn state(&self, backend_ref: &str) -> Result<MachineState, RpcError>;
     async fn create(&self, spec: &CreateSpec, labd_instance_id: &str) -> Result<String, RpcError>;
+    async fn clone_machine(
+        &self,
+        spec: &CloneSpec,
+        labd_instance_id: &str,
+    ) -> Result<String, RpcError>;
     async fn start(&self, backend_ref: &str, max_vms: u32) -> Result<(), RpcError>;
     async fn stop(&self, backend_ref: &str, force: bool, timeout_secs: u64)
     -> Result<(), RpcError>;
+    async fn hibernate(&self, backend_ref: &str) -> Result<(), RpcError>;
+    async fn discard_saved_state(&self, backend_ref: &str) -> Result<(), RpcError>;
     async fn reboot(&self, backend_ref: &str) -> Result<(), RpcError>;
     async fn delete(&self, backend_ref: &str) -> Result<(), RpcError>;
     async fn snapshots(&self, backend_ref: &str) -> Result<Vec<Snapshot>, RpcError>;
@@ -93,6 +99,8 @@ pub struct RealTartRunner {
     display: String,
     vnc_mode: VncMode,
     network_mode: NetworkMode,
+    suspendable: bool,
+    tart_home: Option<PathBuf>,
     running: Arc<Mutex<HashMap<String, VncRuntime>>>,
 }
 
@@ -105,8 +113,18 @@ impl RealTartRunner {
             display: config.display.clone(),
             vnc_mode: config.vnc_mode,
             network_mode: config.network_mode,
+            suspendable: config.suspendable,
+            tart_home: None,
             running: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Override Tart's VM home directory instead of reading `$TART_HOME` / `$HOME/.tart`
+    /// (useful in deterministic tests).
+    #[must_use]
+    pub fn with_tart_home(mut self, tart_home: PathBuf) -> Self {
+        self.tart_home = Some(tart_home);
+        self
     }
 }
 
@@ -209,83 +227,15 @@ impl TartRunner for RealTartRunner {
     }
 
     async fn create(&self, spec: &CreateSpec, labd_instance_id: &str) -> Result<String, RpcError> {
-        validate_safe_ident(&spec.backend_name, "backend_name")?;
-        let base_image = spec.base_image.as_deref().ok_or_else(|| {
-            RpcError::invalid(
-                "Tart machine creation requires a base OCI image reference",
-                Some("Set `source.oci` on the catalog entry (e.g. ghcr.io/cirruslabs/macos-tahoe-base:latest)."),
-            )
-        })?;
+        self.create_impl(spec, labd_instance_id).await
+    }
 
-        let clone_out = self
-            .run_tart(
-                &[
-                    "clone".into(),
-                    base_image.to_owned(),
-                    spec.backend_name.clone(),
-                ],
-                Duration::from_mins(25),
-            )
-            .await?;
-        if clone_out.exit_code != 0 {
-            return Err(RpcError::backend(
-                format!(
-                    "`tart clone {base_image} {}` failed: {}",
-                    spec.backend_name,
-                    clone_out.stderr.trim()
-                ),
-                Some(
-                    "Ensure the Mac node has internet access or pre-pull the OCI image with `tart pull`.",
-                ),
-            ));
-        }
-
-        let current_disk_gb = self
-            .tart_get(&spec.backend_name)
-            .await
-            .map_or(0, |info| info.disk_gb);
-
-        let mut set_args = vec![
-            "set".to_owned(),
-            spec.backend_name.clone(),
-            "--cpu".to_owned(),
-            spec.resources.vcpus.to_string(),
-            "--memory".to_owned(),
-            spec.resources.memory_mib.to_string(),
-            "--display".to_owned(),
-            self.display.clone(),
-        ];
-        if spec.resources.disk_gib > current_disk_gb {
-            set_args.push("--disk-size".to_owned());
-            set_args.push(spec.resources.disk_gib.to_string());
-        }
-        let set_out = self.run_tart(&set_args, Duration::from_secs(60)).await?;
-        if set_out.exit_code != 0 {
-            let _ = self
-                .run_tart(
-                    &["delete".into(), spec.backend_name.clone()],
-                    Duration::from_secs(30),
-                )
-                .await;
-            return Err(RpcError::backend(
-                format!(
-                    "`tart set {}` failed: {}",
-                    spec.backend_name,
-                    set_out.stderr.trim()
-                ),
-                None,
-            ));
-        }
-
-        self.write_meta(
-            &spec.backend_name,
-            &VmMetadata {
-                instance_id: labd_instance_id.to_owned(),
-                oci_image: Some(base_image.to_owned()),
-                created_at: OffsetDateTime::now_utc(),
-            },
-        )?;
-        Ok(spec.backend_name.clone())
+    async fn clone_machine(
+        &self,
+        spec: &CloneSpec,
+        labd_instance_id: &str,
+    ) -> Result<String, RpcError> {
+        self.clone_machine_impl(spec, labd_instance_id).await
     }
 
     async fn start(&self, backend_ref: &str, max_vms: u32) -> Result<(), RpcError> {
@@ -317,46 +267,15 @@ impl TartRunner for RealTartRunner {
         force: bool,
         timeout_secs: u64,
     ) -> Result<(), RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
-        let timeout = if force { 1 } else { timeout_secs.max(1) };
-        let out = self
-            .run_tart(
-                &[
-                    "stop".into(),
-                    "--timeout".into(),
-                    timeout.to_string(),
-                    backend_ref.to_owned(),
-                ],
-                Duration::from_secs(timeout.saturating_add(15)),
-            )
-            .await?;
+        self.stop_impl(backend_ref, force, timeout_secs).await
+    }
 
-        let removed = lock_unpoison(&self.running).remove(backend_ref);
-        if force
-            && let Some(rt) = removed
-            && let Some(pid) = rt.child_pid
-        {
-            let _ = Command::new("kill")
-                .args(["-9", &pid.to_string()])
-                .status()
-                .await;
-        }
-        if let Ok(dir) = self.checked_staging_dir(backend_ref) {
-            let _ = tokio::fs::remove_dir_all(dir).await;
-        }
+    async fn hibernate(&self, backend_ref: &str) -> Result<(), RpcError> {
+        self.hibernate_impl(backend_ref).await
+    }
 
-        if out.exit_code != 0 {
-            if let Ok(st) = self.state(backend_ref).await
-                && st == MachineState::Stopped
-            {
-                return Ok(());
-            }
-            return Err(RpcError::backend(
-                format!("`tart stop {backend_ref}` failed: {}", out.stderr.trim()),
-                Some("Try Force stop."),
-            ));
-        }
-        Ok(())
+    async fn discard_saved_state(&self, backend_ref: &str) -> Result<(), RpcError> {
+        self.discard_saved_state_impl(backend_ref).await
     }
 
     async fn reboot(&self, backend_ref: &str) -> Result<(), RpcError> {
@@ -553,7 +472,14 @@ impl TartRunner for RealTartRunner {
     async fn resize(&self, backend_ref: &str, resources: &Resources) -> Result<(), RpcError> {
         validate_safe_ident(backend_ref, "VM name")?;
         let info = self.tart_get(backend_ref).await?;
-        if map_tart_state(&info.state, info.running) != MachineState::Stopped {
+        let st = map_tart_state(&info.state, info.running);
+        if st == MachineState::Hibernated {
+            return Err(RpcError::conflict(
+                format!("{backend_ref} is hibernated"),
+                Some("Resume it or use Force stop to discard its saved state before resizing."),
+            ));
+        }
+        if st != MachineState::Stopped {
             return Err(RpcError::conflict(
                 format!("{backend_ref} must be stopped before resizing"),
                 Some("Stop it first."),

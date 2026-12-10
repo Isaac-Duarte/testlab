@@ -33,6 +33,11 @@ vnc_mode = "experimental"
 # Network mode: "nat" (default) or "softnet" (`--net-softnet`).
 network_mode = "nat"
 
+# Pass `--suspendable` to `tart run` so running macOS VMs can be hibernated via `tart suspend`
+# and resumed quickly without a full reboot. Set to false as an escape hatch if a macOS/Tart
+# release ever has issues combining `--suspendable` with VirtioFS `--dir`.
+suspendable = true
+
 # Path to the Tart CLI binary (default: "tart" on PATH; on Apple Silicon Homebrew is /opt/homebrew/bin/tart).
 tart_bin = "tart"
 

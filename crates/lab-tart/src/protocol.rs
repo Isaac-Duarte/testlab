@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::{
-    CreateSpec, DiscoveredMachine, ExecOutput, LabError, MachineState, NodeCapacity, Resources,
-    Snapshot,
+    CloneSpec, CreateSpec, DiscoveredMachine, ExecOutput, LabError, MachineState, NodeCapacity,
+    Resources, Snapshot,
 };
 use serde::{Deserialize, Serialize};
 
@@ -233,6 +233,9 @@ pub enum NodeRpcOp {
     Create {
         spec: CreateSpec,
     },
+    Clone {
+        spec: CloneSpec,
+    },
     Start {
         backend_ref: String,
     },
@@ -240,6 +243,12 @@ pub enum NodeRpcOp {
         backend_ref: String,
         force: bool,
         timeout_secs: u64,
+    },
+    Hibernate {
+        backend_ref: String,
+    },
+    DiscardSavedState {
+        backend_ref: String,
     },
     Reboot {
         backend_ref: String,
@@ -463,6 +472,41 @@ mod tests {
                 result: Ok(NodeRpcResult::Bytes(b)),
             } => assert_eq!(b, vec![0x89, b'P', b'N', b'G']),
             other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clone_and_hibernate_ops_round_trip() {
+        let ops = [
+            NodeRpcOp::Clone {
+                spec: CloneSpec {
+                    source_backend_ref: "tl-alice-src-1111".into(),
+                    target_backend_name: "tl-alice-dst-2222".into(),
+                    snapshot: Some("clean".into()),
+                    resources: Some(Resources {
+                        vcpus: 6,
+                        memory_mib: 12_288,
+                        disk_gib: 64,
+                    }),
+                    network: None,
+                },
+            },
+            NodeRpcOp::Hibernate {
+                backend_ref: "tl-alice-src-1111".into(),
+            },
+            NodeRpcOp::DiscardSavedState {
+                backend_ref: "tl-alice-src-1111".into(),
+            },
+        ];
+        for (idx, op) in ops.into_iter().enumerate() {
+            let msg = NodeMessage::RpcRequest {
+                id: idx as u64 + 1,
+                timeout_ms: 30_000,
+                op,
+            };
+            let json = serde_json::to_string(&msg).unwrap();
+            let decoded: NodeMessage = serde_json::from_str(&json).unwrap();
+            assert!(matches!(decoded, NodeMessage::RpcRequest { .. }));
         }
     }
 }

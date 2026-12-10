@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine, ExecOutput,
-    LabError, LabResult, MachineState, Provider, ProviderKind, Resources, Snapshot,
+    CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine,
+    ExecOutput, LabError, LabResult, MachineState, ProgressFn, Provider, ProviderKind, Resources,
+    Snapshot,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -20,7 +21,11 @@ use crate::protocol::{
 const QUICK_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cloning from an uncached OCI image can pull several GiB on first use.
 const CREATE_RPC_TIMEOUT: Duration = Duration::from_mins(30);
+/// Local APFS clonefile + optional `tart set`.
+const CLONE_RPC_TIMEOUT: Duration = Duration::from_secs(180);
 const START_RPC_TIMEOUT: Duration = Duration::from_secs(90);
+/// Writing guest RAM to `state.vzvmsave` and waiting for `tart run` to exit cleanly.
+const HIBERNATE_RPC_TIMEOUT: Duration = Duration::from_secs(180);
 const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
 const FILE_STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const FILE_TRANSFER_TIMEOUT: Duration = Duration::from_mins(15);
@@ -136,6 +141,38 @@ impl Provider for TartProvider {
         {
             NodeRpcResult::Unit => Ok(()),
             other => Err(unexpected_reply("stop", &other)),
+        }
+    }
+
+    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
+        match self
+            .hub
+            .call(
+                NodeRpcOp::Hibernate {
+                    backend_ref: backend_ref.to_owned(),
+                },
+                HIBERNATE_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            NodeRpcResult::Unit => Ok(()),
+            other => Err(unexpected_reply("hibernate", &other)),
+        }
+    }
+
+    async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
+        match self
+            .hub
+            .call(
+                NodeRpcOp::DiscardSavedState {
+                    backend_ref: backend_ref.to_owned(),
+                },
+                QUICK_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            NodeRpcResult::Unit => Ok(()),
+            other => Err(unexpected_reply("discard_saved_state", &other)),
         }
     }
 
@@ -507,5 +544,19 @@ impl Provider for TartProvider {
             NodeRpcResult::Unit => Ok(()),
             other => Err(unexpected_reply("resize", &other)),
         }
+    }
+
+    async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String> {
+        progress(0.1);
+        let name = match self
+            .hub
+            .call(NodeRpcOp::Clone { spec: spec.clone() }, CLONE_RPC_TIMEOUT)
+            .await?
+        {
+            NodeRpcResult::String(name) => name,
+            other => return Err(unexpected_reply("clone_machine", &other)),
+        };
+        progress(1.0);
+        Ok(name)
     }
 }

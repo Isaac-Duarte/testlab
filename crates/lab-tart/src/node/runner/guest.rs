@@ -61,6 +61,14 @@ impl RealTartRunner {
         validate_safe_ident(backend_ref, "VM name")?;
         validate_safe_ident(name, "snapshot name")?;
         let st = self.state(backend_ref).await?;
+        if st == MachineState::Hibernated {
+            return Err(RpcError::conflict(
+                format!("{backend_ref} is hibernated"),
+                Some(
+                    "Resume it or use Force stop to discard its saved state before taking a snapshot.",
+                ),
+            ));
+        }
         if st != MachineState::Stopped {
             return Err(RpcError::unsupported(
                 "Live snapshots while macOS is running",
@@ -105,7 +113,9 @@ impl RealTartRunner {
             .await
             .map_err(|_| RpcError::not_found(format!("Snapshot {name:?} for {backend_ref}")))?;
         let st = self.state(backend_ref).await?;
-        if st != MachineState::Stopped {
+        if st == MachineState::Hibernated {
+            self.discard_saved_state(backend_ref).await?;
+        } else if st != MachineState::Stopped {
             self.stop(backend_ref, false, 30).await?;
         }
         let del = self

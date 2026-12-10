@@ -1165,3 +1165,269 @@ async fn mcp_http_guest_wait_clean_exec_interactive_and_reboot_wait() {
         serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(exec_res["stdout"], "cmd-ok:/d /s /c quser");
 }
+
+#[tokio::test]
+async fn mcp_http_ui_tree_clipboard_and_screenshot_grid_crop() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    let (router, state, provider, kp, _dir) = mcp_app_with_provider().await;
+    let jwt = sign_human_jwt(&kp, ALICE);
+
+    let mut created_ids = Vec::new();
+    for (name, os, variant) in [
+        ("ai-desk", "windows", "win11-24h2"),
+        ("corp-desk", "linux", "ubuntu-24.04-server"),
+    ] {
+        let req = Request::post("/api/machines")
+            .header(header::HOST, "testlab.example.com")
+            .header(CF_ACCESS_JWT_HEADER, &jwt)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": name,
+                    "os": os,
+                    "os_variant": variant,
+                    "size": "medium",
+                    "take_clean_snapshot": false
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let jid: uuid::Uuid = v["job"]["id"].as_str().unwrap().parse().unwrap();
+        for _ in 0..100 {
+            let job = crate::db::get_job(&state.db, jid).await.unwrap().unwrap();
+            if job.state == JobState::Succeeded {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        created_ids.push(v["machine"]["id"].as_str().unwrap().to_owned());
+    }
+    let corp_id = &created_ids[1];
+
+    let alice = crate::db::get_user_by_login(&state.db, ALICE)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 1. Token without `lab:guest` is denied `guest_ui_tree` and `guest_clipboard`.
+    let (_vm_tok, vm_secret) = crate::db::create_token(
+        &state.db,
+        alice.id,
+        "vm-only",
+        &[TokenScope::Read, TokenScope::Vm],
+        Some("ai-"),
+        None,
+    )
+    .await
+    .unwrap();
+    for (tool, args) in [
+        ("guest_ui_tree", json!({ "machine": "ai-desk" })),
+        (
+            "guest_clipboard",
+            json!({ "machine": "ai-desk", "action": "get" }),
+        ),
+    ] {
+        let (s, _, body) = mcp_post(
+            &router,
+            &vm_secret,
+            "application/json",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["isError"], true);
+        assert!(
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("lab:guest")
+        );
+    }
+
+    // 2. Prefix-scoped `lab:read + lab:guest` token works on `ai-desk` and is refused on `corp-desk`.
+    let (_guest_tok, guest_secret) = crate::db::create_token(
+        &state.db,
+        alice.id,
+        "guest-ai",
+        &[TokenScope::Read, TokenScope::Guest],
+        Some("ai-"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Screenshot with grid=true and region crop.
+    *provider.screenshot_bytes.lock().unwrap() = Some(
+        lab_libvirt::screenshot::encode_rgb8_png(400, 300, &vec![10u8; 400 * 300 * 3]).unwrap(),
+    );
+    let (s, _, body) = mcp_post(
+        &router,
+        &guest_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "tools/call",
+            "params": {
+                "name": "guest_screenshot",
+                "arguments": {
+                    "machine": "ai-desk",
+                    "grid": true,
+                    "region": { "x": 50, "y": 50, "width": 200, "height": 150 }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+    let img_b64 = v["result"]["content"][0]["data"].as_str().unwrap();
+    let img_bytes = B64.decode(img_b64).unwrap();
+    assert_eq!(
+        lab_core::mouse::png_dimensions(&img_bytes),
+        Some((200, 150))
+    );
+    let summary = v["result"]["content"][1]["text"].as_str().unwrap();
+    assert!(summary.contains("(50, 50)"), "{summary}");
+    assert!(summary.contains("200x150"), "{summary}");
+    assert!(summary.contains("full-screen"), "{summary}");
+
+    // UI tree + clipboard over MCP.
+    let ui_out = format!(
+        "{}{}\n",
+        crate::api::guest::UITREE_JSON_PREFIX,
+        json!({
+            "windows": [{
+                "title": "Settings", "class_name": "ApplicationFrameWindow", "process_name": "SystemSettings",
+                "x": 0, "y": 0, "width": 800, "height": 600, "center_x": 400, "center_y": 300, "active": true
+            }],
+            "elements": [{
+                "name": "Apply", "control_type": "Button", "automation_id": "applyBtn",
+                "x": 300, "y": 500, "width": 100, "height": 32, "center_x": 350, "center_y": 516, "enabled": true
+            }],
+            "truncated": false
+        })
+    );
+    let clip_out = format!(
+        "{}{}\n",
+        crate::api::guest::CLIPBOARD_B64_PREFIX,
+        B64.encode("pasted-via-mcp")
+    );
+    *provider.exec_handler.lock().unwrap() = Some(Arc::new(move |_prog, _args| {
+        let wrap = json!({
+            "timed_out": false,
+            "exit_code": 0,
+            "stdout_b64": B64.encode(&ui_out),
+            "stderr_b64": "",
+        });
+        Some(lab_core::ExecOutput {
+            exit_code: 0,
+            stdout: format!("{}{wrap}\n", crate::guest_session::WIN_IX_RESULT_PREFIX),
+            stderr: String::new(),
+        })
+    }));
+
+    let (s, _, body) = mcp_post(
+        &router,
+        &guest_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 52,
+            "method": "tools/call",
+            "params": {
+                "name": "guest_ui_tree",
+                "arguments": { "machine": "ai-desk", "max_depth": 2 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+    let tree: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(tree["elements"][0]["name"], "Apply");
+    assert_eq!(tree["elements"][0]["center_x"], 350);
+
+    *provider.exec_handler.lock().unwrap() = Some(Arc::new(move |_prog, _args| {
+        let wrap = json!({
+            "timed_out": false,
+            "exit_code": 0,
+            "stdout_b64": B64.encode(&clip_out),
+            "stderr_b64": "",
+        });
+        Some(lab_core::ExecOutput {
+            exit_code: 0,
+            stdout: format!("{}{wrap}\n", crate::guest_session::WIN_IX_RESULT_PREFIX),
+            stderr: String::new(),
+        })
+    }));
+
+    provider.sent_keys.lock().unwrap().clear();
+    let (s, _, body) = mcp_post(
+        &router,
+        &guest_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 53,
+            "method": "tools/call",
+            "params": {
+                "name": "guest_clipboard",
+                "arguments": { "machine": "ai-desk", "action": "set", "text": "pasted-via-mcp", "paste": true }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+    let set_res: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(set_res["pasted"], true);
+    assert_eq!(
+        provider.sent_keys.lock().unwrap()[0].1,
+        vec![lab_core::keymap::code::LEFTCTRL, lab_core::keymap::code::V]
+    );
+
+    // Prefix isolation blocks `corp-desk` for both new tools.
+    for (tool, args) in [
+        ("guest_ui_tree", json!({ "machine": corp_id })),
+        (
+            "guest_clipboard",
+            json!({ "machine": corp_id, "action": "get" }),
+        ),
+    ] {
+        let (s, _, body) = mcp_post(
+            &router,
+            &guest_secret,
+            "application/json",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 54,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["isError"], true, "{tool} must enforce prefix");
+    }
+}

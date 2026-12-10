@@ -7,13 +7,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    AgentProfile, CatalogResponse, CreateMachineRequest, CreateMachineResponse,
-    CreateMachinesRequest, CreateMachinesResponse, GuestExecRequest, GuestExecResponse,
-    GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest, HostCapacity, Image, Job,
-    JobLogLine, KeepRunningRequest, Machine, MachineAgent, MakeImageRequest, MakeImageResponse,
-    MouseRequest, MouseResponse, NetworkCondition, NetworkOptions, ResizeMachineRequest,
-    SendKeysRequest, SendKeysResponse, SetExpiryRequest, Snapshot, UnlockGuestResponse, User,
-    WaitGuestRequest, WaitGuestResponse,
+    AgentProfile, CatalogResponse, ClipboardRequest, ClipboardResponse, CreateMachineRequest,
+    CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse, GuestExecRequest,
+    GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest,
+    HostCapacity, Image, Job, JobLogLine, KeepRunningRequest, Machine, MachineAgent,
+    MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse, NetworkCondition,
+    NetworkOptions, ResizeMachineRequest, SendKeysRequest, SendKeysResponse, SetExpiryRequest,
+    Snapshot, UiTreeRequest, UiTreeResponse, UnlockGuestResponse, User, WaitGuestRequest,
+    WaitGuestResponse,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -380,12 +381,26 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         .await
     }
 
-    pub async fn guest_screenshot(&self, id: Uuid) -> ClientResult<Vec<u8>> {
+    pub async fn guest_screenshot(
+        &self,
+        id: Uuid,
+        grid: bool,
+        region: Option<(u32, u32, u32, u32)>,
+    ) -> ClientResult<Vec<u8>> {
+        let mut params = Vec::new();
+        if grid {
+            params.push("grid=true".to_owned());
+        }
+        if let Some((x, y, w, h)) = region {
+            params.push(format!("x={x}&y={y}&w={w}&h={h}"));
+        }
+        let path = if params.is_empty() {
+            format!("/api/machines/{id}/screenshot")
+        } else {
+            format!("/api/machines/{id}/screenshot?{}", params.join("&"))
+        };
         self.transport
-            .get_bytes(
-                &format!("/api/machines/{id}/screenshot"),
-                Some(Duration::from_secs(30)),
-            )
+            .get_bytes(&path, Some(Duration::from_secs(30)))
             .await
     }
 
@@ -471,6 +486,38 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
             &format!("/api/machines/{id}/wait-guest"),
             Some(body),
             Some(http_timeout),
+        )
+        .await
+    }
+
+    pub async fn guest_ui_tree(
+        &self,
+        id: Uuid,
+        req: &UiTreeRequest,
+    ) -> ClientResult<UiTreeResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/ui-tree"),
+            Some(body),
+            Some(Duration::from_secs(60)),
+        )
+        .await
+    }
+
+    pub async fn guest_clipboard(
+        &self,
+        id: Uuid,
+        req: &ClipboardRequest,
+    ) -> ClientResult<ClipboardResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.decode(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/clipboard"),
+            Some(body),
+            Some(Duration::from_secs(45)),
         )
         .await
     }

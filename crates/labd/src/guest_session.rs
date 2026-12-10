@@ -142,7 +142,6 @@ pub(crate) async fn run_guest_command(
 ///
 /// Reusable helper for interactive desktop endpoints (`guest_exec(interactive: true)`, UI tree
 /// inspection, clipboard operations, etc.).
-#[allow(dead_code)]
 pub(crate) async fn run_interactive_script(
     st: &AppState,
     m: &Machine,

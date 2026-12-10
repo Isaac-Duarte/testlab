@@ -318,6 +318,42 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				tone: 'neutral'
 			};
 		}
+		case 'machine.ui_tree': {
+			const parts: string[] = [];
+			if (typeof d.window_count === 'number')
+				parts.push(`${d.window_count} ${d.window_count === 1 ? 'window' : 'windows'}`);
+			if (typeof d.element_count === 'number')
+				parts.push(`${d.element_count} ${d.element_count === 1 ? 'element' : 'elements'}`);
+			if (d.truncated === true) parts.push('truncated');
+			return {
+				what: 'Inspected the UI tree',
+				on: name,
+				details: parts.join(', '),
+				group: 'machines',
+				tone: 'neutral'
+			};
+		}
+		case 'machine.clipboard': {
+			const what =
+				d.action === 'set'
+					? d.pasted
+						? 'Pasted to the guest clipboard'
+						: 'Wrote the guest clipboard'
+					: d.action === 'get'
+						? 'Read the guest clipboard'
+						: 'Used the guest clipboard';
+			const details =
+				typeof d.text_len === 'number'
+					? `${d.text_len} ${d.text_len === 1 ? 'byte' : 'bytes'}`
+					: '';
+			return {
+				what,
+				on: name,
+				details,
+				group: 'machines',
+				tone: 'neutral'
+			};
+		}
 		case 'snapshot.create':
 			return {
 				what: 'Took snapshot',

@@ -236,6 +236,8 @@ describe('describeAudit', () => {
 		'machine.unlock',
 		'machine.send_keys',
 		'machine.mouse',
+		'machine.ui_tree',
+		'machine.clipboard',
 		'console.open',
 		'console.close',
 		'snapshot.create',
@@ -345,6 +347,44 @@ describe('describeAudit', () => {
 			what: 'Sent mouse input',
 			on: 'win11',
 			details: 'Double-click at (640, 360)',
+			group: 'machines',
+			tone: 'neutral'
+		});
+		expect(
+			describeAudit(
+				entry('machine.ui_tree', {
+					name: 'win11',
+					window_count: 2,
+					element_count: 45,
+					truncated: true
+				})
+			)
+		).toMatchObject({
+			what: 'Inspected the UI tree',
+			on: 'win11',
+			details: '2 windows, 45 elements, truncated',
+			group: 'machines',
+			tone: 'neutral'
+		});
+		expect(
+			describeAudit(
+				entry('machine.clipboard', { name: 'win11', action: 'set', text_len: 12, pasted: true })
+			)
+		).toMatchObject({
+			what: 'Pasted to the guest clipboard',
+			on: 'win11',
+			details: '12 bytes',
+			group: 'machines',
+			tone: 'neutral'
+		});
+		expect(
+			describeAudit(
+				entry('machine.clipboard', { name: 'win11', action: 'get', text_len: 1, pasted: false })
+			)
+		).toMatchObject({
+			what: 'Read the guest clipboard',
+			on: 'win11',
+			details: '1 byte',
 			group: 'machines',
 			tone: 'neutral'
 		});

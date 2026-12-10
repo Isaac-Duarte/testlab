@@ -71,9 +71,9 @@ labctl resize ubuntu-1 --cpus 4 --memory-gib 8 --restart --wait
 labctl resize ubuntu-1 --disk-gib 80 --wait
 ```
 
-## Guest commands (`exec`, `wait-guest`, `screenshot`, `cp`, `unlock`, `send-keys`, `mouse`)
+## Guest commands (`exec`, `wait-guest`, `screenshot`, `cp`, `unlock`, `send-keys`, `mouse`, `ui-tree`, `clipboard`)
 
-On any running Testlab-created machine with the guest agent ready, you can probe guest readiness (`lab:read`), run commands (including inside the active desktop session), capture the screen, copy files, unlock the console desktop, and send keyboard or mouse input directly from the CLI (`lab:guest`; all operations are audited without logging passwords or typed text). Newly provisioned Windows clones also standardize on UTC (`RealTimeIsUniversal = 1`) so timestamps match Linux guests and `labd`.
+On any running Testlab-created machine with the guest agent ready, you can probe guest readiness (`lab:read`), run commands (including inside the active desktop session), capture screenshots (with optional coordinate grid and crop), copy files, unlock the console desktop, send keyboard or mouse input, inspect the desktop UI tree, and read or write the clipboard directly from the CLI (`lab:guest`; all operations are audited without logging passwords, clipboard contents, or typed text). Newly provisioned Windows clones also standardize on UTC (`RealTimeIsUniversal = 1`) so timestamps match Linux guests and `labd`.
 
 ### Run commands (`labctl exec`)
 
@@ -107,12 +107,13 @@ labctl wait-guest win11-1 --wait-for-reboot --timeout 240
 
 ### Capture a screenshot (`labctl screenshot`)
 
-Saves a PNG of the guest's display to `<machine>-screenshot.png` in the current directory, to `-o <path>`, or streams raw PNG bytes to stdout with `-o -`:
+Saves a PNG of the guest's display to `<machine>-screenshot.png` in the current directory, to `-o <path>`, or streams raw PNG bytes to stdout with `-o -`. Pass `--grid` to overlay 50px/100px alignment lines with full-screen pixel coordinate labels, and `--region X,Y,W,H` to crop to a specific rectangle (grid labels still show original full-screen coordinates matching `labctl mouse`):
 
 ```sh
-labctl screenshot win11-1                        # saves ./win11-1-screenshot.png
-labctl screenshot win11-1 -o /tmp/desktop.png    # saves to explicit path
-labctl screenshot ubuntu-1 -o - | file -         # raw PNG bytes on stdout
+labctl screenshot win11-1                                       # saves ./win11-1-screenshot.png
+labctl screenshot win11-1 --grid --region 100,100,600,400       # cropped + labeled grid
+labctl screenshot win11-1 -o /tmp/desktop.png                   # saves to explicit path
+labctl screenshot ubuntu-1 -o - | file -                        # raw PNG bytes on stdout
 ```
 
 ### Copy files (`labctl cp`)
@@ -162,9 +163,28 @@ labctl mouse win11-1 drag 100 100 --to-x 500 --to-y 400
 labctl mouse win11-1 scroll 640 360 --scroll-delta -3
 ```
 
+### Inspect desktop UI tree (`labctl ui-tree`)
+
+Enumerates visible top-level windows and interactive UI elements with screen bounds and center coordinates inside the active desktop session (Windows UI Automation; Linux `wmctrl`/`xdotool` + optional AT-SPI). Filter by window title with `--window`, and bound traversal with `--max-depth` (1–6, default 3) and `--max-elements` (1–500, default 150):
+
+```sh
+labctl ui-tree win11-1
+labctl ui-tree win11-1 --window "Notepad" --max-depth 4 --max-elements 100
+```
+
+### Read and write the clipboard (`labctl clipboard`)
+
+Reads or writes UTF-8 text (up to 64 KiB) in the active desktop session's clipboard without logging clipboard contents. Pass `--stdin` to read text from stdin, and `--paste` on `set` to send `Ctrl+V` after writing:
+
+```sh
+labctl clipboard win11-1 get
+labctl clipboard win11-1 set "hello from host" --paste
+printf 'multiline text\n' | labctl clipboard ubuntu-1 set --stdin --paste
+```
+
 ## Remote HTTP MCP (`/mcp`)
 
-`labd` exposes a native **Streamable HTTP** Model Context Protocol (MCP) server at `POST https://testlab.example.com/mcp` with all 38 tools: inspect capacity and catalog entries, create single or batch VMs (`create_machine`, `create_machines`), resize and manage VMs (with optional `wait_for_guest` on `start_machine`, `restart_machine`, and `guest_exec`), wait for QEMU Guest Agent readiness (`guest_wait`), set expiry (`set_expiry`), toggle idle-stop protection (`keep_running`), cancel running jobs (`cancel_job`), take and revert snapshots, make base images, shape network conditions, install/check/collect logs/uninstall the ControlUp agent, run commands inside guests (`guest_exec` with `shell: "powershell" | "cmd" | "sh"` and `interactive: true` desktop sessions), transfer files, capture PNG screenshots (including pixel dimensions), unlock the console desktop (`guest_unlock`, server-side without exposing passwords), send keyboard input (`guest_send_keys`), and send pointer clicks, drags, and scrolls (`guest_mouse`).
+`labd` exposes a native **Streamable HTTP** Model Context Protocol (MCP) server at `POST https://testlab.example.com/mcp` with all 40 tools: inspect capacity and catalog entries, create single or batch VMs (`create_machine`, `create_machines`), resize and manage VMs (with optional `wait_for_guest` on `start_machine`, `restart_machine`, and `guest_exec`), wait for QEMU Guest Agent readiness (`guest_wait`), set expiry (`set_expiry`), toggle idle-stop protection (`keep_running`), cancel running jobs (`cancel_job`), take and revert snapshots, make base images, shape network conditions, install/check/collect logs/uninstall the ControlUp agent, run commands inside guests (`guest_exec` with `shell: "powershell" | "cmd" | "sh"` and `interactive: true` desktop sessions), transfer files, capture PNG screenshots (`guest_screenshot` with pixel dimensions plus optional `grid` overlay and `region` crop), inspect desktop UI windows and controls (`guest_ui_tree`), read or write the desktop clipboard (`guest_clipboard` with optional `paste`), unlock the console desktop (`guest_unlock`, server-side without exposing passwords), send keyboard input (`guest_send_keys`), and send pointer clicks, drags, and scrolls (`guest_mouse`).
 
 - **Authentication:** `Authorization: Bearer lab_...` only (cookies and query parameters are rejected with `401`), plus `CF-Access-Client-Id` and `CF-Access-Client-Secret` at the Cloudflare Access edge.
 - **Prefix isolation:** mint the token with `--prefix claude-` (for example) so `labd` enforces on the server that the agent can only create, list, or touch machines starting with `claude-` (including batch names generated by `create_machines`) and never touches imported VMs.
@@ -222,7 +242,7 @@ Use a local `headersHelper` script so neither your Cloudflare Service Token nor 
 
 ## Local stdio MCP (`labctl mcp`)
 
-For MCP clients that only speak stdio, `labctl mcp` runs the same 38 tools locally over stdin/stdout and forwards API calls to `labd` using `~/.config/labctl/config.toml` or `LABCTL_URL`, `LABCTL_TOKEN`, `CF_ACCESS_CLIENT_ID`, and `CF_ACCESS_CLIENT_SECRET`.
+For MCP clients that only speak stdio, `labctl mcp` runs the same 40 tools locally over stdin/stdout and forwards API calls to `labd` using `~/.config/labctl/config.toml` or `LABCTL_URL`, `LABCTL_TOKEN`, `CF_ACCESS_CLIENT_ID`, and `CF_ACCESS_CLIENT_SECRET`.
 
 Pass `--prefix` (for example `--prefix e2e-`) to restrict the client on the CLI side as well (any server-side `--prefix` on the API token is always enforced regardless):
 

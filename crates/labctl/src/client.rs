@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    AgentProfile, ApiError, CatalogResponse, CreateMachineRequest, CreateMachineResponse,
-    GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
-    GuestPushFileRequest, HostCapacity, Image, Job, JobLogLine, Machine, MachineAgent,
-    MachineLogin, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
-    NetworkCondition, NetworkOptions, ResizeMachineRequest, SendKeysRequest, SendKeysResponse,
-    Snapshot, UnlockGuestResponse, UpdateMachineRequest, User, WaitGuestRequest, WaitGuestResponse,
+    AgentProfile, ApiError, CatalogResponse, ClipboardRequest, ClipboardResponse,
+    CreateMachineRequest, CreateMachineResponse, GuestExecRequest, GuestExecResponse,
+    GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest, HostCapacity, Image, Job,
+    JobLogLine, Machine, MachineAgent, MachineLogin, MakeImageRequest, MakeImageResponse,
+    MouseRequest, MouseResponse, NetworkCondition, NetworkOptions, ResizeMachineRequest,
+    SendKeysRequest, SendKeysResponse, Snapshot, UiTreeRequest, UiTreeResponse,
+    UnlockGuestResponse, UpdateMachineRequest, User, WaitGuestRequest, WaitGuestResponse,
 };
 pub use lab_mcp::error::{ClientError, ClientResult};
 pub use lab_mcp::helpers::{encode_segment, is_finished, resolve_image, resolve_machine};
@@ -564,12 +565,31 @@ impl Client {
 
     /// Capture a PNG screenshot of a running guest (`GET /api/machines/{id}/screenshot`).
     pub async fn guest_screenshot(&self, id: impl fmt::Display) -> ClientResult<Vec<u8>> {
+        self.guest_screenshot_with_options(id, false, None).await
+    }
+
+    /// Capture a PNG screenshot with optional coordinate grid overlay and crop region.
+    pub async fn guest_screenshot_with_options(
+        &self,
+        id: impl fmt::Display,
+        grid: bool,
+        region: Option<(u32, u32, u32, u32)>,
+    ) -> ClientResult<Vec<u8>> {
         let id_seg = encode_segment(&id.to_string());
-        self.download_with_timeout(
-            &format!("/api/machines/{id_seg}/screenshot"),
-            Some(Duration::from_secs(60)),
-        )
-        .await
+        let mut params = Vec::new();
+        if grid {
+            params.push("grid=true".to_owned());
+        }
+        if let Some((x, y, w, h)) = region {
+            params.push(format!("x={x}&y={y}&w={w}&h={h}"));
+        }
+        let path = if params.is_empty() {
+            format!("/api/machines/{id_seg}/screenshot")
+        } else {
+            format!("/api/machines/{id_seg}/screenshot?{}", params.join("&"))
+        };
+        self.download_with_timeout(&path, Some(Duration::from_secs(60)))
+            .await
     }
 
     /// Write a base64-encoded file into a running guest (`POST /api/machines/{id}/files/push`).
@@ -682,6 +702,46 @@ impl Client {
                 &format!("/api/machines/{id_seg}/wait-guest"),
                 Some(body),
                 Some(http_timeout),
+            )
+            .await?;
+        Ok(resp)
+    }
+
+    /// Inspect visible windows and interactive UI elements (`POST /api/machines/{id}/ui-tree`).
+    pub async fn guest_ui_tree(
+        &self,
+        id: impl fmt::Display,
+        req: &UiTreeRequest,
+    ) -> ClientResult<UiTreeResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let id_seg = encode_segment(&id.to_string());
+        let (resp, _) = self
+            .call_with_timeout(
+                reqwest::Method::POST,
+                &format!("/api/machines/{id_seg}/ui-tree"),
+                Some(body),
+                Some(Duration::from_secs(60)),
+            )
+            .await?;
+        Ok(resp)
+    }
+
+    /// Read or write the active guest desktop clipboard (`POST /api/machines/{id}/clipboard`).
+    pub async fn guest_clipboard(
+        &self,
+        id: impl fmt::Display,
+        req: &ClipboardRequest,
+    ) -> ClientResult<ClipboardResponse> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let id_seg = encode_segment(&id.to_string());
+        let (resp, _) = self
+            .call_with_timeout(
+                reqwest::Method::POST,
+                &format!("/api/machines/{id_seg}/clipboard"),
+                Some(body),
+                Some(Duration::from_secs(45)),
             )
             .await?;
         Ok(resp)

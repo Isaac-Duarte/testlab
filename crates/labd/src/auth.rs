@@ -819,7 +819,11 @@ pub fn check_api_token_route(
         // Guest inspection & execution (`lab:guest`).
         (
             "POST",
-            ["machines", _, "exec" | "unlock" | "keys" | "mouse"]
+            [
+                "machines",
+                _,
+                "exec" | "unlock" | "keys" | "mouse" | "ui-tree" | "clipboard",
+            ]
             | ["machines", _, "files", "push" | "pull"],
         )
         | ("GET", ["machines", _, "screenshot"]) => Some(TokenScope::Guest),
@@ -965,7 +969,9 @@ pub async fn require_user(
             && (norm_path.ends_with("/exec")
                 || norm_path.ends_with("/unlock")
                 || norm_path.ends_with("/keys")
-                || norm_path.ends_with("/mouse"))
+                || norm_path.ends_with("/mouse")
+                || norm_path.ends_with("/ui-tree")
+                || norm_path.ends_with("/clipboard"))
             && let Err(retry) = st.ratelimit.guest_exec.check(&actor_key)
         {
             return Ok(too_many_requests(

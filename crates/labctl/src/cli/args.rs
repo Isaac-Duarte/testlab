@@ -386,7 +386,8 @@ pub enum Command {
     /// Capture a PNG screenshot of a running machine's display.
     ///
     /// Writes `<machine>-screenshot.png` in the current directory by default, or raw PNG bytes
-    /// to stdout when `-o -` is passed.
+    /// to stdout when `-o -` is passed. Pass `--grid` to overlay full-screen pixel coordinates
+    /// and `--region X,Y,W,H` to crop to a specific rectangle.
     Screenshot {
         /// Machine name, id, or id prefix.
         machine: String,
@@ -399,6 +400,12 @@ pub enum Command {
             help = "Where to save the PNG (file, directory, or `-` for raw PNG bytes on stdout; default: <machine>-screenshot.png)"
         )]
         output: Option<PathBuf>,
+        /// Overlay 50px/100px alignment grid lines and full-screen pixel coordinate labels.
+        #[arg(long)]
+        grid: bool,
+        /// Crop rectangle in full-screen pixels as `X,Y,W,H` (e.g. `100,100,400,300`).
+        #[arg(long, value_name = "X,Y,W,H")]
+        region: Option<String>,
     },
     /// Copy a single file between this computer and a running machine (up to 16 MiB).
     ///
@@ -484,6 +491,29 @@ pub enum Command {
         #[arg(long)]
         screen_height: Option<u32>,
     },
+    /// Inspect visible desktop windows and interactive UI elements with pixel bounds and centers.
+    ///
+    /// Requires an unlocked graphical session (`labctl unlock <machine>` first).
+    UiTree {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Optional case-insensitive window title substring filter.
+        #[arg(long, value_name = "SUBSTR")]
+        window: Option<String>,
+        /// Maximum UI tree traversal depth (1..=6, default 3).
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=6))]
+        max_depth: Option<u32>,
+        /// Maximum interactive UI elements to return (1..=500, default 150).
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=500))]
+        max_elements: Option<u32>,
+    },
+    /// Read or write the active guest desktop clipboard (`get` or `set`).
+    Clipboard {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        #[command(subcommand)]
+        action: ClipboardCommand,
+    },
     /// The ControlUp agent on a machine: install, uninstall, status, logs.
     Agent {
         #[command(subcommand)]
@@ -512,6 +542,23 @@ pub enum Command {
         /// prefix (e.g. `e2e-`). Also filters `list_machines` to matching machines by default.
         #[arg(long)]
         prefix: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClipboardCommand {
+    /// Print the active guest desktop clipboard text to stdout (up to 64 KiB UTF-8).
+    Get,
+    /// Write UTF-8 text (up to 64 KiB) to the active guest desktop clipboard.
+    Set {
+        /// Text to write to the guest clipboard (omit if passing `--stdin`).
+        text: Option<String>,
+        /// Read clipboard text from standard input instead of a positional argument.
+        #[arg(long)]
+        stdin: bool,
+        /// Send `Ctrl+V` after writing the clipboard.
+        #[arg(long)]
+        paste: bool,
     },
 }
 

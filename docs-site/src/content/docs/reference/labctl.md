@@ -49,6 +49,8 @@ Commands:
   unlock           Unlock or sign into a running machine's graphical console desktop server-side
   send-keys        Send named keyboard chords and/or printable ASCII text to a running machine's console
   mouse            Send mouse actions (`click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, `scroll`) in framebuffer pixel coordinates to a running machine's console
+  ui-tree          Inspect visible desktop windows and interactive UI elements with pixel bounds and centers
+  clipboard        Read or write the active guest desktop clipboard (`get` or `set`)
   agent            The ControlUp agent on a machine: install, uninstall, status, logs
   agent-profiles   List agent profiles (members see names and methods; the tenant is admins only)
   migrate-storage  Move `data_dir`, `library_dir` or `archive_dir` to another folder or disk (runs `labd migrate-storage`; stop labd first and run with sudo). Example: `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`. See /docs/admin/storage/ on your Testlab
@@ -1677,7 +1679,7 @@ Options:
 ```text
 Capture a PNG screenshot of a running machine's display.
 
-Writes `<machine>-screenshot.png` in the current directory by default, or raw PNG bytes to stdout when `-o -` is passed.
+Writes `<machine>-screenshot.png` in the current directory by default, or raw PNG bytes to stdout when `-o -` is passed. Pass `--grid` to overlay full-screen pixel coordinates and `--region X,Y,W,H` to crop to a specific rectangle.
 
 Usage: labctl screenshot [OPTIONS] <MACHINE>
 
@@ -1695,6 +1697,9 @@ Options:
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
+      --grid
+          Overlay 50px/100px alignment grid lines and full-screen pixel coordinate labels
+
       --token <TOKEN>
           Scoped Bearer API token (`Authorization: Bearer ...`)
           
@@ -1704,6 +1709,9 @@ Options:
           Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
           
           [env: CF_ACCESS_CLIENT_ID]
+
+      --region <X,Y,W,H>
+          Crop rectangle in full-screen pixels as `X,Y,W,H` (e.g. `100,100,400,300`)
 
       --cf-client-secret <CF_CLIENT_SECRET>
           Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
@@ -1926,6 +1934,184 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+```
+
+## labctl ui-tree
+
+```text
+Inspect visible desktop windows and interactive UI elements with pixel bounds and centers.
+
+Requires an unlocked graphical session (`labctl unlock <machine>` first).
+
+Usage: labctl ui-tree [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --window <SUBSTR>
+          Optional case-insensitive window title substring filter
+
+      --max-depth <N>
+          Maximum UI tree traversal depth (1..=6, default 3)
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --max-elements <N>
+          Maximum interactive UI elements to return (1..=500, default 150)
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## labctl clipboard
+
+```text
+Read or write the active guest desktop clipboard (`get` or `set`)
+
+Usage: labctl clipboard [OPTIONS] <MACHINE> <COMMAND>
+
+Commands:
+  get   Print the active guest desktop clipboard text to stdout (up to 64 KiB UTF-8)
+  set   Write UTF-8 text (up to 64 KiB) to the active guest desktop clipboard
+  help  Print this message or the help of the given subcommand(s)
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl clipboard get
+
+```text
+Print the active guest desktop clipboard text to stdout (up to 64 KiB UTF-8)
+
+Usage: labctl clipboard <MACHINE> get [OPTIONS]
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl clipboard set
+
+```text
+Write UTF-8 text (up to 64 KiB) to the active guest desktop clipboard
+
+Usage: labctl clipboard <MACHINE> set [OPTIONS] [TEXT]
+
+Arguments:
+  [TEXT]
+          Text to write to the guest clipboard (omit if passing `--stdin`)
+
+Options:
+      --stdin
+          Read clipboard text from standard input instead of a positional argument
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --paste
+          Send `Ctrl+V` after writing the clipboard
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
 ```
 
 ## labctl agent

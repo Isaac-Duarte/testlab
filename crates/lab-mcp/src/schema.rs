@@ -76,7 +76,8 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         }
         // Guest Inspection & Assertions
         "guest_exec" | "guest_screenshot" | "guest_push_file" | "guest_pull_file"
-        | "guest_unlock" | "guest_send_keys" | "guest_mouse" => Some(TokenScope::Guest),
+        | "guest_unlock" | "guest_send_keys" | "guest_mouse" | "guest_ui_tree"
+        | "guest_clipboard" => Some(TokenScope::Guest),
         _ => None,
     }
 }
@@ -105,6 +106,7 @@ pub fn is_long_running_tool(tool_name: &str) -> bool {
             | "guest_exec"
             | "guest_unlock"
             | "guest_wait"
+            | "guest_ui_tree"
     )
 }
 
@@ -871,12 +873,29 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "guest_screenshot",
-            description: "Capture a live PNG screenshot of a running guest's display and return it as an MCP image content block.",
+            description: "Capture a live PNG screenshot of a running guest's display and return it as an MCP image content block. Supports optional cropping (`region`) and full-screen pixel coordinate grid overlay (`grid=true`) for precise `guest_mouse` targeting.",
             input_schema: json!({
                 "type": "object",
                 "required": ["machine"],
                 "properties": {
-                    "machine": machine_prop()
+                    "machine": machine_prop(),
+                    "grid": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Overlay 50px/100px alignment grid lines with full-screen pixel coordinate labels."
+                    },
+                    "region": {
+                        "type": "object",
+                        "required": ["x", "y", "width", "height"],
+                        "properties": {
+                            "x": { "type": "integer", "minimum": 0, "description": "Crop left edge in full-screen pixels." },
+                            "y": { "type": "integer", "minimum": 0, "description": "Crop top edge in full-screen pixels." },
+                            "width": { "type": "integer", "minimum": 1, "description": "Crop width in pixels." },
+                            "height": { "type": "integer", "minimum": 1, "description": "Crop height in pixels." }
+                        },
+                        "additionalProperties": false,
+                        "description": "Optional crop rectangle in full-screen pixel coordinates."
+                    }
                 },
                 "additionalProperties": false
             }),
@@ -1028,6 +1047,62 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "guest_ui_tree",
+            description: "Inspect visible desktop windows and interactive UI elements (buttons, inputs, menus, checkboxes, etc.) with exact framebuffer bounding boxes and click centers (center_x, center_y) ready for guest_mouse. Requires an unlocked desktop (call guest_unlock first).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "window": {
+                        "type": "string",
+                        "description": "Optional case-insensitive window title substring filter."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 6,
+                        "default": 3,
+                        "description": "Maximum UI tree traversal depth (1-6, default: 3)."
+                    },
+                    "max_elements": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "default": 150,
+                        "description": "Maximum interactive UI elements to return (1-500, default: 150)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "guest_clipboard",
+            description: "Read ('get') or write ('set', max 64 KiB UTF-8) the active guest desktop clipboard, optionally sending Ctrl+V (paste=true) after writing. Clipboard contents are never logged.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine", "action"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "action": {
+                        "type": "string",
+                        "enum": ["get", "set"],
+                        "description": "Whether to read ('get') or write ('set') the clipboard."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "UTF-8 text to write to the clipboard (required when action='set', max 64 KiB)."
+                    },
+                    "paste": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true with action='set', send Ctrl+V after writing the clipboard."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -1038,7 +1113,7 @@ mod tests {
     #[test]
     fn every_defined_tool_has_a_scope() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 38);
+        assert_eq!(defs.len(), 40);
         for d in &defs {
             assert!(
                 required_scope(d.name).is_some(),

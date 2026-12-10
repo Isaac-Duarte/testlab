@@ -6,11 +6,11 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::{
-    CreateMachineRequest, CreateMachinesRequest, ExecShellOption, GuestExecRequest,
-    GuestPullFileRequest, GuestPushFileRequest, Job, JobLogLine, JobState, KeepRunningRequest,
-    Machine, MachineState, MakeImageRequest, MouseAction, MouseRequest, NetShaping,
-    NetworkCondition, NetworkMode, Resources, SendKeysRequest, SetExpiryRequest, SizePreset,
-    WaitGuestRequest, WaitGuestResponse,
+    ClipboardAction, ClipboardRequest, CreateMachineRequest, CreateMachinesRequest,
+    ExecShellOption, GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest, Job, JobLogLine,
+    JobState, KeepRunningRequest, Machine, MachineState, MakeImageRequest, MouseAction,
+    MouseRequest, NetShaping, NetworkCondition, NetworkMode, Resources, SendKeysRequest,
+    SetExpiryRequest, SizePreset, UiTreeRequest, WaitGuestRequest, WaitGuestResponse,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -119,6 +119,8 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "guest_unlock" => guest_unlock(client, config, args, progress).await,
         "guest_send_keys" => guest_send_keys(client, config, args).await,
         "guest_mouse" => guest_mouse(client, config, args).await,
+        "guest_ui_tree" => guest_ui_tree(client, config, args).await,
+        "guest_clipboard" => guest_clipboard(client, config, args).await,
         other => return DispatchOutcome::UnknownTool(other.to_owned()),
     };
 
@@ -2220,31 +2222,60 @@ async fn guest_exec<T: ApiTransport + ?Sized>(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScreenshotRegionArgs {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestScreenshotArgs {
+    machine: String,
+    #[serde(default)]
+    grid: bool,
+    region: Option<ScreenshotRegionArgs>,
+}
+
 async fn guest_screenshot<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
 ) -> CallToolResult {
-    let args: MachineOnlyArgs = match parse_args(args) {
+    let args: GuestScreenshotArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
+    let region = args.region.map(|r| (r.x, r.y, r.width, r.height));
     let m = match resolve_target_machine(client, config, &args.machine).await {
         Ok(m) => m,
         Err(r) => return r,
     };
-    let png = match client.guest_screenshot(m.id).await {
+    let png = match client.guest_screenshot(m.id, args.grid, region).await {
         Ok(b) => b,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
     let data = B64.encode(&png);
-    let summary = match lab_core::mouse::png_dimensions(&png) {
-        Some((w, h)) => format!(
-            "Captured PNG screenshot of '{}' ({w}x{h} px, {} bytes). Pass pixel coordinates in this {w}x{h} space to guest_mouse.",
+    let grid_note = if args.grid {
+        " with full-screen coordinate grid"
+    } else {
+        ""
+    };
+    let summary = match (region, lab_core::mouse::png_dimensions(&png)) {
+        (Some((rx, ry, rw, rh)), _) => format!(
+            "Captured cropped PNG screenshot of '{}' (crop origin ({rx}, {ry}), {rw}x{rh} px{grid_note}, {} bytes). Pass full-screen pixel coordinates (matching the grid labels, starting at ({rx}, {ry})) to guest_mouse.",
             m.name,
             png.len()
         ),
-        None => format!(
+        (None, Some((w, h))) => format!(
+            "Captured PNG screenshot of '{}' ({w}x{h} px{grid_note}, {} bytes). Pass pixel coordinates in this {w}x{h} space to guest_mouse.",
+            m.name,
+            png.len()
+        ),
+        (None, None) => format!(
             "Captured PNG screenshot of '{}' ({} bytes).",
             m.name,
             png.len()
@@ -2474,6 +2505,72 @@ async fn guest_mouse<T: ApiTransport + ?Sized>(
         screen_height: args.screen_height,
     };
     match client.guest_mouse(m.id, &req).await {
+        Ok(resp) => CallToolResult::json(&resp),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestUiTreeArgs {
+    machine: String,
+    window: Option<String>,
+    max_depth: Option<u32>,
+    max_elements: Option<u32>,
+}
+
+async fn guest_ui_tree<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: GuestUiTreeArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = UiTreeRequest {
+        window: args.window,
+        max_depth: args.max_depth,
+        max_elements: args.max_elements,
+    };
+    match client.guest_ui_tree(m.id, &req).await {
+        Ok(resp) => CallToolResult::json(&resp),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestClipboardArgs {
+    machine: String,
+    action: ClipboardAction,
+    text: Option<String>,
+    paste: Option<bool>,
+}
+
+async fn guest_clipboard<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: GuestClipboardArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = ClipboardRequest {
+        action: args.action,
+        text: args.text,
+        paste: args.paste,
+    };
+    match client.guest_clipboard(m.id, &req).await {
         Ok(resp) => CallToolResult::json(&resp),
         Err(e) => CallToolResult::from_client_error(&e),
     }

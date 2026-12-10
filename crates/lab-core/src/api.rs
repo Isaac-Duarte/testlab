@@ -570,6 +570,123 @@ api_type! {
         pub screen_height: u32,
     }
 
+    /// `POST /api/machines/{id}/ui-tree`: inspect visible desktop windows and interactive UI elements.
+    #[derive(Default)]
+    pub struct UiTreeRequest {
+        /// Optional case-insensitive window title substring filter.
+        #[serde(default)]
+        #[ts(optional)]
+        pub window: Option<String>,
+        /// Maximum UI tree traversal depth (default 3, clamped to 1..=6).
+        #[serde(default)]
+        #[ts(optional)]
+        pub max_depth: Option<u32>,
+        /// Maximum interactive UI elements to return (default 150, clamped to 1..=500).
+        #[serde(default)]
+        #[ts(optional)]
+        pub max_elements: Option<u32>,
+    }
+
+    /// Visible top-level desktop window reported by `POST /api/machines/{id}/ui-tree`.
+    pub struct UiWindow {
+        /// Window title text.
+        pub title: String,
+        /// Platform window class name when available.
+        #[serde(default)]
+        #[ts(optional)]
+        pub class_name: Option<String>,
+        /// Owning process name when available.
+        #[serde(default)]
+        #[ts(optional)]
+        pub process_name: Option<String>,
+        /// Left edge in framebuffer pixels.
+        pub x: i32,
+        /// Top edge in framebuffer pixels.
+        pub y: i32,
+        /// Window width in pixels.
+        pub width: i32,
+        /// Window height in pixels.
+        pub height: i32,
+        /// Horizontal center coordinate in framebuffer pixels (ready for `guest_mouse`).
+        pub center_x: i32,
+        /// Vertical center coordinate in framebuffer pixels (ready for `guest_mouse`).
+        pub center_y: i32,
+        /// `true` if this window currently holds desktop focus.
+        pub active: bool,
+    }
+
+    /// Interactive UI element reported by `POST /api/machines/{id}/ui-tree`.
+    pub struct UiElement {
+        /// Accessible label or display text.
+        pub name: String,
+        /// Control role/type (e.g. `"Button"`, `"Edit"`, `"MenuItem"`, `"CheckBox"`).
+        pub control_type: String,
+        /// Platform automation identifier when available.
+        #[serde(default)]
+        #[ts(optional)]
+        pub automation_id: Option<String>,
+        /// Left edge in framebuffer pixels.
+        pub x: i32,
+        /// Top edge in framebuffer pixels.
+        pub y: i32,
+        /// Element width in pixels.
+        pub width: i32,
+        /// Element height in pixels.
+        pub height: i32,
+        /// Horizontal center coordinate in framebuffer pixels (ready for `guest_mouse`).
+        pub center_x: i32,
+        /// Vertical center coordinate in framebuffer pixels (ready for `guest_mouse`).
+        pub center_y: i32,
+        /// `true` if the control is currently enabled for user input.
+        pub enabled: bool,
+    }
+
+    /// Response of `POST /api/machines/{id}/ui-tree`.
+    pub struct UiTreeResponse {
+        /// Visible top-level desktop windows.
+        pub windows: Vec<UiWindow>,
+        /// Interactive descendant UI elements (up to `max_elements`).
+        pub elements: Vec<UiElement>,
+        /// `true` if elements were capped at `max_elements`.
+        pub truncated: bool,
+    }
+
+    /// Clipboard operation performed by `POST /api/machines/{id}/clipboard`.
+    #[derive(Copy, Eq, Hash)]
+    #[serde(rename_all = "lowercase")]
+    pub enum ClipboardAction {
+        /// Read current UTF-8 text from the guest desktop clipboard (capped at 64 KiB).
+        Get,
+        /// Write UTF-8 text to the guest desktop clipboard (up to 64 KiB), optionally pasting.
+        Set,
+    }
+
+    /// `POST /api/machines/{id}/clipboard`: read or write the active guest desktop clipboard.
+    pub struct ClipboardRequest {
+        /// Whether to `get` or `set` the clipboard.
+        pub action: ClipboardAction,
+        /// UTF-8 text to place on the clipboard (required for `set`, max 65,536 UTF-8 bytes).
+        #[serde(default)]
+        #[ts(optional)]
+        pub text: Option<String>,
+        /// When `true` with `action: "set"`, also send `Ctrl+V` after writing the clipboard.
+        #[serde(default)]
+        #[ts(optional)]
+        pub paste: Option<bool>,
+    }
+
+    /// Response of `POST /api/machines/{id}/clipboard`.
+    pub struct ClipboardResponse {
+        /// Action performed.
+        pub action: ClipboardAction,
+        /// Clipboard text returned for `get` (omitted on `set`).
+        #[serde(default)]
+        #[ts(optional)]
+        pub text: Option<String>,
+        /// `true` if `Ctrl+V` was delivered after writing the clipboard.
+        pub pasted: bool,
+    }
+
     /// `GET /api/health`
     pub struct Health {
         pub status: String,

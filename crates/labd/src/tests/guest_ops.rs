@@ -1358,3 +1358,243 @@ async fn exec_shell_cmd_clean_ps_stderr_os_validation_and_interactive() {
         assert!(v["hint"].as_str().unwrap().contains("guest_unlock"), "{v}");
     }
 }
+
+#[tokio::test]
+async fn screenshot_crop_grid_headers_and_validation() {
+    let app = test_app().await;
+    users(&app).await;
+    let vm = create_ready(&app, BOB, "grid-box").await;
+    let id = vm["id"].as_str().unwrap();
+
+    let src =
+        lab_libvirt::screenshot::encode_rgb8_png(400, 300, &vec![20u8; 400 * 300 * 3]).unwrap();
+    *app.provider.screenshot_bytes.lock().unwrap() = Some(src);
+
+    let req = Request::get(format!(
+        "/api/machines/{id}/screenshot?grid=true&x=100&y=50&w=200&h=150"
+    ))
+    .header(TEST_USER_HEADER, BOB)
+    .body(Body::empty())
+    .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-image-width"], "200");
+    assert_eq!(resp.headers()["x-image-height"], "150");
+    assert_eq!(resp.headers()["x-full-width"], "400");
+    assert_eq!(resp.headers()["x-full-height"], "300");
+    assert_eq!(resp.headers()["x-crop-x"], "100");
+    assert_eq!(resp.headers()["x-crop-y"], "50");
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(lab_core::mouse::png_dimensions(&bytes), Some((200, 150)));
+
+    // Partial crop params, zero dimension, and out-of-bounds crop return 400.
+    for bad_q in [
+        "x=10&y=10",
+        "x=0&y=0&w=0&h=10",
+        "x=0&y=0&w=10&h=0",
+        "x=350&y=0&w=100&h=10",
+        "x=0&y=250&w=10&h=100",
+    ] {
+        let req = Request::get(format!("/api/machines/{id}/screenshot?{bad_q}"))
+            .header(TEST_USER_HEADER, BOB)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad_q}");
+    }
+}
+
+#[tokio::test]
+async fn ui_tree_and_clipboard_enforce_validation_audit_privacy_and_isolation() {
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.import_existing_vms = true).await;
+    users(&app).await;
+
+    let win = create_windows_ready(&app, BOB, "ui-win").await;
+    let win_id = win["id"].as_str().unwrap();
+    let lin = create_ready(&app, BOB, "ui-lin").await;
+    let lin_id = lin["id"].as_str().unwrap();
+    let imported_id = make_imported_running(&app).await;
+
+    // 1. UI tree on Windows parses structured JSON, clamps max_elements, and does not leak UI text in audit.
+    let ui_json = json!({
+        "windows": [{
+            "title": "Secret Internal Window",
+            "class_name": "Notepad",
+            "process_name": "notepad",
+            "x": 100, "y": 50, "width": 800, "height": 600,
+            "center_x": 500, "center_y": 350,
+            "active": true
+        }],
+        "elements": [
+            { "name": "OK", "control_type": "Button", "automation_id": "btnOk", "x": 120, "y": 400, "width": 80, "height": 30, "center_x": 160, "center_y": 415, "enabled": true },
+            { "name": "Cancel", "control_type": "Button", "automation_id": "btnCancel", "x": 220, "y": 400, "width": 80, "height": 30, "center_x": 260, "center_y": 415, "enabled": true }
+        ],
+        "truncated": false
+    });
+    let ui_out = format!("{}{ui_json}\n", crate::api::guest::UITREE_JSON_PREFIX);
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |prog, _args| {
+        if prog == crate::images::golden::POWERSHELL {
+            let wrap = json!({
+                "timed_out": false,
+                "exit_code": 0,
+                "stdout_b64": B64.encode(&ui_out),
+                "stderr_b64": "",
+            });
+            return Some(ExecOutput {
+                exit_code: 0,
+                stdout: format!("{}{wrap}\n", crate::guest_session::WIN_IX_RESULT_PREFIX),
+                stderr: String::new(),
+            });
+        }
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: ui_out.clone(),
+            stderr: String::new(),
+        })
+    }));
+
+    // Request max_elements=1 -> server enforces clamp & sets truncated=true.
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{win_id}/ui-tree"),
+        BOB,
+        json!({ "window": "Notepad", "max_depth": 99, "max_elements": 1 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(v["elements"].as_array().unwrap().len(), 1);
+    assert_eq!(v["elements"][0]["center_x"], 160);
+    assert_eq!(v["truncated"], true);
+
+    // Linux ui-tree works identically via interactive runner.
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{lin_id}/ui-tree"),
+        BOB,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["elements"].as_array().unwrap().len(), 2);
+
+    // 2. Clipboard set + paste sends Ctrl+V and NEVER logs clipboard text in audit.
+    let secret_clip = "SUPER_SECRET_CLIPBOARD_TOKEN_98765";
+    let clip_get_out = format!(
+        "{}{}\n",
+        crate::api::guest::CLIPBOARD_B64_PREFIX,
+        B64.encode(secret_clip)
+    );
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |prog, _args| {
+        if prog == crate::images::golden::POWERSHELL {
+            let wrap = json!({
+                "timed_out": false,
+                "exit_code": 0,
+                "stdout_b64": B64.encode(&clip_get_out),
+                "stderr_b64": "",
+            });
+            return Some(ExecOutput {
+                exit_code: 0,
+                stdout: format!("{}{wrap}\n", crate::guest_session::WIN_IX_RESULT_PREFIX),
+                stderr: String::new(),
+            });
+        }
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: clip_get_out.clone(),
+            stderr: String::new(),
+        })
+    }));
+
+    app.provider.sent_keys.lock().unwrap().clear();
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{win_id}/clipboard"),
+        BOB,
+        json!({ "action": "set", "text": secret_clip, "paste": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["action"], "set");
+    assert!(v["text"].is_null());
+    assert_eq!(v["pasted"], true);
+    let keys = app.provider.sent_keys.lock().unwrap().clone();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(
+        keys[0].1,
+        vec![lab_core::keymap::code::LEFTCTRL, lab_core::keymap::code::V]
+    );
+
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{lin_id}/clipboard"),
+        BOB,
+        json!({ "action": "get" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["action"], "get");
+    assert_eq!(v["text"], secret_clip);
+    assert_eq!(v["pasted"], false);
+
+    // Verify audit log contains metadata ONLY — never clipboard text or window titles.
+    let (_, audit) = get(&app, "/api/audit?limit=30", ALICE).await;
+    let audit_str = audit.to_string();
+    assert!(
+        !audit_str.contains(secret_clip),
+        "clipboard text leaked in audit!"
+    );
+    assert!(
+        !audit_str.contains("Secret Internal Window"),
+        "UI tree window title leaked in audit!"
+    );
+    assert!(audit.as_array().unwrap().iter().any(|e| {
+        e["action"] == "machine.clipboard"
+            && e["detail"]["action"] == "set"
+            && e["detail"]["text_len"] == secret_clip.len()
+            && e["detail"]["pasted"] == true
+    }));
+    assert!(audit.as_array().unwrap().iter().any(|e| {
+        e["action"] == "machine.ui_tree"
+            && e["detail"]["window_count"] == 1
+            && e["detail"]["element_count"] == 1
+            && e["detail"]["truncated"] == true
+    }));
+
+    // 3. Clipboard validation (missing text, > 64 KiB, paste on get, text on get) -> 400.
+    let oversized = "x".repeat(crate::api::guest::MAX_CLIPBOARD_BYTES + 1);
+    for bad in [
+        json!({ "action": "set" }),
+        json!({ "action": "set", "text": oversized }),
+        json!({ "action": "get", "paste": true }),
+        json!({ "action": "get", "text": "nope" }),
+    ] {
+        let (s, v) = post(
+            &app,
+            &format!("/api/machines/{win_id}/clipboard"),
+            BOB,
+            bad.clone(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    }
+
+    // 4. Imported VMs refused for both ui-tree and clipboard.
+    for path in ["ui-tree", "clipboard"] {
+        let body = if path == "clipboard" {
+            json!({ "action": "get" })
+        } else {
+            json!({})
+        };
+        let (s, _) = post(
+            &app,
+            &format!("/api/machines/{imported_id}/{path}"),
+            ALICE,
+            body,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
+    }
+}

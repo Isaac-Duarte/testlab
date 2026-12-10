@@ -24,6 +24,7 @@ pub mod netcond;
 pub mod providers;
 pub mod ratelimit;
 pub mod reconciler;
+pub mod screenshot;
 pub mod secrets;
 pub mod services;
 pub mod spa;

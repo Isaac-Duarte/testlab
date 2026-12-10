@@ -46,6 +46,7 @@ Test machines.
 | `PATCH` | `/api/machines/{id}` | Rename, edit notes, or share a machine. |
 | `DELETE` | `/api/machines/{id}` | Delete a machine and its disks. `confirm_name` must equal the machine's name. Imported machines (ones Testlab didn't create) can't be deleted here. |
 | `POST` | `/api/machines/{id}/archive` | Archive a machine: stop it, copy it into the archive (self-contained, compressed), then remove its VM and disk. It stays listed as archived until restored or deleted. |
+| `POST` | `/api/machines/{id}/clipboard` | Read or write the active guest desktop clipboard (`POST /api/machines/{id}/clipboard`). Clipboard text is never logged to audit records, tracing, or error messages. |
 | `POST` | `/api/machines/{id}/console` | Get a single-use token (valid 60 s) to open a machine's console in the browser. |
 | `POST` | `/api/machines/{id}/exec` | Run a command inside a running machine via the guest agent. |
 | `PUT` | `/api/machines/{id}/expiry` | Owner or admin: when the machine deletes itself, as days from now (1-365), or `null` for never. Only machines Testlab created can delete themselves. Audited (`machine.expiry`). |
@@ -59,9 +60,10 @@ Test machines.
 | `POST` | `/api/machines/{id}/reboot` |  |
 | `POST` | `/api/machines/{id}/resize` | Resize a machine's vCPUs, memory, or virtual disk (grow-only). Stopped machines resize immediately; running machines require `restart: true` to stop, resize, and start again. |
 | `POST` | `/api/machines/{id}/restore` | Put an archived machine back: copy it to the data disk, define it, and start it if asked. The archive copy is removed once it's back. |
-| `GET` | `/api/machines/{id}/screenshot` | Capture a PNG screenshot of a running machine's graphical display. |
+| `GET` | `/api/machines/{id}/screenshot` | Capture a PNG screenshot of a running machine's graphical display, with optional cropping and full-screen coordinate grid overlay. |
 | `POST` | `/api/machines/{id}/start` | Start a stopped machine (subject to your running-machine limit and free host RAM). |
 | `POST` | `/api/machines/{id}/stop` | Shut down (`force: true` = power off). Body is optional. A graceful stop that takes longer than `stop_timeout_secs` fails with the hint "Use Force stop." |
+| `POST` | `/api/machines/{id}/ui-tree` | Inspect visible desktop windows and interactive UI elements inside the active guest desktop. |
 | `POST` | `/api/machines/{id}/unlock` | Unlock or sign into a running machine's graphical console desktop server-side without exposing guest credentials to the caller. |
 | `POST` | `/api/machines/{id}/wait-guest` | Wait until a running machine's QEMU guest agent answers `guest-ping`. |
 | `GET` | `/api/network-conditions` | Presets, bounds of custom values, and which conditions this host can apply. |

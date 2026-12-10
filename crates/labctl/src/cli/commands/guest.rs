@@ -3,19 +3,21 @@
 //! These wrap `labd`'s `/api/machines/{id}/exec`, `/screenshot`, `/files/push`, and `/files/pull`
 //! endpoints for humans and scripts.
 
+use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::{
-    ExecShell, ExecShellOption, GuestExecRequest, GuestPullFileRequest, GuestPushFileRequest,
-    MouseAction, MouseRequest, SendKeysRequest, WaitGuestRequest,
+    ClipboardAction, ClipboardRequest, ExecShell, ExecShellOption, GuestExecRequest,
+    GuestPullFileRequest, GuestPushFileRequest, MouseAction, MouseRequest, SendKeysRequest,
+    UiTreeRequest, WaitGuestRequest,
 };
 use serde_json::json;
 
 use super::Context;
-use crate::cli::args::CliExecShell;
+use crate::cli::args::{CliExecShell, ClipboardCommand};
 use crate::client::ClientError;
 
 /// Maximum decoded file size accepted by `labd` for guest file push and pull (16 MiB).
@@ -325,14 +327,50 @@ pub(crate) async fn wait_guest(
     Ok(i32::from(!resp.ready))
 }
 
+/// Parse a `--region X,Y,W,H` string into `(x, y, width, height)`.
+pub fn parse_region(raw: &str) -> Result<(u32, u32, u32, u32), ClientError> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(ClientError::local(
+            format!("invalid --region '{raw}' (expected X,Y,W,H)"),
+            Some("Pass four comma-separated non-negative integers, e.g. --region 100,100,400,300."),
+        ));
+    }
+    let parse_u32 = |s: &str, name: &str| {
+        s.parse::<u32>().map_err(|_| {
+            ClientError::local(
+                format!("invalid {name} in --region '{raw}': '{s}'"),
+                Some("Use non-negative integers, e.g. --region 100,100,400,300."),
+            )
+        })
+    };
+    let x = parse_u32(parts[0], "X")?;
+    let y = parse_u32(parts[1], "Y")?;
+    let w = parse_u32(parts[2], "W")?;
+    let h = parse_u32(parts[3], "H")?;
+    if w == 0 || h == 0 {
+        return Err(ClientError::local(
+            format!("invalid --region '{raw}': width and height must be > 0"),
+            None,
+        ));
+    }
+    Ok((x, y, w, h))
+}
+
 /// Capture a PNG screenshot of a running guest (`labctl screenshot`).
 pub(crate) async fn screenshot(
     ctx: &mut Context<'_>,
     machine: &str,
     output: Option<PathBuf>,
+    grid: bool,
+    region: Option<String>,
 ) -> Result<(), ClientError> {
+    let parsed_region = region.as_deref().map(parse_region).transpose()?;
     let m = ctx.client.resolve(machine).await?;
-    let png = ctx.client.guest_screenshot(m.id).await?;
+    let png = ctx
+        .client
+        .guest_screenshot_with_options(m.id, grid, parsed_region)
+        .await?;
 
     if output.as_deref() == Some(Path::new("-")) {
         ctx.out
@@ -353,6 +391,138 @@ pub(crate) async fn screenshot(
         format!("Saved {} ({} bytes)\n", path.display(), png.len()),
     );
     Ok(())
+}
+
+/// Inspect visible windows and interactive UI elements (`labctl ui-tree`).
+pub(crate) async fn ui_tree(
+    ctx: &mut Context<'_>,
+    machine: &str,
+    window: Option<String>,
+    max_depth: Option<u32>,
+    max_elements: Option<u32>,
+) -> Result<(), ClientError> {
+    let m = ctx.client.resolve(machine).await?;
+    let req = UiTreeRequest {
+        window,
+        max_depth,
+        max_elements,
+    };
+    let resp = ctx.client.guest_ui_tree(m.id, &req).await?;
+    let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+    let mut text = format!("Windows ({}) on {}:\n", resp.windows.len(), m.name);
+    for w in &resp.windows {
+        let active = if w.active { " [active]" } else { "" };
+        let proc = w
+            .process_name
+            .as_deref()
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            text,
+            "  - \"{}\"{proc}{active} @ ({}, {}) {}x{} center=({}, {})",
+            w.title, w.x, w.y, w.width, w.height, w.center_x, w.center_y
+        );
+    }
+    let _ = writeln!(
+        text,
+        "Elements ({}{}):",
+        resp.elements.len(),
+        if resp.truncated { ", truncated" } else { "" }
+    );
+    for el in &resp.elements {
+        let state = if el.enabled { "" } else { " [disabled]" };
+        let _ = writeln!(
+            text,
+            "  - [{}] \"{}\"{state} center=({}, {}) ({}x{})",
+            el.control_type, el.name, el.center_x, el.center_y, el.width, el.height
+        );
+    }
+    ctx.emit(&raw, text);
+    Ok(())
+}
+
+/// Read or write the active guest desktop clipboard (`labctl clipboard`).
+pub(crate) async fn clipboard(
+    ctx: &mut Context<'_>,
+    machine: &str,
+    action: ClipboardCommand,
+) -> Result<(), ClientError> {
+    let m = ctx.client.resolve(machine).await?;
+    match action {
+        ClipboardCommand::Get => {
+            let req = ClipboardRequest {
+                action: ClipboardAction::Get,
+                text: None,
+                paste: None,
+            };
+            let resp = ctx.client.guest_clipboard(m.id, &req).await?;
+            let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+            let text = resp.text.unwrap_or_default();
+            ctx.emit(&raw, text);
+            Ok(())
+        }
+        ClipboardCommand::Set { text, stdin, paste } => {
+            let content = match (text, stdin) {
+                (Some(_), true) => {
+                    return Err(ClientError::local(
+                        "pass either positional text or --stdin, not both",
+                        None,
+                    ));
+                }
+                (None, false) => {
+                    return Err(ClientError::local(
+                        "provide clipboard text or pass --stdin",
+                        Some(
+                            "Example: `labctl clipboard myvm set \"hello\"` or `echo hi | labctl clipboard myvm set --stdin`.",
+                        ),
+                    ));
+                }
+                (Some(t), false) => t,
+                (None, true) => {
+                    let mut buf = Vec::new();
+                    std::io::stdin()
+                        .take(65_537)
+                        .read_to_end(&mut buf)
+                        .map_err(|e| {
+                            ClientError::local(format!("couldn't read stdin: {e}"), None)
+                        })?;
+                    if buf.len() > 65_536 {
+                        return Err(ClientError::local(
+                            "clipboard input exceeds the 65536-byte (64 KiB) limit",
+                            None,
+                        ));
+                    }
+                    String::from_utf8(buf).map_err(|_| {
+                        ClientError::local("clipboard stdin must be valid UTF-8 text", None)
+                    })?
+                }
+            };
+            if content.len() > 65_536 {
+                return Err(ClientError::local(
+                    "clipboard text exceeds the 65536-byte (64 KiB) limit",
+                    None,
+                ));
+            }
+            let len = content.len();
+            let req = ClipboardRequest {
+                action: ClipboardAction::Set,
+                text: Some(content),
+                paste: Some(paste),
+            };
+            let resp = ctx.client.guest_clipboard(m.id, &req).await?;
+            let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+            let msg = if resp.pasted {
+                format!(
+                    "Wrote {len} bytes to {} clipboard and sent Ctrl+V.\n",
+                    m.name
+                )
+            } else {
+                format!("Wrote {len} bytes to {} clipboard.\n", m.name)
+            };
+            ctx.emit(&raw, msg);
+            Ok(())
+        }
+    }
 }
 
 /// Unlock or sign into a running guest's console desktop (`labctl unlock`).
@@ -920,12 +1090,76 @@ mod tests {
                 .is_err()
         );
 
-        // Screenshot `-o -` parses cleanly.
-        let cli = Cli::try_parse_from(["labctl", "screenshot", "web-1", "-o", "-"]).unwrap();
+        // Screenshot `-o - --grid --region 10,20,300,200` parses cleanly.
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "screenshot",
+            "web-1",
+            "-o",
+            "-",
+            "--grid",
+            "--region",
+            "10,20,300,200",
+        ])
+        .unwrap();
         match cli.command {
-            Command::Screenshot { machine, output } => {
+            Command::Screenshot {
+                machine,
+                output,
+                grid,
+                region,
+            } => {
                 assert_eq!(machine, "web-1");
                 assert_eq!(output, Some(PathBuf::from("-")));
+                assert!(grid);
+                assert_eq!(region.as_deref(), Some("10,20,300,200"));
+                assert_eq!(parse_region("10,20,300,200").unwrap(), (10, 20, 300, 200));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(parse_region("10,20,0,200").is_err());
+        assert!(parse_region("10,20,300").is_err());
+
+        // `ui-tree` and `clipboard` parse cleanly.
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "ui-tree",
+            "win11-1",
+            "--window",
+            "Notepad",
+            "--max-depth",
+            "4",
+            "--max-elements",
+            "200",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::UiTree {
+                machine,
+                window,
+                max_depth,
+                max_elements,
+            } => {
+                assert_eq!(machine, "win11-1");
+                assert_eq!(window.as_deref(), Some("Notepad"));
+                assert_eq!(max_depth, Some(4));
+                assert_eq!(max_elements, Some(200));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["labctl", "clipboard", "win11-1", "set", "hello", "--paste"])
+                .unwrap();
+        match cli.command {
+            Command::Clipboard {
+                machine,
+                action: ClipboardCommand::Set { text, stdin, paste },
+            } => {
+                assert_eq!(machine, "win11-1");
+                assert_eq!(text.as_deref(), Some("hello"));
+                assert!(!stdin);
+                assert!(paste);
             }
             other => panic!("unexpected command: {other:?}"),
         }

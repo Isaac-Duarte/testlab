@@ -91,6 +91,8 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         guest::send_keys,
         guest::mouse,
         guest::wait_guest,
+        guest::ui_tree,
+        guest::clipboard,
         snapshots::list_snapshots,
         snapshots::create_snapshot,
         snapshots::revert_snapshot,
@@ -196,6 +198,13 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         lab_core::MouseAction,
         lab_core::MouseRequest,
         lab_core::MouseResponse,
+        lab_core::UiTreeRequest,
+        lab_core::UiWindow,
+        lab_core::UiElement,
+        lab_core::UiTreeResponse,
+        lab_core::ClipboardAction,
+        lab_core::ClipboardRequest,
+        lab_core::ClipboardResponse,
         lab_core::CatalogResponse,
         lab_core::CatalogOs,
         lab_core::CatalogPreset,
@@ -330,6 +339,8 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .route("/machines/{id}/keys", post(guest::send_keys))
         .route("/machines/{id}/mouse", post(guest::mouse))
         .route("/machines/{id}/wait-guest", post(guest::wait_guest))
+        .route("/machines/{id}/ui-tree", post(guest::ui_tree))
+        .route("/machines/{id}/clipboard", post(guest::clipboard))
         .route(
             "/machines/{id}/snapshots",
             get(snapshots::list_snapshots).post(snapshots::create_snapshot),

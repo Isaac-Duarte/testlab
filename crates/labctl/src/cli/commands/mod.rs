@@ -245,7 +245,12 @@ pub(crate) async fn dispatch_api(
             timeout,
             wait_for_reboot,
         } => return guest::wait_guest(ctx, &machine, timeout, wait_for_reboot).await,
-        Command::Screenshot { machine, output } => guest::screenshot(ctx, &machine, output).await?,
+        Command::Screenshot {
+            machine,
+            output,
+            grid,
+            region,
+        } => guest::screenshot(ctx, &machine, output, grid, region).await?,
         Command::Cp {
             src,
             dst,
@@ -285,6 +290,13 @@ pub(crate) async fn dispatch_api(
             )
             .await?;
         }
+        Command::UiTree {
+            machine,
+            window,
+            max_depth,
+            max_elements,
+        } => guest::ui_tree(ctx, &machine, window, max_depth, max_elements).await?,
+        Command::Clipboard { machine, action } => guest::clipboard(ctx, &machine, action).await?,
         Command::Net {
             machine,
             condition,

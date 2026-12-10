@@ -1,7 +1,7 @@
 //! Stdio Model Context Protocol (MCP) server for AI-driven VM and ControlUp agent testing.
 //!
 //! Thin transport wrapper delegating all JSON-RPC 2.0 protocol handling, schema definitions,
-//! and 38 tool implementations to the shared [`lab_mcp`] crate over [`crate::client::Client`].
+//! and 40 tool implementations to the shared [`lab_mcp`] crate over [`crate::client::Client`].
 
 pub use lab_mcp::{McpConfig, protocol, schema, tools};
 

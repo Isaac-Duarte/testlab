@@ -77,6 +77,7 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         machines::hibernate_machine,
         machines::reboot_machine,
         machines::resize_machine,
+        machines::clone_machine,
         machines::delete_machine,
         archive::archive_machine,
         archive::restore_machine,
@@ -183,6 +184,7 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         lab_core::DeleteMachineRequest,
         lab_core::UpdateMachineRequest,
         lab_core::ResizeMachineRequest,
+        lab_core::CloneMachineRequest,
         lab_core::CreateSnapshotRequest,
         lab_core::UpdateUserRequest,
         lab_core::ConsoleProtocol,
@@ -326,6 +328,7 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         )
         .route("/machines/{id}/reboot", post(machines::reboot_machine))
         .route("/machines/{id}/resize", post(machines::resize_machine))
+        .route("/machines/{id}/clone", post(machines::clone_machine))
         .route(
             "/machines/{id}/expiry",
             axum::routing::put(lifecycle::set_expiry),

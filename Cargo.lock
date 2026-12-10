@@ -1226,6 +1226,7 @@ dependencies = [
  "roxmltree",
  "serde_json",
  "sha2",
+ "tempfile",
  "time",
  "tokio",
  "tracing",

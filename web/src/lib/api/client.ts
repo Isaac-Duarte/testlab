@@ -11,6 +11,7 @@ import type { AuditEntry } from './types/AuditEntry.js';
 import type { AuditQuery } from './types/AuditQuery.js';
 import type { BuildImageRequest } from './types/BuildImageRequest.js';
 import type { CatalogResponse } from './types/CatalogResponse.js';
+import type { CloneMachineRequest } from './types/CloneMachineRequest.js';
 import type { CreateMachineRequest } from './types/CreateMachineRequest.js';
 import type { CreateMachineResponse } from './types/CreateMachineResponse.js';
 import type { CreateMachinesRequest } from './types/CreateMachinesRequest.js';
@@ -268,6 +269,9 @@ export const api = {
 	/** Change a machine's vCPU, RAM, and/or (grow-only) disk size (owner or admin). */
 	resizeMachine: (id: string, req: ResizeMachineRequest) =>
 		request<Job, ResizeMachineRequest>('POST', `/machines/${enc(id)}/resize`, req),
+	/** Fork/clone a machine (or one of its snapshots) into a new independent machine. */
+	cloneMachine: (id: string, req: CloneMachineRequest) =>
+		request<CreateMachineResponse, CloneMachineRequest>('POST', `/machines/${enc(id)}/clone`, req),
 
 	snapshots: (id: string, signal?: AbortSignal) =>
 		get<Snapshot[]>(`/machines/${enc(id)}/snapshots`, signal),

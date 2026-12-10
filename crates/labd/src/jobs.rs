@@ -29,12 +29,18 @@ pub const BUSY_HINT: &str =
 struct Active {
     token: CancellationToken,
     machine_id: Option<Uuid>,
+    /// Additional machines locked for the duration of this job (e.g. clone source machine).
+    extra_machines: Vec<Uuid>,
     /// The job's task, set right after it is spawned.
     task: Option<AbortHandle>,
     since: Instant,
 }
 
 impl Active {
+    fn locks(&self, machine_id: Uuid) -> bool {
+        self.machine_id == Some(machine_id) || self.extra_machines.contains(&machine_id)
+    }
+
     /// Nothing will ever finish this job: its task ended (it panicked, or was aborted)
     /// without freeing the entry, or it never got a task at all.
     fn orphaned(&self) -> bool {
@@ -52,6 +58,8 @@ const NO_TASK_GRACE: Duration = Duration::from_secs(60);
 pub struct JobSpec {
     pub kind: JobKind,
     pub machine_id: Option<Uuid>,
+    /// Additional machines to hold busy while this job is queued or running (e.g. clone source).
+    pub extra_machines: Vec<Uuid>,
     pub user_id: Uuid,
     pub message: String,
     pub steps: Vec<String>,
@@ -204,11 +212,11 @@ impl JobManager {
         }
     }
 
-    /// Is a queued/running job attached to this machine?
+    /// Is a queued/running job attached to or locking this machine?
     pub fn machine_busy(&self, machine_id: Uuid) -> bool {
         crate::lock_unpoison(&self.active)
             .values()
-            .any(|a| a.machine_id == Some(machine_id))
+            .any(|a| a.locks(machine_id))
     }
 
     pub fn ensure_idle(&self, machine_id: Uuid) -> LabResult<()> {
@@ -262,6 +270,7 @@ impl JobManager {
             JobSpec {
                 kind,
                 machine_id,
+                extra_machines: Vec::new(),
                 user_id,
                 message: message.into(),
                 steps,
@@ -283,6 +292,7 @@ impl JobManager {
         let JobSpec {
             kind,
             machine_id,
+            extra_machines,
             user_id,
             message,
             steps,
@@ -292,9 +302,11 @@ impl JobManager {
         let token = CancellationToken::new();
         {
             let mut active = crate::lock_unpoison(&self.active);
-            if let Some(m) = machine_id
-                && active.values().any(|a| a.machine_id == Some(m))
-            {
+            let conflict = machine_id
+                .into_iter()
+                .chain(extra_machines.iter().copied())
+                .any(|m| active.values().any(|a| a.locks(m)));
+            if conflict {
                 return Err(LabError::conflict(
                     "Another operation is already running on this machine",
                     Some(BUSY_HINT),
@@ -305,6 +317,7 @@ impl JobManager {
                 Active {
                     token: token.clone(),
                     machine_id,
+                    extra_machines,
                     task: None,
                     since: Instant::now(),
                 },

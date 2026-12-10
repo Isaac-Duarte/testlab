@@ -38,6 +38,9 @@ export function machine(p: Partial<Machine> = {}): Machine {
 		state_changed_at: '2026-12-01T10:05:00Z',
 		disk_used_gib: null,
 		archive: null,
+		forked_from_machine_id: null,
+		forked_from_machine_name: null,
+		forked_from_snapshot: null,
 		...p
 	};
 }

@@ -18,6 +18,7 @@
 		catalogQuery,
 		getSession,
 		machineQuery,
+		machinesQuery,
 		recordingsQuery,
 		snapshotsQuery
 	} from '#lib/data/queries.svelte.js';
@@ -33,6 +34,7 @@
 	import ArchiveDialog from '#lib/machines/ArchiveDialog.svelte';
 	import ArchivedPanel from '#lib/machines/ArchivedPanel.svelte';
 	import AgentTab from '#lib/machines/AgentTab.svelte';
+	import CloneDialog from '#lib/machines/CloneDialog.svelte';
 	import CreatingView from '#lib/machines/CreatingView.svelte';
 	import DeleteDialog from '#lib/machines/DeleteDialog.svelte';
 	import MakeImageDialog from '#lib/machines/MakeImageDialog.svelte';
@@ -99,8 +101,23 @@
 	let restoreOpen = $state(false);
 	let makeImageOpen = $state(false);
 	let resizeOpen = $state(false);
+	let cloneOpen = $state(false);
+	let cloneSnapshot = $state<string | null>(null);
 
 	const m = $derived(machine.data);
+	const allMachines = machinesQuery();
+	const forkSourceExists = $derived(
+		!!m?.forked_from_machine_id &&
+			(allMachines.data ?? []).some((x) => x.id === m.forked_from_machine_id)
+	);
+	const forkSourceLabel = $derived(
+		m?.forked_from_machine_name ?? m?.forked_from_machine_id?.slice(0, 8) ?? ''
+	);
+
+	function openClone(snap: string | null = null) {
+		cloneSnapshot = snap;
+		cloneOpen = true;
+	}
 	const job = $derived(m ? jobs.activeFor(m.id) : undefined);
 	const look = $derived(m ? machineStatus(m.state, job) : null);
 	const canUse = $derived(m ? session.canUse(m) : false);
@@ -169,11 +186,19 @@
 				run: () => void stopMachine(m, true)
 			});
 		}
-		if (!canManage) return items;
 		if (m.state === 'archived') {
-			items.push({ label: 'Delete machine…', red: true, run: () => (deleteOpen = true) });
+			if (canManage)
+				items.push({ label: 'Delete machine…', red: true, run: () => (deleteOpen = true) });
 			return items;
 		}
+		if (canUse) {
+			items.push({
+				label: 'Clone / Fork…',
+				aside: 'independent copy',
+				run: () => openClone(null)
+			});
+		}
+		if (!canManage) return items;
 		if (clean) items.push({ label: 'Reset to clean…', run: () => (resetOpen = true) });
 		items.push({
 			label: m.shared ? 'Stop sharing' : 'Share',
@@ -251,6 +276,17 @@
 							<span class="sm muted">{osLabel(m)}, {sizeLine(m.resources)}.</span>
 							{#if m.imported}<span class="chip">Imported</span>{/if}
 							{#if m.shared}<span class="chip">Shared</span>{/if}
+							{#if m.forked_from_machine_id || m.forked_from_machine_name}
+								<span class="xs muted">
+									Forked from
+									{#if forkSourceExists && m.forked_from_machine_id}
+										<a href="/machines/{m.forked_from_machine_id}">{forkSourceLabel}</a>
+									{:else}
+										{forkSourceLabel}
+									{/if}{#if m.forked_from_snapshot}
+										<span> (@ <span class="mono">{m.forked_from_snapshot}</span>)</span>{/if}
+								</span>
+							{/if}
 							<NetBadge {m} />
 							{#if viewers}
 								<span class="chip accent" title={viewerTip}>
@@ -418,7 +454,14 @@
 					/>
 				</Tabs.Content>
 				<Tabs.Content value="snapshots" style="padding-top:24px">
-					<SnapshotsTab {m} {canUse} {canManage} query={snapshots} bind:formOpen={snapFormOpen} />
+					<SnapshotsTab
+						{m}
+						{canUse}
+						{canManage}
+						query={snapshots}
+						bind:formOpen={snapFormOpen}
+						onfork={(snap: string) => openClone(snap)}
+					/>
 				</Tabs.Content>
 				<Tabs.Content value="recordings" style="padding-top:24px">
 					<RecordingsTab {m} {canUse} {canManage} query={recordings} />
@@ -452,6 +495,11 @@
 			/>{/if}
 		{#if canManage && archived}<RestoreDialog bind:open={restoreOpen} {m} />{/if}
 		{#if canManage && !archived && !m.imported}<ResizeDialog bind:open={resizeOpen} {m} />{/if}
+		{#if canUse && !archived && !creating}<CloneDialog
+				bind:open={cloneOpen}
+				{m}
+				snapshot={cloneSnapshot}
+			/>{/if}
 		{#if canMakeImage}<MakeImageDialog bind:open={makeImageOpen} {m} />{/if}
 	{:else if machine.isPending}
 		<div class="stack" style="gap:14px" aria-busy="true">

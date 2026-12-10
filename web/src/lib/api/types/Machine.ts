@@ -107,4 +107,16 @@ stats?: MachineStats,
  * Active browser console sessions connected to this machine (in-memory; omitted when
  * no console is open).
  */
-active_consoles?: Array<ActiveConsoleSession>, };
+active_consoles?: Array<ActiveConsoleSession>, 
+/**
+ * Source machine ID if this machine was forked/cloned from another machine.
+ */
+forked_from_machine_id: string | null, 
+/**
+ * Source machine display name at the time of forking (kept even if the source is deleted).
+ */
+forked_from_machine_name: string | null, 
+/**
+ * Source snapshot name if this machine was forked from a specific snapshot.
+ */
+forked_from_snapshot: string | null, };

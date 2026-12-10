@@ -888,7 +888,8 @@ pub fn check_api_token_route(
             | [
                 "machines",
                 _,
-                "start" | "stop" | "hibernate" | "reboot" | "resize" | "snapshots" | "make-image",
+                "start" | "stop" | "hibernate" | "reboot" | "resize" | "clone" | "snapshots"
+                | "make-image",
             ]
             | ["machines", _, "snapshots", _, "revert"]
             | ["jobs", _, "cancel"],
@@ -997,7 +998,9 @@ pub async fn require_user(
     let path = req.uri().path();
     let norm_path = path.strip_prefix("/api").unwrap_or(path);
     if *req.method() == Method::POST {
-        if (norm_path == "/machines" || norm_path == "/machines/batch")
+        if (norm_path == "/machines"
+            || norm_path == "/machines/batch"
+            || (norm_path.starts_with("/machines/") && norm_path.ends_with("/clone")))
             && let Err(retry) = st.ratelimit.machine_create.check(&actor_key)
         {
             return Ok(too_many_requests(

@@ -47,6 +47,7 @@ Test machines.
 | `DELETE` | `/api/machines/{id}` | Delete a machine and its disks. `confirm_name` must equal the machine's name. Imported machines (ones Testlab didn't create) can't be deleted here. |
 | `POST` | `/api/machines/{id}/archive` | Archive a machine: stop it, copy it into the archive (self-contained, compressed), then remove its VM and disk. It stays listed as archived until restored or deleted. |
 | `POST` | `/api/machines/{id}/clipboard` | Read or write the active guest desktop clipboard (`POST /api/machines/{id}/clipboard`). Clipboard text is never logged to audit records, tracing, or error messages. |
+| `POST` | `/api/machines/{id}/clone` | Fork/clone a machine (or one of its snapshots) into a new independent machine owned by the caller. Returns 202 Accepted with the new machine and clone job. |
 | `POST` | `/api/machines/{id}/console` | Get a single-use token (valid 60 s) to open a machine's console in the browser. |
 | `POST` | `/api/machines/{id}/exec` | Run a command inside a running machine via the guest agent. |
 | `PUT` | `/api/machines/{id}/expiry` | Owner or admin: when the machine deletes itself, as days from now (1-365), or `null` for never. Only machines Testlab created can delete themselves. Audited (`machine.expiry`). |

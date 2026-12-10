@@ -28,13 +28,15 @@
 		canUse,
 		canManage,
 		query,
-		formOpen = $bindable(false)
+		formOpen = $bindable(false),
+		onfork
 	}: {
 		m: Machine;
 		canUse: boolean;
 		canManage: boolean;
 		query: CreateQueryResult<Snapshot[]>;
 		formOpen?: boolean;
+		onfork?: (snapshotName: string) => void;
 	} = $props();
 	const session = getSession();
 	// A base image with the agent: clean has it too (Reset to clean keeps it).
@@ -221,27 +223,39 @@
 									</span>{#if meta(s)}<span>, {meta(s)}</span>{/if}
 								</span>
 							</div>
-							{#if canManage}
+							{#if canUse || canManage}
 								<div class="row" style="gap:6px">
-									<button
-										type="button"
-										class="btn btn-sec btn-sm"
-										disabled={working || blocked}
-										onclick={() => ((revertTo = s), (revertOpen = true))}
-									>
-										{clean ? 'Reset to clean' : 'Go back to this'}
-									</button>
-									<Tip text={delLabel}>
+									{#if canUse && onfork}
 										<button
 											type="button"
-											class="btn btn-gh btn-sm btn-icon"
-											aria-label={delLabel}
-											aria-disabled={clean || working}
-											onclick={() => !clean && !working && ((deleting = s), (deleteOpen = true))}
+											class="btn btn-sec btn-sm"
+											disabled={working || blocked}
+											onclick={() => onfork(s.name)}
 										>
-											<Icon name="trash" size={15} />
+											<Icon name="fork" size={14} />Fork
 										</button>
-									</Tip>
+									{/if}
+									{#if canManage}
+										<button
+											type="button"
+											class="btn btn-sec btn-sm"
+											disabled={working || blocked}
+											onclick={() => ((revertTo = s), (revertOpen = true))}
+										>
+											{clean ? 'Reset to clean' : 'Go back to this'}
+										</button>
+										<Tip text={delLabel}>
+											<button
+												type="button"
+												class="btn btn-gh btn-sm btn-icon"
+												aria-label={delLabel}
+												aria-disabled={clean || working}
+												onclick={() => !clean && !working && ((deleting = s), (deleteOpen = true))}
+											>
+												<Icon name="trash" size={15} />
+											</button>
+										</Tip>
+									{/if}
 								</div>
 							{/if}
 						</div>

@@ -50,6 +50,41 @@ describe('describeAudit', () => {
 		).toContain('(automatic, at creation)');
 	});
 
+	it('describes machine cloning and snapshot forking', () => {
+		expect(
+			describeAudit(
+				entry('machine.clone', {
+					name: 'win11-fork',
+					source_machine_name: 'win11-base',
+					snapshot: 'clean',
+					start: true
+				})
+			)
+		).toMatchObject({
+			what: 'Forked machine from snapshot',
+			on: 'win11-fork',
+			details: 'from win11-base (@ clean), started',
+			group: 'machines',
+			tone: 'ok'
+		});
+		expect(
+			describeAudit(
+				entry('machine.clone', {
+					name: 'win11-copy',
+					source_machine_name: 'win11-base',
+					snapshot: null,
+					start: false
+				})
+			)
+		).toMatchObject({
+			what: 'Cloned machine',
+			on: 'win11-copy',
+			details: 'from win11-base',
+			group: 'machines',
+			tone: 'ok'
+		});
+	});
+
 	it('describes host and setting changes as admin entries', () => {
 		const h = describeAudit(
 			entry('host.update', { memory_reserve_mib: { before: 16384, after: 8192 } }, null)

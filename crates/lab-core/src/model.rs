@@ -210,6 +210,15 @@ api_type! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<ActiveConsoleSession>>", optional)]
         pub active_consoles: Vec<ActiveConsoleSession>,
+        /// Source machine ID if this machine was forked/cloned from another machine.
+        #[serde(default)]
+        pub forked_from_machine_id: Option<Uuid>,
+        /// Source machine display name at the time of forking (kept even if the source is deleted).
+        #[serde(default)]
+        pub forked_from_machine_name: Option<String>,
+        /// Source snapshot name if this machine was forked from a specific snapshot.
+        #[serde(default)]
+        pub forked_from_snapshot: Option<String>,
     }
 
     pub struct Snapshot {
@@ -238,6 +247,8 @@ api_type! {
         MakeImage,
         /// Change a machine's CPU, memory, and/or disk allocation.
         ResizeMachine,
+        /// Fork/clone an existing machine or snapshot into a new independent machine.
+        Clone,
     }
 
     #[derive(Copy, Eq, Hash)]

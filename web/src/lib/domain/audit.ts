@@ -95,6 +95,23 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				tone: 'ok'
 			};
 		}
+		case 'machine.clone': {
+			const src = str(d.source_machine_name);
+			const from = src
+				? snap
+					? `from ${src} (@ ${snap})`
+					: `from ${src}`
+				: snap
+					? `@ ${snap}`
+					: '';
+			return {
+				what: snap ? 'Forked machine from snapshot' : 'Cloned machine',
+				on: name,
+				details: [from, d.start ? 'started' : ''].filter(Boolean).join(', '),
+				group: 'machines',
+				tone: 'ok'
+			};
+		}
 		case 'machine.network':
 			return {
 				what: 'Changed the network',

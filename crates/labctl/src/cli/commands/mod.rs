@@ -179,6 +179,7 @@ pub(crate) async fn dispatch_api(
         }
         Command::Start { machine } => machines::start(ctx, &machine).await?,
         Command::Stop { machine, force } => machines::stop(ctx, &machine, force).await?,
+        Command::Hibernate { machine } => machines::hibernate(ctx, &machine).await?,
         Command::Reboot { machine } => machines::reboot(ctx, &machine).await?,
         Command::Resize {
             machine,
@@ -198,6 +199,30 @@ pub(crate) async fn dispatch_api(
                     memory_gib,
                     disk_gib,
                     restart,
+                    wait,
+                },
+            )
+            .await?;
+        }
+        Command::Recordings { machine } => machines::recordings(ctx, &machine).await?,
+        Command::Clone {
+            source,
+            name,
+            snapshot,
+            start,
+            notes,
+            expires,
+            wait,
+        } => {
+            machines::clone(
+                ctx,
+                machines::CloneArgs {
+                    source,
+                    name,
+                    snapshot,
+                    start,
+                    notes,
+                    expires,
                     wait,
                 },
             )

@@ -119,10 +119,11 @@
 			? `The host has ${gb(c.memory_total_mib)}, of which ${gb(c.memory_reserved_mib)} is held back for other services, leaving ${gb(c.memory_total_mib - c.memory_reserved_mib)} for machines. The bar on Machines shows current use.`
 			: 'Part of the host’s RAM is held back for other services; the rest is for machines. The bar on Machines shows current use.';
 		const h = lifecycle.data?.idle_stop_hours;
+		const idleVerb = lifecycle.data?.idle_action === 'hibernate' ? 'hibernate' : 'stop';
 		const idleAnswer =
 			h === 0
 				? 'Testlab doesn’t stop idle machines on this host right now. Check its Activity tab for who stopped it.'
-				: `Running machines stop after ${h ?? 'a few'} h without use (no console open, no job and no action on them) to free RAM for others. The card warns an hour before. For long tests, turn on Keep running on the machine page.`;
+				: `Running machines ${idleVerb} after ${h ?? 'a few'} h without use (no console open, no job and no action on them) to free RAM for others. The card warns an hour before. For long tests, turn on Keep running on the machine page.`;
 		const faq: { q: string; a: string; doc: DocPage; about: string }[] = [
 			{
 				q: 'Why can’t I start my machine?',

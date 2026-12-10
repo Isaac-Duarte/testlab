@@ -4,7 +4,13 @@
 	import { Tabs } from 'bits-ui';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { rebootMachine, setShared, startMachine, stopMachine } from '#lib/data/actions.js';
+	import {
+		hibernateMachine,
+		rebootMachine,
+		setShared,
+		startMachine,
+		stopMachine
+	} from '#lib/data/actions.js';
 	import { agentProfilesQuery } from '#lib/data/agent.svelte.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { live } from '#lib/data/live.svelte.js';
@@ -12,8 +18,11 @@
 		catalogQuery,
 		getSession,
 		machineQuery,
+		machinesQuery,
+		recordingsQuery,
 		snapshotsQuery
 	} from '#lib/data/queries.svelte.js';
+	import { viewerCountLabel, viewerSummaryTooltip } from '#lib/console/recording-player.js';
 	import { usableProfiles } from '#lib/domain/agent.js';
 	import { about, kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
 	import { firstName, sizeLine, timeLeft } from '#lib/domain/format.js';
@@ -25,10 +34,12 @@
 	import ArchiveDialog from '#lib/machines/ArchiveDialog.svelte';
 	import ArchivedPanel from '#lib/machines/ArchivedPanel.svelte';
 	import AgentTab from '#lib/machines/AgentTab.svelte';
+	import CloneDialog from '#lib/machines/CloneDialog.svelte';
 	import CreatingView from '#lib/machines/CreatingView.svelte';
 	import DeleteDialog from '#lib/machines/DeleteDialog.svelte';
 	import MakeImageDialog from '#lib/machines/MakeImageDialog.svelte';
 	import OverviewTab from '#lib/machines/OverviewTab.svelte';
+	import RecordingsTab from '#lib/machines/RecordingsTab.svelte';
 	import ResizeDialog from '#lib/machines/ResizeDialog.svelte';
 	import RestoreDialog from '#lib/machines/RestoreDialog.svelte';
 	import RevertDialog from '#lib/machines/RevertDialog.svelte';
@@ -60,9 +71,13 @@
 			machine.data.state !== 'archived' &&
 			!live.deleted[id]
 	);
+	const recordings = recordingsQuery(
+		() => id,
+		() => !!machine.data && machine.data.state !== 'creating' && !live.deleted[id]
+	);
 
-	type Tab = 'overview' | 'snapshots' | 'agent' | 'activity';
-	const TABS: Tab[] = ['overview', 'snapshots', 'agent', 'activity'];
+	type Tab = 'overview' | 'snapshots' | 'recordings' | 'agent' | 'activity';
+	const TABS: Tab[] = ['overview', 'snapshots', 'recordings', 'agent', 'activity'];
 	let tab = $state<Tab>(
 		TABS.includes(page.url.searchParams.get('tab') as Tab)
 			? (page.url.searchParams.get('tab') as Tab)
@@ -86,8 +101,23 @@
 	let restoreOpen = $state(false);
 	let makeImageOpen = $state(false);
 	let resizeOpen = $state(false);
+	let cloneOpen = $state(false);
+	let cloneSnapshot = $state<string | null>(null);
 
 	const m = $derived(machine.data);
+	const allMachines = machinesQuery();
+	const forkSourceExists = $derived(
+		!!m?.forked_from_machine_id &&
+			(allMachines.data ?? []).some((x) => x.id === m.forked_from_machine_id)
+	);
+	const forkSourceLabel = $derived(
+		m?.forked_from_machine_name ?? m?.forked_from_machine_id?.slice(0, 8) ?? ''
+	);
+
+	function openClone(snap: string | null = null) {
+		cloneSnapshot = snap;
+		cloneOpen = true;
+	}
 	const job = $derived(m ? jobs.activeFor(m.id) : undefined);
 	const look = $derived(m ? machineStatus(m.state, job) : null);
 	const canUse = $derived(m ? session.canUse(m) : false);
@@ -108,6 +138,11 @@
 			(look?.tone === 'busy' || ['creating', 'starting', 'stopping', 'deleting'].includes(m.state))
 	);
 	const terminal = $derived(m ? opensTerminal(m) : false);
+	const viewers = $derived(viewerCountLabel(m?.active_consoles));
+	const viewerTip = $derived(
+		viewerSummaryTooltip(m?.active_consoles, (l) => session.nameOfLogin(l))
+	);
+	const hasActiveRecording = $derived(!!m?.active_consoles?.some((s) => s.recording_id !== null));
 	const clean = $derived(snapshots.data?.find((s) => s.name === 'clean'));
 	// Right after a reset to clean the agent is gone, so Install agent is promoted to
 	// the main action, when some profile can install it on this system.
@@ -128,7 +163,17 @@
 		if (!m) return [];
 		const items: MenuItem[] = [];
 		if (m.state === 'running') {
-			items.push({ label: 'Restart', run: () => void rebootMachine(m) });
+			items.push({
+				label: 'Record session',
+				aside: 'opens console',
+				run: () => void goto(`/machines/${m.id}/console?record=1`)
+			});
+			items.push({
+				label: 'Watch and record',
+				aside: 'read-only',
+				run: () => void goto(`/machines/${m.id}/console?watch=1&record=1`)
+			});
+			items.push({ label: 'Restart', sep: true, run: () => void rebootMachine(m) });
 			items.push({
 				label: 'Force stop',
 				aside: 'when Stop hangs',
@@ -141,11 +186,20 @@
 				run: () => void stopMachine(m, true)
 			});
 		}
-		if (!canManage) return items;
 		if (m.state === 'archived') {
-			items.push({ label: 'Delete machine…', red: true, run: () => (deleteOpen = true) });
+			if (canManage)
+				items.push({ label: 'Delete machine…', red: true, run: () => (deleteOpen = true) });
 			return items;
 		}
+		if (canUse) {
+			items.push({
+				label: 'Clone / Fork…',
+				aside: m.state === 'hibernated' ? 'resume or force stop first' : 'independent copy',
+				disabled: m.state === 'hibernated',
+				run: () => openClone(null)
+			});
+		}
+		if (!canManage) return items;
 		if (clean) items.push({ label: 'Reset to clean…', run: () => (resetOpen = true) });
 		items.push({
 			label: m.shared ? 'Stop sharing' : 'Share',
@@ -223,7 +277,26 @@
 							<span class="sm muted">{osLabel(m)}, {sizeLine(m.resources)}.</span>
 							{#if m.imported}<span class="chip">Imported</span>{/if}
 							{#if m.shared}<span class="chip">Shared</span>{/if}
+							{#if m.forked_from_machine_id || m.forked_from_machine_name}
+								<span class="xs muted">
+									Forked from
+									{#if forkSourceExists && m.forked_from_machine_id}
+										<a href="/machines/{m.forked_from_machine_id}">{forkSourceLabel}</a>
+									{:else}
+										{forkSourceLabel}
+									{/if}{#if m.forked_from_snapshot}
+										<span> (@ <span class="mono">{m.forked_from_snapshot}</span>)</span>{/if}
+								</span>
+							{/if}
 							<NetBadge {m} />
+							{#if viewers}
+								<span class="chip accent" title={viewerTip}>
+									<Icon name="eye" size={13} />{viewers}
+								</span>
+							{/if}
+							{#if hasActiveRecording}
+								<span class="chip warn">Recording</span>
+							{/if}
 						</div>
 					</div>
 				</div>
@@ -249,9 +322,15 @@
 							<button type="button" class="btn btn-gh" onclick={takeSnapshot}>
 								<Icon name="snapshot" />Take snapshot
 							</button>
+							<button type="button" class="btn btn-sec" onclick={() => hibernateMachine(m)}>
+								<Icon name="moon" />Hibernate
+							</button>
 							<button type="button" class="btn btn-sec" onclick={() => stopMachine(m)}>
 								<Icon name="stop" />Stop
 							</button>
+							<a class="btn btn-sec" href="/machines/{m.id}/console?watch=1">
+								<Icon name="eye" />Watch (read-only)
+							</a>
 							{#if agentFirst}
 								<a class="btn btn-sec" href="/machines/{m.id}/console">
 									<Icon name={terminal ? 'terminal' : 'desktop'} />{terminal
@@ -268,6 +347,13 @@
 										: 'Open desktop'}
 								</a>
 							{/if}
+						{:else if m.state === 'hibernated'}
+							<button type="button" class="btn btn-sec" onclick={() => stopMachine(m, true)}>
+								<Icon name="stop" />Discard saved state
+							</button>
+							<button type="button" class="btn btn-pri btn-lg" onclick={() => startMachine(m)}>
+								<Icon name="play" size={18} />Resume
+							</button>
 						{:else if m.state === 'stopped'}
 							<button type="button" class="btn btn-gh" onclick={takeSnapshot}>
 								<Icon name="snapshot" />Take snapshot
@@ -348,6 +434,11 @@
 					<Tabs.Trigger class="tab" value="snapshots">
 						Snapshots{#if snapshots.data}<span class="count">{snapshots.data.length}</span>{/if}
 					</Tabs.Trigger>
+					<Tabs.Trigger class="tab" value="recordings">
+						Recordings{#if recordings.data?.length}<span class="count">
+								{recordings.data.length}
+							</span>{/if}
+					</Tabs.Trigger>
 					<Tabs.Trigger class="tab" value="agent">Agent</Tabs.Trigger>
 					<Tabs.Trigger class="tab" value="activity">Activity</Tabs.Trigger>
 				</Tabs.List>
@@ -364,7 +455,17 @@
 					/>
 				</Tabs.Content>
 				<Tabs.Content value="snapshots" style="padding-top:24px">
-					<SnapshotsTab {m} {canUse} {canManage} query={snapshots} bind:formOpen={snapFormOpen} />
+					<SnapshotsTab
+						{m}
+						{canUse}
+						{canManage}
+						query={snapshots}
+						bind:formOpen={snapFormOpen}
+						onfork={(snap: string) => openClone(snap)}
+					/>
+				</Tabs.Content>
+				<Tabs.Content value="recordings" style="padding-top:24px">
+					<RecordingsTab {m} {canUse} {canManage} query={recordings} />
 				</Tabs.Content>
 				<Tabs.Content value="agent" style="padding-top:24px">
 					<AgentTab
@@ -395,6 +496,11 @@
 			/>{/if}
 		{#if canManage && archived}<RestoreDialog bind:open={restoreOpen} {m} />{/if}
 		{#if canManage && !archived && !m.imported}<ResizeDialog bind:open={resizeOpen} {m} />{/if}
+		{#if canUse && !archived && !creating}<CloneDialog
+				bind:open={cloneOpen}
+				{m}
+				snapshot={cloneSnapshot}
+			/>{/if}
 		{#if canMakeImage}<MakeImageDialog bind:open={makeImageOpen} {m} />{/if}
 	{:else if machine.isPending}
 		<div class="stack" style="gap:14px" aria-busy="true">

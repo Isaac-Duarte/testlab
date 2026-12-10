@@ -11,6 +11,10 @@ export const ICONS = {
 	plus: 'M12 5v14M5 12h14',
 	search: 'M11 4.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13ZM16 16l4 4',
 	play: 'M7 5l12 7-12 7Z',
+	pause: 'M7 5h3.5v14H7ZM13.5 5H17v14h-3.5Z',
+	record: 'M12 6a6 6 0 1 1 0 12 6 6 0 0 1 0-12Z',
+	video:
+		'M3.5 7.5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2ZM16.5 10l4-2.5v9l-4-2.5Z',
 	stop: 'M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z',
 	desktop: 'M3 4h18v13H3ZM8 21h8M12 17v4',
 	terminal: 'M5 7l5 5-5 5M12.5 17.5H19',
@@ -47,7 +51,8 @@ export const ICONS = {
 	menu: 'M4 6h16M4 12h16M4 18h16',
 	external: 'M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5',
 	archive: 'M3.5 4.5h17v4h-17ZM5 8.5V19a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8.5M10 12.5h4',
-	drive: 'M4 13l2.5-7.5h11L20 13M4 13h16v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1ZM16.5 16h.01'
+	drive: 'M4 13l2.5-7.5h11L20 13M4 13h16v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1ZM16.5 16h.01',
+	fork: 'M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM18 9a9 9 0 0 1-9 9'
 } as const;
 
 export type IconName = keyof typeof ICONS;

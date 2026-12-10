@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine, DomainSample,
-    ExecOutput, LabError, LabResult, MachineState, OsFamily, Ownership, Provider, ProviderKind,
-    Resources, Snapshot,
+    CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine,
+    DomainSample, ExecOutput, LabError, LabResult, MachineState, OsFamily, Ownership, Provider,
+    ProviderKind, Resources, Snapshot,
 };
 
 #[derive(Debug, Clone)]
@@ -113,6 +113,8 @@ pub const MUTATING_METHODS: &[&str] = &[
     "create",
     "start",
     "stop",
+    "hibernate",
+    "discard_saved_state",
     "reboot",
     "delete",
     "snapshot",
@@ -130,6 +132,7 @@ pub const MUTATING_METHODS: &[&str] = &[
     "flatten_disk",
     "apply_network",
     "resize",
+    "clone_machine",
 ];
 
 /// The error the fake (like the libvirt provider) gives for another instance's VM.
@@ -421,7 +424,42 @@ impl Provider for FakeProvider {
             std::future::pending::<()>().await;
         }
         self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated && !force {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is hibernated"),
+                    Some("Start it to resume, or use Force stop to discard its saved state."),
+                ));
+            }
             vm.state = MachineState::Stopped;
+            Ok(())
+        })
+    }
+
+    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
+        self.mutate("hibernate", backend_ref)?;
+        self.pause().await;
+        self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated {
+                return Ok(());
+            }
+            if vm.state != MachineState::Running {
+                return Err(LabError::invalid(
+                    format!("'{backend_ref}' is not running"),
+                    Some("Start the machine first."),
+                ));
+            }
+            vm.state = MachineState::Hibernated;
+            Ok(())
+        })
+    }
+
+    async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
+        self.mutate("discard_saved_state", backend_ref)?;
+        self.pause().await;
+        self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated {
+                vm.state = MachineState::Stopped;
+            }
             Ok(())
         })
     }
@@ -457,6 +495,12 @@ impl Provider for FakeProvider {
         self.mutate("snapshot", backend_ref)?;
         self.pause().await;
         self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is hibernated"),
+                    Some("Resume it or use Force stop to discard its saved state before taking a snapshot."),
+                ));
+            }
             if vm.snapshots.iter().any(|s| s.name == name) {
                 return Err(LabError::invalid(
                     format!("A snapshot called \"{name}\" already exists"),
@@ -839,6 +883,12 @@ impl Provider for FakeProvider {
     ) -> LabResult<lab_core::MachineExport> {
         self.mutate("export", backend_ref)?;
         let vm = self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is hibernated"),
+                    Some("Resume and stop it, or use Force stop to discard its saved state before archiving."),
+                ));
+            }
             if vm.state != MachineState::Stopped {
                 return Err(LabError::conflict(
                     format!("'{backend_ref}' is running"),
@@ -875,6 +925,12 @@ impl Provider for FakeProvider {
         self.mutate("flatten_disk", backend_ref)?;
         self.pause().await;
         self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is hibernated"),
+                    Some("Resume and stop it, or use Force stop to discard its saved state before making a base image."),
+                ));
+            }
             if vm.state != MachineState::Stopped {
                 return Err(LabError::conflict(
                     format!("'{backend_ref}' is running"),
@@ -987,6 +1043,12 @@ impl Provider for FakeProvider {
                     None,
                 ));
             }
+            if vm.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is hibernated"),
+                    Some("Resume and stop it, or use Force stop to discard its saved state before resizing."),
+                ));
+            }
             if vm.state != MachineState::Stopped {
                 return Err(LabError::conflict(
                     format!("'{backend_ref}' is running"),
@@ -1006,6 +1068,64 @@ impl Provider for FakeProvider {
             vm.resources = resources.clone();
             Ok(())
         })
+    }
+
+    async fn clone_machine(
+        &self,
+        spec: &CloneSpec,
+        progress: lab_core::ProgressFn<'_>,
+    ) -> LabResult<String> {
+        self.mutate("clone_machine", &spec.target_backend_name)?;
+        self.check_access(&spec.source_backend_ref, false)?;
+        self.pause().await;
+        let (src_resources, src_os) = {
+            let vms = self.vms.lock().unwrap();
+            if vms.contains_key(&spec.target_backend_name) {
+                return Err(LabError::conflict(
+                    format!(
+                        "a machine called '{}' already exists",
+                        spec.target_backend_name
+                    ),
+                    Some("Pick another name."),
+                ));
+            }
+            let src = vms
+                .get(&spec.source_backend_ref)
+                .ok_or_else(|| LabError::not_found(format!("VM {}", spec.source_backend_ref)))?;
+            if src.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{}' is hibernated", spec.source_backend_ref),
+                    Some("Resume it or use Force stop to discard its saved state before cloning."),
+                ));
+            }
+            if let Some(ref snap) = spec.snapshot
+                && !src.snapshots.iter().any(|s| s.name == *snap)
+            {
+                return Err(LabError::not_found(format!(
+                    "snapshot '{snap}' of '{}'",
+                    spec.source_backend_ref
+                )));
+            }
+            (src.resources.clone(), src.os)
+        };
+        progress(0.5);
+        let resources = spec.resources.clone().unwrap_or(src_resources);
+        self.vms.lock().unwrap().insert(
+            spec.target_backend_name.clone(),
+            FakeVm {
+                state: MachineState::Stopped,
+                resources,
+                os: src_os,
+                snapshots: vec![],
+                running_snapshots: vec![],
+                ownership: Ownership::Ours,
+                foreign: false,
+                net: lab_core::NetworkPlan::normal(),
+                boots: 0,
+            },
+        );
+        progress(1.0);
+        Ok(spec.target_backend_name.clone())
     }
 }
 

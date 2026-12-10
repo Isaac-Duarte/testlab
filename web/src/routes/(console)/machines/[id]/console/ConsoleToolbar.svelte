@@ -17,12 +17,15 @@
 		phase,
 		live,
 		fit,
+		readOnly = false,
+		recording = false,
 		statusText,
 		fullscreen,
 		onctrlAltDel,
 		ontype,
 		ontoggleFit,
 		ontoggleFullscreen,
+		ontoggleRecord,
 		ondisconnect,
 		onreconnect
 	}: {
@@ -34,12 +37,15 @@
 		phase: ConsolePhase;
 		live: boolean;
 		fit: boolean;
+		readOnly?: boolean;
+		recording?: boolean;
 		statusText: string;
 		fullscreen: boolean;
 		onctrlAltDel: () => void;
 		ontype: (text: string) => void;
 		ontoggleFit: () => void;
 		ontoggleFullscreen: () => void;
+		ontoggleRecord: () => void;
 		ondisconnect: () => void;
 		onreconnect: () => void;
 	} = $props();
@@ -56,8 +62,16 @@
 	}
 
 	const more: MenuItem[] = $derived([
-		...(terminal ? [] : [{ label: 'Send Ctrl+Alt+Del', disabled: !live, run: onctrlAltDel }]),
-		{ label: 'Paste text…', disabled: !live, run: () => (clipInline = true) },
+		...(readOnly || terminal
+			? []
+			: [{ label: 'Send Ctrl+Alt+Del', disabled: !live, run: onctrlAltDel }]),
+		...(readOnly
+			? []
+			: [{ label: 'Paste text…', disabled: !live, run: () => (clipInline = true) }]),
+		{
+			label: recording ? 'Stop recording' : 'Record session',
+			run: ontoggleRecord
+		},
 		{
 			label: !fit ? 'Fit to window' : 'Actual size',
 			disabled: !live,
@@ -78,28 +92,43 @@
 	<span aria-hidden="true" class="sep wide"></span>
 	<span class="who">
 		<span class="mono machine-name">{machineName ?? '…'}</span>
+		{#if readOnly}<span class="pill ro">Read-only</span>{/if}
+		{#if recording && live}<span class="pill rec">
+				<span class="rec-dot" aria-hidden="true"></span>Recording
+			</span>{/if}
 		<span class="state" role="status">{statusText}</span>
 	</span>
 	<span class="wide-flex">
-		{#if !terminal}<button
-				type="button"
-				class="btn btn-gh btn-sm"
-				disabled={!live}
-				onclick={onctrlAltDel}
-			>
-				<Icon name="keyboard" size={15} />Send Ctrl+Alt+Del
-			</button>{/if}
-		{#if canAct && machineName && !imported}<LoginPopover {machineId} {live} {ontype} />{/if}
-		<Popover.Root bind:open={clipOpen}>
-			<Popover.Trigger class="btn btn-gh btn-sm" disabled={!live}>
-				<Icon name="clipboard" size={15} />Clipboard
-			</Popover.Trigger>
-			<Popover.Portal>
-				<Popover.Content class="popover clip" sideOffset={8} align="end">
-					{@render clip('clip-in')}
-				</Popover.Content>
-			</Popover.Portal>
-		</Popover.Root>
+		{#if !readOnly}
+			{#if !terminal}<button
+					type="button"
+					class="btn btn-gh btn-sm"
+					disabled={!live}
+					onclick={onctrlAltDel}
+				>
+					<Icon name="keyboard" size={15} />Send Ctrl+Alt+Del
+				</button>{/if}
+			{#if canAct && machineName && !imported}<LoginPopover {machineId} {live} {ontype} />{/if}
+			<Popover.Root bind:open={clipOpen}>
+				<Popover.Trigger class="btn btn-gh btn-sm" disabled={!live}>
+					<Icon name="clipboard" size={15} />Clipboard
+				</Popover.Trigger>
+				<Popover.Portal>
+					<Popover.Content class="popover clip" sideOffset={8} align="end">
+						{@render clip('clip-in')}
+					</Popover.Content>
+				</Popover.Portal>
+			</Popover.Root>
+		{/if}
+		<button
+			type="button"
+			class="btn btn-gh btn-sm"
+			class:rec-active={recording}
+			aria-pressed={recording}
+			onclick={ontoggleRecord}
+		>
+			<Icon name="record" size={14} />{recording ? 'Stop recording' : 'Record'}
+		</button>
 		<button type="button" class="btn btn-gh btn-sm" disabled={!live} onclick={ontoggleFit}>
 			<Icon name="fit" size={15} />{!fit ? 'Fit to window' : 'Actual size'}
 		</button>
@@ -182,6 +211,35 @@
 		font-size: 12.5px;
 		color: var(--console-subtle);
 		white-space: nowrap;
+	}
+	.pill {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		padding: 2px 8px;
+		border-radius: 999px;
+		font-size: 11.5px;
+		font-weight: 600;
+		white-space: nowrap;
+	}
+	.pill.ro {
+		background: rgb(59 130 246 / 0.18);
+		color: #93c5fd;
+		border: 1px solid rgb(59 130 246 / 0.35);
+	}
+	.pill.rec {
+		background: rgb(239 68 68 / 0.18);
+		color: #fca5a5;
+		border: 1px solid rgb(239 68 68 / 0.35);
+	}
+	.rec-dot {
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+		background: #ef4444;
+	}
+	.bar :global(.btn-gh.rec-active) {
+		color: #fca5a5;
 	}
 	.wide-flex {
 		display: inline-flex;

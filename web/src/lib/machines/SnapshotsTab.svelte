@@ -28,13 +28,15 @@
 		canUse,
 		canManage,
 		query,
-		formOpen = $bindable(false)
+		formOpen = $bindable(false),
+		onfork
 	}: {
 		m: Machine;
 		canUse: boolean;
 		canManage: boolean;
 		query: CreateQueryResult<Snapshot[]>;
 		formOpen?: boolean;
+		onfork?: (snapshotName: string) => void;
 	} = $props();
 	const session = getSession();
 	// A base image with the agent: clean has it too (Reset to clean keeps it).
@@ -57,6 +59,13 @@
 	const names = $derived(list.map((s) => s.name));
 	const current = $derived(list.find((s) => s.is_current));
 	const blocked = $derived(m.state === 'creating' || m.state === 'deleting');
+	const blockedReason = $derived(
+		blocked
+			? 'Available once setup finishes.'
+			: m.state === 'hibernated'
+				? 'Resume or discard saved state before taking a snapshot.'
+				: ''
+	);
 	const working = $derived(!!jobs.activeFor(m.id));
 	const agentSnap = $derived(list.find((s) => s.name === BEFORE_AGENT));
 	const now = $derived(nowLines(current, list.length));
@@ -101,8 +110,8 @@
 				<p class="sm muted" style="margin-top:2px">Newest first.</p>
 			</div>
 			{#if canUse && !formOpen}
-				{#if blocked}
-					<Tip text="Available once setup finishes.">
+				{#if blockedReason}
+					<Tip text={blockedReason}>
 						<button type="button" class="btn btn-sec" disabled>
 							<Icon name="snapshot" />Take snapshot
 						</button>
@@ -214,27 +223,47 @@
 									</span>{#if meta(s)}<span>, {meta(s)}</span>{/if}
 								</span>
 							</div>
-							{#if canManage}
+							{#if canUse || canManage}
 								<div class="row" style="gap:6px">
-									<button
-										type="button"
-										class="btn btn-sec btn-sm"
-										disabled={working || blocked}
-										onclick={() => ((revertTo = s), (revertOpen = true))}
-									>
-										{clean ? 'Reset to clean' : 'Go back to this'}
-									</button>
-									<Tip text={delLabel}>
+									{#if canUse && onfork}
+										{#if m.state === 'hibernated'}
+											<Tip text="Resume or discard saved state before forking.">
+												<button type="button" class="btn btn-sec btn-sm" disabled>
+													<Icon name="fork" size={14} />Fork
+												</button>
+											</Tip>
+										{:else}
+											<button
+												type="button"
+												class="btn btn-sec btn-sm"
+												disabled={working || blocked}
+												onclick={() => onfork(s.name)}
+											>
+												<Icon name="fork" size={14} />Fork
+											</button>
+										{/if}
+									{/if}
+									{#if canManage}
 										<button
 											type="button"
-											class="btn btn-gh btn-sm btn-icon"
-											aria-label={delLabel}
-											aria-disabled={clean || working}
-											onclick={() => !clean && !working && ((deleting = s), (deleteOpen = true))}
+											class="btn btn-sec btn-sm"
+											disabled={working || blocked}
+											onclick={() => ((revertTo = s), (revertOpen = true))}
 										>
-											<Icon name="trash" size={15} />
+											{clean ? 'Reset to clean' : 'Go back to this'}
 										</button>
-									</Tip>
+										<Tip text={delLabel}>
+											<button
+												type="button"
+												class="btn btn-gh btn-sm btn-icon"
+												aria-label={delLabel}
+												aria-disabled={clean || working}
+												onclick={() => !clean && !working && ((deleting = s), (deleteOpen = true))}
+											>
+												<Icon name="trash" size={15} />
+											</button>
+										</Tip>
+									{/if}
 								</div>
 							{/if}
 						</div>

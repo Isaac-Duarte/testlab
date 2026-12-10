@@ -49,6 +49,14 @@ export class ConsoleSession {
 	waitingForBoot = $state(false);
 	/** Fit the remote screen to the window (true) or show it 1:1 (false). */
 	fit = $state(true);
+	/** Read-only watch mode: keyboard/mouse input is disabled and `read_only=true` is requested. */
+	readOnly = $state(false);
+	/** Whether this session requests server-side `.guac` recording. */
+	record = $state(false);
+	/** Recording UUID returned by labd when `record` is active. */
+	recordingId = $state<string | null>(null);
+	/** True when this read-only viewer joined an already-active console session. */
+	joined = $state(false);
 
 	#client: Client | null = null;
 	#tunnel: InstanceType<typeof Guacamole.WebSocketTunnel> | null = null;
@@ -66,8 +74,12 @@ export class ConsoleSession {
 		private machineId: string,
 		private machineName: string,
 		private requested?: ConsoleProtocol,
-		private idleTimeoutMs?: number
-	) {}
+		private idleTimeoutMs?: number,
+		opts?: { readOnly?: boolean; record?: boolean }
+	) {
+		this.readOnly = !!opts?.readOnly;
+		this.record = !!opts?.record;
+	}
 
 	get live() {
 		return this.phase === 'connected';
@@ -165,6 +177,7 @@ export class ConsoleSession {
 	}
 
 	ctrlAltDel() {
+		if (this.readOnly) return;
 		const c = this.#client;
 		if (!c) return;
 		this.#bumpLocalActivity();
@@ -176,11 +189,19 @@ export class ConsoleSession {
 
 	/** Types text into the machine as keystrokes (works without clipboard support in the guest). */
 	typeText(text: string) {
+		if (this.readOnly) return;
 		const c = this.#client;
 		if (!c) return;
 		this.#bumpLocalActivity();
 		for (const [pressed, k] of textToKeyEvents(text)) c.sendKeyEvent(pressed, k);
 		this.#host?.focus();
+	}
+
+	/** Start or stop recording by reconnecting cleanly with the updated `record` setting. */
+	toggleRecording() {
+		this.record = !this.record;
+		if (!this.record) this.recordingId = null;
+		this.reconnect();
 	}
 
 	toggleFit() {
@@ -238,9 +259,11 @@ export class ConsoleSession {
 
 	#onResize = () => {
 		if (!this.#client || this.phase !== 'connected') return;
-		this.#bumpLocalActivity();
-		const s = this.#size();
-		this.#client.sendSize(s.width, s.height);
+		if (!this.readOnly) {
+			this.#bumpLocalActivity();
+			const s = this.#size();
+			this.#client.sendSize(s.width, s.height);
+		}
 		this.#scale();
 	};
 
@@ -284,7 +307,9 @@ export class ConsoleSession {
 			res = await api.openConsole(this.machineId, {
 				...this.#size(),
 				timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-				...(this.requested ? { protocol: this.requested } : {})
+				...(this.requested ? { protocol: this.requested } : {}),
+				...(this.readOnly ? { read_only: true } : {}),
+				...(this.record ? { record: true } : {})
 			});
 		} catch (e) {
 			if (this.#disposed) return;
@@ -299,6 +324,8 @@ export class ConsoleSession {
 		}
 		if (this.#disposed) return;
 		this.protocol = res.protocol;
+		this.recordingId = res.recording_id ?? null;
+		this.joined = !!res.joined;
 		this.phase = this.attempt > 0 ? 'reconnecting' : 'connecting';
 
 		const host = this.#host;
@@ -345,24 +372,26 @@ export class ConsoleSession {
 			}
 		};
 
-		// Guacamole.Mouse cancels mousedown, so focus the box for the keyboard by hand.
-		el.addEventListener('mousedown', () => host.focus());
-		const mouse = new Guacamole.Mouse(el);
-		mouse.onEach(['mousedown', 'mousemove', 'mouseup'], (e) => {
-			this.#bumpLocalActivity();
-			c.sendMouseState((e as Mouse.Event).state, true);
-		});
-		const kb = new Guacamole.Keyboard(host);
-		kb.onkeydown = (k) => {
-			this.#bumpLocalActivity();
-			c.sendKeyEvent(1, k);
-			return false;
-		};
-		kb.onkeyup = (k) => {
-			this.#bumpLocalActivity();
-			c.sendKeyEvent(0, k);
-		};
-		this.#keyboard = kb;
+		if (!this.readOnly) {
+			// Guacamole.Mouse cancels mousedown, so focus the box for the keyboard by hand.
+			el.addEventListener('mousedown', () => host.focus());
+			const mouse = new Guacamole.Mouse(el);
+			mouse.onEach(['mousedown', 'mousemove', 'mouseup'], (e) => {
+				this.#bumpLocalActivity();
+				c.sendMouseState((e as Mouse.Event).state, true);
+			});
+			const kb = new Guacamole.Keyboard(host);
+			kb.onkeydown = (k) => {
+				this.#bumpLocalActivity();
+				c.sendKeyEvent(1, k);
+				return false;
+			};
+			kb.onkeyup = (k) => {
+				this.#bumpLocalActivity();
+				c.sendKeyEvent(0, k);
+			};
+			this.#keyboard = kb;
+		}
 
 		c.connect('token=' + encodeURIComponent(res.token));
 	}

@@ -64,6 +64,11 @@
 			Try again
 		</button>
 		<a class="btn btn-gh btn-sm" {href}>Show details</a>
+	{:else if m.state === 'hibernated'}
+		<button type="button" class="btn btn-pri btn-sm" onclick={() => startMachine(m)}>
+			<Icon name="play" />Resume
+		</button>
+		<a class="btn btn-gh btn-sm" {href}>Details</a>
 	{:else if m.state === 'stopped'}
 		<button type="button" class="btn btn-pri btn-sm" onclick={() => startMachine(m)}>
 			<Icon name="play" />Start

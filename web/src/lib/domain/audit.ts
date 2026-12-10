@@ -95,6 +95,23 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				tone: 'ok'
 			};
 		}
+		case 'machine.clone': {
+			const src = str(d.source_machine_name);
+			const from = src
+				? snap
+					? `from ${src} (@ ${snap})`
+					: `from ${src}`
+				: snap
+					? `@ ${snap}`
+					: '';
+			return {
+				what: snap ? 'Forked machine from snapshot' : 'Cloned machine',
+				on: name,
+				details: [from, d.start ? 'started' : ''].filter(Boolean).join(', '),
+				group: 'machines',
+				tone: 'ok'
+			};
+		}
 		case 'machine.network':
 			return {
 				what: 'Changed the network',
@@ -105,10 +122,28 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				tone: 'neutral'
 			};
 		case 'machine.start':
-			return { what: 'Started machine', on: name, details: '', group: 'machines', tone: 'ok' };
+			return {
+				what: d.resumed ? 'Resumed machine' : 'Started machine',
+				on: name,
+				details: d.resumed ? 'From hibernation' : '',
+				group: 'machines',
+				tone: 'ok'
+			};
 		case 'machine.stop':
 			return {
-				what: d.force ? 'Force stopped machine' : 'Stopped machine',
+				what: d.discard_saved_state
+					? 'Discarded saved state'
+					: d.force
+						? 'Force stopped machine'
+						: 'Stopped machine',
+				on: name,
+				details: d.reason === 'idle' ? `Idle for ${str(d.idle_hours)} h` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
+		case 'machine.hibernate':
+			return {
+				what: 'Hibernated machine',
 				on: name,
 				details: d.reason === 'idle' ? `Idle for ${str(d.idle_hours)} h` : '',
 				group: 'machines',
@@ -221,19 +256,38 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				group: 'machines',
 				tone: 'admin'
 			};
-		case 'console.open':
+		case 'console.open': {
+			const parts = [
+				str(d.protocol).toUpperCase(),
+				d.read_only ? (d.joined ? 'read-only (joined)' : 'read-only') : '',
+				d.recording_id ? 'recorded' : ''
+			].filter(Boolean);
 			return {
-				what: 'Opened the console',
+				what: d.read_only ? 'Watched the console' : 'Opened the console',
 				on: name,
-				details: str(d.protocol).toUpperCase(),
+				details: parts.join(', '),
 				group: 'machines',
 				tone: 'neutral'
 			};
-		case 'console.close':
+		}
+		case 'console.close': {
+			const parts = [
+				duration(d.duration_secs) ? `After ${duration(d.duration_secs)}` : '',
+				d.recording_id ? 'recorded' : ''
+			].filter(Boolean);
 			return {
 				what: 'Closed the console',
 				on: name,
-				details: duration(d.duration_secs) ? `After ${duration(d.duration_secs)}` : '',
+				details: parts.join(', '),
+				group: 'machines',
+				tone: 'neutral'
+			};
+		}
+		case 'recording.delete':
+			return {
+				what: 'Deleted a console recording',
+				on: name,
+				details: str(d.recording_id).slice(0, 8),
 				group: 'machines',
 				tone: 'neutral'
 			};
@@ -474,10 +528,13 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 		case 'host.lifecycle': {
 			const e = d.expiry_enabled as { before?: boolean; after?: boolean } | undefined;
 			const h = d.idle_stop_hours as { before?: number; after?: number } | undefined;
+			const a = d.idle_action as { before?: string; after?: string } | undefined;
 			const parts: string[] = [];
 			if (e && e.before !== e.after) parts.push(`automatic deletion ${e.after ? 'on' : 'off'}`);
 			if (h && h.before !== h.after)
 				parts.push(h.after ? `idle stop after ${h.after} h` : 'idle stop off');
+			if (a && a.before !== a.after)
+				parts.push(`idle action ${a.after === 'hibernate' ? 'hibernate' : 'stop'}`);
 			return {
 				what: 'Changed expiry and idle stop',
 				on: 'The host',

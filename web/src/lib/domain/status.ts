@@ -4,8 +4,8 @@ import type { JobKind } from '#lib/api/types/JobKind.js';
 import type { MachineState } from '#lib/api/types/MachineState.js';
 
 export type Tone = 'run' | 'stop' | 'busy' | 'err' | 'pause';
-/** circle = running, square = stopped, ring (spins) = busy, triangle = error, bars = paused */
-export type Shape = 'circle' | 'square' | 'ring' | 'triangle' | 'bars' | 'diamond';
+/** circle = running, square = stopped, ring (spins) = busy, triangle = error, bars = paused, moon = hibernated */
+export type Shape = 'circle' | 'square' | 'ring' | 'triangle' | 'bars' | 'moon' | 'diamond';
 
 export interface StatusLook {
 	tone: Tone;
@@ -29,6 +29,8 @@ const STATES: Record<MachineState, { tone: Tone; label: string; shape?: Shape }>
 	stopping: { tone: 'busy', label: 'Stopping' },
 	deleting: { tone: 'busy', label: 'Deleting' },
 	paused: { tone: 'pause', label: 'Paused' },
+	// Memory saved to disk: no host RAM or vCPUs held; a crescent tells it apart from Paused and Stopped.
+	hibernated: { tone: 'pause', label: 'Hibernated', shape: 'moon' },
 	error: { tone: 'err', label: 'Needs attention' },
 	unknown: { tone: 'stop', label: 'Status unknown' },
 	// Only a copy in the archive: no VM, no RAM, no disk quota. A diamond tells it apart from Stopped.
@@ -41,6 +43,7 @@ export const JOB_VERBS: Partial<Record<JobKind, string>> = {
 	delete_machine: 'Deleting',
 	start_machine: 'Starting',
 	stop_machine: 'Stopping',
+	hibernate: 'Hibernating',
 	reboot_machine: 'Restarting',
 	snapshot: 'Saving snapshot',
 	revert: 'Going back',
@@ -52,7 +55,8 @@ export const JOB_VERBS: Partial<Record<JobKind, string>> = {
 	archive_machine: 'Archiving',
 	restore_machine: 'Restoring',
 	make_image: 'Making base image',
-	resize_machine: 'Resizing'
+	resize_machine: 'Resizing',
+	clone: 'Cloning'
 };
 
 export function isActiveJob(j: Pick<Job, 'state'>): boolean {
@@ -88,7 +92,9 @@ export function machineStatus(state: MachineState, job?: Job | null): StatusLook
 				: JOB_VERBS[job.kind];
 		if (verb) {
 			const pct =
-				job.progress !== null && job.progress !== undefined && job.kind === 'create_machine'
+				job.progress !== null &&
+				job.progress !== undefined &&
+				(job.kind === 'create_machine' || job.kind === 'clone')
 					? ` ${Math.round(job.progress * 100)}%`
 					: '';
 			return { tone: 'busy', shape: 'ring', label: verb + pct };
@@ -119,6 +125,7 @@ export const JOB_NAMES: Record<JobKind, string> = {
 	delete_machine: 'Delete machine',
 	start_machine: 'Start',
 	stop_machine: 'Stop',
+	hibernate: 'Hibernate',
 	reboot_machine: 'Restart',
 	download_image: 'Download image',
 	build_golden: 'Prepare image',
@@ -134,7 +141,8 @@ export const JOB_NAMES: Record<JobKind, string> = {
 	backup_image: 'Back up image',
 	restore_image: 'Restore image from backup',
 	make_image: 'Make base image',
-	resize_machine: 'Resize machine'
+	resize_machine: 'Resize machine',
+	clone: 'Clone machine'
 };
 
 /** Machine states that hold host RAM and count as "running" for quotas (labd's `is_active`). */

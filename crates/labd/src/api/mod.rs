@@ -24,6 +24,7 @@ pub mod machines;
 pub mod mcp;
 pub mod network;
 pub mod nodes;
+pub mod recordings;
 pub mod settings;
 pub mod snapshots;
 pub mod team;
@@ -75,8 +76,10 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         machines::update_machine,
         machines::start_machine,
         machines::stop_machine,
+        machines::hibernate_machine,
         machines::reboot_machine,
         machines::resize_machine,
+        machines::clone_machine,
         machines::delete_machine,
         archive::archive_machine,
         archive::restore_machine,
@@ -85,6 +88,9 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         archive::restore_image,
         console::open_console,
         console::console_ws,
+        recordings::list_recordings,
+        recordings::stream_recording,
+        recordings::delete_recording,
         guest::exec_command,
         guest::screenshot,
         guest::push_file,
@@ -183,9 +189,12 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         lab_core::DeleteMachineRequest,
         lab_core::UpdateMachineRequest,
         lab_core::ResizeMachineRequest,
+        lab_core::CloneMachineRequest,
         lab_core::CreateSnapshotRequest,
         lab_core::UpdateUserRequest,
         lab_core::ConsoleProtocol,
+        lab_core::ActiveConsoleSession,
+        lab_core::ConsoleRecording,
         lab_core::OpenConsoleRequest,
         lab_core::OpenConsoleResponse,
         lab_core::ExecShell,
@@ -227,6 +236,7 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         lab_core::UpdateImageRequest,
         lab_core::MachineLogin,
         lab_core::UpdateHostRequest,
+        lab_core::IdleAction,
         lab_core::LifecycleSettings,
         lab_core::UpdateLifecycleRequest,
         lab_core::SetExpiryRequest,
@@ -318,8 +328,13 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         )
         .route("/machines/{id}/start", post(machines::start_machine))
         .route("/machines/{id}/stop", post(machines::stop_machine))
+        .route(
+            "/machines/{id}/hibernate",
+            post(machines::hibernate_machine),
+        )
         .route("/machines/{id}/reboot", post(machines::reboot_machine))
         .route("/machines/{id}/resize", post(machines::resize_machine))
+        .route("/machines/{id}/clone", post(machines::clone_machine))
         .route(
             "/machines/{id}/expiry",
             axum::routing::put(lifecycle::set_expiry),
@@ -332,6 +347,15 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .route("/machines/{id}/restore", post(archive::restore_machine))
         .route("/machines/{id}/console", post(console::open_console))
         .route("/console/ws", get(console::console_ws))
+        .route(
+            "/machines/{id}/recordings",
+            get(recordings::list_recordings),
+        )
+        .route("/recordings/{id}/stream", get(recordings::stream_recording))
+        .route(
+            "/recordings/{id}",
+            axum::routing::delete(recordings::delete_recording),
+        )
         .route("/machines/{id}/exec", post(guest::exec_command))
         .route("/machines/{id}/screenshot", get(guest::screenshot))
         .route(

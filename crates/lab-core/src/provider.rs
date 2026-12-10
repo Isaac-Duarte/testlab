@@ -31,6 +31,21 @@ pub struct CreateSpec {
     pub network: String,
 }
 
+/// Everything a provider needs to fork/clone an existing machine or one of its snapshots.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloneSpec {
+    /// Existing source machine handle (e.g. libvirt domain name).
+    pub source_backend_ref: String,
+    /// Unique target backend name, e.g. "tl-alice-win11-fork-3f2a" (labd generates it).
+    pub target_backend_name: String,
+    /// Optional snapshot name on the source machine to fork from. `None` forks its current state.
+    pub snapshot: Option<String>,
+    /// Optional resource overrides for the forked machine (`None` inherits the source's resources).
+    pub resources: Option<Resources>,
+    /// Optional target network name (`None` inherits the source's network).
+    pub network: Option<String>,
+}
+
 /// From where a [`ConsoleEndpoint`] is reachable.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -86,8 +101,18 @@ pub trait Provider: Send + Sync {
     /// Create (but don't necessarily start) a machine; returns its `backend_ref`.
     async fn create(&self, spec: &CreateSpec) -> LabResult<String>;
     async fn start(&self, backend_ref: &str) -> LabResult<()>;
-    /// Graceful shutdown; `force` = power off.
+    /// Graceful shutdown; `force` = power off (or discard saved state on a hibernated machine).
     async fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()>;
+    /// Save a running machine's memory state to disk and power it off (`managedSave`).
+    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
+        let _ = backend_ref;
+        Err(crate::LabError::unsupported("Hibernating a machine"))
+    }
+    /// Discard saved hibernation state on a hibernated machine so it returns to `Stopped`.
+    async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
+        let _ = backend_ref;
+        Ok(())
+    }
     async fn reboot(&self, backend_ref: &str) -> LabResult<()>;
     /// Remove the machine and its own disks (never base images).
     async fn delete(&self, backend_ref: &str) -> LabResult<()>;
@@ -257,6 +282,16 @@ pub trait Provider: Send + Sync {
     async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
         let _ = (backend_ref, resources);
         Err(crate::LabError::unsupported("Resizing a machine"))
+    }
+
+    /// Fork/clone an existing machine (or one of its snapshots) into an independent new machine,
+    /// returning its `backend_ref`.
+    ///
+    /// Parent and child MUST be completely independent after this call: mutating, snapshotting,
+    /// or deleting the parent must never corrupt or break the child.
+    async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String> {
+        let _ = (spec, progress);
+        Err(crate::LabError::unsupported("Cloning a machine"))
     }
 }
 

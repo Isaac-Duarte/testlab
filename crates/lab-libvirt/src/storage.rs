@@ -20,7 +20,9 @@ use virt::connect::Connect;
 use virt::domain::Domain;
 use virt::sys;
 
-use crate::connection::{Inner, facts, is_active, lookup, lookup_for, open};
+use crate::connection::{
+    Inner, facts, has_managed_save, hibernated_conflict, is_active, lookup, lookup_for, open,
+};
 use crate::error::from_virt;
 use crate::xml::esc;
 
@@ -193,6 +195,12 @@ pub struct ConvertOpts<'a> {
     pub compress: bool,
     /// Write only what differs from this base (`-B`, `-F`): the output is a linked clone.
     pub backing: Option<(&'a Path, &'a str)>,
+    /// Open source image in shared mode (`-U`): required when extracting from a running VM.
+    pub force_share: bool,
+    /// Explicit source format (`-f <fmt>`), avoiding format probing.
+    pub src_format: Option<&'a str>,
+    /// Extract a specific internal snapshot (`-l snapshot.name=<snap>`).
+    pub snapshot: Option<&'a str>,
 }
 
 /// `qemu-img convert -p -O qcow2` `src` → `dest` (flattens any backing chain unless
@@ -210,7 +218,17 @@ pub fn convert(
         ));
     }
     let mut cmd = Command::new("qemu-img");
-    cmd.args(["convert", "-p", "-O", "qcow2"]);
+    cmd.args(["convert", "-p"]);
+    if opts.force_share {
+        cmd.arg("-U");
+    }
+    if let Some(fmt) = opts.src_format {
+        cmd.arg("-f").arg(fmt);
+    }
+    if let Some(snap) = opts.snapshot {
+        cmd.arg("-l").arg(format!("snapshot.name={snap}"));
+    }
+    cmd.args(["-O", "qcow2"]);
     if opts.compress {
         cmd.arg("-c");
     }
@@ -262,6 +280,36 @@ pub fn convert(
         ));
     }
     progress(1.0);
+    Ok(())
+}
+
+/// Copy `src` to `dest` using filesystem copy-on-write reflinks when supported (`cp --reflink=auto`),
+/// falling back to a sparse-preserving independent copy on filesystems without reflink support.
+/// `dest` must not already exist; partial files are removed on failure.
+pub fn reflink_or_copy(src: &Path, dest: &Path) -> LabResult<()> {
+    if dest.exists() {
+        return Err(LabError::backend(
+            format!("{} already exists", dest.display()),
+            None,
+        ));
+    }
+    let out = Command::new("cp")
+        .args(["--reflink=auto", "--sparse=always", "--"])
+        .arg(src)
+        .arg(dest)
+        .output()
+        .map_err(|e| LabError::backend(format!("could not run cp: {e}"), None))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(dest);
+        return Err(LabError::backend(
+            format!(
+                "copying {} failed: {}",
+                src.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            Some("Check free disk space and that the source image is readable."),
+        ));
+    }
     Ok(())
 }
 
@@ -416,13 +464,19 @@ impl Host {
         ))
     }
 
-    /// Define `def` again (see [`SavedDefinition::rewritten`]). Refuses running domains.
+    /// Define `def` again (see [`SavedDefinition::rewritten`]). Refuses running or hibernated domains.
     pub fn apply_definition(&self, def: &SavedDefinition) -> LabResult<()> {
         let dom = lookup(&self.conn, &def.name)?;
         if dom.is_active().unwrap_or(true) {
             return Err(LabError::conflict(
                 format!("'{}' is running", def.name),
                 Some("Stop it first."),
+            ));
+        }
+        if has_managed_save(&dom) {
+            return Err(hibernated_conflict(
+                &def.name,
+                "Resume and stop it, or discard its saved state first.",
             ));
         }
         apply_definition(&self.conn, def)
@@ -493,6 +547,12 @@ pub(crate) fn export_blocking(
             Some("Stop it first."),
         ));
     }
+    if has_managed_save(&dom) {
+        return Err(hibernated_conflict(
+            name,
+            "Resume and stop it, or use Force stop to discard its saved state before archiving.",
+        ));
+    }
     let mdir = inner.machine_dir(name);
     let def = read_definition(conn, name)?;
     let (files, base) = export_plan(&def.xml, &mdir)?;
@@ -515,6 +575,7 @@ pub(crate) fn export_blocking(
             &ConvertOpts {
                 compress: true,
                 backing: None,
+                ..Default::default()
             },
             &|p| progress((before as f64 + f64::from(p) * *size as f64) as f32 / total as f32),
         );
@@ -568,6 +629,12 @@ pub(crate) fn flatten_disk_blocking(
         return Err(LabError::conflict(
             format!("'{name}' is running"),
             Some("Stop it first."),
+        ));
+    }
+    if has_managed_save(&dom) {
+        return Err(hibernated_conflict(
+            name,
+            "Resume and stop it, or use Force stop to discard its saved state before making a base image.",
         ));
     }
     let def = read_definition(conn, name)?;
@@ -658,6 +725,7 @@ pub(crate) fn import_blocking(
                 &ConvertOpts {
                     compress: false,
                     backing,
+                    ..Default::default()
                 },
                 &|p| progress((before as f64 + f64::from(p) * *size as f64) as f32 / total as f32),
             )?;

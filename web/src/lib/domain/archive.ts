@@ -19,6 +19,8 @@ export function archiveBlocker(
 	if (m.imported) return 'Imported machines can’t be archived.';
 	if (m.state === 'creating' || m.state === 'deleting')
 		return 'It’s still being set up or removed.';
+	if (m.state === 'hibernated')
+		return 'Resume and stop it, or discard saved state before archiving.';
 	if (busy) return 'Wait for the current job to finish.';
 	return undefined;
 }

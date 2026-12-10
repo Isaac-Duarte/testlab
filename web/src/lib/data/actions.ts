@@ -3,6 +3,7 @@
 import { goto } from '$app/navigation';
 import { api } from '#lib/api/client.js';
 import { toUiError } from '#lib/api/errors.js';
+import type { CloneMachineRequest } from '#lib/api/types/CloneMachineRequest.js';
 import type { CreateMachineRequest } from '#lib/api/types/CreateMachineRequest.js';
 import type { CreateMachineResponse } from '#lib/api/types/CreateMachineResponse.js';
 import type { CreateMachinesRequest } from '#lib/api/types/CreateMachinesRequest.js';
@@ -35,10 +36,12 @@ export async function attempt<T>(
 	}
 }
 
-type M = Pick<Machine, 'id' | 'name'> & Partial<Pick<Machine, 'agent_installed' | 'archive'>>;
+type M = Pick<Machine, 'id' | 'name'> &
+	Partial<Pick<Machine, 'agent_installed' | 'archive' | 'state'>>;
 
 export async function startMachine(m: M): Promise<Job | undefined> {
-	const failed = `Couldn’t start ${m.name}`;
+	const resuming = m.state === 'hibernated';
+	const failed = resuming ? `Couldn’t resume ${m.name}` : `Couldn’t start ${m.name}`;
 	const job = await attempt(
 		() => api.startMachine(m.id),
 		failed,
@@ -46,7 +49,7 @@ export async function startMachine(m: M): Promise<Job | undefined> {
 	);
 	if (job)
 		jobs.track(job, {
-			running: `Starting ${m.name}`,
+			running: resuming ? `Resuming ${m.name}` : `Starting ${m.name}`,
 			done: `${m.name} is running`,
 			failed,
 			retry: () => void startMachine(m)
@@ -55,7 +58,12 @@ export async function startMachine(m: M): Promise<Job | undefined> {
 }
 
 export async function stopMachine(m: M, force = false): Promise<Job | undefined> {
-	const failed = force ? `Couldn’t force stop ${m.name}` : `Couldn’t stop ${m.name}`;
+	const discarding = m.state === 'hibernated' && force;
+	const failed = discarding
+		? `Couldn’t discard saved state for ${m.name}`
+		: force
+			? `Couldn’t force stop ${m.name}`
+			: `Couldn’t stop ${m.name}`;
 	const forceAction: ToastAction[] = force
 		? []
 		: [{ label: 'Force stop', run: () => void stopMachine(m, true) }];
@@ -66,11 +74,35 @@ export async function stopMachine(m: M, force = false): Promise<Job | undefined>
 	);
 	if (job)
 		jobs.track(job, {
-			running: force ? `Force stopping ${m.name}` : `Stopping ${m.name}`,
+			running: discarding
+				? `Discarding saved state for ${m.name}`
+				: force
+					? `Force stopping ${m.name}`
+					: `Stopping ${m.name}`,
 			done: `${m.name} is stopped`,
-			doneBody: 'Disk and snapshots kept. Uses no RAM while stopped.',
+			doneBody: discarding
+				? 'Saved memory state discarded. Uses no RAM while stopped.'
+				: 'Disk and snapshots kept. Uses no RAM while stopped.',
 			failed,
 			failActions: () => forceAction
+		});
+	return job;
+}
+
+export async function hibernateMachine(m: M): Promise<Job | undefined> {
+	const failed = `Couldn’t hibernate ${m.name}`;
+	const job = await attempt(
+		() => api.hibernateMachine(m.id),
+		failed,
+		() => void hibernateMachine(m)
+	);
+	if (job)
+		jobs.track(job, {
+			running: `Hibernating ${m.name}`,
+			done: `${m.name} is hibernated`,
+			doneBody: 'Memory saved to disk. Uses no RAM while hibernated.',
+			failed,
+			retry: () => void hibernateMachine(m)
 		});
 	return job;
 }
@@ -182,6 +214,29 @@ export async function resizeMachine(m: M, req: ResizeMachineRequest): Promise<Jo
 	return job;
 }
 
+/**
+ * Fork/clone a machine (or one of its snapshots) into a new independent machine.
+ * Throws on API error so the modal can display validation or capacity errors inline.
+ */
+export async function cloneMachine(m: M, req: CloneMachineRequest): Promise<CreateMachineResponse> {
+	const res = await api.cloneMachine(m.id, req);
+	void queryClient.invalidateQueries({ queryKey: keys.machines });
+	const start = req.start === true;
+	const newName = res.machine.name;
+	jobs.track(res.job, {
+		running: req.snapshot
+			? `Forking ${m.name} @ ${req.snapshot} into ${newName}`
+			: `Cloning ${m.name} into ${newName}`,
+		runningActions: [
+			{ label: 'Open machine', run: () => void goto(`/machines/${res.machine.id}`) }
+		],
+		done: start ? `${newName} is ready and running` : `${newName} is ready`,
+		doneBody: start ? undefined : 'Cloned and stopped.',
+		failed: `Couldn’t clone ${m.name} into ${newName}`
+	});
+	return res;
+}
+
 export async function takeSnapshot(
 	m: M,
 	name: string,
@@ -268,6 +323,23 @@ export async function deleteSnapshot(m: M, name: string): Promise<Job | undefine
 	);
 	if (job) jobs.track(job, { done: `Snapshot “${name}” deleted`, failed });
 	return job;
+}
+
+/** Delete a console session recording (owner or admin). */
+export async function deleteRecording(machineId: string, recordingId: string): Promise<boolean> {
+	const ok = await attempt(
+		async () => {
+			await api.deleteRecording(recordingId);
+			return true;
+		},
+		'Couldn’t delete recording',
+		() => void deleteRecording(machineId, recordingId)
+	);
+	if (ok) {
+		void queryClient.invalidateQueries({ queryKey: keys.recordings(machineId) });
+		toasts.success('Recording deleted');
+	}
+	return !!ok;
 }
 
 /** Share with the whole team, or stop sharing (owner or admin). */

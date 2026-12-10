@@ -7,20 +7,24 @@
 //! with its owner and admins.
 
 pub mod admission;
+pub mod clone;
 pub mod jobs;
 pub mod lifecycle;
+pub mod resize;
 
 pub use admission::{
     CheckedCreate, admit, batch_names, check_can_run, check_create, check_disk_quota,
     check_minimum, check_running_quota, check_running_quota_n, is_active, quota_applies,
     validate_name,
 };
+pub use clone::clone_machine;
 pub use jobs::{CLEAN_DESCRIPTION, CLEAN_DESCRIPTION_WITH_AGENT, CLEAN_SNAPSHOT, create_steps};
-pub(crate) use jobs::{run_delete, run_stop};
+pub(crate) use jobs::{run_delete, run_hibernate, run_stop};
 pub use lifecycle::{
     BATCH_MAX, BATCH_MIN, create_machine, create_machines, delete_machine, get_machine,
-    list_machines, reboot_machine, resize_machine, start_machine, stop_machine, update_machine,
+    hibernate_machine, list_machines, reboot_machine, start_machine, stop_machine, update_machine,
 };
+pub use resize::resize_machine;
 
 use std::sync::Arc;
 
@@ -128,11 +132,13 @@ pub fn provider_for(st: &AppState, kind: &ProviderKind) -> LabResult<Arc<dyn Pro
     })
 }
 
-/// Reload a machine from SQLite and broadcast it on the event bus.
+/// Reload a machine from SQLite, decorate it with live runtime state, and broadcast it on
+/// the event bus.
 pub async fn emit_machine(st: &AppState, id: Uuid) -> LabResult<Machine> {
-    let m = db::get_machine(&st.db, id)
+    let mut m = db::get_machine(&st.db, id)
         .await?
         .ok_or_else(|| LabError::not_found("That machine"))?;
+    crate::lifecycle::decorate(st, &mut m);
     st.events.send(Event::Machine(m.clone()));
     Ok(m)
 }

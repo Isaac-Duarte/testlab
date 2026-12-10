@@ -146,12 +146,22 @@ pub(crate) fn is_active(dom: &Domain, name: &str) -> LabResult<bool> {
         .map_err(|e| from_virt(&e, &format!("check whether '{name}' is running")))
 }
 
+/// Whether `dom` has a libvirt managed save image on disk (hibernated).
+pub(crate) fn has_managed_save(dom: &Domain) -> bool {
+    dom.has_managed_save(0).unwrap_or(false)
+}
+
 /// Standard error when an operation requires a running domain.
 pub(crate) fn not_running(name: &str) -> LabError {
     LabError::invalid(
         format!("'{name}' is not running"),
         Some("Start the machine first."),
     )
+}
+
+/// Standard conflict error when an operation cannot run on a hibernated domain.
+pub(crate) fn hibernated_conflict(name: &str, hint: &str) -> LabError {
+    LabError::conflict(format!("'{name}' is hibernated"), Some(hint))
 }
 
 /// Map a blocking-pool join failure into a backend [`LabError`].

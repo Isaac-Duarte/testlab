@@ -11,6 +11,29 @@ describe('resize_machine status labels', () => {
 	});
 });
 
+describe('hibernated status and hibernate job labels', () => {
+	it('renders Hibernated with a moon shape and Hibernating while the job runs', () => {
+		expect(machineStatus('hibernated')).toEqual({
+			tone: 'pause',
+			shape: 'moon',
+			label: 'Hibernated'
+		});
+		const j = job({ kind: 'hibernate', state: 'running' });
+		expect(machineStatus('running', j).label).toBe('Hibernating');
+		expect(jobTitle(j, 'win11-dana')).toBe('Hibernating win11-dana');
+		expect(JOB_NAMES.hibernate).toBe('Hibernate');
+	});
+});
+
+describe('clone status labels', () => {
+	it('shows Cloning with progress while active and Clone machine in activity lists', () => {
+		const j = job({ kind: 'clone', state: 'running', progress: 0.45 });
+		expect(machineStatus('creating', j).label).toBe('Cloning 45%');
+		expect(jobTitle(j, 'win11-fork')).toBe('Cloning win11-fork');
+		expect(JOB_NAMES.clone).toBe('Clone machine');
+	});
+});
+
 describe('activeJobsSummary', () => {
 	it('counts running and waiting jobs separately', () => {
 		expect(activeJobsSummary([{ state: 'running' }, { state: 'running' }])).toBe('2 running');

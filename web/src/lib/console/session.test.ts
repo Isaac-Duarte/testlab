@@ -311,4 +311,70 @@ describe('ConsoleSession', () => {
 		expect(s.phase).toBe('idle');
 		stop();
 	});
+
+	it('read-only watch mode sends read_only=true and suppresses input listeners', async () => {
+		mocks.openConsole.mockResolvedValue({
+			token: 'tok-watch',
+			protocol: 'vnc',
+			ws_url: '/api/console/ws',
+			expires_in_secs: 60,
+			read_only: true,
+			recording: false,
+			joined: true
+		});
+		const s = new ConsoleSession('m1', 'win11', undefined, undefined, { readOnly: true });
+		const stop = s.mount(makeHost());
+		await flush();
+
+		expect(mocks.openConsole).toHaveBeenCalledWith(
+			'm1',
+			expect.objectContaining({ read_only: true })
+		);
+		expect(s.readOnly).toBe(true);
+		expect(s.joined).toBe(true);
+		expect(mocks.keyboards).toHaveLength(0);
+		expect(mocks.mice).toHaveLength(0);
+		s.ctrlAltDel();
+		s.typeText('abc');
+		expect(mocks.clients.at(-1)!.sendKeyEvent).not.toHaveBeenCalled();
+		stop();
+	});
+
+	it('toggleRecording reconnects with record=true and updates recordingId', async () => {
+		mocks.openConsole
+			.mockResolvedValueOnce({
+				token: 'tok-1',
+				protocol: 'vnc',
+				ws_url: '/api/console/ws',
+				expires_in_secs: 60,
+				read_only: false,
+				recording: false,
+				joined: false
+			})
+			.mockResolvedValueOnce({
+				token: 'tok-2',
+				protocol: 'vnc',
+				ws_url: '/api/console/ws',
+				expires_in_secs: 60,
+				read_only: false,
+				recording: true,
+				recording_id: 'rec-123',
+				joined: false
+			});
+		const s = new ConsoleSession('m1', 'win11');
+		const stop = s.mount(makeHost());
+		await flush();
+		expect(s.record).toBe(false);
+		expect(s.recordingId).toBeNull();
+
+		s.toggleRecording();
+		await flush();
+		expect(mocks.openConsole).toHaveBeenLastCalledWith(
+			'm1',
+			expect.objectContaining({ record: true })
+		);
+		expect(s.record).toBe(true);
+		expect(s.recordingId).toBe('rec-123');
+		stop();
+	});
 });

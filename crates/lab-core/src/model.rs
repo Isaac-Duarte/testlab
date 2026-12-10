@@ -17,12 +17,14 @@ api_type! {
     #[serde(rename_all = "snake_case")]
     pub enum ProviderKind { Libvirt, Container, Tart }
 
-    /// Lifecycle state shown on every machine card. `Archived`: it only exists as a
-    /// self-contained copy in the archive (no VM, no RAM, not counted in the disk quota);
-    /// restore it to use it again.
+    /// Lifecycle state shown on every machine card. `Hibernated`: memory state was saved
+    /// to disk (no RAM or vCPUs held, still counts toward disk quota); starting resumes
+    /// where it left off, force-stopping discards the saved state. `Archived`: it only
+    /// exists as a self-contained copy in the archive (no VM, no RAM, not counted in the
+    /// disk quota); restore it to use it again.
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
-    pub enum MachineState { Creating, Stopped, Starting, Running, Paused, Stopping, Deleting, Error, Unknown, Archived }
+    pub enum MachineState { Creating, Stopped, Starting, Running, Paused, Hibernated, Stopping, Deleting, Error, Unknown, Archived }
 
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
@@ -53,6 +55,46 @@ api_type! {
         pub memory_used_mib: Option<u64>,
         /// Guest allocated RAM in MiB.
         pub memory_total_mib: u64,
+    }
+
+    /// One live browser console session connected to a machine (in-memory).
+    pub struct ActiveConsoleSession {
+        pub session_id: Uuid,
+        pub user_login: String,
+        pub read_only: bool,
+        pub protocol: ConsoleProtocol,
+        /// Recording id when this session is being captured to a `.guac` file.
+        #[serde(default)]
+        pub recording_id: Option<Uuid>,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub started_at: OffsetDateTime,
+    }
+
+    /// A recorded browser console session (`.guac` Guacamole instruction stream stored on disk).
+    pub struct ConsoleRecording {
+        pub id: Uuid,
+        pub machine_id: Uuid,
+        pub machine_name: String,
+        /// Login of the user who started the recorded console session.
+        pub started_by: String,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub started_at: OffsetDateTime,
+        /// When the recorded session ended (`None` while still recording).
+        #[ts(type = "string | null")]
+        #[schema(value_type = Option<String>)]
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub ended_at: Option<OffsetDateTime>,
+        /// Duration in seconds (`None` while still recording).
+        #[serde(default)]
+        pub duration_secs: Option<u64>,
+        /// Size of the `.guac` file on disk in bytes.
+        pub size_bytes: u64,
+        pub protocol: ConsoleProtocol,
+        /// `true` if capture stopped early upon reaching the configured maximum recording size.
+        #[serde(default)]
+        pub capped: bool,
     }
 
     pub struct User {
@@ -127,15 +169,15 @@ api_type! {
         #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub last_activity_at: Option<OffsetDateTime>,
-        /// When labd stops it for being idle if nothing happens before then. None when
-        /// idle stop cannot trigger: idle stop is off, Keep running is on, it isn't
+        /// When labd stops or hibernates it for being idle if nothing happens before then. None
+        /// when idle action cannot trigger: idle stop is off, Keep running is on, it isn't
         /// running, labd didn't create it, or a console is open or a job is running on it.
         #[ts(type = "string | null")]
         #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub idle_stop_at: Option<OffsetDateTime>,
-        /// Set while stopped because labd automatically stopped it after this many idle
-        /// hours; `None` otherwise (manually stopped, never stopped, or running again).
+        /// Set while stopped or hibernated because labd automatically stopped/hibernated it
+        /// after this many idle hours; `None` otherwise (manual action or running again).
         #[serde(default)]
         pub idle_stopped_hours: Option<u32>,
         /// When `state` last changed (e.g. "running since").
@@ -163,6 +205,20 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub stats: Option<MachineStats>,
+        /// Active browser console sessions connected to this machine (in-memory; omitted when
+        /// no console is open).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<ActiveConsoleSession>>", optional)]
+        pub active_consoles: Vec<ActiveConsoleSession>,
+        /// Source machine ID if this machine was forked/cloned from another machine.
+        #[serde(default)]
+        pub forked_from_machine_id: Option<Uuid>,
+        /// Source machine display name at the time of forking (kept even if the source is deleted).
+        #[serde(default)]
+        pub forked_from_machine_name: Option<String>,
+        /// Source snapshot name if this machine was forked from a specific snapshot.
+        #[serde(default)]
+        pub forked_from_snapshot: Option<String>,
     }
 
     pub struct Snapshot {
@@ -183,7 +239,7 @@ api_type! {
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
     pub enum JobKind {
-        CreateMachine, DeleteMachine, StartMachine, StopMachine, RebootMachine,
+        CreateMachine, DeleteMachine, StartMachine, StopMachine, Hibernate, RebootMachine,
         DownloadImage, BuildGolden, InstallAgent, UninstallAgent, CollectLogs, CheckAgent,
         Snapshot, Revert, DeleteSnapshot,
         ArchiveMachine, RestoreMachine, BackupImage, RestoreImage,
@@ -191,6 +247,8 @@ api_type! {
         MakeImage,
         /// Change a machine's CPU, memory, and/or disk allocation.
         ResizeMachine,
+        /// Fork/clone an existing machine or snapshot into a new independent machine.
+        Clone,
     }
 
     #[derive(Copy, Eq, Hash)]

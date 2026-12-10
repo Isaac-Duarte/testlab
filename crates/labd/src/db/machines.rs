@@ -53,6 +53,12 @@ struct MachineRow {
     network_condition: Option<String>,
     #[sqlx(default)]
     network_error: Option<String>,
+    #[sqlx(default)]
+    forked_from_machine_id: Option<String>,
+    #[sqlx(default)]
+    forked_from_machine_name: Option<String>,
+    #[sqlx(default)]
+    forked_from_snapshot: Option<String>,
 }
 
 /// Bytes -> GiB, rounded to 0.1.
@@ -115,6 +121,10 @@ impl TryFrom<MachineRow> for Machine {
                 .unwrap_or_default(),
             network_error: r.network_error,
             stats: None,
+            active_consoles: Vec::new(),
+            forked_from_machine_id: r.forked_from_machine_id.as_deref().map(uuid).transpose()?,
+            forked_from_machine_name: r.forked_from_machine_name,
+            forked_from_snapshot: r.forked_from_snapshot,
         })
     }
 }
@@ -139,9 +149,10 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
                                vcpus, memory_mib, disk_gib, agent_profile_id, agent_installed,
                                ip_address, notes, shared, imported, created_at, expires_at,
                                state_changed_at, agent_state, agent_version, keep_running,
-                               last_activity_at, expires_set_at, network_condition)
+                               last_activity_at, expires_set_at, network_condition,
+                               forked_from_machine_id, forked_from_machine_name, forked_from_snapshot)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
-                 ?24, CASE WHEN ?19 IS NULL THEN NULL ELSE ?18 END, ?25)",
+                 ?24, CASE WHEN ?19 IS NULL THEN NULL ELSE ?18 END, ?25, ?26, ?27, ?28)",
     )
     .bind(m.id.to_string())
     .bind(&m.name)
@@ -168,6 +179,9 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
     .bind(m.keep_running)
     .bind(m.last_activity_at.map(fmt_ts))
     .bind(network_json(&m.network_condition))
+    .bind(m.forked_from_machine_id.map(|u| u.to_string()))
+    .bind(&m.forked_from_machine_name)
+    .bind(&m.forked_from_snapshot)
     .execute(db)
     .await;
     match res {
@@ -248,7 +262,7 @@ pub async fn set_machine_state(
     sqlx::query(
         "UPDATE machines SET ip_address = ?3,
              state_changed_at = CASE WHEN state = ?2 THEN state_changed_at ELSE ?4 END,
-             idle_stopped_hours = CASE WHEN ?2 IN ('stopped', 'stopping')
+             idle_stopped_hours = CASE WHEN ?2 IN ('stopped', 'stopping', 'hibernated')
                                        THEN idle_stopped_hours ELSE NULL END,
              state = ?2
          WHERE id = ?1",

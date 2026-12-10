@@ -80,7 +80,7 @@
 		['Size', `${gb(m.resources.memory_mib)} RAM, ${m.resources.vcpus} vCPU`],
 		[
 			'Status',
-			`${machineStatus(m.state, undefined).label}${m.state === 'stopped' && m.idle_stopped_hours !== null ? ` after ${m.idle_stopped_hours} h idle,` : ''} since ${dateTime(m.state_changed_at)} (${ago(m.state_changed_at)})`,
+			`${machineStatus(m.state, undefined).label}${(m.state === 'stopped' || m.state === 'hibernated') && m.idle_stopped_hours !== null ? ` after ${m.idle_stopped_hours} h idle,` : ''} since ${dateTime(m.state_changed_at)} (${ago(m.state_changed_at)})`,
 			'',
 			utcTitle(m.state_changed_at)
 		],
@@ -97,7 +97,14 @@
 		],
 		['Owner', `${session.nameOf(m.owner_id, m.owner_login)}${isOwner ? ' (you)' : ''}`],
 		['Created', dateTime(m.created_at), '', utcTitle(m.created_at)],
-		['Came from', m.imported ? 'Found on the host (made outside Testlab)' : 'Created in Testlab'],
+		[
+			'Came from',
+			m.forked_from_machine_name || m.forked_from_machine_id
+				? `Forked from ${m.forked_from_machine_name ?? m.forked_from_machine_id}${m.forked_from_snapshot ? ` (@ ${m.forked_from_snapshot})` : ''}`
+				: m.imported
+					? 'Found on the host (made outside Testlab)'
+					: 'Created in Testlab'
+		],
 		[
 			'Deletes itself',
 			expiryDetail(m, lifecycle.data, clock.now),
@@ -105,7 +112,7 @@
 			m.expires_at ? utcTitle(m.expires_at) : undefined
 		],
 		[
-			'Stops when idle',
+			lifecycle.data?.idle_action === 'hibernate' ? 'Hibernates when idle' : 'Stops when idle',
 			idleDetail(m, lifecycle.data, clock.now),
 			'',
 			m.idle_stop_at ? utcTitle(m.idle_stop_at) : undefined
@@ -163,6 +170,8 @@
 					{#if m.state === 'running'}
 						<div class="glow"></div>
 						<span class="screen-text">{terminal ? '>_' : ''}</span>
+					{:else if m.state === 'hibernated'}
+						<span class="screen-text muted"><Icon name="moon" size={26} /></span>
 					{:else}
 						<span class="screen-text muted"><Icon name="stop" size={26} /></span>
 					{/if}
@@ -189,6 +198,8 @@
 					{#if canUse}<a href="/machines/{m.id}/console">
 							{terminal ? 'Open terminal' : 'Open desktop'}
 						</a>{/if}
+				{:else if m.state === 'hibernated'}
+					<span>Hibernated. Resume to restore the session.</span>
 				{:else}
 					<span>Screen preview appears while running.</span>
 				{/if}

@@ -12,7 +12,9 @@ use lab_core::{CreateSpec, LabError, LabResult, OsFamily, Resources};
 use virt::connect::Connect;
 use virt::sys;
 
-use crate::connection::{Inner, facts, is_active, lookup_for};
+use crate::connection::{
+    Inner, facts, has_managed_save, hibernated_conflict, is_active, lookup_for,
+};
 use crate::disk;
 use crate::error::from_virt;
 use crate::guard::{self, Access};
@@ -267,6 +269,12 @@ pub(crate) fn resize_blocking(
         return Err(LabError::conflict(
             format!("'{name}' is running"),
             Some("Stop the machine before resizing it, or choose Stop, resize & start."),
+        ));
+    }
+    if has_managed_save(&dom) {
+        return Err(hibernated_conflict(
+            name,
+            "Resume and stop it, or use Force stop to discard its saved state before resizing.",
         ));
     }
 

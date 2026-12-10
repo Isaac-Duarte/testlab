@@ -30,12 +30,28 @@ pub fn map_state(state: DomainStateEnum, reason: DomainStateReasonEnum) -> Machi
     }
 }
 
+/// Map a libvirt domain state, reason, and managed-save flag to [`MachineState`].
+///
+/// A shut-off domain with a managed save image on disk is reported as [`MachineState::Hibernated`].
+pub(crate) fn map_state_with_save(
+    state: DomainStateEnum,
+    reason: DomainStateReasonEnum,
+    has_managed_save: bool,
+) -> MachineState {
+    match map_state(state, reason) {
+        MachineState::Stopped if has_managed_save => MachineState::Hibernated,
+        other => other,
+    }
+}
+
 /// Query `dom`'s current state from libvirt and convert it to [`MachineState`].
 pub(crate) fn domain_state(dom: &Domain, name: &str) -> LabResult<MachineState> {
     let (s, r) = dom
         .state()
         .map_err(|e| from_virt(&e, &format!("read the state of '{name}'")))?;
-    Ok(map_state(s, r))
+    let has_save =
+        s == Enum::Known(DomainState::Shutoff) && crate::connection::has_managed_save(dom);
+    Ok(map_state_with_save(s, r, has_save))
 }
 
 #[cfg(test)]
@@ -99,6 +115,33 @@ mod tests {
         assert_eq!(
             map_state(Enum::Unknown(99), Enum::Unknown(0)),
             MachineState::Unknown
+        );
+    }
+
+    #[test]
+    fn shutoff_with_managed_save_maps_to_hibernated() {
+        use Enum::Known as k;
+        let saved: DomainShutoffReasonEnum = k(DomainShutoffReason::Saved);
+        assert_eq!(
+            map_state_with_save(
+                k(DomainState::Shutoff),
+                k(DomainStateReason::Shutoff(saved)),
+                true
+            ),
+            MachineState::Hibernated
+        );
+        assert_eq!(
+            map_state_with_save(
+                k(DomainState::Shutoff),
+                k(DomainStateReason::Shutoff(saved)),
+                false
+            ),
+            MachineState::Stopped
+        );
+        // Active domains stay Running even if has_managed_save were somehow true.
+        assert_eq!(
+            map_state_with_save(k(DomainState::Running), Enum::Unknown(0), true),
+            MachineState::Running
         );
     }
 }

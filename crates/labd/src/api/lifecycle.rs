@@ -52,6 +52,7 @@ pub async fn update_lifecycle(
     let after = LifecycleSettings {
         expiry_enabled: req.expiry_enabled.unwrap_or(before.expiry_enabled),
         idle_stop_hours: req.idle_stop_hours.unwrap_or(before.idle_stop_hours),
+        idle_action: req.idle_action.unwrap_or(before.idle_action),
     };
     if after != before {
         lifecycle::save_settings(&st, &after, &user.0.login).await?;
@@ -64,6 +65,7 @@ pub async fn update_lifecycle(
             serde_json::json!({
                 "expiry_enabled": { "before": before.expiry_enabled, "after": after.expiry_enabled },
                 "idle_stop_hours": { "before": before.idle_stop_hours, "after": after.idle_stop_hours },
+                "idle_action": { "before": before.idle_action, "after": after.idle_action },
             }),
         )
         .await?;

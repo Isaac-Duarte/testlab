@@ -179,18 +179,24 @@ pub enum Command {
     },
     /// The slow-network presets, the bounds of custom values, and what this host supports.
     NetConditions,
-    /// Start a machine.
+    /// Start a stopped machine, or resume a hibernated machine.
     Start {
         /// Machine name, id, or id prefix.
         machine: String,
     },
-    /// Shut a machine down (asks the guest OS; --force powers it off).
+    /// Shut a machine down (asks the guest OS; --force powers it off or discards saved hibernation state).
     Stop {
         /// Machine name, id, or id prefix.
         machine: String,
-        /// Power off immediately instead of a graceful shutdown.
+        /// Power off immediately instead of a graceful shutdown (or discard saved hibernation state).
         #[arg(long)]
         force: bool,
+    },
+    /// Hibernate a running machine: save its memory state to disk and power it off (holds no RAM or vCPUs).
+    /// Start it again to resume where it left off, or use `labctl stop --force` to discard saved state.
+    Hibernate {
+        /// Machine name, id, or id prefix.
+        machine: String,
     },
     /// Reboot a running machine.
     Reboot {
@@ -222,6 +228,31 @@ pub enum Command {
         #[arg(long)]
         restart: bool,
         /// Wait for the resize to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Fork/clone an existing machine (running or stopped) or one of its snapshots into a new
+    /// independent copy-on-write machine. Examples:
+    /// `labctl clone win11-base win11-repro --wait`,
+    /// `labctl clone win11-base win11-clean --snapshot clean --start --wait`.
+    Clone {
+        /// Source machine name, id, or id prefix.
+        source: String,
+        /// Name for the new forked machine (1-48 chars, [A-Za-z0-9._-]).
+        name: String,
+        /// Optional snapshot name on the source machine to fork from.
+        #[arg(long)]
+        snapshot: Option<String>,
+        /// Start the forked machine once disk cloning finishes.
+        #[arg(long)]
+        start: bool,
+        /// Optional notes for the forked machine.
+        #[arg(long)]
+        notes: Option<String>,
+        /// Auto-delete after this many days (1d-365d, or `never`).
+        #[arg(long)]
+        expires: Option<String>,
+        /// Wait for the clone job to finish.
         #[arg(long)]
         wait: bool,
     },
@@ -288,6 +319,11 @@ pub enum Command {
         /// `on` or `off`.
         #[arg(value_parser = ["on", "off"])]
         state: String,
+    },
+    /// List recorded console sessions for a machine (newest first).
+    Recordings {
+        /// Machine name, id, or id prefix.
+        machine: String,
     },
     /// Take a snapshot of a machine.
     Snapshot {

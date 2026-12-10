@@ -10,12 +10,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lab_core::{
     AgentProfile, ApiError, CatalogResponse, ClipboardRequest, ClipboardResponse,
-    CreateMachineRequest, CreateMachineResponse, GuestExecRequest, GuestExecResponse,
-    GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest, HostCapacity, Image, Job,
-    JobLogLine, Machine, MachineAgent, MachineLogin, MakeImageRequest, MakeImageResponse,
-    MouseRequest, MouseResponse, NetworkCondition, NetworkOptions, NodeInfo, ResizeMachineRequest,
-    SendKeysRequest, SendKeysResponse, Snapshot, UiTreeRequest, UiTreeResponse,
-    UnlockGuestResponse, UpdateMachineRequest, User, WaitGuestRequest, WaitGuestResponse,
+    CloneMachineRequest, ConsoleRecording, CreateMachineRequest, CreateMachineResponse,
+    GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
+    GuestPushFileRequest, HostCapacity, Image, Job, JobLogLine, Machine, MachineAgent,
+    MachineLogin, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
+    NetworkCondition, NetworkOptions, NodeInfo, ResizeMachineRequest, SendKeysRequest,
+    SendKeysResponse, Snapshot, UiTreeRequest, UiTreeResponse, UnlockGuestResponse,
+    UpdateMachineRequest, User, WaitGuestRequest, WaitGuestResponse,
 };
 pub use lab_mcp::error::{ClientError, ClientResult};
 pub use lab_mcp::helpers::{encode_segment, is_finished, resolve_image, resolve_machine};
@@ -482,6 +483,10 @@ impl Client {
         self.get(&format!("/api/machines/{id}/snapshots")).await
     }
 
+    pub async fn recordings(&self, id: Uuid) -> ClientResult<(Vec<ConsoleRecording>, Value)> {
+        self.get(&format!("/api/machines/{id}/recordings")).await
+    }
+
     pub async fn start(&self, id: Uuid) -> ClientResult<(Job, Value)> {
         self.post(&format!("/api/machines/{id}/start"), None).await
     }
@@ -492,6 +497,11 @@ impl Client {
             Some(json!({ "force": force })),
         )
         .await
+    }
+
+    pub async fn hibernate(&self, id: Uuid) -> ClientResult<(Job, Value)> {
+        self.post(&format!("/api/machines/{id}/hibernate"), None)
+            .await
     }
 
     pub async fn reboot(&self, id: Uuid) -> ClientResult<(Job, Value)> {
@@ -506,6 +516,17 @@ impl Client {
         let body = serde_json::to_value(req)
             .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
         self.post(&format!("/api/machines/{id}/resize"), Some(body))
+            .await
+    }
+
+    pub async fn clone_machine(
+        &self,
+        id: Uuid,
+        req: &CloneMachineRequest,
+    ) -> ClientResult<(CreateMachineResponse, Value)> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.post(&format!("/api/machines/{id}/clone"), Some(body))
             .await
     }
 
@@ -880,6 +901,10 @@ pub(crate) mod tests {
             network_condition: lab_core::NetworkCondition::default(),
             network_error: None,
             stats: None,
+            active_consoles: Vec::new(),
+            forked_from_machine_id: None,
+            forked_from_machine_name: None,
+            forked_from_snapshot: None,
         }
     }
 

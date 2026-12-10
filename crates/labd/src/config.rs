@@ -249,6 +249,9 @@ pub struct Config {
     /// Seconds without keyboard, mouse, or clipboard input before an open browser console
     /// disconnects (0 disables). Default: 1800 (30 minutes).
     pub console_idle_timeout_secs: u64,
+    /// Maximum size in MiB of a single `.guac` console recording file before capture stops
+    /// cleanly at an instruction boundary (default 256 MiB, range 1..=16384).
+    pub max_recording_mib: u64,
     /// Key that encrypts registration codes and guest passwords in the database. Created
     /// (mode 0600) on first start if missing; back it up with the database.
     pub key_file: PathBuf,
@@ -290,6 +293,7 @@ impl Default for Config {
             ready_timeout_secs: 900,
             guacd_addr: "127.0.0.1:4822".into(),
             console_idle_timeout_secs: 1800,
+            max_recording_mib: 256,
             key_file: PathBuf::from(DEFAULT_KEY_FILE),
             tc_command: vec!["tc".into()],
             tart: TartConfig::default(),
@@ -454,6 +458,9 @@ impl Config {
         if let Some(v) = get("LABD_CONSOLE_IDLE_TIMEOUT_SECS") {
             self.console_idle_timeout_secs = parse("LABD_CONSOLE_IDLE_TIMEOUT_SECS", &v)?;
         }
+        if let Some(v) = get("LABD_MAX_RECORDING_MIB") {
+            self.max_recording_mib = parse("LABD_MAX_RECORDING_MIB", &v)?;
+        }
         if let Some(v) = get("LABD_IMPORT_EXISTING_VMS") {
             self.import_existing_vms = parse("LABD_IMPORT_EXISTING_VMS", &v)?;
         }
@@ -485,6 +492,12 @@ impl Config {
         }
         if self.reconcile_interval_secs == 0 {
             bail!("reconcile_interval_secs must be at least 1");
+        }
+        if !(1..=16384).contains(&self.max_recording_mib) {
+            bail!(
+                "max_recording_mib must be between 1 and 16384 (got {})",
+                self.max_recording_mib
+            );
         }
         match self.guacd_addr.rsplit_once(':') {
             Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => {}
@@ -587,6 +600,16 @@ impl Config {
         self.db_path
             .clone()
             .unwrap_or_else(|| self.data_dir.join("labd.sqlite"))
+    }
+
+    /// Directory where `.guac` console session recordings are stored.
+    pub fn recordings_dir(&self) -> PathBuf {
+        self.data_dir.join("recordings")
+    }
+
+    /// Maximum size of a single `.guac` recording in bytes.
+    pub fn max_recording_bytes(&self) -> u64 {
+        self.max_recording_mib.saturating_mul(1024 * 1024)
     }
 }
 

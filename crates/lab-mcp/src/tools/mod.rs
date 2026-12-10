@@ -1,6 +1,7 @@
 //! MCP tool dispatch, scope/prefix/safety guardrails, job polling, and zip extraction.
 
 mod agent;
+mod create;
 mod discovery;
 mod guest;
 mod lifecycle;
@@ -71,17 +72,20 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "list_agent_profiles" => discovery::list_agent_profiles(client, args).await,
         "list_machines" => discovery::list_machines(client, config, args).await,
         "get_machine" => discovery::get_machine(client, config, args).await,
+        "list_recordings" => discovery::list_recordings(client, config, args).await,
         "get_job" => discovery::get_job(client, args).await,
         "get_job_logs" => discovery::get_job_logs(client, args).await,
         "wait_for_job" => discovery::wait_for_job(client, config, args, progress).await,
         "cancel_job" => discovery::cancel_job(client, config, args).await,
         // VM Lifecycle
-        "create_machine" => lifecycle::create_machine(client, config, args, progress).await,
-        "create_machines" => lifecycle::create_machines(client, config, args, progress).await,
+        "create_machine" => create::create_machine(client, config, args, progress).await,
+        "create_machines" => create::create_machines(client, config, args, progress).await,
         "start_machine" => lifecycle::start_machine(client, config, args, progress).await,
         "stop_machine" => lifecycle::stop_machine(client, config, args, progress).await,
+        "hibernate_machine" => lifecycle::hibernate_machine(client, config, args, progress).await,
         "restart_machine" => lifecycle::restart_machine(client, config, args, progress).await,
         "resize_machine" => lifecycle::resize_machine(client, config, args, progress).await,
+        "clone_machine" => lifecycle::clone_machine(client, config, args, progress).await,
         "delete_machine" => lifecycle::delete_machine(client, config, args, progress).await,
         "set_expiry" => lifecycle::set_expiry(client, config, args).await,
         "keep_running" => lifecycle::keep_running(client, config, args).await,

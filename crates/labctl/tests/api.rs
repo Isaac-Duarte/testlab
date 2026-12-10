@@ -1557,3 +1557,102 @@ async fn nodes_command_and_capacity_with_nodes() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(o.stdout, "No remote compute nodes configured.\n");
 }
+
+#[tokio::test]
+async fn hibernate_resume_and_discard_via_cli() {
+    let (_app, url) = labd_as_alice().await;
+
+    let o = labctl(
+        &url,
+        &[
+            "create",
+            "hib-cli",
+            "--os",
+            "ubuntu-24.04-server",
+            "--no-clean-snapshot",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+
+    // Hibernate via CLI.
+    let o = labctl(&url, &["hibernate", "hib-cli"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "Hibernate hib-cli: done.\n");
+
+    let o = labctl(&url, &["--json", "machine", "hib-cli"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(m["state"], "hibernated");
+
+    // Resume via `labctl start`.
+    let o = labctl(&url, &["start", "hib-cli"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = labctl(&url, &["--json", "machine", "hib-cli"]).await;
+    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(m["state"], "running");
+
+    // Hibernate again, then discard saved state via `labctl stop --force`.
+    let o = labctl(&url, &["hibernate", "hib-cli"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = labctl(&url, &["stop", "--force", "hib-cli"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = labctl(&url, &["--json", "machine", "hib-cli"]).await;
+    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(m["state"], "stopped");
+}
+
+#[tokio::test]
+async fn clone_machine_and_snapshot_via_cli() {
+    let (_app, url) = labd_as_alice().await;
+    create(&url, "src-box").await;
+
+    // Take a snapshot to fork from.
+    let o = labctl(&url, &["snapshot", "src-box", "clean", "--wait"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+
+    // Clone current state (default stopped).
+    let o = labctl(&url, &["clone", "src-box", "fork-stopped", "--wait"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.contains("Clone src-box into fork-stopped: done"),
+        "{}",
+        o.stdout
+    );
+
+    let o = labctl(&url, &["machine", "fork-stopped"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("Forked from: src-box"), "{}", o.stdout);
+
+    // Fork from snapshot with --start and --json.
+    let o = labctl(
+        &url,
+        &[
+            "--json",
+            "clone",
+            "src-box",
+            "fork-running",
+            "--snapshot",
+            "clean",
+            "--start",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["job"]["kind"], "clone");
+    assert_eq!(v["job"]["state"], "succeeded");
+    assert_eq!(v["machine"]["state"], "running");
+    assert_eq!(v["machine"]["forked_from_machine_name"], "src-box");
+    assert_eq!(v["machine"]["forked_from_snapshot"], "clean");
+
+    let o = labctl(&url, &["machine", "fork-running"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.contains("Forked from: src-box (@ clean)"),
+        "{}",
+        o.stdout
+    );
+}

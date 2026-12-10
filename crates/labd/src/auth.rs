@@ -837,7 +837,13 @@ pub fn check_api_token_route(
 
     let required: Option<TokenScope> = match (method.as_str(), segs.as_slice()) {
         // Hard-blocked routes (never allowed for Bearer tokens, even for admins).
-        (_, ["tokens" | "users" | "team" | "settings" | "audit", ..])
+        (
+            _,
+            [
+                "tokens" | "users" | "team" | "settings" | "audit" | "recordings",
+                ..,
+            ],
+        )
         | ("PATCH", ["host"] | ["host", "lifecycle"])
         | ("POST" | "PATCH" | "DELETE", ["agent-profiles", ..])
         | ("PUT", ["agent-profiles", _, "installers", _])
@@ -882,7 +888,8 @@ pub fn check_api_token_route(
             | [
                 "machines",
                 _,
-                "start" | "stop" | "reboot" | "resize" | "snapshots" | "make-image",
+                "start" | "stop" | "hibernate" | "reboot" | "resize" | "clone" | "snapshots"
+                | "make-image",
             ]
             | ["machines", _, "snapshots", _, "revert"]
             | ["jobs", _, "cancel"],
@@ -902,7 +909,7 @@ pub fn check_api_token_route(
             | ["me", "tour"]
             | ["host", "capacity" | "lifecycle"]
             | ["machines" | "jobs" | "agent-profiles", _]
-            | ["machines", _, "snapshots" | "agent"]
+            | ["machines", _, "snapshots" | "agent" | "recordings"]
             | ["jobs", _, "log"]
             | ["images", "backups"],
         ) => Some(TokenScope::Read),
@@ -991,7 +998,9 @@ pub async fn require_user(
     let path = req.uri().path();
     let norm_path = path.strip_prefix("/api").unwrap_or(path);
     if *req.method() == Method::POST {
-        if (norm_path == "/machines" || norm_path == "/machines/batch")
+        if (norm_path == "/machines"
+            || norm_path == "/machines/batch"
+            || (norm_path.starts_with("/machines/") && norm_path.ends_with("/clone")))
             && let Err(retry) = st.ratelimit.machine_create.check(&actor_key)
         {
             return Ok(too_many_requests(
@@ -1258,6 +1267,8 @@ mod tests {
             (Method::GET, "/machines/1/login"),
             (Method::POST, "/machines/1/console"),
             (Method::GET, "/console/ws"),
+            (Method::GET, "/recordings/1/stream"),
+            (Method::DELETE, "/recordings/1"),
             (Method::POST, "/machines/1/archive"),
             (Method::POST, "/images/download"),
         ] {
@@ -1274,8 +1285,17 @@ mod tests {
         };
         assert!(check_api_token_route(&Method::GET, "/machines", &read_only).is_ok());
         assert!(check_api_token_route(&Method::GET, "/nodes", &read_only).is_ok());
+        assert!(check_api_token_route(&Method::GET, "/machines/1/recordings", &read_only).is_ok());
         assert!(check_api_token_route(&Method::POST, "/machines", &read_only).is_err());
+        assert!(check_api_token_route(&Method::POST, "/machines/1/hibernate", &read_only).is_err());
         assert!(check_api_token_route(&Method::POST, "/machines/1/exec", &read_only).is_err());
+
+        // VM scope allows lifecycle actions including hibernate.
+        let vm_only = TokenClaims {
+            scopes: vec![TokenScope::Vm],
+            ..all_scopes.clone()
+        };
+        assert!(check_api_token_route(&Method::POST, "/machines/1/hibernate", &vm_only).is_ok());
 
         // Guest scope allows exec/screenshot/files/unlock/keys.
         let guest_only = TokenClaims {

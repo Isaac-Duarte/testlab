@@ -47,26 +47,31 @@ Test machines.
 | `DELETE` | `/api/machines/{id}` | Delete a machine and its disks. `confirm_name` must equal the machine's name. Imported machines (ones Testlab didn't create) can't be deleted here. |
 | `POST` | `/api/machines/{id}/archive` | Archive a machine: stop it, copy it into the archive (self-contained, compressed), then remove its VM and disk. It stays listed as archived until restored or deleted. |
 | `POST` | `/api/machines/{id}/clipboard` | Read or write the active guest desktop clipboard (`POST /api/machines/{id}/clipboard`). Clipboard text is never logged to audit records, tracing, or error messages. |
+| `POST` | `/api/machines/{id}/clone` | Fork/clone a machine (or one of its snapshots) into a new independent machine owned by the caller. Returns 202 Accepted with the new machine and clone job. |
 | `POST` | `/api/machines/{id}/console` | Get a single-use token (valid 60 s) to open a machine's console in the browser. |
 | `POST` | `/api/machines/{id}/exec` | Run a command inside a running machine via the guest agent. |
 | `PUT` | `/api/machines/{id}/expiry` | Owner or admin: when the machine deletes itself, as days from now (1-365), or `null` for never. Only machines Testlab created can delete themselves. Audited (`machine.expiry`). |
 | `POST` | `/api/machines/{id}/files/pull` | Read a file from a running machine via the guest agent, returning base64 contents. |
 | `POST` | `/api/machines/{id}/files/push` | Write a base64-encoded file into a running machine via the guest agent (max 16 MiB decoded). |
+| `POST` | `/api/machines/{id}/hibernate` | Hibernate a running machine: save its memory state to disk and power it off (`managedSave`). Starting it later resumes where it left off; Force stop discards the saved state. |
 | `PUT` | `/api/machines/{id}/keep-running` | Owner or admin: never stop this machine for being idle (for long-running tests), or allow it again. Audited (`machine.keep_running`). |
 | `POST` | `/api/machines/{id}/keys` | Send named keyboard chords and/or printable ASCII text to a running machine's virtual keyboard. |
 | `GET` | `/api/machines/{id}/login` | The local account inside the machine, for anyone who may use it (owner, admins, and everyone when it is shared). Every reveal is audited; the password is never logged. |
 | `POST` | `/api/machines/{id}/mouse` | Send virtual pointer actions (click, double-click, right/middle-click, move, drag, scroll) in framebuffer pixel coordinates to a running machine's console. |
 | `PUT` | `/api/machines/{id}/network` | Change a machine's network condition: normal, offline (cable unplugged), isolated (reaches its group only) or slow (latency, loss, bandwidth). Takes effect at once, no restart; a stopped machine gets it when it starts. Anyone who can use the machine. |
 | `POST` | `/api/machines/{id}/reboot` |  |
+| `GET` | `/api/machines/{id}/recordings` | List recorded console sessions for a machine, newest first. |
 | `POST` | `/api/machines/{id}/resize` | Resize a machine's vCPUs, memory, or virtual disk (grow-only). Stopped machines resize immediately; running machines require `restart: true` to stop, resize, and start again. |
 | `POST` | `/api/machines/{id}/restore` | Put an archived machine back: copy it to the data disk, define it, and start it if asked. The archive copy is removed once it's back. |
 | `GET` | `/api/machines/{id}/screenshot` | Capture a PNG screenshot of a running machine's graphical display, with optional cropping and full-screen coordinate grid overlay. |
-| `POST` | `/api/machines/{id}/start` | Start a stopped machine (subject to your running-machine limit and free host RAM). |
-| `POST` | `/api/machines/{id}/stop` | Shut down (`force: true` = power off). Body is optional. A graceful stop that takes longer than `stop_timeout_secs` fails with the hint "Use Force stop." |
+| `POST` | `/api/machines/{id}/start` | Start a stopped or hibernated machine (subject to your running-machine limit and free host RAM). |
+| `POST` | `/api/machines/{id}/stop` | Shut down (`force: true` = power off, or discard saved state on a hibernated machine). Body is optional. A graceful stop that takes longer than `stop_timeout_secs` fails with the hint "Use Force stop." |
 | `POST` | `/api/machines/{id}/ui-tree` | Inspect visible desktop windows and interactive UI elements inside the active guest desktop. |
 | `POST` | `/api/machines/{id}/unlock` | Unlock or sign into a running machine's graphical console desktop server-side without exposing guest credentials to the caller. |
 | `POST` | `/api/machines/{id}/wait-guest` | Wait until a running machine's QEMU guest agent answers `guest-ping`. |
 | `GET` | `/api/network-conditions` | Presets, bounds of custom values, and which conditions this host can apply. |
+| `DELETE` | `/api/recordings/{id}` | Delete a console recording (owner of the machine or admin; human session only). |
+| `GET` | `/api/recordings/{id}/stream` | Stream a recorded `.guac` session for in-browser playback or download. Restricted to human browser sessions and callers permitted to open the machine's console (owner, admin, or any member when the machine is shared). Supports HTTP `Range` requests. |
 
 ## snapshots
 

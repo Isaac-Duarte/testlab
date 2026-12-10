@@ -11,7 +11,7 @@ import {
 	stoppedText
 } from './lifecycle.js';
 
-const on = { expiry_enabled: true, idle_stop_hours: 4 };
+const on = { expiry_enabled: true, idle_stop_hours: 4, idle_action: 'stop' as const };
 // Local time, so the calendar-day wording doesn't depend on the test machine's zone.
 const now = new Date(2026, 11, 8, 10, 0, 0);
 const at = (days: number, h = 10, min = 0) => new Date(2026, 11, 8 + days, h, min).toISOString();
@@ -54,6 +54,12 @@ describe('idle stop wording', () => {
 		expect(idleWarning(machine({ idle_stop_at: stopIn(60) }), now)).toBe('Stops in 1 h if idle');
 		expect(idleWarning(machine({ idle_stop_at: stopIn(61) }), now)).toBeNull();
 		expect(idleWarning(machine({ idle_stop_at: stopIn(-1) }), now)).toBe('Stops soon if idle');
+		expect(idleWarning(machine({ idle_stop_at: stopIn(25) }), now, 'hibernate')).toBe(
+			'Hibernates in 25 min if idle'
+		);
+		expect(idleWarning(machine({ idle_stop_at: stopIn(-1) }), now, 'hibernate')).toBe(
+			'Hibernates soon if idle'
+		);
 		expect(idleWarning(machine({ idle_stop_at: null }), now)).toBeNull();
 	});
 
@@ -78,6 +84,12 @@ describe('idle-stopped status wording', () => {
 			'Stopped after 4 h idle.'
 		);
 		expect(stoppedText(machine({ state: 'stopped', idle_stopped_hours: null }))).toBe('Stopped.');
+		expect(stoppedText(machine({ state: 'hibernated', idle_stopped_hours: 4 }))).toBe(
+			'Hibernated after 4 h idle.'
+		);
+		expect(stoppedText(machine({ state: 'hibernated', idle_stopped_hours: null }))).toBe(
+			'Hibernated.'
+		);
 		expect(stoppedText(machine({ state: 'running', idle_stopped_hours: 4 }))).toBe('Stopped.');
 	});
 	it('takes 1 to 365 whole days for automatic deletion, like labd', () => {

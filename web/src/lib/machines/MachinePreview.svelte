@@ -9,6 +9,7 @@
 	let {
 		busy,
 		archived,
+		hibernated = false,
 		tone,
 		terminal,
 		kind,
@@ -18,6 +19,7 @@
 	}: {
 		busy: boolean;
 		archived: boolean;
+		hibernated?: boolean;
 		tone: Tone;
 		terminal: boolean;
 		kind: OsKind;
@@ -70,6 +72,8 @@
 		<Icon name="warning" size={24} />
 	{:else if archived}
 		<Icon name="archive" size={24} />
+	{:else if hibernated}
+		<Icon name="moon" size={24} />
 	{:else}
 		<Icon name="stop" size={22} />
 	{/if}
@@ -106,6 +110,10 @@
 	.pv-err {
 		background: var(--status-error-soft);
 		color: var(--status-error);
+	}
+	.pv-pause {
+		background: var(--status-paused-soft);
+		color: var(--status-paused-text);
 	}
 	.pv-run-win {
 		background: var(--os-windows-soft);

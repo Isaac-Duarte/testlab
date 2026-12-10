@@ -5,7 +5,13 @@
 	import type { Job } from '#lib/api/types/Job.js';
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { Snapshot } from '#lib/api/types/Snapshot.js';
-	import { findCleanSnapshot, rebootMachine, stopMachine } from '#lib/data/actions.js';
+	import {
+		findCleanSnapshot,
+		hibernateMachine,
+		rebootMachine,
+		stopMachine
+	} from '#lib/data/actions.js';
+	import { viewerCountLabel } from '#lib/console/recording-player.js';
 	import { clock } from '#lib/data/clock.svelte.js';
 	import { lifecycleQuery } from '#lib/data/queries.svelte.js';
 	import { archiveBlocker } from '#lib/domain/archive.js';
@@ -14,6 +20,7 @@
 	import { expiryChip, idleWarning, stoppedText } from '#lib/domain/lifecycle.js';
 	import { machineStatus, TRANSIENT_STATES } from '#lib/domain/status.js';
 	import type { MenuItem } from '#lib/ui/menu.js';
+	import Icon from '#lib/ui/Icon.svelte';
 	import OsIcon from '#lib/ui/OsIcon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
@@ -73,8 +80,15 @@
 	const menu: MenuItem[] = $derived.by(() => {
 		const items: MenuItem[] = [];
 		if (m.state === 'running') {
+			items.push({ label: 'Hibernate', run: () => void hibernateMachine(m) });
 			items.push({ label: 'Stop', run: () => void stopMachine(m) });
 			items.push({ label: 'Restart', run: () => void rebootMachine(m) });
+		} else if (m.state === 'hibernated') {
+			items.push({
+				label: 'Discard saved state',
+				aside: 'force stop',
+				run: () => void stopMachine(m, true)
+			});
 		}
 		if (canManage) items.push({ label: 'Reset to clean…', run: () => void openReset() });
 		if (canManage && !archiveBlocker(m))
@@ -82,10 +96,15 @@
 		items.push({ label: 'Snapshots and more', run: () => void goto(`${href}?tab=snapshots`) });
 		return items;
 	});
-	const hasMenu = $derived(canAct && !busy && (m.state === 'running' || m.state === 'stopped'));
+	const hasMenu = $derived(
+		canAct && !busy && (m.state === 'running' || m.state === 'stopped' || m.state === 'hibernated')
+	);
 	const lifecycle = lifecycleQuery();
 	const expiry = $derived(expiryChip(m, lifecycle.data, clock.now));
-	const idleSoon = $derived(busy ? null : idleWarning(m, clock.now));
+	const idleSoon = $derived(
+		busy ? null : idleWarning(m, clock.now, lifecycle.data?.idle_action ?? 'stop')
+	);
+	const viewers = $derived(viewerCountLabel(m.active_consoles));
 </script>
 
 <article
@@ -97,6 +116,7 @@
 	<MachinePreview
 		{busy}
 		{archived}
+		hibernated={m.state === 'hibernated'}
 		tone={look.tone}
 		{terminal}
 		{kind}
@@ -121,6 +141,7 @@
 		{#if m.imported}<span class="chip">Imported</span>{/if}
 		{#if m.shared}<span class="chip">Shared</span>{/if}
 		<NetBadge {m} />
+		{#if viewers}<span class="chip accent"><Icon name="eye" size={12} />{viewers}</span>{/if}
 		{#if expiry}<span class="chip warn">{expiry}</span>{/if}
 		{#if idleSoon}<span class="chip warn">{idleSoon}</span>{/if}
 	</div>

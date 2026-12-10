@@ -16,6 +16,16 @@ pub(crate) struct ImageInfo {
     pub virtual_size: u64,
 }
 
+/// Extended `qemu-img info` metadata needed for copy-on-write cloning decisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DetailedImageInfo {
+    pub format: String,
+    pub virtual_size: u64,
+    pub backing_filename: Option<String>,
+    pub backing_format: Option<String>,
+    pub snapshots: Vec<String>,
+}
+
 fn run(args: &[&std::ffi::OsStr]) -> LabResult<String> {
     let out = Command::new("qemu-img").args(args).output().map_err(|e| {
         LabError::backend(format!("could not run qemu-img: {e}"), Some(QEMU_IMG_HINT))
@@ -34,19 +44,46 @@ fn run(args: &[&std::ffi::OsStr]) -> LabResult<String> {
 
 /// `qemu-img info` (with `-U`, so images in use by a running VM can be inspected).
 pub(crate) fn info(path: &Path) -> LabResult<ImageInfo> {
+    let d = detailed_info(path)?;
+    Ok(ImageInfo {
+        format: d.format,
+        virtual_size: d.virtual_size,
+    })
+}
+
+/// `qemu-img info -U --output=json`, including backing file and internal snapshot list.
+pub(crate) fn detailed_info(path: &Path) -> LabResult<DetailedImageInfo> {
     let out = run(&[
         "info".as_ref(),
         "-U".as_ref(),
         "--output=json".as_ref(),
         path.as_os_str(),
     ])?;
-    parse_info(&out)
+    parse_detailed_info(&out)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_info(json: &str) -> LabResult<ImageInfo> {
+    let d = parse_detailed_info(json)?;
+    Ok(ImageInfo {
+        format: d.format,
+        virtual_size: d.virtual_size,
+    })
+}
+
+pub(crate) fn parse_detailed_info(json: &str) -> LabResult<DetailedImageInfo> {
     let v: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| LabError::backend(format!("unexpected qemu-img output: {e}"), None))?;
-    Ok(ImageInfo {
+    let snapshots = v
+        .get("snapshots")
+        .and_then(|s| s.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("name").and_then(|n| n.as_str()).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(DetailedImageInfo {
         format: v
             .get("format")
             .and_then(|f| f.as_str())
@@ -56,6 +93,15 @@ pub(crate) fn parse_info(json: &str) -> LabResult<ImageInfo> {
             .get("virtual-size")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0),
+        backing_filename: v
+            .get("backing-filename")
+            .and_then(|b| b.as_str())
+            .map(str::to_owned),
+        backing_format: v
+            .get("backing-filename-format")
+            .and_then(|f| f.as_str())
+            .map(str::to_owned),
+        snapshots,
     })
 }
 

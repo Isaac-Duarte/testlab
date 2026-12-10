@@ -69,10 +69,16 @@ pub(crate) fn from_virt(e: &VirtError, what: &str) -> LabError {
             Some("libvirt is busy with another job on this machine; try again in a moment."),
         ),
         _ => {
-            if e.message().contains("Cannot allocate memory") {
+            let m = e.message();
+            if m.contains("Cannot allocate memory") {
                 LabError::Capacity {
                     message: msg,
                     hint: Some("Stop another machine or pick a smaller size.".into()),
+                }
+            } else if m.contains("No space left on device") || m.contains("ENOSPC") {
+                LabError::Capacity {
+                    message: msg,
+                    hint: Some("Free disk space on the host and try again.".into()),
                 }
             } else {
                 LabError::backend(msg, Some(GENERIC_HINT))

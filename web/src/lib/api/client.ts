@@ -6,10 +6,12 @@ import type { CreateTokenRequest } from './types/CreateTokenRequest.js';
 import type { CreateTokenResponse } from './types/CreateTokenResponse.js';
 import type { OpenConsoleRequest } from './types/OpenConsoleRequest.js';
 import type { OpenConsoleResponse } from './types/OpenConsoleResponse.js';
+import type { ConsoleRecording } from './types/ConsoleRecording.js';
 import type { AuditEntry } from './types/AuditEntry.js';
 import type { AuditQuery } from './types/AuditQuery.js';
 import type { BuildImageRequest } from './types/BuildImageRequest.js';
 import type { CatalogResponse } from './types/CatalogResponse.js';
+import type { CloneMachineRequest } from './types/CloneMachineRequest.js';
 import type { CreateMachineRequest } from './types/CreateMachineRequest.js';
 import type { CreateMachineResponse } from './types/CreateMachineResponse.js';
 import type { CreateMachinesRequest } from './types/CreateMachinesRequest.js';
@@ -178,6 +180,19 @@ export async function requestText(path: string, signal?: AbortSignal): Promise<s
 	return res.text();
 }
 
+/** GET a binary Blob body (e.g. a `.guac` session recording). */
+export async function requestBlob(path: string, signal?: AbortSignal): Promise<Blob> {
+	let res: Response;
+	try {
+		res = await fetchImpl(`/api${path}`, { signal, redirect: 'manual' });
+	} catch (e) {
+		if (e instanceof DOMException && e.name === 'AbortError') throw e;
+		throw new LabApiError(0, { ...NETWORK_ERROR });
+	}
+	if (!res.ok) throw await errorFromResponse(res);
+	return res.blob();
+}
+
 const get = <T>(path: string, signal?: AbortSignal) => request<T>('GET', path, undefined, signal);
 const enc = encodeURIComponent;
 
@@ -232,6 +247,7 @@ export const api = {
 	startMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/start`),
 	stopMachine: (id: string, req: StopRequest) =>
 		request<Job, StopRequest>('POST', `/machines/${enc(id)}/stop`, req),
+	hibernateMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/hibernate`),
 	rebootMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/reboot`),
 	/** Deletes itself this many days from now; null = never (owner or admin). */
 	setExpiry: (id: string, days: number | null) =>
@@ -253,6 +269,9 @@ export const api = {
 	/** Change a machine's vCPU, RAM, and/or (grow-only) disk size (owner or admin). */
 	resizeMachine: (id: string, req: ResizeMachineRequest) =>
 		request<Job, ResizeMachineRequest>('POST', `/machines/${enc(id)}/resize`, req),
+	/** Fork/clone a machine (or one of its snapshots) into a new independent machine. */
+	cloneMachine: (id: string, req: CloneMachineRequest) =>
+		request<CreateMachineResponse, CloneMachineRequest>('POST', `/machines/${enc(id)}/clone`, req),
 
 	snapshots: (id: string, signal?: AbortSignal) =>
 		get<Snapshot[]>(`/machines/${enc(id)}/snapshots`, signal),
@@ -269,6 +288,14 @@ export const api = {
 		get<JobLogLine[]>(`/jobs/${enc(id)}/log${queryString(q)}`, signal),
 	openConsole: (id: string, req: OpenConsoleRequest) =>
 		request<OpenConsoleResponse, OpenConsoleRequest>('POST', `/machines/${enc(id)}/console`, req),
+	recordings: (machineId: string, signal?: AbortSignal) =>
+		get<ConsoleRecording[]>(`/machines/${enc(machineId)}/recordings`, signal),
+	recordingStreamUrl: (recordingId: string, download = false) =>
+		`/api/recordings/${enc(recordingId)}/stream${download ? '?download=true' : ''}`,
+	recordingBlob: (recordingId: string, signal?: AbortSignal) =>
+		requestBlob(`/recordings/${enc(recordingId)}/stream`, signal),
+	deleteRecording: (recordingId: string) =>
+		request<void>('DELETE', `/recordings/${enc(recordingId)}`),
 	cancelJob: (id: string) => request<Job>('POST', `/jobs/${enc(id)}/cancel`),
 
 	/** What can be created right now (with the reason when not), size presets, supporting discs. */

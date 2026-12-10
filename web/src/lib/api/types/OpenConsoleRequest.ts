@@ -8,7 +8,8 @@ export type OpenConsoleRequest = {
 /**
  * Which console to open; omit to get the best one for this machine (Windows: RDP
  * when the guest has an IP and RDP credentials, otherwise VNC; everything else:
- * the graphical display).
+ * the graphical display). When `read_only` is true with no active session to join,
+ * defaults to VNC first so watching an automated/MCP session does not disrupt it.
  */
 protocol?: ConsoleProtocol, 
 /**
@@ -26,4 +27,13 @@ dpi: number,
 /**
  * The browser's IANA time zone, e.g. "Europe/Berlin" (used by RDP).
  */
-timezone?: string, };
+timezone?: string, 
+/**
+ * Open in read-only watch mode (joins an active console session if one exists, or
+ * opens a fresh read-only connection so you can watch without sending input).
+ */
+read_only?: boolean, 
+/**
+ * Record this console session's Guacamole display stream to a `.guac` file on disk.
+ */
+record?: boolean, };

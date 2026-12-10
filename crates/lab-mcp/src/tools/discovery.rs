@@ -145,6 +145,30 @@ pub(super) async fn get_machine<T: ApiTransport + ?Sized>(
     }))
 }
 
+pub(super) async fn list_recordings<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: MachineOnlyArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    match client.recordings(m.id).await {
+        Ok(recordings) => CallToolResult::json(&json!({
+            "machine_id": m.id,
+            "machine_name": m.name,
+            "count": recordings.len(),
+            "recordings": recordings,
+        })),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GetJobArgs {

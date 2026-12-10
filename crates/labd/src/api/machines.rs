@@ -7,9 +7,9 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use lab_core::{
-    CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
-    DeleteMachineRequest, Job, LabError, ListMachinesQuery, Machine, ResizeMachineRequest,
-    StopRequest, UpdateMachineRequest,
+    CloneMachineRequest, CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest,
+    CreateMachinesResponse, DeleteMachineRequest, Job, LabError, ListMachinesQuery, Machine,
+    ResizeMachineRequest, StopRequest, UpdateMachineRequest,
 };
 use uuid::Uuid;
 
@@ -94,7 +94,7 @@ pub async fn update_machine(
     Ok(ApiJson(svc::update_machine(&st, &user, id, &req).await?))
 }
 
-/// Start a stopped machine (subject to your running-machine limit and free host RAM).
+/// Start a stopped or hibernated machine (subject to your running-machine limit and free host RAM).
 #[utoipa::path(post, path = "/api/machines/{id}/start", tag = "machines",
     params(("id" = Uuid, Path, description = "Machine id")),
     responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError, description = "Busy, not enough RAM, or over quota")))]
@@ -107,8 +107,8 @@ pub async fn start_machine(
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
-/// Shut down (`force: true` = power off). Body is optional. A graceful stop that takes
-/// longer than `stop_timeout_secs` fails with the hint "Use Force stop."
+/// Shut down (`force: true` = power off, or discard saved state on a hibernated machine). Body is
+/// optional. A graceful stop that takes longer than `stop_timeout_secs` fails with the hint "Use Force stop."
 #[utoipa::path(post, path = "/api/machines/{id}/stop", tag = "machines",
     params(("id" = Uuid, Path, description = "Machine id")),
     request_body(content = Option<StopRequest>, description = "Optional; defaults to a graceful shutdown"),
@@ -130,6 +130,20 @@ pub async fn stop_machine(
         })?
     };
     let job = svc::stop_machine(&st, &user, id, req).await?;
+    Ok((StatusCode::ACCEPTED, ApiJson(job)))
+}
+
+/// Hibernate a running machine: save its memory state to disk and power it off (`managedSave`).
+/// Starting it later resumes where it left off; Force stop discards the saved state.
+#[utoipa::path(post, path = "/api/machines/{id}/hibernate", tag = "machines",
+    params(("id" = Uuid, Path, description = "Machine id")),
+    responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError, description = "Not running, busy, or insufficient disk space")))]
+pub async fn hibernate_machine(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+) -> AppResult<(StatusCode, ApiJson<Job>)> {
+    let job = svc::hibernate_machine(&st, &user, id).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
@@ -164,6 +178,28 @@ pub async fn resize_machine(
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     let job = svc::resize_machine(&st, &user, id, &req).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
+}
+
+/// Fork/clone a machine (or one of its snapshots) into a new independent machine owned by the
+/// caller. Returns 202 Accepted with the new machine and clone job.
+#[utoipa::path(post, path = "/api/machines/{id}/clone", tag = "machines",
+    params(("id" = Uuid, Path, description = "Source machine id")),
+    request_body = CloneMachineRequest,
+    responses(
+        (status = 202, body = CreateMachineResponse),
+        (status = 400, body = lab_core::ApiError, description = "Invalid name, notes, snapshot, or expiry"),
+        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared or token prefix mismatch"),
+        (status = 404, body = lab_core::ApiError, description = "Source machine or snapshot not found"),
+        (status = 409, body = lab_core::ApiError, description = "Source busy/archived, over quota, or insufficient host RAM/disk"),
+    ))]
+pub async fn clone_machine(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CloneMachineRequest>,
+) -> AppResult<(StatusCode, ApiJson<CreateMachineResponse>)> {
+    let created = svc::clone_machine(&st, &user, id, &req).await?;
+    Ok((StatusCode::ACCEPTED, ApiJson(created)))
 }
 
 /// Delete a machine and its disks. `confirm_name` must equal the machine's name.

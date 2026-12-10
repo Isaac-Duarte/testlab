@@ -52,6 +52,11 @@ describe('quotaUse (CPU/RAM count running machines, disk counts all)', () => {
 		const u = quotaUse([machine({ state: 'stopped' }), machine({ id: 'm2', state: 'archived' })]);
 		expect(u).toEqual({ vcpus: 0, memoryMib: 0, diskGib: 80, running: 0 });
 	});
+
+	it('hibernated machines hold 0 vCPU and 0 RAM, but count toward disk quota', () => {
+		const u = quotaUse([machine({ state: 'running' }), machine({ id: 'm2', state: 'hibernated' })]);
+		expect(u).toEqual({ vcpus: 4, memoryMib: 8 * GIB, diskGib: 160, running: 1 });
+	});
 });
 
 describe('sizeCost', () => {

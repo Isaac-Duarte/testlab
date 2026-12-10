@@ -3,8 +3,9 @@
 use std::fmt::Write as _;
 
 use lab_core::{
-    AgentMethod, AgentOsMethod, AgentProfile, CatalogResponse, HostCapacity, Image, ImageState,
-    InstallerSource, Job, Machine, MachineAgent, MachineLogin, NodeInfo, Snapshot, User,
+    AgentMethod, AgentOsMethod, AgentProfile, CatalogResponse, ConsoleRecording, HostCapacity,
+    Image, ImageState, InstallerSource, Job, Machine, MachineAgent, MachineLogin, NodeInfo,
+    Snapshot, User,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -239,6 +240,21 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
         ),
         ("Idle stop", idle_stop(m)),
     ]);
+    if m.forked_from_machine_name.is_some() || m.forked_from_machine_id.is_some() {
+        let src = m
+            .forked_from_machine_name
+            .clone()
+            .or_else(|| m.forked_from_machine_id.map(|id| id.to_string()))
+            .unwrap_or_default();
+        match &m.forked_from_snapshot {
+            Some(snap) => {
+                let _ = writeln!(out, "Forked from: {src} (@ {snap})");
+            }
+            None => {
+                let _ = writeln!(out, "Forked from: {src}");
+            }
+        }
+    }
     if !m.notes.is_empty() {
         let _ = writeln!(out, "Notes:\n  {}", m.notes.replace('\n', "\n  "));
     }
@@ -277,6 +293,44 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
         out.push_str(&table(&["NAME", "CREATED", "DESCRIPTION"], &rows));
     }
     out
+}
+
+fn duration_short(secs: Option<u64>) -> String {
+    match secs {
+        None => "recording".into(),
+        Some(s) if s < 60 => format!("{s}s"),
+        Some(s) if s < 3600 => format!("{}m {:02}s", s / 60, s % 60),
+        Some(s) => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+pub fn recordings(recs: &[ConsoleRecording]) -> String {
+    if recs.is_empty() {
+        return "No recordings yet. Enable recording when opening the console in the portal.\n"
+            .into();
+    }
+    let rows: Vec<Vec<String>> = recs
+        .iter()
+        .map(|r| {
+            vec![
+                short_id(&r.id),
+                when(&r.started_at),
+                duration_short(r.duration_secs),
+                bytes(Some(r.size_bytes)),
+                label(&r.protocol).to_uppercase(),
+                r.started_by.clone(),
+                if r.capped {
+                    "capped".into()
+                } else {
+                    "-".into()
+                },
+            ]
+        })
+        .collect();
+    table(
+        &["ID", "STARTED", "DURATION", "SIZE", "PROTO", "BY", "NOTES"],
+        &rows,
+    )
 }
 
 fn progress(j: &Job) -> String {

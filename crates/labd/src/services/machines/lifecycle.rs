@@ -6,19 +6,16 @@ use std::time::Duration;
 
 use lab_core::{
     CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
-    DeleteMachineRequest, Job, JobKind, LabError, LabResult, Machine, MachineState,
-    ResizeMachineRequest, Resources, StopRequest, UpdateMachineRequest,
+    DeleteMachineRequest, Job, JobKind, LabError, LabResult, Machine, MachineState, StopRequest,
+    UpdateMachineRequest,
 };
 use uuid::Uuid;
 
-use super::admission::{
-    admit_for, batch_names, check_can_run, check_create, check_disk_quota, check_minimum,
-    check_running_quota, validate_name,
-};
-use super::jobs::{run_delete, run_reboot, run_resize, run_stop, submit_create};
+use super::admission::{batch_names, check_can_run, check_create, validate_name};
+use super::jobs::{run_delete, run_hibernate, run_reboot, run_stop, submit_create};
 use super::{
     AuditedJobSpec, audit, audited_job, emit_machine, load_manageable, load_usable, load_visible,
-    machine_job, not_archived, not_while_transient, provider_for, refresh_state, set_state,
+    machine_job, not_while_transient, provider_for, refresh_state, set_state,
 };
 use crate::auth::CurrentUser;
 use crate::db;
@@ -164,6 +161,7 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
 
     // Mark starting before queueing so concurrent admissions count its RAM.
     let previous = m.state;
+    let resuming = previous == MachineState::Hibernated;
     set_state(st, id, MachineState::Starting, None).await?;
     let st2 = st.clone();
     let m2 = m.clone();
@@ -173,14 +171,29 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
         AuditedJobSpec {
             kind: JobKind::StartMachine,
             machine: &m,
-            message: format!("Waiting to start {}", m.name),
+            message: if resuming {
+                format!("Waiting to resume {}", m.name)
+            } else {
+                format!("Waiting to start {}", m.name)
+            },
             steps: vec![],
             action: "machine.start",
-            detail: serde_json::json!({}),
+            detail: if resuming {
+                serde_json::json!({ "resumed": true })
+            } else {
+                serde_json::json!({})
+            },
         },
         move |ctx| async move {
-            ctx.update(format!("Starting {}", m2.name), Some(0.3))
-                .await?;
+            ctx.update(
+                if resuming {
+                    format!("Resuming {}", m2.name)
+                } else {
+                    format!("Starting {}", m2.name)
+                },
+                Some(0.3),
+            )
+            .await?;
             if let Err(e) = provider.start(&m2.backend_ref).await {
                 let _ = refresh_state(&st2, &provider, &m2, previous).await;
                 return Err(e);
@@ -242,6 +255,13 @@ pub async fn stop_machine(
         )
         .await;
     }
+    if m.state == MachineState::Hibernated && !req.force {
+        return Err(LabError::conflict(
+            format!("{} is hibernated", m.name),
+            Some("Start it to resume, or use Force stop to discard its saved state."),
+        ));
+    }
+    let discarding = m.state == MachineState::Hibernated && req.force;
     let (st2, m2, force) = (st.clone(), m.clone(), req.force);
     let limit = Duration::from_secs(st.config.stop_timeout_secs);
     audited_job(
@@ -250,12 +270,59 @@ pub async fn stop_machine(
         AuditedJobSpec {
             kind: JobKind::StopMachine,
             machine: &m,
-            message: format!("Waiting to stop {}", m.name),
+            message: if discarding {
+                format!("Waiting to discard saved state for {}", m.name)
+            } else {
+                format!("Waiting to stop {}", m.name)
+            },
             steps: vec![],
             action: "machine.stop",
-            detail: serde_json::json!({ "force": req.force }),
+            detail: if discarding {
+                serde_json::json!({ "force": true, "discard_saved_state": true })
+            } else {
+                serde_json::json!({ "force": req.force })
+            },
         },
         move |ctx| async move { run_stop(st2, ctx, provider, m2, force, limit).await },
+    )
+    .await
+}
+
+pub async fn hibernate_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Job> {
+    let m = load_usable(st, user, id).await?;
+    st.jobs.ensure_idle(id)?;
+    not_while_transient(&m)?;
+    let provider = provider_for(st, &m.provider)?;
+    if m.state == MachineState::Hibernated {
+        return machine_job(
+            st,
+            user,
+            JobKind::Hibernate,
+            &m,
+            format!("Hibernating {}", m.name),
+            |ctx| async move { ctx.update("Already hibernated", Some(1.0)).await },
+        )
+        .await;
+    }
+    if m.state != MachineState::Running {
+        return Err(LabError::conflict(
+            "This machine isn't running",
+            Some("Only running machines can be hibernated."),
+        ));
+    }
+    let (st2, m2) = (st.clone(), m.clone());
+    audited_job(
+        st,
+        user,
+        AuditedJobSpec {
+            kind: JobKind::Hibernate,
+            machine: &m,
+            message: format!("Waiting to hibernate {}", m.name),
+            steps: vec![],
+            action: "machine.hibernate",
+            detail: serde_json::json!({}),
+        },
+        move |ctx| run_hibernate(st2, ctx, provider, m2),
     )
     .await
 }
@@ -324,167 +391,6 @@ pub async fn delete_machine(
             detail: serde_json::json!({}),
         },
         move |ctx| run_delete(st2, ctx, m2, provider),
-    )
-    .await
-}
-
-pub async fn resize_machine(
-    st: &AppState,
-    user: &CurrentUser,
-    id: Uuid,
-    req: &ResizeMachineRequest,
-) -> LabResult<Job> {
-    let m = load_manageable(st, user, id, "resize this machine").await?;
-    not_archived(&m)?;
-    if m.imported {
-        return Err(LabError::forbidden(
-            "Imported machines can't be resized from Testlab",
-            Some("Resize it on the host with virt-manager or virsh."),
-        ));
-    }
-    st.jobs.ensure_idle(id)?;
-    not_while_transient(&m)?;
-
-    let target = Resources {
-        vcpus: req.vcpus.unwrap_or(m.resources.vcpus),
-        memory_mib: req.memory_mib.unwrap_or(m.resources.memory_mib),
-        disk_gib: req.disk_gib.unwrap_or(m.resources.disk_gib),
-    };
-    if target == m.resources {
-        return Err(LabError::invalid(
-            "Nothing to change",
-            Some("Pick a different CPU, memory, or disk size."),
-        ));
-    }
-    if !(1..=64).contains(&target.vcpus) {
-        return Err(LabError::invalid("vCPUs must be between 1 and 64", None).on_field("vcpus"));
-    }
-    if !(512..=262_144).contains(&target.memory_mib) {
-        return Err(
-            LabError::invalid("Memory must be between 512 MiB and 256 GiB", None)
-                .on_field("memory_mib"),
-        );
-    }
-    if !(8..=4096).contains(&target.disk_gib) {
-        return Err(
-            LabError::invalid("Disk must be between 8 GiB and 4 TiB", None).on_field("disk_gib"),
-        );
-    }
-    if target.disk_gib < m.resources.disk_gib {
-        return Err(LabError::invalid(
-            format!(
-                "Disk size can only grow (currently {} GiB, asked for {} GiB)",
-                m.resources.disk_gib, target.disk_gib
-            ),
-            Some("Keep the disk at its current size or make it larger."),
-        )
-        .on_field("disk_gib"));
-    }
-    check_minimum(&m.os_variant, &target)?;
-
-    let provider = provider_for(st, &m.provider)?;
-    let disk_grew = target.disk_gib > m.resources.disk_gib;
-    let restart = match m.state {
-        MachineState::Stopped => false,
-        MachineState::Running => {
-            if !req.restart {
-                return Err(LabError::conflict(
-                    "This machine is running",
-                    Some("Stop it first, or choose Stop, resize & start (restart: true)."),
-                ));
-            }
-            true
-        }
-        _ => {
-            return Err(LabError::conflict(
-                format!("{} must be stopped before resizing", m.name),
-                Some("Stop the machine first."),
-            ));
-        }
-    };
-
-    if disk_grew || restart {
-        let owner = db::get_user(&st.db, m.owner_id)
-            .await?
-            .ok_or_else(|| LabError::not_found("The machine's owner"))?;
-        let owned = db::list_owned_machines(&st.db, owner.id).await?;
-        if disk_grew {
-            let delta = Resources {
-                disk_gib: target.disk_gib - m.resources.disk_gib,
-                ..target.clone()
-            };
-            check_disk_quota(&owner, user, &owned, &delta)?;
-        }
-        if restart {
-            check_running_quota(&owner, user, &owned, Some(m.id), &target)?;
-            if target.memory_mib > m.resources.memory_mib {
-                admit_for(
-                    st,
-                    m.provider,
-                    target.memory_mib - m.resources.memory_mib,
-                    0,
-                    Some(m.id),
-                )
-                .await?;
-            }
-        }
-    }
-
-    let prev_pending = db::get_disk_expand_pending(&st.db, id).await?;
-    let needs_expand = disk_grew || prev_pending;
-    let steps = if restart {
-        let mut s = vec![
-            "Stopping machine".to_owned(),
-            "Resizing machine".to_owned(),
-            "Starting machine".to_owned(),
-        ];
-        if needs_expand {
-            s.push("Expanding disk".to_owned());
-        }
-        s
-    } else {
-        vec!["Resizing machine".to_owned()]
-    };
-
-    let detail = serde_json::json!({
-        "from": {
-            "vcpus": m.resources.vcpus,
-            "memory_mib": m.resources.memory_mib,
-            "disk_gib": m.resources.disk_gib,
-        },
-        "to": {
-            "vcpus": target.vcpus,
-            "memory_mib": target.memory_mib,
-            "disk_gib": target.disk_gib,
-        },
-        "restart": req.restart,
-    });
-
-    let (st2, m2) = (st.clone(), m.clone());
-    let stop_limit = Duration::from_secs(st.config.stop_timeout_secs);
-    audited_job(
-        st,
-        user,
-        AuditedJobSpec {
-            kind: JobKind::ResizeMachine,
-            machine: &m,
-            message: format!("Waiting to resize {}", m.name),
-            steps,
-            action: "machine.resize",
-            detail,
-        },
-        move |ctx| {
-            run_resize(
-                st2,
-                ctx,
-                provider,
-                m2,
-                target,
-                restart,
-                needs_expand,
-                stop_limit,
-            )
-        },
     )
     .await
 }

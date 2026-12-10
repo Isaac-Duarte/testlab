@@ -129,6 +129,31 @@ api_type! {
         pub restart: bool,
     }
 
+    /// `POST /api/machines/{id}/clone`: fork a machine (or one of its snapshots) into a new
+    /// independent machine.
+    #[serde(deny_unknown_fields)]
+    pub struct CloneMachineRequest {
+        /// Letters, digits, `.`, `_`, `-` (max 48); unique among your machines.
+        pub name: String,
+        /// Optional snapshot name on the source machine to fork from; omit to fork current state.
+        #[serde(default)]
+        #[ts(optional)]
+        pub snapshot: Option<String>,
+        /// Start the forked machine once disk cloning finishes (default `false`: starts stopped).
+        #[serde(default)]
+        #[ts(optional)]
+        pub start: Option<bool>,
+        /// Optional notes for the forked machine (max 4000 chars).
+        #[serde(default)]
+        #[ts(optional)]
+        pub notes: Option<String>,
+        /// Optional RFC 3339 automatic deletion timestamp (1..=365 days in the future).
+        #[ts(type = "string | null", optional)]
+        #[schema(value_type = Option<String>)]
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub expires_at: Option<OffsetDateTime>,
+    }
+
     /// `POST /api/machines/{id}/snapshots`
     pub struct CreateSnapshotRequest {
         /// Letters, digits, `.`, `_`, `-` (max 64), e.g. "before-agent-install".
@@ -141,7 +166,8 @@ api_type! {
     pub struct OpenConsoleRequest {
         /// Which console to open; omit to get the best one for this machine (Windows: RDP
         /// when the guest has an IP and RDP credentials, otherwise VNC; everything else:
-        /// the graphical display).
+        /// the graphical display). When `read_only` is true with no active session to join,
+        /// defaults to VNC first so watching an automated/MCP session does not disrupt it.
         #[serde(default)]
         #[ts(optional)]
         pub protocol: Option<ConsoleProtocol>,
@@ -155,6 +181,15 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub timezone: Option<String>,
+        /// Open in read-only watch mode (joins an active console session if one exists, or
+        /// opens a fresh read-only connection so you can watch without sending input).
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pub read_only: bool,
+        /// Record this console session's Guacamole display stream to a `.guac` file on disk.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pub record: bool,
     }
 
     /// Response of `POST /api/machines/{id}/console`.
@@ -169,6 +204,19 @@ api_type! {
         /// WebSocket path (relative to the portal's origin), without the token.
         pub ws_url: String,
         pub expires_in_secs: u32,
+        /// Whether this console session is read-only.
+        #[serde(default)]
+        pub read_only: bool,
+        /// Whether this console session is being recorded.
+        #[serde(default)]
+        pub recording: bool,
+        /// Recording id if `recording` is true.
+        #[serde(default)]
+        #[ts(optional)]
+        pub recording_id: Option<Uuid>,
+        /// `true` if this read-only session is joining an already-active console session.
+        #[serde(default)]
+        pub joined: bool,
     }
 
     /// `PATCH /api/users/{id}` (admins); omitted fields are unchanged.
@@ -238,15 +286,29 @@ api_type! {
         pub memory_reserve_mib: Option<u64>,
     }
 
+    /// Action labd takes when a running machine is idle for `idle_stop_hours`.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum IdleAction {
+        /// Shut the machine down (graceful shutdown, then power off on timeout).
+        #[default]
+        Stop,
+        /// Save the machine's memory state to disk so it resumes where it left off.
+        Hibernate,
+    }
+
     /// `GET /api/host/lifecycle` (everyone) and the response of `PATCH` (admins): automatic
     /// handling of expired and idle machines. Only machines labd created are ever touched.
     pub struct LifecycleSettings {
         /// Delete machines whose `expires_at` has passed (default on). Off: nothing is
         /// deleted, labd only logs what it would delete.
         pub expiry_enabled: bool,
-        /// Stop running machines after this many hours without activity (no open console,
-        /// no job, no API action on it). 0 = off. Default 4.
+        /// Stop or hibernate running machines after this many hours without activity (no open
+        /// console, no job, no API action on it). 0 = off. Default 4.
         pub idle_stop_hours: u32,
+        /// Action taken when a running machine reaches `idle_stop_hours` (`stop` or `hibernate`).
+        #[serde(default)]
+        pub idle_action: IdleAction,
     }
 
     /// `PATCH /api/host/lifecycle` (admins); omitted fields are unchanged.
@@ -259,6 +321,10 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub idle_stop_hours: Option<u32>,
+        /// Action taken when a running machine reaches `idle_stop_hours` (`stop` or `hibernate`).
+        #[serde(default)]
+        #[ts(optional)]
+        pub idle_action: Option<IdleAction>,
     }
 
     /// `PUT /api/machines/{id}/expiry` (owner or admin).
@@ -706,7 +772,7 @@ api_type! {
         /// Discovery, capacity, catalog, images, machines, snapshots, jobs, and logs read access.
         #[serde(rename = "lab:read")]
         Read,
-        /// Create, start, stop, reboot, resize, delete machines, snapshots, base images, and network shaping.
+        /// Create, start, stop, hibernate, reboot, resize, delete machines, snapshots, base images, and network shaping.
         #[serde(rename = "lab:vm")]
         Vm,
         /// Install, check, collect logs, and uninstall the ControlUp agent.

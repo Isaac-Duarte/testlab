@@ -1,4 +1,5 @@
-//! Host hardware capacity probing for Apple Silicon macOS nodes (`sysctl`, `vm_stat`, `df -k`).
+//! Host hardware capacity probing for Apple Silicon macOS nodes (`sysctl`, `vm_stat`, and
+//! `rustix::fs::statvfs` for APFS disk capacity).
 //!
 //! All text parsers are pure functions so they run and are tested on Linux CI without macOS.
 
@@ -20,7 +21,8 @@ pub trait HostMetrics: Send + Sync {
     ) -> NodeCapacity;
 }
 
-/// Live macOS host probe backed by BSD utilities (`hostname`, `sysctl`, `pagesize`, `vm_stat`, `df -k`).
+/// Live macOS host probe backed by BSD utilities (`hostname`, `sysctl`, `pagesize`, `vm_stat`)
+/// and POSIX `rustix::fs::statvfs` for filesystem capacity.
 pub struct MacOsMetrics {
     pub memory_reserve_mib: u64,
     pub tart_home: PathBuf,
@@ -78,12 +80,13 @@ impl HostMetrics for MacOsMetrics {
             .map_or(0, |b| b / (1024 * 1024))
             .min(memory_total_mib);
 
-        let df_target = nearest_existing_dir(&self.tart_home);
-        let target_str = df_target.to_string_lossy().into_owned();
-        let (disk_total_gib, disk_free_gib) = run_stdout("df", &["-k", &target_str])
-            .await
-            .and_then(|s| parse_df_k_gib(&s))
-            .unwrap_or((0, 0));
+        let tart_home = self.tart_home.clone();
+        let (disk_total_gib, disk_free_gib) =
+            tokio::task::spawn_blocking(move || probe_disk_gib(&tart_home))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or((0, 0));
 
         NodeCapacity {
             hostname,
@@ -98,6 +101,23 @@ impl HostMetrics for MacOsMetrics {
             cached_images,
         }
     }
+}
+
+/// Probe `(total_gib, free_gib)` for the filesystem backing `path` using `rustix::fs::statvfs`.
+///
+/// Walks up to the nearest existing ancestor directory when `path` does not exist yet.
+pub fn probe_disk_gib(path: &Path) -> Option<(u64, u64)> {
+    let target = nearest_existing_dir(path);
+    let st = rustix::fs::statvfs(target).ok()?;
+    let block_size = if st.f_frsize > 0 {
+        u128::from(st.f_frsize)
+    } else {
+        u128::from(st.f_bsize)
+    };
+    let gib: u128 = 1024 * 1024 * 1024;
+    let total_gib = (u128::from(st.f_blocks).saturating_mul(block_size) / gib) as u64;
+    let free_gib = (u128::from(st.f_bavail).saturating_mul(block_size) / gib) as u64;
+    Some((total_gib, free_gib))
 }
 
 fn nearest_existing_dir(path: &Path) -> &Path {
@@ -174,23 +194,6 @@ pub fn parse_vm_stat_available_bytes(stdout: &str, default_page_size: u64) -> Op
     Some(pages.saturating_mul(page_size))
 }
 
-/// Parse `(total_gib, free_gib)` from macOS BSD `df -k <path>` output.
-///
-/// Expected columns: `Filesystem 1024-blocks Used Available Capacity ...`
-pub fn parse_df_k_gib(stdout: &str) -> Option<(u64, u64)> {
-    let line = stdout.lines().skip(1).find(|l| !l.trim().is_empty())?;
-    let cols: Vec<&str> = line.split_whitespace().collect();
-    if cols.len() < 4 {
-        return None;
-    }
-    // Some mount names contain spaces on macOS; find the first numeric 1024-blocks column.
-    let idx = cols.iter().position(|c| c.parse::<u64>().is_ok())?;
-    let total_kib = cols.get(idx)?.parse::<u64>().ok()?;
-    let avail_kib = cols.get(idx + 2)?.parse::<u64>().ok()?;
-    let kib_per_gib = 1024 * 1024;
-    Some((total_kib / kib_per_gib, avail_kib / kib_per_gib))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,15 +214,15 @@ Pages wired down:                       300000.
     }
 
     #[test]
-    fn parses_macos_bsd_df_k() {
-        let sample = "\
-Filesystem     1024-blocks      Used Available Capacity iused     ifree %iused  Mounted on
-/dev/disk3s1s1   971350180 412000000 524288000    44%  400000 429000000    0%   /
-";
-        let (total_gib, free_gib) = parse_df_k_gib(sample).unwrap();
-        assert_eq!(total_gib, 971_350_180 / (1024 * 1024));
-        assert_eq!(free_gib, 500);
-        assert_eq!(parse_df_k_gib("Filesystem\n"), None);
+    fn probes_disk_gib_via_statvfs_with_ancestor_fallback() {
+        let (total_gib, free_gib) = probe_disk_gib(Path::new("/")).unwrap();
+        assert!(total_gib > 0);
+        assert!(free_gib <= total_gib);
+
+        let missing = Path::new("/nonexistent-testlab-tart-home/nested/dir");
+        let (fallback_total, fallback_free) = probe_disk_gib(missing).unwrap();
+        assert!(fallback_total > 0);
+        assert!(fallback_free <= fallback_total);
     }
 
     #[test]

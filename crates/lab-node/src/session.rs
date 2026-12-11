@@ -1,0 +1,1206 @@
+//! Server-side WebSocket session manager ([`NodeSession`]) implementing Protocol v2:
+//! handshake validation, atomic session replacement, priority control lane, non-blocking
+//! frame reader, per-stream credit flow control, streaming `RpcProgress`/`RpcLog`/`RpcCancel`,
+//! and liveness supervision.
+
+use std::collections::HashMap;
+use std::fmt::Display;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
+use lab_core::{LabError, LabResult, NodeCapacity, NodeInfo, NodeStatus, OsFamily, ProviderKind};
+use time::OffsetDateTime;
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::protocol::{
+    DEFAULT_ARTIFACT_CHUNK_BYTES, DEFAULT_STREAM_CREDIT_WINDOW, HANDSHAKE_TIMEOUT,
+    LIVENESS_TIMEOUT, MAX_STREAM_CHUNK_BYTES, NodeCapabilities, NodeMessage, NodeRpcOp,
+    NodeRpcResult, PROTOCOL_VERSION, RpcError, StreamTarget, WsFrame, decode_stream_frame,
+    encode_stream_frame,
+};
+
+/// Bounded high-priority outbound control queue (`Ping`, `Pong`, `Rpc*`, `StreamCredit`, etc.).
+const CONTROL_QUEUE_CAP: usize = 256;
+/// Bounded outbound bulk data queue (binary stream chunks and in-band clean end-of-stream markers).
+const DATA_QUEUE_CAP: usize = 256;
+
+/// Server-side configuration for a [`NodeSession`] bound to one authenticated node identity.
+#[derive(Debug, Clone)]
+pub struct NodeSessionConfig {
+    /// Authoritative node identifier derived from DB authentication (`Hello.node_id` must match).
+    pub node_id: String,
+    /// Fallback display name shown before the node connects.
+    pub node_name: String,
+    /// Optional provider pin from the DB `nodes` row (`Hello.provider` must match if set).
+    pub expected_provider: Option<ProviderKind>,
+    /// Owning `labd` instance id sent in `Welcome` for ADR-0003 domain isolation.
+    pub labd_instance_id: String,
+    /// Optional server-side concurrent VM cap (`None` = unlimited, e.g. KVM; `Some(1..=2)` on macOS).
+    pub max_vms: Option<u32>,
+    /// Server-side minimum RAM reserve in MiB (`Welcome` advertises `max(server, node)`).
+    pub memory_reserve_mib: u64,
+    /// Fixed chunk/part size for artifact uploads (defaults to 64 MiB).
+    pub artifact_chunk_bytes: u64,
+    /// Pinned R2/S3 storage origin advertised in `Welcome` (`None` = `LocalFS`).
+    pub artifact_storage_origin: Option<String>,
+    /// Maximum idle duration without inbound frames before tearing down a stalled session.
+    pub liveness_timeout: Duration,
+    /// Per-stream credit window in bytes limiting in-flight data per multiplexed stream.
+    pub stream_credit_window: u32,
+}
+
+impl NodeSessionConfig {
+    /// Build a [`NodeSessionConfig`] with Protocol v2 defaults.
+    pub fn new(
+        node_id: impl Into<String>,
+        node_name: impl Into<String>,
+        labd_instance_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            node_id: node_id.into(),
+            node_name: node_name.into(),
+            expected_provider: None,
+            labd_instance_id: labd_instance_id.into(),
+            max_vms: None,
+            memory_reserve_mib: 0,
+            artifact_chunk_bytes: DEFAULT_ARTIFACT_CHUNK_BYTES,
+            artifact_storage_origin: None,
+            liveness_timeout: LIVENESS_TIMEOUT,
+            stream_credit_window: DEFAULT_STREAM_CREDIT_WINDOW,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_expected_provider(mut self, provider: ProviderKind) -> Self {
+        self.expected_provider = Some(provider);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_max_vms(mut self, max_vms: Option<u32>) -> Self {
+        self.max_vms = max_vms;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_memory_reserve_mib(mut self, reserve_mib: u64) -> Self {
+        self.memory_reserve_mib = reserve_mib;
+        self
+    }
+
+    #[must_use]
+    pub fn with_artifact_storage_origin(mut self, origin: Option<String>) -> Self {
+        self.artifact_storage_origin = origin;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_liveness_timeout(mut self, timeout: Duration) -> Self {
+        self.liveness_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_stream_credit_window(mut self, window_bytes: u32) -> Self {
+        self.stream_credit_window = window_bytes;
+        self
+    }
+}
+
+/// Snapshot of live metadata observed from a connected (or previously connected) worker node.
+#[derive(Debug, Clone)]
+pub struct NodeSessionSnapshot {
+    pub node_id: String,
+    pub node_name: String,
+    pub provider: Option<ProviderKind>,
+    pub arch: Option<String>,
+    pub supported_os: Vec<OsFamily>,
+    pub status: NodeStatus,
+    pub version: Option<String>,
+    pub last_seen_at: Option<OffsetDateTime>,
+    pub capacity: Option<NodeCapacity>,
+    pub capabilities: NodeCapabilities,
+    pub effective_max_vms: Option<u32>,
+}
+
+/// Streaming callbacks and cooperative cancellation token for a single remote RPC invocation.
+#[derive(Default)]
+pub struct RpcOptions<'a> {
+    /// Invoked whenever the worker emits [`NodeMessage::RpcProgress`].
+    pub on_progress: Option<&'a (dyn Fn(f32) + Send + Sync)>,
+    /// Invoked whenever the worker emits [`NodeMessage::RpcLog`].
+    pub on_log: Option<&'a (dyn Fn(&str) + Send + Sync)>,
+    /// Cancelling this token sends [`NodeMessage::RpcCancel`] to the worker and aborts waiting.
+    pub cancel: Option<CancellationToken>,
+}
+
+/// Inbound event delivered to an [`OpenedStream`] consumer.
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    /// Zero-copy binary payload chunk belonging to this stream.
+    Data(Bytes),
+    /// Peer signaled half-close (`StreamFin`).
+    Fin,
+    /// Stream reached terminal close (either cleanly or with an error).
+    Close {
+        bytes_transferred: Option<u64>,
+        error: Option<RpcError>,
+    },
+}
+
+enum RpcUpdate {
+    Progress(f32),
+    Log(String),
+}
+
+struct PendingRpc {
+    reply_tx: oneshot::Sender<Result<NodeRpcResult, RpcError>>,
+    updates_tx: Option<mpsc::UnboundedSender<RpcUpdate>>,
+}
+
+struct StreamSlot {
+    ready_tx: Option<oneshot::Sender<Result<(), RpcError>>>,
+    events_tx: mpsc::UnboundedSender<StreamEvent>,
+    send_credits: Arc<Semaphore>,
+    inbound_queued: Arc<AtomicU64>,
+}
+
+type RpcMap = Arc<Mutex<HashMap<u64, PendingRpc>>>;
+type StreamMap = Arc<Mutex<HashMap<u32, StreamSlot>>>;
+
+#[derive(Clone)]
+struct ActiveSession {
+    session_id: u64,
+    control_tx: mpsc::Sender<WsFrame>,
+    data_tx: mpsc::Sender<WsFrame>,
+    pending_rpcs: RpcMap,
+    streams: StreamMap,
+    cancel: CancellationToken,
+    credit_window: u32,
+}
+
+impl ActiveSession {
+    fn fail_all(&self, reason: &str) {
+        self.cancel.cancel();
+        let err = RpcError::backend(
+            reason,
+            Some("Wait for the worker node to reconnect and retry."),
+        );
+        {
+            let mut rpcs = lock_unpoison(&self.pending_rpcs);
+            for (_, pending) in rpcs.drain() {
+                let _ = pending.reply_tx.send(Err(err.clone()));
+            }
+        }
+        {
+            let mut streams = lock_unpoison(&self.streams);
+            for (_, mut slot) in streams.drain() {
+                slot.send_credits.close();
+                if let Some(ready) = slot.ready_tx.take() {
+                    let _ = ready.send(Err(err.clone()));
+                }
+                let _ = slot.events_tx.send(StreamEvent::Close {
+                    bytes_transferred: None,
+                    error: Some(err.clone()),
+                });
+            }
+        }
+    }
+}
+
+struct SessionState {
+    name: String,
+    provider: Option<ProviderKind>,
+    arch: Option<String>,
+    supported_os: Vec<OsFamily>,
+    status: NodeStatus,
+    version: Option<String>,
+    last_seen_at: Option<OffsetDateTime>,
+    capacity: Option<NodeCapacity>,
+    capabilities: NodeCapabilities,
+    effective_max_vms: Option<u32>,
+    active: Option<ActiveSession>,
+}
+
+/// Coordinates the active outbound WebSocket session of one authenticated worker node.
+///
+/// Cheap to share behind `Arc<NodeSession>`. Safe to call concurrently from HTTP handlers,
+/// [`crate::RemoteProvider`] jobs, and [`crate::TcpBridge`] console relays.
+pub struct NodeSession {
+    config: NodeSessionConfig,
+    state: RwLock<SessionState>,
+    next_session_id: AtomicU64,
+    next_rpc_id: AtomicU64,
+    next_stream_id: AtomicU32,
+}
+
+impl NodeSession {
+    /// Create a new [`NodeSession`] starting in [`NodeStatus::Offline`].
+    pub fn new(config: NodeSessionConfig) -> Self {
+        let initial_name = config.node_name.clone();
+        let initial_provider = config.expected_provider;
+        let initial_max_vms = config.max_vms;
+        Self {
+            config,
+            state: RwLock::new(SessionState {
+                name: initial_name,
+                provider: initial_provider,
+                arch: None,
+                supported_os: Vec::new(),
+                status: NodeStatus::Offline,
+                version: None,
+                last_seen_at: None,
+                capacity: None,
+                capabilities: NodeCapabilities::default(),
+                effective_max_vms: initial_max_vms,
+                active: None,
+            }),
+            next_session_id: AtomicU64::new(1),
+            next_rpc_id: AtomicU64::new(1),
+            next_stream_id: AtomicU32::new(1),
+        }
+    }
+
+    /// Configured authoritative node id.
+    pub fn node_id(&self) -> &str {
+        &self.config.node_id
+    }
+
+    /// Whether the worker node currently has a live WebSocket session.
+    pub fn is_online(&self) -> bool {
+        let s = read_unpoison(&self.state);
+        s.status == NodeStatus::Online && s.active.is_some()
+    }
+
+    /// Current effective VM concurrency cap (`None` = unlimited).
+    pub fn effective_max_vms(&self) -> Option<u32> {
+        read_unpoison(&self.state).effective_max_vms
+    }
+
+    /// Latest capacity snapshot reported by the node.
+    pub fn capacity(&self) -> Option<NodeCapacity> {
+        let s = read_unpoison(&self.state);
+        s.capacity.clone().map(|mut c| {
+            if let Some(cap) = s.effective_max_vms {
+                c.max_vms = cap;
+            }
+            c
+        })
+    }
+
+    /// Latest runtime capabilities reported by the node.
+    pub fn capabilities(&self) -> NodeCapabilities {
+        read_unpoison(&self.state).capabilities.clone()
+    }
+
+    /// Full live metadata snapshot for scheduler / `NodeRegistry` inspection.
+    pub fn snapshot(&self) -> NodeSessionSnapshot {
+        let s = read_unpoison(&self.state);
+        let capacity = s.capacity.clone().map(|mut c| {
+            if let Some(cap) = s.effective_max_vms {
+                c.max_vms = cap;
+            }
+            c
+        });
+        NodeSessionSnapshot {
+            node_id: self.config.node_id.clone(),
+            node_name: s.name.clone(),
+            provider: s.provider,
+            arch: s.arch.clone(),
+            supported_os: s.supported_os.clone(),
+            status: s.status,
+            version: s.version.clone(),
+            last_seen_at: s.last_seen_at,
+            capacity,
+            capabilities: s.capabilities.clone(),
+            effective_max_vms: s.effective_max_vms,
+        }
+    }
+
+    /// Public [`NodeInfo`] projection for `GET /api/nodes`.
+    pub fn node_info(&self) -> NodeInfo {
+        let snap = self.snapshot();
+        NodeInfo {
+            id: snap.node_id,
+            name: snap.node_name,
+            provider: snap.provider.unwrap_or(ProviderKind::Libvirt),
+            status: snap.status,
+            version: snap.version,
+            last_seen_at: snap.last_seen_at,
+            capacity: snap.capacity,
+        }
+    }
+
+    /// Forcefully disconnect any active session (e.g. on node revocation).
+    pub fn disconnect(&self, reason: &str) {
+        let active = {
+            let mut st = write_unpoison(&self.state);
+            st.status = NodeStatus::Offline;
+            st.active.take()
+        };
+        if let Some(session) = active {
+            session.fail_all(reason);
+        }
+    }
+
+    /// Execute one RPC against the connected worker node.
+    pub async fn call(&self, op: NodeRpcOp, timeout: Duration) -> LabResult<NodeRpcResult> {
+        self.call_with_options(op, timeout, RpcOptions::default())
+            .await
+    }
+
+    /// Execute one RPC with optional progress/log callbacks and cooperative cancellation.
+    pub async fn call_with_options(
+        &self,
+        op: NodeRpcOp,
+        timeout: Duration,
+        opts: RpcOptions<'_>,
+    ) -> LabResult<NodeRpcResult> {
+        let session = self.active_session()?;
+        let id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let (updates_tx, mut updates_rx) = if opts.on_progress.is_some() || opts.on_log.is_some() {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        lock_unpoison(&session.pending_rpcs).insert(
+            id,
+            PendingRpc {
+                reply_tx,
+                updates_tx,
+            },
+        );
+
+        let req = NodeMessage::RpcRequest {
+            id,
+            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            op,
+        };
+        let text = serde_json::to_string(&req)
+            .map_err(|e| LabError::backend(format!("failed to encode node RPC: {e}"), None))?;
+
+        if session.control_tx.send(WsFrame::Text(text)).await.is_err() {
+            lock_unpoison(&session.pending_rpcs).remove(&id);
+            return Err(self.offline_error());
+        }
+
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+
+        let cancel_token = opts.cancel.clone();
+
+        loop {
+            tokio::select! {
+                biased;
+                maybe_update = async {
+                    match updates_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(update) = maybe_update {
+                        dispatch_rpc_update(&opts, update);
+                    } else {
+                        updates_rx = None;
+                    }
+                }
+                res = &mut reply_rx => {
+                    if let Some(rx) = updates_rx.as_mut() {
+                        while let Ok(update) = rx.try_recv() {
+                            dispatch_rpc_update(&opts, update);
+                        }
+                    }
+                    return match res {
+                        Ok(Ok(val)) => Ok(val),
+                        Ok(Err(rpc_err)) => Err(rpc_err.into_lab_error()),
+                        Err(_) => Err(LabError::backend(
+                            format!("Node '{}' disconnected while running the request", self.config.node_id),
+                            Some("Wait for the node to reconnect and try again."),
+                        )),
+                    };
+                }
+                () = async {
+                    match cancel_token.as_ref() {
+                        Some(tok) => tok.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    lock_unpoison(&session.pending_rpcs).remove(&id);
+                    let _ = send_json(&session.control_tx, &NodeMessage::RpcCancel { id }).await;
+                    return Err(LabError::backend(
+                        format!("Request on node '{}' was cancelled", self.config.node_id),
+                        None,
+                    ));
+                }
+                () = &mut deadline => {
+                    lock_unpoison(&session.pending_rpcs).remove(&id);
+                    let _ = send_json(&session.control_tx, &NodeMessage::RpcCancel { id }).await;
+                    return Err(LabError::backend(
+                        format!(
+                            "Node '{}' did not answer within {}s",
+                            self.config.node_id,
+                            timeout.as_secs().max(1)
+                        ),
+                        Some("Check that the worker node is online and its hypervisor is responsive."),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Open a credit-controlled multiplexed binary stream to the connected worker node.
+    pub async fn open_stream(
+        &self,
+        target: StreamTarget,
+        open_timeout: Duration,
+    ) -> LabResult<OpenedStream> {
+        let session = self.active_session()?;
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let credit_window = session.credit_window.max(1);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let send_credits = Arc::new(Semaphore::new(credit_window as usize));
+        let inbound_queued = Arc::new(AtomicU64::new(0));
+
+        lock_unpoison(&session.streams).insert(
+            stream_id,
+            StreamSlot {
+                ready_tx: Some(ready_tx),
+                events_tx,
+                send_credits: send_credits.clone(),
+                inbound_queued: inbound_queued.clone(),
+            },
+        );
+
+        let open_msg = NodeMessage::StreamOpen { stream_id, target };
+        let text = serde_json::to_string(&open_msg).map_err(|e| {
+            lock_unpoison(&session.streams).remove(&stream_id);
+            LabError::backend(format!("failed to encode StreamOpen: {e}"), None)
+        })?;
+
+        if session.control_tx.send(WsFrame::Text(text)).await.is_err() {
+            lock_unpoison(&session.streams).remove(&stream_id);
+            return Err(self.offline_error());
+        }
+
+        match tokio::time::timeout(open_timeout, ready_rx).await {
+            Ok(Ok(Ok(()))) => Ok(OpenedStream {
+                stream_id,
+                node_id: self.config.node_id.clone(),
+                control_tx: session.control_tx,
+                data_tx: session.data_tx,
+                events_rx,
+                send_credits,
+                inbound_queued,
+                credit_window,
+                unacked_rx_bytes: 0,
+                streams: session.streams,
+                closed: false,
+            }),
+            Ok(Ok(Err(rpc_err))) => {
+                lock_unpoison(&session.streams).remove(&stream_id);
+                Err(rpc_err.into_lab_error())
+            }
+            Ok(Err(_)) => {
+                lock_unpoison(&session.streams).remove(&stream_id);
+                Err(self.offline_error())
+            }
+            Err(_) => {
+                lock_unpoison(&session.streams).remove(&stream_id);
+                let _ = send_json(
+                    &session.control_tx,
+                    &NodeMessage::StreamClose {
+                        stream_id,
+                        bytes_transferred: None,
+                        error: Some(RpcError::timeout("Stream open timed out", None)),
+                    },
+                )
+                .await;
+                Err(LabError::backend(
+                    format!("Timed out opening stream to node '{}'", self.config.node_id),
+                    Some("Check that the worker node is online and retry."),
+                ))
+            }
+        }
+    }
+
+    /// Run a full WebSocket session lifecycle for an authenticated worker node.
+    ///
+    /// Performs the Protocol v2 `Hello` / `Welcome` handshake, validates identity and provider,
+    /// atomically replaces any prior session for this node, runs prioritized control-over-data
+    /// outbound framing with a non-blocking inbound reader, and enforces the liveness watchdog.
+    pub async fn accept_session<S, E>(
+        &self,
+        ws: S,
+        shutdown: CancellationToken,
+    ) -> Result<(), String>
+    where
+        S: Stream<Item = Result<WsFrame, E>> + Sink<WsFrame, Error = E> + Unpin + Send,
+        E: Display + Send,
+    {
+        let (mut ws_sink, mut ws_stream) = ws.split();
+
+        // 1. Wait for Hello handshake (15s bound so idle un-handshaked sockets cannot linger).
+        let hello = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            while let Some(item) = ws_stream.next().await {
+                match item {
+                    Ok(WsFrame::Text(t)) => return Ok(t),
+                    Ok(WsFrame::Ping(p)) => {
+                        let _ = ws_sink.send(WsFrame::Pong(p)).await;
+                    }
+                    Ok(WsFrame::Pong(_)) => {}
+                    Ok(WsFrame::Close(_)) => return Err("closed before Hello".to_owned()),
+                    Ok(WsFrame::Binary(_)) => {
+                        return Err("unexpected binary frame before Hello".to_owned());
+                    }
+                    Err(e) => return Err(format!("read error before Hello: {e}")),
+                }
+            }
+            Err("stream ended before Hello".to_owned())
+        })
+        .await
+        {
+            Ok(Ok(text)) => serde_json::from_str::<NodeMessage>(&text)
+                .map_err(|e| format!("invalid Hello JSON: {e}"))?,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                let _ = ws_sink
+                    .send(WsFrame::Close(Some("handshake timeout".into())))
+                    .await;
+                return Err("Hello handshake timed out".to_owned());
+            }
+        };
+
+        let NodeMessage::Hello {
+            protocol_version,
+            node_id,
+            node_name,
+            node_version,
+            provider,
+            arch,
+            supported_os,
+            capabilities,
+            capacity,
+        } = hello
+        else {
+            let _ = ws_sink
+                .send(WsFrame::Close(Some("expected Hello".into())))
+                .await;
+            return Err("first message was not Hello".to_owned());
+        };
+
+        if protocol_version != PROTOCOL_VERSION {
+            let _ = ws_sink
+                .send(WsFrame::Close(Some(format!(
+                    "protocol version mismatch: expected {PROTOCOL_VERSION}, got {protocol_version}"
+                ))))
+                .await;
+            return Err(format!(
+                "unsupported protocol version {protocol_version} (expected {PROTOCOL_VERSION})"
+            ));
+        }
+
+        // §3.1: Hello.node_id MUST match the authenticated node_id.
+        if node_id != self.config.node_id {
+            let _ = ws_sink
+                .send(WsFrame::Close(Some("node_id mismatch".into())))
+                .await;
+            return Err(format!(
+                "node_id {node_id:?} does not match authenticated {:?}",
+                self.config.node_id
+            ));
+        }
+
+        // §3.1: Hello.provider MUST match expected DB provider when configured.
+        if let Some(expected) = self.config.expected_provider
+            && provider != expected
+        {
+            let _ = ws_sink
+                .send(WsFrame::Close(Some("provider mismatch".into())))
+                .await;
+            return Err(format!(
+                "provider {provider:?} does not match expected {expected:?}"
+            ));
+        }
+
+        let effective_max_vms = self.config.max_vms.map(|limit| {
+            if capacity.max_vms > 0 {
+                limit.min(capacity.max_vms)
+            } else {
+                limit
+            }
+        });
+        let effective_reserve = self
+            .config
+            .memory_reserve_mib
+            .max(capacity.memory_reserved_mib);
+
+        // 2. Send Welcome before activating session.
+        let welcome = NodeMessage::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            labd_instance_id: self.config.labd_instance_id.clone(),
+            effective_max_vms,
+            memory_reserve_mib: effective_reserve,
+            artifact_chunk_bytes: self.config.artifact_chunk_bytes,
+            artifact_storage_origin: self.config.artifact_storage_origin.clone(),
+        };
+        let welcome_json =
+            serde_json::to_string(&welcome).map_err(|e| format!("encode Welcome: {e}"))?;
+        ws_sink
+            .send(WsFrame::Text(welcome_json))
+            .await
+            .map_err(|e| format!("send Welcome: {e}"))?;
+
+        // 3. Register active session, atomically replacing any previous stale session.
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let (control_tx, mut control_rx) = mpsc::channel::<WsFrame>(CONTROL_QUEUE_CAP);
+        let (data_tx, mut data_rx) = mpsc::channel::<WsFrame>(DATA_QUEUE_CAP);
+        let credit_window = self.config.stream_credit_window.max(1);
+        let session = ActiveSession {
+            session_id,
+            control_tx: control_tx.clone(),
+            data_tx,
+            pending_rpcs: Arc::new(Mutex::new(HashMap::new())),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            cancel: CancellationToken::new(),
+            credit_window,
+        };
+
+        let replaced = {
+            let mut st = write_unpoison(&self.state);
+            if !node_name.trim().is_empty() {
+                node_name.trim().clone_into(&mut st.name);
+            }
+            st.provider = Some(provider);
+            st.arch = Some(arch);
+            st.supported_os = supported_os;
+            st.status = NodeStatus::Online;
+            st.version = Some(node_version.clone());
+            st.last_seen_at = Some(OffsetDateTime::now_utc());
+            st.capacity = Some(capacity);
+            st.capabilities = capabilities;
+            st.effective_max_vms = effective_max_vms;
+            st.active.replace(session.clone())
+        };
+        if let Some(old) = replaced {
+            tracing::info!(
+                node_id = %self.config.node_id,
+                old_session = old.session_id,
+                new_session = session_id,
+                "replacing previous worker node session"
+            );
+            old.fail_all("Worker node reconnected on a new session");
+        }
+        tracing::info!(
+            node_id = %self.config.node_id,
+            ?provider,
+            version = %node_version,
+            session_id,
+            "worker node connected"
+        );
+
+        // 4. Priority control lane writer + non-blocking reader + liveness watchdog.
+        let liveness = self.config.liveness_timeout;
+        let writer_fut = async {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    ctrl = control_rx.recv() => match ctrl {
+                        Some(f) => f,
+                        None => return "outbound control channel closed".to_owned(),
+                    },
+                    data = data_rx.recv() => match data {
+                        Some(f) => f,
+                        None => return "outbound data channel closed".to_owned(),
+                    },
+                };
+                if let Err(e) = ws_sink.send(frame).await {
+                    return format!("outbound send error: {e}");
+                }
+            }
+        };
+
+        let reader_fut = async {
+            let mut last_activity = Instant::now();
+            let tick = (liveness / 3).max(Duration::from_millis(50));
+            let mut liveness_timer = tokio::time::interval(tick);
+            liveness_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => {
+                        break ("server shutting down".to_owned(), Some("server shutting down".to_owned()));
+                    }
+                    () = session.cancel.cancelled() => {
+                        break ("replaced by newer session".to_owned(), Some("replaced by newer session".to_owned()));
+                    }
+                    _ = liveness_timer.tick() => {
+                        if last_activity.elapsed() >= liveness {
+                            break (
+                                format!("liveness timeout ({}s without frames)", liveness.as_secs()),
+                                Some("liveness timeout".to_owned()),
+                            );
+                        }
+                    }
+                    incoming = ws_stream.next() => {
+                        match incoming {
+                            Some(Ok(frame)) => {
+                                last_activity = Instant::now();
+                                self.touch_last_seen(session_id);
+                                match frame {
+                                    WsFrame::Text(text) => {
+                                        self.handle_text(&session, session_id, &text);
+                                    }
+                                    WsFrame::Binary(bytes) => {
+                                        self.handle_binary(&session, &bytes);
+                                    }
+                                    WsFrame::Ping(payload) => {
+                                        // Never await send() inline in reader_fut (§3.1).
+                                        match control_tx.try_send(WsFrame::Pong(payload)) {
+                                            Ok(()) => {}
+                                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                                tracing::warn!(
+                                                    node_id = %self.config.node_id,
+                                                    "outbound control queue full; dropping Pong reply to avoid reader stall"
+                                                );
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                break ("outbound pong channel closed".to_owned(), None);
+                                            }
+                                        }
+                                    }
+                                    WsFrame::Pong(_) => {}
+                                    WsFrame::Close(reason) => {
+                                        break (
+                                            format!(
+                                                "peer closed connection ({})",
+                                                reason.unwrap_or_else(|| "normal".into())
+                                            ),
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            Some(Err(e)) => {
+                                break (format!("inbound read error: {e}"), None);
+                            }
+                            None => {
+                                break ("WebSocket stream ended".to_owned(), None);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let (disconnect_reason, close_notice) = tokio::select! {
+            reason = writer_fut => (reason, None),
+            res = reader_fut => res,
+        };
+
+        if let Some(reason) = close_notice {
+            let _ = ws_sink.send(WsFrame::Close(Some(reason))).await;
+        }
+
+        // 5. Clean teardown without clobbering a newer replacement session.
+        session.fail_all(&format!(
+            "Node '{}' disconnected: {disconnect_reason}",
+            self.config.node_id
+        ));
+        let mut st = write_unpoison(&self.state);
+        if st
+            .active
+            .as_ref()
+            .is_some_and(|a| a.session_id == session_id)
+        {
+            st.active = None;
+            st.status = NodeStatus::Offline;
+            tracing::warn!(
+                node_id = %self.config.node_id,
+                session_id,
+                reason = %disconnect_reason,
+                "worker node offline"
+            );
+        }
+        Ok(())
+    }
+
+    fn active_session(&self) -> LabResult<ActiveSession> {
+        let s = read_unpoison(&self.state);
+        s.active.clone().ok_or_else(|| self.offline_error())
+    }
+
+    fn offline_error(&self) -> LabError {
+        offline_error(&self.config.node_id)
+    }
+
+    fn touch_last_seen(&self, session_id: u64) {
+        let mut s = write_unpoison(&self.state);
+        if s.active
+            .as_ref()
+            .is_some_and(|a| a.session_id == session_id)
+        {
+            s.last_seen_at = Some(OffsetDateTime::now_utc());
+        }
+    }
+
+    /// Synchronous, non-blocking inbound text frame handler called from `reader_fut`.
+    fn handle_text(&self, session: &ActiveSession, session_id: u64, text: &str) {
+        let msg = match serde_json::from_str::<NodeMessage>(text) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(node_id = %self.config.node_id, error = %e, "ignoring malformed node message");
+                return;
+            }
+        };
+        match msg {
+            NodeMessage::Heartbeat {
+                capacity,
+                capabilities,
+            } => {
+                let mut st = write_unpoison(&self.state);
+                if st
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.session_id == session_id)
+                {
+                    st.capacity = Some(capacity);
+                    st.capabilities = capabilities;
+                    st.last_seen_at = Some(OffsetDateTime::now_utc());
+                }
+            }
+            NodeMessage::RpcProgress { id, progress } => {
+                let tx = lock_unpoison(&session.pending_rpcs)
+                    .get(&id)
+                    .and_then(|p| p.updates_tx.clone());
+                if let Some(tx) = tx {
+                    let _ = tx.send(RpcUpdate::Progress(progress.clamp(0.0, 1.0)));
+                }
+            }
+            NodeMessage::RpcLog { id, message } => {
+                let tx = lock_unpoison(&session.pending_rpcs)
+                    .get(&id)
+                    .and_then(|p| p.updates_tx.clone());
+                if let Some(tx) = tx {
+                    let _ = tx.send(RpcUpdate::Log(message));
+                }
+            }
+            NodeMessage::RpcResponse { id, result } => {
+                if let Some(pending) = lock_unpoison(&session.pending_rpcs).remove(&id) {
+                    let _ = pending.reply_tx.send(result);
+                }
+            }
+            NodeMessage::StreamReady { stream_id } => {
+                if let Some(slot) = lock_unpoison(&session.streams).get_mut(&stream_id)
+                    && let Some(ready) = slot.ready_tx.take()
+                {
+                    let _ = ready.send(Ok(()));
+                }
+            }
+            NodeMessage::StreamCredit { stream_id, bytes } => {
+                let credits = lock_unpoison(&session.streams)
+                    .get(&stream_id)
+                    .map(|s| s.send_credits.clone());
+                if let Some(credits) = credits {
+                    add_bounded_credits(&credits, bytes, session.credit_window);
+                }
+            }
+            NodeMessage::StreamFin { stream_id } => {
+                let tx = lock_unpoison(&session.streams)
+                    .get(&stream_id)
+                    .map(|s| s.events_tx.clone());
+                if let Some(tx) = tx
+                    && tx.send(StreamEvent::Fin).is_err()
+                {
+                    lock_unpoison(&session.streams).remove(&stream_id);
+                }
+            }
+            NodeMessage::StreamClose {
+                stream_id,
+                bytes_transferred,
+                error,
+            } => {
+                if let Some(mut slot) = lock_unpoison(&session.streams).remove(&stream_id) {
+                    slot.send_credits.close();
+                    if let Some(ready) = slot.ready_tx.take() {
+                        let err = error.clone().unwrap_or_else(|| {
+                            RpcError::backend("Stream closed before ready", None)
+                        });
+                        let _ = ready.send(Err(err));
+                    }
+                    let _ = slot.events_tx.send(StreamEvent::Close {
+                        bytes_transferred,
+                        error,
+                    });
+                }
+            }
+            other => {
+                tracing::debug!(node_id = %self.config.node_id, ?other, "ignoring unexpected message from node");
+            }
+        }
+    }
+
+    /// Synchronous, non-blocking zero-copy binary frame router enforcing per-stream credit bounds.
+    fn handle_binary(&self, session: &ActiveSession, bytes: &Bytes) {
+        let Some((stream_id, payload)) = decode_stream_frame(bytes) else {
+            tracing::warn!(node_id = %self.config.node_id, len = bytes.len(), "ignoring short binary frame");
+            return;
+        };
+        let payload_len = payload.len() as u64;
+        let max_buffered =
+            u64::from(session.credit_window).saturating_add(MAX_STREAM_CHUNK_BYTES as u64);
+
+        let target = lock_unpoison(&session.streams)
+            .get(&stream_id)
+            .map(|s| (s.events_tx.clone(), s.inbound_queued.clone()));
+        let Some((tx, queued)) = target else {
+            return;
+        };
+
+        let new_queued = queued.fetch_add(payload_len, Ordering::AcqRel) + payload_len;
+        if new_queued > max_buffered {
+            tracing::warn!(
+                node_id = %self.config.node_id,
+                stream_id,
+                queued = new_queued,
+                max_buffered,
+                "closing stream that exceeded per-stream credit window"
+            );
+            if let Some(slot) = lock_unpoison(&session.streams).remove(&stream_id) {
+                slot.send_credits.close();
+                let _ = slot.events_tx.send(StreamEvent::Close {
+                    bytes_transferred: None,
+                    error: Some(RpcError::invalid(
+                        "Peer exceeded per-stream credit window",
+                        None,
+                    )),
+                });
+            }
+            try_send_json(
+                &session.control_tx,
+                &NodeMessage::StreamClose {
+                    stream_id,
+                    bytes_transferred: None,
+                    error: Some(RpcError::invalid(
+                        "Peer exceeded per-stream credit window",
+                        None,
+                    )),
+                },
+            );
+            return;
+        }
+
+        if tx.send(StreamEvent::Data(payload)).is_err() {
+            lock_unpoison(&session.streams).remove(&stream_id);
+        }
+    }
+}
+
+/// Handle to an open bidirectional credit-controlled binary stream between `labd` and a worker.
+pub struct OpenedStream {
+    stream_id: u32,
+    node_id: String,
+    control_tx: mpsc::Sender<WsFrame>,
+    data_tx: mpsc::Sender<WsFrame>,
+    events_rx: mpsc::UnboundedReceiver<StreamEvent>,
+    send_credits: Arc<Semaphore>,
+    inbound_queued: Arc<AtomicU64>,
+    credit_window: u32,
+    unacked_rx_bytes: u64,
+    streams: StreamMap,
+    closed: bool,
+}
+
+impl OpenedStream {
+    /// Stream identifier carried in binary frames.
+    pub const fn id(&self) -> u32 {
+        self.stream_id
+    }
+
+    /// Remaining outbound send credit currently available without waiting for peer replenishment.
+    pub fn available_send_credits(&self) -> usize {
+        self.send_credits.available_permits()
+    }
+
+    /// Send a raw binary chunk, splitting to `<= min(MAX_STREAM_CHUNK_BYTES, credit_window)` and
+    /// waiting on per-stream credits so bulk streams never saturate the shared WebSocket.
+    pub async fn send_chunk(&self, data: &[u8]) -> LabResult<()> {
+        let max_piece = MAX_STREAM_CHUNK_BYTES
+            .min(self.credit_window as usize)
+            .max(1);
+        for piece in data.chunks(max_piece) {
+            let need = u32::try_from(piece.len()).unwrap_or(u32::MAX);
+            let permit = self
+                .send_credits
+                .acquire_many(need)
+                .await
+                .map_err(|_| offline_error(&self.node_id))?;
+            permit.forget();
+
+            let frame = encode_stream_frame(self.stream_id, piece);
+            self.data_tx
+                .send(WsFrame::Binary(frame))
+                .await
+                .map_err(|_| offline_error(&self.node_id))?;
+        }
+        Ok(())
+    }
+
+    /// Send a half-close (`StreamFin`) indicating `labd` has finished writing.
+    ///
+    /// Sent on the data lane so it cannot overtake preceding binary chunks for this stream.
+    pub async fn send_fin(&self) -> LabResult<()> {
+        send_json(
+            &self.data_tx,
+            &NodeMessage::StreamFin {
+                stream_id: self.stream_id,
+            },
+        )
+        .await
+        .map_err(|()| offline_error(&self.node_id))
+    }
+
+    /// Receive the next [`StreamEvent`] from the worker node (`None` once closed), automatically
+    /// replenishing peer send credits via [`NodeMessage::StreamCredit`] as data is drained.
+    pub async fn recv(&mut self) -> Option<StreamEvent> {
+        let ev = self.events_rx.recv().await?;
+        if let StreamEvent::Data(ref bytes) = ev {
+            let n = bytes.len() as u64;
+            saturating_sub_atomic(&self.inbound_queued, n);
+            self.unacked_rx_bytes = self.unacked_rx_bytes.saturating_add(n);
+            let threshold = (u64::from(self.credit_window) / 4).max(1);
+            if self.unacked_rx_bytes >= threshold {
+                self.flush_rx_credits().await;
+            }
+        }
+        Some(ev)
+    }
+
+    async fn flush_rx_credits(&mut self) {
+        while self.unacked_rx_bytes > 0 {
+            let grant = u32::try_from(self.unacked_rx_bytes).unwrap_or(u32::MAX);
+            self.unacked_rx_bytes -= u64::from(grant);
+            let msg = NodeMessage::StreamCredit {
+                stream_id: self.stream_id,
+                bytes: grant,
+            };
+            if send_json(&self.control_tx, &msg).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Explicitly close the stream and notify the worker node.
+    ///
+    /// Clean closes (`error.is_none()`) travel on the data lane to preserve ordering after any
+    /// preceding binary chunks; error/abortive closes travel on the high-priority control lane.
+    pub async fn close(mut self, error: Option<RpcError>) {
+        self.closed = true;
+        self.send_credits.close();
+        lock_unpoison(&self.streams).remove(&self.stream_id);
+        let lane = if error.is_some() {
+            &self.control_tx
+        } else {
+            &self.data_tx
+        };
+        let _ = send_json(
+            lane,
+            &NodeMessage::StreamClose {
+                stream_id: self.stream_id,
+                bytes_transferred: None,
+                error,
+            },
+        )
+        .await;
+    }
+}
+
+impl Drop for OpenedStream {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.send_credits.close();
+            lock_unpoison(&self.streams).remove(&self.stream_id);
+            try_send_json(
+                &self.control_tx,
+                &NodeMessage::StreamClose {
+                    stream_id: self.stream_id,
+                    bytes_transferred: None,
+                    error: None,
+                },
+            );
+        }
+    }
+}
+
+fn dispatch_rpc_update(opts: &RpcOptions<'_>, update: RpcUpdate) {
+    match update {
+        RpcUpdate::Progress(p) => {
+            if let Some(cb) = opts.on_progress {
+                cb(p);
+            }
+        }
+        RpcUpdate::Log(line) => {
+            if let Some(cb) = opts.on_log {
+                cb(&line);
+            }
+        }
+    }
+}
+
+pub(crate) fn add_bounded_credits(credits: &Semaphore, bytes: u32, credit_window: u32) {
+    let max_permits = u64::from(credit_window).saturating_mul(2).max(1);
+    let current = credits.available_permits() as u64;
+    let room = max_permits.saturating_sub(current);
+    let to_add = u64::from(bytes).min(room) as usize;
+    if to_add > 0 {
+        credits.add_permits(to_add);
+    }
+}
+
+pub(crate) fn saturating_sub_atomic(counter: &AtomicU64, amount: u64) {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(amount);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+pub(crate) async fn send_json(tx: &mpsc::Sender<WsFrame>, msg: &NodeMessage) -> Result<(), ()> {
+    let text = serde_json::to_string(msg).map_err(|_| ())?;
+    tx.send(WsFrame::Text(text)).await.map_err(|_| ())
+}
+
+pub(crate) fn try_send_json(tx: &mpsc::Sender<WsFrame>, msg: &NodeMessage) {
+    if let Ok(text) = serde_json::to_string(msg) {
+        let _ = tx.try_send(WsFrame::Text(text));
+    }
+}
+
+pub(crate) fn offline_error(node_id: &str) -> LabError {
+    LabError::backend(
+        format!("Node '{node_id}' is offline"),
+        Some("Ensure lab-node is running on the worker host and wait for it to reconnect."),
+    )
+}
+
+pub(crate) fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn read_unpoison<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn write_unpoison<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}

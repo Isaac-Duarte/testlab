@@ -30,6 +30,7 @@ e2e = ["test-support"]
 
 [dependencies]
 lab-core = { workspace = true, features = ["png"] }
+lab-node.workspace = true
 lab-guac.workspace = true
 lab-libvirt.workspace = true
 lab-mcp.workspace = true

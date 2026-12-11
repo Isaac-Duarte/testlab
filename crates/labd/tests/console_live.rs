@@ -123,7 +123,12 @@ async fn vnc_console_through_real_guacd() {
         .join("work")
         .join(format!("console-live-{suffix}"));
     std::fs::create_dir_all(&data_dir).unwrap();
-    let db = labd::db::open(&data_dir.join("labd.sqlite")).await.unwrap();
+    let db_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("LABD_DATABASE_URL"))
+        .unwrap_or_else(|_| {
+            "postgres://testlab:testlab@localhost/testlab?host=/tmp/testlab-pg-sock".into()
+        });
+    let db = labd::db::open(&db_url).await.unwrap();
     let instance = labd::db::instance_id(&db).await.unwrap();
     let mut lcfg = LibvirtConfig::new(test_root().join("machines"));
     lcfg.instance_id = instance.clone();
@@ -154,14 +159,14 @@ async fn vnc_console_through_real_guacd() {
     let config = Config {
         listen: SocketAddr::from(([127, 0, 0, 1], port)),
         data_dir: data_dir.clone(),
+        database_url: db_url,
         dev_user: Some(DEV_USER.into()),
         guacd_addr: guacd_addr.clone(),
         reconcile_interval_secs: 2,
         ..Config::default()
     };
     config.validate().unwrap();
-    assert_eq!(config.db_path(), data_dir.join("labd.sqlite"));
-    let providers = labd::providers::build_registry(&config, &instance)
+    let nodes = labd::providers::build_nodes(&config, &db, &instance)
         .await
         .unwrap();
     let state = AppState::new(Deps {
@@ -171,7 +176,7 @@ async fn vnc_console_through_real_guacd() {
         }),
         config,
         db,
-        providers,
+        nodes,
         auth: Arc::new(DevIdentity::new(DEV_USER)),
         images: Arc::new(NoImages),
         secrets: std::sync::Arc::new(labd::secrets::SecretBox::ephemeral()),

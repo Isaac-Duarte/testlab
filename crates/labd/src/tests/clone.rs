@@ -198,19 +198,33 @@ async fn clone_rbac_allows_owner_admin_and_shared_members() {
 #[tokio::test]
 async fn clone_enforces_token_scope_and_machine_prefix_on_new_name() {
     let dir = tempfile::tempdir().unwrap();
+    let test_db = db::TestDb::create().await.unwrap();
     let config = crate::config::Config {
         data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
         ..crate::config::Config::default()
     };
-    let db_pool = db::open(&config.db_path()).await.unwrap();
+    let db_pool = test_db.pool.clone();
+    db::ensure_local_node(
+        &db_pool,
+        lab_core::ProviderKind::Libvirt,
+        config.memory_reserve_mib,
+    )
+    .await
+    .unwrap();
     let provider = std::sync::Arc::new(crate::fake::FakeProvider::new());
-    let mut providers = crate::providers::Registry::new();
-    crate::providers::register(&mut providers, provider);
+    let nodes = std::sync::Arc::new(crate::providers::NodeRegistry::new());
+    nodes.register(std::sync::Arc::new(crate::providers::NodeHandle::local(
+        db::LOCAL_NODE_ID,
+        "Local host",
+        provider,
+        config.memory_reserve_mib,
+    )));
     let auth = std::sync::Arc::new(crate::auth::CompositeAuth::new(db_pool.clone(), None));
     let state = crate::state::AppState::new(crate::state::Deps {
         config,
         db: db_pool,
-        providers,
+        nodes,
         auth,
         probe: std::sync::Arc::new(crate::capacity::FixedProbe::new(roomy_host())),
         images: std::sync::Arc::new(crate::images::FakeImages),
@@ -463,19 +477,33 @@ async fn clone_missing_snapshot_and_provider_failure_cleanup() {
 #[tokio::test]
 async fn mcp_clone_machine_enforces_prefix_and_forks_snapshot() {
     let dir = tempfile::tempdir().unwrap();
+    let test_db = db::TestDb::create().await.unwrap();
     let config = crate::config::Config {
         data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
         ..crate::config::Config::default()
     };
-    let db_pool = db::open(&config.db_path()).await.unwrap();
+    let db_pool = test_db.pool.clone();
+    db::ensure_local_node(
+        &db_pool,
+        lab_core::ProviderKind::Libvirt,
+        config.memory_reserve_mib,
+    )
+    .await
+    .unwrap();
     let provider = std::sync::Arc::new(crate::fake::FakeProvider::new());
-    let mut providers = crate::providers::Registry::new();
-    crate::providers::register(&mut providers, provider);
+    let nodes = std::sync::Arc::new(crate::providers::NodeRegistry::new());
+    nodes.register(std::sync::Arc::new(crate::providers::NodeHandle::local(
+        db::LOCAL_NODE_ID,
+        "Local host",
+        provider,
+        config.memory_reserve_mib,
+    )));
     let auth = std::sync::Arc::new(crate::auth::CompositeAuth::new(db_pool.clone(), None));
     let state = crate::state::AppState::new(crate::state::Deps {
         config,
         db: db_pool,
-        providers,
+        nodes,
         auth,
         probe: std::sync::Arc::new(crate::capacity::FixedProbe::new(roomy_host())),
         images: std::sync::Arc::new(crate::images::FakeImages),

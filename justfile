@@ -30,6 +30,41 @@ doc:
 test:
     cargo test --workspace
 
+# Start an ephemeral PostgreSQL 17 test container on tmpfs (port 54329 + /tmp/testlab-pg-sock)
+test-db:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p /tmp/testlab-pg-sock
+    chmod 1777 /tmp/testlab-pg-sock
+    if docker ps -q --filter name=^/testlab-test-db$ | grep -q .; then
+        echo "testlab-test-db is already running."
+    else
+        docker rm -f testlab-test-db >/dev/null 2>&1 || true
+        docker run -d --rm --name testlab-test-db \
+            --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid \
+            -e POSTGRES_USER=testlab \
+            -e POSTGRES_PASSWORD=testlab \
+            -e POSTGRES_DB=testlab \
+            -p 127.0.0.1:54329:5432 \
+            -v /tmp/testlab-pg-sock:/var/run/postgresql \
+            postgres:17-alpine \
+            -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=200 >/dev/null
+    fi
+    for _ in $(seq 1 40); do
+        if docker exec testlab-test-db pg_isready -U testlab -d testlab >/dev/null 2>&1; then
+            echo "TEST_DATABASE_URL=postgres://testlab:testlab@127.0.0.1:54329/testlab"
+            echo "Socket URL:        postgres://testlab:testlab@localhost/testlab?host=/tmp/testlab-pg-sock"
+            exit 0
+        fi
+        sleep 0.25
+    done
+    echo "Timed out waiting for testlab-test-db to become ready" >&2
+    exit 1
+
+# Stop the ephemeral PostgreSQL 17 test container
+test-db-stop:
+    docker rm -f testlab-test-db >/dev/null 2>&1 || true
+
 # Run rustdoc tests across the workspace
 test-doc:
     cargo test --doc --workspace

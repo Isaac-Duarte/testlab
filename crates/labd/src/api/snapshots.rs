@@ -12,7 +12,8 @@ use crate::auth::CurrentUser;
 use crate::db;
 use crate::error::{ApiJson, ApiPath, AppResult};
 use crate::services::machines::{
-    self, AuditedJobSpec, emit_machine, load_manageable, load_usable, load_visible, provider_for,
+    self, AuditedJobSpec, emit_machine, load_manageable, load_usable, load_visible,
+    node_for_machine,
 };
 use crate::state::AppState;
 
@@ -59,7 +60,7 @@ pub async fn list_snapshots(
         // Its snapshots were folded into the archive (names are in `machine.archive`).
         return Ok(ApiJson(vec![]));
     }
-    let provider = provider_for(&st, &m.provider)?;
+    let provider = node_for_machine(&st, &m).await?.provider();
     let mut list = provider.snapshots(&m.backend_ref).await?;
     let creators = db::snapshot_creators(&st.db, id).await?;
     for s in &mut list {
@@ -98,7 +99,7 @@ pub async fn create_snapshot(
         )
         .into());
     }
-    let provider = provider_for(&st, &m.provider)?;
+    let provider = node_for_machine(&st, &m).await?.provider();
     let (name, desc, backend_ref) = (
         req.name.clone(),
         req.description.clone(),
@@ -149,7 +150,7 @@ pub async fn revert_snapshot(
     {
         machines::check_can_run(&st, &user, &m).await?;
     }
-    let provider = provider_for(&st, &m.provider)?;
+    let provider = node_for_machine(&st, &m).await?.provider();
     let (st2, snap, backend_ref) = (st.clone(), name.clone(), m.backend_ref.clone());
     let job = machines::audited_job(
         &st,
@@ -196,7 +197,7 @@ pub async fn delete_snapshot(
     let m = load_manageable(&st, &user, id, "delete snapshots").await?;
     machines::not_archived(&m)?;
     refuse_clean(&name)?;
-    let provider = provider_for(&st, &m.provider)?;
+    let provider = node_for_machine(&st, &m).await?.provider();
     let (st2, snap, backend_ref) = (st.clone(), name.clone(), m.backend_ref.clone());
     let job = machines::audited_job(
         &st,

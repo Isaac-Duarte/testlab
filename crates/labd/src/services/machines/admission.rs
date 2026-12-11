@@ -8,7 +8,7 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use super::provider_for;
+use super::node_for_provider;
 use crate::auth::CurrentUser;
 use crate::capacity::{admit_memory, gib};
 use crate::db;
@@ -320,19 +320,19 @@ async fn admit_tart(
     count: u32,
     except: Option<Uuid>,
 ) -> LabResult<()> {
-    let Some(hub) = st.tart_hub.as_ref() else {
+    let Some(node) = st.nodes.first_for_provider(ProviderKind::Tart) else {
         return Err(LabError::backend(
             "No tart backend is set up on this host",
             Some("Enable [tart] in labd.toml and connect lab-tart-node from your Mac."),
         ));
     };
-    if !hub.is_online() {
+    if !node.is_online() {
         return Err(LabError::backend(
             "The Mac node is offline",
             Some("Start lab-tart-node on your Mac and wait a few seconds for it to reconnect."),
         ));
     }
-    let Some(node_cap) = hub.capacity() else {
+    let Some(node_cap) = node.capacity() else {
         return Err(LabError::backend(
             "The Mac node hasn't reported its capacity yet",
             Some("Wait a few seconds for the Mac node handshake to complete and try again."),
@@ -354,10 +354,9 @@ async fn admit_tart(
         }
     }
 
-    let max_vms = st
-        .config
-        .tart
+    let max_vms = node
         .max_vms
+        .unwrap_or(st.config.tart.max_vms)
         .min(node_cap.max_vms)
         .min(lab_tart::MAX_MACOS_CONCURRENT_VMS);
     let used_slots = db_active_tart.max(node_cap.running_vms);
@@ -373,10 +372,9 @@ async fn admit_tart(
         });
     }
 
-    let reserve = st
-        .config
-        .tart
+    let reserve = node
         .memory_reserve_mib
+        .max(st.config.tart.memory_reserve_mib)
         .max(node_cap.memory_reserved_mib);
     let usable = node_cap
         .memory_available_mib
@@ -438,6 +436,7 @@ pub fn batch_names(base: &str, count: u32) -> LabResult<Vec<String>> {
 pub struct CheckedCreate {
     pub resources: Resources,
     pub kind: ProviderKind,
+    pub node_id: String,
     pub provider: Arc<dyn Provider>,
     pub network: String,
     pub expires_at: Option<time::OffsetDateTime>,
@@ -476,7 +475,9 @@ pub async fn check_create(
     let resources = resolve_resources(req)?;
     check_minimum(&req.os_variant, &resources)?;
     let kind = provider_kind_for(req.os);
-    let provider = provider_for(st, &kind)?;
+    let node = node_for_provider(st, kind)?;
+    let node_id = node.id.clone();
+    let provider = node.provider();
     let mut taken = Vec::new();
     for name in names {
         if db::machine_name_taken(&st.db, user.0.id, name).await? {
@@ -600,6 +601,7 @@ pub async fn check_create(
     Ok(CheckedCreate {
         resources,
         kind,
+        node_id,
         provider,
         network,
         expires_at,

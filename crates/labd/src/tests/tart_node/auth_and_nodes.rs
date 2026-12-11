@@ -18,7 +18,7 @@ use crate::capacity::FixedProbe;
 use crate::config::{CloudflareAccessConfig, Config, TartConfig};
 use crate::db;
 use crate::images::FakeImages;
-use crate::providers::Registry;
+use crate::providers::{NodeHandle, NodeRegistry};
 use crate::state::{AppState, Deps};
 use crate::test_support::{roomy_host, sign_rs256_jwt, test_app, test_rsa_keypair};
 use crate::tests::{ALICE, get};
@@ -42,9 +42,11 @@ async fn node_ws_security_and_auth_boundaries() {
 
     // 2. Build an app with real CompositeAuth + [tart] enabled to verify strict token isolation.
     let dir = tempfile::tempdir().unwrap();
+    let test_db = db::TestDb::create().await.unwrap();
     let (node_token, node_sha) = generate_node_token();
     let config = Config {
         data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
         tart: TartConfig {
             enabled: true,
             node_id: "mac-node".into(),
@@ -56,7 +58,18 @@ async fn node_ws_security_and_auth_boundaries() {
         },
         ..Config::default()
     };
-    let db = db::open(&config.db_path()).await.unwrap();
+    let db = test_db.pool.clone();
+    db::ensure_static_node(
+        &db,
+        "mac-node",
+        "MacBook Pro",
+        lab_core::ProviderKind::Tart,
+        &node_sha,
+        Some(1),
+        16384,
+    )
+    .await
+    .unwrap();
     let (alice, _) = db::upsert_user(&db, ALICE, "alice").await.unwrap();
     let (_, user_token) = db::create_token(
         &db,
@@ -101,22 +114,25 @@ async fn node_ws_security_and_auth_boundaries() {
         "inst-1",
         1,
     )));
-    let state = AppState::with_tart(
-        Deps {
-            config,
-            db,
-            providers: Registry::new(),
-            auth: Arc::new(CompositeAuth::new(
-                db::open(&dir.path().join("labd.sqlite")).await.unwrap(),
-                Some(cf),
-            )),
-            probe: Arc::new(FixedProbe::new(roomy_host())),
-            images: Arc::new(FakeImages),
-            secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-        },
-        Some(hub),
+    let nodes = Arc::new(NodeRegistry::new());
+    nodes.register(Arc::new(NodeHandle::remote_tart_v1(
+        "mac-node",
+        "MacBook Pro",
+        hub,
+        config.stop_timeout_secs,
+        16384,
+        1,
         Some(node_sha),
-    );
+    )));
+    let state = AppState::new(Deps {
+        config,
+        db: db.clone(),
+        nodes,
+        auth: Arc::new(CompositeAuth::new(db, Some(cf))),
+        probe: Arc::new(FixedProbe::new(roomy_host())),
+        images: Arc::new(FakeImages),
+        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+    });
     let router = crate::app(state);
 
     // Origin header is always rejected with 403 on /api/node/ws (CSWSH defense).
@@ -291,19 +307,15 @@ async fn nodes_api_host_capacity_and_token_scopes() {
         .unwrap();
         (r, v)
     };
-    let token_state = AppState::with_tart(
-        Deps {
-            config: env.app.state.config.clone(),
-            db: env.app.state.db.clone(),
-            providers: Registry::new(),
-            auth: Arc::new(CompositeAuth::new(env.app.state.db.clone(), None)),
-            probe: env.app.probe.clone(),
-            images: Arc::new(FakeImages),
-            secrets: env.app.state.secrets.clone(),
-        },
-        Some(env.hub.clone()),
-        env.app.state.tart_token_sha256.clone(),
-    );
+    let token_state = AppState::new(Deps {
+        config: env.app.state.config.clone(),
+        db: env.app.state.db.clone(),
+        nodes: env.app.state.nodes.clone(),
+        auth: Arc::new(CompositeAuth::new(env.app.state.db.clone(), None)),
+        probe: env.app.probe.clone(),
+        images: Arc::new(FakeImages),
+        secrets: env.app.state.secrets.clone(),
+    });
     let token_router = crate::app(token_state);
     let resp = token_router
         .clone()

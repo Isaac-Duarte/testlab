@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::auth::CurrentUser;
 use crate::screenshot::{CropRegion, ProcessedScreenshot};
-use crate::services::machines::{load_usable, provider_for};
+use crate::services::machines::{load_usable, node_for_machine};
 use crate::state::AppState;
 
 pub(crate) use clipboard::clipboard;
@@ -89,7 +89,7 @@ pub(crate) async fn capture_screenshot(
     grid: bool,
 ) -> LabResult<ProcessedScreenshot> {
     let m = load_running_guest(st, user, id).await?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
     let raw_png = provider.screenshot(&m.backend_ref).await?;
     crate::screenshot::process_screenshot(&raw_png, crop, grid)
 }

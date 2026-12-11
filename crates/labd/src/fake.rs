@@ -48,6 +48,8 @@ pub struct FakeProvider {
     pub fail_method: Mutex<Option<(String, String)>>,
     /// If set, the next call of this method fails with the exact [`LabError`].
     pub fail_method_error: Mutex<Option<(String, LabError)>>,
+    /// Optional hook invoked on every mutating method call (e.g. to simulate a mid-RPC disconnect).
+    pub on_mutate: Mutex<Option<MutateHook>>,
     /// Guests never report a network address (e.g. still installing).
     pub no_ip: std::sync::atomic::AtomicBool,
     /// Guests ignore graceful shutdown: `stop(force = false)` never returns.
@@ -86,6 +88,9 @@ pub type GuestHandler =
 
 /// See [`FakeProvider::exec_handler`].
 pub type ExecHandler = std::sync::Arc<dyn Fn(&str, &[String]) -> Option<ExecOutput> + Send + Sync>;
+
+/// See [`FakeProvider::on_mutate`].
+pub type MutateHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The script of a `powershell.exe ... -EncodedCommand <base64 UTF-16LE>` call.
 pub fn decode_powershell(args: &[String]) -> Option<String> {
@@ -156,6 +161,7 @@ impl FakeProvider {
             fail_next: Mutex::new(None),
             fail_method: Mutex::new(None),
             fail_method_error: Mutex::new(None),
+            on_mutate: Mutex::new(None),
             no_ip: std::sync::atomic::AtomicBool::default(),
             ignore_shutdown: std::sync::atomic::AtomicBool::default(),
             consoles: Mutex::new(None),
@@ -289,6 +295,10 @@ impl FakeProvider {
 
     fn mutate(&self, method: &str, backend_ref: &str) -> LabResult<()> {
         self.record(method, backend_ref);
+        let hook = self.on_mutate.lock().unwrap().clone();
+        if let Some(cb) = hook {
+            cb(method);
+        }
         self.check_access(backend_ref, true)?;
         if let Some(msg) = self.fail_next.lock().unwrap().take() {
             return Err(LabError::backend(msg, Some("This is the fake provider.")));

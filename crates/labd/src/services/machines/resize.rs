@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use super::admission::{admit_for, check_disk_quota, check_minimum, check_running_quota};
 use super::{
-    AuditedJobSpec, FORCE_STOP_HINT, audited_job, emit_machine, load_manageable, not_archived,
-    not_while_transient, provider_for, refresh_state, set_state,
+    AuditedJobSpec, FORCE_STOP_HINT, audited_job, emit_machine, load_manageable, node_for_machine,
+    not_archived, not_while_transient, refresh_state, set_state,
 };
 use crate::auth::CurrentUser;
 use crate::db;
@@ -73,7 +73,7 @@ pub async fn resize_machine(
     }
     check_minimum(&m.os_variant, &target)?;
 
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
     let disk_grew = target.disk_gib > m.resources.disk_gib;
     let restart = match m.state {
         MachineState::Stopped => false,

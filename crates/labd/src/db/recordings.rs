@@ -19,7 +19,7 @@ struct RecordingRow {
     size_bytes: i64,
     protocol: String,
     file_path: String,
-    capped: i64,
+    capped: bool,
 }
 
 impl RecordingRow {
@@ -34,7 +34,7 @@ impl RecordingRow {
             duration_secs: self.duration_secs.map(|d| d.max(0) as u64),
             size_bytes: self.size_bytes.max(0) as u64,
             protocol: dec::<ConsoleProtocol>(&self.protocol)?,
-            capped: self.capped != 0,
+            capped: self.capped,
         };
         Ok((rec, self.file_path))
     }
@@ -46,7 +46,7 @@ pub async fn insert_recording(db: &Db, rec: &ConsoleRecording, file_path: &str) 
         "INSERT INTO console_recordings
             (id, machine_id, machine_name, started_by, started_at, ended_at,
              duration_secs, size_bytes, protocol, file_path, capped)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(rec.id.to_string())
     .bind(rec.machine_id.to_string())
@@ -58,7 +58,7 @@ pub async fn insert_recording(db: &Db, rec: &ConsoleRecording, file_path: &str) 
     .bind(rec.size_bytes as i64)
     .bind(enc(&rec.protocol)?)
     .bind(file_path)
-    .bind(i64::from(rec.capped))
+    .bind(rec.capped)
     .execute(db)
     .await
     .db()?;
@@ -76,13 +76,13 @@ pub async fn finish_recording(
 ) -> LabResult<()> {
     sqlx::query(
         "UPDATE console_recordings
-         SET ended_at = ?, duration_secs = ?, size_bytes = ?, capped = ?
-         WHERE id = ?",
+         SET ended_at = $1, duration_secs = $2, size_bytes = $3, capped = $4
+         WHERE id = $5",
     )
     .bind(fmt_ts(ended_at))
     .bind(duration_secs as i64)
     .bind(size_bytes as i64)
-    .bind(i64::from(capped))
+    .bind(capped)
     .bind(id.to_string())
     .execute(db)
     .await
@@ -99,7 +99,7 @@ pub async fn list_machine_recordings(
         "SELECT id, machine_id, machine_name, started_by, started_at, ended_at,
                 duration_secs, size_bytes, protocol, file_path, capped
          FROM console_recordings
-         WHERE machine_id = ?
+         WHERE machine_id = $1
          ORDER BY started_at DESC",
     )
     .bind(machine_id.to_string())
@@ -117,7 +117,7 @@ pub async fn get_recording(db: &Db, id: Uuid) -> LabResult<Option<(ConsoleRecord
         "SELECT id, machine_id, machine_name, started_by, started_at, ended_at,
                 duration_secs, size_bytes, protocol, file_path, capped
          FROM console_recordings
-         WHERE id = ?",
+         WHERE id = $1",
     )
     .bind(id.to_string())
     .fetch_optional(db)
@@ -129,7 +129,7 @@ pub async fn get_recording(db: &Db, id: Uuid) -> LabResult<Option<(ConsoleRecord
 /// List stored file paths for all recordings belonging to `machine_id` (for disk cleanup).
 pub async fn list_machine_recording_paths(db: &Db, machine_id: Uuid) -> LabResult<Vec<String>> {
     let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT file_path FROM console_recordings WHERE machine_id = ?")
+        sqlx::query_as("SELECT file_path FROM console_recordings WHERE machine_id = $1")
             .bind(machine_id.to_string())
             .fetch_all(db)
             .await
@@ -139,7 +139,7 @@ pub async fn list_machine_recording_paths(db: &Db, machine_id: Uuid) -> LabResul
 
 /// Delete a recording row by `id`. Returns `true` if a row was deleted.
 pub async fn delete_recording(db: &Db, id: Uuid) -> LabResult<bool> {
-    let res = sqlx::query("DELETE FROM console_recordings WHERE id = ?")
+    let res = sqlx::query("DELETE FROM console_recordings WHERE id = $1")
         .bind(id.to_string())
         .execute(db)
         .await

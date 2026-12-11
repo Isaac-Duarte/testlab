@@ -10,17 +10,19 @@ use super::*;
 use crate::auth::{CloudflareAccessAuth, CompositeAuth};
 use crate::capacity::FixedProbe;
 use crate::config::{AuthConfig, CloudflareAccessConfig, Config};
-use crate::providers::Registry;
+use crate::providers::{NodeHandle, NodeRegistry};
 use crate::state::{AppState, Deps};
 
-/// Build a production-auth `TestApp` (`CompositeAuth` backed by SQLite `api_tokens`) with
+/// Build a production-auth `TestApp` (`CompositeAuth` backed by Postgres `api_tokens`) with
 /// optional Host/Origin hardening config.
 async fn composite_app(
     tweak: impl FnOnce(&mut Config),
-) -> (axum::Router, AppState, tempfile::TempDir) {
+) -> (axum::Router, AppState, (tempfile::TempDir, db::TestDb)) {
     let dir = tempfile::tempdir().unwrap();
+    let test_db = db::TestDb::create().await.unwrap();
     let mut config = Config {
         data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
         auth: AuthConfig {
             cloudflare_access: Some(CloudflareAccessConfig {
                 team_domain: "your-team.cloudflareaccess.com".into(),
@@ -31,10 +33,22 @@ async fn composite_app(
         ..Config::default()
     };
     tweak(&mut config);
-    let db = db::open(&config.db_path()).await.unwrap();
+    let db = test_db.pool.clone();
+    db::ensure_local_node(
+        &db,
+        lab_core::ProviderKind::Libvirt,
+        config.memory_reserve_mib,
+    )
+    .await
+    .unwrap();
     let provider = Arc::new(FakeProvider::new());
-    let mut providers = Registry::new();
-    crate::providers::register(&mut providers, provider);
+    let nodes = Arc::new(NodeRegistry::new());
+    nodes.register(Arc::new(NodeHandle::local(
+        "local",
+        "Local",
+        provider,
+        config.memory_reserve_mib,
+    )));
     let cf = CloudflareAccessAuth::with_static_keys(
         config.auth.cloudflare_access.clone().unwrap(),
         HashMap::new(),
@@ -43,14 +57,14 @@ async fn composite_app(
     let state = AppState::new(Deps {
         config,
         db,
-        providers,
+        nodes,
         auth,
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
     });
     crate::lifecycle::init(&state).await.unwrap();
-    (crate::app(state.clone()), state, dir)
+    (crate::app(state.clone()), state, (dir, test_db))
 }
 
 async fn bearer_call(

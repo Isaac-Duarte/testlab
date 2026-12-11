@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{load_running_guest, pause_ms, session};
 use crate::auth::CurrentUser;
-use crate::services::machines::{audit, provider_for};
+use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
 
 /// Maximum UTF-8 bytes allowed for guest clipboard get/set (64 KiB).
@@ -71,7 +71,7 @@ pub(crate) async fn clipboard(
     }
 
     let m = load_running_guest(st, user, id).await?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
 
     let (shell, script) = match (m.os, req.action) {
         (OsFamily::Windows, ClipboardAction::Get) => {

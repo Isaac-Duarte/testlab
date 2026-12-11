@@ -243,8 +243,8 @@ pub struct ImageLibrary {
     /// Name prefix of golden-build VMs (default [`golden::GOLDEN_PREFIX`]). The reconciler
     /// never adopts domains with this prefix.
     pub build_prefix: String,
-    /// Optional remote Tart Mac node hub used to determine availability of `install = "tart"` images.
-    tart_hub: Option<Arc<lab_tart::NodeHub>>,
+    /// Compute node registry used to determine availability of `install = "tart"` (macOS) images.
+    nodes: Option<Arc<crate::providers::NodeRegistry>>,
 }
 
 /// What a busy catalog id is doing.
@@ -278,15 +278,15 @@ impl ImageLibrary {
             timeouts: BuildTimeouts::default(),
             ssh_keys: vec![],
             build_prefix: golden::GOLDEN_PREFIX.to_owned(),
-            tart_hub: None,
+            nodes: None,
         }
     }
 
-    /// Attach the remote Tart Mac node [`lab_tart::NodeHub`] so `install = "tart"` catalog
-    /// entries reflect live online/offline status.
+    /// Attach the [`crate::providers::NodeRegistry`] so `install = "tart"` catalog entries
+    /// reflect live online/offline status across registered macOS compute nodes.
     #[must_use]
-    pub fn with_tart_hub(mut self, hub: Option<Arc<lab_tart::NodeHub>>) -> Self {
-        self.tart_hub = hub;
+    pub fn with_nodes(mut self, nodes: Arc<crate::providers::NodeRegistry>) -> Self {
+        self.nodes = Some(nodes);
         self
     }
 
@@ -343,17 +343,24 @@ impl ImageLibrary {
             return Ok(Some(r.clone()));
         }
         if o.install == InstallMethod::Tart {
-            return Ok(match &self.tart_hub {
-                Some(hub) if hub.is_online() => None,
-                Some(hub) => Some(format!(
+            let mac_nodes = self
+                .nodes
+                .as_ref()
+                .map(|r| r.nodes_for_os(OsFamily::MacOs))
+                .unwrap_or_default();
+            return Ok(if mac_nodes.iter().any(|n| n.is_online()) {
+                None
+            } else if let Some(first) = mac_nodes.first() {
+                Some(format!(
                     "The Mac node ({}) is offline. Start lab-tart-node on your Mac to create {} machines.",
-                    hub.node_info().name,
+                    first.display_name(),
                     o.name
-                )),
-                None => Some(format!(
+                ))
+            } else {
+                Some(format!(
                     "No Mac node is configured on this host. Enable [tart] in labd.toml to create {} machines.",
                     o.name
-                )),
+                ))
             });
         }
         if self.ready(db, &o.id, ImageKind::Golden).await?.is_some() {

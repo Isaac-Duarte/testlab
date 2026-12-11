@@ -28,7 +28,7 @@ const BUILD_DEFAULT_MIN: u64 = 15;
 /// Record a successful run (and retain only the most recent 20 runs of its kind and key).
 pub async fn record(db: &Db, kind: &str, key: &str, seconds: u64) -> LabResult<()> {
     sqlx::query(
-        "INSERT INTO job_timings (kind, key, seconds, finished_at) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO job_timings (kind, key, seconds, finished_at) VALUES ($1, $2, $3, $4)",
     )
     .bind(kind)
     .bind(key)
@@ -38,8 +38,8 @@ pub async fn record(db: &Db, kind: &str, key: &str, seconds: u64) -> LabResult<(
     .await
     .map_err(internal)?;
     sqlx::query(
-        "DELETE FROM job_timings WHERE kind = ?1 AND key = ?2 AND id NOT IN
-           (SELECT id FROM job_timings WHERE kind = ?1 AND key = ?2 ORDER BY id DESC LIMIT ?3)",
+        "DELETE FROM job_timings WHERE kind = $1 AND key = $2 AND id NOT IN
+           (SELECT id FROM job_timings WHERE kind = $1 AND key = $2 ORDER BY id DESC LIMIT $3)",
     )
     .bind(kind)
     .bind(key)
@@ -53,7 +53,7 @@ pub async fn record(db: &Db, kind: &str, key: &str, seconds: u64) -> LabResult<(
 /// The median of the last [`RUNS`] runs, if there are any.
 pub async fn from_history(db: &Db, kind: &str, key: &str) -> LabResult<Option<Estimate>> {
     let mut secs: Vec<i64> = sqlx::query_scalar(
-        "SELECT seconds FROM job_timings WHERE kind = ?1 AND key = ?2 ORDER BY id DESC LIMIT ?3",
+        "SELECT seconds FROM job_timings WHERE kind = $1 AND key = $2 ORDER BY id DESC LIMIT $3",
     )
     .bind(kind)
     .bind(key)
@@ -130,8 +130,7 @@ mod tests {
 
     #[tokio::test]
     async fn median_of_recent_runs_else_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = db::open(&dir.path().join("t.db")).await.unwrap();
+        let db = db::TestDb::create().await.unwrap();
         assert_eq!(from_history(&db, CREATE, "x").await.unwrap(), None);
         for s in [360, 30, 400] {
             record(&db, CREATE, "x", s).await.unwrap();
@@ -160,7 +159,7 @@ mod tests {
         let e = from_history(&db, CREATE, "x").await.unwrap().unwrap();
         assert_eq!((e.seconds, e.runs), (60, RUNS));
         let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM job_timings")
-            .fetch_one(&db)
+            .fetch_one(&*db)
             .await
             .unwrap();
         assert_eq!(kept, KEEP);

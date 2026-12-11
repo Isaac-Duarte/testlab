@@ -27,7 +27,7 @@ use crate::images::store as image_store;
 use crate::jobs::JobCtx;
 use crate::services::machines::{
     FORCE_STOP_HINT, admit, audit, check_disk_quota, check_running_quota, emit_machine,
-    load_manageable, provider_for, refresh_state, set_state,
+    load_manageable, node_for_machine, node_for_provider, refresh_state, set_state,
 };
 use crate::state::AppState;
 
@@ -225,7 +225,7 @@ pub async fn archive_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> Lab
         ));
     }
     st.jobs.ensure_idle(id)?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
     let admin = user.is_admin();
     let root = st.storage.require_as(StorageKind::Archive, admin)?;
     let need = provider.export_size(&m.backend_ref).await?;
@@ -431,6 +431,7 @@ pub async fn read_manifest(dir: &Path) -> LabResult<MachineManifest> {
 
 struct RestoreJob {
     machine: Machine,
+    target_node_id: String,
     provider: Arc<dyn Provider>,
     dir: PathBuf,
     manifest: MachineManifest,
@@ -456,7 +457,12 @@ pub async fn restore_machine(
         ));
     };
     st.jobs.ensure_idle(id)?;
-    let provider = provider_for(st, &m.provider)?;
+    let target_node = match node_for_machine(st, &m).await {
+        Ok(n) => n,
+        Err(_) => node_for_provider(st, m.provider)?,
+    };
+    let target_node_id = target_node.id.clone();
+    let provider = target_node.provider();
     let dir = PathBuf::from(&archive.path);
     st.storage.require_readable_as(&dir, user.is_admin())?;
     let manifest = read_manifest(&dir).await?;
@@ -507,6 +513,7 @@ pub async fn restore_machine(
     let st2 = st.clone();
     let job_spec = RestoreJob {
         machine: m.clone(),
+        target_node_id,
         provider,
         dir,
         manifest,
@@ -528,6 +535,7 @@ pub async fn restore_machine(
 async fn run_restore(st: AppState, ctx: JobCtx, job: RestoreJob) -> LabResult<()> {
     let RestoreJob {
         machine: m,
+        target_node_id,
         provider,
         dir,
         manifest,
@@ -535,6 +543,9 @@ async fn run_restore(st: AppState, ctx: JobCtx, job: RestoreJob) -> LabResult<()
         start,
     } = job;
     ctx.step(0, Some(0.0)).await?;
+    // §3.2 Restore disconnect recovery: persist target_node_id before calling import_export so
+    // a reconnect reconciles the restored domain back into this machine row.
+    db::set_machine_restore_target(&st.db, m.id, Some(&target_node_id)).await?;
     if golden.is_none() && manifest.export.base_image.is_some() {
         ctx.log(
             "Its golden image is gone, so it comes back as a full copy (no base image needed).",
@@ -546,11 +557,23 @@ async fn run_restore(st: AppState, ctx: JobCtx, job: RestoreJob) -> LabResult<()
         .import_export(&dir, &manifest.export, golden.as_deref(), &report)
         .await;
     reporting.finish().await;
-    let backend_ref = imported?;
+    let backend_ref = match imported {
+        Ok(r) => r,
+        Err(e @ LabError::Backend { .. }) => {
+            // Keep restore_target_node_id set so node reconnect reconciles any domain that
+            // actually completed before the disconnect.
+            return Err(e);
+        }
+        Err(e) => {
+            let _ = db::set_machine_restore_target(&st.db, m.id, None).await;
+            return Err(e);
+        }
+    };
     ctx.step(1, None).await?;
     if backend_ref != m.backend_ref {
         db::set_machine_backend_ref(&st.db, m.id, &backend_ref).await?;
     }
+    db::set_machine_node_id(&st.db, m.id, &target_node_id).await?;
     db::clear_archive(&st.db, m.id, &MachineState::Stopped).await?;
     let mut done = format!("{} is back", m.name);
     if start {

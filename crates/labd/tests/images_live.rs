@@ -104,6 +104,11 @@ async fn start(tag: &str) -> Live {
     let config = Config {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         data_dir: data_dir.clone(),
+        database_url: std::env::var("TEST_DATABASE_URL")
+            .or_else(|_| std::env::var("LABD_DATABASE_URL"))
+            .unwrap_or_else(|_| {
+                "postgres://testlab:testlab@localhost/testlab?host=/tmp/testlab-pg-sock".into()
+            }),
         dev_user: Some(DEV_USER.into()),
         guacd_addr: std::env::var("LABD_GUACD_ADDR")
             .unwrap_or_else(|_| "127.0.0.1:4822".to_owned()),
@@ -111,9 +116,11 @@ async fn start(tag: &str) -> Live {
         ..Config::default()
     };
     config.validate().unwrap();
-    let db = labd::db::open(&config.db_path()).await.unwrap();
+    let db = labd::db::open(&config.database_url).await.unwrap();
     let instance = labd::db::instance_id(&db).await.unwrap();
-    let (providers, libvirt) = labd::providers::build(&config, &instance).await.unwrap();
+    let (nodes, libvirt) = labd::providers::build_nodes_with_libvirt(&config, &db, &instance)
+        .await
+        .unwrap();
     assert!(libvirt.is_some(), "libvirt isn't reachable at {URI}");
     let lib = ImageLibrary::new(Catalog::embedded().clone(), data_dir.clone());
     let state = AppState::new(Deps {
@@ -123,7 +130,7 @@ async fn start(tag: &str) -> Live {
         }),
         config,
         db,
-        providers,
+        nodes,
         auth: Arc::new(DevIdentity::new(DEV_USER)),
         images: Arc::new(lib),
         secrets: std::sync::Arc::new(labd::secrets::SecretBox::ephemeral()),
@@ -214,7 +221,11 @@ async fn create(l: &Live, body: Value) -> (Value, f64) {
 }
 
 fn provider(l: &Live) -> Arc<dyn Provider> {
-    l.state.providers[&ProviderKind::Libvirt].clone()
+    l.state
+        .nodes
+        .first_for_provider(ProviderKind::Libvirt)
+        .unwrap()
+        .provider()
 }
 
 /// Run `prog args` through the guest agent until it succeeds; returns its stdout.

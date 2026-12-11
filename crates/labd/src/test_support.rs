@@ -12,7 +12,7 @@ use crate::auth::{AuthMethod, Identity, IdentityResolver, ResolvedAuth, RsaPubli
 use crate::capacity::FixedProbe;
 use crate::config::Config;
 use crate::images::{FakeImages, ImageCatalog};
-use crate::providers::Registry;
+use crate::providers::{NodeHandle, NodeRegistry};
 use crate::state::{AppState, Deps};
 
 pub use crate::fake::{FakeProvider, MUTATING_METHODS};
@@ -123,6 +123,7 @@ pub struct TestApp {
     pub probe: Arc<FixedProbe>,
     pub router: axum::Router,
     _dir: tempfile::TempDir,
+    _test_db: Option<crate::db::TestDb>,
 }
 
 impl TestApp {
@@ -140,11 +141,31 @@ impl TestApp {
             probe,
             router,
             _dir: dir,
+            _test_db: None,
+        }
+    }
+
+    /// Assemble a [`TestApp`] carrying an isolated [`crate::db::TestDb`] drop guard.
+    pub fn from_parts_with_db(
+        state: AppState,
+        provider: Arc<FakeProvider>,
+        probe: Arc<FixedProbe>,
+        router: axum::Router,
+        dir: tempfile::TempDir,
+        test_db: crate::db::TestDb,
+    ) -> Self {
+        Self {
+            state,
+            provider,
+            probe,
+            router,
+            _dir: dir,
+            _test_db: Some(test_db),
         }
     }
 }
 
-/// A full labd (temp SQLite, `FakeProvider` for libvirt, header identities, fixed host).
+/// A full labd (isolated PostgreSQL DB, `FakeProvider` on `"local"` node, header identities, fixed host).
 pub async fn test_app() -> TestApp {
     test_app_with(Arc::new(FakeImages)).await
 }
@@ -159,20 +180,34 @@ pub async fn test_app_custom(
     tweak: impl FnOnce(&mut Config),
 ) -> TestApp {
     let dir = tempfile::tempdir().expect("tempdir");
+    let test_db = crate::db::TestDb::create().await.expect("create test db");
     let mut config = Config {
         data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
         ..Config::default()
     };
     tweak(&mut config);
-    let db = crate::db::open(&config.db_path()).await.expect("open db");
+    let db = test_db.pool.clone();
+    crate::db::ensure_local_node(
+        &db,
+        lab_core::ProviderKind::Libvirt,
+        config.memory_reserve_mib,
+    )
+    .await
+    .expect("seed local node");
     let provider = Arc::new(FakeProvider::new());
-    let mut providers = Registry::new();
-    crate::providers::register(&mut providers, provider.clone());
+    let nodes = Arc::new(NodeRegistry::new());
+    nodes.register(Arc::new(NodeHandle::local(
+        crate::db::LOCAL_NODE_ID,
+        "Local host",
+        provider.clone(),
+        config.memory_reserve_mib,
+    )));
     let probe = Arc::new(FixedProbe::new(roomy_host()));
     let state = AppState::new(Deps {
         config,
         db,
-        providers,
+        nodes,
         auth: Arc::new(HeaderIdentity),
         probe: probe.clone(),
         images,
@@ -187,5 +222,6 @@ pub async fn test_app_custom(
         provider,
         probe,
         _dir: dir,
+        _test_db: Some(test_db),
     }
 }

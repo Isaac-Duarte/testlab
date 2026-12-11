@@ -763,7 +763,7 @@ pub async fn insert_profile(db: &Db, p: &ProfileRecord) -> LabResult<()> {
     let res = sqlx::query(
         "INSERT INTO agent_profiles (id, name, tenant, code_sealed, methods_json, created_at,
                                      updated_at, updated_by, device_group, proxy, proxy_test_ip)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(p.id.to_string())
     .bind(&p.name)
@@ -787,10 +787,10 @@ pub async fn insert_profile(db: &Db, p: &ProfileRecord) -> LabResult<()> {
 
 pub async fn update_profile(db: &Db, p: &ProfileRecord) -> LabResult<()> {
     let res = sqlx::query(
-        "UPDATE agent_profiles SET name = ?2, tenant = ?3, code_sealed = ?4, methods_json = ?5,
-                updated_at = ?6, updated_by = ?7, device_group = ?8, proxy = ?9,
-                proxy_test_ip = ?10
-         WHERE id = ?1",
+        "UPDATE agent_profiles SET name = $2, tenant = $3, code_sealed = $4, methods_json = $5,
+                updated_at = $6, updated_by = $7, device_group = $8, proxy = $9,
+                proxy_test_ip = $10
+         WHERE id = $1",
     )
     .bind(p.id.to_string())
     .bind(&p.name)
@@ -823,7 +823,7 @@ pub async fn set_installer(
     let m = method_for_mut(&mut p.methods, os);
     m.installer = Some(installer);
     m.source = source;
-    sqlx::query("UPDATE agent_profiles SET methods_json = ?2 WHERE id = ?1")
+    sqlx::query("UPDATE agent_profiles SET methods_json = $2 WHERE id = $1")
         .bind(profile.to_string())
         .bind(serde_json::to_string(&p.methods).map_err(internal)?)
         .execute(db)
@@ -833,16 +833,15 @@ pub async fn set_installer(
 }
 
 pub async fn list_profiles(db: &Db) -> LabResult<Vec<ProfileRecord>> {
-    let rows: Vec<ProfileRow> =
-        sqlx::query_as("SELECT * FROM agent_profiles ORDER BY name COLLATE NOCASE")
-            .fetch_all(db)
-            .await
-            .map_err(internal)?;
+    let rows: Vec<ProfileRow> = sqlx::query_as("SELECT * FROM agent_profiles ORDER BY LOWER(name)")
+        .fetch_all(db)
+        .await
+        .map_err(internal)?;
     rows.into_iter().map(ProfileRecord::try_from).collect()
 }
 
 pub async fn get_profile(db: &Db, id: Uuid) -> LabResult<Option<ProfileRecord>> {
-    let row: Option<ProfileRow> = sqlx::query_as("SELECT * FROM agent_profiles WHERE id = ?1")
+    let row: Option<ProfileRow> = sqlx::query_as("SELECT * FROM agent_profiles WHERE id = $1")
         .bind(id.to_string())
         .fetch_optional(db)
         .await
@@ -857,12 +856,12 @@ pub async fn require_profile(db: &Db, id: Uuid) -> LabResult<ProfileRecord> {
 }
 
 pub async fn delete_profile(db: &Db, id: Uuid) -> LabResult<()> {
-    sqlx::query("UPDATE machines SET agent_profile_id = NULL WHERE agent_profile_id = ?1")
+    sqlx::query("UPDATE machines SET agent_profile_id = NULL WHERE agent_profile_id = $1")
         .bind(id.to_string())
         .execute(db)
         .await
         .map_err(internal)?;
-    sqlx::query("DELETE FROM agent_profiles WHERE id = ?1")
+    sqlx::query("DELETE FROM agent_profiles WHERE id = $1")
         .bind(id.to_string())
         .execute(db)
         .await
@@ -896,10 +895,10 @@ pub async fn set_details(
 ) -> LabResult<()> {
     sqlx::query(
         "INSERT INTO machine_agent (machine_id, message, service, checked_at)
-         VALUES (?1, ?2, ?4, ?5)
-         ON CONFLICT(machine_id) DO UPDATE SET message = excluded.message,
-             service = CASE WHEN ?3 THEN excluded.service ELSE machine_agent.service END,
-             checked_at = excluded.checked_at",
+         VALUES ($1, $2, $4, $5)
+         ON CONFLICT (machine_id) DO UPDATE SET message = EXCLUDED.message,
+             service = CASE WHEN $3 THEN EXCLUDED.service ELSE machine_agent.service END,
+             checked_at = EXCLUDED.checked_at",
     )
     .bind(machine.to_string())
     .bind(message)
@@ -917,8 +916,8 @@ pub async fn set_details(
 /// finds the agent (not just the Agent Manager) running.
 pub async fn set_start_on_boot(db: &Db, machine: Uuid, on: bool) -> LabResult<()> {
     sqlx::query(
-        "INSERT INTO machine_agent (machine_id, start_on_boot) VALUES (?1, ?2)
-         ON CONFLICT(machine_id) DO UPDATE SET start_on_boot = excluded.start_on_boot",
+        "INSERT INTO machine_agent (machine_id, start_on_boot) VALUES ($1, $2)
+         ON CONFLICT (machine_id) DO UPDATE SET start_on_boot = EXCLUDED.start_on_boot",
     )
     .bind(machine.to_string())
     .bind(on)
@@ -935,16 +934,16 @@ pub async fn start_on_boot(db: &Db, machine: Uuid) -> LabResult<bool> {
 
 pub async fn set_logs(db: &Db, machine: Uuid, job: Uuid, bytes: u64) -> LabResult<Option<Uuid>> {
     let old: Option<Option<String>> =
-        sqlx::query_scalar("SELECT logs_job_id FROM machine_agent WHERE machine_id = ?1")
+        sqlx::query_scalar("SELECT logs_job_id FROM machine_agent WHERE machine_id = $1")
             .bind(machine.to_string())
             .fetch_optional(db)
             .await
             .map_err(internal)?;
     sqlx::query(
         "INSERT INTO machine_agent (machine_id, logs_job_id, logs_bytes, logs_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(machine_id) DO UPDATE SET logs_job_id = excluded.logs_job_id,
-             logs_bytes = excluded.logs_bytes, logs_at = excluded.logs_at",
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (machine_id) DO UPDATE SET logs_job_id = EXCLUDED.logs_job_id,
+             logs_bytes = EXCLUDED.logs_bytes, logs_at = EXCLUDED.logs_at",
     )
     .bind(machine.to_string())
     .bind(job.to_string())
@@ -970,7 +969,7 @@ struct DetailsRow {
 async fn details(db: &Db, machine: Uuid) -> LabResult<DetailsRow> {
     Ok(sqlx::query_as::<_, DetailsRow>(
         "SELECT message, service, checked_at, logs_job_id, logs_bytes, logs_at, start_on_boot
-             FROM machine_agent WHERE machine_id = ?1",
+             FROM machine_agent WHERE machine_id = $1",
     )
     .bind(machine.to_string())
     .fetch_optional(db)
@@ -993,7 +992,7 @@ pub async fn done_steps(
     machine: Uuid,
 ) -> LabResult<std::collections::HashMap<u32, (String, OffsetDateTime)>> {
     let rows: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT step_index, done_by, done_at FROM machine_agent_steps WHERE machine_id = ?1",
+        "SELECT step_index, done_by, done_at FROM machine_agent_steps WHERE machine_id = $1",
     )
     .bind(machine.to_string())
     .fetch_all(db)
@@ -1009,7 +1008,7 @@ pub async fn set_step(db: &Db, machine: Uuid, index: u32, done: Option<&str>) ->
         Some(by) => {
             sqlx::query(
                 "INSERT INTO machine_agent_steps (machine_id, step_index, done_by, done_at)
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+             VALUES ($1, $2, $3, $4) ON CONFLICT (machine_id, step_index) DO NOTHING",
             )
             .bind(machine.to_string())
             .bind(i64::from(index))
@@ -1019,7 +1018,7 @@ pub async fn set_step(db: &Db, machine: Uuid, index: u32, done: Option<&str>) ->
             .await
         }
         None => {
-            sqlx::query("DELETE FROM machine_agent_steps WHERE machine_id = ?1 AND step_index = ?2")
+            sqlx::query("DELETE FROM machine_agent_steps WHERE machine_id = $1 AND step_index = $2")
                 .bind(machine.to_string())
                 .bind(i64::from(index))
                 .execute(db)
@@ -1031,7 +1030,7 @@ pub async fn set_step(db: &Db, machine: Uuid, index: u32, done: Option<&str>) ->
 }
 
 pub async fn clear_steps(db: &Db, machine: Uuid) -> LabResult<()> {
-    sqlx::query("DELETE FROM machine_agent_steps WHERE machine_id = ?1")
+    sqlx::query("DELETE FROM machine_agent_steps WHERE machine_id = $1")
         .bind(machine.to_string())
         .execute(db)
         .await

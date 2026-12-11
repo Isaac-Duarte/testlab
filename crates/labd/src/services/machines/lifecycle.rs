@@ -15,7 +15,7 @@ use super::admission::{batch_names, check_can_run, check_create, validate_name};
 use super::jobs::{run_delete, run_hibernate, run_reboot, run_stop, submit_create};
 use super::{
     AuditedJobSpec, audit, audited_job, emit_machine, load_manageable, load_usable, load_visible,
-    machine_job, not_while_transient, provider_for, refresh_state, set_state,
+    machine_job, node_for_machine, not_while_transient, refresh_state, set_state,
 };
 use crate::auth::CurrentUser;
 use crate::db;
@@ -47,6 +47,7 @@ pub async fn create_machine(
 ) -> LabResult<CreateMachineResponse> {
     let name = validate_name(&req.name)?;
     user.check_create_name(&name)?;
+    let _placement = st.scheduler_lock.lock().await;
     let checked = check_create(st, user, req, std::slice::from_ref(&name)).await?;
     submit_create(st, user, req, &checked, &name, None, None).await
 }
@@ -69,6 +70,7 @@ pub async fn create_machines(
     for name in &names {
         user.check_create_name(name)?;
     }
+    let _placement = st.scheduler_lock.lock().await;
     let checked = check_create(st, user, req, &names).await?;
     // At most half the workers (at least one) run this batch's jobs so other jobs keep moving.
     let gate = Arc::new(tokio::sync::Semaphore::new(
@@ -145,7 +147,7 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
     let m = load_usable(st, user, id).await?;
     st.jobs.ensure_idle(id)?;
     not_while_transient(&m)?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
     if m.state == MachineState::Running {
         return machine_job(
             st,
@@ -273,7 +275,7 @@ pub async fn stop_machine(
     let m = load_usable(st, user, id).await?;
     st.jobs.ensure_idle(id)?;
     not_while_transient(&m)?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
     if m.state == MachineState::Stopped {
         return machine_job(
             st,
@@ -322,7 +324,7 @@ pub async fn hibernate_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> L
     let m = load_usable(st, user, id).await?;
     st.jobs.ensure_idle(id)?;
     not_while_transient(&m)?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
     if m.state == MachineState::Hibernated {
         return machine_job(
             st,
@@ -366,7 +368,7 @@ pub async fn reboot_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabR
             Some("Start it instead."),
         ));
     }
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
     let (st2, m2) = (st.clone(), m.clone());
     audited_job(
         st,
@@ -407,7 +409,7 @@ pub async fn delete_machine(
             Some("Delete it on the host with virt-manager or virsh."),
         ));
     }
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
     let (st2, m2) = (st.clone(), m.clone());
     audited_job(
         st,

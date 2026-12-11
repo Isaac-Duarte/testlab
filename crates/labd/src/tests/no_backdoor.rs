@@ -15,13 +15,19 @@ use super::*;
 use crate::auth::{CF_ACCESS_JWT_HEADER, CloudflareAccessAuth, CompositeAuth};
 use crate::capacity::FixedProbe;
 use crate::config::{AuthConfig, CloudflareAccessConfig, Config};
-use crate::providers::Registry;
+use crate::providers::{NodeHandle, NodeRegistry};
 use crate::state::{AppState, Deps};
 use crate::test_support::{sign_rs256_jwt as sign_jwt, test_rsa_keypair};
 
 /// What `main` builds: `CompositeAuth` (Bearer API tokens + Cloudflare Access RS256 JWKS).
-async fn production_app() -> (axum::Router, AppState, RsaKeyPair, tempfile::TempDir) {
+async fn production_app() -> (
+    axum::Router,
+    AppState,
+    RsaKeyPair,
+    (tempfile::TempDir, db::TestDb),
+) {
     let dir = tempfile::tempdir().unwrap();
+    let test_db = db::TestDb::create().await.unwrap();
     let (kp, jwk) = test_rsa_keypair();
     let cf_cfg = CloudflareAccessConfig {
         team_domain: "your-team.cloudflareaccess.com".into(),
@@ -30,14 +36,27 @@ async fn production_app() -> (axum::Router, AppState, RsaKeyPair, tempfile::Temp
     };
     let config = Config {
         data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
         auth: AuthConfig {
             cloudflare_access: Some(cf_cfg.clone()),
         },
         ..Config::default()
     };
-    let db = crate::db::open(&config.db_path()).await.unwrap();
-    let mut providers = Registry::new();
-    crate::providers::register(&mut providers, Arc::new(FakeProvider::new()));
+    let db = test_db.pool.clone();
+    db::ensure_local_node(
+        &db,
+        lab_core::ProviderKind::Libvirt,
+        config.memory_reserve_mib,
+    )
+    .await
+    .unwrap();
+    let nodes = Arc::new(NodeRegistry::new());
+    nodes.register(Arc::new(NodeHandle::local(
+        "local",
+        "Local",
+        Arc::new(FakeProvider::new()),
+        config.memory_reserve_mib,
+    )));
     let mut keys = HashMap::new();
     keys.insert("kid-1".to_owned(), jwk);
     let cf = CloudflareAccessAuth::with_static_keys(cf_cfg, keys);
@@ -45,13 +64,13 @@ async fn production_app() -> (axum::Router, AppState, RsaKeyPair, tempfile::Temp
     let state = AppState::new(Deps {
         config,
         db,
-        providers,
+        nodes,
         auth,
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
     });
-    (crate::app(state.clone()), state, kp, dir)
+    (crate::app(state.clone()), state, kp, (dir, test_db))
 }
 
 async fn send_from(
@@ -348,6 +367,7 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
     use axum::http::header;
 
     let dir = tempfile::tempdir().unwrap();
+    let test_db = db::TestDb::create().await.unwrap();
     let (kp, jwk) = test_rsa_keypair();
     let cf_cfg = CloudflareAccessConfig {
         team_domain: "your-team.cloudflareaccess.com".into(),
@@ -356,6 +376,7 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
     };
     let config = Config {
         data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
         allowed_hosts: vec!["testlab.example.com".into()],
         public_origin: Some("https://testlab.example.com".into()),
         auth: AuthConfig {
@@ -363,9 +384,21 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
         },
         ..Config::default()
     };
-    let db = crate::db::open(&config.db_path()).await.unwrap();
-    let mut providers = Registry::new();
-    crate::providers::register(&mut providers, Arc::new(FakeProvider::new()));
+    let db = test_db.pool.clone();
+    db::ensure_local_node(
+        &db,
+        lab_core::ProviderKind::Libvirt,
+        config.memory_reserve_mib,
+    )
+    .await
+    .unwrap();
+    let nodes = Arc::new(NodeRegistry::new());
+    nodes.register(Arc::new(NodeHandle::local(
+        "local",
+        "Local",
+        Arc::new(FakeProvider::new()),
+        config.memory_reserve_mib,
+    )));
     let mut keys = HashMap::new();
     keys.insert("kid-1".to_owned(), jwk);
     let cf = CloudflareAccessAuth::with_static_keys(cf_cfg, keys);
@@ -373,7 +406,7 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
     let state = AppState::new(Deps {
         config,
         db,
-        providers,
+        nodes,
         auth,
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),

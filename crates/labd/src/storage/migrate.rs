@@ -159,9 +159,6 @@ pub struct Plan {
     pub domains: Vec<String>,
     /// labd.toml changes: key → new value (None = remove the line).
     pub config: Vec<(String, Option<String>)>,
-    pub db_path: PathBuf,
-    /// The database moves with the copy (it's inside `from`).
-    pub db_moves: bool,
     /// Where archive manifests are after the move.
     pub archive_root: PathBuf,
     pub warnings: Vec<String>,
@@ -389,7 +386,6 @@ pub fn plan(
             for (k, v) in [
                 ("library_dir", &cfg.library_dir),
                 ("archive_dir", &cfg.archive_dir),
-                ("db_path", &cfg.db_path),
             ] {
                 if let Some(p) = v
                     && let Some(n) = moved(p, &from, &to)
@@ -406,8 +402,6 @@ pub fn plan(
             ));
         }
     }
-    let db_path = cfg.db_path();
-    let db_moves = db_path.starts_with(&from);
     let archive_root = moved(&cfg.archive_dir(), &from, &to).unwrap_or(cfg.archive_dir());
     Ok(Plan {
         kind: req.kind,
@@ -418,8 +412,6 @@ pub fn plan(
         files,
         domains: affected,
         config,
-        db_path,
-        db_moves,
         archive_root,
         warnings,
     })
@@ -440,18 +432,7 @@ pub fn describe(p: &Plan) -> String {
             "  - point overlays in the copy at the copied base images (qemu-img rebase -u)\n",
         );
     }
-    let _ = std::fmt::Write::write_fmt(
-        &mut s,
-        format_args!(
-            "  - update paths in the database ({}{})\n",
-            p.db_path.display(),
-            if p.db_moves {
-                ", which moves with the copy"
-            } else {
-                ", backed up first"
-            }
-        ),
-    );
+    s.push_str("  - update stored paths in the PostgreSQL database\n");
     if p.domains.is_empty() {
         s.push_str("  - no virtual machine uses files there\n");
     } else {
@@ -538,15 +519,15 @@ pub async fn rewrite_db(db: &crate::db::Db, from: &Path, to: &Path) -> anyhow::R
     const COLUMNS: [(&str, &str); 3] = [
         (
             "SELECT id, path FROM images",
-            "UPDATE images SET path = ? WHERE id = ?",
+            "UPDATE images SET path = $1 WHERE id = $2",
         ),
         (
             "SELECT machine_id, seed_path FROM machine_guest",
-            "UPDATE machine_guest SET seed_path = ? WHERE machine_id = ?",
+            "UPDATE machine_guest SET seed_path = $1 WHERE machine_id = $2",
         ),
         (
             "SELECT machine_id, path FROM machine_archives",
-            "UPDATE machine_archives SET path = ? WHERE machine_id = ?",
+            "UPDATE machine_archives SET path = $1 WHERE machine_id = $2",
         ),
     ];
     let mut n = 0;
@@ -730,16 +711,6 @@ pub async fn run(
         return Ok(p);
     }
     let to_existed = p.to.exists();
-
-    // Settle the database into its main file before copying it.
-    if p.db_moves && p.db_path.exists() {
-        let db = crate::db::open(&p.db_path).await?;
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&db)
-            .await?;
-        db.close().await;
-        // The checkpoint may have changed sizes: walk again.
-    }
     let entries = if p.from.is_dir() {
         copy::walk(&p.from, &|_| true)?
     } else {
@@ -791,31 +762,18 @@ pub async fn run(
 
     // 3..6, undone on failure.
     let mut applied: Vec<SavedDefinition> = Vec::new();
-    let mut db_backup: Option<PathBuf> = None;
+    let mut db_rewritten = false;
     let result: anyhow::Result<()> = async {
         let n = rebase_copies(&p)?;
         if n > 0 {
             writeln!(out, "Pointed {n} disk(s) at their copied base image.")?;
         }
         let map = p.map();
-        let db_now = moved(&p.db_path, &p.from, &p.to).unwrap_or(p.db_path.clone());
-        if db_now.exists() {
-            if !p.db_moves {
-                let b = PathBuf::from(format!("{}.pre-migrate-{}", p.db_path.display(), stamp()));
-                let db = crate::db::open(&p.db_path).await?;
-                sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-                    .execute(&db)
-                    .await?;
-                db.close().await;
-                backup_file(&p.db_path, &b)?;
-                db_backup = Some(b);
-            }
-            let db = crate::db::open(&db_now).await?;
-            let n = rewrite_db(&db, &p.from, &p.to).await?;
-            sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-                .execute(&db)
-                .await?;
-            db.close().await;
+        let db = crate::db::open(&cfg.database_url).await?;
+        let n = rewrite_db(&db, &p.from, &p.to).await?;
+        db.close().await;
+        if n > 0 {
+            db_rewritten = true;
             writeln!(out, "Updated {n} path(s) in the database.")?;
         }
         if p.archive_root.is_dir() {
@@ -868,8 +826,9 @@ pub async fn run(
                 writeln!(out, "!! couldn't put {} back as it was: {e2}", old.name)?;
             }
         }
-        if let Some(b) = &db_backup {
-            let _ = std::fs::copy(b, &p.db_path);
+        if db_rewritten && let Ok(db) = crate::db::open(&cfg.database_url).await {
+            let _ = rewrite_db(&db, &p.to, &p.from).await;
+            db.close().await;
         }
         // Manifests in a moved archive go with the copy; in place they're rewritten back.
         if !p.archive_root.starts_with(&p.to) && p.archive_root.is_dir() {
@@ -1037,6 +996,7 @@ mod tests {
 
     struct Setup {
         _tmp: tempfile::TempDir,
+        _tdb: crate::db::TestDb,
         root: PathBuf,
         cfg: Config,
         config_path: PathBuf,
@@ -1044,6 +1004,7 @@ mod tests {
 
     async fn setup() -> Setup {
         let tmp = tempfile::tempdir().unwrap();
+        let tdb = crate::db::TestDb::create().await.unwrap();
         let root = tmp.path().to_owned();
         let data = root.join("data");
         std::fs::create_dir_all(data.join("machines/tl-a")).unwrap();
@@ -1056,21 +1017,21 @@ mod tests {
         std::fs::write(
             &config_path,
             format!(
-                "listen = \"127.0.0.1:1\"\ndata_dir = \"{}\"\n",
-                data.display()
+                "listen = \"127.0.0.1:1\"\ndata_dir = \"{}\"\ndatabase_url = \"{}\"\n",
+                data.display(),
+                tdb.url
             ),
         )
         .unwrap();
         let cfg = Config::load(&config_path, true).unwrap();
-        let db = crate::db::open(&cfg.db_path()).await.unwrap();
-        sqlx::query("INSERT INTO images (id, kind, catalog_id, name, path, managed, state, created_at) VALUES ('i1', 'iso', 'c', 'n', ?, 1, 'ready', '2026-01-01T00:00:00Z')")
+        sqlx::query("INSERT INTO images (id, kind, catalog_id, name, path, managed, state, created_at) VALUES ('i1', 'iso', 'c', 'n', $1, TRUE, 'ready', '2026-01-01T00:00:00Z')")
             .bind(data.join("images/iso/x.iso").to_string_lossy().into_owned())
-            .execute(&db)
+            .execute(&*tdb)
             .await
             .unwrap();
-        db.close().await;
         Setup {
             _tmp: tmp,
+            _tdb: tdb,
             root,
             cfg,
             config_path,
@@ -1079,11 +1040,14 @@ mod tests {
 
     async fn image_path(cfg_path: &Path) -> String {
         let cfg = Config::load(cfg_path, true).unwrap();
-        let db = crate::db::open(&cfg.db_path()).await.unwrap();
+        let db = crate::db::open_with_max_connections(&cfg.database_url, 2)
+            .await
+            .unwrap();
         let (p,): (String,) = sqlx::query_as("SELECT path FROM images WHERE id = 'i1'")
             .fetch_one(&db)
             .await
             .unwrap();
+        db.close().await;
         p
     }
 

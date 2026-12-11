@@ -1,11 +1,12 @@
 //! Periodic lifecycle sweep: stats sampling, clock-jump detection, automatic expiry, and
 //! idle-action dispatch.
+//!
+//! Keyed by `(node_id, backend_ref)` and skips offline compute nodes quietly (§5.2).
 
 use std::collections::{HashMap, HashSet};
 
 use lab_core::{
-    DomainSample, JobKind, LabError, LabResult, LifecycleSettings, Machine, MachineState,
-    Ownership, ProviderKind,
+    DomainSample, JobKind, LabError, LabResult, LifecycleSettings, Machine, MachineState, Ownership,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -16,22 +17,23 @@ use crate::db;
 use crate::error::is_db_busy;
 use crate::events::Event;
 use crate::reconciler::was_adopted;
-use crate::services::machines::{provider_for, run_delete};
+use crate::services::machines::{node_for_machine, run_delete};
 use crate::state::AppState;
 
-/// Collect live domain samples from every registered provider. A provider whose stats call
-/// fails is logged and skipped.
-async fn collect_domain_stats(st: &AppState) -> HashMap<(ProviderKind, String), DomainSample> {
+/// Collect live domain samples from every online compute node, keyed by `(node_id, backend_ref)`.
+/// Offline nodes are skipped quietly; a node whose stats call fails is logged and skipped.
+async fn collect_domain_stats(st: &AppState) -> HashMap<(String, String), DomainSample> {
     let mut out = HashMap::new();
-    for (kind, provider) in &st.providers {
+    for node in st.nodes.online_nodes() {
+        let provider = node.provider();
         match provider.domain_stats().await {
             Ok(samples) => {
                 for (backend_ref, sample) in samples {
-                    out.insert((*kind, backend_ref), sample);
+                    out.insert((node.id.clone(), backend_ref), sample);
                 }
             }
             Err(e) => {
-                tracing::debug!(?kind, error = %e, "lifecycle: domain_stats failed");
+                tracing::debug!(node_id = %node.id, kind = ?node.kind, error = %e, "lifecycle: domain_stats failed");
             }
         }
     }
@@ -41,18 +43,21 @@ async fn collect_domain_stats(st: &AppState) -> HashMap<(ProviderKind, String), 
 /// Sample live CPU/RAM stats for running machines (for UI display; does not advance the
 /// sweep-interval idle-detection baseline).
 pub async fn sample_stats(st: &AppState, now: Now) -> LabResult<()> {
-    let machines = db::list_machines(&st.db).await?;
-    let has_running = machines.iter().any(|m| m.state == MachineState::Running);
+    let machines = db::list_machines_with_nodes(&st.db).await?;
+    let has_running = machines
+        .iter()
+        .any(|mw| mw.machine.state == MachineState::Running);
     let samples = if has_running {
         collect_domain_stats(st).await
     } else {
         HashMap::new()
     };
     let mut ids = HashSet::with_capacity(machines.len());
-    for m in &machines {
+    for mw in &machines {
+        let m = &mw.machine;
         ids.insert(m.id);
         if m.state == MachineState::Running {
-            if let Some(&sample) = samples.get(&(m.provider, m.backend_ref.clone())) {
+            if let Some(&sample) = samples.get(&(mw.node_id.clone(), m.backend_ref.clone())) {
                 st.lifecycle.record_live_sample(m.id, now.mono, sample);
             }
         } else {
@@ -65,19 +70,21 @@ pub async fn sample_stats(st: &AppState, now: Now) -> LabResult<()> {
     Ok(())
 }
 
-/// Backend handles of the machines each backend lists as ours right now. A backend whose
-/// listing fails contributes nothing: none of its machines is touched in this pass.
-async fn ours(st: &AppState) -> HashSet<(ProviderKind, String)> {
+/// `(node_id, backend_ref)` handles of the machines each online node lists as ours right now.
+/// Offline nodes and nodes whose listing fails contribute nothing: their machines pause safely
+/// until reconnect (§5.2).
+async fn ours(st: &AppState) -> HashSet<(String, String)> {
     let mut out = HashSet::new();
-    for (kind, provider) in &st.providers {
+    for node in st.nodes.online_nodes() {
+        let provider = node.provider();
         match provider.list().await {
             Ok(list) => out.extend(
                 list.into_iter()
                     .filter(|d| d.ownership == Ownership::Ours)
-                    .map(|d| (*kind, d.backend_ref)),
+                    .map(|d| (node.id.clone(), d.backend_ref)),
             ),
             Err(e) => {
-                tracing::warn!(?kind, error = %e, "lifecycle: listing failed; leaving its machines alone");
+                tracing::warn!(node_id = %node.id, kind = ?node.kind, error = %e, "lifecycle: listing failed; leaving its machines alone");
             }
         }
     }
@@ -110,16 +117,21 @@ pub async fn sweep(st: &AppState, now: Now) -> LabResult<Report> {
     }
     let settings = st.lifecycle.settings();
     let ours = ours(st).await;
-    let machines = db::list_machines(&st.db).await?;
-    let samples = if machines.iter().any(|m| m.state == MachineState::Running) {
+    let machines = db::list_machines_with_nodes(&st.db).await?;
+    let samples = if machines
+        .iter()
+        .any(|mw| mw.machine.state == MachineState::Running)
+    {
         collect_domain_stats(st).await
     } else {
         HashMap::new()
     };
-    for m in machines {
-        let is_ours = !was_adopted(&m) && ours.contains(&(m.provider, m.backend_ref.clone()));
+    for mw in machines {
+        let m = mw.machine;
+        let key = (mw.node_id, m.backend_ref.clone());
+        let is_ours = !was_adopted(&m) && ours.contains(&key);
         if m.state == MachineState::Running {
-            if let Some(&sample) = samples.get(&(m.provider, m.backend_ref.clone())) {
+            if let Some(&sample) = samples.get(&key) {
                 st.lifecycle.record_live_sample(m.id, now.mono, sample);
                 if is_ours {
                     st.lifecycle.record_sweep_sample(m.id, now, sample);
@@ -246,7 +258,7 @@ async fn expiry(
 }
 
 async fn delete_expired(st: &AppState, m: &Machine, at: OffsetDateTime) -> LabResult<()> {
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, m).await?.provider();
     let (st2, m2) = (st.clone(), m.clone());
     let job = st
         .jobs

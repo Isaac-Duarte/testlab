@@ -1,9 +1,0 @@
--- Recorded job durations on this host for median-based progress estimates.
-CREATE TABLE job_timings (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind        TEXT NOT NULL,  -- what was timed: create, build, snapshot, make_image
-    key         TEXT NOT NULL,  -- catalog id (OS variant)
-    seconds     INTEGER NOT NULL,
-    finished_at TEXT NOT NULL
-);
-CREATE INDEX job_timings_kind_key ON job_timings (kind, key, id);

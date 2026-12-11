@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 use super::{Now, Report};
 use crate::db;
 use crate::jobs::JobCtx;
-use crate::services::machines::{provider_for, run_hibernate, run_stop};
+use crate::services::machines::{node_for_machine, run_hibernate, run_stop};
 use crate::state::AppState;
 
 pub(super) async fn idle(
@@ -106,7 +106,7 @@ async fn hibernate_idle(
     since: OffsetDateTime,
     hours: u32,
 ) -> LabResult<()> {
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, m).await?.provider();
     let limit = Duration::from_secs(st.config.stop_timeout_secs);
     let (st2, m2) = (st.clone(), m.clone());
     st.jobs
@@ -202,7 +202,7 @@ async fn hibernate_idle(
 }
 
 async fn stop_idle(st: &AppState, m: &Machine, since: OffsetDateTime, hours: u32) -> LabResult<()> {
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, m).await?.provider();
     let limit = Duration::from_secs(st.config.stop_timeout_secs);
     let (st2, m2) = (st.clone(), m.clone());
     let job = st

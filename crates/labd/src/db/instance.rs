@@ -9,8 +9,8 @@ use super::{Db, DbExt, fmt_ts, now};
 /// across restarts so every VM defined by this daemon can be stamped with its owner instance.
 pub async fn instance_id(db: &Db) -> LabResult<String> {
     sqlx::query(
-        "INSERT INTO labd_instance (id, instance_id, created_at) VALUES (1, ?1, ?2)
-         ON CONFLICT(id) DO NOTHING",
+        "INSERT INTO labd_instance (id, instance_id, created_at) VALUES (1, $1, $2)
+         ON CONFLICT (id) DO NOTHING",
     )
     .bind(Uuid::new_v4().to_string())
     .bind(fmt_ts(now()))

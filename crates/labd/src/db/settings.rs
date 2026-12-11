@@ -8,7 +8,7 @@ use super::{Db, DbExt, fmt_ts, now, parse_ts};
 use crate::error::internal;
 
 pub async fn get_setting<T: DeserializeOwned>(db: &Db, key: &str) -> LabResult<Option<T>> {
-    let v: Option<String> = sqlx::query_scalar("SELECT value_json FROM settings WHERE key = ?1")
+    let v: Option<String> = sqlx::query_scalar("SELECT value_json FROM settings WHERE key = $1")
         .bind(key)
         .fetch_optional(db)
         .await
@@ -20,8 +20,8 @@ pub async fn get_setting<T: DeserializeOwned>(db: &Db, key: &str) -> LabResult<O
 pub async fn set_setting<T: Serialize>(db: &Db, key: &str, value: &T) -> LabResult<()> {
     let json = serde_json::to_string(value).map_err(internal)?;
     sqlx::query(
-        "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        "INSERT INTO settings (key, value_json, updated_at) VALUES ($1, $2, $3)
+         ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at",
     )
     .bind(key)
     .bind(json)
@@ -38,7 +38,7 @@ pub async fn get_setting_meta<T: DeserializeOwned>(
     key: &str,
 ) -> LabResult<Option<(T, OffsetDateTime, Option<String>)>> {
     let row: Option<(String, String, Option<String>)> =
-        sqlx::query_as("SELECT value_json, updated_at, updated_by FROM settings WHERE key = ?1")
+        sqlx::query_as("SELECT value_json, updated_at, updated_by FROM settings WHERE key = $1")
             .bind(key)
             .fetch_optional(db)
             .await
@@ -62,9 +62,9 @@ pub async fn set_setting_by<T: Serialize>(
 ) -> LabResult<()> {
     let json = serde_json::to_string(value).map_err(internal)?;
     sqlx::query(
-        "INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
-             updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+        "INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json,
+             updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by",
     )
     .bind(key)
     .bind(json)

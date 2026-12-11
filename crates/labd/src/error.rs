@@ -79,19 +79,20 @@ pub fn api_error(e: &LabError) -> ApiError {
 pub const DB_BUSY_RETRY_SECS: u64 = 30;
 const DB_BUSY_HINT: &str = "The host's disk is overloaded (often VMs or image builds writing heavily). Try again in a minute.";
 
-/// SQLite couldn't get its lock within the busy timeout (`SQLITE_BUSY` or `SQLITE_LOCKED`, any
-/// extended code), or no database connection came free in time: the disk is overloaded,
-/// nothing is broken. Answered with 503 and a retry hint; background passes back off on it.
+/// PostgreSQL couldn't acquire a lock or connection in time (`PoolTimedOut` or transient
+/// PG contention SQLSTATEs `55P03` `lock_not_available`, `40P01` `deadlock_detected`,
+/// `40001` `serialization_failure`, `53300` `too_many_connections`). Answered with 503 and a
+/// retry hint; background passes back off on it (§4.3).
 pub fn is_db_busy(e: &LabError) -> bool {
     let LabError::Other(inner) = e else {
         return false;
     };
     match inner.downcast_ref::<sqlx::Error>() {
         Some(sqlx::Error::PoolTimedOut) => true,
-        Some(sqlx::Error::Database(d)) => d
-            .code()
-            .and_then(|c| c.parse::<i32>().ok())
-            .is_some_and(|c| matches!(c & 0xff, 5 | 6)),
+        Some(sqlx::Error::Database(d)) => matches!(
+            d.code().as_deref(),
+            Some("55P03" | "40P01" | "40001" | "53300")
+        ),
         _ => false,
     }
 }

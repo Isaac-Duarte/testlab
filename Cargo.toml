@@ -31,14 +31,14 @@ time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 axum = { version = "0.8", features = ["macros", "ws"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-aws-lc-rs", "macros", "migrate"] }
 utoipa = { version = "6", features = ["axum_extras", "uuid", "time"] }
 ts-rs = { version = "12", features = ["uuid-impl", "serde-json-impl"] }
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rust-embed = "8"
 mime_guess = "2"
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-channel = { version = "0.3", features = ["sink"] }
 futures-util = "0.3"

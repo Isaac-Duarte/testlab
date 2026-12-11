@@ -6,7 +6,7 @@ use std::task::Poll;
 use std::time::Instant;
 
 use lab_core::JobKind;
-use sqlx::{Connection, Executor, SqliteConnection};
+use sqlx::{Connection, Executor, PgConnection};
 
 use super::*;
 
@@ -15,15 +15,18 @@ async fn alice_id(app: &TestApp) -> Uuid {
     me["id"].as_str().unwrap().parse().unwrap()
 }
 
-/// Another connection holding the database's write lock until [`WriteLock::release`]:
-/// what a commit stuck in a slow fsync looks like to everyone else.
-struct WriteLock(SqliteConnection);
+/// Another connection holding an `ACCESS EXCLUSIVE` lock on `jobs` and `settings` until
+/// [`WriteLock::release`]: simulates severe lock contention on PostgreSQL.
+struct WriteLock(PgConnection);
 
 impl WriteLock {
     async fn take(app: &TestApp) -> Self {
-        let opts = db::connect_options(&app.state.config.db_path());
-        let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
-        conn.execute("BEGIN IMMEDIATE").await.unwrap();
+        let opts = db::connect_options(&app.state.config.database_url).unwrap();
+        let mut conn = PgConnection::connect_with(&opts).await.unwrap();
+        conn.execute("BEGIN").await.unwrap();
+        conn.execute("LOCK TABLE jobs, settings IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
         Self(conn)
     }
 
@@ -261,28 +264,26 @@ async fn orphaned_job_is_failed_and_its_machine_freed() {
     assert_eq!(j.state, JobState::Succeeded);
 }
 
-// ---------- 3. SQLite settings ----------
+// ---------- 3. PostgreSQL runtime check ----------
 
 #[tokio::test]
-async fn database_runs_wal_normal_sync_and_a_long_busy_timeout() {
+async fn database_runs_on_postgres_17_with_consolidated_schema() {
     let app = test_app().await;
     let db = &app.state.db;
-    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+    let version_num: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
         .fetch_one(db)
         .await
         .unwrap();
-    assert_eq!(mode, "wal");
-    // 1 = NORMAL (the default, 2 = FULL, fsyncs on every commit).
-    let sync: i64 = sqlx::query_scalar("PRAGMA synchronous")
-        .fetch_one(db)
-        .await
-        .unwrap();
-    assert_eq!(sync, 1);
-    let busy: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
-        .fetch_one(db)
-        .await
-        .unwrap();
-    assert_eq!(busy, db::BUSY_TIMEOUT.as_millis() as i64);
+    assert!(
+        version_num >= 170_000,
+        "expected PostgreSQL 17+, got server_version_num={version_num}"
+    );
+    let node_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM nodes WHERE id = 'local')")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(node_exists, "local node row must be seeded");
 }
 
 /// Production: a `CreateMachine` job failed with "database is locked" because another write
@@ -368,7 +369,7 @@ async fn audit_prune_deletes_in_batches() {
     for i in 0..n {
         sqlx::query(
             "INSERT INTO audit_log (at, user_id, user_login, action, target_kind, target_id, detail_json)
-             VALUES (?1, NULL, 'system', 'old', 'test', NULL, ?2)",
+             VALUES ($1, NULL, 'system', 'old', 'test', NULL, $2)",
         )
         .bind(&old)
         .bind(i.to_string())
@@ -398,18 +399,24 @@ async fn busy_database_is_a_503_with_a_retry_hint() {
 
     let app = test_app().await;
     let lock = WriteLock::take(&app).await;
-    // A connection with a short busy timeout, to get SQLite's real error quickly.
-    let opts =
-        db::connect_options(&app.state.config.db_path()).busy_timeout(Duration::from_millis(100));
-    let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+    // A connection with a short lock_timeout triggers PostgreSQL SQLSTATE 55P03 (lock_not_available).
+    let opts = db::connect_options(&app.state.config.database_url).unwrap();
+    let mut conn = PgConnection::connect_with(&opts).await.unwrap();
+    conn.execute("SET lock_timeout = '50ms'").await.unwrap();
     let err =
         sqlx::query("INSERT INTO settings (key, value_json, updated_at) VALUES ('x', '1', 'now')")
             .execute(&mut conn)
             .await
             .unwrap_err();
+    conn.close().await.unwrap();
     lock.release().await;
     let err = crate::error::internal(err);
     assert!(crate::error::is_db_busy(&err), "{err:?}");
+
+    // PoolTimedOut also maps to 503 db_busy.
+    assert!(crate::error::is_db_busy(&crate::error::internal(
+        sqlx::Error::PoolTimedOut
+    )));
 
     let resp = crate::error::AppError::from(err).into_response();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);

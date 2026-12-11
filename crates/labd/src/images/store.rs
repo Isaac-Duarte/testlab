@@ -1,4 +1,4 @@
-//! SQLite access for the image library (`images`) and per-machine guest details
+//! PostgreSQL access for the image library (`images`) and per-machine guest details
 //! (`machine_guest`). Kept apart from `db.rs`; same conventions (enum names, fixed-width UTC).
 
 use std::str::FromStr;
@@ -71,9 +71,9 @@ macro_rules! select {
                 (SELECT u.login FROM users u WHERE u.id = i.created_by) AS created_by_login,
                 (SELECT COUNT(*) FROM machine_guest g WHERE g.image_id = i.id)
               + (SELECT COUNT(*) FROM images x WHERE x.built_from = i.id) AS used_by,
-                (SELECT group_concat(m.name, char(10)) FROM machine_guest g
+                (SELECT string_agg(m.name, chr(10)) FROM machine_guest g
                    JOIN machines m ON m.id = g.machine_id WHERE g.image_id = i.id) AS used_by_machines,
-                (SELECT group_concat(x.name, char(10)) FROM images x WHERE x.built_from = i.id)
+                (SELECT string_agg(x.name, chr(10)) FROM images x WHERE x.built_from = i.id)
                   AS used_by_images
              FROM images i ",
             $rest
@@ -158,8 +158,8 @@ pub async fn insert_image(db: &Db, r: &ImageRecord) -> LabResult<()> {
                              custom, description, os, created_by, source_machine_id,
                              source_machine_name, disk_gib, agent_profile_id, agent_version,
                              agent_first_boot)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                 $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
     )
     .bind(i.id.to_string())
     .bind(&i.catalog_id)
@@ -199,8 +199,8 @@ pub async fn update_custom_image(
     description: Option<&str>,
 ) -> LabResult<()> {
     sqlx::query(
-        "UPDATE images SET name = COALESCE(?2, name), description = COALESCE(?3, description)
-         WHERE id = ?1 AND custom = 1",
+        "UPDATE images SET name = COALESCE($2, name), description = COALESCE($3, description)
+         WHERE id = $1 AND custom = TRUE",
     )
     .bind(id.to_string())
     .bind(name)
@@ -214,7 +214,7 @@ pub async fn update_custom_image(
 /// A custom image (any state) with this name, case-insensitively, other than `except`.
 pub async fn custom_name_taken(db: &Db, name: &str, except: Option<Uuid>) -> LabResult<bool> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM images WHERE custom = 1 AND name = ?1 COLLATE NOCASE AND id != ?2",
+        "SELECT COUNT(*) FROM images WHERE custom = TRUE AND LOWER(name) = LOWER($1) AND id != $2",
     )
     .bind(name)
     .bind(except.map(|e| e.to_string()).unwrap_or_default())
@@ -233,7 +233,7 @@ pub async fn list_images(db: &Db) -> LabResult<Vec<ImageRecord>> {
 }
 
 pub async fn get_image(db: &Db, id: Uuid) -> LabResult<Option<ImageRecord>> {
-    let row: Option<ImageRow> = sqlx::query_as(select!("WHERE i.id = ?1"))
+    let row: Option<ImageRow> = sqlx::query_as(select!("WHERE i.id = $1"))
         .bind(id.to_string())
         .fetch_optional(db)
         .await
@@ -249,7 +249,7 @@ pub async fn find_image(
     state: ImageState,
 ) -> LabResult<Option<ImageRecord>> {
     let row: Option<ImageRow> = sqlx::query_as(select!(
-        "WHERE i.catalog_id = ?1 AND i.kind = ?2 AND i.state = ?3 AND i.custom = 0
+        "WHERE i.catalog_id = $1 AND i.kind = $2 AND i.state = $3 AND i.custom = FALSE
          ORDER BY i.created_at DESC LIMIT 1"
     ))
     .bind(catalog_id)
@@ -271,9 +271,9 @@ pub async fn set_image_result(
     error: Option<&str>,
 ) -> LabResult<()> {
     sqlx::query(
-        "UPDATE images SET state = ?2, size_bytes = COALESCE(?3, size_bytes),
-                           sha256 = COALESCE(?4, sha256), error = ?5
-         WHERE id = ?1",
+        "UPDATE images SET state = $2, size_bytes = COALESCE($3, size_bytes),
+                           sha256 = COALESCE($4, sha256), error = $5
+         WHERE id = $1",
     )
     .bind(id.to_string())
     .bind(enc(&state)?)
@@ -287,7 +287,7 @@ pub async fn set_image_result(
 }
 
 pub async fn set_image_path(db: &Db, id: Uuid, path: &str) -> LabResult<()> {
-    sqlx::query("UPDATE images SET path = ?2 WHERE id = ?1")
+    sqlx::query("UPDATE images SET path = $2 WHERE id = $1")
         .bind(id.to_string())
         .bind(path)
         .execute(db)
@@ -297,7 +297,7 @@ pub async fn set_image_path(db: &Db, id: Uuid, path: &str) -> LabResult<()> {
 }
 
 pub async fn set_image_job(db: &Db, id: Uuid, job: Uuid) -> LabResult<()> {
-    sqlx::query("UPDATE images SET job_id = ?2 WHERE id = ?1")
+    sqlx::query("UPDATE images SET job_id = $2 WHERE id = $1")
         .bind(id.to_string())
         .bind(job.to_string())
         .execute(db)
@@ -307,7 +307,7 @@ pub async fn set_image_job(db: &Db, id: Uuid, job: Uuid) -> LabResult<()> {
 }
 
 pub async fn delete_image(db: &Db, id: Uuid) -> LabResult<()> {
-    sqlx::query("DELETE FROM images WHERE id = ?1")
+    sqlx::query("DELETE FROM images WHERE id = $1")
         .bind(id.to_string())
         .execute(db)
         .await
@@ -332,7 +332,7 @@ pub async fn fail_interrupted_images(db: &Db) -> LabResult<u64> {
 pub async fn machines_using(db: &Db, id: Uuid) -> LabResult<Vec<String>> {
     sqlx::query_scalar(
         "SELECT m.name FROM machine_guest g JOIN machines m ON m.id = g.machine_id
-         WHERE g.image_id = ?1 ORDER BY m.name",
+         WHERE g.image_id = $1 ORDER BY m.name",
     )
     .bind(id.to_string())
     .fetch_all(db)
@@ -386,11 +386,11 @@ pub async fn insert_guest(db: &Db, sb: &SecretBox, g: &GuestRecord) -> LabResult
     sqlx::query(
         "INSERT INTO machine_guest (machine_id, image_id, hostname, username, password, seed_path,
                                     created_at, password_sealed)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)
-         ON CONFLICT(machine_id) DO UPDATE SET image_id = excluded.image_id,
-            hostname = excluded.hostname, username = excluded.username,
-            password = excluded.password, seed_path = excluded.seed_path,
-            password_sealed = 1",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)
+         ON CONFLICT (machine_id) DO UPDATE SET image_id = EXCLUDED.image_id,
+            hostname = EXCLUDED.hostname, username = EXCLUDED.username,
+            password = EXCLUDED.password, seed_path = EXCLUDED.seed_path,
+            password_sealed = TRUE",
     )
     .bind(g.machine_id.to_string())
     .bind(g.image_id.map(|i| i.to_string()))
@@ -410,7 +410,7 @@ pub async fn get_guest(
     sb: &SecretBox,
     machine_id: Uuid,
 ) -> LabResult<Option<GuestRecord>> {
-    let row: Option<GuestRow> = sqlx::query_as("SELECT * FROM machine_guest WHERE machine_id = ?1")
+    let row: Option<GuestRow> = sqlx::query_as("SELECT * FROM machine_guest WHERE machine_id = $1")
         .bind(machine_id.to_string())
         .fetch_optional(db)
         .await
@@ -439,7 +439,7 @@ pub async fn get_guest(
 /// A machine's guest row exactly as stored (the password still sealed with labd's key),
 /// for archive manifests: they carry the login the way the database does.
 pub async fn get_guest_raw(db: &Db, machine_id: Uuid) -> LabResult<Option<serde_json::Value>> {
-    let row: Option<GuestRow> = sqlx::query_as("SELECT * FROM machine_guest WHERE machine_id = ?1")
+    let row: Option<GuestRow> = sqlx::query_as("SELECT * FROM machine_guest WHERE machine_id = $1")
         .bind(machine_id.to_string())
         .fetch_optional(db)
         .await

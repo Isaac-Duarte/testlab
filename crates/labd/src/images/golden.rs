@@ -371,16 +371,18 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
     let log = BuildLog::new(images.join("logs").join(format!("{}.log", ctx.id())), &ctx);
     let vm = build_vm_name_with(&b.vm_prefix, &b.entry.id);
     let work = images.join("build").join(&vm);
-    let provider = st
-        .providers
-        .get(&ProviderKind::Libvirt)
-        .cloned()
+    let node = st
+        .nodes
+        .first_for_provider(ProviderKind::Libvirt)
+        .filter(|n| n.is_online())
         .ok_or_else(|| {
             LabError::backend(
                 "the libvirt backend isn't available, so images can't be built",
                 Some("Run `labctl doctor` on the host and fix what it reports, then restart labd."),
             )
         })?;
+    let provider = node.provider();
+    let _ = crate::db::register_active_build_vm(&st.db, &node.id, &vm, Some(ctx.id())).await;
     log.line(format!(
         "Building the golden image for {} ({}) in VM {vm}",
         b.entry.name, b.entry.id
@@ -409,7 +411,10 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
     };
     let _ = tokio::fs::remove_dir_all(&work).await;
     match &result {
-        Ok(()) => log.line("Build finished").await,
+        Ok(()) => {
+            let _ = crate::db::clear_active_build_vm(&st.db, &node.id, &vm).await;
+            log.line("Build finished").await;
+        }
         Err(e) => {
             log.line(format!("BUILD FAILED: {e}")).await;
             if let Some(h) = e.hint() {
@@ -428,11 +433,20 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
             if created {
                 if b.keep_vm_on_failure {
                     let _ = provider.stop(&vm, true).await;
+                    let _ = crate::db::clear_active_build_vm(&st.db, &node.id, &vm).await;
                     log.line(format!("Kept the stopped build VM {vm} for inspection (delete it with `virsh undefine` when done)")).await;
-                } else {
-                    let _ = provider.delete(&vm).await;
+                } else if provider.delete(&vm).await.is_ok() {
+                    let _ = crate::db::clear_active_build_vm(&st.db, &node.id, &vm).await;
                     log.line(format!("Deleted the build VM {vm}")).await;
+                } else {
+                    log.line(format!(
+                        "Could not delete build VM {vm} immediately; it will be reaped when node {} reconnects",
+                        node.id
+                    ))
+                    .await;
                 }
+            } else {
+                let _ = crate::db::clear_active_build_vm(&st.db, &node.id, &vm).await;
             }
         }
     }

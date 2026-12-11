@@ -198,7 +198,14 @@ async fn a_stop_that_fails_to_submit_leaves_no_audit_entry() {
     let id = m["id"].as_str().unwrap();
     // Writing the job fails like a locked database would.
     sqlx::query(
-        "CREATE TRIGGER no_jobs BEFORE INSERT ON jobs BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+        "CREATE FUNCTION fail_no_jobs() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'database is locked' USING ERRCODE = '55P03'; END; $$",
+    )
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER no_jobs BEFORE INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION fail_no_jobs()",
     )
     .execute(&app.state.db)
     .await
@@ -229,11 +236,16 @@ async fn a_submitted_job_succeeds_even_if_its_audit_write_fails() {
     let m = create_ready(&app, ALICE, "noaudit").await;
     let id = m["id"].as_str().unwrap();
     sqlx::query(
-        "CREATE TRIGGER no_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+        "CREATE FUNCTION fail_no_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'database is locked' USING ERRCODE = '55P03'; END; $$",
     )
     .execute(&app.state.db)
     .await
     .unwrap();
+    sqlx::query("CREATE TRIGGER no_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION fail_no_audit()")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
     let j = act(&app, &format!("/api/machines/{id}/stop"), ALICE, json!({})).await;
     assert_eq!(j.state, JobState::Succeeded, "{j:?}");
     let (_, after) = get(&app, &format!("/api/machines/{id}"), ALICE).await;

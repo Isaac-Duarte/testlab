@@ -197,23 +197,28 @@ async fn linked_clone_archive_restore_and_migrate_data_dir() {
     assert!(xml_before.contains(INSTANCE), "{xml_before}");
 
     // Move the whole data folder.
+    let db_url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("LABD_DATABASE_URL"))
+        .unwrap_or_else(|_| {
+            "postgres://testlab:testlab@localhost/testlab?host=/tmp/testlab-pg-sock".into()
+        });
     let cfg_path = root.join("labd.toml");
     std::fs::write(
         &cfg_path,
         format!(
-            "# scratch config for the storage live test\nlisten = \"127.0.0.1:7659\"\ndata_dir = \"{}\"\nlibvirt_uri = \"{URI}\"\n",
+            "# scratch config for the storage live test\nlisten = \"127.0.0.1:7659\"\ndata_dir = \"{}\"\ndatabase_url = \"{db_url}\"\nlibvirt_uri = \"{URI}\"\n",
             data1.display()
         ),
     )
     .unwrap();
     let cfg = Config::load(&cfg_path, true).unwrap();
-    let db = labd::db::open(&cfg.db_path()).await.unwrap();
-    sqlx::query("INSERT INTO labd_instance (id, instance_id, created_at) VALUES (1, ?, '2026-12-08T00:00:00Z')")
+    let db = labd::db::open(&cfg.database_url).await.unwrap();
+    sqlx::query("INSERT INTO labd_instance (id, instance_id, created_at) VALUES (1, $1, '2026-12-08T00:00:00Z') ON CONFLICT (id) DO UPDATE SET instance_id = EXCLUDED.instance_id")
         .bind(INSTANCE)
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO images (id, kind, catalog_id, name, path, managed, state, created_at) VALUES ('g1', 'golden', 'alpine', 'Alpine', ?, 1, 'ready', '2026-12-08T00:00:00Z')")
+    sqlx::query("INSERT INTO images (id, kind, catalog_id, name, path, managed, state, created_at) VALUES ('g1', 'golden', 'alpine', 'Alpine', $1, TRUE, 'ready', '2026-12-08T00:00:00Z') ON CONFLICT (id) DO UPDATE SET path = EXCLUDED.path")
         .bind(golden.to_string_lossy().into_owned())
         .execute(&db)
         .await
@@ -271,7 +276,7 @@ async fn linked_clone_archive_restore_and_migrate_data_dir() {
     );
     assert!(toml.starts_with("# scratch config"), "comments kept");
     let cfg2 = Config::load(&cfg_path, true).unwrap();
-    let db = labd::db::open(&cfg2.db_path()).await.unwrap();
+    let db = labd::db::open(&cfg2.database_url).await.unwrap();
     let (path,): (String,) = sqlx::query_as("SELECT path FROM images WHERE id = 'g1'")
         .fetch_one(&db)
         .await

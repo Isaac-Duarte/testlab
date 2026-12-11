@@ -205,8 +205,9 @@ pub struct Config {
     pub archive_dir: Option<PathBuf>,
     /// Like `library_mount`, for `archive_dir`.
     pub archive_mount: Option<PathBuf>,
-    /// SQLite file. Defaults to `<data_dir>/labd.sqlite`.
-    pub db_path: Option<PathBuf>,
+    /// PostgreSQL connection URL (e.g. `postgres://testlab:testlab@127.0.0.1:5432/testlab`).
+    /// Overridden by `LABD_DATABASE_URL` or `DATABASE_URL`.
+    pub database_url: String,
     /// RAM (MiB) that admission control always leaves free for non-lab services.
     pub memory_reserve_mib: u64,
     /// Allowed HTTP `Host` header values (DNS rebinding defense). Empty disables the check
@@ -276,7 +277,7 @@ impl Default for Config {
             library_mount: None,
             archive_dir: None,
             archive_mount: None,
-            db_path: None,
+            database_url: crate::db::DEFAULT_DATABASE_URL.into(),
             memory_reserve_mib: 16384,
             allowed_hosts: Vec::new(),
             public_origin: None,
@@ -372,8 +373,11 @@ impl Config {
         if let Some(v) = get("LABD_ARCHIVE_MOUNT") {
             self.archive_mount = opt_path(v);
         }
-        if let Some(v) = get("LABD_DB_PATH") {
-            self.db_path = Some(v.into());
+        if let Some(v) = get("LABD_DATABASE_URL").or_else(|| get("DATABASE_URL")) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                trimmed.clone_into(&mut self.database_url);
+            }
         }
         if let Some(v) = get("LABD_MEMORY_RESERVE_MIB") {
             self.memory_reserve_mib = parse("LABD_MEMORY_RESERVE_MIB", &v)?;
@@ -506,6 +510,14 @@ impl Config {
                 self.guacd_addr
             ),
         }
+        if !(self.database_url.starts_with("postgres://")
+            || self.database_url.starts_with("postgresql://"))
+        {
+            bail!(
+                "database_url must be a PostgreSQL URL starting with postgres:// or postgresql:// (got {:?})",
+                self.database_url
+            );
+        }
         if !self.data_dir.is_absolute() {
             bail!(
                 "data_dir must be an absolute path (got {})",
@@ -596,12 +608,6 @@ impl Config {
             .unwrap_or_else(|| self.data_dir.join("archive"))
     }
 
-    pub fn db_path(&self) -> PathBuf {
-        self.db_path
-            .clone()
-            .unwrap_or_else(|| self.data_dir.join("labd.sqlite"))
-    }
-
     /// Directory where `.guac` console session recordings are stored.
     pub fn recordings_dir(&self) -> PathBuf {
         self.data_dir.join("recordings")
@@ -623,10 +629,7 @@ mod tests {
         assert_eq!(c.listen.to_string(), "127.0.0.1:7610");
         assert_eq!(c.memory_reserve_mib, 16384);
         assert_eq!(c.console_idle_timeout_secs, 1800);
-        assert_eq!(
-            c.db_path(),
-            PathBuf::from("/srv/controlup/testlab-data/labd.sqlite")
-        );
+        assert_eq!(c.database_url, crate::db::DEFAULT_DATABASE_URL);
     }
 
     #[test]
@@ -642,9 +645,11 @@ mod tests {
             "LABD_DEV_USER" => Some("bob@example.com".into()),
             "LABD_GUACD_ADDR" => Some(" 127.0.0.1:14822 ".into()),
             "LABD_CONSOLE_IDLE_TIMEOUT_SECS" => Some("600".into()),
+            "LABD_DATABASE_URL" => Some("postgres://u:p@127.0.0.1:5432/custom".into()),
             _ => None,
         })
         .unwrap();
+        assert_eq!(c.database_url, "postgres://u:p@127.0.0.1:5432/custom");
         assert_eq!(c.guacd_addr, "127.0.0.1:14822");
         assert_eq!(c.console_idle_timeout_secs, 600);
         c.apply_env(|k| match k {

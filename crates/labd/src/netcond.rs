@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::db;
 use crate::jobs::JobCtx;
-use crate::services::machines::{emit_machine, provider_for};
+use crate::services::machines::{emit_machine, node_for_machine};
 use crate::state::AppState;
 
 /// What labd last applied to a machine (memory only: after a restart of labd the
@@ -92,7 +92,7 @@ pub const SLOW_UNAVAILABLE: &str = "labd needs the CAP_NET_ADMIN capability for 
 
 /// What the host can do (`GET /api/network-conditions`).
 pub fn options(st: &AppState) -> NetworkOptions {
-    let libvirt = st.providers.contains_key(&lab_core::ProviderKind::Libvirt);
+    let libvirt = st.nodes.has_provider(lab_core::ProviderKind::Libvirt);
     let none = |why: &str| NetAvailability {
         available: false,
         reason: Some(why.to_owned()),
@@ -167,11 +167,14 @@ pub fn check_available(st: &AppState, c: &NetworkCondition) -> LabResult<()> {
 /// the same whatever order the machines are listed in).
 async fn peers(st: &AppState, m: &Machine) -> LabResult<Vec<String>> {
     let key = group_key(m);
-    let provider = provider_for(st, &m.provider)?;
+    let node = node_for_machine(st, m).await?;
+    let node_id = node.id.clone();
+    let provider = node.provider();
     let mut macs = Vec::new();
-    for other in db::list_machines(&st.db).await? {
+    for mw in db::list_machines_with_nodes(&st.db).await? {
+        let other = mw.machine;
         if other.id != m.id
-            && (!manageable(&other) || other.provider != m.provider || group_key(&other) != key)
+            && (!manageable(&other) || mw.node_id != node_id || group_key(&other) != key)
         {
             continue;
         }
@@ -226,7 +229,7 @@ pub async fn apply(st: &AppState, id: Uuid) -> LabResult<()> {
     if !manageable(&m) {
         return Ok(());
     }
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
     let result = async {
         let plan = plan_for(st, &m).await?;
         let nic = provider.apply_network(&m.backend_ref, &plan).await?;
@@ -373,9 +376,10 @@ pub async fn reapply_drifted(st: &AppState) -> LabResult<usize> {
         {
             continue;
         }
-        let Ok(provider) = provider_for(st, &m.provider) else {
+        let Ok(node) = node_for_machine(st, &m).await else {
             continue;
         };
+        let provider = node.provider();
         let Ok(nic) = provider.nic(&m.backend_ref).await else {
             continue;
         };

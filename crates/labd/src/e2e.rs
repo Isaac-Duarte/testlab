@@ -44,7 +44,7 @@ use crate::db::{self, Db};
 use crate::fake::FakeProvider;
 use crate::images::store::{self, GuestRecord, ImageRecord};
 use crate::images::{FakeImages, ImageCatalog, ImageLibrary, NewMachine, Prepared};
-use crate::providers::Registry;
+use crate::providers::{NodeHandle, NodeRegistry};
 use crate::state::{AppState, Deps};
 use crate::storage::{Fs, MountEntry, RealFs};
 
@@ -765,10 +765,12 @@ async fn build_state(
             Ok(d.canonicalize()?)
         })
         .transpose()?;
-    let config = Config {
+    let test_db = db::TestDb::create().await?;
+    let mut config = Config {
         archive_dir: drive_dir.as_ref().map(|d| d.join("testlab-archive")),
         archive_mount: drive_dir.clone(),
         data_dir: dir.to_owned(),
+        database_url: test_db.url.clone(),
         // Never the production key: nothing here is read.
         key_file: dir.join("key"),
         libvirt_uri: String::new(),
@@ -785,12 +787,30 @@ async fn build_state(
         },
         ..Config::default()
     };
-    let db = db::open(&config.db_path()).await?;
+    if let Ok(url) = std::env::var("LABD_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
+        && !url.trim().is_empty()
+    {
+        config.database_url = url;
+    }
+    let db = test_db.pool.clone();
+    // Keep the isolated test database alive for the lifetime of this e2e server instance.
+    std::mem::forget(test_db);
+    db::ensure_local_node(
+        &db,
+        lab_core::ProviderKind::Libvirt,
+        config.memory_reserve_mib,
+    )
+    .await?;
     let provider = Arc::new(FakeProvider::new());
     // Linux guests answer the agent's scripts: install, status, logs, uninstall.
     crate::fake::FakeLinuxAgent::attach(&provider);
-    let mut providers = Registry::new();
-    crate::providers::register(&mut providers, provider.clone());
+    let nodes = Arc::new(NodeRegistry::new());
+    nodes.register(Arc::new(NodeHandle::local(
+        db::LOCAL_NODE_ID,
+        "Local host",
+        provider.clone(),
+        config.memory_reserve_mib,
+    )));
     let images = FixtureImages {
         library: ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone()),
         provider: provider.clone(),
@@ -798,7 +818,7 @@ async fn build_state(
     let state = AppState::new(Deps {
         config,
         db,
-        providers,
+        nodes,
         auth: Arc::new(TestIdentity { names }),
         probe: Arc::new(FixedProbe::new(crate::test_support::roomy_host())),
         images: Arc::new(images),
@@ -1086,7 +1106,7 @@ async fn seed(
         if let Some(minutes) = m.idle_for_minutes {
             let since = db::now() - time::Duration::minutes(minutes as i64);
             sqlx::query(
-                "UPDATE machines SET last_activity_at = ?2, state_changed_at = ?2 WHERE id = ?1",
+                "UPDATE machines SET last_activity_at = $2, state_changed_at = $2 WHERE id = $1",
             )
             .bind(&id)
             .bind(db::fmt_ts(since))
@@ -1125,10 +1145,12 @@ async fn seed(
             crate::agent::set_details(&st.db, mid, Some(&msg), None).await?;
         }
         if m.imported {
-            sqlx::query("UPDATE machines SET imported = 1, os_variant = 'imported' WHERE id = ?1")
-                .bind(&id)
-                .execute(&st.db)
-                .await?;
+            sqlx::query(
+                "UPDATE machines SET imported = TRUE, os_variant = 'imported' WHERE id = $1",
+            )
+            .bind(&id)
+            .execute(&st.db)
+            .await?;
         }
         let mid: Uuid = id.parse()?;
         for rec in &m.recordings {

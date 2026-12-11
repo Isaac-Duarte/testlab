@@ -28,7 +28,7 @@ use crate::auth::CurrentUser;
 use crate::console::Ticket;
 use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppError};
-use crate::services::machines::{can_use, provider_for};
+use crate::services::machines::{can_use, node_for_machine};
 use crate::state::AppState;
 
 pub const WS_PATH: &str = "/api/console/ws";
@@ -138,7 +138,7 @@ pub async fn open_console(
         )?;
     }
 
-    let provider = provider_for(&st, &m.provider)?;
+    let provider = node_for_machine(&st, &m).await?.provider();
     let mut endpoints = provider.consoles(&m.backend_ref).await?;
     // When offline or isolated, the host can't reach the guest's own RDP/SSH: only the
     // screen console (a host-side display) works.

@@ -15,7 +15,7 @@ pub const WELCOME: &str = "welcome";
 
 pub async fn load(db: &db::Db, user_id: uuid::Uuid) -> lab_core::LabResult<TourState> {
     let at: Option<String> =
-        sqlx::query_scalar("SELECT seen_at FROM user_tours WHERE user_id = ?1 AND tour = ?2")
+        sqlx::query_scalar("SELECT seen_at FROM user_tours WHERE user_id = $1 AND tour = $2")
             .bind(user_id.to_string())
             .bind(WELCOME)
             .fetch_optional(db)
@@ -30,14 +30,14 @@ pub async fn load(db: &db::Db, user_id: uuid::Uuid) -> lab_core::LabResult<TourS
 pub async fn set(db: &db::Db, user_id: uuid::Uuid, seen: bool) -> lab_core::LabResult<()> {
     let q = if seen {
         sqlx::query(
-            "INSERT INTO user_tours (user_id, tour, seen_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(user_id, tour) DO NOTHING",
+            "INSERT INTO user_tours (user_id, tour, seen_at) VALUES ($1, $2, $3)
+             ON CONFLICT (user_id, tour) DO NOTHING",
         )
         .bind(user_id.to_string())
         .bind(WELCOME)
         .bind(db::fmt_ts(db::now()))
     } else {
-        sqlx::query("DELETE FROM user_tours WHERE user_id = ?1 AND tour = ?2")
+        sqlx::query("DELETE FROM user_tours WHERE user_id = $1 AND tour = $2")
             .bind(user_id.to_string())
             .bind(WELCOME)
     };

@@ -62,7 +62,7 @@ pub async fn insert_job(db: &Db, job: &Job) -> LabResult<()> {
     sqlx::query(
         "INSERT INTO jobs (id, kind, state, machine_id, user_id, message, progress, eta_seconds,
                            error_json, created_at, updated_at, steps_json, step_index, step_label)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
     )
     .bind(job.id.to_string())
     .bind(enc(&job.kind)?)
@@ -96,13 +96,13 @@ pub async fn update_job(db: &Db, job: &Job) -> LabResult<()> {
 }
 
 /// [`update_job`] plus, if `line` is given, an entry in its log ([`append_job_log`]) inside
-/// a single transaction so progress updates pay only one SQLite commit.
+/// a single transaction.
 pub async fn update_job_logged(db: &Db, job: &Job, line: Option<&str>) -> LabResult<()> {
     let mut tx = db.begin().await.db()?;
     sqlx::query(
-        "UPDATE jobs SET state = ?2, message = ?3, progress = ?4, eta_seconds = ?5,
-                         error_json = ?6, updated_at = ?7, steps_json = ?8, step_index = ?9,
-                         step_label = ?10 WHERE id = ?1",
+        "UPDATE jobs SET state = $2, message = $3, progress = $4, eta_seconds = $5,
+                         error_json = $6, updated_at = $7, steps_json = $8, step_index = $9,
+                         step_label = $10 WHERE id = $1",
     )
     .bind(job.id.to_string())
     .bind(enc(&job.state)?)
@@ -141,13 +141,13 @@ pub async fn append_job_log(
 }
 
 async fn add_job_log_line(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sqlx::PgConnection,
     job_id: Uuid,
     at: OffsetDateTime,
     message: &str,
 ) -> LabResult<()> {
     let id = job_id.to_string();
-    sqlx::query("INSERT INTO job_log (job_id, at, message) VALUES (?1, ?2, ?3)")
+    sqlx::query("INSERT INTO job_log (job_id, at, message) VALUES ($1, $2, $3)")
         .bind(&id)
         .bind(fmt_ts(at))
         .bind(message)
@@ -155,8 +155,8 @@ async fn add_job_log_line(
         .await
         .db()?;
     sqlx::query(
-        "DELETE FROM job_log WHERE job_id = ?1 AND id <= (
-             SELECT id FROM job_log WHERE job_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+        "DELETE FROM job_log WHERE job_id = $1 AND id <= (
+             SELECT id FROM job_log WHERE job_id = $1 ORDER BY id DESC LIMIT 1 OFFSET $2)",
     )
     .bind(&id)
     .bind(JOB_LOG_CAP)
@@ -170,8 +170,8 @@ async fn add_job_log_line(
 pub async fn job_log(db: &Db, job_id: Uuid, limit: u32) -> LabResult<Vec<JobLogLine>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT at, message FROM (
-             SELECT id, at, message FROM job_log WHERE job_id = ?1 ORDER BY id DESC LIMIT ?2
-         ) ORDER BY id",
+             SELECT id, at, message FROM job_log WHERE job_id = $1 ORDER BY id DESC LIMIT $2
+         ) AS sub ORDER BY id",
     )
     .bind(job_id.to_string())
     .bind(i64::from(limit))
@@ -189,7 +189,7 @@ pub async fn job_log(db: &Db, job_id: Uuid, limit: u32) -> LabResult<Vec<JobLogL
 }
 
 pub async fn get_job(db: &Db, id: Uuid) -> LabResult<Option<Job>> {
-    sqlx::query_as::<_, JobRow>("SELECT * FROM jobs WHERE id = ?1")
+    sqlx::query_as::<_, JobRow>("SELECT * FROM jobs WHERE id = $1")
         .bind(id.to_string())
         .fetch_optional(db)
         .await
@@ -211,8 +211,8 @@ pub async fn list_jobs_offset(
     offset: u32,
 ) -> LabResult<Vec<Job>> {
     sqlx::query_as::<_, JobRow>(
-        "SELECT * FROM jobs WHERE (?1 IS NULL OR machine_id = ?1)
-         ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+        "SELECT * FROM jobs WHERE ($1::text IS NULL OR machine_id = $1)
+         ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
     )
     .bind(machine_id.map(|u| u.to_string()))
     .bind(i64::from(limit))
@@ -246,9 +246,9 @@ pub async fn list_jobs_visible_offset(
 ) -> LabResult<Vec<Job>> {
     sqlx::query_as::<_, JobRow>(
         "SELECT * FROM jobs
-         WHERE (?1 IS NULL OR machine_id = ?1)
-           AND (user_id = ?2 OR machine_id IS NOT NULL)
-         ORDER BY created_at DESC, id DESC LIMIT ?3 OFFSET ?4",
+         WHERE ($1::text IS NULL OR machine_id = $1)
+           AND (user_id = $2 OR machine_id IS NOT NULL)
+         ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4",
     )
     .bind(machine_id.map(|u| u.to_string()))
     .bind(user.to_string())
@@ -264,8 +264,9 @@ pub async fn list_jobs_visible_offset(
 
 /// One page of jobs for a single machine, newest first (deterministic `id DESC` tie-breaker).
 ///
-/// Runs `COUNT(*)` and `SELECT ... LIMIT ? OFFSET ?` inside a single SQLite read transaction
-/// so `total` and `items` come from the same WAL snapshot.
+/// Runs `COUNT(*)` and `SELECT ... LIMIT $2 OFFSET $3` inside a single
+/// `REPEATABLE READ READ ONLY` transaction so `total` and `items` observe the exact same MVCC
+/// snapshot (§4.3).
 pub async fn list_machine_jobs_page(
     db: &Db,
     machine_id: Uuid,
@@ -274,14 +275,18 @@ pub async fn list_machine_jobs_page(
 ) -> LabResult<JobsPage> {
     let mid = machine_id.to_string();
     let mut tx = db.begin().await.db()?;
-    let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE machine_id = ?1")
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .db()?;
+    let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE machine_id = $1")
         .bind(&mid)
         .fetch_one(&mut *tx)
         .await
         .db()?;
     let rows = sqlx::query_as::<_, JobRow>(
-        "SELECT * FROM jobs WHERE machine_id = ?1
-         ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+        "SELECT * FROM jobs WHERE machine_id = $1
+         ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
     )
     .bind(&mid)
     .bind(i64::from(limit))
@@ -315,7 +320,7 @@ pub async fn fail_interrupted_jobs(db: &Db) -> LabResult<u64> {
         field: None,
     };
     let res = sqlx::query(
-        "UPDATE jobs SET state = 'failed', error_json = ?1, updated_at = ?2,
+        "UPDATE jobs SET state = 'failed', error_json = $1, updated_at = $2,
                          message = 'Interrupted by a labd restart'
          WHERE state IN ('running', 'queued')",
     )
@@ -339,9 +344,9 @@ pub async fn fail_orphaned_job(db: &Db, id: Uuid) -> LabResult<Option<Job>> {
         field: None,
     };
     sqlx::query(
-        "UPDATE jobs SET state = 'failed', error_json = ?2, updated_at = ?3,
+        "UPDATE jobs SET state = 'failed', error_json = $2, updated_at = $3,
                          message = 'Stopped unexpectedly'
-         WHERE id = ?1 AND state IN ('running', 'queued')",
+         WHERE id = $1 AND state IN ('running', 'queued')",
     )
     .bind(id.to_string())
     .bind(serde_json::to_string(&err).map_err(internal)?)

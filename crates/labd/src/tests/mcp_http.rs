@@ -11,7 +11,7 @@ use super::*;
 use crate::auth::{CF_ACCESS_JWT_HEADER, CloudflareAccessAuth, CompositeAuth};
 use crate::capacity::FixedProbe;
 use crate::config::{AuthConfig, CloudflareAccessConfig, Config};
-use crate::providers::Registry;
+use crate::providers::{NodeHandle, NodeRegistry};
 use crate::state::{AppState, Deps};
 use crate::test_support::{sign_rs256_jwt, test_rsa_keypair as make_cf_keys};
 
@@ -37,9 +37,10 @@ async fn mcp_app_with_provider() -> (
     AppState,
     Arc<FakeProvider>,
     RsaKeyPair,
-    tempfile::TempDir,
+    (tempfile::TempDir, db::TestDb),
 ) {
     let dir = tempfile::tempdir().unwrap();
+    let test_db = db::TestDb::create().await.unwrap();
     let (kp, jwk) = make_cf_keys();
     let cf_cfg = CloudflareAccessConfig {
         team_domain: "your-team.cloudflareaccess.com".into(),
@@ -48,6 +49,7 @@ async fn mcp_app_with_provider() -> (
     };
     let config = Config {
         data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
         allowed_hosts: vec!["testlab.example.com".into()],
         public_origin: Some("https://testlab.example.com".into()),
         auth: AuthConfig {
@@ -55,10 +57,22 @@ async fn mcp_app_with_provider() -> (
         },
         ..Config::default()
     };
-    let db = db::open(&config.db_path()).await.unwrap();
+    let db = test_db.pool.clone();
+    db::ensure_local_node(
+        &db,
+        lab_core::ProviderKind::Libvirt,
+        config.memory_reserve_mib,
+    )
+    .await
+    .unwrap();
     let provider = Arc::new(FakeProvider::new());
-    let mut providers = Registry::new();
-    crate::providers::register(&mut providers, provider.clone());
+    let nodes = Arc::new(NodeRegistry::new());
+    nodes.register(Arc::new(NodeHandle::local(
+        "local",
+        "Local",
+        provider.clone(),
+        config.memory_reserve_mib,
+    )));
     let mut keys = HashMap::new();
     keys.insert("k1".to_owned(), jwk);
     let cf = CloudflareAccessAuth::with_static_keys(cf_cfg, keys);
@@ -66,17 +80,28 @@ async fn mcp_app_with_provider() -> (
     let state = AppState::new(Deps {
         config,
         db,
-        providers,
+        nodes,
         auth,
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
     });
     crate::lifecycle::init(&state).await.unwrap();
-    (crate::app(state.clone()), state, provider, kp, dir)
+    (
+        crate::app(state.clone()),
+        state,
+        provider,
+        kp,
+        (dir, test_db),
+    )
 }
 
-async fn mcp_app() -> (axum::Router, AppState, RsaKeyPair, tempfile::TempDir) {
+async fn mcp_app() -> (
+    axum::Router,
+    AppState,
+    RsaKeyPair,
+    (tempfile::TempDir, db::TestDb),
+) {
     let (router, state, _provider, kp, dir) = mcp_app_with_provider().await;
     (router, state, kp, dir)
 }

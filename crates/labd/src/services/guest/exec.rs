@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{load_running_guest, session, truncate_utf8};
 use crate::auth::CurrentUser;
-use crate::services::machines::{audit, provider_for};
+use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
 
 /// Default guest exec timeout when `timeout_secs` is omitted.
@@ -113,7 +113,7 @@ pub(crate) async fn exec_command(
 
     let m = load_running_guest(st, user, id).await?;
     let resolved_shell = req.shell.resolve(m.os)?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
 
     let out = match session::run_guest_command(
         st,
@@ -177,7 +177,7 @@ pub(crate) async fn wait_guest(
     }
 
     let m = load_running_guest(st, user, id).await?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
 
     let started = tokio::time::Instant::now();
     let deadline = started + Duration::from_secs(u64::from(timeout_secs));

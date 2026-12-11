@@ -385,7 +385,7 @@ async fn profiles_crud_permissions_and_reveal() {
             .any(|a| a.action == "agent_profile.reveal_code")
     );
     assert_no_secret("audit", &serde_json::to_string(&audit).unwrap());
-    let raw: String = sqlx::query_scalar("SELECT code_sealed FROM agent_profiles WHERE id = ?1")
+    let raw: String = sqlx::query_scalar("SELECT code_sealed FROM agent_profiles WHERE id = $1")
         .bind(&id)
         .fetch_one(&app.state.db)
         .await
@@ -1049,7 +1049,7 @@ async fn plaintext_guest_passwords_are_sealed_at_startup() {
     // A legacy pre-encryption row: plain text, not flagged as sealed.
     sqlx::query(
         "INSERT INTO machine_guest (machine_id, hostname, username, password, created_at)
-         VALUES (?1, 'h', 'labuser', 'Plain9Password', '2026-01-01T00:00:00.000000Z')",
+         VALUES ($1, 'h', 'labuser', 'Plain9Password', '2026-01-01T00:00:00.000000Z')",
     )
     .bind(mid)
     .execute(&app.state.db)
@@ -1062,14 +1062,14 @@ async fn plaintext_guest_passwords_are_sealed_at_startup() {
             .unwrap(),
         1
     );
-    let raw: (String, i64) =
-        sqlx::query_as("SELECT password, password_sealed FROM machine_guest WHERE machine_id = ?1")
+    let raw: (String, bool) =
+        sqlx::query_as("SELECT password, password_sealed FROM machine_guest WHERE machine_id = $1")
             .bind(mid)
             .fetch_one(&app.state.db)
             .await
             .unwrap();
     assert!(raw.0.starts_with("v1:") && !raw.0.contains("Plain9Password"));
-    assert_eq!(raw.1, 1);
+    assert!(raw.1);
     // Idempotent, and readable through the store and the login endpoint.
     assert_eq!(
         crate::secrets::seal_plaintext_guest_passwords(&app.state.db, sb)
@@ -1096,49 +1096,51 @@ async fn plaintext_guest_passwords_are_sealed_at_startup() {
 }
 
 #[tokio::test]
-async fn migration_upgrades_an_existing_database() {
-    // A database at migration 0003 with a plaintext password, then the current labd.
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("old.sqlite");
-    {
-        let opts = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(true);
-        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
-        let upto3 = sqlx::migrate::Migrator {
-            migrations: std::borrow::Cow::Owned(
-                db::MIGRATOR
-                    .iter()
-                    .filter(|m| m.version <= 3)
-                    .cloned()
-                    .collect(),
-            ),
-            ..sqlx::migrate::Migrator::DEFAULT
-        };
-        upto3.run(&pool).await.unwrap();
-        sqlx::query("INSERT INTO users VALUES ('u1','a@x','a','admin',1,1,1,1,'2026-01-01T00:00:00.000000Z','2026-01-01T00:00:00.000000Z')")
-            .execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO machines (id, name, owner_id, os, os_variant, provider, backend_ref, state, vcpus, memory_mib, disk_gib, agent_installed, created_at) VALUES ('m1','w','u1','windows','win11-24h2','libvirt','tl-a-w-1','running',2,4096,64,1,'2026-01-01T00:00:00.000000Z')")
-            .execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO machine_guest (machine_id, hostname, username, password, created_at) VALUES ('m1','h','labuser','OldPlain42','2026-01-01T00:00:00.000000Z')")
-            .execute(&pool).await.unwrap();
-        pool.close().await;
-    }
-    let db = db::open(&path).await.unwrap();
+async fn startup_sealing_encrypts_legacy_unsealed_passwords() {
+    let tdb = db::TestDb::create().await.unwrap();
+    db::ensure_local_node(&tdb, lab_core::ProviderKind::Libvirt, 0)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id, login, display_name, role, quota_max_vcpus, quota_max_memory_mib,
+                            quota_max_disk_gib, quota_max_running, created_at, last_seen_at)
+         VALUES ('u1','a@x','a','admin',1,1,1,1,'2026-01-01T00:00:00.000000Z','2026-01-01T00:00:00.000000Z')",
+    )
+    .execute(&*tdb)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO machines (id, name, owner_id, os, os_variant, provider, node_id, backend_ref,
+                               state, vcpus, memory_mib, disk_gib, agent_installed, agent_state,
+                               created_at, state_changed_at)
+         VALUES ('m1','w','u1','windows','win11-24h2','libvirt','local','tl-a-w-1','running',
+                 2,4096,64,TRUE,'installed','2026-01-01T00:00:00.000000Z','2026-01-01T00:00:00.000000Z')",
+    )
+    .execute(&*tdb)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO machine_guest (machine_id, hostname, username, password, password_sealed, created_at)
+         VALUES ('m1','h','labuser','OldPlain42',FALSE,'2026-01-01T00:00:00.000000Z')",
+    )
+    .execute(&*tdb)
+    .await
+    .unwrap();
+
     let sb = crate::secrets::SecretBox::ephemeral();
     assert_eq!(
-        crate::secrets::seal_plaintext_guest_passwords(&db, &sb)
+        crate::secrets::seal_plaintext_guest_passwords(&tdb, &sb)
             .await
             .unwrap(),
         1
     );
     let state: String = sqlx::query_scalar("SELECT agent_state FROM machines WHERE id = 'm1'")
-        .fetch_one(&db)
+        .fetch_one(&*tdb)
         .await
         .unwrap();
-    assert_eq!(state, "installed", "agent_installed carries over");
+    assert_eq!(state, "installed");
     let g: (String,) = sqlx::query_as("SELECT password FROM machine_guest WHERE machine_id = 'm1'")
-        .fetch_one(&db)
+        .fetch_one(&*tdb)
         .await
         .unwrap();
     assert!(g.0.starts_with("v1:"));
@@ -1541,28 +1543,59 @@ struct TartApp {
     router: axum::Router,
     tart: Arc<TartFakeProvider>,
     _dir: tempfile::TempDir,
+    _test_db: crate::db::TestDb,
 }
 
 impl TartApp {
     async fn new() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
+        let test_db = crate::db::TestDb::create().await.expect("create test db");
         let config = crate::config::Config {
             data_dir: dir.path().to_owned(),
+            database_url: test_db.url.clone(),
             ..crate::config::Config::default()
         };
-        let db = crate::db::open(&config.db_path()).await.expect("open db");
+        let db = test_db.pool.clone();
+        crate::db::ensure_local_node(
+            &db,
+            lab_core::ProviderKind::Libvirt,
+            config.memory_reserve_mib,
+        )
+        .await
+        .expect("seed local node");
+        crate::db::ensure_static_node(
+            &db,
+            "mac-node",
+            "MacBook Pro",
+            lab_core::ProviderKind::Tart,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            Some(2),
+            config.memory_reserve_mib,
+        )
+        .await
+        .expect("seed mac-node");
         let provider = Arc::new(FakeProvider::new());
         let tart = Arc::new(TartFakeProvider::new());
-        let mut providers = crate::providers::Registry::new();
-        crate::providers::register(&mut providers, provider);
-        crate::providers::register(&mut providers, tart.clone());
+        let nodes = Arc::new(crate::providers::NodeRegistry::new());
+        nodes.register(Arc::new(crate::providers::NodeHandle::local(
+            "local",
+            "Local",
+            provider,
+            config.memory_reserve_mib,
+        )));
+        nodes.register(Arc::new(crate::providers::NodeHandle::local(
+            "mac-node",
+            "MacBook Pro",
+            tart.clone(),
+            config.memory_reserve_mib,
+        )));
         let probe = Arc::new(crate::capacity::FixedProbe::new(
             crate::test_support::roomy_host(),
         ));
         let state = crate::state::AppState::new(crate::state::Deps {
             config,
             db,
-            providers,
+            nodes,
             auth: Arc::new(crate::test_support::HeaderIdentity),
             probe,
             images: Arc::new(crate::images::FakeImages),
@@ -1577,6 +1610,7 @@ impl TartApp {
             router,
             tart,
             _dir: dir,
+            _test_db: test_db,
         }
     }
 
@@ -1822,7 +1856,7 @@ async fn macos_pkg_install_status_logs_uninstall_and_no_secret_leaks() {
         .add_ours(backend_ref, lab_core::MachineState::Running, res.clone());
     let mid = Uuid::new_v4();
     let now = db::now();
-    db::insert_machine(
+    db::insert_machine_on_node(
         &app.state.db,
         &lab_core::Machine {
             id: mid,
@@ -1860,6 +1894,7 @@ async fn macos_pkg_install_status_logs_uninstall_and_no_secret_leaks() {
             forked_from_machine_name: None,
             forked_from_snapshot: None,
         },
+        "mac-node",
     )
     .await
     .unwrap();

@@ -13,7 +13,6 @@ use lab_core::{
 };
 use lab_tart::{
     NodeHub, NodeHubConfig, NodeMessage, NodeRpcOp, NodeRpcResult, PROTOCOL_VERSION, RpcError,
-    TartProvider,
 };
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
@@ -26,7 +25,7 @@ use crate::catalog::Catalog;
 use crate::config::{Config, TartConfig};
 use crate::db;
 use crate::images::ImageLibrary;
-use crate::providers::Registry;
+use crate::providers::{NodeHandle, NodeRegistry};
 use crate::state::{AppState, Deps};
 use crate::test_support::{FakeProvider, HeaderIdentity, TestApp, roomy_host};
 use crate::tests::{ALICE, get};
@@ -63,9 +62,11 @@ impl Drop for TartTestEnv {
 
 pub(super) async fn tart_env(max_vms: u32, memory_reserve_mib: u64) -> TartTestEnv {
     let dir = tempfile::tempdir().expect("tempdir");
+    let test_db = db::TestDb::create().await.expect("create test db");
     let (node_token, sha256) = generate_node_token();
     let config = Config {
         data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
         tart: TartConfig {
             enabled: true,
             node_id: "mac-node".into(),
@@ -77,8 +78,26 @@ pub(super) async fn tart_env(max_vms: u32, memory_reserve_mib: u64) -> TartTestE
         },
         ..Config::default()
     };
-    let db = db::open(&config.db_path()).await.expect("open db");
+    let db = test_db.pool.clone();
     let instance_id = db::instance_id(&db).await.expect("instance_id");
+    db::ensure_local_node(
+        &db,
+        lab_core::ProviderKind::Libvirt,
+        config.memory_reserve_mib,
+    )
+    .await
+    .expect("seed local node");
+    db::ensure_static_node(
+        &db,
+        &config.tart.node_id,
+        &config.tart.node_name,
+        lab_core::ProviderKind::Tart,
+        &sha256,
+        Some(config.tart.max_vms),
+        config.tart.memory_reserve_mib,
+    )
+    .await
+    .expect("seed mac-node");
 
     let hub = Arc::new(NodeHub::new(NodeHubConfig::new(
         &config.tart.node_id,
@@ -87,29 +106,37 @@ pub(super) async fn tart_env(max_vms: u32, memory_reserve_mib: u64) -> TartTestE
         config.tart.max_vms,
     )));
     let fake_libvirt = Arc::new(FakeProvider::new());
-    let tart_provider = Arc::new(TartProvider::new(hub.clone(), config.stop_timeout_secs));
-    let mut providers = Registry::new();
-    crate::providers::register(&mut providers, fake_libvirt.clone());
-    crate::providers::register(&mut providers, tart_provider);
+    let nodes = Arc::new(NodeRegistry::new());
+    nodes.register(Arc::new(NodeHandle::local(
+        db::LOCAL_NODE_ID,
+        "Local host",
+        fake_libvirt.clone(),
+        config.memory_reserve_mib,
+    )));
+    nodes.register(Arc::new(NodeHandle::remote_tart_v1(
+        config.tart.node_id.clone(),
+        config.tart.node_name.clone(),
+        hub.clone(),
+        config.stop_timeout_secs,
+        config.tart.memory_reserve_mib,
+        config.tart.max_vms,
+        Some(sha256),
+    )));
 
     let probe = Arc::new(FixedProbe::new(roomy_host()));
     let images = Arc::new(
         ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone())
-            .with_tart_hub(Some(hub.clone())),
+            .with_nodes(nodes.clone()),
     );
-    let state = AppState::with_tart(
-        Deps {
-            config,
-            db,
-            providers,
-            auth: Arc::new(HeaderIdentity),
-            probe: probe.clone(),
-            images,
-            secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-        },
-        Some(hub.clone()),
-        Some(sha256),
-    );
+    let state = AppState::new(Deps {
+        config,
+        db,
+        nodes,
+        auth: Arc::new(HeaderIdentity),
+        probe: probe.clone(),
+        images,
+        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+    });
     crate::lifecycle::init(&state)
         .await
         .expect("lifecycle init");
@@ -128,7 +155,7 @@ pub(super) async fn tart_env(max_vms: u32, memory_reserve_mib: u64) -> TartTestE
         .await;
     });
 
-    let app = TestApp::from_parts(state, fake_libvirt, probe, router, dir);
+    let app = TestApp::from_parts_with_db(state, fake_libvirt, probe, router, dir, test_db);
     get(&app, "/api/me", ALICE).await;
 
     TartTestEnv {

@@ -121,15 +121,66 @@ pub async fn load_manageable(
     Ok(m)
 }
 
-/// Look up the registered backend [`Provider`] for `kind`.
-pub fn provider_for(st: &AppState, kind: &ProviderKind) -> LabResult<Arc<dyn Provider>> {
-    let kind_name = db::enc(kind)?;
-    st.providers.get(kind).cloned().ok_or_else(|| {
+/// Resolve the [`crate::providers::NodeHandle`] for a specific `node_id` and require it to be online,
+/// failing fast with a backend error if the node is unregistered or offline (§2.2, §5.2).
+pub fn node_for(st: &AppState, node_id: &str) -> LabResult<Arc<crate::providers::NodeHandle>> {
+    let handle = st.nodes.get(node_id).ok_or_else(|| {
+        LabError::backend(
+            format!("Compute node '{node_id}' is not registered"),
+            Some("Check GET /api/nodes or enroll the compute node first."),
+        )
+    })?;
+    if !handle.is_online() {
+        return Err(LabError::backend(
+            format!("Node '{}' is offline", handle.display_name()),
+            Some("Wait for the worker node to reconnect and try again."),
+        ));
+    }
+    Ok(handle)
+}
+
+/// Resolve the online [`crate::providers::NodeHandle`] owning `m` via its persisted `machines.node_id`.
+pub async fn node_for_machine(
+    st: &AppState,
+    m: &Machine,
+) -> LabResult<Arc<crate::providers::NodeHandle>> {
+    let node_id = match db::machine_node_id(&st.db, m.id).await? {
+        Some(id) => id,
+        None => st
+            .nodes
+            .first_for_provider(m.provider)
+            .map(|h| h.id.clone())
+            .ok_or_else(|| {
+                let kind_name = db::enc(&m.provider).unwrap_or_else(|_| "unknown".into());
+                LabError::backend(
+                    format!("No {kind_name} compute node is registered on this controller"),
+                    Some("Ask an admin to run `labctl doctor` or connect a worker node."),
+                )
+            })?,
+    };
+    node_for(st, &node_id)
+}
+
+/// Resolve an online compute node for `kind` (for new placements / golden builds without an
+/// existing machine row).
+pub fn node_for_provider(
+    st: &AppState,
+    kind: ProviderKind,
+) -> LabResult<Arc<crate::providers::NodeHandle>> {
+    let kind_name = db::enc(&kind)?;
+    let handle = st.nodes.first_for_provider(kind).ok_or_else(|| {
         LabError::backend(
             format!("No {kind_name} backend is set up on this host"),
             Some("Ask an admin to run `labctl doctor` on the host."),
         )
-    })
+    })?;
+    if !handle.is_online() {
+        return Err(LabError::backend(
+            format!("Node '{}' is offline", handle.display_name()),
+            Some("Wait for the worker node to reconnect and try again."),
+        ));
+    }
+    Ok(handle)
 }
 
 /// Reload a machine from SQLite, decorate it with live runtime state, and broadcast it on

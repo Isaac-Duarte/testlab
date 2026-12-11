@@ -27,6 +27,7 @@ pub const BUSY_HINT: &str =
 
 #[derive(Clone)]
 struct Active {
+    kind: JobKind,
     token: CancellationToken,
     machine_id: Option<Uuid>,
     /// Additional machines locked for the duration of this job (e.g. clone source machine).
@@ -233,6 +234,18 @@ impl JobManager {
         crate::lock_unpoison(&self.active).len()
     }
 
+    /// Whether a specific job id is currently queued or running in memory.
+    pub fn is_job_active(&self, job_id: Uuid) -> bool {
+        crate::lock_unpoison(&self.active).contains_key(&job_id)
+    }
+
+    /// Whether any golden/cloud image build job is currently queued or running.
+    pub fn has_active_build_job(&self) -> bool {
+        crate::lock_unpoison(&self.active)
+            .values()
+            .any(|a| a.kind == JobKind::BuildGolden)
+    }
+
     /// Queue `work` as a job. At most one job per machine runs at a time; a second one is
     /// rejected rather than queued, so users never stack up conflicting operations.
     pub async fn submit<F, Fut>(
@@ -315,6 +328,7 @@ impl JobManager {
             active.insert(
                 id,
                 Active {
+                    kind,
                     token: token.clone(),
                     machine_id,
                     extra_machines,

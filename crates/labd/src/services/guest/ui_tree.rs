@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{load_running_guest, session};
 use crate::auth::CurrentUser;
-use crate::services::machines::{audit, provider_for};
+use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
 
 /// Marker prefix printed by UI tree scripts before the compact JSON payload.
@@ -55,7 +55,7 @@ pub(crate) async fn ui_tree(
         .clamp(MIN_UI_TREE_MAX_ELEMENTS, MAX_UI_TREE_MAX_ELEMENTS);
 
     let m = load_running_guest(st, user, id).await?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
 
     let (shell, script) = match m.os {
         OsFamily::Windows => (

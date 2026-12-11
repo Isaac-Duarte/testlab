@@ -116,7 +116,7 @@ pub(crate) async fn submit_create(
         forked_from_machine_name: None,
         forked_from_snapshot: None,
     };
-    db::insert_machine(&st.db, &machine).await?;
+    db::insert_machine_on_node(&st.db, &machine, &checked.node_id).await?;
     // A ControlUp agent baked into a custom image registers on first boot.
     if let Some(r) = &checked.custom
         && let Some(c) = &r.image.custom
@@ -361,6 +361,9 @@ async fn run_create(
     }
     .await;
     if result.is_err() {
+        // §3.2 Create disconnect recovery: keep node_id + backend_ref and mark setup_incomplete
+        // so the reconciler never silently flips a half-initialized VM to healthy Running/Stopped.
+        let _ = db::set_machine_setup_incomplete(&st.db, id, true).await;
         let _ = set_state(&st, id, MachineState::Error, None).await;
         if let Some(p) = &prepared
             && provider.state(&spec.backend_name).await.is_err()
@@ -601,6 +604,12 @@ pub(crate) async fn run_delete(
     };
     match r {
         Ok(()) | Err(LabError::NotFound { .. }) => {}
+        Err(e @ LabError::Backend { .. }) => {
+            // §3.2 Delete disconnect recovery: keep MachineState::Deleting on Backend/disconnect
+            // errors (never overwrite to Error) so reconciler::handle_missing cleans up the row,
+            // recordings, and netcond state once the node reconnects and confirms deletion.
+            return Err(e);
+        }
         Err(e) => {
             let _ = refresh_state(&st, &provider, &m, MachineState::Error).await;
             return Err(e);

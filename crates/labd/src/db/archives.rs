@@ -11,10 +11,10 @@ pub async fn set_archive(db: &Db, id: Uuid, a: &lab_core::MachineArchive) -> Lab
     let mut tx = db.begin().await.db()?;
     sqlx::query(
         "INSERT INTO machine_archives (machine_id, path, size_bytes, archived_at, snapshots_json)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(machine_id) DO UPDATE SET path = excluded.path,
-             size_bytes = excluded.size_bytes, archived_at = excluded.archived_at,
-             snapshots_json = excluded.snapshots_json",
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (machine_id) DO UPDATE SET path = EXCLUDED.path,
+             size_bytes = EXCLUDED.size_bytes, archived_at = EXCLUDED.archived_at,
+             snapshots_json = EXCLUDED.snapshots_json",
     )
     .bind(id.to_string())
     .bind(&a.path)
@@ -25,16 +25,17 @@ pub async fn set_archive(db: &Db, id: Uuid, a: &lab_core::MachineArchive) -> Lab
     .await
     .db()?;
     sqlx::query(
-        "UPDATE machines SET state = 'archived', state_changed_at = ?2, ip_address = NULL,
-                             disk_used_bytes = NULL, idle_stopped_hours = NULL
-         WHERE id = ?1",
+        "UPDATE machines SET state = 'archived', state_changed_at = $2, ip_address = NULL,
+                             disk_used_bytes = NULL, idle_stopped_hours = NULL,
+                             restore_target_node_id = NULL
+         WHERE id = $1",
     )
     .bind(id.to_string())
     .bind(fmt_ts(now()))
     .execute(&mut *tx)
     .await
     .db()?;
-    sqlx::query("DELETE FROM snapshot_meta WHERE machine_id = ?1")
+    sqlx::query("DELETE FROM snapshot_meta WHERE machine_id = $1")
         .bind(id.to_string())
         .execute(&mut *tx)
         .await
@@ -45,14 +46,15 @@ pub async fn set_archive(db: &Db, id: Uuid, a: &lab_core::MachineArchive) -> Lab
 /// Remove the archive row after restoring a machine and set its new state.
 pub async fn clear_archive(db: &Db, id: Uuid, state: &MachineState) -> LabResult<()> {
     let mut tx = db.begin().await.db()?;
-    sqlx::query("DELETE FROM machine_archives WHERE machine_id = ?1")
+    sqlx::query("DELETE FROM machine_archives WHERE machine_id = $1")
         .bind(id.to_string())
         .execute(&mut *tx)
         .await
         .db()?;
     sqlx::query(
-        "UPDATE machines SET state = ?2, state_changed_at = ?3, idle_stopped_hours = NULL
-         WHERE id = ?1",
+        "UPDATE machines SET state = $2, state_changed_at = $3, idle_stopped_hours = NULL,
+                             restore_target_node_id = NULL
+         WHERE id = $1",
     )
     .bind(id.to_string())
     .bind(enc(state)?)

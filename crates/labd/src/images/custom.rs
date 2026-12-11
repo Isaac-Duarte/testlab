@@ -38,7 +38,7 @@ use super::store::{self, ImageRecord};
 use crate::catalog::InstallMethod;
 use crate::db;
 use crate::jobs::JobCtx;
-use crate::services::machines::{admit, provider_for, refresh_state};
+use crate::services::machines::{admit, node_for_machine, refresh_state};
 use crate::state::AppState;
 
 /// The snapshot the job takes first and goes back to at the end.
@@ -185,7 +185,7 @@ pub async fn start(
             Some("Pick a different name."),
         ));
     }
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
     if provider
         .snapshots(&m.backend_ref)
         .await?
@@ -344,7 +344,8 @@ struct Progress {
 }
 
 async fn run(st: AppState, ctx: JobCtx, p: Plan) -> LabResult<()> {
-    let provider = provider_for(&st, &p.m.provider)?;
+    let node = node_for_machine(&st, &p.m).await?;
+    let provider = node.provider();
     let mut prog = Progress::default();
     let started = Instant::now();
     let result = make(&st, &ctx, &provider, &p, &mut prog).await;
@@ -371,21 +372,44 @@ async fn run(st: AppState, ctx: JobCtx, p: Plan) -> LabResult<()> {
             let _ = ctx.log(format!("FAILED: {e}")).await;
             let _ = tokio::fs::remove_file(part_path(&p.dest)).await;
             remove_image_file(&p.dest).await;
-            let _ = store::delete_image(&st.db, p.image_id).await;
+            // §3.2 MakeImage disconnect recovery: attempt to revert to `before-base-image`.
+            // If revert succeeds (normal online failure), remove the pending image row as before.
+            // If revert fails (e.g. node disconnected after generalization), preserve the
+            // `before-base-image` snapshot metadata and mark the image row Failed so the user
+            // can revert cleanly once the node reconnects.
+            let mut revert_failed = false;
             let e = if prog.snapshot {
                 match put_back(&st, &ctx, &provider, &p).await {
                     Ok(()) => e,
-                    Err(e2) => LabError::backend(
-                        format!("{e}. Putting {} back failed too: {e2}", p.m.name),
-                        Some(&format!(
-                            "Go back to its \"{SAFETY_SNAPSHOT}\" snapshot on the Snapshots tab, then delete that snapshot."
-                        )),
-                    ),
+                    Err(e2) => {
+                        revert_failed = true;
+                        LabError::backend(
+                            format!("{e}. Putting {} back failed too: {e2}", p.m.name),
+                            Some(&format!(
+                                "Go back to its \"{SAFETY_SNAPSHOT}\" snapshot on the Snapshots tab, then delete that snapshot."
+                            )),
+                        )
+                    }
                 }
             } else {
                 e
             };
-            let _ = refresh_state(&st, &provider, &p.m, MachineState::Unknown).await;
+            if revert_failed || !node.is_online() {
+                let _ = store::set_image_result(
+                    &st.db,
+                    p.image_id,
+                    ImageState::Failed,
+                    None,
+                    None,
+                    Some(&e.to_string()),
+                )
+                .await;
+            } else {
+                let _ = store::delete_image(&st.db, p.image_id).await;
+            }
+            if node.is_online() {
+                let _ = refresh_state(&st, &provider, &p.m, MachineState::Unknown).await;
+            }
             Err(e)
         }
     }

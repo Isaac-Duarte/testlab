@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::admission::{admit_for, check_disk_quota, check_running_quota, validate_name};
 use super::jobs::backend_name;
 use super::{
-    audit_submitted, load_usable, not_while_transient, provider_for, refresh_state, set_state,
+    audit_submitted, load_usable, node_for_machine, not_while_transient, refresh_state, set_state,
 };
 use crate::auth::CurrentUser;
 use crate::db;
@@ -103,7 +103,9 @@ pub async fn clone_machine(
         .map(validate_clone_snapshot)
         .transpose()?;
 
-    let provider = provider_for(st, &source.provider)?;
+    let node = node_for_machine(st, &source).await?;
+    let source_node_id = node.id.clone();
+    let provider = node.provider();
 
     // Fail fast if a named snapshot does not exist on the source machine.
     if let Some(ref snap) = snapshot {
@@ -143,7 +145,16 @@ pub async fn clone_machine(
     }
 
     submit_clone(
-        st, user, &source, provider, &name, snapshot, start, notes, req,
+        st,
+        user,
+        &source,
+        &source_node_id,
+        provider,
+        &name,
+        snapshot,
+        start,
+        notes,
+        req,
     )
     .await
 }
@@ -157,6 +168,7 @@ async fn submit_clone(
     st: &AppState,
     user: &CurrentUser,
     source: &Machine,
+    source_node_id: &str,
     provider: Arc<dyn Provider>,
     name: &str,
     snapshot: Option<String>,
@@ -220,7 +232,7 @@ async fn submit_clone(
         forked_from_machine_name: Some(source.name.clone()),
         forked_from_snapshot: snapshot.clone(),
     };
-    db::insert_machine(&st.db, &child).await?;
+    db::insert_machine_on_node(&st.db, &child, source_node_id).await?;
 
     let spec = CloneSpec {
         source_backend_ref: source.backend_ref.clone(),
@@ -300,9 +312,35 @@ async fn run_clone(
 
     let backend_ref = match clone_res {
         Ok(r) => r,
+        Err(e @ LabError::Backend { .. }) => {
+            // §3.2 Clone disconnect recovery: distinguish a confirmed rollback while the node is
+            // still online (child domain confirmed NotFound) from an uncertain disconnect / online
+            // domain still present on the worker. Never delete the child DB row on uncertain
+            // disconnect; keep it in Error + setup_incomplete under the original owner so
+            // reconnect never re-adopts an orphaned domain under first_admin.
+            let node_online = db::machine_node_id(&st.db, child.id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|nid| st.nodes.get(&nid))
+                .is_some_and(|n| n.is_online());
+            let confirmed_absent = node_online
+                && matches!(
+                    provider.state(&child.backend_ref).await,
+                    Err(LabError::NotFound { .. })
+                );
+            if confirmed_absent {
+                let _ = db::delete_machine(&st.db, child.id).await;
+                st.events.send(Event::MachineDeleted { id: child.id });
+            } else {
+                let _ = db::set_machine_setup_incomplete(&st.db, child.id, true).await;
+                let _ = set_state(&st, child.id, MachineState::Error, None).await;
+            }
+            return Err(e);
+        }
         Err(e) => {
-            // Backend rolled back partial disk files; remove the placeholder DB row so no
-            // broken ghost machine remains.
+            // Deterministic non-disconnect error (backend rolled back partial disk files):
+            // remove the placeholder DB row so no broken ghost machine remains.
             let _ = db::delete_machine(&st.db, child.id).await;
             st.events.send(Event::MachineDeleted { id: child.id });
             return Err(e);

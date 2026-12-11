@@ -92,7 +92,7 @@ pub async fn create_token(
     sqlx::query(
         "INSERT INTO api_tokens (id, user_id, name, token_prefix, token_hash, scopes,
                                  machine_prefix, created_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(id.to_string())
     .bind(user_id.to_string())
@@ -125,7 +125,7 @@ pub async fn create_token(
 /// List all API tokens belonging to `user_id` (newest first).
 pub async fn list_tokens_for_user(db: &Db, user_id: Uuid) -> LabResult<Vec<ApiToken>> {
     let rows = sqlx::query_as::<_, TokenRow>(
-        "SELECT * FROM api_tokens WHERE user_id = ?1 ORDER BY created_at DESC",
+        "SELECT * FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC",
     )
     .bind(user_id.to_string())
     .fetch_all(db)
@@ -187,7 +187,7 @@ pub async fn list_all_tokens(db: &Db) -> LabResult<Vec<(ApiToken, String)>> {
 
 /// Fetch one token by UUID.
 pub async fn get_token(db: &Db, id: Uuid) -> LabResult<Option<ApiToken>> {
-    let row = sqlx::query_as::<_, TokenRow>("SELECT * FROM api_tokens WHERE id = ?1")
+    let row = sqlx::query_as::<_, TokenRow>("SELECT * FROM api_tokens WHERE id = $1")
         .bind(id.to_string())
         .fetch_optional(db)
         .await
@@ -198,7 +198,7 @@ pub async fn get_token(db: &Db, id: Uuid) -> LabResult<Option<ApiToken>> {
 /// Look up a token by its SHA-256 hex digest, returning `(metadata, stored_hash)` for
 /// constant-time comparison by the caller.
 pub async fn find_token_by_hash(db: &Db, hash: &str) -> LabResult<Option<(ApiToken, String)>> {
-    let row = sqlx::query_as::<_, TokenRow>("SELECT * FROM api_tokens WHERE token_hash = ?1")
+    let row = sqlx::query_as::<_, TokenRow>("SELECT * FROM api_tokens WHERE token_hash = $1")
         .bind(hash)
         .fetch_optional(db)
         .await
@@ -212,7 +212,7 @@ pub async fn find_token_by_id_or_prefix(db: &Db, query: &str) -> LabResult<Optio
     if let Ok(id) = q.parse::<Uuid>() {
         return get_token(db, id).await;
     }
-    let row = sqlx::query_as::<_, TokenRow>("SELECT * FROM api_tokens WHERE token_prefix = ?1")
+    let row = sqlx::query_as::<_, TokenRow>("SELECT * FROM api_tokens WHERE token_prefix = $1")
         .bind(q)
         .fetch_optional(db)
         .await
@@ -220,19 +220,19 @@ pub async fn find_token_by_id_or_prefix(db: &Db, query: &str) -> LabResult<Optio
     row.map(|r| r.into_api_token().map(|(t, _)| t)).transpose()
 }
 
-/// Minimum interval (seconds) between `last_used_at` SQLite updates for the same token.
+/// Minimum interval (seconds) between `last_used_at` updates for the same token.
 pub const LAST_USED_DEBOUNCE_SECS: i64 = 60;
 
 /// Record `last_used_at = now` for a token, debounced to at most once every 60 seconds so rapid
-/// MCP call bursts do not hammer SQLite writes on every request.
+/// MCP call bursts do not issue redundant writes on every request.
 ///
 /// Returns `true` when the row was updated and `false` when skipped within the debounce window.
 pub async fn touch_token_last_used(db: &Db, id: Uuid) -> LabResult<bool> {
     let current = now();
     let cutoff = current - time::Duration::seconds(LAST_USED_DEBOUNCE_SECS);
     let res = sqlx::query(
-        "UPDATE api_tokens SET last_used_at = ?2 \
-         WHERE id = ?1 AND (last_used_at IS NULL OR last_used_at < ?3)",
+        "UPDATE api_tokens SET last_used_at = $2
+         WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < $3)",
     )
     .bind(id.to_string())
     .bind(fmt_ts(current))
@@ -246,7 +246,7 @@ pub async fn touch_token_last_used(db: &Db, id: Uuid) -> LabResult<bool> {
 /// Revoke a token (`revoked_at = now`). Returns `true` if a non-revoked token was updated.
 pub async fn revoke_token(db: &Db, id: Uuid) -> LabResult<bool> {
     let res =
-        sqlx::query("UPDATE api_tokens SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL")
+        sqlx::query("UPDATE api_tokens SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL")
             .bind(id.to_string())
             .bind(fmt_ts(now()))
             .execute(db)

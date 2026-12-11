@@ -1,10 +1,12 @@
-//! `labd` binary entrypoint: loads configuration, initializes SQLite and encryption keys,
-//! starts background reconciler/lifecycle/network tasks, and serves the HTTP API and embedded UI.
+//! `labd` binary entrypoint: loads configuration, initializes PostgreSQL, leader advisory lock,
+//! encryption keys, and compute node registry, starts tracked background tasks, and serves the
+//! HTTP API and embedded UI.
 
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use anyhow::Context;
 use clap::Parser;
@@ -36,7 +38,7 @@ enum Cmd {
     /// keeps the old copy until you remove it. See /docs/admin/storage/ on your Testlab.
     #[command(group(clap::ArgGroup::new("what").required(true).args(["data_dir", "library_dir", "archive_dir"])))]
     MigrateStorage {
-        /// New folder for `data_dir` (VM disks, golden images, database). Must stay fast (NVMe/SSD).
+        /// New folder for `data_dir` (VM disks, golden images). Must stay fast (NVMe/SSD).
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// New folder for `library_dir` (ISOs and downloaded installers).
@@ -53,7 +55,7 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Manage scoped Bearer API tokens directly against the host database (for headless bootstrap).
+    /// Manage scoped Bearer API tokens directly against the PostgreSQL database (for headless bootstrap).
     Token {
         #[command(subcommand)]
         command: TokenCmd,
@@ -144,12 +146,21 @@ async fn main() -> anyhow::Result<()> {
     if let Some(Cmd::Token { command }) = args.command {
         return run_token_cmd(command, config).await;
     }
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), listen = %config.listen, data_dir = %config.data_dir.display(), "starting labd");
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        listen = %config.listen,
+        data_dir = %config.data_dir.display(),
+        "starting labd"
+    );
 
-    let db_path = config.db_path();
-    let db = db::open(&db_path)
+    // Enforce single-active controller invariant before opening the pool or mutating DB state (§4.3).
+    let leader_lock = db::LeaderLock::acquire(&config.database_url)
         .await
-        .with_context(|| format!("can't open database {}", db_path.display()))?;
+        .context("failed to acquire PostgreSQL single-active leader lock")?;
+    let db = db::open(&config.database_url)
+        .await
+        .context("can't open PostgreSQL database")?;
+
     // Secrets at rest: load or create the encryption key first so any legacy plaintext
     // guest passwords are sealed before anything reads them.
     let (secret_box, origin) = SecretBox::load_or_create(&config.key_file)?;
@@ -206,18 +217,19 @@ async fn main() -> anyhow::Result<()> {
         data_dir: config.data_dir.clone(),
         memory_reserve_mib: config.memory_reserve_mib,
     });
-    // Several labds may share this libvirt host; this id marks our machines.
+    // Several labds may share one hypervisor host; this id marks our machines.
     let instance_id = db::instance_id(&db).await?;
     tracing::info!(%instance_id, "labd instance");
-    let tart_token_sha256 = config.tart.resolve_token_sha256()?;
-    let built = providers::build_with_tart(&config, &instance_id).await?;
-    let registry = built.registry;
-    let tart_hub = built.tart_hub;
+
+    let nodes = providers::build_nodes(&config, &db, &instance_id).await?;
     if stale > 0
-        && let Some(p) = registry.get(&lab_core::ProviderKind::Libvirt)
+        && let Some(local) = nodes.first_for_provider(lab_core::ProviderKind::Libvirt)
+        && local.is_online()
     {
-        for vm in labd::images::golden::remove_interrupted_builds(p, &config.data_dir).await {
-            tracing::warn!(vm, "deleted the build VM of an interrupted image build");
+        let p = local.provider();
+        for vm in labd::images::golden::remove_interrupted_builds(&p, &config.data_dir).await {
+            let _ = db::clear_active_build_vm(&db, &local.id, &vm).await;
+            tracing::warn!(node_id = %local.id, vm, "deleted the build VM of an interrupted image build");
         }
     }
     let images: Arc<dyn ImageCatalog> = if config.dev_fake_provider {
@@ -225,29 +237,41 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Arc::new(
             ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone())
-                .with_tart_hub(tart_hub.clone()),
+                .with_nodes(nodes.clone()),
         )
     };
     let listen = config.listen;
 
-    let state = AppState::with_tart(
-        Deps {
-            config,
-            db,
-            providers: registry,
-            auth,
-            probe,
-            images,
-            secrets: Arc::new(secret_box),
-        },
-        tart_hub,
-        tart_token_sha256,
+    let state = AppState::new(Deps {
+        config,
+        db,
+        nodes,
+        auth,
+        probe,
+        images,
+        secrets: Arc::new(secret_box),
+    });
+
+    // Self-fencing leader-lock keepalive + background loops coordinated via TaskTracker (§4.3).
+    let fenced = leader_lock.spawn_keepalive(
+        state.shutdown.clone(),
+        &state.tracker,
+        db::LEADER_KEEPALIVE_INTERVAL,
     );
-    let reconciler = reconciler::spawn(state.clone());
+    let reconciler_handle = reconciler::spawn(state.clone());
+    state.tracker.spawn(async move {
+        let _ = reconciler_handle.await;
+    });
     labd::api::recordings::finalize_stale_recordings(&state).await;
     labd::lifecycle::init(&state).await?;
-    let lifecycle = labd::lifecycle::spawn(state.clone());
-    let _netcond = labd::netcond::spawn(state.clone());
+    let lifecycle_handle = labd::lifecycle::spawn(state.clone());
+    state.tracker.spawn(async move {
+        let _ = lifecycle_handle.await;
+    });
+    let netcond_handle = labd::netcond::spawn(state.clone());
+    state.tracker.spawn(async move {
+        let _ = netcond_handle.await;
+    });
 
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -260,15 +284,22 @@ async fn main() -> anyhow::Result<()> {
         labd::app(state.clone()).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        wait_for_signal().await;
-        tracing::info!("shutting down");
-        // Ends SSE streams (so open connections can drain) and the reconciler.
-        shutdown.cancel();
+        tokio::select! {
+            () = wait_for_signal() => {
+                tracing::info!("shutting down");
+                shutdown.cancel();
+            }
+            () = shutdown.cancelled() => {
+                tracing::warn!("shutdown triggered internally (e.g. leader lock lost)");
+            }
+        }
     })
     .await?;
 
-    let _ = reconciler.await;
-    let _ = lifecycle.await;
+    // Drain every tracked background task before closing the DB pool.
+    state.tracker.close();
+    state.tracker.wait().await;
+
     // Jobs still running are marked failed (with a "try again" hint) on next startup.
     if state.jobs.active_count() > 0 {
         tracing::warn!(
@@ -277,6 +308,9 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     state.db.close().await;
+    if fenced.load(Ordering::SeqCst) {
+        anyhow::bail!("labd self-fenced and exited because the PostgreSQL leader lock was lost");
+    }
     Ok(())
 }
 
@@ -315,9 +349,9 @@ async fn migrate_storage(
     let domains: Box<dyn Domains> = if config.libvirt_uri.is_empty() || config.dev_fake_provider {
         Box::new(NoDomains)
     } else {
-        let db = db::open(&config.db_path())
+        let db = db::open(&config.database_url)
             .await
-            .with_context(|| format!("can't open database {}", config.db_path().display()))?;
+            .context("can't open PostgreSQL database")?;
         let instance = db::instance_id(&db).await?;
         let known = db::list_machines(&db)
             .await?
@@ -345,10 +379,9 @@ async fn migrate_storage(
 
 /// `labd token create|list|revoke`: local host CLI for bootstrapping and managing API tokens.
 async fn run_token_cmd(cmd: TokenCmd, config: Config) -> anyhow::Result<()> {
-    let db_path = config.db_path();
-    let db = db::open(&db_path)
+    let db = db::open(&config.database_url)
         .await
-        .with_context(|| format!("can't open database {}", db_path.display()))?;
+        .context("can't open PostgreSQL database")?;
     let mut out = std::io::stdout();
 
     match cmd {

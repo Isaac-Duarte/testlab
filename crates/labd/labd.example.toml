@@ -31,8 +31,8 @@ data_dir = "/srv/controlup/testlab-data"
 # archive_dir = "/srv/labstore/archive"
 # archive_mount = "/srv/labstore"
 
-# SQLite database file. Default: <data_dir>/labd.sqlite
-# db_path = "/srv/controlup/testlab-data/labd.sqlite"
+# PostgreSQL 17 database connection URL. Can also be set via LABD_DATABASE_URL or DATABASE_URL.
+database_url = "postgres://testlab:testlab@127.0.0.1:5432/testlab"
 
 # RAM (MiB) admission control always leaves free for other services on the host.
 # Admins can change it at runtime on the Team page (PATCH /api/host); that value is kept

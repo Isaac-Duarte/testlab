@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::input::send_chord_sequence;
 use super::load_running_guest;
 use crate::auth::CurrentUser;
-use crate::services::machines::{audit, provider_for};
+use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
 
 #[cfg(not(test))]
@@ -400,7 +400,7 @@ pub(crate) async fn unlock(
     id: Uuid,
 ) -> LabResult<UnlockGuestResponse> {
     let m = load_running_guest(st, user, id).await?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
 
     let resp = match m.os {
         OsFamily::Windows => unlock_windows(st, &m, provider.as_ref()).await?,

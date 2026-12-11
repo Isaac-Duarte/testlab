@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{load_running_guest, pause_ms};
 use crate::auth::CurrentUser;
-use crate::services::machines::{audit, provider_for};
+use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
 
 /// Maximum key chords accepted per `POST /api/machines/{id}/keys` call.
@@ -143,7 +143,7 @@ pub(crate) async fn send_keys(
     }
 
     let m = load_running_guest(st, user, id).await?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
 
     let pace = if cfg!(test) { 0 } else { u64::from(delay_ms) };
     send_chord_sequence(provider.as_ref(), &m.backend_ref, &chords, pace).await?;
@@ -225,7 +225,7 @@ pub(crate) async fn mouse(
     };
 
     let m = load_running_guest(st, user, id).await?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
 
     let (screen_width, screen_height) = if let Some(dims) = explicit_dims {
         dims

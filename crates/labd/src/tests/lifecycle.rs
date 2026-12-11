@@ -49,7 +49,7 @@ async fn machine(app: &TestApp, id: Uuid) -> Option<lab_core::Machine> {
 /// Pretend `id` has had no activity (and labd has been up) for `ago`.
 async fn backdate(app: &TestApp, id: Uuid, ago: Duration) {
     let at = db::now() - ago;
-    sqlx::query("UPDATE machines SET last_activity_at = ?2, state_changed_at = ?2 WHERE id = ?1")
+    sqlx::query("UPDATE machines SET last_activity_at = $2, state_changed_at = $2 WHERE id = $1")
         .bind(id.to_string())
         .bind(db::fmt_ts(at))
         .execute(&app.state.db)
@@ -645,7 +645,7 @@ async fn restart_does_not_stop_everything_at_once() {
     for id in [a, b] {
         let at = db::now() - time::Duration::hours(10);
         db::touch_machine(&app.state.db, id, at).await.unwrap();
-        sqlx::query("UPDATE machines SET state_changed_at = ?2 WHERE id = ?1")
+        sqlx::query("UPDATE machines SET state_changed_at = $2 WHERE id = $1")
             .bind(id.to_string())
             .bind(db::fmt_ts(at))
             .execute(&app.state.db)
@@ -1277,79 +1277,26 @@ async fn idle_hibernate_after_configured_hours() {
 }
 
 #[tokio::test]
-async fn migration_0020_upgrades_untouched_default_and_preserves_admin_stop() {
-    let upto19 = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(
-            db::MIGRATOR
-                .migrations
-                .iter()
-                .filter(|m| m.version <= 19)
-                .cloned()
-                .collect(),
-        ),
-        ..sqlx::migrate::Migrator::DEFAULT
-    };
-
-    // 1. Untouched DB: 0016 seeded `"stop"` at epoch with NULL `updated_by` -> 0020 upgrades it.
-    let db_untouched = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
+async fn initial_migration_defaults_idle_action_to_hibernate_and_preserves_admin_stop() {
+    let tdb = db::TestDb::create().await.unwrap();
+    let initial: Option<lab_core::IdleAction> = db::get_setting(&tdb, lifecycle::IDLE_ACTION_KEY)
         .await
         .unwrap();
-    upto19.run(&db_untouched).await.unwrap();
-    let before: Option<lab_core::IdleAction> =
-        db::get_setting(&db_untouched, lifecycle::IDLE_ACTION_KEY)
-            .await
-            .unwrap();
-    assert_eq!(before, Some(lab_core::IdleAction::Stop));
-    db::MIGRATOR.run(&db_untouched).await.unwrap();
-    let after: Option<lab_core::IdleAction> =
-        db::get_setting(&db_untouched, lifecycle::IDLE_ACTION_KEY)
-            .await
-            .unwrap();
-    assert_eq!(after, Some(lab_core::IdleAction::Hibernate));
+    assert_eq!(initial, Some(lab_core::IdleAction::Hibernate));
 
-    // 2. Admin explicitly chose `"stop"` via `set_setting_by` -> 0020 preserves `"stop"`.
-    let db_admin_stop = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    upto19.run(&db_admin_stop).await.unwrap();
+    // Re-running migrations preserves explicit admin choice of Stop.
     db::set_setting_by(
-        &db_admin_stop,
+        &tdb,
         lifecycle::IDLE_ACTION_KEY,
         &lab_core::IdleAction::Stop,
         ALICE,
     )
     .await
     .unwrap();
-    db::MIGRATOR.run(&db_admin_stop).await.unwrap();
-    let after: Option<lab_core::IdleAction> =
-        db::get_setting(&db_admin_stop, lifecycle::IDLE_ACTION_KEY)
-            .await
-            .unwrap();
-    assert_eq!(after, Some(lab_core::IdleAction::Stop));
-
-    // 3. Explicit `"stop"` with non-epoch `updated_at` and NULL `updated_by` -> preserved.
-    let db_ts_stop = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
+    db::MIGRATOR.run(&*tdb).await.unwrap();
+    let after: Option<lab_core::IdleAction> = db::get_setting(&tdb, lifecycle::IDLE_ACTION_KEY)
         .await
         .unwrap();
-    upto19.run(&db_ts_stop).await.unwrap();
-    db::set_setting(
-        &db_ts_stop,
-        lifecycle::IDLE_ACTION_KEY,
-        &lab_core::IdleAction::Stop,
-    )
-    .await
-    .unwrap();
-    db::MIGRATOR.run(&db_ts_stop).await.unwrap();
-    let after: Option<lab_core::IdleAction> =
-        db::get_setting(&db_ts_stop, lifecycle::IDLE_ACTION_KEY)
-            .await
-            .unwrap();
     assert_eq!(after, Some(lab_core::IdleAction::Stop));
 }
 

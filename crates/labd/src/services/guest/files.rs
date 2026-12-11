@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::load_running_guest;
 use crate::auth::CurrentUser;
-use crate::services::machines::{audit, provider_for};
+use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
 
 /// Maximum decoded file size for guest file push and pull (16 MiB).
@@ -84,7 +84,7 @@ pub(crate) async fn push_file(
     }
 
     let m = load_running_guest(st, user, id).await?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
 
     let dir = tempfile::tempdir().map_err(crate::error::internal)?;
     let local = dir.path().join("payload");
@@ -131,7 +131,7 @@ pub(crate) async fn pull_file(
     }
 
     let m = load_running_guest(st, user, id).await?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
 
     let dir = tempfile::tempdir().map_err(crate::error::internal)?;
     let local = dir.path().join("pulled");

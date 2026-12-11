@@ -26,6 +26,7 @@ mod console;
 mod custom_images;
 mod db_contention_and_cancel;
 mod desktop_image;
+mod distributed_nodes;
 mod estimates_and_job_recovery;
 mod guest_ops;
 mod images;
@@ -1208,21 +1209,23 @@ async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
     use lab_core::ProviderKind;
     use std::sync::Arc;
     let dir = tempfile::tempdir().unwrap();
+    let test_db = db::TestDb::create().await.unwrap();
     let config = crate::config::Config {
         data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
         libvirt_uri: "qemu:///system".into(),
         import_existing_vms: true,
         ..Default::default()
     };
-    let db = db::open(&config.db_path()).await.unwrap();
+    let db = test_db.pool.clone();
     let instance = db::instance_id(&db).await.unwrap();
-    let providers = crate::providers::build_registry(&config, &instance)
+    let nodes = crate::providers::build_nodes(&config, &db, &instance)
         .await
         .unwrap();
-    let libvirt = providers
-        .get(&ProviderKind::Libvirt)
+    let libvirt = nodes
+        .first_for_provider(ProviderKind::Libvirt)
         .expect("libvirt connected")
-        .clone();
+        .provider();
     let before = libvirt.list().await.unwrap();
     let win_before = before
         .iter()
@@ -1233,7 +1236,7 @@ async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
     let state = crate::AppState::new(crate::Deps {
         config,
         db,
-        providers,
+        nodes,
         auth: Arc::new(HeaderIdentity),
         probe: Arc::new(crate::capacity::FixedProbe::new(roomy_host())),
         images: Arc::new(NoImages),

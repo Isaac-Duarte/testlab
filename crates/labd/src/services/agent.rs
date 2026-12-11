@@ -21,7 +21,7 @@ use crate::db;
 use crate::error::internal;
 use crate::services::machines::{
     AuditedJobSpec, audit as audit_machine, audited_job, emit_machine, load_usable, load_visible,
-    provider_for,
+    node_for_machine,
 };
 use crate::state::AppState;
 
@@ -441,7 +441,7 @@ pub async fn install_agent(
     jobs::check_profile(&p, &m)?;
     jobs::check_can_run(&m)?;
     st.jobs.ensure_idle(id)?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
     let start_on_first_boot = req.start_on_first_boot.unwrap_or(false);
     if start_on_first_boot && m.os != OsFamily::Windows {
         return Err(LabError::invalid(
@@ -513,7 +513,7 @@ where
     let m = load_usable(st, user, spec.machine_id).await?;
     jobs::check_can_run(&m)?;
     st.jobs.ensure_idle(spec.machine_id)?;
-    let provider = provider_for(st, &m.provider)?;
+    let provider = node_for_machine(st, &m).await?.provider();
     let (st2, m2) = (st.clone(), m.clone());
     audited_job(
         st,

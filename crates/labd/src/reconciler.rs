@@ -1,4 +1,4 @@
-//! Keeps the `machines` table in step with what the backends actually have.
+//! Keeps the `machines` table in step with what the online compute nodes actually have.
 //!
 //! READ-ONLY towards backends: it only ever calls `list()`, `ip_address()` and, for legacy
 //! machines of its own, `claim()` (which only adds this labd's instance id to the machine's
@@ -6,23 +6,21 @@
 //! unknown backend machines (owned by the first admin). It never starts, stops, creates or
 //! deletes anything on a backend.
 //!
-//! ## Several labds on one host
+//! ## Multi-node & offline semantics (§5.2)
 //!
-//! Providers never list another labd instance's machines. What they do list is handled by
-//! [`Ownership`]:
+//! Machines are keyed by `(node_id, backend_ref)`. Offline compute nodes are skipped without
+//! marking their machines `Unknown` or forgetting adopted rows.
 //!
-//! * **Ours** (carries this labd's instance id): updated, or re-adopted if the database lost
-//!   it.
-//! * **Legacy** (made by a Testlab from before instance ids): claimed (stamped with our
-//!   instance id) only if the database has a row for it that labd *created* (not one the
-//!   reconciler adopted: earlier labds adopted other instances' machines by mistake).
-//!   Otherwise it is another instance's machine and is ignored like one.
-//! * **Unmanaged** (pre-existing VMs): imported read-only if `import_existing_vms` is on.
+//! ## Disconnect recovery invariants (§3.2)
 //!
-//! Rows the reconciler adopted (imported or re-adopted, see [`was_adopted`]) whose machine
-//! is gone from the backend, or now belongs to someone else, are removed ("forgotten"):
-//! labd never had anything of its own in them. Rows labd created itself are kept and marked
-//! `unknown` instead, as before.
+//! * `Create` / `Clone` rows marked `Error` with `setup_incomplete = true` are never silently
+//!   flipped back to healthy `Running`/`Stopped` (skipping readiness, `clean` snapshot, or
+//!   `netcond`); they stay `Error` for explicit retry or delete.
+//! * `Delete` rows kept in `MachineState::Deleting` after a node disconnect are cleanly removed
+//!   (DB row, console recordings, `netcond` state, seed files) once the node reconnects and
+//!   confirms the domain is gone.
+//! * `Restore` rows carrying `restore_target_node_id` adopt their restored domain back into
+//!   the existing machine row when the target node reconnects.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -34,9 +32,10 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use crate::db;
+use crate::db::{self, MachineWithNode};
 use crate::error::{BusyBackoff, is_db_busy};
 use crate::events::Event;
+use crate::images::store as image_store;
 use crate::state::AppState;
 
 pub const IMPORT_NOTE: &str = "Imported from existing VM";
@@ -99,66 +98,120 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
 pub async fn reconcile_once(st: &AppState) -> LabResult<Report> {
     let _guard = st.reconcile_lock.lock().await;
     let mut report = Report::default();
-    let known = db::list_machines(&st.db).await?;
-    for (kind, provider) in &st.providers {
+    let known = db::list_machines_with_nodes(&st.db).await?;
+
+    for node in st.nodes.list() {
+        // §5.2: Skip offline nodes cleanly — never clobber their machines to Unknown or forget them.
+        if !node.is_online() {
+            tracing::trace!(node_id = %node.id, "skipping offline compute node during reconcile");
+            continue;
+        }
+        let provider = node.provider();
         let discovered = match provider.list().await {
             Ok(d) => d,
             Err(e) => {
                 // Don't mark anything missing on a failed listing.
-                tracing::warn!(?kind, error = %e, "provider list failed; skipping");
+                tracing::warn!(node_id = %node.id, kind = ?node.kind, error = %e, "node list failed; skipping");
                 continue;
             }
         };
+
         let mut seen = HashSet::new();
         for d in &discovered {
             let existing = known
                 .iter()
-                .find(|m| &m.provider == kind && m.backend_ref == d.backend_ref);
+                .find(|mw| mw.node_id == node.id && mw.machine.backend_ref == d.backend_ref);
+
+            // §3.2 Restore disconnect recovery: if a domain appeared on a node that was the
+            // recorded target of an interrupted Restore, adopt it back into that machine row
+            // instead of importing a duplicate under first_admin.
+            if existing.is_none()
+                && let Some(restoring) = known.iter().find(|mw| {
+                    mw.restore_target_node_id.as_deref() == Some(node.id.as_str())
+                        && mw.machine.backend_ref == d.backend_ref
+                })
+            {
+                seen.insert(d.backend_ref.as_str());
+                if !st.jobs.machine_busy(restoring.machine.id)
+                    && finish_restored_adoption(st, &node.id, &provider, &restoring.machine, d)
+                        .await?
+                {
+                    report.updated += 1;
+                }
+                continue;
+            }
+
             if d.ownership == Ownership::Legacy {
                 match existing {
-                    Some(rec) if !was_adopted(rec) => {
-                        if claim(st, provider, rec).await? {
+                    Some(mw) if !was_adopted(&mw.machine) => {
+                        if claim(st, &provider, &mw.machine).await? {
                             report.claimed += 1;
                         }
                     }
                     // Another instance's machine from before instance ids (or a ghost row
                     // from when labd adopted those): not ours, leave it alone.
                     _ => {
-                        tracing::debug!(backend_ref = %d.backend_ref, "ignoring a legacy Testlab machine this labd didn't create");
+                        tracing::debug!(node_id = %node.id, backend_ref = %d.backend_ref, "ignoring a legacy Testlab machine this labd didn't create");
                         continue;
                     }
                 }
             }
             seen.insert(d.backend_ref.as_str());
             match existing {
-                Some(rec) => {
-                    if update_known(st, provider, rec, d).await? {
+                Some(mw) => {
+                    if update_known(st, &node.id, &provider, mw, d).await? {
                         report.updated += 1;
                     }
                 }
                 None => {
-                    if import(st, kind, provider, d).await? {
+                    if import(st, &node.id, &node.kind, &provider, d).await? {
                         report.imported += 1;
                     }
                 }
             }
         }
-        for rec in known
+
+        for mw in known
             .iter()
-            .filter(|r| &r.provider == kind && !seen.contains(r.backend_ref.as_str()))
+            .filter(|mw| mw.node_id == node.id && !seen.contains(mw.machine.backend_ref.as_str()))
         {
-            if st.jobs.machine_busy(rec.id) {
+            if st.jobs.machine_busy(mw.machine.id) {
                 continue;
             }
-            if was_adopted(rec) {
-                forget(st, rec).await?;
+            if was_adopted(&mw.machine) {
+                forget(st, &mw.machine).await?;
                 report.forgotten += 1;
-            } else if handle_missing(st, rec).await? {
+            } else if handle_missing(st, &mw.machine).await? {
                 report.missing += 1;
             }
         }
     }
     Ok(report)
+}
+
+async fn finish_restored_adoption(
+    st: &AppState,
+    node_id: &str,
+    provider: &Arc<dyn Provider>,
+    m: &Machine,
+    d: &DiscoveredMachine,
+) -> LabResult<bool> {
+    tracing::info!(
+        machine = %m.name,
+        node_id,
+        backend_ref = %d.backend_ref,
+        state = ?d.state,
+        "adopted restored domain after reconnect"
+    );
+    db::set_machine_node_id(&st.db, m.id, node_id).await?;
+    db::clear_archive(&st.db, m.id, &d.state).await?;
+    let ip = ip_of(provider, m, &d.state).await;
+    if ip.is_some() {
+        db::set_machine_state(&st.db, m.id, &d.state, ip.as_deref()).await?;
+    }
+    db::set_machine_disk_used(&st.db, m.id, d.disk_used_bytes).await?;
+    emit(st, m.id).await?;
+    Ok(true)
 }
 
 async fn ip_of(provider: &Arc<dyn Provider>, m: &Machine, state: &MachineState) -> Option<String> {
@@ -173,11 +226,17 @@ async fn ip_of(provider: &Arc<dyn Provider>, m: &Machine, state: &MachineState) 
 
 async fn update_known(
     st: &AppState,
+    node_id: &str,
     provider: &Arc<dyn Provider>,
-    m: &Machine,
+    mw: &MachineWithNode,
     d: &DiscoveredMachine,
 ) -> LabResult<bool> {
+    let m = &mw.machine;
     if m.state == MachineState::Archived {
+        // Same-node Restore disconnect recovery: adopt if this node was the restore target.
+        if mw.restore_target_node_id.as_deref() == Some(node_id) && !st.jobs.machine_busy(m.id) {
+            return finish_restored_adoption(st, node_id, provider, m, d).await;
+        }
         // Its VM was removed when it was archived; a domain by that name is not its disk.
         return Ok(false);
     }
@@ -185,6 +244,18 @@ async fn update_known(
     db::set_machine_disk_used(&st.db, m.id, d.disk_used_bytes).await?;
     if st.jobs.machine_busy(m.id) {
         return Ok(false); // a job owns this machine's state until it finishes
+    }
+    // §3.2 Create/Clone disconnect recovery: never silently flip a half-initialized Error VM
+    // (setup_incomplete = true) back to healthy Running/Stopped.
+    if m.state == MachineState::Error && mw.setup_incomplete {
+        tracing::debug!(
+            machine = %m.name,
+            node_id,
+            backend_ref = %m.backend_ref,
+            observed = ?d.state,
+            "preserving Error state on setup_incomplete machine"
+        );
+        return Ok(false);
     }
     let new_state = d.state;
     let ip = ip_of(provider, m, &new_state).await;
@@ -246,14 +317,25 @@ async fn handle_missing(st: &AppState, m: &Machine) -> LabResult<bool> {
         return Ok(false);
     }
     match m.state {
-        // A delete that finished on the backend but not in our DB (e.g. labd restarted).
+        // §3.2: A delete that finished on the backend before a disconnect or restart — clean up
+        // the DB row, recordings, netcond state, and seed files now that the domain is gone.
         MachineState::Deleting => {
+            let guest = image_store::get_guest(&st.db, &st.secrets, m.id)
+                .await
+                .ok()
+                .flatten();
+            crate::api::recordings::cleanup_machine_recordings(st, m.id).await;
             db::delete_machine(&st.db, m.id).await?;
+            crate::netcond::forget(st, m).await;
+            st.images.release(guest.as_ref()).await;
             st.events.send(Event::MachineDeleted { id: m.id });
             Ok(true)
         }
         // A create that never produced a backend machine.
-        MachineState::Creating => set_state(st, m, MachineState::Error).await,
+        MachineState::Creating => {
+            let _ = db::set_machine_setup_incomplete(&st.db, m.id, true).await;
+            set_state(st, m, MachineState::Error).await
+        }
         MachineState::Unknown | MachineState::Error | MachineState::Archived => Ok(false),
         _ => set_state(st, m, MachineState::Unknown).await,
     }
@@ -268,6 +350,7 @@ async fn set_state(st: &AppState, m: &Machine, state: MachineState) -> LabResult
 
 async fn import(
     st: &AppState,
+    node_id: &str,
     kind: &ProviderKind,
     provider: &Arc<dyn Provider>,
     d: &DiscoveredMachine,
@@ -288,7 +371,7 @@ async fn import(
         return Ok(false);
     }
     let Some(owner) = db::first_admin(&st.db).await? else {
-        tracing::debug!(backend_ref = %d.backend_ref, "not importing yet: no admin user exists");
+        tracing::debug!(node_id, backend_ref = %d.backend_ref, "not importing yet: no admin user exists");
         return Ok(false);
     };
     let name = free_name(st, owner.id, &d.backend_ref).await?;
@@ -332,7 +415,7 @@ async fn import(
         forked_from_snapshot: None,
     };
     machine.ip_address = ip_of(provider, &machine, &d.state).await;
-    db::insert_machine(&st.db, &machine).await?;
+    db::insert_machine_on_node(&st.db, &machine, node_id).await?;
     db::set_machine_disk_used(&st.db, machine.id, d.disk_used_bytes).await?;
     db::audit(
         &st.db,
@@ -340,10 +423,10 @@ async fn import(
         "machine.import",
         "machine",
         Some(machine.id.to_string()),
-        serde_json::json!({ "backend_ref": d.backend_ref, "owner": owner.login, "managed": d.managed }),
+        serde_json::json!({ "node_id": node_id, "backend_ref": d.backend_ref, "owner": owner.login, "managed": d.managed }),
     )
     .await?;
-    tracing::info!(backend_ref = %d.backend_ref, owner = %owner.login, "imported existing machine");
+    tracing::info!(node_id, backend_ref = %d.backend_ref, owner = %owner.login, "imported existing machine");
     emit(st, machine.id).await?;
     Ok(true)
 }

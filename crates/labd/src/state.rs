@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 /// Maximum concurrent in-flight HTTP requests before shedding load with `503`.
 pub const MAX_HTTP_IN_FLIGHT: usize = 256;
@@ -21,7 +22,7 @@ use crate::db::Db;
 use crate::events::EventBus;
 use crate::images::ImageCatalog;
 use crate::jobs::JobManager;
-use crate::providers::Registry;
+use crate::providers::NodeRegistry;
 use crate::ratelimit::RateLimiters;
 use crate::secrets::SecretBox;
 use crate::storage::{RealFs, Storage};
@@ -29,7 +30,8 @@ use crate::storage::{RealFs, Storage};
 pub struct Inner {
     pub config: Config,
     pub db: Db,
-    pub providers: Registry,
+    /// Active compute node registry (`node_id -> Arc<NodeHandle>`).
+    pub nodes: Arc<NodeRegistry>,
     pub events: EventBus,
     pub jobs: JobManager,
     pub auth: Arc<dyn IdentityResolver>,
@@ -41,8 +43,12 @@ pub struct Inner {
     pub reconcile: Arc<Notify>,
     /// Serialises reconcile passes.
     pub reconcile_lock: tokio::sync::Mutex<()>,
-    /// Cancelled on shutdown; ends SSE streams, console tunnels and background tasks.
+    /// Serialises machine placement + admission under PostgreSQL MVCC (§5.1).
+    pub scheduler_lock: tokio::sync::Mutex<()>,
+    /// Cancelled on shutdown or leader-lock loss; ends SSE streams, console tunnels, and background tasks.
     pub shutdown: CancellationToken,
+    /// Structured graceful drain tracker for background tasks (reconciler, lifecycle, leader keepalive, node WS).
+    pub tracker: TaskTracker,
     /// Unredeemed console tokens (memory only).
     pub consoles: ConsoleTickets,
     /// Active browser console sessions per machine (memory only).
@@ -61,10 +67,6 @@ pub struct Inner {
     pub sse_concurrency: Arc<Semaphore>,
     /// Active `/api/console/ws` Guacamole tunnel concurrency cap.
     pub ws_concurrency: Arc<Semaphore>,
-    /// Remote Apple Silicon Tart node session hub (present when `[tart] enabled = true`).
-    pub tart_hub: Option<Arc<lab_tart::NodeHub>>,
-    /// Lowercase hex SHA-256 digest of the configured `labnode_...` secret for `/api/node/ws`.
-    pub tart_token_sha256: Option<String>,
 }
 
 #[derive(Clone)]
@@ -81,7 +83,7 @@ impl Deref for AppState {
 pub struct Deps {
     pub config: Config,
     pub db: Db,
-    pub providers: Registry,
+    pub nodes: Arc<NodeRegistry>,
     pub auth: Arc<dyn IdentityResolver>,
     pub probe: Arc<dyn HostProbe>,
     pub images: Arc<dyn ImageCatalog>,
@@ -90,16 +92,6 @@ pub struct Deps {
 
 impl AppState {
     pub fn new(d: Deps) -> Self {
-        Self::with_tart(d, None, None)
-    }
-
-    /// Construct [`AppState`] with an optional remote Tart [`lab_tart::NodeHub`] and pre-resolved
-    /// SHA-256 node token digest.
-    pub fn with_tart(
-        d: Deps,
-        tart_hub: Option<Arc<lab_tart::NodeHub>>,
-        tart_token_sha256: Option<String>,
-    ) -> Self {
         let events = EventBus::default();
         let reconcile = Arc::new(Notify::new());
         let jobs = JobManager::new(
@@ -109,13 +101,11 @@ impl AppState {
             reconcile.clone(),
         );
         let storage = Arc::new(Storage::new(&d.config, Arc::new(RealFs)));
-        let tart_token_sha256 =
-            tart_token_sha256.or_else(|| d.config.tart.resolve_token_sha256().ok().flatten());
         Self(Arc::new(Inner {
             storage,
             config: d.config,
             db: d.db,
-            providers: d.providers,
+            nodes: d.nodes,
             events,
             jobs,
             auth: d.auth,
@@ -124,7 +114,9 @@ impl AppState {
             secrets: d.secrets,
             reconcile,
             reconcile_lock: tokio::sync::Mutex::new(()),
+            scheduler_lock: tokio::sync::Mutex::new(()),
             shutdown: CancellationToken::new(),
+            tracker: TaskTracker::new(),
             consoles: ConsoleTickets::default(),
             active_consoles: ActiveConsoles::default(),
             lifecycle: crate::lifecycle::Lifecycle::new(),
@@ -133,8 +125,6 @@ impl AppState {
             http_concurrency: Arc::new(Semaphore::new(MAX_HTTP_IN_FLIGHT)),
             sse_concurrency: Arc::new(Semaphore::new(MAX_SSE_STREAMS)),
             ws_concurrency: Arc::new(Semaphore::new(MAX_CONSOLE_WS)),
-            tart_hub,
-            tart_token_sha256,
         }))
     }
 }

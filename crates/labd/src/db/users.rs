@@ -40,7 +40,7 @@ impl TryFrom<UserRow> for User {
 }
 
 pub async fn get_user(db: &Db, id: Uuid) -> LabResult<Option<User>> {
-    sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE id = ?1")
+    sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE id = $1")
         .bind(id.to_string())
         .fetch_optional(db)
         .await
@@ -50,7 +50,7 @@ pub async fn get_user(db: &Db, id: Uuid) -> LabResult<Option<User>> {
 }
 
 pub async fn get_user_by_login(db: &Db, login: &str) -> LabResult<Option<User>> {
-    sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE login = ?1")
+    sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE login = $1")
         .bind(login)
         .fetch_optional(db)
         .await
@@ -61,13 +61,14 @@ pub async fn get_user_by_login(db: &Db, login: &str) -> LabResult<Option<User>> 
 
 /// Find-or-create the user for a login email; `.1` is `true` if this call created it.
 ///
-/// The very first user becomes admin, decided inside a single `INSERT` statement so two
-/// simultaneous first requests cannot both win.
+/// The very first user becomes admin. Under PostgreSQL `READ COMMITTED`, two simultaneous first
+/// sign-ins could both evaluate `EXISTS (SELECT 1 FROM users)` as false; we serialize first-user
+/// creation with `pg_advisory_xact_lock(hashtext('testlab:users:first_admin'))` (§4.3).
 pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<(User, bool)> {
     let login = login.trim().to_lowercase();
     if let Some(u) = get_user_by_login(db, &login).await? {
         if u.display_name != display_name && !display_name.is_empty() {
-            sqlx::query("UPDATE users SET display_name = ?2, last_seen_at = ?3 WHERE id = ?1")
+            sqlx::query("UPDATE users SET display_name = $2, last_seen_at = $3 WHERE id = $1")
                 .bind(u.id.to_string())
                 .bind(display_name)
                 .bind(fmt_ts(now()))
@@ -91,13 +92,20 @@ pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<
     } else {
         display_name.to_owned()
     };
+
+    let mut tx = db.begin().await.db()?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('testlab:users:first_admin'))")
+        .execute(&mut *tx)
+        .await
+        .db()?;
+
     let res = sqlx::query(
         "INSERT INTO users (id, login, display_name, role, quota_max_vcpus, quota_max_memory_mib,
                             quota_max_disk_gib, quota_max_running, created_at, last_seen_at)
-         VALUES (?1, ?2, ?3,
+         VALUES ($1, $2, $3,
                  CASE WHEN EXISTS (SELECT 1 FROM users) THEN 'member' ELSE 'admin' END,
-                 ?4, ?5, ?6, ?7, ?8, ?8)
-         ON CONFLICT(login) DO NOTHING",
+                 $4, $5, $6, $7, $8, $8)
+         ON CONFLICT (login) DO NOTHING",
     )
     .bind(Uuid::new_v4().to_string())
     .bind(&login)
@@ -106,14 +114,20 @@ pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<
     .bind(q.max_memory_mib as i64)
     .bind(q.max_disk_gib as i64)
     .bind(i64::from(q.max_running))
-    .bind(ts)
-    .execute(db)
+    .bind(&ts)
+    .execute(&mut *tx)
     .await
     .db()?;
-    let user = get_user_by_login(db, &login)
-        .await?
+
+    let row = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE login = $1")
+        .bind(&login)
+        .fetch_optional(&mut *tx)
+        .await
+        .db()?
         .ok_or_else(|| LabError::Other("user vanished after insert".into()))?;
-    Ok((user, res.rows_affected() == 1))
+    tx.commit().await.db()?;
+
+    Ok((User::try_from(row)?, res.rows_affected() == 1))
 }
 
 pub async fn list_users(db: &Db) -> LabResult<Vec<User>> {
@@ -128,8 +142,8 @@ pub async fn list_users(db: &Db) -> LabResult<Vec<User>> {
 
 pub async fn update_user(db: &Db, id: Uuid, role: &Role, quota: &Quota) -> LabResult<()> {
     sqlx::query(
-        "UPDATE users SET role = ?2, quota_max_vcpus = ?3, quota_max_memory_mib = ?4,
-                          quota_max_disk_gib = ?5, quota_max_running = ?6 WHERE id = ?1",
+        "UPDATE users SET role = $2, quota_max_vcpus = $3, quota_max_memory_mib = $4,
+                          quota_max_disk_gib = $5, quota_max_running = $6 WHERE id = $1",
     )
     .bind(id.to_string())
     .bind(enc(role)?)

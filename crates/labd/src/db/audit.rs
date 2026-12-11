@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 
 use super::{Db, DbExt, fmt_ts, now, parse_ts, uuid};
 
-/// Audit entries deleted per transaction by [`delete_audit_before`].
+/// Audit entries deleted per batch by [`delete_audit_before`].
 pub const AUDIT_PRUNE_BATCH: i64 = 500;
 
 #[derive(FromRow)]
@@ -31,7 +31,7 @@ pub async fn audit(
 ) -> LabResult<()> {
     sqlx::query(
         "INSERT INTO audit_log (at, user_id, user_login, action, target_kind, target_id, detail_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(fmt_ts(now()))
     .bind(user.map(|u| u.id.to_string()))
@@ -56,7 +56,7 @@ pub async fn audit_system(
 ) -> LabResult<()> {
     sqlx::query(
         "INSERT INTO audit_log (at, user_id, user_login, action, target_kind, target_id, detail_json)
-         VALUES (?1, NULL, 'system', ?2, ?3, ?4, ?5)",
+         VALUES ($1, NULL, 'system', $2, $3, $4, $5)",
     )
     .bind(fmt_ts(now()))
     .bind(action)
@@ -71,15 +71,14 @@ pub async fn audit_system(
 
 /// Delete audit entries older than `cutoff`, returning the count removed.
 ///
-/// Deletes in batches of [`AUDIT_PRUNE_BATCH`] so a large first prune after tightening
-/// retention does not hold SQLite's write lock for long.
+/// Deletes in batches of [`AUDIT_PRUNE_BATCH`] to keep transaction duration bounded.
 pub async fn delete_audit_before(db: &Db, cutoff: OffsetDateTime) -> LabResult<u64> {
     let cutoff = fmt_ts(cutoff);
     let mut total = 0;
     loop {
         let r = sqlx::query(
             "DELETE FROM audit_log WHERE id IN (
-                 SELECT id FROM audit_log WHERE at < ?1 ORDER BY at LIMIT ?2)",
+                 SELECT id FROM audit_log WHERE at < $1 ORDER BY at LIMIT $2)",
         )
         .bind(&cutoff)
         .bind(AUDIT_PRUNE_BATCH)
@@ -129,7 +128,7 @@ pub async fn list_audit_offset(
 ) -> LabResult<Vec<AuditEntry>> {
     let rows = if let Some(target_id) = target_id {
         sqlx::query_as::<_, AuditRow>(
-            "SELECT * FROM audit_log WHERE target_id = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+            "SELECT * FROM audit_log WHERE target_id = $1 ORDER BY id DESC LIMIT $2 OFFSET $3",
         )
         .bind(target_id)
         .bind(i64::from(limit))
@@ -138,7 +137,7 @@ pub async fn list_audit_offset(
         .await
         .db()?
     } else {
-        sqlx::query_as::<_, AuditRow>("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?1 OFFSET ?2")
+        sqlx::query_as::<_, AuditRow>("SELECT * FROM audit_log ORDER BY id DESC LIMIT $1 OFFSET $2")
             .bind(i64::from(limit))
             .bind(i64::from(offset))
             .fetch_all(db)
@@ -150,9 +149,8 @@ pub async fn list_audit_offset(
 
 /// One page of audit entries, newest first, optionally filtered to one `target_id`.
 ///
-/// Runs `COUNT(*)` and `SELECT ... LIMIT ? OFFSET ?` inside a single SQLite read transaction
-/// so `total` and `items` come from the same WAL snapshot. Branches on `target_id` so SQLite
-/// uses the `audit_target_id` index when filtering by target.
+/// Runs `COUNT(*)` and `SELECT ... LIMIT/OFFSET` inside a single `REPEATABLE READ READ ONLY`
+/// transaction so `total` and `items` observe the exact same MVCC snapshot (§4.3).
 pub async fn list_audit_page(
     db: &Db,
     target_id: Option<&str>,
@@ -160,15 +158,19 @@ pub async fn list_audit_page(
     offset: u32,
 ) -> LabResult<AuditPage> {
     let mut tx = db.begin().await.db()?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .db()?;
     let (total, rows) = if let Some(target_id) = target_id {
         let (total,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM audit_log WHERE target_id = ?1")
+            sqlx::query_as("SELECT COUNT(*) FROM audit_log WHERE target_id = $1")
                 .bind(target_id)
                 .fetch_one(&mut *tx)
                 .await
                 .db()?;
         let rows = sqlx::query_as::<_, AuditRow>(
-            "SELECT * FROM audit_log WHERE target_id = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+            "SELECT * FROM audit_log WHERE target_id = $1 ORDER BY id DESC LIMIT $2 OFFSET $3",
         )
         .bind(target_id)
         .bind(i64::from(limit))
@@ -183,7 +185,7 @@ pub async fn list_audit_page(
             .await
             .db()?;
         let rows = sqlx::query_as::<_, AuditRow>(
-            "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+            "SELECT * FROM audit_log ORDER BY id DESC LIMIT $1 OFFSET $2",
         )
         .bind(i64::from(limit))
         .bind(i64::from(offset))

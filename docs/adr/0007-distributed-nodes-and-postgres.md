@@ -1,6 +1,6 @@
 # ADR-0007: Distributed Compute Nodes, Unified `lab-node`, and PostgreSQL
 
-**Status:** Proposed (extends [ADR-0001](0001-stack.md), [ADR-0003](0003-instance-ownership.md), [ADR-0004](0004-base-images-from-machines.md), [ADR-0005](0005-network-conditions.md), and [ADR-0006](0006-cloudflare-access-and-remote-mcp.md); paired with [ADR-0008](0008-generic-software-packs.md)).
+**Status:** Accepted & Implemented (extends [ADR-0001](0001-stack.md), [ADR-0003](0003-instance-ownership.md), [ADR-0004](0004-base-images-from-machines.md), [ADR-0005](0005-network-conditions.md), and [ADR-0006](0006-cloudflare-access-and-remote-mcp.md); paired with [ADR-0008](0008-generic-software-packs.md)).
 
 **Companion design:** [`docs/DISTRIBUTED-DESIGN.md`](../DISTRIBUTED-DESIGN.md)
 

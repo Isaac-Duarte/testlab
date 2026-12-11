@@ -1,9 +1,10 @@
 # ADR-0005: Network conditions per machine, and creating several at once (WP-15)
 
-**Context.** The point of Testlab for ControlUp is seeing how the agent behaves when its
-network is missing or bad: offline, cut off from the internet but next to a monitor, or on
+**Context.** A core use case for Testlab is seeing how software and endpoint agents behave when their
+network is missing or bad: offline, cut off from the internet alongside a collector, or on
 a slow or lossy link. Until now every machine was on the NAT network (`default`) with no
-way to change that. People testing agents also want several identical machines at once.
+way to change that. People testing software also want several identical machines at once.
+*(Extended by [ADR-0007](0007-distributed-nodes-and-postgres.md): `CAP_NET_ADMIN` / `tc` moved to Linux KVM `lab-node` daemons and `isolated` groups are node-pinned.)*
 
 ## Network conditions
 

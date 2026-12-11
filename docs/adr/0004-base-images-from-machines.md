@@ -1,8 +1,9 @@
 # ADR-0004: Base images made from machines (WP-21)
 
 **Context.** Base images ("goldens") were only built unattended from an installer ISO.
-People want to set up a Windows machine their way (apps, settings, the ControlUp agent
-installed with "Start on first boot" = `ONLYSTARTONBOOT=1`) and create new machines from it.
+People want to set up a Windows machine their way (apps, settings, an endpoint agent
+installed with deferred start / `ONLYSTARTONBOOT=1`) and create new machines from it.
+*(Extended by [ADR-0007](0007-distributed-nodes-and-postgres.md) for distributed `lab-node` flattening + 64 MiB multipart upload, and [ADR-0008](0008-generic-software-packs.md) for generic `pre_image_generalize` hooks and `images.baked_packs_json`.)*
 Windows must be generalized with sysprep for that, which changes the machine it runs on:
 after `sysprep /generalize /oobe /shutdown` the next boot is a new Windows setup.
 

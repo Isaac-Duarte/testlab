@@ -1,56 +1,69 @@
 ---
 title: Network conditions
-description: Test how the ControlUp agent behaves offline, isolated, or on a slow or lossy link.
+description: Test how software and services behave offline, isolated in a group, or on a slow or lossy link.
 ---
 
-Every machine has a network condition. **Normal** is the default. The others make it easy to see what the ControlUp agent does when the network is missing or bad, without touching the machine itself.
+Every KVM machine has a network condition (**Normal** by default). Switching conditions tests how applications and agents behave when connectivity drops, degrades, or is segmented, without altering guest configuration.
 
 | Condition | What the machine sees |
 | --- | --- |
-| **Normal** | Internet through the host (NAT). Inbound only through Testlab. |
-| **Offline** | An unplugged cable: the network card reports no link. |
-| **Isolated** | Only the other machines in its group. No internet, no host, no office network, no DNS. |
-| **Slow** | Added latency, jitter, packet loss and a bandwidth cap. |
+| **Normal** | Internet through the compute node (NAT). Inbound only through Testlab. |
+| **Offline** | An unplugged cable: the network interface reports no link. |
+| **Isolated** | Only other machines in the same group on the same node. No internet, host, office LAN, or DNS. |
+| **Slow** | Added latency, jitter, packet loss, and a bandwidth cap. |
 
-The desktop and terminal in Testlab keep working in every condition: they don't go over the machine's network. **Open desktop** over RDP and SSH aren't offered while a machine is offline or isolated.
+Browser consoles (VNC) travel through the hypervisor rather than the guest network, so they stay reachable in every condition. RDP and SSH consoles are hidden while a machine is offline or isolated.
+
+> **macOS Tart nodes:** `offline`, `isolated`, and `slow` conditions are Linux KVM-only; macOS machines always use normal networking.
 
 ## Change it
 
-- **On the machine page**, under **Network**: **Change network…**, pick one, **Apply**. It takes effect at once, without a restart. **Back to normal** undoes it.
-- **When creating**, under **Advanced options → Network** in the New machine wizard.
-- **With labctl**: `labctl net win11-test offline`, `labctl net win11-test slow_wan`, `labctl net win11-test slow --delay 200 --loss 2 --rate 1000`, `labctl net win11-test isolated --group lab1`, `labctl net win11-test normal`. `labctl net win11-test` shows the current one, `labctl net-conditions` the presets.
+- **Machine page:** under **Network**, choose **Change network…**, pick a condition, and press **Apply** (takes effect immediately, no restart). **Back to normal** resets it.
+- **New machine wizard:** under **Advanced options → Network**.
+- **CLI (`labctl`):**
+  ```sh
+  labctl net win11-test offline
+  labctl net win11-test slow_wan
+  labctl net win11-test slow --delay 200 --loss 2 --rate 1000
+  labctl net win11-test isolated --group lab1
+  labctl net win11-test normal
+  ```
 
-Anyone who can use the machine can change it (the owner, admins, and everyone when it's shared). Every change is in the audit log as **Changed the network**, with the before and after. Machines imported from the host keep their own network.
-
-The condition is kept with the machine: it's applied again after a start, a restart, a reset to a snapshot and a restore from the archive. A stopped machine gets it when it starts. When the condition can't be applied, the machine's card shows the badge with a warning and the page says why.
+Anyone who can use the machine can change its network condition. Every change is audit-logged, persisted with the machine, and re-applied automatically across starts, restarts, snapshot reverts, and archive restores.
 
 ## Slow networks {#slow}
 
-Presets:
+Built-in presets:
 
 | Preset | Latency | Loss | Bandwidth |
 | --- | --- | --- | --- |
-| Slow WAN | 300 ms ±20 ms | | 2 Mbit/s |
-| Lossy | 40 ms ±10 ms | 5% | |
+| Slow WAN | 300 ms ±20 ms | — | 2 Mbit/s |
+| Lossy | 40 ms ±10 ms | 5% | — |
 | Satellite | 600 ms ±50 ms | 0.5% | 10 Mbit/s |
 | 3G mobile | 150 ms ±60 ms | 1% | 1 Mbit/s |
 
-**Custom** takes latency up to 5000 ms, jitter up to 1000 ms (and no more than the latency), loss up to 50%, and a bandwidth cap from 64 kbit/s to 1 Gbit/s.
-
-Latency, jitter and loss are applied to traffic going to the machine, so a ping from the machine sees all of the added latency once per round trip. The bandwidth cap applies both ways.
+**Custom** accepts latency up to 5000 ms, jitter up to 1000 ms (not exceeding latency), loss up to 50%, and bandwidth from 64 kbit/s to 1 Gbit/s. Latency, jitter, and loss apply to ingress traffic to the guest (full delay seen once per RTT); bandwidth caps apply in both directions.
 
 ## Isolated groups {#isolated}
 
-Isolated machines with the same **group** name reach each other, whoever owns them. Without a group, a machine reaches its owner's other isolated machines that have no group either. Use a group to put, say, a ControlUp monitor and a few agents on their own network.
+Isolated machines with the same **group** name reach each other regardless of owner. Without a group name, a machine reaches its owner's other ungrouped isolated machines.
 
-Isolated machines still get an address from the host (DHCP), but nothing beyond the group answers. They keep that address when they go back to normal.
+Because `testlab-isolated-v1` uses host-local Layer-2 `ebtables` on the KVM node's bridge, **isolated groups are node-pinned**:
+
+- Creating a machine in an existing isolated group automatically pins placement to that group's node.
+- Moving an existing machine on Node B into an isolated group already active on Node A is refused with `409 Conflict` naming the group's node.
+
+Isolated machines still receive a DHCP lease from the node and keep that address when returning to Normal.
 
 ## Several machines at once {#batch}
 
-The wizard's **How many** (on Review and name) creates 2 to 10 identical machines named `name-1` to `name-N`, for example to test several agents in the same condition. Quota and host RAM are checked for all of them first: if they don't all fit, nothing is created and the message says how many would. At most half of the host's job slots are used by one batch, so other people's jobs keep running. With labctl: `labctl create agent-test --os ubuntu-24.04-server --count 3 --net offline --wait`.
+Set **How many** (2 to 10) in the New machine wizard to create identical machines named `name-1` through `name-N`. Quotas and cluster node capacity are verified for all machines up front: if only some fit, none are created and the error reports how many would fit. Batches spread across eligible compute nodes automatically unless pinned to a specific node or isolated group.
+
+```sh
+labctl create load-test --os ubuntu-24.04-server --count 3 --net offline --wait
+```
 
 ## For admins {#admins}
 
-Offline and isolated work on every libvirt host: libvirt changes the link state, and an isolated machine gets libvirt's network filter `testlab-isolated-v1` (Ethernet-level rules; the host's firewall and Docker's rules aren't touched).
-
-Slow networks run `tc` on the machine's network device on the host (`vnetN`), which needs `CAP_NET_ADMIN`. The `labd.service` in `deploy/` grants labd that capability and nothing else; re-run `sudo deploy/install.sh` to apply it to an existing install. Without it, the slow options show as not available, and everything else works.
+- **Offline & isolated:** work on every Linux KVM `lab-node` via libvirt link-state and the `testlab-isolated-v1` nwfilter (host firewall and Docker rules stay untouched).
+- **Slow networks:** execute `tc` (`netem` + `tbf` + ingress `police`) on the KVM worker node's tap device (`vnet*`), requiring `CAP_NET_ADMIN` on **`lab-node.service`** (not on `labd`). `lab-node service install` grants `CAP_NET_ADMIN` automatically, and `lab-node` advertises `net_slow_tc` in its live capabilities.

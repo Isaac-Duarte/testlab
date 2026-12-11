@@ -1,105 +1,102 @@
 ---
 title: Install and upgrade
-description: Install Testlab on a Linux host with KVM, expose it over a Cloudflare Tunnel, and upgrade it.
+description: Deploy the Testlab control plane with Docker Compose (PostgreSQL 17, guacd, Caddy auto-TLS) or bare-metal labd init, then join lab-node workers.
 ---
 
-One host runs everything: `labd` (the API, Streamable HTTP `/mcp`, web UI and these docs, one binary), `guacd` (browser consoles, a Docker container), `cloudflared-testlab.service` (outbound Cloudflare Tunnel), and the machines (KVM/libvirt).
+Testlab separates the **central control plane (`labd`)** from **compute worker nodes (`lab-node`)**. `labd` has zero `libvirt`, `qemu-img`, `xorriso`, or `CAP_NET_ADMIN` dependencies and runs cleanly in Docker Compose or native systemd.
 
-## Before you start
+![Testlab Distributed Topology](/docs/images/distributed-topology.svg)
 
-The host needs KVM, libvirt, Docker with the Compose plugin, `cloudflared` (unless using `--expose caddy` or `--expose none`), and for building from source: Rust (cargo) and Node.js (npm >= 24). Check host readiness first:
+## Option 1: Docker Compose (recommended)
+
+`deploy/compose.yaml` launches four tightly coupled services (plus optional `cloudflared`):
+
+| Service | Image | Role |
+| --- | --- | --- |
+| `labd` | `ghcr.io/testlab-dev/labd:latest` | Pure controller (reads `/run/secrets/labd_key` mode `0600`, binds `127.0.0.1:7610`) |
+| `postgres` | `postgres:17-alpine` | Primary PostgreSQL 17 database (`postgres_data` volume) |
+| `guacd` | `guacamole/guacd:1.6.0` | Browser console proxy using `network_mode: service:labd` (zero host networking) |
+| `caddy` | `caddy:2-alpine` | Automatic Let's Encrypt HTTPS on ports `80`/`443` (`deploy/labd.Caddyfile`) |
+| `cloudflared` *(optional)* | `cloudflare/cloudflared:latest` | Enabled only with `--profile cloudflared` for CGNAT / no inbound port 443 |
+
+### 1. Configure environment and encryption key
 
 ```sh
-cargo run -p labctl -- doctor
+git clone https://github.com/testlab-dev/testlab.git && cd testlab
+cp deploy/.env.example deploy/.env && chmod 600 deploy/.env
+$EDITOR deploy/.env   # set TESTLAB_DOMAIN, POSTGRES_PASSWORD, and optional R2 settings
+
+# Generate the 32-byte ChaCha20-Poly1305 SecretBox key (mounted via Docker secrets, never env vars):
+mkdir -p deploy/secrets && chmod 700 deploy/secrets
+od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > deploy/secrets/labd_key
+printf '\n' >> deploy/secrets/labd_key
+chmod 600 deploy/secrets/labd_key
 ```
 
-Every red line comes with a `Fix:`. See [labctl doctor](/docs/admin/labctl/#labctl-doctor).
+Back up `deploy/secrets/labd_key` together with PostgreSQL. See [Backups](/docs/admin/backups/).
 
-## Cloudflare Tunnel and Access setup
-
-Use a single **1st-level** subdomain (for example `testlab.example.com`) so Cloudflare Free Universal SSL (`*.example.com`) covers it without a paid certificate add-on and browser consoles and SSE stay same-origin:
-
-1. **Cloudflare Tunnel:** Create a remotely managed tunnel routing `testlab.example.com` → `http://127.0.0.1:7610` (fallback `http_status:404`), create a proxied DNS CNAME pointing `testlab.example.com` at `<tunnel-id>.cfargotunnel.com`, and save the tunnel token to a `0600` file on the host.
-2. **Cloudflare Access:** Create a self-hosted application for `testlab.example.com` with an **Allow** policy for your team's emails (and optionally a **Service Auth** policy for `labctl`), plus an optional path application on `testlab.example.com/mcp` with a dedicated **Service Auth** policy for remote MCP clients. Copy the team domain (`<team>.cloudflareaccess.com`) and the web application's `AUD` tag.
-
-See [access, tokens and roles](/docs/admin/access/) for how `labd` verifies Cloudflare Access JWTs and scopes API tokens.
-
-## Install
+### 2. Start the stack and complete first-boot setup
 
 ```sh
-git clone <repo> testlab && cd testlab
-deploy/install.sh --dry-run      # shows every step and command, changes nothing
+docker compose -f deploy/compose.yaml up -d
+docker compose -f deploy/compose.yaml logs -f labd
+```
+
+Open the one-time admin bootstrap URL printed in the startup logs (`https://<TESTLAB_DOMAIN>/bootstrap#token=...`) to create the initial admin account.
+
+### 3. Optional exposure modes
+
+- **Cloudflare Tunnel (`--profile cloudflared`):** Set `CF_TUNNEL_TOKEN` (and optional `LABD_CF_*` vars for Cloudflare Access) in `deploy/.env`, route `https://<TESTLAB_DOMAIN>` → `http://labd:7610`, and start with `docker compose -f deploy/compose.yaml --profile cloudflared up -d`.
+- **Bring-your-own reverse proxy or Tailscale:** Start `docker compose -f deploy/compose.yaml up -d postgres labd guacd` and proxy to `127.0.0.1:7610` with WebSocket support and unbuffered SSE.
+
+### 4. Join compute worker nodes
+
+Enroll one or more Linux KVM or Apple Silicon macOS nodes (including a co-located KVM worker on the same host via `http://127.0.0.1:7610`). See [Multi-node compute fleet](/docs/admin/nodes/).
+
+## Option 2: Bare-metal controller (`labd init` & `deploy/install.sh`)
+
+Prepare PostgreSQL 17 and run either the interactive wizard or the scripted installer:
+
+```sh
+# Interactive wizard (controller + auto-enrolled local KVM node, or controller-only):
+sudo labd init --all-in-one
+sudo labd init --controller
+
+# Or scripted install:
+deploy/install.sh --dry-run
 sudo deploy/install.sh \
   --public-url https://testlab.example.com \
-  --cf-team-domain <team>.cloudflareaccess.com \
-  --cf-aud <app-aud-tag> \
-  --allowed-email you@example.com \
-  --tunnel-token-file /path/to/tunnel-token
+  --database-url postgres://testlab:<password>@127.0.0.1:5432/testlab
 ```
 
-(`--tunnel-token-file` accepts a raw single-line token or a `0600` env file containing `TUNNEL_TOKEN=...` or `CF_TUNNEL_TOKEN=...`. On an interactive terminal with no existing `/etc/labd/labd.toml`, `install.sh` prompts for any omitted Cloudflare Access values.)
-
-The installer builds the web UI, the docs and the binaries (as you, not root), runs `labctl doctor`, then installs and starts:
-
-| What | Where |
-|---|---|
-| `labd`, `labctl` | `/usr/local/bin/` |
-| Config (created from the example only if absent) | `/etc/labd/labd.toml` |
-| Encryption key for registration codes and machine passwords (created once, never replaced) | `/etc/labd/key` |
-| Database, machine disks, base images | `data_dir` in the config |
-| Service, as system user `labd` (in group `libvirt`) | `labd.service` |
-| Firewall rules so machines get internet with Docker installed | `testlab-docker-user.service` |
-| guacd container | `testlab-guacd`, on `127.0.0.1:4822` |
-| Cloudflare Tunnel service + secret env file (`0600 root:root`) | `cloudflared-testlab.service` + `/etc/cloudflared/testlab.env` |
-
-Both `install.sh` and `labd` enforce `0600` permissions on the SQLite database files, and `labd.service` runs hardened with `PrivateDevices=yes`, `ProtectSystem=strict`, and `CAP_NET_ADMIN` only.
-
-Open `https://testlab.example.com` and sign in through Cloudflare Access. **The first allowlisted person to sign in becomes the admin.** Then [back up the key](/docs/admin/backups/) and mint scoped API tokens for `labctl` and remote MCP ([access, tokens and roles](/docs/admin/access/#scoped-api-tokens-cli-and-remote-mcp)).
-
-Options: `--user NAME`, `--expose cloudflared|caddy|none`, `--public-url URL`, `--tunnel-token-file PATH`, `--cf-team-domain DOMAIN`, `--cf-aud AUD`, `--allowed-email EMAIL`, `--skip-build`, `--skip-doctor`, `--force`, `--destdir DIR` (test into a fake root). `deploy/install.sh --help` explains each.
-
-Each step checks what's already there, so re-running is safe. If a step fails, fix what it says and run it again.
+`deploy/install.sh` installs pure-controller `labd` and `labctl` into `/usr/local/bin/`, creates `/etc/labd/labd.toml` (`0640`) and `/etc/labd/key` (`0600`), configures hardened `labd.service` (no `libvirt` group, no `CAP_NET_ADMIN`, `After=postgresql.service`), and sets up loopback `guacd` and Caddy (or `--expose cloudflared`).
 
 ## Upgrade
 
-```sh
-git pull && sudo deploy/install.sh
-```
+- **Docker Compose:**
+  ```sh
+  docker compose -f deploy/compose.yaml pull
+  docker compose -f deploy/compose.yaml up -d
+  ```
+- **Bare metal:**
+  ```sh
+  git pull && sudo deploy/install.sh
+  ```
+- **Worker nodes:** `sudo lab-node upgrade --version <semver>` (running VMs continue uninterrupted).
 
-Your `/etc/labd/labd.toml`, `/etc/labd/key`, and `/etc/cloudflared/testlab.env` are kept untouched; the new example config goes to `/usr/local/share/testlab/labd.example.toml` for comparison. Database changes are applied when labd starts.
+PostgreSQL schema migrations apply automatically on `labd` startup. Upgrading restarts `labd`, interrupting in-flight jobs while leaving running VMs untouched on worker nodes.
 
-labd restarts during the upgrade. Jobs running at that moment (creating a machine, a build) fail with "try again", so upgrade when nobody is creating machines. Running machines keep running.
+## Key configuration (`labd.toml` / `LABD_*`)
 
-## After changing storage settings
-
-After changing `data_dir`, `library_dir`, `archive_dir` or their `*_mount` in `labd.toml`, run `sudo deploy/install.sh --skip-build`: labd may only write where the service allows. See [storage](/docs/admin/storage/).
-
-## Uninstall
-
-```sh
-sudo /usr/local/share/testlab/uninstall.sh           # keeps config, data and machines
-sudo /usr/local/share/testlab/uninstall.sh --purge   # also /etc/labd, data_dir and user labd
-```
-
-Uninstall stops and removes `cloudflared-testlab.service` and `/etc/cloudflared/testlab.env` if present (never touching any other `cloudflared` service). It never stops or deletes a machine. `--purge` refuses while any Testlab machine still exists.
-
-## Configuration
-
-`/etc/labd/labd.toml`; every top-level key can also be set as `LABD_<KEY>` in the environment. Unknown keys are refused. The keys you're most likely to change:
-
-| Key | Default | |
-|---|---|---|
-| `listen` | `127.0.0.1:7610` | Where labd listens. Keep it on loopback; `cloudflared` (or Caddy) fronts it. |
-| `allowed_hosts` | *(unset)* | Allowed HTTP `Host` header values (DNS rebinding defense), e.g. `["testlab.example.com", "127.0.0.1:7610"]`. |
-| `public_origin` | *(unset)* | Exact browser `Origin` allowed on `/api/*`, `/mcp`, and `/api/console/ws`, e.g. `"https://testlab.example.com"`. |
-| `[auth.cloudflare_access]` | *(required in prod)* | `team_domain`, `aud` (list of Access app AUD tags), and `allowed_emails` (mandatory non-empty allowlist). |
-| `data_dir` | `/srv/controlup/testlab-data` | Fast disk: machine disks, base images, database. |
-| `library_dir`, `archive_dir` | inside `data_dir` | ISOs; archives. See [storage](/docs/admin/storage/). |
-| `memory_reserve_mib` | `16384` | Starting RAM reserve; admins change it on Team and capacity. |
-| `key_file` | `/etc/labd/key` | Encryption key. |
-| `guacd_addr` | `127.0.0.1:4822` | The console service. |
-| `stop_timeout_secs` | `180` | How long Stop waits for a clean shutdown. |
-| `import_existing_vms` | `false` | Show VMs that were on the host before Testlab (read only). |
-| `secure_boot_keys` | `true` | New Windows machines boot with Secure Boot enforced (Microsoft's keys). See [Secure Boot](/docs/images/catalog/#secure-boot). |
-
-The commented example lists every key. `dev_user` and `dev_fake_provider` are for development only; the installer refuses to go live with them set.
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `listen` | `127.0.0.1:7610` | Listener address fronted by Caddy or proxy |
+| `database_url` | *(required)* | PostgreSQL 17 connection URL |
+| `key_file` | `/etc/labd/key` | Mode `0600` 32-byte ChaCha20-Poly1305 `SecretBox` key |
+| `public_origin` | *(recommended)* | Exact browser `Origin` allowed on API, MCP, and console WS |
+| `allowed_hosts` | *(recommended)* | Allowed `Host` headers (DNS rebinding guard) |
+| `trusted_proxies` | loopback + bridge CIDRs | Trusted reverse-proxy CIDRs for rightmost-untrusted `X-Forwarded-For` |
+| `guacd_addr` | `127.0.0.1:4822` | Loopback `guacd` console proxy |
+| `[artifacts]` | `backend = "local_fs"` | `r2` (bucket, account/endpoint, credentials) or `local_fs` (`data_dir`, `library_dir`, `archive_dir`) |
+| `[auth]` | `local` | Built-in invite-only local auth (+ TOTP), optional `[auth.oidc]`, optional `[auth.cloudflare_access]` |
+| `packs_dir` | *(unset)* | Optional read-only GitOps directory for `*.pack.toml` and `*.runbook.toml` |

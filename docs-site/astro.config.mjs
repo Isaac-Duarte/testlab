@@ -11,9 +11,17 @@ export default defineConfig({
 	image: { service: { entrypoint: 'astro/assets/services/noop' } },
 	integrations: [
 		starlight({
-			title: 'Testlab docs',
-			description: 'Create and use Windows and Linux test machines from the browser.',
+			title: 'Testlab',
+			description:
+				'Create and manage Windows, Linux, and macOS test machines across a distributed compute fleet.',
 			favicon: '/favicon.svg',
+			social: [
+				{
+					icon: 'github',
+					label: 'GitHub',
+					href: 'https://github.com/testlab-dev/testlab'
+				}
+			],
 			customCss: [
 				'@fontsource-variable/inter',
 				'@fontsource-variable/instrument-sans/wdth.css',
@@ -46,21 +54,34 @@ export default defineConfig({
 					items: ['images/catalog', 'images/register-iso', 'images/from-machine']
 				},
 				{
-					label: 'ControlUp agent',
-					items: ['agent/install', 'agent/profiles']
+					label: 'Software packs & runbooks',
+					items: ['packs/install', 'packs/profiles', 'packs/runbooks']
+				},
+				{
+					label: 'Multi-node fleet',
+					items: ['admin/nodes', 'admin/mac-nodes']
+				},
+				{
+					label: 'Auth & security',
+					items: ['admin/access']
+				},
+				{
+					label: 'Storage & R2',
+					items: ['admin/storage']
 				},
 				{
 					label: 'Admin guide',
 					items: [
 						'admin/install',
-						'admin/access',
 						'admin/capacity',
 						'admin/cleanup',
-						'admin/storage',
-						'admin/labctl',
 						'admin/backups',
 						'admin/troubleshooting'
 					]
+				},
+				{
+					label: 'MCP & CLI',
+					items: ['admin/labctl']
 				},
 				{ label: 'Reference', items: ['reference/labctl', 'reference/api'] }
 			]

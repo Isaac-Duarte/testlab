@@ -1,8 +1,8 @@
 # Distributed Control Plane & Worker Node Architecture
 
-> **Status:** Proposed Technical Design · **Binding ADRs:** [ADR-0007: Distributed Nodes & PostgreSQL](./adr/0007-distributed-nodes-and-postgres.md), [ADR-0008: Generic Software Packs & Runbooks](./adr/0008-generic-software-packs.md)
+> **Status:** Implemented · **Binding ADRs:** [ADR-0007: Distributed Nodes & PostgreSQL](./adr/0007-distributed-nodes-and-postgres.md), [ADR-0008: Generic Software Packs & Runbooks](./adr/0008-generic-software-packs.md)
 
-This document specifies how Testlab evolves from a single KVM/libvirt host (with one statically configured macOS Tart node and built-in ControlUp agent code) into a **vendor-neutral, central controller + multi-node compute architecture** supporting multiple Linux KVM/libvirt nodes, Apple Silicon macOS Tart nodes, and portable **Software Packs, Runbook Scripts, structured health checks, and hybrid diagnostic log collection** (§9)—while making single-host and multi-host setup substantially simpler than today.
+This document specifies how Testlab evolved from a single KVM/libvirt host (with one statically configured macOS Tart node and hardcoded endpoint-agent code) into a **vendor-neutral, central controller + multi-node compute architecture** supporting multiple Linux KVM/libvirt nodes, Apple Silicon macOS Tart nodes, and portable **Software Packs, Runbook Scripts, structured health checks, and hybrid diagnostic log collection** (§9)—while making single-host and multi-host setup substantially simpler.
 
 ---
 
@@ -751,7 +751,7 @@ No backwards-compatibility shims are required across Protocol v2, REST/MCP schem
 - **MCP (`crates/lab-mcp`, strict `deny_unknown_fields`):**
   - New tool `list_nodes` (`lab:read`).
   - Optional `node_id` parameter on `list_machines` (filter), `create_machine`, and `create_machines` (placement pin), plus `packs` on `create_machine` and `create_machines`.
-  - Generic pack & runbook tools replacing the 5 legacy ControlUp agent tools (`list_packs`, `list_pack_profiles`, `list_runbooks` under `lab:read`; `install_pack`, `uninstall_pack`, `check_pack_health`, `collect_pack_logs`, `run_pack_action`, `run_runbook` under `lab:packs`; see §9.8).
+  - Generic pack & runbook tools replacing the 5 legacy single-agent tools (`list_packs`, `list_pack_profiles`, `list_runbooks` under `lab:read`; `install_pack`, `uninstall_pack`, `check_pack_health`, `collect_pack_logs`, `run_pack_action`, `run_runbook` under `lab:packs`; see §9.8).
   - `cluster_capacity` (or updated `host_capacity`) returns per-node capacity + controller storage cleanly without legacy single-host shim fields; `get_network_options` returns per-node capability availability.
   - Long-running cold pulls and pack/runbook jobs stream `RpcLog`/`RpcProgress` into MCP SSE `notifications/progress` frames automatically.
 
@@ -759,9 +759,11 @@ No backwards-compatibility shims are required across Protocol v2, REST/MCP schem
 
 ## 9. Generic Software Packs, Runbook Scripts, Health Checks & Log Collection
 
-> **Binding ADR:** [ADR-0008: Generic Software Packs & Runbooks](./adr/0008-generic-software-packs.md) · **Reference Pack:** [`docs/examples/controlup-edge-dx.pack.toml`](./examples/controlup-edge-dx.pack.toml)
+> **Binding ADR:** [ADR-0008: Generic Software Packs & Runbooks](./adr/0008-generic-software-packs.md) · **Reference Pack:** [`docs/examples/endpoint-agent.pack.toml`](./examples/endpoint-agent.pack.toml)
 
-Testlab removes all ControlUp-specific schemas, URLs, and scripts from core Rust and replaces them with a **vendor-neutral Software Pack and Runbook subsystem** layered strictly above `Arc<dyn Provider>`. Any endpoint agent (ControlUp Edge DX, CrowdStrike, Datadog, Wazuh, Tailscale), diagnostic utility (Sysmon, Wireshark), or internal test harness achieves full first-class lifecycle management—with zero vendor code in `lab-core`, `labd`, `lab-node`, `lab-mcp`, or `labctl`.
+![Software Packs & Runbooks Lifecycle](./diagrams/software-packs-lifecycle.svg)
+
+Testlab removes all vendor-specific schemas, URLs, and scripts from core Rust and replaces them with a **vendor-neutral Software Pack and Runbook subsystem** layered strictly above `Arc<dyn Provider>`. Any endpoint agent (CrowdStrike, Datadog, Wazuh, Tailscale, custom telemetry agents), diagnostic utility (Sysmon, Wireshark), or internal test harness achieves full first-class lifecycle management—with zero vendor code in `lab-core`, `labd`, `lab-node`, `lab-mcp`, or `labctl`.
 
 ### 9.1 Core Domain Model (Four Primitives + Shared `GuestScriptRunner`)
 
@@ -815,7 +817,7 @@ Testlab removes all ControlUp-specific schemas, URLs, and scripts from core Rust
 
   4. Wraps script execution in `trap 'rm -rf "$RUN_DIR"' EXIT INT TERM` (POSIX) or `try { ... } finally { Remove-Item -Recurse -Force $RunDir }` (PowerShell), plus a host-issued best-effort cleanup exec if the job times out or is cancelled.
   5. Tees ANSI-stripped, scrubbed hook stdout/stderr into `$LAB_LOG_DIR/<hook>-output.log` (`install-output.log`, `uninstall-output.log`, `action-<slug>-output.log`)—never colliding with vendor installer logs such as `msiexec`'s `install.log`/`uninstall.log`—and streams scrubbed output to the job log.
-  6. **Secrecy boundary:** `GuestScriptRunner` eliminates secret exposure at the **runner / `guest-exec` boundary** and avoids shell/MSI quoting injection across all three OSes. End-to-end `ps` / Windows Event 4688 secrecy holds whenever the underlying installer reads secrets from env vars or files (e.g., macOS `ControlUpEdgeDX.json`); vendor CLIs that mandate flag-based secrets (`msiexec DEVREGCODE=...`, `sip-install-v2.sh -d ...`) still receive them in child argv during execution and remain bounded by ephemeral guest execution plus UTF-8/UTF-16LE `Scrub`.
+  6. **Secrecy boundary:** `GuestScriptRunner` eliminates secret exposure at the **runner / `guest-exec` boundary** and avoids shell/MSI quoting injection across all three OSes. End-to-end `ps` / Windows Event 4688 secrecy holds whenever the underlying installer reads secrets from env vars or files (e.g., macOS `0600` JSON staging files); vendor CLIs that mandate flag-based secrets (`msiexec REGCODE=...`, installer `-d ...`) still receive them in child argv during execution and remain bounded by ephemeral guest execution plus UTF-8/UTF-16LE `Scrub`.
 - **Defense-in-depth scrubbing & crypto:**
   - `SecretBox` (ChaCha20-Poly1305, external `0600` 32-byte key file) seals every `kind = "secret"` value individually with purpose-bound AAD (`pack_secret:<profile_id>:<param_key>`, `runbook_secret:<script_id>:<param_key>`).
   - Profile/runbook create and update endpoints reuse the no-echo JSON parser (`parse_body`) so malformed JSON never echoes secret fields in `400` errors.
@@ -846,12 +848,12 @@ Health checks combine a universal exit-code baseline with an optional structured
     "state": "installed",
     "healthy": true,
     "version": "2.18.1.411",
-    "summary": "ControlUp Edge DX agent and Agent Manager are running.",
+    "summary": "Endpoint agent and service manager are running.",
     "deferred_cleared": true,
     "details": { "products": [], "services": [] },
     "checks": [
-      { "name": "ControlUp Edge DX - SIP Agent", "status": "ok", "detail": "Version 2.18.1.411" },
-      { "name": "Service: ControlUp Agent Manager", "status": "ok", "detail": "Running" }
+      { "name": "Endpoint Agent", "status": "ok", "detail": "Version 2.18.1.411" },
+      { "name": "Service: Endpoint Agent Manager", "status": "ok", "detail": "Running" }
     ]
   }
   ```
@@ -922,19 +924,19 @@ Diagnostic collection composes three optional layers into one hardened Rust stag
   - *Machine → Software tab:* Installed packs with health badges, expandable structured `checks[]`, Day-2 action buttons, Reinstall/Check/Uninstall/Collect logs, Guided checklists, and Runbooks drawer.
   - *Machine Card, Overview, Wizard & RevertDialog:* Progressive 0–1 vs 2+ pack badge, multi-pack selector step in the New Machine wizard, `before-<pack_slug>` quick-revert callout on Snapshots tab, and *"Reinstall removed packs afterwards"* in `RevertDialog`.
 
-### 9.9 ControlUp 100% Feature Parity Mapping
+### 9.9 Legacy Endpoint-Agent Feature Parity Mapping
 
-[`docs/examples/controlup-edge-dx.pack.toml`](./examples/controlup-edge-dx.pack.toml) demonstrates complete feature parity with the legacy built-in ControlUp integration using zero vendor Rust code:
+[`docs/examples/endpoint-agent.pack.toml`](./examples/endpoint-agent.pack.toml) demonstrates complete feature parity with legacy hardcoded endpoint-agent integrations using zero vendor Rust code:
 
-| Legacy ControlUp Capability | Generic Replacement in ADR-0008 + Reference Pack |
+| Legacy Hardcoded Capability | Generic Replacement in ADR-0008 + Reference Pack |
 |---|---|
 | `tenant`, `code`, `group`, `proxy`, `proxy_test_ip` + validators | Pack `params[]` with regex `pattern`, `os_only = ["linux"]`, `requires_param = "proxy"`, `kind = "secret"`, `scrub = true`, `member_visible = false` |
-| Admin-only audited reveal + `agent_code_help` Markdown | `POST /api/pack-profiles/{id}/secrets/{key}/reveal` + `pack_profiles.help_overrides_json` |
+| Admin-only audited reveal + org Markdown help | `POST /api/pack-profiles/{id}/secrets/{key}/reveal` + `pack_profiles.help_overrides_json` |
 | Windows MSI + `ONLYSTARTONBOOT=1` + exact `PROP="val"` quoting + 90s hang detector (exit `1639`) + MSI exit hints | `os.windows.artifact` (`magic_check = "msi"`, 24h TTL) + `install_options` (`defer_start = true`) + PowerShell `ProcessStartInfo` script |
-| Windows Uninstall (Agent Manager first, `1605` ok) + HKLM/service status + Event Logs + Smart-X paths | `os.windows.{uninstall,health_check}` (PS5 `@(...)` safe, `deferred_cleared`, `$LAB_RESULT_FILE`) + `os.windows.logs.{paths,native.windows_event_log}` |
-| Linux `sip-install-v2.sh` (`-t/-d/-g/-p/-x`, exit `2`/`3` hints) + systemd/dpkg/rpm + `journalctl` + `images/custom.rs` `device_id` scrubbing | `os.linux.{artifact,install,health_check,uninstall,logs}` + **`os.linux.pre_image_generalize`** (strips `device_id` & caches inside `before-base-image`) |
-| macOS `.pkg` (`xar!`) + `0600` `/tmp/ControlUpEdgeDX.json` + `trap` cleanup + BSD `stat` + `pkgutil`/`launchctl` | `os.mac_os.artifact` (`pkg_xar`) + `osascript -l JavaScript` (`NSProcessInfo.environment`, zero `ps` leak) + `trap EXIT` + runner BSD `stat` + `os.mac_os.{health_check,uninstall,logs}` |
-| `before-agent` snapshot + `clean_has_agent` + Guided checklists + `lab:agent` MCP tools | Automatic `before-controlup-edge-dx` snapshot + `snapshot_meta.packs_snapshot_json` (`clean_packs`) + `guided.steps` + `lab:packs` MCP tools + bonus `restart` & `toggle-debug-logging` actions |
+| Windows Uninstall (manager-first ordering, `1605` ok) + HKLM/service status + Event Logs + custom log paths | `os.windows.{uninstall,health_check}` (PS5 `@(...)` safe, `deferred_cleared`, `$LAB_RESULT_FILE`) + `os.windows.logs.{paths,native.windows_event_log}` |
+| Linux installer script + systemd/dpkg/rpm + `journalctl` + `images/custom.rs` `device_id` scrubbing | `os.linux.{artifact,install,health_check,uninstall,logs}` + **`os.linux.pre_image_generalize`** (strips `device_id` & caches inside `before-base-image`) |
+| macOS `.pkg` (`xar!`) + `0600` JSON staging + `trap` cleanup + BSD `stat` + `pkgutil`/`launchctl` | `os.mac_os.artifact` (`pkg_xar`) + `0600` config staging (zero `ps` leak) + `trap EXIT` + runner BSD `stat` + `os.mac_os.{health_check,uninstall,logs}` |
+| `before-agent` snapshot + `clean_has_agent` + Guided checklists + `lab:agent` MCP tools | Automatic `before-<pack_slug>` snapshot + `snapshot_meta.packs_snapshot_json` (`clean_packs`) + `guided.steps` + `lab:packs` MCP tools + bonus `restart` & `toggle-debug-logging` actions |
 
 ---
 
@@ -953,7 +955,7 @@ Each phase lands cleanly with green tests and zero big-bang breakage:
 ### Phase 1 — PostgreSQL Migration, `NodeRegistry` & Generic Pack Engine (`ADR-0008` Core)
 - Migrate `crates/labd/src/db/` + remaining query/test files and consolidated `migrations/0001_initial.sql` to PostgreSQL (`sqlx 0.9` `PgPool` with `postgres` + `tls-rustls-aws-lc-rs`), adopting ADR-0008's generic pack/runbook schema (`software_packs`, `pack_profiles`, `pack_artifacts`, `pack_profile_secrets`, `machine_packs`, `machine_pack_steps`, `runbook_scripts`, `runbook_secrets`, `images.baked_packs_json`, `snapshot_meta.packs_snapshot_json`) directly alongside `nodes`, `node_join_tokens`, `upload_sessions` (with `storage_backend`, `object_key`, `r2_upload_id`, `part_size_bytes`), `user_sessions`, `user_invites`, `user_totp_recovery_codes`, `users.{password_hash, totp_secret_sealed, totp_last_step, disabled_at}`, `machines.node_id`, `jobs.progress DOUBLE PRECISION`, `RecordingRow.capped` → `bool`, standalone `CREATE UNIQUE INDEX ... (LOWER(...))`, startup `PgAdvisoryLock` + keepalive self-fence loop + `tokio_util::task::TaskTracker` graceful drain, `upsert_user` advisory xact lock, pagination `REPEATABLE READ READ ONLY`, and PG SQLSTATEs in `is_db_busy`.
 - Implement `just test-db` ephemeral Postgres test harness + `#[sqlx::test]` per-test DBs (greenfield Postgres cutover; no SQLite import shim).
-- Replace `crates/labd/src/agent/*` and hardcoded ControlUp logic in `images/custom.rs` with `GuestScriptRunner` (ephemeral `0600`/`icacls` param delivery, `trap`/`try..finally` cleanup, two-tier structured health checks, hybrid 3-layer log collector, `pre_image_generalize` hook, UTF-8/UTF-16LE `Scrub`, `before-<pack_slug>` snapshots, startup `installing -> failed` recovery) strictly above `Arc<dyn Provider>`.
+- Replace legacy `crates/labd/src/agent/*` and hardcoded vendor logic in `images/custom.rs` with `GuestScriptRunner` (ephemeral `0600`/`icacls` param delivery, `trap`/`try..finally` cleanup, two-tier structured health checks, hybrid 3-layer log collector, `pre_image_generalize` hook, UTF-8/UTF-16LE `Scrub`, `before-<pack_slug>` snapshots, startup `installing -> failed` recovery) strictly above `Arc<dyn Provider>`.
 - Replace `Registry` + `tart_hub` + `provider_for` (~25 call sites) with `NodeRegistry` + `node_for`.
 - Update `reconciler.rs`, `lifecycle/sweep.rs`, and mutating job error paths (`Create`, `Delete`, `Clone`, `MakeImage`, `Archive`, `Restore`, `BuildGolden`) to key by `(NodeId, backend_ref)` and enforce §3.2's disconnect recovery invariants.
 
@@ -982,5 +984,5 @@ Each phase lands cleanly with green tests and zero big-bang breakage:
 - Optional multi-region R2/S3 bucket routing, per-region cache pre-warming policies, and fleet operations polish.
 
 ### CI Anti-Bit-Rot Strategy
-- **Multi-node loopback-WS integration suite:** Spawn real `labd` (against ephemeral Postgres) + **2+ fake/real `lab-node` processes over loopback WebSocket** in CI covering: concurrent placement serialization, batch spread across 2 nodes, node-pinned isolated groups, lazy `TcpBridge` VNC/RDP/SSH console relay, cold image pull with single-flight dedupe (both presigned R2/S3-mock `302` + `object_client` SSRF/origin-pinning and `LocalFS` `Range` fallback), 64 MiB multipart/chunked upload resume after mid-transfer disconnect, `RpcCancel`, node offline/reconnect reconciliation, ADR-0003 `Foreign` domain refusal, and `GuestScriptRunner` pack install/health/hybrid-log-scrubbing (UTF-8 + UTF-16LE)/`pre_image_generalize`/runbook execution plus TOML validation of [`docs/examples/controlup-edge-dx.pack.toml`](./examples/controlup-edge-dx.pack.toml).
-- **Dependency & zero-vendor-code boundary checks:** CI asserts `cargo tree -p labd` contains zero `lab-libvirt` or `virt` crates, `cargo tree -p lab-node-bin` contains zero `labctl` or `object_store` crates, `cargo tree -p labctl` contains zero `object_store` crates, verifies zero ControlUp vendor identifiers in `crates/` (outside test fixtures), and retains the default release no-fake-backdoor check.
+- **Multi-node loopback-WS integration suite:** Spawn real `labd` (against ephemeral Postgres) + **2+ fake/real `lab-node` processes over loopback WebSocket** in CI covering: concurrent placement serialization, batch spread across 2 nodes, node-pinned isolated groups, lazy `TcpBridge` VNC/RDP/SSH console relay, cold image pull with single-flight dedupe (both presigned R2/S3-mock `302` + `object_client` SSRF/origin-pinning and `LocalFS` `Range` fallback), 64 MiB multipart/chunked upload resume after mid-transfer disconnect, `RpcCancel`, node offline/reconnect reconciliation, ADR-0003 `Foreign` domain refusal, and `GuestScriptRunner` pack install/health/hybrid-log-scrubbing (UTF-8 + UTF-16LE)/`pre_image_generalize`/runbook execution plus TOML validation of [`docs/examples/endpoint-agent.pack.toml`](./examples/endpoint-agent.pack.toml).
+- **Dependency boundary checks:** CI asserts `cargo tree -p labd` contains zero `lab-libvirt`, `virt`, `lab-tart`, or `reqwest 0.12` crates, `cargo tree -p lab-node-bin` contains zero `labctl` or `object_store` crates, `cargo tree -p labctl` contains zero `object_store` crates, `cargo tree -p lab-node` contains zero `lab-libvirt`, `virt`, or `object_store` crates, and retains the default release no-fake-backdoor check.

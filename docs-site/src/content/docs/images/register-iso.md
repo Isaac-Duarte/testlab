@@ -1,33 +1,37 @@
 ---
 title: Add your own ISO
-description: Register an installer ISO or driver disc that's already on the Testlab host.
+description: Upload installer ISOs directly from the browser or labctl using resumable 64 MiB parts, or register a local file.
 ---
 
-Windows ISOs can't be downloaded automatically (Microsoft's links expire), so an admin downloads the ISO and adds it. The same works for any catalog file you already have, like a copy of virtio-win.
+Windows ISOs cannot be downloaded automatically because Microsoft's download links expire. Admins upload ISOs directly through the Web UI or `labctl` (resumable 64 MiB uploads to Cloudflare R2 or `LocalFS`), or register a file already present on a `LocalFS` controller host.
 
-1. Download the ISO (64-bit, English):
-   - Windows 11: [microsoft.com/software-download/windows11](https://www.microsoft.com/software-download/windows11)
-   - Windows 10: [microsoft.com/software-download/windows10ISO](https://www.microsoft.com/software-download/windows10ISO)
-   - Windows Server 2025 and 2022: the **evaluation** ISO from the Microsoft Evaluation Center ([2025](https://www.microsoft.com/evalcenter/download-windows-server-2025), [2022](https://www.microsoft.com/evalcenter/download-windows-server-2022)). Other Server ISOs (volume licence, MSDN) need a product key during setup and aren't supported.
-2. Copy it to the **Testlab host** (not your own computer), for example to `/srv/iso/Win11_x64.iso`. The `labd` user must be able to read it.
-3. On **Images**, press **Add the file…** next to the installer (or **Use a file on the host…**), enter the full path and press **Add and check it**.
+## Download the ISO
 
-Or on the host:
+Get a 64-bit English ISO:
+
+- Windows 11: [microsoft.com/software-download/windows11](https://www.microsoft.com/software-download/windows11)
+- Windows 10: [microsoft.com/software-download/windows10ISO](https://www.microsoft.com/software-download/windows10ISO)
+- Windows Server 2025 / 2022: the **evaluation** ISO from the Microsoft Evaluation Center ([2025](https://www.microsoft.com/evalcenter/download-windows-server-2025), [2022](https://www.microsoft.com/evalcenter/download-windows-server-2022)).
+
+## Upload from the browser or `labctl` (recommended)
+
+1. **Web UI:** On **Images**, press **Upload ISO…** next to the catalog item and pick the `.iso` file. The browser streams fixed **64 MiB** parts directly to Cloudflare R2 (presigned multipart) or `labd` (`LocalFS` chunked upload), computing SHA-256 incrementally without hitting single-request size caps.
+2. **CLI (`labctl`):**
+   ```sh
+   labctl image upload win11-24h2 ~/Downloads/Win11_24H2_English_x64.iso
+   ```
+   `labctl` automatically handles both R2 presigned multipart uploads (re-signing expired 15-minute part URLs cleanly) and `LocalFS` resumable chunked uploads (`HEAD`/`PATCH`).
+
+> **Cloudflare R2 browser uploads:** Ensure your R2 bucket CORS rule includes `"ExposeHeaders": ["ETag"]` and exact `AllowedOrigins` matching `public_origin`. See [Storage and R2](/docs/admin/storage/).
+
+## Register a file already on a `LocalFS` controller host
+
+On bare-metal `LocalFS` deployments where the ISO is already on the controller host (readable by `labd`), register it in place without copying:
 
 ```sh
 labctl image add win11-24h2 /srv/iso/Win11_x64.iso --wait
 ```
 
-Testlab checks the file's SHA-256 (against the catalog's, when the catalog has one) and reads it where it is: it's never moved, changed or deleted, also not when you delete the image in Testlab.
+Testlab verifies SHA-256 and never moves, alters, or deletes registered host files.
 
-Then [build the base image](/docs/images/catalog/#first-build-windows).
-
-## If it's refused
-
-| Message | Fix |
-|---|---|
-| "… isn't an absolute path" | Use the full path, starting with `/`. |
-| "… can't be opened on the host" | The path is wrong, or the file isn't on the Testlab host, or the `labd` user can't read it. |
-| "… must be downloaded by Testlab" | Cloud images (Ubuntu Server) only come from **Download**. |
-| Already in the library | Delete the old image first. |
-| "is damaged or isn't the file Testlab expects" | The checksum doesn't match: download it again. |
+Once the ISO is ready, [build the base image](/docs/images/catalog/#first-build-windows).

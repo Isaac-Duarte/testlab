@@ -1035,21 +1035,23 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    // IP rate limit: 5 failed join attempts -> 6th returns 429 with Retry-After.
+    // IP rate limit behind a trusted Caddy Docker bridge proxy (172.18.0.2):
+    // 5 failed join attempts from XFF client 198.51.100.42 -> 6th returns 429 with Retry-After,
+    // while a DIFFERENT worker IP behind the same Caddy proxy is NOT rate-limited, and spoofed
+    // `CF-Connecting-IP` is ignored when Cloudflare Access mode is disabled (§7.2 / §8.2).
+    let caddy_peer = axum::extract::ConnectInfo(SocketAddr::from(([172, 18, 0, 2], 54321)));
     let mut saw_429 = false;
-    for _ in 0..7 {
-        let resp = router
-            .clone()
-            .oneshot(
-                Request::post("/api/node/join")
-                    .header("cf-connecting-ip", "198.51.100.42")
-                    .header(header::AUTHORIZATION, "Bearer labjoin_deadbeef_invalid")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(join_body.to_string()))
-                    .unwrap(),
-            )
-            .await
+    for i in 0..7 {
+        let mut req = Request::post("/api/node/join")
+            .header("x-forwarded-for", "198.51.100.42")
+            // Varying spoofed CF-Connecting-IP must NOT bypass rate limiting outside CF mode.
+            .header("cf-connecting-ip", format!("203.0.113.{}", 10 + i))
+            .header(header::AUTHORIZATION, "Bearer labjoin_deadbeef_invalid")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(join_body.to_string()))
             .unwrap();
+        req.extensions_mut().insert(caddy_peer);
+        let resp = router.clone().oneshot(req).await.unwrap();
         if resp.status() == StatusCode::TOO_MANY_REQUESTS {
             assert!(resp.headers().contains_key(header::RETRY_AFTER));
             saw_429 = true;
@@ -1058,6 +1060,17 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
     assert!(saw_429, "expected 429 after 5 failed /api/node/join tries");
+
+    // Another client IP behind the same Caddy bridge proxy is unaffected (gets 401, not 429).
+    let mut other_req = Request::post("/api/node/join")
+        .header("x-forwarded-for", "198.51.100.99")
+        .header(header::AUTHORIZATION, "Bearer labjoin_deadbeef_invalid")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(join_body.to_string()))
+        .unwrap();
+    other_req.extensions_mut().insert(caddy_peer);
+    let resp = router.clone().oneshot(other_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
     // 4. Connect the newly joined node over Protocol v2 WS, test WarmCache RPC, then REVOKE!
     let mut ws_req = format!("ws://{addr}/api/node/ws")

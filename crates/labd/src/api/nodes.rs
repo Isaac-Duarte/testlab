@@ -38,7 +38,7 @@ use crate::auth::{CurrentUser, extract_bearer};
 use crate::db::{self, JoinEnrollParams, NodeJoinTokenRecord};
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
 use crate::providers::{NodeHandle, NodeTransport};
-use crate::ratelimit::client_ip_key;
+use crate::ratelimit::resolve_client_ip;
 use crate::state::AppState;
 
 /// Prefix required on every remote node bearer token (distinct from user `lab_...` API tokens).
@@ -832,7 +832,12 @@ pub async fn node_join(
         );
     }
 
-    let ip_key = client_ip_key(peer, &headers);
+    let ip_key = resolve_client_ip(
+        peer,
+        &headers,
+        &st.trusted_proxies,
+        st.config.auth.cloudflare_access.is_some(),
+    );
     if let Some(retry) = st.node_join_failures.is_limited(&ip_key) {
         return rate_limited(retry);
     }
@@ -989,7 +994,12 @@ pub async fn node_ws(
         );
     }
 
-    let ip_key = client_ip_key(peer, &headers);
+    let ip_key = resolve_client_ip(
+        peer,
+        &headers,
+        &st.trusted_proxies,
+        st.config.auth.cloudflare_access.is_some(),
+    );
     if let Some(retry) = st.ratelimit.auth_failures.is_limited(&ip_key) {
         return rate_limited(retry);
     }

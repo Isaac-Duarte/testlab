@@ -1,0 +1,1008 @@
+# Reference Software Pack: ControlUp Edge DX (Windows, Linux, macOS)
+#
+# Demonstrates 100% feature parity with Testlab's legacy built-in ControlUp
+# integration using zero vendor-specific Rust code. Import via Admin -> Software
+# -> Import TOML, `labctl pack import docs/examples/controlup-edge-dx.pack.toml`,
+# or by placing this file in `packs_dir` (GitOps).
+#
+# Secrets are NEVER stored in this file; bind `tenant`, `reg_code`, and optional
+# parameters in a Pack Profile (Admin -> Software -> Profiles).
+
+schema_version = 1
+slug = "controlup-edge-dx"
+name = "ControlUp Edge DX"
+version = "1.0.0"
+category = "endpoint-agent"
+description = "ControlUp Edge DX Agent Manager and SIP Agent across Windows, Linux, and macOS."
+
+[health]
+on_revert = true
+on_boot = false
+
+# ---------------------------------------------------------------------------
+# Parameters (bound per Pack Profile; secrets sealed in Postgres SecretBox)
+# ---------------------------------------------------------------------------
+
+[[params]]
+key = "tenant"
+label = "Tenant"
+kind = "string"
+required = true
+scrub = true
+member_visible = false
+pattern = "^[^\\s\"'`]+$"
+help_md = "Tenant host name exactly as shown in the ControlUp console (for Linux, use the tenant prefix shown in ControlUp's Linux command)."
+
+[[params]]
+key = "reg_code"
+label = "Device registration code"
+kind = "secret"
+required = true
+scrub = true
+member_visible = false
+pattern = "^[^\\s\"'`]+$"
+help_md = "Opaque registration token from the ControlUp console. Copy it verbatim without splitting trailing `-xxxx` segments."
+
+[[params]]
+key = "device_group"
+label = "Device group"
+kind = "string"
+required = false
+scrub = false
+member_visible = false
+help_md = "Optional ControlUp device group to join on registration."
+
+[[params]]
+key = "proxy"
+label = "Proxy"
+kind = "string"
+required = false
+scrub = false
+member_visible = false
+pattern = "^[^\\s\"'`]+:[0-9]{1,5}$"
+help_md = "Optional HTTP proxy in `host:port` form."
+
+[[params]]
+key = "proxy_test_ip"
+label = "Proxy test IP"
+kind = "string"
+required = false
+scrub = false
+member_visible = false
+os_only = ["linux"]
+requires_param = "proxy"
+pattern = "^[^\\s\"'`]+$"
+help_md = "Optional Linux-only proxy reachability test IP (`-x`). Requires Proxy."
+
+# ---------------------------------------------------------------------------
+# Install-Time Options
+# ---------------------------------------------------------------------------
+
+[[install_options]]
+key = "start_on_first_boot"
+label = "Start on first boot"
+kind = "bool"
+default = false
+os = ["windows"]
+defer_start = true
+help_md = "Passes `ONLYSTARTONBOOT=1` so the agent registers on the next boot instead of right away. Enable before making a base image."
+
+# ===========================================================================
+# Windows (MSI + ONLYSTARTONBOOT + 90s usage-dialog hang detection + Event Log)
+# ===========================================================================
+
+[os.windows]
+mode = "automatic"
+shell = "powershell"
+
+[os.windows.artifact]
+default_source = "download"
+default_url = "https://downloads.sip.controlup.com/agentmanagersetup.msi"
+fallback_filename = "agentmanagersetup.msi"
+cache_ttl_hours = 24
+magic_check = "msi"
+max_bytes = 536870912
+guest_cleanup = true
+
+[os.windows.install]
+timeout_secs = 1200
+post_check_wait_secs = 90
+needs_artifact = true
+script = '''
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+function Quote-MsiProp([string]$Name, [string]$Value) {
+    $escaped = $Value.Replace('"', '""')
+    return "$Name=`"$escaped`""
+}
+
+function Format-MsiExit([int]$Code) {
+    switch ($Code) {
+        0    { return 'Install succeeded.' }
+        1602 { return 'MSI install was cancelled (1602).' }
+        1603 { return 'Fatal MSI error during install (1603). Check install.log for details.' }
+        1605 { return 'Product is not currently installed (1605).' }
+        1618 { return 'Another Windows Installer operation is already in progress (1618). Retry shortly.' }
+        1619 { return 'Windows Installer could not open the MSI package (1619). Verify the artifact.' }
+        1620 { return 'MSI package is invalid or corrupted (1620). Re-download or re-upload the installer.' }
+        1625 { return 'Install forbidden by Windows system policy (1625).' }
+        1638 { return 'Another version of this product is already installed (1638). Uninstall it first.' }
+        1639 { return 'msiexec rejected the command line or hung on its usage dialog (1639).' }
+        1641 { return 'Install succeeded; installer initiated a restart (1641).' }
+        3010 { return 'Install succeeded; a restart is required to finish setup (3010).' }
+        default { return "msiexec exited with code $Code. Check install.log for details." }
+    }
+}
+
+$logPath = Join-Path $env:LAB_LOG_DIR 'install.log'
+if (Test-Path $logPath) { Remove-Item -Force $logPath -ErrorAction SilentlyContinue }
+
+# Build exact msiexec command line (PROP="value with spaces") via ProcessStartInfo
+# so PowerShell argument quoting never turns PROP="val" into "PROP=val".
+$parts = [System.Collections.Generic.List[string]]::new()
+$parts.Add("/i `"$($env:LAB_ARTIFACT)`"")
+$parts.Add('/qn')
+$parts.Add('/norestart')
+$parts.Add((Quote-MsiProp 'DEVREGCODE' $env:LAB_PARAM_REG_CODE))
+$parts.Add((Quote-MsiProp 'TENANT' $env:LAB_PARAM_TENANT))
+$parts.Add('ALLUSERS=1')
+if ($env:LAB_PARAM_DEVICE_GROUP) { $parts.Add((Quote-MsiProp 'GROUP' $env:LAB_PARAM_DEVICE_GROUP)) }
+if ($env:LAB_PARAM_PROXY)        { $parts.Add((Quote-MsiProp 'PROXY' $env:LAB_PARAM_PROXY)) }
+if ($env:LAB_OPT_START_ON_FIRST_BOOT -eq 'true') { $parts.Add('ONLYSTARTONBOOT=1') }
+$parts.Add("/l*v `"$logPath`"")
+
+$psi = [System.Diagnostics.ProcessStartInfo]::new()
+$psi.FileName = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+$psi.Arguments = ($parts -join ' ')
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+
+$proc = [System.Diagnostics.Process]::Start($psi)
+
+# Usage-dialog hang detector: if msiexec has not created a non-empty log within
+# 90 seconds, it is blocked on its modal usage dialog even under /qn.
+$deadline = (Get-Date).AddSeconds(90)
+$logSeen = $false
+while (-not $proc.HasExited) {
+    if (-not $logSeen -and (Test-Path -LiteralPath $logPath)) {
+        $item = Get-Item -LiteralPath $logPath -ErrorAction SilentlyContinue
+        if ($item -and $item.Length -gt 0) { $logSeen = $true }
+    }
+    if (-not $logSeen -and (Get-Date) -ge $deadline) {
+        try { $proc.Kill() } catch {}
+        [Console]::Error.WriteLine((Format-MsiExit 1639))
+        exit 1639
+    }
+    Start-Sleep -Seconds 2
+}
+
+$code = $proc.ExitCode
+if ($code -eq 0 -or $code -eq 3010 -or $code -eq 1641) {
+    Write-Output (Format-MsiExit $code)
+    exit 0
+}
+[Console]::Error.WriteLine((Format-MsiExit $code))
+exit $code
+'''
+
+[os.windows.health_check]
+timeout_secs = 60
+script = '''
+$ErrorActionPreference = 'SilentlyContinue'
+
+$regPaths = @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+$products = @(Get-ItemProperty $regPaths | Where-Object { $_.DisplayName -like '*ControlUp*' } | ForEach-Object {
+    [PSCustomObject]@{
+        name    = [string]$_.DisplayName
+        version = [string]$_.DisplayVersion
+        code    = [string]$_.PSChildName
+    }
+})
+
+$services = @(Get-Service | Where-Object { $_.Name -like '*ControlUp*' -or $_.DisplayName -like '*ControlUp*' } | ForEach-Object {
+    [PSCustomObject]@{
+        name         = [string]$_.Name
+        display_name = [string]$_.DisplayName
+        status       = [string]$_.Status
+    }
+})
+
+$checks = @()
+foreach ($p in $products) {
+    $checks += [PSCustomObject]@{
+        name   = $p.name
+        status = 'ok'
+        detail = if ($p.version) { "Version $($p.version)" } else { 'Installed' }
+    }
+}
+foreach ($s in $services) {
+    $st = if ($s.status -eq 'Running') { 'ok' } else { 'warn' }
+    $checks += [PSCustomObject]@{
+        name   = "Service: $($s.display_name)"
+        status = $st
+        detail = $s.status
+    }
+}
+
+# Prefer non-Manager product (Edge DX / SIP Agent) for primary version display.
+$agentProd   = @($products | Where-Object { $_.name -notlike '*Agent Manager*' }) | Select-Object -First 1
+$managerProd = @($products | Where-Object { $_.name -like '*Agent Manager*' })    | Select-Object -First 1
+$primaryProd = if ($agentProd) { $agentProd } else { $managerProd }
+$version     = if ($primaryProd -and $primaryProd.version) { $primaryProd.version } else { $null }
+
+$agentSvcRunning = (@($services | Where-Object { $_.display_name -notlike '*Agent Manager*' -and $_.status -eq 'Running' })).Count -gt 0
+$anySvcRunning   = (@($services | Where-Object { $_.status -eq 'Running' })).Count -gt 0
+$installed       = ($products.Count -gt 0) -or ($services.Count -gt 0)
+
+if (-not $installed) {
+    $res = [PSCustomObject]@{
+        state            = 'not_installed'
+        healthy          = $false
+        version          = $null
+        summary          = 'ControlUp Edge DX is not installed.'
+        deferred_cleared = $false
+        details          = [PSCustomObject]@{ products = @(); services = @() }
+        checks           = @()
+    }
+    $res | ConvertTo-Json -Depth 6 | Set-Content -Path $env:LAB_RESULT_FILE -Encoding UTF8
+    exit 3
+}
+
+$healthy = $anySvcRunning
+$summary = if ($agentSvcRunning) {
+    'ControlUp Edge DX agent and Agent Manager are running.'
+} elseif ($anySvcRunning) {
+    'ControlUp Agent Manager is running; waiting for SIP Agent registration.'
+} else {
+    'ControlUp Edge DX is installed, but its services are stopped.'
+}
+
+$res = [PSCustomObject]@{
+    state            = 'installed'
+    healthy          = $healthy
+    version          = $version
+    summary          = $summary
+    deferred_cleared = $agentSvcRunning
+    details          = [PSCustomObject]@{ products = $products; services = $services }
+    checks           = $checks
+}
+$res | ConvertTo-Json -Depth 6 | Set-Content -Path $env:LAB_RESULT_FILE -Encoding UTF8
+if ($healthy) { exit 0 } else { exit 1 }
+'''
+
+[os.windows.uninstall]
+timeout_secs = 600
+script = '''
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$logPath = Join-Path $env:LAB_LOG_DIR 'uninstall.log'
+
+$regPaths = @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+$items = @(Get-ItemProperty $regPaths -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName -like '*ControlUp*' -and $_.PSChildName -match '^\{[0-9A-Fa-f-]+\}$' })
+
+# Uninstall Agent Manager FIRST so it does not reinstall the SIP Agent mid-removal.
+$ordered = @($items | Sort-Object @{ Expression = { if ($_.DisplayName -like '*Agent Manager*') { 0 } else { 1 } } }, DisplayName)
+
+foreach ($item in $ordered) {
+    $guid = [string]$item.PSChildName
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+    $psi.Arguments = "/x $guid /qn /norestart /l*v+ `"$logPath`""
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $proc.WaitForExit()
+    $code = $proc.ExitCode
+    if ($code -ne 0 -and $code -ne 1605 -and $code -ne 3010 -and $code -ne 1641) {
+        [Console]::Error.WriteLine("Failed to uninstall $($item.DisplayName) ($guid): msiexec exited $code.")
+        exit $code
+    }
+}
+Write-Output 'ControlUp products uninstalled.'
+'''
+
+[[os.windows.logs.paths]]
+root = 'C:\Program Files\ControlUp'
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+
+[[os.windows.logs.paths]]
+root = 'C:\Program Files (x86)\ControlUp'
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+
+[[os.windows.logs.paths]]
+root = 'C:\ProgramData\ControlUp'
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+
+[[os.windows.logs.paths]]
+root = 'C:\Program Files\Smart-X'
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+
+[[os.windows.logs.paths]]
+root = 'C:\ProgramData\Smart-X'
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+
+[os.windows.logs.native.windows_event_log]
+output_file = "Event Log/ControlUp events.txt"
+providers = ["SIP Agent", "ControlUp SIP Agent", "ControlUp Agent Manager"]
+log_name_globs = ["*ControlUp*", "*SIP*"]
+msi_match_regex = '(?i)controlup|sip\s*agent|avacee'
+max_events_per_source = 2500
+
+# Optional fallback if an admin switches Windows to mode = "guided".
+[os.windows.guided]
+steps = [
+  "Download **agentmanagersetup.msi** from the ControlUp Edge DX portal.",
+  "Open an elevated Command Prompt and run `msiexec /i agentmanagersetup.msi /qn DEVREGCODE=<code> TENANT=<tenant> ALLUSERS=1`.",
+  "Confirm the **ControlUp Agent Manager** service is running in `services.msc`.",
+]
+
+# ===========================================================================
+# Linux (sip-install-v2.sh + systemd/dpkg/rpm + pre_image_generalize + journald)
+# ===========================================================================
+
+[os.linux]
+mode = "automatic"
+shell = "sh"
+
+[os.linux.artifact]
+default_source = "download"
+default_url = "https://downloads.sip.controlup.com/sip-install-v2.sh"
+fallback_filename = "sip-install-v2.sh"
+cache_ttl_hours = 24
+magic_check = "elf_or_script"
+max_bytes = 536870912
+guest_cleanup = true
+
+[os.linux.install]
+timeout_secs = 1200
+post_check_wait_secs = 90
+needs_artifact = true
+script = '''
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+
+if [ -n "${LAB_PARAM_PROXY_TEST_IP:-}" ] && [ -z "${LAB_PARAM_PROXY:-}" ]; then
+    echo "proxy_test_ip (-x) requires proxy (-p)." >&2
+    exit 1
+fi
+
+set -- -t "$LAB_PARAM_TENANT" -d "$LAB_PARAM_REG_CODE"
+[ -n "${LAB_PARAM_DEVICE_GROUP:-}" ]  && set -- "$@" -g "$LAB_PARAM_DEVICE_GROUP"
+[ -n "${LAB_PARAM_PROXY:-}" ]         && set -- "$@" -p "$LAB_PARAM_PROXY"
+[ -n "${LAB_PARAM_PROXY_TEST_IP:-}" ] && set -- "$@" -x "$LAB_PARAM_PROXY_TEST_IP"
+
+rc=0
+/bin/sh "$LAB_ARTIFACT" "$@" || rc=$?
+if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+    echo "Installer could not download the Linux agent archive from ControlUp (exit $rc). Check VM internet access or proxy settings." >&2
+fi
+exit "$rc"
+'''
+
+[os.linux.health_check]
+timeout_secs = 60
+script = '''
+set -u
+
+pkgs=""
+if command -v dpkg-query >/dev/null 2>&1; then
+    pkgs="$(dpkg-query -W -f='${Package}\t${Version}\t${Status}\n' 2>/dev/null | grep -iE 'controlup|avacee' | grep 'install ok installed' || true)"
+elif command -v rpm >/dev/null 2>&1; then
+    pkgs="$(rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\tinstalled\n' 2>/dev/null | grep -iE 'controlup|avacee' || true)"
+fi
+
+units="$(systemctl list-units --type=service --all --no-legend --plain 2>/dev/null | grep -iE 'controlup|avacee' | awk '{print $1}'; \
+         systemctl list-unit-files --type=service --no-legend 2>/dev/null | grep -iE 'controlup|avacee' | awk '{print $1}')"
+units="$(printf '%s\n' "$units" | grep -v '@\.service$' | sort -u | grep -v '^$' || true)"
+
+binary_present=0
+[ -x /usr/local/avacee/sipagent ] && binary_present=1
+
+unit_rows=""
+any_running=0
+for u in $units; do
+    active="$(systemctl show -p ActiveState --value "$u" 2>/dev/null || echo unknown)"
+    sub="$(systemctl show -p SubState --value "$u" 2>/dev/null || echo unknown)"
+    file_state="$(systemctl show -p UnitFileState --value "$u" 2>/dev/null || echo unknown)"
+    norm="Stopped"
+    case "$active:$sub:$file_state" in
+        active:running:*)   norm="Running"; any_running=1 ;;
+        active:exited:*)    norm="Exited" ;;
+        activating:*)       norm="Starting" ;;
+        deactivating:*)     norm="Stopping" ;;
+        failed:*)           norm="Failed" ;;
+        *:*:masked)         norm="Masked" ;;
+    esac
+    unit_rows="${unit_rows}${u}	${norm}
+"
+done
+
+# Extract version from package first; fall back to bounded siplog.log read or journalctl
+# (matching real formats: "Worker StartAsync Version:", "Agent version: X, Agent build: Y",
+# and journald "[ControlUp Edge DX Agent X]").
+version=""
+if [ -n "$pkgs" ]; then
+    version="$(printf '%s\n' "$pkgs" | grep -iv 'manager' | head -n1 | cut -f2 || true)"
+    [ -z "$version" ] && version="$(printf '%s\n' "$pkgs" | head -n1 | cut -f2 || true)"
+fi
+if [ -z "$version" ] && [ -r /var/log/avacee/siplog.log ]; then
+    sample="$({ head -c 262144 /var/log/avacee/siplog.log; printf '\n'; tail -c 1048576 /var/log/avacee/siplog.log; } 2>/dev/null || true)"
+    version="$(printf '%s\n' "$sample" | sed -nE 's/.*Worker StartAsync Version:[[:space:]]*([0-9]+(\.[0-9]+){1,3}).*/\1/p' | tail -n1 || true)"
+    if [ -z "$version" ]; then
+        version="$(printf '%s\n' "$sample" | sed -nE 's/.*Agent version:[[:space:]]*([0-9]+(\.[0-9]+){1,3})[,[:space:]]+Agent build:[[:space:]]*([0-9]+).*/\1.\3/p' | tail -n1 || true)"
+    fi
+    if [ -z "$version" ]; then
+        version="$(printf '%s\n' "$sample" | sed -nE 's/.*Agent version:[[:space:]]*([0-9]+(\.[0-9]+){1,3}).*/\1/p' | tail -n1 || true)"
+    fi
+fi
+if [ -z "$version" ] && command -v journalctl >/dev/null 2>&1; then
+    jout="$(journalctl -u avaceesip.service -n 200 --no-pager 2>/dev/null || true)"
+    version="$(printf '%s\n' "$jout" | sed -nE 's/.*\[ControlUp Edge DX Agent[[:space:]]+([0-9]+(\.[0-9]+){1,3})\].*/\1/p' | tail -n1 || true)"
+    if [ -z "$version" ]; then
+        version="$(printf '%s\n' "$jout" | sed -nE 's/.*Worker StartAsync Version:[[:space:]]*([0-9]+(\.[0-9]+){1,3}).*/\1/p' | tail -n1 || true)"
+    fi
+fi
+
+installed=0
+if [ -n "$pkgs" ] || [ -n "$units" ] || [ "$binary_present" -eq 1 ]; then
+    installed=1
+fi
+
+export CU_PKGS="$pkgs" CU_UNITS="$unit_rows" CU_BIN="$binary_present" \
+       CU_VER="$version" CU_INST="$installed" CU_RUN="$any_running"
+
+if command -v python3 >/dev/null 2>&1; then
+python3 - <<'PY'
+import json, os
+
+installed = os.environ["CU_INST"] == "1"
+running = os.environ["CU_RUN"] == "1"
+version = os.environ["CU_VER"] or None
+checks = []
+for line in os.environ["CU_PKGS"].splitlines():
+    if not line.strip():
+        continue
+    parts = line.split("\t")
+    checks.append({"name": f"Package: {parts[0]}", "status": "ok", "detail": parts[1] if len(parts) > 1 else "installed"})
+for line in os.environ["CU_UNITS"].splitlines():
+    if not line.strip():
+        continue
+    u, st = line.split("\t", 1)
+    checks.append({"name": f"Service: {u}", "status": "ok" if st == "Running" else "warn", "detail": st})
+if os.environ["CU_BIN"] == "1":
+    checks.append({"name": "Binary: /usr/local/avacee/sipagent", "status": "ok", "detail": "Present"})
+
+if not installed:
+    out = {
+        "state": "not_installed",
+        "healthy": False,
+        "version": None,
+        "summary": "ControlUp Edge DX is not installed.",
+        "deferred_cleared": False,
+        "checks": [],
+    }
+elif running:
+    out = {
+        "state": "installed",
+        "healthy": True,
+        "version": version,
+        "summary": "ControlUp Edge DX agent is installed and its service is running.",
+        "deferred_cleared": True,
+        "checks": checks,
+    }
+else:
+    out = {
+        "state": "installed",
+        "healthy": False,
+        "version": version,
+        "summary": "ControlUp Edge DX is installed, but its service is not running.",
+        "deferred_cleared": False,
+        "checks": checks,
+    }
+
+with open(os.environ["LAB_RESULT_FILE"], "w", encoding="utf-8") as fh:
+    json.dump(out, fh)
+PY
+else
+    if [ "$installed" -eq 0 ]; then
+        printf '{"state":"not_installed","healthy":false,"summary":"ControlUp Edge DX is not installed."}\n' > "$LAB_RESULT_FILE"
+    elif [ "$any_running" -eq 1 ]; then
+        printf '{"state":"installed","healthy":true,"summary":"ControlUp Edge DX agent is installed and its service is running."}\n' > "$LAB_RESULT_FILE"
+    else
+        printf '{"state":"installed","healthy":false,"summary":"ControlUp Edge DX is installed, but its service is not running."}\n' > "$LAB_RESULT_FILE"
+    fi
+fi
+
+if [ "$installed" -eq 0 ]; then exit 3
+elif [ "$any_running" -eq 1 ]; then exit 0
+else exit 1
+fi
+'''
+
+[os.linux.pre_image_generalize]
+timeout_secs = 120
+script = '''
+set -eu
+# Parity with legacy crates/labd/src/images/custom.rs (linux_generalize_script):
+# stop the agent, scrub per-device identity/cache/logs, keep avaceesip enabled
+# so every clone created from the base image registers as a distinct device.
+systemctl stop avaceesip.service 2>/dev/null || true
+pkill -x sipagent 2>/dev/null || true
+
+rm -rf /usr/local/avacee/sip_agent/cachefiles/* \
+       /usr/local/ControlUp/EdgeDx/device_group.txt \
+       /usr/local/ControlUp/EdgeDx/device_tags.txt \
+       /usr/local/ControlUp/EdgeDx/Scheduler/* \
+       /var/log/avacee/*
+
+settings="/usr/local/avacee/sip_agent/settings.json"
+if [ -s "$settings" ] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$settings" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as fh:
+    raw = fh.read().strip()
+if not raw:
+    sys.exit(0)
+data = json.loads(raw)
+if isinstance(data, dict) and "device_id" in data:
+    del data["device_id"]
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+PY
+fi
+
+if [ -f /etc/systemd/system/avaceesip.service ]; then
+    systemctl enable avaceesip.service 2>/dev/null || true
+fi
+
+printf '{"ready_for_clones":true,"summary":"Cleared ControlUp Edge DX device_id and caches; service remains enabled for clone first boot."}\n' > "$LAB_RESULT_FILE"
+'''
+
+[os.linux.uninstall]
+timeout_secs = 600
+script = '''
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+
+# 1. Purge matching OS packages (Agent Manager first).
+if command -v dpkg-query >/dev/null 2>&1; then
+    pkgs="$(dpkg-query -W -f='${Package}\n' 2>/dev/null | grep -iE 'controlup|avacee' || true)"
+    ordered="$(printf '%s\n' "$pkgs" | grep -i 'manager' || true; printf '%s\n' "$pkgs" | grep -iv 'manager' || true)"
+    for p in $ordered; do
+        apt-get purge -y -o DPkg::Lock::Timeout=300 "$p" || dpkg --purge "$p"
+    done
+elif command -v rpm >/dev/null 2>&1; then
+    pkgs="$(rpm -qa --qf '%{NAME}\n' 2>/dev/null | grep -iE 'controlup|avacee' || true)"
+    ordered="$(printf '%s\n' "$pkgs" | grep -i 'manager' || true; printf '%s\n' "$pkgs" | grep -iv 'manager' || true)"
+    for p in $ordered; do
+        if command -v dnf >/dev/null 2>&1; then dnf remove -y "$p"
+        elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive rm "$p"
+        else rpm -e "$p"
+        fi
+    done
+fi
+
+# 2. Remove sip-install-v2.sh artifacts.
+systemctl disable --now avaceesip.service 2>/dev/null || true
+pkill -x sipagent 2>/dev/null || true
+rm -f /etc/systemd/system/avaceesip.service
+
+for link in /usr/lib/libedgesdk.so /lib/libedgesdk.so; do
+    if [ -L "$link" ]; then
+        target="$(readlink -f "$link" 2>/dev/null || true)"
+        case "$target" in
+            /usr/local/avacee/*) rm -f "$link" ;;
+        esac
+    fi
+done
+
+rm -rf /usr/local/avacee /var/log/avacee /usr/local/ControlUp
+systemctl daemon-reload 2>/dev/null || true
+systemctl reset-failed 2>/dev/null || true
+'''
+
+[[os.linux.logs.paths]]
+root = "/var/log/avacee"
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+
+[[os.linux.logs.paths]]
+root = "/var/log"
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+max_depth = 4
+path_regex = '(?i)controlup|avacee'
+
+[[os.linux.logs.paths]]
+root = "/usr/local"
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+max_depth = 4
+path_regex = '(?i)controlup|avacee'
+
+[[os.linux.logs.paths]]
+root = "/opt"
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+max_depth = 4
+path_regex = '(?i)controlup|avacee'
+
+[os.linux.logs.native.journald]
+unit_patterns = ["*controlup*", "*avacee*"]
+max_lines_per_unit = 50000
+
+# ===========================================================================
+# macOS (.pkg + 0600 ControlUpEdgeDX.json via osascript JXA + trap + BSD stat)
+# ===========================================================================
+
+[os.mac_os]
+mode = "automatic"
+shell = "sh"
+
+[os.mac_os.artifact]
+default_source = "download"
+default_url = "https://downloads.sip.controlup.com/ControlUp%20Agent%20Manager.pkg"
+fallback_filename = "ControlUp-Agent-Manager.pkg"
+cache_ttl_hours = 24
+magic_check = "pkg_xar"
+max_bytes = 536870912
+guest_cleanup = true
+
+[os.mac_os.install]
+timeout_secs = 1200
+post_check_wait_secs = 90
+needs_artifact = true
+script = '''
+set -eu
+umask 077
+
+CONFIG_PATH="/tmp/ControlUpEdgeDX.json"
+cleanup() {
+    sudo rm -f "$CONFIG_PATH" 2>/dev/null || rm -f "$CONFIG_PATH" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+# Remove any stale file or symlink before writing credentials.
+cleanup
+
+# Write /tmp/ControlUpEdgeDX.json via built-in osascript (JXA) reading
+# NSProcessInfo.environment: zero secrets in `ps` args and zero Xcode CLT dependency.
+/usr/bin/osascript -l JavaScript <<'JXA'
+ObjC.import('Foundation');
+const env = $.NSProcessInfo.processInfo.environment;
+const get = (k) => {
+    const v = env.objectForKey(k);
+    return v ? ObjC.unwrap(v) : '';
+};
+const payload = {
+    'Tenant': get('LAB_PARAM_TENANT'),
+    'Device Registration Code': get('LAB_PARAM_REG_CODE'),
+};
+const group = get('LAB_PARAM_DEVICE_GROUP');
+if (group) payload['Device Group'] = group;
+const json = JSON.stringify(payload);
+const ns = $.NSString.stringWithString(json);
+const ok = ns.writeToFileAtomicallyEncodingError('/tmp/ControlUpEdgeDX.json', true, $.NSUTF8StringEncoding, null);
+if (!ok) { throw new Error('Failed to write /tmp/ControlUpEdgeDX.json'); }
+JXA
+
+sudo chmod 0600 "$CONFIG_PATH"
+sudo installer -pkg "$LAB_ARTIFACT" -target /
+'''
+
+[os.mac_os.health_check]
+timeout_secs = 60
+script = '''
+set -u
+
+pkgs="$(pkgutil --pkgs 2>/dev/null | grep -iE 'controlup|avacee|sip' | grep -iv '^com\.apple\.' || true)"
+pkg_rows=""
+for p in $pkgs; do
+    ver="$(pkgutil --pkg-info "$p" 2>/dev/null | awk -F': ' '/^version:/{print $2; exit}')"
+    pkg_rows="${pkg_rows}${p}	${ver}
+"
+done
+
+launch_list="$(sudo launchctl list 2>/dev/null || true)"
+daemon_rows=""
+seen_labels=""
+any_running=0
+for plist in /Library/LaunchDaemons/*.plist; do
+    [ -f "$plist" ] || continue
+    base="$(basename "$plist" .plist)"
+    label="$(/usr/libexec/PlistBuddy -c 'Print :Label' "$plist" 2>/dev/null || printf '%s' "$base")"
+    case "$label" in com.apple.*) continue ;; esac
+    if printf '%s\n%s\n' "$base" "$label" | grep -qiE 'controlup|avacee|sip'; then
+        pid="$(printf '%s\n' "$launch_list" | awk -v lbl="$label" '$3 == lbl {print $1; exit}')"
+        seen_labels="${seen_labels}|${label}|"
+        if [ -n "$pid" ] && [ "$pid" != "-" ]; then
+            daemon_rows="${daemon_rows}${label}	Running
+"
+            any_running=1
+        else
+            daemon_rows="${daemon_rows}${label}	Stopped
+"
+        fi
+    fi
+done
+
+# Also scan launchctl list directly for matching labels whose plist name differs.
+while IFS= read -r line; do
+    lbl="$(printf '%s\n' "$line" | awk '{print $3}')"
+    pid="$(printf '%s\n' "$line" | awk '{print $1}')"
+    [ -n "$lbl" ] || continue
+    case "$lbl" in com.apple.*) continue ;; esac
+    case "$seen_labels" in *"|${lbl}|"*) continue ;; esac
+    if printf '%s\n' "$lbl" | grep -qiE 'controlup|avacee|sip'; then
+        seen_labels="${seen_labels}|${lbl}|"
+        if [ -n "$pid" ] && [ "$pid" != "-" ]; then
+            daemon_rows="${daemon_rows}${lbl}	Running
+"
+            any_running=1
+        else
+            daemon_rows="${daemon_rows}${lbl}	Stopped
+"
+        fi
+    fi
+done <<EOF
+$launch_list
+EOF
+
+dir_present=0
+for d in "/Library/Application Support/ControlUp" "/usr/local/avacee" /Applications/ControlUp*.app; do
+    [ -e "$d" ] && dir_present=1
+done
+
+installed=0
+if [ -n "$pkg_rows" ] || [ -n "$daemon_rows" ] || [ "$dir_present" -eq 1 ]; then
+    installed=1
+fi
+
+export CU_PKGS="$pkg_rows" CU_DAEMONS="$daemon_rows" CU_INST="$installed" CU_RUN="$any_running"
+
+/usr/bin/osascript -l JavaScript <<'JXA'
+ObjC.import('Foundation');
+const env = $.NSProcessInfo.processInfo.environment;
+const get = (k) => { const v = env.objectForKey(k); return v ? ObjC.unwrap(v) : ''; };
+
+const installed = get('CU_INST') === '1';
+const running = get('CU_RUN') === '1';
+const checks = [];
+let agentVer = null;
+let managerVer = null;
+
+for (const line of get('CU_PKGS').split('\n')) {
+    if (!line.trim()) continue;
+    const [id, ver] = line.split('\t');
+    checks.push({ name: `Receipt: ${id}`, status: 'ok', detail: ver || 'Installed' });
+    if (/manager/i.test(id)) { if (!managerVer && ver) managerVer = ver; }
+    else { if (!agentVer && ver) agentVer = ver; }
+}
+for (const line of get('CU_DAEMONS').split('\n')) {
+    if (!line.trim()) continue;
+    const [lbl, st] = line.split('\t');
+    checks.push({ name: `Daemon: ${lbl}`, status: st === 'Running' ? 'ok' : 'warn', detail: st });
+}
+
+const out = !installed
+    ? { state: 'not_installed', healthy: false, version: null, summary: 'ControlUp Edge DX is not installed.', deferred_cleared: false, checks: [] }
+    : running
+    ? { state: 'installed', healthy: true, version: agentVer || managerVer, summary: 'ControlUp Edge DX daemon is running.', deferred_cleared: true, checks }
+    : { state: 'installed', healthy: false, version: agentVer || managerVer, summary: 'ControlUp Edge DX is installed, but its daemon is stopped.', deferred_cleared: false, checks };
+
+const ns = $.NSString.stringWithString(JSON.stringify(out));
+ns.writeToFileAtomicallyEncodingError(get('LAB_RESULT_FILE'), true, $.NSUTF8StringEncoding, null);
+JXA
+
+if [ "$installed" -eq 0 ]; then exit 3
+elif [ "$any_running" -eq 1 ]; then exit 0
+else exit 1
+fi
+'''
+
+[os.mac_os.uninstall]
+timeout_secs = 600
+script = '''
+set -eu
+
+for plist in /Library/LaunchDaemons/*.plist; do
+    [ -f "$plist" ] || continue
+    base="$(basename "$plist" .plist)"
+    label="$(/usr/libexec/PlistBuddy -c 'Print :Label' "$plist" 2>/dev/null || printf '%s' "$base")"
+    case "$label" in com.apple.*) continue ;; esac
+    if printf '%s\n%s\n' "$base" "$label" | grep -qiE 'controlup|avacee|sip'; then
+        sudo launchctl bootout system "$plist" 2>/dev/null || sudo launchctl unload -w "$plist" 2>/dev/null || true
+        sudo rm -f "$plist"
+    fi
+done
+
+# Terminate remaining agent processes without killing this uninstall shell,
+# escalating to SIGKILL after 1 second if needed.
+pids="$(ps -ax -o pid=,args= 2>/dev/null | grep -iE 'controlup|avacee|sipagent' | grep -vE 'testlab-run-|grep' | awk -v s="$$" -v p="$PPID" '$1 != s && $1 != p {print $1}' || true)"
+if [ -n "$pids" ]; then
+    sudo kill -TERM $pids 2>/dev/null || true
+    sleep 1
+    pids="$(ps -ax -o pid=,args= 2>/dev/null | grep -iE 'controlup|avacee|sipagent' | grep -vE 'testlab-run-|grep' | awk -v s="$$" -v p="$PPID" '$1 != s && $1 != p {print $1}' || true)"
+    [ -n "$pids" ] && sudo kill -KILL $pids 2>/dev/null || true
+fi
+sudo rm -rf "/Library/Application Support/ControlUp" "/Library/Logs/ControlUp" \
+            /usr/local/avacee /Applications/ControlUp*.app /tmp/ControlUpEdgeDX.json
+
+pkgs="$(pkgutil --pkgs 2>/dev/null | grep -iE 'controlup|avacee|sip' | grep -iv '^com\.apple\.' || true)"
+ordered="$(printf '%s\n' "$pkgs" | grep -i 'manager' || true; printf '%s\n' "$pkgs" | grep -iv 'manager' || true)"
+for p in $ordered; do
+    sudo pkgutil --forget "$p" 2>/dev/null || true
+done
+'''
+
+[[os.mac_os.logs.paths]]
+root = "/Library/Logs/ControlUp"
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+
+[[os.mac_os.logs.paths]]
+root = "/Library/Application Support/ControlUp"
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+
+[[os.mac_os.logs.paths]]
+root = "/Library/Application Support"
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+max_depth = 3
+path_regex = '(?i)controlup|avacee'
+
+[[os.mac_os.logs.paths]]
+root = "/Library/Logs"
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+max_depth = 3
+path_regex = '(?i)controlup|avacee|sip'
+
+[[os.mac_os.logs.paths]]
+root = "/var/log"
+extensions = [".log", ".txt", ".json", ".xml", ".config"]
+include_rotated = true
+max_depth = 3
+path_regex = '(?i)controlup|avacee|sip'
+
+[os.mac_os.logs.native.macos_unified_log]
+output_file = "Unified Log/ControlUp unified.log"
+predicate = 'subsystem CONTAINS[c] "controlup" OR process CONTAINS[c] "sipagent" OR process CONTAINS[c] "AgentManager"'
+last = "24h"
+max_bytes = 20971520
+
+# ===========================================================================
+# Bonus Day-2 Custom Actions (beyond legacy install/uninstall/status/logs)
+# ===========================================================================
+
+[[actions]]
+slug = "restart"
+label = "Restart agent"
+description = "Restart ControlUp Edge DX services and recheck health."
+confirm = false
+requires_installed = true
+recheck_health = true
+
+[actions.os.windows]
+shell = "powershell"
+timeout_secs = 120
+script = '''
+$svcs = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*ControlUp*' -or $_.DisplayName -like '*ControlUp*' })
+if ($svcs.Count -eq 0) { throw 'No ControlUp services found.' }
+foreach ($s in $svcs) { Restart-Service -Name $s.Name -Force }
+Write-Output "Restarted $($svcs.Count) ControlUp service(s)."
+'''
+
+[actions.os.linux]
+shell = "sh"
+timeout_secs = 120
+script = '''
+set -eu
+systemctl restart avaceesip.service
+echo "Restarted avaceesip.service."
+'''
+
+[actions.os.mac_os]
+shell = "sh"
+timeout_secs = 120
+script = '''
+set -eu
+found=0
+for plist in /Library/LaunchDaemons/*.plist; do
+    [ -f "$plist" ] || continue
+    base="$(basename "$plist" .plist)"
+    label="$(/usr/libexec/PlistBuddy -c 'Print :Label' "$plist" 2>/dev/null || printf '%s' "$base")"
+    case "$label" in com.apple.*) continue ;; esac
+    if printf '%s\n%s\n' "$base" "$label" | grep -qiE 'controlup|avacee|sip'; then
+        sudo launchctl kickstart -k "system/$label"
+        found=1
+    fi
+done
+[ "$found" -eq 1 ] || { echo "No ControlUp LaunchDaemons found." >&2; exit 1; }
+'''
+
+[[actions]]
+slug = "toggle-debug-logging"
+label = "Set log level"
+description = "Switch Edge DX diagnostic verbosity between info and debug."
+confirm = false
+requires_installed = true
+recheck_health = false
+
+[[actions.params]]
+key = "level"
+label = "Log level"
+kind = "enum"
+values = ["info", "debug"]
+default = "debug"
+required = true
+
+[actions.os.windows]
+shell = "powershell"
+timeout_secs = 60
+script = '''
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$cfg = 'C:\ProgramData\ControlUp\AgentManager\settings.json'
+if (-not (Test-Path $cfg)) { throw "Settings file not found at $cfg." }
+$obj = Get-Content -Raw $cfg | ConvertFrom-Json
+$obj | Add-Member -NotePropertyName 'log_level' -NotePropertyValue $env:LAB_PARAM_LEVEL -Force
+$obj | ConvertTo-Json -Depth 6 | Set-Content -Path $cfg -Encoding UTF8
+Write-Output "Set ControlUp log_level=$($env:LAB_PARAM_LEVEL)."
+'''
+
+[actions.os.linux]
+shell = "sh"
+timeout_secs = 60
+script = '''
+set -eu
+cfg="/usr/local/avacee/sip_agent/settings.json"
+[ -f "$cfg" ] || { echo "Settings file not found at $cfg." >&2; exit 1; }
+python3 - "$cfg" "$LAB_PARAM_LEVEL" <<'PY'
+import json, sys
+path, level = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+data["log_level"] = level
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+PY
+systemctl restart avaceesip.service
+echo "Set ControlUp log_level=$LAB_PARAM_LEVEL and restarted avaceesip.service."
+'''
+
+[actions.os.mac_os]
+shell = "sh"
+timeout_secs = 60
+script = '''
+set -eu
+cfg="/Library/Application Support/ControlUp/AgentManager/settings.json"
+[ -f "$cfg" ] || { echo "Settings file not found at $cfg." >&2; exit 1; }
+sudo /usr/bin/osascript -l JavaScript - "$cfg" "$LAB_PARAM_LEVEL" <<'JXA'
+ObjC.import('Foundation');
+function run(argv) {
+    const path = argv[0], level = argv[1];
+    const raw = ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null));
+    const data = JSON.parse(raw);
+    data.log_level = level;
+    $.NSString.stringWithString(JSON.stringify(data, null, 2))
+        .writeToFileAtomicallyEncodingError(path, true, $.NSUTF8StringEncoding, null);
+}
+JXA
+echo "Set ControlUp log_level=$LAB_PARAM_LEVEL."
+'''

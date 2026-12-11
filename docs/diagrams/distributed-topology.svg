@@ -90,7 +90,7 @@
     <g filter="url(#card-shadow)">
       <rect x="44" y="286" width="236" height="148" rx="10" fill="#162033" stroke="#334155" stroke-width="1.2"/>
     </g>
-    <text x="58" y="308" class="sans card-title">labctl CLI &amp; Remote MCP</text>
+    <text x="58" y="308" class="sans card-title">labctl &amp; Remote MCP</text>
     <rect x="206" y="294" width="62" height="18" rx="9" fill="#2e1065"/>
     <text x="215" y="306.5" class="sans pill" fill="#ddd6fe">50 tools</text>
     <text x="58" y="328" class="mono code" fill="#a78bfa">POST /mcp (Streamable HTTP)</text>
@@ -138,7 +138,7 @@
   <!-- =================================================================== -->
   <g id="col-controller">
     <rect x="376" y="88" width="424" height="654" rx="14" fill="url(#ctrl-grad)" stroke="#4f46e5" stroke-width="1.5"/>
-    <rect x="392" y="102" width="234" height="22" rx="11" fill="#1e1b4b" stroke="#6366f1" stroke-width="0.9"/>
+    <rect x="392" y="102" width="308" height="22" rx="11" fill="#1e1b4b" stroke="#6366f1" stroke-width="0.9"/>
     <text x="404" y="117" class="sans zone" fill="#c7d2fe">CENTRAL CONTROL PLANE (COMPOSE / BIN)</text>
 
     <!-- labd Pure Controller -->
@@ -176,9 +176,9 @@
     <g filter="url(#card-shadow)">
       <rect x="392" y="380" width="392" height="104" rx="10" fill="#162033" stroke="#334155" stroke-width="1.2"/>
     </g>
-    <text x="408" y="402" class="sans card-title">guacd 1.6.0 — Console Relay</text>
-    <rect x="614" y="388" width="156" height="18" rx="9" fill="#451a03"/>
-    <text x="622" y="400.5" class="mono pill" fill="#fde68a">network_mode: service:labd</text>
+    <text x="408" y="402" class="sans card-title">guacd 1.6.0 (Console)</text>
+    <rect x="582" y="388" width="188" height="18" rx="9" fill="#451a03"/>
+    <text x="592" y="400.5" class="mono pill" fill="#fde68a">network_mode: service:labd</text>
     <text x="408" y="423" class="sans body">Shares labd loopback (127.0.0.1:4822) — zero host networking</text>
     <text x="408" y="443" class="sans body">Lazy single-use TcpBridge (127.0.0.1:&lt;ephemeral&gt;) per session</text>
     <text x="408" y="463" class="sans meta">Central .guac recordings (0600) • Live read-only Watch joins</text>
@@ -192,7 +192,7 @@
     <text x="678" y="520.5" class="mono pill" fill="#99f6e4">Single-Active</text>
     <text x="408" y="543" class="sans body">PgAdvisoryLock startup leader lock + self-fencing keepalive</text>
     <text x="408" y="563" class="sans body">sqlx 0.9 pool (rustls + aws-lc-rs) • REPEATABLE READ paging</text>
-    <text x="408" y="583" class="sans meta">Tables: nodes • machines • images • packs • runbooks • sessions • audit</text>
+    <text x="408" y="583" class="sans meta">Tables: nodes • machines • images • packs • runbooks • sessions</text>
 
     <!-- ArtifactStore -->
     <g filter="url(#card-shadow)">
@@ -248,7 +248,7 @@
 
     <!-- Compute Fleet Container -->
     <rect x="876" y="292" width="456" height="450" rx="14" fill="#111827" stroke="#6366f1" stroke-width="1.3"/>
-    <rect x="892" y="306" width="298" height="22" rx="11" fill="#1e1b4b" stroke="#6366f1" stroke-width="0.9"/>
+    <rect x="892" y="306" width="372" height="22" rx="11" fill="#1e1b4b" stroke="#6366f1" stroke-width="0.9"/>
     <text x="904" y="321" class="sans zone" fill="#c7d2fe">OUTBOUND COMPUTE NODES (ZERO INBOUND PORTS)</text>
 
     <!-- Linux KVM Worker Card -->

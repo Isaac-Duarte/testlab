@@ -46,7 +46,7 @@
   <!-- BAND 1: AUTHORING, PROFILES, SEALED SECRETS & RBAC                  -->
   <!-- =================================================================== -->
   <rect x="28" y="86" width="1304" height="194" rx="14" fill="#111827" stroke="#8b5cf6" stroke-width="1.3"/>
-  <rect x="44" y="100" width="388" height="22" rx="11" fill="#2e1065" stroke="#8b5cf6" stroke-width="0.9"/>
+  <rect x="44" y="100" width="432" height="22" rx="11" fill="#2e1065" stroke="#8b5cf6" stroke-width="0.9"/>
   <text x="56" y="115" class="sans zone" fill="#ddd6fe">1. AUTHORING, PACK PROFILES &amp; SEALED SECRETS (ADR-0008)</text>
 
   <rect x="866" y="100" width="450" height="22" rx="11" fill="#451a03" stroke="#f59e0b" stroke-width="0.8"/>
@@ -58,8 +58,8 @@
   </g>
   <text x="58" y="158" class="sans card-title">Three Portable Authoring Paths</text>
   <text x="58" y="180" class="sans body">• Admin Web UI visual editor + TOML import/export</text>
-  <text x="58" y="200" class="mono code" fill="#7dd3fc">labctl pack import|export  (.pack.toml / .runbook.toml)</text>
-  <text x="58" y="220" class="sans body">• Optional packs_dir GitOps sync (read-only in UI)</text>
+  <text x="58" y="198" class="mono code" fill="#7dd3fc">labctl pack import|export (.pack/.runbook.toml)</text>
+  <text x="58" y="218" class="sans body">• Optional packs_dir GitOps sync (read-only UI)</text>
   <text x="58" y="246" class="sans meta">schema_version = 1 • Zero secrets in TOML or Git</text>
 
   <line x1="404" y1="200" x2="444" y2="200" stroke="#a78bfa" stroke-width="2" marker-end="url(#arr-violet)"/>
@@ -95,7 +95,7 @@
   <!-- BAND 2: GuestScriptRunner EPHEMERAL EXECUTION & SCRUBBING           -->
   <!-- =================================================================== -->
   <rect x="28" y="310" width="1304" height="252" rx="14" fill="#111827" stroke="#38bdf8" stroke-width="1.3"/>
-  <rect x="44" y="324" width="440" height="22" rx="11" fill="#082f49" stroke="#0369a1" stroke-width="0.9"/>
+  <rect x="44" y="324" width="496" height="22" rx="11" fill="#082f49" stroke="#0369a1" stroke-width="0.9"/>
   <text x="56" y="339" class="sans zone" fill="#7dd3fc">2. GuestScriptRunner — EPHEMERAL 0700/0600 DELIVERY &amp; SCRUBBING</text>
 
   <!-- Left: Safety Snapshot & Artifact Delivery -->
@@ -150,7 +150,7 @@
   <!-- BAND 3: HEALTH CHECKS, HYBRID LOG COLLECTOR & MakeImage/MULTI-PACK  -->
   <!-- =================================================================== -->
   <rect x="28" y="592" width="1304" height="220" rx="14" fill="#111827" stroke="#14b8a6" stroke-width="1.3"/>
-  <rect x="44" y="606" width="490" height="22" rx="11" fill="#042f2e" stroke="#14b8a6" stroke-width="0.9"/>
+  <rect x="44" y="606" width="548" height="22" rx="11" fill="#042f2e" stroke="#14b8a6" stroke-width="0.9"/>
   <text x="56" y="621" class="sans zone" fill="#5eead4">3. STRUCTURED HEALTH, 3-LAYER HYBRID LOGS &amp; MakeImage GENERALIZATION</text>
 
   <!-- Card A: Two-Tier Health Checks -->

@@ -1,4 +1,4 @@
-# Clippy configuration for the controlup-lab workspace.
+# Clippy configuration for the testlab workspace.
 
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
@@ -12,13 +12,11 @@ disallowed-methods = [
 
 doc-valid-idents = [
     "APFS",
-    "AppDX",
     "BitLocker",
     "CSWSH",
     "ChaCha20",
     "CloudInit",
     "Cloudflare",
-    "ControlUp",
     "ETag",
     "EventSource",
     "GiB",

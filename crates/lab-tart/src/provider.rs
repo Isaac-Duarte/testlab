@@ -15,7 +15,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use crate::bridge::VncBridge;
 use crate::hub::{NodeHub, StreamEvent};
 use crate::protocol::{
-    MAX_STREAM_CHUNK_BYTES, NodeRpcOp, NodeRpcResult, StreamTarget, VNC_BRIDGE_ACCEPT_TIMEOUT,
+    DEFAULT_MAX_PULL_FILE_BYTES, MAX_STREAM_CHUNK_BYTES, NodeRpcOp, NodeRpcResult, StreamTarget,
+    VNC_BRIDGE_ACCEPT_TIMEOUT,
 };
 
 const QUICK_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -448,6 +449,7 @@ impl Provider for TartProvider {
                 StreamTarget::PullFile {
                     backend_ref: backend_ref.to_owned(),
                     guest_path: guest_path.to_owned(),
+                    max_bytes: DEFAULT_MAX_PULL_FILE_BYTES,
                 },
                 FILE_STREAM_OPEN_TIMEOUT,
             )

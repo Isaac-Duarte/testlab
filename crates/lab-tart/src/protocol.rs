@@ -23,6 +23,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximum raw payload size per binary WebSocket stream frame (64 KiB).
 pub const MAX_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Default maximum bytes streamed for a [`StreamTarget::PullFile`] when `max_bytes` is omitted (64 MiB).
+pub const DEFAULT_MAX_PULL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Interval between node heartbeats and WebSocket pings (well below Cloudflare's 100s timeout).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 
@@ -215,10 +218,11 @@ pub enum StreamTarget {
         guest_path: String,
         size_bytes: u64,
     },
-    /// Guest-to-host file transfer (node streams binary chunks, then `StreamClose`).
+    /// Guest-to-host file transfer (node streams binary chunks up to `max_bytes`, then `StreamClose`).
     PullFile {
         backend_ref: String,
         guest_path: String,
+        max_bytes: u64,
     },
 }
 
@@ -508,5 +512,32 @@ mod tests {
             let decoded: NodeMessage = serde_json::from_str(&json).unwrap();
             assert!(matches!(decoded, NodeMessage::RpcRequest { .. }));
         }
+    }
+
+    #[test]
+    fn pull_file_requires_max_bytes() {
+        let json = serde_json::to_string(&NodeMessage::StreamOpen {
+            stream_id: 7,
+            target: StreamTarget::PullFile {
+                backend_ref: "tl-vm".into(),
+                guest_path: "/tmp/a".into(),
+                max_bytes: DEFAULT_MAX_PULL_FILE_BYTES,
+            },
+        })
+        .unwrap();
+        let decoded: NodeMessage = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            decoded,
+            NodeMessage::StreamOpen {
+                stream_id: 7,
+                target: StreamTarget::PullFile {
+                    max_bytes: DEFAULT_MAX_PULL_FILE_BYTES,
+                    ..
+                }
+            }
+        ));
+
+        let missing = r#"{"type":"stream_open","stream_id":7,"target":{"kind":"pull_file","backend_ref":"tl-vm","guest_path":"/tmp/a"}}"#;
+        assert!(serde_json::from_str::<NodeMessage>(missing).is_err());
     }
 }

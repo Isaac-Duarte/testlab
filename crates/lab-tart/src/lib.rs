@@ -23,9 +23,9 @@ pub mod provider;
 pub use bridge::VncBridge;
 pub use hub::{NodeHub, NodeHubConfig, OpenedStream, StreamEvent};
 pub use protocol::{
-    ConsoleInfo, HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT, MAX_MACOS_CONCURRENT_VMS,
-    MAX_STREAM_CHUNK_BYTES, NodeMessage, NodeRpcOp, NodeRpcResult, PROTOCOL_VERSION, RpcError,
-    RpcErrorCode, StreamTarget, VNC_BRIDGE_ACCEPT_TIMEOUT, WsFrame, decode_stream_frame,
-    encode_stream_frame,
+    ConsoleInfo, DEFAULT_MAX_PULL_FILE_BYTES, HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT,
+    MAX_MACOS_CONCURRENT_VMS, MAX_STREAM_CHUNK_BYTES, NodeMessage, NodeRpcOp, NodeRpcResult,
+    PROTOCOL_VERSION, RpcError, RpcErrorCode, StreamTarget, VNC_BRIDGE_ACCEPT_TIMEOUT, WsFrame,
+    decode_stream_frame, encode_stream_frame,
 };
 pub use provider::TartProvider;

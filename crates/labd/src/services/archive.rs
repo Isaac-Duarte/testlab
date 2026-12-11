@@ -351,10 +351,35 @@ async fn run_archive(
     }
 
     ctx.step(3, None).await?;
-    if let Err(e) = provider.remove_exported(&m.backend_ref).await {
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        let _ = refresh_state(&st, &provider, &m, MachineState::Stopped).await;
-        return Err(e);
+    match provider.remove_exported(&m.backend_ref).await {
+        Ok(()) | Err(LabError::NotFound { .. }) => {}
+        Err(e) => {
+            // The archive files and manifest.json are already durably written at `dir`.
+            // NEVER delete `dir` here: if the backend already removed the VM before failing or
+            // disconnecting, deleting `dir` would permanently destroy both copies.
+            tracing::warn!(
+                machine = %m.name,
+                backend_ref = %m.backend_ref,
+                archive_dir = %dir.display(),
+                error = %e,
+                "archive preserved after remove_exported failed"
+            );
+            let _ = ctx
+                .log(format!(
+                    "Archive was saved, but removing the host VM failed ({e}); preserving the archive copy."
+                ))
+                .await;
+            let _ = refresh_state(&st, &provider, &m, MachineState::Unknown).await;
+            return Err(LabError::backend(
+                format!(
+                    "Archive was saved, but removing {} from the host failed: {e}",
+                    m.name
+                ),
+                Some(
+                    "The archive copy has been preserved. Verify whether the source VM still exists on the host and remove it if needed.",
+                ),
+            ));
+        }
     }
     let size = dir_size(&dir).await;
     db::set_archive(

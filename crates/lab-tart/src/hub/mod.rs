@@ -18,8 +18,10 @@ use crate::protocol::{
     NodeRpcResult, RpcError, StreamTarget, WsFrame, encode_stream_frame,
 };
 
-/// Bounded outbound WebSocket frame queue per active node session.
-pub(super) const OUTBOUND_QUEUE_CAP: usize = 256;
+/// Bounded high-priority outbound control frame queue (`Ping`, `Pong`, `Heartbeat`, RPCs, stream control).
+pub(super) const CONTROL_QUEUE_CAP: usize = 256;
+/// Bounded outbound bulk data frame queue (binary stream chunks and in-band end-of-stream markers).
+pub(super) const DATA_QUEUE_CAP: usize = 256;
 /// Bounded per-stream inbound event queue for backpressure.
 const STREAM_EVENT_CAP: usize = 128;
 
@@ -81,7 +83,8 @@ pub(super) type StreamMap = Arc<Mutex<HashMap<u32, StreamSlot>>>;
 #[derive(Clone)]
 pub(super) struct ActiveSession {
     pub(super) session_id: u64,
-    pub(super) outbound_tx: mpsc::Sender<WsFrame>,
+    pub(super) control_tx: mpsc::Sender<WsFrame>,
+    pub(super) data_tx: mpsc::Sender<WsFrame>,
     pub(super) pending_rpcs: RpcMap,
     pub(super) streams: StreamMap,
     pub(super) cancel: CancellationToken,
@@ -228,7 +231,7 @@ impl NodeHub {
         let text = serde_json::to_string(&req)
             .map_err(|e| LabError::backend(format!("failed to encode node RPC: {e}"), None))?;
 
-        if session.outbound_tx.send(WsFrame::Text(text)).await.is_err() {
+        if session.control_tx.send(WsFrame::Text(text)).await.is_err() {
             lock_unpoison(&session.pending_rpcs).remove(&id);
             return Err(offline_error());
         }
@@ -277,7 +280,7 @@ impl NodeHub {
             LabError::backend(format!("failed to encode StreamOpen: {e}"), None)
         })?;
 
-        if session.outbound_tx.send(WsFrame::Text(text)).await.is_err() {
+        if session.control_tx.send(WsFrame::Text(text)).await.is_err() {
             lock_unpoison(&session.streams).remove(&stream_id);
             return Err(offline_error());
         }
@@ -285,7 +288,8 @@ impl NodeHub {
         match tokio::time::timeout(open_timeout, ready_rx).await {
             Ok(Ok(Ok(()))) => Ok(OpenedStream {
                 stream_id,
-                outbound_tx: session.outbound_tx,
+                control_tx: session.control_tx,
+                data_tx: session.data_tx,
                 events_rx,
                 streams: session.streams,
                 closed: false,
@@ -301,7 +305,7 @@ impl NodeHub {
             Err(_) => {
                 lock_unpoison(&session.streams).remove(&stream_id);
                 let _ = send_control(
-                    &session.outbound_tx,
+                    &session.control_tx,
                     &NodeMessage::StreamClose {
                         stream_id,
                         bytes_transferred: None,
@@ -326,7 +330,8 @@ impl NodeHub {
 /// Handle to an open bidirectional binary stream between `labd` and the remote Mac node.
 pub struct OpenedStream {
     stream_id: u32,
-    outbound_tx: mpsc::Sender<WsFrame>,
+    control_tx: mpsc::Sender<WsFrame>,
+    data_tx: mpsc::Sender<WsFrame>,
     events_rx: mpsc::Receiver<StreamEvent>,
     streams: StreamMap,
     closed: bool,
@@ -342,7 +347,7 @@ impl OpenedStream {
     pub async fn send_chunk(&self, data: &[u8]) -> LabResult<()> {
         for piece in data.chunks(MAX_STREAM_CHUNK_BYTES) {
             let frame = encode_stream_frame(self.stream_id, piece);
-            self.outbound_tx
+            self.data_tx
                 .send(WsFrame::Binary(frame))
                 .await
                 .map_err(|_| offline_error())?;
@@ -351,9 +356,11 @@ impl OpenedStream {
     }
 
     /// Send a half-close (`StreamFin`) indicating `labd` has finished writing.
+    ///
+    /// Sent on the data lane so it cannot overtake preceding binary chunks for this stream.
     pub async fn send_fin(&self) -> LabResult<()> {
         send_control(
-            &self.outbound_tx,
+            &self.data_tx,
             &NodeMessage::StreamFin {
                 stream_id: self.stream_id,
             },
@@ -367,11 +374,19 @@ impl OpenedStream {
     }
 
     /// Explicitly close the stream and notify the remote node.
+    ///
+    /// Clean closes (`error.is_none()`) travel on the data lane to preserve ordering after any
+    /// preceding binary chunks; error/abortive closes travel on the high-priority control lane.
     pub async fn close(mut self, error: Option<RpcError>) {
         self.closed = true;
         lock_unpoison(&self.streams).remove(&self.stream_id);
+        let lane = if error.is_some() {
+            &self.control_tx
+        } else {
+            &self.data_tx
+        };
         let _ = send_control(
-            &self.outbound_tx,
+            lane,
             &NodeMessage::StreamClose {
                 stream_id: self.stream_id,
                 bytes_transferred: None,
@@ -391,7 +406,7 @@ impl Drop for OpenedStream {
                 bytes_transferred: None,
                 error: None,
             }) {
-                let _ = self.outbound_tx.try_send(WsFrame::Text(text));
+                let _ = self.control_tx.try_send(WsFrame::Text(text));
             }
         }
     }

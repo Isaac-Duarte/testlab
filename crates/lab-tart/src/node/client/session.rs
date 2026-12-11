@@ -4,30 +4,32 @@
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::rpc::dispatch_rpc;
-use super::streams::{NodeStreamInbound, handle_stream, send_json};
+use super::streams::{NodeOutbound, NodeStreamInbound, handle_stream, send_json};
 use crate::hub::lock_unpoison;
 use crate::node::config::NodeConfig;
 use crate::node::metrics::HostMetrics;
 use crate::node::runner::TartRunner;
 use crate::protocol::{
-    HEARTBEAT_INTERVAL, MAX_MACOS_CONCURRENT_VMS, NodeMessage, PROTOCOL_VERSION, RpcError, WsFrame,
-    decode_stream_frame,
+    HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT, MAX_MACOS_CONCURRENT_VMS, NodeMessage, PROTOCOL_VERSION,
+    RpcError, WsFrame, decode_stream_frame,
 };
 
-const OUTBOUND_CAP: usize = 256;
+const CONTROL_CAP: usize = 256;
+const DATA_CAP: usize = 256;
 const STREAM_IN_CAP: usize = 128;
 const STREAM_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 type NodeStreamMap = Arc<Mutex<HashMap<u32, mpsc::Sender<NodeStreamInbound>>>>;
 
-/// Drive a single node WebSocket session over any transport-agnostic [`WsFrame`] `Stream + Sink`.
+/// Drive a single node WebSocket session over any transport-agnostic [`WsFrame`] `Stream + Sink`
+/// using the default [`HEARTBEAT_INTERVAL`] and [`LIVENESS_TIMEOUT`].
 ///
 /// Exposed publicly so integration tests can wire `run_session` directly to [`crate::NodeHub`]
 /// over an in-memory duplex channel.
@@ -36,6 +38,33 @@ pub async fn run_session<S, E>(
     config: &NodeConfig,
     runner: Arc<dyn TartRunner>,
     metrics: Arc<dyn HostMetrics>,
+    shutdown: CancellationToken,
+) -> Result<(), String>
+where
+    S: Stream<Item = Result<WsFrame, E>> + Sink<WsFrame, Error = E> + Unpin + Send,
+    E: Display + Send,
+{
+    run_session_with_timeouts(
+        ws,
+        config,
+        runner,
+        metrics,
+        HEARTBEAT_INTERVAL,
+        LIVENESS_TIMEOUT,
+        shutdown,
+    )
+    .await
+}
+
+/// Like [`run_session`], with explicit `heartbeat_interval` and `liveness_timeout` bounds
+/// (used by deterministic integration tests).
+pub async fn run_session_with_timeouts<S, E>(
+    ws: S,
+    config: &NodeConfig,
+    runner: Arc<dyn TartRunner>,
+    metrics: Arc<dyn HostMetrics>,
+    heartbeat_interval: Duration,
+    liveness_timeout: Duration,
     shutdown: CancellationToken,
 ) -> Result<(), String>
 where
@@ -116,33 +145,28 @@ where
     );
 
     let session_cancel = CancellationToken::new();
-    let (outbound_tx, mut outbound_rx) = mpsc::channel::<WsFrame>(OUTBOUND_CAP);
+    let (control_tx, mut control_rx) = mpsc::channel::<WsFrame>(CONTROL_CAP);
+    let (data_tx, mut data_rx) = mpsc::channel::<WsFrame>(DATA_CAP);
+    let outbound = NodeOutbound {
+        control: control_tx.clone(),
+        data: data_tx,
+    };
     let streams: NodeStreamMap = Arc::new(Mutex::new(HashMap::new()));
 
-    // 3. Spawn 25s heartbeat + WS Ping loop to stay well below Cloudflare's 100s idle timeout.
+    // 3a. Spawn lightweight WS Ping loop on the high-priority control channel so slow metrics
+    // sampling or bulk binary streams can never starve server/node liveness checks.
     {
-        let hb_tx = outbound_tx.clone();
-        let hb_runner = runner.clone();
-        let hb_metrics = metrics.clone();
-        let hb_cancel = session_cancel.clone();
+        let ping_tx = control_tx.clone();
+        let ping_cancel = session_cancel.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+            let mut interval = tokio::time::interval(heartbeat_interval);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
             loop {
                 tokio::select! {
-                    () = hb_cancel.cancelled() => break,
+                    () = ping_cancel.cancelled() => break,
                     _ = interval.tick() => {
-                        let cap = sample_capacity(
-                            effective_max_vms,
-                            hb_runner.as_ref(),
-                            hb_metrics.as_ref(),
-                        )
-                        .await;
-                        if send_json(&hb_tx, &NodeMessage::Heartbeat { capacity: cap }).await.is_err() {
-                            break;
-                        }
-                        if hb_tx.send(WsFrame::Ping(Vec::new())).await.is_err() {
+                        if ping_tx.send(WsFrame::Ping(Vec::new())).await.is_err() {
                             break;
                         }
                     }
@@ -151,61 +175,146 @@ where
         });
     }
 
-    // 4. Drive outbound writer and inbound reader concurrently so lossless backpressure on
-    // large push_file / VNC streams never blocks outbound RPC responses, pings, or StreamClose.
+    // 3b. Spawn periodic capacity Heartbeat loop independently from WS Pings, bounding
+    // `sample_capacity()` so a stalled metrics/runner probe cannot hang the heartbeat task.
+    {
+        let hb_tx = control_tx.clone();
+        let hb_runner = runner.clone();
+        let hb_metrics = metrics.clone();
+        let hb_cancel = session_cancel.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(heartbeat_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    () = hb_cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        let sample = tokio::select! {
+                            () = hb_cancel.cancelled() => break,
+                            res = tokio::time::timeout(
+                                heartbeat_interval,
+                                sample_capacity(
+                                    effective_max_vms,
+                                    hb_runner.as_ref(),
+                                    hb_metrics.as_ref(),
+                                ),
+                            ) => res,
+                        };
+                        match sample {
+                            Ok(cap) => {
+                                if send_json(&hb_tx, &NodeMessage::Heartbeat { capacity: cap })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    timeout_secs = heartbeat_interval.as_secs(),
+                                    "capacity sampling timed out; skipping Heartbeat payload (WS Ping stays active)"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // 4. Drive outbound writer and inbound reader concurrently, prioritizing control frames
+    // over bulk binary data chunks and enforcing a node-side liveness watchdog against
+    // half-open NAT/firewall drops.
     let writer_fut = async {
-        while let Some(frame) = outbound_rx.recv().await {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                ctrl = control_rx.recv() => match ctrl {
+                    Some(f) => f,
+                    None => return Err("outbound control channel closed".into()),
+                },
+                data = data_rx.recv() => match data {
+                    Some(f) => f,
+                    None => return Err("outbound data channel closed".into()),
+                },
+            };
             if let Err(e) = ws_sink.send(frame).await {
                 return Err(format!("outbound send error: {e}"));
             }
         }
-        Err("outbound channel closed".into())
     };
 
     let reader_fut = async {
+        let mut last_activity = Instant::now();
+        let tick = (liveness_timeout / 3).max(Duration::from_millis(50));
+        let mut liveness_timer = tokio::time::interval(tick);
+        liveness_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => {
                     break Ok(());
                 }
+                _ = liveness_timer.tick() => {
+                    if last_activity.elapsed() >= liveness_timeout {
+                        break Err(format!(
+                            "liveness timeout ({}s without server frames)",
+                            liveness_timeout.as_secs()
+                        ));
+                    }
+                }
                 incoming = ws_stream.next() => {
                     match incoming {
-                        Some(Ok(WsFrame::Text(text))) => {
-                            handle_server_text(
-                                &text,
-                                &outbound_tx,
-                                &runner,
-                                &labd_instance_id,
-                                effective_max_vms,
-                                &streams,
-                                &session_cancel,
-                                &shutdown,
-                            )
-                            .await;
-                        }
-                        Some(Ok(WsFrame::Binary(bytes))) => {
-                            if let Some((stream_id, payload)) = decode_stream_frame(&bytes) {
-                                deliver_node_stream(
-                                    stream_id,
-                                    NodeStreamInbound::Data(payload.to_vec()),
-                                    &streams,
-                                    &outbound_tx,
-                                    &shutdown,
-                                )
-                                .await;
+                        Some(Ok(frame)) => {
+                            last_activity = Instant::now();
+                            match frame {
+                                WsFrame::Text(text) => {
+                                    handle_server_text(
+                                        &text,
+                                        &outbound,
+                                        &runner,
+                                        &labd_instance_id,
+                                        effective_max_vms,
+                                        &streams,
+                                        &session_cancel,
+                                        &shutdown,
+                                    )
+                                    .await;
+                                }
+                                WsFrame::Binary(bytes) => {
+                                    if let Some((stream_id, payload)) = decode_stream_frame(&bytes) {
+                                        deliver_node_stream(
+                                            stream_id,
+                                            NodeStreamInbound::Data(payload.to_vec()),
+                                            &streams,
+                                            &control_tx,
+                                            &shutdown,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                WsFrame::Ping(p) => {
+                                    match control_tx.try_send(WsFrame::Pong(p)) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            tracing::warn!(
+                                                "outbound control queue full; dropping Pong reply to avoid reader stall"
+                                            );
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            break Err("pong send error: outbound closed".into());
+                                        }
+                                    }
+                                }
+                                WsFrame::Pong(_) => {}
+                                WsFrame::Close(reason) => {
+                                    break Err(format!(
+                                        "server closed WebSocket ({})",
+                                        reason.unwrap_or_else(|| "normal".into())
+                                    ));
+                                }
                             }
-                        }
-                        Some(Ok(WsFrame::Ping(p))) => {
-                            if outbound_tx.send(WsFrame::Pong(p)).await.is_err() {
-                                break Err("pong send error: outbound closed".into());
-                            }
-                        }
-                        Some(Ok(WsFrame::Pong(_))) => {}
-                        Some(Ok(WsFrame::Close(reason))) => {
-                            break Err(format!(
-                                "server closed WebSocket ({})",
-                                reason.unwrap_or_else(|| "normal".into())
-                            ));
                         }
                         Some(Err(e)) => {
                             break Err(format!("inbound read error: {e}"));
@@ -251,7 +360,7 @@ async fn deliver_node_stream(
     stream_id: u32,
     item: NodeStreamInbound,
     streams: &NodeStreamMap,
-    outbound_tx: &mpsc::Sender<WsFrame>,
+    control_tx: &mpsc::Sender<WsFrame>,
     shutdown: &CancellationToken,
 ) {
     let tx = lock_unpoison(streams).get(&stream_id).cloned();
@@ -275,18 +384,16 @@ async fn deliver_node_stream(
             if let Some(dropped_tx) = lock_unpoison(streams).remove(&stream_id) {
                 let _ = dropped_tx.try_send(NodeStreamInbound::Close);
             }
-            let _ = send_json(
-                outbound_tx,
-                &NodeMessage::StreamClose {
-                    stream_id,
-                    bytes_transferred: None,
-                    error: Some(RpcError::timeout(
-                        "Node stream handler stalled while draining frames",
-                        None,
-                    )),
-                },
-            )
-            .await;
+            if let Ok(text) = serde_json::to_string(&NodeMessage::StreamClose {
+                stream_id,
+                bytes_transferred: None,
+                error: Some(RpcError::timeout(
+                    "Node stream handler stalled while draining frames",
+                    None,
+                )),
+            }) {
+                let _ = control_tx.try_send(WsFrame::Text(text));
+            }
         }
     }
 }
@@ -294,7 +401,7 @@ async fn deliver_node_stream(
 #[allow(clippy::too_many_arguments)]
 async fn handle_server_text(
     text: &str,
-    outbound_tx: &mpsc::Sender<WsFrame>,
+    outbound: &NodeOutbound,
     runner: &Arc<dyn TartRunner>,
     labd_instance_id: &Arc<String>,
     effective_max_vms: u32,
@@ -312,7 +419,7 @@ async fn handle_server_text(
 
     match msg {
         NodeMessage::RpcRequest { id, op, .. } => {
-            let tx = outbound_tx.clone();
+            let tx = outbound.control.clone();
             let runner = runner.clone();
             let instance_id = labd_instance_id.clone();
             tokio::spawn(async move {
@@ -324,12 +431,12 @@ async fn handle_server_text(
         NodeMessage::StreamOpen { stream_id, target } => {
             let (in_tx, in_rx) = mpsc::channel(STREAM_IN_CAP);
             lock_unpoison(streams).insert(stream_id, in_tx);
-            let tx = outbound_tx.clone();
+            let out = outbound.clone();
             let runner = runner.clone();
             let streams_map = streams.clone();
             let cancel = session_cancel.clone();
             tokio::spawn(async move {
-                handle_stream(stream_id, target, in_rx, tx, runner, cancel).await;
+                handle_stream(stream_id, target, in_rx, out, runner, cancel).await;
                 lock_unpoison(&streams_map).remove(&stream_id);
             });
         }
@@ -338,18 +445,16 @@ async fn handle_server_text(
                 stream_id,
                 NodeStreamInbound::Fin,
                 streams,
-                outbound_tx,
+                &outbound.control,
                 shutdown,
             )
             .await;
         }
         NodeMessage::StreamClose { stream_id, .. } => {
-            let removed = lock_unpoison(streams).remove(&stream_id);
-            if let Some(tx) = removed {
-                let _ = tokio::select! {
-                    () = shutdown.cancelled() => Ok(Ok(())),
-                    res = tokio::time::timeout(STREAM_DELIVERY_TIMEOUT, tx.send(NodeStreamInbound::Close)) => res,
-                };
+            // Remove and drop the channel sender without awaiting so a stalled stream handler
+            // can never block the session reader loop; the handler observes Close or channel EOF.
+            if let Some(tx) = lock_unpoison(streams).remove(&stream_id) {
+                let _ = tx.try_send(NodeStreamInbound::Close);
             }
         }
         other => {

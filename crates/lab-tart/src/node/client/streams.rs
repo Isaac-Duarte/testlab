@@ -15,6 +15,12 @@ use crate::protocol::{
     MAX_STREAM_CHUNK_BYTES, NodeMessage, RpcError, StreamTarget, WsFrame, encode_stream_frame,
 };
 
+#[derive(Clone)]
+pub(super) struct NodeOutbound {
+    pub(super) control: mpsc::Sender<WsFrame>,
+    pub(super) data: mpsc::Sender<WsFrame>,
+}
+
 pub(super) enum NodeStreamInbound {
     Data(Vec<u8>),
     Fin,
@@ -25,7 +31,7 @@ pub(super) async fn handle_stream(
     stream_id: u32,
     target: StreamTarget,
     in_rx: mpsc::Receiver<NodeStreamInbound>,
-    outbound_tx: mpsc::Sender<WsFrame>,
+    outbound: NodeOutbound,
     runner: Arc<dyn TartRunner>,
     cancel: CancellationToken,
 ) {
@@ -35,7 +41,7 @@ pub(super) async fn handle_stream(
                 stream_id,
                 &backend_ref,
                 in_rx,
-                &outbound_tx,
+                &outbound,
                 runner.as_ref(),
                 cancel,
             )
@@ -51,7 +57,7 @@ pub(super) async fn handle_stream(
                 &backend_ref,
                 &guest_path,
                 in_rx,
-                &outbound_tx,
+                &outbound.control,
                 runner.as_ref(),
                 cancel,
             )
@@ -60,12 +66,14 @@ pub(super) async fn handle_stream(
         StreamTarget::PullFile {
             backend_ref,
             guest_path,
+            max_bytes,
         } => {
             handle_pull_file_stream(
                 stream_id,
                 &backend_ref,
                 &guest_path,
-                &outbound_tx,
+                max_bytes,
+                &outbound,
                 runner.as_ref(),
                 cancel,
             )
@@ -78,14 +86,14 @@ async fn handle_vnc_stream(
     stream_id: u32,
     backend_ref: &str,
     mut in_rx: mpsc::Receiver<NodeStreamInbound>,
-    outbound_tx: &mpsc::Sender<WsFrame>,
+    outbound: &NodeOutbound,
     runner: &dyn TartRunner,
     cancel: CancellationToken,
 ) {
     let addr = match runner.vnc_endpoint(backend_ref).await {
         Ok(a) => a,
         Err(e) => {
-            let _ = send_stream_close(outbound_tx, stream_id, None, Some(e)).await;
+            let _ = send_stream_close(&outbound.control, stream_id, None, Some(e)).await;
             return;
         }
     };
@@ -94,7 +102,7 @@ async fn handle_vnc_stream(
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             let _ = send_stream_close(
-                outbound_tx,
+                &outbound.control,
                 stream_id,
                 None,
                 Some(RpcError::backend(
@@ -107,7 +115,7 @@ async fn handle_vnc_stream(
         }
         Err(_) => {
             let _ = send_stream_close(
-                outbound_tx,
+                &outbound.control,
                 stream_id,
                 None,
                 Some(RpcError::timeout(
@@ -121,7 +129,7 @@ async fn handle_vnc_stream(
     };
     let _ = tcp.set_nodelay(true);
 
-    if send_json(outbound_tx, &NodeMessage::StreamReady { stream_id })
+    if send_json(&outbound.control, &NodeMessage::StreamReady { stream_id })
         .await
         .is_err()
     {
@@ -137,18 +145,19 @@ async fn handle_vnc_stream(
             read_res = tcp_read.read(&mut buf) => {
                 match read_res {
                     Ok(0) => {
-                        let _ = send_stream_close(outbound_tx, stream_id, None, None).await;
+                        // Send clean EOF on the data lane so it never overtakes trailing VNC frames.
+                        let _ = send_stream_close(&outbound.data, stream_id, None, None).await;
                         break;
                     }
                     Ok(n) => {
                         let frame = encode_stream_frame(stream_id, &buf[..n]);
-                        if outbound_tx.send(WsFrame::Binary(frame)).await.is_err() {
+                        if outbound.data.send(WsFrame::Binary(frame)).await.is_err() {
                             break;
                         }
                     }
                     Err(e) => {
                         let _ = send_stream_close(
-                            outbound_tx,
+                            &outbound.control,
                             stream_id,
                             None,
                             Some(RpcError::backend(format!("local VNC read error: {e}"), None)),
@@ -162,7 +171,7 @@ async fn handle_vnc_stream(
                 match inbound {
                     Some(NodeStreamInbound::Data(bytes)) => {
                         if tcp_write.write_all(&bytes).await.is_err() {
-                            let _ = send_stream_close(outbound_tx, stream_id, None, None).await;
+                            let _ = send_stream_close(&outbound.control, stream_id, None, None).await;
                             break;
                         }
                     }
@@ -277,19 +286,21 @@ async fn handle_pull_file_stream(
     stream_id: u32,
     backend_ref: &str,
     guest_path: &str,
-    outbound_tx: &mpsc::Sender<WsFrame>,
+    max_bytes: u64,
+    outbound: &NodeOutbound,
     runner: &dyn TartRunner,
     cancel: CancellationToken,
 ) {
+    let cap = max_bytes;
     let stage_dir = match runner.checked_staging_dir(backend_ref) {
         Ok(d) => d,
         Err(err) => {
-            let _ = send_stream_close(outbound_tx, stream_id, None, Some(err)).await;
+            let _ = send_stream_close(&outbound.control, stream_id, None, Some(err)).await;
             return;
         }
     };
     if let Err(err) = ensure_private_dir(&stage_dir).await {
-        let _ = send_stream_close(outbound_tx, stream_id, None, Some(err)).await;
+        let _ = send_stream_close(&outbound.control, stream_id, None, Some(err)).await;
         return;
     }
     let tmp_path = stage_dir.join(format!("pull-{}.tmp", Uuid::new_v4().simple()));
@@ -301,17 +312,34 @@ async fn handle_pull_file_stream(
         Ok(n) => n,
         Err(err) => {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            let _ = send_stream_close(outbound_tx, stream_id, None, Some(err)).await;
+            let _ = send_stream_close(&outbound.control, stream_id, None, Some(err)).await;
             return;
         }
     };
+
+    if total > cap {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let _ = send_stream_close(
+            &outbound.control,
+            stream_id,
+            None,
+            Some(RpcError::invalid(
+                format!(
+                    "Guest file {guest_path} ({total} bytes) exceeds the {cap} byte pull stream limit"
+                ),
+                Some("Pull a smaller file or increase max_bytes."),
+            )),
+        )
+        .await;
+        return;
+    }
 
     let mut file = match tokio::fs::File::open(&tmp_path).await {
         Ok(f) => f,
         Err(e) => {
             let _ = tokio::fs::remove_file(&tmp_path).await;
             let _ = send_stream_close(
-                outbound_tx,
+                &outbound.control,
                 stream_id,
                 None,
                 Some(RpcError::backend(
@@ -324,7 +352,7 @@ async fn handle_pull_file_stream(
         }
     };
 
-    if send_json(outbound_tx, &NodeMessage::StreamReady { stream_id })
+    if send_json(&outbound.control, &NodeMessage::StreamReady { stream_id })
         .await
         .is_err()
     {
@@ -333,24 +361,42 @@ async fn handle_pull_file_stream(
     }
 
     let mut buf = vec![0u8; MAX_STREAM_CHUNK_BYTES];
+    let mut sent = 0u64;
     loop {
         if cancel.is_cancelled() {
             break;
         }
         match file.read(&mut buf).await {
             Ok(0) => {
-                let _ = send_stream_close(outbound_tx, stream_id, Some(total), None).await;
+                // Send clean EOF on the data lane so it cannot overtake trailing chunks.
+                let _ = send_stream_close(&outbound.data, stream_id, Some(total), None).await;
                 break;
             }
             Ok(n) => {
+                sent = sent.saturating_add(n as u64);
+                if sent > cap {
+                    let _ = send_stream_close(
+                        &outbound.control,
+                        stream_id,
+                        None,
+                        Some(RpcError::invalid(
+                            format!(
+                                "Guest file {guest_path} exceeded the {cap} byte pull stream limit"
+                            ),
+                            None,
+                        )),
+                    )
+                    .await;
+                    break;
+                }
                 let frame = encode_stream_frame(stream_id, &buf[..n]);
-                if outbound_tx.send(WsFrame::Binary(frame)).await.is_err() {
+                if outbound.data.send(WsFrame::Binary(frame)).await.is_err() {
                     break;
                 }
             }
             Err(e) => {
                 let _ = send_stream_close(
-                    outbound_tx,
+                    &outbound.control,
                     stream_id,
                     None,
                     Some(RpcError::backend(

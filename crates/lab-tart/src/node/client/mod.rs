@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_util::sync::CancellationToken;
 
-pub use session::run_session;
+pub use session::{run_session, run_session_with_timeouts};
 
 use crate::node::config::NodeConfig;
 use crate::node::metrics::HostMetrics;

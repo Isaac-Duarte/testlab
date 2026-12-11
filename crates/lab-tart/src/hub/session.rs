@@ -14,7 +14,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ActiveSession, NodeHub, OUTBOUND_QUEUE_CAP, StreamEvent, lock_unpoison, write_unpoison,
+    ActiveSession, CONTROL_QUEUE_CAP, DATA_QUEUE_CAP, NodeHub, StreamEvent, lock_unpoison,
+    write_unpoison,
 };
 use crate::protocol::{NodeMessage, PROTOCOL_VERSION, RpcError, WsFrame, decode_stream_frame};
 
@@ -119,10 +120,12 @@ impl NodeHub {
 
         // 3. Register active session, atomically replacing any previous stale session.
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<WsFrame>(OUTBOUND_QUEUE_CAP);
+        let (control_tx, mut control_rx) = mpsc::channel::<WsFrame>(CONTROL_QUEUE_CAP);
+        let (data_tx, mut data_rx) = mpsc::channel::<WsFrame>(DATA_QUEUE_CAP);
         let session = ActiveSession {
             session_id,
-            outbound_tx: outbound_tx.clone(),
+            control_tx: control_tx.clone(),
+            data_tx,
             pending_rpcs: Arc::new(Mutex::new(HashMap::new())),
             streams: Arc::new(Mutex::new(HashMap::new())),
             cancel: CancellationToken::new(),
@@ -156,15 +159,26 @@ impl NodeHub {
         );
 
         // 4. Drive outbound writer and inbound reader concurrently so lossless backpressure
-        // on inbound stream consumers never blocks outbound frames (Pong, RPCs, StreamClose).
+        // on inbound stream consumers never blocks outbound frames (Pong, RPCs, StreamClose),
+        // and prioritize control frames over bulk stream data chunks.
         let liveness = self.config.liveness_timeout;
         let writer_fut = async {
-            while let Some(frame) = outbound_rx.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    ctrl = control_rx.recv() => match ctrl {
+                        Some(f) => f,
+                        None => return "outbound control channel closed".to_owned(),
+                    },
+                    data = data_rx.recv() => match data {
+                        Some(f) => f,
+                        None => return "outbound data channel closed".to_owned(),
+                    },
+                };
                 if let Err(e) = ws_sink.send(frame).await {
                     return format!("outbound send error: {e}");
                 }
             }
-            "outbound channel closed".to_owned()
         };
 
         let reader_fut = async {
@@ -202,8 +216,17 @@ impl NodeHub {
                                         self.handle_binary(&session, &bytes, &shutdown).await;
                                     }
                                     WsFrame::Ping(payload) => {
-                                        if outbound_tx.send(WsFrame::Pong(payload)).await.is_err() {
-                                            break ("outbound pong channel closed".to_owned(), None);
+                                        match control_tx.try_send(WsFrame::Pong(payload)) {
+                                            Ok(()) => {}
+                                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                                tracing::warn!(
+                                                    node_id = %self.config.node_id,
+                                                    "outbound control queue full; dropping Pong reply to avoid reader stall"
+                                                );
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                break ("outbound pong channel closed".to_owned(), None);
+                                            }
                                         }
                                     }
                                     WsFrame::Pong(_) => {}
@@ -303,7 +326,7 @@ impl NodeHub {
                         None,
                     )),
                 }) {
-                    let _ = session.outbound_tx.try_send(WsFrame::Text(text));
+                    let _ = session.control_tx.try_send(WsFrame::Text(text));
                 }
             }
         }

@@ -16,5 +16,8 @@
 testlab.example.com {
 	reverse_proxy 127.0.0.1:7610 {
 		flush_interval -1
+		# Strip client-supplied CF-Connecting-IP so direct-Caddy clients cannot spoof
+		# IP-based rate limits (`ratelimit::client_ip_key`).
+		header_up -CF-Connecting-IP
 	}
 }

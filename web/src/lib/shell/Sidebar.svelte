@@ -2,6 +2,7 @@
 	import { Popover } from 'bits-ui';
 	import { page } from '$app/state';
 	import type { Machine } from '#lib/api/types/Machine.js';
+	import { isoUploads } from '#lib/data/iso-uploads.svelte.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { live } from '#lib/data/live.svelte.js';
 	import type { Session } from '#lib/data/queries.svelte.js';
@@ -38,6 +39,8 @@
 		{ href: '/admin/team', icon: 'team', label: 'Team and invites' }
 	];
 	const activeJobs = $derived(jobs.active.length);
+	const activeUploads = $derived(isoUploads.activeCount);
+	const activeTotal = $derived(activeJobs + activeUploads);
 </script>
 
 <div class="side-rail">
@@ -86,15 +89,24 @@
 					<Icon name="refresh" size={13} />Reconnecting…
 				</span>
 			{/if}
-			{#if activeJobs}
+			{#if activeTotal}
 				<Popover.Root>
 					<Popover.Trigger
 						class="badge s-busy jobs-trigger"
-						title="Jobs running on the server"
-						aria-label="{activeJobs} {activeJobs === 1 ? 'job' : 'jobs'} running on the server"
+						title={activeUploads && !activeJobs
+							? 'ISO uploads in progress'
+							: activeUploads
+								? 'Active jobs and ISO uploads'
+								: 'Jobs running on the server'}
+						aria-label={activeUploads && !activeJobs
+							? `${activeUploads} ${activeUploads === 1 ? 'upload' : 'uploads'} in progress`
+							: activeUploads
+								? `${activeJobs} ${activeJobs === 1 ? 'job' : 'jobs'} and ${activeUploads} ${activeUploads === 1 ? 'upload' : 'uploads'} active`
+								: `${activeJobs} ${activeJobs === 1 ? 'job' : 'jobs'} running on the server`}
 					>
-						<StatusShape shape="ring" />{activeJobs}
-						{activeJobs === 1 ? 'job' : 'jobs'}
+						<StatusShape shape="ring" />{#if activeUploads && !activeJobs}{activeUploads}
+							{activeUploads === 1 ? 'upload' : 'uploads'}{:else}{activeTotal}
+							{activeTotal === 1 ? 'job' : 'jobs'}{/if}
 					</Popover.Trigger>
 					<Popover.Portal>
 						<Popover.Content class="popover jobs-popover" align="end" sideOffset={8}>

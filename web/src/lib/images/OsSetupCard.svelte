@@ -5,6 +5,11 @@
 	import type { Image } from '#lib/api/types/Image.js';
 	import { joinSentences, sentence } from '#lib/api/errors.js';
 	import { buildImage, downloadImage, retryImage } from '#lib/data/image-actions.js';
+	import {
+		isoUploads,
+		uploadPhaseLabel,
+		uploadProgressRatio
+	} from '#lib/data/iso-uploads.svelte.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { choiceFrom, estimateMinutes, estimateText } from '#lib/domain/catalog.js';
 	import {
@@ -18,6 +23,7 @@
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import OsIcon from '#lib/ui/OsIcon.svelte';
+	import Progress from '#lib/ui/Progress.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
 	import type { StatusLook } from '#lib/domain/status.js';
 	import JobProgress from './JobProgress.svelte';
@@ -71,7 +77,15 @@
 	const cancelled = (it: SetupItem) =>
 		wasCancelled(it.image, it.image?.job_id ? jobs.byId[it.image.job_id]?.state : undefined);
 
+	const activeUpload = (it: SetupItem) => {
+		if (it.kind !== 'iso') return undefined;
+		const u = isoUploads.get(it.catalogId);
+		return u?.status === 'uploading' ? u : undefined;
+	};
+	const uploadingItem = $derived(setup.items.find((it) => !!activeUpload(it)));
+
 	function look(it: SetupItem): StatusLook {
+		if (activeUpload(it)) return { tone: 'busy', shape: 'ring', label: 'Uploading' };
 		if (cancelled(it)) return { tone: 'stop', shape: 'square', label: 'Cancelled' };
 		switch (it.state) {
 			case 'ready':
@@ -88,6 +102,8 @@
 	}
 
 	function detail(it: SetupItem, img: Image | undefined): string {
+		if (activeUpload(it))
+			return 'Uploading from this browser. Keep this tab open until it finishes.';
 		if (it.state === 'blocked')
 			return `Can be built once ${it.waitingFor} ${it.waitingFor?.includes(' and ') ? 'are' : 'is'} ready.`;
 		if (it.state === 'missing') {
@@ -161,7 +177,11 @@
 					</span>{/if}
 			</h2>
 			<span class="sm muted">{os.description}</span>
-			<span class="sm" style="margin-top:4px">{setupSummary(setup)}</span>
+			<span class="sm" style="margin-top:4px">
+				{uploadingItem
+					? `Uploading ${uploadingItem.label === 'Installer ISO' ? 'the installer ISO' : uploadingItem.label}…`
+					: setupSummary(setup)}
+			</span>
 		</div>
 		{#if setup.ready}
 			<div class="row">
@@ -183,6 +203,7 @@
 				{@const key = `${it.catalogId}:${it.kind}`}
 				{@const img = it.image}
 				{@const primary = key === primaryKey}
+				{@const upload = activeUpload(it)}
 				<li
 					class="stack"
 					style="gap:10px;padding:12px 14px;{i ? 'border-top:1px solid var(--border)' : ''}"
@@ -194,7 +215,9 @@
 						<div class="stack" style="gap:2px;flex:1 1 240px;min-width:0">
 							<span style="font-weight:600">{it.label}</span>
 							<span
-								class="xs {it.state === 'failed' && !cancelled(it) ? 'err-text' : 'muted'}"
+								class="xs {!upload && it.state === 'failed' && !cancelled(it)
+									? 'err-text'
+									: 'muted'}"
 								style="overflow-wrap:anywhere"
 							>
 								{detail(it, img)}
@@ -209,7 +232,11 @@
 						<StatusBadge look={look(it)} dense />
 						{#if isAdmin}
 							<div class="row" style="gap:6px">
-								{#if it.state === 'missing' || it.state === 'failed'}
+								{#if upload}
+									<button type="button" class="btn btn-sec btn-sm" onclick={() => openUpload(it)}>
+										<Icon name="upload" size={14} />View upload
+									</button>
+								{:else if it.state === 'missing' || it.state === 'failed'}
 									{#if built(it)}
 										<button
 											type="button"
@@ -270,7 +297,32 @@
 							</div>
 						{/if}
 					</div>
-					{#if it.state === 'working' && img?.job_id}
+					{#if upload}
+						<div class="stack g-6" style="padding-left:32px">
+							<div class="between-sm xs">
+								<span class="semi wrap-any"><code class="mono">{upload.fileName}</code></span>
+								<span class="muted num nowrap">
+									{fileSize(upload.progress?.loaded ?? 0)} / {fileSize(
+										upload.progress?.total ?? upload.sizeBytes
+									)}
+								</span>
+							</div>
+							<Progress
+								value={uploadProgressRatio(upload.progress)}
+								label="Uploading {nameOf(it)}"
+							/>
+							<div class="between-sm xs muted" style="align-items:center">
+								<span>{uploadPhaseLabel(upload.progress)}</span>
+								<button
+									type="button"
+									class="btn btn-red btn-sm"
+									onclick={() => isoUploads.cancel(upload.catalogId)}
+								>
+									Cancel upload
+								</button>
+							</div>
+						</div>
+					{:else if it.state === 'working' && img?.job_id}
 						<div style="padding-left:32px">
 							<JobProgress
 								jobId={img.job_id}

@@ -1,10 +1,12 @@
 <script lang="ts">
 	// Browser resumable 64 MiB multipart/chunked ISO upload dialog (`/api/images/uploads/*`).
-	// Automatically uses direct Cloudflare R2 presigned multipart (`ETag`) or LocalFS chunked PATCH.
-	import { uploadArtifact, type UploadProgress } from '#lib/api/uploads.js';
-	import { refresh } from '#lib/data/actions.js';
-	import { keys } from '#lib/data/query.js';
-	import { toasts } from '#lib/data/toasts.svelte.js';
+	// Delegates execution to the module-level `isoUploads` store so closing the modal or
+	// navigating away lets the upload continue in the background.
+	import {
+		isoUploads,
+		uploadPhaseLabel,
+		uploadProgressRatio
+	} from '#lib/data/iso-uploads.svelte.js';
 	import { fileSize } from '#lib/domain/images.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
@@ -24,63 +26,53 @@
 	} = $props();
 
 	let file = $state<File | null>(null);
-	let busy = $state(false);
-	let progress = $state<UploadProgress | null>(null);
-	let error = $state<unknown>(null);
-	let abort = $state<AbortController | null>(null);
+
+	const upload = $derived(isoUploads.get(catalogId));
+	const uploading = $derived(upload?.status === 'uploading');
+	const progress = $derived(uploading ? (upload?.progress ?? null) : null);
+	const error = $derived(upload?.status === 'error' ? upload.error : null);
+
+	let prevOpen = false;
+	let prevCatalogId = '';
+	let watchedCatalogId: string | null = null;
 
 	$effect(() => {
-		if (open) {
+		const isOpen = open;
+		const id = catalogId;
+		const isUploading = uploading;
+		const hasError = !!error;
+
+		if (isOpen && (!prevOpen || prevCatalogId !== id)) {
+			// Reset only the local file picker when opening; never reset an active upload.
 			file = null;
-			busy = false;
-			progress = null;
-			error = null;
-			abort = null;
+			watchedCatalogId = isUploading ? id : null;
+		} else if (!isOpen) {
+			watchedCatalogId = null;
+		} else if (isUploading) {
+			watchedCatalogId = id;
+		} else if (watchedCatalogId === id) {
+			watchedCatalogId = null;
+			if (!hasError) open = false;
 		}
+
+		prevOpen = isOpen;
+		prevCatalogId = id;
 	});
 
 	function onFileChange(e: Event & { currentTarget: HTMLInputElement }) {
 		file = e.currentTarget.files?.[0] ?? null;
-		error = null;
+		isoUploads.clearError(catalogId);
 	}
 
-	async function startUpload(e: SubmitEvent) {
+	function startUpload(e: SubmitEvent) {
 		e.preventDefault();
-		if (!file || busy) return;
-		busy = true;
-		error = null;
-		progress = null;
-		const ac = new AbortController();
-		abort = ac;
-		try {
-			await uploadArtifact({
-				endpoint: '/images/uploads',
-				file,
-				start: {
-					purpose: 'iso',
-					catalog_id: catalogId,
-					file_name: file.name
-				},
-				onProgress: (p) => (progress = p),
-				signal: ac.signal
-			});
-			toasts.success(`Uploaded ${file.name}`);
-			void refresh(keys.images);
-			void refresh(keys.catalog);
-			open = false;
-		} catch (err) {
-			if (!(err instanceof DOMException && err.name === 'AbortError')) {
-				error = err;
-			}
-		} finally {
-			busy = false;
-			abort = null;
-		}
+		if (!file || uploading) return;
+		void isoUploads.start({ catalogId, name, file });
 	}
 
-	function cancel() {
-		abort?.abort();
-		if (!busy) open = false;
+	function cancelUpload() {
+		watchedCatalogId = null;
+		isoUploads.cancel(catalogId);
 	}
 </script>
 
@@ -90,69 +82,75 @@
 	description="Streams in resumable 64 MiB parts with SHA-256 verification."
 >
 	<form id="upload-iso-form" class="stack g-14" onsubmit={startUpload}>
-		{#if sourcePage}
-			<p class="sm muted">
-				Download the official ISO from
-				<a href={sourcePage} target="_blank" rel="noreferrer">the vendor download page</a>, then
-				select it below.
-			</p>
-		{/if}
-
-		<div class="field">
-			<label class="label" for="iso-file">ISO image file</label>
-			<input
-				id="iso-file"
-				class="input"
-				type="file"
-				accept=".iso,.img,application/octet-stream"
-				disabled={busy}
-				onchange={onFileChange}
-			/>
-			{#if file}
-				<span class="help">
-					Selected <code class="mono">{file.name}</code> ({fileSize(file.size)}).
+		{#if uploading && upload}
+			<div class="stack g-2">
+				<span class="label">Uploading file</span>
+				<span class="sm wrap-any">
+					<code class="mono">{upload.fileName}</code> ({fileSize(upload.sizeBytes)})
 				</span>
-			{:else}
-				<span class="help">Select a local .iso file from your computer.</span>
-			{/if}
-		</div>
+			</div>
 
-		{#if progress}
 			<div class="stack g-6">
 				<div class="between-sm xs muted">
-					<span>
-						{#if progress.phase === 'starting'}
-							Starting upload session…
-						{:else if progress.phase === 'completing'}
-							Verifying checksum and finalizing…
-						{:else}
-							Uploading part {progress.part} of {progress.totalParts}
-						{/if}
-					</span>
-					<span class="num">
-						{fileSize(progress.loaded)} / {fileSize(progress.total)}
+					<span>{uploadPhaseLabel(progress)}</span>
+					<span class="num nowrap">
+						{fileSize(progress?.loaded ?? 0)} / {fileSize(progress?.total ?? upload.sizeBytes)}
 					</span>
 				</div>
-				<Progress
-					value={progress.total > 0 && progress.phase === 'uploading'
-						? progress.loaded / progress.total
-						: null}
-					label="Uploading {name}"
-				/>
+				<Progress value={uploadProgressRatio(progress)} label="Uploading {name}" />
 			</div>
-		{/if}
 
-		{#if error}
-			<ErrorNote {error} context="Couldn’t upload ISO" />
+			<div class="note info">
+				<Icon name="info" size={16} />
+				<span>
+					You can close this dialog and keep working in Testlab while the upload finishes. Keep this
+					browser tab open until it completes.
+				</span>
+			</div>
+		{:else}
+			{#if sourcePage}
+				<p class="sm muted">
+					Download the official ISO from
+					<a href={sourcePage} target="_blank" rel="noreferrer">the vendor download page</a>, then
+					select it below.
+				</p>
+			{/if}
+
+			<div class="field">
+				<label class="label" for="iso-file">ISO image file</label>
+				<input
+					id="iso-file"
+					class="input"
+					type="file"
+					accept=".iso,.img,application/octet-stream"
+					onchange={onFileChange}
+				/>
+				{#if file}
+					<span class="help">
+						Selected <code class="mono">{file.name}</code> ({fileSize(file.size)}).
+					</span>
+				{:else}
+					<span class="help">Select a local .iso file from your computer.</span>
+				{/if}
+			</div>
+
+			{#if error}
+				<ErrorNote {error} context="Couldn’t upload ISO" />
+			{/if}
 		{/if}
 	</form>
 
 	{#snippet actions()}
-		<button type="button" class="btn btn-gh" onclick={cancel}>
-			{busy ? 'Cancel upload' : 'Cancel'}
-		</button>
-		<button type="submit" form="upload-iso-form" class="btn btn-pri" disabled={busy || !file}>
-			<Icon name="upload" size={14} />{busy ? 'Uploading…' : 'Upload ISO'}
-		</button>
+		{#if uploading}
+			<button type="button" class="btn btn-red" onclick={cancelUpload}>Cancel upload</button>
+			<button type="button" class="btn btn-pri" onclick={() => (open = false)}>
+				Run in background
+			</button>
+		{:else}
+			<button type="button" class="btn btn-gh" onclick={() => (open = false)}>Cancel</button>
+			<button type="submit" form="upload-iso-form" class="btn btn-pri" disabled={!file}>
+				<Icon name="upload" size={14} />Upload ISO
+			</button>
+		{/if}
 	{/snippet}
 </Dialog>

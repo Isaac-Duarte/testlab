@@ -419,60 +419,135 @@ async fn doctor_json_against_this_host_is_well_formed() {
     assert_eq!(labd["status"], "pass", "{labd}");
 }
 
-/// A fake Windows guest for the agent commands: msiexec /i installs, the status script
-/// reports it, the log staging finds nothing.
-fn fake_windows_agent(app: &TestApp) {
+/// A fake Windows guest for the software pack & runbook commands: simulates `GuestScriptRunner`
+/// hooks (install, check, uninstall, action, runbook) and log staging.
+fn fake_windows_pack_guest(app: &TestApp) {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     let installed = Arc::new(AtomicBool::new(false));
-    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |program, args| {
-        let out = |s: String| {
+    let provider = app.provider.clone();
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |_program, args| {
+        let ok = |s: String| {
             Some(lab_core::ExecOutput {
                 exit_code: 0,
                 stdout: s,
                 stderr: String::new(),
             })
         };
-        if program.ends_with("msiexec.exe") {
-            installed.store(args[0] == "/i", Ordering::SeqCst);
-            return out(String::new());
-        }
         let script = labd::fake::decode_powershell(args)?;
-        if script.contains("ConvertTo-Json -Compress -Depth 4") {
-            return out(if installed.load(Ordering::SeqCst) {
-                r#"{"product":"ControlUp Agent Manager","version":"2.18.1.411","product_code":"{2AE0BDC4-26B3-4352-81EA-F4811B5B9B60}","services":[{"name":"cuAgentManager","display":"ControlUp Agent Manager","status":"Running"}]}"#.into()
-            } else {
-                r#"{"product":null,"services":[]}"#.into()
+        if script.contains("Get-ChildItem") && script.contains("ConvertTo-Json") {
+            provider.guest_files.lock().unwrap().insert(
+                r"C:\Windows\Temp\testlab-stage\f-0001.bin".to_owned(),
+                b"2026-12-11 INFO sample-pack connected\n".to_vec(),
+            );
+            return ok(
+                r#"[{"staged":"C:\\Windows\\Temp\\testlab-stage\\f-0001.bin","source":"C:\\ProgramData\\SamplePack\\app.log","size":39,"copied":39,"truncated":false,"error":null}]"#
+                    .into(),
+            );
+        }
+        // Inspect the most recently pushed script.ps1 inside the run directory.
+        let pushed_script = {
+            let latest = provider
+                .pushes
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(_, p, _)| p.ends_with("script.ps1"))
+                .map(|(_, p, _)| p.clone());
+            latest
+                .and_then(|p| provider.guest_files.lock().unwrap().get(&p).cloned())
+                .map(|v| String::from_utf8_lossy(&v).into_owned())
+                .unwrap_or_default()
+        };
+        if pushed_script.contains("HOOK=INSTALL") {
+            installed.store(true, Ordering::SeqCst);
+            return ok("installed ok\n".into());
+        }
+        if pushed_script.contains("HOOK=UNINSTALL") {
+            installed.store(false, Ordering::SeqCst);
+            return ok("uninstalled ok\n".into());
+        }
+        if pushed_script.contains("HOOK=CHECK") {
+            if installed.load(Ordering::SeqCst) {
+                return ok(
+                    r#"{"state":"installed","healthy":true,"version":"2.18.1.411","summary":"Sample Pack 2.18.1.411 running","checks":[{"name":"service","status":"ok","detail":"Running"}]}"#
+                        .into(),
+                );
+            }
+            return Some(lab_core::ExecOutput {
+                exit_code: 3,
+                stdout: r#"{"state":"not_installed","healthy":false,"summary":"Not installed"}"#
+                    .into(),
+                stderr: String::new(),
             });
         }
-        if script.contains("$stage = ") {
-            return out("[]".into());
+        if pushed_script.contains("HOOK=ACTION") {
+            return ok("action ok\n".into());
         }
-        out("ok".into())
+        if pushed_script.contains("HOOK=RUNBOOK") {
+            return ok("runbook stdout ok\n".into());
+        }
+        ok(String::new())
     }));
 }
 
 #[tokio::test]
-async fn agent_profiles_install_status_logs_uninstall() {
+async fn packs_profiles_software_and_runbook_cli_flow() {
     let (app, url) = labd_as_alice().await;
-    fake_windows_agent(&app);
-    let o = labctl(&url, &["agent-profiles"]).await;
-    assert_eq!(o.code, 0);
-    assert!(o.stdout.contains("No agent profiles yet"), "{}", o.stdout);
+    fake_windows_pack_guest(&app);
+
+    let o = labctl(&url, &["pack", "list"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("No software packs yet"), "{}", o.stdout);
+
+    let o = labctl(&url, &["pack-profile", "list"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("No pack profiles yet"), "{}", o.stdout);
 
     let c = Client::new(&url).unwrap();
-    let p = c
+    let pack = c
         .request(
             reqwest::Method::POST,
-            "/api/agent-profiles",
-            Some(json!({ "name": "Lab", "tenant": "ten.example", "code": "c0de42", "mac_os": { "method": "guided" } })),
+            "/api/packs",
+            Some(json!({
+                "manifest": {
+                    "schema_version": 1,
+                    "slug": "sample-pack",
+                    "name": "Sample Pack",
+                    "category": "monitoring",
+                    "params": [
+                        { "key": "tenant", "label": "Tenant", "kind": "string", "required": true, "member_visible": true },
+                        { "key": "api_key", "label": "API Key", "kind": "secret", "required": true }
+                    ],
+                    "actions": [
+                        {
+                            "slug": "restart-svc",
+                            "label": "Restart Service",
+                            "os": { "windows": { "shell": "powershell", "script": "# HOOK=ACTION\nWrite-Host ok" } }
+                        }
+                    ],
+                    "os": {
+                        "windows": {
+                            "mode": "automatic",
+                            "shell": "powershell",
+                            "artifact": { "default_source": "upload", "fallback_filename": "sample.msi", "magic_check": "msi" },
+                            "install": { "script": "# HOOK=INSTALL\nexit 0" },
+                            "health_check": { "script": "# HOOK=CHECK\nexit 0" },
+                            "uninstall": { "script": "# HOOK=UNINSTALL\nexit 0" },
+                            "logs": { "paths": [{ "root": "C:\\ProgramData\\SamplePack", "extensions": [".log"] }] }
+                        }
+                    }
+                }
+            })),
         )
         .await
         .unwrap();
-    let pid = p["id"].as_str().unwrap();
+    let pack_id = pack["id"].as_str().unwrap();
+
     reqwest::Client::new()
         .put(format!(
-            "{url}/api/agent-profiles/{pid}/installers/windows?file_name=agent.msi"
+            "{url}/api/packs/{pack_id}/artifacts/windows?file_name=sample.msi"
         ))
         .body(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1MSI".to_vec())
         .send()
@@ -480,10 +555,44 @@ async fn agent_profiles_install_status_logs_uninstall() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    let o = labctl(&url, &["agent-profiles"]).await;
-    assert!(o.stdout.contains("automatic (agent.msi)"), "{}", o.stdout);
-    assert!(o.stdout.contains("guided (no steps yet)"), "{}", o.stdout);
-    assert!(!o.stdout.contains("c0de42"));
+
+    c.request(
+        reqwest::Method::POST,
+        "/api/pack-profiles",
+        Some(json!({
+            "pack_id": pack_id,
+            "name": "Lab",
+            "params": { "tenant": "ten.example" },
+            "secrets": { "api_key": "c0de42-secret" }
+        })),
+    )
+    .await
+    .unwrap();
+
+    c.request(
+        reqwest::Method::POST,
+        "/api/runbooks",
+        Some(json!({
+            "manifest": {
+                "schema_version": 1,
+                "slug": "diag-check",
+                "name": "Diag Check",
+                "category": "diagnostics",
+                "os": { "windows": { "shell": "powershell", "script": "# HOOK=RUNBOOK\nWrite-Host ok" } }
+            }
+        })),
+    )
+    .await
+    .unwrap();
+
+    let o = labctl(&url, &["pack", "list"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("sample-pack"), "{}", o.stdout);
+
+    let o = labctl(&url, &["pack-profile", "list"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("Lab"), "{}", o.stdout);
+    assert!(!o.stdout.contains("c0de42-secret"));
 
     let body = json!({ "name": "w1", "os": "windows", "os_variant": "win11-24h2", "size": "small", "take_clean_snapshot": false });
     let v = c
@@ -497,37 +606,77 @@ async fn agent_profiles_install_status_logs_uninstall() {
     .await
     .unwrap();
 
-    let o = labctl(&url, &["agent", "status", "w1", "--cached"]).await;
+    let o = labctl(
+        &url,
+        &["software", "check", "w1", "sample-pack", "--cached"],
+    )
+    .await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(o.stdout.contains("not installed"), "{}", o.stdout);
-    let o = labctl(&url, &["agent", "install", "w1", "--profile", "nope"]).await;
+
+    let o = labctl(
+        &url,
+        &[
+            "software",
+            "install",
+            "w1",
+            "sample-pack",
+            "--profile",
+            "nope",
+        ],
+    )
+    .await;
     assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("no agent profile called"), "{}", o.stderr);
-    let o = labctl(&url, &["agent", "install", "w1"]).await;
+    assert!(o.stderr.contains("no pack profile called"), "{}", o.stderr);
+
+    let o = labctl(&url, &["software", "install", "w1", "sample-pack"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(
-        o.stdout
-            .contains("Agent install on w1 (profile Lab): done."),
-        "{}",
-        o.stdout
-    );
     assert!(o.stdout.contains("2.18.1.411"), "{}", o.stdout);
-    let o = labctl(&url, &["agent", "status", "w1"]).await;
-    assert!(
-        o.stdout.contains("cuAgentManager): Running"),
-        "{}",
-        o.stdout
-    );
+
+    let o = labctl(&url, &["software", "check", "w1", "sample-pack"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("installed"), "{}", o.stdout);
+
+    let o = labctl(
+        &url,
+        &["software", "action", "w1", "sample-pack", "restart-svc"],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
 
     let dir = tempfile::tempdir().unwrap();
     let zip = dir.path().join("l.zip");
-    let o = labctl(&url, &["agent", "logs", "w1", "-o", zip.to_str().unwrap()]).await;
+    let o = labctl(
+        &url,
+        &[
+            "software",
+            "logs",
+            "w1",
+            "sample-pack",
+            "-o",
+            zip.to_str().unwrap(),
+        ],
+    )
+    .await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(std::fs::read(&zip).unwrap().starts_with(b"PK"));
 
-    let o = labctl(&url, &["agent", "uninstall", "w1"]).await;
+    let o = labctl(&url, &["runbook", "list"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    let o = labctl(&url, &["agent", "status", "w1", "--cached"]).await;
+    assert!(o.stdout.contains("diag-check"), "{}", o.stdout);
+
+    let o = labctl(&url, &["runbook", "run", "w1", "diag-check"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("runbook stdout ok"), "{}", o.stdout);
+
+    let o = labctl(&url, &["software", "uninstall", "w1", "sample-pack"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = labctl(
+        &url,
+        &["software", "check", "w1", "sample-pack", "--cached"],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(o.stdout.contains("not installed"), "{}", o.stdout);
 }
 
@@ -660,7 +809,7 @@ async fn client_guest_ops_and_extended_methods() {
             os_variant: "ubuntu-24.04-server".into(),
             size: SizePreset::Small,
             resources: None,
-            agent_profile_id: None,
+            packs: vec![],
             take_clean_snapshot: false,
             network: None,
             expires_in_days: None,
@@ -1184,10 +1333,8 @@ async fn create_with_image_name_prefix_ambiguity_and_missing() {
                     source_machine_id: Uuid::nil(),
                     source_machine_name: "src-vm".into(),
                     disk_gib: 24,
-                    agent_profile_id: None,
-                    agent_version: None,
-                    agent_first_boot: None,
                 }),
+                baked_packs: Vec::new(),
             },
             source_url: None,
             built_from: None,

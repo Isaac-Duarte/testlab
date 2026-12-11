@@ -441,7 +441,7 @@ pub struct CheckedCreate {
     pub network: String,
     pub expires_at: Option<time::OffsetDateTime>,
     pub custom: Option<crate::images::store::ImageRecord>,
-    pub agent_profile: Option<crate::agent::ProfileRecord>,
+    pub packs: Vec<crate::services::packs::ValidatedCreatePack>,
     pub network_condition: lab_core::NetworkCondition,
 }
 
@@ -581,10 +581,7 @@ pub async fn check_create(
         }
         return Err(batch_capacity_error(fit, count, reason));
     }
-    let agent_profile = match req.agent_profile_id {
-        Some(pid) => Some(crate::services::agent::check_create_choice(st, &req.os, pid).await?),
-        None => None,
-    };
+    let packs = crate::services::packs::check_create_packs(st, req.os, &req.packs).await?;
     if kind != ProviderKind::Tart {
         let what = if count == 1 {
             format!("A new machine ({})", names[0])
@@ -606,7 +603,7 @@ pub async fn check_create(
         network,
         expires_at,
         custom,
-        agent_profile,
+        packs,
         network_condition,
     })
 }

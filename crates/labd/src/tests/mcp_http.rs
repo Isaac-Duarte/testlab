@@ -215,7 +215,7 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::ACCEPTED);
     assert!(body.is_empty());
 
-    // 3. tools/list only advertises lab:read + lab:vm tools (30 of 43; no guest/agent tools)
+    // 3. tools/list only advertises lab:read + lab:vm tools (32 of 47; no guest/packs tools)
     let (s, _, body) = mcp_post(
         &router,
         &secret,
@@ -226,12 +226,14 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::OK);
     let v: Value = serde_json::from_str(&body).unwrap();
     let tools = v["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 30);
+    assert_eq!(tools.len(), 32);
     assert!(tools.iter().any(|t| t["name"] == "hibernate_machine"));
     assert!(tools.iter().any(|t| t["name"] == "list_recordings"));
     assert!(tools.iter().any(|t| t["name"] == "clone_machine"));
+    assert!(tools.iter().any(|t| t["name"] == "list_packs"));
+    assert!(tools.iter().any(|t| t["name"] == "list_runbooks"));
     assert!(!tools.iter().any(|t| t["name"] == "guest_exec"));
-    assert!(!tools.iter().any(|t| t["name"] == "install_agent"));
+    assert!(!tools.iter().any(|t| t["name"] == "install_pack"));
 
     // 4. Calling out-of-scope tool (`guest_exec`) is refused with isError: true
     let (s, _, body) = mcp_post(

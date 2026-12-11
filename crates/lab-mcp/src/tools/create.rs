@@ -1,16 +1,31 @@
 //! VM provisioning MCP tool handlers (`create_machine`, `create_machines`).
 
-use lab_core::{CreateMachineRequest, CreateMachinesRequest, JobState, Resources, SizePreset};
+use std::collections::BTreeMap;
+
+use lab_core::{
+    CreateMachineRequest, CreateMachinesRequest, JobState, MachinePackInstallSpec, Resources,
+    SizePreset,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::network::parse_network_condition_value;
+use super::packs::resolve_optional_profile;
 use super::polling::{emit_progress, poll_job};
 use super::{DEFAULT_WAIT_SECS, check_create_prefix, default_true, parse_args, wait_timeout};
 use crate::McpConfig;
-use crate::helpers::{default_size_for, resolve_image, resolve_profile};
+use crate::helpers::{default_size_for, resolve_image, resolve_pack};
 use crate::protocol::{CallToolResult, ProgressSink};
 use crate::transport::{ApiClient, ApiTransport};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackInstallArg {
+    pack: String,
+    profile: Option<String>,
+    #[serde(default)]
+    options: BTreeMap<String, Value>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,7 +37,8 @@ struct CreateMachineArgs {
     vcpus: Option<u32>,
     memory_mib: Option<u64>,
     disk_gib: Option<u64>,
-    agent_profile_id: Option<String>,
+    #[serde(default)]
+    packs: Vec<PackInstallArg>,
     #[serde(default = "default_true")]
     take_clean_snapshot: bool,
     expires_in_days: Option<u32>,
@@ -98,18 +114,24 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
         (size, None)
     };
 
-    let agent_profile_id = match &args.agent_profile_id {
-        Some(q) => {
-            let profiles = client
-                .agent_profiles()
-                .await
+    let mut resolved_packs = Vec::with_capacity(args.packs.len());
+    if !args.packs.is_empty() {
+        let all_packs = client
+            .packs()
+            .await
+            .map_err(|e| CallToolResult::from_client_error(&e))?;
+        for spec in args.packs {
+            let p = resolve_pack(&all_packs, &spec.pack)
                 .map_err(|e| CallToolResult::from_client_error(&e))?;
-            let p = resolve_profile(&profiles, Some(q))
-                .map_err(|e| CallToolResult::from_client_error(&e))?;
-            Some(p.id)
+            let profile_id =
+                resolve_optional_profile(client, p.id, spec.profile.as_deref()).await?;
+            resolved_packs.push(MachinePackInstallSpec {
+                pack_id: p.id,
+                profile_id,
+                options: spec.options,
+            });
         }
-        None => None,
-    };
+    }
 
     let network_condition = match args.network_condition {
         Some(v) => match parse_network_condition_value(v)? {
@@ -125,7 +147,7 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
         os_variant: variant,
         size,
         resources,
-        agent_profile_id,
+        packs: resolved_packs,
         take_clean_snapshot: args.take_clean_snapshot,
         network: None,
         expires_in_days: args.expires_in_days,
@@ -193,7 +215,8 @@ struct CreateMachinesArgs {
     vcpus: Option<u32>,
     memory_mib: Option<u64>,
     disk_gib: Option<u64>,
-    agent_profile_id: Option<String>,
+    #[serde(default)]
+    packs: Vec<PackInstallArg>,
     #[serde(default = "default_true")]
     take_clean_snapshot: bool,
     expires_in_days: Option<u32>,
@@ -244,7 +267,7 @@ pub(super) async fn create_machines<T: ApiTransport + ?Sized>(
             vcpus: args.vcpus,
             memory_mib: args.memory_mib,
             disk_gib: args.disk_gib,
-            agent_profile_id: args.agent_profile_id,
+            packs: args.packs,
             take_clean_snapshot: args.take_clean_snapshot,
             expires_in_days: args.expires_in_days,
             network_condition: args.network_condition,

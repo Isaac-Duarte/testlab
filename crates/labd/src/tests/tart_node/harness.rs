@@ -482,6 +482,8 @@ fn handle_rpc(
                     is_current: false,
                     created_by: None,
                     size_bytes: None,
+                    packs_snapshot: Vec::new(),
+                    clean_packs: Vec::new(),
                 });
                 Ok(NodeRpcResult::Unit)
             }

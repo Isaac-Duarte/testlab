@@ -574,28 +574,38 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
-    // 6. SSRF defense: agent profile creation rejects http:// and private/metadata URLs with 400.
+    // 6. SSRF defense: pack creation rejects http:// and private/metadata artifact URLs with 400.
     for bad_url in [
-        "http://downloads.controlup.com/agent.msi",
-        "https://127.0.0.1/agent.msi",
+        "http://downloads.example.com/tool.msi",
+        "https://127.0.0.1/tool.msi",
         "https://169.254.169.254/latest/meta-data/",
-        "https://10.0.0.1/agent.msi",
-        "https://localhost/agent.msi",
+        "https://10.0.0.1/tool.msi",
+        "https://localhost/tool.msi",
     ] {
         let resp = send(
-            Request::post("/api/agent-profiles")
+            Request::post("/api/packs")
                 .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
                 .header(header::ORIGIN, "https://testlab.example.com")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "name": "SSRF Test",
-                        "tenant": "acme",
-                        "code": "abc123",
-                        "windows": {
-                            "method": "automatic",
-                            "source": "download",
-                            "download_url": bad_url
+                        "manifest": {
+                            "schema_version": 1,
+                            "slug": "ssrf-test",
+                            "name": "SSRF Test",
+                            "os": {
+                                "windows": {
+                                    "mode": "automatic",
+                                    "shell": "powershell",
+                                    "artifact": {
+                                        "default_source": "download",
+                                        "default_url": bad_url,
+                                        "fallback_filename": "tool.msi",
+                                        "magic_check": "msi"
+                                    },
+                                    "install": { "script": "exit 0" }
+                                }
+                            }
                         }
                     })
                     .to_string(),
@@ -606,7 +616,7 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
         assert_eq!(
             resp.status(),
             StatusCode::BAD_REQUEST,
-            "bad download_url {bad_url} must be rejected"
+            "bad artifact url {bad_url} must be rejected"
         );
     }
 }

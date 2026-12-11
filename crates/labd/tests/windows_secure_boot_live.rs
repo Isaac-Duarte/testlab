@@ -367,6 +367,7 @@ async fn use_cached_golden(l: &Live, catalog_id: &str, iso: &str) {
                 error: None,
                 created_at: labd::db::now(),
                 custom: None,
+                baked_packs: Vec::new(),
             },
             source_url: None,
             built_from: None,

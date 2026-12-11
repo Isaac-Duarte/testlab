@@ -1,9 +1,9 @@
 //! Tool catalog, JSON Schema definitions, and scope mapping exposed by MCP (`tools/list`).
 
-mod agent;
 mod discovery;
 mod guest;
 mod lifecycle;
+mod packs;
 mod snapshots_and_net;
 
 use lab_core::TokenScope;
@@ -51,7 +51,9 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         "host_capacity"
         | "list_catalog"
         | "list_images"
-        | "list_agent_profiles"
+        | "list_packs"
+        | "list_pack_profiles"
+        | "list_runbooks"
         | "list_machines"
         | "get_machine"
         | "list_recordings"
@@ -79,10 +81,9 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         | "delete_snapshot"
         | "make_base_image"
         | "set_network_condition" => Some(TokenScope::Vm),
-        // ControlUp Agent E2E
-        "install_agent" | "check_agent_status" | "collect_agent_logs" | "uninstall_agent" => {
-            Some(TokenScope::Agent)
-        }
+        // Software Packs & Standalone Runbooks
+        "install_pack" | "uninstall_pack" | "check_pack_health" | "collect_pack_logs"
+        | "run_pack_action" | "run_runbook" => Some(TokenScope::Packs),
         // Guest Inspection & Assertions
         "guest_exec" | "guest_screenshot" | "guest_push_file" | "guest_pull_file"
         | "guest_unlock" | "guest_send_keys" | "guest_mouse" | "guest_ui_tree"
@@ -110,10 +111,12 @@ pub fn is_long_running_tool(tool_name: &str) -> bool {
             | "revert_snapshot"
             | "delete_snapshot"
             | "make_base_image"
-            | "install_agent"
-            | "check_agent_status"
-            | "collect_agent_logs"
-            | "uninstall_agent"
+            | "install_pack"
+            | "uninstall_pack"
+            | "check_pack_health"
+            | "collect_pack_logs"
+            | "run_pack_action"
+            | "run_runbook"
             | "guest_exec"
             | "guest_unlock"
             | "guest_wait"
@@ -134,11 +137,11 @@ pub fn tool_definitions_for(allowed_scopes: Option<&[TokenScope]>) -> Vec<ToolDe
 
 /// Return every tool advertised by the Testlab MCP server.
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(43);
+    let mut defs = Vec::with_capacity(47);
     defs.extend(discovery::defs());
     defs.extend(lifecycle::defs());
     defs.extend(snapshots_and_net::defs());
-    defs.extend(agent::defs());
+    defs.extend(packs::defs());
     defs.extend(guest::defs());
     defs
 }
@@ -150,7 +153,7 @@ mod tests {
     #[test]
     fn every_defined_tool_has_a_scope() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 43);
+        assert_eq!(defs.len(), 47);
         for d in &defs {
             assert!(
                 required_scope(d.name).is_some(),
@@ -159,7 +162,7 @@ mod tests {
             );
         }
         let read_only = tool_definitions_for(Some(&[TokenScope::Read]));
-        assert_eq!(read_only.len(), 13);
+        assert_eq!(read_only.len(), 15);
         assert!(
             read_only
                 .iter()

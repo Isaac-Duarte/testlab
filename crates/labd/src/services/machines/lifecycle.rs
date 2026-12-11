@@ -203,7 +203,8 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
             refresh_state(&st2, &provider, &m2, MachineState::Running).await?;
             // A fresh boot creates a new host-side TAP device; reapply network conditions.
             crate::netcond::after_boot(&st2, m2.id, Some(&ctx), false).await;
-            crate::agent::set_start_on_boot(&st2.db, m2.id, false).await?;
+            // Clear deferred_start on boot and run opt-in `on_boot` pack health checks.
+            let _ = crate::packs::store::clear_deferred_start_for_machine(&st2.db, m2.id).await;
             // Wait until the guest agent answers so subsequent agent actions work immediately.
             let limit = Duration::from_secs(st2.config.ready_timeout_secs);
             if !limit.is_zero() && crate::guest::expects_agent(&st2, &m2).await {
@@ -224,6 +225,7 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
                         db::set_disk_expand_pending(&st2.db, m2.id, false).await?;
                     }
                 }
+                crate::packs::health::after_boot(&st2, &provider, m2.id).await;
             } else if resuming {
                 sync_guest_clock(&ctx, &provider, &m2).await;
             }

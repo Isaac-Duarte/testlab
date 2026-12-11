@@ -317,10 +317,7 @@ async fn refusals_explain_themselves() {
                 memory_mib: 2048,
                 disk_gib: 24,
             },
-            agent_profile_id: None,
-            agent_installed: false,
-            agent_state: lab_core::AgentState::NotInstalled,
-            agent_version: None,
+            packs: Vec::new(),
             ip_address: None,
             notes: String::new(),
             shared: false,
@@ -482,7 +479,7 @@ async fn cancel_puts_the_machine_back() {
 }
 
 #[tokio::test]
-async fn the_agent_in_an_image_comes_with_its_clones() {
+async fn baked_packs_in_an_image_come_with_its_clones() {
     if !seed::xorriso_available() {
         return;
     }
@@ -490,27 +487,72 @@ async fn the_agent_in_an_image_comes_with_its_clones() {
     fake_golden(&l, "win11-24h2").await;
     let w = windows(&l, BOB, "w").await;
     let mid: Uuid = w["id"].as_str().unwrap().parse().unwrap();
-    let profile = Uuid::new_v4();
-    db::set_agent_profile(&l.app.state.db, mid, Some(profile))
-        .await
-        .unwrap();
-    db::set_agent_state(
+
+    // Seed a software pack + profile + installed machine_pack on `w`.
+    let (s, pack_v) = post(
+        &l.app,
+        "/api/packs",
+        ALICE,
+        json!({
+            "manifest": {
+                "schema_version": 1,
+                "slug": "sample-agent",
+                "name": "Sample Agent",
+                "os": {
+                    "windows": {
+                        "mode": "automatic",
+                        "shell": "powershell",
+                        "install": { "script": "exit 0" },
+                        "health_check": { "script": "exit 0" }
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{pack_v}");
+    let pack_id: Uuid = pack_v["id"].as_str().unwrap().parse().unwrap();
+    let (s, prof_v) = post(
+        &l.app,
+        "/api/pack-profiles",
+        ALICE,
+        json!({ "pack_id": pack_id, "name": "Prod" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{prof_v}");
+    let profile: Uuid = prof_v["id"].as_str().unwrap().parse().unwrap();
+
+    crate::packs::store::upsert_machine_pack(
         &l.app.state.db,
-        mid,
-        lab_core::AgentState::Installed,
-        Some(Some("2.18.1")),
+        &crate::packs::store::UpsertMachinePack {
+            machine_id: mid,
+            pack_id,
+            profile_id: Some(profile),
+            state: lab_core::HealthState::Installed,
+            healthy: true,
+            deferred_start: false,
+            version: Some("2.18.1".to_owned()),
+            summary: Some("Installed".to_owned()),
+            health: None,
+            options: std::collections::BTreeMap::new(),
+            installed_at: Some(db::now()),
+            checked_at: Some(db::now()),
+        },
     )
     .await
     .unwrap();
-    let (_, v) = make(&l, BOB, &mid.to_string(), "With agent").await;
+
+    let (_, v) = make(&l, BOB, &mid.to_string(), "With pack").await;
     let iid = v["image"]["id"].as_str().unwrap().to_owned();
     wait_job(&l.app, v["job"]["id"].as_str().unwrap()).await;
     let img = image(&l, &iid).await.unwrap();
-    assert_eq!(img["custom"]["agent_profile_id"], profile.to_string());
-    assert_eq!(img["custom"]["agent_version"], "2.18.1");
-    // Installed without Start on first boot (or restarted since): the image says the agent
-    // already started on the source, and its clones don't promise a first-boot registration.
-    assert_eq!(img["custom"]["agent_first_boot"], false, "{img}");
+    let baked = img["baked_packs"].as_array().unwrap();
+    assert_eq!(baked.len(), 1, "{img}");
+    assert_eq!(baked[0]["pack_id"], pack_id.to_string());
+    assert_eq!(baked[0]["profile_id"], profile.to_string());
+    assert_eq!(baked[0]["version"], "2.18.1");
+    assert_eq!(baked[0]["ready_for_clones"], false, "{img}");
+
     let (c, _) = create(
         &l,
         BOB,
@@ -518,48 +560,59 @@ async fn the_agent_in_an_image_comes_with_its_clones() {
     )
     .await;
     let c = machine(&l, c["id"].as_str().unwrap()).await;
-    assert_eq!(c["agent_state"], "installed", "{c}");
-    let (_, a) = get(
+    assert_eq!(c["packs"][0]["state"], "installed", "{c}");
+    let (_, ps) = get(
         &l.app,
-        &format!("/api/machines/{}/agent", c["id"].as_str().unwrap()),
+        &format!("/api/machines/{}/packs", c["id"].as_str().unwrap()),
         BOB,
     )
     .await;
-    assert_eq!(a["version"], "2.18.1");
-    assert!(a["message"].as_str().unwrap().contains("With agent"), "{a}");
-    assert!(
-        a["message"]
-            .as_str()
-            .unwrap()
-            .contains("had already started on w"),
-        "{a}"
-    );
+    assert_eq!(ps[0]["version"], "2.18.1", "{ps}");
+    assert_eq!(ps[0]["deferred_start"], false, "{ps}");
 
-    // Start on first boot, not restarted: the image (and its clones) say so.
-    crate::agent::set_start_on_boot(&l.app.state.db, mid, true)
-        .await
-        .unwrap();
+    // Deferred start (not restarted): the image (and its clones) preserve deferred_start = true.
+    crate::packs::store::upsert_machine_pack(
+        &l.app.state.db,
+        &crate::packs::store::UpsertMachinePack {
+            machine_id: mid,
+            pack_id,
+            profile_id: Some(profile),
+            state: lab_core::HealthState::Installed,
+            healthy: true,
+            deferred_start: true,
+            version: Some("2.18.1".to_owned()),
+            summary: Some("Installed".to_owned()),
+            health: None,
+            options: std::collections::BTreeMap::new(),
+            installed_at: Some(db::now()),
+            checked_at: Some(db::now()),
+        },
+    )
+    .await
+    .unwrap();
     let (_, v) = make(&l, BOB, &mid.to_string(), "First boot").await;
     let iid = v["image"]["id"].as_str().unwrap().to_owned();
     wait_job(&l.app, v["job"]["id"].as_str().unwrap()).await;
     let img = image(&l, &iid).await.unwrap();
-    assert_eq!(img["custom"]["agent_first_boot"], true, "{img}");
+    assert_eq!(img["baked_packs"][0]["ready_for_clones"], true, "{img}");
     let (c, _) = create(
         &l,
         BOB,
         json!({ "name": "c2", "os": "windows", "os_variant": "win11-24h2", "size": "small", "base_image_id": iid }),
     )
     .await;
-    let (_, a) = get(
+    let (_, ps) = get(
         &l.app,
-        &format!("/api/machines/{}/agent", c["id"].as_str().unwrap()),
+        &format!("/api/machines/{}/packs", c["id"].as_str().unwrap()),
         BOB,
     )
     .await;
-    assert!(a["message"].as_str().unwrap().contains("first boot"), "{a}");
+    assert!(
+        ps[0]["summary"].as_str().unwrap().contains("first boot"),
+        "{ps}"
+    );
 
-    // Restarting the source after a first-boot install starts the agent: a later image
-    // no longer claims first boot.
+    // Restarting the source clears deferred_start: a later image records deferred_start = false.
     let job = act(
         &l.app,
         &format!("/api/machines/{mid}/reboot"),
@@ -572,7 +625,7 @@ async fn the_agent_in_an_image_comes_with_its_clones() {
     let iid = v["image"]["id"].as_str().unwrap().to_owned();
     wait_job(&l.app, v["job"]["id"].as_str().unwrap()).await;
     let img = image(&l, &iid).await.unwrap();
-    assert_eq!(img["custom"]["agent_first_boot"], false, "{img}");
+    assert_eq!(img["baked_packs"][0]["ready_for_clones"], false, "{img}");
 }
 
 #[tokio::test]
@@ -640,7 +693,6 @@ async fn linux_server_and_desktop_make_image_and_clone_with_cloud_init_seed() {
         assert!(script.contains("cloud-init clean --logs --seed"));
         assert!(script.contains(": > /etc/machine-id"));
         assert!(script.contains("rm -f /etc/ssh/ssh_host_*"));
-        assert!(script.contains("/usr/local/avacee/sip_agent"));
         assert!(script.contains("sync"));
 
         // Safety snapshot -> flatten -> revert -> delete_snapshot, machine back running.
@@ -820,43 +872,84 @@ async fn linux_failure_and_cancel_put_the_machine_back() {
 }
 
 #[tokio::test]
-async fn linux_agent_in_base_image_registers_on_first_boot() {
+async fn linux_pack_pre_image_generalize_runs_and_marks_generalized() {
     if !seed::xorriso_available() {
         return;
     }
     let l = lib_app().await;
     fake_golden(&l, "ubuntu-24.04-server").await;
-    let src = linux_vm(&l, BOB, "srv-agent", "ubuntu-24.04-server", "small").await;
+    let src = linux_vm(&l, BOB, "srv-pack", "ubuntu-24.04-server", "small").await;
     let mid: Uuid = src["id"].as_str().unwrap().parse().unwrap();
-    let profile = Uuid::new_v4();
-    db::set_agent_profile(&l.app.state.db, mid, Some(profile))
-        .await
-        .unwrap();
-    db::set_agent_state(
+
+    let (s, pack_v) = post(
+        &l.app,
+        "/api/packs",
+        ALICE,
+        json!({
+            "manifest": {
+                "schema_version": 1,
+                "slug": "linux-svc",
+                "name": "Linux Service",
+                "os": {
+                    "linux": {
+                        "mode": "automatic",
+                        "shell": "sh",
+                        "install": { "script": "exit 0" },
+                        "pre_image_generalize": { "script": "echo GENERALIZE_MARKER_OK" }
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{pack_v}");
+    let pack_id: Uuid = pack_v["id"].as_str().unwrap().parse().unwrap();
+    let (s, prof_v) = post(
+        &l.app,
+        "/api/pack-profiles",
+        ALICE,
+        json!({ "pack_id": pack_id, "name": "LinuxProd" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{prof_v}");
+    let profile: Uuid = prof_v["id"].as_str().unwrap().parse().unwrap();
+
+    crate::packs::store::upsert_machine_pack(
         &l.app.state.db,
-        mid,
-        lab_core::AgentState::Installed,
-        Some(Some("3.1.0")),
+        &crate::packs::store::UpsertMachinePack {
+            machine_id: mid,
+            pack_id,
+            profile_id: Some(profile),
+            state: lab_core::HealthState::Installed,
+            healthy: true,
+            deferred_start: false,
+            version: Some("3.1.0".to_owned()),
+            summary: Some("Running".to_owned()),
+            health: None,
+            options: std::collections::BTreeMap::new(),
+            installed_at: Some(db::now()),
+            checked_at: Some(db::now()),
+        },
     )
     .await
     .unwrap();
 
-    // Linux generalization scrubs the agent identity, so clones always register on first boot.
-    let (s, v) = make(&l, BOB, &mid.to_string(), "Ubuntu + Agent").await;
+    let (s, v) = make(&l, BOB, &mid.to_string(), "Ubuntu + Pack").await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
     let iid = v["image"]["id"].as_str().unwrap().to_owned();
     let job = wait_job(&l.app, v["job"]["id"].as_str().unwrap()).await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
     let img = image(&l, &iid).await.unwrap();
-    assert_eq!(img["custom"]["agent_profile_id"], profile.to_string());
-    assert_eq!(img["custom"]["agent_version"], "3.1.0");
-    assert_eq!(img["custom"]["agent_first_boot"], true, "{img}");
+    assert_eq!(img["baked_packs"][0]["pack_id"], pack_id.to_string());
+    assert_eq!(img["baked_packs"][0]["profile_id"], profile.to_string());
+    assert_eq!(img["baked_packs"][0]["version"], "3.1.0");
+    assert_eq!(img["baked_packs"][0]["ready_for_clones"], true, "{img}");
 
     let (c, job) = create(
         &l,
         BOB,
         json!({
-            "name": "srv-agent-clone",
+            "name": "srv-pack-clone",
             "os": "linux",
             "os_variant": "ubuntu-24.04-server",
             "size": "small",
@@ -865,12 +958,15 @@ async fn linux_agent_in_base_image_registers_on_first_boot() {
     )
     .await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
-    let (_, a) = get(
+    let (_, ps) = get(
         &l.app,
-        &format!("/api/machines/{}/agent", c["id"].as_str().unwrap()),
+        &format!("/api/machines/{}/packs", c["id"].as_str().unwrap()),
         BOB,
     )
     .await;
-    assert_eq!(a["version"], "3.1.0");
-    assert!(a["message"].as_str().unwrap().contains("first boot"), "{a}");
+    assert_eq!(ps[0]["version"], "3.1.0", "{ps}");
+    assert!(
+        ps[0]["summary"].as_str().unwrap().contains("first boot"),
+        "{ps}"
+    );
 }

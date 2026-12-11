@@ -18,7 +18,9 @@ pub use admission::{
     validate_name,
 };
 pub use clone::clone_machine;
-pub use jobs::{CLEAN_DESCRIPTION, CLEAN_DESCRIPTION_WITH_AGENT, CLEAN_SNAPSHOT, create_steps};
+pub use jobs::{
+    CLEAN_DESCRIPTION, CLEAN_DESCRIPTION_WITH_BAKED_PACKS, CLEAN_SNAPSHOT, create_steps,
+};
 pub(crate) use jobs::{run_delete, run_hibernate, run_stop};
 pub use lifecycle::{
     BATCH_MAX, BATCH_MIN, create_machine, create_machines, delete_machine, get_machine,

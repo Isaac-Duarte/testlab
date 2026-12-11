@@ -468,6 +468,7 @@ async fn ubuntu_desktop_golden_and_clones() {
                     error: None,
                     created_at: labd::db::now(),
                     custom: None,
+                    baked_packs: Vec::new(),
                 },
                 source_url: None,
                 built_from: None,

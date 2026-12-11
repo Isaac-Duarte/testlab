@@ -4,15 +4,15 @@
 //! - [`machines`]: machine creation, lifecycle, snapshots, archiving, expiry, and login reveal.
 //! - [`network`]: live network condition management and preset listing.
 //! - [`images`]: image library management and build logs.
-//! - [`agent`]: ControlUp agent profile listing and per-machine agent operations.
+//! - [`packs`]: software packs, pack profiles, machine software lifecycle, and runbooks.
 //! - [`guest`]: direct guest operations (`exec`, `screenshot`, `cp`).
 
-pub mod agent;
 pub mod guest;
 pub mod host;
 pub mod images;
 pub mod machines;
 pub mod network;
+pub mod packs;
 
 use std::io::Write;
 use std::time::Duration;
@@ -24,7 +24,7 @@ use crate::cli::args::Command;
 use crate::client::{Client, ClientError};
 use crate::render;
 
-/// Default wait limit for `--wait` on standard machine and agent jobs.
+/// Default wait limit for `--wait` on standard machine and pack jobs.
 pub const WAIT_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// Extended wait limit for long-running image builds, downloads, archives, and restores.
@@ -150,7 +150,7 @@ pub(crate) async fn dispatch_api(
             memory_gib,
             disk_gib,
             image,
-            agent,
+            packs,
             no_clean_snapshot,
             expires,
             net,
@@ -167,7 +167,7 @@ pub(crate) async fn dispatch_api(
                     memory_gib,
                     disk_gib,
                     image,
-                    agent,
+                    packs,
                     no_clean_snapshot,
                     expires,
                     net,
@@ -349,8 +349,10 @@ pub(crate) async fn dispatch_api(
         Command::NetConditions => network::net_conditions(ctx).await?,
         Command::Images => images::list(ctx).await?,
         Command::Image { command } => images::run(ctx, command).await?,
-        Command::Agent { command } => agent::run(ctx, command).await?,
-        Command::AgentProfiles => agent::profiles(ctx).await?,
+        Command::Pack { command } => packs::run_pack(ctx, command).await?,
+        Command::PackProfile { command } => packs::run_pack_profile(ctx, command).await?,
+        Command::Software { command } => packs::run_software(ctx, command).await?,
+        Command::Runbook { command } => packs::run_runbook(ctx, command).await?,
     }
     Ok(0)
 }

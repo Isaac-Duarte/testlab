@@ -3,9 +3,9 @@
 use std::fmt::Write as _;
 
 use lab_core::{
-    AgentMethod, AgentOsMethod, AgentProfile, CatalogResponse, ConsoleRecording, HostCapacity,
-    Image, ImageState, InstallerSource, Job, Machine, MachineAgent, MachineLogin, NodeInfo,
-    Snapshot, User,
+    CatalogResponse, ConsoleRecording, HostCapacity, Image, ImageState, Job, Machine, MachineLogin,
+    MachinePackDetail, NodeInfo, PackProfile, RunbookScript, Snapshot, SoftwarePack,
+    SoftwarePackSummary, User,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -226,11 +226,15 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
             format!("{} {}", label(&m.provider), m.backend_ref),
         ),
         (
-            "Agent",
-            if m.agent_installed {
-                "installed".into()
+            "Software",
+            if m.packs.is_empty() {
+                "none".into()
             } else {
-                "not installed".into()
+                m.packs
+                    .iter()
+                    .map(|p| format!("{} ({})", p.pack_slug, label(&p.state)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             },
         ),
         ("Created", when(&m.created_at)),
@@ -622,26 +626,107 @@ pub fn images(is: &[Image]) -> String {
     )
 }
 
-fn method_cell(m: &AgentOsMethod) -> String {
-    match m.method {
-        AgentMethod::Automatic => match (&m.installer, m.source) {
-            (Some(i), InstallerSource::Upload) => format!("automatic ({})", i.file_name),
-            (Some(i), InstallerSource::Download) => {
-                format!("automatic (latest; {})", i.file_name)
-            }
-            (None, InstallerSource::Download) => "automatic (download latest)".into(),
-            (None, InstallerSource::Upload) => "automatic (no installer yet)".into(),
-        },
-        AgentMethod::Guided if m.steps.is_empty() => "guided (no steps yet)".into(),
-        AgentMethod::Guided => format!("guided ({} steps)", m.steps.len()),
-        AgentMethod::Off => "off".into(),
-    }
+fn os_list_from_pack(m: &lab_core::PackManifest) -> Vec<lab_core::OsFamily> {
+    [
+        lab_core::OsFamily::Windows,
+        lab_core::OsFamily::Linux,
+        lab_core::OsFamily::MacOs,
+    ]
+    .into_iter()
+    .filter(|os| m.os.get(*os).is_some())
+    .collect()
 }
 
-/// `labctl agent-profiles`. Members see names and methods; the tenant is admins only.
-pub fn agent_profiles(ps: &[AgentProfile]) -> String {
+fn os_list_from_runbook(m: &lab_core::RunbookManifest) -> Vec<lab_core::OsFamily> {
+    [
+        lab_core::OsFamily::Windows,
+        lab_core::OsFamily::Linux,
+        lab_core::OsFamily::MacOs,
+    ]
+    .into_iter()
+    .filter(|os| m.os.get(*os).is_some())
+    .collect()
+}
+
+fn non_empty(s: &str) -> Option<&str> {
+    (!s.trim().is_empty()).then_some(s)
+}
+
+/// `labctl pack list`.
+pub fn packs(ps: &[SoftwarePackSummary]) -> String {
     if ps.is_empty() {
-        return "No agent profiles yet. An admin creates one on the Agent profiles page.\n".into();
+        return "No software packs yet. An admin imports or creates one on the Software Packs page.\n"
+            .into();
+    }
+    let rows: Vec<Vec<String>> = ps
+        .iter()
+        .map(|p| {
+            let oses = p
+                .supported_os
+                .iter()
+                .map(label)
+                .collect::<Vec<_>>()
+                .join(",");
+            vec![
+                short_id(&p.id),
+                p.slug.clone(),
+                p.name.clone(),
+                or_dash(non_empty(&p.category)),
+                oses,
+                label(&p.source),
+                p.profile_count.to_string(),
+                p.machine_count.to_string(),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "ID", "SLUG", "NAME", "CATEGORY", "OS", "SOURCE", "PROFILES", "MACHINES",
+        ],
+        &rows,
+    )
+}
+
+/// `labctl pack inspect`.
+pub fn pack_detail(p: &SoftwarePack) -> String {
+    let oses = os_list_from_pack(&p.manifest)
+        .into_iter()
+        .map(|o| label(&o))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let actions = p
+        .manifest
+        .actions
+        .iter()
+        .map(|a| a.slug.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    kv(&[
+        ("ID", p.id.to_string()),
+        ("Slug", p.slug.clone()),
+        ("Name", p.name.clone()),
+        ("Version", or_dash(non_empty(&p.version))),
+        ("Category", or_dash(non_empty(&p.category))),
+        ("Source", label(&p.source)),
+        ("OS", if oses.is_empty() { "-".into() } else { oses }),
+        (
+            "Actions",
+            if actions.is_empty() {
+                "-".into()
+            } else {
+                actions
+            },
+        ),
+        ("Profiles", p.profile_count.to_string()),
+        ("Machines", p.machine_count.to_string()),
+        ("Description", or_dash(non_empty(&p.description))),
+    ])
+}
+
+/// `labctl pack-profile list`.
+pub fn pack_profiles(ps: &[PackProfile]) -> String {
+    if ps.is_empty() {
+        return "No pack profiles yet. An admin creates one on the Software Packs page.\n".into();
     }
     let rows: Vec<Vec<String>> = ps
         .iter()
@@ -649,55 +734,100 @@ pub fn agent_profiles(ps: &[AgentProfile]) -> String {
             vec![
                 short_id(&p.id),
                 p.name.clone(),
-                p.tenant.clone().unwrap_or_else(|| "(admins only)".into()),
-                method_cell(&p.methods.windows),
-                method_cell(&p.methods.linux),
-                method_cell(&p.methods.mac_os),
-                p.machines.to_string(),
+                p.pack_slug.clone(),
+                p.secret_keys_set.len().to_string(),
+                p.machine_count.to_string(),
+            ]
+        })
+        .collect();
+    table(&["ID", "NAME", "PACK", "SECRETS", "MACHINES"], &rows)
+}
+
+/// `labctl pack-profile inspect`.
+pub fn pack_profile_detail(p: &PackProfile) -> String {
+    let secrets = if p.secret_keys_set.is_empty() {
+        "none".into()
+    } else {
+        p.secret_keys_set.join(", ")
+    };
+    let mut out = kv(&[
+        ("ID", p.id.to_string()),
+        ("Name", p.name.clone()),
+        (
+            "Pack",
+            format!("{} ({})", p.pack_slug, short_id(&p.pack_id)),
+        ),
+        ("Secrets set", secrets),
+        ("Machines", p.machine_count.to_string()),
+    ]);
+    if !p.params.is_empty() {
+        let _ = writeln!(out, "Parameters:");
+        for (k, v) in &p.params {
+            let _ = writeln!(out, "  {k}: {v}");
+        }
+    }
+    out
+}
+
+/// `labctl software list`.
+pub fn machine_packs(m: &Machine, ps: &[MachinePackDetail]) -> String {
+    if ps.is_empty() {
+        return format!("No software packs tracked on {}.\n", m.name);
+    }
+    let rows: Vec<Vec<String>> = ps
+        .iter()
+        .map(|p| {
+            vec![
+                p.pack_slug.clone(),
+                p.pack_name.clone(),
+                or_dash(p.profile_name.as_deref()),
+                label(&p.state),
+                or_dash(p.version.as_deref()),
+                p.checked_at.as_ref().map_or_else(|| "never".into(), when),
             ]
         })
         .collect();
     table(
-        &[
-            "ID", "NAME", "TENANT", "WINDOWS", "LINUX", "MACOS", "MACHINES",
-        ],
+        &["SLUG", "PACK", "PROFILE", "STATE", "VERSION", "CHECKED"],
         &rows,
     )
 }
 
-/// `labctl agent status`.
-pub fn machine_agent(m: &Machine, a: &MachineAgent) -> String {
+/// `labctl software check` / post-install summary.
+pub fn machine_pack_detail(m: &Machine, p: &MachinePackDetail) -> String {
     let mut pairs = vec![
         ("Machine", m.name.clone()),
-        ("Agent", label(&a.state)),
-        ("Version", a.version.clone().unwrap_or_else(|| "-".into())),
+        ("Pack", format!("{} ({})", p.pack_name, p.pack_slug)),
+        ("State", label(&p.state)),
+        ("Healthy", if p.healthy { "yes" } else { "no" }.into()),
+        ("Version", or_dash(p.version.as_deref())),
+        ("Profile", or_dash(p.profile_name.as_deref())),
+        ("Mode", label(&p.mode)),
         (
-            "Profile",
-            a.profile_name.clone().unwrap_or_else(|| "-".into()),
+            "Deferred start",
+            if p.deferred_start { "yes" } else { "no" }.into(),
         ),
-        ("Method", label(&a.method)),
-        ("Service", a.service.clone().unwrap_or_else(|| "-".into())),
         (
             "Checked",
-            a.checked_at.as_ref().map_or_else(|| "never".into(), when),
+            p.checked_at.as_ref().map_or_else(|| "never".into(), when),
         ),
     ];
-    if let Some(msg) = &a.message {
-        pairs.push(("Last result", msg.clone()));
+    if let Some(msg) = &p.summary {
+        pairs.push(("Summary", msg.clone()));
     }
-    if let Some(l) = &a.logs {
+    if let Some(l) = &p.logs {
         pairs.push((
             "Logs",
             format!(
                 "{} ({} bytes, {})",
                 l.download_url,
                 l.size_bytes,
-                when(&l.created_at)
+                when(&l.collected_at)
             ),
         ));
     }
     let mut out = kv(&pairs);
-    for (i, s) in a.steps.iter().enumerate() {
+    for (i, s) in p.steps.iter().enumerate() {
         let _ = writeln!(
             out,
             "  [{}] {}. {}",
@@ -707,6 +837,32 @@ pub fn machine_agent(m: &Machine, a: &MachineAgent) -> String {
         );
     }
     out
+}
+
+/// `labctl runbook list`.
+pub fn runbooks(rbs: &[RunbookScript]) -> String {
+    if rbs.is_empty() {
+        return "No runbooks yet. An admin creates or imports one on the Runbooks page.\n".into();
+    }
+    let rows: Vec<Vec<String>> = rbs
+        .iter()
+        .map(|r| {
+            let oses = os_list_from_runbook(&r.manifest)
+                .into_iter()
+                .map(|o| label(&o))
+                .collect::<Vec<_>>()
+                .join(",");
+            vec![
+                short_id(&r.id),
+                r.slug.clone(),
+                r.name.clone(),
+                or_dash(non_empty(&r.category)),
+                oses,
+                label(&r.source),
+            ]
+        })
+        .collect();
+    table(&["ID", "SLUG", "NAME", "CATEGORY", "OS", "SOURCE"], &rows)
 }
 
 pub fn login(m: &Machine, l: &MachineLogin) -> String {
@@ -776,6 +932,8 @@ win11  stopped  win11-24h2            2     8 GiB  80 GiB  -               offli
             is_current: true,
             created_by: None,
             size_bytes: None,
+            packs_snapshot: Vec::new(),
+            clean_packs: Vec::new(),
         }];
         let text = machine(&x, &snaps);
         assert!(text.starts_with("Name:       web-1\nID:         3f2a1b4c-0000-4000-8000-000000000001\nState:      running\n"), "{text}");
@@ -938,7 +1096,7 @@ Member since: 1970-01-01 00:00Z
     #[test]
     fn labels() {
         assert_eq!(label(&MachineState::Running), "running");
-        assert_eq!(label(&JobKind::InstallAgent), "install agent");
+        assert_eq!(label(&JobKind::InstallPack), "install pack");
         assert_eq!(mib(1536), "1.5 GiB");
         assert_eq!(mib(512), "512 MiB");
     }

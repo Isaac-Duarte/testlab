@@ -15,7 +15,7 @@ pub const CMD_TIMEOUT: Duration = Duration::from_secs(5);
 /// labd health probe timeout.
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub const DEFAULT_DATA_DIR: &str = "/srv/controlup/testlab-data";
+pub const DEFAULT_DATA_DIR: &str = "/var/lib/testlab";
 pub const LIBVIRT_HOOK: &str = "/etc/libvirt/hooks/network";
 pub const LIBVIRT_SAVE_DIR: &str = "/var/lib/libvirt/qemu/save";
 

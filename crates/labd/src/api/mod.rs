@@ -11,7 +11,6 @@ use utoipa::OpenApi;
 use crate::error::ApiJson;
 use crate::state::AppState;
 
-pub mod agent;
 pub mod archive;
 pub mod console;
 pub mod events;
@@ -24,7 +23,9 @@ pub mod machines;
 pub mod mcp;
 pub mod network;
 pub mod nodes;
+pub mod packs;
 pub mod recordings;
+pub mod runbooks;
 pub mod settings;
 pub mod snapshots;
 pub mod team;
@@ -34,8 +35,9 @@ pub mod users;
 
 /// Default body size cap for `/api/*` requests (1 MiB).
 const DEFAULT_API_BODY_LIMIT_BYTES: usize = 1024 * 1024;
-/// Explicit body size cap for agent installer uploads (100 MiB, matching Cloudflare Free limit).
-const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
+/// Direct `PUT` body size cap for pack/profile artifact uploads (64 MiB).
+const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
+    crate::packs::artifacts::MAX_DIRECT_UPLOAD_BYTES;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -122,22 +124,43 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         images::make_image,
         images::build_log,
         images::machine_login,
-        agent::list_profiles,
-        agent::get_profile,
-        agent::create_profile,
-        agent::update_profile,
-        agent::delete_profile,
-        agent::reveal_code,
-        agent::upload_installer,
-        agent::download_installer,
-        agent::machine_agent,
-        agent::install_agent,
-        agent::uninstall_agent,
-        agent::check_agent,
-        agent::collect_logs,
-        agent::download_logs,
-        agent::guided_step,
-        agent::guided_complete,
+        packs::list_packs,
+        packs::get_pack,
+        packs::create_pack,
+        packs::update_pack,
+        packs::delete_pack,
+        packs::import_pack,
+        packs::export_pack,
+        packs::sync_packs,
+        packs::upload_pack_artifact,
+        packs::download_pack_artifact,
+        packs::list_profiles,
+        packs::get_profile,
+        packs::create_profile,
+        packs::update_profile,
+        packs::delete_profile,
+        packs::reveal_secret,
+        packs::upload_profile_artifact,
+        packs::download_profile_artifact,
+        packs::list_machine_packs,
+        packs::install_pack,
+        packs::uninstall_pack,
+        packs::check_pack,
+        packs::collect_pack_logs,
+        packs::download_pack_logs,
+        packs::guided_step,
+        packs::guided_complete,
+        packs::run_pack_action,
+        runbooks::list_runbooks,
+        runbooks::get_runbook,
+        runbooks::create_runbook,
+        runbooks::update_runbook,
+        runbooks::delete_runbook,
+        runbooks::import_runbook,
+        runbooks::export_runbook,
+        runbooks::run_runbook,
+        runbooks::get_runbook_result,
+        runbooks::download_runbook_bundle,
     ),
     components(schemas(
         lab_core::ApiError,
@@ -249,23 +272,64 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         lab_core::Setting,
         lab_core::PutSettingRequest,
         lab_core::JobLogLine,
-        lab_core::AgentMethod,
-        lab_core::AgentState,
-        lab_core::InstallerFile,
-        lab_core::InstallerSource,
-        lab_core::AgentOsMethod,
-        lab_core::AgentOsMethods,
-        lab_core::AgentProfile,
-        lab_core::AgentOsMethodInput,
-        lab_core::CreateAgentProfileRequest,
-        lab_core::UpdateAgentProfileRequest,
-        lab_core::RevealCodeResponse,
-        lab_core::InstallAgentRequest,
-        lab_core::GuidedStepRequest,
-        lab_core::GuidedCompleteRequest,
-        lab_core::GuidedStep,
-        lab_core::AgentLogsInfo,
-        lab_core::MachineAgent,
+        lab_core::PackSource,
+        lab_core::ParamKind,
+        lab_core::PackMode,
+        lab_core::PackShell,
+        lab_core::ArtifactSource,
+        lab_core::MagicCheck,
+        lab_core::HealthState,
+        lab_core::HealthCheckStatus,
+        lab_core::HealthCheckItem,
+        lab_core::StructuredHealthResult,
+        lab_core::PackHealthPolicy,
+        lab_core::ParamDef,
+        lab_core::InstallOptionDef,
+        lab_core::PackArtifactSpec,
+        lab_core::PackHookSpec,
+        lab_core::OsHookSpecs,
+        lab_core::PackActionDef,
+        lab_core::GuidedSpec,
+        lab_core::LogPathRule,
+        lab_core::WindowsEventLogSpec,
+        lab_core::JournaldLogSpec,
+        lab_core::MacOsUnifiedLogSpec,
+        lab_core::NativeLogCollector,
+        lab_core::LogCollectorSpec,
+        lab_core::OsPackSpec,
+        lab_core::OsPackSpecs,
+        lab_core::PackManifest,
+        lab_core::RunbookManifest,
+        lab_core::PackArtifactInfo,
+        lab_core::SoftwarePack,
+        lab_core::SoftwarePackSummary,
+        lab_core::CreatePackRequest,
+        lab_core::UpdatePackRequest,
+        lab_core::PackOsOverride,
+        lab_core::PackOsOverrides,
+        lab_core::PackProfile,
+        lab_core::CreatePackProfileRequest,
+        lab_core::UpdatePackProfileRequest,
+        lab_core::RevealPackSecretResponse,
+        lab_core::PackLogsInfo,
+        lab_core::PackGuidedStepState,
+        lab_core::MachinePackSummary,
+        lab_core::MachinePackDetail,
+        lab_core::MachinePackInstallSpec,
+        lab_core::InstallPackRequest,
+        lab_core::RunPackActionRequest,
+        lab_core::GuidedStepTickRequest,
+        lab_core::GuidedPackCompleteRequest,
+        lab_core::BakedPackInfo,
+        lab_core::SnapshotPackState,
+        lab_core::RunbookScript,
+        lab_core::CreateRunbookRequest,
+        lab_core::UpdateRunbookRequest,
+        lab_core::RunRunbookRequest,
+        lab_core::RunbookRunResult,
+        lab_core::DownloadPackArtifactRequest,
+        lab_core::ImportTomlRequest,
+        lab_core::PackSyncResponse,
     )),
     tags(
         (name = "me", description = "The signed-in user"),
@@ -278,7 +342,8 @@ const INSTALLER_BODY_LIMIT_BYTES: usize = 100 * 1024 * 1024;
         (name = "settings", description = "Org settings such as admin-written help text"),
         (name = "events", description = "Live updates (Server-Sent Events)"),
         (name = "images", description = "OS catalog and image library"),
-        (name = "agent", description = "ControlUp agent profiles and per-machine agent"),
+        (name = "packs", description = "Generic software packs, profiles, artifacts, and machine software lifecycle"),
+        (name = "runbooks", description = "Admin-authored standalone guest runbook scripts"),
     )
 )]
 pub struct ApiDoc;
@@ -410,43 +475,110 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .route("/machines/{id}/make-image", post(images::make_image))
         .route("/images/logs/{job_id}", get(images::build_log))
         .route("/machines/{id}/login", get(images::machine_login))
+        // Software Packs (§9.8)
+        .route("/packs", get(packs::list_packs).post(packs::create_pack))
+        .route("/packs/import", post(packs::import_pack))
+        .route("/packs/sync", post(packs::sync_packs))
         .route(
-            "/agent-profiles",
-            get(agent::list_profiles).post(agent::create_profile),
+            "/packs/{id}",
+            get(packs::get_pack)
+                .patch(packs::update_pack)
+                .delete(packs::delete_pack),
         )
+        .route("/packs/{id}/export", get(packs::export_pack))
         .route(
-            "/agent-profiles/{id}",
-            get(agent::get_profile)
-                .patch(agent::update_profile)
-                .delete(agent::delete_profile),
-        )
-        .route("/agent-profiles/{id}/reveal-code", post(agent::reveal_code))
-        .route(
-            "/agent-profiles/{id}/installers/{os}",
-            axum::routing::put(agent::upload_installer).layer(
-                axum::extract::DefaultBodyLimit::max(INSTALLER_BODY_LIMIT_BYTES),
+            "/packs/{id}/artifacts/{os}",
+            axum::routing::put(packs::upload_pack_artifact).layer(
+                axum::extract::DefaultBodyLimit::max(PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES),
             ),
         )
         .route(
-            "/agent-profiles/{id}/installers/{os}/download",
-            post(agent::download_installer),
+            "/packs/{id}/artifacts/{os}/download",
+            post(packs::download_pack_artifact),
         )
-        .route("/machines/{id}/agent", get(agent::machine_agent))
-        .route("/machines/{id}/agent/install", post(agent::install_agent))
+        // Pack Profiles (§9.8)
         .route(
-            "/machines/{id}/agent/uninstall",
-            post(agent::uninstall_agent),
+            "/pack-profiles",
+            get(packs::list_profiles).post(packs::create_profile),
         )
-        .route("/machines/{id}/agent/check", post(agent::check_agent))
-        .route("/machines/{id}/agent/logs", post(agent::collect_logs))
         .route(
-            "/machines/{id}/agent/logs/{job_id}",
-            get(agent::download_logs),
+            "/pack-profiles/{id}",
+            get(packs::get_profile)
+                .patch(packs::update_profile)
+                .delete(packs::delete_profile),
         )
-        .route("/machines/{id}/agent/guided-step", post(agent::guided_step))
         .route(
-            "/machines/{id}/agent/guided-complete",
-            post(agent::guided_complete),
+            "/pack-profiles/{id}/secrets/{key}/reveal",
+            post(packs::reveal_secret),
+        )
+        .route(
+            "/pack-profiles/{id}/artifacts/{os}",
+            axum::routing::put(packs::upload_profile_artifact).layer(
+                axum::extract::DefaultBodyLimit::max(PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES),
+            ),
+        )
+        .route(
+            "/pack-profiles/{id}/artifacts/{os}/download",
+            post(packs::download_profile_artifact),
+        )
+        // Per-machine Software Packs (§9.8)
+        .route("/machines/{id}/packs", get(packs::list_machine_packs))
+        .route(
+            "/machines/{id}/packs/{pack_id}/install",
+            post(packs::install_pack),
+        )
+        .route(
+            "/machines/{id}/packs/{pack_id}/uninstall",
+            post(packs::uninstall_pack),
+        )
+        .route(
+            "/machines/{id}/packs/{pack_id}/check",
+            post(packs::check_pack),
+        )
+        .route(
+            "/machines/{id}/packs/{pack_id}/logs",
+            post(packs::collect_pack_logs),
+        )
+        .route(
+            "/machines/{id}/packs/{pack_id}/logs/{job_id}",
+            get(packs::download_pack_logs),
+        )
+        .route(
+            "/machines/{id}/packs/{pack_id}/guided-step",
+            post(packs::guided_step),
+        )
+        .route(
+            "/machines/{id}/packs/{pack_id}/guided-complete",
+            post(packs::guided_complete),
+        )
+        .route(
+            "/machines/{id}/packs/{pack_id}/actions/{action_slug}",
+            post(packs::run_pack_action),
+        )
+        // Standalone Runbook Scripts (§9.8)
+        .route(
+            "/runbooks",
+            get(runbooks::list_runbooks).post(runbooks::create_runbook),
+        )
+        .route("/runbooks/import", post(runbooks::import_runbook))
+        .route(
+            "/runbooks/{id}",
+            get(runbooks::get_runbook)
+                .patch(runbooks::update_runbook)
+                .delete(runbooks::delete_runbook),
+        )
+        .route("/runbooks/{id}/export", get(runbooks::export_runbook))
+        .route(
+            "/machines/{id}/runbooks/{slug}/run",
+            post(runbooks::run_runbook),
+        )
+        .route(
+            "/machines/{id}/runbooks/runs/{job_id}",
+            get(runbooks::get_runbook_result),
+        )
+        .route(
+            "/machines/{id}/runbooks/bundles/{job_id}",
+            get(runbooks::download_runbook_bundle),
         )
         // Inside require_user: only signed-in, successful actions count as activity.
         .route_layer(from_fn_with_state(state, crate::lifecycle::track_activity))

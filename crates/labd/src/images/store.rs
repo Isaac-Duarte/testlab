@@ -3,7 +3,9 @@
 
 use std::str::FromStr;
 
-use lab_core::{CustomImageInfo, Image, ImageKind, ImageState, LabError, LabResult, OsFamily};
+use lab_core::{
+    BakedPackInfo, CustomImageInfo, Image, ImageKind, ImageState, LabError, LabResult, OsFamily,
+};
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -53,10 +55,7 @@ struct ImageRow {
     source_machine_id: Option<String>,
     source_machine_name: Option<String>,
     disk_gib: Option<i64>,
-    agent_profile_id: Option<String>,
-    agent_version: Option<String>,
-    #[sqlx(default)]
-    agent_first_boot: Option<bool>,
+    baked_packs_json: String,
     #[sqlx(default)]
     used_by_machines: Option<String>,
     #[sqlx(default)]
@@ -67,7 +66,11 @@ struct ImageRow {
 macro_rules! select {
     ($rest:literal) => {
         concat!(
-            "SELECT i.*,
+            "SELECT i.id, i.catalog_id, i.kind, i.name, i.path, i.managed, i.state,
+                i.size_bytes, i.sha256, i.source_url, i.built_from, i.job_id, i.error,
+                i.created_at, i.custom, i.description, i.os, i.created_by,
+                i.source_machine_id, i.source_machine_name, i.disk_gib,
+                i.baked_packs_json::text AS baked_packs_json,
                 (SELECT u.login FROM users u WHERE u.id = i.created_by) AS created_by_login,
                 (SELECT COUNT(*) FROM machine_guest g WHERE g.image_id = i.id)
               + (SELECT COUNT(*) FROM images x WHERE x.built_from = i.id) AS used_by,
@@ -109,14 +112,13 @@ impl ImageRow {
                 .unwrap_or_default(),
             source_machine_name: self.source_machine_name.clone().unwrap_or_default(),
             disk_gib: self.disk_gib.unwrap_or(0).max(0) as u64,
-            agent_profile_id: self.agent_profile_id.as_deref().map(uuid).transpose()?,
-            agent_version: self.agent_version.clone(),
-            agent_first_boot: self.agent_first_boot,
         }))
     }
 
     fn into_record(self) -> LabResult<ImageRecord> {
         let custom = self.custom_info()?;
+        let baked_packs: Vec<BakedPackInfo> =
+            serde_json::from_str(&self.baked_packs_json).unwrap_or_default();
         Ok(ImageRecord {
             image: Image {
                 id: uuid(&self.id)?,
@@ -142,6 +144,7 @@ impl ImageRow {
                 error: self.error,
                 created_at: parse_ts(&self.created_at)?,
                 custom,
+                baked_packs,
             },
             source_url: self.source_url,
             built_from: self.built_from.as_deref().map(uuid).transpose()?,
@@ -152,14 +155,14 @@ impl ImageRow {
 pub async fn insert_image(db: &Db, r: &ImageRecord) -> LabResult<()> {
     let i = &r.image;
     let c = i.custom.as_ref();
+    let baked_packs_json = serde_json::to_string(&i.baked_packs).map_err(internal)?;
     sqlx::query(
         "INSERT INTO images (id, catalog_id, kind, name, path, managed, state, size_bytes, sha256,
                              source_url, built_from, job_id, error, created_at,
                              custom, description, os, created_by, source_machine_id,
-                             source_machine_name, disk_gib, agent_profile_id, agent_version,
-                             agent_first_boot)
+                             source_machine_name, disk_gib, baked_packs_json)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                 $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
+                 $15, $16, $17, $18, $19, $20, $21, $22::jsonb)",
     )
     .bind(i.id.to_string())
     .bind(&i.catalog_id)
@@ -182,12 +185,26 @@ pub async fn insert_image(db: &Db, r: &ImageRecord) -> LabResult<()> {
     .bind(c.map(|c| c.source_machine_id.to_string()))
     .bind(c.map(|c| c.source_machine_name.clone()))
     .bind(c.map(|c| c.disk_gib as i64))
-    .bind(c.and_then(|c| c.agent_profile_id.map(|p| p.to_string())))
-    .bind(c.and_then(|c| c.agent_version.clone()))
-    .bind(c.and_then(|c| c.agent_first_boot))
+    .bind(baked_packs_json)
     .execute(db)
     .await
     .map_err(internal)?;
+    Ok(())
+}
+
+/// Persist the `baked_packs_json` captured during `MakeImage`.
+pub async fn set_image_baked_packs(
+    db: &Db,
+    id: Uuid,
+    baked_packs: &[BakedPackInfo],
+) -> LabResult<()> {
+    let encoded = serde_json::to_string(baked_packs).map_err(internal)?;
+    sqlx::query("UPDATE images SET baked_packs_json = $2::jsonb WHERE id = $1")
+        .bind(id.to_string())
+        .bind(encoded)
+        .execute(db)
+        .await
+        .map_err(internal)?;
     Ok(())
 }
 

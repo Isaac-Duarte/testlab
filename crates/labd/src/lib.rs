@@ -1,7 +1,6 @@
 //! labd: the Testlab daemon. JSON API under `/api`, Streamable HTTP MCP under `/mcp`,
 //! background jobs and reconciler, Cloudflare Access + Bearer token auth, and the embedded web UI.
 
-pub mod agent;
 pub mod api;
 pub mod auth;
 pub mod capacity;
@@ -20,6 +19,7 @@ pub mod images;
 pub mod jobs;
 pub mod lifecycle;
 pub mod netcond;
+pub mod packs;
 pub mod providers;
 pub mod ratelimit;
 pub mod reconciler;

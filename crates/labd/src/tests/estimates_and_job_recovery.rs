@@ -458,13 +458,37 @@ async fn check_status_right_after_restart_says_try_again() {
         json!({}),
     )
     .await;
+    // Seed a software pack so check endpoint can execute against the guest.
+    let (s, pack_v) = post(
+        &app,
+        "/api/packs",
+        ALICE,
+        json!({
+            "manifest": {
+                "schema_version": 1,
+                "slug": "health-probe",
+                "name": "Health Probe",
+                "os": {
+                    "linux": {
+                        "mode": "automatic",
+                        "shell": "sh",
+                        "install": { "script": "exit 0" },
+                        "health_check": { "script": "exit 0" }
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{pack_v}");
+    let pack_id = pack_v["id"].as_str().unwrap();
     *app.provider.fail_method.lock().unwrap() = Some((
         "exec".into(),
         "the QEMU guest agent is not running in this VM (Guest agent is not connected)".into(),
     ));
     let j = act(
         &app,
-        &format!("/api/machines/{id}/agent/check"),
+        &format!("/api/machines/{id}/packs/{pack_id}/check"),
         ALICE,
         json!({}),
     )
@@ -661,7 +685,7 @@ async fn copy_progress_is_a_throttled_percentage() {
 }
 
 #[tokio::test]
-async fn a_clone_of_an_image_with_the_agent_says_clean_has_it() {
+async fn a_clone_of_an_image_with_baked_packs_says_clean_has_them() {
     if !seed::xorriso_available() {
         return;
     }
@@ -674,14 +698,44 @@ async fn a_clone_of_an_image_with_the_agent_says_clean_has_it() {
     )
     .await;
     let mid: Uuid = w["id"].as_str().unwrap().parse().unwrap();
-    db::set_agent_profile(&l.app.state.db, mid, Some(Uuid::new_v4()))
-        .await
-        .unwrap();
-    db::set_agent_state(
+    let (s, pack_v) = post(
+        &l.app,
+        "/api/packs",
+        ALICE,
+        json!({
+            "manifest": {
+                "schema_version": 1,
+                "slug": "baked-tool",
+                "name": "Baked Tool",
+                "os": {
+                    "windows": {
+                        "mode": "automatic",
+                        "shell": "powershell",
+                        "install": { "script": "exit 0" }
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{pack_v}");
+    let pack_id: Uuid = pack_v["id"].as_str().unwrap().parse().unwrap();
+    crate::packs::store::upsert_machine_pack(
         &l.app.state.db,
-        mid,
-        lab_core::AgentState::Installed,
-        Some(Some("9.9.9")),
+        &crate::packs::store::UpsertMachinePack {
+            machine_id: mid,
+            pack_id,
+            profile_id: None,
+            state: lab_core::HealthState::Installed,
+            healthy: true,
+            deferred_start: false,
+            version: Some("9.9.9".to_owned()),
+            summary: Some("Installed".to_owned()),
+            health: None,
+            options: std::collections::BTreeMap::new(),
+            installed_at: Some(db::now()),
+            checked_at: Some(db::now()),
+        },
     )
     .await
     .unwrap();
@@ -689,7 +743,7 @@ async fn a_clone_of_an_image_with_the_agent_says_clean_has_it() {
         &l.app,
         &format!("/api/machines/{mid}/make-image"),
         BOB,
-        json!({ "name": "With agent", "description": "" }),
+        json!({ "name": "With pack", "description": "" }),
     )
     .await;
     let iid = v["image"]["id"].as_str().unwrap().to_owned();
@@ -706,7 +760,7 @@ async fn a_clone_of_an_image_with_the_agent_says_clean_has_it() {
             .find(|s| s.name == "clean")
             .unwrap()
     };
-    // From the image with the agent: clean has it.
+    // From the image with baked packs: clean has them.
     let (c, job) = create(
         &l,
         BOB,
@@ -717,16 +771,16 @@ async fn a_clone_of_an_image_with_the_agent_says_clean_has_it() {
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
     assert_eq!(
         clean_of(&c).description,
-        crate::services::machines::CLEAN_DESCRIPTION_WITH_AGENT
+        crate::services::machines::CLEAN_DESCRIPTION_WITH_BAKED_PACKS
     );
-    let (_, a) = get(
+    let (_, ps) = get(
         &l.app,
-        &format!("/api/machines/{}/agent", c["id"].as_str().unwrap()),
+        &format!("/api/machines/{}/packs", c["id"].as_str().unwrap()),
         BOB,
     )
     .await;
-    assert_eq!(a["clean_has_agent"], true, "{a}");
-    // Reset to clean keeps it.
+    assert_eq!(ps[0]["in_clean_snapshot"], true, "{ps}");
+    // Reset to clean keeps the baked pack.
     let j = act(
         &l.app,
         &format!(
@@ -744,9 +798,9 @@ async fn a_clone_of_an_image_with_the_agent_says_clean_has_it() {
         BOB,
     )
     .await;
-    assert_eq!(after["agent_state"], "installed", "{after}");
+    assert_eq!(after["packs"][0]["state"], "installed", "{after}");
 
-    // From the catalog image: clean is before the agent.
+    // From the catalog image: clean has no baked packs.
     let (d, _) = create(
         &l,
         BOB,
@@ -758,11 +812,11 @@ async fn a_clone_of_an_image_with_the_agent_says_clean_has_it() {
         clean_of(&d).description,
         crate::services::machines::CLEAN_DESCRIPTION
     );
-    let (_, a) = get(
+    let (_, ps) = get(
         &l.app,
-        &format!("/api/machines/{}/agent", d["id"].as_str().unwrap()),
+        &format!("/api/machines/{}/packs", d["id"].as_str().unwrap()),
         BOB,
     )
     .await;
-    assert_eq!(a["clean_has_agent"], false, "{a}");
+    assert_eq!(ps.as_array().unwrap().len(), 0, "{ps}");
 }

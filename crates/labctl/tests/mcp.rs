@@ -83,6 +83,7 @@ async fn labd_with_library_as_alice() -> (TestApp, String, tempfile::TempDir) {
                 error: None,
                 created_at: labd::db::now(),
                 custom: None,
+                baked_packs: Vec::new(),
             },
             source_url: None,
             built_from: None,
@@ -192,15 +193,12 @@ impl McpHarness {
     }
 }
 
-/// Configure `FakeProvider` to simulate the ControlUp Windows agent while leaving every other
-/// guest command (sysprep, Linux generalize, `guest_exec`) to `FakeProvider`'s defaults.
-fn install_fake_windows_agent(app: &TestApp) {
+/// Configure `FakeProvider` to simulate a Windows software pack + runbook while leaving every
+/// other guest command (sysprep, Linux generalize, `guest_exec`) to `FakeProvider`'s defaults.
+fn install_fake_windows_pack_guest(app: &TestApp) {
     let installed = Arc::new(AtomicBool::new(false));
-    app.provider.guest_files.lock().unwrap().insert(
-        r"C:\Windows\Temp\testlab-logs\agent-sample.log".to_owned(),
-        b"2026-12-09 INFO ControlUp agent connected to tenant\n".to_vec(),
-    );
-    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |program, args| {
+    let provider = app.provider.clone();
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |_program, args| {
         let ok = |s: String| {
             Some(lab_core::ExecOutput {
                 exit_code: 0,
@@ -208,25 +206,66 @@ fn install_fake_windows_agent(app: &TestApp) {
                 stderr: String::new(),
             })
         };
-        if program.ends_with("msiexec.exe") {
-            installed.store(
-                args.first().map(String::as_str) == Some("/i"),
-                Ordering::SeqCst,
+        let script = labd::fake::decode_powershell(args)?;
+        if script.contains("Get-ChildItem") && script.contains("ConvertTo-Json") {
+            provider.guest_files.lock().unwrap().insert(
+                r"C:\Windows\Temp\testlab-logs\pack-sample.log".to_owned(),
+                b"2026-12-11 INFO sample pack connected to tenant\n".to_vec(),
             );
+            return ok(
+                r#"[{"staged":"C:\\Windows\\Temp\\testlab-logs\\pack-sample.log","source":"C:\\ProgramData\\SamplePack\\pack.log","size":48,"copied":48,"truncated":false,"error":null}]"#
+                    .into(),
+            );
+        }
+        // Only intercept GuestScriptRunner wrapper scripts (leave sysprep/uptime/guest_exec to FakeProvider).
+        if !script.contains("testlab-run-") {
+            return None;
+        }
+        if script.contains("icacls") || script.contains("Remove-Item") && !script.contains("try {")
+        {
             return ok(String::new());
         }
-        let script = labd::fake::decode_powershell(args)?;
-        if script.contains("ConvertTo-Json -Compress -Depth 4") {
-            return ok(if installed.load(Ordering::SeqCst) {
-                r#"{"product":"ControlUp Agent Manager","version":"2.18.1.411","product_code":"{2AE0BDC4-26B3-4352-81EA-F4811B5B9B60}","services":[{"name":"cuAgentManager","display":"ControlUp Agent Manager","status":"Running"}]}"#.into()
-            } else {
-                r#"{"product":null,"services":[]}"#.into()
+        let pushed_script = {
+            let latest = provider
+                .pushes
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(_, p, _)| p.ends_with("script.ps1"))
+                .map(|(_, p, _)| p.clone());
+            latest
+                .and_then(|p| provider.guest_files.lock().unwrap().get(&p).cloned())
+                .map(|v| String::from_utf8_lossy(&v).into_owned())
+                .unwrap_or_default()
+        };
+        if pushed_script.contains("HOOK=INSTALL") {
+            installed.store(true, Ordering::SeqCst);
+            return ok("installed ok\n".into());
+        }
+        if pushed_script.contains("HOOK=UNINSTALL") {
+            installed.store(false, Ordering::SeqCst);
+            return ok("uninstalled ok\n".into());
+        }
+        if pushed_script.contains("HOOK=CHECK") {
+            if installed.load(Ordering::SeqCst) {
+                return ok(
+                    r#"{"state":"installed","healthy":true,"version":"2.18.1.411","summary":"Sample Pack running","checks":[{"name":"service","status":"ok","detail":"Running"}]}"#
+                        .into(),
+                );
+            }
+            return Some(lab_core::ExecOutput {
+                exit_code: 3,
+                stdout: r#"{"state":"not_installed","healthy":false,"summary":"Not installed"}"#
+                    .into(),
+                stderr: String::new(),
             });
         }
-        if script.contains("$stage = ") {
-            return ok(
-                r#"[{"staged":"C:\\Windows\\Temp\\testlab-logs\\agent-sample.log","source":"C:\\ProgramData\\ControlUp\\agent.log","size":52}]"#.into(),
-            );
+        if pushed_script.contains("HOOK=ACTION") {
+            return ok("action ok\n".into());
+        }
+        if pushed_script.contains("HOOK=RUNBOOK") {
+            return ok("runbook ok\n".into());
         }
         // Let FakeProvider handle sysprep, uptime, hostname, and arbitrary guest_exec.
         None
@@ -284,7 +323,7 @@ async fn handshake_protocol_negotiation_and_tool_schemas() {
     // Every tool in tools/list has valid JSON Schema type:"object" and declared required fields.
     let list = mcp.request("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 43);
+    assert_eq!(tools.len(), 47);
 
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
@@ -316,28 +355,85 @@ async fn full_e2e_vm_guest_agent_snapshot_network_and_base_image_flow() {
         let (app, url) = labd_as_alice().await;
         (None, app, url)
     };
-    install_fake_windows_agent(&app);
+    install_fake_windows_pack_guest(&app);
 
-    // Seed an agent profile with a Windows MSI installer via labd's API.
+    // Seed a software pack, profile, artifact, and runbook via labd's API.
     let client = Client::new(&url).unwrap();
-    let profile = client
+    let pack = client
         .request(
             reqwest::Method::POST,
-            "/api/agent-profiles",
-            Some(json!({ "name": "E2E-Profile", "tenant": "e2e.example", "code": "secret-code-123" })),
+            "/api/packs",
+            Some(json!({
+                "manifest": {
+                    "schema_version": 1,
+                    "slug": "e2e-pack",
+                    "name": "E2E Pack",
+                    "params": [
+                        { "key": "tenant", "label": "Tenant", "kind": "string", "required": true, "member_visible": true },
+                        { "key": "code", "label": "Code", "kind": "secret", "required": true }
+                    ],
+                    "actions": [
+                        {
+                            "slug": "ping-svc",
+                            "label": "Ping Service",
+                            "os": { "windows": { "shell": "powershell", "script": "# HOOK=ACTION\nWrite-Host ok" } }
+                        }
+                    ],
+                    "os": {
+                        "windows": {
+                            "mode": "automatic",
+                            "shell": "powershell",
+                            "artifact": { "default_source": "upload", "fallback_filename": "pack.msi", "magic_check": "msi" },
+                            "install": { "script": "# HOOK=INSTALL\nexit 0" },
+                            "health_check": { "script": "# HOOK=CHECK\nexit 0" },
+                            "uninstall": { "script": "# HOOK=UNINSTALL\nexit 0" },
+                            "logs": { "paths": [{ "root": "C:\\ProgramData\\SamplePack", "extensions": [".log"] }] }
+                        }
+                    }
+                }
+            })),
         )
         .await
         .unwrap();
-    let profile_id = profile["id"].as_str().unwrap().to_owned();
+    let pack_id = pack["id"].as_str().unwrap().to_owned();
     reqwest::Client::new()
         .put(format!(
-            "{url}/api/agent-profiles/{profile_id}/installers/windows?file_name=agent.msi"
+            "{url}/api/packs/{pack_id}/artifacts/windows?file_name=pack.msi"
         ))
         .body(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1MSI".to_vec())
         .send()
         .await
         .unwrap()
         .error_for_status()
+        .unwrap();
+    let profile = client
+        .request(
+            reqwest::Method::POST,
+            "/api/pack-profiles",
+            Some(json!({
+                "pack_id": pack_id,
+                "name": "E2E-Profile",
+                "params": { "tenant": "e2e.example" },
+                "secrets": { "code": "secret-code-123" }
+            })),
+        )
+        .await
+        .unwrap();
+    let profile_id = profile["id"].as_str().unwrap().to_owned();
+    client
+        .request(
+            reqwest::Method::POST,
+            "/api/runbooks",
+            Some(json!({
+                "manifest": {
+                    "schema_version": 1,
+                    "slug": "e2e-runbook",
+                    "name": "E2E Runbook",
+                    "os": { "windows": { "shell": "powershell", "script": "# HOOK=RUNBOOK\nWrite-Host ok" } }
+                }
+            })),
+        )
+        .await
         .unwrap();
 
     let mut mcp = McpHarness::spawn(&url, None);
@@ -347,8 +443,12 @@ async fn full_e2e_vm_guest_agent_snapshot_network_and_base_image_flow() {
     assert!(cap["cpu_threads"].as_u64().unwrap() > 0);
     let cat = mcp.call_tool_json("list_catalog", json!({})).await;
     assert!(!cat["os"].as_array().unwrap().is_empty());
-    let profiles = mcp.call_tool_json("list_agent_profiles", json!({})).await;
-    assert_eq!(profiles.as_array().unwrap().len(), 1);
+    let packs_res = mcp.call_tool_json("list_packs", json!({})).await;
+    assert_eq!(packs_res["count"], 1);
+    let profiles = mcp.call_tool_json("list_pack_profiles", json!({})).await;
+    assert_eq!(profiles["count"], 1);
+    let rbs = mcp.call_tool_json("list_runbooks", json!({})).await;
+    assert_eq!(rbs["count"], 1);
     let net_opts = mcp.call_tool_json("get_network_options", json!({})).await;
     assert!(!net_opts["presets"].as_array().unwrap().is_empty());
 
@@ -498,44 +598,75 @@ async fn full_e2e_vm_guest_agent_snapshot_network_and_base_image_flow() {
     assert_eq!(blocks[1]["type"], "text");
     assert!(blocks[1]["text"].as_str().unwrap().contains("bytes"));
 
-    // ControlUp Agent E2E: install -> check_agent_status -> collect_agent_logs -> uninstall.
+    // Software Pack + Runbook E2E: install -> check -> action -> logs -> runbook -> uninstall.
     let installed = mcp
         .call_tool_json(
-            "install_agent",
-            json!({ "machine": "win-e2e", "profile_id": profile_id }),
+            "install_pack",
+            json!({ "machine": "win-e2e", "pack": "e2e-pack", "profile": profile_id }),
         )
         .await;
     assert_eq!(installed["job"]["state"], "succeeded");
-    assert_eq!(installed["agent"]["version"], "2.18.1.411");
+    assert_eq!(installed["pack"]["version"], "2.18.1.411");
 
     let status = mcp
-        .call_tool_json("check_agent_status", json!({ "machine": "win-e2e" }))
+        .call_tool_json(
+            "check_pack_health",
+            json!({ "machine": "win-e2e", "pack": "e2e-pack" }),
+        )
         .await;
     assert_eq!(status["job"]["state"], "succeeded");
-    assert_eq!(status["agent"]["state"], "installed");
+    assert_eq!(status["pack"]["state"], "installed");
+
+    let act_res = mcp
+        .call_tool_json(
+            "run_pack_action",
+            json!({ "machine": "win-e2e", "pack": "e2e-pack", "action": "ping-svc" }),
+        )
+        .await;
+    assert_eq!(act_res["job"]["state"], "succeeded");
 
     let collected = mcp
-        .call_tool_json("collect_agent_logs", json!({ "machine": "win-e2e" }))
+        .call_tool_json(
+            "collect_pack_logs",
+            json!({ "machine": "win-e2e", "pack": "e2e-pack" }),
+        )
         .await;
     assert_eq!(collected["job"]["state"], "succeeded");
-    let files = collected["files"].as_array().unwrap();
+    let files = collected["archive"]["files"].as_array().unwrap();
     assert!(
         files
             .iter()
-            .any(|f| f["name"] == "MANIFEST.txt" && f["content"].is_string()),
+            .any(|f| f["path"] == "MANIFEST.txt" && f["text"].is_string()),
         "expected MANIFEST.txt extracted as readable text: {files:?}"
     );
     assert!(
         files.iter().any(|f| {
-            f["content"]
+            f["text"]
                 .as_str()
-                .is_some_and(|c| c.contains("ControlUp agent connected to tenant"))
+                .is_some_and(|c| c.contains("sample pack connected to tenant"))
         }),
-        "expected staged agent log file extracted into readable text: {files:?}"
+        "expected staged pack log file extracted into readable text: {files:?}"
+    );
+
+    let rb_res = mcp
+        .call_tool_json(
+            "run_runbook",
+            json!({ "machine": "win-e2e", "runbook": "e2e-runbook" }),
+        )
+        .await;
+    assert_eq!(rb_res["job"]["state"], "succeeded");
+    assert!(
+        rb_res["result"]["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("runbook ok")
     );
 
     let uninstalled = mcp
-        .call_tool_json("uninstall_agent", json!({ "machine": "win-e2e" }))
+        .call_tool_json(
+            "uninstall_pack",
+            json!({ "machine": "win-e2e", "pack": "e2e-pack" }),
+        )
         .await;
     assert_eq!(uninstalled["job"]["state"], "succeeded");
 
@@ -701,7 +832,7 @@ async fn prefix_isolation_and_imported_machine_refusal() {
             os_variant: "ubuntu-24.04-server".into(),
             size: lab_core::SizePreset::Small,
             resources: None,
-            agent_profile_id: None,
+            packs: vec![],
             take_clean_snapshot: false,
             network: None,
             expires_in_days: None,

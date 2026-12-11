@@ -83,7 +83,7 @@ enum TokenCmd {
         /// Human-readable token label, e.g. `work-laptop-claude-code`.
         #[arg(long)]
         name: String,
-        /// Comma-separated scopes (`lab:read,lab:vm,lab:agent,lab:guest`).
+        /// Comma-separated scopes (`lab:read,lab:vm,lab:packs,lab:guest`).
         #[arg(long, value_delimiter = ',')]
         scopes: Vec<String>,
         /// Optional server-enforced machine-name prefix (e.g. `ai-`).
@@ -179,7 +179,7 @@ async fn main() -> anyhow::Result<()> {
     if sealed > 0 {
         tracing::info!(sealed, "encrypted guest passwords stored in plain text");
     }
-    labd::agent::fail_interrupted_installs(&db).await?;
+    labd::packs::store::fail_interrupted_pack_installs(&db).await?;
     let failed = db::fail_interrupted_jobs(&db).await?;
     if failed > 0 {
         tracing::warn!(
@@ -187,6 +187,7 @@ async fn main() -> anyhow::Result<()> {
             "marked jobs interrupted by the last restart as failed"
         );
     }
+    labd::packs::sync_packs_dir_if_configured(&db, &config).await?;
 
     let auth: Arc<dyn IdentityResolver> = if let Some(login) = &config.dev_user {
         for _ in 0..3 {

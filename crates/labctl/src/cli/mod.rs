@@ -12,8 +12,9 @@ pub mod commands;
 use std::io::Write;
 use std::path::PathBuf;
 
-pub use args::{AgentCommand, Cli, Command, ImageCommand};
-pub use commands::agent::resolve_profile;
+pub use args::{
+    Cli, Command, ImageCommand, PackCommand, PackProfileCommand, RunbookCommand, SoftwareCommand,
+};
 pub use commands::guest::{
     CpEndpoint, CpPlan, default_screenshot_filename, map_guest_exit_code, parse_cp_endpoint,
     plan_cp,
@@ -24,6 +25,7 @@ pub use commands::machines::{
     resolve_resize_request,
 };
 pub use commands::network::parse_condition;
+pub use commands::packs::{parse_kv, resolve_pack, resolve_pack_profile, resolve_runbook};
 pub use commands::{BUILD_WAIT_TIMEOUT, WAIT_TIMEOUT};
 
 use crate::client::{Client, ClientAuth, DEFAULT_URL};

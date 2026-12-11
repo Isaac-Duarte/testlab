@@ -1,8 +1,9 @@
 //! Pure domain parsing and resource-resolution helpers shared by `labctl` and `lab-mcp`.
 
 use lab_core::{
-    AgentProfile, CatalogOs, CatalogResponse, Image, Job, JobState, Machine, NetShaping,
-    NetworkCondition, NetworkMode, OsFamily, ResizeMachineRequest, Resources, SizePreset,
+    CatalogOs, CatalogResponse, Image, Job, JobState, Machine, NetShaping, NetworkCondition,
+    NetworkMode, OsFamily, PackProfile, ResizeMachineRequest, Resources, RunbookScript, SizePreset,
+    SoftwarePackSummary,
 };
 use uuid::Uuid;
 
@@ -186,27 +187,73 @@ pub fn parse_condition(
     Ok(c)
 }
 
-/// Resolve an [`AgentProfile`] by case-insensitive name, id, or unique id prefix.
+/// Resolve a [`SoftwarePackSummary`] by exact slug, case-insensitive name, UUID, or unique UUID prefix.
+pub fn resolve_pack<'a>(
+    packs: &'a [SoftwarePackSummary],
+    query: &str,
+) -> ClientResult<&'a SoftwarePackSummary> {
+    if let Ok(id) = query.parse::<Uuid>()
+        && let Some(p) = packs.iter().find(|p| p.id == id)
+    {
+        return Ok(p);
+    }
+    let ql = query.trim().to_lowercase();
+    if let Some(p) = packs.iter().find(|p| p.slug.to_lowercase() == ql) {
+        return Ok(p);
+    }
+    let by_name: Vec<_> = packs
+        .iter()
+        .filter(|p| p.name.to_lowercase() == ql)
+        .collect();
+    match by_name.as_slice() {
+        [one] => return Ok(one),
+        [_, ..] => {
+            return Err(ClientError::local(
+                format!("\"{query}\" matches more than one software pack"),
+                Some("Use the pack slug or UUID instead."),
+            ));
+        }
+        [] => {}
+    }
+    let by_id: Vec<_> = packs
+        .iter()
+        .filter(|p| p.id.to_string().starts_with(&ql))
+        .collect();
+    match by_id.as_slice() {
+        [one] => Ok(one),
+        [] => Err(ClientError::local(
+            format!("no software pack matching \"{query}\""),
+            Some("See `labctl pack list`."),
+        )),
+        _ => Err(ClientError::local(
+            format!("\"{query}\" matches more than one software pack"),
+            Some("Use the exact slug or more of the UUID."),
+        )),
+    }
+}
+
+/// Resolve a [`PackProfile`] by case-insensitive name, UUID, or unique UUID prefix.
 ///
-/// When `query` is `None`, succeeds only if exactly one profile exists.
-pub fn resolve_profile<'a>(
-    ps: &'a [AgentProfile],
+/// When `query` is `None`, returns the `is_default` profile if present, or succeeds if exactly
+/// one profile exists.
+pub fn resolve_pack_profile<'a>(
+    ps: &'a [PackProfile],
     query: Option<&str>,
-) -> ClientResult<&'a AgentProfile> {
+) -> ClientResult<&'a PackProfile> {
     let Some(q) = query else {
         return match ps {
             [one] => Ok(one),
             [] => Err(ClientError::local(
-                "there are no agent profiles yet",
-                Some("An admin creates one on the Agent profiles page."),
+                "there are no profiles for this pack yet",
+                Some("An admin creates one on the Software Packs page."),
             )),
             _ => Err(ClientError::local(
-                "there's more than one agent profile",
-                Some("Pick one with --profile NAME (see `labctl agent-profiles`)."),
+                "there's more than one profile for this pack",
+                Some("Pick one with --profile NAME (see `labctl pack-profile list`)."),
             )),
         };
     };
-    let ql = q.to_lowercase();
+    let ql = q.trim().to_lowercase();
     if let Some(p) = ps.iter().find(|p| p.name.to_lowercase() == ql) {
         return Ok(p);
     }
@@ -217,12 +264,57 @@ pub fn resolve_profile<'a>(
     match found.as_slice() {
         [one] => Ok(one),
         [] => Err(ClientError::local(
-            format!("no agent profile called \"{q}\""),
-            Some("See `labctl agent-profiles`."),
+            format!("no pack profile called \"{q}\""),
+            Some("See `labctl pack-profile list`."),
         )),
         _ => Err(ClientError::local(
             format!("\"{q}\" matches more than one profile"),
             Some("Type more of the id, or use the name."),
+        )),
+    }
+}
+
+/// Resolve a [`RunbookScript`] by exact slug, case-insensitive name, UUID, or unique UUID prefix.
+pub fn resolve_runbook<'a>(
+    runbooks: &'a [RunbookScript],
+    query: &str,
+) -> ClientResult<&'a RunbookScript> {
+    if let Ok(id) = query.parse::<Uuid>()
+        && let Some(r) = runbooks.iter().find(|r| r.id == id)
+    {
+        return Ok(r);
+    }
+    let ql = query.trim().to_lowercase();
+    if let Some(r) = runbooks.iter().find(|r| r.slug.to_lowercase() == ql) {
+        return Ok(r);
+    }
+    let by_name: Vec<_> = runbooks
+        .iter()
+        .filter(|r| r.name.to_lowercase() == ql)
+        .collect();
+    match by_name.as_slice() {
+        [one] => return Ok(one),
+        [_, ..] => {
+            return Err(ClientError::local(
+                format!("\"{query}\" matches more than one runbook"),
+                Some("Use the runbook slug or UUID instead."),
+            ));
+        }
+        [] => {}
+    }
+    let by_id: Vec<_> = runbooks
+        .iter()
+        .filter(|r| r.id.to_string().starts_with(&ql))
+        .collect();
+    match by_id.as_slice() {
+        [one] => Ok(one),
+        [] => Err(ClientError::local(
+            format!("no runbook matching \"{query}\""),
+            Some("See `labctl runbook list`."),
+        )),
+        _ => Err(ClientError::local(
+            format!("\"{query}\" matches more than one runbook"),
+            Some("Use the exact slug or more of the UUID."),
         )),
     }
 }

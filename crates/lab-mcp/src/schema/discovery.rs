@@ -23,11 +23,6 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
             input_schema: empty_object(),
         },
         ToolDefinition {
-            name: "list_agent_profiles",
-            description: "List configured ControlUp agent profiles (names, IDs, and per-OS install methods).",
-            input_schema: empty_object(),
-        },
-        ToolDefinition {
             name: "list_machines",
             description: "List Testlab machines, optionally filtered by power state or ownership. When a machine prefix is configured, results are scoped to that prefix by default.",
             input_schema: json!({

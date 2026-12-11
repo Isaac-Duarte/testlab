@@ -65,7 +65,7 @@ pub struct FakeProvider {
     /// Answers `exec` calls (program, args) before the defaults; None = use the default.
     pub exec_handler: Mutex<Option<ExecHandler>>,
     /// Like `exec_handler`, but also told which VM (`backend_ref`) runs the program; asked
-    /// first. See [`FakeLinuxAgent`].
+    /// first.
     pub guest_handler: Mutex<Option<GuestHandler>>,
     /// What `pull_file` writes for a guest path (default: empty).
     pub guest_files: Mutex<HashMap<String, Vec<u8>>>,
@@ -541,6 +541,8 @@ impl Provider for FakeProvider {
                 is_current: true,
                 created_by: None,
                 size_bytes: Some(FAKE_SNAPSHOT_BYTES),
+                packs_snapshot: Vec::new(),
+                clean_packs: Vec::new(),
             });
             Ok(())
         })
@@ -635,21 +637,6 @@ impl Provider for FakeProvider {
         _timeout: Option<Duration>,
     ) -> LabResult<ExecOutput> {
         self.mutate("exec", backend_ref)?;
-        // A program started from PowerShell with a raw command line (the agent's msiexec):
-        // record and handle it as the program itself, with the line split back into words.
-        let unwrapped = decode_powershell(args).and_then(|script| {
-            if !script.contains(crate::agent::windows::RUN_MARKER) {
-                return None;
-            }
-            let start = script.find("$psi.FileName = '")? + "$psi.FileName = '".len();
-            let file = script[start..].split('\'').next()?.to_owned();
-            let line = crate::agent::windows::run_script_command_line(&script)?;
-            Some((file, crate::agent::tokenize(&line).ok()?))
-        });
-        let (program, args): (&str, &[String]) = match &unwrapped {
-            Some((p, a)) => (p.as_str(), a.as_slice()),
-            None => (program, args),
-        };
         self.execs.lock().unwrap().push((
             backend_ref.to_owned(),
             program.to_owned(),
@@ -1160,164 +1147,5 @@ impl Provider for FakeProvider {
         );
         progress(1.0);
         Ok(spec.target_backend_name.clone())
-    }
-}
-
-/// A scripted ControlUp agent in fake Linux guests, per VM: answers the Linux agent
-/// scripts (`crate::agent::linux`) the way a real Ubuntu guest with ControlUp's install
-/// script would. Tests flip its switches; e2e fake mode attaches one to every provider.
-#[derive(Debug)]
-pub struct FakeLinuxAgent {
-    /// VMs (`backend_ref`) that have the agent.
-    pub installed: Mutex<std::collections::HashSet<String>>,
-    /// The agent's service runs (else it's "failed").
-    pub running: std::sync::atomic::AtomicBool,
-    /// Exit code of the next install commands.
-    pub install_exit: std::sync::atomic::AtomicI32,
-    /// Install as a package (`controlup-agent`, a .deb) instead of the install script's files.
-    pub as_package: std::sync::atomic::AtomicBool,
-    /// Every install command run: (`backend_ref`, program, args).
-    pub runs: Mutex<Vec<(String, String, Vec<String>)>>,
-    /// Packages the uninstall script was asked to remove.
-    pub removed: Mutex<Vec<String>>,
-}
-
-/// What a fake Linux guest's log files say once the agent is installed (the e2e logs zip).
-pub const FAKE_LINUX_LOG: &str = "2026-12-08T10:00:00 sipagent: started\n";
-
-impl FakeLinuxAgent {
-    pub fn attach(provider: &FakeProvider) -> std::sync::Arc<Self> {
-        let g = std::sync::Arc::new(Self {
-            installed: Mutex::default(),
-            running: std::sync::atomic::AtomicBool::new(true),
-            install_exit: std::sync::atomic::AtomicI32::new(0),
-            as_package: std::sync::atomic::AtomicBool::new(false),
-            runs: Mutex::default(),
-            removed: Mutex::default(),
-        });
-        let g2 = g.clone();
-        *provider.guest_handler.lock().unwrap() =
-            Some(std::sync::Arc::new(move |vm, program, args| {
-                g2.answer(vm, program, args)
-            }));
-        let mut files = provider.guest_files.lock().unwrap();
-        for i in 1..=3 {
-            files
-                .entry(format!("{}/{i:04}.bin", crate::agent::linux::STAGE_DIR))
-                .or_insert_with(|| FAKE_LINUX_LOG.as_bytes().to_vec());
-        }
-        g
-    }
-
-    pub fn has(&self, vm: &str) -> bool {
-        self.installed.lock().unwrap().contains(vm)
-    }
-
-    fn answer(&self, vm: &str, program: &str, args: &[String]) -> Option<ExecOutput> {
-        use crate::agent::linux;
-        use std::sync::atomic::Ordering;
-        let (script, pos) = linux::script_of(program, args)?;
-        let out = |code: i32, stdout: String| {
-            Some(ExecOutput {
-                exit_code: code,
-                stdout,
-                stderr: String::new(),
-            })
-        };
-        let first = script.lines().next().unwrap_or_default();
-        match first {
-            linux::PREPARE_MARKER | linux::CLEANUP_MARKER => out(0, "ok\n".into()),
-            linux::RUN_MARKER => {
-                let (_, prog, rest) = linux::run_script_command(pos)?;
-                self.runs
-                    .lock()
-                    .unwrap()
-                    .push((vm.to_owned(), prog.to_owned(), rest.to_vec()));
-                let code = self.install_exit.load(Ordering::SeqCst);
-                if code == 0 {
-                    self.installed.lock().unwrap().insert(vm.to_owned());
-                }
-                // Like the real script: colour codes, and (here) the arguments echoed back,
-                // which must be scrubbed before they're logged.
-                out(
-                    code,
-                    format!(
-                        "\u{1b}[1;33mControlUp Edge DX Agent Install Script\u{1b}[0m\n+ Registering agent settings: {}\n{}",
-                        rest.join(" "),
-                        if code == 0 {
-                            "+ Script installation complete\n"
-                        } else {
-                            "- Error: Sipagent process is not running\n"
-                        }
-                    ),
-                )
-            }
-            linux::STATUS_MARKER => {
-                let mut s = String::from("os\tUbuntu 24.04.3 LTS\n");
-                if self.has(vm) {
-                    let active = if self.running.load(Ordering::SeqCst) {
-                        "ActiveState=active\tSubState=running"
-                    } else {
-                        "ActiveState=failed\tSubState=failed"
-                    };
-                    if self.as_package.load(Ordering::SeqCst) {
-                        s.push_str(
-                            "pkg\tdeb\tcontrolup-agent\t1.2.3-1\tControlUp agent (test package)\n",
-                        );
-                        let _ = std::fmt::Write::write_fmt(
-                            &mut s,
-                            format_args!(
-                                "unit\tId=controlup-agent.service\tDescription=ControlUp Agent\tLoadState=loaded\t{active}\tUnitFileState=enabled\n"
-                            ),
-                        );
-                    } else {
-                        let _ = std::fmt::Write::write_fmt(
-                            &mut s,
-                            format_args!(
-                                "unit\tId={}\tDescription=ControlUp Edge DX Service\tLoadState=loaded\t{active}\tUnitFileState=enabled\n",
-                                linux::SCRIPT_UNIT
-                            ),
-                        );
-                        let _ = std::fmt::Write::write_fmt(
-                            &mut s,
-                            format_args!("file\t{}\n", linux::SCRIPT_AGENT),
-                        );
-                    }
-                }
-                s.push_str("end\n");
-                out(0, s)
-            }
-            linux::UNINSTALL_MARKER => {
-                self.removed.lock().unwrap().extend(pos.iter().cloned());
-                self.installed.lock().unwrap().remove(vm);
-                out(0, "Removing the agent\nFinished with exit code 0\n".into())
-            }
-            linux::STAGE_MARKER => {
-                let d = linux::STAGE_DIR;
-                let mut s = format!(
-                    "staged\t{}\t{d}/0001.bin\t120\t120\t0\t\n",
-                    linux::INSTALL_OUTPUT
-                );
-                if self.has(vm) {
-                    let _ = std::fmt::Write::write_fmt(
-                        &mut s,
-                        format_args!(
-                            "staged\t/var/log/avacee/sipagent.log\t{d}/0002.bin\t99999999\t40\t1\t\n"
-                        ),
-                    );
-                    let _ = std::fmt::Write::write_fmt(
-                        &mut s,
-                        format_args!(
-                            "staged\t{}/{}.txt\t{d}/0003.bin\t80\t80\t0\t\n",
-                            linux::JOURNAL_DIR,
-                            linux::SCRIPT_UNIT
-                        ),
-                    );
-                }
-                s.push_str("end\n");
-                out(0, s)
-            }
-            _ => None,
-        }
     }
 }

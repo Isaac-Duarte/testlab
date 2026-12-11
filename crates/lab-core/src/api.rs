@@ -26,9 +26,10 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub resources: Option<Resources>,
+        /// Ordered software packs to install automatically after setup and the `clean` snapshot.
         #[serde(default)]
-        #[ts(optional)]
-        pub agent_profile_id: Option<Uuid>,
+        #[ts(as = "Option<Vec<crate::MachinePackInstallSpec>>", optional)]
+        pub packs: Vec<crate::MachinePackInstallSpec>,
         /// Take a snapshot called "clean" once the new machine is ready (default true).
         /// labd takes it as part of the create job, so it happens even if you close the tab.
         #[serde(default = "default_true")]
@@ -50,7 +51,7 @@ api_type! {
         #[ts(optional)]
         pub base_image_id: Option<Uuid>,
         /// Network condition; omit for normal. Applied once initial machine setup
-        /// (clean snapshot and automatic agent install) completes.
+        /// (clean snapshot and automatic software pack installs) completes.
         #[serde(default)]
         #[ts(optional)]
         pub network_condition: Option<crate::NetworkCondition>,
@@ -341,7 +342,7 @@ api_type! {
 
     /// An org setting (`GET`/`PUT /api/settings/{key}`), e.g. admin-written help text.
     pub struct Setting {
-        /// One of the known keys: `agent_code_help`, `team_contact`.
+        /// One of the known keys: `team_contact`.
         pub key: String,
         /// The text (Markdown). Empty until an admin sets it.
         pub value: String,
@@ -827,9 +828,6 @@ api_type! {
         /// Create, start, stop, hibernate, reboot, resize, delete machines, snapshots, base images, and network shaping.
         #[serde(rename = "lab:vm")]
         Vm,
-        /// Install, check, collect logs, and uninstall the ControlUp agent.
-        #[serde(rename = "lab:agent")]
-        Agent,
         /// Install, uninstall, check health, collect logs, run actions, and execute admin-curated runbooks.
         #[serde(rename = "lab:packs")]
         Packs,
@@ -894,14 +892,13 @@ api_type! {
 
 impl TokenScope {
     /// All supported API token scopes.
-    pub const ALL: &[Self] = &[Self::Read, Self::Vm, Self::Agent, Self::Packs, Self::Guest];
+    pub const ALL: &[Self] = &[Self::Read, Self::Vm, Self::Packs, Self::Guest];
 
     /// Wire string representation (e.g. `"lab:read"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Read => "lab:read",
             Self::Vm => "lab:vm",
-            Self::Agent => "lab:agent",
             Self::Packs => "lab:packs",
             Self::Guest => "lab:guest",
         }
@@ -921,11 +918,10 @@ impl std::str::FromStr for TokenScope {
         match s.trim() {
             "lab:read" => Ok(Self::Read),
             "lab:vm" => Ok(Self::Vm),
-            "lab:agent" => Ok(Self::Agent),
             "lab:packs" => Ok(Self::Packs),
             "lab:guest" => Ok(Self::Guest),
             other => Err(format!(
-                "unknown scope '{other}' (expected one of: lab:read, lab:vm, lab:agent, lab:packs, lab:guest)"
+                "unknown scope '{other}' (expected one of: lab:read, lab:vm, lab:packs, lab:guest)"
             )),
         }
     }

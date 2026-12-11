@@ -83,7 +83,7 @@ pub enum Command {
     /// to also verify Docker's firewall rules.
     Doctor {
         /// Where Testlab keeps VM disks and images (labd's `data_dir`). Default: `data_dir` from
-        /// --config, else /srv/controlup/testlab-data.
+        /// --config, else /var/lib/testlab.
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// labd's config, read (if readable) for `data_dir`, `library_dir`, `archive_dir`,
@@ -106,7 +106,7 @@ pub enum Command {
     },
     /// Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota
     /// and host RAM are checked for all of them first). Example:
-    /// `labctl create agent-test --os ubuntu-24.04-server --count 3 --net offline --wait`.
+    /// `labctl create test-vm --os ubuntu-24.04-server --count 3 --net offline --wait`.
     Create {
         /// Machine name (with --count: the base of the names).
         name: String,
@@ -130,9 +130,10 @@ pub enum Command {
         /// A base image made from a machine (name or id, see `labctl images`).
         #[arg(long)]
         image: Option<String>,
-        /// Install the ControlUp agent with this profile (name or id) after setup.
-        #[arg(long)]
-        agent: Option<String>,
+        /// Install one or more software packs after setup (repeatable: `--pack slug` or
+        /// `--pack slug:profile`).
+        #[arg(long = "pack", value_name = "SLUG[:PROFILE]")]
+        packs: Vec<String>,
         /// Don't take the "clean" snapshot after setup.
         #[arg(long)]
         no_clean_snapshot: bool,
@@ -329,7 +330,7 @@ pub enum Command {
     Snapshot {
         /// Machine name, id, or id prefix.
         machine: String,
-        /// Snapshot name: letters, digits, `.`, `_`, `-` (e.g. before-agent-install).
+        /// Snapshot name: letters, digits, `.`, `_`, `-` (e.g. before-pack-install).
         name: String,
         /// Optional description.
         #[arg(long, short, default_value = "")]
@@ -552,13 +553,26 @@ pub enum Command {
         #[command(subcommand)]
         action: ClipboardCommand,
     },
-    /// The ControlUp agent on a machine: install, uninstall, status, logs.
-    Agent {
+    /// Manage software packs (list, inspect, import, export, sync).
+    Pack {
         #[command(subcommand)]
-        command: AgentCommand,
+        command: PackCommand,
     },
-    /// List agent profiles (members see names and methods; the tenant is admins only).
-    AgentProfiles,
+    /// List and inspect software pack profiles.
+    PackProfile {
+        #[command(subcommand)]
+        command: PackProfileCommand,
+    },
+    /// Manage software packs installed on a machine (list, install, uninstall, check, logs, action).
+    Software {
+        #[command(subcommand)]
+        command: SoftwareCommand,
+    },
+    /// List and run standalone runbook scripts on a machine.
+    Runbook {
+        #[command(subcommand)]
+        command: RunbookCommand,
+    },
     /// Move `data_dir`, `library_dir` or `archive_dir` to another folder or disk (runs
     /// `labd migrate-storage`; stop labd first and run with sudo). Example:
     /// `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`.
@@ -570,7 +584,7 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Run a stdio Model Context Protocol (MCP) server for AI-driven VM and agent testing.
+    /// Run a stdio Model Context Protocol (MCP) server for AI-driven VM and software testing.
     ///
     /// Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout; diagnostics go to stderr.
     /// Pass `--prefix` (for example `--prefix e2e-`) to restrict machine creation and all
@@ -601,44 +615,127 @@ pub enum ClipboardCommand {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum AgentCommand {
-    /// Install the agent (Windows). Takes a "before-agent" snapshot first, so you can go
-    /// back and install again. Waits for it to finish.
+pub enum PackCommand {
+    /// List available software packs.
+    List,
+    /// Inspect one software pack (slug, name, or UUID).
+    Inspect {
+        /// Pack slug, name, or UUID.
+        pack: String,
+    },
+    /// Import a `.pack.toml` manifest file (admins only; requires human session).
+    Import {
+        /// Path to the `.pack.toml` file.
+        file: PathBuf,
+    },
+    /// Export a software pack as canonical `.pack.toml` (admins only).
+    Export {
+        /// Pack slug, name, or UUID.
+        pack: String,
+        /// Write TOML to this file instead of stdout.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
+    /// Trigger `GitOps` sync from labd's configured `packs_dir` (admins only).
+    Sync,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PackProfileCommand {
+    /// List configured software pack profiles.
+    List {
+        /// Filter to profiles belonging to this pack (slug, name, or UUID).
+        #[arg(long)]
+        pack: Option<String>,
+    },
+    /// Inspect one pack profile (name, UUID, or unique prefix).
+    Inspect {
+        /// Profile name, UUID, or unique prefix.
+        profile: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SoftwareCommand {
+    /// List software packs installed on a machine.
+    List {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// Install a software pack onto a running machine (takes a safety snapshot when supported).
     Install {
         /// Machine name, id, or id prefix.
         machine: String,
-        /// Agent profile name, id or id prefix (default: the only profile, if there's one).
+        /// Software pack slug, name, or UUID.
+        pack: String,
+        /// Pack profile name, UUID, or unique prefix.
         #[arg(long)]
         profile: Option<String>,
-        /// ONLYSTARTONBOOT=1: the agent registers on the machine's next boot rather than
-        /// now. For a machine you'll use as a base image.
-        #[arg(long)]
-        start_on_first_boot: bool,
+        /// Install-time option override as `KEY=VALUE` (repeatable).
+        #[arg(long = "opt", value_name = "KEY=VALUE")]
+        opt: Vec<String>,
     },
-    /// Uninstall the agent (msiexec /x). Waits for it to finish.
+    /// Uninstall a software pack from a running machine.
     Uninstall {
         /// Machine name, id, or id prefix.
         machine: String,
+        /// Software pack slug, name, or UUID.
+        pack: String,
     },
-    /// Check the agent in the machine (installed? version? service running?) and show it.
-    Status {
+    /// Run a software pack health check on a machine (or inspect stored state with `--cached`).
+    Check {
         /// Machine name, id, or id prefix.
         machine: String,
-        /// Show what Testlab last recorded, without asking the machine.
+        /// Software pack slug, name, or UUID.
+        pack: String,
+        /// Show last stored health result without running a guest check.
         #[arg(long)]
         cached: bool,
     },
-    /// Collect the installer's and the agent's logs into a zip (secrets scrubbed) and
-    /// download it.
+    /// Collect scrubbed diagnostic logs for a software pack into a zip file and download it.
     Logs {
         /// Machine name, id, or id prefix.
         machine: String,
-        // Use `help = "..."` instead of a doc comment so `<machine>` is rendered verbatim in
-        // `--help` without triggering `rustdoc::invalid_html_tags`.
+        /// Software pack slug, name, or UUID.
+        pack: String,
         #[arg(
             long,
             short,
-            help = "Where to save the zip: a file, or a folder to save agent-logs-<machine>.zip in (default: here)"
+            help = "Where to save the zip: a file, or a folder to save <pack>-logs-<machine>.zip in (default: here)"
+        )]
+        output: Option<PathBuf>,
+    },
+    /// Execute a Day-2 action defined by a software pack on a running machine.
+    Action {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Software pack slug, name, or UUID.
+        pack: String,
+        /// Day-2 action slug.
+        action: String,
+        /// Runtime action parameter as `KEY=VALUE` (repeatable).
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        param: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RunbookCommand {
+    /// List available standalone runbook scripts.
+    List,
+    /// Execute a standalone runbook script on a running machine.
+    Run {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Runbook slug, name, or UUID.
+        slug: String,
+        /// Runtime runbook parameter as `KEY=VALUE` (repeatable).
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        param: Vec<String>,
+        #[arg(
+            long,
+            short,
+            help = "If the runbook produces a diagnostic bundle zip, save it to this file or folder"
         )]
         output: Option<PathBuf>,
     },

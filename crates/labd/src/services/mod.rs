@@ -4,7 +4,8 @@
 //! quota/capacity admission, and background job orchestration from HTTP extractors and
 //! status mapping.
 
-pub mod agent;
 pub mod archive;
 pub mod guest;
 pub mod machines;
+pub mod packs;
+pub mod runbooks;

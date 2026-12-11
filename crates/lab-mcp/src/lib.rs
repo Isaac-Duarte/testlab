@@ -232,12 +232,12 @@ fn handle_initialize(id: Value, config: &McpConfig, params: Option<&Value>) -> J
     let version = negotiate_protocol_version(requested);
     let instructions = match config.prefix() {
         Some(prefix) => format!(
-            "ControlUp Testlab MCP server (scoped to machine prefix '{prefix}'). \
+            "Testlab MCP server (scoped to machine prefix '{prefix}'). \
              Created machines and every machine-targeting tool must use names starting with '{prefix}'; \
              imported machines are always refused."
         ),
-        None => "ControlUp Testlab MCP server for VM lifecycle, snapshots, network conditions, \
-                 ControlUp agent testing, and guest exec/screenshot/file operations. \
+        None => "Testlab MCP server for VM lifecycle, snapshots, network conditions, \
+                 software packs & runbooks, and guest exec/screenshot/file operations. \
                  Imported machines are always refused."
             .to_owned(),
     };

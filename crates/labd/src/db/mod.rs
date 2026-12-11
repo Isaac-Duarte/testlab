@@ -345,7 +345,7 @@ mod test_db_runtime {
         TEMPLATE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
     }
 
-    fn deterministic_template_name() -> String {
+    pub(super) fn deterministic_template_name() -> String {
         let mut h = Sha256::new();
         for m in MIGRATOR.iter() {
             h.update(m.version.to_be_bytes());
@@ -509,8 +509,12 @@ impl<T> DbExt<T> for Result<T, sqlx::Error> {
     }
 }
 
-pub(super) fn is_unique_violation(e: &sqlx::Error) -> bool {
+pub(crate) fn is_unique_violation(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.is_unique_violation())
+}
+
+pub(crate) fn is_foreign_key_violation(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.is_foreign_key_violation())
 }
 
 /// Encode a unit enum to its serde (`snake_case`) name.
@@ -524,12 +528,12 @@ pub fn enc<T: Serialize>(v: &T) -> LabResult<String> {
     }
 }
 
-pub(super) fn dec<T: DeserializeOwned>(s: &str) -> LabResult<T> {
+pub(crate) fn dec<T: DeserializeOwned>(s: &str) -> LabResult<T> {
     serde_json::from_value(serde_json::Value::String(s.to_owned()))
         .map_err(|e| LabError::Other(format!("bad enum value {s:?} in database: {e}").into()))
 }
 
-pub(super) fn uuid(s: &str) -> LabResult<Uuid> {
+pub(crate) fn uuid(s: &str) -> LabResult<Uuid> {
     Uuid::from_str(s).map_err(internal)
 }
 
@@ -814,8 +818,10 @@ mod tests {
                 .fetch_one(&mut admin)
                 .await
                 .unwrap();
+        let tpl_name = test_db_runtime::deterministic_template_name();
         let tpl_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM pg_database WHERE datname LIKE 'tl_tpl_%'")
+            sqlx::query_scalar("SELECT COUNT(*) FROM pg_database WHERE datname = $1")
+                .bind(&tpl_name)
                 .fetch_one(&mut admin)
                 .await
                 .unwrap();
@@ -826,7 +832,7 @@ mod tests {
         );
         assert_eq!(
             tpl_count, 1,
-            "only one shared hash-keyed template database should exist"
+            "shared hash-keyed template database {tpl_name} should exist"
         );
     }
 }

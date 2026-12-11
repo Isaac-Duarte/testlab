@@ -158,25 +158,53 @@ OS catalog and image library.
 | `POST` | `/api/images/{id}/backup` | Admins: copy a ready golden image into the archive (`labctl image backup`). |
 | `POST` | `/api/machines/{id}/make-image` | Make a base image from a Windows or Linux machine (its owner or an admin). The machine is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put back as it was afterwards; the image is independent of the image the machine came from. 202 + the image (pending) and the job. |
 
-## agent
+## packs
 
-ControlUp agent profiles and per-machine agent.
+Generic software packs, profiles, artifacts, and machine software lifecycle.
 
 | Method | Path | |
 |---|---|---|
-| `GET` | `/api/agent-profiles` | Every agent profile. Members get names and per-OS methods only. |
-| `POST` | `/api/agent-profiles` | Admins: a new profile. Omitted OSes get the defaults (Windows automatic msiexec, Linux off, macOS off). The code is stored encrypted. |
-| `GET` | `/api/agent-profiles/{id}` |  |
-| `PATCH` | `/api/agent-profiles/{id}` | Admins: change a profile. A new `code` replaces the stored one. |
-| `DELETE` | `/api/agent-profiles/{id}` | Admins: delete a profile and its installers. Machines that used it keep their agent; they just no longer point at a profile. |
-| `PUT` | `/api/agent-profiles/{id}/installers/{os}` | Admins: upload the installer for one OS (the raw file as the body). Replaces any earlier installer for that OS. |
-| `POST` | `/api/agent-profiles/{id}/installers/{os}/download` | Admins: download the latest installer for one OS from the profile's download address (ControlUp's official one by default), check it, and keep it. Switches the OS to "download latest" (installs then refresh it when it's a day old). |
-| `POST` | `/api/agent-profiles/{id}/reveal-code` | Admins: show the registration code. Every reveal is audit-logged (ADR-0002 #6). |
-| `GET` | `/api/machines/{id}/agent` |  |
-| `POST` | `/api/machines/{id}/agent/check` |  |
-| `POST` | `/api/machines/{id}/agent/guided-complete` | Tick every guided step (marks the agent installed). |
-| `POST` | `/api/machines/{id}/agent/guided-step` | Tick or untick one guided step. Ticking the last one marks the agent installed. |
-| `POST` | `/api/machines/{id}/agent/install` | Install the agent (Windows, Linux): takes a "before-agent" snapshot first, then copies the installer in and runs the profile's silent-install command. |
-| `POST` | `/api/machines/{id}/agent/logs` | Collect the installer's and agent's logs into a zip (secrets scrubbed). Download it from `logs.download_url` of `GET /api/machines/{id}/agent` when the job is done. |
-| `GET` | `/api/machines/{id}/agent/logs/{job_id}` | Download the newest collected-logs zip. |
-| `POST` | `/api/machines/{id}/agent/uninstall` |  |
+| `GET` | `/api/machines/{id}/packs` | List all software packs recorded on a machine with structured health and checklist details. |
+| `POST` | `/api/machines/{id}/packs/{pack_id}/actions/{action_slug}` | Run a Day-2 custom action defined on a software pack (`lab:packs`). |
+| `POST` | `/api/machines/{id}/packs/{pack_id}/check` | Probe a software pack's health inside a running machine (`lab:packs`). |
+| `POST` | `/api/machines/{id}/packs/{pack_id}/guided-complete` | Mark all guided checklist steps done (`lab:packs`). |
+| `POST` | `/api/machines/{id}/packs/{pack_id}/guided-step` | Tick or untick one guided checklist step (`lab:packs`). |
+| `POST` | `/api/machines/{id}/packs/{pack_id}/install` | Install a software pack onto a running machine (`lab:packs`). |
+| `POST` | `/api/machines/{id}/packs/{pack_id}/logs` | Collect scrubbed diagnostic logs for a pack into a downloadable zip (`lab:packs`). |
+| `GET` | `/api/machines/{id}/packs/{pack_id}/logs/{job_id}` | Download a collected scrubbed pack diagnostic logs zip (`lab:packs`). |
+| `POST` | `/api/machines/{id}/packs/{pack_id}/uninstall` | Uninstall a software pack from a running machine (`lab:packs`). |
+| `GET` | `/api/pack-profiles` | List pack profiles (non-`member_visible` params stripped for members and API tokens). |
+| `POST` | `/api/pack-profiles` | Create a pack profile with AEAD-sealed secrets (admin human session only). |
+| `GET` | `/api/pack-profiles/{id}` | Inspect one pack profile (secrets are never returned; non-`member_visible` params stripped for members/tokens). |
+| `PATCH` | `/api/pack-profiles/{id}` | Update a pack profile (admin human session only). |
+| `DELETE` | `/api/pack-profiles/{id}` | Delete a pack profile (admin human session only). |
+| `PUT` | `/api/pack-profiles/{id}/artifacts/{os}` | Upload a profile-level artifact override (< 64 MiB direct PUT; admin human session only). |
+| `POST` | `/api/pack-profiles/{id}/artifacts/{os}/download` | Download and cache a profile-level artifact override (admin human session only). |
+| `POST` | `/api/pack-profiles/{id}/secrets/{key}/reveal` | Reveal one sealed secret parameter on a pack profile (admin human session only; audited). |
+| `GET` | `/api/packs` | List all configured software packs (sanitized summaries). |
+| `POST` | `/api/packs` | Create a software pack (admin human session only). |
+| `POST` | `/api/packs/import` | Import a `.pack.toml` manifest (admin human session only). |
+| `POST` | `/api/packs/sync` | Sync `.pack.toml` and `.runbook.toml` manifests from configured `packs_dir` (admin human session only). |
+| `GET` | `/api/packs/{id}` | Inspect one software pack (script bodies stripped for members and API tokens). |
+| `PATCH` | `/api/packs/{id}` | Update a software pack (admin human session only; `GitOps` packs are read-only). |
+| `DELETE` | `/api/packs/{id}` | Delete a software pack (admin human session only). |
+| `PUT` | `/api/packs/{id}/artifacts/{os}` | Upload a pack-level installer artifact (< 64 MiB direct PUT; admin human session only). |
+| `POST` | `/api/packs/{id}/artifacts/{os}/download` | Download and cache a pack-level installer artifact from its configured URL (admin human session only). |
+| `GET` | `/api/packs/{id}/export` | Export a software pack as canonical `.pack.toml` (admin human session only). |
+
+## runbooks
+
+Admin-authored standalone guest runbook scripts.
+
+| Method | Path | |
+|---|---|---|
+| `GET` | `/api/machines/{id}/runbooks/bundles/{job_id}` | Download a diagnostic bundle zip produced by a runbook (`lab:packs`). |
+| `GET` | `/api/machines/{id}/runbooks/runs/{job_id}` | Retrieve structured scrubbed output for a completed runbook job (`lab:packs`). |
+| `POST` | `/api/machines/{id}/runbooks/{slug}/run` | Execute a standalone runbook script on a running machine (`lab:packs`). |
+| `GET` | `/api/runbooks` | List all runbook scripts (script bodies stripped for members and API tokens). |
+| `POST` | `/api/runbooks` | Create a standalone runbook script (admin human session only). |
+| `POST` | `/api/runbooks/import` | Import a `.runbook.toml` manifest (admin human session only). |
+| `GET` | `/api/runbooks/{id}` | Inspect one runbook script (script bodies stripped for members and API tokens). |
+| `PATCH` | `/api/runbooks/{id}` | Update a runbook script and/or rotate its sealed secrets (admin human session only). |
+| `DELETE` | `/api/runbooks/{id}` | Delete a runbook script (admin human session only). |
+| `GET` | `/api/runbooks/{id}/export` | Export a runbook script as canonical `.runbook.toml` (admin human session only). |

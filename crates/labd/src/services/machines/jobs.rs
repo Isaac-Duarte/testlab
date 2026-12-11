@@ -21,11 +21,12 @@ use crate::state::AppState;
 
 /// Name and descriptions of the automatic "clean" snapshot taken during machine creation.
 pub const CLEAN_SNAPSHOT: &str = "clean";
-pub const CLEAN_DESCRIPTION: &str = "Right after setup, before the agent and your changes";
-/// Description used when the base image already carries the ControlUp agent so Reset to clean
-/// preserves it.
-pub const CLEAN_DESCRIPTION_WITH_AGENT: &str =
-    "Right after setup, with the ControlUp agent from the base image, before your changes";
+pub const CLEAN_DESCRIPTION: &str =
+    "Right after setup, before post-boot software packs and your changes";
+/// Description used when the base image already carries baked software packs so Reset to clean
+/// preserves them.
+pub const CLEAN_DESCRIPTION_WITH_BAKED_PACKS: &str =
+    "Right after setup, with the software packs baked into the base image, before your changes";
 
 /// Polling interval while waiting for a newly created guest to report readiness.
 const READY_POLL: Duration = Duration::from_secs(2);
@@ -91,10 +92,7 @@ pub(crate) async fn submit_create(
         backend_ref: backend_name(&user.0.login, name, id),
         state: MachineState::Creating,
         resources: resources.clone(),
-        agent_profile_id: req.agent_profile_id,
-        agent_installed: false,
-        agent_state: lab_core::AgentState::NotInstalled,
-        agent_version: None,
+        packs: Vec::new(),
         ip_address: None,
         notes: String::new(),
         shared: false,
@@ -117,36 +115,47 @@ pub(crate) async fn submit_create(
         forked_from_snapshot: None,
     };
     db::insert_machine_on_node(&st.db, &machine, &checked.node_id).await?;
-    // A ControlUp agent baked into a custom image registers on first boot.
+    // Software packs baked into a custom base image propagate to every clone (§9.6).
     if let Some(r) = &checked.custom
-        && let Some(c) = &r.image.custom
-        && let Some(p) = c.agent_profile_id
+        && !r.image.baked_packs.is_empty()
     {
-        db::set_agent_profile(&st.db, id, Some(p)).await?;
-        db::set_agent_state(
-            &st.db,
-            id,
-            lab_core::AgentState::Installed,
-            Some(c.agent_version.as_deref()),
-        )
-        .await?;
-        crate::agent::set_details(
-            &st.db,
-            id,
-            Some(&if c.agent_first_boot == Some(false) {
+        for baked in &r.image.baked_packs {
+            if crate::packs::store::get_pack(&st.db, baked.pack_id)
+                .await?
+                .is_none()
+            {
+                continue;
+            }
+            let summary = if baked.ready_for_clones {
                 format!(
-                    "Came with the base image \"{}\". The agent had already started on {} before the image was made, so it may not register as a new device.",
-                    r.image.name, c.source_machine_name
+                    "Baked into base image \"{}\"; prepared for clone first boot.",
+                    r.image.name
                 )
             } else {
                 format!(
-                    "Came with the base image \"{}\". It registers with ControlUp on the machine's first boot.",
+                    "Baked into base image \"{}\". Warning: pack was not generalized for unique clone identity.",
                     r.image.name
                 )
-            }),
-            None,
-        )
-        .await?;
+            };
+            crate::packs::store::upsert_machine_pack(
+                &st.db,
+                &crate::packs::store::UpsertMachinePack {
+                    machine_id: id,
+                    pack_id: baked.pack_id,
+                    profile_id: baked.profile_id,
+                    state: lab_core::HealthState::Installed,
+                    healthy: true,
+                    deferred_start: false,
+                    version: baked.version.clone(),
+                    summary: Some(summary),
+                    health: None,
+                    options: std::collections::BTreeMap::new(),
+                    installed_at: Some(db::now()),
+                    checked_at: None,
+                },
+            )
+            .await?;
+        }
     }
     let spec = CreateSpec {
         backend_name: machine.backend_ref.clone(),
@@ -166,14 +175,21 @@ pub(crate) async fn submit_create(
         base_image: req.base_image_id,
     };
     let clean = req.take_clean_snapshot.then(|| user.0.clone());
-    let auto_agent = checked.agent_profile.clone().filter(|p| {
-        crate::agent::method_for(&p.methods, &req.os).method == lab_core::AgentMethod::Automatic
-    });
+    let auto_packs: Vec<crate::services::packs::ValidatedCreatePack> = checked
+        .packs
+        .iter()
+        .filter(|p| p.mode == lab_core::PackMode::Automatic)
+        .cloned()
+        .collect();
     let mut steps = create_steps(&req.os, clean.is_some());
-    if auto_agent.is_some() {
-        steps.extend(crate::agent::jobs::install_steps(clean.is_none()));
+    for p in &auto_packs {
+        steps.extend(
+            crate::packs::jobs::install_steps(clean.is_none())
+                .into_iter()
+                .map(|s| format!("{}: {s}", p.pack.name)),
+        );
     }
-    let agent = auto_agent.map(|p| (p, user.0.clone()));
+    let pack_plan = (auto_packs, user.0.clone());
     let st2 = st.clone();
     let provider = checked.provider.clone();
     let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
@@ -191,7 +207,7 @@ pub(crate) async fn submit_create(
             },
             move |ctx| async move {
                 let _ = audited_rx.await;
-                run_create(st2, ctx, new, provider, spec, clean, agent).await
+                run_create(st2, ctx, new, provider, spec, clean, pack_plan).await
             },
         )
         .await;
@@ -223,7 +239,7 @@ async fn run_create(
     provider: Arc<dyn Provider>,
     mut spec: CreateSpec,
     clean: Option<User>,
-    agent: Option<(crate::agent::ProfileRecord, User)>,
+    pack_plan: (Vec<crate::services::packs::ValidatedCreatePack>, User),
 ) -> LabResult<()> {
     let id = new.id;
     let mut prepared: Option<Prepared> = None;
@@ -274,11 +290,13 @@ async fn run_create(
         }
         if let Some(by) = &clean {
             ctx.step(3, None).await?;
-            let with_agent = db::get_machine(&st.db, id)
-                .await?
-                .is_some_and(|m| m.agent_state == lab_core::AgentState::Installed);
-            let description = if with_agent {
-                CLEAN_DESCRIPTION_WITH_AGENT
+            let with_baked = db::get_machine(&st.db, id).await?.is_some_and(|m| {
+                m.packs
+                    .iter()
+                    .any(|p| p.state == lab_core::HealthState::Installed)
+            });
+            let description = if with_baked {
+                CLEAN_DESCRIPTION_WITH_BAKED_PACKS
             } else {
                 CLEAN_DESCRIPTION
             };
@@ -327,34 +345,39 @@ async fn run_create(
             .unwrap_or(MachineState::Running);
         let ip = provider.ip_address(&backend_ref).await.ok().flatten();
         let m = set_state(&st, id, state, ip.as_deref()).await?;
-        if let Some((profile, by)) = &agent {
-            let base = if clean.is_some() { 4 } else { 3 };
-            done = match crate::agent::jobs::install(
+        let (auto_packs, by) = pack_plan;
+        let per_pack_steps = crate::packs::jobs::install_steps(clean.is_none()).len();
+        let mut step_base = if clean.is_some() { 4 } else { 3 };
+        for item in &auto_packs {
+            match crate::packs::jobs::install_pack(
                 &st,
                 &ctx,
-                crate::agent::jobs::InstallRequest {
+                crate::packs::jobs::InstallPackJob {
                     provider: &provider,
                     machine: &m,
-                    profile,
-                    by,
-                    step_base: base,
-                    opts: crate::agent::jobs::InstallOpts {
-                        snapshot: clean.is_none(),
-                        start_on_first_boot: false,
-                    },
+                    pack: &item.pack,
+                    profile: item.profile.as_ref(),
+                    options: &item.options,
+                    by: &by,
+                    take_snapshot: clean.is_none(),
+                    step_base,
+                    health_poll_interval: None,
                 },
             )
             .await
             {
-                Ok(msg) => format!("{done}; {msg}"),
+                Ok(msg) => {
+                    done = format!("{done}; {msg}");
+                }
                 Err(e) => {
                     let line = format!(
-                        "The machine is ready, but installing the agent failed: {e}. See the Agent tab."
+                        "Warning: installing pack '{}' failed: {e}. See the Software tab.",
+                        item.pack.name
                     );
-                    ctx.log(line.clone()).await?;
-                    line
+                    ctx.log(line).await?;
                 }
-            };
+            }
+            step_base += per_pack_steps;
         }
         crate::netcond::after_boot(&st, id, Some(&ctx), false).await;
         ctx.update(done, Some(1.0)).await
@@ -566,16 +589,17 @@ pub(crate) async fn run_reboot(
         .is_some();
     let asked = std::time::Instant::now();
     provider.reboot(&m.backend_ref).await?;
-    crate::agent::set_start_on_boot(&st.db, m.id, false).await?;
     crate::netcond::after_boot(&st, m.id, Some(&ctx), false).await;
     let limit = Duration::from_secs(st.config.ready_timeout_secs);
     if !has_agent || limit.is_zero() {
+        crate::packs::health::after_boot(&st, &provider, m.id).await;
         return ctx
             .update(format!("{} is rebooting", m.name), Some(1.0))
             .await;
     }
     let took = crate::guest::wait_up(&ctx, &provider, &m, limit, Some(asked), 0.5).await?;
     let _ = refresh_state(&st, &provider, &m, MachineState::Running).await;
+    crate::packs::health::after_boot(&st, &provider, m.id).await;
     ctx.update(
         format!(
             "{} restarted ({} answered after {} s)",

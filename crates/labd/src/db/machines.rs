@@ -35,10 +35,6 @@ struct MachineRow {
     vcpus: i64,
     memory_mib: i64,
     disk_gib: i64,
-    agent_profile_id: Option<String>,
-    agent_installed: bool,
-    agent_state: String,
-    agent_version: Option<String>,
     ip_address: Option<String>,
     notes: String,
     shared: bool,
@@ -103,10 +99,7 @@ impl TryFrom<MachineRow> for MachineWithNode {
                 memory_mib: r.memory_mib as u64,
                 disk_gib: r.disk_gib as u64,
             },
-            agent_profile_id: r.agent_profile_id.as_deref().map(uuid).transpose()?,
-            agent_installed: r.agent_installed,
-            agent_state: dec(&r.agent_state)?,
-            agent_version: r.agent_version,
+            packs: Vec::new(),
             ip_address: r.ip_address,
             notes: r.notes,
             shared: r.shared,
@@ -186,13 +179,13 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
 pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabResult<()> {
     let res = sqlx::query(
         "INSERT INTO machines (id, name, owner_id, os, os_variant, provider, node_id, backend_ref, state,
-                               vcpus, memory_mib, disk_gib, agent_profile_id, agent_installed,
+                               vcpus, memory_mib, disk_gib,
                                ip_address, notes, shared, imported, created_at, expires_at,
-                               state_changed_at, agent_state, agent_version, keep_running,
+                               state_changed_at, keep_running,
                                last_activity_at, expires_set_at, network_condition,
                                forked_from_machine_id, forked_from_machine_name, forked_from_snapshot)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
-                 $25, CASE WHEN $20::text IS NULL THEN NULL ELSE $19 END, $26, $27, $28, $29)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+                 $21, CASE WHEN $18::text IS NULL THEN NULL ELSE $17 END, $22, $23, $24, $25)",
     )
     .bind(m.id.to_string())
     .bind(&m.name)
@@ -206,8 +199,6 @@ pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabR
     .bind(i64::from(m.resources.vcpus))
     .bind(m.resources.memory_mib as i64)
     .bind(m.resources.disk_gib as i64)
-    .bind(m.agent_profile_id.map(|u| u.to_string()))
-    .bind(m.agent_installed)
     .bind(&m.ip_address)
     .bind(&m.notes)
     .bind(m.shared)
@@ -215,8 +206,6 @@ pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabR
     .bind(fmt_ts(m.created_at))
     .bind(m.expires_at.map(fmt_ts))
     .bind(fmt_ts(m.state_changed_at))
-    .bind(enc(&m.agent_state)?)
-    .bind(&m.agent_version)
     .bind(m.keep_running)
     .bind(m.last_activity_at.map(fmt_ts))
     .bind(network_json(&m.network_condition))
@@ -240,7 +229,7 @@ pub async fn get_machine(db: &Db, id: Uuid) -> LabResult<Option<Machine>> {
 }
 
 pub async fn get_machine_with_node(db: &Db, id: Uuid) -> LabResult<Option<MachineWithNode>> {
-    sqlx::query_as::<_, MachineRow>(
+    let mut mw = sqlx::query_as::<_, MachineRow>(
         "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
                 a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
          FROM machines m JOIN users u ON u.id = m.owner_id
@@ -252,7 +241,11 @@ pub async fn get_machine_with_node(db: &Db, id: Uuid) -> LabResult<Option<Machin
     .await
     .db()?
     .map(MachineWithNode::try_from)
-    .transpose()
+    .transpose()?;
+    if let Some(ref mut item) = mw {
+        item.machine.packs = crate::packs::store::list_machine_pack_summaries(db, id).await?;
+    }
+    Ok(mw)
 }
 
 pub async fn machine_node_id(db: &Db, id: Uuid) -> LabResult<Option<String>> {
@@ -330,7 +323,7 @@ pub async fn machine_name_taken(db: &Db, owner: Uuid, name: &str) -> LabResult<b
 }
 
 pub async fn list_machines(db: &Db) -> LabResult<Vec<Machine>> {
-    machines(
+    let mut list = machines(
         sqlx::query_as::<_, MachineRow>(
             "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
                 a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
@@ -341,11 +334,18 @@ pub async fn list_machines(db: &Db) -> LabResult<Vec<Machine>> {
         .fetch_all(db)
         .await
         .db()?,
-    )
+    )?;
+    let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
+    for m in &mut list {
+        if let Some(packs) = pack_map.remove(&m.id) {
+            m.packs = packs;
+        }
+    }
+    Ok(list)
 }
 
 pub async fn list_machines_with_nodes(db: &Db) -> LabResult<Vec<MachineWithNode>> {
-    sqlx::query_as::<_, MachineRow>(
+    let mut list: Vec<MachineWithNode> = sqlx::query_as::<_, MachineRow>(
         "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
                 a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
          FROM machines m JOIN users u ON u.id = m.owner_id
@@ -357,11 +357,18 @@ pub async fn list_machines_with_nodes(db: &Db) -> LabResult<Vec<MachineWithNode>
     .db()?
     .into_iter()
     .map(MachineWithNode::try_from)
-    .collect()
+    .collect::<LabResult<Vec<_>>>()?;
+    let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
+    for mw in &mut list {
+        if let Some(packs) = pack_map.remove(&mw.machine.id) {
+            mw.machine.packs = packs;
+        }
+    }
+    Ok(list)
 }
 
 pub async fn list_owned_machines(db: &Db, owner: Uuid) -> LabResult<Vec<Machine>> {
-    machines(
+    let mut list = machines(
         sqlx::query_as::<_, MachineRow>(
             "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
                 a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
@@ -373,7 +380,14 @@ pub async fn list_owned_machines(db: &Db, owner: Uuid) -> LabResult<Vec<Machine>
         .fetch_all(db)
         .await
         .db()?,
-    )
+    )?;
+    let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
+    for m in &mut list {
+        if let Some(packs) = pack_map.remove(&m.id) {
+            m.packs = packs;
+        }
+    }
+    Ok(list)
 }
 
 pub async fn set_machine_state(
@@ -563,40 +577,6 @@ pub async fn delete_machine(db: &Db, id: Uuid) -> LabResult<()> {
         .db()?;
     sqlx::query("DELETE FROM snapshot_meta WHERE machine_id = $1")
         .bind(id.to_string())
-        .execute(db)
-        .await
-        .db()?;
-    Ok(())
-}
-
-/// Set the machine's agent state (and `agent_installed` with it). `version`: `None` keeps
-/// the stored version, `Some(v)` replaces it.
-pub async fn set_agent_state(
-    db: &Db,
-    id: Uuid,
-    state: lab_core::AgentState,
-    version: Option<Option<&str>>,
-) -> LabResult<()> {
-    sqlx::query(
-        "UPDATE machines SET agent_state = $2, agent_installed = $3,
-                agent_version = CASE WHEN $4 THEN $5 ELSE agent_version END
-         WHERE id = $1",
-    )
-    .bind(id.to_string())
-    .bind(enc(&state)?)
-    .bind(state == lab_core::AgentState::Installed)
-    .bind(version.is_some())
-    .bind(version.flatten())
-    .execute(db)
-    .await
-    .db()?;
-    Ok(())
-}
-
-pub async fn set_agent_profile(db: &Db, id: Uuid, profile: Option<Uuid>) -> LabResult<()> {
-    sqlx::query("UPDATE machines SET agent_profile_id = $2 WHERE id = $1")
-        .bind(id.to_string())
-        .bind(profile.map(|p| p.to_string()))
         .execute(db)
         .await
         .db()?;

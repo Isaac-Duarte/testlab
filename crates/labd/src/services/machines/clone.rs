@@ -187,13 +187,6 @@ async fn submit_clone(
     }
     let id = Uuid::new_v4();
     let now = db::now();
-    // Preserve installed agent metadata from the source disk; never carry over a transient
-    // `Installing` state from a source machine.
-    let agent_state = match source.agent_state {
-        lab_core::AgentState::Installing => lab_core::AgentState::NotInstalled,
-        other => other,
-    };
-    let agent_installed = agent_state == lab_core::AgentState::Installed;
     // Forked machines default to `Normal` network condition so forks of offline/isolated VMs
     // do not silently inherit stale `nwfilter` peer lists or disconnected links.
     let child = Machine {
@@ -207,10 +200,7 @@ async fn submit_clone(
         backend_ref: backend_name(&user.0.login, name, id),
         state: MachineState::Creating,
         resources: source.resources.clone(),
-        agent_profile_id: source.agent_profile_id,
-        agent_installed,
-        agent_state,
-        agent_version: source.agent_version.clone(),
+        packs: Vec::new(),
         ip_address: None,
         notes,
         shared: false,
@@ -233,6 +223,9 @@ async fn submit_clone(
         forked_from_snapshot: snapshot.clone(),
     };
     db::insert_machine_on_node(&st.db, &child, source_node_id).await?;
+    crate::packs::store::copy_packs_for_clone(&st.db, source.id, snapshot.as_deref(), id).await?;
+    let mut child = child;
+    child.packs = crate::packs::store::list_machine_pack_summaries(&st.db, id).await?;
 
     let spec = CloneSpec {
         source_backend_ref: source.backend_ref.clone(),

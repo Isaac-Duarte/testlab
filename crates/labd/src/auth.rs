@@ -4,8 +4,8 @@
 //!   `Cf-Access-Jwt-Assertion` against cached JWKS (`https://<team>/cdn-cgi/access/certs`)
 //!   with a mandatory `allowed_emails` allowlist. Never trusts `Cf-Access-Authenticated-User-Email`.
 //! - **Remote MCP & CLI (`labctl`)**: scoped Bearer API tokens (`Authorization: Bearer lab_...`)
-//!   backed by SHA-256 hashes in SQLite (`api_tokens`), with constant-time verification,
-//!   per-request revocation/expiry checks, granular scopes (`lab:read`, `lab:vm`, `lab:agent`,
+//!   backed by SHA-256 hashes in PostgreSQL (`api_tokens`), with constant-time verification,
+//!   per-request revocation/expiry checks, granular scopes (`lab:read`, `lab:vm`, `lab:packs`,
 //!   `lab:guest`), server-enforced `machine_prefix`, and hard-blocked admin/sensitive routes.
 
 use std::collections::HashMap;
@@ -835,7 +835,9 @@ pub fn check_api_token_route(
         ))
     };
 
-    let required: Option<TokenScope> = match (method.as_str(), segs.as_slice()) {
+    // Either a single required scope or a slice of acceptable scopes (e.g. sanitized pack
+    // discovery is allowed for `lab:read` OR `lab:packs` per §9.7).
+    let allowed_scopes: Option<&[TokenScope]> = match (method.as_str(), segs.as_slice()) {
         // Hard-blocked routes (never allowed for Bearer tokens, even for admins).
         (
             _,
@@ -845,9 +847,19 @@ pub fn check_api_token_route(
             ],
         )
         | ("PATCH", ["host"] | ["host", "lifecycle"])
-        | ("POST" | "PATCH" | "DELETE", ["agent-profiles", ..])
-        | ("PUT", ["agent-profiles", _, "installers", _])
-        | ("GET", ["machines", _, "login" | "audit"] | ["console", "ws"] | ["images", "logs", _])
+        // Hard-blocked ADR-0008 §9.7: all pack, profile, and runbook authoring, import, export,
+        // GitOps sync, artifact upload/download, and secret reveal routes.
+        | (
+            "POST" | "PATCH" | "DELETE" | "PUT",
+            ["packs" | "pack-profiles" | "runbooks", ..],
+        )
+        | (
+            "GET",
+            ["packs" | "runbooks", _, "export"]
+            | ["machines", _, "login" | "audit"]
+            | ["console", "ws"]
+            | ["images", "logs", _],
+        )
         | (
             "POST",
             ["machines", _, "console" | "archive" | "restore"]
@@ -866,19 +878,34 @@ pub fn check_api_token_route(
             ]
             | ["machines", _, "files", "push" | "pull"],
         )
-        | ("GET", ["machines", _, "screenshot"]) => Some(TokenScope::Guest),
+        | ("GET", ["machines", _, "screenshot"]) => Some(&[TokenScope::Guest]),
 
-        // ControlUp agent actions (`lab:agent`).
+        // Curated software packs & runbooks execution (`lab:packs`).
         (
             "POST",
             [
                 "machines",
                 _,
-                "agent",
+                "packs",
+                _,
                 "install" | "uninstall" | "check" | "logs" | "guided-step" | "guided-complete",
-            ],
+            ]
+            | ["machines", _, "packs", _, "actions", _]
+            | ["machines", _, "runbooks", _, "run"],
         )
-        | ("GET", ["machines", _, "agent", "logs", _]) => Some(TokenScope::Agent),
+        | (
+            "GET",
+            ["machines", _, "packs", _, "logs", _]
+            | ["machines", _, "runbooks", "runs" | "bundles", _],
+        ) => Some(&[TokenScope::Packs]),
+
+        // Sanitized pack, profile, runbook & machine-pack discovery (`lab:read` OR `lab:packs`, §9.7).
+        (
+            "GET",
+            ["packs" | "pack-profiles" | "runbooks"]
+            | ["packs" | "pack-profiles" | "runbooks", _]
+            | ["machines", _, "packs"],
+        ) => Some(&[TokenScope::Read, TokenScope::Packs]),
 
         // VM lifecycle, snapshots, base image creation, network shaping (`lab:vm`).
         (
@@ -896,7 +923,9 @@ pub fn check_api_token_route(
         )
         | ("PATCH" | "DELETE", ["machines", _])
         | ("DELETE", ["machines", _, "snapshots", _])
-        | ("PUT", ["machines", _, "expiry" | "keep-running" | "network"]) => Some(TokenScope::Vm),
+        | ("PUT", ["machines", _, "expiry" | "keep-running" | "network"]) => {
+            Some(&[TokenScope::Vm])
+        }
 
         // Read-only discovery & inspection (`lab:read`).
         ("POST", ["machines", _, "wait-guest"])
@@ -904,27 +933,31 @@ pub fn check_api_token_route(
             "GET",
             [
                 "me" | "nodes" | "network-conditions" | "machines" | "jobs" | "events" | "catalog"
-                | "images" | "agent-profiles" | "openapi.json",
+                | "images" | "openapi.json",
             ]
             | ["me", "tour"]
             | ["host", "capacity" | "lifecycle"]
-            | ["machines" | "jobs" | "agent-profiles", _]
-            | ["machines", _, "snapshots" | "agent" | "recordings" | "jobs"]
+            | ["machines" | "jobs", _]
+            | ["machines", _, "snapshots" | "recordings" | "jobs"]
             | ["jobs", _, "log"]
             | ["images", "backups"],
-        ) => Some(TokenScope::Read),
+        ) => Some(&[TokenScope::Read]),
 
         // Default-deny for any other route when using an API token.
         _ => None,
     };
 
-    let Some(scope) = required else {
+    let Some(scopes) = allowed_scopes else {
         return blocked();
     };
-    if !claims.scopes.contains(&scope) {
+    if !scopes.iter().any(|s| claims.scopes.contains(s)) {
+        let primary = scopes[0];
         return Err(LabError::forbidden(
-            format!("API token '{}' lacks required scope '{scope}'", claims.name),
-            Some(&format!("Create a token with the '{scope}' scope.")),
+            format!(
+                "API token '{}' lacks required scope '{primary}'",
+                claims.name
+            ),
+            Some(&format!("Create a token with the '{primary}' scope.")),
         ));
     }
     Ok(())

@@ -380,6 +380,8 @@ impl Provider for FakeProvider {
                 is_current: true,
                 created_by: None,
                 size_bytes: Some(4096),
+                packs_snapshot: Vec::new(),
+                clean_packs: Vec::new(),
             },
         );
         Ok(())

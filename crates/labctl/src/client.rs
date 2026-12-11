@@ -9,14 +9,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    AgentProfile, ApiError, CatalogResponse, ClipboardRequest, ClipboardResponse,
-    CloneMachineRequest, ConsoleRecording, CreateMachineRequest, CreateMachineResponse,
-    GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
-    GuestPushFileRequest, HostCapacity, Image, Job, JobLogLine, Machine, MachineAgent,
-    MachineLogin, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
-    NetworkCondition, NetworkOptions, NodeInfo, ResizeMachineRequest, SendKeysRequest,
-    SendKeysResponse, Snapshot, UiTreeRequest, UiTreeResponse, UnlockGuestResponse,
-    UpdateMachineRequest, User, WaitGuestRequest, WaitGuestResponse,
+    ApiError, CatalogResponse, ClipboardRequest, ClipboardResponse, CloneMachineRequest,
+    ConsoleRecording, CreateMachineRequest, CreateMachineResponse, GuestExecRequest,
+    GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest,
+    HostCapacity, Image, InstallPackRequest, Job, JobLogLine, Machine, MachineLogin,
+    MachinePackDetail, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
+    NetworkCondition, NetworkOptions, NodeInfo, PackProfile, PackSyncResponse,
+    ResizeMachineRequest, RunPackActionRequest, RunRunbookRequest, RunbookRunResult, RunbookScript,
+    SendKeysRequest, SendKeysResponse, Snapshot, SoftwarePack, SoftwarePackSummary, UiTreeRequest,
+    UiTreeResponse, UnlockGuestResponse, UpdateMachineRequest, User, WaitGuestRequest,
+    WaitGuestResponse,
 };
 pub use lab_mcp::error::{ClientError, ClientResult};
 pub use lab_mcp::helpers::{encode_segment, is_finished, resolve_image, resolve_machine};
@@ -339,23 +341,182 @@ impl Client {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    pub async fn agent_profiles(&self) -> ClientResult<(Vec<AgentProfile>, Value)> {
-        self.get("/api/agent-profiles").await
+    pub async fn packs(&self) -> ClientResult<(Vec<SoftwarePackSummary>, Value)> {
+        self.get("/api/packs").await
     }
 
-    pub async fn machine_agent(&self, machine: Uuid) -> ClientResult<(MachineAgent, Value)> {
-        self.get(&format!("/api/machines/{machine}/agent")).await
+    pub async fn pack(&self, id: Uuid) -> ClientResult<(SoftwarePack, Value)> {
+        self.get(&format!("/api/packs/{id}")).await
     }
 
-    /// `POST /api/machines/{id}/agent/{action}` (install, uninstall, check, logs).
-    pub async fn agent_action(
+    pub async fn import_pack_toml(&self, toml: &str) -> ClientResult<(SoftwarePack, Value)> {
+        let url = format!("{}/api/packs/import", self.base);
+        let req = self
+            .apply_auth(self.http.post(&url))
+            .header(reqwest::header::CONTENT_TYPE, "application/toml")
+            .body(toml.to_owned());
+        let resp = req.send().await.map_err(|e| ClientError::Unreachable {
+            url: self.base.clone(),
+            detail: e.to_string(),
+        })?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| ClientError::Unreachable {
+            url: self.base.clone(),
+            detail: format!("reading response failed: {e}"),
+        })?;
+        if !status.is_success() {
+            let error = serde_json::from_slice::<ApiError>(&bytes).unwrap_or_else(|_| ApiError {
+                code: format!("http_{}", status.as_u16()),
+                message: format!("labd answered HTTP {status}"),
+                hint: None,
+                field: None,
+            });
+            return Err(ClientError::Api {
+                status: status.as_u16(),
+                error,
+            });
+        }
+        let raw: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| ClientError::local(format!("labd returned invalid JSON: {e}"), None))?;
+        let pack: SoftwarePack = serde_json::from_value(raw.clone()).map_err(|e| {
+            ClientError::local(format!("labd returned an unexpected shape: {e}"), None)
+        })?;
+        Ok((pack, raw))
+    }
+
+    pub async fn export_pack_toml(&self, id: Uuid) -> ClientResult<String> {
+        let bytes = self.download(&format!("/api/packs/{id}/export")).await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub async fn sync_packs(&self) -> ClientResult<(PackSyncResponse, Value)> {
+        self.post("/api/packs/sync", None).await
+    }
+
+    pub async fn pack_profiles(
+        &self,
+        pack_id: Option<Uuid>,
+    ) -> ClientResult<(Vec<PackProfile>, Value)> {
+        let path = match pack_id {
+            Some(pid) => format!("/api/pack-profiles?pack_id={pid}"),
+            None => "/api/pack-profiles".to_owned(),
+        };
+        self.get(&path).await
+    }
+
+    pub async fn pack_profile(&self, id: Uuid) -> ClientResult<(PackProfile, Value)> {
+        self.get(&format!("/api/pack-profiles/{id}")).await
+    }
+
+    pub async fn machine_packs(
         &self,
         machine: Uuid,
-        action: &str,
-        body: Option<Value>,
+    ) -> ClientResult<(Vec<MachinePackDetail>, Value)> {
+        self.get(&format!("/api/machines/{machine}/packs")).await
+    }
+
+    pub async fn install_pack(
+        &self,
+        machine: Uuid,
+        pack_id: Uuid,
+        req: &InstallPackRequest,
     ) -> ClientResult<(Job, Value)> {
-        self.post(&format!("/api/machines/{machine}/agent/{action}"), body)
+        let body = serde_json::to_value(req).map_err(|e| {
+            ClientError::local(format!("couldn't encode install request: {e}"), None)
+        })?;
+        self.post(
+            &format!("/api/machines/{machine}/packs/{pack_id}/install"),
+            Some(body),
+        )
+        .await
+    }
+
+    pub async fn uninstall_pack(&self, machine: Uuid, pack_id: Uuid) -> ClientResult<(Job, Value)> {
+        self.post(
+            &format!("/api/machines/{machine}/packs/{pack_id}/uninstall"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn check_pack_health(
+        &self,
+        machine: Uuid,
+        pack_id: Uuid,
+    ) -> ClientResult<(Job, Value)> {
+        self.post(
+            &format!("/api/machines/{machine}/packs/{pack_id}/check"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn collect_pack_logs(
+        &self,
+        machine: Uuid,
+        pack_id: Uuid,
+    ) -> ClientResult<(Job, Value)> {
+        self.post(
+            &format!("/api/machines/{machine}/packs/{pack_id}/logs"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn run_pack_action(
+        &self,
+        machine: Uuid,
+        pack_id: Uuid,
+        action_slug: &str,
+        req: &RunPackActionRequest,
+    ) -> ClientResult<(Job, Value)> {
+        let body = serde_json::to_value(req).map_err(|e| {
+            ClientError::local(format!("couldn't encode action request: {e}"), None)
+        })?;
+        let seg = encode_segment(action_slug);
+        self.post(
+            &format!("/api/machines/{machine}/packs/{pack_id}/actions/{seg}"),
+            Some(body),
+        )
+        .await
+    }
+
+    pub async fn runbooks(&self) -> ClientResult<(Vec<RunbookScript>, Value)> {
+        self.get("/api/runbooks").await
+    }
+
+    pub async fn run_runbook(
+        &self,
+        machine: Uuid,
+        slug: &str,
+        req: &RunRunbookRequest,
+    ) -> ClientResult<(Job, Value)> {
+        let body = serde_json::to_value(req).map_err(|e| {
+            ClientError::local(format!("couldn't encode runbook request: {e}"), None)
+        })?;
+        let seg = encode_segment(slug);
+        self.post(
+            &format!("/api/machines/{machine}/runbooks/{seg}/run"),
+            Some(body),
+        )
+        .await
+    }
+
+    pub async fn runbook_result(
+        &self,
+        machine: Uuid,
+        job: Uuid,
+    ) -> ClientResult<(RunbookRunResult, Value)> {
+        self.get(&format!("/api/machines/{machine}/runbooks/runs/{job}"))
             .await
+    }
+
+    pub async fn runbook_bundle_zip(&self, machine: Uuid, job: Uuid) -> ClientResult<Vec<u8>> {
+        self.download_with_timeout(
+            &format!("/api/machines/{machine}/runbooks/bundles/{job}"),
+            Some(Duration::from_secs(120)),
+        )
+        .await
     }
 
     /// GET a binary body (e.g. a logs zip) under the API.
@@ -397,10 +558,15 @@ impl Client {
         Ok(bytes.to_vec())
     }
 
-    /// Download a machine's collected agent logs zip (`GET /api/machines/{id}/agent/logs/{job_id}`).
-    pub async fn agent_logs_zip(&self, machine: Uuid, job: Uuid) -> ClientResult<Vec<u8>> {
+    /// Download a machine's collected software pack logs zip (`GET /api/machines/{id}/packs/{pack_id}/logs/{job_id}`).
+    pub async fn pack_logs_zip(
+        &self,
+        machine: Uuid,
+        pack_id: Uuid,
+        job: Uuid,
+    ) -> ClientResult<Vec<u8>> {
         self.download_with_timeout(
-            &format!("/api/machines/{machine}/agent/logs/{job}"),
+            &format!("/api/machines/{machine}/packs/{pack_id}/logs/{job}"),
             Some(Duration::from_secs(120)),
         )
         .await
@@ -883,10 +1049,7 @@ pub(crate) mod tests {
                 memory_mib: 2048,
                 disk_gib: 24,
             },
-            agent_profile_id: None,
-            agent_installed: false,
-            agent_state: lab_core::AgentState::NotInstalled,
-            agent_version: None,
+            packs: Vec::new(),
             ip_address: None,
             notes: String::new(),
             created_at: time::OffsetDateTime::UNIX_EPOCH,
@@ -952,6 +1115,7 @@ pub(crate) mod tests {
             error: None,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             custom: None,
+            baked_packs: Vec::new(),
         }
     }
 

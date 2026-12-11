@@ -17,7 +17,7 @@ listen = "127.0.0.1:7610"
 # on a fast SSD/NVMe. To move it later: `sudo labctl migrate-storage --data-dir <new path>`
 # (see docs/storage.md). After changing any location, re-run `sudo deploy/install.sh` so the
 # systemd unit may write there.
-data_dir = "/srv/controlup/testlab-data"
+data_dir = "/var/lib/testlab"
 
 # ISOs and other downloaded installers. Default: <data_dir>/images/iso.
 # Files you register with `labctl image add` stay where they are.

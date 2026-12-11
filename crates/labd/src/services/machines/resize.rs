@@ -260,7 +260,7 @@ async fn run_resize(
     }
     refresh_state(&st, &provider, &m, MachineState::Running).await?;
     crate::netcond::after_boot(&st, m.id, Some(&ctx), false).await;
-    crate::agent::set_start_on_boot(&st.db, m.id, false).await?;
+    let _ = crate::packs::store::clear_deferred_start_for_machine(&st.db, m.id).await?;
     let ready_limit = Duration::from_secs(st.config.ready_timeout_secs);
     if !ready_limit.is_zero() && crate::guest::expects_agent(&st, &m).await {
         let took = crate::guest::wait_up(&ctx, &provider, &m, ready_limit, None, 0.7).await?;

@@ -127,14 +127,6 @@ CREATE TABLE machines (
     memory_mib               BIGINT NOT NULL,
     disk_gib                 BIGINT NOT NULL,
     gpu                      BOOLEAN NOT NULL DEFAULT FALSE,
-    -- TEMP(wave-1b): drop when ADR-0008 packs replaces agent/*
-    agent_profile_id         TEXT NULL,
-    -- TEMP(wave-1b): drop when ADR-0008 packs replaces agent/*
-    agent_installed          BOOLEAN NOT NULL DEFAULT FALSE,
-    -- TEMP(wave-1b): drop when ADR-0008 packs replaces agent/*
-    agent_state              TEXT NOT NULL DEFAULT 'not_installed',
-    -- TEMP(wave-1b): drop when ADR-0008 packs replaces agent/*
-    agent_version            TEXT NULL,
     ip_address               TEXT NULL,
     notes                    TEXT NOT NULL DEFAULT '',
     shared                   BOOLEAN NOT NULL DEFAULT FALSE,
@@ -182,8 +174,6 @@ CREATE TABLE snapshot_meta (
     created_at          TEXT NOT NULL,
     running             BOOLEAN NULL,
     packs_snapshot_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-    -- TEMP(wave-1b): drop when ADR-0008 packs replaces agent/*
-    agent_state         TEXT NULL,
     PRIMARY KEY (machine_id, name)
 );
 
@@ -307,13 +297,7 @@ CREATE TABLE images (
     source_machine_id   TEXT NULL,
     source_machine_name TEXT NULL,
     disk_gib            BIGINT NULL,
-    baked_packs_json    JSONB NOT NULL DEFAULT '[]'::jsonb,
-    -- TEMP(wave-1b): drop when ADR-0008 packs replaces agent/*
-    agent_profile_id    TEXT NULL,
-    -- TEMP(wave-1b): drop when ADR-0008 packs replaces agent/*
-    agent_version       TEXT NULL,
-    -- TEMP(wave-1b): drop when ADR-0008 packs replaces agent/*
-    agent_first_boot    BOOLEAN NULL
+    baked_packs_json    JSONB NOT NULL DEFAULT '[]'::jsonb
 );
 CREATE INDEX images_catalog ON images (catalog_id, kind, state);
 
@@ -449,41 +433,4 @@ CREATE TABLE runbook_secrets (
     ciphertext      TEXT NOT NULL,                       -- SecretBox v1 AEAD
     updated_at      TEXT NOT NULL,
     PRIMARY KEY (script_id, param_key)
-);
-
--- ---------- TEMP(wave-1b): Legacy agent/* bridge tables ----------
--- TEMP(wave-1b): drop when ADR-0008 packs replaces agent/*
-
-CREATE TABLE agent_profiles (
-    id            TEXT PRIMARY KEY NOT NULL,
-    name          TEXT NOT NULL,
-    tenant        TEXT NOT NULL,
-    code_sealed   TEXT NOT NULL,
-    methods_json  TEXT NOT NULL,
-    created_at    TEXT NOT NULL,
-    updated_at    TEXT NOT NULL,
-    updated_by    TEXT NULL,
-    device_group  TEXT NULL,
-    proxy         TEXT NULL,
-    proxy_test_ip TEXT NULL
-);
-CREATE UNIQUE INDEX agent_profiles_name_lower_idx ON agent_profiles (LOWER(name));
-
-CREATE TABLE machine_agent (
-    machine_id    TEXT PRIMARY KEY NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
-    message       TEXT NULL,
-    service       TEXT NULL,
-    checked_at    TEXT NULL,
-    logs_job_id   TEXT NULL,
-    logs_bytes    BIGINT NULL,
-    logs_at       TEXT NULL,
-    start_on_boot BOOLEAN NOT NULL DEFAULT FALSE
-);
-
-CREATE TABLE machine_agent_steps (
-    machine_id   TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
-    step_index   BIGINT NOT NULL,
-    done_by      TEXT NOT NULL,
-    done_at      TEXT NOT NULL,
-    PRIMARY KEY (machine_id, step_index)
 );

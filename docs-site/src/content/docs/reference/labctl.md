@@ -21,7 +21,7 @@ Commands:
   me               Who labd thinks you are, and your quota
   machines         List the team's machines (everyone sees every machine)
   machine          Show one machine and its snapshots
-  create           Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota and host RAM are checked for all of them first). Example: `labctl create agent-test --os ubuntu-24.04-server --count 3 --net offline --wait`
+  create           Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota and host RAM are checked for all of them first). Example: `labctl create test-vm --os ubuntu-24.04-server --count 3 --net offline --wait`
   net              Show or change a machine's network condition, live (no restart). Examples: `labctl net web-1 offline`, `labctl net web-1 slow_wan`, `labctl net web-1 slow --delay 200 --loss 2 --rate 1000`, `labctl net web-1 isolated --group lab1`, `labctl net web-1 normal`
   net-conditions   The slow-network presets, the bounds of custom values, and what this host supports
   start            Start a stopped machine, or resume a hibernated machine
@@ -55,10 +55,12 @@ Commands:
   mouse            Send mouse actions (`click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, `scroll`) in framebuffer pixel coordinates to a running machine's console
   ui-tree          Inspect visible desktop windows and interactive UI elements with pixel bounds and centers
   clipboard        Read or write the active guest desktop clipboard (`get` or `set`)
-  agent            The ControlUp agent on a machine: install, uninstall, status, logs
-  agent-profiles   List agent profiles (members see names and methods; the tenant is admins only)
+  pack             Manage software packs (list, inspect, import, export, sync)
+  pack-profile     List and inspect software pack profiles
+  software         Manage software packs installed on a machine (list, install, uninstall, check, logs, action)
+  runbook          List and run standalone runbook scripts on a machine
   migrate-storage  Move `data_dir`, `library_dir` or `archive_dir` to another folder or disk (runs `labd migrate-storage`; stop labd first and run with sudo). Example: `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`. See /docs/admin/storage/ on your Testlab
-  mcp              Run a stdio Model Context Protocol (MCP) server for AI-driven VM and agent testing
+  mcp              Run a stdio Model Context Protocol (MCP) server for AI-driven VM and software testing
   help             Print this message or the help of the given subcommand(s)
 
 Options:
@@ -122,7 +124,7 @@ Usage: labctl doctor [OPTIONS]
 
 Options:
       --data-dir <DATA_DIR>
-          Where Testlab keeps VM disks and images (labd's `data_dir`). Default: `data_dir` from --config, else /srv/controlup/testlab-data
+          Where Testlab keeps VM disks and images (labd's `data_dir`). Default: `data_dir` from --config, else /var/lib/testlab
 
       --url <URL>
           labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
@@ -272,7 +274,7 @@ Options:
 ## labctl create
 
 ```text
-Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota and host RAM are checked for all of them first). Example: `labctl create agent-test --os ubuntu-24.04-server --count 3 --net offline --wait`
+Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota and host RAM are checked for all of them first). Example: `labctl create test-vm --os ubuntu-24.04-server --count 3 --net offline --wait`
 
 Usage: labctl create [OPTIONS] <NAME>
 
@@ -325,8 +327,8 @@ Options:
       --image <IMAGE>
           A base image made from a machine (name or id, see `labctl images`)
 
-      --agent <AGENT>
-          Install the ControlUp agent with this profile (name or id) after setup
+      --pack <SLUG[:PROFILE]>
+          Install one or more software packs after setup (repeatable: `--pack slug` or `--pack slug:profile`)
 
       --no-clean-snapshot
           Don't take the "clean" snapshot after setup
@@ -1050,7 +1052,7 @@ Arguments:
           Machine name, id, or id prefix
 
   <NAME>
-          Snapshot name: letters, digits, `.`, `_`, `-` (e.g. before-agent-install)
+          Snapshot name: letters, digits, `.`, `_`, `-` (e.g. before-pack-install)
 
 Options:
   -d, --description <DESCRIPTION>
@@ -2292,18 +2294,379 @@ Options:
           Print help
 ```
 
-## labctl agent
+## labctl pack
 
 ```text
-The ControlUp agent on a machine: install, uninstall, status, logs
+Manage software packs (list, inspect, import, export, sync)
 
-Usage: labctl agent [OPTIONS] <COMMAND>
+Usage: labctl pack [OPTIONS] <COMMAND>
 
 Commands:
-  install    Install the agent (Windows). Takes a "before-agent" snapshot first, so you can go back and install again. Waits for it to finish
-  uninstall  Uninstall the agent (msiexec /x). Waits for it to finish
-  status     Check the agent in the machine (installed? version? service running?) and show it
-  logs       Collect the installer's and the agent's logs into a zip (secrets scrubbed) and download it
+  list     List available software packs
+  inspect  Inspect one software pack (slug, name, or UUID)
+  import   Import a `.pack.toml` manifest file (admins only; requires human session)
+  export   Export a software pack as canonical `.pack.toml` (admins only)
+  sync     Trigger `GitOps` sync from labd's configured `packs_dir` (admins only)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl pack list
+
+```text
+List available software packs
+
+Usage: labctl pack list [OPTIONS]
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl pack inspect
+
+```text
+Inspect one software pack (slug, name, or UUID)
+
+Usage: labctl pack inspect [OPTIONS] <PACK>
+
+Arguments:
+  <PACK>
+          Pack slug, name, or UUID
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl pack import
+
+```text
+Import a `.pack.toml` manifest file (admins only; requires human session)
+
+Usage: labctl pack import [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>
+          Path to the `.pack.toml` file
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl pack export
+
+```text
+Export a software pack as canonical `.pack.toml` (admins only)
+
+Usage: labctl pack export [OPTIONS] <PACK>
+
+Arguments:
+  <PACK>
+          Pack slug, name, or UUID
+
+Options:
+  -o, --output <OUTPUT>
+          Write TOML to this file instead of stdout
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl pack sync
+
+```text
+Trigger `GitOps` sync from labd's configured `packs_dir` (admins only)
+
+Usage: labctl pack sync [OPTIONS]
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl pack-profile
+
+```text
+List and inspect software pack profiles
+
+Usage: labctl pack-profile [OPTIONS] <COMMAND>
+
+Commands:
+  list     List configured software pack profiles
+  inspect  Inspect one pack profile (name, UUID, or unique prefix)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl pack-profile list
+
+```text
+List configured software pack profiles
+
+Usage: labctl pack-profile list [OPTIONS]
+
+Options:
+      --pack <PACK>
+          Filter to profiles belonging to this pack (slug, name, or UUID)
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl pack-profile inspect
+
+```text
+Inspect one pack profile (name, UUID, or unique prefix)
+
+Usage: labctl pack-profile inspect [OPTIONS] <PROFILE>
+
+Arguments:
+  <PROFILE>
+          Profile name, UUID, or unique prefix
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl software
+
+```text
+Manage software packs installed on a machine (list, install, uninstall, check, logs, action)
+
+Usage: labctl software [OPTIONS] <COMMAND>
+
+Commands:
+  list       List software packs installed on a machine
+  install    Install a software pack onto a running machine (takes a safety snapshot when supported)
+  uninstall  Uninstall a software pack from a running machine
+  check      Run a software pack health check on a machine (or inspect stored state with `--cached`)
+  logs       Collect scrubbed diagnostic logs for a software pack into a zip file and download it
+  action     Execute a Day-2 action defined by a software pack on a running machine
   help       Print this message or the help of the given subcommand(s)
 
 Options:
@@ -2335,20 +2698,63 @@ Options:
           Print help
 ```
 
-## labctl agent install
+## labctl software list
 
 ```text
-Install the agent (Windows). Takes a "before-agent" snapshot first, so you can go back and install again. Waits for it to finish
+List software packs installed on a machine
 
-Usage: labctl agent install [OPTIONS] <MACHINE>
+Usage: labctl software list [OPTIONS] <MACHINE>
 
 Arguments:
   <MACHINE>
           Machine name, id, or id prefix
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl software install
+
+```text
+Install a software pack onto a running machine (takes a safety snapshot when supported)
+
+Usage: labctl software install [OPTIONS] <MACHINE> <PACK>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+  <PACK>
+          Software pack slug, name, or UUID
 
 Options:
       --profile <PROFILE>
-          Agent profile name, id or id prefix (default: the only profile, if there's one)
+          Pack profile name, UUID, or unique prefix
 
       --url <URL>
           labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
@@ -2356,8 +2762,8 @@ Options:
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
-      --start-on-first-boot
-          ONLYSTARTONBOOT=1: the agent registers on the machine's next boot rather than now. For a machine you'll use as a base image
+      --opt <KEY=VALUE>
+          Install-time option override as `KEY=VALUE` (repeatable)
 
       --token <TOKEN>
           Scoped Bearer API token (`Authorization: Bearer ...`)
@@ -2381,16 +2787,19 @@ Options:
           Print help
 ```
 
-## labctl agent uninstall
+## labctl software uninstall
 
 ```text
-Uninstall the agent (msiexec /x). Waits for it to finish
+Uninstall a software pack from a running machine
 
-Usage: labctl agent uninstall [OPTIONS] <MACHINE>
+Usage: labctl software uninstall [OPTIONS] <MACHINE> <PACK>
 
 Arguments:
   <MACHINE>
           Machine name, id, or id prefix
+
+  <PACK>
+          Software pack slug, name, or UUID
 
 Options:
       --url <URL>
@@ -2421,20 +2830,23 @@ Options:
           Print help
 ```
 
-## labctl agent status
+## labctl software check
 
 ```text
-Check the agent in the machine (installed? version? service running?) and show it
+Run a software pack health check on a machine (or inspect stored state with `--cached`)
 
-Usage: labctl agent status [OPTIONS] <MACHINE>
+Usage: labctl software check [OPTIONS] <MACHINE> <PACK>
 
 Arguments:
   <MACHINE>
           Machine name, id, or id prefix
+
+  <PACK>
+          Software pack slug, name, or UUID
 
 Options:
       --cached
-          Show what Testlab last recorded, without asking the machine
+          Show last stored health result without running a guest check
 
       --url <URL>
           labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
@@ -2464,20 +2876,23 @@ Options:
           Print help
 ```
 
-## labctl agent logs
+## labctl software logs
 
 ```text
-Collect the installer's and the agent's logs into a zip (secrets scrubbed) and download it
+Collect scrubbed diagnostic logs for a software pack into a zip file and download it
 
-Usage: labctl agent logs [OPTIONS] <MACHINE>
+Usage: labctl software logs [OPTIONS] <MACHINE> <PACK>
 
 Arguments:
   <MACHINE>
           Machine name, id, or id prefix
 
+  <PACK>
+          Software pack slug, name, or UUID
+
 Options:
   -o, --output <OUTPUT>
-          Where to save the zip: a file, or a folder to save agent-logs-<machine>.zip in (default: here)
+          Where to save the zip: a file, or a folder to save <pack>-logs-<machine>.zip in (default: here)
 
       --url <URL>
           labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
@@ -2507,12 +2922,66 @@ Options:
           Print help
 ```
 
-## labctl agent-profiles
+## labctl software action
 
 ```text
-List agent profiles (members see names and methods; the tenant is admins only)
+Execute a Day-2 action defined by a software pack on a running machine
 
-Usage: labctl agent-profiles [OPTIONS]
+Usage: labctl software action [OPTIONS] <MACHINE> <PACK> <ACTION>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+  <PACK>
+          Software pack slug, name, or UUID
+
+  <ACTION>
+          Day-2 action slug
+
+Options:
+      --param <KEY=VALUE>
+          Runtime action parameter as `KEY=VALUE` (repeatable)
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl runbook
+
+```text
+List and run standalone runbook scripts on a machine
+
+Usage: labctl runbook [OPTIONS] <COMMAND>
+
+Commands:
+  list  List available standalone runbook scripts
+  run   Execute a standalone runbook script on a running machine
+  help  Print this message or the help of the given subcommand(s)
 
 Options:
       --url <URL>
@@ -2520,6 +2989,91 @@ Options:
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl runbook list
+
+```text
+List available standalone runbook scripts
+
+Usage: labctl runbook list [OPTIONS]
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl runbook run
+
+```text
+Execute a standalone runbook script on a running machine
+
+Usage: labctl runbook run [OPTIONS] <MACHINE> <SLUG>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+  <SLUG>
+          Runbook slug, name, or UUID
+
+Options:
+      --param <KEY=VALUE>
+          Runtime runbook parameter as `KEY=VALUE` (repeatable)
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+  -o, --output <OUTPUT>
+          If the runbook produces a diagnostic bundle zip, save it to this file or folder
 
       --token <TOKEN>
           Scoped Bearer API token (`Authorization: Bearer ...`)
@@ -2583,7 +3137,7 @@ Options:
 ## labctl mcp
 
 ```text
-Run a stdio Model Context Protocol (MCP) server for AI-driven VM and agent testing.
+Run a stdio Model Context Protocol (MCP) server for AI-driven VM and software testing.
 
 Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout; diagnostics go to stderr. Pass `--prefix` (for example `--prefix e2e-`) to restrict machine creation and all mutating or guest-accessing tools to machines whose names start with that prefix.
 

@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 api_type! {
-    /// Operating-system family — drives icons, templates and agent install method.
+    /// Operating-system family — drives icons, templates, and software pack support.
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
     pub enum OsFamily { Windows, Linux, MacOs }
@@ -130,15 +130,9 @@ api_type! {
         pub backend_ref: String,
         pub state: MachineState,
         pub resources: Resources,
-        pub agent_profile_id: Option<Uuid>,
-        /// Same as `agent_state == installed` (retained for client compatibility).
-        pub agent_installed: bool,
-        /// Current ControlUp agent state on this machine.
+        /// Managed software packs recorded on this machine (ADR-0008).
         #[serde(default)]
-        pub agent_state: crate::AgentState,
-        /// The installed agent's version, when known.
-        #[serde(default)]
-        pub agent_version: Option<String>,
+        pub packs: Vec<crate::MachinePackSummary>,
         pub ip_address: Option<String>,
         pub notes: String,
         /// Shared with the whole team: every member can open and use it (start, stop,
@@ -234,13 +228,22 @@ api_type! {
         /// Host disk space it takes, best effort; None when the backend can't tell.
         #[serde(default)]
         pub size_bytes: Option<u64>,
+        /// Software pack states recorded when this snapshot was taken.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<crate::SnapshotPackState>>", optional)]
+        pub packs_snapshot: Vec<crate::SnapshotPackState>,
+        /// Pack IDs present in this snapshot (used for `clean` and revert-reinstall diffing).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<Uuid>>", optional)]
+        pub clean_packs: Vec<Uuid>,
     }
 
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
     pub enum JobKind {
         CreateMachine, DeleteMachine, StartMachine, StopMachine, Hibernate, RebootMachine,
-        DownloadImage, BuildGolden, InstallAgent, UninstallAgent, CollectLogs, CheckAgent,
+        DownloadImage, BuildGolden,
+        InstallPack, UninstallPack, CheckPackHealth, CollectPackLogs, RunPackAction, RunRunbook,
         Snapshot, Revert, DeleteSnapshot,
         ArchiveMachine, RestoreMachine, BackupImage, RestoreImage,
         /// Generalize a machine into a reusable custom base image.

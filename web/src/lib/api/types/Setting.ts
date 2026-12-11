@@ -5,7 +5,7 @@
  */
 export type Setting = { 
 /**
- * One of the known keys: `agent_code_help`, `team_contact`.
+ * One of the known keys: `team_contact`.
  */
 key: string, 
 /**

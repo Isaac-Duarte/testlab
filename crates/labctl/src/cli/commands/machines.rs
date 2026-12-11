@@ -5,8 +5,8 @@ use std::io::IsTerminal;
 use lab_core::{JobState, SizePreset};
 use serde_json::Value;
 
-use super::agent::resolve_profile;
 use super::network::parse_condition;
+use super::packs::resolve_create_pack_spec;
 use super::{BUILD_WAIT_TIMEOUT, Context, PendingJob};
 use crate::client::{ClientError, resolve_image};
 use crate::render;
@@ -20,7 +20,7 @@ pub(crate) struct CreateArgs {
     pub memory_gib: Option<u64>,
     pub disk_gib: Option<u64>,
     pub image: Option<String>,
-    pub agent: Option<String>,
+    pub packs: Vec<String>,
     pub no_clean_snapshot: bool,
     pub expires: Option<String>,
     pub net: String,
@@ -147,7 +147,7 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         memory_gib,
         disk_gib,
         image,
-        agent,
+        packs,
         no_clean_snapshot,
         expires,
         net,
@@ -178,13 +178,18 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
             Some("See `labctl catalog` for the ids."),
         )
     })?;
-    let profile_id = match &agent {
-        Some(q) => {
-            let (ps, _) = ctx.client.agent_profiles().await?;
-            Some(resolve_profile(&ps, Some(q))?.id)
+    let mut pack_specs = Vec::with_capacity(packs.len());
+    if !packs.is_empty() {
+        let (all_packs, _) = ctx.client.packs().await?;
+        for raw_spec in &packs {
+            let (pack_id, profile_id) =
+                resolve_create_pack_spec(ctx.client, &all_packs, raw_spec).await?;
+            pack_specs.push(serde_json::json!({
+                "pack_id": pack_id,
+                "profile_id": profile_id,
+            }));
         }
-        None => None,
-    };
+    }
     let expires_in_days = match &expires {
         Some(e) => parse_days(e)?,
         None => None,
@@ -211,8 +216,8 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
     if let Some(i) = &base_image {
         body["base_image_id"] = serde_json::json!(i.id);
     }
-    if let Some(p) = profile_id {
-        body["agent_profile_id"] = serde_json::json!(p);
+    if !pack_specs.is_empty() {
+        body["packs"] = serde_json::json!(pack_specs);
     }
     if let Some(d) = expires_in_days {
         body["expires_in_days"] = serde_json::json!(d);

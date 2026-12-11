@@ -12,15 +12,4 @@ source_machine_id: string, source_machine_name: string,
 /**
  * That machine's disk size: machines made from the image get at least this much.
  */
-disk_gib: number, 
-/**
- * Agent profile of the ControlUp agent installed in the image, if any.
- */
-agent_profile_id: string | null, agent_version: string | null, 
-/**
- * Whether the agent was installed with "Start on first boot" and the source machine
- * remained unbooted before capture so each clone registers as its own device.
- * `false` means the agent already registered on the source machine; `None` means
- * unknown.
- */
-agent_first_boot: boolean | null, };
+disk_gib: number, };

@@ -259,6 +259,9 @@ pub struct Config {
     /// How labd runs `tc` for slow networks: the program, then arguments put before
     /// tc's own. labd needs `CAP_NET_ADMIN` for it (deploy/labd.service grants it).
     pub tc_command: Vec<String>,
+    /// Optional directory of `.pack.toml` and `.runbook.toml` manifests synced on startup
+    /// and via `POST /api/packs/sync` (`source = 'gitops'`, read-only in the UI).
+    pub packs_dir: Option<PathBuf>,
     /// Remote Apple Silicon Mac Tart node configuration (`[tart]`).
     pub tart: TartConfig,
     /// Test-only hook allowing local `http://127.0.0.1` mock servers for download tests.
@@ -272,7 +275,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], 7610)),
-            data_dir: PathBuf::from("/srv/controlup/testlab-data"),
+            data_dir: PathBuf::from("/var/lib/testlab"),
             library_dir: None,
             library_mount: None,
             archive_dir: None,
@@ -297,6 +300,7 @@ impl Default for Config {
             max_recording_mib: 256,
             key_file: PathBuf::from(DEFAULT_KEY_FILE),
             tc_command: vec!["tc".into()],
+            packs_dir: None,
             tart: TartConfig::default(),
             #[cfg(test)]
             allow_private_downloads: false,
@@ -476,6 +480,9 @@ impl Config {
         }
         if let Some(v) = get("LABD_LIBVIRT_URI") {
             v.trim().clone_into(&mut self.libvirt_uri);
+        }
+        if let Some(v) = get("LABD_PACKS_DIR") {
+            self.packs_dir = opt_path(v);
         }
         if let Some(v) = get("LABD_TC_COMMAND") {
             self.tc_command = v.split_whitespace().map(str::to_owned).collect();

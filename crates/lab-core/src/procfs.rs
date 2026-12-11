@@ -125,8 +125,8 @@ pub fn parse_mounts(text: &str) -> Vec<MountEntry> {
 
 /// Find the mount containing `path`: the matching entry with the deepest mount point.
 ///
-/// Matching is component-wise (`Path::starts_with`), so `/srv/controlupx` does not match
-/// `/srv/controlup`. When multiple mounts share the same mount point (stacked mounts), the
+/// Matching is component-wise (`Path::starts_with`), so `/srv/testlabx` does not match
+/// `/srv/testlab`. When multiple mounts share the same mount point (stacked mounts), the
 /// last entry in `mounts` wins because the kernel lists stacked mounts in mount order.
 pub fn mount_for<'a>(mounts: &'a [MountEntry], path: &Path) -> Option<&'a MountEntry> {
     let mut best: Option<&'a MountEntry> = None;

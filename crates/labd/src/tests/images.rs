@@ -77,6 +77,7 @@ pub(super) async fn fake_golden(l: &Lib, catalog_id: &str) -> PathBuf {
                 error: None,
                 created_at: db::now(),
                 custom: None,
+                baked_packs: Vec::new(),
             },
             source_url: None,
             built_from: None,

@@ -1188,6 +1188,51 @@ api_type! {
         #[ts(optional)]
         pub bundle_size_bytes: Option<u64>,
     }
+
+    /// Query parameters for `PUT /api/packs/{id}/artifacts/{os}` and
+    /// `PUT /api/pack-profiles/{id}/artifacts/{os}` (admin human session only).
+    #[derive(Default, utoipa::IntoParams)]
+    #[into_params(parameter_in = Query)]
+    pub struct UploadPackArtifactQuery {
+        /// Plain file name to keep for the uploaded artifact (e.g. `installer.msi`).
+        pub file_name: String,
+    }
+
+    /// Optional JSON body for `POST /api/packs/{id}/artifacts/{os}/download` and
+    /// `POST /api/pack-profiles/{id}/artifacts/{os}/download`.
+    #[derive(Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct DownloadPackArtifactRequest {
+        /// Optional HTTPS download URL override (defaults to profile override or manifest `default_url`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub url: Option<String>,
+    }
+
+    /// JSON wrapper accepted by `POST /api/packs/import` and `POST /api/runbooks/import`
+    /// (in addition to raw TOML bodies).
+    #[serde(deny_unknown_fields)]
+    pub struct ImportTomlRequest {
+        /// Raw `.pack.toml` or `.runbook.toml` manifest document.
+        pub toml: String,
+    }
+
+    /// Response of `POST /api/packs/sync` (admin human session only).
+    #[derive(Default, Eq)]
+    pub struct PackSyncResponse {
+        /// Pack slugs synced from `packs_dir`.
+        #[serde(default)]
+        pub synced_packs: Vec<String>,
+        /// Runbook slugs synced from `packs_dir`.
+        #[serde(default)]
+        pub synced_runbooks: Vec<String>,
+        /// Previously GitOps-managed pack slugs removed because their file is gone.
+        #[serde(default)]
+        pub removed_packs: Vec<String>,
+        /// Previously GitOps-managed runbook slugs removed because their file is gone.
+        #[serde(default)]
+        pub removed_runbooks: Vec<String>,
+    }
 }
 
 /// Install-time option definition (per-OS boolean or enum exported as `LAB_OPT_<KEY>`).
@@ -2434,6 +2479,251 @@ impl RunbookManifest {
         copy.os.strip_scripts();
         copy
     }
+}
+
+/// Convert a validated JSON parameter or option value into its environment-variable string form.
+pub fn json_value_to_env_string(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::Bool(b) => {
+            if *b {
+                "true".to_owned()
+            } else {
+                "false".to_owned()
+            }
+        }
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn is_empty_json_value(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(s) => s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Validate non-secret parameter values and secret parameter values against a [`ParamDef`] list.
+///
+/// When `target_os` is `Some(os)`, enforces `required` only for parameters applicable to `os`
+/// (`os_only.is_empty() || os_only.contains(&os)`). When `target_os` is `None` (profile save),
+/// checks all non-OS-restricted required parameters and validates every provided value's type,
+/// enum membership, regex `pattern`, and `requires_param` dependency.
+pub fn validate_bound_params(
+    defs: &[ParamDef],
+    params: &BTreeMap<String, serde_json::Value>,
+    secrets_present: &BTreeSet<String>,
+    new_secret_values: &BTreeMap<String, String>,
+    target_os: Option<OsFamily>,
+    require_all_required: bool,
+) -> LabResult<()> {
+    let by_key: HashMap<&str, &ParamDef> = defs.iter().map(|d| (d.key.as_str(), d)).collect();
+
+    // Reject unknown keys in params or secrets.
+    for key in params.keys() {
+        let Some(def) = by_key.get(key.as_str()) else {
+            return Err(LabError::invalid(
+                format!("unknown parameter '{key}'"),
+                Some("Remove the unknown parameter key or update the manifest."),
+            )
+            .on_field(&format!("params.{key}")));
+        };
+        if def.kind == ParamKind::Secret {
+            return Err(LabError::invalid(
+                format!("secret parameter '{key}' must be supplied under 'secrets', not 'params'"),
+                None,
+            )
+            .on_field(&format!("params.{key}")));
+        }
+    }
+    for (key, val) in new_secret_values {
+        let Some(def) = by_key.get(key.as_str()) else {
+            return Err(
+                LabError::invalid(format!("unknown secret parameter '{key}'"), None)
+                    .on_field(&format!("secrets.{key}")),
+            );
+        };
+        if def.kind != ParamKind::Secret {
+            return Err(LabError::invalid(
+                format!("parameter '{key}' is not a secret; supply it under 'params'"),
+                None,
+            )
+            .on_field(&format!("secrets.{key}")));
+        }
+        if let Some(pat) = def.pattern.as_deref() {
+            let re = validate_regex(pat, &format!("secrets.{key}"))?;
+            if !val.is_empty() && !re.is_match(val) {
+                return Err(LabError::invalid(
+                    format!("secret parameter '{key}' does not match required pattern"),
+                    None,
+                )
+                .on_field(&format!("secrets.{key}")));
+            }
+        }
+    }
+
+    // Track which keys have a non-empty bound value (including defaults).
+    let mut active_keys: BTreeSet<&str> = BTreeSet::new();
+    for def in defs {
+        if def.kind == ParamKind::Secret {
+            if secrets_present.contains(&def.key)
+                || new_secret_values
+                    .get(&def.key)
+                    .is_some_and(|v| !v.trim().is_empty())
+            {
+                active_keys.insert(def.key.as_str());
+            }
+            continue;
+        }
+        if let Some(val) = params.get(&def.key) {
+            if !is_empty_json_value(val) {
+                let re = def
+                    .pattern
+                    .as_deref()
+                    .map(|p| validate_regex(p, &format!("params.{}", def.key)))
+                    .transpose()?;
+                validate_value_for_kind(
+                    val,
+                    def.kind,
+                    &def.values,
+                    re.as_ref(),
+                    &format!("params.{}", def.key),
+                )?;
+                active_keys.insert(def.key.as_str());
+            }
+        } else if let Some(default_val) = &def.default
+            && !is_empty_json_value(default_val)
+        {
+            active_keys.insert(def.key.as_str());
+        }
+    }
+
+    for def in defs {
+        let applies_to_os = match target_os {
+            Some(os) => def.os_only.is_empty() || def.os_only.contains(&os),
+            None => def.os_only.is_empty(),
+        };
+        if require_all_required
+            && def.required
+            && applies_to_os
+            && !active_keys.contains(def.key.as_str())
+        {
+            let field = if def.kind == ParamKind::Secret {
+                format!("secrets.{}", def.key)
+            } else {
+                format!("params.{}", def.key)
+            };
+            return Err(LabError::invalid(
+                format!("required parameter '{}' is missing", def.key),
+                Some("Provide a value for this required parameter."),
+            )
+            .on_field(&field));
+        }
+        if active_keys.contains(def.key.as_str())
+            && let Some(req) = def.requires_param.as_deref()
+            && !active_keys.contains(req)
+        {
+            return Err(LabError::invalid(
+                format!(
+                    "parameter '{}' requires parameter '{req}' to also be set",
+                    def.key
+                ),
+                None,
+            )
+            .on_field(&format!("params.{}", def.key)));
+        }
+    }
+    Ok(())
+}
+
+/// Validate install-time option values against [`InstallOptionDef`] for `os` and return the
+/// resolved `(options_map, defer_start)` pair.
+pub fn resolve_install_options(
+    defs: &[InstallOptionDef],
+    provided: &BTreeMap<String, serde_json::Value>,
+    os: OsFamily,
+) -> LabResult<(BTreeMap<String, serde_json::Value>, bool)> {
+    let by_key: HashMap<&str, &InstallOptionDef> =
+        defs.iter().map(|d| (d.key.as_str(), d)).collect();
+    for key in provided.keys() {
+        let Some(def) = by_key.get(key.as_str()) else {
+            return Err(
+                LabError::invalid(format!("unknown install option '{key}'"), None)
+                    .on_field(&format!("options.{key}")),
+            );
+        };
+        if !def.os_only.is_empty() && !def.os_only.contains(&os) {
+            return Err(LabError::invalid(
+                format!("install option '{key}' is not supported on {os:?}"),
+                None,
+            )
+            .on_field(&format!("options.{key}")));
+        }
+    }
+
+    let mut resolved = BTreeMap::new();
+    let mut defer_start = false;
+    for def in defs {
+        if !def.os_only.is_empty() && !def.os_only.contains(&os) {
+            continue;
+        }
+        let val = match provided.get(&def.key) {
+            Some(v) => {
+                validate_value_for_kind(
+                    v,
+                    def.kind,
+                    &def.values,
+                    None,
+                    &format!("options.{}", def.key),
+                )?;
+                v.clone()
+            }
+            None => match &def.default {
+                Some(d) => d.clone(),
+                None => continue,
+            },
+        };
+        if def.defer_start && val == serde_json::Value::Bool(true) {
+            defer_start = true;
+        }
+        resolved.insert(def.key.clone(), val);
+    }
+    Ok((resolved, defer_start))
+}
+
+/// Validate per-OS profile overrides (`PackOsOverrides`).
+pub fn validate_os_overrides(overrides: &PackOsOverrides) -> LabResult<()> {
+    for (prefix, ov) in [
+        ("os_overrides.windows", overrides.windows.as_ref()),
+        ("os_overrides.linux", overrides.linux.as_ref()),
+        ("os_overrides.mac_os", overrides.mac_os.as_ref()),
+    ] {
+        let Some(ov) = ov else { continue };
+        if let Some(url) = ov.download_url.as_deref() {
+            let trimmed = url.trim();
+            if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+                return Err(LabError::invalid(
+                    "download_url must start with 'https://' or 'http://'",
+                    None,
+                )
+                .on_field(&format!("{prefix}.download_url")));
+            }
+        }
+        if let Some(steps) = &ov.guided_steps {
+            let spec = GuidedSpec {
+                steps: steps.clone(),
+            };
+            validate_guided(
+                &spec,
+                ov.mode == Some(PackMode::Guided),
+                &format!("{prefix}.guided_steps"),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

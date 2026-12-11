@@ -75,9 +75,6 @@ pub struct Fixture {
     /// Images in the library, all ready. A golden image makes its OS creatable.
     #[serde(default)]
     pub images: Vec<FixtureImage>,
-    /// `POST /api/agent-profiles` bodies, created by the first admin.
-    #[serde(default)]
-    pub agent_profiles: Vec<Value>,
     #[serde(default)]
     pub machines: Vec<FixtureMachine>,
     /// Extra audit entries (machines and profiles above add their own).
@@ -114,13 +111,6 @@ pub struct FixtureCustomImage {
     pub creator: String,
     /// Name of the fixture machine it was made from.
     pub machine: String,
-    /// The ControlUp agent version in it, if any.
-    #[serde(default)]
-    pub agent_version: Option<String>,
-    /// The agent in it starts on each clone's first boot (`true`), had already started on
-    /// the source machine (`false`), or not known (absent).
-    #[serde(default)]
-    pub agent_first_boot: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -213,10 +203,6 @@ pub struct FixtureMachine {
     /// and state change are moved back, and so is labd's start (the idle floor).
     #[serde(default)]
     pub idle_for_minutes: Option<u64>,
-    /// The ControlUp agent, as if installed with that fixture profile (fake mode has no
-    /// Windows installer to run).
-    #[serde(default)]
-    pub agent: Option<FixtureAgent>,
     /// Its network condition, a `PUT /api/machines/{id}/network` body, e.g.
     /// `{"mode": "offline"}` or `{"mode": "slow", "preset": "slow_wan"}`.
     #[serde(default)]
@@ -273,18 +259,6 @@ pub struct FixtureActiveConsole {
     pub protocol: ConsoleProtocol,
 }
 
-/// An installed agent on a fixture machine.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FixtureAgent {
-    /// Name of a fixture agent profile.
-    pub profile: String,
-    pub version: String,
-    /// Installed with Start on first boot and not restarted since.
-    #[serde(default)]
-    pub start_on_first_boot: bool,
-}
-
 fn small() -> SizePreset {
     SizePreset::Small
 }
@@ -337,7 +311,6 @@ pub struct Seeded {
     pub fixture: String,
     pub users: HashMap<String, Uuid>,
     pub machines: HashMap<String, Uuid>,
-    pub agent_profiles: HashMap<String, Uuid>,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -802,8 +775,6 @@ async fn build_state(
     )
     .await?;
     let provider = Arc::new(FakeProvider::new());
-    // Linux guests answer the agent's scripts: install, status, logs, uninstall.
-    crate::fake::FakeLinuxAgent::attach(&provider);
     let nodes = Arc::new(NodeRegistry::new());
     nodes.register(Arc::new(NodeHandle::local(
         db::LOCAL_NODE_ID,
@@ -972,30 +943,13 @@ async fn seed(
                     error: img.failed.clone(),
                     created_at: db::now(),
                     custom: None,
+                    baked_packs: Vec::new(),
                 },
                 source_url: None,
                 built_from: None,
             },
         )
         .await?;
-    }
-
-    // Agent profiles, by the first admin.
-    for body in &f.agent_profiles {
-        let who = admin
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("fixture agent profiles need an admin user"))?;
-        let v = ok(
-            router,
-            "POST",
-            "/api/agent-profiles",
-            who,
-            Some(body.clone()),
-        )
-        .await?;
-        if let (Some(name), Some(id)) = (v["name"].as_str(), v["id"].as_str()) {
-            out.agent_profiles.insert(name.to_owned(), id.parse()?);
-        }
     }
 
     // Machines: created, snapshotted, shared and stopped through the API.
@@ -1117,33 +1071,6 @@ async fn seed(
                 st.lifecycle.set_idle_floor(floor);
             }
         }
-        if let Some(a) = &m.agent {
-            let mid: Uuid = id.parse()?;
-            let pid = *out.agent_profiles.get(&a.profile).ok_or_else(|| {
-                anyhow::anyhow!("fixture machine {}: unknown agent profile", m.name)
-            })?;
-            db::set_agent_profile(&st.db, mid, Some(pid)).await?;
-            db::set_agent_state(
-                &st.db,
-                mid,
-                lab_core::AgentState::Installed,
-                Some(Some(a.version.as_str())),
-            )
-            .await?;
-            crate::agent::set_start_on_boot(&st.db, mid, a.start_on_first_boot).await?;
-            let msg = if a.start_on_first_boot {
-                format!(
-                    "ControlUp Agent Manager {} installed. Starts and registers on the next restart.",
-                    a.version
-                )
-            } else {
-                format!(
-                    "ControlUp Agent Manager {} installed. The ControlUp Agent is installed and running.",
-                    a.version
-                )
-            };
-            crate::agent::set_details(&st.db, mid, Some(&msg), None).await?;
-        }
         if m.imported {
             sqlx::query(
                 "UPDATE machines SET imported = TRUE, os_variant = 'imported' WHERE id = $1",
@@ -1258,10 +1185,8 @@ async fn seed(
                         source_machine_id: source,
                         source_machine_name: m.name.clone(),
                         disk_gib: m.resources.disk_gib,
-                        agent_profile_id: None,
-                        agent_version: c.agent_version.clone(),
-                        agent_first_boot: c.agent_first_boot,
                     }),
+                    baked_packs: Vec::new(),
                 },
                 source_url: None,
                 built_from: None,

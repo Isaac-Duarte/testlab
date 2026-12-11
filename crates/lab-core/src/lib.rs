@@ -3,7 +3,7 @@
 //! This crate is a leaf dependency with no HTTP, database, or hypervisor runtime crates. It
 //! defines:
 //! - Domain models ([`model`]), HTTP API payloads ([`api`]), image catalog schemas ([`images`]),
-//!   generic software pack & runbook schemas ([`packs`]), legacy agent profile schemas ([`agent`]),
+//!   generic software pack & runbook schemas ([`packs`]), guest-agent constants ([`agent`]),
 //!   distributed node & upload contracts ([`node`]), network condition validation ([`network`]),
 //!   and storage records ([`storage`]).
 //! - The [`Provider`] trait implemented by machine backends (libvirt, containers, Tart).

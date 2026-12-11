@@ -52,6 +52,8 @@ pub(crate) fn list_blocking(inner: &Inner, conn: &Connect, name: &str) -> LabRes
             description: f.description,
             created_at: time::OffsetDateTime::from_unix_timestamp(f.creation_time)
                 .unwrap_or(time::OffsetDateTime::UNIX_EPOCH),
+            packs_snapshot: Vec::new(),
+            clean_packs: Vec::new(),
         });
     }
     out.sort_by_key(|s| s.created_at);

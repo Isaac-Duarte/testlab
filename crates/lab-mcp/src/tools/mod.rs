@@ -1,11 +1,11 @@
 //! MCP tool dispatch, scope/prefix/safety guardrails, job polling, and zip extraction.
 
-mod agent;
 mod create;
 mod discovery;
 mod guest;
 mod lifecycle;
 mod network;
+mod packs;
 mod polling;
 mod snapshots;
 
@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-pub use agent::{ExtractedZip, extract_logs_zip};
+pub use packs::{ExtractedZip, ExtractedZipFile, extract_logs_zip};
 
 use crate::McpConfig;
 use crate::error::ClientError;
@@ -69,7 +69,9 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "host_capacity" => discovery::host_capacity(client, args).await,
         "list_catalog" => discovery::list_catalog(client, args).await,
         "list_images" => discovery::list_images(client, args).await,
-        "list_agent_profiles" => discovery::list_agent_profiles(client, args).await,
+        "list_packs" => packs::list_packs(client, args).await,
+        "list_pack_profiles" => packs::list_pack_profiles(client, args).await,
+        "list_runbooks" => packs::list_runbooks(client, args).await,
         "list_machines" => discovery::list_machines(client, config, args).await,
         "get_machine" => discovery::get_machine(client, config, args).await,
         "list_recordings" => discovery::list_recordings(client, config, args).await,
@@ -98,11 +100,13 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         // Network Conditions
         "get_network_options" => network::get_network_options(client, args).await,
         "set_network_condition" => network::set_network_condition(client, config, args).await,
-        // ControlUp Agent E2E
-        "install_agent" => agent::install_agent(client, config, args, progress).await,
-        "check_agent_status" => agent::check_agent_status(client, config, args, progress).await,
-        "collect_agent_logs" => agent::collect_agent_logs(client, config, args, progress).await,
-        "uninstall_agent" => agent::uninstall_agent(client, config, args, progress).await,
+        // Software Packs & Standalone Runbooks
+        "install_pack" => packs::install_pack(client, config, args, progress).await,
+        "uninstall_pack" => packs::uninstall_pack(client, config, args, progress).await,
+        "check_pack_health" => packs::check_pack_health(client, config, args, progress).await,
+        "collect_pack_logs" => packs::collect_pack_logs(client, config, args, progress).await,
+        "run_pack_action" => packs::run_pack_action(client, config, args, progress).await,
+        "run_runbook" => packs::run_runbook(client, config, args, progress).await,
         // Guest Inspection & Assertions
         "guest_wait" => guest::guest_wait(client, config, args, progress).await,
         "guest_exec" => guest::guest_exec(client, config, args, progress).await,

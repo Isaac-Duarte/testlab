@@ -324,7 +324,7 @@ async fn snapshot_metadata_and_audit_names() {
     assert_eq!(s, StatusCode::ACCEPTED);
     wait_job(&app, j["id"].as_str().unwrap()).await;
     assert!(
-        db::snapshot_creators(&app.state.db, id.parse().unwrap())
+        db::snapshot_meta_map(&app.state.db, id.parse().unwrap())
             .await
             .unwrap()
             .is_empty()
@@ -407,7 +407,7 @@ async fn host_reserve_is_admin_settable_and_used_for_admission() {
 async fn settings_read_by_all_written_by_admins() {
     let app = test_app().await;
     get(&app, "/api/me", ALICE).await;
-    for key in ["agent_code_help", "team_contact"] {
+    for key in ["team_contact"] {
         let (s, v) = get(&app, &format!("/api/settings/{key}"), BOB).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(
@@ -440,13 +440,7 @@ async fn settings_read_by_all_written_by_admins() {
     for key in ["nope", "default_quota", "memory_reserve_mib"] {
         let (s, v) = get(&app, &format!("/api/settings/{key}"), ALICE).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{key}: {v}");
-        assert!(
-            v["hint"]
-                .as_str()
-                .unwrap()
-                .contains("agent_code_help, team_contact"),
-            "{v}"
-        );
+        assert!(v["hint"].as_str().unwrap().contains("team_contact"), "{v}");
     }
     let long = "x".repeat(20_001);
     let (s, v) = call(

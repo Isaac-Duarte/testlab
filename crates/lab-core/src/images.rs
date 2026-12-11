@@ -182,6 +182,9 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub custom: Option<CustomImageInfo>,
+        /// Software packs baked into this image during `MakeImage` (empty for catalog images).
+        #[serde(default)]
+        pub baked_packs: Vec<crate::BakedPackInfo>,
     }
 
     /// Extra metadata carried by a custom base [`Image`] made from a machine.
@@ -195,17 +198,6 @@ api_type! {
         pub source_machine_name: String,
         /// That machine's disk size: machines made from the image get at least this much.
         pub disk_gib: u64,
-        /// Agent profile of the ControlUp agent installed in the image, if any.
-        #[serde(default)]
-        pub agent_profile_id: Option<Uuid>,
-        #[serde(default)]
-        pub agent_version: Option<String>,
-        /// Whether the agent was installed with "Start on first boot" and the source machine
-        /// remained unbooted before capture so each clone registers as its own device.
-        /// `false` means the agent already registered on the source machine; `None` means
-        /// unknown.
-        #[serde(default)]
-        pub agent_first_boot: Option<bool>,
     }
 
     /// `POST /api/machines/{id}/make-image` (the machine's owner or an admin): generalize a

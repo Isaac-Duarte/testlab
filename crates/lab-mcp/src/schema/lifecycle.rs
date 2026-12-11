@@ -46,9 +46,28 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                         "minimum": 8,
                         "description": "Custom disk size in GiB (requires vcpus and memory_mib)."
                     },
-                    "agent_profile_id": {
-                        "type": "string",
-                        "description": "Optional ControlUp agent profile UUID, prefix, or name to install automatically after creation."
+                    "packs": {
+                        "type": "array",
+                        "description": "Optional ordered list of software packs to install automatically after initial setup.",
+                        "items": {
+                            "type": "object",
+                            "required": ["pack"],
+                            "properties": {
+                                "pack": {
+                                    "type": "string",
+                                    "description": "Software pack slug, name, or UUID."
+                                },
+                                "profile": {
+                                    "type": "string",
+                                    "description": "Optional pack profile name, UUID, or prefix."
+                                },
+                                "options": {
+                                    "type": "object",
+                                    "description": "Optional install-time option overrides."
+                                }
+                            },
+                            "additionalProperties": false
+                        }
                     },
                     "take_clean_snapshot": {
                         "type": "boolean",
@@ -93,7 +112,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "create_machines",
-            description: "Create a batch of 2-10 machines with identical OS, size, agent, and network choices (named <name>-1 through <name>-<count>). Quota and host RAM are checked up front for all machines.",
+            description: "Create a batch of 2-10 machines with identical OS, size, software packs, and network choices (named <name>-1 through <name>-<count>). Quota and host RAM are checked up front for all machines.",
             input_schema: json!({
                 "type": "object",
                 "required": ["name", "count"],
@@ -136,9 +155,28 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                         "minimum": 8,
                         "description": "Custom disk size in GiB (requires vcpus and memory_mib)."
                     },
-                    "agent_profile_id": {
-                        "type": "string",
-                        "description": "Optional ControlUp agent profile UUID, prefix, or name to install automatically after creation."
+                    "packs": {
+                        "type": "array",
+                        "description": "Optional ordered list of software packs to install automatically after initial setup.",
+                        "items": {
+                            "type": "object",
+                            "required": ["pack"],
+                            "properties": {
+                                "pack": {
+                                    "type": "string",
+                                    "description": "Software pack slug, name, or UUID."
+                                },
+                                "profile": {
+                                    "type": "string",
+                                    "description": "Optional pack profile name, UUID, or prefix."
+                                },
+                                "options": {
+                                    "type": "object",
+                                    "description": "Optional install-time option overrides."
+                                }
+                            },
+                            "additionalProperties": false
+                        }
                     },
                     "take_clean_snapshot": {
                         "type": "boolean",
@@ -183,7 +221,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "cancel_job",
-            description: "Request cancellation of a queued or running background job (clone, build, agent install, etc.).",
+            description: "Request cancellation of a queued or running background job (clone, build, pack install, etc.).",
             input_schema: json!({
                 "type": "object",
                 "required": ["job_id"],

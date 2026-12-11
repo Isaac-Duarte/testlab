@@ -62,11 +62,19 @@ pub async fn list_snapshots(
     }
     let provider = node_for_machine(&st, &m).await?.provider();
     let mut list = provider.snapshots(&m.backend_ref).await?;
-    let creators = db::snapshot_creators(&st.db, id).await?;
+    let meta = db::snapshot_meta_map(&st.db, id).await?;
+    let clean_pack_ids = meta
+        .get(machines::CLEAN_SNAPSHOT)
+        .map(|cm| db::installed_pack_ids(&cm.packs_snapshot))
+        .unwrap_or_default();
     for s in &mut list {
-        if s.created_by.is_none() {
-            s.created_by = creators.get(&s.name).cloned();
+        if let Some(m_entry) = meta.get(&s.name) {
+            if s.created_by.is_none() {
+                s.created_by = Some(m_entry.created_by.clone());
+            }
+            s.packs_snapshot = m_entry.packs_snapshot.clone();
         }
+        s.clean_packs.clone_from(&clean_pack_ids);
     }
     Ok(ApiJson(list))
 }
@@ -167,14 +175,16 @@ pub async fn revert_snapshot(
             ctx.update(format!("Reverting to \"{snap}\""), Some(0.2))
                 .await?;
             provider.revert(&backend_ref, &snap).await?;
-            // The agent is back to how it was when the snapshot was taken.
-            crate::agent::after_revert(&st2.db, id, &snap).await?;
             // Reverting can change power state (snapshots of running machines resume running).
+            let mut is_running = false;
             if let Ok(state) = provider.state(&backend_ref).await {
+                is_running = state == MachineState::Running;
                 let ip = provider.ip_address(&backend_ref).await.ok().flatten();
                 db::set_machine_state(&st2.db, id, &state, ip.as_deref()).await?;
-                emit_machine(&st2, id).await?;
             }
+            // Restore software pack states from snapshot_meta.packs_snapshot_json and recheck on_revert packs.
+            crate::packs::health::after_revert(&st2, &provider, id, &snap, is_running).await?;
+            emit_machine(&st2, id).await?;
             // The snapshot's definition carries the network it was taken with; reapply.
             crate::netcond::after_boot(&st2, id, Some(&ctx), true).await;
             ctx.update(format!("Reverted to \"{snap}\""), Some(1.0))

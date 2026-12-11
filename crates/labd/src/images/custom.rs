@@ -3,7 +3,7 @@
 //! A Windows or Linux machine becomes a base image in one job, and survives it:
 //!
 //! 1. a safety snapshot of the machine ([`SAFETY_SNAPSHOT`]; with its memory if it runs, so
-//!    on Windows a ControlUp agent installed with ONLYSTARTONBOOT never starts on it),
+//!    any deferred-start software pack stays unstarted on the original machine),
 //! 2. if it was stopped, it is started and the job waits for the guest agent,
 //! 3. generalization:
 //!    - Windows: sysprep `/generalize /oobe /shutdown` with the same answer file catalog
@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use lab_core::{
-    AgentState, CustomImageInfo, Image, ImageKind, ImageState, Job, JobKind, LabError, LabResult,
-    Machine, MachineState, MakeImageRequest, OsFamily, Provider, StorageKind, User,
+    CustomImageInfo, Image, ImageKind, ImageState, Job, JobKind, LabError, LabResult, Machine,
+    MachineState, MakeImageRequest, OsFamily, Provider, StorageKind, User,
 };
 use uuid::Uuid;
 
@@ -223,23 +223,6 @@ pub async fn start(
         .images_dir()
         .join("golden")
         .join(format!("custom-{image_id}.qcow2"));
-    let agent = (m.agent_state == AgentState::Installed).then_some(());
-    let first_boot = match agent {
-        Some(()) => Some(match m.os {
-            // Linux generalization scrubs the ControlUp agent's persisted device identity
-            // and runtime caches (cachefiles/*, Scheduler/*, settings.json device_id) while
-            // leaving avaceesip enabled with tenant + registration code, so clones always
-            // register as fresh devices on first boot (whether the source was running or
-            // stopped).
-            OsFamily::Linux => true,
-            // Windows: installed with Start on first boot and not restarted since: clones
-            // register as their own devices. Otherwise the agent already started
-            // (registered) on this machine. A stopped machine boots for sysprep, and the
-            // agent starts then.
-            _ => was_running && crate::agent::start_on_boot(&st.db, m.id).await?,
-        }),
-        None => None,
-    };
     let image = Image {
         id: image_id,
         catalog_id: entry.id.clone(),
@@ -263,10 +246,8 @@ pub async fn start(
             source_machine_id: m.id,
             source_machine_name: m.name.clone(),
             disk_gib: m.resources.disk_gib,
-            agent_profile_id: agent.and(m.agent_profile_id),
-            agent_version: agent.and(m.agent_version.clone()),
-            agent_first_boot: first_boot,
         }),
+        baked_packs: Vec::new(),
     };
     store::insert_image(
         &st.db,
@@ -493,8 +474,11 @@ async fn make(
     }
     check()?;
 
-    // 3. Generalize and wait for the guest to power itself off cleanly.
+    // 3. Run per-pack `pre_image_generalize` hooks inside `before-base-image`, then OS generalization.
     ctx.step(3, None).await?;
+    let baked_packs =
+        crate::packs::jobs::run_pre_image_generalize(st, ctx, provider, &p.m, running).await?;
+    store::set_image_baked_packs(&st.db, p.image_id, &baked_packs).await?;
     match p.m.os {
         OsFamily::Windows => generalize_windows(ctx, provider, vm, p, &token).await?,
         OsFamily::Linux => generalize_linux(ctx, provider, vm, p, &token).await?,
@@ -933,48 +917,20 @@ fn linux_setup_finished(status_out: &str) -> bool {
 }
 
 /// Runs in a Linux machine via QEMU Guest Agent right before flattening its disk into a
-/// custom base image: resets cloud-init, machine IDs, netplan, SSH host keys and any
-/// ControlUp Linux agent (`avaceesip`) device identity so every clone gets its own identity
-/// while keeping installed packages, files and settings, then flushes disks and powers off
-/// cleanly.
+/// custom base image: resets cloud-init, machine IDs, netplan, SSH host keys, and ephemeral
+/// Testlab staging directories so every clone gets its own identity while keeping installed
+/// packages, files and settings, then flushes disks and powers off cleanly.
+///
+/// Pack-specific identity scrubbing runs beforehand via each installed pack's optional
+/// `pre_image_generalize` hook (ADR-0008).
 pub fn linux_generalize_script() -> String {
-    let guest_dir = crate::agent::linux::GUEST_DIR;
-    let stage_dir = crate::agent::linux::STAGE_DIR;
     format!(
-        r#"{LINUX_GENERALIZE_MARKER}
+        r"{LINUX_GENERALIZE_MARKER}
 set -e
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 systemctl stop unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
-# Scrub ControlUp Linux agent device identity and runtime caches if installed, without
-# disabling avaceesip, so clones start the service automatically and register as fresh
-# devices on first boot with no stale source-VM cache files.
-if [ -d /usr/local/avacee/sip_agent ]; then
-    systemctl stop avaceesip 2>/dev/null || service avaceesip stop 2>/dev/null || true
-    pkill -x sipagent 2>/dev/null || true
-    rm -rf /usr/local/avacee/sip_agent/cachefiles/*
-    rm -f /usr/local/ControlUp/EdgeDx/device_group.txt \
-        /usr/local/ControlUp/EdgeDx/device_tags.txt
-    rm -rf /usr/local/ControlUp/EdgeDx/Scheduler/*
-    rm -rf /var/log/avacee/*
-    if [ -f /usr/local/avacee/sip_agent/settings.json ] && [ -s /usr/local/avacee/sip_agent/settings.json ]; then
-        python3 - <<'PY'
-import json
-p = "/usr/local/avacee/sip_agent/settings.json"
-with open(p, "r+", encoding="utf-8") as f:
-    raw = f.read().strip()
-    if raw:
-        data = json.loads(raw)
-        if isinstance(data, dict) and "device_id" in data:
-            del data["device_id"]
-            f.seek(0)
-            json.dump(data, f, indent=2)
-            f.write("\n")
-            f.truncate()
-PY
-    fi
-fi
-# Remove Testlab agent staging artifacts (installer script, install-output.log, log stage).
-rm -rf {guest_dir} {stage_dir}
+# Remove ephemeral Testlab pack staging directories.
+rm -rf /var/tmp/testlab-run-* /var/tmp/testlab-out-* /var/tmp/testlab-logs-*
 # Reset cloud-init so every clone runs fresh from its own NoCloud seed ISO
 # (new instance-id, hostname, password, and SSH authorized keys).
 cloud-init clean --logs --seed
@@ -988,10 +944,10 @@ rm -f /var/lib/systemd/random-seed
 # Remove SSH host keys so clones generate unique keys on first boot.
 rm -f /etc/ssh/ssh_host_*
 sync
-# Power off cleanly once this guest-agent command has answered (do not restart avaceesip).
+# Power off cleanly once this guest-agent command has answered.
 systemd-run --on-active=3 /bin/systemctl poweroff >/dev/null
 echo generalized
-"#
+"
     )
 }
 
@@ -1130,17 +1086,7 @@ mod tests {
         assert!(s.starts_with(LINUX_GENERALIZE_MARKER));
         for want in [
             "set -e",
-            "if [ -d /usr/local/avacee/sip_agent ]; then",
-            "systemctl stop avaceesip 2>/dev/null || service avaceesip stop 2>/dev/null || true",
-            "pkill -x sipagent 2>/dev/null || true",
-            "rm -rf /usr/local/avacee/sip_agent/cachefiles/*",
-            "/usr/local/ControlUp/EdgeDx/device_group.txt",
-            "/usr/local/ControlUp/EdgeDx/device_tags.txt",
-            "rm -rf /usr/local/ControlUp/EdgeDx/Scheduler/*",
-            "rm -rf /var/log/avacee/*",
-            "/usr/local/avacee/sip_agent/settings.json",
-            "del data[\"device_id\"]",
-            "rm -rf /var/tmp/testlab-agent /var/tmp/testlab-logs",
+            "rm -rf /var/tmp/testlab-run-* /var/tmp/testlab-out-* /var/tmp/testlab-logs-*",
             "cloud-init clean --logs --seed",
             ": > /etc/machine-id",
             "[ -f /var/lib/dbus/machine-id ] && [ ! -L /var/lib/dbus/machine-id ]",
@@ -1151,19 +1097,6 @@ mod tests {
         ] {
             assert!(s.contains(want), "missing {want:?} in:\n{s}");
         }
-        assert!(
-            !s.contains("rm -f /usr/local/avacee/sip_agent/settings.json")
-                && !s.contains("rm -rf /usr/local/avacee/sip_agent/settings.json"),
-            "must preserve settings.json (tenant / registration code) while stripping device_id:\n{s}"
-        );
-        assert!(
-            !s.contains("systemctl start avaceesip") && !s.contains("systemctl restart avaceesip"),
-            "must not restart avaceesip before shutdown:\n{s}"
-        );
-        assert!(
-            !s.contains("systemctl disable avaceesip"),
-            "must not disable avaceesip so clones start it on first boot:\n{s}"
-        );
     }
 
     #[tokio::test]
@@ -1223,10 +1156,7 @@ mod tests {
                 memory_mib: 4096,
                 disk_gib: 64,
             },
-            agent_profile_id: None,
-            agent_installed: false,
-            agent_state: AgentState::NotInstalled,
-            agent_version: None,
+            packs: Vec::new(),
             ip_address: None,
             notes: String::new(),
             shared: false,

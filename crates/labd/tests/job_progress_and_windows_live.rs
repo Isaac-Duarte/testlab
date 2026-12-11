@@ -433,6 +433,7 @@ async fn use_cached_golden(l: &Live, catalog_id: &str, iso: &str) {
                 error: None,
                 created_at: labd::db::now(),
                 custom: None,
+                baked_packs: Vec::new(),
             },
             source_url: None,
             built_from: None,
@@ -808,6 +809,7 @@ async fn w26_ubuntu() {
                 error: None,
                 created_at: labd::db::now(),
                 custom: None,
+                baked_packs: Vec::new(),
             },
             source_url: None,
             built_from: None,
@@ -1004,17 +1006,39 @@ async fn w26_win11() {
     eprintln!("snapshot estimate now: {}", est["snapshot"]);
     assert_eq!(est["snapshot"]["source"], "history");
 
-    // Fix 3 (description path): pretend the source has the agent, so the image carries it.
-    // (No real ControlUp agent here: the clean snapshot's description is what is checked.)
+    // Fix 3 (description path): pretend the source has a baked software pack, so the image carries it.
     let mid: uuid::Uuid = sid.parse().unwrap();
-    labd::db::set_agent_profile(&l.state.db, mid, Some(uuid::Uuid::new_v4()))
-        .await
-        .unwrap();
-    labd::db::set_agent_state(
+    let pack = api(
+        &l.router,
+        "POST",
+        "/api/packs",
+        Some(json!({
+            "manifest": {
+                "schema_version": 1,
+                "slug": "live-baked-tool",
+                "name": "Live Baked Tool",
+                "os": { "windows": { "mode": "automatic", "shell": "powershell", "install": { "script": "exit 0" } } }
+            }
+        })),
+    )
+    .await;
+    let pack_id: uuid::Uuid = pack["id"].as_str().unwrap().parse().unwrap();
+    labd::packs::store::upsert_machine_pack(
         &l.state.db,
-        mid,
-        lab_core::AgentState::Installed,
-        Some(Some("0.0.0-test")),
+        &labd::packs::store::UpsertMachinePack {
+            machine_id: mid,
+            pack_id,
+            profile_id: None,
+            state: lab_core::HealthState::Installed,
+            healthy: true,
+            deferred_start: false,
+            version: Some("0.0.0-test".to_owned()),
+            summary: Some("Installed".to_owned()),
+            health: None,
+            options: std::collections::BTreeMap::new(),
+            installed_at: Some(labd::db::now()),
+            checked_at: Some(labd::db::now()),
+        },
     )
     .await
     .unwrap();
@@ -1084,16 +1108,16 @@ async fn w26_win11() {
     eprintln!("clean snapshot: {}", clean["description"]);
     assert_eq!(
         clean["description"],
-        labd::services::machines::CLEAN_DESCRIPTION_WITH_AGENT
+        labd::services::machines::CLEAN_DESCRIPTION_WITH_BAKED_PACKS
     );
-    let agent = api(
+    let packs = api(
         &l.router,
         "GET",
-        &format!("/api/machines/{cid}/agent"),
+        &format!("/api/machines/{cid}/packs"),
         None,
     )
     .await;
-    assert_eq!(agent["clean_has_agent"], true, "{agent}");
+    assert_eq!(packs[0]["in_clean_snapshot"], true, "{packs}");
 
     let est = catalog_os(&l, WIN11).await;
     eprintln!(

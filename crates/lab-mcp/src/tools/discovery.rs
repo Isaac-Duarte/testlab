@@ -54,19 +54,6 @@ pub(super) async fn list_images<T: ApiTransport + ?Sized>(
     }
 }
 
-pub(super) async fn list_agent_profiles<T: ApiTransport + ?Sized>(
-    client: &ApiClient<'_, T>,
-    args: Value,
-) -> CallToolResult {
-    if let Err(r) = parse_args::<EmptyArgs>(args) {
-        return r;
-    }
-    match client.agent_profiles().await {
-        Ok(profiles) => CallToolResult::json(&profiles),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListMachinesArgs {

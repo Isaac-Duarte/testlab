@@ -40,7 +40,7 @@
 
   <!-- Header -->
   <text x="28" y="39" class="sans title">Testlab — Final Distributed Architecture (Phases 0–5 Complete)</text>
-  <text x="28" y="60" class="sans subtitle">Pure controller labd (PostgreSQL + S3/R2 offload)  •  Unified outbound lab-node (KVM + macOS Tart)  •  Zero inbound ports on workers</text>
+  <text x="28" y="60" class="sans subtitle">Pure controller labd (PostgreSQL + R2/S3 offload)  •  Unified outbound lab-node (KVM + macOS Tart)  •  Zero inbound ports on workers</text>
 
   <!-- Legend -->
   <g transform="translate(838, 19)">
@@ -52,7 +52,7 @@
     <text x="148" y="26" class="sans small" fill="#18181b">Priority Node WSS</text>
 
     <line x1="254" y1="22" x2="276" y2="22" stroke="#0d8a8a" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arrow-teal)"/>
-    <text x="282" y="26" class="sans small" fill="#18181b">Presigned S3/R2 Direct</text>
+    <text x="282" y="26" class="sans small" fill="#18181b">Presigned R2/S3 Direct</text>
 
     <line x1="414" y1="22" x2="436" y2="22" stroke="#7a5ad6" stroke-width="2" stroke-dasharray="2 3" marker-end="url(#arrow-purple)"/>
     <text x="442" y="26" class="sans small" fill="#18181b">Same-Host Fast-Path</text>
@@ -189,9 +189,9 @@
 
     <!-- ArtifactStore Trait Box inside labd -->
     <rect x="412" y="388" width="440" height="72" rx="8" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1.2"/>
-    <text x="424" y="405" class="sans body" font-weight="700" fill="#0f766e">ArtifactStore Trait (Control Plane — Local Disk or S3/R2)</text>
-    <text x="424" y="422" class="sans body">• <tspan font-weight="600">S3 / R2 (Ph5):</tspan> <tspan class="mono">302</tspan> presigned GET + multipart presigned PUT (0 bytes via <tspan class="mono">labd</tspan>)</text>
-    <text x="424" y="438" class="sans body">• <tspan font-weight="600">LocalFS (Ph3):</tspan> Per-target <tspan class="mono">.staging/</tspan>, byte reservations, startup + TTL GC</text>
+    <text x="424" y="405" class="sans body" font-weight="700" fill="#0f766e">ArtifactStore Trait (Control Plane — R2/S3 Primary or LocalFS)</text>
+    <text x="424" y="422" class="sans body">• <tspan font-weight="600">Cloudflare R2 / S3 (Ph3):</tspan> <tspan class="mono">302</tspan> GET + multipart PUT (0 B via <tspan class="mono">labd</tspan>)</text>
+    <text x="424" y="438" class="sans body">• <tspan font-weight="600">LocalFS (Fallback):</tspan> Per-target <tspan class="mono">.staging/</tspan>, byte reserve, TTL GC</text>
     <text x="424" y="453" class="sans small">Node (/api/node/artifacts/uploads/*) + admin ISO (/api/images/uploads/*) uploads</text>
 
     <!-- Protocol v2 NodeHub & Lazy TcpBridge Box inside labd -->
@@ -281,16 +281,16 @@
     <line x1="1150" y1="252" x2="1150" y2="292" stroke="#0d8a8a" stroke-width="2.2" stroke-dasharray="5 3" marker-start="url(#arrow-teal)" marker-end="url(#arrow-teal)"/>
     <rect x="1166" y="255" width="236" height="30" rx="8" fill="#f0fdfa" stroke="#5eead4" stroke-width="1"/>
     <text x="1284" y="269" text-anchor="middle" class="sans pill-text" fill="#0f766e">Direct Bulk Data Plane (0 bytes via labd)</text>
-    <text x="1284" y="281" text-anchor="middle" class="mono small" fill="#0f766e">Range GET + ≤64 MiB Multipart PUT</text>
+    <text x="1284" y="281" text-anchor="middle" class="mono small" fill="#0f766e">Range GET + 64 MiB Multipart PUT</text>
   </g>
 
   <!-- ===================================================================== -->
-  <!-- COLUMN 3 TOP: OBJECT STORAGE PLANE (PHASE 5 S3 / CLOUDFLARE R2)       -->
+  <!-- COLUMN 3 TOP: OBJECT STORAGE PLANE (PHASE 3 CLOUDFLARE R2 / S3)     -->
   <!-- ===================================================================== -->
   <g id="col-s3">
     <rect x="988" y="80" width="424" height="168" rx="14" fill="#f0fdfa" stroke="#0d8a8a" stroke-width="1.6"/>
     <rect x="1004" y="94" width="254" height="22" rx="11" fill="#ccfbf1"/>
-    <text x="1016" y="109" class="sans zone-title" fill="#0f766e">OBJECT STORAGE (PHASE 5 S3 / R2)</text>
+    <text x="1016" y="109" class="sans zone-title" fill="#0f766e">OBJECT STORAGE (PHASE 3 R2 / S3)</text>
     <rect x="1312" y="94" width="84" height="22" rx="11" fill="#0d8a8a"/>
     <text x="1354" y="109" text-anchor="middle" class="sans pill-text" fill="#ffffff">$0 R2 Egress</text>
 
@@ -298,7 +298,7 @@
     <text x="1006" y="157" class="mono code" fill="#134e4a">blobs/sha256/&lt;ab&gt;/&lt;hex&gt;  •  archives/*  •  recordings/*</text>
     <text x="1006" y="177" class="sans body">• Offloads 100–500+ GiB of goldens, ISOs, archives &amp; installers</text>
     <text x="1006" y="195" class="sans body">• <tspan font-weight="600">Zero S3 creds on workers</tspan> — short-lived presigned URLs only</text>
-    <text x="1006" y="213" class="sans body">• Per-part <tspan class="mono">x-amz-checksum-sha256</tspan> + full SHA-256 verify on pull</text>
+    <text x="1006" y="213" class="sans body">• 64 MiB uniform parts + <tspan class="mono">ETag</tspan> commit + SHA-256 verify on pull</text>
     <text x="1006" y="231" class="sans small" fill="#0f766e">1-day bucket lifecycle aborts orphan multiparts  •  Optional: LocalFS fallback</text>
   </g>
 
@@ -421,13 +421,13 @@
     <rect x="496" y="876" width="218" height="30" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
     <text x="605" y="895" text-anchor="middle" class="sans small"><tspan font-weight="700" fill="#0b6a3d">Ph2:</tspan> Pure labd + Scheduler + guacd</text>
 
-    <rect x="722" y="876" width="218" height="30" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-    <text x="831" y="895" text-anchor="middle" class="sans small"><tspan font-weight="700" fill="#5634b0">Ph3:</tspan> SHA-256 Cache + Chunked API</text>
+    <rect x="722" y="876" width="218" height="30" rx="7" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+    <text x="831" y="895" text-anchor="middle" class="sans small"><tspan font-weight="700" fill="#0f766e">Ph3:</tspan> R2 Presigned + SHA-256 Cache</text>
 
     <rect x="948" y="876" width="222" height="30" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
     <text x="1059" y="895" text-anchor="middle" class="sans small"><tspan font-weight="700" fill="#8a4b00">Ph4:</tspan> Join DX + Local Auth + Caddy</text>
 
-    <rect x="1178" y="876" width="218" height="30" rx="7" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
-    <text x="1287" y="895" text-anchor="middle" class="sans small"><tspan font-weight="700" fill="#0f766e">Ph5:</tspan> S3/R2 Presigned + OIDC</text>
+    <rect x="1178" y="876" width="218" height="30" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="1287" y="895" text-anchor="middle" class="sans small"><tspan font-weight="700" fill="#5634b0">Ph5:</tspan> OIDC + Multi-Region</text>
   </g>
 </svg>

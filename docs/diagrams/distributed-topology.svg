@@ -37,7 +37,7 @@
 
   <!-- Header -->
   <text x="32" y="42" class="sans title">Testlab Distributed Architecture — Central Controller &amp; Outbound Worker Nodes</text>
-  <text x="32" y="64" class="sans subtitle">Single-active pure controller (zero libvirt/KVM coupling)  •  Zero inbound ports on workers  •  Outbound WSS + Chunked HTTPS</text>
+  <text x="32" y="64" class="sans subtitle">Single-active pure controller (zero libvirt/KVM coupling)  •  Zero inbound ports on workers  •  Outbound WSS + R2 Presigned</text>
 
   <!-- Legend -->
   <g transform="translate(822, 24)">
@@ -46,7 +46,7 @@
     <text x="52" y="26" class="sans small" fill="#18181b">Outbound WSS / RPC</text>
 
     <line x1="184" y1="22" x2="212" y2="22" stroke="#14945a" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arrow-green)"/>
-    <text x="220" y="26" class="sans small" fill="#18181b">Chunked Artifacts</text>
+    <text x="220" y="26" class="sans small" fill="#18181b">Presigned Artifacts</text>
 
     <line x1="336" y1="22" x2="364" y2="22" stroke="#7a5ad6" stroke-width="2" stroke-dasharray="2 3" marker-end="url(#arrow-purple)"/>
     <text x="372" y="26" class="sans small" fill="#18181b">RO Fast-Path</text>
@@ -154,7 +154,7 @@
     <text x="508" y="258" text-anchor="middle" class="sans pill-text" fill="#144a8e">Atomic Scheduler Mutex</text>
 
     <rect x="608" y="240" width="176" height="28" rx="6" fill="#f4f8fe" stroke="#bfdbfe" stroke-width="1"/>
-    <text x="696" y="258" text-anchor="middle" class="sans pill-text" fill="#144a8e">Artifact API (sep. sem.)</text>
+    <text x="696" y="258" text-anchor="middle" class="sans pill-text" fill="#144a8e">ArtifactStore (R2 / Local)</text>
 
     <rect x="420" y="276" width="176" height="28" rx="6" fill="#f4f8fe" stroke="#bfdbfe" stroke-width="1"/>
     <text x="508" y="294" text-anchor="middle" class="sans pill-text" fill="#144a8e">Lazy TcpBridge (127.0.0.1)</text>
@@ -198,14 +198,14 @@
     <text x="626" y="472" class="sans body">• Live read-only join</text>
     <text x="626" y="492" class="sans small">Zero guest-subnet routes</text>
 
-    <!-- Central Artifact & Archive Store Card -->
+    <!-- Cloudflare R2 Artifact Store Card -->
     <g filter="url(#shadow)">
       <rect x="406" y="536" width="392" height="154" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
     </g>
     <rect x="406" y="536" width="392" height="32" rx="10" fill="#e2f4ea"/>
     <rect x="406" y="556" width="392" height="12" fill="#e2f4ea"/>
-    <text x="420" y="557" class="sans card-title" fill="#0b6a3d">Central Artifact &amp; Archive Store</text>
-    <text x="656" y="557" class="sans pill-text" fill="#0b6a3d">Mandatory SHA-256</text>
+    <text x="420" y="557" class="sans card-title" fill="#0b6a3d">Cloudflare R2 Artifact Store</text>
+    <text x="652" y="557" class="sans pill-text" fill="#0b6a3d">Primary • SHA-256</text>
 
     <!-- 2x2 storage chips -->
     <rect x="420" y="580" width="176" height="34" rx="6" fill="#f6f6f7" stroke="#dedee3" stroke-width="1"/>
@@ -214,17 +214,17 @@
 
     <rect x="608" y="580" width="176" height="34" rx="6" fill="#f6f6f7" stroke="#dedee3" stroke-width="1"/>
     <text x="618" y="595" class="mono code">library/</text>
-    <text x="618" y="609" class="sans small">ISOs + mountinfo guard</text>
+    <text x="618" y="609" class="sans small">ISOs &amp; install media</text>
 
     <rect x="420" y="622" width="176" height="34" rx="6" fill="#f6f6f7" stroke="#dedee3" stroke-width="1"/>
     <text x="430" y="637" class="mono code">archive/</text>
-    <text x="430" y="651" class="sans small">VM archives + mount guard</text>
+    <text x="430" y="651" class="sans small">VM archives &amp; swtpm</text>
 
     <rect x="608" y="622" width="176" height="34" rx="6" fill="#f6f6f7" stroke="#dedee3" stroke-width="1"/>
     <text x="618" y="637" class="mono code">recordings/ &amp; agent/</text>
     <text x="618" y="651" class="sans small">.guac sessions + installers</text>
 
-    <text x="420" y="677" class="sans small">Optional S3-compatible backend via 302 presigned redirects</text>
+    <text x="420" y="677" class="sans small">Direct R2 presigned GET/multipart • Opt. LocalFS fallback</text>
   </g>
 
   <!-- ===================================================================== -->
@@ -265,7 +265,7 @@
 
     <rect x="820" y="294" width="136" height="38" rx="8" fill="#e2f4ea" stroke="#86efac" stroke-width="1"/>
     <text x="888" y="310" text-anchor="middle" class="mono pill-text" fill="#0b6a3d">/api/node/artifacts</text>
-    <text x="888" y="324" text-anchor="middle" class="sans small" fill="#0b6a3d">Range + ≤64 MiB chunks</text>
+    <text x="888" y="324" text-anchor="middle" class="sans small" fill="#0b6a3d">R2 302 / 64 MiB parts</text>
 
     <!-- Dotted purple RO local_artifact_dir fast-path (horizontal, zero crossings!) -->
     <line x1="798" y1="654" x2="972" y2="654" stroke="#7a5ad6" stroke-width="2" stroke-dasharray="2 3" marker-end="url(#arrow-purple)"/>
@@ -297,7 +297,7 @@
     <text x="988" y="230" class="sans body">• tc (CAP_NET_ADMIN) • pinned isolated</text>
     <text x="988" y="250" class="sans body">• Local seed.iso (0640) • qemu/save</text>
     <text x="988" y="272" class="mono code" fill="#0b6a3d">systemd lab-node.service</text>
-    <text x="988" y="294" class="sans small">Outbound WSS + chunked HTTPS</text>
+    <text x="988" y="294" class="sans small">Outbound WSS + R2 presigned HTTPS</text>
 
     <!-- Node 2: Remote Apple Silicon Tart -->
     <g filter="url(#shadow)">

@@ -17,10 +17,10 @@ A central design question is whether a single-host install should keep an in-pro
 | Dimension | Co-located `labd` + `lab-node` (**Chosen**) | In-Process Hybrid `LocalNode` (Rejected) |
 |---|---|---|
 | **Codepath parity / bit-rot** | **One execution path.** Solo devs & CI exercise `RemoteProvider`, `TcpBridge`, `SeedSpec`, and artifact cache on every action. | Dual codepaths (`LocalNode` vs `RemoteProvider`). Remote KVM regressions go unnoticed on single-host setups. |
-| **Controller blast radius & deps** | `labd` drops `virt` C bindings, `libvirt` group (root-equivalent), `CAP_NET_ADMIN`, `qemu-img`, and `xorriso`. Runs cleanly in a minimal container or dedicated controller host (sized for the central artifact store—~100–500+ GiB unless S3/R2 offload is enabled; see §6.1). | `labd` still links `libvirt.so`, needs `libvirt` group + `CAP_NET_ADMIN` + `ReadWritePaths` systemd plumbing. |
+| **Controller blast radius & deps** | `labd` drops `virt` C bindings, `libvirt` group (root-equivalent), `CAP_NET_ADMIN`, `qemu-img`, and `xorriso`. With first-class Cloudflare R2 object storage (Phase 3; §6.1), `labd` runs in a minimal container or small VPS (**~1–5 GiB** local disk for Postgres/logs/recordings, zero WAN artifact hairpinning). Optional `LocalFS` fallback requires ~100–500+ GiB central storage for air-gapped/single-host installs. | `labd` still links `libvirt.so`, needs `libvirt` group + `CAP_NET_ADMIN` + `ReadWritePaths` systemd plumbing. |
 | **`guacd` networking** | Runs with `network_mode: service:labd` (`127.0.0.1:4822` sharing container loopback with `TcpBridge` on `127.0.0.1:<ephemeral>`) — **zero `network_mode: host`** and zero `DOCKER-USER` firewall workarounds. | Requires `network_mode: host` on `guacd` to reach host-loopback QEMU VNC and `virbr0` guest IPs directly. |
 | **Single-host setup UX** | Mitigated via `labd init --all-in-one` (or Compose + host `install-node.sh`) which auto-mints a loopback join token and enrolls `lab-node` in one step. | Slightly fewer OS services (1 vs 2), but keeps heavy host build/privilege plumbing in `labd`. |
-| **Same-host golden disk duplication** | Mitigated via optional read-only `local_artifact_dir` fast-path on `lab-node`: verifies SHA-256 and reflinks (`FICLONE`, btrfs/XFS) or hardlinks (same UID + same mount under `fs.protected_hardlinks=1`; falls back to copy on ext4 across UIDs/mounts; symlinks forbidden). | Native direct file access, but couples `CreateSpec` to raw host paths. |
+| **Same-host golden disk duplication** | Under the optional `LocalFS` fallback, mitigated via read-only `local_artifact_dir` on `lab-node`: verifies SHA-256 and reflinks (`rustix::fs::ioctl_ficlone`, btrfs/XFS) or hardlinks (same UID + same mount under `fs.protected_hardlinks=1`; falls back to `copy_sparse` on ext4 across UIDs/mounts; symlinks forbidden). | Native direct file access, but couples `CreateSpec` to raw host paths. |
 
 **Verdict:** `labd` becomes a **pure controller** with zero hypervisor coupling. Every compute host—including a single-host install—runs `lab-node`. (`FakeProvider` remains compiled only under `--features e2e` for fast in-memory Playwright tests.)
 
@@ -36,7 +36,7 @@ A central design question is whether a single-host install should keep an in-pro
 - **Primary human auth — built-in invite-only `local` auth (orthogonal to distributed nodes/Postgres):** First-boot one-time admin bootstrap link, admin-issued single-use invite links (zero open signup), Argon2id password hashing, optional TOTP 2FA with backup/recovery codes, password/TOTP reset & user offboarding, and DB-backed revocable session cookies—making Testlab fully self-contained out of the box, with `cloudflare_access` as an optional adapter and OIDC in Phase 5. Because `labd` already isolates human auth behind `IdentityResolver` (`auth.rs:95-101`) and mounts `/api/node/*` outside `require_user`, built-in local auth + Caddy is architecturally independent of multi-node/Postgres and can ship on its own cadence (Phase 4).
 - **Outbound-only worker connectivity (zero inbound ports on nodes):**
   - *Control & interactive streams:* Persistent outbound WebSocket (`wss://<server>/api/node/ws`, or `ws://127.0.0.1:7610/api/node/ws` co-located) carrying JSON RPCs, heartbeats (25s, keeping NAT/proxy/optional Cloudflare connections alive), cancellation/progress/log frames, and multiplexed ≤ 64 KiB binary frames (console VNC/RDP/SSH tunnels and guest file push/pull) with a **priority control lane** and **per-stream credit flow control** so bulk transfers never head-of-line block interactive consoles or liveness pings.
-  - *Bulk artifacts (golden `.qcow2`, ISOs, `MakeImage`, archives):* Authenticated HTTPS endpoints (`/api/node/artifacts/*`, plus admin human/CLI chunked ISO uploads at `/api/images/uploads/*`) using HTTP `Range` downloads and **≤ 64 MiB chunked resumable uploads** for WAN/Wi-Fi transfer resilience (also staying safely under optional Cloudflare Free's 100 MiB body limit) without head-of-line blocking interactive VNC/RPC traffic on the WebSocket.
+  - *Bulk artifacts (golden `.qcow2`, ISOs, `MakeImage`, archives):* First-class **Cloudflare R2** (S3-compatible) object storage in Phase 3 behind a unified `ArtifactStore` trait on `labd`. `labd` acts as metadata/presigning control plane (`GET /api/node/artifacts/{sha256}` → `302` short-lived presigned `GET` with HTTP `Range` resume; multipart uploads → 15-min presigned `UploadPart` URLs in fixed `64 MiB` parts) so multi-GiB transfers flow **directly** between `lab-node`/browsers/`labctl` and R2 with zero controller disk/bandwidth bottleneck or WAN hairpinning. An optional `LocalFS` fallback retains authenticated `/api/node/artifacts/*` (`Range` GET) and 4-endpoint ≤ 64 MiB resumable chunked uploads (`/api/node/artifacts/uploads/*`, `/api/images/uploads/*`) for air-gapped or single-host LAN installs (also staying safely under optional Cloudflare Free's 100 MiB body limit) without head-of-line blocking interactive VNC/RPC traffic on the WebSocket.
 
 ---
 
@@ -52,7 +52,7 @@ The existing `crates/lab-tart` transport (`protocol.rs`, `hub/{mod,session}.rs`,
 
 ```text
                         lab-core (domain models, Provider trait, API/OpenAPI/TS schemas,
-                                  PNG/CPU-pct/XML/AGENT_HINT pure helpers)
+                                  doctor report types, feature-gated PNG, CPU-pct/XML/AGENT_HINT)
                      ╱      │        │         │          ╲
                     ╱       │        │         │           ╲
              lab-guac   lab-mcp   lab-node  lab-libvirt   lab-tart
@@ -60,20 +60,20 @@ The existing `crates/lab-tart` transport (`protocol.rs`, `hub/{mod,session}.rs`,
                │         │      ╱     │     ╲   │            │
                └────┬────┴─────┘      │      └──┴───┐    ┌───┘
                     ▼                 │             ▼    ▼
-              labd (pure controller)  │      lab-node (unified worker binary:
-              labctl (CLI + doctor)   │       linux-* -> KVM/libvirt,
+              labd (pure controller)  │      lab-node-bin (binary `lab-node`:
+              labctl (CLI + ctrl doc) │       linux-* -> KVM/libvirt,
                                       │       darwin-arm64 -> Tart)
 ```
 
 | Crate | Role | Key Dependencies |
 |---|---|---|
-| `lab-core` | Leaf contract crate: `Machine`, `NodeInfo`, `NodeCapabilities`, `Provider` trait, `ImageRef`, `SeedSpec`, `ApiError`, OpenAPI/TS exports, plus extracted pure helpers (`encode_rgb8_png`, `stats::cpu_pct`, `AGENT_HINT`, `xml::esc`) | `serde`, `uuid`, `time`, `utoipa`, `ts-rs`, `thiserror` |
-| `lab-node` *(new)* | Shared Protocol v2 wire types (`NodeMessage`, `NodeRpcOp`, `StreamTarget`), server-side `NodeSession`, `RemoteProvider` (`impl Provider`), `TcpBridge` (lazy loopback tunnel), and generic worker `NodeClient` wrapping any `Arc<dyn Provider>` + `NodeMetricsProbe` + `ConsoleDialer` | `lab-core`, `tokio`, `tokio-tungstenite`, `futures-util`, `reqwest` |
-| `lab-libvirt` | Local KVM/libvirt `Provider` implementation, XML generation, qcow2 overlays/clones, UEFI NVRAM, snapshots, `managedSave`, QGA, `nwfilter`/`tc`, ADR-0003 ownership guards (`guard.rs`), plus Linux node metrics probe. **No longer a dependency of `labd`.** | `lab-core`, `virt`, `tokio`, `roxmltree`, `rustix` |
-| `lab-tart` | Local Apple Silicon Tart `Provider` implementation (replacing custom `TartRunner`) + macOS metrics probe (`vm_stat`, APFS free space). Transport/hub/bridge code moves into `lab-node`. | `lab-core`, `tokio` |
-| `lab-node-bin` *(binary `lab-node`)* | Single user-facing worker binary compiled with `lab-libvirt` on `linux-*` and `lab-tart` on `darwin-arm64`. Subcommands: `join`, `run`, `doctor`, `status`, `service`, `leave`, `upgrade`. | `lab-node`, `lab-libvirt` *(linux)* / `lab-tart` *(macos)*, `clap` |
-| `labd` | Pure central controller: Axum REST/SSE/WS/MCP, Postgres (`sqlx`), `NodeRegistry`, scheduler, `JobManager`, artifact/archive store, `guacd` tunnel orchestration, embedded SPA & docs. **Zero `virt` C-library or local hypervisor deps.** | `lab-core`, `lab-node`, `lab-guac`, `lab-mcp`, `axum`, `sqlx` (postgres), `aws-lc-rs`, `argon2` |
-| `labctl` | HTTP CLI client (`login`, `nodes`, `machines`, etc.), stdio MCP wrapper, and shared `doctor` check library (split by `--role controller\|kvm-node\|tart-node`). | `lab-core`, `lab-mcp`, `clap`, `reqwest` |
+| `lab-core` | Leaf contract crate: `Machine`, `NodeInfo`, `NodeCapabilities`, `Provider` trait, `ImageRef`, `SeedSpec`, `ApiError`, OpenAPI/TS exports, shared `doctor` report/parse types (`lab-core::doctor`), plus extracted pure helpers (`stats::cpu_pct`, `AGENT_HINT`, `xml::esc`, and `encode_rgb8_png` gated behind `features = ["png"]` so `labctl`/`lab-mcp`/`lab-guac` skip `flate2`/`crc32fast`) | `serde`, `uuid`, `time`, `utoipa`, `ts-rs`, `thiserror`; optional `flate2`, `crc32fast` (`png` feature) |
+| `lab-node` *(new lib)* | Shared Protocol v2 wire types (`NodeMessage`, `NodeRpcOp`, `StreamTarget`), server-side `NodeSession`, `RemoteProvider` (`impl Provider`), `TcpBridge` (lazy loopback tunnel), shared `SafeDnsResolver`, and generic worker `NodeClient` wrapping any `Arc<dyn Provider>` + `NodeMetricsProbe` + `ConsoleDialer`. **Kept strictly separate from `lab-node-bin`** so Cargo workspace feature unification can never leak `lab-libvirt`/`virt` into `labd`. **Zero S3/R2 crates.** | `lab-core`, `tokio`, `tokio-tungstenite`, `futures-util`, `bytes`, `backon`, `reqwest`, `rustls-pki-types`, `tar >= 0.4.45` |
+| `lab-libvirt` | Local KVM/libvirt `Provider` implementation, XML generation, qcow2 overlays/clones, UEFI NVRAM, snapshots, `managedSave`, QGA, `nwfilter`/`tc`, ADR-0003 ownership guards (`guard.rs`), plus Linux node metrics probe. **No longer a dependency of `labd`.** | `lab-core` (`png`), `virt`, `tokio`, `roxmltree`, `rustix` |
+| `lab-tart` | Local Apple Silicon Tart `Provider` implementation (replacing custom `TartRunner`) + macOS metrics probe (`vm_stat`, APFS free space via `rustix::fs::statvfs`, replacing `df -k`). Transport/hub/bridge code moves into `lab-node`; legacy `[[bin]] name = "lab-tart-node"` is dropped once `lab-node-bin` lands. | `lab-core`, `tokio`, `rustix` |
+| `lab-node-bin` *(binary `lab-node`)* | Thin platform-conditional binary crate (`[target.'cfg(target_os = "linux")'.dependencies] lab-libvirt` / `macos -> lab-tart`). Subcommands: `join`, `run`, `doctor` (KVM/Tart node checks sharing `lab-core::doctor`; **never depends on `labctl`**), `status`, `service`, `leave`, `upgrade`. **Zero S3/R2 crates.** | `lab-node`, `lab-libvirt` *(linux)* / `lab-tart` *(macos)*, `clap`, `semver`, `minisign-verify`, `rustix` |
+| `labd` | Pure central controller: Axum REST/SSE/WS/MCP, Postgres (`sqlx 0.9`), `NodeRegistry`, scheduler, `JobManager`, unified `ArtifactStore` (Cloudflare R2 primary via `object_store >= 0.14.2` + `LocalFS` fallback via `tower-http/fs`), `guacd` tunnel orchestration, embedded SPA & docs. **Zero `virt` C-library or local hypervisor deps.** | `lab-core` (`png`), `lab-node`, `lab-guac`, `lab-mcp`, `axum`, `tower-http` (`fs`), `sqlx 0.9` (`postgres`, `tls-rustls-aws-lc-rs`), `object_store >= 0.14.2` (`aws`), `aws-lc-rs`, `argon2`, `cookie`, `ipnet`, `semver`, `data-encoding`, `bytes`, `backon`, `tokio-util` |
+| `labctl` | HTTP CLI client (`login`, `nodes`, `machines`, chunked/R2 ISO uploads), stdio MCP wrapper, and controller `doctor` checks (sharing pure report/parse types in `lab-core::doctor`). **Zero S3/R2 crates.** | `lab-core`, `lab-mcp`, `clap`, `reqwest`, `rpassword` *(or `dialoguer` + `indicatif`)* |
 
 ### 2.2 Concrete Code Couplings to Decouple
 
@@ -88,7 +88,9 @@ Every coupling in today's codebase that blocks distributed nodes:
 | `crates/labd/src/images/mod.rs:248,351-364` | `ImageLibrary.tart_hub` checks single Tart node online | Query `NodeRegistry` for any online schedulable node supporting `OsFamily::MacOs` |
 | `crates/labd/src/images/{golden,desktop,custom,mod}.rs` | Reads `data_dir/machines/<vm>/disk0.qcow2`, runs `xorriso`/`qemu-img` on `labd`, stores `sha256: None` (`custom.rs:511`) | Node-local `SeedSpec` ISO generation, node-local flatten + mandatory SHA-256, chunked upload-back to central store |
 | `crates/labd/src/services/archive.rs` & `lab-libvirt/src/storage.rs` | Passes `labd`'s `archive_dir` `&Path` to `export`/`import_export`; leaves `swtpm` on source host | Node stages compressed export + bundled `swtpm`, uploads chunks to `labd`; restore downloads to any compatible KVM node + rewrites OVMF paths |
-| `crates/labd/src/{screenshot.rs:86, lifecycle/state.rs:146, guest.rs:456}` | Imports `encode_rgb8_png`, `stats::cpu_pct`, `agent::AGENT_HINT` from `lab_libvirt` | Move pure utility functions/constants into `lab-core` so `labd` drops `lab-libvirt` dependency |
+| `crates/labd/src/{screenshot.rs:86, lifecycle/state.rs:146, guest.rs:456}` | Imports `encode_rgb8_png`, `stats::cpu_pct`, `agent::AGENT_HINT` from `lab_libvirt` | Move pure helpers into `lab-core` (with `encode_rgb8_png` gated behind `features = ["png"]`) so `labd` drops `lab-libvirt` without bloating `labctl`/`lab-mcp`/`lab-guac` |
+| `crates/labd/src/ssrf.rs` | `SafeDnsResolver` lives inside `labd` only | Move `SafeDnsResolver` into `lab-node` (or shared module) so both `labd` user URLs and `lab-node`'s `object_client` enforce identical SSRF protection |
+| `crates/lab-tart/src/node/metrics.rs` | Shells out to `df -k` for macOS APFS free space | Replace `df -k` with workspace `rustix::fs::statvfs` |
 | `crates/labd/src/reconciler.rs:103,116,148` & `lifecycle/sweep.rs:24,55,70` | Keys machines/stats/ownership by `(ProviderKind, backend_ref)` | Key by `(NodeId, backend_ref)`; skip offline nodes without marking machines `Unknown` |
 | `crates/labd/src/services/machines/admission.rs:110,278-414,587` | Hardcodes `admit_local_host` vs `admit_tart` and local `st.storage.require_space_as(Data)` | Unified per-node scheduler + admission checking target node RAM, disk, and optional `max_vms` |
 | `crates/labd/src/netcond.rs:78,95,139,168` | Probes `labd`'s `/proc/self/status` `CAP_NET_ADMIN`; `peers()` filters by `ProviderKind` | Check target node's `NodeCapabilities.net_slow_tc`; scope `isolated` peers to `m.node_id` |
@@ -97,11 +99,63 @@ Every coupling in today's codebase that blocks distributed nodes:
 | `crates/labd/src/api/console/mod.rs:141` & `lab-tart/src/provider.rs:279` | Eagerly binds `VncBridge` inside `consoles()` before `pick_endpoint()` | Return logical endpoints in `consoles()`; bind `TcpBridge` lazily in `connect_guacd()` for picked endpoint only |
 | `crates/labd/src/storage/migrate.rs` | Coupled to SQLite `wal_checkpoint` + `lab_libvirt::storage::Host` | Split into controller artifact-store migration vs `lab-node` local VM storage tooling |
 
+### 2.3 Verified Crate Selection & Reuse Strategy
+
+All crate selections below are verified against the workspace baseline (Rust edition 2024, MSRV 1.94, `axum 0.8`, `reqwest 0.13`, `rustls 0.23` + `aws-lc-rs`, `sqlx 0.9`, `rustix 1`, `deny.toml` banning yanked/unmaintained crates).
+
+#### Zero-New-Dep Promotions (Already in `Cargo.lock` / Workspace)
+
+| Crate | Where Used | Concrete Role |
+|---|---|---|
+| `bytes` | `lab-node`, `labd` | Switch `WsFrame::Binary(Bytes)` / `StreamEvent::Data(Bytes)` and slice `Bytes::slice(4..)` in stream decoding to eliminate 2–3× copies on 64 KiB VNC/RDP/SSH & `PushFile`/`PullFile` chunks. |
+| `tower-http` (`features = ["fs"]`) | `labd` | `ServeFile::try_call` for authenticated `LocalFS` HTTP `Range` downloads (`GET /api/node/artifacts/{sha256}`); also activates `tokio-util/io` (`ReaderStream` / `StreamReader`) for bounded-memory 5–25 GiB streaming. |
+| `rustix` (`features = ["fs"]`) | `lab-node-bin`, `lab-libvirt`, `lab-tart` | Safe `rustix::fs::ioctl_ficlone` for Linux `local_artifact_dir` reflinks (paired with `copy_sparse`, avoiding `reflink-copy`), plus `rustix::fs::statvfs` replacing `df -k` in `lab-tart` macOS metrics. |
+| `ipnet` | `labd` | `trusted_proxies` IPv4/IPv6 CIDR matching paired with a ~35-LOC rightmost-untrusted `X-Forwarded-For` parser. |
+| `semver` | `labd`, `lab-node-bin` | `GET /api/nodes` `version_status` skew checks and `lab-node upgrade` monotonicity (`target >= current`). |
+| `data-encoding` | `labd` | RFC 4648 `BASE32_NOPAD` encoding/decoding for TOTP secrets. |
+| `rustls-pki-types` | `lab-node` | `CertificateDer::pem_file_iter` for `--ca-cert` custom TLS roots on `tokio-tungstenite` (avoiding deprecated `rustls-pemfile`; HTTPS uses `reqwest::Certificate::from_pem`). |
+| `sqlx 0.9` (`postgres`, `tls-rustls-aws-lc-rs`) | `labd` | PostgreSQL pool (`PgPool`), `PgAdvisoryLock` startup leader lock, and `#[sqlx::test]` per-test isolated DBs against `just test-db` (zero OpenSSL/`ring` pull-in). |
+| `tokio-util` (`rt`, `io`) | `labd`, `lab-node`, `labctl` | `tokio_util::task::TaskTracker` for structured graceful drain of reconciler, PG lock keepalive, and node sessions; `ReaderStream`/`StreamReader` for streaming transfers. |
+
+#### Adopted Lean Crates (New Direct Dependencies)
+
+| Crate & Config | Phase / Owner | Concrete Role |
+|---|---|---|
+| `backon` (`default-features = false, features = ["tokio-sleep", "fastrand"]`) | Ph 0 / `lab-node`, `labd`, `labctl` | Jittered exponential backoff for WS reconnects and Phase 3 artifact download/upload retries. |
+| `object_store >= 0.14.2` (`default-features = false, features = ["aws"]`) | Ph 3 / `labd` **only** | First-class Cloudflare R2 / S3 `MultipartStore` + `Signer::signed_url` / `signed_url_opts` (`reqwest 0.13` + `rustls` + `aws-lc-rs`; zero S3 crates on `lab-node`/`labctl`). |
+| `tar >= 0.4.45` (`spawn_blocking`) | Ph 3 / `lab-node` | Pinned past `RUSTSEC-2026-0067` (avoiding unmaintained `tokio-tar`); packs uncompressed `.tar` over `qemu-img convert -c` `disk*.qcow2` + NVRAM + `swtpm/` + XML into a single content-verifiable archive object. |
+| `argon2 0.6` | Ph 4 / `labd` | Argon2id password hashing for built-in invite-only `local` auth (aligns with workspace `digest 0.11` / `rand_core 0.10`). |
+| `cookie 0.18` *(no `signed`/`private`)* | Ph 4 / `labd` | RFC 6265 parsing/formatting for `__Host-lab_session` (`HttpOnly`, `Secure`, `SameSite=Lax`; reuses workspace `time`). |
+| `minisign-verify 0.3` | Ph 4 / `lab-node-bin` | Zero-dep pure-Rust `.minisig` verification + signed trusted comments (binding version/triple/filename) for `lab-node upgrade`. |
+| `rpassword` **or** `dialoguer` + `indicatif` *(pick one, gated on `IsTerminal`)* | Ph 4 / `labd`, `labctl`, `lab-node-bin` | Non-echoing secret prompts (`labctl login`, `lab-node join`, `labd init`) and optional interactive wizards / ISO upload progress bars; treat `rpassword` and `dialoguer` as mutually exclusive. |
+| `openidconnect` (`default-features = false` + custom `reqwest 0.13` adapter) | Ph 5 / `labd` | Standards-compliant OIDC + PKCE + multi-alg JWKS behind `IdentityResolver` without pulling duplicate `reqwest 0.12`. |
+
+#### Targeted Spikes & Optional Choices
+
+- **Phase 3 `SeedSpec` ISO writer (`hadris-iso` spike):** Time-boxed Phase 3 spike testing pure-Rust `hadris-iso` (Joliet + RRIP `IsoImageWriter`) against real **Windows 11/Server PE boot** and **Ubuntu cloud-init boot** before dropping the `xorriso` OS dependency from Linux KVM `lab-node`. Keep the existing 30-line `xorriso` wrapper on KVM `lab-node` if any guest quirk surfaces.
+- **Phase 4 TOTP enrollment QR:** Prefer rendering the QR SVG **client-side in SvelteKit** from the `otpauth://` URI (zero Rust deps); if server-rendered SVG is ever needed, use `qrcode` (`default-features = false, features = ["std"]`) so `image` is not pulled in.
+- **Phase 4 binary self-replacement:** Either ~25-LOC Unix same-directory `NamedTempFile` + `chmod 0755` + `fsync` + `rename`, or `self-replace` (tiny helper covering `ETXTBSY`/symlinks).
+
+#### Deliberately Keep Custom (Do-Not-Regress Rationale)
+
+| Component | Skipped Crates | Why Custom Wins |
+|---|---|---|
+| Wire Protocol v2 + dual priority lanes + `NodeRpcOp` | `tonic`, `tarpc`, `jsonrpsee`, `yamux`, `quinn`, `wtransport`, `iroh` | Server-initiated reverse RPCs over outbound WSS behind Caddy/Cloudflare/corporate NAT require strict priority control lanes (`tokio::select! { biased; }`), streaming `RpcProgress`/`RpcLog`/`RpcCancel`, and lossless `RpcError <-> LabError`; UDP/QUIC breaks Caddy & Cloudflare Tunnel. |
+| Lazy SSRF-safe `TcpBridge` | Generic TCP-over-WS tunnels | Enforces zero-SSRF invariant (§3.3): `labd` never sends `(host, port)`; worker verifies `DomainClass::Ours` and resolves local graphics/guest ports directly. |
+| Relational Postgres `user_sessions` | `tower-sessions-sqlx-store`, `axum-login` | `tower-sessions-sqlx-store` pins `sqlx ^0.8` (incompatible with workspace `sqlx 0.9`) and stores opaque blobs without `user_id` FK or instant per-user revocation/console teardown. |
+| RFC 6238 TOTP (~35 LOC) | `totp-rs`, `totp-lite` | Workspace `aws-lc-rs::hmac` + `subtle` + `data-encoding` + `percent-encoding` cover TOTP + replay protection (`totp_last_step`) with zero extra crypto deps. |
+| `ratelimit.rs` + rightmost-untrusted XFF | `governor`, `tower_governor`, `axum-client-ip` | `axum-client-ip 1.x` removed CIDR `trusted_proxies` walking; existing 163-LOC `ratelimit.rs` already integrates IP + body-parsed account buckets + `ApiError`/`Retry-After`. |
+| Single-flight `Weak<Mutex>` cache & LocalFS chunked upload | `moka`, `async_singleflight`, `tus-axum`, `object_store::local` | Shared per-`sha256` lock must coordinate pulls with `qemu-img info` eviction safety; `LocalFS` needs `/proc/self/mountinfo` guards, upfront byte reservations, and per-mount `.staging/`. |
+| Hardened systemd / LaunchAgent templates | `service-manager` | Does not model `CAP_NET_ADMIN`, `ReadWritePaths`, `ProtectSystem=strict`, `SupplementaryGroups=libvirt`, or Homebrew `PATH` LaunchAgents. |
+| Linux `tc` CLI (`netcond.rs`) | `rtnetlink` | High semver churn + manual kernel `tc_ratespec`/`psched` math for a cold-path 175-LOC `iproute2` wrapper. |
+| `encode_rgb8_png` & `xml::esc` | `png`, `quick-xml` | 55-LOC PNG encoder on existing `flate2`/`crc32fast`; 16-LOC `xml::esc` strips illegal XML 1.0 control chars (`< 0x20`) that `quick-xml` does not strip. |
+| `just test-db` + `#[sqlx::test]` | `testcontainers` | Avoids `bollard`/Docker-daemon coupling and per-container startup overhead while keeping local `initdb` and CI fast. |
+
 ---
 
 ## 3. Unified Node Wire Protocol v2 (`lab-node`)
 
-Protocol v2 evolves `crates/lab-tart/src/protocol.rs` (v1) into a provider-agnostic protocol shared by KVM and Tart workers. JSON control messages travel on WebSocket text frames (`NodeMessage`), and high-throughput byte streams travel on binary frames prefixed with `[stream_id: u32 BE][payload]` (max chunk `64 KiB`).
+Protocol v2 evolves `crates/lab-tart/src/protocol.rs` (v1) into a provider-agnostic protocol shared by KVM and Tart workers. JSON control messages travel on WebSocket text frames (`NodeMessage`), and high-throughput byte streams travel on zero-copy binary frames (`WsFrame::Binary(bytes::Bytes)` / `StreamEvent::Data(bytes::Bytes)`) prefixed with `[stream_id: u32 BE][payload]` (max chunk `64 KiB`). Reconnects use `backon` jittered exponential backoff; custom TLS roots (`--ca-cert`) load via `rustls-pki-types` (`CertificateDer::pem_file_iter`).
 
 ### 3.1 Handshake, Identity Verification & Liveness
 
@@ -130,10 +184,11 @@ Protocol v2 evolves `crates/lab-tart/src/protocol.rs` (v1) into a provider-agnos
      ```rust
      NodeMessage::Welcome {
          protocol_version: u32,
-         labd_instance_id: String,          // ADR-0003 ownership UUID from labd DB
-         effective_max_vms: Option<u32>,    // e.g. Some(1..=2) on macOS, None on KVM
-         memory_reserve_mib: u64,           // max(server_override, node_local_reserve)
-         artifact_chunk_bytes: u64,         // default 64 MiB (Cloudflare Free safe)
+         labd_instance_id: String,               // ADR-0003 ownership UUID from labd DB
+         effective_max_vms: Option<u32>,         // e.g. Some(1..=2) on macOS, None on KVM
+         memory_reserve_mib: u64,                // max(server_override, node_local_reserve)
+         artifact_chunk_bytes: u64,              // fixed 64 MiB (R2 uniform-part & CF-Free safe)
+         artifact_storage_origin: Option<String>, // pinned R2/S3 origin for object_client (None = LocalFS)
      }
      ```
    - **ADR-0003 startup invariant:** `lab-node` (KVM/libvirt backend) **refuses all hypervisor RPCs until `Welcome` delivers `labd_instance_id`**, initializes its `LibvirtProvider` ownership context with that exact `labd_instance_id`, and enforces `DomainClass::{Ours, Legacy, Foreign, PreExisting}` identically to today's `lab-libvirt/src/guard.rs`—never auto-reclaiming `Foreign` domains.
@@ -276,7 +331,7 @@ CREATE TABLE user_totp_recovery_codes (
     created_at      TEXT NOT NULL
 );
 
--- Persistent resumable chunked upload sessions (node artifacts & admin ISO uploads)
+-- Persistent resumable upload sessions (R2 multipart primary & LocalFS chunked fallback)
 CREATE TABLE upload_sessions (
     id              TEXT PRIMARY KEY,
     node_id         TEXT NULL REFERENCES nodes(id) ON DELETE SET NULL,
@@ -284,10 +339,14 @@ CREATE TABLE upload_sessions (
     job_id          TEXT NULL REFERENCES jobs(id) ON DELETE SET NULL,
     purpose         TEXT NOT NULL,                     -- 'golden' | 'archive' | 'iso'
     target_kind     TEXT NOT NULL,                     -- 'data' | 'archive' | 'library'
+    storage_backend TEXT NOT NULL,                     -- 'r2' | 'local_fs'
+    object_key      TEXT NOT NULL,                     -- e.g. 'goldens/sha256/<hex>.qcow2', 'archives/<id>.tar'
+    r2_upload_id    TEXT NULL,                         -- object_store MultipartId (NULL in local_fs mode)
+    part_size_bytes BIGINT NOT NULL,                   -- fixed 64 MiB (satisfies R2 uniform-part rule 10048)
     expected_sha256 TEXT NULL,
     max_bytes       BIGINT NOT NULL,
     written_bytes   BIGINT NOT NULL DEFAULT 0,
-    staging_path    TEXT NOT NULL,                     -- inside target_kind's .staging/ dir (same mount)
+    staging_path    TEXT NULL,                         -- LocalFS only: inside target_kind's .staging/ dir (same mount)
     expires_at      TEXT NOT NULL,
     created_at      TEXT NOT NULL
 );
@@ -317,14 +376,15 @@ All ~159 runtime `sqlx::query*` calls across 23 files (`db/*.rs` [84 across 10 f
 7. **Subquery alias:** Add `) AS sub` on `db/jobs.rs:172-174` (`SELECT at, message FROM (...) AS sub ORDER BY id`).
 8. **Auto-increment keys:** `INTEGER PRIMARY KEY AUTOINCREMENT` (`audit_log`, `job_log`, `job_timings`) → `BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY`.
 9. **Upsert conflict syntax:** `INSERT OR IGNORE` (`0016`, `0020`) → `INSERT ... ON CONFLICT (...) DO NOTHING`.
-10. **Driver & pool types:** `pub type Db = sqlx::PgPool` (`db/mod.rs:43`); replace `&mut sqlx::SqliteConnection` in `db/jobs.rs:144` (`add_job_log_line`) with `&mut sqlx::PgConnection`; remove SQLite `PRAGMA` / `0600` `.sqlite/-wal/-shm` chmod logic.
+10. **Driver & pool types:** `pub type Db = sqlx::PgPool` (`db/mod.rs:43`, `sqlx 0.9` with `postgres` + `tls-rustls-aws-lc-rs`, zero OpenSSL); replace `&mut sqlx::SqliteConnection` in `db/jobs.rs:144` (`add_job_log_line`) with `&mut sqlx::PgConnection`; remove SQLite `PRAGMA` / `0600` `.sqlite/-wal/-shm` chmod logic.
 
 ### 4.3 Mandatory MVCC Concurrency & Error-Mapping Fixes
 
 - **First-admin race (`db/users.rs:94-101` `upsert_user`):** Under Postgres `READ COMMITTED`, `CASE WHEN EXISTS (SELECT 1 FROM users)` allows two simultaneous first sign-ins to both become `Admin`. Fix: acquire `SELECT pg_advisory_xact_lock(hashtext('testlab:users:first_admin'))` inside the transaction before the `INSERT`.
 - **Consistent pagination snapshots (`db/jobs.rs:269`, `db/audit.rs:156`):** `COUNT(*)` + `SELECT ... LIMIT/OFFSET` inside a default `READ COMMITTED` transaction can observe skewed counts. Fix: wrap the two queries in `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` (do **not** use `COUNT(*) OVER()`, which returns zero rows and misreports `total = 0` when `offset >= total`).
-- **Single-active leader guard with self-fencing (`db/mod.rs`):** On startup, open one dedicated persistent connection (outside the query pool) and execute `SELECT pg_try_advisory_lock($1)` with bound `i64` key `0x544553544C414231` (`'TESTLAB1'`). If `false`, abort startup immediately with an actionable message. Because Postgres releases session advisory locks immediately if that connection drops (PG restart, network blip, `idle_session_timeout`), run a background **keepalive + self-fence loop** on the dedicated connection (periodic `SELECT 1` + lock check); if the connection drops or the lock is lost, immediately cancel `state.shutdown` and terminate the process so a second `labd` cannot cause split-brain.
+- **Single-active leader guard with self-fencing (`db/mod.rs`):** On startup, open one dedicated persistent connection (outside the query pool) and acquire `sqlx::postgres::PgAdvisoryLock::with_key(PgAdvisoryLockKey::BigInt(0x544553544C414231))` (`'TESTLAB1'`, `try_acquire`). If acquisition fails, abort startup immediately with an actionable message. Because Postgres releases session advisory locks immediately if that connection drops (PG restart, network blip, `idle_session_timeout`), run a background **keepalive + self-fence loop** on the dedicated connection (periodic `SELECT 1` + lock check), coordinated with reconciler/lifecycle/WS tasks via `tokio_util::task::TaskTracker` for structured graceful drain; if the connection drops or the lock is lost, immediately cancel `state.shutdown` and terminate the process so a second `labd` cannot cause split-brain.
 - **Postgres busy/contention mapping (`error.rs:85` `is_db_busy`):** Map `PoolTimedOut` plus Postgres SQLSTATEs `55P03` (`lock_not_available`), `40P01` (`deadlock_detected`), `40001` (`serialization_failure`), and `53300` (`too_many_connections`).
+- **Fast isolated testing (`#[sqlx::test]` + `just test-db`):** Use `#[sqlx::test]` against a single ephemeral `just test-db` (`postgres:17-alpine` on `tmpfs` or local `initdb`) for automatic per-test isolated DBs (and template-DB cloning for `test_app()`), avoiding `testcontainers` overhead.
 - **Clean greenfield PostgreSQL cutover (no SQLite import shim):** No backwards compatibility with legacy SQLite files is required—`labd` boots directly against PostgreSQL using `migrations/0001_initial.sql` (no `labd db import-sqlite` migration tool).
 - **`SecretBox` key handling (`secrets.rs`):** Continue loading the 32-byte ChaCha20-Poly1305 key from a `0600` file (`key_file = "/run/secrets/labd_key"` in Docker Compose via Docker `secrets:` or `0600` bind mount; `/etc/labd/key` on bare metal). **Never** pass the secret key as a plain `LABD_KEY` environment variable in `compose.yaml` (which leaks into `docker inspect`).
 
@@ -394,11 +454,19 @@ Replace `provider_kind_for(os)` + `admit_local_host` / `admit_tart` (`services/m
 
 ![Image Cache, Seed ISO, and Chunked MakeImage Flow](./diagrams/image-and-make-image-flow.svg)
 
-### 6.1 Mandatory Content Addressing & Central Artifact Store
+### 6.1 Unified `ArtifactStore`, First-Class Cloudflare R2 & Mandatory Content Addressing
 
-- **Single source of truth & realistic sizing:** Central `labd` owns the canonical artifact store (`library/` ISOs, `goldens/` base qcow2s, `archive/` machine archives + image backups, `recordings/` `.guac`, `agent/` installers), retaining `/proc/self/mountinfo` removable-mount guards (`library_mount`, `archive_mount`) on the controller.
-  - **Controller storage & WAN trade-off:** Plan controller storage realistically: a minimal 2-Windows + 2-Linux lab consumes **~100–160 GiB** centrally (Windows ISOs ~5–7 GB each, Windows goldens ~14–22 GiB each, Ubuntu Desktop ~5.4 GB, custom `MakeImage` goldens 5–25 GiB, flattened archives 6–20+ GiB, up to 25 GiB in-flight `.part` staging, plus `.guac` recordings up to 256 MiB default each); a full 4-Windows catalog + active team custom images/archives reaches **~250–500+ GiB**. Moreover, placing `labd` on a remote VPS with LAN KVM nodes causes **20–50 GB WAN hairpins** per golden build, `MakeImage`, or archive/restore (until optional S3/R2 offload lands in Phase 5). Size the controller with attached block/local storage (or host `labd` on the LAN) rather than a 20–50 GB micro-VPS.
-- **Mandatory SHA-256:** Every `ready` image in `images` must have a non-null `sha256` (fixing `images/custom.rs:511`).
+`labd` abstracts central artifact storage (`goldens/`, `library/`, `archives/`) behind an internal `ArtifactStore` trait shipping **two backends in Phase 3** (while `.guac` recordings and small `agent/` installers remain lightweight controller-local or R2-backed files):
+
+1. **Cloudflare R2 / S3-Compatible Object Storage (`R2ArtifactStore` — Primary default in Phase 3):**
+   - **Crate & footprint:** Implemented on **`labd` ONLY** using `object_store >= 0.14.2` (`default-features = false, features = ["aws"]`), which natively uses workspace `reqwest 0.13` + `rustls` + `aws-lc-rs`. `lab-node` and `labctl` add **zero** S3 crates—they execute short-lived presigned URLs directly over plain HTTPS (`reqwest 0.13`).
+   - **Control-plane operations:** `labd` uses `object_store::multipart::MultipartStore` (`create_multipart`, `complete_multipart`, `abort_multipart`), `head`/`delete`/`list`, and `Signer::signed_url` / `Signer::signed_url_opts` with `("partNumber", n)` + `("uploadId", id)` to issue short-lived (**15-minute TTL**, re-signable on resume) presigned `GET` and `UploadPart` `PUT` URLs against endpoint `https://<account_id>.r2.cloudflarestorage.com` (region `"auto"`).
+   - **Immutable content-addressed keys:** `goldens/sha256/<hex>.qcow2`, `library/sha256/<hex>.iso`, `archives/<id>.tar`.
+   - **Controller disk & WAN impact:** With R2 enabled, `labd` requires only **~1–5 GiB** of local disk (Postgres, logs, short `.guac` recordings) and eliminates 20–50 GB WAN artifact hairpinning through the controller (with zero R2 egress fees).
+2. **`LocalFS` Fallback (`LocalFsArtifactStore` — Optional air-gapped / single-host LAN mode):**
+   - Preserves canonical local directories (`library/` ISOs, `goldens/` base qcow2s, `archive/` machine archives + image backups, `recordings/`, `agent/`) and `/proc/self/mountinfo` removable-mount guards (`library_mount`, `archive_mount`) on `labd`.
+   - **Sizing trade-off (LocalFS only):** Without R2, plan controller disk realistically: a minimal 2-Windows + 2-Linux lab consumes **~100–160 GiB** centrally (Windows ISOs ~5–7 GB each, Windows goldens ~14–22 GiB each, Ubuntu Desktop ~5.4 GB, custom `MakeImage` goldens 5–25 GiB, compressed archives 6–20+ GiB, up to 25 GiB in-flight `.part` staging, plus `.guac` recordings); a full 4-Windows catalog + team custom images/archives reaches **~250–500+ GiB**. Hosting a `LocalFS` controller on a remote VPS with LAN KVM nodes also incurs 20–50 GB WAN artifact hairpins.
+- **Mandatory SHA-256 & R2 composite-checksum invariant:** Every `ready` image in `images` must have a non-null `sha256` (fixing `images/custom.rs:511`). Because Cloudflare R2 multipart `SHA256` is **composite-only** (not contiguous full-object SHA-256), presigned `UploadPart` requests use `UNSIGNED-PAYLOAD` (with optional per-part `Content-MD5`), `labd` verifies `HeadObject.size == expected_size` before promoting the DB row at its content-addressed key, and **every downloading `lab-node` stream-verifies full-object SHA-256 into `.part` before atomic rename into `cache/sha256/<hex>.qcow2`**.
 - **Logical `ImageRef` in `RemoteCreateSpec`:** Replaces raw host paths (`CreateSpec::{base_image, install_media}`):
   ```rust
   pub enum ImageRef {
@@ -410,12 +478,16 @@ Replace `provider_kind_for(os)` + `admit_local_host` / `admit_tart` (`services/m
 ### 6.2 Pull-on-Demand Node Cache, Single-Flight & Safe Eviction
 
 - **Cache layout on KVM `lab-node`:** `<node_data_dir>/cache/sha256/<hex>.qcow2` (or `.iso`), mode `0444`.
-- **Co-located same-host fast path (`local_artifact_dir`):** When `lab-node` runs on the same host as `labd`, configuring `local_artifact_dir = "/var/lib/testlab/goldens"` (read-only) lets `lab-node` verify SHA-256 and clone into `cache/sha256/` without HTTP transfer while keeping 100% of control/RPC paths identical, subject to Linux filesystem constraints:
-  - **Reflink (`FICLONE`, preferred):** On **btrfs** or **XFS** (with reflink), `ioctl(FICLONE)` succeeds on `0444` files across different UIDs (`labd`/container UID → `lab-node`) and across bind mounts on the same superblock with zero disk duplication.
+- **Single-flight pull (R2 presigned `GET` & `LocalFS` `ServeFile`):** On cache miss, `lab-node` acquires a per-`sha256` lock from a lightweight ~40-LOC `HashMap<String, Weak<tokio::sync::Mutex<()>>>` so concurrent creates never double-download:
+  1. `lab-node` sends `GET /api/node/artifacts/{sha256}` on `control_client` (configured with `redirect::Policy::none()` so `Bearer labnode_...` never leaks).
+  2. **R2 primary path:** `labd` validates authorization and returns `302` to a 15-min presigned R2 `GET` URL (which natively supports HTTP `Range` across multipart boundaries). `lab-node` validates the redirect target against `Welcome.artifact_storage_origin` and streams via `object_client` (`SafeDnsResolver`, zero auth headers, `backon` retries, `tokio-util/io` streaming), re-requesting a fresh presigned URL from `labd` if a long resume outlives the 15-min TTL.
+  3. **`LocalFS` fallback path:** `labd` serves `200`/`206` directly via `tower-http/fs` (`ServeFile::try_call`) with full RFC 9110 `Range`/`If-Range`/`HEAD` support.
+  4. In both backends, `lab-node` emits `RpcProgress`/`RpcLog` back to `labd`, **stream-verifies full-object SHA-256** into a `.part` file, sets `chmod 0444`, and atomically renames into `cache/sha256/<hex>.qcow2`.
+- **Co-located same-host fast path (`local_artifact_dir`, `LocalFS` fallback only):** When `lab-node` runs on the same host as a `LocalFS`-backed `labd`, configuring `local_artifact_dir = "/var/lib/testlab/goldens"` (read-only) lets `lab-node` verify SHA-256 and clone into `cache/sha256/` without HTTP transfer while keeping 100% of control/RPC paths identical, subject to Linux filesystem constraints:
+  - **Reflink (`rustix::fs::ioctl_ficlone`, preferred):** On **btrfs** or **XFS** (with reflink), safe `rustix::fs::ioctl_ficlone` (already in workspace `rustix`, zero `unsafe` and zero extra crates) succeeds on `0444` files across different UIDs (`labd`/container UID → `lab-node`) and across bind mounts on the same superblock with zero disk duplication.
   - **Hardlink (`linkat`, `fs.protected_hardlinks=1`):** Linux defaults to `fs.protected_hardlinks=1`, which returns `EPERM` when a non-root `lab-node` tries to hardlink a `0444` file owned by a different UID (`labd` or a Docker container UID), and returns `EXDEV` across any two mounts (including bind mounts and Docker named volumes). Hardlinking only works when `labd` and `lab-node` share both the **same UID** and the **same mount**.
-  - **ext4 fallback:** `FICLONE` returns `EOPNOTSUPP` on ext4; if UIDs or mounts differ on ext4, `lab-node` falls back to a local file copy (still avoiding network/HTTP overhead, at the cost of a local copy).
+  - **ext4 fallback:** `ioctl_ficlone` returns `EOPNOTSUPP` on ext4; if UIDs or mounts differ on ext4, `lab-node` falls back to `copy_sparse` (preserving sparse holes via `SEEK_DATA`/`SEEK_HOLE`, never non-sparse `fs::copy`).
   - **Symlinks strictly forbidden:** `lab-node` must **never** symlink `cache/sha256/<hex>.qcow2` to `local_artifact_dir`: `lab-libvirt/src/lifecycle.rs:81,154` calls `canonicalize()` on `base_image`, which would embed raw `labd` paths into QEMU backing chains—breaking cache-eviction accounting and VM isolation if `labd` moves or deletes files.
-- **Single-flight pull:** On cache miss, `lab-node` acquires a per-`sha256` `tokio::sync::Mutex` so concurrent creates don't double-download, streams `GET /api/node/artifacts/{sha256}` with HTTP `Range` resume (emitting `RpcProgress`/`RpcLog` back to `labd`), verifies SHA-256 into a `.part` file, `chmod 0444`, and atomically renames into place.
 - **Safe eviction (race-free):** Before evicting LRU cache entries (when cache exceeds `max_cache_gib` or node free space dips below threshold), `lab-node` holds the per-`sha256` single-flight lock **and** scans local VM backing files (`qemu-img info`)—never evicting any image referenced by an existing VM (running, stopped, or hibernated) or an active create.
 - **Optional pre-warming:** Admins can call `POST /api/nodes/{id}/cache/warm { image_id }` to pull a golden image onto a node ahead of time via `NodeRpcOp::EnsureImage`.
 
@@ -423,31 +495,48 @@ Replace `provider_kind_for(os)` + `admit_local_host` / `admit_tart` (`services/m
 
 - `labd` stops running `xorriso` and stops writing `seed.iso` to `<data_dir>/seeds/`.
 - Instead, `RemoteCreateSpec` carries `seed: Option<SeedSpec>` (`volume_label`, `files: Vec<(String, Vec<u8>)>` — ~350 KiB–1 MiB of cloud-init YAML or Windows unattend XML) over the encrypted WSS channel.
-- `lab-node` generates `<node_data_dir>/machines/<vm>/seed.iso` locally (using a pure-Rust ISO9660 writer or node-side `xorriso`), sets restrictive permissions (`0640`, owner `lab-node`, group `libvirt-qemu`/`kvm`), and deletes it automatically when `provider.delete()` removes the machine directory. Plaintext guest passwords never touch `labd`'s disk.
+- `lab-node` generates `<node_data_dir>/machines/<vm>/seed.iso` locally, sets restrictive permissions (`0640`, owner `lab-node`, group `libvirt-qemu`/`kvm`), and deletes it automatically when `provider.delete()` removes the machine directory. Plaintext guest passwords never touch `labd`'s disk.
+- **Phase 3 `hadris-iso` spike:** Run a time-boxed spike testing pure-Rust `hadris-iso` (Joliet + RRIP `IsoImageWriter`) against real **Windows PE (`autounattend.xml`)** and **Ubuntu cloud-init (`cidata`)** boots before dropping the `xorriso` OS dependency on Linux KVM `lab-node` (keeping the 30-line `xorriso` wrapper as fallback if any guest quirk surfaces).
 
-### 6.4 Resumable Chunked Uploads (`MakeImage`, Catalog Builds & Archives)
+### 6.4 Resumable Multipart & Chunked Uploads (`MakeImage`, Catalog Builds, Archives & Admin ISOs)
 
-Transferring 5–25 GiB Windows goldens or machine archives over WAN/Wi-Fi in a single monolithic `PUT` risks losing hours of progress on a transient disconnect (and breaks optional Cloudflare Free's 100 MiB body limit / 100s idle timeout). All node→controller bulk uploads use a **resumable chunked protocol**:
+Transferring 5–25 GiB Windows goldens, archives, or ISOs over WAN/Wi-Fi in a single monolithic `PUT` risks losing hours of progress on a transient disconnect (and breaks Cloudflare R2's 5 GiB single-PUT cap and Cloudflare Free's 100 MiB proxy limit). Both backends share one persistent `upload_sessions` lifecycle with a **fixed `part_size_bytes = 64 MiB`** part size:
 
-1. **Grant & upload session start (`POST /api/node/artifacts/uploads`):** When dispatching `FlattenAndUpload` / `ExportAndUpload`, `labd` includes a scoped `UploadGrant { grant_id, max_bytes, expires_at }` bound to `(node_id, job_id, purpose)`. After flattening and hashing locally, the node calls `POST /api/node/artifacts/uploads { grant_id, size_bytes, sha256 }` (with `Bearer labnode_...`); `labd` verifies the grant, enforces `size_bytes <= max_bytes`, runs central free-space preflight **accounting for upfront in-flight byte reservations** (`Storage::require_space` subtracts all active reserved bytes across concurrent uploads/jobs from `statvfs` free space so concurrent 5–25 GiB transfers cannot race to `ENOSPC`), persists a row in `upload_sessions`, and returns `{ upload_id }`.
-2. **Chunked upload (`PATCH /api/node/artifacts/uploads/{upload_id}?offset=<bytes>`):**
-   - Authenticated with the node's `Bearer labnode_...` (verified against `session.node_id`).
-   - Each chunk is **≤ 64 MiB** (bounding retry cost on flaky links and staying safely under optional Cloudflare Free's 100 MiB cap), carrying `X-Chunk-Sha256` and `Content-Length`.
-   - **Per-target staging directories (zero `EXDEV`):** `labd` writes chunks into a staging folder on the **same filesystem/mount as the destination** (`<data_dir>/images/golden/.staging/<upload_id>.part`, `<archive_dir>/.staging/<upload_id>.part`, or `<library_dir>/.staging/<upload_id>.part`) so atomic `rename()` on finalize never fails with `EXDEV` when `archive_dir` or `library_dir` live on separate mounts.
-   - `labd` verifies `offset == current_written`, enforces `current_written + len <= max_bytes`, appends to the `.part` file, updates `written_bytes`, and returns `{ written_bytes }`. Resuming after a disconnect simply queries `HEAD .../uploads/{upload_id}` for `written_bytes` and resumes from that offset.
-   - **Orphan `.part` garbage collection:** On startup, `labd` sweeps all `.staging/*.part` files that have no live non-expired `upload_sessions` row; a periodic TTL reaper deletes expired/cancelled `upload_sessions`, unlinks their `.part` files, and releases their in-flight space reservations.
-   - **Dedicated semaphore:** `/api/node/artifacts/*`, `/api/images/uploads/*`, and `/api/node/ws` use dedicated bounded semaphores **outside** `hardening.rs`'s 256-permit `http_concurrency` semaphore so bulk transfers never starve interactive UI/API traffic.
-   - **Admin/CLI chunked ISO uploads (`POST|PATCH|HEAD|POST(complete) /api/images/uploads/*`):** Because containerized and remote controllers cannot rely solely on host-local paths in `POST /api/images/register` (`api/images.rs:86-109`), admins (human session or `labctl`) can upload 5–7 GB Windows ISOs directly to `library_dir/.staging/` using the exact same ≤ 64 MiB resumable chunked protocol and reservation/GC machinery.
-   - **Optional S3/R2 object storage offload (Phase 5):** When S3/R2 object storage is configured on `labd`, `GET /api/node/artifacts/{sha256}` returns `302` to a short-lived presigned GET URL, and chunked uploads coordinate S3 multipart presigned part URLs—offloading both controller disk capacity and data-plane bandwidth entirely from `labd`.
-3. **Finalize (`POST /api/node/artifacts/uploads/{upload_id}/complete { sha256 }`):** `labd` verifies the full-file SHA-256 matches, atomically `rename()`s within the target mount into `goldens/`, `archive/`, or `library/`, deletes the `upload_sessions` row (releasing its reservation), and updates Postgres.
+#### Primary Path: Direct Cloudflare R2 Multipart Upload (`storage_backend = 'r2'`)
+
+1. **Session start (`POST /api/node/artifacts/uploads`, or `POST /api/images/uploads` for admin Web UI/`labctl`):**
+   - When dispatching `FlattenAndUpload` / `ExportAndUpload`, `labd` includes a scoped `UploadGrant { grant_id, max_bytes, expires_at }` bound to `(node_id, job_id, purpose)`.
+   - After flattening/packing and hashing locally, the uploader posts `{ grant_id, size_bytes, sha256 }` (`Bearer labnode_...` or admin auth). `labd` validates the grant and `size_bytes <= max_bytes`, invokes `object_store` `create_multipart(object_key)` → `r2_upload_id`, persists `upload_sessions` (`storage_backend = 'r2'`, `object_key`, `r2_upload_id`, `part_size_bytes = 67_108_864`), and returns `{ upload_id, part_size_bytes, mode: "presigned_multipart" }`.
+2. **R2 uniform-part rule (error `10048`):** Unlike AWS S3, Cloudflare R2 rejects multipart uploads with error `10048` if non-trailing parts have differing byte lengths. Fixing `part_size_bytes = 64 MiB` per session guarantees every part `1..N-1` is exactly `64 MiB` (only the final part `N` may be smaller), supports objects up to **640 GiB** within R2's 10,000-part limit, and matches the `LocalFS`/Cloudflare-Free chunk ceiling.
+3. **Presigned `UploadPart` `PUT`s (`POST .../uploads/{upload_id}/parts`):**
+   - Uploader requests short-lived (**15-minute TTL**) presigned `UploadPart` URLs for a batch of part numbers (`Signer::signed_url_opts` with `("partNumber", n)` + `("uploadId", r2_upload_id)`). Expired URLs are simply re-signed on resume without restarting completed parts.
+   - `lab-node` validates each URL against `Welcome.artifact_storage_origin` and streams each 64 MiB part directly to R2 via `object_client` (`UNSIGNED-PAYLOAD`, optional per-part `Content-MD5`, `backon` retries), recording each response `ETag`.
+4. **Finalize (`POST .../uploads/{upload_id}/complete { sha256, parts: [{ part_number, etag }] }`):**
+   - `labd` calls `object_store` `complete_multipart(object_key, r2_upload_id, parts)`, verifies **`HeadObject.size == expected_size`**, promotes the Postgres record (`images` / `archives`), and deletes the `upload_sessions` row.
+5. **Multipart abort GC & bucket lifecycle:**
+   - `labd`'s periodic TTL reaper deletes expired/cancelled `upload_sessions` and calls `abort_multipart(object_key, r2_upload_id)`.
+   - **Belt-and-suspenders bucket rule:** Operators configure a **1-day `AbortIncompleteMultipartUpload`** lifecycle rule on the R2 bucket (overriding R2's 7-day default) so orphaned parts are guaranteed to be cleaned up even if `labd` is down.
+6. **Required R2 CORS policy (for direct Web UI browser ISO uploads only; not needed for `lab-node` or `labctl`):**
+   - `AllowedOrigins`: `["https://<testlab-public-origin>"]` (never `*`)
+   - `AllowedMethods`: `["PUT", "GET", "HEAD"]`
+   - `AllowedHeaders`: explicit list (e.g. `["content-type", "content-md5"]`)
+   - **`ExposeHeaders`: `["ETag"]`** — mandatory so browser `fetch()` can read part `ETag` headers for `complete_multipart`.
+
+#### Fallback Path: `LocalFS` Resumable Chunked Upload (`storage_backend = 'local_fs'`)
+
+Used for air-gapped or single-host LAN installs without R2, via the same `/api/node/artifacts/uploads/*` and `/api/images/uploads/*` routes:
+- **Start (`POST .../uploads`):** Runs central free-space preflight **accounting for upfront in-flight byte reservations** (`Storage::require_space` subtracts all active reserved bytes across concurrent uploads/jobs from `statvfs` free space so concurrent 5–25 GiB transfers cannot race to `ENOSPC`) and persists `upload_sessions` (`storage_backend = 'local_fs'`, `staging_path`).
+- **Chunk (`PATCH .../uploads/{upload_id}?offset=<bytes>`):** ≤ 64 MiB chunks carrying `X-Chunk-Sha256` and `Content-Length`, written into **per-target staging directories** on the same filesystem/mount as the destination (`<data_dir>/images/golden/.staging/<upload_id>.part`, `<archive_dir>/.staging/<upload_id>.part`, or `<library_dir>/.staging/<upload_id>.part`) so atomic `rename()` never fails with `EXDEV`. Resuming after disconnect queries `HEAD .../uploads/{upload_id}` for `written_bytes`.
+- **Finalize (`POST .../uploads/{upload_id}/complete { sha256 }`):** Verifies full-file SHA-256, atomically `rename()`s within the target mount, deletes `upload_sessions` (releasing reservation), and updates Postgres.
+- **Orphan `.part` GC & dedicated semaphores:** Startup sweep + periodic TTL reaper unlink orphaned `.staging/*.part` files and release reservations. `/api/node/artifacts/*`, `/api/images/uploads/*`, and `/api/node/ws` use dedicated bounded semaphores **outside** `hardening.rs`'s 256-permit `http_concurrency` semaphore so bulk transfers never starve interactive UI/API traffic.
 
 ### 6.5 `MakeImage`, Catalog Builds & Cross-Node Archive/Restore
 
-- **Custom `MakeImage`:** Runs on the machine's owning `lab-node`. Preserves ADR-0004's safety invariant: takes `before-base-image` snapshot → generalizes (`sysprep`/`linux-generalize.sh`) → flattens locally (`qemu-img convert -O qcow2`) → computes SHA-256 → uploads via ≤ 64 MiB chunks → hardlinks flattened file into node's own `cache/sha256/` (immediately warm!) → reverts & deletes `before-base-image` snapshot.
-- **Catalog Builds (`Autounattend` Windows & `CloudBuild` Linux Desktop):** `labd` schedules the build onto an eligible KVM node with sufficient RAM and `2× expected_golden` free disk. The node pulls the required ISOs/base qcow2, creates `tl-golden-*`, drives install via `Provider::send_key` + `exec`, flattens, computes SHA-256, and uploads back via chunked upload.
-- **Cross-node Archive & Restore:**
-  - *Archive:* Owning node compresses disks (`qemu-img convert -c`), bundles domain XML + optional `swtpm` state into an archive bundle, uploads chunks to `labd`'s `archive_dir/.staging/` (preserving `archive_mount` guard), `labd` atomically promotes the archive and writes `manifest.json` (with sealed guest credentials), then calls `RemoveExported`. If `RemoveExported` returns `NotFound`, treat as already removed; on any other `RemoveExported` error or WS disconnect, **never delete the written archive directory**—keep the valid archive intact and report an actionable cleanup warning.
-  - *Restore:* Can target **any** online, schedulable KVM node. `labd` marks the machine `Restoring` (with `target_node_id`), target node pulls the compressed archive, re-links against its local cached golden (`qemu-img convert -B` if `sha256` matches), **rewrites OVMF UEFI loader/VARS template paths** to match the target node's discovered firmware (`FirmwareSet::detect()` — handling `/usr/share/OVMF` vs `/usr/share/edk2/ovmf` distro differences), restores bundled `swtpm` state best-effort (with clear warning if incompatible/missing; BitLocker is already disabled), and defines the domain.
+- **Custom `MakeImage`:** Runs on the machine's owning `lab-node`. Preserves ADR-0004's safety invariant: takes `before-base-image` snapshot → generalizes (`sysprep`/`linux-generalize.sh`) → flattens locally (`qemu-img convert -O qcow2`) → computes SHA-256 → uploads via 64 MiB parts (direct R2 multipart or `LocalFS` chunked) → hardlinks flattened file into node's own `cache/sha256/` (immediately warm!) → reverts & deletes `before-base-image` snapshot.
+- **Catalog Builds (`Autounattend` Windows & `CloudBuild` Linux Desktop):** `labd` schedules the build onto an eligible KVM node with sufficient RAM and `2× expected_golden` free disk. The node pulls the required ISOs/base qcow2, creates `tl-golden-*`, drives install via `Provider::send_key` + `exec`, flattens, computes SHA-256, and uploads back via R2 multipart (or `LocalFS` chunked).
+- **Cross-node Archive & Restore (`tar >= 0.4.45`):**
+  - *Archive:* Owning node compresses disks (`qemu-img convert -c`), bundles `disk*.qcow2` + domain XML + NVRAM + optional `swtpm/` state into an **uncompressed `.tar`** (`tar >= 0.4.45` inside `spawn_blocking`, pinned past `RUSTSEC-2026-0067`—avoiding double-compressing already-compressed qcow2s), computes SHA-256, and uploads `archives/<id>.tar` via R2 multipart (or `LocalFS` `archive_dir/.staging/`, preserving `archive_mount`). Note that bundling into a single `.tar` (vs today's plain local archive directories) needs temporary staging space on the node; admission/preflight accounts for up to 2× compressed archive size during pack/unpack. Once `labd` promotes the archive object and persists `manifest.json` (with sealed guest credentials), it calls `RemoveExported`. If `RemoveExported` returns `NotFound`, treat as already removed; on any other `RemoveExported` error or WS disconnect, **never delete the promoted archive**—keep the valid archive intact and report an actionable cleanup warning.
+  - *Restore:* Can target **any** online, schedulable KVM node. `labd` marks the machine `Restoring` (with `target_node_id`), target node pulls `archives/<id>.tar` (stream-verifying SHA-256 and stream-extracting or unlinking the `.tar` immediately after unpack to bound peak temp disk), re-links against its local cached golden (`qemu-img convert -B` if `sha256` matches), **rewrites OVMF UEFI loader/VARS template paths** to match the target node's discovered firmware (`FirmwareSet::detect()` — handling `/usr/share/OVMF` vs `/usr/share/edk2/ovmf` distro differences), restores bundled `swtpm` state best-effort (with clear warning if incompatible/missing; BitLocker is already disabled), and defines the domain.
 
 ---
 
@@ -455,16 +544,16 @@ Transferring 5–25 GiB Windows goldens or machine archives over WAN/Wi-Fi in a 
 
 ### 7.1 Central Server Deployment Options
 
-Both deployment models run the exact same `labd` binary, Postgres schema, and `labd.toml` bootstrap schema (shrunk to bootstrap-only keys: `listen`, `database_url`, `data_dir`, `key_file`, `public_origin`, `allowed_hosts`, `trusted_proxies`, `[auth]`, `guacd_addr`):
+Both deployment models run the exact same `labd` binary, Postgres schema, and `labd.toml` bootstrap schema (shrunk to bootstrap-only keys: `listen`, `database_url`, `data_dir`, `key_file`, `public_origin`, `allowed_hosts`, `trusted_proxies`, `[auth]`, `[artifacts]` [R2 bucket/endpoint/credentials or `local_fs`], `guacd_addr`). With Cloudflare R2 enabled (Phase 3), the controller needs only **~1–5 GiB** of local disk—eliminating 100–500+ GiB central storage provisioning and WAN artifact hairpinning so `labd` runs comfortably on a small VPS or container host (while `LocalFS` remains available for air-gapped or single-host LAN setups):
 
 1. **Docker Compose Stack (Recommended default for dedicated servers & multi-node teams):**
    - Ships `deploy/compose.yaml` with `labd` (`ghcr.io/.../labd`), `postgres:17-alpine`, `guacd` sharing `labd`'s container loopback via `network_mode: service:labd` (`127.0.0.1:4822`, **no `network_mode: host`**), and **bundled `caddy`** (automatic Let's Encrypt TLS on ports 80/443 fronting `labd`, no Nginx template needed). Optional profiles support `--profile cloudflared` (for CGNAT / no port 443) or disabling bundled Caddy for bring-your-own reverse proxy / Tailscale-only installs.
    - `SecretBox` key mounted via Docker `secrets:` (`0600` file at `/run/secrets/labd_key`).
-   - Zero host Rust/Node build, zero `libvirt`/`CAP_NET_ADMIN`/polkit/`DOCKER-USER` plumbing on the controller.
+   - Zero host Rust/Node build, zero `libvirt`/`CAP_NET_ADMIN`/polkit/`DOCKER-USER` plumbing on the controller, and tiny ~1–5 GiB controller disk when backed by R2.
    - If the same Linux machine also runs KVM VMs, run native `lab-node` on the host joining `ws://127.0.0.1:7610`.
 2. **Bare-Metal Single-Binary Installer + `labd init` Wizard:**
    - Prebuilt signed release binaries (`labd`, `labctl`, `lab-node` for `linux-x86_64`, `linux-aarch64`, `darwin-arm64`) eliminate on-host compilation (`--from-source` stays an opt-in fallback).
-   - Interactive `labd init [--all-in-one | --controller]`: configures Postgres connection (or local Postgres), picks exposure (**Caddy auto-TLS** default vs BYO-proxy / Tailscale / optional Cloudflare Tunnel), generates `0600` key + systemd units, and in `--all-in-one` mode automatically enrolls the co-located `lab-node`.
+   - Interactive `labd init [--all-in-one | --controller]` (using `rpassword`, or `dialoguer` + `indicatif` gated on `IsTerminal`): configures Postgres connection (or local Postgres), configures R2 or `LocalFS` artifact storage, picks exposure (**Caddy auto-TLS** default vs BYO-proxy / Tailscale / optional Cloudflare Tunnel), generates `0600` key + systemd units, and in `--all-in-one` mode automatically enrolls the co-located `lab-node`.
 
 ### 7.2 Human Auth Modes (Built-in Primary, Cloudflare Optional — Orthogonal Track)
 
@@ -472,12 +561,12 @@ Built-in invite-only `local` auth and bundled Caddy are **architecturally orthog
 
 - **Mode 1 — Built-in Invite-Only `local` Auth (Primary Default):** Self-contained human authentication requiring zero third-party IdP or tunnel:
   - **Bootstrap & invites (no secret URL paths):** First boot prints a short-lived single-use admin bootstrap link; admins invite team members via single-use expiring invite links (`user_invites`, SHA-256 hashed); **zero open signup** exists anywhere. One-time bootstrap/invite/reset tokens are delivered via URL fragment (`#token=...`) or POST form exchange—never in URL path segments (which are logged by `TraceLayer` in `lib.rs:78-83` and proxy access logs).
-  - **Passwords, TOTP 2FA & recovery:** Passwords hashed with **Argon2id**; optional **TOTP 2FA** (`users.totp_secret_sealed`, encrypted via `SecretBox`) with **single-use recovery codes** (`user_totp_recovery_codes`), replay protection (`users.totp_last_step`), per-account TOTP brute-force lockout, and a separate pre-2FA challenge token that cannot satisfy `require_user`. Admins (and host CLI `labd user reset-password` / `labd user reset-totp`) can issue single-use password-reset links or clear lost TOTP without direct SQL.
+  - **Passwords, TOTP 2FA & recovery:** Passwords hashed with **Argon2id** (`argon2 0.6`); optional **TOTP 2FA** (~35-LOC RFC 6238 on `aws-lc-rs::hmac` + `data-encoding` `BASE32_NOPAD`; enrollment QR rendered client-side in SvelteKit from `otpauth://` or optionally via `qrcode` with `default-features = false, features = ["std"]`; secret sealed via `SecretBox` in `users.totp_secret_sealed`) with **single-use recovery codes** (`user_totp_recovery_codes`), replay protection (`users.totp_last_step`), per-account TOTP brute-force lockout, and a separate pre-2FA challenge token that cannot satisfy `require_user`. Admins (and host CLI `labd user reset-password` / `labd user reset-totp`) can issue single-use password-reset links or clear lost TOTP without direct SQL.
   - **User offboarding & session revocation:** Admins can disable accounts (`users.disabled_at`), immediately blocking login, revoking all `user_sessions`, and invalidating the user's `api_tokens`. Password changes, TOTP changes, and admin role demotions revoke all other `user_sessions` and actively close open `/api/console/ws` tunnels and `/api/events` SSE streams for revoked sessions.
-  - **Session cookies (HTTPS vs plain-HTTP LAN):** On HTTPS origins (bundled Caddy / BYO-proxy / Tailscale HTTPS / Cloudflare), sessions use DB-revocable `__Host-lab_session` (`HttpOnly`, `Secure`, `Path=/`, `SameSite=Lax`). Because browsers reject `__Host-` + `Secure` cookies over plain `http://` (other than `localhost`), plain-HTTP LAN installs must either enable Caddy internal TLS / Tailscale HTTPS or explicitly opt into an insecure-LAN cookie name (`lab_session` without `__Host-`/`Secure`, loudly warned at startup).
-  - **Trusted proxies, rate limiting & strict boundaries:** Protected by per-IP and per-account login rate limiting. `labd` configures `trusted_proxies` (covering loopback **and** Docker Compose's Caddy bridge CIDR) and extracts client IP via the **rightmost untrusted `X-Forwarded-For` hop** (never leftmost); `CF-Connecting-IP` is honored **only** when Cloudflare mode is enabled, and Caddy strips client-supplied `CF-Connecting-IP` (`header_up -CF-Connecting-IP` in `deploy/labd.Caddyfile`). Preserves strict Bearer-over-cookie precedence (`CompositeAuth` never falls back to a cookie on an invalid Bearer token) and rejects `AuthMethod::LocalSession` on `POST /mcp` (matching `api/mcp.rs:164-177`).
+  - **Session cookies (HTTPS vs plain-HTTP LAN):** Parsed/formatted with `cookie 0.18` (no `signed`/`private` features; opaque 256-bit tokens SHA-256 hashed in Postgres `user_sessions`). On HTTPS origins (bundled Caddy / BYO-proxy / Tailscale HTTPS / Cloudflare), sessions use DB-revocable `__Host-lab_session` (`HttpOnly`, `Secure`, `Path=/`, `SameSite=Lax`). Because browsers reject `__Host-` + `Secure` cookies over plain `http://` (other than `localhost`), plain-HTTP LAN installs must either enable Caddy internal TLS / Tailscale HTTPS or explicitly opt into an insecure-LAN cookie name (`lab_session` without `__Host-`/`Secure`, loudly warned at startup).
+  - **Trusted proxies, rate limiting & strict boundaries:** Protected by per-IP and per-account login rate limiting (extending `crates/labd/src/ratelimit.rs`). `labd` configures `trusted_proxies` (matched via `ipnet`, covering loopback **and** Docker Compose's Caddy bridge CIDR) and extracts client IP via a custom **rightmost untrusted `X-Forwarded-For` hop** parser (never leftmost); `CF-Connecting-IP` is honored **only** when Cloudflare mode is enabled, and Caddy strips client-supplied `CF-Connecting-IP` (`header_up -CF-Connecting-IP` in `deploy/labd.Caddyfile`). Preserves strict Bearer-over-cookie precedence (`CompositeAuth` never falls back to a cookie on an invalid Bearer token) and rejects `AuthMethod::LocalSession` on `POST /mcp` (matching `api/mcp.rs:164-177`).
 - **Mode 2 — `cloudflare_access` (Optional Adapter):** Existing RS256 JWKS verification + `allowed_emails`, enabled when deploying behind `--profile cloudflared` + Cloudflare Access.
-- **Mode 3 — `oidc` (Phase 5, deferred):** Standard OIDC + PKCE (Authentik, Keycloak, Entra ID, Okta, Google) plugs cleanly into the same `IdentityResolver` abstraction.
+- **Mode 3 — `oidc` (Phase 5, deferred):** Standard OIDC + PKCE (`openidconnect` with `default-features = false` + custom `reqwest 0.13` adapter; Authentik, Keycloak, Entra ID, Okta, Google) plugs cleanly into the same `IdentityResolver` abstraction.
 
 ### 7.3 3-Step Zero-Restart Worker Node Onboarding (`lab-node join`)
 
@@ -495,7 +584,7 @@ Replaces today's 10-step manual TOML + plist + `systemctl restart labd` procedur
      ```
 3. **What `lab-node join` executes automatically:**
    - **Auto-detection:** Detects OS/arch/provider, CPU/RAM/disk, `/opt/homebrew/bin/tart` (macOS) or `qemu:///system` (Linux), and safe defaults (`max_vms = 1` on macOS, scaled `memory_reserve_mib`).
-   - **Role-scoped preflight (`lab-node doctor`):** Reuses `labctl doctor` split into `--role controller|kvm-node|tart-node`. Verifies KVM/libvirt/swtpm/OVMF/virbr0/`DOCKER-USER`/save-space on Linux, or Apple Silicon/Tart/APFS/sleep settings on macOS; fails fast with exact `Fix:` commands (`--skip-doctor` escape hatch).
+   - **Role-scoped preflight (`lab-node doctor`):** Shares pure report/parse types in `lab-core::doctor` (controller checks live in `labctl`; KVM/Tart node checks live in `lab-node-bin`—`lab-node-bin` **never** depends on `labctl`). Verifies KVM/libvirt/swtpm/OVMF/virbr0/`DOCKER-USER`/save-space on Linux, or Apple Silicon/Tart/APFS/sleep settings on macOS; fails fast with exact `Fix:` commands (`--skip-doctor` escape hatch).
    - **Atomic token exchange (`POST /api/node/join`):** Sends `Authorization: Bearer labjoin_...` + hardware manifest directly to `https://<server>/api/node/join` (zero third-party Access policies or Service Tokens required in the default Caddy deployment). Inside a single Postgres transaction, `labd` binds RFC 3339 UTC `$now` (avoiding `TEXT > TIMESTAMPTZ` errors from `NOW()`), atomically claims the token (`UPDATE node_join_tokens SET used_at = $now WHERE token_prefix = $1 AND used_at IS NULL AND expires_at > $now`), inserts the `nodes` row with a freshly minted persistent `labnode_<8hex>_<32B>` (storing only SHA-256), then updates `node_join_tokens.used_by_node_id = $node_id` (preserving FK order), returning `{ node_id, node_token, ws_url, protocol_version }`.
      > **Optional — if using `--profile cloudflared` with Cloudflare Access:** Add a Cloudflare Access **Bypass** policy on `/api/node/*` (safe because every `/api/node/*` route enforces 256-bit constant-time bearer tokens, rejects `Origin`, never resolves human users, and rate-limits by IP), or pass `--cf-client-id` + `--cf-client-secret-file` if your org mandates edge Service Tokens.
    - **Self-managed OS service (`lab-node service install`):**
@@ -506,8 +595,8 @@ Replaces today's 10-step manual TOML + plist + `systemctl restart labd` procedur
 ### 7.4 Day-2 Lifecycle & `labctl login`
 
 - **Day-2 server controls (Web UI + `labctl node`):** `list`, `inspect`, `drain`/`undrain`, `update` (`memory_reserve_mib`, `max_vms`, `labels`, `name`), `revoke` (immediately drops active WS + invalidates `token_hash`, zero restart), `remove` (refuses while VMs exist unless `--force`).
-- **Day-2 node controls (`lab-node`):** `status`, `doctor`, `logs`, `leave` (deregisters + removes service, never touches VMs), `service install|uninstall|restart`, `upgrade` (fetches the server-matched version from the **pinned official release origin**, verifies a **cryptographic Ed25519/minisign signature against a public key embedded in `lab-node`** plus SHA-256, enforces **anti-downgrade** `target_version >= current_version` unless `--allow-downgrade`, then atomically swaps and restarts; running QEMU/Tart VMs survive daemon restart and re-sync on reconnect).
-- **Version skew visibility:** `GET /api/nodes` surfaces `version_status: up_to_date | update_available | incompatible` comparing `Hello.node_version` / `protocol_version` against `labd`.
+- **Day-2 node controls (`lab-node`):** `status`, `doctor`, `logs`, `leave` (deregisters + removes service, never touches VMs), `service install|uninstall|restart`, `upgrade` (fetches the server-matched version from the **pinned official release origin**, verifies a **cryptographic `.minisig` signature + signed trusted comments via `minisign-verify 0.3` against a public key embedded in `lab-node`**, enforces **anti-downgrade** `target_version >= current_version` via `semver` unless `--allow-downgrade`, then atomically swaps via same-dir rename or `self-replace` and restarts; running QEMU/Tart VMs survive daemon restart and re-sync on reconnect).
+- **Version skew visibility:** `GET /api/nodes` surfaces `version_status: up_to_date | update_available | incompatible` comparing `Hello.node_version` / `protocol_version` against `labd` using `semver`.
 - **Clean DB-only node registry (no `[tart]` TOML shim):** Remove `[tart]` and `LABD_TART_*` config keys completely from `labd.toml`—all KVM and Tart nodes live exclusively in the PostgreSQL `nodes` table via `lab-node join`.
 - **CLI DX:** Add `labctl login <url>` to interactively configure `~/.config/labctl/config.toml` (`0600`) and verify `/api/me`.
 
@@ -529,7 +618,9 @@ Replaces today's 10-step manual TOML + plist + `systemctl restart labd` procedur
 - **Zero inbound ports on worker nodes:** All compute nodes connect outbound-only over WSS + HTTPS.
 - **Supply-chain hardening on `lab-node upgrade`:** Because `lab-node` holds root-equivalent `libvirt` group membership + `CAP_NET_ADMIN` on Linux (and runs in the user's interactive session on macOS), SHA-256 checksums alone are insufficient—a compromised `labd` controller or release mirror must never be able to push trojanized worker binaries. `lab-node upgrade` pins the official release origin, verifies an **Ed25519/minisign signature** using an embedded release signing public key, and enforces version monotonicity (`target >= current` unless `--allow-downgrade`).
 - **Secret scrubbing on `lab-node`:** Worker nodes transiently receive decrypted guest passwords (`SeedSpec`) and ControlUp registration codes (`Provider::exec`). `lab-node` **must never log** `exec` command arguments, env vars, stdin/stdout payloads, or `SeedSpec` file contents—only operation name, machine ref, duration, and exit code. `seed.iso` is written `0640` and deleted with the VM directory.
-- **`ssrf.rs` remains strict & untouched:** Never relax `SafeDnsResolver` (`crates/labd/src/ssrf.rs`) for RFC1918/loopback/Tailscale CGNAT/hostnames. `lab-node`'s artifact HTTP client pins strictly to its configured `server_url` (requiring `https://` + optional `--ca-cert`; plaintext `http://` allowed only for loopback `127.0.0.1`/`::1` or explicit `--insecure-http`).
+- **Dual-client SSRF boundary on `lab-node` (shared `SafeDnsResolver`):** Never relax `SafeDnsResolver` (shared between `labd` and `lab-node`) for RFC1918/loopback/metadata (`169.254.169.254`)/CGNAT (`100.64.0.0/10`)/ULA/DNS-rebinding. `lab-node` uses **two distinct `reqwest::Client` instances** so a `302` redirect or compromised controller can never leak node credentials or pivot a worker into LAN/metadata SSRF:
+  1. **`control_client`:** Pinned strictly to `server_url` (requiring `https://` + optional `--ca-cert` via `rustls-pki-types`; plaintext `http://` allowed only for loopback `127.0.0.1`/`::1` or explicit `--insecure-http`), sends `Authorization: Bearer labnode_...`, and sets **`redirect::Policy::none()`** so `302` presigned redirects never leak `Bearer labnode_...` or optional CF Service Token headers to R2.
+  2. **`object_client`:** Sends **zero auth headers**, sets **`redirect::Policy::none()`** (R2 presigned URLs return `200`/`206` directly), requires **HTTPS-only**, wires **`SafeDnsResolver`**, and validates every presigned `GET` / `UploadPart` URL against the exact `(scheme, host, port)` of **`Welcome.artifact_storage_origin`**. Self-hosted LAN MinIO/Garage on RFC1918 requires explicit local opt-in (`--allow-storage-origin <origin>` in `lab-node` config).
 - **Scoped artifact access:** `GET /api/node/artifacts/{sha256}` serves only `ready` catalog/golden images or an active restore assigned to *that* authenticated `node_id`. Upload sessions enforce `(upload_id, node_id, job_id, max_bytes)` and full SHA-256 verification before promotion.
 - **Isolated semaphores:** `/api/node/ws` and `/api/node/artifacts/*` use dedicated semaphores outside `hardening.rs`'s 256-permit `http_concurrency` cap while preserving `Host` allowlist, `Origin` rejection, and defensive headers.
 
@@ -540,8 +631,8 @@ No backwards-compatibility shims are required across Protocol v2, REST/MCP schem
   - `GET /api/nodes`, `GET /api/nodes/{id}` (`CurrentUser`, allowed for `lab:read` tokens)
   - `PATCH /api/nodes/{id}`, `DELETE /api/nodes/{id}`, `POST /api/nodes/{id}/revoke`, `POST /api/nodes/{id}/cache/warm` (human admin only)
   - `POST /api/nodes/join-tokens`, `GET /api/nodes/join-tokens`, `DELETE /api/nodes/join-tokens/{id}` (human admin only)
-  - `POST /api/node/join`, `GET /api/node/ws`, `GET /api/node/artifacts/{sha256}`, `POST|PATCH|HEAD|POST(complete) /api/node/artifacts/uploads/*` (node-auth only)
-  - `POST|PATCH|HEAD|POST(complete) /api/images/uploads/*` (human admin / `labctl` chunked ISO upload for containerized/remote controllers)
+  - `POST /api/node/join`, `GET /api/node/ws`, `GET /api/node/artifacts/{sha256}`, `POST|POST(parts)|PATCH|HEAD|POST(complete) /api/node/artifacts/uploads/*` (node-auth only; R2 presigned multipart primary + `LocalFS` chunked fallback)
+  - `POST|POST(parts)|PATCH|HEAD|POST(complete) /api/images/uploads/*` (human admin / `labctl` direct R2 multipart or `LocalFS` chunked ISO upload)
   - `Machine`: carries `node_id: String` (and `node_name`).
   - `CreateMachineRequest`: adds optional `node_id: Option<String>`.
   - `ClusterCapacity` (replacing legacy single-host `HostCapacity` fields): returns `nodes: Vec<NodeInfo>` as the authoritative per-node capacity, `draining`, `capabilities`, and `cached_images`, plus controller storage locations (`storage`).
@@ -558,39 +649,43 @@ No backwards-compatibility shims are required across Protocol v2, REST/MCP schem
 Each phase lands cleanly with green tests and zero big-bang breakage:
 
 ### Phase 0 — Core Decoupling & Pure-Utility Extraction
-- Move `encode_rgb8_png`, `stats::cpu_pct`, `agent::AGENT_HINT`, and `xml::esc` from `lab-libvirt` into `lab-core`.
+- Move `stats::cpu_pct`, `agent::AGENT_HINT`, `xml::esc`, and `encode_rgb8_png` (gated behind `lab-core` `features = ["png"]` so `labctl`/`lab-mcp`/`lab-guac` skip `flate2`/`crc32fast`) from `lab-libvirt` into `lab-core`; extract pure doctor report/parse types into `lab-core::doctor`.
+- Move `SafeDnsResolver` (`crates/labd/src/ssrf.rs`) into `lab-node` (or a shared helper module) so both `labd` and `lab-node`'s `object_client` use it.
+- Replace `df -k` in `crates/lab-tart/src/node/metrics.rs` with workspace `rustix::fs::statvfs`.
 - Delete `KeySender` (`crates/labd/src/images/golden.rs:130-139`) and switch golden builds to `Provider::send_key`.
 - Make `images.sha256` mandatory (fix `crates/labd/src/images/custom.rs:511`).
-- Extract `crates/lab-node` from `crates/lab-tart` with Protocol v2 (`Hello`/`Welcome`, `NodeCapabilities`, `RpcProgress`/`RpcLog`/`RpcCancel`, priority control lane + per-stream credits, decoupled `sample_capacity()`, node-side `LIVENESS_TIMEOUT` watchdog, `PullFile { max_bytes }`, SSRF-safe `StreamTarget::Console`, `TcpBridge`, generic `RemoteProvider` + `NodeClient`).
+- Extract `crates/lab-node` from `crates/lab-tart` with Protocol v2 (`Hello`/`Welcome` including `artifact_storage_origin`, `NodeCapabilities`, `RpcProgress`/`RpcLog`/`RpcCancel`, zero-copy `bytes::Bytes` binary frames, `backon` reconnect backoff, `rustls-pki-types` `--ca-cert` loading, priority control lane + per-stream credits, decoupled `sample_capacity()`, node-side `LIVENESS_TIMEOUT` watchdog, `PullFile { max_bytes }`, SSRF-safe `StreamTarget::Console`, `TcpBridge`, generic `RemoteProvider` + `NodeClient`).
 
 ### Phase 1 — PostgreSQL Migration & `NodeRegistry`
-- Migrate `crates/labd/src/db/` + remaining 13 query/test files (~159 queries across 23 files) and consolidated `migrations/0001_initial.sql` to PostgreSQL (`PgPool`), including `nodes`, `node_join_tokens`, `upload_sessions`, `user_sessions`, `user_invites`, `user_totp_recovery_codes`, `users.{password_hash, totp_secret_sealed, totp_last_step, disabled_at}`, `machines.node_id`, `jobs.progress DOUBLE PRECISION`, `RecordingRow.capped` → `bool`, standalone `CREATE UNIQUE INDEX ... (LOWER(...))`, startup `pg_try_advisory_lock` + keepalive self-fence loop, `upsert_user` advisory xact lock, pagination `REPEATABLE READ READ ONLY`, and PG SQLSTATEs in `is_db_busy`.
-- Implement `just test-db` ephemeral Postgres test harness (greenfield Postgres cutover; no SQLite import shim).
+- Migrate `crates/labd/src/db/` + remaining 13 query/test files (~159 queries across 23 files) and consolidated `migrations/0001_initial.sql` to PostgreSQL (`sqlx 0.9` `PgPool` with `postgres` + `tls-rustls-aws-lc-rs`), including `nodes`, `node_join_tokens`, `upload_sessions` (with `storage_backend`, `object_key`, `r2_upload_id`, `part_size_bytes`), `user_sessions`, `user_invites`, `user_totp_recovery_codes`, `users.{password_hash, totp_secret_sealed, totp_last_step, disabled_at}`, `machines.node_id`, `jobs.progress DOUBLE PRECISION`, `RecordingRow.capped` → `bool`, standalone `CREATE UNIQUE INDEX ... (LOWER(...))`, startup `PgAdvisoryLock` + keepalive self-fence loop + `tokio_util::task::TaskTracker` graceful drain, `upsert_user` advisory xact lock, pagination `REPEATABLE READ READ ONLY`, and PG SQLSTATEs in `is_db_busy`.
+- Implement `just test-db` ephemeral Postgres test harness + `#[sqlx::test]` per-test DBs (greenfield Postgres cutover; no SQLite import shim).
 - Replace `Registry` + `tart_hub` + `provider_for` (~25 call sites) with `NodeRegistry` + `node_for`.
 - Update `reconciler.rs`, `lifecycle/sweep.rs`, and mutating job error paths (`Create`, `Delete`, `Clone`, `MakeImage`, `Archive`, `Restore`, `BuildGolden`) to key by `(NodeId, backend_ref)` and enforce §3.2's disconnect recovery invariants.
 
 ### Phase 2 — Unified `lab-node` (KVM + Tart), Scheduling, Consoles & Netcond
-- Build the unified `lab-node` binary wrapping `LibvirtProvider` (Linux, gated on `Welcome.labd_instance_id`) and local `TartProvider` (macOS).
+- Build separate `lab-node-bin` (binary `lab-node`) wrapping `LibvirtProvider` on Linux (gated on `Welcome.labd_instance_id`) and local `TartProvider` on macOS (dropping old `lab-tart-node` bin from `lab-tart`), keeping `lab-node` (lib) and `lab-node-bin` structurally separate so feature unification never leaks `lab-libvirt`/`virt` into `labd`.
 - Drop `lab-libvirt` dependency from `labd`; ship pure-controller `labd`.
 - Implement atomic `scheduler.rs` (filtering, node-pinned `isolated` groups, cached-image affinity, batch spreading, same-node clone pinning) and draining/offline semantics.
 - Refactor `api/console/{mod,tunnel}.rs` to bind `TcpBridge` lazily in `connect_guacd()` for VNC/RDP/SSH; move `guacd` off `network_mode: host`.
 - Move `CAP_NET_ADMIN` probe to worker nodes and scope `netcond::peers()` to `m.node_id`.
 
-### Phase 3 — Content-Addressed Artifacts, `SeedSpec`, Chunked Uploads & Cross-Node Archives
-- Replace raw paths in `CreateSpec` with `ImageRef` + `SeedSpec` (node-local ISO generation, `0640` perms).
-- Implement `/api/node/artifacts/{sha256}` (`Range` GET + optional `local_artifact_dir` reflink/same-UID-hardlink/copy fast-path with symlinks forbidden), resumable ≤ 64 MiB chunked `/api/node/artifacts/uploads/*` and admin `/api/images/uploads/*` on dedicated semaphores with upfront in-flight byte reservations, per-target `.staging/` directories, and startup + TTL `.part` GC.
-- Wire single-flight node cache + safe eviction, `POST /api/nodes/{id}/cache/warm`, distributed `MakeImage` + catalog builds, and cross-node archive/restore (with `remove_exported` archive preservation, `Restoring` state, OVMF path rewrite & best-effort `swtpm` bundle).
+### Phase 3 — First-Class Cloudflare R2 (`ArtifactStore`), `LocalFS` Fallback, `SeedSpec` & Cross-Node Archives
+- Replace raw paths in `CreateSpec` with `ImageRef` + `SeedSpec` (node-local ISO generation, `0640` perms; run time-boxed `hadris-iso` boot spike on Windows PE + Ubuntu cloud-init before dropping `xorriso` on KVM `lab-node`).
+- Implement `ArtifactStore` on `labd` with **first-class Cloudflare R2 (`R2ArtifactStore`)** via `object_store >= 0.14.2` (`default-features = false, features = ["aws"]`, on `labd` ONLY): `302` 15-min presigned `GET` (with HTTP `Range`), direct R2 multipart uploads (fixed `part_size_bytes = 64 MiB` satisfying R2 `10048`, 15-min presigned `UploadPart` URLs, `UNSIGNED-PAYLOAD` + `HeadObject.size` + downloader stream SHA-256 verification, 1-day `AbortIncompleteMultipartUpload` lifecycle + `upload_sessions` TTL reaper calling `abort_multipart()`, R2 CORS with `ExposeHeaders: ["ETag"]` for browser ISO uploads).
+- Wire `lab-node`'s **dual-client SSRF boundary** (`control_client` with `redirect::Policy::none()` + `object_client` with zero auth headers, `redirect::Policy::none()`, HTTPS-only, shared `SafeDnsResolver`, pinned to `Welcome.artifact_storage_origin`, plus explicit `--allow-storage-origin` for LAN MinIO/Garage) and `backon` transfer retries.
+- Retain optional **`LocalFS` fallback (`LocalFsArtifactStore`)** for air-gapped / single-host LAN installs: `tower-http/fs` (`ServeFile::try_call`) for `Range` GETs, `local_artifact_dir` fast-path (`rustix::fs::ioctl_ficlone` + `copy_sparse` / same-UID-mount hardlink, symlinks forbidden), local 4-endpoint ≤ 64 MiB chunked `/api/node/artifacts/uploads/*` and `/api/images/uploads/*` on dedicated semaphores with upfront in-flight byte reservations, per-target `.staging/` dirs, `mountinfo` guards, and startup + TTL `.part` GC.
+- Wire single-flight node cache (`Weak<Mutex>`) + safe eviction, `POST /api/nodes/{id}/cache/warm`, distributed `MakeImage` + catalog builds, and cross-node archive/restore using `tar >= 0.4.45` (`spawn_blocking`, uncompressed `.tar` over `qemu-img -c` disks + NVRAM + `swtpm` + XML, stream-extract/temp-space preflight, `remove_exported` archive preservation, `Restoring` state, and OVMF path rewrite).
 
 ### Phase 4 — Onboarding DX, Built-in Invite Auth, Bundled Caddy & MCP/UI Polish *(Orthogonal Auth/Ingress Track)*
-- Implement `POST /api/node/join` (RFC 3339 `$now` + FK-safe transaction order), `lab-node join` + role-scoped `doctor` + `service install` (systemd / LaunchAgent) + signature-verified `upgrade` (pinned Ed25519/minisign key + anti-downgrade), remove `[tart]` TOML config keys, and add `labctl login` / `labctl node`.
-- Ship built-in invite-only `local` auth (fragment/form bootstrap & invite tokens, Argon2id, optional TOTP 2FA with recovery codes/replay protection/lockout, password/TOTP reset, user disable/offboarding, active console/SSE teardown on session revocation, `AuthMethod::LocalSession` rejection on `/mcp`, `trusted_proxies` rightmost-untrusted XFF + `CF-Connecting-IP` stripping, `Origin` check fallback when `public_origin` is unset) as the primary default, keeping `cloudflare_access` as an optional adapter.
+- Implement `POST /api/node/join` (RFC 3339 `$now` + FK-safe transaction order), `lab-node join` + node-scoped `doctor` (sharing `lab-core::doctor`, zero `labctl` dep) + `service install` (systemd / LaunchAgent) + signature-verified `upgrade` (`minisign-verify 0.3` + embedded public key + `semver` anti-downgrade + same-dir atomic rename or `self-replace`), remove `[tart]` TOML config keys, and add `labctl login` / `labctl node` (`rpassword`, or `dialoguer` + `indicatif` gated on `IsTerminal`).
+- Ship built-in invite-only `local` auth (`argon2 0.6`, `cookie 0.18`, custom RFC 6238 TOTP on `aws-lc-rs` + `data-encoding` + client-side SvelteKit QR SVG, fragment/form bootstrap & invite tokens, recovery codes/replay protection/lockout, password/TOTP reset, user disable/offboarding, active console/SSE teardown on session revocation, `AuthMethod::LocalSession` rejection on `/mcp`, `ipnet` `trusted_proxies` + rightmost-untrusted XFF + `CF-Connecting-IP` stripping, `Origin` check fallback when `public_origin` is unset) as the primary default, keeping `cloudflare_access` as an optional adapter.
 - Ship `deploy/compose.yaml` (`labd` + `postgres:17-alpine` + `guacd` via `network_mode: service:labd` + bundled `caddy` auto-TLS, with `--profile cloudflared` optional), `labd init` wizard, and CI-published signed release binaries + OCI image.
-- Add SvelteKit Nodes & Invites management UI (join one-liner modal, drain/revoke, node selector on Create, offline indicators) and clean multi-node MCP tools (`list_nodes`, optional `node_id`, per-node capacity/network schemas).
+- Add SvelteKit Nodes & Invites management UI (join one-liner modal, drain/revoke, node selector on Create, offline indicators, direct R2 browser ISO upload) and clean multi-node MCP tools (`list_nodes`, optional `node_id`, per-node capacity/network schemas).
 
-### Phase 5 — Optional S3/R2 Object Storage Offload & OIDC
-- Add optional S3/R2 artifact backend (`302` presigned GET on `/api/node/artifacts/{sha256}` and presigned multipart URLs for chunked uploads), removing the 100–500+ GiB central controller disk and WAN data-plane bottleneck for remote-VPS controller deployments.
-- Add generic OIDC + PKCE human auth adapter behind `IdentityResolver`.
+### Phase 5 — Generic OIDC & Optional Multi-Region / Fleet Polish
+- Add generic OIDC + PKCE human auth adapter (`openidconnect` with `default-features = false` + custom `reqwest 0.13` adapter) behind `IdentityResolver` (Authentik, Keycloak, Entra ID, Okta, Google).
+- Optional multi-region R2/S3 bucket routing, per-region cache pre-warming policies, and fleet operations polish.
 
 ### CI Anti-Bit-Rot Strategy
-- **Multi-node loopback-WS integration suite:** Spawn real `labd` (against ephemeral Postgres) + **2+ fake/real `lab-node` processes over loopback WebSocket** in CI covering: concurrent placement serialization, batch spread across 2 nodes, node-pinned isolated groups, lazy `TcpBridge` VNC/RDP/SSH console relay, cold image pull with single-flight dedupe, ≤ 64 MiB chunked upload resume after mid-transfer disconnect, `RpcCancel`, node offline/reconnect reconciliation, and ADR-0003 `Foreign` domain refusal.
-- **No-libvirt-in-controller check:** CI asserts `cargo tree -p labd` contains zero `lab-libvirt` or `virt` crates (and default release `labd` retains the existing no-fake-backdoor check).
+- **Multi-node loopback-WS integration suite:** Spawn real `labd` (against ephemeral Postgres) + **2+ fake/real `lab-node` processes over loopback WebSocket** in CI covering: concurrent placement serialization, batch spread across 2 nodes, node-pinned isolated groups, lazy `TcpBridge` VNC/RDP/SSH console relay, cold image pull with single-flight dedupe (both presigned R2/S3-mock `302` + `object_client` SSRF/origin-pinning and `LocalFS` `Range` fallback), 64 MiB multipart/chunked upload resume after mid-transfer disconnect, `RpcCancel`, node offline/reconnect reconciliation, and ADR-0003 `Foreign` domain refusal.
+- **Dependency boundary checks:** CI asserts `cargo tree -p labd` contains zero `lab-libvirt` or `virt` crates, `cargo tree -p lab-node-bin` contains zero `labctl` or `object_store` crates, `cargo tree -p labctl` contains zero `object_store` crates, and default release `labd` retains the existing no-fake-backdoor check.

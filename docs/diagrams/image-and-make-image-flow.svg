@@ -36,7 +36,7 @@
 
   <!-- Page Header -->
   <text x="32" y="42" class="sans title">Content-Addressed Image Caching, Provisioning &amp; MakeImage Upload-Back</text>
-  <text x="32" y="64" class="sans subtitle">Mandatory SHA-256 on all goldens &amp; custom images  •  Resumable ≤64 MiB chunked uploads (WAN &amp; CF-safe)  •  Zero plaintext secrets on labd disk</text>
+  <text x="32" y="64" class="sans subtitle">Mandatory SHA-256 on all goldens &amp; custom images  •  R2 presigned GET &amp; 64 MiB multipart (LocalFS opt.)  •  Zero plaintext secrets on labd disk</text>
 
   <!-- ===================================================================== -->
   <!-- PANEL A: PULL-ON-DEMAND VM PROVISIONING                               -->
@@ -138,7 +138,7 @@
     <!-- Cache Miss Detail Box -->
     <rect x="48" y="336" width="744" height="94" rx="10" fill="#f4f8fe" stroke="#1f72d6" stroke-width="1.3" stroke-dasharray="5 3"/>
     <text x="64" y="358" class="sans step-title" fill="#144a8e">On Cache Miss — Resumable Pull (Dedicated Artifact Semaphore)</text>
-    <text x="64" y="379" class="mono code" fill="#111113">GET /api/node/artifacts/{sha256}  (HTTP Range resume  •  or 302 S3 presigned redirect)</text>
+    <text x="64" y="379" class="mono code" fill="#111113">GET /api/node/artifacts/{sha256} → 302 Cloudflare R2 presigned GET (Range) • LocalFS fallback</text>
     <text x="64" y="399" class="sans body">• Streams RpcProgress &amp; RpcLog back over WSS → Web UI &amp; MCP SSE (resilient over WAN / proxies)</text>
     <text x="64" y="418" class="sans body">• Verifies SHA-256 on write → chmod 0444 → atomic rename → cancels cleanly on RpcCancel</text>
 
@@ -159,7 +159,7 @@
     <rect x="28" y="490" width="1264" height="14" fill="#fff0d4"/>
     <text x="46" y="490" class="sans panel-title" fill="#8a4b00">PANEL B  •  MakeImage / Catalog Build — Resumable Chunked Upload-Back (WAN &amp; CF-Safe)</text>
     <rect x="974" y="475" width="302" height="20" rx="10" fill="#ffffff" stroke="#fcd34d" stroke-width="1"/>
-    <text x="1125" y="489" text-anchor="middle" class="sans pill" fill="#8a4b00">≤64 MiB resumable chunks  •  Source VM preserved</text>
+    <text x="1125" y="489" text-anchor="middle" class="sans pill" fill="#8a4b00">64 MiB uniform R2 parts  •  Source VM preserved</text>
 
     <!-- Row 1: Steps 1 -> 2 -> 3 -> 4 -->
     <!-- B1: Safety Snapshot -->
@@ -216,12 +216,12 @@
     </g>
     <rect x="822" y="524" width="450" height="30" rx="10" fill="#efeafd"/>
     <rect x="822" y="542" width="450" height="12" fill="#efeafd"/>
-    <text x="836" y="544" class="sans step-title" fill="#5634b0">4. Resumable Chunked Upload (WAN &amp; CF-Safe)</text>
+    <text x="836" y="544" class="sans step-title" fill="#5634b0">4. Resumable Multipart Upload (R2 Primary / LocalFS)</text>
     <text x="836" y="573" class="mono code" fill="#5634b0">a) POST /api/node/artifacts/uploads { size, sha256 }</text>
-    <text x="850" y="590" class="sans small">Central space preflight + returns scoped upload session ID</text>
-    <text x="836" y="612" class="mono code" fill="#5634b0">b) PATCH .../uploads/{id}  (≤64 MiB chunks + offset)</text>
-    <text x="850" y="629" class="sans small">Dedicated upload semaphore • Resumes cleanly on disconnect</text>
-    <text x="836" y="648" class="sans small" fill="#18181b">Optional S3 multipart presigned URLs bypass labd data plane</text>
+    <text x="850" y="590" class="sans small">Creates R2 multipart session + presigned part PUT URLs</text>
+    <text x="836" y="612" class="mono code" fill="#5634b0">b) PUT &lt;R2 presigned part URL&gt; (64 MiB uniform parts)</text>
+    <text x="850" y="629" class="sans small">Direct worker → R2 (0 B via labd) • Resumes cleanly w/ ETag</text>
+    <text x="836" y="648" class="sans small" fill="#18181b">LocalFS fallback: PATCH .../uploads/{id} (≤64 MiB chunks)</text>
 
     <!-- Vertical Arrow B4 -> B5 -->
     <line x1="1047" y1="656" x2="1047" y2="690" stroke="#1f72d6" stroke-width="2" marker-end="url(#a-blue)"/>
@@ -236,8 +236,8 @@
     <rect x="822" y="694" width="450" height="30" rx="10" fill="#e3effd"/>
     <rect x="822" y="712" width="450" height="12" fill="#e3effd"/>
     <text x="836" y="714" class="sans step-title" fill="#144a8e">5. Central Verify &amp; Atomic Promote (labd)</text>
-    <text x="836" y="744" class="sans body">• Verify assembled file SHA-256 == declared digest</text>
-    <text x="836" y="764" class="mono code" fill="#144a8e">• Atomic rename → goldens/sha256/&lt;hex&gt;.qcow2 (0444)</text>
+    <text x="836" y="744" class="sans body">• Complete R2 multipart + size check (LocalFS: full SHA-256)</text>
+    <text x="836" y="764" class="mono code" fill="#144a8e">• Commit key → goldens/sha256/&lt;hex&gt;.qcow2 (immutable)</text>
     <text x="836" y="784" class="mono code" fill="#5634b0">• UPDATE images SET state = 'ready', sha256 = ...</text>
     <text x="836" y="804" class="sans small">All other nodes can now pull on demand</text>
 

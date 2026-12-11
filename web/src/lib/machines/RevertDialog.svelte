@@ -41,10 +41,11 @@
 		const done = await jobs.waitFor(job.id);
 		if (done.state !== 'succeeded') return;
 		for (const pack of toReinstall) {
-			await installMachinePack(m, pack.pack_id, pack.pack_name, {
+			const installJob = await installMachinePack(m, pack.pack_id, pack.pack_name, {
 				...(pack.profile_id ? { profile_id: pack.profile_id } : {}),
 				options: {}
 			});
+			if (installJob) await jobs.waitFor(installJob.id);
 		}
 	}
 

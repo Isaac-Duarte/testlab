@@ -47,6 +47,58 @@ describe('pure client-side QR SVG encoder', () => {
 		expect(a.size).toBe(21);
 		expect(a.path).toBe(b.path);
 	});
+
+	it('writes identical ISO/IEC 18004 format info bit-for-bit in both copies', () => {
+		for (const payload of ['hello', sampleUri]) {
+			const { modules, size } = encodeQrCode(payload);
+			// Read Copy 1 (bits 0..14) around top-left finder:
+			const copy1: boolean[] = [
+				modules[0]![8]!,
+				modules[1]![8]!,
+				modules[2]![8]!,
+				modules[3]![8]!,
+				modules[4]![8]!,
+				modules[5]![8]!,
+				modules[7]![8]!,
+				modules[8]![8]!,
+				modules[8]![7]!,
+				modules[8]![5]!,
+				modules[8]![4]!,
+				modules[8]![3]!,
+				modules[8]![2]!,
+				modules[8]![1]!,
+				modules[8]![0]!
+			];
+			// Read Copy 2 (bits 0..14) around top-right and bottom-left finders:
+			const copy2: boolean[] = [
+				modules[8]![size - 1]!,
+				modules[8]![size - 2]!,
+				modules[8]![size - 3]!,
+				modules[8]![size - 4]!,
+				modules[8]![size - 5]!,
+				modules[8]![size - 6]!,
+				modules[8]![size - 7]!,
+				modules[8]![size - 8]!,
+				modules[size - 7]![8]!,
+				modules[size - 6]![8]!,
+				modules[size - 5]![8]!,
+				modules[size - 4]![8]!,
+				modules[size - 3]![8]!,
+				modules[size - 2]![8]!,
+				modules[size - 1]![8]!
+			];
+			expect(copy1).toEqual(copy2);
+
+			// Unmask format bits (^ 0x5412) and verify EC Level M (top 2 bits === 00).
+			let raw = 0;
+			for (let i = 0; i < 15; i++) {
+				if (copy1[i]) raw |= 1 << i;
+			}
+			const unmasked = raw ^ 0x5412;
+			const ecLevel = (unmasked >>> 13) & 0b11;
+			expect(ecLevel).toBe(0b00);
+		}
+	});
 });
 
 describe('incremental pure-TS SHA-256', () => {

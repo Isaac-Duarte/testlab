@@ -226,21 +226,24 @@ function drawFormatBits(modules: boolean[][], isFunc: boolean[][], mask: number)
 	const size = modules.length;
 	// EC Level M = 00
 	const bits = bchFormatBits(0b00, mask);
+	// First copy around top-left finder (ISO/IEC 18004 Figure 25):
+	// bits 0..5 at col 8 rows 0..5, bit 6 at (8,7), bit 7 at (8,8), bit 8 at (7,8),
+	// bits 9..14 at row 8 cols 5..0.
 	for (let i = 0; i <= 5; i++) {
 		const v = ((bits >>> i) & 1) !== 0;
-		isFunc[8]![i] = true;
-		modules[8]![i] = v;
+		isFunc[i]![8] = true;
+		modules[i]![8] = v;
 	}
-	isFunc[8]![7] = true;
-	modules[8]![7] = ((bits >>> 6) & 1) !== 0;
+	isFunc[7]![8] = true;
+	modules[7]![8] = ((bits >>> 6) & 1) !== 0;
 	isFunc[8]![8] = true;
 	modules[8]![8] = ((bits >>> 7) & 1) !== 0;
-	isFunc[7]![8] = true;
-	modules[7]![8] = ((bits >>> 8) & 1) !== 0;
+	isFunc[8]![7] = true;
+	modules[8]![7] = ((bits >>> 8) & 1) !== 0;
 	for (let i = 9; i < 15; i++) {
 		const v = ((bits >>> i) & 1) !== 0;
-		isFunc[14 - i]![8] = true;
-		modules[14 - i]![8] = v;
+		isFunc[8]![14 - i] = true;
+		modules[8]![14 - i] = v;
 	}
 
 	// Second copy around top-right and bottom-left finders

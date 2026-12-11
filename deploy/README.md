@@ -1,278 +1,235 @@
 # Deploying Testlab
 
-One KVM host (for example `tumbleweed`) runs `labd` (API, web UI, docs, and Streamable HTTP
-`/mcp` in one binary), `guacd` (browser consoles in Docker on `127.0.0.1:4822`),
-`cloudflared-testlab.service` (Cloudflare Tunnel), and libvirt VMs.
+Testlab separates the **central control plane (`labd`)** from **compute worker nodes (`lab-node`)**:
 
-- **Human browser sessions** authenticate through **Cloudflare Access**
-  (`Cf-Access-Jwt-Assertion`, RS256-verified by `labd` against Cloudflare's JWKS and checked
-  against `allowed_emails`).
-- **`labctl` CLI and Claude Code remote MCP (`https://testlab.example.com/mcp`)** authenticate
-  with **scoped API Bearer tokens** (`lab_...`) minted by `labd`, behind a Cloudflare Access
-  Service Token at the edge.
+- **`labd` (pure controller):** Serves the embedded Web UI, `/docs/`, REST API, Streamable HTTP `/mcp`, PostgreSQL 17 metadata, job orchestration, artifact control plane, and `guacd` browser console proxy. Holds **zero** hypervisor dependencies (`libvirt`, `qemu`, `xorriso`, `CAP_NET_ADMIN`).
+- **`lab-node` (outbound compute workers):** Runs natively on Linux KVM/libvirt hosts (`x86_64` / `aarch64`) and Apple Silicon macOS Tart hosts (`arm64`), connecting strictly outbound over WSS + HTTPS (zero inbound firewall ports on worker nodes). Single-host setups simply co-locate `lab-node` alongside `labd` over loopback (`http://127.0.0.1:7610`).
+- **Primary ingress:** Bundled **Caddy** (`deploy/labd.Caddyfile`) with automatic Let's Encrypt TLS on ports 80/443, WebSocket pass-through for `/api/node/ws` and `/api/console/ws`, unbuffered SSE for `/api/events` and `/mcp`, and stripped `CF-Connecting-IP`. Optional `--profile cloudflared` supports CGNAT environments without inbound port 443.
+- **Primary authentication:** Built-in invite-only `local` auth (first-boot admin bootstrap link, single-use admin invite links, Argon2id passwords, optional TOTP 2FA with recovery codes, zero open signup). Optional Cloudflare Access adapter remains supported behind `--profile cloudflared`.
 
-## Prerequisites (`tumbleweed`)
+---
 
-Building from source requires Rust >= 1.94 and Node.js >= 24 (or pass `--skip-build` if
-`target/release/{labd,labctl}` are already built).
+## Option 1: Docker Compose (Recommended Primary)
 
-Install `cloudflared` on the host before running `deploy/install.sh` (unless using
-`--expose caddy` or `--expose none`):
+[`deploy/compose.yaml`](./compose.yaml) runs the complete central control plane:
 
-- **openSUSE Tumbleweed:**
-  ```sh
-  sudo zypper install cloudflared
-  ```
-  (If the distro package isn't available, download the official `cloudflared-linux-amd64`
-  release binary to `/usr/local/bin/cloudflared` and `chmod +x` it — `install.sh` detects its
-  path automatically.)
-- **Arch Linux:** `sudo pacman -S cloudflared`
-- **Debian / Ubuntu:** install `cloudflared` from the official Cloudflare apt repository.
+| Service | Image | Role |
+|---|---|---|
+| `labd` | `ghcr.io/testlab-dev/labd:latest` (or built via [`deploy/Dockerfile`](./Dockerfile)) | Pure controller (non-root `labd` user, reads `/run/secrets/labd_key` mode `0600`) |
+| `postgres` | `postgres:17-alpine` | Primary PostgreSQL 17 database (`postgres_data` named volume + healthcheck) |
+| `guacd` | `guacamole/guacd:1.6.0` | Browser console proxy using `network_mode: service:labd` (shares container loopback; **zero** host networking or published ports) |
+| `caddy` | `caddy:2-alpine` | Automatic Let's Encrypt HTTPS on ports `80`/`443` fronting `labd:7610` via [`deploy/labd.Caddyfile`](./labd.Caddyfile) |
+| `cloudflared` *(optional)* | `cloudflare/cloudflared:latest` | Enabled only with `--profile cloudflared` for CGNAT / no inbound port 443 |
 
-## Cloudflare Tunnel + Access setup (`testlab.example.com`)
-
-Use a single **1st-level** subdomain (`testlab.example.com`) so Cloudflare Free Universal SSL
-(`*.example.com`) covers it with no paid Advanced Certificate Manager (do **not** use a
-2nd-level subdomain like `mcp.testlab.example.com`).
-
-1. **Remotely-managed Tunnel (`testlab`):**
-   - Route `testlab.example.com` → `http://127.0.0.1:7610` (`connectTimeout: 30s`,
-     `keepAliveTimeout: 90s`, `tcpKeepAlive: 30s`), fallback `http_status:404`.
-   - Create a proxied DNS CNAME: `testlab.example.com` → `<tunnel-id>.cfargotunnel.com`.
-   - Save the tunnel token to a `0600` file on the host (never pass the token on a systemd
-     command line where it would be visible in `ps`).
-2. **Cloudflare Access Applications** (in Cloudflare Zero Trust):
-   - **App 1 (`testlab.example.com`)** — Web UI, `/docs/*`, `/api/*`, `/api/events`,
-     `/api/console/ws`:
-     - Policy 1 (**Allow**): your email / IdP (24h–168h session).
-     - Policy 2 (**Service Auth**): a `testlab-labctl` Service Token for `labctl` CLI access.
-       Cloudflare Service Token JWTs have no human `sub`/`email`, so `labd` never lets a
-       Service Token impersonate a human user — `labctl` must still present a valid `lab_...`
-       Bearer token.
-   - **App 2 (`testlab.example.com/mcp`)** — Claude Code remote MCP:
-     - Policy 1 (**Service Auth**): a dedicated `testlab-claude-code-mcp` Service Token
-       (least privilege; cannot reach the Web UI or `/api/*` at the edge).
-
-## Install
+### 1. Configure environment and encryption key
 
 ```sh
-git clone <repo> && cd lab
-deploy/install.sh --dry-run        # shows every step and command, changes nothing
+cp deploy/.env.example deploy/.env
+chmod 600 deploy/.env
+$EDITOR deploy/.env   # set TESTLAB_DOMAIN, POSTGRES_PASSWORD, and optional R2 settings
+```
+
+Generate the 32-byte ChaCha20-Poly1305 encryption key file (mounted read-only via Docker `secrets:` at `/run/secrets/labd_key`, mode `0600` — **never** pass the key as an environment variable):
+
+```sh
+mkdir -p deploy/secrets
+chmod 700 deploy/secrets
+od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > deploy/secrets/labd_key
+printf '\n' >> deploy/secrets/labd_key
+chmod 600 deploy/secrets/labd_key
+```
+
+> **Back up `deploy/secrets/labd_key` together with PostgreSQL!** Losing this key makes sealed pack secrets, TOTP secrets, and stored guest passwords unreadable.
+
+### 2. Start the stack
+
+```sh
+# Pull the official image (or build locally with `--build`):
+docker compose -f deploy/compose.yaml up -d
+
+# Inspect startup logs for the first-boot admin bootstrap link:
+docker compose -f deploy/compose.yaml logs -f labd
+```
+
+Open `https://<TESTLAB_DOMAIN>` and complete first-boot admin setup.
+
+### 3. Optional exposure modes
+
+- **Cloudflare Tunnel (`--profile cloudflared`):** For CGNAT or networks without inbound port 443, set `CF_TUNNEL_TOKEN` (and optional `LABD_CF_*` variables if using Cloudflare Access) in `deploy/.env`, configure your remote Cloudflare Tunnel ingress to route `https://<TESTLAB_DOMAIN>` → `http://labd:7610`, and start:
+  ```sh
+  docker compose -f deploy/compose.yaml --profile cloudflared up -d
+  ```
+  If Cloudflare Access is enabled on your domain, add a Cloudflare Access **Bypass** policy for `/api/node/*` (every `/api/node/*` route enforces 256-bit constant-time bearer tokens, rejects `Origin`, and rate-limits by IP), or pass `--cf-client-id` + `--cf-client-secret-file` to `lab-node join`.
+- **Bring-your-own reverse proxy or Tailscale:** Start `postgres`, `labd`, and `guacd` without `caddy` (`docker compose -f deploy/compose.yaml up -d postgres labd guacd`) and proxy to `127.0.0.1:7610` with WebSocket support and SSE buffering disabled.
+
+---
+
+## Artifact Storage: Cloudflare R2 (Primary) vs `LocalFS` Fallback
+
+### Cloudflare R2 (Recommended Primary)
+
+With Cloudflare R2 enabled (`LABD_ARTIFACTS_BACKEND=r2`), `labd` acts as a lightweight metadata and presigning control plane:
+
+- **Controller disk footprint:** Only **~1–5 GiB** locally (PostgreSQL, logs, short `.guac` recordings).
+- **Zero WAN hairpinning & zero egress fees:** Multi-GiB ISOs, golden `.qcow2` images, archives, and pack artifacts transfer directly between `lab-node` / browsers / `labctl` and R2 via 15-minute presigned URLs using fixed `64 MiB` multipart parts.
+
+Configure two bucket policies on your R2 bucket before enabling browser uploads:
+
+1. **R2 CORS policy** (required for direct Web UI browser ISO and pack artifact uploads — `ExposeHeaders: ["ETag"]` is mandatory so browser `fetch()` can complete multipart uploads):
+   ```json
+   [
+     {
+       "AllowedOrigins": ["https://testlab.example.com"],
+       "AllowedMethods": ["PUT", "GET", "HEAD"],
+       "AllowedHeaders": ["content-type", "content-md5"],
+       "ExposeHeaders": ["ETag"],
+       "MaxAgeSeconds": 3600
+     }
+   ]
+   ```
+   Never set `AllowedOrigins` to `"*"`.
+
+2. **R2 Lifecycle rule (1-day multipart cleanup):** Add an object lifecycle rule with **`AbortIncompleteMultipartUpload` set to `1` day** (overriding R2's 7-day default) so aborted/orphaned multipart parts are guaranteed to be cleaned up even if `labd` is offline.
+
+### `LocalFS` Fallback (Air-Gapped or Single-Host LAN)
+
+Leave `LABD_ARTIFACTS_BACKEND=local_fs` (the default when R2 variables are unset) for air-gapped or single-host LAN installations:
+
+- **Controller disk sizing:** Plan central storage realistically:
+  - Minimal 2-Windows + 2-Linux lab: **~100–160 GiB** (Windows ISOs ~5–7 GiB each, Windows goldens ~14–22 GiB each, Linux goldens ~5 GiB, custom `MakeImage` goldens, archives, and up to 25 GiB in-flight `.staging/` space).
+  - Full 4-Windows catalog + team custom images/archives: **~250–500+ GiB**.
+- **Co-located fast path:** When `lab-node` runs on the same Linux host as a `LocalFS`-backed `labd`, setting `local_artifact_dir` (read-only) on `lab-node` verifies SHA-256 and clones via btrfs/XFS reflink (`ioctl_ficlone`) or sparse copy without HTTP transfer (symlinks are forbidden).
+
+---
+
+## Enrolling Compute Worker Nodes (`lab-node`)
+
+Every compute host—including a single-host setup co-located with Docker Compose—runs `lab-node`.
+
+### 1. Install the signed `lab-node` binary
+
+[`deploy/install-node.sh`](./install-node.sh) supports Linux (`x86_64`, `aarch64`) and Apple Silicon macOS (`arm64`), downloads the release binary and `.minisig` signature from the pinned official release origin (`https://github.com/testlab-dev/testlab/releases/download`), verifies the Ed25519 signature + signed trusted comments via `minisign` (failing closed by default), and installs to `/usr/local/bin/lab-node`:
+
+```sh
+# Install minisign first (fail-closed verification):
+#   macOS:          brew install minisign
+#   Debian/Ubuntu:  sudo apt install minisign
+#   openSUSE:       sudo zypper install minisign
+#   Arch:           sudo pacman -S minisign
+
+sudo deploy/install-node.sh --version 0.1.0 --server-url https://testlab.example.com
+```
+
+### 2. Mint a one-time join token (no `labd` restart required)
+
+From the Web UI (**Nodes → Add Node**) or via `labctl`:
+
+```sh
+labctl node token create --name kvm-1 --ttl 15m
+```
+
+### 3. Join the node
+
+Pass the one-time token via `--token-stdin` or `LAB_JOIN_TOKEN` (never in URL query strings):
+
+```sh
+# Remote Linux KVM worker:
+printf '%s\n' 'labjoin_...' | sudo lab-node join https://testlab.example.com --token-stdin
+
+# Co-located Linux KVM worker on the same host as Docker Compose:
+printf '%s\n' 'labjoin_...' | sudo lab-node join http://127.0.0.1:7610 --token-stdin
+
+# Apple Silicon macOS Tart worker (no sudo; installs user LaunchAgent):
+printf '%s\n' 'labjoin_...' | lab-node join https://testlab.example.com --token-stdin
+```
+
+`lab-node join` runs `lab-node doctor` preflight checks, exchanges the one-time join token for a persistent `0600` node credential, installs the hardened OS service (`lab-node.service` + `testlab-docker-user.service` on Linux, or `~/Library/LaunchAgents/io.testlab.node.plist` on macOS), and confirms live WebSocket connectivity.
+
+### Day-2 worker commands
+
+```sh
+lab-node status                            # config, service state, controller connectivity
+lab-node doctor                            # host KVM or Tart readiness checks
+sudo lab-node upgrade --version <semver>   # minisign-verified atomic self-upgrade
+sudo lab-node leave                        # deregister and remove OS service (keeps VMs)
+```
+
+---
+
+## Option 2: Bare-Metal Controller (`labd init` & `deploy/install.sh`)
+
+If you prefer native systemd instead of Docker Compose, prepare a PostgreSQL 17 instance and either run the interactive `labd init` wizard or `deploy/install.sh`:
+
+### Interactive wizard (`labd init`)
+
+```sh
+# Controller + co-located local lab-node:
+sudo labd init --all-in-one
+
+# Dedicated pure controller only:
+sudo labd init --controller
+```
+
+### Scripted source / prebuilt install (`deploy/install.sh`)
+
+```sh
+deploy/install.sh --dry-run
 
 sudo deploy/install.sh \
   --public-url https://testlab.example.com \
-  --cf-team-domain <team>.cloudflareaccess.com \
-  --cf-aud <app-aud-tag> \
-  --allowed-email you@example.com \
-  --tunnel-token-file /path/to/tunnel-token
+  --database-url postgres://testlab:<password>@127.0.0.1:5432/testlab
 ```
 
-(`--tunnel-token-file` accepts either a raw single-line token or a `0600` env file containing
-`TUNNEL_TOKEN=...` or `CF_TUNNEL_TOKEN=...`. Pass `--cf-aud` and `--allowed-email` multiple
-times or comma-separated if needed. On an interactive terminal with no existing
-`/etc/labd/labd.toml`, `install.sh` prompts for any omitted Cloudflare Access values.)
+What `deploy/install.sh` sets up (all steps are idempotent):
 
-Open `https://testlab.example.com` and sign in via Cloudflare Access with an allowlisted email.
-**The first allowlisted person to sign in becomes the admin.**
-
-What `install.sh` sets up (each step is idempotent):
-
-| What | Where |
+| Component | Path / Unit |
 |---|---|
-| `labd`, `labctl` | `/usr/local/bin/` |
-| Config (created from the example only if absent) | `/etc/labd/labd.toml` |
-| Encryption key for codes and passwords (created once, never replaced; back it up) | `/etc/labd/key` |
-| Data: database, VM disks | `data_dir` from the config (default `/srv/controlup/testlab-data`) |
-| Service, running as system user `labd` (in group `libvirt`) | `labd.service` + `labd.service.d/10-install.conf` |
-| Firewall fix so VMs get internet with Docker installed | `testlab-docker-user.service` |
-| guacd container `testlab-guacd` (`127.0.0.1:4822`) | `/usr/local/share/testlab/guacd/compose.yaml` |
-| Cloudflare Tunnel service + secret env file (`0600 root:root`) | `cloudflared-testlab.service` + `/etc/cloudflared/testlab.env` |
+| Pure-controller binaries | `/usr/local/bin/labd`, `/usr/local/bin/labctl` |
+| Controller config | `/etc/labd/labd.toml` (`0640 root:labd`) |
+| 32-byte encryption key (created once, never overwritten) | `/etc/labd/key` (`0600 labd:labd`) |
+| Controller data directory | `/var/lib/testlab` (or `data_dir` in `labd.toml`) |
+| Hardened pure-controller service (no `libvirt`, no `CAP_NET_ADMIN`, `After=postgresql.service`) | `labd.service` + `labd.service.d/10-install.conf` |
+| Caddy ingress snippet | `/usr/local/share/testlab/labd.Caddyfile` |
+| Standalone loopback `guacd` (if Docker is installed) | `/usr/local/share/testlab/guacd/compose.yaml` |
+| Optional Cloudflare Tunnel (`--expose cloudflared`) | `cloudflared-testlab.service` + `/etc/cloudflared/testlab.env` |
 
-Options: `--user NAME`, `--expose cloudflared|caddy|none`, `--public-url URL`,
-`--tunnel-token-file PATH`, `--cf-team-domain DOMAIN`, `--cf-aud AUD`, `--allowed-email EMAIL`,
-`--skip-build`, `--skip-doctor`, `--force`, `--destdir DIR`. See `deploy/install.sh --help`.
-
-## Bootstrapping API tokens (`labd token create`)
-
-Once you have signed in to the portal (or directly on `tumbleweed` for headless bootstrap),
-mint scoped API tokens for `labctl` and Claude Code remote MCP:
+### Bare-metal uninstall
 
 ```sh
-# Scoped token for Claude Code remote MCP (enforces machine name prefix `claude-`):
-sudo -u labd labd --config /etc/labd/labd.toml token create \
-  --user you@example.com \
-  --name claude-code-mcp \
-  --scopes lab:read,lab:vm,lab:agent,lab:guest \
-  --prefix claude-
-
-# Scoped token for labctl CLI:
-sudo -u labd labd --config /etc/labd/labd.toml token create \
-  --user you@example.com \
-  --name labctl-laptop \
-  --scopes lab:read,lab:vm,lab:agent,lab:guest
-
-# List or revoke tokens on the host:
-sudo -u labd labd --config /etc/labd/labd.toml token list
-sudo -u labd labd --config /etc/labd/labd.toml token revoke <id-or-prefix>
+sudo /usr/local/share/testlab/uninstall.sh          # keeps /etc/labd and data_dir
+sudo /usr/local/share/testlab/uninstall.sh --purge  # deletes /etc/labd, data_dir, and user labd
 ```
 
-Run `labd token ...` as the `labd` user (`sudo -u labd`) so SQLite WAL files keep `labd`
-ownership. Tokens are printed **once**; only their SHA-256 hash is stored in the database.
-You can also create and revoke tokens from the web UI when signed in via Cloudflare Access.
+`uninstall.sh` never touches VMs, PostgreSQL databases, R2 buckets, or a co-located `lab-node` worker (run `sudo lab-node leave` separately to remove a worker).
 
-## Upgrade
+---
+
+## Backups & Key Recovery
+
+Back up both the **encryption key** and **PostgreSQL 17** together, stored off-host:
 
 ```sh
-git pull && sudo deploy/install.sh
+# Docker Compose:
+cp -p deploy/secrets/labd_key /path/to/backup/labd_key
+docker compose -f deploy/compose.yaml exec -T postgres \
+  pg_dump -U testlab -Fc testlab > /path/to/backup/testlab.dump
+
+# Bare metal:
+sudo cp -p /etc/labd/key /path/to/backup/labd_key
+sudo -u postgres pg_dump -Fc testlab > /path/to/backup/testlab.dump
 ```
 
-Your `/etc/labd/labd.toml` and `/etc/cloudflared/testlab.env` are kept untouched. The new
-example config is installed at `/usr/local/share/testlab/labd.example.toml`. `labd` restarts,
-and jobs that were running at that moment are marked failed with "try again", so upgrade when
-nobody is creating machines.
+To restore, put the key back with mode `0600` before starting `labd` and restore the dump with `pg_restore`.
 
-## Storage: data folder, library, archive
-
-Testlab keeps VM disks, golden images and its database in `data_dir`, which must be fast.
-ISOs (`library_dir`) and archives (`archive_dir`) can live on a slower or removable drive.
-They default to folders inside `data_dir`. [docs/storage.md](../docs/storage.md) covers:
-
-- the settings;
-- how `labd` behaves when a drive is unplugged (it marks the location unavailable, keeps
-  running, and never writes into the empty mountpoint);
-- free-space checks;
-- archiving machines;
-- moving a location.
-
-The short version:
-
-- **After changing `data_dir`, `library_dir`, `archive_dir` or their `*_mount`, run
-  `sudo deploy/install.sh --skip-build`.** `install.sh` derives the unit's `ReadWritePaths=`
-  from `labd.toml`. A location on a removable drive is listed as `-<mountpoint>`, so `labd`
-  still starts without the drive.
-- **To move a location, use `migrate-storage`.** Don't copy files by hand: VM definitions,
-  overlays and database rows point at the old paths. Run
-  `sudo systemctl stop labd && sudo labctl migrate-storage --data-dir /new/place --dry-run`,
-  then the same without `--dry-run`, then `sudo deploy/install.sh --skip-build`.
-- `labctl doctor` checks each location: it exists, `labd` can write to it, its drive is
-  mounted, and there's free space. It warns if `data_dir` is on a spinning or USB disk.
-- **Hibernation save space (`/var/lib/libvirt/qemu/save`):** idle hibernation is on by default
-  (4 hours). Libvirt saves hibernated VM memory images under `/var/lib/libvirt/qemu/save`
-  (often on `/`, separate from `data_dir`). If `/` is small, bind-mount a directory on your
-  `data_dir` disk onto `/var/lib/libvirt/qemu/save` (see
-  [docs/storage.md](../docs/storage.md#hibernation-save-directory-varliblibvirtqemusave));
-  if save space runs low, idle hibernation automatically falls back to stopping the machine.
-
-## Backing up the key
-
-ControlUp registration codes (agent profiles) and the passwords of machines' local accounts
-are stored **encrypted** in the database. The key is a separate file, `/etc/labd/key`
-(`key_file` in `labd.toml`): 32 random bytes in hex, mode `0600`, owned by the `labd` user.
-`install.sh` creates it on the first install and **never replaces it** on upgrades.
-
-Back it up together with the database, and keep the copy somewhere other than this host:
-
-```sh
-sudo cp -p /etc/labd/key /path/to/backup/labd-key          # the key
-sudo sqlite3 /srv/controlup/testlab-data/labd.sqlite ".backup '/path/to/backup/labd.sqlite'"
-```
-
-To restore, put the key back at the same path (`chmod 600`, owned by `labd`) before `labd`
-starts.
-
-**If the key is lost**, `labd` can't decrypt what it encrypted:
-
-- Every agent profile's registration code must be entered again (Agent profiles page,
-  *Change code*). Until then, installs with that profile fail with "can't be decrypted".
-- Existing machines' local-account passwords can't be shown any more (the machines still
-  work; sign in another way, e.g. the VNC console, and reset the password).
-
-`labd` never creates a new key over an existing one. If the file is missing `labd` (or
-`install.sh`) creates a new one and logs where; if it's damaged `labd` refuses to start and
-says so. Upgrading from an older installation with plaintext guest passwords encrypts them
-automatically at startup (logged as "encrypted guest passwords stored in plain text").
-
-`uninstall.sh --purge` deletes `/etc/labd`, the key included.
-
-## Uninstall
-
-```sh
-sudo /usr/local/share/testlab/uninstall.sh            # or deploy/uninstall.sh
-sudo /usr/local/share/testlab/uninstall.sh --purge    # also deletes /etc/labd, data_dir, user labd
-```
-
-Uninstall stops and removes `cloudflared-testlab.service` and `/etc/cloudflared/testlab.env`
-if present (it never touches any other `cloudflared` service). It never stops or deletes a VM.
-`--purge` refuses to delete `data_dir` while any Testlab machine (`tl-*` domain) still exists.
-The `DOCKER-USER` firewall rules stay, because removing them would cut every VM on the host
-off the internet. To remove them, run
-`sudo /usr/local/libexec/testlab/testlab-docker-user --remove` *before* uninstalling.
-
-## Logs and status
-
-```sh
-journalctl -u labd -f                   # labd log
-journalctl -u cloudflared-testlab -f    # Cloudflare Tunnel log
-systemctl status labd cloudflared-testlab
-labctl doctor                           # host readiness; sudo labctl doctor also checks firewall rules
-docker logs -f testlab-guacd            # consoles
-```
-
-## Exposure options
-
-`labd` binds to `127.0.0.1:7610` only and never exposes an unauthenticated port on the LAN.
-
-- **Option A, Cloudflare Tunnel (`--expose cloudflared`, recommended default).**
-  `cloudflared-testlab.service` opens an outbound-only tunnel to Cloudflare Edge and proxies
-  `testlab.example.com` to `http://127.0.0.1:7610`. No inbound firewall ports are opened on
-  `tumbleweed`. SSE (`/api/events`, `/mcp`) and Guacamole WebSockets (`/api/console/ws`) work
-  natively with keepalives well under Cloudflare's 100s idle timeout.
-- **Option B, Caddy (`--expose caddy`).** Add `/usr/local/share/testlab/labd.Caddyfile` to
-  your Caddyfile if you want Caddy to terminate Let's Encrypt TLS directly on a custom domain
-  and proxy to `127.0.0.1:7610` (with `flush_interval -1` for SSE).
-- **Option C, local only (`--expose none`).** Keeps `labd` reachable only on `127.0.0.1:7610`.
-
-## Why it runs this way
-
-- **User `labd`, group `libvirt`.** `labd` needs `qemu:///system`, which polkit grants to the
-  `libvirt` group, outbound HTTPS (Cloudflare Access JWKS fetch and ISO downloads), and its
-  `data_dir`. It doesn't open `/dev/kvm` (QEMU does), so it isn't in `kvm`. It doesn't run
-  Docker (`install.sh` starts `guacd` as root), so it isn't in `docker`. Note that `libvirt`
-  membership is root-equivalent, as it is for anything that manages system VMs.
-- **Hardened `labd.service`.** `ProtectSystem=strict` (only `data_dir`, and library/archive
-  folders outside it, are writable), `NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, one
-  capability (`CAP_NET_ADMIN`), `@system-service` syscalls, and more. Each directive was
-  checked against what `labd` does: socket connects, `qemu-img`, `xorriso`, `tc`,
-  `/proc/meminfo`. `PrivateUsers` and `ProcSubset=pid` would break it; `labd.service` says
-  why. Existing `labd.sqlite` (and `-wal`/`-shm`) files are tightened to mode `0600` on
-  install/upgrade so only the `labd` user can read the database.
-- **Hardened `cloudflared-testlab.service`.** Runs as `DynamicUser=yes` with zero
-  capabilities, `ProtectSystem=strict`, `ProtectHome=yes`, and `PrivateDevices=yes`.
-  `TUNNEL_TOKEN` is read by systemd from `/etc/cloudflared/testlab.env` (`0600 root:root`) via
-  `EnvironmentFile=` and is never passed on the command line (invisible in `ps`).
-- **`CAP_NET_ADMIN`, nothing else.** Slow networks run `tc` on the host-side device (`vnetN`)
-  of `labd`'s own running machines. The unit grants exactly that capability
-  (`CapabilityBoundingSet=` and `AmbientCapabilities=CAP_NET_ADMIN`, so the `tc` `labd` runs
-  inherits it); `labd` is still the `labd` user with `NoNewPrivileges`. Without it, slow
-  networks show as unavailable and everything else works. Offline and isolated networks need
-  no capability: `libvirtd` applies them (link state, the `testlab-isolated-v1` network
-  filter).
-- **`testlab-docker-user.service`.** Docker sets the `FORWARD` policy to `DROP`. That unit
-  adds `DOCKER-USER -i/-o virbr+ -j ACCEPT` after Docker starts, and again whenever Docker
-  restarts. A libvirt network hook alone misses the boot race where libvirt starts before
-  Docker has created the chain.
+---
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| `401` / "Sign in required" in browser | Check `[auth.cloudflare_access]` in `/etc/labd/labd.toml` (`team_domain`, `aud`, `allowed_emails`). Verify you opened `https://testlab.example.com` through Cloudflare Access, not `http://127.0.0.1:7610`. |
-| `403` from `labd` on browser or MCP | Email is not in `allowed_emails`, `Host`/`Origin` doesn't match `allowed_hosts`/`public_origin`, or a Bearer token is missing a required scope/prefix (or hit a human-only admin route). |
-| Tunnel unreachable (`502` / `530`) | Check `systemctl status cloudflared-testlab` and `journalctl -u cloudflared-testlab -n 50`. Confirm `curl -fsS http://127.0.0.1:7610/api/health` succeeds on the host and that the tunnel's remote ingress points to `http://127.0.0.1:7610`. |
-| `cloudflared-testlab` fails to start | Confirm `/etc/cloudflared/testlab.env` exists (`0600 root:root`) with `TUNNEL_TOKEN=...` and no extra spaces, and that `cloudflared` is installed (`which cloudflared`). Re-run `sudo deploy/install.sh --skip-build`. |
-| `413` uploading an agent installer | Cloudflare Free caps HTTP request bodies at 100 MiB. Use the host-side URL download option (`POST /api/agent-profiles/{id}/installers/{os}/download`) for installers over 100 MiB. |
-| `labd` won't start | `journalctl -u labd -n 50`. Usually a config error (it names the key) or a `data_dir` it can't write: `sudo chown -R labd: <data_dir>` (only while no VM is running). |
-| "libvirt backend unavailable" in the log | `id labd` must list `libvirt`. Then `sudo systemctl restart labd`. Run `labctl doctor`. |
-| VMs have an IP but no internet | `sudo systemctl restart testlab-docker-user`, then `sudo labctl doctor`. |
-| Consoles: "console service (guacd) isn't reachable" | `docker compose -f /usr/local/share/testlab/guacd/compose.yaml up -d`. See `guacd/README.md`. |
-| Port 7610 is taken | Set `listen` in `/etc/labd/labd.toml`, update the Cloudflare Tunnel remote ingress target port to match, and re-run `sudo deploy/install.sh --skip-build`. |
+| `labd` exits at startup with advisory lock error | Another `labd` instance already holds the single-active PostgreSQL leader lock. Stop the duplicate controller before restarting. |
+| Browser console reports `guacd` unreachable | In Docker Compose, verify `docker compose -f deploy/compose.yaml ps guacd` (`guacd` shares `labd`'s loopback at `127.0.0.1:4822`). On bare metal, check `docker logs testlab-guacd`. |
+| Browser R2 ISO/pack upload fails after uploading parts | Verify the R2 bucket CORS rule includes `"ExposeHeaders": ["ETag"]` and exact `AllowedOrigins` matching `public_origin`. |
+| `403` from `labd` on browser or `/mcp` | Check `TESTLAB_DOMAIN` / `allowed_hosts` / `public_origin`, verify `CF-Connecting-IP` is stripped in `labd.Caddyfile`, and confirm API tokens carry required scopes (`lab:read`, `lab:vm`, `lab:packs`, `lab:guest`). |
+| Worker node shows offline | Check `lab-node status` and `journalctl -u lab-node -n 50` on the worker host; ensure outbound WSS to `https://<domain>/api/node/ws` is reachable. |
+| Linux KVM VMs get an IP but no internet on a Docker host | Run `sudo lab-node doctor` and `sudo lab-node service install --with-docker-user` on the KVM worker host to ensure `testlab-docker-user.service` adds `DOCKER-USER` rules for `virbr+`. |

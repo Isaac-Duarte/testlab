@@ -1,0 +1,228 @@
+# Testlab Central Control Plane (Docker Compose)
+#
+# Quick start:
+#   1. cp deploy/.env.example deploy/.env && $EDITOR deploy/.env
+#   2. Create the 32-byte encryption key (mode 0600, back it up with Postgres!):
+#        mkdir -p deploy/secrets && chmod 700 deploy/secrets
+#        od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > deploy/secrets/labd_key
+#        printf '\n' >> deploy/secrets/labd_key
+#        chmod 600 deploy/secrets/labd_key
+#   3. docker compose -f deploy/compose.yaml up -d
+#   4. Optional Cloudflare Tunnel (CGNAT / no inbound port 443):
+#        docker compose -f deploy/compose.yaml --profile cloudflared up -d
+#
+# Artifact storage sizing:
+# - Cloudflare R2 (recommended primary): controller local disk needs only ~1-5 GiB
+#   (PostgreSQL, logs, short .guac recordings). Multi-GiB ISOs, golden images, archives,
+#   and pack artifacts transfer directly between lab-node/browsers and R2 with zero WAN
+#   hairpinning and zero R2 egress fees.
+# - LocalFS fallback (air-gapped / single-host LAN): plan ~100-160 GiB centrally for a
+#   minimal 2-Windows + 2-Linux lab, or ~250-500+ GiB for a full 4-Windows catalog plus
+#   custom images, compressed archives, and in-flight .staging/ transfers.
+#
+# Security invariants:
+# - `labd` loads its 32-byte ChaCha20-Poly1305 encryption key from Docker secret
+#   `/run/secrets/labd_key` (mode 0600). Never pass the encryption key as an env var
+#   (env vars leak into `docker inspect`).
+# - `guacd` shares `labd`'s container loopback via `network_mode: service:labd`
+#   (zero host networking, zero host ports exposed). `labd` dials `127.0.0.1:4822` and
+#   `guacd` dials `labd`'s lazy `TcpBridge` on `127.0.0.1:<ephemeral>`.
+# - Compute workloads (KVM/libvirt on Linux, Tart on macOS) run on outbound `lab-node`
+#   worker daemons (see `deploy/install-node.sh` and `deploy/README.md`).
+
+name: testlab
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    init: true
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-testlab}
+      POSTGRES_USER: ${POSTGRES_USER:-testlab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - testlab
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  labd:
+    image: ${TESTLAB_IMAGE:-ghcr.io/testlab-dev/labd:latest}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    secrets:
+      - source: labd_key
+        target: /run/secrets/labd_key
+        uid: "10001"
+        gid: "10001"
+        mode: 0600
+    environment:
+      LABD_LISTEN: 0.0.0.0:7610
+      LABD_DATA_DIR: /var/lib/testlab
+      LABD_KEY_FILE: /run/secrets/labd_key
+      LABD_DATABASE_URL: postgres://${POSTGRES_USER:-testlab}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/${POSTGRES_DB:-testlab}
+      LABD_GUACD_ADDR: 127.0.0.1:4822
+      LABD_PUBLIC_ORIGIN: https://${TESTLAB_DOMAIN:?set TESTLAB_DOMAIN in deploy/.env}
+      LABD_ALLOWED_HOSTS: ${TESTLAB_DOMAIN:?set TESTLAB_DOMAIN in deploy/.env},127.0.0.1:7610,labd:7610
+      # Trusted reverse-proxy CIDRs (loopback + Docker Compose bridge; narrow to your bridge subnet if desired).
+      LABD_TRUSTED_PROXIES: ${LABD_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12}
+      RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
+      # Optional Cloudflare R2 / S3-compatible artifact store (leave unset for LocalFS fallback).
+      # See deploy/.env.example and deploy/README.md for required R2 CORS & 1-day lifecycle rules.
+      LABD_ARTIFACTS_BACKEND: ${LABD_ARTIFACTS_BACKEND:-local_fs}
+      LABD_R2_ACCOUNT_ID: ${LABD_R2_ACCOUNT_ID:-}
+      LABD_R2_BUCKET: ${LABD_R2_BUCKET:-}
+      LABD_R2_ENDPOINT: ${LABD_R2_ENDPOINT:-}
+      LABD_R2_ACCESS_KEY_ID: ${LABD_R2_ACCESS_KEY_ID:-}
+      LABD_R2_SECRET_ACCESS_KEY: ${LABD_R2_SECRET_ACCESS_KEY:-}
+      # Optional Cloudflare Access auth adapter (used with --profile cloudflared).
+      LABD_CF_TEAM_DOMAIN: ${LABD_CF_TEAM_DOMAIN:-}
+      LABD_CF_AUD: ${LABD_CF_AUD:-}
+      LABD_ALLOWED_EMAILS: ${LABD_ALLOWED_EMAILS:-}
+    # Loopback-only bind so a co-located host `lab-node` can join `http://127.0.0.1:7610`
+    # without exposing `labd` on the LAN. External traffic enters through `caddy` (or `cloudflared`).
+    ports:
+      - "127.0.0.1:7610:7610"
+    volumes:
+      - labd_data:/var/lib/testlab
+      # Optional: mount a custom labd.toml read-only for advanced settings (e.g. packs_dir).
+      # - ./labd.toml:/etc/labd/labd.toml:ro
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:7610/healthz >/dev/null || curl -fsS http://127.0.0.1:7610/api/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - testlab
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  guacd:
+    # Version 1.6.0 matches guacamole-common-js 1.6.0 in web/package.json.
+    # Shares labd's network namespace so 127.0.0.1:4822 and labd's ephemeral TcpBridge
+    # ports stay private to labd + guacd (no host networking, no published ports).
+    image: guacamole/guacd:1.6.0
+    restart: unless-stopped
+    init: true
+    network_mode: service:labd
+    depends_on:
+      labd:
+        condition: service_started
+    command: ["-b", "127.0.0.1", "-l", "4822"]
+    environment:
+      LOG_LEVEL: ${GUACD_LOG_LEVEL:-info}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 4822 || exit 1"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    init: true
+    depends_on:
+      labd:
+        condition: service_healthy
+    environment:
+      TESTLAB_DOMAIN: ${TESTLAB_DOMAIN:?set TESTLAB_DOMAIN in deploy/.env}
+      TESTLAB_UPSTREAM: labd:7610
+      ACME_EMAIL: ${ACME_EMAIL:-}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./labd.Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - testlab
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  cloudflared:
+    # Optional Cloudflare Tunnel ingress for CGNAT / environments without inbound port 443.
+    # Enable with: docker compose -f deploy/compose.yaml --profile cloudflared up -d
+    # Point your remote tunnel ingress at http://labd:7610.
+    image: cloudflare/cloudflared:latest
+    profiles:
+      - cloudflared
+    restart: unless-stopped
+    init: true
+    depends_on:
+      labd:
+        condition: service_healthy
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:?set CF_TUNNEL_TOKEN in deploy/.env when using --profile cloudflared}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - testlab
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+secrets:
+  labd_key:
+    file: ${LABD_KEY_HOST_PATH:-./secrets/labd_key}
+
+volumes:
+  postgres_data:
+  labd_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  testlab:
+    driver: bridge

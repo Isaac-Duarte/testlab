@@ -1,22 +1,31 @@
-# guacd: the Guacamole proxy daemon labd tunnels browser consoles through (ADR-0001).
+# Standalone guacd for bare-metal `labd` installations.
+#
+# NOTE: In the primary Docker Compose deployment (`deploy/compose.yaml`), `guacd` runs
+# alongside `labd` using `network_mode: service:labd` (sharing `labd`'s container loopback
+# with zero published host ports). You only need this standalone file when running `labd`
+# natively on bare metal via `deploy/install.sh` or `labd init`.
+#
 # Image version 1.6.0 matches guacamole-common-js 1.6.0 in web/package.json.
 #
 #   docker compose -f deploy/guacd/compose.yaml up -d
 #
-# Host networking is required: VNC/SPICE consoles listen on the host's 127.0.0.1 and
-# RDP/SSH consoles are guest IPs on virbr0; a bridged container could reach neither.
-# guacd must therefore bind to loopback only, so port 4822 is never exposed on the LAN or
-# any external interface. The image has no env var for the bind address: its entrypoint runs
-# `guacd -f -b 0.0.0.0 -L $LOG_LEVEL "$@"`, and the `-b` given in `command` below comes
-# later on the command line, so it wins.
+# Security:
+# - Uses a bridged network (zero host networking) and publishes port 4822 ONLY on host
+#   loopback (`127.0.0.1:4822:4822`) so unauthenticated guacd is never exposed on the LAN.
+# - `extra_hosts` provides `host.docker.internal` so guacd can dial bare-metal `labd`'s
+#   ephemeral `TcpBridge` tunnels when configured.
+
 name: testlab-guacd
 
 services:
   guacd:
     image: guacamole/guacd:1.6.0
     container_name: testlab-guacd
-    network_mode: host
-    command: ["-b", "127.0.0.1", "-l", "4822"]
+    ports:
+      - "127.0.0.1:4822:4822"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: ["-b", "0.0.0.0", "-l", "4822"]
     environment:
       LOG_LEVEL: info
     restart: unless-stopped

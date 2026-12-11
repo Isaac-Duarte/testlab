@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
-# Remove Testlab's service, binaries and plumbing. Keeps /etc/labd and the data directory
-# (VM disks, the database) unless --purge. Never stops, deletes or undefines any VM.
+# Remove the Testlab central controller (`labd` + `labctl`), systemd service, and shared files.
+# Keeps `/etc/labd` and controller `data_dir` unless `--purge` is passed.
+#
+# Never stops, deletes, or touches VMs, and leaves any co-located `lab-node` worker daemon
+# untouched (use `sudo lab-node leave` separately to deregister a compute worker).
 #
 #   sudo deploy/uninstall.sh            (also installed as /usr/local/share/testlab/uninstall.sh)
 #   deploy/uninstall.sh --dry-run
-#   sudo deploy/uninstall.sh --purge    also delete /etc/labd, data_dir and the labd user
+#   sudo deploy/uninstall.sh --purge    also delete /etc/labd, controller data_dir, and user labd
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 Usage: sudo deploy/uninstall.sh [options]
 
-Remove Testlab's service, binaries and plumbing. Keeps /etc/labd and the data
-directory (VM disks, the database) unless --purge is given. Never stops,
-deletes or undefines any VM.
+Remove the Testlab central controller (`labd` + `labctl`), its systemd unit, and shared
+deploy files. Keeps `/etc/labd` and controller `data_dir` unless `--purge` is given.
+Never touches VMs or a co-located `lab-node` worker (run `lab-node leave` separately).
 
   --dry-run            Print every step and command; change nothing (no root needed).
-  --purge              Also delete /etc/labd, data_dir and the labd system user.
+  --purge              Also delete /etc/labd, controller data_dir, and the labd system user.
   -h, --help           This help.
 EOF
 }
@@ -38,12 +41,9 @@ info() { printf '  %s\n' "$*"; }
 warn() { printf '  %s▲ %s%s\n' "$Y" "$*" "$N"; }
 die() { printf '\n%s✘ %s%s\n' "$R" "$1" "$N" >&2; [[ -n "${2:-}" ]] && printf '  Fix: %s\n' "$2" >&2; exit 1; }
 run() { printf '  %s+ %s%s\n' "$D" "$(printf '%q ' "$@")" "$N"; ((DRY_RUN)) || "$@"; }
-# Like run, but a failure (e.g. already gone) is only reported.
 try() { run "$@" || warn "(ignored: '$1' failed; probably already removed)"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-# Value of a top-level `key = "string"` in a TOML file (stops at the first [table] header;
-# last uncommented assignment wins).
 toml_get() { # file key
   [[ -r "$1" ]] || return 0
   awk -v k="$2" '
@@ -71,36 +71,19 @@ fi
 
 CONFIG=/etc/labd/labd.toml
 DATA_DIR="$(toml_get "$CONFIG" data_dir)"
-DATA_DIR="${DATA_DIR:-/srv/controlup/testlab-data}"
+DATA_DIR="${DATA_DIR:-/var/lib/testlab}"
 DATA_DIR="$(realpath -m -- "$DATA_DIR")"
 DATA_DIR="${DATA_DIR%/}"
 LIB_DIR="$(toml_get "$CONFIG" library_dir)"
 ARCH_DIR="$(toml_get "$CONFIG" archive_dir)"
-DB_PATH="$(toml_get "$CONFIG" db_path)"
 SVC_USER="$(sed -n 's/^User=//p' /etc/systemd/system/labd.service.d/10-install.conf 2>/dev/null | tail -n 1 || true)"
 SVC_USER="${SVC_USER:-labd}"
 
-# --purge checks come first, so a refusal leaves everything installed.
+# Guard against a bad data_dir before removing anything.
 if ((PURGE)); then
-  # Deleting data_dir deletes Testlab machines' disks. Refuse while any is still defined in
-  # libvirt (tl-* domains), rather than leave VMs pointing at missing disks. Nothing here
-  # ever touches a VM itself.
-  if ! have virsh; then
-    die "Can't check for Testlab VMs (virsh missing), so nothing was removed." "Delete it by hand once you're sure no VM uses it."
-  fi
-  if ! domains="$(virsh -c qemu:///system list --all --name 2>/dev/null)"; then
-    die "Can't ask libvirt which VMs exist, so nothing was removed." "Start libvirtd and re-run with --purge."
-  fi
-  tl="$(grep '^tl-' <<<"$domains" || true)"
-  if [[ -n "$tl" ]]; then
-    die "Testlab machines still exist: $(tr '\n' ' ' <<<"$tl")- their disks are in $DATA_DIR, so nothing was removed." \
-      "Delete them in the portal first (or virsh undefine them yourself), then re-run with --purge."
-  fi
-  # Guard against a bad data_dir: canonicalized path must be at least two levels deep and
-  # never a system root, top-level home directory, or shared parent directory.
   unsafe_dir=0
   case "$DATA_DIR" in
-    "" | / | /bin | /boot | /dev | /etc | /home | /lib | /lib64 | /mnt | /opt | /proc | /root | /run | /sbin | /srv | /sys | /tmp | /usr | /var | /srv/controlup | /usr/local | /var/lib)
+    "" | / | /bin | /boot | /dev | /etc | /home | /lib | /lib64 | /mnt | /opt | /proc | /root | /run | /sbin | /srv | /sys | /tmp | /usr | /var | /usr/local | /var/lib)
       unsafe_dir=1
       ;;
   esac
@@ -111,16 +94,16 @@ fi
 
 dry_note=
 ((DRY_RUN)) && dry_note=' (DRY RUN: nothing will be changed)'
-printf '%sTestlab uninstall%s%s\n' "$B" "$N" "$dry_note"
+printf '%sTestlab controller uninstall%s%s\n' "$B" "$N" "$dry_note"
 
-printf '\n%s[1/5] Stop and remove the labd service%s\n' "$B" "$N"
+printf '\n%s[1/4] Stop and remove the labd controller service%s\n' "$B" "$N"
 if have systemctl; then
   try systemctl disable --now labd.service
   run rm -f /etc/systemd/system/labd.service
   run rm -rf /etc/systemd/system/labd.service.d
 fi
 
-printf '\n%s[2/5] Stop and remove the Cloudflare Tunnel service%s\n' "$B" "$N"
+printf '\n%s[2/4] Stop and remove optional Cloudflare Tunnel service%s\n' "$B" "$N"
 cf_removed=0
 if have systemctl && [[ -f /etc/systemd/system/cloudflared-testlab.service || -d /etc/systemd/system/cloudflared-testlab.service.d ]]; then
   try systemctl disable --now cloudflared-testlab.service
@@ -134,13 +117,13 @@ if [[ -f /etc/cloudflared/testlab.env || -L /etc/cloudflared/testlab.env ]]; the
 fi
 if ((cf_removed)); then
   info "Removed Testlab's cloudflared-testlab.service and /etc/cloudflared/testlab.env (other cloudflared services were left untouched)."
-  info "If you no longer need it, remove the Cloudflare Tunnel, DNS CNAME, and Access apps in Cloudflare."
 else
   info "no cloudflared-testlab.service or /etc/cloudflared/testlab.env installed"
 fi
-info "If you added the Caddy snippet (labd.Caddyfile) to your Caddy config, remove it yourself."
+info "If you added labd.Caddyfile to your Caddy config, remove that snippet yourself."
+have systemctl && run systemctl daemon-reload
 
-printf '\n%s[3/5] guacd (browser consoles)%s\n' "$B" "$N"
+printf '\n%s[3/4] Standalone guacd (browser consoles)%s\n' "$B" "$N"
 containers=
 if have docker; then
   containers="$(docker ps -a --format '{{.Names}}' 2>/dev/null || true)"
@@ -152,30 +135,25 @@ if grep -qx testlab-guacd <<<"$containers"; then
     try docker rm -f testlab-guacd
   fi
 else
-  info "no testlab-guacd container"
+  info "no standalone testlab-guacd container"
 fi
 
-printf '\n%s[4/5] Firewall unit%s\n' "$B" "$N"
-if have systemctl && [[ -f /etc/systemd/system/testlab-docker-user.service ]]; then
-  # The live DOCKER-USER rules stay: removing them would cut the internet off every VM on
-  # this host, including ones Testlab never managed. To remove them anyway:
-  #   sudo /usr/local/libexec/testlab/testlab-docker-user --remove   (before running this)
-  try systemctl disable testlab-docker-user.service
-  run rm -f /etc/systemd/system/testlab-docker-user.service
-fi
-info "The DOCKER-USER rules for virbr+ are left in place so existing VMs keep their network."
-have systemctl && run systemctl daemon-reload
-
-printf '\n%s[5/5] Binaries and shared files%s\n' "$B" "$N"
+printf '\n%s[4/4] Controller binaries and shared files%s\n' "$B" "$N"
 run rm -f /usr/local/bin/labd /usr/local/bin/labctl
-run rm -rf /usr/local/libexec/testlab
 run rm -rf /usr/local/share/testlab
 
+if [[ -x /usr/local/bin/lab-node || -f /etc/systemd/system/lab-node.service ]]; then
+  info "Co-located lab-node worker and testlab-docker-user helper were left intact."
+  info "To deregister and remove the worker service without touching VMs, run: sudo lab-node leave"
+else
+  run rm -rf /usr/local/libexec/testlab
+fi
+
 if ((PURGE)); then
-  printf '\n%s--purge: config, data and user%s\n' "$B" "$N"
+  printf '\n%s--purge: config, controller data, and user%s\n' "$B" "$N"
   run rm -rf -- "$DATA_DIR"
   run rm -rf /etc/labd
-  for extra_label_path in "library_dir:$LIB_DIR" "archive_dir:$ARCH_DIR" "db_path:$DB_PATH"; do
+  for extra_label_path in "library_dir:$LIB_DIR" "archive_dir:$ARCH_DIR"; do
     extra_label="${extra_label_path%%:*}"
     extra_path="${extra_label_path#*:}"
     if [[ -n "$extra_path" && "$extra_path" != "$DATA_DIR" && "$extra_path" != "$DATA_DIR"/* ]]; then
@@ -185,10 +163,11 @@ if ((PURGE)); then
   if [[ "$SVC_USER" == labd ]] && id labd >/dev/null 2>&1; then
     try userdel labd
   else
-    info "user '$SVC_USER' kept (install.sh didn't create it); remove it from 'libvirt' with: gpasswd -d $SVC_USER libvirt"
+    info "user '$SVC_USER' kept (install.sh didn't create it)"
   fi
+  info "PostgreSQL databases and any Cloudflare R2 bucket objects were NOT deleted; remove them separately if desired."
 else
-  info "Kept: /etc/labd and $DATA_DIR (database and VM disks). --purge deletes them."
+  info "Kept: /etc/labd and $DATA_DIR. Pass --purge to delete them."
 fi
 
-printf '\n%sDone.%s VMs were not touched.\n' "$B" "$N"
+printf '\n%sDone.%s VMs and worker nodes were not touched.\n' "$B" "$N"

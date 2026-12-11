@@ -1,0 +1,4 @@
+# Keep local secrets and operator .env out of git while tracking the template.
+.env
+secrets/
+!.env.example

@@ -1,37 +1,23 @@
-# Testlab portal daemon. Installed by deploy/install.sh to /etc/systemd/system/labd.service.
-# install.sh also writes labd.service.d/10-install.conf, which sets User=/Group= and
-# ReadWritePaths= from the configured data_dir (plus library_dir/archive_dir, or their
-# drive's mountpoint, when those are elsewhere: docs/storage.md). Edit that drop-in, not
-# this file; re-run `sudo deploy/install.sh --skip-build` after moving storage.
+# Testlab central control-plane daemon (pure controller `labd`).
+# Installed by `deploy/install.sh` to `/etc/systemd/system/labd.service`.
+# `install.sh` also writes `labd.service.d/10-install.conf` with User=/Group= and
+# ReadWritePaths= derived from `/etc/labd/labd.toml`. Edit that drop-in (or re-run
+# `sudo deploy/install.sh --skip-build`), not this unit file directly.
 #
-# Hardening: every directive below was checked against what labd does at runtime:
-# - connects to the libvirt unix socket qemu:///system (/run/libvirt/libvirt-sock,
-#   authorised by polkit because the service user is in the `libvirt` group).
-#   connect() on a socket doesn't need a writable filesystem, so ProtectSystem=strict is fine;
-# - runs qemu-img (disks under data_dir) and xorriso (unattended seed ISOs);
-# - reads /proc/meminfo and stats data_dir (and /var/lib/libvirt/qemu/save for hibernation
-#   free-space preflight; libvirtd/QEMU writes saved RAM images there, not labd);
-# - listens on loopback TCP, and talks to guacd on 127.0.0.1:4822;
-# - runs `tc` on the host-side device (vnetN) of its own running machines for slow
-#   networks. That is the only reason for CAP_NET_ADMIN below: labd keeps it as an
-#   ambient capability so the tc it runs gets it too. Nothing else changes: labd stays the
-#   unprivileged `labd` user, NoNewPrivileges stays on, and it gets no other capability.
-#   Offline and isolated networks need none (libvirtd applies them).
-# - PrivateDevices=yes is safe: labd never opens /dev/kvm or physical block devices (libvirtd
-#   spawns QEMU/swtpm itself), tc uses AF_NETLINK + CAP_NET_ADMIN (PrivateDevices only drops
-#   CAP_MKNOD/CAP_SYS_RAWIO and blocks @raw-io), and qemu-img/xorriso use regular files.
-#   (On btrfs mounts, storage/fs.rs's optional /dev/* fallback for informational SSD/USB
-#   badges degrades gracefully to unknown; ext4/xfs use /sys/dev/block/<maj:min>.)
-# Deliberately NOT used:
-# - PrivateUsers=: libvirtd/polkit must see the real uid and its libvirt group membership.
-# - ProcSubset=pid: hides /proc/meminfo, which admission control reads.
-# - IPAddressDeny=: labd fetches Cloudflare Access JWKS (/cdn-cgi/access/certs) and
-#   downloads ISOs and cloud images over HTTPS.
+# Pure-controller security posture (DISTRIBUTED-DESIGN.md §1.1 & §7.1):
+# - Zero hypervisor coupling: does NOT belong to `libvirt`, does NOT run `qemu-img`,
+#   `xorriso`, or `tc`, and holds ZERO Linux capabilities (no `CAP_NET_ADMIN`).
+# - All compute workloads (Linux KVM/libvirt and macOS Tart) run on outbound `lab-node`
+#   worker daemons (managed separately via `lab-node service install`).
+# - Connects to PostgreSQL 17 (`database_url`), `guacd` on loopback (`127.0.0.1:4822`),
+#   and outbound HTTPS (Cloudflare R2 / optional Cloudflare Access JWKS / pack downloads).
+# - Reads its 32-byte ChaCha20-Poly1305 encryption key from `/etc/labd/key` (mode 0600,
+#   owned by `labd:labd`).
 [Unit]
-Description=Testlab portal daemon (labd)
+Description=Testlab central controller daemon (labd)
 Documentation=file:///usr/local/share/testlab/README.md
-Wants=network-online.target
-After=network-online.target libvirtd.service virtqemud.service docker.service testlab-docker-user.service
+Wants=network-online.target postgresql.service
+After=network-online.target postgresql.service
 StartLimitIntervalSec=60s
 StartLimitBurst=5
 
@@ -43,20 +29,17 @@ ExecStart=/usr/local/bin/labd --config /etc/labd/labd.toml
 Environment=RUST_LOG=info,sqlx=warn
 Restart=on-failure
 RestartSec=5s
-# Lets SSE streams drain; jobs still running are marked failed on next start.
+# Allow SSE streams, console tunnels, and PostgreSQL leader lock keepalive to drain cleanly.
 TimeoutStopSec=30s
-# Machine directories must stay traversable by the qemu user (libvirt relabels the files).
-UMask=0022
+UMask=0027
 
 # --- Hardening ---
-NoNewPrivileges=yes
-# Only CAP_NET_ADMIN: needed to run tc on its machines' vnet devices (slow networks).
-CapabilityBoundingSet=CAP_NET_ADMIN
-AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
-ReadWritePaths=/srv/controlup/testlab-data
-# Read-only rather than hidden, so ISOs kept in a home directory can still be read.
-ProtectHome=read-only
+ReadWritePaths=/var/lib/testlab
+ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
@@ -73,7 +56,7 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 KeyringMode=private
 RemoveIPC=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM

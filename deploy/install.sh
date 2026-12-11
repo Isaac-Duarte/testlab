@@ -1,42 +1,47 @@
 #!/usr/bin/env bash
-# Install or upgrade Testlab (labd + labctl) on this host. Safe to re-run: every step checks
-# what's already there, and an upgrade is just running it again from a newer checkout.
+# Install or upgrade the pure-controller Testlab server (`labd` + `labctl`) on bare metal.
+# Safe to re-run: every step is idempotent, and an upgrade is just running it again from a
+# newer checkout.
 #
-#   sudo deploy/install.sh             install / upgrade, expose via Cloudflare Tunnel
+# Compute workloads (Linux KVM/libvirt and macOS Tart) run separately on outbound `lab-node`
+# worker daemons — install and enroll workers with `deploy/install-node.sh` + `lab-node join`.
+# For container deployments (recommended), see `deploy/compose.yaml` and `deploy/README.md`.
+#
+#   sudo deploy/install.sh             install / upgrade, expose via Caddy (default)
 #   deploy/install.sh --dry-run        print what it would do; changes nothing, no root needed
 #   deploy/install.sh --help           all options
-#
-# See deploy/README.md for the quick start, upgrade, uninstall and troubleshooting.
 set -Eeuo pipefail
 
 usage() {
   cat <<'EOF'
 Usage: sudo deploy/install.sh [options]
 
+Install or upgrade the pure-controller Testlab server (`labd` + `labctl`) on bare metal.
+Compute nodes run separately via `deploy/install-node.sh` and `lab-node join`.
+
   --dry-run                    Print every step and command; change nothing (no root needed).
   --user NAME                  Run labd as NAME (default: labd, a system user created if missing).
-                               An existing login user works too (it's added to the libvirt group).
-  --expose MODE                cloudflared (default): Cloudflare Tunnel (cloudflared-testlab.service)
-                               caddy: don't expose; print the Caddy snippet to add yourself
-                               none:  don't expose (labd stays on 127.0.0.1 only)
+                               `labd` is a pure controller and is NOT added to the `libvirt` group.
+  --expose MODE                caddy (default): print instructions for bundled labd.Caddyfile
+                               cloudflared:     install optional cloudflared-testlab.service
+                               none:            don't expose (labd stays on 127.0.0.1 only)
   --public-url URL             Public portal URL (e.g. https://testlab.example.com). Used to set
                                public_origin and allowed_hosts in an initial /etc/labd/labd.toml.
+  --database-url URL           PostgreSQL 17 connection URL (postgres://...) for an initial
+                               /etc/labd/labd.toml.
   --tunnel-token-file PATH     File containing the Cloudflare Tunnel token (raw token, or an env
-                               file with TUNNEL_TOKEN= / CF_TUNNEL_TOKEN=). Installed to
-                               /etc/cloudflared/testlab.env (mode 0600, root-owned) and enables
-                               cloudflared-testlab.service.
-  --cf-team-domain DOMAIN      Cloudflare Access team domain (e.g. team.cloudflareaccess.com)
-                               for an initial /etc/labd/labd.toml.
-  --cf-aud AUD                 Cloudflare Access application AUD tag for an initial
-                               /etc/labd/labd.toml (repeatable or comma-separated).
-  --allowed-email EMAIL        Allowlisted email for Cloudflare Access in an initial
-                               /etc/labd/labd.toml (repeatable or comma-separated).
-  --skip-build                 Install the binaries already in target/release (no npm/cargo run).
+                               file with TUNNEL_TOKEN= / CF_TUNNEL_TOKEN=). Used with
+                               --expose cloudflared; installed to /etc/cloudflared/testlab.env
+                               (mode 0600, root-owned) and enables cloudflared-testlab.service.
+  --cf-team-domain DOMAIN      Optional Cloudflare Access team domain for an initial labd.toml.
+  --cf-aud AUD                 Optional Cloudflare Access AUD tag (repeatable or comma-separated).
+  --allowed-email EMAIL        Optional allowlisted email for Cloudflare Access (repeatable or CSV).
+  --skip-build                 Install binaries already in target/release (no npm/cargo run).
   --skip-doctor                Don't run `labctl doctor` first.
   --force                      Continue even if `labctl doctor` reports failures, or dev settings
-                               are on in labd.toml.
+                               are enabled in labd.toml.
   --destdir DIR                Test install into DIR (a fake root): copies files only; no user,
-                               systemd, Docker, firewall or tunnel service changes; no root needed.
+                               systemd, Docker, or tunnel service changes; no root needed.
   -h, --help                   This help.
 EOF
 }
@@ -45,8 +50,9 @@ EOF
 ORIG_ARGS=("$@")
 DRY_RUN=0
 SVC_USER=labd
-EXPOSE=cloudflared
+EXPOSE=caddy
 PUBLIC_URL=
+DATABASE_URL=
 TUNNEL_TOKEN_FILE=
 CF_TEAM_DOMAIN=
 CF_AUDS=()
@@ -88,8 +94,9 @@ while (($#)); do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
     --user) SVC_USER="${2:?--user needs a name}"; shift ;;
-    --expose) EXPOSE="${2:?--expose needs cloudflared|caddy|none}"; shift ;;
+    --expose) EXPOSE="${2:?--expose needs caddy|cloudflared|none}"; shift ;;
     --public-url) PUBLIC_URL="${2:?--public-url needs a URL}"; shift ;;
+    --database-url) DATABASE_URL="${2:?--database-url needs a PostgreSQL URL}"; shift ;;
     --tunnel-token-file) TUNNEL_TOKEN_FILE="${2:?--tunnel-token-file needs a path}"; shift ;;
     --cf-team-domain) CF_TEAM_DOMAIN="${2:?--cf-team-domain needs a domain}"; shift ;;
     --cf-aud) append_csv_items CF_AUDS "${2:?--cf-aud needs an AUD tag}"; shift ;;
@@ -105,14 +112,21 @@ while (($#)); do
 done
 
 case "$EXPOSE" in
-  cloudflared | caddy | none) ;;
-  *) echo "--expose must be cloudflared, caddy or none" >&2; exit 64 ;;
+  caddy | cloudflared | none) ;;
+  *) echo "--expose must be caddy, cloudflared or none" >&2; exit 64 ;;
 esac
 
 if [[ -n "$PUBLIC_URL" ]]; then
   PUBLIC_URL="${PUBLIC_URL%/}"
   if [[ ! "$PUBLIC_URL" =~ ^https?://[A-Za-z0-9._:-]+$ ]]; then
     echo "--public-url must be an origin like https://testlab.example.com (no path), got: $PUBLIC_URL" >&2
+    exit 64
+  fi
+fi
+
+if [[ -n "$DATABASE_URL" ]]; then
+  if [[ "$DATABASE_URL" != postgres://* && "$DATABASE_URL" != postgresql://* ]]; then
+    echo "--database-url must start with postgres:// or postgresql://" >&2
     exit 64
   fi
 fi
@@ -154,11 +168,10 @@ if [[ -t 1 ]]; then B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' D=$'\e[2m' N=
 STEPS=(
   "Preflight: tools, root, repository"
   "Build the web UI, docs and release binaries"
-  "Check the host (labctl doctor)"
-  "Install labd and labctl"
-  "Service user"
-  "Config (/etc/labd/labd.toml) and data directory"
-  "Firewall: let VM traffic through Docker (DOCKER-USER)"
+  "Check controller readiness (labctl doctor)"
+  "Install labd, labctl, and deploy assets"
+  "Service user (pure controller, no libvirt group)"
+  "Config (/etc/labd/labd.toml), encryption key, and data directory"
   "guacd (browser consoles)"
   "systemd unit: enable and (re)start labd"
   "Expose the portal"
@@ -185,13 +198,10 @@ die() { # message, fix hint
   [[ -n "${2:-}" ]] && printf '  Fix: %s\n' "$2" >&2
   exit 1
 }
-# Show a command, and run it unless --dry-run.
 run() {
   printf '  %s+ %s%s\n' "$D" "$(printf '%q ' "$@")" "$N"
   ((DRY_RUN)) || "$@"
 }
-# A command that changes system state (users, systemd, Docker, firewall, tunnel service):
-# also skipped in a --destdir test install.
 sys() {
   if [[ -n "$DESTDIR" ]]; then
     printf '  %s(destdir: skip) %s%s\n' "$D" "$(printf '%q ' "$@")" "$N"
@@ -218,6 +228,22 @@ write_file() { # path mode
     chmod "$mode" "$tmp"
     mv -f -- "$tmp" "$path"
   fi
+}
+# Write stdin containing sensitive values (e.g. database_url password) atomically without echoing on --dry-run.
+write_secret_file() { # path mode description
+  local path="$1" mode="$2" desc="$3" content tmp dir
+  content="$(cat)"
+  printf '  %s+ write %s (mode %s, %s)%s\n' "$D" "$path" "$mode" "$desc" "$N"
+  if ((DRY_RUN)); then
+    return 0
+  fi
+  dir="$(dirname "$path")"
+  install -d -m 750 "$dir"
+  tmp="$(umask 077 && mktemp "$dir/.tmp.XXXXXX")"
+  TMP_FILES+=("$tmp")
+  (umask 077 && printf '%s\n' "$content" >"$tmp")
+  chmod "$mode" "$tmp"
+  mv -f -- "$tmp" "$path"
 }
 have() { command -v "$1" >/dev/null 2>&1; }
 on_error() {
@@ -275,7 +301,6 @@ toml_is_true() { # file key
   ' "$1"
 }
 
-# Escape a string for a TOML double-quoted literal.
 toml_quote() {
   local s="$1"
   s="${s//\\/\\\\}"
@@ -283,7 +308,6 @@ toml_quote() {
   printf '"%s"' "$s"
 }
 
-# Format a Bash array as a TOML array of double-quoted strings.
 toml_array() {
   local out="[" first=1 item
   for item in "$@"; do
@@ -298,7 +322,6 @@ toml_array() {
 # Extract a Cloudflare Tunnel token from a file containing either:
 # - an env assignment (`TUNNEL_TOKEN=...` or `CF_TUNNEL_TOKEN=...`, with optional `export`), or
 # - a single raw token line.
-# Never prints the token on error.
 extract_tunnel_token() { # path
   local path="$1" line stripped val="" raw_count=0 raw_line=""
   [[ -r "$path" ]] || return 1
@@ -334,8 +357,6 @@ extract_tunnel_token() { # path
   printf '%s' "$val"
 }
 
-# Write /etc/cloudflared/testlab.env atomically with mode 0600, owned by root:root.
-# Never prints the token value (safe under --dry-run).
 write_tunnel_env() { # dest_path token
   local path="$1" token="$2" dir tmp
   printf '  %s+ write %s (mode 0600, TUNNEL_TOKEN=<redacted>)%s\n' "$D" "$path" "$N"
@@ -354,12 +375,19 @@ write_tunnel_env() { # dest_path token
   mv -f -- "$tmp" "$path"
 }
 
-# Render an initial labd.toml from labd.example.toml, applying any public URL and
-# Cloudflare Access settings without creating duplicate keys or duplicate TOML tables.
+# Render an initial labd.toml from labd.example.toml, overriding data_dir, database_url,
+# public_origin/allowed_hosts, and optional Cloudflare Access settings cleanly.
 render_initial_config() { # example_path
   local example="$1"
-  local public_host="" set_pub=0 set_cf=0
-  local pub_origin_line="" allowed_hosts_line="" cf_block=""
+  local public_host="" set_pub=0 set_db=0 set_cf=0
+  local pub_origin_line="" allowed_hosts_line="" db_url_line="" data_dir_line="" cf_block=""
+
+  data_dir_line="data_dir = $(toml_quote "$DATA_DIR")"
+
+  if [[ -n "$DATABASE_URL" ]]; then
+    db_url_line="database_url = $(toml_quote "$DATABASE_URL")"
+    set_db=1
+  fi
 
   if [[ -n "$PUBLIC_URL" ]]; then
     local -a hosts=()
@@ -398,20 +426,33 @@ render_initial_config() { # example_path
   fi
 
   awk \
+    -v data_dir_line="$data_dir_line" \
+    -v set_db="$set_db" \
+    -v db_url_line="$db_url_line" \
     -v set_pub="$set_pub" \
     -v pub_origin_line="$pub_origin_line" \
     -v allowed_hosts_line="$allowed_hosts_line" \
     -v set_cf="$set_cf" \
     '
-    BEGIN { in_table = 0; skip_cf = 0; emitted_pub = 0 }
+    BEGIN { in_table = 0; skip_cf = 0; emitted_pub = 0; emitted_data = 0; emitted_db = 0 }
     /^[[:space:]]*\[/ {
-      if (!in_table && set_pub && !emitted_pub) {
-        print ""
-        print "# Configured by deploy/install.sh"
-        print pub_origin_line
-        print allowed_hosts_line
-        print ""
-        emitted_pub = 1
+      if (!in_table) {
+        if (!emitted_data) {
+          print data_dir_line
+          emitted_data = 1
+        }
+        if (set_db && !emitted_db) {
+          print db_url_line
+          emitted_db = 1
+        }
+        if (set_pub && !emitted_pub) {
+          print ""
+          print "# Configured by deploy/install.sh"
+          print pub_origin_line
+          print allowed_hosts_line
+          print ""
+          emitted_pub = 1
+        }
       }
       in_table = 1
       if (set_cf && $0 ~ /^[[:space:]]*\[auth\.cloudflare_access\][[:space:]]*(#.*)?$/) {
@@ -421,14 +462,28 @@ render_initial_config() { # example_path
       skip_cf = 0
     }
     skip_cf { next }
+    !in_table && $0 ~ /^[[:space:]]*data_dir[[:space:]]*=/ {
+      print data_dir_line
+      emitted_data = 1
+      next
+    }
+    !in_table && set_db && $0 ~ /^[[:space:]]*database_url[[:space:]]*=/ {
+      print db_url_line
+      emitted_db = 1
+      next
+    }
     !in_table && set_pub && $0 ~ /^[[:space:]]*(public_origin|allowed_hosts)[[:space:]]*=/ { next }
     { print }
     END {
-      if (!in_table && set_pub && !emitted_pub) {
-        print ""
-        print "# Configured by deploy/install.sh"
-        print pub_origin_line
-        print allowed_hosts_line
+      if (!in_table) {
+        if (!emitted_data) print data_dir_line
+        if (set_db && !emitted_db) print db_url_line
+        if (set_pub && !emitted_pub) {
+          print ""
+          print "# Configured by deploy/install.sh"
+          print pub_origin_line
+          print allowed_hosts_line
+        }
       }
     }
     ' "$example"
@@ -438,7 +493,6 @@ render_initial_config() { # example_path
   fi
 }
 
-# Compare dotted major.minor version strings: returns 0 if $1 >= $2.
 ver_ge() { # have want
   local h_maj h_min w_maj w_min
   IFS=. read -r h_maj h_min _ <<<"$1"
@@ -450,14 +504,9 @@ ver_ge() { # have want
   ((h_maj > w_maj || (h_maj == w_maj && h_min >= w_min)))
 }
 
-# The user who invoked sudo builds the code (never root: that would leave root-owned files in
-# target/ and web/node_modules, and use root's toolchain).
 BUILDER="${SUDO_USER:-$(id -un)}"
 run_as_builder_raw() {
   if [[ $EUID -eq 0 && "$BUILDER" != root ]]; then
-    # Login shell, so the builder's own PATH (e.g. ~/.cargo/bin from rustup, nvm) applies.
-    # Prepend common user toolchain dirs in case the builder's primary shell is zsh/fish,
-    # and avoid `exec "$@"` so shell builtins like `command -v` work too.
     # Single quotes are intentional: $1, $HOME and "$@" expand inside the inner bash, not here.
     # shellcheck disable=SC2016
     sudo -u "$BUILDER" -H bash -lc '
@@ -477,7 +526,6 @@ as_builder() {
   run_as_builder_raw "$@"
 }
 
-# Add a path to RW_PATHS once (preserving order).
 RW_PATHS=()
 add_rw_path() {
   local p="$1" existing
@@ -491,7 +539,7 @@ dry_note=
 ((DRY_RUN)) && dry_note=', DRY RUN: nothing will be changed'
 dest_note=
 [[ -n "$DESTDIR" ]] && dest_note=", destdir $DESTDIR"
-printf '%sTestlab install%s  (repo %s%s%s)\n' "$B" "$N" "$REPO" "$dry_note" "$dest_note"
+printf '%sTestlab controller install%s  (repo %s%s%s)\n' "$B" "$N" "$REPO" "$dry_note" "$dest_note"
 for i in "${!STEPS[@]}"; do printf '  %2d. %s\n' "$((i + 1))" "${STEPS[i]}"; done
 
 # ------------------------------------------------------------- 1 preflight ---
@@ -505,11 +553,11 @@ if [[ $EUID -ne 0 && $DRY_RUN -eq 0 && -z "$DESTDIR" ]]; then
 fi
 missing=()
 need=(install sed awk curl)
-[[ -z "$DESTDIR" ]] && need+=(systemctl docker iptables virsh)
+[[ -z "$DESTDIR" ]] && need+=(systemctl)
 [[ -z "$DESTDIR" && "$EXPOSE" == cloudflared ]] && need+=(cloudflared)
 for t in "${need[@]}"; do have "$t" || missing+=("$t"); done
 if ((${#missing[@]})); then
-  die "Missing tools: ${missing[*]}" "Install them (openSUSE Tumbleweed: sudo zypper install rust cargo nodejs npm docker docker-compose libvirt iptables curl cloudflared; Arch: sudo pacman -S --needed rust nodejs npm docker docker-compose libvirt iptables-nft curl cloudflared; or pass --expose caddy|none if not using cloudflared), then re-run."
+  die "Missing tools: ${missing[*]}" "Install the missing tools (note: pure-controller labd does NOT require libvirt, qemu, or iptables; install cloudflared only when using --expose cloudflared), then re-run."
 fi
 TUNNEL_TOKEN=""
 if [[ -n "$TUNNEL_TOKEN_FILE" ]]; then
@@ -543,9 +591,6 @@ if ((!SKIP_BUILD)); then
     die "Node.js $node_ver is too old (web/ and docs-site/ require >= $min_node)." "Install Node.js $min_node+ for '$BUILDER' and re-run."
   fi
 fi
-if [[ -z "$DESTDIR" ]] && ! docker compose version >/dev/null 2>&1; then
-  die "The Docker Compose plugin is missing (needed for guacd)." "Install docker-compose (e.g. openSUSE: sudo zypper install docker-compose; Arch: sudo pacman -S docker-compose)"
-fi
 ok "tools present; building as '$BUILDER'"
 
 # --------------------------------------------------------------- 2 build ---
@@ -553,35 +598,36 @@ step
 if ((SKIP_BUILD)); then
   info "--skip-build: using the binaries already in $TARGET_DIR/release"
 else
-  # labd embeds web/build and docs-site/dist at compile time (rust-embed, crates/labd/src/spa.rs
-  # and docs.rs), so they are built first. Without them labd still runs but shows "not built".
+  # labd embeds web/build and docs-site/dist at compile time (rust-embed).
   as_builder npm --prefix web ci --no-audit --no-fund
   as_builder npm --prefix web run build
-  # The docs (served under /docs/), embedded the same way (crates/labd/src/docs.rs).
   as_builder npm --prefix docs-site ci --no-audit --no-fund
   as_builder env ASTRO_TELEMETRY_DISABLED=1 npm --prefix docs-site run build
-  as_builder cargo build --release --locked -p labd -p labctl
+  as_builder cargo build --release --locked -p labd --bin labd -p labctl
 fi
 if ((!DRY_RUN)); then
   for b in labd labctl; do
-    [[ -x "$TARGET_DIR/release/$b" ]] || die "$TARGET_DIR/release/$b wasn't built." "cargo build --release -p labd -p labctl (after building web/ and docs-site/: npm ci && npm run build in each)"
+    [[ -x "$TARGET_DIR/release/$b" ]] || die "$TARGET_DIR/release/$b wasn't built." "cargo build --release -p labd --bin labd -p labctl (after building web/ and docs-site/)"
   done
   [[ -f "$REPO/web/build/index.html" ]] || warn "web/build/index.html is missing: the portal will show 'UI not built yet'."
   [[ -f "$REPO/docs-site/dist/index.html" ]] || warn "docs-site/dist/index.html is missing: /docs/ will say the docs weren't built."
   ok "built $("$TARGET_DIR/release/labd" --version)"
 fi
 
-# Config values decide paths below. An existing config in the target root wins over the example.
+# Config values decide paths below. An existing config in the target root wins over defaults.
 CFG_SRC="${DESTDIR}$CONFIG"
-[[ -r "$CFG_SRC" ]] || CFG_SRC="$REPO/crates/labd/labd.example.toml"
-DATA_DIR="$(toml_get "$CFG_SRC" data_dir)"
-DATA_DIR="${DATA_DIR:-/srv/controlup/testlab-data}"
+if [[ -r "$CFG_SRC" ]]; then
+  DATA_DIR="$(toml_get "$CFG_SRC" data_dir)"
+  DATA_DIR="${DATA_DIR:-/var/lib/testlab}"
+else
+  CFG_SRC="$REPO/crates/labd/labd.example.toml"
+  DATA_DIR="/var/lib/testlab"
+fi
 DATA_DIR="${DATA_DIR%/}"
-DB_PATH="$(toml_get "$CFG_SRC" db_path)"
 LISTEN="$(toml_get "$CFG_SRC" listen)"
 LISTEN="${LISTEN:-127.0.0.1:7610}"
 PORT="${LISTEN##*:}"
-# An existing config with DEV ONLY settings must not go live by accident.
+
 if [[ "$CFG_SRC" == "${DESTDIR}$CONFIG" ]]; then
   if [[ -n "$(toml_get "$CFG_SRC" dev_user)" ]]; then
     why="every visitor would be signed in as the same user"
@@ -598,23 +644,21 @@ fi
 # -------------------------------------------------------------- 3 doctor ---
 step
 LABCTL="$TARGET_DIR/release/labctl"
-# On --dry-run nothing is built: fall back to a dev build or an installed labctl.
 [[ -x "$LABCTL" ]] || LABCTL="$TARGET_DIR/debug/labctl"
 [[ -x "$LABCTL" ]] || LABCTL="$(command -v labctl || true)"
 if ((SKIP_DOCTOR)); then
   info "--skip-doctor"
 elif [[ -z "$LABCTL" || ! -x "$LABCTL" ]]; then
-  info "(no labctl binary yet, so the doctor runs after the build on a real install)"
+  info "(no labctl binary yet, so controller doctor runs after the build on a real install)"
 else
-  # Read-only, so it runs even on --dry-run. Run as root it can also read the firewall rules.
   doctor_args=(doctor --config "$CFG_SRC" --data-dir "$DATA_DIR" --url "http://$LISTEN")
   printf '  %s+ %s %s%s\n' "$D" "$LABCTL" "${doctor_args[*]}" "$N"
   "$LABCTL" "${doctor_args[@]}" | sed 's/^/  /' || true
-  # Failures this installer fixes itself (firewall rules, labd not yet running, data_dir
-  # creation/ownership before step 6).
   doctor_json="$("$LABCTL" --json "${doctor_args[@]}" 2>/dev/null || true)"
+  # Ignore checks that this installer fixes (labd not running yet, data_dir creation) or
+  # hypervisor-only checks (now owned by `lab-node doctor` on worker hosts).
   fails="$(awk -F'"' '/"id":/ {id=$4} /"status": *"fail"/ {print id}' <<<"$doctor_json" |
-    grep -vxE 'docker-forward|labd|storage-data' | tr '\n' ' ' || true)"
+    grep -vxE 'docker-forward|labd|storage-data|libvirt|kvm|swtpm|ovmf' | tr '\n' ' ' || true)"
   if [[ -n "$fails" ]]; then
     if ((FORCE || DRY_RUN)); then
       if ((DRY_RUN)); then
@@ -627,7 +671,7 @@ else
       die "labctl doctor found problems: $fails" "Apply each 'Fix:' line above, then re-run (or --force to install anyway)."
     fi
   else
-    ok "host is ready"
+    ok "controller host is ready"
   fi
 fi
 
@@ -635,19 +679,18 @@ fi
 step
 run install -d -m 755 "${DESTDIR}$BIN_DIR" "${DESTDIR}$SHARE_DIR/guacd" "${DESTDIR}$LIBEXEC_DIR"
 run install -m 755 "$TARGET_DIR/release/labd" "$TARGET_DIR/release/labctl" "${DESTDIR}$BIN_DIR/"
-run install -m 644 "$DEPLOY/README.md" "${DESTDIR}$SHARE_DIR/README.md"
+run install -m 644 "$DEPLOY/README.md" "$DEPLOY/compose.yaml" "$DEPLOY/.env.example" "${DESTDIR}$SHARE_DIR/"
 run install -m 644 "$DEPLOY/guacd/compose.yaml" "$DEPLOY/guacd/README.md" "${DESTDIR}$SHARE_DIR/guacd/"
 run install -m 644 "$DEPLOY/labd.Caddyfile" "${DESTDIR}$SHARE_DIR/labd.Caddyfile"
 run install -m 644 "$DEPLOY/cloudflared-testlab.service" "${DESTDIR}$SHARE_DIR/cloudflared-testlab.service"
-run install -m 755 "$DEPLOY/libexec/testlab-docker-user" "${DESTDIR}$LIBEXEC_DIR/testlab-docker-user"
+run install -m 755 "$DEPLOY/install-node.sh" "${DESTDIR}$SHARE_DIR/install-node.sh"
 run install -m 755 "$DEPLOY/uninstall.sh" "${DESTDIR}$SHARE_DIR/uninstall.sh"
+# Helper used by `lab-node service install` on Linux KVM hosts that also run Docker.
+run install -m 755 "$DEPLOY/libexec/testlab-docker-user" "${DESTDIR}$LIBEXEC_DIR/testlab-docker-user"
 
 # ---------------------------------------------------------------- 5 user ---
-# labd needs: qemu:///system (polkit grants it to the `libvirt` group: 50-libvirt.rules),
-# outbound HTTPS (Cloudflare Access JWKS fetch and ISO downloads), and its data_dir. It doesn't
-# open /dev/kvm (QEMU does, as libvirt's qemu user), so it doesn't need `kvm`, and it doesn't
-# drive Docker (guacd is started here, as root), so it isn't in `docker` (root-equivalent).
-# Membership in `libvirt` is root-equivalent too: that is inherent to managing system VMs.
+# Pure-controller `labd` never connects to libvirtd, never runs qemu-img/xorriso/tc, and
+# must NOT be added to the root-equivalent `libvirt` or `docker` groups.
 step
 SVC_GROUP="$SVC_USER"
 if id "$SVC_USER" >/dev/null 2>&1; then
@@ -655,16 +698,9 @@ if id "$SVC_USER" >/dev/null 2>&1; then
   ok "user '$SVC_USER' exists (group '$SVC_GROUP')"
 elif [[ "$SVC_USER" == labd ]]; then
   sys useradd --system --user-group --home-dir /nonexistent --no-create-home \
-    --shell "$(command -v nologin || echo /usr/sbin/nologin)" --comment "Testlab daemon" labd
+    --shell "$(command -v nologin || echo /usr/sbin/nologin)" --comment "Testlab controller daemon" labd
 else
-  die "User '$SVC_USER' doesn't exist." "Create it, or leave out --user to get the 'labd' system user."
-fi
-if [[ " $(id -nG "$SVC_USER" 2>/dev/null || true) " == *" libvirt "* ]]; then
-  ok "'$SVC_USER' is in the libvirt group"
-else
-  # polkit checks the user's groups in /etc/group (not the process's), so the unit's
-  # SupplementaryGroups= wouldn't be enough: the user must really be a member.
-  sys usermod -aG libvirt "$SVC_USER"
+  die "User '$SVC_USER' doesn't exist." "Create it, or leave out --user to create the 'labd' system user."
 fi
 
 # ------------------------------------------------------ 6 config + data ---
@@ -673,11 +709,11 @@ run install -d -m 750 "${DESTDIR}$ETC_DIR"
 sys chown "root:$SVC_GROUP" "$ETC_DIR"
 if [[ -e "${DESTDIR}$CONFIG" ]]; then
   ok "$CONFIG exists; kept as is (compare with $SHARE_DIR/labd.example.toml after upgrades)"
-  if [[ -n "$PUBLIC_URL" || -n "$CF_TEAM_DOMAIN" ]] || ((${#CF_AUDS[@]})) || ((${#ALLOWED_EMAILS[@]})); then
-    warn "Public URL / Cloudflare Access flags are only used when creating a new $CONFIG; edit $CONFIG directly to change them."
+  if [[ -n "$PUBLIC_URL" || -n "$DATABASE_URL" || -n "$CF_TEAM_DOMAIN" ]] || ((${#CF_AUDS[@]})) || ((${#ALLOWED_EMAILS[@]})); then
+    warn "Initial config flags (--public-url, --database-url, --cf-*) apply only when creating a new $CONFIG; edit $CONFIG directly."
   fi
 else
-  if [[ "$EXPOSE" == cloudflared && -z "$DESTDIR" && -t 0 && -t 1 ]] && ((!DRY_RUN)); then
+  if [[ -z "$DESTDIR" && -t 0 && -t 1 ]] && ((!DRY_RUN)); then
     if [[ -z "$PUBLIC_URL" ]]; then
       read -r -p "  Public portal URL (e.g. https://testlab.example.com, Enter to skip): " reply || reply=""
       reply="$(trim_ws "$reply")"
@@ -690,51 +726,51 @@ else
         fi
       fi
     fi
-    if [[ -z "$CF_TEAM_DOMAIN" ]]; then
-      read -r -p "  Cloudflare Access team domain (e.g. team.cloudflareaccess.com, Enter to skip): " reply || reply=""
-      reply="$(trim_ws "$reply")"
-      reply="${reply#https://}"
-      reply="${reply#http://}"
-      reply="${reply%/}"
-      if [[ "$reply" =~ ^[A-Za-z0-9.-]+$ ]]; then
-        CF_TEAM_DOMAIN="$reply"
-      elif [[ -n "$reply" ]]; then
-        warn "Ignoring invalid team domain '$reply'; set team_domain in $CONFIG later."
+    if [[ "$EXPOSE" == cloudflared ]]; then
+      if [[ -z "$CF_TEAM_DOMAIN" ]]; then
+        read -r -p "  Cloudflare Access team domain (e.g. team.cloudflareaccess.com, Enter to skip): " reply || reply=""
+        reply="$(trim_ws "$reply")"
+        reply="${reply#https://}"
+        reply="${reply#http://}"
+        reply="${reply%/}"
+        if [[ "$reply" =~ ^[A-Za-z0-9.-]+$ ]]; then
+          CF_TEAM_DOMAIN="$reply"
+        elif [[ -n "$reply" ]]; then
+          warn "Ignoring invalid team domain '$reply'; set team_domain in $CONFIG later."
+        fi
       fi
-    fi
-    if ((!${#CF_AUDS[@]})); then
-      read -r -p "  Cloudflare Access AUD tag(s), comma-separated (Enter to skip): " reply || reply=""
-      append_csv_items CF_AUDS "$reply"
-    fi
-    if ((!${#ALLOWED_EMAILS[@]})); then
-      read -r -p "  Allowed email(s) for Cloudflare Access, comma-separated (Enter to skip): " reply || reply=""
-      append_csv_items ALLOWED_EMAILS "$reply"
+      if ((!${#CF_AUDS[@]})); then
+        read -r -p "  Cloudflare Access AUD tag(s), comma-separated (Enter to skip): " reply || reply=""
+        append_csv_items CF_AUDS "$reply"
+      fi
+      if ((!${#ALLOWED_EMAILS[@]})); then
+        read -r -p "  Allowed email(s) for Cloudflare Access, comma-separated (Enter to skip): " reply || reply=""
+        append_csv_items ALLOWED_EMAILS "$reply"
+      fi
     fi
   fi
 
-  if [[ -n "$PUBLIC_URL" || -n "$CF_TEAM_DOMAIN" ]] || ((${#CF_AUDS[@]})) || ((${#ALLOWED_EMAILS[@]})); then
-    render_initial_config "$REPO/crates/labd/labd.example.toml" | write_file "${DESTDIR}$CONFIG" 640
-    sys chown "root:$SVC_GROUP" "$CONFIG"
-    ok "wrote initial $CONFIG with Cloudflare Access / origin settings"
+  if [[ -n "$DATABASE_URL" ]]; then
+    render_initial_config "$REPO/crates/labd/labd.example.toml" | write_secret_file "${DESTDIR}$CONFIG" 640 "redacted: contains database_url"
   else
-    run install -m 640 "$REPO/crates/labd/labd.example.toml" "${DESTDIR}$CONFIG"
-    sys chown "root:$SVC_GROUP" "$CONFIG"
-    if [[ "$EXPOSE" == cloudflared ]]; then
-      warn "Edit $CONFIG to configure public_origin, allowed_hosts, and [auth.cloudflare_access] before signing in."
-    fi
+    render_initial_config "$REPO/crates/labd/labd.example.toml" | write_file "${DESTDIR}$CONFIG" 640
+  fi
+  sys chown "root:$SVC_GROUP" "$CONFIG"
+  ok "wrote initial $CONFIG"
+  if [[ -z "$DATABASE_URL" ]]; then
+    warn "Verify PostgreSQL 17 database_url in $CONFIG before starting labd."
   fi
 fi
 run install -m 644 "$REPO/crates/labd/labd.example.toml" "${DESTDIR}$SHARE_DIR/labd.example.toml"
-# The key that encrypts registration codes and guest passwords (labd can't create it
-# itself: ProtectSystem=strict keeps /etc read-only for it). Created once; an existing key
-# is NEVER replaced (a new key would make every stored code unreadable), only its owner
-# and mode are corrected.
+
+# The 32-byte ChaCha20-Poly1305 key that seals pack secrets, TOTP secrets, and guest
+# passwords in PostgreSQL. Created once (mode 0600); NEVER replaced on upgrades.
 KEY_FILE="$(toml_get "$CFG_SRC" key_file)"
 KEY_FILE="${KEY_FILE:-$ETC_DIR/key}"
 if [[ -s "${DESTDIR}$KEY_FILE" ]]; then
-  ok "$KEY_FILE exists; kept as is (back it up with the database: see README, 'Backing up the key')"
+  ok "$KEY_FILE exists; kept as is (back it up together with PostgreSQL)"
 else
-  [[ -e "${DESTDIR}$KEY_FILE" ]] && die "$KEY_FILE exists but is empty." "Restore it from your backup, or delete it to have a new key made (then every registration code must be entered again)."
+  [[ -e "${DESTDIR}$KEY_FILE" ]] && die "$KEY_FILE exists but is empty." "Restore it from your backup, or delete it to generate a new key (existing sealed secrets would need to be re-entered)."
   info "creating $KEY_FILE (32 random bytes, hex)"
   if ((!DRY_RUN)); then
     key_dir="$(dirname "${DESTDIR}$KEY_FILE")"
@@ -742,55 +778,30 @@ else
     key_tmp="$(umask 077 && mktemp "$key_dir/.key.XXXXXX")"
     TMP_FILES+=("$key_tmp")
     (umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$key_tmp" && printf '\n' >>"$key_tmp")
-    # mv -n: never clobber a key that appeared meanwhile.
     mv -n -- "$key_tmp" "${DESTDIR}$KEY_FILE"
     rm -f -- "$key_tmp"
   fi
-  warn "back up $KEY_FILE now (with the database): losing it means re-entering every registration code"
+  warn "back up $KEY_FILE now together with PostgreSQL: losing it makes sealed secrets unreadable"
 fi
 run chmod 600 "${DESTDIR}$KEY_FILE"
 sys chown "$SVC_USER:$SVC_GROUP" "$KEY_FILE"
+
 info "data_dir = $DATA_DIR"
 if [[ ! -d "${DESTDIR}$DATA_DIR" ]]; then
-  run install -d -m 755 "${DESTDIR}$DATA_DIR"
+  run install -d -m 750 "${DESTDIR}$DATA_DIR"
   sys chown "$SVC_USER:$SVC_GROUP" "$DATA_DIR"
 else
   owner="$(stat -c %U "${DESTDIR}$DATA_DIR")"
   if [[ "$owner" == "$SVC_USER" ]]; then
     ok "$DATA_DIR exists, owned by $SVC_USER"
   else
-    # Typically a dev checkout ran labd as yourself. Re-own only what that user owns, so
-    # disks libvirt has handed to the qemu user (running VMs) are left alone.
-    warn "$DATA_DIR is owned by '$owner'; handing what '$owner' owns in it to '$SVC_USER'"
+    warn "$DATA_DIR is owned by '$owner'; handing '$owner' files to '$SVC_USER'"
     sys find "$DATA_DIR" -xdev -user "$owner" -exec chown "$SVC_USER:$SVC_GROUP" {} +
   fi
 fi
 add_rw_path "$DATA_DIR"
-if [[ -n "$DB_PATH" && "$DB_PATH" != "$DATA_DIR"/* ]]; then
-  db_dir="$(dirname "$DB_PATH")"
-  if [[ ! -d "${DESTDIR}$db_dir" ]]; then
-    run install -d -m 755 "${DESTDIR}$db_dir"
-    sys chown "$SVC_USER:$SVC_GROUP" "$db_dir"
-  fi
-  add_rw_path "$db_dir"
-  warn "db_path is outside data_dir; $db_dir is made writable for labd too"
-fi
-# Tighten existing SQLite database files to 0600 owned by the service user: QEMU only needs
-# directory traversal for VM disks and must never be able to read labd.sqlite (API token
-# hashes, encrypted registration codes and guest passwords).
-RESOLVED_DB_PATH="${DB_PATH:-$DATA_DIR/labd.sqlite}"
-for db_file in "$RESOLVED_DB_PATH" "$RESOLVED_DB_PATH-wal" "$RESOLVED_DB_PATH-shm"; do
-  if [[ -f "${DESTDIR}$db_file" ]]; then
-    run chmod 600 "${DESTDIR}$db_file"
-    sys chown "$SVC_USER:$SVC_GROUP" "$db_file"
-  fi
-done
-# Storage locations outside data_dir (see docs/storage.md): library_dir (ISOs) and
-# archive_dir (archives, golden backups). One on a removable drive (library_mount /
-# archive_mount) is made writable through its mountpoint, with systemd's "-" prefix: labd
-# starts even while the drive is unplugged (it then reports the location as unavailable),
-# and a drive mounted later shows up writable inside labd's sandbox. Its folder is only
-# created while the drive is mounted: never inside an empty mountpoint.
+
+# Optional LocalFS storage locations outside data_dir (library_dir, archive_dir).
 for loc in library archive; do
   loc_dir="$(toml_get "$CFG_SRC" "${loc}_dir")"
   loc_mnt="$(toml_get "$CFG_SRC" "${loc}_mount")"
@@ -802,7 +813,7 @@ for loc in library archive; do
     if [[ -z "$DESTDIR" ]] && ! mountpoint -q "$loc_mnt"; then
       warn "${loc}_dir $loc_dir: $loc_mnt isn't mounted, so it's unavailable until it is (labd starts anyway)"
     elif [[ ! -d "${DESTDIR}$loc_dir" ]]; then
-      run install -d -m 755 "${DESTDIR}$loc_dir"
+      run install -d -m 750 "${DESTDIR}$loc_dir"
       sys chown "$SVC_USER:$SVC_GROUP" "$loc_dir"
     else
       ok "${loc}_dir $loc_dir exists (on $loc_mnt)"
@@ -810,7 +821,7 @@ for loc in library archive; do
     add_rw_path "-$loc_mnt"
   else
     if [[ ! -d "${DESTDIR}$loc_dir" ]]; then
-      run install -d -m 755 "${DESTDIR}$loc_dir"
+      run install -d -m 750 "${DESTDIR}$loc_dir"
       sys chown "$SVC_USER:$SVC_GROUP" "$loc_dir"
     else
       ok "${loc}_dir $loc_dir exists"
@@ -819,23 +830,22 @@ for loc in library archive; do
   fi
 done
 
-# ------------------------------------------------------------ 7 firewall ---
+# --------------------------------------------------------------- 7 guacd ---
 step
-info "Docker sets FORWARD to DROP; without DOCKER-USER rules VMs get an IP but no internet."
-info "testlab-docker-user.service re-applies the rules after every Docker (re)start."
+if [[ -z "$DESTDIR" ]]; then
+  if have docker && docker compose version >/dev/null 2>&1; then
+    sys docker compose -f "$SHARE_DIR/guacd/compose.yaml" up -d --remove-orphans
+  else
+    warn "Docker Compose is not available; skipping standalone guacd container."
+    info "Install guacd (native package or Docker Compose via $SHARE_DIR/guacd/compose.yaml) for browser consoles."
+  fi
+else
+  info "(destdir: skip guacd startup)"
+fi
+
+# ------------------------------------------------------------- 8 systemd ---
+step
 run install -d -m 755 "${DESTDIR}$UNIT_DIR"
-run install -m 644 "$DEPLOY/testlab-docker-user.service" "${DESTDIR}$UNIT_DIR/testlab-docker-user.service"
-sys systemctl daemon-reload
-sys systemctl enable testlab-docker-user.service
-# restart, not start: a oneshot with RemainAfterExit only runs again on restart.
-sys systemctl restart testlab-docker-user.service
-
-# --------------------------------------------------------------- 8 guacd ---
-step
-sys docker compose -f "$SHARE_DIR/guacd/compose.yaml" up -d --remove-orphans
-
-# ------------------------------------------------------------- 9 systemd ---
-step
 run install -m 644 "$DEPLOY/labd.service" "${DESTDIR}$UNIT_DIR/labd.service"
 {
   echo "# Written by deploy/install.sh; re-running it rewrites this file."
@@ -854,13 +864,16 @@ run install -m 644 "$DEPLOY/labd.service" "${DESTDIR}$UNIT_DIR/labd.service"
 } | write_file "${DESTDIR}$DROPIN_DIR/10-install.conf" 644
 sys systemctl daemon-reload
 sys systemctl enable labd.service
-# Upgrades restart labd: jobs still running are marked failed (with a "try again" hint).
 sys systemctl restart labd.service
 
-# -------------------------------------------------------------- 10 expose ---
+# -------------------------------------------------------------- 9 expose ---
 step
 CF_ENABLED=0
 case "$EXPOSE" in
+  caddy)
+    info "Primary ingress: configure Caddy with $SHARE_DIR/labd.Caddyfile (automatic Let's Encrypt TLS on ports 80/443)."
+    info "Set TESTLAB_DOMAIN in Caddy's environment (or edit the hostname) and reload Caddy."
+    ;;
   cloudflared)
     if [[ -n "$TUNNEL_TOKEN" ]]; then
       write_tunnel_env "${DESTDIR}$CF_ENV_FILE" "$TUNNEL_TOKEN"
@@ -887,36 +900,32 @@ case "$EXPOSE" in
       CF_ENABLED=1
     else
       warn "No --tunnel-token-file given and $CF_ENV_FILE does not exist; skipping $CF_UNIT."
-      info "Next steps to enable Cloudflare Tunnel:"
-      info "  1. Save your Cloudflare Tunnel token to a file (mode 0600)."
-      info "  2. Run: sudo deploy/install.sh --skip-build --tunnel-token-file /path/to/token"
-      info "Or create $CF_ENV_FILE (mode 0600, root:root) with TUNNEL_TOKEN=<token>,"
-      info "copy $SHARE_DIR/$CF_UNIT to $UNIT_DIR/, then run:"
-      info "  sudo systemctl daemon-reload && sudo systemctl enable --now $CF_UNIT"
+      info "Re-run with: sudo deploy/install.sh --skip-build --expose cloudflared --tunnel-token-file /path/to/token"
     fi
-    ;;
-  caddy)
-    info "Not exposing. Add $SHARE_DIR/labd.Caddyfile to your Caddy config (see $SHARE_DIR/README.md: 'Option B: Caddy')."
     ;;
   none)
     info "Not exposing: labd is reachable only on this host at http://$LISTEN"
     ;;
 esac
 
-# -------------------------------------------------------------- 11 health ---
+# ------------------------------------------------------------- 10 health ---
 step
 if ((DRY_RUN)) || [[ -n "$DESTDIR" ]]; then
   info "(skipped: nothing was started)"
 else
   healthy=0
+  body=""
   for ((i = 0; i < 30; i++)); do
-    if body="$(curl -fsS --max-time 2 "http://127.0.0.1:$PORT/api/health" 2>/dev/null)"; then healthy=1; break; fi
+    if body="$(curl -fsS --max-time 2 "http://127.0.0.1:$PORT/healthz" 2>/dev/null || curl -fsS --max-time 2 "http://127.0.0.1:$PORT/api/health" 2>/dev/null)"; then
+      healthy=1
+      break
+    fi
     sleep 1
   done
   if ((healthy)); then
-    ok "labd answers on http://127.0.0.1:$PORT/api/health: $body"
+    ok "labd is healthy on http://127.0.0.1:$PORT: $body"
   else
-    die "labd didn't answer on http://127.0.0.1:$PORT/api/health within 30 s." "journalctl -u labd -n 50 --no-pager"
+    die "labd didn't answer health checks on http://127.0.0.1:$PORT within 30 s." "journalctl -u labd -n 50 --no-pager"
   fi
   if [[ "$EXPOSE" == cloudflared ]]; then
     if ((CF_ENABLED)); then
@@ -940,7 +949,8 @@ printf '\n%sDone.%s\n' "$B" "$N"
 if [[ -n "$PORTAL_URL" ]]; then
   info "Portal: $PORTAL_URL"
 fi
-info "Sign in via Cloudflare Access with an allowlisted email (first sign-in becomes admin)."
-info "To mint a scoped API token for labctl or Claude Code MCP:"
-info "  sudo -u $SVC_USER labd --config $CONFIG token create --user <email> --name <name> --scopes lab:read,lab:vm"
-info "Logs: journalctl -u labd -f    Status: systemctl status labd $CF_UNIT    Upgrade: git pull && sudo deploy/install.sh"
+info "Next steps:"
+info "  1. Check 'journalctl -u labd -n 50' for the first-boot admin bootstrap link (or sign in via Cloudflare Access if configured)."
+info "  2. Enroll compute worker nodes (KVM Linux or Tart macOS) with:"
+info "       $SHARE_DIR/install-node.sh --version <ver> && sudo lab-node join ${PORTAL_URL:-http://127.0.0.1:$PORT} --token-stdin"
+info "  3. Logs: journalctl -u labd -f    Status: systemctl status labd"

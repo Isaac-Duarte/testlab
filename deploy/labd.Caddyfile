@@ -1,23 +1,53 @@
-# Testlab behind Caddy: Option B in deploy/README.md. The recommended default is a
-# Cloudflare Tunnel (`--expose cloudflared`), which deploy/install.sh sets up with
-# cloudflared-testlab.service.
+# Testlab Caddyfile (primary ingress — automatic Let's Encrypt HTTPS).
 #
-# Use this snippet if you expose Testlab directly on a custom domain with Caddy
-# (`sudo deploy/install.sh --expose caddy`). Caddy obtains and renews a Let's Encrypt TLS
-# certificate automatically and proxies to labd on loopback (127.0.0.1:7610).
+# Works out of the box in both deployment modes:
+# - Docker Compose (`deploy/compose.yaml`): sets `TESTLAB_DOMAIN` and `TESTLAB_UPSTREAM=labd:7610`.
+# - Bare-metal host (`deploy/install.sh`): defaults `TESTLAB_UPSTREAM` to `127.0.0.1:7610`
+#   (replace `testlab.example.com` or export `TESTLAB_DOMAIN` in Caddy's environment).
 #
-# WebSockets (browser consoles at /api/console/ws) are proxied automatically.
-# `flush_interval -1` streams Server-Sent Events (/api/events and /mcp) immediately instead
-# of buffering them.
+# Security & streaming invariants:
+# - Automatic HTTPS on ports 80/443 with HTTP->HTTPS redirect (no Nginx template required).
+# - Strips client-supplied `CF-Connecting-IP` on every route so direct-Caddy clients cannot
+#   spoof IP-based rate limits (`ratelimit::client_ip_key`).
+# - Preserves HTTP/1.1 WebSocket upgrades for `/api/node/ws` (worker nodes) and
+#   `/api/console/ws` (browser VNC/RDP/SSH consoles).
+# - Disables response buffering (`flush_interval -1`) for `/api/events` and `/mcp` SSE streams.
 #
-# Remember to configure [auth.cloudflare_access] (if behind Cloudflare) or API tokens, plus
-# public_origin and allowed_hosts in /etc/labd/labd.toml to match your site hostname.
+# Optional: uncomment to supply an email address for Let's Encrypt expiry notifications.
+# {
+# 	email {$ACME_EMAIL}
+# }
 
-testlab.example.com {
-	reverse_proxy 127.0.0.1:7610 {
-		flush_interval -1
-		# Strip client-supplied CF-Connecting-IP so direct-Caddy clients cannot spoof
-		# IP-based rate limits (`ratelimit::client_ip_key`).
-		header_up -CF-Connecting-IP
+{$TESTLAB_DOMAIN:testlab.example.com} {
+	# WebSocket endpoints: outbound worker node tunnel and interactive browser consoles.
+	# Caddy v2 preserves Upgrade/Connection headers automatically.
+	@ws {
+		path /api/node/ws /api/console/ws
+	}
+	handle @ws {
+		reverse_proxy {$TESTLAB_UPSTREAM:127.0.0.1:7610} {
+			flush_interval -1
+			header_up -CF-Connecting-IP
+		}
+	}
+
+	# Server-Sent Events: live UI updates and Streamable HTTP MCP progress frames.
+	# `flush_interval -1` disables response buffering so frames flush immediately.
+	@sse {
+		path /api/events /mcp
+	}
+	handle @sse {
+		reverse_proxy {$TESTLAB_UPSTREAM:127.0.0.1:7610} {
+			flush_interval -1
+			header_up -CF-Connecting-IP
+		}
+	}
+
+	# Embedded SPA, Starlight docs (`/docs/*`), REST API, and artifact endpoints.
+	handle {
+		reverse_proxy {$TESTLAB_UPSTREAM:127.0.0.1:7610} {
+			flush_interval -1
+			header_up -CF-Connecting-IP
+		}
 	}
 }

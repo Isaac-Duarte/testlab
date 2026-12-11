@@ -33,6 +33,29 @@ fn random_password() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
 }
 
+/// Returns `true` if `dir` is an existing directory containing solely a regular (non-symlink)
+/// `seed.iso` file pre-staged by `lab-node` right before domain creation (§6.3).
+fn dir_contains_only_seed_iso(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut saw_seed = false;
+    for entry in rd {
+        let Ok(entry) = entry else { return false };
+        if entry.file_name() != "seed.iso" {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            return false;
+        };
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        saw_seed = true;
+    }
+    saw_seed
+}
+
 /// Create and define a new Testlab domain from `spec`, returning its backend domain name.
 pub(crate) fn create_blocking(
     inner: &Inner,
@@ -131,18 +154,24 @@ pub(crate) fn create_blocking(
             Some("Make the machines directory writable by labd."),
         )
     })?;
+    let mut pre_existing_seed_dir = false;
     if let Err(e) = std::fs::create_dir(&mdir) {
-        return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
-            LabError::invalid(
-                format!(
-                    "leftover files from an earlier machine exist in {}",
-                    mdir.display()
-                ),
-                Some("Ask an admin to remove that folder, or pick another name."),
-            )
+        if e.kind() == std::io::ErrorKind::AlreadyExists && dir_contains_only_seed_iso(&mdir) {
+            // Node-local SeedSpec ISO may be pre-staged at <mdir>/seed.iso right before create (§6.3).
+            pre_existing_seed_dir = true;
         } else {
-            LabError::backend(format!("can't create {}: {e}", mdir.display()), None)
-        });
+            return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                LabError::invalid(
+                    format!(
+                        "leftover files from an earlier machine exist in {}",
+                        mdir.display()
+                    ),
+                    Some("Ask an admin to remove that folder, or pick another name."),
+                )
+            } else {
+                LabError::backend(format!("can't create {}: {e}", mdir.display()), None)
+            });
+        }
     }
 
     let build = || -> LabResult<()> {
@@ -171,7 +200,9 @@ pub(crate) fn create_blocking(
         for f in [&p.disk_path, &p.nvram_path] {
             let _ = std::fs::remove_file(f);
         }
-        let _ = std::fs::remove_dir(&mdir);
+        if !pre_existing_seed_dir {
+            let _ = std::fs::remove_dir(&mdir);
+        }
         return Err(e);
     }
     tracing::info!(%name, os = ?spec.os, "created machine");
@@ -197,15 +228,23 @@ pub(crate) fn delete_blocking(
     let mut protected: Vec<PathBuf> = Vec::new();
     for flags in [0, sys::VIR_DOMAIN_XML_INACTIVE] {
         let f = facts(&dom, flags, name)?;
-        for d in f.disks.iter().filter(|d| d.device == "disk") {
-            candidates.extend(d.source.iter().cloned());
-            candidates.extend(d.backing.iter().cloned());
+        for d in &f.disks {
+            if d.device == "disk" {
+                candidates.extend(d.source.iter().cloned());
+                candidates.extend(d.backing.iter().cloned());
+            } else if d.device == "cdrom" {
+                // Include node-local seed.iso inside machine_dir (guard::deletable_files
+                // guarantees anything outside machine_dir is never touched).
+                candidates.extend(d.source.iter().cloned());
+            }
         }
         candidates.extend(f.nvram.iter().cloned());
         if let Some(b) = f.testlab.as_ref().and_then(|t| t.base.clone()) {
             protected.push(PathBuf::from(b));
         }
     }
+    // Always consider node-local seed.iso inside machine_dir even if previously ejected.
+    candidates.push(mdir.join("seed.iso"));
     if let Ok(snaps) = dom.list_all_snapshots(0) {
         for s in snaps {
             if let Ok(x) = s.xml_desc(0)
@@ -343,5 +382,30 @@ mod tests {
         let p = random_password();
         assert_eq!(p.len(), 8);
         assert_ne!(p, random_password());
+    }
+
+    #[test]
+    fn seed_iso_only_dir_guard_allows_only_regular_seed_iso() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        assert!(!dir_contains_only_seed_iso(&empty));
+
+        let only_seed = tmp.path().join("only-seed");
+        std::fs::create_dir(&only_seed).unwrap();
+        std::fs::write(only_seed.join("seed.iso"), b"iso").unwrap();
+        assert!(dir_contains_only_seed_iso(&only_seed));
+
+        // Adding another file (e.g. leftover disk0.qcow2) must fail the guard.
+        std::fs::write(only_seed.join("disk0.qcow2"), b"leftover").unwrap();
+        assert!(!dir_contains_only_seed_iso(&only_seed));
+
+        // Symlinked seed.iso must be refused.
+        let sym_dir = tmp.path().join("sym-seed");
+        std::fs::create_dir(&sym_dir).unwrap();
+        let target = tmp.path().join("outside.iso");
+        std::fs::write(&target, b"iso").unwrap();
+        std::os::unix::fs::symlink(&target, sym_dir.join("seed.iso")).unwrap();
+        assert!(!dir_contains_only_seed_iso(&sym_dir));
     }
 }

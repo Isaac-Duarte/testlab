@@ -10,6 +10,8 @@
 //!   with new paths.
 //! * Archive export/import for [`crate::LibvirtProvider`] (see [`lab_core::Provider::export`]).
 
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,12 +26,19 @@ use crate::connection::{
     Inner, facts, has_managed_save, hibernated_conflict, is_active, lookup, lookup_for, open,
 };
 use crate::error::from_virt;
+use crate::firmware::FirmwareSet;
 use crate::xml::esc;
 
 const QEMU_IMG_HINT: &str = "Install qemu-img on the host (Arch: `pacman -S qemu-img`).";
 
 /// Placeholder for the machine's own folder in an exported definition.
 pub const DIR_PLACEHOLDER: &str = "{{dir}}";
+
+/// Standard libvirt host directory holding per-domain `swtpm` TPM 2.0 state.
+pub const DEFAULT_SWTPM_DIR: &str = "/var/lib/libvirt/swtpm";
+
+/// Subdirectory inside an archive bundle holding best-effort `swtpm` state.
+pub const SWTPM_BUNDLE_DIR: &str = "swtpm";
 
 // ---------------------------------------------------------------- pure ---
 
@@ -93,6 +102,389 @@ pub fn strip_missing_media(xml: &str, exists: impl Fn(&Path) -> bool) -> LabResu
         out.replace_range(r, "");
     }
     Ok(out)
+}
+
+/// Rewrite OVMF UEFI `<loader>`, `<nvram template='...'>`, and `<firmware><feature name='enrolled-keys'/>`
+/// paths in a restored domain XML to match the target node's discovered [`FirmwareSet`] (§6.5).
+///
+/// Handles cross-distro OVMF path differences (e.g. Debian/Ubuntu `/usr/share/OVMF`, Fedora/RHEL
+/// `/usr/share/edk2/ovmf`, Arch `/usr/share/edk2/x64`) while leaving non-UEFI (BIOS) domains and
+/// every unrelated XML element untouched.
+pub fn rewrite_firmware_paths(xml: &str, firmware: &FirmwareSet) -> LabResult<String> {
+    let doc = Document::parse(xml)
+        .map_err(|e| LabError::backend(format!("could not parse libvirt XML: {e}"), None))?;
+    let root = doc.root_element();
+    let Some(os) = root
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("os"))
+    else {
+        return Ok(xml.to_owned());
+    };
+
+    let loader_node = os
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("loader"));
+    let is_uefi = os.attribute("firmware") == Some("efi")
+        || loader_node.is_some_and(|l| l.attribute("type") == Some("pflash"));
+    if !is_uefi {
+        return Ok(xml.to_owned());
+    }
+
+    let secure_feature = os
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("firmware"))
+        .and_then(|fw| {
+            fw.children().find(|f| {
+                f.is_element()
+                    && f.has_tag_name("feature")
+                    && f.attribute("name") == Some("secure-boot")
+            })
+        })
+        .is_some_and(|f| f.attribute("enabled") == Some("yes"));
+    let wants_secure =
+        secure_feature || loader_node.is_some_and(|l| l.attribute("secure") == Some("yes"));
+
+    let target_fw = if wants_secure {
+        firmware.secure.as_ref().ok_or_else(|| {
+            LabError::unsupported_with_hint(
+                "Restoring a Secure Boot UEFI machine on a node without Secure Boot OVMF firmware",
+                "Install the host OVMF / edk2-ovmf package with Secure Boot support.",
+            )
+        })?
+    } else {
+        firmware.uefi.as_ref().ok_or_else(|| {
+            LabError::unsupported_with_hint(
+                "Restoring a UEFI machine on a node without OVMF firmware",
+                "Install the host OVMF / edk2-ovmf package.",
+            )
+        })?
+    };
+
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+
+    if let Some(loader) = loader_node {
+        let readonly = loader.attribute("readonly").unwrap_or("yes");
+        let secure_attr = if target_fw.secure_boot {
+            " secure='yes'"
+        } else {
+            ""
+        };
+        let replacement = format!(
+            "<loader readonly='{}'{secure_attr} type='pflash' format='{}'>{}</loader>",
+            esc(readonly),
+            esc(&target_fw.code_format),
+            esc(&target_fw.code.to_string_lossy()),
+        );
+        edits.push((loader.range(), replacement));
+    }
+
+    if let Some(nvram) = os
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("nvram"))
+        && nvram.attribute("template").is_some()
+    {
+        let mut attrs = String::new();
+        let mut saw_template_fmt = false;
+        for a in nvram.attributes() {
+            let name = a.name();
+            match name {
+                "template" => {
+                    let _ = write!(
+                        attrs,
+                        " template='{}'",
+                        esc(&target_fw.vars_template.to_string_lossy())
+                    );
+                }
+                "templateFormat" => {
+                    saw_template_fmt = true;
+                    let _ = write!(attrs, " templateFormat='{}'", esc(&target_fw.vars_format));
+                }
+                other => {
+                    let _ = write!(attrs, " {other}='{}'", esc(a.value()));
+                }
+            }
+        }
+        if !saw_template_fmt && !target_fw.vars_format.is_empty() {
+            let _ = write!(attrs, " templateFormat='{}'", esc(&target_fw.vars_format));
+        }
+        let replacement = match nvram.text() {
+            Some(body) if !body.is_empty() => format!("<nvram{attrs}>{}</nvram>", esc(body)),
+            _ => format!("<nvram{attrs}/>"),
+        };
+        edits.push((nvram.range(), replacement));
+    }
+
+    if let Some(fw_el) = os
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("firmware"))
+        && let Some(enrolled) = fw_el.children().find(|f| {
+            f.is_element()
+                && f.has_tag_name("feature")
+                && f.attribute("name") == Some("enrolled-keys")
+        })
+    {
+        let enabled =
+            if target_fw.secure_boot && target_fw.enrolled_keys && !target_fw.generated_keys {
+                "yes"
+            } else {
+                "no"
+            };
+        edits.push((
+            enrolled.range(),
+            format!("<feature enabled='{enabled}' name='enrolled-keys'/>"),
+        ));
+    }
+
+    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+    let mut out = xml.to_owned();
+    for (range, replacement) in edits {
+        out.replace_range(range, &replacement);
+    }
+    Ok(out)
+}
+
+/// Extract the `<uuid>` element text from a domain XML if it is a safe filename-safe UUID string.
+pub fn domain_uuid(xml: &str) -> Option<String> {
+    let doc = Document::parse(xml).ok()?;
+    let uuid = doc
+        .root_element()
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("uuid"))
+        .and_then(|n| n.text())
+        .map(str::trim)?;
+    if uuid.is_empty()
+        || uuid.len() > 64
+        || !uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return None;
+    }
+    Some(uuid.to_owned())
+}
+
+/// Best-effort copy of a domain's `swtpm` state (`<swtpm_root>/<domain_uuid>/`) into
+/// `<dest_dir>/swtpm/` during archive export (§6.5).
+///
+/// Rejects symlinks and special files; returns `None` if no state exists or permissions prevent
+/// reading (logging a warning rather than failing the archive export).
+pub fn stage_swtpm_state(
+    swtpm_root: &Path,
+    domain_uuid: &str,
+    dest_dir: &Path,
+) -> Option<Vec<String>> {
+    if !is_safe_uuid_dir(domain_uuid) {
+        return None;
+    }
+    let src_dir = swtpm_root.join(domain_uuid);
+    let Ok(meta) = std::fs::symlink_metadata(&src_dir) else {
+        return None;
+    };
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    let out_root = dest_dir.join(SWTPM_BUNDLE_DIR);
+    let mut copied = Vec::new();
+    if let Err(e) = copy_regular_tree(&src_dir, &out_root, Path::new(""), 0, &mut copied) {
+        tracing::warn!(
+            uuid = domain_uuid,
+            error = %e,
+            "best-effort swtpm export staging skipped"
+        );
+        let _ = std::fs::remove_dir_all(&out_root);
+        return None;
+    }
+    if copied.is_empty() {
+        let _ = std::fs::remove_dir_all(&out_root);
+        return None;
+    }
+    Some(copied)
+}
+
+/// Best-effort restore of bundled `<src_dir>/swtpm/` state into `<swtpm_root>/<domain_uuid>/`
+/// during cross-node archive import (§6.5).
+///
+/// Returns `Ok(true)` if state was restored, `Ok(false)` if no bundled `swtpm/` exists, or
+/// `Err(warning)` if destination is unwritable/incompatible (callers log the warning and
+/// continue restoring the VM, since BitLocker is disabled).
+pub fn restore_swtpm_state(
+    src_dir: &Path,
+    swtpm_root: &Path,
+    domain_uuid: &str,
+) -> Result<bool, String> {
+    if !is_safe_uuid_dir(domain_uuid) {
+        return Err(format!(
+            "invalid domain UUID {domain_uuid:?} for swtpm restore"
+        ));
+    }
+    let bundle_dir = src_dir.join(SWTPM_BUNDLE_DIR);
+    let Ok(meta) = std::fs::symlink_metadata(&bundle_dir) else {
+        return Ok(false);
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(false);
+    }
+    let target_dir = swtpm_root.join(domain_uuid);
+    if target_dir.exists() {
+        return Err(format!(
+            "target swtpm directory {} already exists; keeping existing state",
+            target_dir.display()
+        ));
+    }
+    let mut copied = Vec::new();
+    if let Err(e) = copy_regular_tree(&bundle_dir, &target_dir, Path::new(""), 0, &mut copied) {
+        let _ = std::fs::remove_dir_all(&target_dir);
+        return Err(e);
+    }
+    Ok(!copied.is_empty())
+}
+
+fn is_safe_uuid_dir(uuid: &str) -> bool {
+    !uuid.is_empty() && uuid.len() <= 64 && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+fn copy_regular_tree(
+    src_root: &Path,
+    dest_root: &Path,
+    rel: &Path,
+    depth: usize,
+    copied: &mut Vec<String>,
+) -> Result<(), String> {
+    if depth > 8 {
+        return Err("swtpm directory nesting exceeded depth limit".into());
+    }
+    let cur_src = if rel.as_os_str().is_empty() {
+        src_root.to_path_buf()
+    } else {
+        src_root.join(rel)
+    };
+    let rd = std::fs::read_dir(&cur_src)
+        .map_err(|e| format!("couldn't read {}: {e}", cur_src.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("couldn't read dir entry: {e}"))?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("couldn't stat {}: {e}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(format!(
+                "refusing symlink in swtpm state: {}",
+                path.display()
+            ));
+        }
+        let child_rel = if rel.as_os_str().is_empty() {
+            PathBuf::from(entry.file_name())
+        } else {
+            rel.join(entry.file_name())
+        };
+        if ft.is_dir() {
+            copy_regular_tree(src_root, dest_root, &child_rel, depth + 1, copied)?;
+        } else if ft.is_file() {
+            let dest_path = dest_root.join(&child_rel);
+            if let Some(parent) = dest_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("couldn't create {}: {e}", parent.display()))?;
+            }
+            std::fs::copy(&path, &dest_path)
+                .map_err(|e| format!("couldn't copy {}: {e}", path.display()))?;
+            copied.push(format!("{SWTPM_BUNDLE_DIR}/{}", child_rel.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Scan `<machines_dir>` using `qemu-img info` and collect every backing file path referenced
+/// by any VM disk or external snapshot overlay (for race-free cache LRU eviction, §6.2).
+///
+/// Follows nested backing chains up to depth 16 and records both raw and canonicalized paths.
+pub fn scan_active_backing_files(machines_dir: &Path) -> HashSet<PathBuf> {
+    let mut referenced = HashSet::new();
+    let Ok(rd) = std::fs::read_dir(machines_dir) else {
+        return referenced;
+    };
+    for vm_entry in rd.flatten() {
+        let vm_path = vm_entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&vm_path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        scan_qcow2_dir(&vm_path, &mut referenced);
+        let snaps = vm_path.join("snapshots");
+        if std::fs::symlink_metadata(&snaps).is_ok_and(|m| m.file_type().is_dir()) {
+            scan_qcow2_dir(&snaps, &mut referenced);
+        }
+    }
+    referenced
+}
+
+/// Scan `<machines_dir>` using `qemu-img info` and return `(backing_paths, backing_sha256s)`
+/// so [`lab_node::NodeArtifactCache::evict_lru`] skips every image referenced by any local VM.
+pub fn scan_active_backing_refs(machines_dir: &Path) -> (HashSet<PathBuf>, HashSet<String>) {
+    let paths = scan_active_backing_files(machines_dir);
+    let mut shas = HashSet::new();
+    for p in &paths {
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            && stem.len() == 64
+            && stem.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            shas.insert(stem.to_ascii_lowercase());
+        }
+    }
+    (paths, shas)
+}
+
+fn scan_qcow2_dir(dir: &Path, out: &mut HashSet<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("qcow2") {
+            continue;
+        }
+        collect_backing_chain(&path, out);
+    }
+}
+
+fn collect_backing_chain(disk_path: &Path, out: &mut HashSet<PathBuf>) {
+    let mut current = disk_path.to_path_buf();
+    for _ in 0..16 {
+        let backing = match backing_of(&current) {
+            Ok(Some((b, _))) => PathBuf::from(b),
+            Ok(None) => break,
+            Err(e) => {
+                tracing::debug!(
+                    path = %current.display(),
+                    error = %e,
+                    "qemu-img info skipped while scanning backing files"
+                );
+                break;
+            }
+        };
+        let resolved = if backing.is_relative() {
+            current
+                .parent()
+                .map_or_else(|| backing.clone(), |p| p.join(&backing))
+        } else {
+            backing
+        };
+        let inserted = out.insert(resolved.clone());
+        if let Ok(canon) = resolved.canonicalize() {
+            out.insert(canon.clone());
+            current = canon;
+        } else {
+            current = resolved;
+        }
+        if !inserted || !current.is_file() {
+            break;
+        }
+    }
 }
 
 /// Parse `qemu-img convert -p` output: the last `(NN.NN/100%)` in `text`, as 0..=1.
@@ -588,6 +980,13 @@ pub(crate) fn export_blocking(
         written.push(file.clone());
         done += size;
     }
+    // Best-effort bundle of swtpm state for cross-node archive restores (§6.5).
+    if def.xml.contains("<tpm")
+        && let Some(uuid) = domain_uuid(&def.xml)
+        && let Some(tpm_files) = stage_swtpm_state(Path::new(DEFAULT_SWTPM_DIR), &uuid, dest)
+    {
+        tracing::info!(%name, files = tpm_files.len(), "staged swtpm state into archive export");
+    }
     let map = [(mdir, PathBuf::from(DIR_PLACEHOLDER))];
     let size_bytes = written.iter().map(|f| allocated_bytes(&dest.join(f))).sum();
     Ok(MachineExport {
@@ -734,6 +1133,21 @@ pub(crate) fn import_blocking(
         let dir = esc(&mdir.to_string_lossy());
         let xml = export.definition.replace(DIR_PLACEHOLDER, &dir);
         let xml = strip_missing_media(&xml, std::path::Path::exists)?;
+        let xml = rewrite_firmware_paths(&xml, &inner.firmware)?;
+        // Best-effort restore of bundled swtpm state (BitLocker is disabled; warn on error).
+        if let Some(uuid) = domain_uuid(&xml) {
+            match restore_swtpm_state(src, Path::new(DEFAULT_SWTPM_DIR), &uuid) {
+                Ok(true) => tracing::info!(%name, "restored bundled swtpm state"),
+                Ok(false) => {}
+                Err(warn_msg) => {
+                    tracing::warn!(
+                        %name,
+                        reason = %warn_msg,
+                        "could not restore bundled swtpm state; continuing with fresh TPM state"
+                    );
+                }
+            }
+        }
         conn.define_domain_xml_flags(&xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
             .map_err(|e| from_virt(&e, &format!("define '{name}'")))?;
         Ok(())
@@ -932,5 +1346,160 @@ mod tests {
         assert!(r.xml.contains("'/new/a'"));
         assert!(r.snapshots[0].0.contains("'/new/a'"));
         assert!(r.snapshots[0].1);
+    }
+
+    #[test]
+    fn rewrites_ovmf_loader_and_vars_template_across_distros() {
+        use crate::firmware::Firmware;
+
+        // Domain exported on Debian/Ubuntu (/usr/share/OVMF) with Secure Boot.
+        let debian_win11 = r"<domain type='kvm'>
+  <name>tl-alice-win11-1234</name>
+  <uuid>11111111-2222-3333-4444-555555555555</uuid>
+  <os firmware='efi'>
+    <type arch='x86_64' machine='q35'>hvm</type>
+    <firmware>
+      <feature enabled='yes' name='enrolled-keys'/>
+      <feature enabled='yes' name='secure-boot'/>
+    </firmware>
+    <loader readonly='yes' secure='yes' type='pflash' format='raw'>/usr/share/OVMF/OVMF_CODE_4M.secboot.fd</loader>
+    <nvram template='/usr/share/OVMF/OVMF_VARS_4M.ms.fd' templateFormat='raw' format='qcow2'>/var/lib/lab-node/machines/tl-alice-win11-1234/VARS.qcow2</nvram>
+  </os>
+</domain>";
+
+        // Target Fedora/RHEL/Arch host using /usr/share/edk2/ovmf + Testlab-generated keys.
+        let target_fw = FirmwareSet {
+            uefi: Some(Firmware {
+                code: PathBuf::from("/usr/share/edk2/ovmf/OVMF_CODE.fd"),
+                code_format: "raw".into(),
+                vars_template: PathBuf::from("/usr/share/edk2/ovmf/OVMF_VARS.fd"),
+                vars_format: "raw".into(),
+                secure_boot: false,
+                enrolled_keys: false,
+                generated_keys: false,
+            }),
+            secure: Some(Firmware {
+                code: PathBuf::from("/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd"),
+                code_format: "raw".into(),
+                vars_template: PathBuf::from("/var/lib/lab-node/firmware/OVMF_VARS.ms.fd"),
+                vars_format: "raw".into(),
+                secure_boot: true,
+                enrolled_keys: true,
+                generated_keys: true,
+            }),
+        };
+
+        let rewritten = rewrite_firmware_paths(debian_win11, &target_fw).unwrap();
+        assert!(
+            rewritten.contains(
+                "<loader readonly='yes' secure='yes' type='pflash' format='raw'>/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd</loader>"
+            ),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains("template='/var/lib/lab-node/firmware/OVMF_VARS.ms.fd'"),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten
+                .contains(">/var/lib/lab-node/machines/tl-alice-win11-1234/VARS.qcow2</nvram>"),
+            "{rewritten}"
+        );
+        // Because generated_keys == true, enrolled-keys must be flipped to 'no' so libvirt
+        // doesn't fail descriptor matching.
+        assert!(
+            rewritten.contains("<feature enabled='no' name='enrolled-keys'/>"),
+            "{rewritten}"
+        );
+        // Still valid XML.
+        crate::inspect::parse_domain(&rewritten).unwrap();
+
+        // Plain Linux UEFI domain uses `uefi` (non-secure) firmware.
+        let ubuntu_linux = r"<domain type='kvm'>
+  <name>tl-linux</name>
+  <os firmware='efi'>
+    <type arch='x86_64' machine='q35'>hvm</type>
+    <firmware>
+      <feature enabled='no' name='enrolled-keys'/>
+      <feature enabled='no' name='secure-boot'/>
+    </firmware>
+    <loader readonly='yes' type='pflash' format='raw'>/usr/share/OVMF/OVMF_CODE_4M.fd</loader>
+    <nvram format='qcow2'>/m/tl-linux/VARS.qcow2</nvram>
+  </os>
+</domain>";
+        let rewritten_linux = rewrite_firmware_paths(ubuntu_linux, &target_fw).unwrap();
+        assert!(
+            rewritten_linux.contains(
+                "<loader readonly='yes' type='pflash' format='raw'>/usr/share/edk2/ovmf/OVMF_CODE.fd</loader>"
+            ),
+            "{rewritten_linux}"
+        );
+        assert!(rewritten_linux.contains("<nvram format='qcow2'>/m/tl-linux/VARS.qcow2</nvram>"));
+
+        // Non-UEFI BIOS domain is left completely unchanged.
+        let bios = "<domain type='kvm'><name>bios</name><os><type>hvm</type></os></domain>";
+        assert_eq!(rewrite_firmware_paths(bios, &target_fw).unwrap(), bios);
+
+        // Missing matching firmware returns Unsupported.
+        let empty = FirmwareSet::default();
+        assert_eq!(
+            rewrite_firmware_paths(debian_win11, &empty)
+                .unwrap_err()
+                .code(),
+            "unsupported"
+        );
+    }
+
+    #[test]
+    fn swtpm_state_stages_and_restores_best_effort() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_swtpm_root = tmp.path().join("src-swtpm");
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        std::fs::create_dir_all(src_swtpm_root.join(uuid).join("tpm2")).unwrap();
+        std::fs::write(
+            src_swtpm_root.join(uuid).join("tpm2/tpm2-00.permall"),
+            b"tpm2-state-data",
+        )
+        .unwrap();
+
+        let export_dir = tmp.path().join("export");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let staged = stage_swtpm_state(&src_swtpm_root, uuid, &export_dir).unwrap();
+        assert_eq!(staged, vec!["swtpm/tpm2/tpm2-00.permall"]);
+
+        let dst_swtpm_root = tmp.path().join("dst-swtpm");
+        let restored = restore_swtpm_state(&export_dir, &dst_swtpm_root, uuid).unwrap();
+        assert!(restored);
+        assert_eq!(
+            std::fs::read(dst_swtpm_root.join(uuid).join("tpm2/tpm2-00.permall")).unwrap(),
+            b"tpm2-state-data"
+        );
+    }
+
+    #[test]
+    fn scans_active_backing_files_via_qemu_img_info() {
+        if Command::new("qemu-img").arg("--version").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache/sha256");
+        let machines_dir = tmp.path().join("machines");
+        let vm_dir = machines_dir.join("tl-vm-1");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&vm_dir).unwrap();
+
+        let base_sha = "a".repeat(64);
+        let base_path = cache_dir.join(format!("{base_sha}.qcow2"));
+        let overlay_path = vm_dir.join("disk0.qcow2");
+
+        crate::disk::create_blank(&base_path, 1).unwrap();
+        crate::disk::create_overlay(&base_path, "qcow2", &overlay_path, None).unwrap();
+
+        let (paths, shas) = scan_active_backing_refs(&machines_dir);
+        assert!(
+            paths.contains(&base_path) || paths.contains(&base_path.canonicalize().unwrap()),
+            "expected {base_path:?} in {paths:?}"
+        );
+        assert!(shas.contains(&base_sha), "expected {base_sha} in {shas:?}");
     }
 }

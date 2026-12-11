@@ -92,6 +92,9 @@ pub struct WorkerConfig {
     /// Optional read-only local artifact directory for co-located `LocalFS` fast-path cloning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_artifact_dir: Option<PathBuf>,
+    /// Optional maximum node image cache size in GiB before safe LRU eviction runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_gib: Option<u64>,
     /// Local data directory for VM disks, image cache (`cache/sha256/`), and transfer staging.
     pub data_dir: PathBuf,
     /// Local host RAM reserve floor in MiB (combined with server override via `max`).
@@ -132,6 +135,7 @@ impl fmt::Debug for WorkerConfig {
             .field("insecure_http", &self.insecure_http)
             .field("allow_storage_origin", &self.allow_storage_origin)
             .field("local_artifact_dir", &self.local_artifact_dir)
+            .field("max_cache_gib", &self.max_cache_gib)
             .field("data_dir", &self.data_dir)
             .field("memory_reserve_mib", &self.memory_reserve_mib)
             .field("max_vms", &self.max_vms)
@@ -167,6 +171,7 @@ impl Default for WorkerConfig {
             insecure_http: false,
             allow_storage_origin: None,
             local_artifact_dir: None,
+            max_cache_gib: None,
             data_dir: default_data_dir(),
             memory_reserve_mib,
             max_vms,
@@ -240,6 +245,12 @@ impl WorkerConfig {
         }
         if let Some(v) = get("LAB_NODE_LOCAL_ARTIFACT_DIR").and_then(non_empty) {
             self.local_artifact_dir = Some(PathBuf::from(v));
+        }
+        if let Some(v) = get("LAB_NODE_MAX_CACHE_GIB").and_then(non_empty) {
+            self.max_cache_gib = Some(
+                v.parse()
+                    .context("LAB_NODE_MAX_CACHE_GIB must be an integer")?,
+            );
         }
         if let Some(v) = get("LAB_NODE_DATA_DIR").and_then(non_empty) {
             self.data_dir = PathBuf::from(v);

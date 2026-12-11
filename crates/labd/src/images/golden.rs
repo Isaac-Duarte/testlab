@@ -396,6 +396,7 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
     let mut created = false;
     let run = BuildRun {
         st: &st,
+        node: &node,
         provider: &provider,
         b: &b,
         vm: &vm,
@@ -455,11 +456,83 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
 
 struct BuildRun<'a> {
     st: &'a AppState,
+    node: &'a Arc<crate::providers::NodeHandle>,
     provider: &'a Arc<dyn Provider>,
     b: &'a WindowsBuild,
     vm: &'a str,
     work: &'a Path,
     log: &'a BuildLog<'a>,
+}
+
+/// Build a logical [`lab_node::ImageRef`] from an [`ImageRecord`] (`Artifact` when SHA-256 is set,
+/// otherwise `LocalPath`).
+pub(crate) fn image_ref_for_record(rec: &ImageRecord) -> lab_node::ImageRef {
+    if let Some(sha) = rec.image.sha256.as_deref().filter(|s| s.len() == 64) {
+        let format = match rec.image.kind {
+            lab_core::ImageKind::Golden => "qcow2".to_owned(),
+            lab_core::ImageKind::Iso => "iso".to_owned(),
+        };
+        lab_node::ImageRef::Artifact {
+            image_id: rec.image.id,
+            sha256: sha.to_ascii_lowercase(),
+            size_bytes: rec.image.size_bytes.unwrap_or(0),
+            format,
+        }
+    } else {
+        lab_node::ImageRef::LocalPath {
+            path: rec.image.path.clone(),
+        }
+    }
+}
+
+/// Flatten `vm` on a remote Protocol v2 worker and upload it via `UploadGrant` + `FlattenAndUpload`.
+pub(crate) async fn remote_flatten_golden(
+    st: &AppState,
+    ctx: &JobCtx,
+    node: &Arc<crate::providers::NodeHandle>,
+    vm: &str,
+    step: usize,
+    total_steps: usize,
+) -> LabResult<(String, u64, String)> {
+    let session = node
+        .v2_session()
+        .ok_or_else(|| LabError::backend("Node is not a Protocol v2 remote worker", None))?;
+    let max_bytes = node
+        .provider()
+        .export_size(vm)
+        .await
+        .unwrap_or(64 << 30)
+        .saturating_mul(2)
+        .max(32 << 30);
+    let grant = st.uploads.issue_node_grant(
+        &node.id,
+        Some(ctx.id()),
+        lab_core::UploadPurpose::Golden,
+        max_bytes,
+        time::Duration::hours(6),
+        None,
+    );
+    let grant_uuid = Uuid::parse_str(&grant.grant_id).ok();
+    let remote = lab_node::RemoteProvider::new(session, node.kind, st.config.stop_timeout_secs);
+    let bridge = crate::artifacts::JobRpcBridge::start(ctx, step, total_steps);
+    let uploaded = remote.flatten_and_upload(vm, grant, bridge.options()).await;
+    bridge.finish().await;
+    if let Some(gid) = grant_uuid {
+        st.uploads.revoke_grant(gid);
+    }
+    let uploaded = uploaded?;
+    let sha = crate::artifacts::normalize_sha256(&uploaded.sha256)?;
+    let stored_path = Uuid::parse_str(&uploaded.upload_id)
+        .ok()
+        .and_then(|uid| st.uploads.take_completed(uid))
+        .map_or_else(
+            || crate::artifacts::golden_key(&sha).unwrap_or_default(),
+            |info| {
+                info.local_path
+                    .map_or(info.object_key, |lp| lp.to_string_lossy().into_owned())
+            },
+        );
+    Ok((stored_path, uploaded.size_bytes, sha))
 }
 
 async fn build_steps(
@@ -469,6 +542,7 @@ async fn build_steps(
 ) -> LabResult<()> {
     let BuildRun {
         st,
+        node,
         provider,
         b,
         vm,
@@ -479,46 +553,72 @@ async fn build_steps(
         LabError::invalid(format!("{} has no Windows settings", b.entry.id), None)
     })?;
 
-    // 1. Answer file + setup script on a seed disc.
+    // 1. Answer file + setup script (in-memory SeedSpec for remote workers; local ISO for FakeProvider).
     steps.begin("Writing the answer file").await?;
+    let seed_files = [
+        (
+            "autounattend.xml",
+            seed::windows_build_unattend(win, "TL-GOLDEN"),
+        ),
+        ("testlab/setup.ps1", seed::WIN_SETUP_PS1.to_owned()),
+        (
+            "testlab/generalize.xml",
+            seed::WIN_GENERALIZE_UNATTEND.to_owned(),
+        ),
+        (
+            "testlab/specialize-bootstrap.ps1",
+            seed::WIN_SPECIALIZE_BOOTSTRAP.to_owned(),
+        ),
+    ];
+    let remote_session = node.v2_session();
     let seed_iso = work.join("seed.iso");
-    seed::write_iso(
-        &seed_iso,
-        "TLSEED",
-        &[
-            (
-                "autounattend.xml",
-                seed::windows_build_unattend(win, "TL-GOLDEN"),
-            ),
-            ("testlab/setup.ps1", seed::WIN_SETUP_PS1.to_owned()),
-            (
-                "testlab/generalize.xml",
-                seed::WIN_GENERALIZE_UNATTEND.to_owned(),
-            ),
-            (
-                "testlab/specialize-bootstrap.ps1",
-                seed::WIN_SPECIALIZE_BOOTSTRAP.to_owned(),
-            ),
-        ],
-    )
-    .await?;
+    if remote_session.is_none() {
+        seed::write_iso(&seed_iso, "TLSEED", &seed_files).await?;
+    }
 
     // 2. Build VM.
     steps.begin("Creating the build machine").await?;
-    let spec = CreateSpec {
-        backend_name: vm.to_owned(),
-        os: OsFamily::Windows,
-        os_variant: b.entry.id.clone(),
-        resources: BUILD_RESOURCES,
-        base_image: None,
-        install_media: vec![
-            b.iso.image.path.clone(),
-            b.virtio.image.path.clone(),
-            seed_iso.to_string_lossy().into_owned(),
-        ],
-        network: st.config.network.clone(),
-    };
-    provider.create(&spec).await?;
+    if let Some(session) = remote_session {
+        let remote_spec = lab_node::RemoteCreateSpec {
+            backend_name: vm.to_owned(),
+            os: OsFamily::Windows,
+            os_variant: b.entry.id.clone(),
+            resources: BUILD_RESOURCES,
+            base_image: None,
+            install_media: vec![
+                image_ref_for_record(&b.iso),
+                image_ref_for_record(&b.virtio),
+            ],
+            seed: Some(lab_node::SeedSpec {
+                volume_label: "TLSEED".into(),
+                files: seed_files
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v.into_bytes()))
+                    .collect(),
+            }),
+            network: st.config.network.clone(),
+        };
+        let remote = lab_node::RemoteProvider::new(session, node.kind, st.config.stop_timeout_secs);
+        let bridge = crate::artifacts::JobRpcBridge::start(steps.ctx, 1, BUILD_STEPS.len());
+        let res = remote.create_remote(remote_spec, bridge.options()).await;
+        bridge.finish().await;
+        res?;
+    } else {
+        let spec = CreateSpec {
+            backend_name: vm.to_owned(),
+            os: OsFamily::Windows,
+            os_variant: b.entry.id.clone(),
+            resources: BUILD_RESOURCES,
+            base_image: None,
+            install_media: vec![
+                b.iso.image.path.clone(),
+                b.virtio.image.path.clone(),
+                seed_iso.to_string_lossy().into_owned(),
+            ],
+            network: st.config.network.clone(),
+        };
+        provider.create(&spec).await?;
+    }
     *created = true;
     log.line(format!("Created {vm}: 4 vCPUs, 8 GB memory, 64 GB disk"))
         .await;
@@ -727,23 +827,28 @@ async fn build_steps(
     ))
     .await;
 
-    // 7. Copy the disk into the golden folder, read-only.
+    // 7. Copy/upload the disk into the central artifact store, read-only.
     steps.begin("Saving the golden image").await?;
-    let src = st
-        .config
-        .data_dir
-        .join("machines")
-        .join(vm)
-        .join("disk0.qcow2");
-    let golden_dir = st.config.data_dir.join("images").join("golden");
-    let stamp = crate::db::fmt_ts(crate::db::now())[..16]
-        .replace([':', '-'], "")
-        .replace('T', "-");
-    let dest = golden_dir.join(format!("{}-{stamp}.qcow2", b.entry.id));
-    let (size, sha) = save_golden(&src, &dest).await?;
-    store::set_image_path(&st.db, b.golden_id, &dest.to_string_lossy()).await?;
+    let (stored_path, size, sha) = if node.is_remote() {
+        remote_flatten_golden(st, steps.ctx, node, vm, 6, BUILD_STEPS.len()).await?
+    } else {
+        let src = st
+            .config
+            .data_dir
+            .join("machines")
+            .join(vm)
+            .join("disk0.qcow2");
+        let golden_dir = st.config.data_dir.join("images").join("golden");
+        let stamp = crate::db::fmt_ts(crate::db::now())[..16]
+            .replace([':', '-'], "")
+            .replace('T', "-");
+        let dest = golden_dir.join(format!("{}-{stamp}.qcow2", b.entry.id));
+        let (size, sha) = save_golden(&src, &dest).await?;
+        (dest.to_string_lossy().into_owned(), size, sha)
+    };
+    store::set_image_path(&st.db, b.golden_id, &stored_path).await?;
     // Host paths stay out of the job log (people see it); the build's log file has it.
-    log.file(format!("Saved {}", dest.display())).await;
+    log.file(format!("Saved {stored_path}")).await;
     log.line(format!(
         "Saved the golden image ({:.1} GB, sha256 {sha})",
         size as f64 / 1e9

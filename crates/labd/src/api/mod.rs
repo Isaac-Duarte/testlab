@@ -12,6 +12,7 @@ use crate::error::ApiJson;
 use crate::state::AppState;
 
 pub mod archive;
+pub mod artifacts;
 pub mod auth;
 pub mod console;
 pub mod events;
@@ -158,6 +159,14 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         images::make_image,
         images::build_log,
         images::machine_login,
+        artifacts::start_iso_upload,
+        artifacts::sign_iso_upload_parts,
+        artifacts::patch_iso_upload_chunk,
+        artifacts::complete_iso_upload,
+        artifacts::start_pack_upload,
+        artifacts::sign_pack_upload_parts,
+        artifacts::patch_pack_upload_chunk,
+        artifacts::complete_pack_upload,
         packs::list_packs,
         packs::get_pack,
         packs::create_pack,
@@ -253,6 +262,15 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::DrainNodeVmsAction,
         lab_core::DrainNodeVmsRequest,
         lab_core::DrainNodeVmsResponse,
+        lab_core::UploadMode,
+        lab_core::UploadPurpose,
+        lab_core::StartUploadRequest,
+        lab_core::StartUploadResponse,
+        lab_core::SignPartsRequest,
+        lab_core::SignedPartUrl,
+        lab_core::SignPartsResponse,
+        lab_core::CompletedPart,
+        lab_core::CompleteUploadRequest,
         lab_core::StorageLocation,
         lab_core::StorageKind,
         lab_core::MachineArchive,
@@ -576,6 +594,23 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .route("/images/download", post(images::download_image))
         .route("/images/register", post(images::register_image))
         .route("/images/build", post(images::build_image))
+        .route("/images/uploads", post(artifacts::start_iso_upload))
+        .route(
+            "/images/uploads/{id}",
+            axum::routing::patch(artifacts::patch_iso_upload_chunk)
+                .head(artifacts::head_iso_upload)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    artifacts::MAX_CHUNK_BODY_BYTES,
+                )),
+        )
+        .route(
+            "/images/uploads/{id}/parts",
+            post(artifacts::sign_iso_upload_parts),
+        )
+        .route(
+            "/images/uploads/{id}/complete",
+            post(artifacts::complete_iso_upload),
+        )
         .route("/images/backups", get(archive::list_backups))
         .route("/images/restore", post(archive::restore_image))
         .route("/images/{id}/backup", post(archive::backup_image))
@@ -590,6 +625,23 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .route("/packs", get(packs::list_packs).post(packs::create_pack))
         .route("/packs/import", post(packs::import_pack))
         .route("/packs/sync", post(packs::sync_packs))
+        .route("/packs/uploads", post(artifacts::start_pack_upload))
+        .route(
+            "/packs/uploads/{id}",
+            axum::routing::patch(artifacts::patch_pack_upload_chunk)
+                .head(artifacts::head_pack_upload)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    artifacts::MAX_CHUNK_BODY_BYTES,
+                )),
+        )
+        .route(
+            "/packs/uploads/{id}/parts",
+            post(artifacts::sign_pack_upload_parts),
+        )
+        .route(
+            "/packs/uploads/{id}/complete",
+            post(artifacts::complete_pack_upload),
+        )
         .route(
             "/packs/{id}",
             get(packs::get_pack)
@@ -719,6 +771,34 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/auth/oidc/callback", get(auth::oidc_callback))
         .route("/node/join", post(nodes::node_join))
         .route("/node/ws", get(nodes::node_ws))
+        .route(
+            "/node/artifacts/pack/{sha256}",
+            get(artifacts::node_download_pack_artifact),
+        )
+        .route(
+            "/node/artifacts/uploads",
+            post(artifacts::node_start_upload),
+        )
+        .route(
+            "/node/artifacts/uploads/{id}",
+            axum::routing::patch(artifacts::node_patch_upload_chunk)
+                .head(artifacts::node_head_upload)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    artifacts::MAX_CHUNK_BODY_BYTES,
+                )),
+        )
+        .route(
+            "/node/artifacts/uploads/{id}/parts",
+            post(artifacts::node_sign_upload_parts),
+        )
+        .route(
+            "/node/artifacts/uploads/{id}/complete",
+            post(artifacts::node_complete_upload),
+        )
+        .route(
+            "/node/artifacts/{sha256}",
+            get(artifacts::node_download_artifact),
+        )
         .fallback(not_found)
         .layer(axum::middleware::from_fn(run_to_completion))
         .layer(axum::extract::DefaultBodyLimit::max(

@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use lab_core::{
-    InstallPackRequest, JobState, RunPackActionRequest, RunRunbookRequest, SoftwarePackSummary,
+    InstallPackRequest, JobState, OsFamily, RunPackActionRequest, RunRunbookRequest,
+    SoftwarePackSummary,
 };
 use serde_json::Value;
 
@@ -136,6 +137,46 @@ pub(crate) async fn run_pack(
                     "Synced {} pack(s) and {} runbook(s) from packs_dir.\n",
                     resp.synced_packs.len(),
                     resp.synced_runbooks.len()
+                ),
+            );
+            Ok(())
+        }
+        PackCommand::UploadArtifact {
+            pack,
+            os,
+            file,
+            profile,
+        } => {
+            let guest_os = match os.as_str() {
+                "linux" => OsFamily::Linux,
+                "windows" => OsFamily::Windows,
+                "macos" => OsFamily::MacOs,
+                other => {
+                    return Err(ClientError::local(
+                        format!("unsupported OS \"{other}\""),
+                        Some("Use linux, windows, or macos."),
+                    ));
+                }
+            };
+            let (packs, _) = ctx.client.packs().await?;
+            let found = resolve_pack(&packs, &pack)?;
+            let profile_id = match profile.as_deref() {
+                Some(q) => {
+                    let (profiles, _) = ctx.client.pack_profiles(Some(found.id)).await?;
+                    Some(resolve_pack_profile(&profiles, Some(q))?.id)
+                }
+                None => None,
+            };
+            let (info, raw) = ctx
+                .client
+                .upload_pack_artifact_file(found.id, profile_id, guest_os, &file)
+                .await?;
+            let sha = &info.sha256[..info.sha256.len().min(12)];
+            ctx.emit(
+                &raw,
+                format!(
+                    "Uploaded {} for pack {} ({os}, {} bytes, sha256 {sha}...).\n",
+                    info.file_name, found.slug, info.size_bytes
                 ),
             );
             Ok(())

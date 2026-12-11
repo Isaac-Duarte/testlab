@@ -413,6 +413,55 @@ pub struct ResolvedArtifact {
     pub warning: Option<String>,
 }
 
+/// Resolve the effective artifact for installing `manifest` (+ optional `profile`) on `os`,
+/// materializing R2-stored blobs locally if needed when `artifacts` is backed by R2 (§9.3).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit inputs mirror resolve_for_install plus optional ArtifactStore"
+)]
+pub async fn resolve_for_install_with_store(
+    db: &Db,
+    data_dir: &Path,
+    artifacts: &dyn crate::artifacts::ArtifactStore,
+    pack_id: Uuid,
+    manifest: &PackManifest,
+    profile: Option<&PackProfile>,
+    os: OsFamily,
+    allow_private_downloads: bool,
+) -> LabResult<ResolvedArtifact> {
+    if artifacts.backend() == crate::config::ArtifactBackend::R2 {
+        let ov = profile.and_then(|p| p.os_overrides.get(os));
+        let cached = if let Some(aid) = ov.and_then(|o| o.artifact_id) {
+            store::get_artifact_by_id(db, aid).await?
+        } else if let Some(prof) = profile {
+            match store::get_profile_artifact(db, prof.id, os).await? {
+                Some(a) => Some(a),
+                None => store::get_pack_artifact(db, pack_id, os).await?,
+            }
+        } else {
+            store::get_pack_artifact(db, pack_id, os).await?
+        };
+        if let Some(ref art) = cached {
+            let local_path = artifact_blob_path(data_dir, &art.sha256);
+            if !tokio::fs::try_exists(&local_path).await.unwrap_or(false)
+                && let Ok(key) = crate::artifacts::pack_key(&art.sha256)
+            {
+                let _ = artifacts.get_to_local_file(&key, &local_path).await;
+            }
+        }
+    }
+    resolve_for_install(
+        db,
+        data_dir,
+        pack_id,
+        manifest,
+        profile,
+        os,
+        allow_private_downloads,
+    )
+    .await
+}
+
 /// Resolve the effective artifact for installing `manifest` (+ optional `profile`) on `os`.
 ///
 /// Honors `cache_ttl_hours` for `download` artifacts and falls back to an existing cached blob

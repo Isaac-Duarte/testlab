@@ -660,6 +660,20 @@ pub enum PackCommand {
     },
     /// Trigger `GitOps` sync from labd's configured `packs_dir` (admins only).
     Sync,
+    /// Upload a local installer artifact for a software pack or profile using 64 MiB resumable
+    /// uploads (admins only; requires human session).
+    UploadArtifact {
+        /// Pack slug, name, or UUID.
+        pack: String,
+        /// Target guest OS (`linux`, `windows`, or `macos`).
+        #[arg(value_parser = ["linux", "windows", "macos"])]
+        os: String,
+        /// Path to the local installer binary/archive (up to 2 GiB).
+        file: PathBuf,
+        /// Optional pack profile name, UUID, or unique prefix to attach a profile-specific override.
+        #[arg(long)]
+        profile: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -775,6 +789,13 @@ pub enum ImageCommand {
         /// Wait for the checksum to finish.
         #[arg(long)]
         wait: bool,
+    },
+    /// Upload a local ISO file from this computer using 64 MiB resumable uploads (admins only).
+    Upload {
+        /// Catalog id (see `labctl catalog`), e.g. win11-24h2 or virtio-win.
+        catalog_id: String,
+        /// Path to the local ISO file on this computer.
+        file: PathBuf,
     },
     /// Download a catalog entry's file (checked against its published SHA-256).
     Download {

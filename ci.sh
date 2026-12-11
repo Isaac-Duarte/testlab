@@ -41,6 +41,27 @@ cargo test --doc --workspace
 if command -v cargo-deny >/dev/null 2>&1; then
   cargo deny check bans sources
 fi
+
+# Architecture dependency boundary checks (docs/DISTRIBUTED-DESIGN.md §10).
+check_dep_absent() {
+  local pkg="$1"
+  shift
+  local tree
+  tree=$(cargo tree -p "$pkg" -e normal --prefix none)
+  local pat
+  for pat in "$@"; do
+    if grep -qE "^${pat}" <<<"$tree"; then
+      echo "ci.sh: forbidden dependency matching \"^${pat}\" found in package \"${pkg}\"" >&2
+      exit 1
+    fi
+  done
+}
+
+check_dep_absent labd "lab-libvirt " "virt " "lab-tart " "reqwest v0\.12\."
+check_dep_absent lab-node-bin "labctl " "object_store "
+check_dep_absent labctl "object_store "
+check_dep_absent lab-node "lab-libvirt " "virt " "object_store "
+
 if [[ "$integration" == 1 ]]; then
   cargo test --workspace -- --ignored --test-threads=1
 fi

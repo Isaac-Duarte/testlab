@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::auth::CurrentUser;
 use crate::db;
 use crate::error::internal;
-use crate::packs::artifacts::{download_artifact, gc_artifact_blob, upload_artifact};
+use crate::packs::artifacts::{download_artifact, upload_artifact};
 use crate::packs::jobs::{
     InstallPackJob, check_pack_health, install_pack, install_steps, resolve_env_for_existing,
     resolve_pack_params, run_pack_action, uninstall_pack, validate_pack_ready_for_create,
@@ -196,7 +196,7 @@ pub async fn delete_pack(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResu
     }
     let shas = store::delete_pack(&st.db, id).await?;
     for sha in shas {
-        gc_artifact_blob(&st.db, &st.config.data_dir, &sha).await;
+        crate::api::artifacts::gc_pack_artifact_in_store(st, &sha).await;
     }
     audit_pack(
         st,
@@ -239,6 +239,26 @@ pub async fn sync_packs(st: &AppState, user: &CurrentUser) -> LabResult<PackSync
 // Pack Artifacts (pack-level and profile-level)
 // ===========================================================================
 
+async fn replicate_pack_blob_to_r2(
+    st: &AppState,
+    sha256: &str,
+    replaced_sha: Option<&str>,
+) -> LabResult<()> {
+    if st.artifacts.backend() != crate::config::ArtifactBackend::R2 {
+        return Ok(());
+    }
+    let key = crate::artifacts::pack_key(sha256)?;
+    let local_path = crate::packs::artifact_blob_path(&st.config.data_dir, sha256);
+    st.artifacts.put_local_file(&key, &local_path).await?;
+    let _ = tokio::fs::remove_file(&local_path).await;
+    if let Some(prev) = replaced_sha
+        && prev != sha256
+    {
+        crate::api::artifacts::gc_pack_artifact_in_store(st, prev).await;
+    }
+    Ok(())
+}
+
 pub async fn upload_pack_artifact(
     st: &AppState,
     user: &CurrentUser,
@@ -256,6 +276,9 @@ pub async fn upload_pack_artifact(
         .get(os)
         .and_then(|s| s.artifact.clone())
         .unwrap_or_default();
+    let prev_sha = store::get_pack_artifact(&st.db, pack_id, os)
+        .await?
+        .map(|a| a.sha256);
     let info = upload_artifact(
         &st.db,
         &st.config.data_dir,
@@ -267,6 +290,7 @@ pub async fn upload_pack_artifact(
         body,
     )
     .await?;
+    replicate_pack_blob_to_r2(st, &info.sha256, prev_sha.as_deref()).await?;
     audit_pack(
         st,
         user,
@@ -314,6 +338,9 @@ pub async fn download_pack_artifact(
                 Some("Provide a URL in the request body or set default_url in the manifest."),
             )
         })?;
+    let prev_sha = store::get_pack_artifact(&st.db, pack_id, os)
+        .await?
+        .map(|a| a.sha256);
     let info = download_artifact(
         &st.db,
         &st.config.data_dir,
@@ -325,6 +352,7 @@ pub async fn download_pack_artifact(
         st.config.allow_private_downloads_enabled(),
     )
     .await?;
+    replicate_pack_blob_to_r2(st, &info.sha256, prev_sha.as_deref()).await?;
     audit_pack(
         st,
         user,
@@ -509,7 +537,7 @@ pub async fn delete_profile(st: &AppState, user: &CurrentUser, id: Uuid) -> LabR
     let existing = store::require_profile(&st.db, id).await?;
     let shas = store::delete_profile(&st.db, id).await?;
     for sha in shas {
-        gc_artifact_blob(&st.db, &st.config.data_dir, &sha).await;
+        crate::api::artifacts::gc_pack_artifact_in_store(st, &sha).await;
     }
     audit_pack(
         st,
@@ -569,6 +597,9 @@ pub async fn upload_profile_artifact(
         .get(os)
         .and_then(|s| s.artifact.clone())
         .unwrap_or_default();
+    let prev_sha = store::get_profile_artifact(&st.db, profile_id, os)
+        .await?
+        .map(|a| a.sha256);
     let info = upload_artifact(
         &st.db,
         &st.config.data_dir,
@@ -580,6 +611,7 @@ pub async fn upload_profile_artifact(
         body,
     )
     .await?;
+    replicate_pack_blob_to_r2(st, &info.sha256, prev_sha.as_deref()).await?;
     audit_pack(
         st,
         user,
@@ -633,6 +665,9 @@ pub async fn download_profile_artifact(
                 Some("Set download_url on the profile or default_url on the pack."),
             )
         })?;
+    let prev_sha = store::get_profile_artifact(&st.db, profile_id, os)
+        .await?
+        .map(|a| a.sha256);
     let info = download_artifact(
         &st.db,
         &st.config.data_dir,
@@ -644,6 +679,7 @@ pub async fn download_profile_artifact(
         st.config.allow_private_downloads_enabled(),
     )
     .await?;
+    replicate_pack_blob_to_r2(st, &info.sha256, prev_sha.as_deref()).await?;
     audit_pack(
         st,
         user,

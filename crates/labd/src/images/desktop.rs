@@ -25,7 +25,10 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use super::golden::{BuildLog, BuildTimeouts, build_vm_name_with, save_golden};
+use super::golden::{
+    BuildLog, BuildTimeouts, build_vm_name_with, image_ref_for_record, remote_flatten_golden,
+    save_golden,
+};
 use super::seed;
 use super::store::{self, ImageRecord};
 use crate::catalog::OsEntry;
@@ -141,6 +144,7 @@ async fn task(st: AppState, ctx: JobCtx, b: CloudBuild) -> LabResult<()> {
     let mut created = false;
     let run = BuildRun {
         st: &st,
+        node: &node,
         provider: &provider,
         b: &b,
         vm: &vm,
@@ -225,6 +229,7 @@ async fn setup_log_tail(provider: &Arc<dyn Provider>, vm: &str) -> Option<String
 
 struct BuildRun<'a> {
     st: &'a AppState,
+    node: &'a Arc<crate::providers::NodeHandle>,
     provider: &'a Arc<dyn Provider>,
     b: &'a CloudBuild,
     vm: &'a str,
@@ -235,44 +240,69 @@ struct BuildRun<'a> {
 async fn build(run: &BuildRun<'_>, steps: &mut Steps<'_>, created: &mut bool) -> LabResult<()> {
     let BuildRun {
         st,
+        node,
         provider,
         b,
         vm,
         work,
         log,
     } = *run;
-    // 1. The seed: the setup script and the guest agent, run by cloud-init.
+    // 1. The seed: the setup script and the guest agent, run by cloud-init (in-memory SeedSpec
+    //    for remote Protocol v2 workers; local ISO for FakeProvider tests).
     steps.begin("Writing the setup seed").await?;
+    let seed_files = [
+        (
+            "user-data",
+            seed::desktop_build_user_data("tl-golden", seed::GUEST_USER),
+        ),
+        (
+            "meta-data",
+            seed::cloud_init_meta_data(Uuid::new_v4(), "tl-golden"),
+        ),
+    ];
+    let remote_session = node.v2_session();
     let seed_iso = work.join("seed.iso");
-    seed::write_iso(
-        &seed_iso,
-        "cidata",
-        &[
-            (
-                "user-data",
-                seed::desktop_build_user_data("tl-golden", seed::GUEST_USER),
-            ),
-            (
-                "meta-data",
-                seed::cloud_init_meta_data(Uuid::new_v4(), "tl-golden"),
-            ),
-        ],
-    )
-    .await?;
+    if remote_session.is_none() {
+        seed::write_iso(&seed_iso, "cidata", &seed_files).await?;
+    }
 
     // 2. The build VM: a linked clone of the cloud image.
     steps.begin("Creating the build machine").await?;
     let resources = build_resources(&b.entry);
-    let spec = CreateSpec {
-        backend_name: vm.to_owned(),
-        os: OsFamily::Linux,
-        os_variant: b.entry.id.clone(),
-        resources: resources.clone(),
-        base_image: Some(b.base.image.path.clone()),
-        install_media: vec![seed_iso.to_string_lossy().into_owned()],
-        network: st.config.network.clone(),
-    };
-    provider.create(&spec).await?;
+    if let Some(session) = remote_session {
+        let remote_spec = lab_node::RemoteCreateSpec {
+            backend_name: vm.to_owned(),
+            os: OsFamily::Linux,
+            os_variant: b.entry.id.clone(),
+            resources: resources.clone(),
+            base_image: Some(image_ref_for_record(&b.base)),
+            install_media: vec![],
+            seed: Some(lab_node::SeedSpec {
+                volume_label: "cidata".into(),
+                files: seed_files
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v.into_bytes()))
+                    .collect(),
+            }),
+            network: st.config.network.clone(),
+        };
+        let remote = lab_node::RemoteProvider::new(session, node.kind, st.config.stop_timeout_secs);
+        let bridge = crate::artifacts::JobRpcBridge::start(steps.ctx, 1, STEPS.len());
+        let res = remote.create_remote(remote_spec, bridge.options()).await;
+        bridge.finish().await;
+        res?;
+    } else {
+        let spec = CreateSpec {
+            backend_name: vm.to_owned(),
+            os: OsFamily::Linux,
+            os_variant: b.entry.id.clone(),
+            resources: resources.clone(),
+            base_image: Some(b.base.image.path.clone()),
+            install_media: vec![seed_iso.to_string_lossy().into_owned()],
+            network: st.config.network.clone(),
+        };
+        provider.create(&spec).await?;
+    }
     *created = true;
     log.file(format!("Base disk: {}", b.base.image.path)).await;
     log.line(format!(
@@ -388,25 +418,30 @@ async fn build(run: &BuildRun<'_>, steps: &mut Steps<'_>, created: &mut bool) ->
 
     // 5. Flatten the disk (overlay + cloud image) into an independent golden image.
     steps.begin("Saving the golden image").await?;
-    let src = st
-        .config
-        .data_dir
-        .join("machines")
-        .join(vm)
-        .join("disk0.qcow2");
-    let stamp = crate::db::fmt_ts(crate::db::now())[..16]
-        .replace([':', '-'], "")
-        .replace('T', "-");
-    let dest = st
-        .config
-        .data_dir
-        .join("images")
-        .join("golden")
-        .join(format!("{}-{stamp}.qcow2", b.entry.id));
-    let (size, sha) = save_golden(&src, &dest).await?;
-    store::set_image_path(&st.db, b.golden_id, &dest.to_string_lossy()).await?;
+    let (stored_path, size, sha) = if node.is_remote() {
+        remote_flatten_golden(st, steps.ctx, node, vm, 4, STEPS.len()).await?
+    } else {
+        let src = st
+            .config
+            .data_dir
+            .join("machines")
+            .join(vm)
+            .join("disk0.qcow2");
+        let stamp = crate::db::fmt_ts(crate::db::now())[..16]
+            .replace([':', '-'], "")
+            .replace('T', "-");
+        let dest = st
+            .config
+            .data_dir
+            .join("images")
+            .join("golden")
+            .join(format!("{}-{stamp}.qcow2", b.entry.id));
+        let (size, sha) = save_golden(&src, &dest).await?;
+        (dest.to_string_lossy().into_owned(), size, sha)
+    };
+    store::set_image_path(&st.db, b.golden_id, &stored_path).await?;
     // Host paths stay out of the job log (people see it); the build's log file has it.
-    log.file(format!("Saved {}", dest.display())).await;
+    log.file(format!("Saved {stored_path}")).await;
     log.line(format!(
         "Saved the golden image ({:.1} GB, sha256 {sha})",
         size as f64 / 1e9

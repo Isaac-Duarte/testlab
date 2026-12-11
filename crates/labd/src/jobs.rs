@@ -492,12 +492,19 @@ impl JobManager {
             }
             self.events.send(Event::Job(running));
             let started = Instant::now();
+            let work_fut = work(ctx);
+            tokio::pin!(work_fut);
             let outcome = tokio::select! {
-                r = work(ctx) => match r {
+                r = &mut work_fut => match r {
                     Ok(()) => Outcome::Succeeded,
                     Err(e) => Outcome::Failed(e),
                 },
-                () = token.cancelled() => Outcome::Cancelled,
+                () = token.cancelled() => {
+                    // Allow cooperative cancellation handlers (such as Protocol v2
+                    // `NodeMessage::RpcCancel` transmission) to flush before dropping `work_fut`.
+                    let _ = tokio::time::timeout(Duration::from_millis(250), &mut work_fut).await;
+                    Outcome::Cancelled
+                }
             };
             ran_for = started.elapsed();
             outcome

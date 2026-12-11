@@ -47,6 +47,10 @@ pub struct ResolvedMedia {
 #[derive(Debug, Clone, Default)]
 pub struct Prepared {
     pub media: ResolvedMedia,
+    /// Content-addressed or OCI logical base image reference for Protocol v2 remote workers (§6.1).
+    pub remote_base_image: Option<lab_node::ImageRef>,
+    /// In-memory node-local seed ISO payload (zero `xorriso` or plaintext passwords on `labd`'s disk, §6.3).
+    pub seed_spec: Option<lab_node::SeedSpec>,
     pub guest: Option<GuestRecord>,
 }
 
@@ -105,6 +109,12 @@ pub trait ImageCatalog: Send + Sync {
     }
     /// Resolve the base image and write the machine's first-boot seed (runs in the job).
     async fn prepare(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared>;
+    /// Resolve the base image as a logical [`lab_node::ImageRef`] and build an in-memory
+    /// [`lab_node::SeedSpec`] for a remote Protocol v2 worker (zero `xorriso` or plaintext seed
+    /// files on `labd`'s disk, §6.3). Defaults to [`Self::prepare`] for fake/test catalogs.
+    async fn prepare_remote(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared> {
+        self.prepare(db, m).await
+    }
     /// Remove what `prepare` wrote (the machine is gone, or creating it failed).
     async fn release(&self, _guest: Option<&GuestRecord>) {}
     /// `GET /api/catalog`.
@@ -218,6 +228,8 @@ impl ImageCatalog for FakeImages {
                 base_image: Some(format!("/fake/images/{}.qcow2", m.os_variant)),
                 install_media: vec![],
             },
+            remote_base_image: None,
+            seed_spec: None,
             guest: None,
         })
     }
@@ -544,6 +556,30 @@ impl ImageLibrary {
                         if golden {
                             golden::make_read_only(&dest).await?;
                         }
+                        let mut stored_path = dest.to_string_lossy().into_owned();
+                        if st2.artifacts.backend() == crate::config::ArtifactBackend::R2 {
+                            let key = if golden {
+                                crate::artifacts::golden_key(&sha)?
+                            } else {
+                                crate::artifacts::iso_key(&sha)?
+                            };
+                            ctx.log(format!("Uploading {name} to object storage ({key})"))
+                                .await?;
+                            st2.artifacts.put_local_file(&key, &dest).await?;
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt as _;
+                                let _ = tokio::fs::set_permissions(
+                                    &dest,
+                                    std::fs::Permissions::from_mode(0o644),
+                                )
+                                .await;
+                            }
+                            let _ = tokio::fs::remove_file(&dest).await;
+                            store::set_image_path(&st2.db, id, &key).await?;
+                            stored_path = key;
+                        }
+                        let _ = stored_path;
                         store::set_image_result(
                             &st2.db,
                             id,
@@ -770,7 +806,9 @@ impl ImageLibrary {
             }
             InstallMethod::Autounattend => {}
         }
-        if !seed::xorriso_available() {
+        let build_node =
+            crate::services::machines::node_for_provider(st, lab_core::ProviderKind::Libvirt)?;
+        if !build_node.is_remote() && !seed::xorriso_available() {
             return Err(LabError::backend(
                 "xorriso is not installed on the host",
                 Some(seed::XORRISO_HINT),
@@ -806,24 +844,24 @@ impl ImageLibrary {
         let virtio = virtio.ok_or_else(|| {
             LabError::invalid(format!("{} must list virtio-win under `needs`", o.id), None)
         })?;
-        // The installer discs may be on a library drive that's unplugged.
-        st.storage.require_readable(Path::new(&iso.image.path))?;
-        st.storage.require_readable(Path::new(&virtio.image.path))?;
-        // Room for the build VM's disk and the golden copy of it, before anything starts:
-        // a previous build's real size if there is one, else the estimate.
-        let expected = self
-            .ready(&st.db, catalog_id, ImageKind::Golden)
-            .await?
-            .and_then(|g| g.image.size_bytes)
-            .unwrap_or_else(|| crate::storage::golden_estimate(o.os))
-            .max(crate::storage::golden_estimate(o.os) / 2);
-        st.storage.require_space(
-            StorageKind::Data,
-            crate::storage::golden_build_need(expected),
-            &format!("Building the {} base image", o.name),
-        )?;
-        let build_node =
-            crate::services::machines::node_for_provider(st, lab_core::ProviderKind::Libvirt)?;
+        if st.artifacts.backend() == crate::config::ArtifactBackend::LocalFs {
+            // The installer discs may be on a library drive that's unplugged.
+            st.storage.require_readable(Path::new(&iso.image.path))?;
+            st.storage.require_readable(Path::new(&virtio.image.path))?;
+            // Room for the build VM's disk and the golden copy of it, before anything starts:
+            // a previous build's real size if there is one, else the estimate.
+            let expected = self
+                .ready(&st.db, catalog_id, ImageKind::Golden)
+                .await?
+                .and_then(|g| g.image.size_bytes)
+                .unwrap_or_else(|| crate::storage::golden_estimate(o.os))
+                .max(crate::storage::golden_estimate(o.os) / 2);
+            st.storage.require_space(
+                StorageKind::Data,
+                crate::storage::golden_build_need(expected),
+                &format!("Building the {} base image", o.name),
+            )?;
+        }
         crate::services::machines::admit_node(
             st,
             &build_node,
@@ -902,7 +940,9 @@ impl ImageLibrary {
         o: &OsEntry,
         keep_vm_on_failure: bool,
     ) -> LabResult<Job> {
-        if !seed::xorriso_available() {
+        let build_node =
+            crate::services::machines::node_for_provider(st, lab_core::ProviderKind::Libvirt)?;
+        if !build_node.is_remote() && !seed::xorriso_available() {
             return Err(LabError::backend(
                 "xorriso is not installed on the host",
                 Some(seed::XORRISO_HINT),
@@ -930,21 +970,21 @@ impl ImageLibrary {
                     )),
                 )
             })?;
-        st.storage.require_readable(Path::new(&base.image.path))?;
-        let expected = self
-            .ready(&st.db, &o.id, ImageKind::Golden)
-            .await?
-            .and_then(|g| g.image.size_bytes)
-            .unwrap_or(10 << 30)
-            .max(8 << 30);
-        st.storage.require_space(
-            StorageKind::Data,
-            crate::storage::golden_build_need(expected),
-            &format!("Building the {} base image", o.name),
-        )?;
+        if st.artifacts.backend() == crate::config::ArtifactBackend::LocalFs {
+            st.storage.require_readable(Path::new(&base.image.path))?;
+            let expected = self
+                .ready(&st.db, &o.id, ImageKind::Golden)
+                .await?
+                .and_then(|g| g.image.size_bytes)
+                .unwrap_or(10 << 30)
+                .max(8 << 30);
+            st.storage.require_space(
+                StorageKind::Data,
+                crate::storage::golden_build_need(expected),
+                &format!("Building the {} base image", o.name),
+            )?;
+        }
         let resources = desktop::build_resources(o);
-        let build_node =
-            crate::services::machines::node_for_provider(st, lab_core::ProviderKind::Libvirt)?;
         crate::services::machines::admit_node(st, &build_node, resources.memory_mib, 1, 0, None)
             .await?;
         let guard = self.claim(st, &o.id, Activity::Building)?;
@@ -1052,28 +1092,44 @@ impl ImageLibrary {
             ));
         }
         if img.managed && !img.path.is_empty() {
-            let p = Path::new(&img.path);
-            // A file on a drive that's unplugged can't be deleted now; refuse rather than
-            // forget it (it would stay on the drive forever).
-            st.storage.require_readable(p)?;
-            // Only ever delete inside our own images folder or the library.
-            if p.starts_with(self.images_dir())
-                || p.starts_with(st.storage.path(StorageKind::Library))
-            {
-                for f in [p.to_path_buf(), PathBuf::from(format!("{}.part", img.path))] {
-                    match tokio::fs::remove_file(&f).await {
-                        Ok(()) => tracing::info!(file = %f.display(), "deleted image file"),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            return Err(LabError::backend(
-                                format!("couldn't delete {}: {e}", f.display()),
-                                Some("Check the file's permissions on the host."),
-                            ));
-                        }
-                    }
+            if st.artifacts.backend() == crate::config::ArtifactBackend::R2 {
+                let target_key = if crate::artifacts::is_valid_r2_image_key(&img.path) {
+                    Some(img.path.clone())
+                } else {
+                    img.sha256.as_deref().and_then(|sha| match img.kind {
+                        ImageKind::Golden => crate::artifacts::golden_key(sha).ok(),
+                        ImageKind::Iso => crate::artifacts::iso_key(sha).ok(),
+                    })
+                };
+                if let Some(key) = target_key
+                    && let Err(e) = st.artifacts.delete(&key).await
+                {
+                    tracing::warn!(%key, error = %e, "failed to delete R2 image object");
                 }
             } else {
-                tracing::warn!(path = %img.path, "managed image outside the images folder; not deleting the file");
+                let p = Path::new(&img.path);
+                // A file on a drive that's unplugged can't be deleted now; refuse rather than
+                // forget it (it would stay on the drive forever).
+                st.storage.require_readable(p)?;
+                // Only ever delete inside our own images folder or the library.
+                if p.starts_with(self.images_dir())
+                    || p.starts_with(st.storage.path(StorageKind::Library))
+                {
+                    for f in [p.to_path_buf(), PathBuf::from(format!("{}.part", img.path))] {
+                        match tokio::fs::remove_file(&f).await {
+                            Ok(()) => tracing::info!(file = %f.display(), "deleted image file"),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                return Err(LabError::backend(
+                                    format!("couldn't delete {}: {e}", f.display()),
+                                    Some("Check the file's permissions on the host."),
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    tracing::warn!(path = %img.path, "managed image outside the images folder; not deleting the file");
+                }
             }
         }
         store::delete_image(&st.db, id).await?;
@@ -1139,6 +1195,8 @@ impl ImageLibrary {
                 base_image: Some(golden.image.path.clone()),
                 install_media: vec![seed_path.to_string_lossy().into_owned()],
             },
+            remote_base_image: None,
+            seed_spec: None,
             guest: Some(GuestRecord {
                 machine_id: m.id,
                 image_id: Some(golden.image.id),
@@ -1146,6 +1204,90 @@ impl ImageLibrary {
                 username: seed::GUEST_USER.into(),
                 password,
                 seed_path: Some(seed_path.to_string_lossy().into_owned()),
+            }),
+        })
+    }
+
+    /// Build a logical `ImageRef` + in-memory `SeedSpec` for a remote Protocol v2 worker node
+    /// without running `xorriso` or writing plaintext seed files to `labd`'s disk (§6.1, §6.3).
+    fn prepare_clone_remote(
+        &self,
+        o: &OsEntry,
+        golden: &ImageRecord,
+        m: &NewMachine,
+    ) -> LabResult<Prepared> {
+        let windows = o.os == OsFamily::Windows;
+        let hostname = seed::guest_hostname(&m.name, m.id, windows);
+        let password = seed::generate_password();
+        let seed_spec = match o.install {
+            InstallMethod::Autounattend => {
+                let locale = o.windows.as_ref().map_or("en-US", |w| w.locale.as_str());
+                let server = o.windows.as_ref().is_some_and(|w| w.server);
+                let xml = seed::windows_clone_unattend(
+                    locale,
+                    &hostname,
+                    seed::GUEST_USER,
+                    &password,
+                    server,
+                );
+                lab_node::SeedSpec {
+                    volume_label: "TLSEED".into(),
+                    files: vec![
+                        ("autounattend.xml".into(), xml.into_bytes()),
+                        (
+                            "testlab/specialize.ps1".into(),
+                            seed::WIN_CLONE_SPECIALIZE.as_bytes().to_vec(),
+                        ),
+                    ],
+                }
+            }
+            InstallMethod::CloudInit | InstallMethod::CloudBuild => {
+                let ud = seed::cloud_init_user_data(
+                    &hostname,
+                    seed::GUEST_USER,
+                    &password,
+                    &self.ssh_keys,
+                );
+                let md = seed::cloud_init_meta_data(m.id, &hostname);
+                lab_node::SeedSpec {
+                    volume_label: "cidata".into(),
+                    files: vec![
+                        ("user-data".into(), ud.into_bytes()),
+                        ("meta-data".into(), md.into_bytes()),
+                    ],
+                }
+            }
+            InstallMethod::Manual | InstallMethod::Tart => return Err(no_image(&o.id)),
+        };
+
+        let remote_base =
+            if let Some(sha) = golden.image.sha256.as_deref().filter(|s| s.len() == 64) {
+                lab_node::ImageRef::Artifact {
+                    image_id: golden.image.id,
+                    sha256: sha.to_ascii_lowercase(),
+                    size_bytes: golden.image.size_bytes.unwrap_or(0),
+                    format: "qcow2".into(),
+                }
+            } else {
+                lab_node::ImageRef::LocalPath {
+                    path: golden.image.path.clone(),
+                }
+            };
+
+        Ok(Prepared {
+            media: ResolvedMedia {
+                base_image: Some(golden.image.path.clone()),
+                install_media: vec![],
+            },
+            remote_base_image: Some(remote_base),
+            seed_spec: Some(seed_spec),
+            guest: Some(GuestRecord {
+                machine_id: m.id,
+                image_id: Some(golden.image.id),
+                hostname,
+                username: seed::GUEST_USER.into(),
+                password,
+                seed_path: None,
             }),
         })
     }
@@ -1164,6 +1306,10 @@ impl ImageLibrary {
                 base_image: Some(oci.to_owned()),
                 install_media: vec![],
             },
+            remote_base_image: Some(lab_node::ImageRef::Oci {
+                reference: oci.to_owned(),
+            }),
+            seed_spec: None,
             guest: Some(GuestRecord {
                 machine_id: m.id,
                 image_id: None,
@@ -1241,6 +1387,30 @@ impl ImageCatalog for ImageLibrary {
             .await?
             .ok_or_else(|| no_image(&m.os_variant))?;
         self.prepare_clone(db, &o, golden, m).await
+    }
+
+    async fn prepare_remote(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared> {
+        if let Some(id) = m.base_image {
+            let golden = self.check_custom(db, &m.os, &m.os_variant, id).await?;
+            let o = self
+                .catalog
+                .os_entry(&m.os_variant)
+                .cloned()
+                .ok_or_else(|| no_image(&m.os_variant))?;
+            return self.prepare_clone_remote(&o, &golden, m);
+        }
+        let o = self
+            .resolve_os_entry(db, &m.os, &m.os_variant)
+            .await?
+            .clone();
+        if o.install == InstallMethod::Tart {
+            return Self::prepare_tart(&o, m);
+        }
+        let golden = self
+            .ready(db, &o.id, ImageKind::Golden)
+            .await?
+            .ok_or_else(|| no_image(&m.os_variant))?;
+        self.prepare_clone_remote(&o, &golden, m)
     }
 
     async fn release(&self, guest: Option<&GuestRecord>) {

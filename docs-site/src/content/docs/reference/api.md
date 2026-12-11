@@ -193,6 +193,10 @@ OS catalog and image library.
 | `GET` | `/api/images/logs/{job_id}` | Admins: the log of a golden-image build job (plain text). |
 | `POST` | `/api/images/register` | Admins: use a file that's already on the host (e.g. a Windows ISO). It is never moved, modified or deleted by Testlab. 202 + the checksum job. |
 | `POST` | `/api/images/restore` | Admins: copy a golden-image backup back into the library (same image id). |
+| `POST` | `/api/images/uploads` | Admins: start a resumable 64 MiB ISO upload session (R2 presigned multipart or `LocalFS` chunked). |
+| `PATCH` | `/api/images/uploads/{id}` | Admins: upload one ≤ 64 MiB chunk of an ISO in `LocalFS` mode (`PATCH ?offset=`). |
+| `POST` | `/api/images/uploads/{id}/complete` | Admins: finalize a resumable ISO upload and promote it into the image library as `ready`. |
+| `POST` | `/api/images/uploads/{id}/parts` | Admins: presign 64 MiB R2 `UploadPart` URLs for an ISO upload session. |
 | `PATCH` | `/api/images/{id}` | Rename a custom image or change its description (its creator or an admin). |
 | `DELETE` | `/api/images/{id}` | Delete an image: admins any, members a custom image they made. Refused while a machine is cloned from it or a golden image was built from it (ADR-0002 #9). Registered host files are only forgotten, never deleted. |
 | `POST` | `/api/images/{id}/backup` | Admins: copy a ready golden image into the archive (`labctl image backup`). |
@@ -225,6 +229,10 @@ Generic software packs, profiles, artifacts, and machine software lifecycle.
 | `POST` | `/api/packs` | Create a software pack (admin human session only). |
 | `POST` | `/api/packs/import` | Import a `.pack.toml` manifest (admin human session only). |
 | `POST` | `/api/packs/sync` | Sync `.pack.toml` and `.runbook.toml` manifests from configured `packs_dir` (admin human session only). |
+| `POST` | `/api/packs/uploads` | Admin human-only: start a resumable 64 MiB software pack artifact upload (up to 2 GiB, optional `profile_id` for profile overrides; hard-blocked `403` for Bearer API tokens per §9.7). |
+| `PATCH` | `/api/packs/uploads/{id}` | Admin human-only: upload one ≤ 64 MiB chunk of a software pack artifact in `LocalFS` mode. |
+| `POST` | `/api/packs/uploads/{id}/complete` | Admin human-only: finalize a resumable pack artifact upload, promote into `ArtifactStore`, upsert `pack_artifacts` (with optional `profile_id`), and run ref-counted GC on any replaced blob. |
+| `POST` | `/api/packs/uploads/{id}/parts` | Admin human-only: presign 64 MiB R2 `UploadPart` URLs for a pack artifact upload. |
 | `GET` | `/api/packs/{id}` | Inspect one software pack (script bodies stripped for members and API tokens). |
 | `PATCH` | `/api/packs/{id}` | Update a software pack (admin human session only; `GitOps` packs are read-only). |
 | `DELETE` | `/api/packs/{id}` | Delete a software pack (admin human session only). |

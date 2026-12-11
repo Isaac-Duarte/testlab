@@ -879,17 +879,18 @@ pub fn check_api_token_route(
     // discovery is allowed for `lab:read` OR `lab:packs` per §9.7).
     let allowed_scopes: Option<&[TokenScope]> = match (method.as_str(), segs.as_slice()) {
         // Hard-blocked routes (never allowed for Bearer tokens, even for admins).
+        // Includes §8.1 + ADR-0008 §9.7 compute node admin mutations and pack/profile/runbook
+        // authoring, import, export, GitOps sync, artifact upload/download, and secret reveal.
         (
             _,
             [
                 "auth" | "tokens" | "users" | "team" | "settings" | "audit" | "recordings",
                 ..,
             ]
-            | ["nodes", "join-tokens", ..],
+            | ["nodes", "join-tokens", ..]
+            | ["packs" | "images", "uploads", ..],
         )
         | ("PATCH", ["host"] | ["host", "lifecycle"])
-        // Hard-blocked §8.1 + ADR-0008 §9.7: all compute node admin mutations and pack/profile/
-        // runbook authoring, import, export, GitOps sync, artifact upload/download, and secret reveal routes.
         | (
             "POST" | "PATCH" | "DELETE" | "PUT",
             ["nodes" | "packs" | "pack-profiles" | "runbooks", ..],

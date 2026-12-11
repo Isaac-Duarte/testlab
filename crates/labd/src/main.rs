@@ -255,6 +255,13 @@ async fn main() -> anyhow::Result<()> {
         "starting labd"
     );
 
+    // Fail fast at startup if `[artifacts] backend = "r2"` is misconfigured (e.g. unreadable
+    // `secret_access_key_file` or invalid R2 settings) instead of silently falling back to LocalFS.
+    if config.artifacts.backend == labd::config::ArtifactBackend::R2 {
+        labd::artifacts::R2ArtifactStore::from_config(&config.artifacts)
+            .context("failed to initialize configured [artifacts] R2 backend")?;
+    }
+
     // Enforce single-active controller invariant before opening the pool or mutating DB state (§4.3).
     let leader_lock = db::LeaderLock::acquire(&config.database_url)
         .await
@@ -396,6 +403,24 @@ async fn main() -> anyhow::Result<()> {
         let _ = reconciler_handle.await;
     });
     labd::api::recordings::finalize_stale_recordings(&state).await;
+    match labd::artifacts::startup_sweep_and_restore_reservations(&state).await {
+        Ok(report) => {
+            if report.expired_sessions > 0
+                || report.unlinked_staging_files > 0
+                || report.restored_reservations > 0
+            {
+                tracing::info!(
+                    expired = report.expired_sessions,
+                    aborted_r2 = report.aborted_r2_uploads,
+                    unlinked_part = report.unlinked_staging_files,
+                    restored_reservations = report.restored_reservations,
+                    "completed artifact upload staging startup sweep"
+                );
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "artifact upload startup sweep failed"),
+    }
+    labd::artifacts::spawn_upload_reaper(state.clone());
     labd::lifecycle::init(&state).await?;
     let lifecycle_handle = labd::lifecycle::spawn(state.clone());
     state.tracker.spawn(async move {

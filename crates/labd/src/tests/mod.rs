@@ -21,6 +21,7 @@ mod api_reference;
 mod archive;
 mod auth_and_tokens;
 mod auth_local_oidc;
+mod ci_multinode_loopback;
 mod clone;
 mod console;
 mod custom_images;

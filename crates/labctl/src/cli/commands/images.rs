@@ -22,6 +22,24 @@ pub(crate) async fn run(ctx: &mut Context<'_>, command: ImageCommand) -> Result<
             let what = format!("Add {path} as {catalog_id}");
             ctx.finish_job(PendingJob::new(job, raw, &what, wait)).await
         }
+        ImageCommand::Upload { catalog_id, file } => {
+            let (img, raw) = ctx.client.upload_iso_file(&catalog_id, &file).await?;
+            let sha = img
+                .sha256
+                .as_deref()
+                .map_or("unknown", |s| &s[..s.len().min(12)]);
+            ctx.emit(
+                &raw,
+                format!(
+                    "Uploaded {} as {} (id {}, sha256 {}...).\n",
+                    file.display(),
+                    img.catalog_id,
+                    render::short_id(&img.id),
+                    sha,
+                ),
+            );
+            Ok(())
+        }
         ImageCommand::Download { catalog_id, wait } => {
             let (job, raw) = ctx.client.download_image(&catalog_id).await?;
             let what = format!("Download of {catalog_id}");

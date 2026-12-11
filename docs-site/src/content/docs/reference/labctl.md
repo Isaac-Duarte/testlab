@@ -1940,6 +1940,7 @@ Usage: labctl image [OPTIONS] <COMMAND>
 
 Commands:
   add       Register a file that's already on the host, e.g. a Windows ISO you downloaded (never moved, modified or deleted by Testlab)
+  upload    Upload a local ISO file from this computer using 64 MiB resumable uploads (admins only)
   download  Download a catalog entry's file (checked against its published SHA-256)
   build     Build the golden image machines are cloned from (Windows: about 15 minutes, fully unattended; cloud images: the download)
   delete    Delete an image (refused while machines or golden images depend on it)
@@ -2001,6 +2002,49 @@ Options:
 
       --wait
           Wait for the checksum to finish
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl image upload
+
+```text
+Upload a local ISO file from this computer using 64 MiB resumable uploads (admins only)
+
+Usage: labctl image upload [OPTIONS] <CATALOG_ID> <FILE>
+
+Arguments:
+  <CATALOG_ID>
+          Catalog id (see `labctl catalog`), e.g. win11-24h2 or virtio-win
+
+  <FILE>
+          Path to the local ISO file on this computer
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
 
       --token <TOKEN>
           Scoped Bearer API token (`Authorization: Bearer ...`)
@@ -2922,12 +2966,13 @@ Manage software packs (list, inspect, import, export, sync)
 Usage: labctl pack [OPTIONS] <COMMAND>
 
 Commands:
-  list     List available software packs
-  inspect  Inspect one software pack (slug, name, or UUID)
-  import   Import a `.pack.toml` manifest file (admins only; requires human session)
-  export   Export a software pack as canonical `.pack.toml` (admins only)
-  sync     Trigger `GitOps` sync from labd's configured `packs_dir` (admins only)
-  help     Print this message or the help of the given subcommand(s)
+  list             List available software packs
+  inspect          Inspect one software pack (slug, name, or UUID)
+  import           Import a `.pack.toml` manifest file (admins only; requires human session)
+  export           Export a software pack as canonical `.pack.toml` (admins only)
+  sync             Trigger `GitOps` sync from labd's configured `packs_dir` (admins only)
+  upload-artifact  Upload a local installer artifact for a software pack or profile using 64 MiB resumable uploads (admins only; requires human session)
+  help             Print this message or the help of the given subcommand(s)
 
 Options:
       --url <URL>
@@ -3125,6 +3170,57 @@ Trigger `GitOps` sync from labd's configured `packs_dir` (admins only)
 Usage: labctl pack sync [OPTIONS]
 
 Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl pack upload-artifact
+
+```text
+Upload a local installer artifact for a software pack or profile using 64 MiB resumable uploads (admins only; requires human session)
+
+Usage: labctl pack upload-artifact [OPTIONS] <PACK> <OS> <FILE>
+
+Arguments:
+  <PACK>
+          Pack slug, name, or UUID
+
+  <OS>
+          Target guest OS (`linux`, `windows`, or `macos`)
+          
+          [possible values: linux, windows, macos]
+
+  <FILE>
+          Path to the local installer binary/archive (up to 2 GiB)
+
+Options:
+      --profile <PROFILE>
+          Optional pack profile name, UUID, or unique prefix to attach a profile-specific override
+
       --url <URL>
           labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           

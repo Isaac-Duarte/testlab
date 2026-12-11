@@ -12,6 +12,7 @@ use anyhow::Context;
 use clap::Parser;
 use lab_core::TokenScope;
 use labd::auth::{CloudflareAccessAuth, CompositeAuth, DevIdentity, IdentityResolver};
+use labd::auth_local::LocalAuthState;
 use labd::capacity::SystemProbe;
 use labd::catalog::Catalog;
 use labd::config::{Config, DEFAULT_CONFIG_PATH};
@@ -33,6 +34,47 @@ struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
+    /// Interactive/scriptable setup wizard generating `labd.toml` and a `0600` encryption key.
+    Init {
+        /// Configure a single-host all-in-one install (co-located `labd` + loopback `lab-node`).
+        #[arg(long, conflicts_with = "controller")]
+        all_in_one: bool,
+        /// Configure a pure central controller for remote `lab-node` workers over WSS.
+        #[arg(long, conflicts_with = "all_in_one")]
+        controller: bool,
+        /// PostgreSQL connection URL written to `labd.toml`.
+        #[arg(long, default_value = db::DEFAULT_DATABASE_URL)]
+        database_url: String,
+        /// Controller data directory.
+        #[arg(long, default_value = "/var/lib/testlab")]
+        data_dir: PathBuf,
+        /// Path to the `0600` encryption key file.
+        #[arg(long, default_value = labd::config::DEFAULT_KEY_FILE)]
+        key_file: PathBuf,
+        /// HTTP listen address (default: `127.0.0.1:7610`).
+        #[arg(long, default_value = "127.0.0.1:7610")]
+        listen: SocketAddr,
+        /// Public HTTPS browser origin (e.g. `https://testlab.example.com`).
+        #[arg(long)]
+        public_origin: Option<String>,
+        /// Ingress exposure mode (default: bundled Caddy auto-TLS).
+        #[arg(long, value_enum, default_value_t = labd::init::ExposureMode::Caddy)]
+        exposure: labd::init::ExposureMode,
+        /// Print generated configuration and next steps without writing any files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite an existing config file.
+        #[arg(long)]
+        force: bool,
+        /// Skip interactive prompts even when stdin is a terminal.
+        #[arg(long)]
+        non_interactive: bool,
+    },
+    /// Host CLI user recovery commands (password and TOTP 2FA reset).
+    User {
+        #[command(subcommand)]
+        command: UserCmd,
+    },
     /// Move a storage location to another folder or disk (labd must be stopped; run as
     /// root). Copies, verifies, re-points VMs and the database, updates labd.toml, and
     /// keeps the old copy until you remove it. See /docs/admin/storage/ on your Testlab.
@@ -74,6 +116,26 @@ enum NodeCmd {
 }
 
 #[derive(clap::Subcommand)]
+enum UserCmd {
+    /// Reset a local user's password (or issue a single-use `#token=...` reset link) and revoke all sessions.
+    ResetPassword {
+        /// User email address.
+        email: String,
+        /// Set password directly from stdin (one line, min 12 chars).
+        #[arg(long)]
+        password_stdin: bool,
+        /// Issue a 24h single-use `#token=...` reset link instead of setting a password directly.
+        #[arg(long)]
+        link: bool,
+    },
+    /// Clear a user's TOTP 2FA secret and recovery codes and revoke all active sessions.
+    ResetTotp {
+        /// User email address.
+        email: String,
+    },
+}
+
+#[derive(clap::Subcommand)]
 enum TokenCmd {
     /// Mint a new scoped Bearer API token and print its secret once.
     Create {
@@ -111,6 +173,43 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    if let Some(Cmd::Init {
+        all_in_one: _,
+        controller,
+        database_url,
+        data_dir,
+        key_file,
+        listen,
+        public_origin,
+        exposure,
+        dry_run,
+        force,
+        non_interactive,
+    }) = args.command
+    {
+        let opts = labd::init::InitOptions {
+            topology: if controller {
+                labd::init::InitTopology::Controller
+            } else {
+                labd::init::InitTopology::AllInOne
+            },
+            config_path: args
+                .config
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
+            key_file,
+            data_dir,
+            database_url,
+            listen,
+            public_origin,
+            exposure,
+            dry_run,
+            force,
+            non_interactive,
+        };
+        let mut out = std::io::stdout();
+        labd::init::run_init(opts, &mut out)?;
+        return Ok(());
+    }
     if let Some(Cmd::Node { command }) = args.command {
         return run_node_cmd(command);
     }
@@ -119,6 +218,9 @@ async fn main() -> anyhow::Result<()> {
         None => (PathBuf::from(DEFAULT_CONFIG_PATH), false),
     };
     let config = Config::load(&path, explicit)?;
+    if let Some(Cmd::User { command }) = args.command {
+        return run_user_cmd(command, config).await;
+    }
     if let Some(Cmd::MigrateStorage {
         data_dir,
         library_dir,
@@ -189,10 +291,16 @@ async fn main() -> anyhow::Result<()> {
     }
     labd::packs::sync_packs_dir_if_configured(&db, &config).await?;
 
+    if config.auth.local.allow_insecure_lan_cookie {
+        tracing::warn!(
+            "auth.local.allow_insecure_lan_cookie = true: session cookies omit __Host- and Secure flags (plain-HTTP LAN ONLY; never expose over untrusted networks)"
+        );
+    }
+
     let auth: Arc<dyn IdentityResolver> = if let Some(login) = &config.dev_user {
         for _ in 0..3 {
             tracing::warn!(
-                "!!! DEV MODE: dev_user = {login:?}: EVERY request is treated as this user, with no Cloudflare Access or API token check. Never use this in production. !!!"
+                "!!! DEV MODE: dev_user = {login:?}: EVERY request is treated as this user, with no local/OIDC/Cloudflare Access or API token check. Never use this in production. !!!"
             );
         }
         Arc::new(DevIdentity::new(login))
@@ -200,12 +308,20 @@ async fn main() -> anyhow::Result<()> {
         let cf = if let Some(cf_cfg) = &config.auth.cloudflare_access {
             Some(CloudflareAccessAuth::new(cf_cfg.clone())?)
         } else {
-            tracing::warn!(
-                "auth.cloudflare_access is not configured: browser sessions will be rejected (only Bearer API tokens will authenticate)"
-            );
             None
         };
-        Arc::new(CompositeAuth::new(db.clone(), cf))
+        let session_cookies_enabled = config.auth.local.enabled || config.auth.oidc.is_some();
+        if cf.is_none() && !session_cookies_enabled {
+            tracing::warn!(
+                "neither local/OIDC auth nor auth.cloudflare_access is enabled: browser sessions will be rejected (only Bearer API tokens will authenticate)"
+            );
+        }
+        Arc::new(CompositeAuth::with_options(
+            db.clone(),
+            cf,
+            session_cookies_enabled,
+            config.auth.local.allow_insecure_lan_cookie,
+        ))
     };
     let stale = image_store::fail_interrupted_images(&db).await?;
     if stale > 0 {
@@ -252,6 +368,22 @@ async fn main() -> anyhow::Result<()> {
         images,
         secrets: Arc::new(secret_box),
     });
+
+    if state.config.auth.local.enabled
+        && state.config.dev_user.is_none()
+        && db::count_users(&state.db).await? == 0
+    {
+        let raw_bootstrap = state.local_auth.issue_bootstrap_token();
+        let url = LocalAuthState::format_bootstrap_url(
+            state.config.public_origin.as_deref(),
+            &listen.to_string(),
+            &raw_bootstrap,
+        );
+        tracing::warn!(
+            bootstrap_url = %url,
+            "No users exist yet. Open this one-time admin bootstrap URL (valid 1 hour; token is in the URL fragment and never logged by HTTP access logs):"
+        );
+    }
 
     // Self-fencing leader-lock keepalive + background loops coordinated via TaskTracker (§4.3).
     let fenced = leader_lock.spawn_keepalive(
@@ -546,4 +678,38 @@ fn run_node_cmd(cmd: NodeCmd) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `labd user reset-password|reset-totp`: local host CLI account recovery.
+async fn run_user_cmd(cmd: UserCmd, config: Config) -> anyhow::Result<()> {
+    let db = db::open(&config.database_url)
+        .await
+        .context("can't open PostgreSQL database")?;
+    let mut out = std::io::stdout();
+    let res = match cmd {
+        UserCmd::ResetPassword {
+            email,
+            password_stdin,
+            link,
+        } => {
+            let pw = if link {
+                None
+            } else {
+                labd::init::resolve_password_input(None, password_stdin)?
+            };
+            labd::init::reset_user_password(
+                &db,
+                &email,
+                pw,
+                link,
+                config.public_origin.as_deref(),
+                &mut out,
+            )
+            .await
+            .map(|_| ())
+        }
+        UserCmd::ResetTotp { email } => labd::init::reset_user_totp(&db, &email, &mut out).await,
+    };
+    db.close().await;
+    res
 }

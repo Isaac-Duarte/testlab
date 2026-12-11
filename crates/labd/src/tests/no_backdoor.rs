@@ -39,6 +39,7 @@ async fn production_app() -> (
         database_url: test_db.url.clone(),
         auth: AuthConfig {
             cloudflare_access: Some(cf_cfg.clone()),
+            ..AuthConfig::default()
         },
         ..Config::default()
     };
@@ -381,6 +382,7 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
         public_origin: Some("https://testlab.example.com".into()),
         auth: AuthConfig {
             cloudflare_access: Some(cf_cfg.clone()),
+            ..AuthConfig::default()
         },
         ..Config::default()
     };

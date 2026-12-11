@@ -102,6 +102,36 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if let Command::MigrateStorage { args } = &cli.command {
         return commands::host::exec_migrate(args, err);
     }
+    if let Command::Login {
+        target,
+        token_stdin,
+        ca_cert,
+        config,
+    } = &cli.command
+        && (target.starts_with("https://")
+            || target.starts_with("http://")
+            || *token_stdin
+            || ca_cert.is_some()
+            || config.is_some())
+    {
+        let args = commands::login::LoginArgs {
+            url: target.clone(),
+            token: cli.token.clone(),
+            token_stdin: *token_stdin,
+            cf_client_id: cli.cf_client_id.clone(),
+            cf_client_secret: cli.cf_client_secret.clone(),
+            ca_cert: ca_cert.clone(),
+            config_path: config.clone(),
+            json: cli.json,
+        };
+        return match commands::login::run_login(args, out).await {
+            Ok(code) => code,
+            Err(e) => {
+                let _ = err.write_all(e.render().as_bytes());
+                1
+            }
+        };
+    }
     if let Command::Mcp { prefix } = &cli.command {
         let config = match crate::mcp::McpConfig::new(prefix.clone()) {
             Ok(c) => c,

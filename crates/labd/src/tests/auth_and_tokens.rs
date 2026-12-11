@@ -29,6 +29,7 @@ async fn composite_app(
                 aud: vec!["aud-1".into()],
                 allowed_emails: vec![ALICE.into()],
             }),
+            ..AuthConfig::default()
         },
         ..Config::default()
     };

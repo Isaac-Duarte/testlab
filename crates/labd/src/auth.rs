@@ -28,10 +28,11 @@ use subtle::ConstantTimeEq as _;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::auth_local::LocalSessionAuth;
 use crate::config::CloudflareAccessConfig;
 use crate::db::{self, Db};
 use crate::error::AppError;
-use crate::ratelimit::client_ip_key;
+use crate::ratelimit::resolve_client_ip;
 use crate::state::AppState;
 
 /// Header populated by Cloudflare Access containing the signed RS256 identity JWT.
@@ -64,6 +65,8 @@ pub struct TokenClaims {
 /// How the caller authenticated on this request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthMethod {
+    /// Human browser session backed by PostgreSQL `user_sessions` (local password/TOTP or OIDC).
+    LocalSession { session_id: Uuid },
     /// Human browser session verified via Cloudflare Access RS256 JWT.
     CloudflareAccess,
     /// Scoped Bearer API token (`Authorization: Bearer lab_...`).
@@ -76,6 +79,7 @@ impl AuthMethod {
     /// Short audit label for `audit_log.detail_json`.
     pub const fn audit_label(&self) -> &'static str {
         match self {
+            Self::LocalSession { .. } => "local_session",
             Self::CloudflareAccess => "cf_access",
             Self::ApiToken(_) => "api_token",
             Self::Dev => "dev",
@@ -611,9 +615,13 @@ impl ApiTokenAuth {
         {
             return Ok(None);
         }
-        let Some(owner) = db::get_user(&self.db, token.user_id).await? else {
+        let Some(record) = db::get_user_auth_record(&self.db, token.user_id).await? else {
             return Ok(None);
         };
+        if record.disabled_at.is_some() {
+            return Ok(None);
+        }
+        let owner = record.user;
         if let Err(e) = db::touch_token_last_used(&self.db, token.id).await {
             tracing::warn!(error = %e, token_id = %token.id, "failed to update token last_used_at");
         }
@@ -645,19 +653,37 @@ pub fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
 
 /// Production composite resolver:
 /// 1. If `Authorization: Bearer ...` is present, authenticates strictly via [`ApiTokenAuth`]
-///    (never falls back to Cloudflare Access on a bad/revoked Bearer token).
+///    (never falls back to Cloudflare Access or session cookies on a bad/revoked Bearer token).
 /// 2. Otherwise, if `Cf-Access-Jwt-Assertion` is present and [`CloudflareAccessAuth`] is
 ///    configured, authenticates via Cloudflare Access JWT verification.
+/// 3. Otherwise, if DB-backed human sessions (local or OIDC) are enabled, authenticates via
+///    [`LocalSessionAuth`] session cookie.
 pub struct CompositeAuth {
     tokens: ApiTokenAuth,
     cf_access: Option<CloudflareAccessAuth>,
+    local: Option<LocalSessionAuth>,
 }
 
 impl CompositeAuth {
+    /// Construct a production resolver with DB-backed local sessions enabled (secure cookies)
+    /// alongside API tokens and optional Cloudflare Access.
     pub fn new(db: Db, cf_access: Option<CloudflareAccessAuth>) -> Self {
+        Self::with_options(db, cf_access, true, false)
+    }
+
+    /// Construct a resolver with explicit local/OIDC session cookie settings.
+    pub fn with_options(
+        db: Db,
+        cf_access: Option<CloudflareAccessAuth>,
+        session_cookies_enabled: bool,
+        allow_insecure_lan_cookie: bool,
+    ) -> Self {
+        let local = session_cookies_enabled
+            .then(|| LocalSessionAuth::new(db.clone(), allow_insecure_lan_cookie));
         Self {
             tokens: ApiTokenAuth::new(db),
             cf_access,
+            local,
         }
     }
 }
@@ -680,6 +706,9 @@ impl IdentityResolver for CompositeAuth {
                 .filter(|s| !s.is_empty())
         {
             return cf.verify_jwt(jwt).await;
+        }
+        if let Some(local) = &self.local {
+            return local.verify_headers(headers).await;
         }
         Ok(None)
     }
@@ -722,14 +751,25 @@ impl CurrentUser {
         &self.1
     }
 
-    /// Require a human browser session (Cloudflare Access or dev/test mode); refuses Bearer API tokens.
+    /// Active DB session UUID when authenticated via a local/OIDC session cookie.
+    pub const fn session_id(&self) -> Option<Uuid> {
+        match &self.1 {
+            AuthMethod::LocalSession { session_id } => Some(*session_id),
+            _ => None,
+        }
+    }
+
+    /// Require a human browser session (local/OIDC cookie, Cloudflare Access, or dev/test mode);
+    /// refuses Bearer API tokens.
     pub fn require_human_session(&self) -> LabResult<()> {
         match &self.1 {
             AuthMethod::ApiToken(_) => Err(LabError::forbidden(
                 "API tokens cannot access this endpoint",
                 Some("Sign in through the Testlab web portal instead."),
             )),
-            AuthMethod::CloudflareAccess | AuthMethod::Dev => Ok(()),
+            AuthMethod::LocalSession { .. } | AuthMethod::CloudflareAccess | AuthMethod::Dev => {
+                Ok(())
+            }
         }
     }
 
@@ -842,7 +882,7 @@ pub fn check_api_token_route(
         (
             _,
             [
-                "tokens" | "users" | "team" | "settings" | "audit" | "recordings",
+                "auth" | "tokens" | "users" | "team" | "settings" | "audit" | "recordings",
                 ..,
             ],
         )
@@ -990,7 +1030,12 @@ pub async fn require_user(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    let ip_key = client_ip_key(peer, req.headers());
+    let ip_key = resolve_client_ip(
+        peer,
+        req.headers(),
+        &st.trusted_proxies,
+        st.config.auth.cloudflare_access.is_some(),
+    );
 
     if let Some(retry) = st.ratelimit.auth_failures.is_limited(&ip_key) {
         return Ok(too_many_requests(
@@ -1014,6 +1059,13 @@ pub async fn require_user(
         &resolved.identity.display_name,
     )
     .await?;
+    if db::is_user_disabled(&st.db, user.id).await? {
+        return Err(LabError::forbidden(
+            "This account has been disabled",
+            Some("Contact your Testlab administrator."),
+        )
+        .into());
+    }
     if created && user.role == Role::Admin {
         // The very first user: adopt existing backend VMs now (they need an admin owner),
         // so they're already listed on this person's first page load.

@@ -232,6 +232,8 @@ async fn connect_ws(addr: SocketAddr, token: &str, user: &str) -> Ws {
     req.headers_mut()
         .insert("sec-websocket-protocol", "guacamole".parse().unwrap());
     req.headers_mut()
+        .insert("origin", format!("http://{addr}").parse().unwrap());
+    req.headers_mut()
         .insert(TEST_USER_HEADER, user.parse().unwrap());
     let (ws, resp) = tokio_tungstenite::connect_async(req).await.unwrap();
     assert_eq!(resp.headers()["sec-websocket-protocol"], "guacamole");

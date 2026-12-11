@@ -45,7 +45,7 @@ Commands:
   catalog          What can be created right now (and why not), with the size presets
   images           The image library: installer discs and golden images
   image            Manage the image library (admins): add, download, build, delete
-  login            Show the local account inside a machine (anyone who can use it: owner, admins, everyone if shared; the reveal is audited)
+  login            Sign in to a Testlab server (`labctl login https://...`, saving mode-0600 credentials to `~/.config/labctl/config.toml` and verifying `/api/me`), or show the local guest account inside a machine when passed a machine name/id (`labctl login <machine>`)
   exec             Run a command inside a running machine via the guest agent
   wait-guest       Wait until a running machine's QEMU guest agent answers `guest-ping`
   screenshot       Capture a PNG screenshot of a running machine's display
@@ -1707,20 +1707,26 @@ Options:
 ## labctl login
 
 ```text
-Show the local account inside a machine (anyone who can use it: owner, admins, everyone if shared; the reveal is audited)
+Sign in to a Testlab server (`labctl login https://...`, saving mode-0600 credentials to `~/.config/labctl/config.toml` and verifying `/api/me`), or show the local guest account inside a machine when passed a machine name/id (`labctl login <machine>`)
 
-Usage: labctl login [OPTIONS] <MACHINE>
+Usage: labctl login [OPTIONS] <TARGET>
 
 Arguments:
-  <MACHINE>
-          Machine name, id, or id prefix
+  <TARGET>
+          Server base URL (`https://...` / `http://...`) or a machine name, id, or id prefix
 
 Options:
+      --token-stdin
+          Read the Bearer API token from stdin (for scripts and CI)
+
       --url <URL>
           labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --ca-cert <CA_CERT>
+          Optional path to a custom PEM CA certificate bundle to save in labctl's config
 
       --token <TOKEN>
           Scoped Bearer API token (`Authorization: Bearer ...`)
@@ -1731,6 +1737,9 @@ Options:
           Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
           
           [env: CF_ACCESS_CLIENT_ID]
+
+      --config <CONFIG>
+          Optional path to write the config file (default: `~/.config/labctl/config.toml`)
 
       --cf-client-secret <CF_CLIENT_SECRET>
           Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)

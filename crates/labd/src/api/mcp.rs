@@ -37,7 +37,7 @@ use tower::ServiceExt as _;
 
 use crate::auth::{AuthMethod, CurrentUser, check_api_token_route};
 use crate::db;
-use crate::ratelimit::client_ip_key;
+use crate::ratelimit::resolve_client_ip;
 use crate::state::AppState;
 
 /// Maximum JSON-RPC request body size for `POST /mcp` (1 MiB).
@@ -142,7 +142,12 @@ async fn handle_mcp_post(
     body: axum::body::Bytes,
 ) -> Response {
     let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-    let ip_key = client_ip_key(peer, &headers);
+    let ip_key = resolve_client_ip(
+        peer,
+        &headers,
+        &st.trusted_proxies,
+        st.config.auth.cloudflare_access.is_some(),
+    );
     if let Some(retry) = st.ratelimit.auth_failures.is_limited(&ip_key) {
         let mut resp = json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -157,11 +162,11 @@ async fn handle_mcp_post(
     }
 
     // 1. Authenticate strictly via Bearer API token (or Dev mode for local development/tests).
-    // Browser Cloudflare Access cookies/JWTs are never accepted on `/mcp`.
+    // Browser local/OIDC session cookies and Cloudflare Access JWTs are never accepted on `/mcp`.
     let resolved = match st.auth.identify(peer, &headers).await {
         Ok(Some(r)) => match r.method {
             AuthMethod::ApiToken(_) | AuthMethod::Dev => r,
-            AuthMethod::CloudflareAccess => {
+            AuthMethod::LocalSession { .. } | AuthMethod::CloudflareAccess => {
                 let _ = st.ratelimit.auth_failures.check(&ip_key);
                 let mut resp = json_error(
                     StatusCode::UNAUTHORIZED,
@@ -222,6 +227,18 @@ async fn handle_mcp_post(
         Ok(v) => v,
         Err(e) => return crate::error::AppError(e).into_response(),
     };
+    match db::is_user_disabled(&st.db, user.id).await {
+        Ok(true) => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "This account has been disabled",
+                Some("Contact your Testlab administrator."),
+            );
+        }
+        Ok(false) => {}
+        Err(e) => return crate::error::AppError(e).into_response(),
+    }
     if created && user.role == Role::Admin {
         tracing::info!(login = %user.login, "first user signed in; made admin");
         if let Err(e) = crate::reconciler::reconcile_once(&st).await {
@@ -291,7 +308,7 @@ async fn handle_mcp_post(
             }
             c
         }
-        AuthMethod::Dev | AuthMethod::CloudflareAccess => {
+        AuthMethod::Dev | AuthMethod::CloudflareAccess | AuthMethod::LocalSession { .. } => {
             let mut c = McpConfig::default().with_server_name("labd");
             if !stream_sse {
                 c = c.with_max_sync_wait_secs(JSON_ONLY_MAX_WAIT_SECS);

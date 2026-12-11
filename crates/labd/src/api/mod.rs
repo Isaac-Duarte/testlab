@@ -12,6 +12,7 @@ use crate::error::ApiJson;
 use crate::state::AppState;
 
 pub mod archive;
+pub mod auth;
 pub mod console;
 pub mod events;
 pub mod guest;
@@ -49,6 +50,29 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
     ),
     paths(
         health,
+        auth::auth_status,
+        auth::bootstrap,
+        auth::login,
+        auth::verify_totp,
+        auth::accept_invite,
+        auth::confirm_password_reset,
+        auth::oidc_login,
+        auth::oidc_callback,
+        auth::logout,
+        auth::list_sessions,
+        auth::revoke_session,
+        auth::me_security,
+        auth::change_password,
+        auth::totp_setup,
+        auth::totp_confirm,
+        auth::totp_disable,
+        auth::list_invites,
+        auth::create_invite,
+        auth::revoke_invite,
+        auth::set_user_disabled,
+        auth::enable_user,
+        auth::admin_reset_totp,
+        auth::admin_reset_password,
         users::me,
         tour::get_tour,
         tour::put_tour,
@@ -164,6 +188,25 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
     ),
     components(schemas(
         lab_core::ApiError,
+        lab_core::InvitePurpose,
+        lab_core::AuthStatusResponse,
+        lab_core::BootstrapRequest,
+        lab_core::LoginRequest,
+        lab_core::LoginResponse,
+        lab_core::TotpVerifyRequest,
+        lab_core::TotpSetupResponse,
+        lab_core::TotpConfirmRequest,
+        lab_core::TotpConfirmResponse,
+        lab_core::TotpDisableRequest,
+        lab_core::ChangePasswordRequest,
+        lab_core::CreateInviteRequest,
+        lab_core::UserInvite,
+        lab_core::CreateInviteResponse,
+        lab_core::AcceptInviteRequest,
+        lab_core::ResetPasswordRequest,
+        lab_core::SetUserDisabledRequest,
+        lab_core::AuthSessionInfo,
+        lab_core::UserSecurityStatus,
         lab_core::User,
         lab_core::TourState,
         lab_core::SetTourRequest,
@@ -332,6 +375,7 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::PackSyncResponse,
     )),
     tags(
+        (name = "auth", description = "Built-in invite-only local authentication, TOTP 2FA, sessions, and OIDC"),
         (name = "me", description = "The signed-in user"),
         (name = "tokens", description = "Scoped Bearer API tokens (human sessions only)"),
         (name = "machines", description = "Test machines"),
@@ -356,6 +400,25 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/me", get(users::me))
         .route("/me/tour", get(tour::get_tour).put(tour::put_tour))
+        .route("/auth/logout", post(auth::logout))
+        .route("/auth/sessions", get(auth::list_sessions))
+        .route(
+            "/auth/sessions/{id}",
+            axum::routing::delete(auth::revoke_session),
+        )
+        .route("/auth/me/security", get(auth::me_security))
+        .route("/auth/password", post(auth::change_password))
+        .route("/auth/totp/setup", post(auth::totp_setup))
+        .route("/auth/totp/confirm", post(auth::totp_confirm))
+        .route("/auth/totp/disable", post(auth::totp_disable))
+        .route(
+            "/auth/invites",
+            get(auth::list_invites).post(auth::create_invite),
+        )
+        .route(
+            "/auth/invites/{id}",
+            axum::routing::delete(auth::revoke_invite),
+        )
         .route(
             "/tokens",
             get(tokens::list_tokens).post(tokens::create_token),
@@ -364,6 +427,13 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .route("/openapi.json", get(openapi_json))
         .route("/users", get(users::list_users))
         .route("/users/{id}", axum::routing::patch(users::update_user))
+        .route("/users/{id}/disable", post(auth::set_user_disabled))
+        .route("/users/{id}/enable", post(auth::enable_user))
+        .route("/users/{id}/reset-totp", post(auth::admin_reset_totp))
+        .route(
+            "/users/{id}/reset-password",
+            post(auth::admin_reset_password),
+        )
         .route("/audit", get(users::list_audit))
         .route(
             "/team/settings",
@@ -595,9 +665,23 @@ pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .merge(protected)
         .route("/health", get(health))
+        .route("/auth/status", get(auth::auth_status))
+        .route("/auth/bootstrap", post(auth::bootstrap))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/totp/verify", post(auth::verify_totp))
+        .route("/auth/invites/accept", post(auth::accept_invite))
+        .route(
+            "/auth/password-reset/confirm",
+            post(auth::confirm_password_reset),
+        )
+        .route("/auth/oidc/login", get(auth::oidc_login))
+        .route("/auth/oidc/callback", get(auth::oidc_callback))
         .route("/node/ws", get(nodes::node_ws))
         .fallback(not_found)
         .layer(axum::middleware::from_fn(run_to_completion))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            DEFAULT_API_BODY_LIMIT_BYTES,
+        ))
 }
 
 /// Mutation cancel-safety middleware: a request that changes state runs to completion even if the client

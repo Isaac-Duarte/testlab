@@ -368,10 +368,21 @@ pub enum Command {
         #[command(subcommand)]
         command: ImageCommand,
     },
-    /// Show the local account inside a machine (anyone who can use it: owner, admins, everyone if shared; the reveal is audited).
+    /// Sign in to a Testlab server (`labctl login https://...`, saving mode-0600 credentials to
+    /// `~/.config/labctl/config.toml` and verifying `/api/me`), or show the local guest account
+    /// inside a machine when passed a machine name/id (`labctl login <machine>`).
     Login {
-        /// Machine name, id, or id prefix.
-        machine: String,
+        /// Server base URL (`https://...` / `http://...`) or a machine name, id, or id prefix.
+        target: String,
+        /// Read the Bearer API token from stdin (for scripts and CI).
+        #[arg(long)]
+        token_stdin: bool,
+        /// Optional path to a custom PEM CA certificate bundle to save in labctl's config.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        /// Optional path to write the config file (default: `~/.config/labctl/config.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     /// Run a command inside a running machine via the guest agent.
     ///

@@ -20,6 +20,7 @@ mod activity_pagination;
 mod api_reference;
 mod archive;
 mod auth_and_tokens;
+mod auth_local_oidc;
 mod clone;
 mod console;
 mod custom_images;

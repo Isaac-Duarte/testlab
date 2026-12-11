@@ -54,7 +54,20 @@ pub async fn events(State(st): State<AppState>, user: CurrentUser) -> Response {
         );
     };
     let rx = st.events.subscribe();
-    let shutdown = st.shutdown.clone().cancelled_owned();
+    let shutdown_token = st.shutdown.clone();
+    let revoked_fut = user
+        .session_id()
+        .map(|sid| st.session_revocations.watch_revoked(user.0.id, sid));
+    let stop = async move {
+        if let Some(revoked) = revoked_fut {
+            tokio::select! {
+                () = shutdown_token.cancelled() => {}
+                () = revoked => {}
+            }
+        } else {
+            shutdown_token.cancelled().await;
+        }
+    };
     let stream = BroadcastStream::new(rx)
         .then(move |item| {
             let user = user.clone();
@@ -81,7 +94,7 @@ pub async fn events(State(st): State<AppState>, user: CurrentUser) -> Response {
             let json = serde_json::to_string(&e).ok()?;
             Some(Ok::<_, Infallible>(SseEvent::default().data(json)))
         })
-        .take_until(shutdown);
+        .take_until(stop);
     let stream = PermitStream {
         inner: Box::pin(stream),
         _permit: permit,

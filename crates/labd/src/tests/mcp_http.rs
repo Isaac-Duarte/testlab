@@ -54,6 +54,7 @@ async fn mcp_app_with_provider() -> (
         public_origin: Some("https://testlab.example.com".into()),
         auth: AuthConfig {
             cloudflare_access: Some(cf_cfg.clone()),
+            ..AuthConfig::default()
         },
         ..Config::default()
     };

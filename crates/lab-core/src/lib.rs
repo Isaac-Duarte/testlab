@@ -25,6 +25,7 @@ macro_rules! api_type {
 
 pub mod agent;
 pub mod api;
+pub mod auth;
 pub mod doctor;
 pub mod error;
 pub mod images;
@@ -43,6 +44,7 @@ pub mod xml;
 
 pub use agent::*;
 pub use api::*;
+pub use auth::*;
 pub use error::{LabError, LabResult};
 pub use images::*;
 pub use model::*;

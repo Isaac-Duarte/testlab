@@ -15,6 +15,8 @@ pub const MAX_SSE_STREAMS: usize = 32;
 pub const MAX_CONSOLE_WS: usize = 16;
 
 use crate::auth::IdentityResolver;
+use crate::auth_local::{LocalAuthState, SessionRevocationHub};
+use crate::auth_oidc::OidcAuth;
 use crate::capacity::HostProbe;
 use crate::config::Config;
 use crate::console::{ActiveConsoles, ConsoleTickets};
@@ -61,6 +63,14 @@ pub struct Inner {
     pub net: crate::netcond::NetState,
     /// In-memory rate limiters (auth failures, machine create, guest exec).
     pub ratelimit: Arc<RateLimiters>,
+    /// Pre-parsed `trusted_proxies` CIDRs for rightmost-untrusted XFF / proxy header checks.
+    pub trusted_proxies: Vec<ipnet::IpNet>,
+    /// Broadcast registry terminating active SSE streams & console tunnels on session revocation.
+    pub session_revocations: Arc<SessionRevocationHub>,
+    /// Ephemeral local-auth state (one-time bootstrap token, pre-2FA challenges, pending TOTP).
+    pub local_auth: Arc<LocalAuthState>,
+    /// Optional Phase 5 OIDC + PKCE client manager (`[auth.oidc]`).
+    pub oidc: Option<Arc<OidcAuth>>,
     /// Global in-flight HTTP request concurrency cap.
     pub http_concurrency: Arc<Semaphore>,
     /// Active `/api/events` SSE stream concurrency cap.
@@ -101,6 +111,21 @@ impl AppState {
             reconcile.clone(),
         );
         let storage = Arc::new(Storage::new(&d.config, Arc::new(RealFs)));
+        let trusted_proxies =
+            crate::ratelimit::parse_trusted_proxies(&d.config.trusted_proxies).unwrap_or_default();
+        let oidc = d.config.auth.oidc.as_ref().and_then(|cfg| {
+            match OidcAuth::new(
+                cfg,
+                d.config.public_origin.as_deref(),
+                d.config.auth.local.allow_insecure_lan_cookie,
+            ) {
+                Ok(client) => Some(Arc::new(client)),
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to initialize OIDC client from config");
+                    None
+                }
+            }
+        });
         Self(Arc::new(Inner {
             storage,
             config: d.config,
@@ -122,6 +147,10 @@ impl AppState {
             lifecycle: crate::lifecycle::Lifecycle::new(),
             net: crate::netcond::NetState::default(),
             ratelimit: Arc::new(RateLimiters::default()),
+            trusted_proxies,
+            session_revocations: Arc::new(SessionRevocationHub::default()),
+            local_auth: Arc::new(LocalAuthState::default()),
+            oidc,
             http_concurrency: Arc::new(Semaphore::new(MAX_HTTP_IN_FLIGHT)),
             sse_concurrency: Arc::new(Semaphore::new(MAX_SSE_STREAMS)),
             ws_concurrency: Arc::new(Semaphore::new(MAX_CONSOLE_WS)),

@@ -3,6 +3,8 @@
 
 pub mod api;
 pub mod auth;
+pub mod auth_local;
+pub mod auth_oidc;
 pub mod capacity;
 pub mod catalog;
 pub mod config;
@@ -16,6 +18,7 @@ pub mod fake;
 pub mod guest;
 pub mod hardening;
 pub mod images;
+pub mod init;
 pub mod jobs;
 pub mod lifecycle;
 pub mod netcond;

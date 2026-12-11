@@ -12,6 +12,29 @@ Everything the web UI does goes through this API. The full, machine-readable des
 - **Jobs**: long operations answer with a job; follow it at `/api/jobs/{id}` or the live `/api/events` stream.
 - **labctl** wraps the common calls: see [labctl commands](/docs/reference/labctl/).
 
+## auth
+
+Built-in invite-only local authentication, TOTP 2FA, sessions, and OIDC.
+
+| Method | Path | |
+|---|---|---|
+| `POST` | `/api/auth/bootstrap` | Exchange the one-time startup bootstrap token (delivered via `#token=...` fragment) to create the initial local admin account and sign in. |
+| `POST` | `/api/auth/invites/accept` | Accept a single-use admin invite token via POST JSON body, create the account, and sign in. |
+| `POST` | `/api/auth/login` | Sign in with email and password. If TOTP 2FA is enabled on the account, returns a short-lived pre-2FA `challenge_token` (no session cookie is set until `/api/auth/totp/verify` succeeds). |
+| `POST` | `/api/auth/logout` | Sign out of the current browser session, immediately terminating its active SSE/console streams. |
+| `GET` | `/api/auth/me/security` | Security status (password configured, TOTP enabled, remaining recovery codes) for the current user. |
+| `GET` | `/api/auth/oidc/callback` | Complete OIDC Authorization Code + PKCE callback, verify ID token, establish a DB-backed session cookie, and redirect to `/`. |
+| `GET` | `/api/auth/oidc/login` | Redirect browser to the configured OIDC provider with PKCE S256, `state`, and `nonce`. |
+| `POST` | `/api/auth/password` | Change the current user's password and revoke all other sessions (actively closing their SSE streams and console tunnels). |
+| `POST` | `/api/auth/password-reset/confirm` | Redeem a single-use password-reset token via POST JSON body, update the password, and revoke all existing sessions (including active SSE streams and console tunnels). |
+| `GET` | `/api/auth/sessions` | List active browser sessions for the signed-in user. |
+| `DELETE` | `/api/auth/sessions/{id}` | Revoke a specific session (own session, or any user's session for admins) and immediately tear down its open SSE/console connections. |
+| `GET` | `/api/auth/status` | Report configured authentication methods and whether first-boot admin bootstrap is needed. |
+| `POST` | `/api/auth/totp/confirm` | Confirm TOTP 2FA enrollment by submitting a live 6-digit code. Seals the secret into `users.totp_secret_sealed`, generates 10 single-use recovery codes, and revokes other sessions. |
+| `POST` | `/api/auth/totp/disable` | Disable TOTP 2FA on the current account (requires current password and a valid TOTP or recovery code). Revokes all other sessions. |
+| `POST` | `/api/auth/totp/setup` | Start TOTP 2FA enrollment: returns a fresh Base32 secret and `otpauth://` URI for client-side QR rendering. Not active until confirmed via `POST /api/auth/totp/confirm`. |
+| `POST` | `/api/auth/totp/verify` | Complete a 2FA login using a pre-2FA `challenge_token` and either a 6-digit RFC 6238 TOTP code (with replay protection via `users.totp_last_step`) or a single-use recovery code. |
+
 ## me
 
 The signed-in user.
@@ -103,11 +126,18 @@ Users, team defaults and the audit log (admins).
 | Method | Path | |
 |---|---|---|
 | `GET` | `/api/audit` | Admins: who did what. |
+| `GET` | `/api/auth/invites` | Admins: list all invite and password-reset records (never exposes raw tokens). |
+| `POST` | `/api/auth/invites` | Admins: create a single-use invite or password-reset token (returned once as `#token=...`). |
+| `DELETE` | `/api/auth/invites/{id}` | Admins: revoke an unused invite or password-reset token. |
 | `GET` | `/api/machines/{id}/audit` | Admins: paginated audit entries for one machine, newest first. |
 | `GET` | `/api/team/settings` | The quota new members get and how long the audit log is kept. |
 | `PATCH` | `/api/team/settings` | Admins: change the default quota for new members and the audit log's retention. Audited (`team.settings`). |
 | `GET` | `/api/users` | Everyone who has used Testlab. |
 | `PATCH` | `/api/users/{id}` | Admins: change someone's role or quota. |
+| `POST` | `/api/users/{id}/disable` | Admins: disable or re-enable a user account. Disabling immediately blocks login, revokes all browser sessions and API tokens, and tears down open SSE streams and console tunnels. |
+| `POST` | `/api/users/{id}/enable` | Admins: re-enable a previously disabled user account. |
+| `POST` | `/api/users/{id}/reset-password` | Admins: issue a single-use password-reset link for a user and immediately revoke all their existing sessions. |
+| `POST` | `/api/users/{id}/reset-totp` | Admins: clear a user's TOTP 2FA secret and recovery codes, and revoke all their sessions. |
 
 ## host
 

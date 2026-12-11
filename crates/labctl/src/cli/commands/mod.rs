@@ -10,6 +10,7 @@
 pub mod guest;
 pub mod host;
 pub mod images;
+pub mod login;
 pub mod machines;
 pub mod network;
 pub mod packs;
@@ -258,7 +259,7 @@ pub(crate) async fn dispatch_api(
         Command::KeepRunning { machine, state } => {
             machines::keep_running(ctx, &machine, &state).await?;
         }
-        Command::Login { machine } => machines::login(ctx, &machine).await?,
+        Command::Login { target, .. } => machines::login(ctx, &target).await?,
         Command::Exec {
             machine,
             shell,

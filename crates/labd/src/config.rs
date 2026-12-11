@@ -170,8 +170,137 @@ impl TartConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthConfig {
+    /// Built-in invite-only local human authentication (`[auth.local]`).
+    pub local: LocalAuthConfig,
     /// Cloudflare Access JWT verification settings (`[auth.cloudflare_access]`).
     pub cloudflare_access: Option<CloudflareAccessConfig>,
+    /// Generic `OpenID` Connect (OIDC) + PKCE human authentication (`[auth.oidc]`).
+    pub oidc: Option<OidcConfig>,
+}
+
+/// Built-in invite-only local password + TOTP + session cookie authentication (`[auth.local]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalAuthConfig {
+    /// Enable built-in invite-only local human auth (primary default: `true`).
+    pub enabled: bool,
+    /// Session cookie lifetime in hours (default 168 = 7 days, range 1..=8760).
+    pub session_ttl_hours: u64,
+    /// Explicit opt-in for plain-HTTP LAN deployments (uses `lab_session` without `__Host-` or
+    /// `Secure` cookie attributes; loudly warned at startup). Never enable over untrusted networks.
+    pub allow_insecure_lan_cookie: bool,
+    /// TOTP issuer label embedded in `otpauth://totp/...` URIs.
+    pub totp_issuer: String,
+}
+
+impl Default for LocalAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            session_ttl_hours: 168,
+            allow_insecure_lan_cookie: false,
+            totp_issuer: "Testlab".into(),
+        }
+    }
+}
+
+/// Generic `OpenID` Connect (OIDC) + PKCE human authentication (`[auth.oidc]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OidcConfig {
+    /// OIDC issuer URL (discovery fetches `<issuer_url>/.well-known/openid-configuration`).
+    pub issuer_url: String,
+    /// OAuth2/OIDC client identifier.
+    pub client_id: String,
+    /// Optional OAuth2/OIDC client secret (prefer `client_secret_file` in production).
+    pub client_secret: Option<String>,
+    /// Optional absolute path to a mode `0600` file holding the OIDC client secret.
+    pub client_secret_file: Option<PathBuf>,
+    /// Callback URL registered with the `IdP`; defaults to `<public_origin>/api/auth/oidc/callback`.
+    pub redirect_url: Option<String>,
+    /// Human-friendly display label for the sign-in button (e.g. `"Authentik"`, `"Okta"`).
+    pub provider_name: Option<String>,
+    /// `OAuth2` scopes requested in addition to `openid` (defaults to `["openid", "email", "profile"]`).
+    pub scopes: Vec<String>,
+    /// Optional lowercased email allowlist (empty + empty `allowed_domains` = any verified email).
+    pub allowed_emails: Vec<String>,
+    /// Optional email domain allowlist (e.g. `["example.com"]`).
+    pub allowed_domains: Vec<String>,
+    /// Auto-provision new accounts on first OIDC login (default `true`). When `false`, only
+    /// existing users in `users` may sign in via OIDC.
+    pub auto_provision: bool,
+    /// Require `email_verified` not to be `false` (default `true`).
+    pub require_verified_email: bool,
+}
+
+impl Default for OidcConfig {
+    fn default() -> Self {
+        Self {
+            issuer_url: String::new(),
+            client_id: String::new(),
+            client_secret: None,
+            client_secret_file: None,
+            redirect_url: None,
+            provider_name: None,
+            scopes: vec!["openid".into(), "email".into(), "profile".into()],
+            allowed_emails: Vec::new(),
+            allowed_domains: Vec::new(),
+            auto_provision: true,
+            require_verified_email: true,
+        }
+    }
+}
+
+impl OidcConfig {
+    /// Effective OIDC callback URL (`redirect_url` or `<public_origin>/api/auth/oidc/callback`).
+    #[must_use]
+    pub fn effective_redirect_url(&self, public_origin: Option<&str>) -> Option<String> {
+        if let Some(u) = self
+            .redirect_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(u.to_owned());
+        }
+        public_origin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|o| format!("{}/api/auth/oidc/callback", o.trim_end_matches('/')))
+    }
+
+    /// Resolve optional client secret from inline `client_secret` or `client_secret_file`.
+    pub fn resolve_client_secret(&self) -> anyhow::Result<Option<Zeroizing<String>>> {
+        if let Some(s) = self
+            .client_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(Zeroizing::new(s.to_owned())));
+        }
+        if let Some(path) = &self.client_secret_file {
+            let raw = Zeroizing::new(std::fs::read_to_string(path).with_context(|| {
+                format!("can't read auth.oidc.client_secret_file {}", path.display())
+            })?);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("auth.oidc.client_secret_file {} is empty", path.display());
+            }
+            return Ok(Some(Zeroizing::new(trimmed.to_owned())));
+        }
+        Ok(None)
+    }
+}
+
+/// Default trusted reverse proxy CIDRs: loopback (`127.0.0.0/8`, `::1/128`) and Docker bridge (`172.16.0.0/12`).
+#[must_use]
+pub fn default_trusted_proxies() -> Vec<String> {
+    vec![
+        "127.0.0.0/8".into(),
+        "::1/128".into(),
+        "172.16.0.0/12".into(),
+    ]
 }
 
 /// Cloudflare Access Zero Trust JWT authentication (`[auth.cloudflare_access]`).
@@ -217,7 +346,10 @@ pub struct Config {
     /// Public browser origin (e.g. `https://testlab.example.com`) used to validate `Origin`
     /// headers on `/api/*`, `/mcp`, and `/api/console/ws`.
     pub public_origin: Option<String>,
-    /// Authentication settings (`[auth.cloudflare_access]`).
+    /// Trusted reverse-proxy IP/CIDR list used for rightmost-untrusted `X-Forwarded-For` and
+    /// `X-Forwarded-Proto` extraction (defaults to loopback + Docker bridge `172.16.0.0/12`).
+    pub trusted_proxies: Vec<String>,
+    /// Authentication settings (`[auth.local]`, `[auth.cloudflare_access]`, `[auth.oidc]`).
     pub auth: AuthConfig,
     /// DEV ONLY: treat every request as this email and skip Cloudflare Access / token checks.
     pub dev_user: Option<String>,
@@ -284,6 +416,7 @@ impl Default for Config {
             memory_reserve_mib: 16384,
             allowed_hosts: Vec::new(),
             public_origin: None,
+            trusted_proxies: default_trusted_proxies(),
             auth: AuthConfig::default(),
             dev_user: None,
             dev_fake_provider: false,
@@ -397,6 +530,84 @@ impl Config {
         if let Some(v) = get("LABD_PUBLIC_ORIGIN") {
             let v = v.trim();
             self.public_origin = (!v.is_empty()).then(|| v.trim_end_matches('/').to_owned());
+        }
+        if let Some(v) = get("LABD_TRUSTED_PROXIES") {
+            self.trusted_proxies = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(v) = get("LABD_LOCAL_AUTH_ENABLED") {
+            self.auth.local.enabled = parse("LABD_LOCAL_AUTH_ENABLED", &v)?;
+        }
+        if let Some(v) = get("LABD_ALLOW_INSECURE_LAN_COOKIE") {
+            self.auth.local.allow_insecure_lan_cookie =
+                parse("LABD_ALLOW_INSECURE_LAN_COOKIE", &v)?;
+        }
+        if let Some(v) = get("LABD_SESSION_TTL_HOURS") {
+            self.auth.local.session_ttl_hours = parse("LABD_SESSION_TTL_HOURS", &v)?;
+        }
+        if let Some(v) = get("LABD_OIDC_ISSUER_URL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                trimmed.clone_into(
+                    &mut self
+                        .auth
+                        .oidc
+                        .get_or_insert_with(OidcConfig::default)
+                        .issuer_url,
+                );
+            }
+        }
+        if let Some(v) = get("LABD_OIDC_CLIENT_ID") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                trimmed.clone_into(
+                    &mut self
+                        .auth
+                        .oidc
+                        .get_or_insert_with(OidcConfig::default)
+                        .client_id,
+                );
+            }
+        }
+        if let Some(v) = get("LABD_OIDC_CLIENT_SECRET") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.auth
+                    .oidc
+                    .get_or_insert_with(OidcConfig::default)
+                    .client_secret = Some(trimmed.to_owned());
+            }
+        }
+        if let Some(v) = get("LABD_OIDC_CLIENT_SECRET_FILE") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.auth
+                    .oidc
+                    .get_or_insert_with(OidcConfig::default)
+                    .client_secret_file = Some(PathBuf::from(trimmed));
+            }
+        }
+        if let Some(v) = get("LABD_OIDC_REDIRECT_URL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.auth
+                    .oidc
+                    .get_or_insert_with(OidcConfig::default)
+                    .redirect_url = Some(trimmed.to_owned());
+            }
+        }
+        if let Some(v) = get("LABD_OIDC_PROVIDER_NAME") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.auth
+                    .oidc
+                    .get_or_insert_with(OidcConfig::default)
+                    .provider_name = Some(trimmed.to_owned());
+            }
         }
         if let Some(v) = get("LABD_CF_TEAM_DOMAIN") {
             let domain = v.trim().to_owned();
@@ -570,6 +781,42 @@ impl Config {
                 bail!(
                     "public_origin must be an http(s) origin without trailing slash (got {origin:?})"
                 );
+            }
+        }
+        crate::ratelimit::parse_trusted_proxies(&self.trusted_proxies)
+            .map_err(|e| anyhow::anyhow!("trusted_proxies is invalid: {e}"))?;
+        if !(1..=8760).contains(&self.auth.local.session_ttl_hours) {
+            bail!(
+                "auth.local.session_ttl_hours must be between 1 and 8760 (got {})",
+                self.auth.local.session_ttl_hours
+            );
+        }
+        if let Some(oidc) = &self.auth.oidc {
+            let iss = oidc.issuer_url.trim();
+            if !(iss.starts_with("https://") || iss.starts_with("http://")) {
+                bail!(
+                    "auth.oidc.issuer_url must be an http(s) URL (got {:?})",
+                    oidc.issuer_url
+                );
+            }
+            if oidc.client_id.trim().is_empty() {
+                bail!("auth.oidc.client_id must not be empty");
+            }
+            if let Some(p) = &oidc.client_secret_file
+                && !p.is_absolute()
+            {
+                bail!(
+                    "auth.oidc.client_secret_file must be an absolute path (got {})",
+                    p.display()
+                );
+            }
+            let Some(redir) = oidc.effective_redirect_url(self.public_origin.as_deref()) else {
+                bail!(
+                    "auth.oidc requires either auth.oidc.redirect_url or top-level public_origin"
+                );
+            };
+            if !(redir.starts_with("https://") || redir.starts_with("http://")) {
+                bail!("auth.oidc.redirect_url must be an http(s) URL (got {redir:?})");
             }
         }
         if let Some(cf) = &self.auth.cloudflare_access {

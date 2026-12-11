@@ -18,7 +18,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use lab_core::ApiError;
 
-use crate::ratelimit::client_ip_key;
+use crate::auth_local::has_session_cookie;
+use crate::ratelimit::{is_trusted_proxy, resolve_client_ip};
 use crate::state::AppState;
 
 /// Strict CSP applied to JSON/API and `/mcp` responses.
@@ -133,10 +134,47 @@ fn apply_security_headers(resp: &mut Response, path: &str, public_origin: Option
     }
 }
 
+/// Derive the expected browser `Origin` for exact-match validation.
+///
+/// Uses `config.public_origin` when configured; otherwise derives `<scheme>://<host>` from the
+/// validated `Host` header plus scheme (`X-Forwarded-Proto` when the TCP peer is a trusted proxy,
+/// else request URI scheme or `http`).
+fn expected_origin(st: &AppState, req: &Request, peer: Option<SocketAddr>) -> Option<String> {
+    if let Some(origin) = st.config.public_origin.as_deref() {
+        return Some(origin.to_owned());
+    }
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && !h.contains('/') && !h.contains(char::is_whitespace))?;
+    let trusted_peer = peer.is_some_and(|p| is_trusted_proxy(p.ip(), &st.trusted_proxies));
+    let scheme = if trusted_peer
+        && let Some(proto) = req
+            .headers()
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+        && (proto.eq_ignore_ascii_case("https") || proto.eq_ignore_ascii_case("http"))
+    {
+        proto.to_ascii_lowercase()
+    } else if let Some(s) = req.uri().scheme_str()
+        && (s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
+    {
+        s.to_ascii_lowercase()
+    } else {
+        "http".to_owned()
+    };
+    Some(format!("{scheme}://{host}"))
+}
+
 /// Enforce global concurrency cap, `Host` allowlist (DNS rebinding protection), `Origin`
-/// exact-match validation (including mandatory `Origin` on `/api/console/ws`), `Sec-Fetch-Site`
-/// CSRF defense, 3-profile CSP, `Cache-Control: no-store` on `/api/*` and `/mcp`, defensive
-/// response headers, and structured rejection logs on `401`/`403`/`429`.
+/// exact-match validation (including mandatory `Origin` on `/api/console/ws` even when
+/// `public_origin` is unset), `Sec-Fetch-Site` CSRF defense, 3-profile CSP,
+/// `Cache-Control: no-store` on `/api/*` and `/mcp`, defensive response headers, and structured
+/// rejection logs on `401`/`403`/`429`.
 pub async fn harden(State(st): State<AppState>, req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
@@ -146,7 +184,8 @@ pub async fn harden(State(st): State<AppState>, req: Request, next: Next) -> Res
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    let client_ip = client_ip_key(peer, req.headers());
+    let trust_cf = st.config.auth.cloudflare_access.is_some();
+    let client_ip = resolve_client_ip(peer, req.headers(), &st.trusted_proxies, trust_cf);
 
     let mut resp = 'handle: {
         // 0. Global in-flight HTTP concurrency guard.
@@ -178,53 +217,82 @@ pub async fn harden(State(st): State<AppState>, req: Request, next: Next) -> Res
             }
         }
 
-        // 2. Origin exact-match check on `/api/*` and `/mcp` when `public_origin` is configured.
-        //    For WebSocket upgrades (`/api/console/ws`), the `Origin` header is mandatory to defend
-        //    against Cross-Site WebSocket Hijacking (CSWSH).
-        if is_api_or_mcp && let Some(expected_origin) = st.config.public_origin.as_deref() {
-            match req.headers().get(header::ORIGIN) {
-                Some(origin_val) => {
-                    let origin_ok = origin_val
-                        .to_str()
-                        .is_ok_and(|o| o.trim().eq_ignore_ascii_case(expected_origin));
-                    if !origin_ok {
-                        break 'handle forbidden_json(
-                            "Request origin is not allowed",
-                            "Open Testlab directly from its configured public origin.",
-                        );
-                    }
-                }
-                None if is_console_ws => {
-                    break 'handle forbidden_json(
-                        "WebSocket Origin header is required",
-                        "Open the console from the Testlab web application.",
-                    );
-                }
-                None => {}
-            }
-        }
-
-        // 3. Reject cross-site mutating browser requests (`Sec-Fetch-Site: cross-site`) on
-        //    cookie/CF-Access-authenticated `/api/*` calls (Bearer tokens are immune to cookie CSRF).
         let is_mutating = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
         let has_bearer = req
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.len() >= 7 && v[..7].eq_ignore_ascii_case("bearer "));
+        let has_cookie_auth = !has_bearer
+            && has_session_cookie(
+                req.headers(),
+                st.config.auth.local.allow_insecure_lan_cookie,
+            );
+        let is_ws_upgrade = req
+            .headers()
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+
+        // 2. Origin exact-match check on `/api/*` and `/mcp`, using `public_origin` or falling back
+        //    to `<scheme>://<Host>` when `public_origin` is unset (§8.2).
+        //    - For WebSocket upgrades (`/api/console/ws`), `Origin` is mandatory even when
+        //      `public_origin` is unset (CSWSH defense).
+        //    - For cookie-backed mutations, `Origin` is mandatory whenever an expected origin is known.
+        let expected = expected_origin(&st, &req, peer);
+        if is_api_or_mcp {
+            match (req.headers().get(header::ORIGIN), expected.as_deref()) {
+                (Some(origin_val), Some(exp)) => {
+                    let origin_ok = origin_val
+                        .to_str()
+                        .is_ok_and(|o| o.trim().eq_ignore_ascii_case(exp));
+                    if !origin_ok {
+                        break 'handle forbidden_json(
+                            "Request origin is not allowed",
+                            "Open Testlab directly from its configured origin.",
+                        );
+                    }
+                }
+                (None, Some(_)) if is_console_ws => {
+                    break 'handle forbidden_json(
+                        "WebSocket Origin header is required",
+                        "Open the console from the Testlab web application.",
+                    );
+                }
+                (None, None) if is_console_ws && is_ws_upgrade => {
+                    break 'handle forbidden_json(
+                        "WebSocket Origin header is required",
+                        "Open the console from the Testlab web application.",
+                    );
+                }
+                (None, Some(_)) if is_mutating && has_cookie_auth => {
+                    break 'handle forbidden_json(
+                        "Origin header is required for cookie-authenticated mutations",
+                        "Submit this request from the Testlab web application.",
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Reject cross-site (and for cookie-backed sessions, same-site) mutating browser requests
+        //    (`Sec-Fetch-Site`) on non-Bearer `/api/*` and `/mcp` calls.
         if is_api_or_mcp
             && is_mutating
             && !has_bearer
-            && req
+            && let Some(sfs) = req
                 .headers()
                 .get("sec-fetch-site")
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
         {
-            break 'handle forbidden_json(
-                "Cross-site mutating request blocked",
-                "Submit this request from the Testlab web application.",
-            );
+            let blocked_sfs = sfs.eq_ignore_ascii_case("cross-site")
+                || (has_cookie_auth && sfs.eq_ignore_ascii_case("same-site"));
+            if blocked_sfs {
+                break 'handle forbidden_json(
+                    "Cross-site mutating request blocked",
+                    "Submit this request from the Testlab web application.",
+                );
+            }
         }
 
         next.run(req).await

@@ -300,7 +300,21 @@ pub(super) async fn run_tunnel(
     let _ = emit_machine(&st, m.id).await;
     crate::lifecycle::touch(&st, m.id).await;
 
-    let stats = lab_guac::relay(session, rx, tx, &cfg, st.shutdown.clone().cancelled_owned()).await;
+    let shutdown_token = st.shutdown.clone();
+    let revoked_fut = user
+        .session_id()
+        .map(|sid| st.session_revocations.watch_revoked(user.0.id, sid));
+    let stop = async move {
+        if let Some(revoked) = revoked_fut {
+            tokio::select! {
+                () = shutdown_token.cancelled() => {}
+                () = revoked => {}
+            }
+        } else {
+            shutdown_token.cancelled().await;
+        }
+    };
+    let stats = lab_guac::relay(session, rx, tx, &cfg, stop).await;
 
     drop(active_guard);
     drop(open);

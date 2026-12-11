@@ -453,7 +453,7 @@ mod tests {
     fn no_agent_is_recognised() {
         let e = LabError::backend(
             "the QEMU guest agent is not running in this VM (Guest agent is not responding)",
-            Some(lab_libvirt::agent::AGENT_HINT),
+            Some(lab_core::agent::AGENT_HINT),
         );
         assert!(is_no_agent(&e));
         assert!(!is_no_agent(&LabError::backend("disk full", None)));

@@ -1,13 +1,15 @@
-//! Pure parsers for text that [`super::checks`] evaluates from `/proc`, `/etc`, and external commands.
+//! Pure parsers for text evaluated by host-readiness doctor checks from `/proc`, `/etc`, and
+//! external commands.
 //!
 //! No I/O occurs here: every function takes raw text so host inspection remains deterministic and
 //! unit-testable with fixtures. `/proc/meminfo` and `/proc/mounts` parsing delegates to
-//! [`lab_core::procfs`].
+//! [`crate::procfs`].
 
 use std::path::{Path, PathBuf};
 
-pub use lab_core::procfs::{MemInfo, MountEntry, parse_meminfo as meminfo};
 use serde::Deserialize;
+
+pub use crate::procfs::{MemInfo, MountEntry, parse_meminfo as meminfo};
 
 // ---------- /proc/cpuinfo ----------
 
@@ -131,11 +133,11 @@ pub fn has_jwks_keys(json: &str) -> bool {
 
 /// Find the deepest mount entry in `/proc/mounts` text containing `path`.
 ///
-/// Delegates parsing and component-wise matching to [`lab_core::procfs::parse_mounts`] and
-/// [`lab_core::procfs::mount_for`].
+/// Delegates parsing and component-wise matching to [`crate::procfs::parse_mounts`] and
+/// [`crate::procfs::mount_for`].
 pub fn mount_for(mounts: &str, path: &Path) -> Option<MountEntry> {
-    let entries = lab_core::procfs::parse_mounts(mounts);
-    lab_core::procfs::mount_for(&entries, path).cloned()
+    let entries = crate::procfs::parse_mounts(mounts);
+    crate::procfs::mount_for(&entries, path).cloned()
 }
 
 // ---------- users and groups ----------
@@ -214,7 +216,7 @@ pub fn passwd_by_name(etc_passwd: &str, name: &str) -> Option<PasswdEntry> {
 
 /// Does `iptables -S DOCKER-USER` output ACCEPT traffic in *and* out of `iface`?
 /// Rules may name it exactly (`virbr0`) or with iptables' `+` wildcard (`virbr+`, which
-/// deploy/install.sh's testlab-docker-user.service adds).
+/// `deploy/install.sh`'s `testlab-docker-user.service` adds).
 pub fn iptables_allows_iface(rules: &str, iface: &str) -> bool {
     let matches = |pat: &str| match pat.strip_suffix('+') {
         Some(prefix) => iface.starts_with(prefix),
@@ -231,7 +233,7 @@ pub fn iptables_allows_iface(rules: &str, iface: &str) -> bool {
     has("-i") && has("-o")
 }
 
-/// Default policy from `iptables -S FORWARD` (`-P FORWARD DROP` → "DROP").
+/// Default policy from `iptables -S FORWARD` (`-P FORWARD DROP` -> "DROP").
 pub fn iptables_policy(rules: &str, chain: &str) -> Option<String> {
     rules.lines().find_map(|l| {
         let w: Vec<&str> = l.split_whitespace().collect();
@@ -322,7 +324,7 @@ pub fn labd_health(json: &str) -> Option<Health> {
 // ---------- QEMU firmware descriptors (Secure Boot keys) ----------
 
 /// Pick the Secure Boot NVRAM template from QEMU firmware descriptors (in priority order):
-/// one with Microsoft's keys enrolled if any, else the first empty one (labd enrolls a copy,
+/// one with Microsoft's keys enrolled if any, else the first empty one (`labd` enrolls a copy,
 /// `made` if it exists). Only `x86_64` q35 flash builds with a separate template count.
 pub fn secure_boot_vars<'a>(
     docs: impl IntoIterator<Item = &'a str>,
@@ -396,6 +398,12 @@ pub fn secure_boot_vars<'a>(
 mod tests {
     use super::*;
 
+    const CF_JWKS_OK: &str = r#"{
+  "keys": [
+    {"kid": "k1", "kty": "RSA", "alg": "RS256", "use": "sig", "e": "AQAB", "n": "abcd"}
+  ]
+}"#;
+
     const CPUINFO_INTEL: &str = "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr vmx smx est tm2 ssse3\nbugs\t\t: spectre_v1\n\nprocessor\t: 1\nvendor_id\t: GenuineIntel\nflags\t\t: fpu vmx\n";
     const CPUINFO_AMD: &str =
         "processor\t: 0\nvendor_id\t: AuthenticAMD\nflags\t\t: fpu vme svm extapic cr8_legacy\n";
@@ -413,7 +421,7 @@ mod tests {
         assert_eq!(cpu_vendor("vendor_id : CentaurHauls"), CpuVendor::Other);
     }
 
-    const LDD_OK: &str = "\tlinux-vdso.so.1 (0x00007f1362b49000)\n\tlibswtpm_libtpms.so.0 => /usr/lib/swtpm/libswtpm_libtpms.so.0 (0x00007f1362ac8000)\n\tlibcrypto.so.4 => /usr/lib/libcrypto.so.4 (0x00007f1361e00000)\n\t/lib64/ld-linux-x86-64.so.2 => /usr/lib64/ld-linux-x86-64.so.2 (0x00007f1362b4b000)\n";
+    const LDD_OK: &str = "\tlinux-vdso.so.1 (0x00007f1362b49000)\n\tlibswtpm_libtpms.so.0 => /usr/lib/swtpm/libswtpm_libtpms.so.0 (0x00007f1362ac8000)\n\tlibcrypto.so.4 => /usr/lib/libcrypto.so.4 (0x00007f1361e00000)\n\t/lib64/ld-linux-x86-64.so.2 => /lib64/ld-linux-x86-64.so.2 (0x00007f1362b4b000)\n";
     const LDD_BROKEN: &str = "\tlinux-vdso.so.1 (0x00007ffd)\n\tlibcrypto.so.4 => not found\n\tlibtpms.so.0 => /usr/lib/libtpms.so.0 (0x00007f13627e9000)\n\tlibjson-glib-1.0.so.0 => not found\n";
 
     #[test]
@@ -458,7 +466,7 @@ mod tests {
 
     #[test]
     fn jwks_parsing() {
-        assert!(has_jwks_keys(crate::doctor::fixtures::CF_JWKS_OK));
+        assert!(has_jwks_keys(CF_JWKS_OK));
         assert!(!has_jwks_keys(r#"{"keys":[]}"#));
         assert!(!has_jwks_keys("not json"));
     }
@@ -569,7 +577,7 @@ mod tests {
 
     #[test]
     fn secure_boot_templates() {
-        use crate::doctor::SecureBootVars;
+        use super::super::SecureBootVars;
         // Arch's edk2-ovmf: a Secure Boot build with an empty template only.
         let arch = r#"{"interface-types": ["uefi"],
             "mapping": {"device": "flash",

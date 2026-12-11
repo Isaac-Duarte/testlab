@@ -3,13 +3,10 @@
 //!
 //! QEMU's default screenshot output is binary Netpbm PPM (`P6`, RGB24), though some display
 //! backends may emit PNG directly. [`to_png`] detects PNG magic bytes and passes PNG images
-//! through unchanged, or parses binary `P6` PPM and encodes a standard 8-bit RGB PNG using
-//! `flate2` (zlib) and `crc32fast`.
+//! through unchanged, or parses binary `P6` PPM and encodes a standard 8-bit RGB PNG via
+//! [`lab_core::png::encode_rgb8_png`].
 
-use std::io::Write as _;
-
-use flate2::Compression;
-use flate2::write::ZlibEncoder;
+pub use lab_core::png::{PNG_MAGIC, encode_rgb8_png};
 use lab_core::{LabError, LabResult};
 use virt::connect::Connect;
 use virt::stream::Stream;
@@ -17,9 +14,6 @@ use virt::stream::Stream;
 use crate::connection::{Inner, class_of, is_active, lookup_for, not_running};
 use crate::error::from_virt;
 use crate::guard::{Access, DomainClass};
-
-/// Standard 8-byte PNG file signature.
-pub const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Maximum raw screenshot stream size accepted from libvirt (64 MiB — fits an uncompressed
 /// 5K RGB24 frame while protecting `labd` from unbounded memory growth).
@@ -202,63 +196,6 @@ fn read_ppm_u32(raw: &[u8], pos: &mut usize, field: &str) -> LabResult<u32> {
         .map_err(|_| LabError::backend(format!("invalid PPM {field}"), None))?;
     s.parse::<u32>()
         .map_err(|_| LabError::backend(format!("invalid PPM {field}: {s}"), None))
-}
-
-/// Encode 8-bit RGB raster data (`width * height * 3` bytes) into a standard PNG byte vector.
-pub fn encode_rgb8_png(width: u32, height: u32, rgb: &[u8]) -> LabResult<Vec<u8>> {
-    let row_bytes = (width as usize)
-        .checked_mul(3)
-        .ok_or_else(|| LabError::backend("PNG row width overflow", None))?;
-    let expected = row_bytes
-        .checked_mul(height as usize)
-        .ok_or_else(|| LabError::backend("PNG buffer size overflow", None))?;
-    if rgb.len() != expected {
-        return Err(LabError::backend(
-            format!(
-                "RGB buffer length {} does not match {}x{} ({expected} bytes)",
-                rgb.len(),
-                width,
-                height
-            ),
-            None,
-        ));
-    }
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit depth: 8 bits per channel
-    ihdr[9] = 2; // color type: Truecolor (RGB)
-    ihdr[10] = 0; // compression: deflate
-    ihdr[11] = 0; // filter: adaptive
-    ihdr[12] = 0; // interlace: none
-
-    let mut zlib = ZlibEncoder::new(Vec::new(), Compression::fast());
-    for row in rgb.chunks_exact(row_bytes) {
-        zlib.write_all(&[0u8]) // filter type 0 (None)
-            .and_then(|()| zlib.write_all(row))
-            .map_err(|e| LabError::backend(format!("PNG compression failed: {e}"), None))?;
-    }
-    let idat = zlib
-        .finish()
-        .map_err(|e| LabError::backend(format!("PNG compression failed: {e}"), None))?;
-
-    let mut out = Vec::with_capacity(8 + 25 + 12 + idat.len() + 12);
-    out.extend_from_slice(PNG_MAGIC);
-    write_png_chunk(&mut out, *b"IHDR", &ihdr);
-    write_png_chunk(&mut out, *b"IDAT", &idat);
-    write_png_chunk(&mut out, *b"IEND", &[]);
-    Ok(out)
-}
-
-fn write_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(&kind);
-    out.extend_from_slice(data);
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(&kind);
-    hasher.update(data);
-    out.extend_from_slice(&hasher.finalize().to_be_bytes());
 }
 
 #[cfg(test)]

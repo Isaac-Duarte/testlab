@@ -29,7 +29,7 @@ fn tools() -> bool {
 async fn fast_lib() -> Lib {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().to_owned();
-    let mut lib = ImageLibrary::new(Catalog::embedded().clone(), data.clone(), None);
+    let mut lib = ImageLibrary::new(Catalog::embedded().clone(), data.clone());
     lib.timeouts.poll = Duration::from_millis(20);
     lib.build_prefix = "tl-test-golden-".into();
     let app = test_app_custom(Arc::new(lib), move |c| c.data_dir = data).await;

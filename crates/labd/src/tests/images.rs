@@ -24,7 +24,7 @@ pub(super) struct Lib {
 async fn lib_app_with_policy(catalog: Catalog, allow_private_downloads: bool) -> Lib {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().to_owned();
-    let lib = ImageLibrary::new(catalog, data.clone(), None);
+    let lib = ImageLibrary::new(catalog, data.clone());
     let app = test_app_custom(Arc::new(lib), move |c| {
         c.data_dir = data;
         c.allow_private_downloads = allow_private_downloads;

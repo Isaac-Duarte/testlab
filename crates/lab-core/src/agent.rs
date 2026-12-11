@@ -11,6 +11,11 @@ use uuid::Uuid;
 
 use crate::OsFamily;
 
+/// Actionable user-facing hint attached to guest-agent failures when QGA is unavailable.
+pub const AGENT_HINT: &str = "Install the QEMU guest agent inside the VM (Windows: run \
+    virtio-win-guest-tools.exe from the virtio-win ISO; Linux: install the \
+    'qemu-guest-agent' package and enable its service), then try again.";
+
 api_type! {
     /// How a profile installs the agent on a given [`OsFamily`].
     #[derive(Copy, Eq, Hash, Default)]

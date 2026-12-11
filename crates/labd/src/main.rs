@@ -13,7 +13,6 @@ use labd::auth::{CloudflareAccessAuth, CompositeAuth, DevIdentity, IdentityResol
 use labd::capacity::SystemProbe;
 use labd::catalog::Catalog;
 use labd::config::{Config, DEFAULT_CONFIG_PATH};
-use labd::images::golden::KeySender;
 use labd::images::{FakeImages, ImageCatalog, ImageLibrary, store as image_store};
 use labd::secrets::{self, KeyOrigin, SecretBox};
 use labd::{AppState, Deps, db, providers, reconciler};
@@ -213,7 +212,6 @@ async fn main() -> anyhow::Result<()> {
     let tart_token_sha256 = config.tart.resolve_token_sha256()?;
     let built = providers::build_with_tart(&config, &instance_id).await?;
     let registry = built.registry;
-    let libvirt = built.libvirt;
     let tart_hub = built.tart_hub;
     if stale > 0
         && let Some(p) = registry.get(&lab_core::ProviderKind::Libvirt)
@@ -225,9 +223,8 @@ async fn main() -> anyhow::Result<()> {
     let images: Arc<dyn ImageCatalog> = if config.dev_fake_provider {
         Arc::new(FakeImages)
     } else {
-        let keys = libvirt.map(|l| Arc::new(l) as Arc<dyn KeySender>);
         Arc::new(
-            ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone(), keys)
+            ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone())
                 .with_tart_hub(tart_hub.clone()),
         )
     };

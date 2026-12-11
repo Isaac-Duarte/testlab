@@ -18,9 +18,7 @@ pub const READ_CHUNK: usize = 1 << 20;
 /// Bytes sent per `guest-file-write` call (keeps each QGA JSON message small).
 pub const WRITE_CHUNK: usize = 64 << 10;
 
-pub const AGENT_HINT: &str = "Install the QEMU guest agent inside the VM (Windows: run \
-    virtio-win-guest-tools.exe from the virtio-win ISO; Linux: install the \
-    'qemu-guest-agent' package and enable its service), then try again.";
+pub use lab_core::agent::AGENT_HINT;
 
 /// Sends one QGA command and returns its `return` member.
 pub trait AgentTransport {

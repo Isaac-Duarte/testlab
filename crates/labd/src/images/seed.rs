@@ -35,7 +35,7 @@ pub const XORRISO_HINT: &str = "Install xorriso on the host (Arch: `sudo pacman 
 
 /// Escape for XML text.
 pub fn xml_esc(s: &str) -> String {
-    lab_libvirt::xml::esc(s)
+    lab_core::xml::esc(s)
 }
 
 fn fill(template: &str, vars: &[(&str, String)]) -> String {

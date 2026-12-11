@@ -12,11 +12,9 @@ publish.workspace = true
 testing = []
 
 [dependencies]
-lab-core.workspace = true
+lab-core = { workspace = true, features = ["png"] }
 async-trait.workspace = true
 base64.workspace = true
-crc32fast.workspace = true
-flate2.workspace = true
 hex.workspace = true
 roxmltree.workspace = true
 rustix.workspace = true
@@ -30,6 +28,8 @@ uuid.workspace = true
 virt.workspace = true
 
 [dev-dependencies]
+crc32fast.workspace = true
+flate2.workspace = true
 lab-libvirt = { path = ".", features = ["testing"] }
 tempfile.workspace = true
 

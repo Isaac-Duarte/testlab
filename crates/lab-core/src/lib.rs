@@ -24,6 +24,7 @@ macro_rules! api_type {
 
 pub mod agent;
 pub mod api;
+pub mod doctor;
 pub mod error;
 pub mod images;
 pub mod keymap;
@@ -31,9 +32,12 @@ pub mod model;
 pub mod mouse;
 pub mod network;
 pub mod node;
+pub mod png;
 pub mod procfs;
 pub mod provider;
+pub mod stats;
 pub mod storage;
+pub mod xml;
 
 pub use agent::*;
 pub use api::*;
@@ -45,7 +49,9 @@ pub use network::{
     NetAvailability, NetLimits, NetPreset, NetShaping, NetworkCondition, NetworkMode,
     NetworkOptions,
 };
-pub use node::{NodeCapacity, NodeInfo, NodeStatus};
+pub use node::{NodeCapabilities, NodeCapacity, NodeInfo, NodeStatus};
+#[cfg(feature = "png")]
+pub use png::encode_rgb8_png;
 pub use provider::{
     CloneSpec, ConsoleEndpoint, ConsoleScope, CreateSpec, DiscoveredMachine, DomainSample,
     ExecOutput, MachineExport, NetworkPlan, NicInfo, Ownership, ProgressFn, Provider,

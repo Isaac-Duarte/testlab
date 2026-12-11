@@ -792,7 +792,7 @@ async fn build_state(
     let mut providers = Registry::new();
     crate::providers::register(&mut providers, provider.clone());
     let images = FixtureImages {
-        library: ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone(), None),
+        library: ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone()),
         provider: provider.clone(),
     };
     let state = AppState::new(Deps {

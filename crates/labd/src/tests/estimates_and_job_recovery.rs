@@ -64,13 +64,11 @@ async fn windows_build_heartbeats_and_finishes_without_openssh() {
     }
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().to_owned();
-    let mut lib = crate::images::ImageLibrary::new(
-        crate::catalog::Catalog::embedded().clone(),
-        data.clone(),
-        None,
-    );
+    let mut lib =
+        crate::images::ImageLibrary::new(crate::catalog::Catalog::embedded().clone(), data.clone());
     lib.timeouts.poll = Duration::from_millis(20);
     lib.timeouts.heartbeat = Duration::from_millis(60);
+    lib.timeouts.boot_key_interval = Duration::ZERO;
     lib.build_prefix = "tl-test-golden-".into();
     let data2 = data.clone();
     let app = test_app_custom(Arc::new(lib), move |c| c.data_dir = data2).await;
@@ -406,7 +404,7 @@ async fn no_guest_agent_right_after_a_boot_means_still_starting() {
     let no_agent = || {
         LabError::backend(
             "the QEMU guest agent is not running in this VM (Guest agent is not connected)",
-            Some(lab_libvirt::agent::AGENT_HINT),
+            Some(lab_core::agent::AGENT_HINT),
         )
     };
     // Just created (a create job a moment ago).
@@ -432,7 +430,7 @@ async fn no_guest_agent_right_after_a_boot_means_still_starting() {
         .unwrap();
     let mm = db::get_machine(&app.state.db, id).await.unwrap().unwrap();
     let e = crate::guest::explain_no_agent(&app.state, &mm, no_agent()).await;
-    assert_eq!(e.hint(), Some(lab_libvirt::agent::AGENT_HINT));
+    assert_eq!(e.hint(), Some(lab_core::agent::AGENT_HINT));
 }
 
 /// Through the API: the Check status job's error.

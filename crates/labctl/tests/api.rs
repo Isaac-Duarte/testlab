@@ -1140,7 +1140,7 @@ async fn create_with_image_name_prefix_ambiguity_and_missing() {
 
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().to_owned();
-    let lib = ImageLibrary::new(Catalog::embedded().clone(), data.clone(), None);
+    let lib = ImageLibrary::new(Catalog::embedded().clone(), data.clone());
     let app = test_app_custom(Arc::new(lib), move |c| {
         c.data_dir = data;
         c.ready_timeout_secs = 0;

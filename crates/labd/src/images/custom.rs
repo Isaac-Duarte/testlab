@@ -490,8 +490,15 @@ async fn make(
         .await
         .map_err(|e| LabError::backend(format!("can't move the image into place: {e}"), None))?;
     golden::make_read_only(&p.dest).await?;
+    let (_, sha) = super::download::hash_file(None, &p.dest, "the base image").await?;
     // The host path goes to the journal only: the job log is for people.
-    tracing::info!(image = %p.image_id, path = %p.dest.display(), bytes = size, "base image saved");
+    tracing::info!(
+        image = %p.image_id,
+        path = %p.dest.display(),
+        bytes = size,
+        sha256 = %sha,
+        "base image saved"
+    );
     ctx.log(format!(
         "Saved the base image ({:.1} GB)",
         size as f64 / 1e9
@@ -508,7 +515,7 @@ async fn make(
         p.image_id,
         ImageState::Ready,
         Some(size),
-        None,
+        Some(&sha),
         None,
     )
     .await?;
@@ -1133,5 +1140,132 @@ mod tests {
             !s.contains("systemctl disable avaceesip"),
             "must not disable avaceesip so clones start it on first boot:\n{s}"
         );
+    }
+
+    #[tokio::test]
+    async fn custom_image_persists_real_sha256_of_flattened_file() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_owned();
+        let mut lib =
+            crate::images::ImageLibrary::new(crate::catalog::Catalog::embedded().clone(), &data);
+        lib.timeouts.poll = Duration::from_millis(10);
+        let data_for_cfg = data.clone();
+        let app = crate::test_support::test_app_custom(Arc::new(lib), move |c| {
+            c.data_dir = data_for_cfg;
+        })
+        .await;
+        let fs = Arc::new(crate::storage::fs::FakeFs::default());
+        fs.mount("/", 1, "/dev/test", "8:1", 2 << 40, 1 << 40);
+        fs.dir(&data.to_string_lossy());
+        app.state.storage.replace_fs(fs);
+
+        let (owner, _) = db::upsert_user(&app.state.db, "owner@test.local", "Owner")
+            .await
+            .unwrap();
+        let backend_ref = "tl-sha-test";
+        app.provider
+            .create(&lab_core::CreateSpec {
+                backend_name: backend_ref.to_owned(),
+                os: OsFamily::Windows,
+                os_variant: "win11-24h2".to_owned(),
+                resources: lab_core::Resources {
+                    vcpus: 2,
+                    memory_mib: 4096,
+                    disk_gib: 64,
+                },
+                base_image: None,
+                install_media: vec![],
+                network: "default".to_owned(),
+            })
+            .await
+            .unwrap();
+        app.provider.start(backend_ref).await.unwrap();
+
+        let now = db::now();
+        let machine = Machine {
+            id: Uuid::new_v4(),
+            name: "sha-src".to_owned(),
+            owner_id: owner.id,
+            owner_login: owner.login.clone(),
+            os: OsFamily::Windows,
+            os_variant: "win11-24h2".to_owned(),
+            provider: lab_core::ProviderKind::Libvirt,
+            backend_ref: backend_ref.to_owned(),
+            state: MachineState::Running,
+            resources: lab_core::Resources {
+                vcpus: 2,
+                memory_mib: 4096,
+                disk_gib: 64,
+            },
+            agent_profile_id: None,
+            agent_installed: false,
+            agent_state: AgentState::NotInstalled,
+            agent_version: None,
+            ip_address: None,
+            notes: String::new(),
+            shared: false,
+            imported: false,
+            created_at: now,
+            expires_at: None,
+            keep_running: false,
+            last_activity_at: None,
+            idle_stop_at: None,
+            idle_stopped_hours: None,
+            state_changed_at: now,
+            disk_used_gib: None,
+            archive: None,
+            network_condition: lab_core::NetworkCondition::default(),
+            network_error: None,
+            stats: None,
+            active_consoles: vec![],
+            forked_from_machine_id: None,
+            forked_from_machine_name: None,
+            forked_from_snapshot: None,
+        };
+        db::insert_machine(&app.state.db, &machine).await.unwrap();
+
+        let (img, job) = start(
+            &app.state,
+            &owner,
+            machine,
+            &MakeImageRequest {
+                name: "Hashed Custom".to_owned(),
+                description: "verifies sha256 persistence".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let final_job = loop {
+            let j = db::get_job(&app.state.db, job.id).await.unwrap().unwrap();
+            if matches!(
+                j.state,
+                lab_core::JobState::Succeeded
+                    | lab_core::JobState::Failed
+                    | lab_core::JobState::Cancelled
+            ) {
+                break j;
+            }
+            assert!(Instant::now() < deadline, "make_image job timed out: {j:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            final_job.state,
+            lab_core::JobState::Succeeded,
+            "{final_job:?}"
+        );
+
+        let saved = store::get_image(&app.state.db, img.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.image.state, ImageState::Ready);
+        let bytes = std::fs::read(&saved.image.path).unwrap();
+        let expected_sha = hex::encode(Sha256::digest(&bytes));
+        assert_eq!(saved.image.size_bytes, Some(bytes.len() as u64));
+        assert_eq!(saved.image.sha256.as_deref(), Some(expected_sha.as_str()));
     }
 }

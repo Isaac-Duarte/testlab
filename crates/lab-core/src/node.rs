@@ -19,6 +19,41 @@ api_type! {
         Offline,
     }
 
+    /// Feature capabilities probed dynamically by a worker node and reported in `Hello`/`Heartbeat`.
+    #[derive(Eq, Default)]
+    pub struct NodeCapabilities {
+        /// Node can take internal/live snapshots of running VMs.
+        #[serde(default)]
+        pub live_snapshots: bool,
+        /// Node supports VM hibernation (`managedSave` / suspend-to-disk).
+        #[serde(default)]
+        pub hibernate: bool,
+        /// Node supports injecting keyboard scancodes (`Provider::send_key`).
+        #[serde(default)]
+        pub send_key: bool,
+        /// Node supports injecting pointer/mouse events (`Provider::send_mouse`).
+        #[serde(default)]
+        pub send_mouse: bool,
+        /// Node supports disconnecting a VM NIC (`NetworkMode::Offline`).
+        #[serde(default)]
+        pub net_offline: bool,
+        /// Node supports L2-isolated VM groups (`NetworkMode::Isolated`).
+        #[serde(default)]
+        pub net_isolated: bool,
+        /// Node can shape VM traffic with Linux `tc` (probed via `/proc/self/status` `CAP_NET_ADMIN`).
+        #[serde(default)]
+        pub net_slow_tc: bool,
+        /// Node supports flattening a VM disk into a standalone base image (`MakeImage`).
+        #[serde(default)]
+        pub flatten_disk: bool,
+        /// Node supports exporting and importing VM archives.
+        #[serde(default)]
+        pub archive_export: bool,
+        /// Node reports live per-domain CPU and memory statistics (`Provider::domain_stats`).
+        #[serde(default)]
+        pub domain_stats: bool,
+    }
+
     /// Live hardware capacity and VM slot usage reported by a remote compute node.
     #[derive(Eq)]
     pub struct NodeCapacity {
@@ -120,6 +155,30 @@ mod tests {
         let cap: HostCapacity = serde_json::from_str(json).unwrap();
         assert!(cap.nodes.is_empty());
         assert!(cap.storage.is_empty());
+    }
+
+    #[test]
+    fn node_capabilities_defaults_and_roundtrips_json() {
+        let empty: NodeCapabilities = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, NodeCapabilities::default());
+        assert!(!empty.live_snapshots);
+        assert!(!empty.net_slow_tc);
+
+        let kvm = NodeCapabilities {
+            live_snapshots: true,
+            hibernate: true,
+            send_key: true,
+            send_mouse: true,
+            net_offline: true,
+            net_isolated: true,
+            net_slow_tc: true,
+            flatten_disk: true,
+            archive_export: true,
+            domain_stats: true,
+        };
+        let json = serde_json::to_string(&kvm).unwrap();
+        let decoded: NodeCapabilities = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, kvm);
     }
 
     #[test]

@@ -48,6 +48,8 @@ pub struct BuildTimeouts {
     pub poll: Duration,
     /// How often a long step says it is still working (in the job log).
     pub heartbeat: Duration,
+    /// Delay between repeated Enter presses to answer "Press any key to boot from CD".
+    pub boot_key_interval: Duration,
 }
 
 impl Default for BuildTimeouts {
@@ -58,6 +60,7 @@ impl Default for BuildTimeouts {
             sysprep: Duration::from_mins(30),
             poll: Duration::from_secs(10),
             heartbeat: Duration::from_secs(60),
+            boot_key_interval: Duration::from_millis(750),
         }
     }
 }
@@ -123,19 +126,6 @@ pub(crate) fn ssh_failure(log: &str) -> Option<String> {
     log.lines()
         .find_map(|l| l.split_once(" FAILED OpenSSH Server"))
         .map(|(_, why)| why.trim_start_matches([' ', ':']).trim().to_owned())
-}
-
-/// Presses keys on a VM's keyboard (to answer "Press any key to boot from CD").
-#[async_trait::async_trait]
-pub trait KeySender: Send + Sync {
-    async fn send_keys(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()>;
-}
-
-#[async_trait::async_trait]
-impl KeySender for lab_libvirt::LibvirtProvider {
-    async fn send_keys(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
-        self.send_key(backend_ref, keycodes).await
-    }
 }
 
 /// The steps of a Windows golden build, as shown on the job (`Job::steps`).
@@ -303,7 +293,6 @@ pub struct WindowsBuild {
     /// The pending golden image row to fill in.
     pub golden_id: Uuid,
     pub keep_vm_on_failure: bool,
-    pub keys: Option<Arc<dyn KeySender>>,
     pub timeouts: BuildTimeouts,
     /// Name prefix of the build VM (see [`build_vm_name_with`]).
     pub vm_prefix: String,
@@ -523,14 +512,19 @@ async fn build_steps(
     // 3. Boot it and answer "Press any key to boot from CD or DVD".
     steps.begin("Starting the installer").await?;
     provider.start(vm).await?;
-    match &b.keys {
-        Some(k) => {
-            for _ in 0..20 {
-                let _ = k.send_keys(vm, &[KEY_ENTER]).await;
-                tokio::time::sleep(Duration::from_millis(750)).await;
-            }
+    for _ in 0..20 {
+        if let Err(e) = provider.send_key(vm, &[KEY_ENTER]).await
+            && e.code() == "unsupported"
+        {
+            log.line(
+                "No keyboard access: if the VM waits at 'Press any key', press Enter in its console",
+            )
+            .await;
+            break;
         }
-        None => log.line("No keyboard access: if the VM waits at 'Press any key', press Enter in its console").await,
+        if !b.timeouts.boot_key_interval.is_zero() {
+            tokio::time::sleep(b.timeouts.boot_key_interval).await;
+        }
     }
 
     // 4. Windows Setup until the guest agent (installed by our setup script) answers.

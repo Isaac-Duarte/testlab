@@ -52,7 +52,7 @@ async fn labd_as_alice() -> (TestApp, String) {
 async fn labd_with_library_as_alice() -> (TestApp, String, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().to_owned();
-    let mut lib = ImageLibrary::new(Catalog::embedded().clone(), data.clone(), None);
+    let mut lib = ImageLibrary::new(Catalog::embedded().clone(), data.clone());
     lib.timeouts.poll = std::time::Duration::from_millis(20);
     lib.timeouts.heartbeat = std::time::Duration::from_millis(60);
     let app = test_app_custom(Arc::new(lib), move |c| {

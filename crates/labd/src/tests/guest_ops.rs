@@ -365,14 +365,14 @@ async fn screenshot_returns_png_and_enforces_permissions_and_state() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(ct.as_deref(), Some("image/png"));
     assert_eq!(cc.as_deref(), Some("no-store"));
-    assert!(bytes.starts_with(lab_libvirt::screenshot::PNG_MAGIC));
+    assert!(bytes.starts_with(lab_core::png::PNG_MAGIC));
 
     // Admin -> 200
     let (s, ct, _, bytes) =
         get_bytes(&app, &format!("/api/machines/{id}/screenshot"), Some(ALICE)).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(ct.as_deref(), Some("image/png"));
-    assert!(bytes.starts_with(lab_libvirt::screenshot::PNG_MAGIC));
+    assert!(bytes.starts_with(lab_core::png::PNG_MAGIC));
 
     // Share -> Carol gets 200
     let (s, _) = call(
@@ -964,8 +964,7 @@ async fn guest_mouse_all_actions_validation_and_audit() {
     let id = m["id"].as_str().unwrap().to_owned();
 
     // Configure a 1280x800 PNG so auto-detection returns realistic dimensions.
-    let png =
-        lab_libvirt::screenshot::encode_rgb8_png(1280, 800, &vec![0u8; 1280 * 800 * 3]).unwrap();
+    let png = lab_core::png::encode_rgb8_png(1280, 800, &vec![0u8; 1280 * 800 * 3]).unwrap();
     *app.provider.screenshot_bytes.lock().unwrap() = Some(png);
 
     // 1. Click with auto-detected screen dimensions.
@@ -1372,8 +1371,7 @@ async fn screenshot_crop_grid_headers_and_validation() {
     let vm = create_ready(&app, BOB, "grid-box").await;
     let id = vm["id"].as_str().unwrap();
 
-    let src =
-        lab_libvirt::screenshot::encode_rgb8_png(400, 300, &vec![20u8; 400 * 300 * 3]).unwrap();
+    let src = lab_core::png::encode_rgb8_png(400, 300, &vec![20u8; 400 * 300 * 3]).unwrap();
     *app.provider.screenshot_bytes.lock().unwrap() = Some(src);
 
     let req = Request::get(format!(

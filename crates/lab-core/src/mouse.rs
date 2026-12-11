@@ -6,13 +6,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::png::PNG_MAGIC;
 use crate::{LabError, LabResult};
 
 /// Maximum absolute coordinate accepted by QEMU's virtual USB tablet (`0x7fff`).
 pub const TABLET_MAX: u32 = 32_767;
-
-/// Standard 8-byte PNG file signature.
-const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Low-level pointer button or scroll wheel event for [`crate::Provider::send_mouse`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

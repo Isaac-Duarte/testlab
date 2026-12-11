@@ -33,7 +33,6 @@ use labd::capacity::SystemProbe;
 use labd::catalog::Catalog;
 use labd::config::Config;
 use labd::images::ImageLibrary;
-use labd::images::golden::KeySender;
 use labd::{AppState, Deps};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -155,8 +154,7 @@ async fn start() -> Live {
     let instance = labd::db::instance_id(&db).await.unwrap();
     let (providers, libvirt) = labd::providers::build(&config, &instance).await.unwrap();
     assert!(libvirt.is_some(), "libvirt isn't reachable at {URI}");
-    let keys = libvirt.map(|l| Arc::new(l) as Arc<dyn KeySender>);
-    let mut lib = ImageLibrary::new(Catalog::embedded().clone(), data_dir.clone(), keys);
+    let mut lib = ImageLibrary::new(Catalog::embedded().clone(), data_dir.clone());
     lib.build_prefix = format!("{OURS}golden-");
     let state = AppState::new(Deps {
         probe: Arc::new(SystemProbe {

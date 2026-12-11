@@ -29,7 +29,7 @@ test-support = []
 e2e = ["test-support"]
 
 [dependencies]
-lab-core.workspace = true
+lab-core = { workspace = true, features = ["png"] }
 lab-guac.workspace = true
 lab-libvirt.workspace = true
 lab-mcp.workspace = true

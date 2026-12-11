@@ -32,7 +32,7 @@ use uuid::Uuid;
 use crate::catalog::{Catalog, Entry, InstallMethod, OsEntry};
 use crate::db::Db;
 use crate::state::AppState;
-use golden::{BuildTimeouts, KeySender, WindowsBuild};
+use golden::{BuildTimeouts, WindowsBuild};
 use store::{GuestRecord, ImageRecord};
 
 /// Host paths for a machine's base image / install media (see `lab_core::CreateSpec`).
@@ -235,7 +235,6 @@ impl ImageCatalog for FakeImages {
 pub struct ImageLibrary {
     catalog: Catalog,
     data_dir: PathBuf,
-    keys: Option<Arc<dyn KeySender>>,
     /// Catalog ids with a download/check/build running (one at a time per id).
     busy: Mutex<HashMap<String, Activity>>,
     pub timeouts: BuildTimeouts,
@@ -271,15 +270,10 @@ impl Drop for BusyGuard {
 }
 
 impl ImageLibrary {
-    pub fn new(
-        catalog: Catalog,
-        data_dir: impl Into<PathBuf>,
-        keys: Option<Arc<dyn KeySender>>,
-    ) -> Self {
+    pub fn new(catalog: Catalog, data_dir: impl Into<PathBuf>) -> Self {
         Self {
             catalog,
             data_dir: data_dir.into(),
-            keys,
             busy: Mutex::default(),
             timeouts: BuildTimeouts::default(),
             ssh_keys: vec![],
@@ -845,7 +839,6 @@ impl ImageLibrary {
             virtio,
             golden_id: id,
             keep_vm_on_failure,
-            keys: self.keys.clone(),
             timeouts: self.timeouts.clone(),
             vm_prefix: self.build_prefix.clone(),
         };

@@ -143,7 +143,7 @@ impl Lifecycle {
                     return;
                 }
                 let elapsed = mono.saturating_sub(prev_mono);
-                if let Some(cpu_pct) = lab_libvirt::stats::cpu_pct(
+                if let Some(cpu_pct) = lab_core::stats::cpu_pct(
                     prev_sample.cpu_time_ns,
                     sample.cpu_time_ns,
                     elapsed,
@@ -180,7 +180,7 @@ impl Lifecycle {
                     return;
                 }
                 let elapsed = now.mono.saturating_sub(prev_mono);
-                if let Some(cpu_pct) = lab_libvirt::stats::cpu_pct(
+                if let Some(cpu_pct) = lab_core::stats::cpu_pct(
                     prev_sample.cpu_time_ns,
                     sample.cpu_time_ns,
                     elapsed,

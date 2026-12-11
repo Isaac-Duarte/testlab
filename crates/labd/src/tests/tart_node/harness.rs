@@ -94,7 +94,7 @@ pub(super) async fn tart_env(max_vms: u32, memory_reserve_mib: u64) -> TartTestE
 
     let probe = Arc::new(FixedProbe::new(roomy_host()));
     let images = Arc::new(
-        ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone(), None)
+        ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone())
             .with_tart_hub(Some(hub.clone())),
     );
     let state = AppState::with_tart(

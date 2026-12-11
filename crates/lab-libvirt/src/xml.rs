@@ -11,23 +11,7 @@ use crate::firmware::Firmware;
 /// XML namespace of the `<testlab:machine>` metadata element.
 pub const TESTLAB_NS: &str = "https://testlab.local/schema/1";
 
-/// Escape a value for use in XML text *or* a quoted attribute (single or double quotes).
-pub fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            // XML 1.0 forbids most control characters even when escaped; drop them.
-            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
+pub use lab_core::xml::esc;
 
 fn p(path: &std::path::Path) -> String {
     esc(&path.to_string_lossy())
@@ -506,13 +490,6 @@ pub fn rewrite_resources(xml: &str, vcpus: u32, memory_mib: u64) -> lab_core::La
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn escapes_all_specials() {
-        assert_eq!(esc(r#"a&b<c>d"e'f"#), "a&amp;b&lt;c&gt;d&quot;e&apos;f");
-        assert_eq!(esc("tab\tok\u{1}gone"), "tab\tokgone");
-        assert_eq!(esc("plain-name_1.2"), "plain-name_1.2");
-    }
 
     #[test]
     fn sata_names() {

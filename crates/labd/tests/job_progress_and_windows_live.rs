@@ -40,7 +40,6 @@ use labd::capacity::SystemProbe;
 use labd::catalog::Catalog;
 use labd::config::Config;
 use labd::images::ImageLibrary;
-use labd::images::golden::KeySender;
 use labd::images::store::{self, ImageRecord};
 use labd::{AppState, Deps};
 use serde_json::{Value, json};
@@ -144,8 +143,7 @@ async fn start(tag: &str) -> Live {
         fw.generated_keys
     );
     assert!(fw.enrolled_keys, "{fw:?}");
-    let keys = Some(Arc::new(libvirt) as Arc<dyn KeySender>);
-    let mut lib = ImageLibrary::new(Catalog::embedded().clone(), data_dir.clone(), keys);
+    let mut lib = ImageLibrary::new(Catalog::embedded().clone(), data_dir.clone());
     lib.build_prefix = format!("{OURS}golden-");
     let state = AppState::new(Deps {
         probe: Arc::new(SystemProbe {

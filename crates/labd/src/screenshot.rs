@@ -3,16 +3,14 @@
 //! Decodes standard 8-bit non-interlaced PNG images (RGB, RGBA, Grayscale, Grayscale+Alpha,
 //! Indexed/PLTE) using `flate2`, crops to an optional `(x, y, w, h)` region, optionally overlays
 //! 50px/100px alignment grid lines with embedded 5x7 bitmap labels showing **original full-screen
-//! pixel coordinates**, and re-encodes via [`lab_libvirt::screenshot::encode_rgb8_png`].
+//! pixel coordinates**, and re-encodes via [`lab_core::png::encode_rgb8_png`].
 
 use std::io::Read as _;
 
 use flate2::read::ZlibDecoder;
 use lab_core::mouse::png_dimensions;
+use lab_core::png::PNG_MAGIC;
 use lab_core::{LabError, LabResult};
-
-/// Standard 8-byte PNG signature.
-const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Maximum image dimension accepted when decoding a PNG screenshot.
 const MAX_DIMENSION: u32 = 16_384;
@@ -83,7 +81,7 @@ pub(crate) fn process_screenshot(
         draw_coordinate_grid(&mut out_rgb, out_w, out_h, crop_x, crop_y);
     }
 
-    let png = lab_libvirt::screenshot::encode_rgb8_png(out_w, out_h, &out_rgb)?;
+    let png = lab_core::png::encode_rgb8_png(out_w, out_h, &out_rgb)?;
     Ok(ProcessedScreenshot {
         png,
         width: out_w,
@@ -546,7 +544,7 @@ mod tests {
                 rgb.push(((x + y) % 251) as u8);
             }
         }
-        lab_libvirt::screenshot::encode_rgb8_png(w, h, &rgb).unwrap()
+        lab_core::png::encode_rgb8_png(w, h, &rgb).unwrap()
     }
 
     #[test]
@@ -627,7 +625,7 @@ mod tests {
     fn grid_on_cropped_region_aligns_to_fullscreen_coordinates() {
         // Solid black 400x300 screenshot so any drawn grid pixel is unmistakable.
         let black = vec![0u8; 400 * 300 * 3];
-        let png = lab_libvirt::screenshot::encode_rgb8_png(400, 300, &black).unwrap();
+        let png = lab_core::png::encode_rgb8_png(400, 300, &black).unwrap();
 
         // Crop starting at (150, 50) of size 200x200 -> full-screen 200 & 300 land at local x=50, 150;
         // full-screen 100 & 200 land at local y=50, 150.

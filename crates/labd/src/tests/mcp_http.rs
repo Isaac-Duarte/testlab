@@ -549,9 +549,8 @@ async fn mcp_http_guest_unlock_and_send_keys_enforce_scope_and_prefix() {
     assert_eq!(keys_json["events_sent"], 5);
 
     // guest_screenshot reports native pixel dimensions for guest_mouse.
-    *provider.screenshot_bytes.lock().unwrap() = Some(
-        lab_libvirt::screenshot::encode_rgb8_png(640, 480, &vec![0u8; 640 * 480 * 3]).unwrap(),
-    );
+    *provider.screenshot_bytes.lock().unwrap() =
+        Some(lab_core::png::encode_rgb8_png(640, 480, &vec![0u8; 640 * 480 * 3]).unwrap());
     let (s, _, body) = mcp_post(
         &router,
         &guest_secret,
@@ -1274,9 +1273,8 @@ async fn mcp_http_ui_tree_clipboard_and_screenshot_grid_crop() {
     .unwrap();
 
     // Screenshot with grid=true and region crop.
-    *provider.screenshot_bytes.lock().unwrap() = Some(
-        lab_libvirt::screenshot::encode_rgb8_png(400, 300, &vec![10u8; 400 * 300 * 3]).unwrap(),
-    );
+    *provider.screenshot_bytes.lock().unwrap() =
+        Some(lab_core::png::encode_rgb8_png(400, 300, &vec![10u8; 400 * 300 * 3]).unwrap());
     let (s, _, body) = mcp_post(
         &router,
         &guest_secret,

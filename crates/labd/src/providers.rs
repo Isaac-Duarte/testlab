@@ -656,10 +656,12 @@ pub async fn build_nodes(
         if rec.id == LOCAL_NODE_ID || registry.get(&rec.id).is_some() {
             continue;
         }
-        let session_cfg = lab_node::NodeSessionConfig::new(&rec.id, &rec.name, instance_id)
+        let mut session_cfg = lab_node::NodeSessionConfig::new(&rec.id, &rec.name, instance_id)
             .with_expected_provider(rec.provider)
             .with_max_vms(rec.max_vms)
-            .with_memory_reserve_mib(rec.memory_reserve_mib);
+            .with_memory_reserve_mib(rec.memory_reserve_mib)
+            .with_artifact_storage_origin(config.artifacts.storage_origin());
+        session_cfg.artifact_chunk_bytes = config.artifacts.part_size_bytes();
         let session = Arc::new(lab_node::NodeSession::new(session_cfg));
         registry.register(Arc::new(NodeHandle::remote_v2(
             &rec,

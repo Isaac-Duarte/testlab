@@ -26,10 +26,12 @@ pub mod copy;
 pub mod fs;
 pub mod migrate;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use lab_core::{LabError, LabResult, StorageKind, StorageLocation};
+use uuid::Uuid;
 
 use crate::config::Config;
 use crate::images::download::human_bytes;
@@ -95,6 +97,9 @@ pub fn label(kind: StorageKind) -> &'static str {
 pub struct Storage {
     locations: Vec<Location>,
     fs: RwLock<Arc<dyn Fs>>,
+    /// Active in-flight byte reservations keyed by upload/job UUID so concurrent multi-GiB
+    /// uploads cannot race to `ENOSPC` (§6.4).
+    reservations: Mutex<HashMap<Uuid, (StorageKind, u64)>>,
 }
 
 impl Storage {
@@ -118,6 +123,7 @@ impl Storage {
                 },
             ],
             fs: RwLock::new(fs),
+            reservations: Mutex::new(HashMap::new()),
         }
     }
 
@@ -214,6 +220,79 @@ impl Storage {
         Ok(p)
     }
 
+    /// Sum of active in-flight byte reservations affecting `kind` (including reservations on any
+    /// other configured [`StorageKind`] sharing the same underlying filesystem device).
+    #[must_use]
+    pub fn reserved_bytes(&self, kind: StorageKind) -> u64 {
+        let reservations = crate::lock_unpoison(&self.reservations);
+        self.reserved_bytes_locked(&reservations, kind, None)
+    }
+
+    fn reserved_bytes_locked(
+        &self,
+        reservations: &HashMap<Uuid, (StorageKind, u64)>,
+        kind: StorageKind,
+        exclude_id: Option<Uuid>,
+    ) -> u64 {
+        if reservations.is_empty() {
+            return 0;
+        }
+        let target_dev = self.status(kind).dev;
+        let mut dev_cache: HashMap<StorageKind, Option<u64>> = HashMap::new();
+        dev_cache.insert(kind, target_dev);
+
+        let mut total = 0u64;
+        for (&res_id, &(res_kind, bytes)) in reservations {
+            if exclude_id == Some(res_id) {
+                continue;
+            }
+            let same_fs = if res_kind == kind {
+                true
+            } else if let Some(t_dev) = target_dev {
+                let r_dev = *dev_cache
+                    .entry(res_kind)
+                    .or_insert_with(|| self.status(res_kind).dev);
+                r_dev == Some(t_dev)
+            } else {
+                false
+            };
+            if same_fs {
+                total = total.saturating_add(bytes);
+            }
+        }
+        total
+    }
+
+    /// Atomically verify free space (accounting for all active reservations) and record an
+    /// in-flight reservation of `need` bytes under `id` (§6.4).
+    pub fn reserve_space(
+        &self,
+        id: Uuid,
+        kind: StorageKind,
+        need: u64,
+        what: &str,
+        admin: bool,
+    ) -> LabResult<()> {
+        let mut reservations = crate::lock_unpoison(&self.reservations);
+        self.check_space_locked(&reservations, Some(id), kind, need, what, admin)?;
+        reservations.insert(id, (kind, need));
+        Ok(())
+    }
+
+    /// Adjust the remaining un-written bytes held by an active reservation (e.g. as chunks flush
+    /// to disk so bytes already subtracted from `statvfs` are not double-counted).
+    pub fn update_reservation_remaining(&self, id: Uuid, remaining_bytes: u64) {
+        let mut reservations = crate::lock_unpoison(&self.reservations);
+        if let Some((_, bytes)) = reservations.get_mut(&id) {
+            *bytes = remaining_bytes;
+        }
+    }
+
+    /// Release an in-flight byte reservation when an upload completes, fails, or is reaped.
+    pub fn release_reservation(&self, id: Uuid) {
+        crate::lock_unpoison(&self.reservations).remove(&id);
+    }
+
     /// Fail unless `kind` has `need` bytes (+ [`MARGIN_BYTES`]) free. `what` completes
     /// "not enough free space for ...", e.g. "the Windows 11 base image".
     pub fn require_space(&self, kind: StorageKind, need: u64, what: &str) -> LabResult<()> {
@@ -221,8 +300,22 @@ impl Storage {
     }
 
     /// [`Storage::require_space`], worded for an admin or a member (no host path).
+    /// Subtracts all active in-flight byte reservations on the same filesystem (§6.4).
     pub fn require_space_as(
         &self,
+        kind: StorageKind,
+        need: u64,
+        what: &str,
+        admin: bool,
+    ) -> LabResult<()> {
+        let reservations = crate::lock_unpoison(&self.reservations);
+        self.check_space_locked(&reservations, None, kind, need, what, admin)
+    }
+
+    fn check_space_locked(
+        &self,
+        reservations: &HashMap<Uuid, (StorageKind, u64)>,
+        exclude_id: Option<Uuid>,
         kind: StorageKind,
         need: u64,
         what: &str,
@@ -236,7 +329,8 @@ impl Storage {
             }
             return Err(LabError::conflict(reason.clone(), Some(hint)));
         }
-        let free = st.free.unwrap_or(u64::MAX);
+        let reserved = self.reserved_bytes_locked(reservations, kind, exclude_id);
+        let free = st.free.map_or(u64::MAX, |f| f.saturating_sub(reserved));
         let want = need.saturating_add(MARGIN_BYTES);
         if free >= want {
             return Ok(());
@@ -634,5 +728,34 @@ archive_mount = "/srv/labstore"
             golden_build_need(golden_estimate(lab_core::OsFamily::Windows)),
             44 << 30
         );
+    }
+
+    #[test]
+    fn inflight_reservations_prevent_concurrent_enospc_races() {
+        let fs = Arc::new(base_fs());
+        // `/fast/tl` has 120 GiB free; MARGIN_BYTES is 2 GiB -> 118 GiB usable.
+        let s = Storage::new(&Config::from_toml("data_dir = \"/fast/tl\"").unwrap(), fs);
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+
+        s.reserve_space(u1, StorageKind::Data, 70 << 30, "upload 1", true)
+            .unwrap();
+        assert_eq!(s.reserved_bytes(StorageKind::Data), 70 << 30);
+        // Same disk (default library is inside /fast/tl): 70 + 60 + 2 > 120 -> rejected!
+        let err = s
+            .reserve_space(u2, StorageKind::Library, 60 << 30, "upload 2", true)
+            .unwrap_err();
+        assert_eq!(err.code(), "capacity");
+        // Smaller upload fits: 70 + 40 + 2 = 112 <= 120.
+        s.reserve_space(u2, StorageKind::Library, 40 << 30, "upload 2", true)
+            .unwrap();
+        assert_eq!(s.reserved_bytes(StorageKind::Data), 110 << 30);
+
+        s.release_reservation(u1);
+        assert_eq!(s.reserved_bytes(StorageKind::Data), 40 << 30);
+        s.require_space(StorageKind::Data, 70 << 30, "after release")
+            .unwrap();
+        s.release_reservation(u2);
+        assert_eq!(s.reserved_bytes(StorageKind::Data), 0);
     }
 }

@@ -15,6 +15,7 @@ pub mod sessions;
 pub mod settings;
 pub mod snapshots;
 pub mod tokens;
+pub mod uploads;
 pub mod users;
 
 pub use archives::*;
@@ -28,6 +29,7 @@ pub use sessions::*;
 pub use settings::*;
 pub use snapshots::*;
 pub use tokens::*;
+pub use uploads::*;
 pub use users::*;
 
 use std::str::FromStr;

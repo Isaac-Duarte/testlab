@@ -2,6 +2,7 @@
 //! background jobs and reconciler, Cloudflare Access + Bearer token auth, and the embedded web UI.
 
 pub mod api;
+pub mod artifacts;
 pub mod auth;
 pub mod auth_local;
 pub mod auth_oidc;

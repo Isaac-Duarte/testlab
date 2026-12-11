@@ -15,7 +15,13 @@ pub const MAX_SSE_STREAMS: usize = 32;
 pub const MAX_CONSOLE_WS: usize = 16;
 /// Maximum concurrent `/api/node/ws` worker node WebSocket sessions before returning `503`.
 pub const MAX_NODE_WS: usize = 256;
+/// Maximum concurrent `/api/node/artifacts/*` artifact transfers before returning `503` (§8.2).
+pub const MAX_NODE_ARTIFACTS: usize = 64;
+/// Maximum concurrent admin/CLI resumable uploads (`/api/images/uploads/*`, `/api/packs/uploads/*`)
+/// before returning `503` (§6.4).
+pub const MAX_UPLOADS: usize = 32;
 
+use crate::artifacts::{ArtifactStore, LocalFsArtifactStore, UploadManager, build_artifact_store};
 use crate::auth::IdentityResolver;
 use crate::auth_local::{LocalAuthState, SessionRevocationHub};
 use crate::auth_oidc::OidcAuth;
@@ -59,6 +65,10 @@ pub struct Inner {
     pub active_consoles: ActiveConsoles,
     /// Storage locations (data, library, archive): availability and free space.
     pub storage: Arc<Storage>,
+    /// Unified central artifact store (`R2ArtifactStore` primary or `LocalFsArtifactStore` fallback, §6.1).
+    pub artifacts: Arc<dyn ArtifactStore>,
+    /// Scoped upload grant & pending resumable upload session coordinator (§6.4).
+    pub uploads: Arc<UploadManager>,
     /// Expiry and idle auto-stop: settings, console sessions, clocks.
     pub lifecycle: crate::lifecycle::Lifecycle,
     /// Network conditions: what was applied, one apply at a time per machine.
@@ -83,6 +93,10 @@ pub struct Inner {
     pub ws_concurrency: Arc<Semaphore>,
     /// Dedicated `/api/node/ws` worker session concurrency cap (outside `http_concurrency`, §8.2).
     pub node_ws_concurrency: Arc<Semaphore>,
+    /// Dedicated `/api/node/artifacts/*` transfer concurrency cap (outside `http_concurrency`, §8.2).
+    pub node_artifacts_concurrency: Arc<Semaphore>,
+    /// Dedicated `/api/images/uploads/*` & `/api/packs/uploads/*` concurrency cap (outside `http_concurrency`, §6.4).
+    pub uploads_concurrency: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -117,6 +131,21 @@ impl AppState {
             reconcile.clone(),
         );
         let storage = Arc::new(Storage::new(&d.config, Arc::new(RealFs)));
+        let artifacts: Arc<dyn ArtifactStore> =
+            match build_artifact_store(&d.config, storage.clone()) {
+                Ok(store) => store,
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        "failed to initialize configured artifact store; falling back to local_fs"
+                    );
+                    Arc::new(LocalFsArtifactStore::new(
+                        d.config.data_dir.clone(),
+                        storage.clone(),
+                    ))
+                }
+            };
+        let uploads = Arc::new(UploadManager::new());
         let trusted_proxies =
             crate::ratelimit::parse_trusted_proxies(&d.config.trusted_proxies).unwrap_or_default();
         let oidc = d.config.auth.oidc.as_ref().and_then(|cfg| {
@@ -134,6 +163,8 @@ impl AppState {
         });
         Self(Arc::new(Inner {
             storage,
+            artifacts,
+            uploads,
             config: d.config,
             db: d.db,
             nodes: d.nodes,
@@ -165,6 +196,8 @@ impl AppState {
             sse_concurrency: Arc::new(Semaphore::new(MAX_SSE_STREAMS)),
             ws_concurrency: Arc::new(Semaphore::new(MAX_CONSOLE_WS)),
             node_ws_concurrency: Arc::new(Semaphore::new(MAX_NODE_WS)),
+            node_artifacts_concurrency: Arc::new(Semaphore::new(MAX_NODE_ARTIFACTS)),
+            uploads_concurrency: Arc::new(Semaphore::new(MAX_UPLOADS)),
         }))
     }
 }

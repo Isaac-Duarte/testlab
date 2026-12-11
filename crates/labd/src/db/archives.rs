@@ -64,3 +64,24 @@ pub async fn clear_archive(db: &Db, id: Uuid, state: &MachineState) -> LabResult
     .db()?;
     tx.commit().await.db()
 }
+
+/// List `(machine_id, archive_path)` pairs for machines currently undergoing a restore assigned
+/// to `node_id` (`machines.restore_target_node_id = node_id`, §8.2 scoped artifact authorization).
+pub async fn list_restoring_archives_for_node(
+    db: &Db,
+    node_id: &str,
+) -> LabResult<Vec<(Uuid, String)>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT m.id, a.path
+         FROM machines m
+         JOIN machine_archives a ON a.machine_id = m.id
+         WHERE m.restore_target_node_id = $1",
+    )
+    .bind(node_id)
+    .fetch_all(db)
+    .await
+    .db()?;
+    rows.into_iter()
+        .map(|(id, path)| Ok((Uuid::parse_str(&id).map_err(internal)?, path)))
+        .collect()
+}

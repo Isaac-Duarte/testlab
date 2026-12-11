@@ -14,7 +14,7 @@ use lab_core::{
     User, json_value_to_env_string, resolve_install_options, validate_bound_params,
 };
 
-use super::artifacts::{ResolvedArtifact, resolve_for_install};
+use super::artifacts::{ResolvedArtifact, resolve_for_install_with_store};
 use super::health::{
     DEFAULT_POST_CHECK_WAIT_SECS, POST_CHECK_INTERVAL, persist_health, probe_once,
     settle_post_install,
@@ -320,9 +320,10 @@ pub async fn install_pack(
 
         ctx.step(step, None).await?;
         let artifact: Option<ResolvedArtifact> = if install_hook.needs_artifact {
-            let resolved = resolve_for_install(
+            let resolved = resolve_for_install_with_store(
                 &st.db,
                 &st.config.data_dir,
+                st.artifacts.as_ref(),
                 pack.id,
                 manifest,
                 req.profile,

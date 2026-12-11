@@ -4,7 +4,7 @@
 //! message and hint verbatim, while transport failures become [`ClientError::Unreachable`].
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,11 +15,12 @@ use lab_core::{
     GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest,
     HostCapacity, Image, InstallPackRequest, Job, JobLogLine, Machine, MachineLogin,
     MachinePackDetail, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
-    NetworkCondition, NetworkOptions, NodeInfo, NodeJoinTokenInfo, PackProfile, PackSyncResponse,
-    ResizeMachineRequest, RunPackActionRequest, RunRunbookRequest, RunbookRunResult, RunbookScript,
-    SendKeysRequest, SendKeysResponse, Snapshot, SoftwarePack, SoftwarePackSummary, UiTreeRequest,
-    UiTreeResponse, UnlockGuestResponse, UpdateMachineRequest, UpdateNodeRequest, User,
-    WaitGuestRequest, WaitGuestResponse, WarmCacheRequest, WarmCacheResponse,
+    NetworkCondition, NetworkOptions, NodeInfo, NodeJoinTokenInfo, OsFamily, PackArtifactInfo,
+    PackProfile, PackSyncResponse, ResizeMachineRequest, RunPackActionRequest, RunRunbookRequest,
+    RunbookRunResult, RunbookScript, SendKeysRequest, SendKeysResponse, Snapshot, SoftwarePack,
+    SoftwarePackSummary, StartUploadRequest, UiTreeRequest, UiTreeResponse, UnlockGuestResponse,
+    UpdateMachineRequest, UpdateNodeRequest, UploadPurpose, User, WaitGuestRequest,
+    WaitGuestResponse, WarmCacheRequest, WarmCacheResponse,
 };
 pub use lab_mcp::error::{ClientError, ClientResult};
 pub use lab_mcp::helpers::{encode_segment, is_finished, resolve_image, resolve_machine};
@@ -153,6 +154,35 @@ impl Client {
 
     pub fn base_url(&self) -> &str {
         &self.base
+    }
+
+    /// Build a raw authenticated request to a `labd` API path (used by resumable chunked uploads).
+    pub(crate) fn raw_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+    ) -> reqwest::RequestBuilder {
+        let url = format!("{}{path}", self.base);
+        self.apply_auth(self.http.request(method, &url))
+    }
+
+    /// Build a zero-auth HTTP client (`redirect::Policy::none()`, no `Authorization` or
+    /// `CF-Access-*` headers) for direct `PUT` requests to presigned object-storage URLs.
+    pub(crate) fn object_http_client(&self) -> ClientResult<reqwest::Client> {
+        let extra_certs = load_extra_ca_certs(self.auth.ca_cert.as_ref())?;
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("labctl/", env!("CARGO_PKG_VERSION")));
+        if !extra_certs.is_empty() {
+            builder = builder.tls_certs_merge(extra_certs);
+        }
+        builder.build().map_err(|e| {
+            ClientError::local(
+                format!("can't set up object storage HTTP client: {e}"),
+                None,
+            )
+        })
     }
 
     /// Send a request and return the raw JSON body (or `Null` for an empty 2xx body).
@@ -296,6 +326,27 @@ impl Client {
         self.post("/api/images/register", Some(body)).await
     }
 
+    /// Upload a local ISO file into `labd`'s image library using the 64 MiB resumable upload API
+    /// (`/api/images/uploads/*`, supporting both R2 `presigned_multipart` and `LocalFS` `chunked`).
+    pub async fn upload_iso_file(
+        &self,
+        catalog_id: &str,
+        file_path: &Path,
+    ) -> ClientResult<(Image, Value)> {
+        let req = StartUploadRequest {
+            purpose: UploadPurpose::Iso,
+            size_bytes: 0,
+            sha256: None,
+            grant_id: None,
+            catalog_id: Some(catalog_id.to_owned()),
+            pack_id: None,
+            profile_id: None,
+            os: None,
+            file_name: None,
+        };
+        crate::upload::upload_resumable(self, "/api/images/uploads", file_path, req).await
+    }
+
     pub async fn download_image(&self, catalog_id: &str) -> ClientResult<(Job, Value)> {
         self.post(
             "/api/images/download",
@@ -392,6 +443,29 @@ impl Client {
 
     pub async fn sync_packs(&self) -> ClientResult<(PackSyncResponse, Value)> {
         self.post("/api/packs/sync", None).await
+    }
+
+    /// Upload a local software pack installer artifact (up to 2 GiB, optional `profile_id`) using
+    /// the 64 MiB resumable upload API (`/api/packs/uploads/*`).
+    pub async fn upload_pack_artifact_file(
+        &self,
+        pack_id: Uuid,
+        profile_id: Option<Uuid>,
+        os: OsFamily,
+        file_path: &Path,
+    ) -> ClientResult<(PackArtifactInfo, Value)> {
+        let req = StartUploadRequest {
+            purpose: UploadPurpose::PackArtifact,
+            size_bytes: 0,
+            sha256: None,
+            grant_id: None,
+            catalog_id: None,
+            pack_id: Some(pack_id),
+            profile_id,
+            os: Some(os),
+            file_name: None,
+        };
+        crate::upload::upload_resumable(self, "/api/packs/uploads", file_path, req).await
     }
 
     pub async fn pack_profiles(

@@ -55,6 +55,15 @@ pub struct MachineManifest {
     #[serde(with = "time::serde::rfc3339")]
     pub archived_at: time::OffsetDateTime,
     pub archived_by: String,
+    /// Object key in `ArtifactStore` (e.g. `archives/<id>.tar`) for cross-node tar archives (§6.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_object_key: Option<String>,
+    /// Lowercase hex SHA-256 of the cross-node `.tar` archive bundle (§6.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_sha256: Option<String>,
+    /// Byte length of the cross-node `.tar` archive bundle (§6.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_size_bytes: Option<u64>,
 }
 
 /// `manifest.json` stored inside a golden-image backup directory.
@@ -225,22 +234,26 @@ pub async fn archive_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> Lab
         ));
     }
     st.jobs.ensure_idle(id)?;
-    let provider = node_for_machine(st, &m).await?.provider();
+    let node = node_for_machine(st, &m).await?;
+    let provider = node.provider();
     let admin = user.is_admin();
     let root = st.storage.require_as(StorageKind::Archive, admin)?;
     let need = provider.export_size(&m.backend_ref).await?;
-    st.storage.require_space_as(
-        StorageKind::Archive,
-        need,
-        &format!("Archiving {}", m.name),
-        admin,
-    )?;
-    let dir = root.join("machines").join(format!(
+    if st.artifacts.backend() == crate::config::ArtifactBackend::LocalFs {
+        st.storage.require_space_as(
+            StorageKind::Archive,
+            need,
+            &format!("Archiving {}", m.name),
+            admin,
+        )?;
+    }
+    let archive_slug = format!(
         "{}-{}-{}",
         slug(&m.name),
         &id.simple().to_string()[..8],
         stamp()
-    ));
+    );
+    let dir = root.join("machines").join(&archive_slug);
     audit(
         st,
         user,
@@ -257,17 +270,23 @@ pub async fn archive_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> Lab
             user.0.id,
             format!("Waiting to archive {}", m.name),
             ARCHIVE_STEPS.iter().map(|s| (*s).to_owned()).collect(),
-            move |ctx| run_archive(st2, ctx, m2, provider, dir, need, by),
+            move |ctx| run_archive(st2, ctx, m2, node, provider, dir, archive_slug, need, by),
         )
         .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "archive job keeps node, provider, directory, slug, and byte estimate explicit"
+)]
 async fn run_archive(
     st: AppState,
     ctx: JobCtx,
     m: Machine,
+    node: Arc<crate::providers::NodeHandle>,
     provider: Arc<dyn Provider>,
     dir: PathBuf,
+    archive_slug: String,
     flat_bytes: u64,
     by: String,
 ) -> LabResult<()> {
@@ -304,15 +323,63 @@ async fn run_archive(
 
     ctx.step(1, None).await?;
     let part = dir.with_extension("part");
-    let (report, reporting) = reporter(&ctx, 1, ARCHIVE_STEPS.len());
-    let exported = provider.export(&m.backend_ref, &part, &report).await;
-    reporting.finish().await;
-    let export = match exported {
-        Ok(e) => e,
-        Err(e) => {
-            let _ = tokio::fs::remove_dir_all(&part).await;
-            return Err(e);
+    let (export, archive_object_key, archive_sha256, archive_size_bytes) = if let Some(session) =
+        node.v2_session()
+    {
+        let obj_key = crate::artifacts::archive_key(&archive_slug)?;
+        let max_bytes = flat_bytes.saturating_mul(2).max(16 << 30);
+        let grant = st.uploads.issue_node_grant(
+            &node.id,
+            Some(ctx.id()),
+            lab_core::UploadPurpose::Archive,
+            max_bytes,
+            time::Duration::hours(6),
+            Some(obj_key.clone()),
+        );
+        let grant_uuid = Uuid::parse_str(&grant.grant_id).ok();
+        let remote = lab_node::RemoteProvider::new(session, node.kind, st.config.stop_timeout_secs);
+        let bridge = crate::artifacts::JobRpcBridge::start(&ctx, 1, ARCHIVE_STEPS.len());
+        let uploaded = remote
+            .export_and_upload(&m.backend_ref, grant, bridge.options())
+            .await;
+        bridge.finish().await;
+        if let Some(gid) = grant_uuid {
+            st.uploads.revoke_grant(gid);
         }
+        let uploaded = uploaded?;
+        let sha = crate::artifacts::normalize_sha256(&uploaded.sha256)?;
+        let completed_key = Uuid::parse_str(&uploaded.upload_id)
+            .ok()
+            .and_then(|uid| st.uploads.take_completed(uid))
+            .map_or(obj_key, |info| info.object_key);
+        let export = uploaded.export.unwrap_or(MachineExport {
+            backend_ref: m.backend_ref.clone(),
+            definition: String::new(),
+            files: Vec::new(),
+            size_bytes: uploaded.size_bytes,
+            base_image: None,
+        });
+        tokio::fs::create_dir_all(&part)
+            .await
+            .map_err(|e| io_err("create", &part, &e))?;
+        (
+            export,
+            Some(completed_key),
+            Some(sha),
+            Some(uploaded.size_bytes),
+        )
+    } else {
+        let (report, reporting) = reporter(&ctx, 1, ARCHIVE_STEPS.len());
+        let exported = provider.export(&m.backend_ref, &part, &report).await;
+        reporting.finish().await;
+        let export = match exported {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = tokio::fs::remove_dir_all(&part).await;
+                return Err(e);
+            }
+        };
+        (export, None, None, None)
     };
 
     ctx.step(2, None).await?;
@@ -338,6 +405,9 @@ async fn run_archive(
         overlay_bytes: m.disk_used_gib.map(|g| (g * (1u64 << 30) as f64) as u64),
         archived_at: db::now(),
         archived_by: by,
+        archive_object_key,
+        archive_sha256,
+        archive_size_bytes,
     };
     let finish = async {
         write_json(&part.join(MANIFEST), &manifest).await?;
@@ -381,7 +451,7 @@ async fn run_archive(
             ));
         }
     }
-    let size = dir_size(&dir).await;
+    let size = manifest.archive_size_bytes.unwrap_or(dir_size(&dir).await);
     db::set_archive(
         &st.db,
         m.id,
@@ -431,11 +501,13 @@ pub async fn read_manifest(dir: &Path) -> LabResult<MachineManifest> {
 
 struct RestoreJob {
     machine: Machine,
+    target_node: Arc<crate::providers::NodeHandle>,
     target_node_id: String,
     provider: Arc<dyn Provider>,
     dir: PathBuf,
     manifest: MachineManifest,
     golden: Option<String>,
+    remote_golden: Option<lab_node::ImageRef>,
     start: bool,
 }
 
@@ -493,16 +565,35 @@ pub async fn restore_machine(
         .base_image
         .clone()
         .filter(|b| Path::new(b).is_file());
+    let remote_golden = if let Some(ref g) = manifest.golden {
+        if let Some(rec) = image_store::get_image(&st.db, g.id).await?
+            && rec.image.state == ImageState::Ready
+            && let Some(sha) = rec.image.sha256.as_deref().filter(|s| s.len() == 64)
+        {
+            Some(lab_node::ImageRef::Artifact {
+                image_id: rec.image.id,
+                sha256: sha.to_ascii_lowercase(),
+                size_bytes: rec.image.size_bytes.unwrap_or(0),
+                format: "qcow2".into(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let need = match (&golden, manifest.overlay_bytes) {
         (Some(_), Some(o)) => o + crate::storage::CLONE_NEED_BYTES,
         _ => manifest.flat_bytes,
     };
-    st.storage.require_space_as(
-        StorageKind::Data,
-        need,
-        &format!("Restoring {}", m.name),
-        user.is_admin(),
-    )?;
+    if !target_node.is_remote() {
+        st.storage.require_space_as(
+            StorageKind::Data,
+            need,
+            &format!("Restoring {}", m.name),
+            user.is_admin(),
+        )?;
+    }
     audit(
         st,
         user,
@@ -521,11 +612,13 @@ pub async fn restore_machine(
     let st2 = st.clone();
     let job_spec = RestoreJob {
         machine: m.clone(),
+        target_node,
         target_node_id,
         provider,
         dir,
         manifest,
         golden,
+        remote_golden,
         start,
     };
     st.jobs
@@ -543,28 +636,61 @@ pub async fn restore_machine(
 async fn run_restore(st: AppState, ctx: JobCtx, job: RestoreJob) -> LabResult<()> {
     let RestoreJob {
         machine: m,
+        target_node,
         target_node_id,
         provider,
         dir,
         manifest,
         golden,
+        remote_golden,
         start,
     } = job;
     ctx.step(0, Some(0.0)).await?;
-    // §3.2 Restore disconnect recovery: persist target_node_id before calling import_export so
-    // a reconnect reconciles the restored domain back into this machine row.
+    // §3.2 Restore disconnect recovery + §8.2 scoped archive download authorization: persist
+    // target_node_id BEFORE invoking ImportFromArtifact so GET /api/node/artifacts/{sha256}
+    // authorizes *this* node and reconnect reconciles the restored domain back into this row.
     db::set_machine_restore_target(&st.db, m.id, Some(&target_node_id)).await?;
-    if golden.is_none() && manifest.export.base_image.is_some() {
+    if golden.is_none() && remote_golden.is_none() && manifest.export.base_image.is_some() {
         ctx.log(
             "Its golden image is gone, so it comes back as a full copy (no base image needed).",
         )
         .await?;
     }
-    let (report, reporting) = reporter(&ctx, 0, if start { 3 } else { 2 });
-    let imported = provider
-        .import_export(&dir, &manifest.export, golden.as_deref(), &report)
-        .await;
-    reporting.finish().await;
+    let step_count = if start { 3 } else { 2 };
+    let imported = if let (Some(session), Some(art_sha)) =
+        (target_node.v2_session(), manifest.archive_sha256.clone())
+    {
+        let artifact = lab_node::ArtifactRef {
+            artifact_id: manifest
+                .archive_object_key
+                .clone()
+                .unwrap_or_else(|| m.id.to_string()),
+            sha256: art_sha,
+            size_bytes: manifest
+                .archive_size_bytes
+                .unwrap_or(manifest.export.size_bytes),
+        };
+        let remote =
+            lab_node::RemoteProvider::new(session, target_node.kind, st.config.stop_timeout_secs);
+        let bridge = crate::artifacts::JobRpcBridge::start(&ctx, 0, step_count);
+        let res = remote
+            .import_from_artifact(
+                manifest.export.clone(),
+                artifact,
+                remote_golden,
+                bridge.options(),
+            )
+            .await;
+        bridge.finish().await;
+        res
+    } else {
+        let (report, reporting) = reporter(&ctx, 0, step_count);
+        let res = provider
+            .import_export(&dir, &manifest.export, golden.as_deref(), &report)
+            .await;
+        reporting.finish().await;
+        res
+    };
     let backend_ref = match imported {
         Ok(r) => r,
         Err(e @ LabError::Backend { .. }) => {
@@ -603,6 +729,11 @@ async fn run_restore(st: AppState, ctx: JobCtx, job: RestoreJob) -> LabResult<()
         emit_machine(&st, m.id).await?;
     }
     crate::netcond::after_boot(&st, m.id, Some(&ctx), true).await;
+    if let Some(ref key) = manifest.archive_object_key
+        && let Err(e) = st.artifacts.delete(key).await
+    {
+        tracing::warn!(machine = %m.name, key, error = %e, "couldn't delete restored archive object");
+    }
     let root = st.storage.path(StorageKind::Archive).to_owned();
     if let Err(e) = remove_inside(&root, &dir).await {
         ctx.log(format!(
@@ -622,10 +753,15 @@ pub async fn discard_archive(
 ) -> LabResult<()> {
     let Some(a) = &m.archive else { return Ok(()) };
     let dir = PathBuf::from(&a.path);
-    if let Ok(man) = read_manifest(&dir).await
-        && let Err(e) = provider.discard_export(&man.export).await
-    {
-        tracing::warn!(machine = %m.name, error = %e, "couldn't clean up the archived machine's TPM state");
+    if let Ok(man) = read_manifest(&dir).await {
+        if let Err(e) = provider.discard_export(&man.export).await {
+            tracing::warn!(machine = %m.name, error = %e, "couldn't clean up the archived machine's TPM state");
+        }
+        if let Some(ref key) = man.archive_object_key
+            && let Err(e) = st.artifacts.delete(key).await
+        {
+            tracing::warn!(machine = %m.name, key, error = %e, "couldn't delete discarded archive object");
+        }
     }
     remove_inside(st.storage.path(StorageKind::Archive), &dir).await
 }

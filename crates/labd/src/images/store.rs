@@ -278,6 +278,19 @@ pub async fn find_image(
     row.map(ImageRow::into_record).transpose()
 }
 
+/// Look up a `ready` image (catalog or custom, golden or ISO) by its lowercase hex SHA-256 digest.
+pub async fn find_ready_image_by_sha256(db: &Db, sha256: &str) -> LabResult<Option<ImageRecord>> {
+    let row: Option<ImageRow> = sqlx::query_as(select!(
+        "WHERE LOWER(i.sha256) = LOWER($1) AND i.state = 'ready'
+         ORDER BY i.created_at DESC LIMIT 1"
+    ))
+    .bind(sha256)
+    .fetch_optional(db)
+    .await
+    .map_err(internal)?;
+    row.map(ImageRow::into_record).transpose()
+}
+
 /// Finish (or fail) a pending image.
 pub async fn set_image_result(
     db: &Db,

@@ -148,6 +148,131 @@ pub fn default_trusted_proxies() -> Vec<String> {
     ]
 }
 
+/// Storage backend for central artifacts (`[artifacts]`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactBackend {
+    /// Local filesystem directories (`library/`, `goldens/`, `archive/`, `packs/`) — air-gapped
+    /// and single-host LAN fallback default.
+    #[default]
+    LocalFs,
+    /// First-class Cloudflare R2 / S3-compatible object storage (`object_store >= 0.14.2`).
+    R2,
+}
+
+impl ArtifactBackend {
+    /// Stable database / config string (`"local_fs"` or `"r2"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalFs => "local_fs",
+            Self::R2 => "r2",
+        }
+    }
+}
+
+/// Central artifact storage configuration (`[artifacts]`, §6.1).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ArtifactsConfig {
+    /// Active backend (`"local_fs"` or `"r2"`).
+    pub backend: ArtifactBackend,
+    /// S3/R2 endpoint URL (e.g. `https://<account_id>.r2.cloudflarestorage.com`).
+    pub endpoint: Option<String>,
+    /// Target R2/S3 bucket name.
+    pub bucket: Option<String>,
+    /// Signing region (Cloudflare R2 uses `"auto"`).
+    pub region: String,
+    /// R2/S3 Access Key ID.
+    pub access_key_id: Option<String>,
+    /// Inline R2/S3 Secret Access Key (prefer `secret_access_key_file` or env in production).
+    pub secret_access_key: Option<String>,
+    /// Absolute path to a mode `0600` file holding the R2/S3 Secret Access Key.
+    pub secret_access_key_file: Option<PathBuf>,
+    /// Allow plain `http://` S3 endpoints (for LAN MinIO/Garage or local mock tests only).
+    pub allow_http: bool,
+    /// Fixed uniform multipart/chunk size in bytes (defaults to 64 MiB per R2 rule `10048`;
+    /// only overridable in tests).
+    #[cfg(test)]
+    #[serde(skip)]
+    pub test_part_size_bytes: Option<u64>,
+}
+
+impl Default for ArtifactsConfig {
+    fn default() -> Self {
+        Self {
+            backend: ArtifactBackend::LocalFs,
+            endpoint: None,
+            bucket: None,
+            region: "auto".into(),
+            access_key_id: None,
+            secret_access_key: None,
+            secret_access_key_file: None,
+            allow_http: false,
+            #[cfg(test)]
+            test_part_size_bytes: None,
+        }
+    }
+}
+
+impl ArtifactsConfig {
+    /// Effective fixed uniform part/chunk size in bytes (64 MiB in production).
+    #[must_use]
+    pub const fn part_size_bytes(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(n) = self.test_part_size_bytes {
+            return n;
+        }
+        lab_node::DEFAULT_ARTIFACT_CHUNK_BYTES
+    }
+
+    /// Exact `<scheme>://<host>[:<port>]` origin advertised in `Welcome.artifact_storage_origin`
+    /// when `backend == r2`, or `None` in `local_fs` mode.
+    #[must_use]
+    pub fn storage_origin(&self) -> Option<String> {
+        if self.backend != ArtifactBackend::R2 {
+            return None;
+        }
+        let raw = self.endpoint.as_deref()?.trim();
+        let parsed = reqwest::Url::parse(raw).ok()?;
+        let host = parsed.host_str()?;
+        let origin = match parsed.port() {
+            Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+            None => format!("{}://{host}", parsed.scheme()),
+        };
+        Some(origin)
+    }
+
+    /// Resolve R2/S3 secret access key from inline `secret_access_key` or `secret_access_key_file`.
+    pub fn resolve_secret_access_key(&self) -> anyhow::Result<Option<Zeroizing<String>>> {
+        if let Some(s) = self
+            .secret_access_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(Zeroizing::new(s.to_owned())));
+        }
+        if let Some(path) = &self.secret_access_key_file {
+            let raw = Zeroizing::new(std::fs::read_to_string(path).with_context(|| {
+                format!(
+                    "can't read artifacts.secret_access_key_file {}",
+                    path.display()
+                )
+            })?);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!(
+                    "artifacts.secret_access_key_file {} is empty",
+                    path.display()
+                );
+            }
+            return Ok(Some(Zeroizing::new(trimmed.to_owned())));
+        }
+        Ok(None)
+    }
+}
+
 /// Cloudflare Access Zero Trust JWT authentication (`[auth.cloudflare_access]`).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -196,6 +321,8 @@ pub struct Config {
     pub trusted_proxies: Vec<String>,
     /// Authentication settings (`[auth.local]`, `[auth.cloudflare_access]`, `[auth.oidc]`).
     pub auth: AuthConfig,
+    /// Central artifact storage settings (`[artifacts]`: Cloudflare R2 primary or `local_fs` fallback).
+    pub artifacts: ArtifactsConfig,
     /// DEV ONLY: treat every request as this email and skip Cloudflare Access / token checks.
     pub dev_user: Option<String>,
     /// DEV ONLY: register an in-memory fake libvirt provider (no real VMs).
@@ -261,6 +388,7 @@ impl Default for Config {
             public_origin: None,
             trusted_proxies: default_trusted_proxies(),
             auth: AuthConfig::default(),
+            artifacts: ArtifactsConfig::default(),
             dev_user: None,
             dev_fake_provider: false,
             reconcile_interval_secs: 10,
@@ -537,6 +665,43 @@ impl Config {
         if let Some(v) = get("LABD_PACKS_DIR") {
             self.packs_dir = opt_path(v);
         }
+        if let Some(v) = get("LABD_ARTIFACTS_BACKEND") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "r2" => self.artifacts.backend = ArtifactBackend::R2,
+                "local_fs" | "localfs" | "" => self.artifacts.backend = ArtifactBackend::LocalFs,
+                other => bail!(
+                    "LABD_ARTIFACTS_BACKEND={other:?} is not valid (expected \"r2\" or \"local_fs\")"
+                ),
+            }
+        }
+        if let Some(v) = get("LABD_ARTIFACTS_ENDPOINT") {
+            let trimmed = v.trim();
+            self.artifacts.endpoint = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(v) = get("LABD_ARTIFACTS_BUCKET") {
+            let trimmed = v.trim();
+            self.artifacts.bucket = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(v) = get("LABD_ARTIFACTS_REGION") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                trimmed.clone_into(&mut self.artifacts.region);
+            }
+        }
+        if let Some(v) = get("LABD_ARTIFACTS_ACCESS_KEY_ID") {
+            let trimmed = v.trim();
+            self.artifacts.access_key_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(v) = get("LABD_ARTIFACTS_SECRET_ACCESS_KEY") {
+            let trimmed = v.trim();
+            self.artifacts.secret_access_key = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(v) = get("LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE") {
+            self.artifacts.secret_access_key_file = opt_path(v);
+        }
+        if let Some(v) = get("LABD_ARTIFACTS_ALLOW_HTTP") {
+            self.artifacts.allow_http = parse("LABD_ARTIFACTS_ALLOW_HTTP", &v)?;
+        }
         if let Some(v) = get("LABD_TC_COMMAND") {
             self.tc_command = v.split_whitespace().map(str::to_owned).collect();
         }
@@ -684,6 +849,77 @@ impl Config {
             && !u.contains('@')
         {
             bail!("dev_user must look like an email address, e.g. alice@example.com");
+        }
+        if self.artifacts.backend == ArtifactBackend::R2 {
+            let endpoint = self
+                .artifacts
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "artifacts.endpoint is required when artifacts.backend = \"r2\""
+                    )
+                })?;
+            let parsed = reqwest::Url::parse(endpoint)
+                .with_context(|| format!("artifacts.endpoint {endpoint:?} is not a valid URL"))?;
+            match parsed.scheme() {
+                "https" => {}
+                "http" if self.artifacts.allow_http => {}
+                "http" => {
+                    bail!(
+                        "artifacts.endpoint must use https:// unless artifacts.allow_http = true"
+                    );
+                }
+                other => {
+                    bail!(
+                        "artifacts.endpoint scheme {other:?} is not supported (expected https://)"
+                    );
+                }
+            }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                bail!("artifacts.endpoint must not embed credentials");
+            }
+            if self
+                .artifacts
+                .bucket
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                bail!("artifacts.bucket is required when artifacts.backend = \"r2\"");
+            }
+            if self.artifacts.region.trim().is_empty() {
+                bail!("artifacts.region must not be empty when artifacts.backend = \"r2\"");
+            }
+            if self
+                .artifacts
+                .access_key_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                bail!("artifacts.access_key_id is required when artifacts.backend = \"r2\"");
+            }
+            if let Some(p) = &self.artifacts.secret_access_key_file
+                && !p.is_absolute()
+            {
+                bail!(
+                    "artifacts.secret_access_key_file must be an absolute path (got {})",
+                    p.display()
+                );
+            }
+            let has_inline = self
+                .artifacts
+                .secret_access_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_inline && self.artifacts.secret_access_key_file.is_none() {
+                bail!(
+                    "artifacts.secret_access_key or artifacts.secret_access_key_file is required when artifacts.backend = \"r2\""
+                );
+            }
         }
         Ok(())
     }

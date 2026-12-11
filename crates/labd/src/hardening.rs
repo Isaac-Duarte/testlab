@@ -180,6 +180,13 @@ pub async fn harden(State(st): State<AppState>, req: Request, next: Next) -> Res
     let path = req.uri().path().to_owned();
     let is_api_or_mcp = path.starts_with("/api/") || path == "/mcp";
     let is_console_ws = path == "/api/console/ws";
+    let is_node_route = path == "/api/node" || path.starts_with("/api/node/");
+    let is_node_ws = path == "/api/node/ws";
+    let is_node_artifacts = path.starts_with("/api/node/artifacts/");
+    let is_admin_uploads = path == "/api/images/uploads"
+        || path.starts_with("/api/images/uploads/")
+        || path == "/api/packs/uploads"
+        || path.starts_with("/api/packs/uploads/");
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -188,12 +195,36 @@ pub async fn harden(State(st): State<AppState>, req: Request, next: Next) -> Res
     let client_ip = resolve_client_ip(peer, req.headers(), &st.trusted_proxies, trust_cf);
 
     let mut resp = 'handle: {
-        // 0. Global in-flight HTTP concurrency guard.
-        let Ok(_http_permit) = st.http_concurrency.clone().try_acquire_owned() else {
-            break 'handle service_unavailable_json(
-                "Server is busy handling too many concurrent requests",
-                "Try again in a moment.",
-            );
+        // 0. Concurrency guard: bulk artifact transfers, resumable uploads, and worker WebSockets
+        //    use dedicated bounded semaphores OUTSIDE the 256-permit `http_concurrency` cap so
+        //    multi-GiB transfers never starve interactive UI/API traffic (§6.4, §8.2).
+        let _concurrency_permit = if is_node_ws {
+            // `/api/node/ws` acquires `st.node_ws_concurrency` in its upgrade handler.
+            None
+        } else if is_node_artifacts {
+            let Ok(p) = st.node_artifacts_concurrency.clone().try_acquire_owned() else {
+                break 'handle service_unavailable_json(
+                    "Server is busy handling too many concurrent node artifact transfers",
+                    "Try again in a moment.",
+                );
+            };
+            Some(p)
+        } else if is_admin_uploads {
+            let Ok(p) = st.uploads_concurrency.clone().try_acquire_owned() else {
+                break 'handle service_unavailable_json(
+                    "Server is busy handling too many concurrent artifact uploads",
+                    "Try again in a moment.",
+                );
+            };
+            Some(p)
+        } else {
+            let Ok(p) = st.http_concurrency.clone().try_acquire_owned() else {
+                break 'handle service_unavailable_json(
+                    "Server is busy handling too many concurrent requests",
+                    "Try again in a moment.",
+                );
+            };
+            Some(p)
         };
 
         // 1. Host allowlist (when configured).
@@ -215,6 +246,14 @@ pub async fn harden(State(st): State<AppState>, req: Request, next: Next) -> Res
                     "Access Testlab using its configured public hostname.",
                 );
             }
+        }
+
+        // 1b. Machine-to-machine `/api/node/*` routes reject any browser `Origin` header (`403`, §8.1).
+        if is_node_route && req.headers().contains_key(header::ORIGIN) {
+            break 'handle forbidden_json(
+                "Browser Origin headers are not allowed on /api/node/*",
+                "Connect using lab-node without an Origin header.",
+            );
         }
 
         let is_mutating = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);

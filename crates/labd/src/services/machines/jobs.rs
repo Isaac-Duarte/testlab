@@ -200,6 +200,8 @@ pub(crate) async fn submit_create(
     let pack_plan = (auto_packs, user.0.clone());
     let st2 = st.clone();
     let provider = placed.provider.clone();
+    let node_id = placed.node_id.clone();
+    let step_count = steps.len();
     let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
     let job = st
         .jobs
@@ -215,7 +217,10 @@ pub(crate) async fn submit_create(
             },
             move |ctx| async move {
                 let _ = audited_rx.await;
-                run_create(st2, ctx, new, provider, spec, clean, pack_plan).await
+                run_create(
+                    st2, ctx, new, node_id, provider, spec, step_count, clean, pack_plan,
+                )
+                .await
             },
         )
         .await;
@@ -240,27 +245,62 @@ pub(crate) async fn submit_create(
     Ok(CreateMachineResponse { machine, job })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "create job passes explicit node, provider, spec, and pack plan"
+)]
 async fn run_create(
     st: AppState,
     ctx: JobCtx,
     new: NewMachine,
+    node_id: String,
     provider: Arc<dyn Provider>,
     mut spec: CreateSpec,
+    step_count: usize,
     clean: Option<User>,
     pack_plan: (Vec<crate::services::packs::ValidatedCreatePack>, User),
 ) -> LabResult<()> {
     let id = new.id;
     let mut prepared: Option<Prepared> = None;
+    let remote_session = st
+        .nodes
+        .get(&node_id)
+        .and_then(|n| n.v2_session().map(|s| (n.kind, s)));
     let result = async {
         ctx.step(0, Some(0.05)).await?;
-        let p = st.images.prepare(&st.db, &new).await?;
+        let p = if remote_session.is_some() {
+            // Remote Protocol v2 worker: resolve logical ImageRef + in-memory SeedSpec
+            // (zero controller xorriso or plaintext seed files on labd's disk, §6.3).
+            st.images.prepare_remote(&st.db, &new).await?
+        } else {
+            st.images.prepare(&st.db, &new).await?
+        };
         spec.base_image.clone_from(&p.media.base_image);
         spec.install_media.clone_from(&p.media.install_media);
         if let Some(g) = &p.guest {
             image_store::insert_guest(&st.db, &st.secrets, g).await?;
         }
+        let remote_base = p.remote_base_image.clone();
+        let seed_spec = p.seed_spec.clone();
         prepared = Some(p);
-        let backend_ref = provider.create(&spec).await?;
+        let backend_ref = if let Some((kind, session)) = remote_session {
+            let mut remote_spec = lab_node::RemoteCreateSpec::from_create_spec(&spec, kind);
+            if let Some(base_ref) = remote_base {
+                remote_spec.base_image = Some(base_ref);
+            }
+            if let Some(seed) = seed_spec {
+                remote_spec.seed = Some(seed);
+                remote_spec.install_media.clear();
+            }
+            let remote =
+                lab_node::RemoteProvider::new(session, kind, st.config.stop_timeout_secs);
+            let bridge = crate::artifacts::JobRpcBridge::start(&ctx, 0, step_count);
+            let res = remote.create_remote(remote_spec, bridge.options()).await;
+            bridge.finish().await;
+            res?
+        } else {
+            provider.create(&spec).await?
+        };
         if backend_ref != spec.backend_name {
             db::set_machine_backend_ref(&st.db, id, &backend_ref).await?;
         }

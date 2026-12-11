@@ -114,10 +114,12 @@ async fn hydrate_remote_node(
         return Ok(existing);
     }
     let instance_id = db::instance_id(&st.db).await?;
-    let session_cfg = lab_node::NodeSessionConfig::new(&rec.id, &rec.name, &instance_id)
+    let mut session_cfg = lab_node::NodeSessionConfig::new(&rec.id, &rec.name, &instance_id)
         .with_expected_provider(rec.provider)
         .with_max_vms(rec.max_vms)
-        .with_memory_reserve_mib(rec.memory_reserve_mib);
+        .with_memory_reserve_mib(rec.memory_reserve_mib)
+        .with_artifact_storage_origin(st.artifacts.storage_origin());
+    session_cfg.artifact_chunk_bytes = st.config.artifacts.part_size_bytes();
     let session = Arc::new(lab_node::NodeSession::new(session_cfg));
     let handle = Arc::new(NodeHandle::remote_v2(
         rec,
@@ -960,7 +962,7 @@ pub async fn node_join(
 
 /// Authenticate a `labnode_...` bearer token strictly against the PostgreSQL `nodes` table
 /// (O(1) lookup by `token_prefix` + constant-time SHA-256 verification).
-async fn authenticate_node(st: &AppState, raw_token: &str) -> Option<Arc<NodeHandle>> {
+pub(crate) async fn authenticate_node(st: &AppState, raw_token: &str) -> Option<Arc<NodeHandle>> {
     let token = raw_token.trim();
     let prefix = db::extract_token_prefix(token, NODE_TOKEN_PREFIX)?;
     let rec = db::find_node_by_token_prefix(&st.db, &prefix)

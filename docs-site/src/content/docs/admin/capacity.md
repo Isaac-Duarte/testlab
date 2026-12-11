@@ -1,29 +1,29 @@
 ---
 title: Capacity and quotas
-description: The RAM reserve, admission control and per-person quotas.
+description: Per-node RAM reserves, atomic cluster scheduling, admission control, and per-person quotas.
 ---
 
-## RAM: the host's real limit
+## Per-node RAM admission & scheduling
 
-Every machine start (and every create, restore with start, and base image build) is checked against the host's free RAM:
+Every machine create, start, resume, restore-with-start, and base-image build checks free capacity on the target compute node:
 
-> free RAM − **RAM reserve** − RAM of machines being created or started ≥ the machine's RAM
+> node free RAM − **RAM reserve** − RAM of machines being created/started ≥ machine RAM
 
-If it doesn't fit, it's refused with how much is missing. This applies to everyone, admins included. Running machines are never affected.
+Admission applies to everyone, admins included. On Apple Silicon macOS Tart nodes, admission also enforces `max_vms` (`1..=2` concurrent running macOS VMs).
 
-The **RAM reserve** is held back for everything else on the host (Docker, other services, the OS). It starts at `memory_reserve_mib` from `labd.toml` (16 GB by default). Change it on **Team and capacity → The host → Change** ("RAM held back for other services"), or `PATCH /api/host`. The change is audited and applies to the next start.
+When **Target node** is left on **Auto**, `labd`'s atomic scheduler filters online, non-draining nodes matching the OS and network capabilities, prefers nodes that already cache the requested golden image (`+1000` score), and balances load by free-RAM ratio.
 
-The capacity bar on **Machines** and `labctl capacity` show use and what's left.
+Configure each node's **RAM reserve** (`memory_reserve_mib`) and optional `max_vms` from **Admin → Nodes** or `labctl node update` (no restart required). **Machines** and `labctl capacity` display live cluster and per-node usage.
 
 ## Quotas
 
-Quotas are per person and count against the machine's **owner**:
+Quotas apply per person against the machine's **owner**:
 
-- vCPU, RAM and number of running machines: running machines only;
-- disk: every machine except archived ones.
+- **vCPU, RAM, and running machines:** count running, starting, and creating machines only (stopped and hibernated machines release them).
+- **Disk:** counts all non-archived machines.
 
-New members get 16 vCPU, 32 GB RAM, 400 GB disk and 3 running machines unless an admin changes that on **Team and capacity → Team defaults → Change** (audited; people who already have a quota keep it). Change someone's quota on **Team and capacity → People and quotas → Edit**. Admins have no quota.
+New members default to 16 vCPU, 32 GB RAM, 400 GB disk, and 3 running machines unless changed under **Team and capacity → Team defaults**. Adjust individual quotas under **Team and capacity → People and quotas**. Admins have no quota.
 
 ## Machine sizes
 
-See [sizes](/docs/machines/create/#sizes). Windows Medium is 8 GB RAM, so a host with 64 GB and the default 16 GB reserve fits about five or six Windows machines running at once. [Idle hibernation and stop](/docs/admin/cleanup/) frees RAM held by forgotten machines.
+See [sizes](/docs/machines/create/#sizes). [Idle hibernation and stop](/docs/admin/cleanup/) automatically reclaims node RAM held by forgotten machines.

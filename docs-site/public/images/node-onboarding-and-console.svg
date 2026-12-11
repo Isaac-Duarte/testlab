@@ -1,0 +1,224 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1360 820" width="1360" height="820" role="img" aria-label="Testlab 3-Step Node Onboarding, Protocol v2 Priority Multiplexing, and Zero-SSRF Lazy Console Relay">
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#090e1a"/>
+    </linearGradient>
+    <filter id="card-shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#020617" flood-opacity="0.45"/>
+    </filter>
+
+    <style>
+      .sans { font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+      .mono { font-family: 'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, monospace; }
+      .title { font-size: 21px; font-weight: 700; fill: #f8fafc; letter-spacing: -0.02em; }
+      .subtitle { font-size: 12.5px; font-weight: 400; fill: #94a3b8; }
+      .zone { font-size: 10.5px; font-weight: 700; letter-spacing: 0.09em; }
+      .card-title { font-size: 13.5px; font-weight: 700; fill: #f1f5f9; }
+      .body { font-size: 11.2px; font-weight: 400; fill: #cbd5e1; }
+      .code { font-size: 10.8px; font-weight: 500; }
+      .pill { font-size: 10px; font-weight: 700; letter-spacing: 0.02em; }
+      .meta { font-size: 10.5px; font-weight: 500; fill: #94a3b8; }
+      .step-num { font-size: 13px; font-weight: 800; fill: #090e1a; }
+    </style>
+
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#818cf8"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2dd4bf"/>
+    </marker>
+    <marker id="arr-sky" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#fbbf24"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Dark-Slate Card -->
+  <rect x="1" y="1" width="1358" height="818" rx="18" fill="url(#bg-grad)" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="42" class="sans title">Zero-Restart Node Onboarding, Protocol v2 &amp; SSRF-Safe Console Relay</text>
+  <text x="32" y="64" class="sans subtitle">One-time join token (labjoin_ → labnode_) • Priority control lane + credits • Lazy TcpBridge via guacd</text>
+
+  <!-- =================================================================== -->
+  <!-- TOP SECTION: 3-STEP ZERO-RESTART ONBOARDING                         -->
+  <!-- =================================================================== -->
+  <rect x="28" y="86" width="1304" height="248" rx="14" fill="#111827" stroke="#26334d" stroke-width="1.3"/>
+  <rect x="44" y="100" width="310" height="22" rx="11" fill="#1e1b4b" stroke="#6366f1" stroke-width="0.9"/>
+  <text x="56" y="115" class="sans zone" fill="#c7d2fe">3-STEP ZERO-RESTART ONBOARDING (lab-node join)</text>
+
+  <!-- Step 1 -->
+  <g filter="url(#card-shadow)">
+    <rect x="44" y="136" width="388" height="180" rx="10" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+  </g>
+  <circle cx="68" cy="160" r="12" fill="#818cf8"/>
+  <text x="68" y="164.5" text-anchor="middle" class="sans step-num">1</text>
+  <text x="88" y="164" class="sans card-title">Mint One-Time Join Token</text>
+  <rect x="306" y="148" width="112" height="18" rx="9" fill="#451a03"/>
+  <text x="315" y="160.5" class="sans pill" fill="#fde68a">Human Admin Only</text>
+
+  <text x="58" y="190" class="mono code" fill="#7dd3fc">labctl node token create --name kvm-2 --ttl 15m</text>
+  <text x="58" y="212" class="sans body">• Generates 256-bit single-use token:</text>
+  <text x="70" y="230" class="mono code" fill="#fde68a">labjoin_&lt;8hex&gt;_&lt;32B secret&gt;</text>
+  <text x="58" y="252" class="sans body">• Stores only SHA-256 in Postgres node_join_tokens</text>
+  <text x="58" y="272" class="sans body">• Bearer lab_... tokens hard-blocked (403)</text>
+  <text x="58" y="294" class="sans meta">• Zero labd restart • Zero labd.toml edits</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="432" y1="226" x2="480" y2="226" stroke="#818cf8" stroke-width="2.2" marker-end="url(#arr-indigo)"/>
+
+  <!-- Step 2 -->
+  <g filter="url(#card-shadow)">
+    <rect x="486" y="136" width="388" height="180" rx="10" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+  </g>
+  <circle cx="510" cy="160" r="12" fill="#38bdf8"/>
+  <text x="510" y="164.5" text-anchor="middle" class="sans step-num">2</text>
+  <text x="530" y="164" class="sans card-title">Preflight &amp; Atomic Exchange</text>
+  <rect x="752" y="148" width="108" height="18" rx="9" fill="#082f49"/>
+  <text x="762" y="160.5" class="mono pill" fill="#7dd3fc">POST /api/node/join</text>
+
+  <text x="500" y="190" class="mono code" fill="#7dd3fc">lab-node join https://&lt;server&gt; --token-stdin</text>
+  <text x="500" y="212" class="sans body">• Runs lab-node doctor (KVM/swtpm/OVMF or Tart/APFS)</text>
+  <text x="500" y="232" class="sans body">• Sends Authorization: Bearer labjoin_... (never query)</text>
+  <text x="500" y="252" class="sans body">• Rejects Origin header (403) + strict IP rate limit</text>
+  <text x="500" y="272" class="sans body">• Single PG txn: claim join token → insert nodes row</text>
+  <text x="500" y="294" class="sans meta">• Optional CF Access bypass on /api/node/* or Service Token</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="874" y1="226" x2="922" y2="226" stroke="#2dd4bf" stroke-width="2.2" marker-end="url(#arr-teal)"/>
+
+  <!-- Step 3 -->
+  <g filter="url(#card-shadow)">
+    <rect x="928" y="136" width="388" height="180" rx="10" fill="#162033" stroke="#14b8a6" stroke-width="1.3"/>
+  </g>
+  <circle cx="952" cy="160" r="12" fill="#2dd4bf"/>
+  <text x="952" y="164.5" text-anchor="middle" class="sans step-num">3</text>
+  <text x="972" y="164" class="sans card-title">Persist Secret, Service &amp; WSS</text>
+  <rect x="1210" y="148" width="92" height="18" rx="9" fill="#042f2e"/>
+  <text x="1220" y="160.5" class="sans pill" fill="#5eead4">Online in 15s</text>
+
+  <text x="942" y="190" class="mono code" fill="#5eead4">labnode_&lt;8hex&gt;_&lt;32B&gt; → 0600 file</text>
+  <text x="942" y="212" class="sans body">• Installs lab-node.service (Linux) or LaunchAgent (Mac)</text>
+  <text x="942" y="232" class="sans body">• Connects outbound WSS /api/node/ws (Hello ↔ Welcome)</text>
+  <text x="942" y="252" class="sans body">• Server derives authed_node_id from DB (rejects mismatch)</text>
+  <text x="942" y="272" class="sans body">• Welcome delivers labd_instance_id &amp; artifact_storage_origin</text>
+  <text x="942" y="294" class="sans meta">• KVM refuses all hypervisor RPCs until Welcome arrives</text>
+
+  <!-- =================================================================== -->
+  <!-- BOTTOM-LEFT: PROTOCOL v2 MULTIPLEXING & BACKPRESSURE ISOLATION      -->
+  <!-- =================================================================== -->
+  <g id="section-proto">
+    <rect x="28" y="356" width="638" height="436" rx="14" fill="#111827" stroke="#6366f1" stroke-width="1.4"/>
+    <rect x="44" y="370" width="348" height="22" rx="11" fill="#1e1b4b" stroke="#6366f1" stroke-width="0.9"/>
+    <text x="56" y="385" class="sans zone" fill="#c7d2fe">PROTOCOL v2 — PRIORITY CONTROL &amp; CREDIT FLOW</text>
+
+    <!-- Endpoints -->
+    <rect x="44" y="408" width="150" height="58" rx="10" fill="#162033" stroke="#6366f1" stroke-width="1.2"/>
+    <text x="119" y="432" text-anchor="middle" class="sans card-title">labd</text>
+    <text x="119" y="451" text-anchor="middle" class="mono code" fill="#818cf8">NodeSession</text>
+
+    <rect x="500" y="408" width="150" height="58" rx="10" fill="#162033" stroke="#6366f1" stroke-width="1.2"/>
+    <text x="575" y="432" text-anchor="middle" class="sans card-title">lab-node</text>
+    <text x="575" y="451" text-anchor="middle" class="mono code" fill="#818cf8">NodeClient</text>
+
+    <!-- Single WSS Pipe Banner -->
+    <line x1="194" y1="437" x2="496" y2="437" stroke="#818cf8" stroke-width="2.4" marker-start="url(#arr-indigo)" marker-end="url(#arr-indigo)"/>
+    <rect x="242" y="423" width="210" height="26" rx="13" fill="#0f172a" stroke="#6366f1" stroke-width="1.1"/>
+    <text x="347" y="440" text-anchor="middle" class="mono pill" fill="#c7d2fe">Single Outbound WSS Tunnel</text>
+
+    <!-- Lane 1: High-Priority Control Channel -->
+    <g filter="url(#card-shadow)">
+      <rect x="44" y="484" width="606" height="136" rx="10" fill="#162033" stroke="#818cf8" stroke-width="1.3"/>
+    </g>
+    <text x="60" y="506" class="sans card-title">Lane 1: High-Priority Control Channel (Text JSON Frames)</text>
+    <rect x="478" y="492" width="158" height="18" rx="9" fill="#1e1b4b"/>
+    <text x="488" y="504.5" class="mono pill" fill="#c7d2fe">select! &#123; biased; &#125;</text>
+
+    <text x="60" y="528" class="sans body">• Always drained ahead of bulk binary frames; reader never blocks on slow consumers</text>
+    <text x="60" y="548" class="mono code" fill="#7dd3fc">Heartbeat (25s) • Ping/Pong • Bidirectional 75s Liveness Watchdog</text>
+    <text x="60" y="568" class="mono code" fill="#cbd5e1">RpcRequest • RpcProgress • RpcLog • RpcCancel (aborts remote task)</text>
+    <text x="60" y="588" class="mono code" fill="#5eead4">StreamOpen • StreamReady • StreamCredit • StreamFin • StreamClose</text>
+    <text x="60" y="608" class="sans meta">Decoupled background metrics sampler ensures slow disk/libvirt never stalls Pings</text>
+
+    <!-- Lane 2: Bulk Multiplexed Binary Channel -->
+    <g filter="url(#card-shadow)">
+      <rect x="44" y="636" width="606" height="140" rx="10" fill="#162033" stroke="#14b8a6" stroke-width="1.3"/>
+    </g>
+    <text x="60" y="658" class="sans card-title">Lane 2: Zero-Copy Binary Streams (Per-Stream Credit Window)</text>
+    <rect x="492" y="644" width="144" height="18" rx="9" fill="#042f2e"/>
+    <text x="502" y="656.5" class="mono pill" fill="#5eead4">[u32 BE][≤ 64 KiB]</text>
+
+    <text x="60" y="680" class="sans body">• Bounded 2–4 MiB window per stream replenished via StreamCredit &#123; stream_id, bytes &#125;</text>
+    <text x="60" y="700" class="sans body">• Zero-copy bytes::Bytes slicing — 2 GiB pack uploads never HoL-block VNC or RPCs</text>
+
+    <rect x="60" y="716" width="184" height="46" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+    <text x="72" y="734" class="mono code" fill="#7dd3fc">StreamTarget::Console</text>
+    <text x="72" y="751" class="sans meta">VNC • SPICE • RDP • SSH</text>
+
+    <rect x="256" y="716" width="184" height="46" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+    <text x="268" y="734" class="mono code" fill="#5eead4">StreamTarget::PushFile</text>
+    <text x="268" y="751" class="sans meta">Pack artifacts &amp; scripts</text>
+
+    <rect x="452" y="716" width="184" height="46" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+    <text x="464" y="734" class="mono code" fill="#fde68a">StreamTarget::PullFile</text>
+    <text x="464" y="751" class="sans meta">Bounded max_bytes logs</text>
+  </g>
+
+  <!-- =================================================================== -->
+  <!-- BOTTOM-RIGHT: ZERO-SSRF LAZY TcpBridge CONSOLE RELAY                -->
+  <!-- =================================================================== -->
+  <g id="section-console">
+    <rect x="694" y="356" width="638" height="436" rx="14" fill="#111827" stroke="#f59e0b" stroke-width="1.4"/>
+    <rect x="710" y="370" width="336" height="22" rx="11" fill="#451a03" stroke="#f59e0b" stroke-width="0.9"/>
+    <text x="722" y="385" class="sans zone" fill="#fde68a">ZERO-SSRF LAZY TcpBridge CONSOLE RELAY</text>
+
+    <!-- Step A: Ticket -->
+    <g filter="url(#card-shadow)">
+      <rect x="710" y="408" width="606" height="72" rx="10" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+    </g>
+    <rect x="722" y="420" width="26" height="22" rx="6" fill="#082f49"/>
+    <text x="735" y="435" text-anchor="middle" class="sans pill" fill="#7dd3fc">A</text>
+    <text x="758" y="434" class="sans card-title">Logical Endpoint &amp; Single-Use Ticket (0 Sockets Bound)</text>
+    <text x="758" y="454" class="mono code" fill="#cbd5e1">POST /api/machines/&#123;id&#125;/console (human session only; Bearer 403)</text>
+    <text x="758" y="471" class="sans meta">pick_endpoint() chooses VNC/RDP/SSH → mints 60s user-bound ticket (fixes eager-bind leak)</text>
+
+    <line x1="1013" y1="480" x2="1013" y2="500" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-sky)"/>
+
+    <!-- Step B: Lazy TcpBridge -->
+    <g filter="url(#card-shadow)">
+      <rect x="710" y="504" width="606" height="78" rx="10" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+    </g>
+    <rect x="722" y="516" width="26" height="22" rx="6" fill="#1e1b4b"/>
+    <text x="735" y="531" text-anchor="middle" class="sans pill" fill="#c7d2fe">B</text>
+    <text x="758" y="530" class="sans card-title">WS Upgrade &amp; Lazy Single-Use TcpBridge</text>
+    <text x="758" y="550" class="mono code" fill="#7dd3fc">GET /api/console/ws (exact Origin check + ticket consumed once)</text>
+    <text x="758" y="569" class="sans body">connect_guacd() binds ONE 127.0.0.1:&lt;ephemeral&gt; listener (10s timeout, drops on accept)</text>
+
+    <line x1="1013" y1="582" x2="1013" y2="602" stroke="#818cf8" stroke-width="2" marker-end="url(#arr-indigo)"/>
+
+    <!-- Step C: guacd + StreamTarget -->
+    <g filter="url(#card-shadow)">
+      <rect x="710" y="606" width="606" height="72" rx="10" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+    </g>
+    <rect x="722" y="618" width="26" height="22" rx="6" fill="#042f2e"/>
+    <text x="735" y="633" text-anchor="middle" class="sans pill" fill="#5eead4">C</text>
+    <text x="758" y="632" class="sans card-title">Central guacd (service:labd) → StreamTarget::Console</text>
+    <text x="758" y="652" class="sans body">guacd (:4822) dials TcpBridge; labd opens StreamTarget::Console &#123; backend_ref, proto &#125;</text>
+    <text x="758" y="669" class="sans meta">GuacRecorder tees visual frames to .guac (0600, clipboard stripped) + Watch join</text>
+
+    <line x1="1013" y1="678" x2="1013" y2="698" stroke="#fbbf24" stroke-width="2" marker-end="url(#arr-amber)"/>
+
+    <!-- Step D: Zero-SSRF Invariant -->
+    <g filter="url(#card-shadow)">
+      <rect x="710" y="702" width="606" height="74" rx="10" fill="#1e1508" stroke="#f59e0b" stroke-width="1.4"/>
+    </g>
+    <rect x="722" y="714" width="26" height="22" rx="6" fill="#451a03"/>
+    <text x="735" y="729" text-anchor="middle" class="sans pill" fill="#fde68a">D</text>
+    <text x="758" y="728" class="sans card-title" fill="#fde68a">Zero-SSRF Invariant on lab-node (NEVER Raw Host:Port)</text>
+    <text x="758" y="748" class="sans body">1. Verifies DomainClass::Ours (ADR-0003)  2. Resolves local VNC/RDP/SSH port from hypervisor</text>
+    <text x="758" y="766" class="sans meta">Compromised controller can NEVER pivot a worker node into scanning the worker's LAN</text>
+  </g>
+</svg>

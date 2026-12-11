@@ -68,3 +68,11 @@ button[data-open-modal] kbd {
 	border-radius: 4px;
 	background: var(--sl-color-gray-6);
 }
+
+/* Full-bleed crisp architecture SVGs in docs pages. */
+.sl-markdown-content img[src$='.svg'] {
+	width: 100%;
+	height: auto;
+	border-radius: 12px;
+	margin-block: 1.25rem;
+}

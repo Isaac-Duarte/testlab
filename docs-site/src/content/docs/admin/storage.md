@@ -1,23 +1,51 @@
 ---
-title: Storage
-description: Where Testlab keeps files, removable drives, free-space checks and moving a location with migrate-storage.
+title: Storage and Cloudflare R2
+description: Central Cloudflare R2 presigned storage, LocalFS fallback with removable-drive guards, worker node caches, hibernation save space, and migrate-storage.
 ---
 
-Testlab keeps files in three locations, set in `/etc/labd/labd.toml`. **Team and capacity** and `labctl capacity` show each one: free space, which disk, and whether it can be used now.
+Testlab splits storage into **central canonical artifacts** (Cloudflare R2 primary or `LocalFS` fallback on `labd`) and **local worker node storage** (content-addressed image cache and active VM overlays on each `lab-node`).
+
+![Artifact Flow — R2 Presigned Pull, Dual-Client SSRF Guard & 64 MiB Multipart Uploads](/docs/images/image-and-make-image-flow.svg)
+
+## Cloudflare R2 (recommended primary)
+
+Enable R2 (`LABD_ARTIFACTS_BACKEND=r2` or `[artifacts] backend = "r2"`) so `labd` acts as a lightweight metadata/presigning control plane:
+
+- **Controller local disk:** only **~1–5 GiB** (PostgreSQL 17, logs, short `.guac` recordings).
+- **Direct transfers:** multi-GiB golden images (`goldens/sha256/*`), ISOs (`library/sha256/*`), cross-node archives (`archives/*.tar`), and pack artifacts (`packs/sha256/*`) flow directly between workers/browsers/`labctl` and R2 via 15-minute presigned URLs using fixed **64 MiB** uniform multipart parts (zero WAN hairpin, zero R2 egress fees).
+- **Zero S3 crates on workers/CLI:** `object_store` runs on `labd` only; `lab-node` uses its dual-client SSRF boundary (`control_client` with `redirect::Policy::none()` + `object_client` pinned to `Welcome.artifact_storage_origin` with `SafeDnsResolver`) and stream-verifies full-object SHA-256 on every download.
+
+Configure two bucket rules on your R2 bucket:
+
+1. **1-day incomplete multipart lifecycle rule:** set `AbortIncompleteMultipartUpload` to **1 day** (alongside `labd`'s TTL reaper calling `abort_multipart()`).
+2. **CORS policy** (required for direct browser ISO and pack uploads; **`ExposeHeaders: ["ETag"]`** is mandatory):
+   ```json
+   [
+     {
+       "AllowedOrigins": ["https://testlab.example.com"],
+       "AllowedMethods": ["PUT", "GET", "HEAD"],
+       "AllowedHeaders": ["content-type", "content-md5"],
+       "ExposeHeaders": ["ETag"],
+       "MaxAgeSeconds": 3600
+     }
+   ]
+   ```
+
+## `LocalFS` fallback (air-gapped or single-host LAN)
+
+Leave `backend = "local_fs"` when running air-gapped or on a single LAN host without R2. `labd` stores canonical artifacts in three locations configured in `/etc/labd/labd.toml`:
 
 | Location | Setting | Holds | Disk |
-|---|---|---|---|
-| **Data folder** | `data_dir` | Machine disks, base images, the database, agent installers and logs | **Fast** (NVMe or SSD): machines run from here |
-| **Library** | `library_dir` (default `<data_dir>/images/iso`) | ISOs and installers Testlab downloads | Anything; a slower or removable drive is fine |
-| **Archive** | `archive_dir` (default `<data_dir>/archive`) | Archived machines, base image backups | Anything; a slower or removable drive is fine |
+| --- | --- | --- | --- |
+| **Data folder** | `data_dir` | Golden images, pack artifacts, log zips, `.guac` recordings, `.staging/` | Fast local SSD/NVMe |
+| **Library** | `library_dir` (default `<data_dir>/images/iso`) | Downloaded installer ISOs | Local or removable drive |
+| **Archive** | `archive_dir` (default `<data_dir>/archive`) | Archived machines (`.tar`) and base-image backups | Local or removable drive |
 
-Base images stay in the data folder on purpose: every machine reads its base image all the time. ISOs you [add from elsewhere](/docs/images/register-iso/) stay where they are.
+Plan **~100–160 GiB** for a minimal 2-Windows + 2-Linux lab, or **~250–500+ GiB** for a full 4-Windows catalog plus custom images and archives. When a Linux KVM `lab-node` is co-located on the same host, setting read-only `local_artifact_dir` lets it verify SHA-256 and clone goldens via `ioctl_ficlone` (btrfs/XFS) or `copy_sparse` without HTTP transfer (symlinks are forbidden).
 
-After changing any of these settings, run `sudo deploy/install.sh --skip-build` (it lets labd write to the new place), then `labctl doctor`.
+## Removable drives (`LocalFS`)
 
-## Removable drives
-
-Give a location on a drive that's sometimes missing (USB, external, network) a **mountpoint**:
+Configure a `*_mount` path for external/network drives:
 
 ```toml
 library_dir   = "/mnt/labstore/library"
@@ -26,78 +54,50 @@ archive_dir   = "/mnt/labstore/archive"
 archive_mount = "/mnt/labstore"
 ```
 
-Before every use, labd checks that something is mounted there and that it can write. While the drive is missing, the location shows as **unavailable**, labd keeps running, and anything that needs it is refused up front:
+Before every operation, `labd` verifies `/proc/self/mountinfo` and writability, refusing to write into an empty unmounted folder. Make the empty mountpoint immutable (`sudo chattr +i /mnt/labstore`) before mounting, and re-run `sudo deploy/install.sh --skip-build` on bare-metal systemd installs after changing storage paths.
 
-> The storage drive at /mnt/labstore isn't connected, so the archive can't be used. Plug it in, then run `sudo mount /mnt/labstore`. Testlab won't write into the empty folder while the drive is missing.
+## Worker node caches & free-space checks
 
-That's what admins see. Members don't see host paths or commands: they get "The drive for the archive isn't connected. Ask an admin to connect it."
-
-labd never writes into the empty mountpoint (that would fill the system disk, then vanish behind the drive). No restart is needed after plugging it in.
-
-Setting up such a drive:
-
-```sh
-sudo mkdir -p /mnt/labstore
-sudo chattr +i /mnt/labstore        # on the EMPTY mountpoint: nothing can be written there unmounted
-# /etc/fstab, with the UUID from `lsblk -f`; nofail lets the host boot without the drive:
-# UUID=<uuid>  /mnt/labstore  ext4  defaults,nofail,x-systemd.device-timeout=10s  0 2
-sudo mount /mnt/labstore
-sudo install -d -o labd -g labd /mnt/labstore/library /mnt/labstore/archive
-```
-
-## Free-space checks
-
-labd refuses work that wouldn't fit, saying what's needed, what's free and where. Every check adds 2 GB.
-
-| Work | Location | Needs |
-|---|---|---|
-| Base image build | data | Twice the image's size (about 22 GB Windows, 6 GB Linux, or the last build's real size) |
-| Download | library (ISOs) or data (cloud images) | The download's size |
-| New machine | data | 4 GB |
-| Archive a machine | archive | Its disk, flattened |
-| Restore a machine | data | Its own changes (if its base image exists), else the whole disk |
-| Hibernate a machine | `/var/lib/libvirt/qemu/save` | The machine's configured RAM size (idle hibernation falls back to stop if space is low) |
+- Each Linux KVM `lab-node` caches immutable golden images under `<node_data_dir>/cache/sha256/<hex>.qcow2` (`0444`), deduplicated with per-`sha256` single-flight locks. Safe LRU eviction checks active VM backing files (`qemu-img info`) so no in-use image is ever evicted.
+- Both `labd` (`LocalFS`, tracking upfront in-flight byte reservations) and `lab-node` enforce free-space preflight checks with a **2 GiB** margin before builds, downloads, clones, archives, restores, or hibernation.
 
 ## Hibernation save directory
 
-Libvirt writes hibernated VM memory images (`managedSave`) to `/var/lib/libvirt/qemu/save`, separate from `data_dir` and often on the `/` root filesystem. Each hibernated machine uses up to its configured RAM on disk until it is resumed or its saved state is discarded (`Force stop`).
+On Linux KVM worker nodes, libvirt writes hibernated VM memory (`managedSave`) to `/var/lib/libvirt/qemu/save`, often on the `/` root filesystem. Each hibernated VM uses up to its configured RAM until resumed or discarded (`Force stop`).
 
-If `/` is small, bind-mount a directory on your `data_dir` filesystem onto `/var/lib/libvirt/qemu/save` (preferred over a symlink for AppArmor/SELinux compatibility):
+If `/` is small on a KVM worker node, bind-mount a folder on the node's NVMe onto `/var/lib/libvirt/qemu/save`:
 
 ```sh
-sudo mkdir -p /srv/controlup/testlab-data/libvirt-save /var/lib/libvirt/qemu/save
-sudo rsync -a /var/lib/libvirt/qemu/save/ /srv/controlup/testlab-data/libvirt-save/
-sudo chown --reference=/var/lib/libvirt/qemu/save /srv/controlup/testlab-data/libvirt-save
-sudo chmod --reference=/var/lib/libvirt/qemu/save /srv/controlup/testlab-data/libvirt-save
-echo '/srv/controlup/testlab-data/libvirt-save /var/lib/libvirt/qemu/save none bind 0 0' | sudo tee -a /etc/fstab
+sudo mkdir -p /var/lib/testlab-node/libvirt-save /var/lib/libvirt/qemu/save
+sudo rsync -a /var/lib/libvirt/qemu/save/ /var/lib/testlab-node/libvirt-save/
+sudo chown --reference=/var/lib/libvirt/qemu/save /var/lib/testlab-node/libvirt-save
+sudo chmod --reference=/var/lib/libvirt/qemu/save /var/lib/testlab-node/libvirt-save
+echo '/var/lib/testlab-node/libvirt-save /var/lib/libvirt/qemu/save none bind 0 0' | sudo tee -a /etc/fstab
 sudo systemctl daemon-reload && sudo mount /var/lib/libvirt/qemu/save
 ```
 
-`labd` checks free space before hibernating (`labctl doctor` also warns if space is low); if save space runs out during idle cleanup, labd falls back to stopping the machine instead of leaving it running. Because libvirtd/QEMU writes the save files rather than `labd`, no `ReadWritePaths=` change is needed.
+`lab-node doctor` checks free space in `/var/lib/libvirt/qemu/save`; idle hibernation falls back to **Stop** if save space runs low.
 
 ## Base image backups
 
-Admins, command line only:
+Admins can back up and restore golden images via `labctl` on `LocalFS` archives:
 
 ```sh
-labctl image backup <image>     # copy a base image into <archive_dir>/images/
-labctl image backups            # list them
-labctl image restore <folder>   # put one back, under its old id, if it was deleted
+labctl image backup <image>
+labctl image backups
+labctl image restore <folder>
 ```
 
 ## Moving a location: migrate-storage
 
-To move a location to another folder or disk, use `migrate-storage`; don't copy files by hand (VM definitions, disks and the database point at the old paths).
+On bare-metal `LocalFS` controllers, move `data_dir`, `library_dir`, or `archive_dir` offline with `migrate-storage`:
 
 ```sh
 sudo systemctl stop labd
-sudo labctl migrate-storage --data-dir /mnt/fast/testlab-data --dry-run   # the plan
-sudo labctl migrate-storage --data-dir /mnt/fast/testlab-data
-sudo deploy/install.sh --skip-build      # lets labd write there, and starts it
+sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run
+sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore
+sudo deploy/install.sh --skip-build
 labctl doctor
-# check your machines, then delete the old copy (the command is printed at the end)
 ```
 
-One location per run: `--data-dir`, `--library-dir` or `--archive-dir`; add `--mount <mountpoint>` when the new folder is on a removable drive. It reads `/etc/labd/labd.toml` unless you pass `--config`.
-
-It refuses unless labd is stopped, the machines using the files are shut off (all of them for `--data-dir`), no other VM on the host uses a file that would move, and the new folder is empty, outside the old one and has room. Then it copies and verifies every file (keeping sparse disks sparse), re-points disks, the database and the VMs, and updates `labd.toml` (keeping a backup). If anything fails it puts everything back. The old copy stays until you delete it.
+Move one location per run (`--data-dir`, `--library-dir`, or `--archive-dir`, plus `--mount <mountpoint>` for removable drives). `migrate-storage` preserves sparse holes, verifies size and SHA-256 on every file, updates PostgreSQL paths and `labd.toml` (with a backup), and rolls back automatically on failure.

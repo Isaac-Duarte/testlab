@@ -1,61 +1,52 @@
 ---
 title: Troubleshooting
-description: Common errors and what to do about them.
+description: Common errors across the controller, PostgreSQL, R2/LocalFS storage, worker nodes, consoles, and Software Packs.
 ---
 
-Start with `sudo labctl doctor` and `journalctl -u labd -n 50`. Every Testlab error says what happened and, where it can, what to do.
+Start with `labctl doctor` on the controller, `lab-node doctor` on compute workers, and `docker compose -f deploy/compose.yaml logs -n 50 labd` (or `journalctl -u labd -n 50` on bare metal).
 
-## Signing in and reaching the portal
-
-| Symptom | Fix |
-|---|---|
-| `401` / "Sign in required" in browser | Check `[auth.cloudflare_access]` in `/etc/labd/labd.toml` (`team_domain`, `aud`, `allowed_emails`). Open `https://testlab.example.com` through Cloudflare Access, not `http://127.0.0.1:7610`. |
-| Session expired in browser | Reload the page so Cloudflare Access can refresh your session. |
-| `403` from `labd` on browser, `labctl`, or `/mcp` | Email is not in `allowed_emails`, `Host`/`Origin` does not match `allowed_hosts`/`public_origin`, a Bearer token is missing a required scope or prefix, or a Bearer token hit a human-only admin route. |
-| `429` Too Many Requests | Rate limit hit (auth failures, `create_machine`, or `guest_exec`). Wait for `Retry-After` and verify token/Access credentials. |
-| `502` / `530` or the portal address doesn't load | Check `systemctl status cloudflared-testlab` and `journalctl -u cloudflared-testlab -n 50`. Confirm `curl -fsS http://127.0.0.1:7610/api/health` succeeds on the host and that the tunnel's remote ingress points to `http://127.0.0.1:7610`. |
-| `cloudflared-testlab` fails to start | Confirm `/etc/cloudflared/testlab.env` exists (`0600 root:root`) with `TUNNEL_TOKEN=...` and no extra spaces, and `which cloudflared` succeeds. Re-run `sudo deploy/install.sh --skip-build`. |
-| `413` uploading an agent installer | Cloudflare Free caps HTTP request bodies at 100 MiB. Use **Download latest** (`POST /api/agent-profiles/{id}/installers/{os}/download`) so the host downloads the installer directly. |
-| "Couldn't reach Testlab" in the browser | labd stopped or restarted: `systemctl status labd`. |
-| The wrong person is admin | Stop labd, then `sudo sqlite3 <data_dir>/labd.sqlite "UPDATE users SET role='admin' WHERE login='you@example.com'"`, start labd. |
-
-## labd
+## Control plane, PostgreSQL & auth
 
 | Symptom | Fix |
-|---|---|
-| labd won't start | `journalctl -u labd -n 50`. Usually a config error (it names the key) or a folder it can't write. |
-| "read-only file system" | A storage setting changed without re-running the installer: `sudo deploy/install.sh --skip-build`. |
-| "No libvirt backend is set up on this host" | `id labd` must list `libvirt`; `sudo systemctl restart labd`; `labctl doctor`. |
-| Jobs failed with "try again" after an upgrade | Expected: labd restarted. Run them again. |
-| Port 7610 is taken | Set `listen` in `/etc/labd/labd.toml`, update the Cloudflare Tunnel remote ingress target port to match, and re-run `sudo deploy/install.sh --skip-build`. |
+| --- | --- |
+| `labd` exits at startup with advisory leader-lock error | Another `labd` process already holds the single-active PostgreSQL lock (`PgAdvisoryLock`). Stop the duplicate instance before starting. |
+| `labd` refuses to boot with R2 config error | Check `LABD_R2_*` / `[artifacts]` settings and confirm `secret_access_key_file` is readable (`0600`). `labd` fails fast rather than silently falling back to local disk. |
+| `401` / "Sign in required" | Sign in at `https://<TESTLAB_DOMAIN>`, or open the first-boot bootstrap link logged by `labd` on an empty database. |
+| Lost password or TOTP authenticator | An admin can issue a single-use reset link or clear TOTP from **Team and capacity**, or run `labd user reset-password <email>` / `labd user reset-totp <email>` on the controller. |
+| `403` on browser, `labctl`, or `/mcp` | Verify `allowed_hosts` / `public_origin`, confirm `labd.Caddyfile` strips `CF-Connecting-IP`, check token scopes (`lab:read`, `lab:vm`, `lab:packs`, `lab:guest`) and `machine_prefix`, and note that admin/node/pack-authoring/console routes reject Bearer tokens. |
+| `429` Too Many Requests | Rate limit hit (login/TOTP, auth failures, `create_machine`, or `guest_exec`). Wait for `Retry-After`. |
 
-## Machines
+## Worker nodes (`lab-node`)
 
-| Message | Fix |
-|---|---|
-| "the host can't fit … of RAM right now" | Stop machines, pick a smaller size, or lower the [RAM reserve](/docs/admin/capacity/). |
-| "you already have 3 running machines, the limit is 3" | Stop one, or raise the person's quota on Team and capacity. |
-| "this would go over your quota: … disk" | Delete or [archive](/docs/machines/archive/) a machine, or raise the quota. |
-| "Another operation is already running on this machine" | Wait for it or cancel it on the machine page. |
-| "… didn't shut down within 180s" | Use **Force stop**. |
-| "No installer or base image is available for …" | Prepare it on [Images](/docs/images/catalog/). |
-| "… is the base of N machines" (deleting an image) | Delete those machines first. |
-| Machines get an address but no internet | `sudo systemctl restart testlab-docker-user`, then `sudo labctl doctor`. |
-| "needs about … free on …, but only … is free there" | Free space there, or [move the location](/docs/admin/storage/#moving-a-location-migrate-storage). |
-| "The storage drive at … isn't connected" | Plug it in and `sudo mount <mountpoint>`. |
+| Symptom | Fix |
+| --- | --- |
+| Worker node shows **Offline** | On the worker host run `lab-node status` and `journalctl -u lab-node -n 50` (Linux) or `tail -f ~/.local/share/lab-node/logs/stderr.log` (macOS). Confirm outbound WSS to `https://<domain>/api/node/ws` succeeds. |
+| Linux KVM VMs get an IP but no internet on a Docker host | On the KVM worker host, run `sudo lab-node doctor` and `sudo lab-node service install --with-docker-user` so `testlab-docker-user.service` allows `virbr+` in `DOCKER-USER`. |
+| Slow network option unavailable on a KVM node | Confirm `lab-node.service` has `AmbientCapabilities=CAP_NET_ADMIN` and restart `lab-node`. |
+| `409 Conflict` moving a machine into an isolated group | Isolated groups are node-pinned (`ebtables` on one host's bridge). Create the machine on that group's node or pick a new group name. |
+| `lab-node join` fails behind Cloudflare Access | Add a Cloudflare Access **Bypass** policy scoped to `/api/node/*`, or pass `--cf-client-id` + `--cf-client-secret-file`. |
+
+## Storage, R2 & machines
+
+| Symptom | Fix |
+| --- | --- |
+| Browser R2 ISO or pack upload fails after uploading parts | Ensure the R2 bucket CORS policy includes `"ExposeHeaders": ["ETag"]` and exact `AllowedOrigins` matching `public_origin`. See [Storage and R2](/docs/admin/storage/). |
+| "The storage drive at … isn't connected" (`LocalFS`) | Plug in the removable drive and run `sudo mount <mountpoint>`. |
+| "read-only file system" on bare-metal `LocalFS` | Re-run `sudo deploy/install.sh --skip-build` after changing storage paths in `labd.toml`. |
+| "needs about … free on …, but only … is free there" | Free disk space on the target node or central store, or [move a LocalFS location](/docs/admin/storage/#moving-a-location-migrate-storage). |
+| "… is the base of N machines" | Delete linked-clone machines referencing the image first. |
 
 ## Consoles
 
-| Message | Fix |
-|---|---|
-| "Testlab's console service (guacd) isn't reachable" | `docker compose -f /usr/local/share/testlab/guacd/compose.yaml up -d`; logs: `docker logs testlab-guacd`. |
-| Reconnects and gives up | The machine restarted or stopped: check it's running, then **Reconnect**. |
+| Symptom | Fix |
+| --- | --- |
+| "Testlab's console service (guacd) isn't reachable" | In Compose, check `docker compose -f deploy/compose.yaml ps guacd` (`network_mode: service:labd`, `127.0.0.1:4822`). On bare metal, check `docker logs testlab-guacd`. |
+| Console disconnects and cannot reconnect | Confirm the machine is running and its worker node is **Online**, then press **Reconnect**. |
 
-## ControlUp agent
+## Software packs & runbooks
 
-| Message | Fix |
-|---|---|
-| "The installer hit a fatal error (exit code 1603)" | **Collect logs**, look for "Return value 3" in `install.log`. |
-| "Another installation is already running" (1618) | Wait for Windows Update or the other installer, then retry. |
-| "The registration code of profile … can't be decrypted" | The key changed: enter the code again on Agent profiles. See [backups](/docs/admin/backups/). |
-| Installed but not in the ControlUp console | If it was installed with **Start on first boot**, it registers on the next restart. |
+| Symptom | Fix |
+| --- | --- |
+| Pack install failed on Windows (exit `1603` / `1618`) | Press **Collect logs** on the **Software** tab to inspect scrubbed logs (`1618` = another installer running; retry once finished). Revert to `before-<pack_slug>` to retry cleanly. |
+| "secret … can't be decrypted" | The `SecretBox` key changed; re-enter sealed values on **Admin → Software → Profiles**. See [Backups](/docs/admin/backups/). |
+| Pack shows **Installed · starts on next boot** | Installed with a `defer_start` option (ready for [Make base image](/docs/images/from-machine/#software-packs-in-an-image)). Restart the machine to start the service normally. |

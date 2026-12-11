@@ -18,7 +18,7 @@ Approved by the product owner ("do what you recommend").
 
 ## 14. Pre-existing VMs are left alone (2026-12-08)
 
-**Decision:** labd does not import VMs that were on the host before Testlab. `import_existing_vms` (default `false`) turns the read-only import back on. The owner's existing VMs (`win11-controlup`, `chromeos-flex`) stay outside Testlab. Team machines come from golden images (WP-09) instead.
+**Decision:** labd does not import VMs that were on the host before Testlab. `import_existing_vms` (default `false`) turns the read-only import back on. Pre-existing local VMs stay outside Testlab. Team machines come from golden images (WP-09) instead.
 
 **Why:** the owner uses those VMs day to day, and there's nothing to gain from porting them. Leaving them out also means the portal can never show or touch them by mistake.
 
@@ -46,7 +46,7 @@ A shared machine still belongs to its owner: it counts against the owner's quota
 
 ## Amendment to #3: idle hibernation as default (2026-12-10)
 
-**Decision:** `lifecycle.idle_action` defaults to `hibernate` instead of `stop` (still after `idle_stop_hours`, default 4; 0 = off). A database migration upgrades installations still on the untouched default to `hibernate` while preserving explicit admin `stop` choices. When idle hibernation cannot run because the backend does not support it (such as a macOS/Tart node with hibernation disabled) or the host save directory lacks free disk space (`ENOSPC` / capacity preflight), `labd` automatically falls back to stopping the machine instead of leaving it running. Resuming a hibernated machine runs a best-effort guest clock sync via QEMU Guest Agent so TLS, auth, and ControlUp agent telemetry do not suffer clock skew after long hibernation.
+**Decision:** `lifecycle.idle_action` defaults to `hibernate` instead of `stop` (still after `idle_stop_hours`, default 4; 0 = off). A database migration upgrades installations still on the untouched default to `hibernate` while preserving explicit admin `stop` choices. When idle hibernation cannot run because the backend does not support it (such as a macOS/Tart node with hibernation disabled) or the host save directory lacks free disk space (`ENOSPC` / capacity preflight), `labd` automatically falls back to stopping the machine instead of leaving it running. Resuming a hibernated machine runs a best-effort guest clock sync via QEMU Guest Agent so TLS, auth, and endpoint agent telemetry do not suffer clock skew after long hibernation.
 
 **Why:** Idle hibernation frees the same host RAM and vCPU quotas as idle stop while preserving open windows and active sessions across breaks. Automatic fallback to `stop` ensures forgotten machines still release RAM on unsupported nodes or tight root filesystems, and clock sync on resume prevents stale guest clocks from breaking HTTPS or agent reporting.
 

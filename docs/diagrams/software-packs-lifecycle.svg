@@ -1,0 +1,191 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1360 840" width="1360" height="840" role="img" aria-label="Testlab Generic Software Packs, Runbooks, Ephemeral GuestScriptRunner, Structured Health Checks, and 3-Layer Hybrid Log Collector">
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#090e1a"/>
+    </linearGradient>
+    <filter id="card-shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#020617" flood-opacity="0.45"/>
+    </filter>
+
+    <style>
+      .sans { font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+      .mono { font-family: 'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, monospace; }
+      .title { font-size: 21px; font-weight: 700; fill: #f8fafc; letter-spacing: -0.02em; }
+      .subtitle { font-size: 12.5px; font-weight: 400; fill: #94a3b8; }
+      .zone { font-size: 10.5px; font-weight: 700; letter-spacing: 0.09em; }
+      .card-title { font-size: 13.3px; font-weight: 700; fill: #f1f5f9; }
+      .body { font-size: 11px; font-weight: 400; fill: #cbd5e1; }
+      .code { font-size: 10.5px; font-weight: 500; }
+      .pill { font-size: 9.8px; font-weight: 700; letter-spacing: 0.02em; }
+      .meta { font-size: 10.2px; font-weight: 500; fill: #94a3b8; }
+    </style>
+
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#a78bfa"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2dd4bf"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arr-sky" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Dark-Slate Card -->
+  <rect x="1" y="1" width="1358" height="838" rx="18" fill="url(#bg-grad)" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="42" class="sans title">Software Packs &amp; Runbooks — Sealed Params, Ephemeral Runner &amp; Hybrid Diagnostics</text>
+  <text x="32" y="64" class="sans subtitle">TOML / UI / GitOps blueprints • SecretBox AEAD + 0600 guest runner • Two-tier health &amp; 3-layer scrubbed logs</text>
+
+  <!-- =================================================================== -->
+  <!-- BAND 1: AUTHORING, PROFILES, SEALED SECRETS & RBAC                  -->
+  <!-- =================================================================== -->
+  <rect x="28" y="86" width="1304" height="194" rx="14" fill="#111827" stroke="#8b5cf6" stroke-width="1.3"/>
+  <rect x="44" y="100" width="388" height="22" rx="11" fill="#2e1065" stroke="#8b5cf6" stroke-width="0.9"/>
+  <text x="56" y="115" class="sans zone" fill="#ddd6fe">1. AUTHORING, PACK PROFILES &amp; SEALED SECRETS (ADR-0008)</text>
+
+  <rect x="866" y="100" width="450" height="22" rx="11" fill="#451a03" stroke="#f59e0b" stroke-width="0.8"/>
+  <text x="878" y="115" class="sans pill" fill="#fde68a">RBAC: Admin human-only authoring • lab:packs runs curated ops (no lab:guest)</text>
+
+  <!-- Authoring Sources -->
+  <g filter="url(#card-shadow)">
+    <rect x="44" y="136" width="360" height="128" rx="10" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+  </g>
+  <text x="58" y="158" class="sans card-title">Three Portable Authoring Paths</text>
+  <text x="58" y="180" class="sans body">• Admin Web UI visual editor + TOML import/export</text>
+  <text x="58" y="200" class="mono code" fill="#7dd3fc">labctl pack import|export  (.pack.toml / .runbook.toml)</text>
+  <text x="58" y="220" class="sans body">• Optional packs_dir GitOps sync (read-only in UI)</text>
+  <text x="58" y="246" class="sans meta">schema_version = 1 • Zero secrets in TOML or Git</text>
+
+  <line x1="404" y1="200" x2="444" y2="200" stroke="#a78bfa" stroke-width="2" marker-end="url(#arr-violet)"/>
+
+  <!-- Blueprint + Runbooks -->
+  <g filter="url(#card-shadow)">
+    <rect x="448" y="136" width="416" height="128" rx="10" fill="#162033" stroke="#8b5cf6" stroke-width="1.2"/>
+  </g>
+  <text x="464" y="158" class="sans card-title">software_packs &amp; runbook_scripts</text>
+  <text x="464" y="180" class="sans body">• Typed params: string, secret, bool, int, enum, regex, os_only</text>
+  <text x="464" y="200" class="sans body">• install_options[] (defer_start), hooks (install/uninstall/health/</text>
+  <text x="464" y="218" class="sans body">  pre_image_generalize), Day-2 actions[], guided Markdown steps</text>
+  <text x="464" y="246" class="sans meta">Ref pack: docs/examples/endpoint-agent.pack.toml</text>
+
+  <line x1="864" y1="200" x2="904" y2="200" stroke="#fbbf24" stroke-width="2" marker-end="url(#arr-amber)"/>
+
+  <!-- Profiles + SecretBox -->
+  <g filter="url(#card-shadow)">
+    <rect x="908" y="136" width="408" height="128" rx="10" fill="#162033" stroke="#f59e0b" stroke-width="1.3"/>
+  </g>
+  <text x="924" y="158" class="sans card-title">pack_profiles + SecretBox AEAD</text>
+  <rect x="1182" y="144" width="120" height="18" rx="9" fill="#451a03"/>
+  <text x="1191" y="156.5" class="sans pill" fill="#fde68a">ChaCha20-Poly1305</text>
+  <text x="924" y="180" class="sans body">• Binds env/tenant params, OS overrides &amp; help_overrides_json</text>
+  <text x="924" y="200" class="mono code" fill="#fde68a">AAD: pack_secret:&lt;profile_id&gt;:&lt;param_key&gt;</text>
+  <text x="924" y="220" class="sans body">• Stateless packs install with profile_id = NULL</text>
+  <text x="924" y="246" class="sans meta">Admin-only audited secret reveal • member_visible = false default</text>
+
+  <!-- Vertical Flow Connector Band 1 -> Band 2 -->
+  <line x1="680" y1="280" x2="680" y2="306" stroke="#a78bfa" stroke-width="2.2" marker-end="url(#arr-violet)"/>
+
+  <!-- =================================================================== -->
+  <!-- BAND 2: GuestScriptRunner EPHEMERAL EXECUTION & SCRUBBING           -->
+  <!-- =================================================================== -->
+  <rect x="28" y="310" width="1304" height="252" rx="14" fill="#111827" stroke="#38bdf8" stroke-width="1.3"/>
+  <rect x="44" y="324" width="440" height="22" rx="11" fill="#082f49" stroke="#0369a1" stroke-width="0.9"/>
+  <text x="56" y="339" class="sans zone" fill="#7dd3fc">2. GuestScriptRunner — EPHEMERAL 0700/0600 DELIVERY &amp; SCRUBBING</text>
+
+  <!-- Left: Safety Snapshot & Artifact Delivery -->
+  <g filter="url(#card-shadow)">
+    <rect x="44" y="360" width="388" height="186" rx="10" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+  </g>
+  <text x="58" y="382" class="sans card-title">Safety Snapshot &amp; Artifact Delivery</text>
+  <text x="58" y="404" class="sans body">• Auto safety snapshot before install:</text>
+  <text x="68" y="422" class="mono code" fill="#fde68a">before-&lt;pack_slug&gt; / before-run-&lt;slug&gt;</text>
+  <text x="58" y="442" class="sans meta">  (gracefully skips on live macOS Tart)</text>
+  <text x="58" y="466" class="sans body">• Artifact source: 24h cached HTTPS download</text>
+  <text x="58" y="484" class="sans body">  (SafeDnsResolver + magic-byte + HTML check)</text>
+  <text x="58" y="502" class="sans body">  or R2/LocalFS packs/sha256/&lt;hex&gt; (up to 2 GiB)</text>
+  <text x="58" y="528" class="sans meta">Delivered via credit-controlled PushFile or cache</text>
+
+  <line x1="432" y1="452" x2="466" y2="452" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-sky)"/>
+
+  <!-- Center: Ephemeral Guest Sandbox -->
+  <g filter="url(#card-shadow)">
+    <rect x="470" y="360" width="430" height="186" rx="10" fill="#162033" stroke="#38bdf8" stroke-width="1.3"/>
+  </g>
+  <text x="486" y="382" class="sans card-title">Ephemeral Guest Directory (Zero CLI Interpolation)</text>
+  <text x="486" y="404" class="mono code" fill="#7dd3fc">Linux/Mac: /var/tmp/testlab-run-&lt;uuid&gt;/ (0700)</text>
+  <text x="486" y="422" class="mono code" fill="#7dd3fc">Windows:   C:\Windows\Temp\testlab-run-&lt;uuid&gt;\</text>
+  <text x="486" y="440" class="sans meta">  icacls /inheritance:r SYSTEM + Admins BEFORE secrets</text>
+  <text x="486" y="464" class="sans body">• Pushes 0600 params.json, env.sh / env.ps1, script.&lt;sh|ps1&gt;</text>
+  <text x="486" y="484" class="mono code" fill="#5eead4">LAB_PARAM_* • LAB_OPT_* • LAB_ARTIFACT • LAB_RESULT_FILE</text>
+  <text x="486" y="506" class="sans body">• Cleanup: trap 'rm -rf' EXIT INT TERM / PowerShell finally</text>
+  <text x="486" y="528" class="sans meta">Tees hook output to $LAB_LOG_DIR/&lt;hook&gt;-output.log</text>
+
+  <line x1="900" y1="452" x2="934" y2="452" stroke="#fbbf24" stroke-width="2" marker-end="url(#arr-amber)"/>
+
+  <!-- Right: UTF-8 + UTF-16LE Scrub -->
+  <g filter="url(#card-shadow)">
+    <rect x="938" y="360" width="378" height="186" rx="10" fill="#1e1508" stroke="#f59e0b" stroke-width="1.3"/>
+  </g>
+  <text x="954" y="382" class="sans card-title" fill="#fde68a">UTF-8 &amp; UTF-16LE Scrub Engine</text>
+  <text x="954" y="406" class="sans body">• Redacts all secret &amp; scrub=true params (len ≥ 3)</text>
+  <text x="954" y="426" class="sans body">  to &lt;redacted&gt; in both UTF-8 and UTF-16LE</text>
+  <text x="954" y="444" class="sans meta">  (catches Windows msiexec UTF-16LE log files)</text>
+  <text x="954" y="468" class="sans body">• Applied to: job logs, LabError hints, health JSON,</text>
+  <text x="954" y="486" class="sans body">  MANIFEST.txt, and every collected diagnostic file</text>
+  <text x="954" y="512" class="sans body">• lab-node never logs exec/PushFile payloads or</text>
+  <text x="954" y="528" class="sans body">  caches decrypted params.json / env.*</text>
+
+  <!-- Vertical Flow Connector Band 2 -> Band 3 -->
+  <line x1="238" y1="562" x2="238" y2="588" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arr-teal)"/>
+  <line x1="685" y1="562" x2="685" y2="588" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arr-teal)"/>
+  <line x1="1126" y1="562" x2="1126" y2="588" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arr-teal)"/>
+
+  <!-- =================================================================== -->
+  <!-- BAND 3: HEALTH CHECKS, HYBRID LOG COLLECTOR & MakeImage/MULTI-PACK  -->
+  <!-- =================================================================== -->
+  <rect x="28" y="592" width="1304" height="220" rx="14" fill="#111827" stroke="#14b8a6" stroke-width="1.3"/>
+  <rect x="44" y="606" width="490" height="22" rx="11" fill="#042f2e" stroke="#14b8a6" stroke-width="0.9"/>
+  <text x="56" y="621" class="sans zone" fill="#5eead4">3. STRUCTURED HEALTH, 3-LAYER HYBRID LOGS &amp; MakeImage GENERALIZATION</text>
+
+  <!-- Card A: Two-Tier Health Checks -->
+  <g filter="url(#card-shadow)">
+    <rect x="44" y="640" width="388" height="156" rx="10" fill="#162033" stroke="#14b8a6" stroke-width="1.2"/>
+  </g>
+  <text x="58" y="662" class="sans card-title">Two-Tier Structured Health Checks</text>
+  <text x="58" y="684" class="sans body">• Tier 1 (LSB exit codes): 0 healthy • 1 unhealthy</text>
+  <text x="58" y="702" class="sans body">  2 degraded • 3 not_installed</text>
+  <text x="58" y="722" class="sans body">• Tier 2 ($LAB_RESULT_FILE JSON, ≤ 64 KiB / 32 checks):</text>
+  <text x="68" y="740" class="mono code" fill="#5eead4">state, healthy, version, deferred_cleared, checks[]</text>
+  <text x="58" y="762" class="sans body">• Post-install poll (90s/5s) + deferred_start support</text>
+  <text x="58" y="782" class="sans meta">Triggers: on_revert (default true) • on_boot (opt-in)</text>
+
+  <!-- Card B: 3-Layer Hybrid Log Collector -->
+  <g filter="url(#card-shadow)">
+    <rect x="454" y="640" width="452" height="156" rx="10" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+  </g>
+  <text x="470" y="662" class="sans card-title">3-Layer Hybrid Log Collector → Bounded Zip</text>
+  <text x="470" y="684" class="sans body">• Layer 1 (logs.paths): $LAB_LOG_DIR + globs (Win FileShare</text>
+  <text x="470" y="701" class="sans body">  ReadWrite|Delete, Linux find -xdev, macOS BSD stat)</text>
+  <text x="470" y="721" class="sans body">• Layer 2 (logs.native): Get-WinEvent, journalctl -u, log show</text>
+  <text x="470" y="741" class="sans body">• Layer 3 (logs.script): custom collector → $LAB_BUNDLE_DIR</text>
+  <text x="470" y="763" class="mono code" fill="#fde68a">Caps: 200 files • 20 MiB tail • 300 MiB zip • zip-slip safe</text>
+  <text x="470" y="782" class="sans meta">UTF-8/16LE scrubbed • Atomic .zip.part → .zip • MCP bounded extract</text>
+
+  <!-- Card C: 1:N Multi-Pack, Revert & MakeImage -->
+  <g filter="url(#card-shadow)">
+    <rect x="928" y="640" width="388" height="156" rx="10" fill="#162033" stroke="#8b5cf6" stroke-width="1.2"/>
+  </g>
+  <text x="944" y="662" class="sans card-title">1:N Multi-Pack, Snapshots &amp; MakeImage</text>
+  <text x="944" y="684" class="sans body">• machine_packs (1:N): combine agent + VPN + EDR</text>
+  <text x="944" y="704" class="sans body">• snapshot_meta.packs_snapshot_json restores pack</text>
+  <text x="944" y="721" class="sans body">  state &amp; offers "Reinstall removed packs" on revert</text>
+  <text x="944" y="743" class="sans body">• MakeImage invokes pre_image_generalize inside</text>
+  <text x="944" y="760" class="sans body">  before-base-image &amp; stamps images.baked_packs_json</text>
+  <text x="944" y="782" class="sans meta">Standalone runbooks share runner + $LAB_BUNDLE_DIR zip</text>
+</svg>

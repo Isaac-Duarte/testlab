@@ -1,268 +1,247 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 860" width="1320" height="860" role="img" aria-label="Testlab Content-Addressed Image Caching and MakeImage Upload-Back Flows">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1360 840" width="1360" height="840" role="img" aria-label="Testlab Cloudflare R2 Presigned Artifacts, Dual-Client SSRF Boundary, Single-Flight Node Cache, SeedSpec ISO, and 64 MiB Multipart MakeImage Flow">
   <defs>
-    <style>
-      .sans { font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
-      .mono { font-family: 'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'DejaVu Sans Mono', 'Adwaita Mono', monospace; }
-      .title { font-size: 20px; font-weight: 700; fill: #111113; letter-spacing: -0.02em; }
-      .subtitle { font-size: 12.5px; font-weight: 400; fill: #5b5b60; }
-      .panel-title { font-size: 13.5px; font-weight: 700; letter-spacing: 0.02em; }
-      .step-title { font-size: 13px; font-weight: 700; fill: #111113; }
-      .body { font-size: 11.3px; font-weight: 400; fill: #2c2c31; }
-      .small { font-size: 10.5px; font-weight: 500; fill: #5b5b60; }
-      .code { font-size: 10.8px; font-weight: 600; }
-      .pill { font-size: 10.5px; font-weight: 600; }
-    </style>
-
-    <filter id="shadow" x="-4%" y="-6%" width="108%" height="116%">
-      <feDropShadow dx="0" dy="1.5" stdDeviation="2" flood-color="#111113" flood-opacity="0.06"/>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#090e1a"/>
+    </linearGradient>
+    <linearGradient id="r2-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d2929"/>
+      <stop offset="100%" stop-color="#0f1d2e"/>
+    </linearGradient>
+    <filter id="card-shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#020617" flood-opacity="0.45"/>
     </filter>
 
-    <marker id="a-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1f72d6"/>
+    <style>
+      .sans { font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+      .mono { font-family: 'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, monospace; }
+      .title { font-size: 21px; font-weight: 700; fill: #f8fafc; letter-spacing: -0.02em; }
+      .subtitle { font-size: 12.5px; font-weight: 400; fill: #94a3b8; }
+      .zone { font-size: 10.5px; font-weight: 700; letter-spacing: 0.09em; }
+      .card-title { font-size: 13.2px; font-weight: 700; fill: #f1f5f9; }
+      .body { font-size: 11px; font-weight: 400; fill: #cbd5e1; }
+      .code { font-size: 10.5px; font-weight: 500; }
+      .pill { font-size: 9.8px; font-weight: 700; letter-spacing: 0.02em; }
+      .meta { font-size: 10.2px; font-weight: 500; fill: #94a3b8; }
+      .num { font-size: 12px; font-weight: 800; fill: #090e1a; }
+    </style>
+
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#818cf8"/>
     </marker>
-    <marker id="a-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#14945a"/>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2dd4bf"/>
     </marker>
-    <marker id="a-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7a5ad6"/>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#fbbf24"/>
     </marker>
-    <marker id="a-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#5b5b60"/>
+    <marker id="arr-sky" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8"/>
     </marker>
   </defs>
 
-  <!-- Outer Canvas -->
-  <rect x="1" y="1" width="1318" height="858" rx="16" fill="#f6f6f7" stroke="#dedee3" stroke-width="1.5"/>
+  <!-- Outer Dark-Slate Card -->
+  <rect x="1" y="1" width="1358" height="838" rx="18" fill="url(#bg-grad)" stroke="#1e293b" stroke-width="1.5"/>
 
-  <!-- Page Header -->
-  <text x="32" y="42" class="sans title">Content-Addressed Image Caching, Provisioning &amp; MakeImage Upload-Back</text>
-  <text x="32" y="64" class="sans subtitle">Mandatory SHA-256 on all goldens &amp; custom images  •  R2 presigned GET &amp; 64 MiB multipart (LocalFS opt.)  •  Zero plaintext secrets on labd disk</text>
+  <!-- Header -->
+  <text x="32" y="42" class="sans title">Artifact Flow — R2 Presigned Pull, Dual-Client SSRF Guard &amp; 64 MiB Multipart Uploads</text>
+  <text x="32" y="64" class="sans subtitle">Content-addressed node cache • Node-local SeedSpec ISO (0640) • 64 MiB R2 multipart / LocalFS chunked</text>
 
-  <!-- ===================================================================== -->
-  <!-- PANEL A: PULL-ON-DEMAND VM PROVISIONING                               -->
-  <!-- ===================================================================== -->
-  <g id="panel-a">
-    <rect x="28" y="84" width="1264" height="364" rx="14" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.5"/>
-    <rect x="28" y="84" width="1264" height="38" rx="14" fill="#e3effd"/>
-    <rect x="28" y="108" width="1264" height="14" fill="#e3effd"/>
-    <text x="46" y="108" class="sans panel-title" fill="#144a8e">PANEL A  •  Pull-on-Demand VM Provisioning &amp; Node Image Cache</text>
-    <rect x="1008" y="93" width="268" height="20" rx="10" fill="#ffffff" stroke="#93c5fd" stroke-width="1"/>
-    <text x="1142" y="107" text-anchor="middle" class="sans pill" fill="#144a8e">Single-flight dedup  •  Safe LRU eviction</text>
+  <!-- =================================================================== -->
+  <!-- TOP BAND: PULL-ON-DEMAND CACHE, DUAL-CLIENT SSRF & SeedSpec         -->
+  <!-- =================================================================== -->
+  <rect x="28" y="86" width="1304" height="332" rx="14" fill="#111827" stroke="#14b8a6" stroke-width="1.3"/>
+  <rect x="44" y="100" width="440" height="22" rx="11" fill="#042f2e" stroke="#14b8a6" stroke-width="0.9"/>
+  <text x="56" y="115" class="sans zone" fill="#5eead4">PULL-ON-DEMAND CACHE, DUAL-CLIENT SSRF BOUNDARY &amp; NODE-LOCAL SeedSpec</text>
 
-    <!-- Stage 1: Schedule & Admit -->
-    <g filter="url(#shadow)">
-      <rect x="48" y="144" width="212" height="154" rx="10" fill="#ffffff" stroke="#1f72d6" stroke-width="1.4"/>
-    </g>
-    <rect x="48" y="144" width="212" height="30" rx="10" fill="#e3effd"/>
-    <rect x="48" y="162" width="212" height="12" fill="#e3effd"/>
-    <text x="60" y="164" class="sans step-title" fill="#144a8e">1. Schedule &amp; Admit</text>
-    <text x="60" y="192" class="sans small" fill="#1f72d6">Central labd</text>
-    <text x="60" y="212" class="sans body">• Atomic scheduler Mutex</text>
-    <text x="60" y="230" class="sans body">• Check node RAM &amp; disk</text>
-    <text x="60" y="248" class="sans body">• Prefer node with cached</text>
-    <text x="70" y="264" class="mono code" fill="#144a8e">cached_images [sha256]</text>
-    <text x="60" y="284" class="sans body">• INSERT machine (Creating)</text>
-
-    <!-- Arrow 1 -> 2 -->
-    <line x1="260" y1="221" x2="292" y2="221" stroke="#1f72d6" stroke-width="2" marker-end="url(#a-blue)"/>
-
-    <!-- Stage 2: RPC Create -->
-    <g filter="url(#shadow)">
-      <rect x="296" y="144" width="212" height="154" rx="10" fill="#ffffff" stroke="#1f72d6" stroke-width="1.4"/>
-    </g>
-    <rect x="296" y="144" width="212" height="30" rx="10" fill="#e3effd"/>
-    <rect x="296" y="162" width="212" height="12" fill="#e3effd"/>
-    <text x="308" y="164" class="sans step-title" fill="#144a8e">2. RPC Create (WSS)</text>
-    <text x="308" y="192" class="sans small" fill="#1f72d6">labd → lab-node</text>
-    <text x="308" y="212" class="mono code">ImageRef { id, sha256 }</text>
-    <text x="308" y="232" class="mono code">SeedSpec { label, files }</text>
-    <text x="308" y="252" class="sans body">• Zero host paths sent</text>
-    <text x="308" y="270" class="sans body">• Guest password stays off</text>
-    <text x="318" y="286" class="sans small">labd disk (TLS/WSS only)</text>
-
-    <!-- Arrow 2 -> 3 -->
-    <line x1="508" y1="221" x2="540" y2="221" stroke="#14945a" stroke-width="2" marker-end="url(#a-green)"/>
-
-    <!-- Stage 3: Single-Flight Cache Check -->
-    <g filter="url(#shadow)">
-      <rect x="544" y="144" width="224" height="154" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.5"/>
-    </g>
-    <rect x="544" y="144" width="224" height="30" rx="10" fill="#e2f4ea"/>
-    <rect x="544" y="162" width="224" height="12" fill="#e2f4ea"/>
-    <text x="556" y="164" class="sans step-title" fill="#0b6a3d">3. Node Cache Check</text>
-    <text x="556" y="192" class="sans small" fill="#0b6a3d">lab-node (NVMe)</text>
-    <text x="556" y="212" class="sans body">• Single-flight lock (sha256)</text>
-    <text x="556" y="230" class="mono code">cache/sha256/&lt;hex&gt;.qcow2</text>
-    <text x="556" y="250" class="sans body">• Hit: instant reuse</text>
-    <text x="556" y="268" class="sans body">• Same host: RO hardlink</text>
-    <text x="556" y="286" class="sans body" fill="#1f72d6">• Miss: pull via HTTP ↓</text>
-
-    <!-- Arrow 3 -> 4 -->
-    <line x1="768" y1="221" x2="800" y2="221" stroke="#14945a" stroke-width="2" marker-end="url(#a-green)"/>
-
-    <!-- Stage 4: CoW Disk + Local Seed -->
-    <g filter="url(#shadow)">
-      <rect x="804" y="144" width="222" height="154" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
-    </g>
-    <rect x="804" y="144" width="222" height="30" rx="10" fill="#e2f4ea"/>
-    <rect x="804" y="162" width="222" height="12" fill="#e2f4ea"/>
-    <text x="816" y="164" class="sans step-title" fill="#0b6a3d">4. CoW Overlay &amp; Seed</text>
-    <text x="816" y="192" class="sans small" fill="#0b6a3d">lab-node (libvirt)</text>
-    <text x="816" y="212" class="mono code">qemu-img create -b cache</text>
-    <text x="816" y="230" class="sans body">• Read-only backing (0444)</text>
-    <text x="816" y="248" class="sans body">• Generate local seed.iso</text>
-    <text x="816" y="266" class="sans body">• Mode 0640 (owner/kvm)</text>
-    <text x="816" y="284" class="sans small">Never logs SeedSpec contents</text>
-
-    <!-- Arrow 4 -> 5 -->
-    <line x1="1026" y1="221" x2="1058" y2="221" stroke="#14945a" stroke-width="2" marker-end="url(#a-green)"/>
-
-    <!-- Stage 5: Boot & Clean Snapshot -->
-    <g filter="url(#shadow)">
-      <rect x="1062" y="144" width="210" height="154" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
-    </g>
-    <rect x="1062" y="144" width="210" height="30" rx="10" fill="#e2f4ea"/>
-    <rect x="1062" y="162" width="210" height="12" fill="#e2f4ea"/>
-    <text x="1074" y="164" class="sans step-title" fill="#0b6a3d">5. Boot &amp; Finalize</text>
-    <text x="1074" y="192" class="sans small" fill="#0b6a3d">Guest VM ready</text>
-    <text x="1074" y="212" class="sans body">• Stamp instance_id XML</text>
-    <text x="1074" y="230" class="sans body">• Start + wait QGA / boot</text>
-    <text x="1074" y="248" class="sans body">• Take "clean" snapshot</text>
-    <text x="1074" y="266" class="sans body">• Same-node fork = O(1)</text>
-    <text x="1074" y="284" class="sans small">Delete VM cleans seed.iso</text>
-
-    <!-- Cache Miss Loop from Stage 3 down to Miss Box -->
-    <line x1="628" y1="298" x2="628" y2="332" stroke="#1f72d6" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#a-blue)"/>
-    <line x1="684" y1="334" x2="684" y2="300" stroke="#14945a" stroke-width="1.8" marker-end="url(#a-green)"/>
-
-    <!-- Cache Miss Detail Box -->
-    <rect x="48" y="336" width="744" height="94" rx="10" fill="#f4f8fe" stroke="#1f72d6" stroke-width="1.3" stroke-dasharray="5 3"/>
-    <text x="64" y="358" class="sans step-title" fill="#144a8e">On Cache Miss — Resumable Pull (Dedicated Artifact Semaphore)</text>
-    <text x="64" y="379" class="mono code" fill="#111113">GET /api/node/artifacts/{sha256} → 302 Cloudflare R2 presigned GET (Range) • LocalFS fallback</text>
-    <text x="64" y="399" class="sans body">• Streams RpcProgress &amp; RpcLog back over WSS → Web UI &amp; MCP SSE (resilient over WAN / proxies)</text>
-    <text x="64" y="418" class="sans body">• Verifies SHA-256 on write → chmod 0444 → atomic rename → cancels cleanly on RpcCancel</text>
-
-    <!-- Safe Eviction Detail Box -->
-    <rect x="812" y="336" width="460" height="94" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3"/>
-    <text x="828" y="358" class="sans step-title" fill="#4b4b50">Safe Node Cache Eviction (Disk High-Water Mark)</text>
-    <text x="828" y="379" class="sans body">• Holds per-sha256 single-flight lock during eviction check</text>
-    <text x="828" y="398" class="sans body">• Scans local VM backing chains via qemu-img info</text>
-    <text x="828" y="417" class="sans body">• LRU-evicts unreferenced files only — never breaks stopped VMs</text>
+  <!-- Card 1: labd Control Plane -->
+  <g filter="url(#card-shadow)">
+    <rect x="44" y="136" width="350" height="266" rx="10" fill="#162033" stroke="#6366f1" stroke-width="1.3"/>
   </g>
+  <text x="58" y="158" class="sans card-title">1. labd Artifact Control Plane</text>
+  <rect x="278" y="144" width="104" height="18" rx="9" fill="#1e1b4b"/>
+  <text x="288" y="156.5" class="sans pill" fill="#c7d2fe">Presign / Auth</text>
 
-  <!-- ===================================================================== -->
-  <!-- PANEL B: MAKEIMAGE & CATALOG BUILD UPLOAD-BACK                        -->
-  <!-- ===================================================================== -->
-  <g id="panel-b">
-    <rect x="28" y="466" width="1264" height="374" rx="14" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.5"/>
-    <rect x="28" y="466" width="1264" height="38" rx="14" fill="#fff0d4"/>
-    <rect x="28" y="490" width="1264" height="14" fill="#fff0d4"/>
-    <text x="46" y="490" class="sans panel-title" fill="#8a4b00">PANEL B  •  MakeImage / Catalog Build — Resumable Chunked Upload-Back (WAN &amp; CF-Safe)</text>
-    <rect x="974" y="475" width="302" height="20" rx="10" fill="#ffffff" stroke="#fcd34d" stroke-width="1"/>
-    <text x="1125" y="489" text-anchor="middle" class="sans pill" fill="#8a4b00">64 MiB uniform R2 parts  •  Source VM preserved</text>
+  <text x="58" y="182" class="sans body">• CreateSpec sends logical ImageRef &#123; sha256 &#125;</text>
+  <text x="58" y="200" class="sans body">  + structured SeedSpec (~350 KiB–1 MiB) over WSS</text>
+  <text x="58" y="224" class="mono code" fill="#7dd3fc">GET /api/node/artifacts/&#123;sha256&#125;</text>
+  <text x="58" y="244" class="sans body">• Dedicated artifact semaphore (isolated from API)</text>
 
-    <!-- Row 1: Steps 1 -> 2 -> 3 -> 4 -->
-    <!-- B1: Safety Snapshot -->
-    <g filter="url(#shadow)">
-      <rect x="48" y="524" width="224" height="132" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
-    </g>
-    <rect x="48" y="524" width="224" height="30" rx="10" fill="#e2f4ea"/>
-    <rect x="48" y="542" width="224" height="12" fill="#e2f4ea"/>
-    <text x="60" y="544" class="sans step-title" fill="#0b6a3d">1. Safety Snapshot</text>
-    <text x="60" y="572" class="sans small" fill="#0b6a3d">Owning lab-node</text>
-    <text x="60" y="592" class="mono code">before-base-image</text>
-    <text x="60" y="611" class="sans body">• Includes RAM if running</text>
-    <text x="60" y="629" class="sans body">• Preserves ONLYSTARTONBOOT</text>
-    <text x="60" y="646" class="sans small">ADR-0004 invariant</text>
+  <rect x="58" y="258" width="322" height="62" rx="8" fill="url(#r2-grad)" stroke="#14b8a6" stroke-width="1"/>
+  <text x="70" y="276" class="sans pill" fill="#5eead4">R2 PRIMARY (302 PRESIGNED GET)</text>
+  <text x="70" y="294" class="sans body">15m presigned R2 GET URL (supports HTTP Range)</text>
+  <text x="70" y="310" class="sans meta">Re-signable on resume • Zero WAN hairpin via labd</text>
 
-    <!-- Arrow B1 -> B2 -->
-    <line x1="272" y1="590" x2="302" y2="590" stroke="#14945a" stroke-width="2" marker-end="url(#a-green)"/>
+  <rect x="58" y="330" width="322" height="58" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="70" y="348" class="sans pill" fill="#94a3b8">LOCALFS FALLBACK (200 / 206 RANGE)</text>
+  <text x="70" y="366" class="sans body">tower-http ServeFile + /proc/self/mountinfo guard</text>
+  <text x="70" y="381" class="sans meta">Same-host option: RO local_artifact_dir fast-path</text>
 
-    <!-- B2: Generalize Guest -->
-    <g filter="url(#shadow)">
-      <rect x="306" y="524" width="224" height="132" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
-    </g>
-    <rect x="306" y="524" width="224" height="30" rx="10" fill="#e2f4ea"/>
-    <rect x="306" y="542" width="224" height="12" fill="#e2f4ea"/>
-    <text x="318" y="544" class="sans step-title" fill="#0b6a3d">2. Generalize Guest</text>
-    <text x="318" y="572" class="sans small" fill="#0b6a3d">Via QGA Provider::exec</text>
-    <text x="318" y="592" class="sans body">• Win: sysprep /generalize</text>
-    <text x="318" y="610" class="sans body">• Linux: cloud-init clean</text>
-    <text x="318" y="628" class="sans body">• Scrub machine-id &amp; agent</text>
-    <text x="318" y="646" class="sans body">• Clean guest poweroff</text>
+  <!-- Arrow 1 -> 2 -->
+  <line x1="394" y1="268" x2="444" y2="268" stroke="#2dd4bf" stroke-width="2.2" marker-end="url(#arr-teal)"/>
+  <rect x="399" y="240" width="42" height="20" rx="10" fill="#0f172a" stroke="#14b8a6" stroke-width="1"/>
+  <text x="420" y="254" text-anchor="middle" class="mono pill" fill="#5eead4">302</text>
 
-    <!-- Arrow B2 -> B3 -->
-    <line x1="530" y1="590" x2="560" y2="590" stroke="#14945a" stroke-width="2" marker-end="url(#a-green)"/>
-
-    <!-- B3: Local Flatten & Hash -->
-    <g filter="url(#shadow)">
-      <rect x="564" y="524" width="224" height="132" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
-    </g>
-    <rect x="564" y="524" width="224" height="30" rx="10" fill="#e2f4ea"/>
-    <rect x="564" y="542" width="224" height="12" fill="#e2f4ea"/>
-    <text x="576" y="544" class="sans step-title" fill="#0b6a3d">3. Flatten &amp; Hash</text>
-    <text x="576" y="572" class="sans small" fill="#0b6a3d">Local NVMe on lab-node</text>
-    <text x="576" y="592" class="mono code">qemu-img convert -O qcow2</text>
-    <text x="576" y="611" class="sans body">• Independent disk (no base)</text>
-    <text x="576" y="629" class="sans body">• Compute final SHA-256</text>
-    <text x="576" y="646" class="sans body">• Hardlink into local cache</text>
-
-    <!-- Arrow B3 -> B4 -->
-    <line x1="788" y1="590" x2="818" y2="590" stroke="#7a5ad6" stroke-width="2" marker-end="url(#a-purple)"/>
-
-    <!-- B4: Chunked Resumable Upload -->
-    <g filter="url(#shadow)">
-      <rect x="822" y="524" width="450" height="132" rx="10" fill="#f9f7ff" stroke="#7a5ad6" stroke-width="1.5"/>
-    </g>
-    <rect x="822" y="524" width="450" height="30" rx="10" fill="#efeafd"/>
-    <rect x="822" y="542" width="450" height="12" fill="#efeafd"/>
-    <text x="836" y="544" class="sans step-title" fill="#5634b0">4. Resumable Multipart Upload (R2 Primary / LocalFS)</text>
-    <text x="836" y="573" class="mono code" fill="#5634b0">a) POST /api/node/artifacts/uploads { size, sha256 }</text>
-    <text x="850" y="590" class="sans small">Creates R2 multipart session + presigned part PUT URLs</text>
-    <text x="836" y="612" class="mono code" fill="#5634b0">b) PUT &lt;R2 presigned part URL&gt; (64 MiB uniform parts)</text>
-    <text x="850" y="629" class="sans small">Direct worker → R2 (0 B via labd) • Resumes cleanly w/ ETag</text>
-    <text x="836" y="648" class="sans small" fill="#18181b">LocalFS fallback: PATCH .../uploads/{id} (≤64 MiB chunks)</text>
-
-    <!-- Vertical Arrow B4 -> B5 -->
-    <line x1="1047" y1="656" x2="1047" y2="690" stroke="#1f72d6" stroke-width="2" marker-end="url(#a-blue)"/>
-    <rect x="1056" y="663" width="166" height="18" rx="4" fill="#ffffff"/>
-    <text x="1062" y="676" class="mono small" fill="#144a8e">POST .../complete</text>
-
-    <!-- Row 2: B5 (right) -> B6 (mid), plus Reuse Callout B7 (left) -->
-    <!-- B5: Central Verify & Promote -->
-    <g filter="url(#shadow)">
-      <rect x="822" y="694" width="450" height="126" rx="10" fill="#f4f8fe" stroke="#1f72d6" stroke-width="1.5"/>
-    </g>
-    <rect x="822" y="694" width="450" height="30" rx="10" fill="#e3effd"/>
-    <rect x="822" y="712" width="450" height="12" fill="#e3effd"/>
-    <text x="836" y="714" class="sans step-title" fill="#144a8e">5. Central Verify &amp; Atomic Promote (labd)</text>
-    <text x="836" y="744" class="sans body">• Complete R2 multipart + size check (LocalFS: full SHA-256)</text>
-    <text x="836" y="764" class="mono code" fill="#144a8e">• Commit key → goldens/sha256/&lt;hex&gt;.qcow2 (immutable)</text>
-    <text x="836" y="784" class="mono code" fill="#5634b0">• UPDATE images SET state = 'ready', sha256 = ...</text>
-    <text x="836" y="804" class="sans small">All other nodes can now pull on demand</text>
-
-    <!-- Arrow B5 -> B6 (left) -->
-    <line x1="822" y1="757" x2="790" y2="757" stroke="#14945a" stroke-width="2" marker-end="url(#a-green)"/>
-
-    <!-- B6: Restore Source VM -->
-    <g filter="url(#shadow)">
-      <rect x="442" y="694" width="344" height="126" rx="10" fill="#ffffff" stroke="#14945a" stroke-width="1.4"/>
-    </g>
-    <rect x="442" y="694" width="344" height="30" rx="10" fill="#e2f4ea"/>
-    <rect x="442" y="712" width="344" height="12" fill="#e2f4ea"/>
-    <text x="456" y="714" class="sans step-title" fill="#0b6a3d">6. Restore Source VM (lab-node)</text>
-    <text x="456" y="744" class="sans body">• Revert to before-base-image snapshot</text>
-    <text x="456" y="763" class="sans body">• Delete safety snapshot &amp; staging .part</text>
-    <text x="456" y="782" class="sans body">• Resync guest clock + reapply netcond</text>
-    <text x="456" y="803" class="sans small" fill="#8a4b00">On error / cancel / disconnect: revert still runs</text>
-
-    <!-- B7: Shared Upload Pipeline Callout (left) -->
-    <rect x="48" y="694" width="368" height="126" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="5 3"/>
-    <text x="64" y="718" class="sans step-title" fill="#4b4b50">Same Chunked Pipeline Reused For:</text>
-    <text x="64" y="742" class="sans body">• Catalog builds (Windows Autounattend &amp;</text>
-    <text x="74" y="758" class="sans body">Linux Desktop CloudBuild on any KVM node)</text>
-    <text x="64" y="780" class="sans body">• Machine Archives (compressed qcow2 +</text>
-    <text x="74" y="796" class="sans body">swtpm bundle; cross-node restore rewrites</text>
-    <text x="74" y="812" class="sans small">target node OVMF loader paths automatically)</text>
+  <!-- Card 2: lab-node Dual-Client SSRF Boundary & Single-Flight Cache -->
+  <g filter="url(#card-shadow)">
+    <rect x="448" y="136" width="444" height="266" rx="10" fill="#162033" stroke="#f59e0b" stroke-width="1.3"/>
   </g>
+  <text x="464" y="158" class="sans card-title">2. lab-node Dual-Client SSRF Boundary &amp; Cache</text>
+  <rect x="768" y="144" width="110" height="18" rx="9" fill="#451a03"/>
+  <text x="776" y="156.5" class="sans pill" fill="#fde68a">SafeDnsResolver</text>
+
+  <!-- control_client -->
+  <rect x="464" y="174" width="202" height="92" rx="8" fill="#0f172a" stroke="#6366f1" stroke-width="1.1"/>
+  <text x="476" y="193" class="mono pill" fill="#c7d2fe">control_client</text>
+  <text x="476" y="211" class="sans body">• Pinned to server_url</text>
+  <text x="476" y="228" class="sans body">• Bearer labnode_...</text>
+  <text x="476" y="245" class="mono code" fill="#fde68a">redirect::Policy::none()</text>
+  <text x="476" y="259" class="sans meta">Token NEVER leaks on 302</text>
+
+  <!-- object_client -->
+  <rect x="676" y="174" width="202" height="92" rx="8" fill="#0f172a" stroke="#14b8a6" stroke-width="1.1"/>
+  <text x="688" y="193" class="mono pill" fill="#5eead4">object_client</text>
+  <text x="688" y="211" class="sans body">• ZERO auth headers</text>
+  <text x="688" y="228" class="sans body">• HTTPS + SafeDnsResolver</text>
+  <text x="688" y="245" class="sans body">• Pinned storage_origin</text>
+  <text x="688" y="259" class="sans meta">Blocks private/meta IPs</text>
+
+  <!-- Single-flight cache box -->
+  <rect x="464" y="278" width="414" height="110" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="476" y="296" class="sans pill" fill="#7dd3fc">SINGLE-FLIGHT PULL &amp; FAST-PATH CLONING</text>
+  <text x="476" y="315" class="sans body">• Per-sha256 Weak&lt;Mutex&gt; deduplicates concurrent creates + backon Range retries</text>
+  <text x="476" y="334" class="sans body">• Streams into .part → verifies full-object SHA-256 → chmod 0444 → atomic rename</text>
+  <text x="476" y="353" class="mono code" fill="#5eead4">&lt;node_data_dir&gt;/cache/sha256/&lt;hex&gt;.qcow2</text>
+  <text x="476" y="373" class="sans meta">• Same-host LocalFS fast-path: ioctl_ficlone (btrfs/XFS) or copy_sparse (NO symlinks)</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="892" y1="268" x2="940" y2="268" stroke="#38bdf8" stroke-width="2.2" marker-end="url(#arr-sky)"/>
+
+  <!-- Card 3: Local Provisioning & Eviction -->
+  <g filter="url(#card-shadow)">
+    <rect x="944" y="136" width="372" height="266" rx="10" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+  </g>
+  <text x="960" y="158" class="sans card-title">3. Local VM Overlay &amp; SeedSpec ISO</text>
+
+  <rect x="960" y="174" width="340" height="68" rx="8" fill="#0f172a" stroke="#26334d" stroke-width="1"/>
+  <text x="972" y="192" class="sans pill" fill="#5eead4">LINKED CoW OVERLAY</text>
+  <text x="972" y="211" class="mono code" fill="#cbd5e1">disk0.qcow2 → backing: cache/sha256/&lt;hex&gt;</text>
+  <text x="972" y="229" class="sans meta">Fast clone + OVMF VARS.qcow2 + swtpm</text>
+
+  <rect x="960" y="252" width="340" height="68" rx="8" fill="#0f172a" stroke="#f59e0b" stroke-width="1"/>
+  <text x="972" y="270" class="sans pill" fill="#fde68a">NODE-LOCAL SeedSpec ISO (0640)</text>
+  <text x="972" y="289" class="sans body">Built locally (cloud-init / autounattend XML)</text>
+  <text x="972" y="307" class="sans meta">Deleted with VM • Guest creds never on labd disk</text>
+
+  <rect x="960" y="330" width="340" height="58" rx="8" fill="#0f172a" stroke="#26334d" stroke-width="1"/>
+  <text x="972" y="348" class="sans pill" fill="#c7d2fe">RACE-FREE LRU CACHE EVICTION</text>
+  <text x="972" y="366" class="sans body">Holds per-sha256 lock + checks qemu-img info</text>
+  <text x="972" y="381" class="sans meta">Never evicts an image used by any local VM</text>
+
+  <!-- =================================================================== -->
+  <!-- BOTTOM BAND: MakeImage & CROSS-NODE ARCHIVE MULTIPART PIPELINE      -->
+  <!-- =================================================================== -->
+  <rect x="28" y="440" width="1304" height="372" rx="14" fill="#111827" stroke="#6366f1" stroke-width="1.3"/>
+  <rect x="44" y="454" width="522" height="22" rx="11" fill="#1e1b4b" stroke="#6366f1" stroke-width="0.9"/>
+  <text x="56" y="469" class="sans zone" fill="#c7d2fe">MakeImage, CATALOG BUILDS &amp; CROSS-NODE ARCHIVES — 64 MiB MULTIPART UPLOAD</text>
+
+  <!-- 5-Stage Horizontal Pipeline -->
+  <!-- Stage 1 -->
+  <g filter="url(#card-shadow)">
+    <rect x="44" y="492" width="234" height="220" rx="10" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+  </g>
+  <circle cx="66" cy="516" r="11" fill="#818cf8"/>
+  <text x="66" y="520" text-anchor="middle" class="sans num">1</text>
+  <text x="84" y="520" class="sans card-title">Safety &amp; Generalize</text>
+  <text x="58" y="546" class="sans body">• Take internal snapshot:</text>
+  <text x="68" y="564" class="mono code" fill="#fde68a">before-base-image</text>
+  <text x="58" y="586" class="sans body">• Run each pack's</text>
+  <text x="68" y="604" class="mono code" fill="#c7d2fe">pre_image_generalize</text>
+  <text x="58" y="626" class="sans body">• Windows: sysprep /oobe</text>
+  <text x="58" y="644" class="sans body">• Linux: cloud-init clean</text>
+  <text x="58" y="662" class="sans body">  + machine-id / SSH wipe</text>
+  <text x="58" y="694" class="sans meta">ADR-0004: source VM survives</text>
+
+  <line x1="278" y1="602" x2="300" y2="602" stroke="#818cf8" stroke-width="2" marker-end="url(#arr-indigo)"/>
+
+  <!-- Stage 2 -->
+  <g filter="url(#card-shadow)">
+    <rect x="304" y="492" width="238" height="220" rx="10" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+  </g>
+  <circle cx="326" cy="516" r="11" fill="#38bdf8"/>
+  <text x="326" y="520" text-anchor="middle" class="sans num">2</text>
+  <text x="344" y="520" class="sans card-title">Flatten or Pack .tar</text>
+  <text x="318" y="546" class="sans body">• MakeImage / Build:</text>
+  <text x="328" y="564" class="mono code" fill="#7dd3fc">qemu-img convert -O qcow2</text>
+  <text x="318" y="588" class="sans body">• Cross-Node Archive:</text>
+  <text x="328" y="606" class="mono code" fill="#7dd3fc">qemu-img -c + tar &gt;= 0.4.45</text>
+  <text x="318" y="626" class="sans body">  Bundles disk + NVRAM +</text>
+  <text x="318" y="644" class="sans body">  XML + swtpm/ (uncompressed)</text>
+  <text x="318" y="668" class="sans body">• Compute full-object SHA-256</text>
+  <text x="318" y="694" class="sans meta">Streamed RpcProgress &amp; RpcLog</text>
+
+  <line x1="542" y1="602" x2="564" y2="602" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arr-teal)"/>
+
+  <!-- Stage 3 -->
+  <g filter="url(#card-shadow)">
+    <rect x="568" y="492" width="236" height="220" rx="10" fill="#162033" stroke="#14b8a6" stroke-width="1.2"/>
+  </g>
+  <circle cx="590" cy="516" r="11" fill="#2dd4bf"/>
+  <text x="590" y="520" text-anchor="middle" class="sans num">3</text>
+  <text x="608" y="520" class="sans card-title">Start Upload Session</text>
+  <text x="582" y="546" class="mono code" fill="#5eead4">POST .../artifacts/uploads</text>
+  <text x="582" y="568" class="sans body">• Validates scoped UploadGrant</text>
+  <text x="582" y="586" class="sans body">  bound to (node, job, purpose)</text>
+  <text x="582" y="608" class="sans body">• Fixed uniform part size:</text>
+  <text x="592" y="626" class="mono code" fill="#fde68a">part_size_bytes = 64 MiB</text>
+  <text x="582" y="648" class="sans body">• Satisfies R2 rule 10048</text>
+  <text x="582" y="666" class="sans body">  (up to 640 GiB / 10k parts)</text>
+  <text x="582" y="694" class="sans meta">LocalFS: reserves bytes upfront</text>
+
+  <line x1="804" y1="602" x2="826" y2="602" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arr-teal)"/>
+
+  <!-- Stage 4 -->
+  <g filter="url(#card-shadow)">
+    <rect x="830" y="492" width="236" height="220" rx="10" fill="url(#r2-grad)" stroke="#14b8a6" stroke-width="1.3"/>
+  </g>
+  <circle cx="852" cy="516" r="11" fill="#2dd4bf"/>
+  <text x="852" y="520" text-anchor="middle" class="sans num">4</text>
+  <text x="870" y="520" class="sans card-title">Direct 64 MiB Parts</text>
+  <text x="844" y="546" class="mono code" fill="#5eead4">POST .../uploads/&#123;id&#125;/parts</text>
+  <text x="844" y="568" class="sans body">• 15m presigned UploadPart</text>
+  <text x="844" y="586" class="sans body">  PUT URLs (re-signed on resume)</text>
+  <text x="844" y="608" class="sans body">• object_client streams 64 MiB</text>
+  <text x="844" y="626" class="sans body">  parts directly to R2</text>
+  <text x="844" y="648" class="sans body">• Records each response ETag</text>
+  <text x="844" y="666" class="sans body">• LocalFS: PATCH into .staging/</text>
+  <text x="844" y="694" class="sans meta">Browser ISO/pack uses same flow</text>
+
+  <line x1="1066" y1="602" x2="1088" y2="602" stroke="#fbbf24" stroke-width="2" marker-end="url(#arr-amber)"/>
+
+  <!-- Stage 5 -->
+  <g filter="url(#card-shadow)">
+    <rect x="1092" y="492" width="224" height="220" rx="10" fill="#162033" stroke="#f59e0b" stroke-width="1.2"/>
+  </g>
+  <circle cx="1114" cy="516" r="11" fill="#fbbf24"/>
+  <text x="1114" y="520" text-anchor="middle" class="sans num">5</text>
+  <text x="1132" y="520" class="sans card-title">Verify, Promote &amp; Revert</text>
+  <text x="1106" y="546" class="mono code" fill="#fde68a">POST .../uploads/&#123;id&#125;/complete</text>
+  <text x="1106" y="568" class="sans body">• complete_multipart + check</text>
+  <text x="1116" y="586" class="mono code" fill="#cbd5e1">HeadObject.size == expected</text>
+  <text x="1106" y="608" class="sans body">• Promote DB row + hardlink</text>
+  <text x="1106" y="626" class="sans body">  into node cache (warm!)</text>
+  <text x="1106" y="648" class="sans body">• Revert &amp; delete</text>
+  <text x="1116" y="666" class="mono code" fill="#fde68a">before-base-image</text>
+  <text x="1106" y="694" class="sans meta">Restore rewrites OVMF paths</text>
+
+  <!-- Bottom Cross-Node Restore & GC Callout Strip -->
+  <rect x="44" y="728" width="1272" height="68" rx="10" fill="#0f172a" stroke="#26334d" stroke-width="1"/>
+  <text x="62" y="752" class="sans body">
+    <tspan fill="#5eead4" font-weight="700">Cross-Node Restore:</tspan>
+    <tspan dx="6">Any KVM node pulls archives/&lt;id&gt;.tar, verifies SHA-256, re-links golden (qemu-img -B), rewrites OVMF paths (FirmwareSet::detect()), restores swtpm.</tspan>
+  </text>
+  <text x="62" y="776" class="sans body">
+    <tspan fill="#fde68a" font-weight="700">Cleanup &amp; Durability:</tspan>
+    <tspan dx="6">TTL reaper aborts expired R2 multiparts &amp; orphan .staging/*.part; 1-day R2 lifecycle guarantees cleanup; RemoveExported errors keep archive intact.</tspan>
+  </text>
 </svg>

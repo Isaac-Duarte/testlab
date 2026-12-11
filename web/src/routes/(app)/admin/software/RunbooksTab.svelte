@@ -170,7 +170,10 @@
 							{#each supportedOses(r) as os (os)}
 								<span class="chip">{osLabelShort(os)}</span>
 							{/each}
-							<span>{r.manifest.params?.length ?? 0} params</span>
+							<span>
+								{r.manifest.params?.length ?? 0}
+								{(r.manifest.params?.length ?? 0) === 1 ? 'param' : 'params'}
+							</span>
 						</div>
 					</div>
 					<div class="row g-6">

@@ -30,10 +30,12 @@
 	const slotLabel = $derived(
 		ncap
 			? ncap.max_vms > 0
-				? `${ncap.running_vms} of ${ncap.max_vms} VM ${ncap.max_vms === 1 ? 'slot' : 'slots'}`
+				? `${ncap.running_vms} of ${ncap.max_vms} VM ${ncap.max_vms === 1 ? 'slot' : 'slots'} used`
 				: `${ncap.running_vms} running`
 			: ''
 	);
+	const slotsFull = $derived(!!ncap && ncap.max_vms > 0 && ncap.running_vms >= ncap.max_vms);
+	const isMacNode = $derived(node.provider === 'tart');
 </script>
 
 {#if detailed}
@@ -50,7 +52,7 @@
 			</div>
 			{#if online && ncap}
 				<span class="xs muted">
-					<span class="mono">{ncap.hostname}</span> · {ncap.cpu_threads} CPU threads · {slotLabel} used
+					<span class="mono">{ncap.hostname}</span> · {ncap.cpu_threads} CPU threads · {slotLabel}
 				</span>
 			{:else if node.last_seen_at}
 				<span class="xs muted" title={utcTitle(node.last_seen_at)}>
@@ -63,7 +65,7 @@
 			<div class="node-meters">
 				<div class="stack meter-col">
 					<div class="between-sm">
-						<span class="sm semi">RAM for macOS</span>
+						<span class="sm semi">RAM for {isMacNode ? 'macOS' : 'machines'}</span>
 						<span class="sm num">
 							{gb(ram.usedMib).replace(' GB', '')} of {gb(ram.poolMib)} used
 						</span>
@@ -92,7 +94,7 @@
 						segments={[{ value: diskUsed, kind: lvl(meterLevel(diskUsed, ncap.disk_total_gib)) }]}
 					/>
 					<span class="xs {ncap.disk_free_gib < 20 ? 'err-text' : 'muted'}">
-						{ncap.disk_free_gib} GB free · {slotLabel} used.
+						{ncap.disk_free_gib} GB free · {slotLabel}.
 					</span>
 				</div>
 			</div>
@@ -106,8 +108,8 @@
 			{/if}
 		{:else if !online}
 			<p class="xs muted">
-				Offline. Existing macOS machines stay intact and will be usable again once the Mac node
-				reconnects.
+				Offline. Existing {isMacNode ? 'macOS ' : ''}machines stay intact and will be usable again
+				once the node reconnects.
 			</p>
 		{:else}
 			<p class="xs muted">Connected. Waiting for the first capacity report…</p>
@@ -133,15 +135,14 @@
 				valueText="{gb(ram.usedMib)} of {gb(ram.poolMib)} used, {gb(ram.freeMib)} free"
 				segments={[{ value: ram.usedMib, kind: lvl(meterLevel(ram.usedMib, ram.poolMib)) }]}
 			/>
-			<span
-				class="xs {ram.freeMib < 8192 || ncap.running_vms >= ncap.max_vms ? 'err-text' : 'muted'}"
-			>
-				{gb(ram.freeMib)} free · {ncap.disk_free_gib} GB disk free · {slotLabel} used.
+			<span class="xs {ram.freeMib < 8192 || slotsFull ? 'err-text' : 'muted'}">
+				{gb(ram.freeMib)} free · {ncap.disk_free_gib} GB disk free · {slotLabel}.
 			</span>
 		{:else if !online}
 			<span class="xs muted" title={node.last_seen_at ? utcTitle(node.last_seen_at) : undefined}>
-				Offline{node.last_seen_at ? ` (last seen ${ago(node.last_seen_at)})` : ''}. macOS machines
-				resume when it reconnects.
+				Offline{node.last_seen_at ? ` (last seen ${ago(node.last_seen_at)})` : ''}. {isMacNode
+					? 'macOS machines'
+					: 'Machines'} resume when it reconnects.
 			</span>
 		{:else}
 			<span class="xs muted">Connected. Waiting for capacity report…</span>

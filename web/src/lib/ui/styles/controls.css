@@ -177,6 +177,26 @@
 select.input {
 	cursor: pointer;
 }
+input[type='file'].input {
+	height: auto;
+	min-height: var(--control-height);
+	padding: 5px 10px;
+	cursor: pointer;
+}
+input[type='file'].input::file-selector-button {
+	height: 24px;
+	padding: 0 10px;
+	margin-right: 10px;
+	border: 0;
+	border-radius: var(--radius-sm);
+	background: var(--secondary);
+	color: var(--secondary-foreground);
+	font: 500 12.5px/1 var(--font-sans);
+	cursor: pointer;
+}
+input[type='file'].input::file-selector-button:hover {
+	background: var(--secondary-hover);
+}
 textarea.input {
 	height: auto;
 	padding: 8px 12px;

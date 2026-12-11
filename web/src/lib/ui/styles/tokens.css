@@ -88,6 +88,10 @@ code,
 	gap: 20px;
 	align-items: flex-start;
 }
+.grow {
+	flex: 1 1 0%;
+	min-width: 0;
+}
 .split > .grow {
 	flex: 999 1 520px;
 	min-width: 0;
@@ -138,6 +142,9 @@ code,
 	border-top: 1px solid var(--border);
 	padding-top: 16px;
 }
+.g-2 {
+	gap: 2px;
+}
 .g-4 {
 	gap: 4px;
 }
@@ -152,6 +159,9 @@ code,
 }
 .g-12 {
 	gap: 12px;
+}
+.g-14 {
+	gap: 14px;
 }
 .g-16 {
 	gap: 16px;

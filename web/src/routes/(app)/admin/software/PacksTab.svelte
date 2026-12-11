@@ -119,7 +119,7 @@
 
 <section class="stack g-16" aria-label="Software packs">
 	<div class="between">
-		<p class="sm muted">
+		<p class="sm muted" style="flex:1 1 280px">
 			Reusable vendor-neutral software manifests. Secrets live in Profiles, never in packs or TOML.
 		</p>
 		<div class="row g-8">

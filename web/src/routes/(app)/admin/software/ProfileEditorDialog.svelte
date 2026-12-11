@@ -221,6 +221,7 @@
 
 <Dialog
 	bind:open
+	wide
 	title={isNew ? 'New pack profile' : `Edit profile “${profile?.name}”`}
 	description="Bind environment parameters, sealed secrets, help overrides, and OS artifact overrides."
 >
@@ -527,7 +528,8 @@
 	.editor-body {
 		max-height: 60vh;
 		overflow-y: auto;
-		padding-right: 2px;
+		padding: 4px 6px 4px 4px;
+		margin: -4px -6px -4px -4px;
 	}
 	.two-col {
 		display: grid;

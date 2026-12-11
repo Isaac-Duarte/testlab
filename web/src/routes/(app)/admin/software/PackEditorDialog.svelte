@@ -326,6 +326,7 @@
 
 <Dialog
 	bind:open
+	wide
 	title={isNew ? 'New software pack' : readOnly ? `Inspect ${pack?.name}` : `Edit ${pack?.name}`}
 	description={readOnly
 		? 'Managed by packs_dir GitOps (read-only). Edit the .pack.toml file and run Sync.'
@@ -922,7 +923,8 @@
 	.editor-body {
 		max-height: 58vh;
 		overflow-y: auto;
-		padding-right: 2px;
+		padding: 4px 6px 4px 4px;
+		margin: -4px -6px -4px -4px;
 	}
 	.two-col {
 		display: grid;

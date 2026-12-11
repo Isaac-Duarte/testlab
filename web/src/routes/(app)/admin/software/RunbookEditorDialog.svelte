@@ -122,6 +122,7 @@
 
 <Dialog
 	bind:open
+	wide
 	title={isNew ? 'New runbook' : readOnly ? `Inspect ${runbook?.name}` : `Edit ${runbook?.name}`}
 	description={readOnly
 		? 'Managed by packs_dir GitOps (read-only).'
@@ -227,7 +228,7 @@
 							placeholder="Label"
 							aria-label="Parameter label"
 						/>
-						<div class="row g-6">
+						<div class="kind-cell">
 							<select
 								class="input sm"
 								disabled={readOnly}
@@ -241,7 +242,12 @@
 								<option value="enum">enum</option>
 							</select>
 							{#if !readOnly}
-								<button type="button" class="btn btn-red btn-sm" onclick={() => removeParam(idx)}>
+								<button
+									type="button"
+									class="btn btn-red btn-sm"
+									aria-label="Remove parameter"
+									onclick={() => removeParam(idx)}
+								>
 									×
 								</button>
 							{/if}
@@ -336,7 +342,18 @@
 	.editor-body {
 		max-height: 60vh;
 		overflow-y: auto;
-		padding-right: 2px;
+		padding: 4px 6px 4px 4px;
+		margin: -4px -6px -4px -4px;
+	}
+	.kind-cell {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		flex-wrap: nowrap;
+	}
+	.kind-cell select {
+		flex: 1 1 0%;
+		min-width: 0;
 	}
 	.two-col {
 		display: grid;

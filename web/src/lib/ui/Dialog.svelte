@@ -9,6 +9,7 @@
 		title,
 		description,
 		alert = false,
+		wide = false,
 		initialFocus,
 		children,
 		actions
@@ -17,6 +18,8 @@
 		title: string;
 		description?: string;
 		alert?: boolean;
+		/** Wider container (640px) for multi-column editor forms. */
+		wide?: boolean;
 		/** Element to focus when it opens (e.g. the type-to-confirm field). Default: first focusable. */
 		initialFocus?: () => HTMLElement | null | undefined;
 		children?: Snippet;
@@ -36,7 +39,7 @@
 	<AlertDialog.Root bind:open>
 		<AlertDialog.Portal>
 			<AlertDialog.Overlay class="overlay" />
-			<AlertDialog.Content class="dialog" onOpenAutoFocus={focusFirst}>
+			<AlertDialog.Content class="dialog {wide ? 'dialog-wide' : ''}" onOpenAutoFocus={focusFirst}>
 				<AlertDialog.Title class="dialog-title">{title}</AlertDialog.Title>
 				{#if description}<AlertDialog.Description class="body">
 						{description}
@@ -50,7 +53,7 @@
 	<Dialog.Root bind:open>
 		<Dialog.Portal>
 			<Dialog.Overlay class="overlay" />
-			<Dialog.Content class="dialog" onOpenAutoFocus={focusFirst}>
+			<Dialog.Content class="dialog {wide ? 'dialog-wide' : ''}" onOpenAutoFocus={focusFirst}>
 				<Dialog.Title class="dialog-title">{title}</Dialog.Title>
 				{#if description}<Dialog.Description class="body">{description}</Dialog.Description>{/if}
 				{@render children?.()}

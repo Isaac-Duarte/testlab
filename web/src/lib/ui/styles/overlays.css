@@ -26,6 +26,9 @@
 	flex-direction: column;
 	gap: 16px;
 }
+.dialog.dialog-wide {
+	width: min(640px, calc(100% - 32px));
+}
 .dialog h2,
 .dialog .dialog-title {
 	font-size: 18px;

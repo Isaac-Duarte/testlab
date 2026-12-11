@@ -109,6 +109,7 @@ impl MockS3Server {
     async fn start() -> Self {
         let state = MockS3State::default();
         let router = Router::new()
+            .route("/{bucket}", axum::routing::post(s3_bucket_post))
             .route(
                 "/{bucket}/{*key}",
                 axum_get(s3_get)
@@ -277,6 +278,32 @@ async fn s3_put(
         return resp;
     }
 
+    if let Some(copy_src) = headers
+        .get("x-amz-copy-source")
+        .and_then(|v| v.to_str().ok())
+    {
+        let decoded = copy_src.trim_start_matches('/');
+        let Some(src_key) = decoded.strip_prefix(&format!("{bucket}/")) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let mut objs = st.objects.lock().await;
+        let Some(data) = objs.get(src_key).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        objs.insert(key, data);
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <CopyObjectResult>\
+              <ETag>\"copy-etag\"</ETag>\
+              <LastModified>2024-01-01T00:00:00.000Z</LastModified>\
+            </CopyObjectResult>";
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/xml")],
+            xml,
+        )
+            .into_response();
+    }
+
     st.objects.lock().await.insert(key, body.to_vec());
     let mut resp = StatusCode::OK.into_response();
     resp.headers_mut()
@@ -343,6 +370,45 @@ async fn s3_post(
             .into_response();
     }
     StatusCode::BAD_REQUEST.into_response()
+}
+
+async fn s3_bucket_post(
+    AxumState(st): AxumState<MockS3State>,
+    AxumPath(bucket): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if bucket != TEST_BUCKET {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let text = String::from_utf8_lossy(&body);
+    let mut deleted = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(start) = rest.find("<Key>") {
+        rest = &rest[start + 5..];
+        let Some(end) = rest.find("</Key>") else {
+            break;
+        };
+        let key = rest[..end].to_owned();
+        rest = &rest[end + 6..];
+        st.objects.lock().await.remove(&key);
+        deleted.push(key);
+    }
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+    );
+    for k in deleted {
+        xml.push_str("<Deleted><Key>");
+        xml.push_str(&k);
+        xml.push_str("</Key></Deleted>");
+    }
+    xml.push_str("</DeleteResult>");
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml")],
+        xml,
+    )
+        .into_response()
 }
 
 async fn s3_delete(
@@ -2422,5 +2488,289 @@ async fn loopback_ws_guest_script_runner_packs_scrub_utf16le_generalize_and_runb
     assert!(
         pushed_generalize || generalize_ran.load(Ordering::SeqCst),
         "pre_image_generalize must execute on the remote WS worker"
+    );
+}
+
+// ===========================================================================
+// Scenario 8: R2 browser uploads without upfront sha256 + direct pack PUT replication
+// ===========================================================================
+
+#[tokio::test]
+async fn loopback_ws_r2_browser_uploads_without_upfront_sha256_and_direct_pack_put_replication() {
+    let cluster = LoopbackCluster::start(ClusterOpts {
+        use_r2: true,
+        use_real_library: true,
+        part_size_bytes: Some(4096),
+        ..ClusterOpts::default()
+    })
+    .await;
+    let mock_s3 = cluster.s3.as_ref().unwrap();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Browser-style R2 ISO upload omitting `sha256` on StartUploadRequest -> uploads to
+    // `library/uploads/<uuid>.iso` and server-side CopyObjects to `library/sha256/<hex>.iso`.
+    let iso_payload: Vec<u8> = (0..(4096 + 777)).map(|i| ((i * 13) % 251) as u8).collect();
+    let iso_sha = hex::encode(Sha256::digest(&iso_payload));
+    let (s, start_iso) = post(
+        &cluster.app,
+        "/api/images/uploads",
+        ALICE,
+        json!({
+            "purpose": "iso",
+            "size_bytes": iso_payload.len(),
+            "catalog_id": "win11-24h2",
+            "file_name": "win11.iso",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{start_iso}");
+    let iso_up_id = start_iso["upload_id"].as_str().unwrap();
+    let (s, signed) = post(
+        &cluster.app,
+        &format!("/api/images/uploads/{iso_up_id}/parts"),
+        ALICE,
+        json!({ "part_numbers": [1, 2] }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{signed}");
+    let mut parts = Vec::new();
+    for p in signed["parts"].as_array().unwrap() {
+        let num = p["part_number"].as_u64().unwrap() as usize;
+        let url = p["url"].as_str().unwrap();
+        let start = (num - 1) * 4096;
+        let end = (start + 4096).min(iso_payload.len());
+        let resp = http
+            .put(url)
+            .body(iso_payload[start..end].to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp.headers()[header::ETAG].to_str().unwrap().to_owned();
+        parts.push(json!({ "part_number": num, "etag": etag }));
+    }
+    let (s, iso_done) = post(
+        &cluster.app,
+        &format!("/api/images/uploads/{iso_up_id}/complete"),
+        ALICE,
+        json!({ "sha256": iso_sha, "parts": parts }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{iso_done}");
+    let canonical_iso_key = crate::artifacts::iso_key(&iso_sha).unwrap();
+    assert_eq!(iso_done["path"], canonical_iso_key);
+    assert_eq!(
+        mock_s3.get_object(&canonical_iso_key).await.as_deref(),
+        Some(iso_payload.as_slice())
+    );
+    // Worker download redirects 302 to the canonical R2 key.
+    let dl_iso = cluster
+        .worker_a
+        .clients
+        .control_request(
+            reqwest::Method::GET,
+            &format!("/api/node/artifacts/{iso_sha}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_iso.status(), StatusCode::FOUND);
+
+    // 2. Verify a >= 5 GiB browser ISO retained under `library/uploads/<id>.iso` in `images.path`
+    // is honored by BOTH `GET /api/node/artifacts/{sha256}` AND `DELETE /api/images/{id}`!
+    let big_bytes = b"simulated-large-iso-over-5gib".to_vec();
+    let big_sha = hex::encode(Sha256::digest(&big_bytes));
+    let big_key = format!("library/uploads/{}.iso", Uuid::new_v4());
+    mock_s3.put_object(&big_key, big_bytes.clone()).await;
+    let big_id = Uuid::new_v4();
+    crate::images::store::insert_image(
+        &cluster.app.state.db,
+        &crate::images::store::ImageRecord {
+            image: Image {
+                id: big_id,
+                catalog_id: "win11-24h2".into(),
+                kind: ImageKind::Iso,
+                name: "Large Browser ISO".into(),
+                path: big_key.clone(),
+                state: ImageState::Ready,
+                size_bytes: Some(big_bytes.len() as u64),
+                sha256: Some(big_sha.clone()),
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: db::now(),
+                custom: None,
+                baked_packs: vec![],
+            },
+            source_url: None,
+            built_from: None,
+        },
+    )
+    .await
+    .unwrap();
+    let dl_big = cluster
+        .worker_a
+        .clients
+        .control_request(
+            reqwest::Method::GET,
+            &format!("/api/node/artifacts/{big_sha}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_big.status(), StatusCode::FOUND);
+    assert!(
+        dl_big.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .contains(&big_key),
+        "302 Location must use recorded R2 key {big_key}"
+    );
+    let (s, _) = call(
+        &cluster.app,
+        "DELETE",
+        &format!("/api/images/{big_id}"),
+        Some(ALICE),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(
+        mock_s3.get_object(&big_key).await.is_none(),
+        "deleting image must remove recorded R2 key {big_key}"
+    );
+
+    // 3. Browser-style R2 pack artifact upload omitting `sha256` on StartUploadRequest ->
+    // `packs/pending/<uuid>` copied to canonical `packs/sha256/<hex>` + pending deleted!
+    let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/examples/controlup-edge-dx.pack.toml");
+    let example_toml = std::fs::read_to_string(&example_path).unwrap();
+    let import_req = Request::builder()
+        .method("POST")
+        .uri("/api/packs/import")
+        .header(TEST_USER_HEADER, ALICE)
+        .header(header::CONTENT_TYPE, "application/toml")
+        .body(Body::from(example_toml))
+        .unwrap();
+    let import_resp = cluster
+        .app
+        .router
+        .clone()
+        .oneshot(import_req)
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let pack_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(import_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pack_id = pack_val["id"].as_str().unwrap();
+
+    let mut pack_bytes = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1".to_vec();
+    pack_bytes.resize(5000, 0x42);
+    let pack_sha = hex::encode(Sha256::digest(&pack_bytes));
+    let (s, start_pack) = post(
+        &cluster.app,
+        "/api/packs/uploads",
+        ALICE,
+        json!({
+            "purpose": "pack_artifact",
+            "size_bytes": pack_bytes.len(),
+            "pack_id": pack_id,
+            "os": "windows",
+            "file_name": "EdgeDX.msi",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{start_pack}");
+    let pack_up_id = start_pack["upload_id"].as_str().unwrap();
+    let (s, signed_p) = post(
+        &cluster.app,
+        &format!("/api/packs/uploads/{pack_up_id}/parts"),
+        ALICE,
+        json!({ "part_numbers": [1, 2] }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{signed_p}");
+    let mut pack_parts = Vec::new();
+    for p in signed_p["parts"].as_array().unwrap() {
+        let num = p["part_number"].as_u64().unwrap() as usize;
+        let url = p["url"].as_str().unwrap();
+        let start = (num - 1) * 4096;
+        let end = (start + 4096).min(pack_bytes.len());
+        let resp = http
+            .put(url)
+            .body(pack_bytes[start..end].to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp.headers()[header::ETAG].to_str().unwrap().to_owned();
+        pack_parts.push(json!({ "part_number": num, "etag": etag }));
+    }
+    let (s, pack_done) = post(
+        &cluster.app,
+        &format!("/api/packs/uploads/{pack_up_id}/complete"),
+        ALICE,
+        json!({ "sha256": pack_sha, "parts": pack_parts }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{pack_done}");
+    let canonical_pack_key = crate::artifacts::pack_key(&pack_sha).unwrap();
+    assert_eq!(
+        mock_s3.get_object(&canonical_pack_key).await.as_deref(),
+        Some(pack_bytes.as_slice())
+    );
+    assert!(
+        mock_s3
+            .state
+            .objects
+            .lock()
+            .await
+            .keys()
+            .all(|k| !k.starts_with("packs/pending/")),
+        "pending pack key must be deleted after server-side copy"
+    );
+
+    // 4. Direct PUT `/api/packs/{id}/artifacts/linux` in R2 mode replicates to R2 and serves 302!
+    let direct_bytes = b"#!/bin/sh\necho replicated-to-r2\n".to_vec();
+    let direct_sha = hex::encode(Sha256::digest(&direct_bytes));
+    let put_req = Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "/api/packs/{pack_id}/artifacts/linux?file_name=install.sh"
+        ))
+        .header(TEST_USER_HEADER, ALICE)
+        .body(Body::from(direct_bytes.clone()))
+        .unwrap();
+    let put_resp = cluster.app.router.clone().oneshot(put_req).await.unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let direct_key = crate::artifacts::pack_key(&direct_sha).unwrap();
+    assert_eq!(
+        mock_s3.get_object(&direct_key).await.as_deref(),
+        Some(direct_bytes.as_slice()),
+        "direct PUT pack artifact must replicate to R2"
+    );
+    let dl_pack = cluster
+        .worker_a
+        .clients
+        .control_request(
+            reqwest::Method::GET,
+            &format!("/api/node/artifacts/pack/{direct_sha}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        dl_pack.status(),
+        StatusCode::FOUND,
+        "worker pack download must 302 to R2 after direct PUT"
     );
 }

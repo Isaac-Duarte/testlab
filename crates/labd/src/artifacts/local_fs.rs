@@ -152,6 +152,13 @@ impl ArtifactStore for LocalFsArtifactStore {
         }
     }
 
+    async fn copy(&self, from: &str, to: &str) -> LabResult<()> {
+        let (src_kind, src) = self.resolve_key(from)?;
+        self.storage.require(src_kind)?;
+        let _ = self.put_local_file(to, &src).await?;
+        Ok(())
+    }
+
     async fn list(&self, prefix: &str) -> LabResult<Vec<ArtifactMeta>> {
         let trimmed = prefix.trim().trim_start_matches('/').trim_end_matches('/');
         let roots: Vec<(String, StorageKind, PathBuf)> = if trimmed.is_empty() {

@@ -109,6 +109,17 @@ pub fn pack_key(sha256: &str) -> LabResult<String> {
     Ok(format!("packs/sha256/{hex}"))
 }
 
+/// Check whether `key` is a valid R2 image object key under `goldens/` or `library/` (safe
+/// against traversal or local filesystem paths).
+#[must_use]
+pub fn is_valid_r2_image_key(key: &str) -> bool {
+    (key.starts_with("library/") || key.starts_with("goldens/"))
+        && !key.starts_with('/')
+        && !key.contains("..")
+        && !key.contains('\\')
+        && !key.chars().any(char::is_whitespace)
+}
+
 /// Unified central artifact store abstraction (`R2ArtifactStore` primary + `LocalFsArtifactStore`
 /// fallback, §6.1).
 #[async_trait]
@@ -125,6 +136,10 @@ pub trait ArtifactStore: Send + Sync {
 
     /// Delete an object by key (idempotent if already absent).
     async fn delete(&self, key: &str) -> LabResult<()>;
+
+    /// Server-side copy an object from `from` to `to` (used to promote pending R2 uploads ≤ 5 GiB
+    /// into canonical content-addressed keys when `sha256` is computed during streaming).
+    async fn copy(&self, from: &str, to: &str) -> LabResult<()>;
 
     /// List objects under `prefix`.
     async fn list(&self, prefix: &str) -> LabResult<Vec<ArtifactMeta>>;

@@ -27,7 +27,8 @@ use uuid::Uuid;
 use crate::api::nodes::{OptionalPeer, authenticate_node};
 use crate::artifacts::{
     ArtifactDownload, CompletedUploadInfo, PRESIGNED_URL_TTL, PendingUploadMeta,
-    UPLOAD_SESSION_TTL, archive_key, golden_key, iso_key, normalize_sha256, pack_key,
+    UPLOAD_SESSION_TTL, archive_key, golden_key, is_valid_r2_image_key, iso_key, normalize_sha256,
+    pack_key,
 };
 use crate::auth::{CurrentUser, extract_bearer};
 use crate::config::ArtifactBackend;
@@ -46,6 +47,9 @@ const MAX_SIGN_PARTS_BATCH: usize = 100;
 
 /// Maximum ISO upload size (64 GiB safety ceiling).
 const MAX_ISO_UPLOAD_BYTES: u64 = 64 << 30;
+
+/// Cloudflare R2 / S3 single-request `CopyObject` upper bound (5 GiB).
+const R2_COPY_OBJECT_LIMIT_BYTES: u64 = 5 << 30;
 
 /// Query string for `PATCH .../uploads/{id}?offset=<bytes>`.
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -182,17 +186,29 @@ pub async fn node_download_artifact(
     // 1. Authorized `ready` golden or ISO image in `images`.
     match image_store::find_ready_image_by_sha256(&st.db, &sha256).await {
         Ok(Some(rec)) => {
-            let key_res = match rec.image.kind {
-                ImageKind::Golden => golden_key(&sha256),
-                ImageKind::Iso => iso_key(&sha256),
-            };
-            let key = match key_res {
-                Ok(k) => k,
-                Err(e) => return AppError::from(e).into_response(),
-            };
             let action = if st.artifacts.backend() == ArtifactBackend::R2 {
+                let key = if is_valid_r2_image_key(&rec.image.path) {
+                    rec.image.path.clone()
+                } else {
+                    let key_res = match rec.image.kind {
+                        ImageKind::Golden => golden_key(&sha256),
+                        ImageKind::Iso => iso_key(&sha256),
+                    };
+                    match key_res {
+                        Ok(k) => k,
+                        Err(e) => return AppError::from(e).into_response(),
+                    }
+                };
                 st.artifacts.download_action(&key).await
             } else {
+                let key_res = match rec.image.kind {
+                    ImageKind::Golden => golden_key(&sha256),
+                    ImageKind::Iso => iso_key(&sha256),
+                };
+                let key = match key_res {
+                    Ok(k) => k,
+                    Err(e) => return AppError::from(e).into_response(),
+                };
                 // LocalFS: prefer the recorded image file path when present on disk (supporting
                 // existing catalog/registered files as well as sha256-addressed uploads), always
                 // enforcing Storage removable-mount guards.
@@ -720,9 +736,20 @@ async fn finalize_upload_blob(
                     session.max_bytes,
                 )
                 .await?;
+            let resolved_key = if session.object_key != final_object_key
+                && size_bytes < R2_COPY_OBJECT_LIMIT_BYTES
+            {
+                st.artifacts
+                    .copy(&session.object_key, &final_object_key)
+                    .await?;
+                let _ = st.artifacts.delete(&session.object_key).await;
+                final_object_key
+            } else {
+                session.object_key.clone()
+            };
             let _ = db::delete_upload_session(&st.db, session.id).await;
             Ok(FinalizedBlob {
-                object_key: session.object_key.clone(),
+                object_key: resolved_key,
                 local_path: None,
                 sha256,
                 size_bytes,
@@ -1117,15 +1144,14 @@ pub async fn start_iso_upload(
     {
         return Err(crate::images::download::mismatch(entry.name(), published, claimed).into());
     }
-    // In R2 mode, content-addressed key requires sha256 upfront so multipart targets the final key.
+    // When sha256 is omitted upfront (e.g. single-pass browser streaming), upload to a unique
+    // `library/uploads/<uuid>.iso` key; `complete` promotes < 5 GiB ISOs to `library/sha256/<hex>.iso`
+    // via server-side CopyObject and keeps `library/uploads/<uuid>.iso` recorded in `images.path`
+    // for ISOs >= 5 GiB.
     let object_key = match expected_sha256.as_deref() {
         Some(sha) => iso_key(sha)?,
         None if st.artifacts.backend() == ArtifactBackend::R2 => {
-            return Err(LabError::invalid(
-                "sha256 is required when starting an R2 ISO upload",
-                Some("Compute the file's SHA-256 before starting the upload."),
-            )
-            .into());
+            format!("library/uploads/{}.iso", Uuid::new_v4())
         }
         None => format!("library/pending/{}.iso", Uuid::new_v4()),
     };
@@ -1429,15 +1455,11 @@ pub async fn start_pack_upload(
         .into());
     }
 
+    // Packs are capped at 2 GiB (well below R2's 5 GiB CopyObject limit), so when sha256 is
+    // omitted upfront (e.g. single-pass browser streaming), upload to `packs/pending/<uuid>` and
+    // server-side copy to canonical `packs/sha256/<hex>` on `complete`.
     let object_key = match expected_sha256.as_deref() {
         Some(sha) => pack_key(sha)?,
-        None if st.artifacts.backend() == ArtifactBackend::R2 => {
-            return Err(LabError::invalid(
-                "sha256 is required when starting an R2 pack artifact upload",
-                Some("Compute the artifact's SHA-256 before starting the upload."),
-            )
-            .into());
-        }
         None => format!("packs/pending/{}", Uuid::new_v4()),
     };
 

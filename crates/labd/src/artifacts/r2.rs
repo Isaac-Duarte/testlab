@@ -136,6 +136,15 @@ impl ArtifactStore for R2ArtifactStore {
         }
     }
 
+    async fn copy(&self, from: &str, to: &str) -> LabResult<()> {
+        let src = Self::obj_path(from)?;
+        let dst = Self::obj_path(to)?;
+        self.client
+            .copy(&src, &dst)
+            .await
+            .map_err(|e| Self::map_err("copy", to, &e))
+    }
+
     async fn list(&self, prefix: &str) -> LabResult<Vec<ArtifactMeta>> {
         let trimmed = prefix.trim().trim_start_matches('/');
         let parsed = if trimmed.is_empty() {
@@ -476,5 +485,28 @@ mod tests {
             Some("up-123")
         );
         assert!(part_query.contains_key("X-Amz-Signature"));
+    }
+
+    #[test]
+    fn r2_from_config_fails_fast_on_missing_secret_access_key_file() {
+        let cfg = ArtifactsConfig {
+            backend: ArtifactBackend::R2,
+            endpoint: Some("https://acct123.r2.cloudflarestorage.com".into()),
+            bucket: Some("testlab-artifacts".into()),
+            region: "auto".into(),
+            access_key_id: Some("AKIA_TEST_KEY".into()),
+            secret_access_key: None,
+            secret_access_key_file: Some(PathBuf::from("/nonexistent/r2-secret-key")),
+            allow_http: false,
+            test_part_size_bytes: None,
+        };
+        let err = R2ArtifactStore::from_config(&cfg)
+            .err()
+            .expect("missing secret_access_key_file must fail fast");
+        assert!(
+            err.to_string().contains("secret_access_key_file")
+                || err.to_string().contains("/nonexistent/r2-secret-key"),
+            "unexpected error: {err}"
+        );
     }
 }

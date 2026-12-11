@@ -255,6 +255,13 @@ async fn main() -> anyhow::Result<()> {
         "starting labd"
     );
 
+    // Fail fast at startup if `[artifacts] backend = "r2"` is misconfigured (e.g. unreadable
+    // `secret_access_key_file` or invalid R2 settings) instead of silently falling back to LocalFS.
+    if config.artifacts.backend == labd::config::ArtifactBackend::R2 {
+        labd::artifacts::R2ArtifactStore::from_config(&config.artifacts)
+            .context("failed to initialize configured [artifacts] R2 backend")?;
+    }
+
     // Enforce single-active controller invariant before opening the pool or mutating DB state (§4.3).
     let leader_lock = db::LeaderLock::acquire(&config.database_url)
         .await

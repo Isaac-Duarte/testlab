@@ -1093,14 +1093,18 @@ impl ImageLibrary {
         }
         if img.managed && !img.path.is_empty() {
             if st.artifacts.backend() == crate::config::ArtifactBackend::R2 {
-                if let Some(sha) = img.sha256.as_deref() {
-                    let key_res = match img.kind {
-                        ImageKind::Golden => crate::artifacts::golden_key(sha),
-                        ImageKind::Iso => crate::artifacts::iso_key(sha),
-                    };
-                    if let Ok(key) = key_res {
-                        let _ = st.artifacts.delete(&key).await;
-                    }
+                let target_key = if crate::artifacts::is_valid_r2_image_key(&img.path) {
+                    Some(img.path.clone())
+                } else {
+                    img.sha256.as_deref().and_then(|sha| match img.kind {
+                        ImageKind::Golden => crate::artifacts::golden_key(sha).ok(),
+                        ImageKind::Iso => crate::artifacts::iso_key(sha).ok(),
+                    })
+                };
+                if let Some(key) = target_key
+                    && let Err(e) = st.artifacts.delete(&key).await
+                {
+                    tracing::warn!(%key, error = %e, "failed to delete R2 image object");
                 }
             } else {
                 let p = Path::new(&img.path);

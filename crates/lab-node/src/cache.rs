@@ -147,9 +147,11 @@ impl ArtifactClientConfig {
 /// 1. `control_client`: pinned to `server_url` (HTTPS, loopback HTTP, or `--insecure-http`),
 ///    sends `Authorization: Bearer labnode_...` (and optional CF Service Token), and uses
 ///    `redirect::Policy::none()` so `302` presigned redirects never leak bearer credentials.
-/// 2. `object_client`: zero auth headers, `redirect::Policy::none()`, HTTPS-only unless explicit
-///    `--allow-storage-origin`, wired with [`SafeDnsResolver`], and validates every presigned URL
-///    against `Welcome.artifact_storage_origin` via [`validate_storage_origin`].
+/// 2. `object_client`: zero auth headers, `redirect::Policy::none()`, HTTPS-only, and ALWAYS
+///    wired with [`SafeDnsResolver`]. A separate `local_object_client` (still zero auth headers
+///    and `redirect::Policy::none()`) is used **only** for URLs whose `(scheme, host, port)`
+///    matches both `Welcome.artifact_storage_origin` and the operator's explicit
+///    `--allow-storage-origin` opt-in.
 pub struct ArtifactHttpClients {
     server_base: String,
     token: Zeroizing<String>,
@@ -159,6 +161,7 @@ pub struct ArtifactHttpClients {
     artifact_chunk_bytes: AtomicU64,
     control_client: reqwest::Client,
     object_client: reqwest::Client,
+    local_object_client: Option<reqwest::Client>,
     max_retries: usize,
     retry_min_delay: Duration,
     retry_max_delay: Duration,
@@ -173,10 +176,14 @@ impl ArtifactHttpClients {
         }
 
         let control_client = build_client(cfg.ca_cert.as_deref(), false)?;
-        // SafeDnsResolver is ALWAYS wired on object_client unless the operator explicitly opted
-        // into a local `--allow-storage-origin` (which is still origin-pinned on every URL).
-        let use_safe_dns = cfg.allow_storage_origin.is_none();
-        let object_client = build_client(cfg.ca_cert.as_deref(), use_safe_dns)?;
+        // SafeDnsResolver is ALWAYS wired on `object_client`. Only URLs explicitly matching
+        // `--allow-storage-origin` are routed to `local_object_client`.
+        let object_client = build_client(cfg.ca_cert.as_deref(), true)?;
+        let local_object_client = if cfg.allow_storage_origin.is_some() {
+            Some(build_client(cfg.ca_cert.as_deref(), false)?)
+        } else {
+            None
+        };
 
         Ok(Self {
             server_base,
@@ -187,6 +194,7 @@ impl ArtifactHttpClients {
             artifact_chunk_bytes: AtomicU64::new(DEFAULT_ARTIFACT_CHUNK_BYTES),
             control_client,
             object_client,
+            local_object_client,
             max_retries: cfg.max_retries,
             retry_min_delay: cfg.retry_min_delay,
             retry_max_delay: cfg.retry_max_delay,
@@ -244,6 +252,11 @@ impl ArtifactHttpClients {
     /// Validate a presigned object URL against `Welcome.artifact_storage_origin` (and optional
     /// `--allow-storage-origin`) and return the parsed URL if permitted.
     pub fn validate_object_url(&self, raw_url: &str) -> LabResult<reqwest::Url> {
+        self.validate_object_url_with_scope(raw_url)
+            .map(|(url, _)| url)
+    }
+
+    fn validate_object_url_with_scope(&self, raw_url: &str) -> LabResult<(reqwest::Url, bool)> {
         let welcome_origin = self.welcome_storage_origin().ok_or_else(|| {
             LabError::forbidden(
                 "Refusing object-storage URL: controller did not advertise artifact_storage_origin",
@@ -268,18 +281,25 @@ impl ArtifactHttpClients {
             validate_url_syntax(parsed.as_str(), false)?;
         }
 
-        Ok(parsed)
+        Ok((parsed, explicitly_allowed))
     }
 
-    /// Build a zero-auth request on `object_client` after validating `raw_url` against the
-    /// pinned storage origin and SSRF policy.
+    /// Build a zero-auth request on `object_client` (always wired with [`SafeDnsResolver`]) or,
+    /// ONLY when the URL matches explicit `--allow-storage-origin`, on `local_object_client`.
     pub fn object_request(
         &self,
         method: reqwest::Method,
         raw_url: &str,
     ) -> LabResult<reqwest::RequestBuilder> {
-        let url = self.validate_object_url(raw_url)?;
-        Ok(self.object_client.request(method, url))
+        let (url, explicitly_allowed) = self.validate_object_url_with_scope(raw_url)?;
+        let client = if explicitly_allowed {
+            self.local_object_client
+                .as_ref()
+                .unwrap_or(&self.object_client)
+        } else {
+            &self.object_client
+        };
+        Ok(client.request(method, url))
     }
 
     pub(crate) fn retry_backoff(&self) -> backon::ExponentialBackoff {
@@ -2175,6 +2195,53 @@ mod tests {
             clients2
                 .validate_object_url("http://acct.r2.cloudflarestorage.com/bucket/key")
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn safe_dns_resolver_remains_active_for_non_matching_origins_when_allow_origin_set() {
+        // Operator opts into a specific LAN MinIO origin, while controller advertises a different
+        // HTTPS hostname (which could attempt DNS rebinding to loopback/RFC1918/metadata).
+        let mut cfg = ArtifactClientConfig::new("https://lab.example.com", "tok");
+        cfg.allow_storage_origin = Some("http://10.0.0.5:9000".into());
+        cfg.welcome_storage_origin = Some("https://acct.r2.cloudflarestorage.com".into());
+        let clients = ArtifactHttpClients::new(cfg).unwrap();
+
+        // Non-matching public HTTPS URL is NOT flagged as explicitly_allowed, so object_request
+        // routes through `object_client` (which ALWAYS carries SafeDnsResolver).
+        let (_, explicitly_allowed) = clients
+            .validate_object_url_with_scope("https://acct.r2.cloudflarestorage.com/bucket/obj")
+            .unwrap();
+        assert!(!explicitly_allowed);
+
+        // Even with allow_storage_origin set, a different private origin advertised by Welcome
+        // is still rejected outright!
+        clients.apply_welcome(&WelcomeInfo {
+            labd_instance_id: "inst".into(),
+            effective_max_vms: None,
+            memory_reserve_mib: 0,
+            artifact_chunk_bytes: DEFAULT_ARTIFACT_CHUNK_BYTES,
+            artifact_storage_origin: Some("https://169.254.169.254".into()),
+        });
+        assert!(
+            clients
+                .validate_object_url("https://169.254.169.254/latest/meta-data/")
+                .is_err()
+        );
+
+        // Verify `object_client` itself enforces SafeDnsResolver (blocks 127.0.0.1 at DNS layer
+        // even if a request were sent directly to a local listener).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let err = clients
+            .object_client
+            .get(format!("http://localhost:{port}/probe"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            err.is_connect() || err.to_string().contains("blocked"),
+            "{err}"
         );
     }
 }

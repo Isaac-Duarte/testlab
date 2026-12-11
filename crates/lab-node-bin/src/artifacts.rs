@@ -381,6 +381,15 @@ impl NodeHooks for ArtifactNodeHooks {
         .await
         .map_err(RpcError::from)?;
 
+        // Make staged file read-only (0444) so `cache.install_local_file` can hardlink in O(1)
+        // on ext4 (same UID + same mount under `fs.protected_hardlinks=1`) instead of doing a
+        // full sparse copy right before deleting `staged`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o444));
+        }
+
         // Warm local cache immediately with the flattened golden image (§6.5).
         match self
             .cache

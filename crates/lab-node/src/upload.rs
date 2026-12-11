@@ -506,6 +506,9 @@ async fn upload_chunked(
 ) -> LabResult<()> {
     let chunk_size = chunk_size.clamp(1, DEFAULT_ARTIFACT_CHUNK_BYTES);
     let mut offset = 0u64;
+    // Keep retry budget across outer-loop iterations; reset ONLY when `offset` strictly advances
+    // so repeated failures where `HEAD` returns the same `Upload-Offset` terminate cleanly.
+    let mut backoff = clients.retry_backoff();
 
     while offset < size_bytes {
         if cancel.is_cancelled() {
@@ -516,7 +519,6 @@ async fn upload_chunked(
         let chunk = read_file_slice(file_path, offset, len as usize, cancel).await?;
         let chunk_sha = hex::encode(Sha256::digest(&chunk));
 
-        let mut backoff = clients.retry_backoff();
         loop {
             if cancel.is_cancelled() {
                 return Err(LabError::backend("Artifact upload cancelled", None));
@@ -538,6 +540,7 @@ async fn upload_chunked(
             match send_res {
                 Ok(resp) if resp.status().is_success() => {
                     offset = offset.saturating_add(len);
+                    backoff = clients.retry_backoff();
                     if size_bytes > 0 {
                         observer.progress((offset as f64 / size_bytes as f64) as f32);
                     }
@@ -567,8 +570,16 @@ async fn upload_chunked(
                     if let Ok(server_offset) =
                         query_chunked_resume_offset(clients, upload_id, cancel).await
                     {
-                        offset = server_offset.min(size_bytes);
-                        break;
+                        let next_offset = server_offset.min(size_bytes);
+                        if next_offset > offset {
+                            offset = next_offset;
+                            backoff = clients.retry_backoff();
+                            break;
+                        }
+                        if next_offset != offset {
+                            offset = next_offset;
+                            break;
+                        }
                     }
                 }
                 Ok(resp) => {
@@ -601,8 +612,16 @@ async fn upload_chunked(
                     if let Ok(server_offset) =
                         query_chunked_resume_offset(clients, upload_id, cancel).await
                     {
-                        offset = server_offset.min(size_bytes);
-                        break;
+                        let next_offset = server_offset.min(size_bytes);
+                        if next_offset > offset {
+                            offset = next_offset;
+                            backoff = clients.retry_backoff();
+                            break;
+                        }
+                        if next_offset != offset {
+                            offset = next_offset;
+                            break;
+                        }
                     }
                 }
             }
@@ -1057,5 +1076,73 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("cancelled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn localfs_chunked_upload_exhausts_retries_when_head_offset_does_not_advance() {
+        let upload_id = Uuid::new_v4();
+        let patch_hits = Arc::new(AtomicUsize::new(0));
+        let head_hits = Arc::new(AtomicUsize::new(0));
+
+        let p_hits = patch_hits.clone();
+        let h_hits = head_hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/api/node/artifacts/uploads",
+                post(move || async move {
+                    Json(StartUploadResponse {
+                        upload_id,
+                        mode: UploadMode::Chunked,
+                        part_size_bytes: 1024,
+                        expires_at: OffsetDateTime::now_utc(),
+                    })
+                }),
+            )
+            .route(
+                "/api/node/artifacts/uploads/{id}",
+                head(move || {
+                    let h = h_hits.clone();
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        (AxumStatus::OK, [("Upload-Offset", "0")]).into_response()
+                    }
+                })
+                .patch(move || {
+                    let p = p_hits.clone();
+                    async move {
+                        p.fetch_add(1, Ordering::SeqCst);
+                        AxumStatus::INTERNAL_SERVER_ERROR.into_response()
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("stuck.tar");
+        std::fs::write(&file, vec![9u8; 2048]).unwrap();
+
+        let mut cfg = ArtifactClientConfig::new(&base, "tok");
+        cfg.max_retries = 3;
+        cfg.retry_min_delay = Duration::from_millis(2);
+        cfg.retry_max_delay = Duration::from_millis(5);
+        let clients = ArtifactHttpClients::new(cfg).unwrap();
+
+        let spec = UploadSpec::new(&file, UploadPurpose::Archive, Uuid::new_v4(), 4096);
+        let err = upload_artifact(
+            &clients,
+            &spec,
+            &TransferObserver::noop(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("after retries"), "{err}");
+        // Initial attempt + 3 retries = 4 PATCH attempts, 3 HEAD resume queries.
+        assert_eq!(patch_hits.load(Ordering::SeqCst), 4);
+        assert_eq!(head_hits.load(Ordering::SeqCst), 3);
     }
 }

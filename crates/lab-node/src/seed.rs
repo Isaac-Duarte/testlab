@@ -242,7 +242,10 @@ pub async fn build_seed_iso_with(
 
     let suffix = &Uuid::new_v4().simple().to_string()[..12];
     let stage_dir = parent.join(format!(".seed-stage-{suffix}"));
-    let tmp_iso = parent.join(format!(".seed-{suffix}.iso.part"));
+    let content_dir = stage_dir.join("content");
+    // Stage temporary ISO inside the 0700 stage_dir so there is zero world-readable window
+    // while `xorriso` writes the ISO before `chmod 0640` + atomic rename to `dest_iso`.
+    let tmp_iso = stage_dir.join("seed.iso.part");
 
     let mut guard = CleanupGuard {
         stage_dir: stage_dir.clone(),
@@ -250,7 +253,8 @@ pub async fn build_seed_iso_with(
         armed_tmp_iso: true,
     };
 
-    // Create 0700 staging directory before writing any plaintext seed material.
+    // Create 0700 staging directory and 0700 content directory before writing any plaintext
+    // seed material.
     tokio::fs::create_dir(&stage_dir).await.map_err(|e| {
         LabError::backend(
             format!("Couldn't create seed staging dir: {e}"),
@@ -258,9 +262,16 @@ pub async fn build_seed_iso_with(
         )
     })?;
     set_unix_mode(&stage_dir, 0o700)?;
+    tokio::fs::create_dir(&content_dir).await.map_err(|e| {
+        LabError::backend(
+            format!("Couldn't create seed content dir: {e}"),
+            Some("Check permissions and free disk space in the machines directory."),
+        )
+    })?;
+    set_unix_mode(&content_dir, 0o700)?;
 
     for (name, contents) in &spec.files {
-        let file_path = stage_dir.join(name);
+        let file_path = content_dir.join(name);
         tokio::fs::write(&file_path, contents).await.map_err(|e| {
             LabError::backend(format!("Couldn't stage seed file '{name}': {e}"), None)
         })?;
@@ -275,11 +286,11 @@ pub async fn build_seed_iso_with(
     );
 
     builder
-        .build_iso(&stage_dir, &spec.volume_label, &tmp_iso)
+        .build_iso(&content_dir, &spec.volume_label, &tmp_iso)
         .await?;
 
-    // Set restrictive 0640 permissions BEFORE renaming into place so the ISO is never
-    // world-readable on disk.
+    // Set restrictive 0640 permissions BEFORE renaming out of the 0700 staging directory so
+    // the ISO is never world-readable on disk at any point.
     set_unix_mode(&tmp_iso, 0o640)?;
 
     tokio::fs::rename(&tmp_iso, dest_iso).await.map_err(|e| {
@@ -320,6 +331,7 @@ mod tests {
     struct FakeIsoBuilder {
         fail: bool,
         observed_stage_mode: Mutex<Option<u32>>,
+        observed_out_parent_mode: Mutex<Option<u32>>,
         observed_files: Mutex<Vec<String>>,
     }
 
@@ -328,6 +340,7 @@ mod tests {
             Self {
                 fail: false,
                 observed_stage_mode: Mutex::new(None),
+                observed_out_parent_mode: Mutex::new(None),
                 observed_files: Mutex::new(Vec::new()),
             }
         }
@@ -336,6 +349,7 @@ mod tests {
             Self {
                 fail: true,
                 observed_stage_mode: Mutex::new(None),
+                observed_out_parent_mode: Mutex::new(None),
                 observed_files: Mutex::new(Vec::new()),
             }
         }
@@ -354,6 +368,12 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt as _;
                 let mode = std::fs::metadata(stage_dir).unwrap().permissions().mode() & 0o777;
                 *self.observed_stage_mode.lock().unwrap() = Some(mode);
+                let out_parent_mode = std::fs::metadata(out_iso.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                *self.observed_out_parent_mode.lock().unwrap() = Some(out_parent_mode);
             }
             let mut names: Vec<String> = std::fs::read_dir(stage_dir)
                 .unwrap()
@@ -448,6 +468,10 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt as _;
             assert_eq!(*builder.observed_stage_mode.lock().unwrap(), Some(0o700));
+            assert_eq!(
+                *builder.observed_out_parent_mode.lock().unwrap(),
+                Some(0o700)
+            );
             let iso_mode = std::fs::metadata(&dest_iso).unwrap().permissions().mode() & 0o777;
             assert_eq!(iso_mode, 0o640);
         }

@@ -1,4 +1,5 @@
-# Keep local secrets and operator .env out of git while tracking the template.
+# Keep local secrets, host overrides, and operator .env out of git while tracking the template.
 .env
 secrets/
+compose.override.yaml
 !.env.example

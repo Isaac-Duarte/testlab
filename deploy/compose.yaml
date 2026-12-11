@@ -89,11 +89,11 @@ services:
       # Optional Cloudflare R2 / S3-compatible artifact store (leave unset for LocalFS fallback).
       # See deploy/.env.example and deploy/README.md for required R2 CORS & 1-day lifecycle rules.
       LABD_ARTIFACTS_BACKEND: ${LABD_ARTIFACTS_BACKEND:-local_fs}
+      LABD_ARTIFACTS_ENDPOINT: ${LABD_ARTIFACTS_ENDPOINT:-${LABD_R2_ENDPOINT:-}}
+      LABD_ARTIFACTS_BUCKET: ${LABD_ARTIFACTS_BUCKET:-${LABD_R2_BUCKET:-}}
+      LABD_ARTIFACTS_ACCESS_KEY_ID: ${LABD_ARTIFACTS_ACCESS_KEY_ID:-${LABD_R2_ACCESS_KEY_ID:-}}
+      LABD_ARTIFACTS_SECRET_ACCESS_KEY: ${LABD_ARTIFACTS_SECRET_ACCESS_KEY:-${LABD_R2_SECRET_ACCESS_KEY:-}}
       LABD_R2_ACCOUNT_ID: ${LABD_R2_ACCOUNT_ID:-}
-      LABD_R2_BUCKET: ${LABD_R2_BUCKET:-}
-      LABD_R2_ENDPOINT: ${LABD_R2_ENDPOINT:-}
-      LABD_R2_ACCESS_KEY_ID: ${LABD_R2_ACCESS_KEY_ID:-}
-      LABD_R2_SECRET_ACCESS_KEY: ${LABD_R2_SECRET_ACCESS_KEY:-}
       # Optional Cloudflare Access auth adapter (used with --profile cloudflared).
       LABD_CF_TEAM_DOMAIN: ${LABD_CF_TEAM_DOMAIN:-}
       LABD_CF_AUD: ${LABD_CF_AUD:-}

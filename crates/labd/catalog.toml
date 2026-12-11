@@ -190,7 +190,7 @@ name = "virtio-win drivers and guest tools"
 description = "Storage and network drivers plus the QEMU guest agent for Windows."
 
 [media.source]
-url = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+url = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso"
 file = "virtio-win.iso"
-# The stable link moves with each release and has no checksum file; the hash is
-# recorded after download. Or register a copy you already have.
+# Direct HTTPS archive URL: fedorapeople's stable-virtio alias 301-redirects to plain http://,
+# which our SSRF redirect guard rejects. Or register/upload a copy you already have.

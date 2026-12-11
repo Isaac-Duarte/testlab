@@ -36,20 +36,28 @@ pub const PERMISSIONS_POLICY: &str =
 /// Build the strict HTTP `Content-Security-Policy` header value for the SvelteKit SPA using the
 /// SHA-256 hash(es) of its inline bootstrap `<script>` tag(s) — never `'unsafe-inline'` in
 /// `script-src`.
-pub(crate) fn spa_csp_header(public_origin: Option<&str>, script_hashes: &[String]) -> String {
+pub(crate) fn spa_csp_header(
+    public_origin: Option<&str>,
+    storage_origin: Option<&str>,
+    script_hashes: &[String],
+) -> String {
     let ws_scheme =
         if public_origin.is_some_and(|o| o.trim().to_ascii_lowercase().starts_with("https://")) {
             "wss:"
         } else {
             "wss: ws:"
         };
+    let connect_src = match storage_origin.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(origin) => format!("'self' {ws_scheme} {origin}"),
+        None => format!("'self' {ws_scheme}"),
+    };
     let script_src = if script_hashes.is_empty() {
         "'self'".to_owned()
     } else {
         format!("'self' {}", script_hashes.join(" "))
     };
     format!(
-        "default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' {ws_scheme}; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        "default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src {connect_src}; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     )
 }
 
@@ -80,7 +88,12 @@ pub(crate) fn service_unavailable_json(message: &str, hint: &str) -> Response {
         .into_response()
 }
 
-fn apply_security_headers(resp: &mut Response, path: &str, public_origin: Option<&str>) {
+fn apply_security_headers(
+    resp: &mut Response,
+    path: &str,
+    public_origin: Option<&str>,
+    storage_origin: Option<&str>,
+) {
     let is_api_or_mcp = path.starts_with("/api/") || path == "/mcp";
     let is_docs = path == "/docs" || path.starts_with("/docs/");
     let headers = resp.headers_mut();
@@ -127,7 +140,11 @@ fn apply_security_headers(resp: &mut Response, path: &str, public_origin: Option
             HeaderValue::from_static(DOCS_CSP),
         );
     } else {
-        let csp = spa_csp_header(public_origin, crate::spa::index_inline_script_hashes());
+        let csp = spa_csp_header(
+            public_origin,
+            storage_origin,
+            crate::spa::index_inline_script_hashes(),
+        );
         if let Ok(val) = HeaderValue::from_str(&csp) {
             headers.insert(header::CONTENT_SECURITY_POLICY, val);
         }
@@ -337,7 +354,12 @@ pub async fn harden(State(st): State<AppState>, req: Request, next: Next) -> Res
         next.run(req).await
     };
 
-    apply_security_headers(&mut resp, &path, st.config.public_origin.as_deref());
+    apply_security_headers(
+        &mut resp,
+        &path,
+        st.config.public_origin.as_deref(),
+        st.artifacts.storage_origin().as_deref(),
+    );
 
     if matches!(
         resp.status(),
@@ -371,7 +393,7 @@ mod tests {
             assert!(h.starts_with("'sha256-") && h.ends_with('\''), "{h}");
         }
 
-        let https_csp = spa_csp_header(Some("https://testlab.example.com"), hashes);
+        let https_csp = spa_csp_header(Some("https://testlab.example.com"), None, hashes);
         let script_dir = https_csp
             .split(';')
             .find(|d| d.trim().starts_with("script-src "))
@@ -386,7 +408,17 @@ mod tests {
         );
         assert!(https_csp.contains("frame-ancestors 'none'"), "{https_csp}");
 
-        let dev_csp = spa_csp_header(None, hashes);
+        let r2_csp = spa_csp_header(
+            Some("https://testlab.example.com"),
+            Some("https://acct.r2.cloudflarestorage.com"),
+            hashes,
+        );
+        assert!(
+            r2_csp.contains("connect-src 'self' wss: https://acct.r2.cloudflarestorage.com;"),
+            "{r2_csp}"
+        );
+
+        let dev_csp = spa_csp_header(None, None, hashes);
         assert!(
             dev_csp.contains("connect-src 'self' wss: ws:;"),
             "{dev_csp}"

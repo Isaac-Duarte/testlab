@@ -27,9 +27,9 @@ export const TOKEN_SCOPES: readonly ScopeMeta[] = [
 		description: 'Create, start, stop, restart, resize, snapshot, and delete machines.'
 	},
 	{
-		scope: 'lab:agent',
-		label: 'lab:agent',
-		description: 'Install, check, uninstall, and collect logs from the ControlUp agent.'
+		scope: 'lab:packs',
+		label: 'lab:packs',
+		description: 'Install, check, uninstall, collect logs, and run actions or runbooks on machines.'
 	},
 	{
 		scope: 'lab:guest',

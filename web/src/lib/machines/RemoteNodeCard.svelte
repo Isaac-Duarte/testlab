@@ -5,7 +5,9 @@
 	import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 	import { meterLevel, nodeRam } from '#lib/domain/capacity.js';
 	import { ago, gb, utcTitle } from '#lib/domain/format.js';
+	import { nodeStatusLook, versionStatusLook } from '#lib/domain/nodes.js';
 	import Meter from '#lib/ui/Meter.svelte';
+	import StatusBadge from '#lib/ui/StatusBadge.svelte';
 	import StatusShape from '#lib/ui/StatusShape.svelte';
 
 	let {
@@ -19,12 +21,18 @@
 	} = $props();
 
 	const online = $derived(node.status === 'online');
+	const look = $derived(nodeStatusLook(node));
+	const ver = $derived(versionStatusLook(node.version_status));
 	const ncap = $derived(node.capacity ?? null);
 	const ram = $derived(online && ncap ? nodeRam(ncap, pending) : null);
 	const diskUsed = $derived(ncap ? Math.max(0, ncap.disk_total_gib - ncap.disk_free_gib) : 0);
 	const lvl = (l: 'ok' | 'warn' | 'err') => (l === 'ok' ? 'used' : l);
 	const slotLabel = $derived(
-		ncap ? `${ncap.running_vms} of ${ncap.max_vms} VM ${ncap.max_vms === 1 ? 'slot' : 'slots'}` : ''
+		ncap
+			? ncap.max_vms > 0
+				? `${ncap.running_vms} of ${ncap.max_vms} VM ${ncap.max_vms === 1 ? 'slot' : 'slots'}`
+				: `${ncap.running_vms} running`
+			: ''
 	);
 </script>
 
@@ -33,11 +41,12 @@
 		<div class="node-head">
 			<div class="row g-8">
 				<span class="semi">{node.name}</span>
-				<span class="badge {online ? 's-run' : 's-stop'}">
-					<StatusShape shape={online ? 'circle' : 'square'} />{online ? 'Online' : 'Offline'}
-				</span>
+				<StatusBadge {look} />
 				<span class="chip mono">{node.provider}</span>
-				{#if node.version}<span class="chip mono">v{node.version}</span>{/if}
+				<span class="chip mono">{node.arch}</span>
+				{#if node.version}
+					<span class="chip mono {ver.tone === 'warn' ? 'warn' : ''}">v{node.version}</span>
+				{/if}
 			</div>
 			{#if online && ncap}
 				<span class="xs muted">
@@ -109,8 +118,8 @@
 		<div class="compact-head">
 			<div class="row g-8">
 				<span class="semi">{node.name}</span>
-				<span class="badge {online ? 's-run' : 's-stop'}" style="height:22px">
-					<StatusShape shape={online ? 'circle' : 'square'} />{online ? 'Online' : 'Offline'}
+				<span class="badge s-{look.tone}" style="height:22px">
+					<StatusShape shape={look.shape} />{look.label}
 				</span>
 			</div>
 			{#if online && ncap && ram}

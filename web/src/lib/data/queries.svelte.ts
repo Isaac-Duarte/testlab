@@ -1,16 +1,122 @@
 // Shared queries. TanStack dedupes, so any component can ask for the same data.
 import { createQuery } from '@tanstack/svelte-query';
 import { getContext, setContext } from 'svelte';
+import { authApi } from '#lib/api/auth.js';
 import { api } from '#lib/api/client.js';
+import { nodesApi } from '#lib/api/nodes.js';
+import { packsApi } from '#lib/api/packs.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { User } from '#lib/api/types/User.js';
 import { keys, queryClient } from './query.js';
+
+export function authStatusQuery() {
+	return createQuery(() => ({
+		queryKey: keys.authStatus,
+		queryFn: ({ signal }) => authApi.status(signal),
+		staleTime: 60_000
+	}));
+}
 
 export function meQuery() {
 	return createQuery(() => ({
 		queryKey: keys.me,
 		queryFn: ({ signal }) => api.me(signal),
 		staleTime: 5 * 60_000
+	}));
+}
+
+export function mySecurityQuery() {
+	return createQuery(() => ({
+		queryKey: keys.security,
+		queryFn: ({ signal }) => authApi.meSecurity(signal),
+		staleTime: 30_000
+	}));
+}
+
+export function sessionsQuery() {
+	return createQuery(() => ({
+		queryKey: keys.sessions,
+		queryFn: ({ signal }) => authApi.sessions(signal),
+		staleTime: 15_000
+	}));
+}
+
+export function invitesQuery(enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		queryKey: keys.invites,
+		queryFn: ({ signal }) => authApi.invites(signal),
+		staleTime: 30_000,
+		enabled: enabled()
+	}));
+}
+
+/** Compute nodes in the fleet; polled every 15 s for live status and capacity. */
+export function nodesQuery(enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		queryKey: keys.nodes,
+		queryFn: ({ signal }) => nodesApi.list(signal),
+		refetchInterval: 15_000,
+		enabled: enabled()
+	}));
+}
+
+export function joinTokensQuery(enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		queryKey: keys.joinTokens,
+		queryFn: ({ signal }) => nodesApi.joinTokens(signal),
+		staleTime: 30_000,
+		enabled: enabled()
+	}));
+}
+
+export function packsQuery(enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		queryKey: keys.packs,
+		queryFn: ({ signal }) => packsApi.listPacks(signal),
+		staleTime: 30_000,
+		enabled: enabled()
+	}));
+}
+
+export function packQuery(id: () => string, enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		queryKey: keys.pack(id()),
+		queryFn: ({ signal }) => packsApi.getPack(id(), signal),
+		staleTime: 30_000,
+		enabled: !!id() && enabled()
+	}));
+}
+
+export function packProfilesQuery(
+	packId?: () => string | undefined,
+	enabled: () => boolean = () => true
+) {
+	return createQuery(() => {
+		const pid = packId ? packId() : undefined;
+		return {
+			queryKey: keys.packProfiles(pid),
+			queryFn: ({ signal }) => packsApi.listProfiles(pid, signal),
+			staleTime: 30_000,
+			enabled: enabled()
+		};
+	});
+}
+
+export function machinePacksQuery(id: () => string, enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		queryKey: keys.machinePacks(id()),
+		queryFn: ({ signal }) => packsApi.listMachinePacks(id(), signal),
+		staleTime: 10_000,
+		enabled: !!id() && enabled()
+	}));
+}
+
+export function runbooksQuery(enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		queryKey: keys.runbooks,
+		queryFn: ({ signal }) => packsApi.listRunbooks(signal),
+		staleTime: 30_000,
+		enabled: enabled()
 	}));
 }
 

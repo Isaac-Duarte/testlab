@@ -13,17 +13,20 @@
 	} from '#lib/data/actions.js';
 	import { viewerCountLabel } from '#lib/console/recording-player.js';
 	import { clock } from '#lib/data/clock.svelte.js';
-	import { lifecycleQuery } from '#lib/data/queries.svelte.js';
+	import { capacityQuery, lifecycleQuery } from '#lib/data/queries.svelte.js';
 	import { archiveBlocker } from '#lib/domain/archive.js';
 	import { kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
 	import { ago, diskSize, initials, sizeLine, statsLine, timeLeft } from '#lib/domain/format.js';
 	import { expiryChip, idleWarning, stoppedText } from '#lib/domain/lifecycle.js';
+	import { isNodeOffline } from '#lib/domain/nodes.js';
+	import { summarizeMachinePacks } from '#lib/domain/packs.js';
 	import { machineStatus, TRANSIENT_STATES } from '#lib/domain/status.js';
 	import type { MenuItem } from '#lib/ui/menu.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import OsIcon from '#lib/ui/OsIcon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
+	import StatusShape from '#lib/ui/StatusShape.svelte';
 	import ArchiveDialog from './ArchiveDialog.svelte';
 	import DeleteDialog from './DeleteDialog.svelte';
 	import MachineCardActions from './MachineCardActions.svelte';
@@ -100,6 +103,9 @@
 		canAct && !busy && (m.state === 'running' || m.state === 'stopped' || m.state === 'hibernated')
 	);
 	const lifecycle = lifecycleQuery();
+	const cap = capacityQuery();
+	const nodeOffline = $derived(isNodeOffline(cap.data?.nodes, m.node_id));
+	const packBadge = $derived(summarizeMachinePacks(m.packs ?? []));
 	const expiry = $derived(expiryChip(m, lifecycle.data, clock.now));
 	const idleSoon = $derived(
 		busy ? null : idleWarning(m, clock.now, lifecycle.data?.idle_action ?? 'hibernate')
@@ -137,6 +143,19 @@
 
 	<div class="row g-6">
 		<StatusBadge {look} />
+		{#if m.node_name}
+			<span
+				class="chip {nodeOffline ? 'warn' : ''}"
+				title={nodeOffline ? `Node ${m.node_name} is offline` : `Hosted on ${m.node_name}`}
+			>
+				<Icon name="nodes" size={12} />{m.node_name}{nodeOffline ? ' (offline)' : ''}
+			</span>
+		{/if}
+		{#if packBadge.mode !== 'none'}
+			<span class="badge s-{packBadge.tone}" style="height:22px" title={packBadge.title}>
+				<StatusShape shape={packBadge.shape} size={10} />{packBadge.label}
+			</span>
+		{/if}
 		{#if fresh}<span class="chip accent">New</span>{/if}
 		{#if m.imported}<span class="chip">Imported</span>{/if}
 		{#if m.shared}<span class="chip">Shared</span>{/if}
@@ -162,7 +181,7 @@
 	{:else if look.tone === 'run'}
 		<div class="run-line">
 			<span class="mono">{m.ip_address ?? 'Getting an address…'}</span>
-			<span class="ta-r">Agent: {m.agent_installed ? 'installed' : 'not installed'}</span>
+			<span class="ta-r">{packBadge.mode === 'none' ? 'No software packs' : packBadge.label}</span>
 		</div>
 		{#if m.state === 'running' && m.stats}
 			<div class="stats-line num">{statsLine(m.stats)}</div>

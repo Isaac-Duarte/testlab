@@ -6,21 +6,20 @@
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { dateTime, utcTitle } from '#lib/domain/format.js';
 	import {
-		BEFORE_AGENT,
 		CLEAN_MEANS,
-		CLEAN_MEANS_WITH_AGENT,
+		CLEAN_MEANS_WITH_PACKS,
 		nowLines,
 		snapshotMeta
 	} from '#lib/domain/snapshots.js';
 	import { catalogQuery, getSession } from '#lib/data/queries.svelte.js';
 	import { estimateText } from '#lib/domain/catalog.js';
 	import { checkSnapshotName, firstFree } from '#lib/domain/names.js';
+	import { beforePackSnapshots } from '#lib/domain/packs.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import Tip from '#lib/ui/Tip.svelte';
-	import { machineAgentQuery } from '#lib/data/agent.svelte.js';
 	import RevertDialog from './RevertDialog.svelte';
 
 	let {
@@ -39,22 +38,20 @@
 		onfork?: (snapshotName: string) => void;
 	} = $props();
 	const session = getSession();
-	// A base image with the agent: clean has it too (Reset to clean keeps it).
-	const agent = machineAgentQuery(
-		() => m.id,
-		() => m.agent_installed
-	);
 	// How long a snapshot takes on this host (the catalog's 20 s until it has history).
 	const cat = catalogQuery();
 	const snapTakes = $derived(
 		estimateText(cat.data?.os.find((o) => o.id === m.os_variant)?.snapshot, 20)
 	);
-	const cleanMeans = $derived(agent.data?.clean_has_agent ? CLEAN_MEANS_WITH_AGENT : CLEAN_MEANS);
 	/** "by Dana Kim, 1.2 GB" from the snapshot's metadata (each part only when known). */
 	const meta = (s: Snapshot) => snapshotMeta(s, session.me.login, (l) => session.nameOfLogin(l));
 
 	const list = $derived(
 		[...(query.data ?? [])].sort((a, b) => b.created_at.localeCompare(a.created_at))
+	);
+	const cleanSnap = $derived(list.find((s) => s.name === 'clean'));
+	const cleanMeans = $derived(
+		(cleanSnap?.clean_packs?.length ?? 0) > 0 ? CLEAN_MEANS_WITH_PACKS : CLEAN_MEANS
 	);
 	const names = $derived(list.map((s) => s.name));
 	const current = $derived(list.find((s) => s.is_current));
@@ -67,7 +64,7 @@
 				: ''
 	);
 	const working = $derived(!!jobs.activeFor(m.id));
-	const agentSnap = $derived(list.find((s) => s.name === BEFORE_AGENT));
+	const packSnaps = $derived(beforePackSnapshots(list));
 	const now = $derived(nowLines(current, list.length));
 	const justSaved = (s: Snapshot) => Date.now() - Date.parse(s.created_at) < 10 * 60_000;
 
@@ -323,24 +320,23 @@
 			<div class="note">
 				<span>{cleanMeans} <b style="font-weight:600">Reset to clean</b> goes back to it.</span>
 			</div>
-			{#if agentSnap && canManage}
+			{#each packSnaps as ps (ps.snapshot.name)}
 				<div class="note info" style="flex-direction:column;gap:8px">
 					<span>
-						To test the agent install again, go back to <b class="mono" style="font-weight:600">
-							{BEFORE_AGENT}
-						</b>, taken right before it.
+						To test installing <b class="mono" style="font-weight:600">{ps.slug}</b> again, go back
+						to <b class="mono" style="font-weight:600">{ps.snapshot.name}</b>.
 					</span>
 					<button
 						type="button"
 						class="btn btn-sec btn-sm"
 						style="align-self:flex-start"
 						disabled={working}
-						onclick={() => ((revertTo = agentSnap ?? null), (revertOpen = true))}
+						onclick={() => ((revertTo = ps.snapshot), (revertOpen = true))}
 					>
-						Go back to {BEFORE_AGENT}
+						Go back to {ps.snapshot.name}
 					</button>
 				</div>
-			{/if}
+			{/each}
 		</aside>
 	{/if}
 </div>

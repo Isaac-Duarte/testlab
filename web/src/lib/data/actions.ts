@@ -36,8 +36,7 @@ export async function attempt<T>(
 	}
 }
 
-type M = Pick<Machine, 'id' | 'name'> &
-	Partial<Pick<Machine, 'agent_installed' | 'archive' | 'state'>>;
+type M = Pick<Machine, 'id' | 'name'> & Partial<Pick<Machine, 'packs' | 'archive' | 'state'>>;
 
 export async function startMachine(m: M): Promise<Job | undefined> {
 	const resuming = m.state === 'hibernated';
@@ -303,8 +302,9 @@ export async function revertToSnapshot(
 			doneBody:
 				[
 					keepNow ? `The previous state is saved as “${'before-reset'}…”.` : '',
-					isClean && m.agent_installed
-						? 'The ControlUp agent was removed too: clean predates it.'
+					isClean &&
+					(m.packs?.some((p) => p.state === 'installed' || p.state === 'degraded') ?? false)
+						? 'Software packs installed after clean were removed.'
 						: ''
 				]
 					.filter(Boolean)

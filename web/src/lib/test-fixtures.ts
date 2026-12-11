@@ -2,6 +2,7 @@
 import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 import type { Job } from '#lib/api/types/Job.js';
 import type { Machine } from '#lib/api/types/Machine.js';
+import type { NodeCapabilities } from '#lib/api/types/NodeCapabilities.js';
 import type { NodeCapacity } from '#lib/api/types/NodeCapacity.js';
 import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 import type { StorageLocation } from '#lib/api/types/StorageLocation.js';
@@ -18,13 +19,12 @@ export function machine(p: Partial<Machine> = {}): Machine {
 		os: 'windows',
 		os_variant: 'win11-24h2',
 		provider: 'libvirt',
+		node_id: 'kvm-main',
+		node_name: 'kvm-main',
 		backend_ref: 'testlab-m1',
 		state: 'running',
 		resources: { vcpus: 4, memory_mib: 8 * GIB, disk_gib: 80 },
-		agent_profile_id: null,
-		agent_installed: false,
-		agent_state: 'not_installed',
-		agent_version: null,
+		packs: [],
 		ip_address: null,
 		notes: '',
 		shared: false,
@@ -95,6 +95,22 @@ export function capacity(p: Partial<HostCapacity> = {}): HostCapacity {
 	};
 }
 
+export function nodeCapabilities(p: Partial<NodeCapabilities> = {}): NodeCapabilities {
+	return {
+		live_snapshots: false,
+		hibernate: false,
+		send_key: true,
+		send_mouse: true,
+		net_offline: false,
+		net_isolated: false,
+		net_slow_tc: false,
+		flatten_disk: false,
+		archive_export: false,
+		domain_stats: true,
+		...p
+	};
+}
+
 export function nodeCapacity(p: Partial<NodeCapacity> = {}): NodeCapacity {
 	return {
 		hostname: 'macbook-pro.local',
@@ -116,8 +132,17 @@ export function node(p: Partial<NodeInfo> = {}): NodeInfo {
 		id: 'mac-node',
 		name: 'MacBook Pro',
 		provider: 'tart',
+		arch: 'aarch64',
+		supported_os: ['mac_os'],
 		status: 'online',
+		draining: false,
+		schedulable: true,
+		memory_reserve_mib: 16 * GIB,
+		max_vms: 1,
+		labels: [],
+		capabilities: nodeCapabilities(),
 		version: '0.1.0',
+		version_status: 'up_to_date',
 		last_seen_at: '2026-12-08T10:00:00Z',
 		capacity: nodeCapacity(),
 		...p
@@ -154,7 +179,7 @@ export function archived(p: Partial<Machine> = {}): Machine {
 			path: '/mnt/labstore/archive/machines/win10-old-m2-20261201-100000',
 			size_bytes: 12 * 1024 ** 3,
 			archived_at: '2026-12-01T10:00:00Z',
-			snapshots: ['clean', 'before-agent']
+			snapshots: ['clean']
 		},
 		...p
 	});

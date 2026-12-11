@@ -94,7 +94,9 @@
 							Made from {b.custom?.source_machine_name} by {nameOf(
 								b.custom?.created_by,
 								b.custom?.created_by_login
-							)}.{b.custom?.agent_version ? ' Has the ControlUp agent.' : ''}
+							)}.{b.baked_packs.length > 0
+								? ` Includes ${b.baked_packs.map((p) => p.pack_slug).join(', ')}.`
+								: ''}
 						</span>
 					</RadioGroup.Item>
 				{/each}

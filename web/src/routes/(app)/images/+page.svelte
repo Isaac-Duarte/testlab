@@ -67,13 +67,13 @@
 		cat.data?.os.find((o) => o.id === id)?.name ??
 		cat.data?.media.find((m) => m.id === id)?.name ??
 		id;
-	/** The agent in a base image: registers on each machine's first boot, or already started on the source. */
-	const agentNote = (c: NonNullable<Image['custom']>) =>
-		c.agent_first_boot === true
-			? ' (starts on first boot)'
-			: c.agent_first_boot === false
-				? ` (already started on ${c.source_machine_name})`
-				: '';
+	/** Baked software packs summary for a custom base image. */
+	const bakedPacksNote = (i: Image) =>
+		i.baked_packs.length > 0
+			? `, includes ${i.baked_packs
+					.map((p) => `${p.pack_slug}${p.version ? ` ${p.version}` : ''}`)
+					.join(', ')}`
+			: '';
 	const kindLabel = (i: Image) => (i.kind === 'golden' ? 'Base image' : 'Installer or driver disc');
 
 	function look(i: Image): StatusLook {
@@ -201,9 +201,7 @@
 										c.created_by,
 										c.created_by_login
 									)}, {dateTime(i.created_at)}.
-									{c.disk_gib} GB disk{c.agent_version
-										? `, ControlUp agent ${c.agent_version}${agentNote(c)}`
-										: ''}.
+									{c.disk_gib} GB disk{bakedPacksNote(i)}.
 								</span>
 								{#if i.state === 'pending' && j}
 									<Progress

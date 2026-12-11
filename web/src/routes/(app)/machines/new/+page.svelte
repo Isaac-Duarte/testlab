@@ -4,10 +4,10 @@
 	import { getSession } from '#lib/data/queries.svelte.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Stepper from '#lib/ui/Stepper.svelte';
-	import AgentStep from './AgentStep.svelte';
 	import CreatingStep from './CreatingStep.svelte';
 	import ReviewStep from './ReviewStep.svelte';
 	import SizeStep from './SizeStep.svelte';
+	import SoftwareStep from './SoftwareStep.svelte';
 	import SummarySidebar from './SummarySidebar.svelte';
 	import SystemStep from './SystemStep.svelte';
 	import { BATCH_MAX, MachineWizard } from './wizard.svelte.js';
@@ -66,6 +66,8 @@
 						bind:netShaping={w.netShaping}
 						bind:expiry={w.expiry}
 						bind:expiryCustom={w.expiryCustom}
+						bind:nodeId={w.nodeId}
+						nodeOptions={w.nodeOptions}
 						os={w.os}
 						presetCosts={w.presetCosts}
 						cost={w.cost}
@@ -81,21 +83,18 @@
 						keptText={w.keptText}
 					/>
 				{:else if w.step === 3}
-					<AgentStep
-						agentChoice={w.agentChoice}
-						onpickAgent={(id: string) => {
-							w.agentPick = id;
-						}}
-						bind:cleanSnap={w.cleanSnap}
+					<SoftwareStep
 						os={w.os}
 						base={w.base}
-						baseAgent={w.baseAgent}
-						profiles={w.agentProfiles.data ?? []}
-						usable={w.usable}
-						onlyProfile={w.onlyProfile}
-						profilesPending={w.agentProfiles.isPending}
-						profilesError={w.agentProfiles.isError ? w.agentProfiles.error : null}
-						onretryProfiles={() => void w.agentProfiles.refetch()}
+						availablePacks={w.availablePacks}
+						profiles={w.packProfiles.data ?? []}
+						selected={w.selectedPacks}
+						ontogglePack={w.togglePack}
+						onsetProfile={w.setPackProfile}
+						bind:cleanSnap={w.cleanSnap}
+						loading={w.packs.isPending}
+						error={w.packs.isError ? w.packs.error : null}
+						onretry={() => void w.packs.refetch()}
 					/>
 				{:else if w.step === 4}
 					<ReviewStep
@@ -115,8 +114,9 @@
 						netText={w.netText}
 						expiryDays={w.expiryDays}
 						keptText={w.keptText}
-						agentSummary={w.agentSummary}
-						agentMethod={w.agentMethod}
+						nodeLabel={w.selectedNode?.name ?? 'Automatic placement'}
+						softwareSummary={w.softwareSummary}
+						hasSelectedPacks={w.selectedPacks.length > 0}
 						cleanSnap={w.cleanSnap}
 						said={w.said}
 						cost={w.cost}
@@ -165,7 +165,8 @@
 				base={w.base}
 				resources={w.resources}
 				diskGib={w.diskGib}
-				agentLabel={w.agentSidebarLabel}
+				softwareLabel={w.softwareSidebarLabel}
+				nodeLabel={w.selectedNode?.name ?? 'Auto'}
 				ram={w.ram}
 				capacityPending={w.cap.isPending}
 				cost={w.cost}

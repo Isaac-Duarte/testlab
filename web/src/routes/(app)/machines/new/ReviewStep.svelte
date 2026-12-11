@@ -1,7 +1,6 @@
 <script lang="ts">
 	// Step 4 of the new-machine wizard: name the machine(s), optionally pick a batch count,
 	// and review every choice before submitting.
-	import type { AgentMethod } from '#lib/api/types/AgentMethod.js';
 	import type { Image } from '#lib/api/types/Image.js';
 	import type { Resources } from '#lib/api/types/Resources.js';
 	import type { Cost } from '#lib/domain/capacity.js';
@@ -29,8 +28,9 @@
 		netText,
 		expiryDays,
 		keptText,
-		agentSummary,
-		agentMethod,
+		nodeLabel,
+		softwareSummary,
+		hasSelectedPacks,
 		cleanSnap,
 		said,
 		cost,
@@ -55,8 +55,9 @@
 		netText: string;
 		expiryDays: number | null;
 		keptText: string;
-		agentSummary: string;
-		agentMethod: AgentMethod | undefined;
+		nodeLabel: string;
+		softwareSummary: string;
+		hasSelectedPacks: boolean;
 		cleanSnap: boolean;
 		said: string;
 		cost: Cost;
@@ -78,16 +79,21 @@
 			step: 2
 		},
 		{
+			k: 'Compute node',
+			v: nodeLabel,
+			step: 2
+		},
+		{
 			k: 'Options',
 			v: `${netChoice === 'normal' ? 'Normal network' : `Network: ${netText}`}, ${expiryDays === null ? 'kept until you delete it' : keptText}`,
 			step: 2
 		},
-		{ k: 'ControlUp agent', v: agentSummary, step: 3 },
+		{ k: 'Software packs', v: softwareSummary, step: 3 },
 		{
 			k: 'Clean snapshot',
 			v: cleanSnap
-				? agentMethod === 'automatic'
-					? 'Before the agent is installed'
+				? hasSelectedPacks
+					? 'Before software packs install'
 					: 'When it’s ready'
 				: 'Not taken',
 			step: 3

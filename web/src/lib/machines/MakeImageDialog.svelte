@@ -28,7 +28,12 @@
 	let error = $state<unknown>(null);
 	const linux = $derived(m.os === 'linux');
 	const running = $derived(m.state === 'running');
-	const agentOnBoot = $derived(!linux && !running && m.agent_state === 'installed');
+	const hasInstalledPacks = $derived(
+		(m.packs ?? []).some((p) => p.state === 'installed' || p.state === 'degraded')
+	);
+	const deferredOnStoppedWin = $derived(
+		!linux && !running && (m.packs ?? []).some((p) => p.deferred_start)
+	);
 	const valid = $derived(name.trim().length > 0 && name.trim().length <= 64);
 
 	$effect(() => {
@@ -96,8 +101,8 @@
 					{#if linux}
 						{running ? 'Generalizes' : 'Starts it, then generalizes'} Linux with cloud-init, so every
 						machine made from the image gets its own hostname, password, machine ID and SSH host keys.
-						Installed packages, files and settings stay{m.agent_state === 'installed'
-							? ', and the ControlUp agent’s device identity is cleared so each new machine registers on its own'
+						Installed packages, files and settings stay{hasInstalledPacks
+							? ', and installed software packs run their pre-image generalize hooks first'
 							: ''}.
 					{:else}
 						{running ? 'Generalizes' : 'Starts it, then generalizes'} Windows with sysprep, so every machine
@@ -122,12 +127,12 @@
 				about="base images from machines"
 			/>
 		</p>
-		{#if agentOnBoot}
+		{#if deferredOnStoppedWin}
 			<div class="note warn" role="note" style="margin:0">
 				<Icon name="warning" />
 				<span>
-					{m.name} is stopped, so it boots for sysprep and the ControlUp agent starts then. If it was
-					installed to start on first boot, start the machine and make the image while it runs.
+					{m.name} is stopped, so booting it for sysprep will start deferred-start software packs. Start
+					the machine first and make the image while it runs to keep deferred packs unregistered.
 				</span>
 			</div>
 		{/if}

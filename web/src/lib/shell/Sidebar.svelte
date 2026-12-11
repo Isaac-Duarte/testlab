@@ -29,11 +29,13 @@
 		{ href: '/', icon: 'machines', label: 'Machines', tour: 'machines' },
 		{ href: '/images', icon: 'images', label: 'Images', tour: 'images' },
 		{ href: '/tokens', icon: 'key', label: 'API tokens' },
+		{ href: '/settings/security', icon: 'shield', label: 'Security' },
 		{ href: '/help', icon: 'help', label: 'Help', tour: 'help' }
 	];
 	const admin: { href: string; icon: IconName; label: string }[] = [
-		{ href: '/agents', icon: 'agents', label: 'Agent profiles' },
-		{ href: '/team', icon: 'team', label: 'Team and capacity' }
+		{ href: '/admin/nodes', icon: 'nodes', label: 'Nodes' },
+		{ href: '/admin/software', icon: 'software', label: 'Software' },
+		{ href: '/admin/team', icon: 'team', label: 'Team and invites' }
 	];
 	const activeJobs = $derived(jobs.active.length);
 </script>

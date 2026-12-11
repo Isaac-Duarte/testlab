@@ -1,8 +1,10 @@
 <script lang="ts">
 	// Everything with the sidebar. Waits for "who am I" first: pages can rely on the session.
+	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { isUnauthenticated, LabApiError, SESSION_EXPIRED_ERROR } from '#lib/api/client.js';
 	import { live } from '#lib/data/live.svelte.js';
-	import { meQuery } from '#lib/data/queries.svelte.js';
+	import { authStatusQuery, meQuery } from '#lib/data/queries.svelte.js';
 	import Shell from '#lib/shell/Shell.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
@@ -11,11 +13,27 @@
 
 	let { children }: LayoutProps = $props();
 	const me = meQuery();
+	const authStatus = authStatusQuery();
 	const sessionExpired = $derived(
 		live.status === 'expired' ||
 			(me.error instanceof LabApiError && me.error.body.message === SESSION_EXPIRED_ERROR.message)
 	);
 	const signedOut = $derived(sessionExpired || isUnauthenticated(me.error));
+
+	// When built-in local or OIDC auth is active, send signed-out visitors to /bootstrap or /login.
+	$effect(() => {
+		if (!signedOut || !authStatus.data) return;
+		const cfg = authStatus.data;
+		if (cfg.bootstrap_required) {
+			void goto('/bootstrap', { replaceState: true });
+			return;
+		}
+		if (cfg.local_enabled || cfg.oidc_enabled) {
+			const next = `${page.url.pathname}${page.url.search}`;
+			const target = next && next !== '/' ? `/login?next=${encodeURIComponent(next)}` : '/login';
+			void goto(target, { replaceState: true });
+		}
+	});
 </script>
 
 {#if signedOut}
@@ -24,17 +42,23 @@
 	>
 		<div style="display:flex;gap:8px;align-items:center"><Logo /></div>
 		<h1 style="font-size:var(--text-3xl);line-height:40px">
-			{sessionExpired ? 'Your session expired' : 'Couldn’t identify you'}
+			{sessionExpired ? 'Session expired' : 'Sign in required'}
 		</h1>
 		<p style="font-size:16px;line-height:24px" class="muted">
-			{sessionExpired
-				? 'Your Cloudflare Access session expired. Sign in again to continue using Testlab.'
-				: 'Sign in through Cloudflare Access to open Testlab.'}
+			{#if authStatus.data?.local_enabled || authStatus.data?.oidc_enabled}
+				Sign in to continue.
+			{:else}
+				Sign in required. Open Testlab through Cloudflare Access, or reload to sign in again.
+			{/if}
 		</p>
-		<div class="row">
-			<button type="button" class="btn btn-pri" onclick={() => window.location.reload()}>
-				Sign in
-			</button>
+		<div class="row g-8">
+			{#if authStatus.data?.local_enabled || authStatus.data?.oidc_enabled}
+				<a class="btn btn-pri" href="/login">Sign in</a>
+			{:else}
+				<button type="button" class="btn btn-pri" onclick={() => window.location.reload()}>
+					Sign in
+				</button>
+			{/if}
 		</div>
 	</main>
 {:else if me.data}

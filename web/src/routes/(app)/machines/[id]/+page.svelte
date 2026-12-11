@@ -11,10 +11,10 @@
 		startMachine,
 		stopMachine
 	} from '#lib/data/actions.js';
-	import { agentProfilesQuery } from '#lib/data/agent.svelte.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { live } from '#lib/data/live.svelte.js';
 	import {
+		capacityQuery,
 		catalogQuery,
 		getSession,
 		machineQuery,
@@ -23,17 +23,17 @@
 		snapshotsQuery
 	} from '#lib/data/queries.svelte.js';
 	import { viewerCountLabel, viewerSummaryTooltip } from '#lib/console/recording-player.js';
-	import { usableProfiles } from '#lib/domain/agent.js';
 	import { about, kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
 	import { firstName, sizeLine, timeLeft } from '#lib/domain/format.js';
 	import { canMakeBaseImage, defaultMakeImageSecs } from '#lib/domain/images.js';
+	import { isNodeOffline } from '#lib/domain/nodes.js';
 	import { machineStatus } from '#lib/domain/status.js';
 	import { archiveBlocker } from '#lib/domain/archive.js';
 	import { canResize, resizeBlocker } from '#lib/domain/resize.js';
 	import ActivityTab from '#lib/machines/ActivityTab.svelte';
 	import ArchiveDialog from '#lib/machines/ArchiveDialog.svelte';
 	import ArchivedPanel from '#lib/machines/ArchivedPanel.svelte';
-	import AgentTab from '#lib/machines/AgentTab.svelte';
+	import SoftwareTab from '#lib/machines/SoftwareTab.svelte';
 	import CloneDialog from '#lib/machines/CloneDialog.svelte';
 	import CreatingView from '#lib/machines/CreatingView.svelte';
 	import DeleteDialog from '#lib/machines/DeleteDialog.svelte';
@@ -78,10 +78,12 @@
 		() => !!machine.data && machine.data.state !== 'creating' && !live.deleted[id]
 	);
 
-	type Tab = 'overview' | 'snapshots' | 'recordings' | 'agent' | 'activity';
-	const TABS: Tab[] = ['overview', 'snapshots', 'recordings', 'agent', 'activity'];
+	type Tab = 'overview' | 'snapshots' | 'recordings' | 'software' | 'activity';
+	const TABS: Tab[] = ['overview', 'snapshots', 'recordings', 'software', 'activity'];
 	const tab = $derived.by<Tab>(() => {
-		const t = page.url.searchParams.get('tab') as Tab | null;
+		const raw = page.url.searchParams.get('tab');
+		if (raw === 'agent') return 'software';
+		const t = raw as Tab | null;
 		return t && TABS.includes(t) ? t : 'overview';
 	});
 
@@ -178,14 +180,10 @@
 	);
 	const hasActiveRecording = $derived(!!m?.active_consoles?.some((s) => s.recording_id !== null));
 	const clean = $derived(snapshots.data?.find((s) => s.name === 'clean'));
-	// Right after a reset to clean the agent is gone, so Install agent is promoted to
-	// the main action, when some profile can install it on this system.
-	const agentProfiles = agentProfilesQuery();
-	const agentFirst = $derived(
-		!!m &&
-			m.agent_state === 'not_installed' &&
-			!!clean?.is_current &&
-			usableProfiles(agentProfiles.data, m.os).length > 0
+	const cap = capacityQuery();
+	const nodeOffline = $derived(m ? isNodeOffline(cap.data?.nodes, m.node_id) : false);
+	const activePackCount = $derived(
+		m ? m.packs.filter((p) => p.state !== 'not_installed').length : 0
 	);
 
 	function takeSnapshot() {
@@ -310,6 +308,11 @@
 							<div class="row">
 								<StatusBadge {look} />
 								<span class="sm muted">{osLabel(m)}, {sizeLine(m.resources)}.</span>
+								{#if m.node_name}
+									<span class="chip {nodeOffline ? 'warn' : ''}">
+										<Icon name="nodes" size={12} />{m.node_name}{nodeOffline ? ' (offline)' : ''}
+									</span>
+								{/if}
 								{#if m.imported}<span class="chip">Imported</span>{/if}
 								{#if m.shared}<span class="chip">Shared</span>{/if}
 								{#if m.forked_from_machine_id || m.forked_from_machine_name}
@@ -378,22 +381,11 @@
 								<a class="btn btn-sec" href="/machines/{m.id}/console?watch=1">
 									<Icon name="eye" />Watch (read-only)
 								</a>
-								{#if agentFirst}
-									<a class="btn btn-sec" href="/machines/{m.id}/console">
-										<Icon name={terminal ? 'terminal' : 'desktop'} />{terminal
-											? 'Open terminal'
-											: 'Open desktop'}
-									</a>
-									<button type="button" class="btn btn-pri btn-lg" onclick={() => setTab('agent')}>
-										Install agent
-									</button>
-								{:else}
-									<a class="btn btn-pri btn-lg" href="/machines/{m.id}/console">
-										<Icon name={terminal ? 'terminal' : 'desktop'} size={18} />{terminal
-											? 'Open terminal'
-											: 'Open desktop'}
-									</a>
-								{/if}
+								<a class="btn btn-pri btn-lg" href="/machines/{m.id}/console">
+									<Icon name={terminal ? 'terminal' : 'desktop'} size={18} />{terminal
+										? 'Open terminal'
+										: 'Open desktop'}
+								</a>
 							{:else if m.state === 'hibernated'}
 								<button
 									type="button"
@@ -441,6 +433,15 @@
 						</p>
 					{/if}
 				</div>
+				{#if nodeOffline}
+					<div class="note warn" role="status">
+						<Icon name="warning" />
+						<span>
+							Compute node <b class="semi">{m.node_name}</b> is offline. Power, console, snapshot, and
+							software operations are unavailable until the node reconnects.
+						</span>
+					</div>
+				{/if}
 				{#if m.shared && canUse && !canManage}
 					<div class="note info" role="note">
 						<Icon name="info" />
@@ -506,7 +507,9 @@
 									{recordings.data.length}
 								</span>{/if}
 						</Tabs.Trigger>
-						<Tabs.Trigger class="tab" value="agent">Agent</Tabs.Trigger>
+						<Tabs.Trigger class="tab" value="software">
+							Software{#if activePackCount}<span class="count">{activePackCount}</span>{/if}
+						</Tabs.Trigger>
 						<Tabs.Trigger class="tab" value="activity">Activity</Tabs.Trigger>
 					</Tabs.List>
 					<Tabs.Content value="overview" style="padding-top:24px">
@@ -518,7 +521,7 @@
 							ondelete={() => (deleteOpen = true)}
 							onarchive={archiveBlocker(m, busy) ? undefined : () => (archiveOpen = true)}
 							onresize={resizeBlocker(m, busy) ? undefined : () => (resizeOpen = true)}
-							onagent={() => setTab('agent')}
+							onsoftware={() => setTab('software')}
 						/>
 					</Tabs.Content>
 					<Tabs.Content value="snapshots" style="padding-top:24px">
@@ -534,8 +537,8 @@
 					<Tabs.Content value="recordings" style="padding-top:24px">
 						<RecordingsTab {m} {canUse} {canManage} query={recordings} />
 					</Tabs.Content>
-					<Tabs.Content value="agent" style="padding-top:24px">
-						<AgentTab
+					<Tabs.Content value="software" style="padding-top:24px">
+						<SoftwareTab
 							{m}
 							canAct={canUse}
 							onmakeimage={canMakeImage ? () => (makeImageOpen = true) : undefined}

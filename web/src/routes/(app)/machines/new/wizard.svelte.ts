@@ -2,12 +2,13 @@
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import type { Machine } from '#lib/api/types/Machine.js';
+import type { MachinePackInstallSpec } from '#lib/api/types/MachinePackInstallSpec.js';
 import type { NetShaping } from '#lib/api/types/NetShaping.js';
 import type { ProviderKind } from '#lib/api/types/ProviderKind.js';
 import type { Resources } from '#lib/api/types/Resources.js';
 import type { SizePreset } from '#lib/api/types/SizePreset.js';
+import type { SoftwarePackSummary } from '#lib/api/types/SoftwarePackSummary.js';
 import { createMachine, createMachinesBatch } from '#lib/data/actions.js';
-import { agentProfilesQuery } from '#lib/data/agent.svelte.js';
 import { jobs } from '#lib/data/jobs.svelte.js';
 import {
 	capacityQuery,
@@ -15,9 +16,10 @@ import {
 	getSession,
 	imagesQuery,
 	machinesQuery,
-	networkOptionsQuery
+	networkOptionsQuery,
+	packProfilesQuery,
+	packsQuery
 } from '#lib/data/queries.svelte.js';
-import { usableProfiles } from '#lib/domain/agent.js';
 import {
 	activeProviderCount,
 	hostRam,
@@ -49,6 +51,13 @@ import {
 	unavailable,
 	type NetChoice
 } from '#lib/domain/network.js';
+import { evaluateNodesForOs } from '#lib/domain/nodes.js';
+import { defaultProfileIdForPack, packsForOs } from '#lib/domain/packs.js';
+
+export interface SelectedPackEntry {
+	packId: string;
+	profileId: string | undefined;
+}
 
 export const BATCH_MAX = 10;
 
@@ -72,11 +81,13 @@ export class MachineWizard {
 	readonly cat = catalogQuery();
 	readonly imgs = imagesQuery();
 	readonly netOpts = networkOptionsQuery();
-	readonly agentProfiles = agentProfilesQuery();
+	readonly packs = packsQuery();
+	readonly packProfiles = packProfilesQuery();
 
 	step = $state(1);
 	osId = $state('');
 	basePick = $state(page.url.searchParams.get('base') ?? '');
+	nodeId = $state('');
 	preset = $state<SizePreset>('medium');
 	custom = $state({ vcpus: 4, memoryGb: 8, diskGb: 80 });
 	advOpen = $state(false);
@@ -86,7 +97,7 @@ export class MachineWizard {
 	name = $state('');
 	nameTouched = $state(false);
 	count = $state(1);
-	agentPick = $state<string | null>(null);
+	selectedPacks = $state<SelectedPackEntry[]>([]);
 	netChoice = $state<NetChoice>('normal');
 	netGroup = $state('');
 	netShaping = $state<NetShaping>({
@@ -112,14 +123,20 @@ export class MachineWizard {
 				this.osId = firstUsable(this.usableOs, page.url.searchParams.get('os'))?.id ?? '';
 			}
 		});
-		// Clear stale basePick when the user switches to an OS that doesn't own it.
+		// Clear stale basePick, nodeId, and incompatible packs when OS changes.
 		let lastOsId = '';
 		$effect(() => {
 			const cur = this.osId;
 			if (!cur) return;
-			if (lastOsId && cur !== lastOsId && this.basePick) {
-				const match = this.imgs.data?.find((i) => i.id === this.basePick);
-				if (!match || match.catalog_id !== cur) this.basePick = '';
+			if (lastOsId && cur !== lastOsId) {
+				if (this.basePick) {
+					const match = this.imgs.data?.find((i) => i.id === this.basePick);
+					if (!match || match.catalog_id !== cur) this.basePick = '';
+				}
+				this.nodeId = '';
+				this.selectedPacks = this.selectedPacks.filter((s) =>
+					this.availablePacks.some((p) => p.id === s.packId)
+				);
 			}
 			lastOsId = cur;
 		});
@@ -157,10 +174,14 @@ export class MachineWizard {
 		)
 	);
 	base = $derived(this.bases.find((i) => i.id === this.basePick));
-	baseAgent = $derived(!!this.base?.custom?.agent_version);
+
+	nodeOptions = $derived(evaluateNodesForOs(this.cap.data?.nodes ?? [], this.os.os));
+	selectedNode = $derived(
+		this.nodeId ? this.cap.data?.nodes.find((n) => n.id === this.nodeId) : undefined
+	);
 
 	isMac = $derived(this.os.os === 'mac_os');
-	macNode = $derived(tartNode(this.cap.data));
+	macNode = $derived(this.selectedNode ?? tartNode(this.cap.data));
 	provider = $derived<ProviderKind>(this.isMac ? 'tart' : 'libvirt');
 	owned = $derived(this.session.mine(this.machines.data));
 	takenNames = $derived(this.owned.map((m) => m.name));
@@ -171,7 +192,14 @@ export class MachineWizard {
 		me: this.session.me,
 		owned: this.owned,
 		pending: this.pending,
-		...(this.isMac ? { node: this.macNode ?? null, nodeActive: this.activeTartVms } : {})
+		...(this.isMac || this.selectedNode
+			? {
+					node: this.selectedNode ?? this.macNode ?? null,
+					nodeActive: this.selectedNode
+						? (this.selectedNode.capacity?.running_vms ?? 0)
+						: this.activeTartVms
+				}
+			: {})
 	});
 	n = $derived(
 		Number.isInteger(this.count) && this.count >= 1 && this.count <= BATCH_MAX ? this.count : 1
@@ -253,36 +281,51 @@ export class MachineWizard {
 	);
 	names = $derived(this.n > 1 ? batchNames(this.finalName, this.n) : [this.finalName.trim()]);
 
-	usable = $derived(usableProfiles(this.agentProfiles.data, this.os.os));
-	agentChoice = $derived(
-		this.agentPick === 'none' || this.usable.some((p) => p.id === this.agentPick)
-			? (this.agentPick as string)
-			: this.baseAgent
-				? 'none'
-				: (this.usable[0]?.id ?? 'none')
+	availablePacks = $derived(packsForOs(this.packs.data, this.os.os));
+
+	togglePack = (pack: SoftwarePackSummary) => {
+		if (this.selectedPacks.some((s) => s.packId === pack.id)) {
+			this.selectedPacks = this.selectedPacks.filter((s) => s.packId !== pack.id);
+		} else {
+			const defaultProf = defaultProfileIdForPack(pack, this.packProfiles.data ?? []);
+			this.selectedPacks = [...this.selectedPacks, { packId: pack.id, profileId: defaultProf }];
+		}
+	};
+
+	setPackProfile = (packId: string, profileId: string | undefined) => {
+		this.selectedPacks = this.selectedPacks.map((s) =>
+			s.packId === packId ? { ...s, profileId } : s
+		);
+	};
+
+	softwareSummary = $derived.by(() => {
+		if (this.selectedPacks.length === 0) {
+			const bakedCount = this.base?.baked_packs.length ?? 0;
+			if (bakedCount > 0) {
+				return `${bakedCount} baked ${bakedCount === 1 ? 'pack' : 'packs'} from base image`;
+			}
+			return 'None';
+		}
+		return this.selectedPacks
+			.map((s) => {
+				const p = this.availablePacks.find((x) => x.id === s.packId);
+				const prof = s.profileId
+					? this.packProfiles.data?.find((x) => x.id === s.profileId)
+					: undefined;
+				return prof ? `${p?.name ?? s.packId} (${prof.name})` : (p?.name ?? s.packId);
+			})
+			.join(', ');
+	});
+
+	softwareSidebarLabel = $derived(
+		this.selectedPacks.length === 0
+			? 'None'
+			: this.selectedPacks.length === 1
+				? (this.availablePacks.find((p) => p.id === this.selectedPacks[0]?.packId)?.name ??
+					'1 pack')
+				: `${this.selectedPacks.length} packs`
 	);
-	agentProfile = $derived(this.usable.find((p) => p.id === this.agentChoice));
-	onlyProfile = $derived(
-		this.agentPick === null && !this.baseAgent && this.usable.length === 1
-			? this.usable[0]
-			: undefined
-	);
-	agentMethod = $derived(this.agentProfile?.methods[this.os.os].method);
-	agentSummary = $derived(
-		this.agentProfile
-			? this.agentMethod === 'automatic'
-				? `Install with ${this.agentProfile.name}`
-				: `${this.agentProfile.name}: guided steps on the Agent tab`
-			: this.usable.length === 0 && !this.agentProfiles.isPending
-				? `No agent profile for ${this.os.name} yet`
-				: this.baseAgent
-					? `Comes with the base image (${this.base?.custom?.agent_version})`
-					: 'No agent'
-	);
-	agentSidebarLabel = $derived(
-		this.agentProfile?.name ??
-			(this.usable.length === 0 && !this.agentProfiles.isPending ? 'Not available' : 'No agent')
-	);
+
 	diskGib = $derived(Math.max(this.resources.disk_gib, this.base?.custom?.disk_gib ?? 0));
 
 	steps = $derived([
@@ -294,7 +337,7 @@ export class MachineWizard {
 					? `Custom, ${gb(this.resources.memory_mib)}`
 					: `${PRESETS.find((p) => p.id === this.preset)?.name}, ${gb(this.resources.memory_mib)}`
 		},
-		{ label: 'Agent', sub: this.agentProfile?.name ?? 'No agent' },
+		{ label: 'Software', sub: this.softwareSidebarLabel },
 		{
 			label: 'Review and name',
 			sub: this.n > 1 ? `${this.n} × ${this.finalName}` : this.finalName
@@ -318,8 +361,14 @@ export class MachineWizard {
 	said = $derived(
 		planSentence([
 			...createPlan(this.os, this.cleanSnap),
-			...(this.agentMethod === 'automatic'
-				? [{ label: '', help: '', does: 'installs the ControlUp agent' }]
+			...(this.selectedPacks.length > 0
+				? [
+						{
+							label: '',
+							help: '',
+							does: `installs ${this.selectedPacks.length === 1 ? '1 software pack' : `${this.selectedPacks.length} software packs`}`
+						}
+					]
 				: [])
 		])
 	);
@@ -336,13 +385,15 @@ export class MachineWizard {
 	createAt = $derived(planIndex(this.job, this.plan.length));
 	ready = $derived(this.job?.state === 'succeeded');
 	ram = $derived(
-		this.isMac
-			? this.macNode?.status === 'online' && this.macNode.capacity
-				? nodeRam(this.macNode.capacity, this.pending)
-				: null
-			: this.cap.data
-				? hostRam(this.cap.data, this.pending)
-				: null
+		this.selectedNode?.status === 'online' && this.selectedNode.capacity
+			? nodeRam(this.selectedNode.capacity, this.pending)
+			: this.isMac
+				? this.macNode?.status === 'online' && this.macNode.capacity
+					? nodeRam(this.macNode.capacity, this.pending)
+					: null
+				: this.cap.data
+					? hostRam(this.cap.data, this.pending)
+					: null
 	);
 
 	go = (target: number) => {
@@ -360,6 +411,11 @@ export class MachineWizard {
 		}
 		this.submitting = true;
 		this.submitError = null;
+		const packSpecs: MachinePackInstallSpec[] = this.selectedPacks.map((s) => ({
+			pack_id: s.packId,
+			...(s.profileId ? { profile_id: s.profileId } : {}),
+			options: {}
+		}));
 		const req = {
 			name: this.finalName.trim(),
 			os: this.os.os,
@@ -368,7 +424,8 @@ export class MachineWizard {
 			resources: this.preset === 'custom' ? this.resources : undefined,
 			take_clean_snapshot: this.cleanSnap,
 			network: 'lab',
-			agent_profile_id: this.agentProfile?.id,
+			...(this.nodeId ? { node_id: this.nodeId } : {}),
+			...(packSpecs.length > 0 ? { packs: packSpecs } : {}),
 			base_image_id: this.base?.id,
 			...(this.expiryDays !== null ? { expires_in_days: this.expiryDays } : {}),
 			...(!this.isMac && this.netCondition.mode !== 'normal'

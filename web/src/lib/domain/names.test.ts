@@ -60,7 +60,7 @@ describe('batch names (several at once)', () => {
 		expect(batchNames(' agent ', 3)).toEqual(['agent-1', 'agent-2', 'agent-3']);
 		expect(checkBatchNames('agent', 3, [])).toEqual({
 			ok: true,
-			message: 'Creates agent-1 to agent-3. The names also appear in ControlUp.'
+			message: 'Creates agent-1 to agent-3.'
 		});
 		expect(checkBatchNames('agent', 3, ['agent-2'])).toMatchObject({
 			ok: false,

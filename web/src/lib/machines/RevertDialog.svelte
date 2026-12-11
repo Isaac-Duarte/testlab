@@ -1,13 +1,14 @@
 <script lang="ts">
-	// Go back to a snapshot, or reset to clean. Snapshots survive, so this is a plain confirm,
-	// unless "snapshot the current state first" is off: then it can't be undone and says so.
+	// Go back to a snapshot, or reset to clean. Offers "Reinstall removed packs afterwards"
+	// using `snapshot.clean_packs` / `snapshot.packs_snapshot` diffing.
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { Snapshot } from '#lib/api/types/Snapshot.js';
 	import { revertToSnapshot } from '#lib/data/actions.js';
-	import { dateTime } from '#lib/domain/format.js';
-	import { CLEAN_MEANS, CLEAN_MEANS_WITH_AGENT } from '#lib/domain/snapshots.js';
-	import { agentProfilesQuery, installAgent, machineAgentQuery } from '#lib/data/agent.svelte.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
+	import { installMachinePack } from '#lib/data/pack-actions.js';
+	import { dateTime } from '#lib/domain/format.js';
+	import { removedPacksOnRevert } from '#lib/domain/packs.js';
+	import { CLEAN_MEANS, CLEAN_MEANS_WITH_PACKS } from '#lib/domain/snapshots.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 
@@ -16,16 +17,6 @@
 		m,
 		snapshot
 	}: { open?: boolean; m: Machine; snapshot: Snapshot } = $props();
-
-	// Reinstalling afterwards needs the machine's profile to install automatically on its system.
-	const profiles = agentProfilesQuery();
-	const agent = machineAgentQuery(
-		() => m.id,
-		() => open && m.agent_installed
-	);
-	const cleanHasAgent = $derived(!!agent.data?.clean_has_agent);
-	const profile = $derived(profiles.data?.find((p) => p.id === m.agent_profile_id));
-	const canReinstall = $derived(!!profile && profile.methods[m.os].method === 'automatic');
 
 	let keepNow = $state(true);
 	let reinstall = $state(true);
@@ -36,21 +27,31 @@
 		}
 	});
 
+	const clean = $derived(snapshot.name === 'clean');
+	const cleanHasPacks = $derived(
+		clean && ((snapshot.clean_packs?.length ?? 0) > 0 || (snapshot.packs_snapshot?.length ?? 0) > 0)
+	);
+	const removedPacks = $derived(removedPacksOnRevert(m.packs ?? [], snapshot));
+
 	async function go() {
 		open = false;
-		const again = agentGoes && canReinstall && reinstall ? profile : undefined;
+		const toReinstall = reinstall ? [...removedPacks] : [];
 		const job = await revertToSnapshot(m, snapshot.name, keepNow, clean);
-		if (!job || !again) return;
+		if (!job || toReinstall.length === 0) return;
 		const done = await jobs.waitFor(job.id);
-		if (done.state === 'succeeded') void installAgent(m, again.id, again.name);
+		if (done.state !== 'succeeded') return;
+		for (const pack of toReinstall) {
+			await installMachinePack(m, pack.pack_id, pack.pack_name, {
+				...(pack.profile_id ? { profile_id: pack.profile_id } : {}),
+				options: {}
+			});
+		}
 	}
 
-	const clean = $derived(snapshot.name === 'clean');
-	const agentGoes = $derived(clean && m.agent_installed && !cleanHasAgent);
 	const title = $derived(clean ? `Reset ${m.name} to clean?` : `Go back to “${snapshot.name}”?`);
 	const body = $derived(
 		clean
-			? `${cleanHasAgent ? CLEAN_MEANS_WITH_AGENT : CLEAN_MEANS} Later changes are lost unless you snapshot them first. Other snapshots are kept.`
+			? `${cleanHasPacks ? CLEAN_MEANS_WITH_PACKS : CLEAN_MEANS} Later changes are lost unless you snapshot them first. Other snapshots are kept.`
 			: `${m.name} returns to ${dateTime(snapshot.created_at)}. Later changes are lost unless you snapshot them first. Other snapshots are kept.`
 	);
 	const button = $derived(
@@ -65,28 +66,25 @@
 </script>
 
 <Dialog bind:open alert {title} description={body}>
-	{#if agentGoes}
+	{#if removedPacks.length > 0}
 		<p class="sm" style="display:flex;gap:8px">
 			<span style="color:var(--status-busy);flex:none;margin-top:1px">
 				<Icon name="warning" size={16} />
 			</span>
-			<span>The ControlUp agent is removed too: clean predates it.</span>
+			<span>
+				{removedPacks.length === 1
+					? `${removedPacks[0]?.pack_name} will be removed by this revert.`
+					: `${removedPacks.length} software packs (${removedPacks.map((p) => p.pack_name).join(', ')}) will be removed by this revert.`}
+			</span>
 		</p>
 		<label class="check" for="reinstall-after">
-			<input
-				id="reinstall-after"
-				type="checkbox"
-				checked={canReinstall && reinstall}
-				onchange={(e) => (reinstall = e.currentTarget.checked)}
-				disabled={!canReinstall}
-			/>
+			<input id="reinstall-after" type="checkbox" bind:checked={reinstall} />
 			<span>
-				<span class="label">
-					Install the ControlUp agent again afterwards{profile ? ` (${profile.name})` : ''}
+				<span class="label">Reinstall removed packs afterwards</span>
+				<span class="help" style="display:block;margin-top:2px">
+					Automatically queues installs for {removedPacks.map((p) => p.pack_name).join(', ')} once the
+					revert finishes.
 				</span>
-				{#if !canReinstall}<span class="help" style="display:block;margin-top:2px">
-						This profile has no automatic install for this system. Reinstall from the Agent tab.
-					</span>{/if}
 			</span>
 		</label>
 	{/if}

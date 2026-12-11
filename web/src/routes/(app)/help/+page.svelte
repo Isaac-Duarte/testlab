@@ -93,7 +93,7 @@
 		{
 			label: 'Reset to clean',
 			kind: 'sec',
-			what: 'Returns to clean: the machine right after setup, before the agent and your changes. Other snapshots are kept.',
+			what: 'Returns to clean: the machine right after setup, before later software installs and changes. Other snapshots are kept.',
 			safe: 'Undo by snapshotting first',
 			s: 'mid'
 		},
@@ -149,15 +149,15 @@
 			},
 			{
 				q: 'Snapshot or reset to clean?',
-				a: 'A snapshot is a point you chose to save. Clean is the snapshot taken right after setup, before the agent and your changes; Reset to clean returns to it.',
+				a: 'A snapshot is a point you chose to save. Clean is the snapshot taken right after setup, before later software installs and changes; Reset to clean returns to it.',
 				doc: 'snapshots',
 				about: 'snapshots'
 			},
 			{
-				q: 'Does every machine need the ControlUp agent?',
-				a: 'No. Pick an agent profile when creating a machine, or later on its Agent tab. Windows installs automatically (after a before-agent snapshot); other systems use guided steps written by an admin.',
+				q: 'How do software packs and runbooks work?',
+				a: 'Select software packs when creating a machine or later on its Software tab. Automatic packs take a before-<pack> safety snapshot first; guided packs provide persistent Markdown checklists. Standalone runbooks run diagnostic or maintenance scripts inside running machines.',
 				doc: 'agentInstall',
-				about: 'the ControlUp agent'
+				about: 'software packs'
 			},
 			{
 				q: 'What happens when a machine deletes itself?',
@@ -324,7 +324,9 @@
 		<div class="side-col stack" style="gap:20px;flex-basis:360px">
 			<section class="card pad stack" aria-labelledby="ask" style="gap:12px">
 				<h2 id="ask" class="sec-title">Ask an admin</h2>
-				<p class="sm muted">Admins manage quotas, images, agent profiles and the host.</p>
+				<p class="sm muted">
+					Admins manage invites, quotas, compute nodes, images, and software packs.
+				</p>
 				<SettingText
 					key="team_contact"
 					fallback=""

@@ -22,6 +22,7 @@
 	import type { StatusLook } from '#lib/domain/status.js';
 	import JobProgress from './JobProgress.svelte';
 	import RegisterDialog from './RegisterDialog.svelte';
+	import UploadIsoDialog from './UploadIsoDialog.svelte';
 
 	let {
 		setup,
@@ -51,6 +52,8 @@
 
 	let registerFor = $state<SetupItem | null>(null);
 	let registerOpen = $state(false);
+	let uploadFor = $state<SetupItem | null>(null);
+	let uploadOpen = $state(false);
 	let buildOpen = $state(false);
 	let starting = $state<string | null>(null);
 
@@ -127,6 +130,11 @@
 	function openRegister(it: SetupItem) {
 		registerFor = it;
 		registerOpen = true;
+	}
+
+	function openUpload(it: SetupItem) {
+		uploadFor = it;
+		uploadOpen = true;
 	}
 
 	// The one primary button: on the next thing to do.
@@ -226,20 +234,36 @@
 													? 'Download again'
 													: 'Download'}
 										</button>
-										{#if it.kind === 'iso'}<button
+										{#if it.kind === 'iso'}
+											<button
+												type="button"
+												class="btn btn-sec btn-sm"
+												onclick={() => openUpload(it)}
+											>
+												<Icon name="upload" size={14} />Upload ISO…
+											</button>
+											<button
 												type="button"
 												class="btn btn-gh btn-sm"
 												onclick={() => openRegister(it)}
 											>
 												Use a file on the host…
-											</button>{/if}
+											</button>
+										{/if}
 									{:else}
 										<button
 											type="button"
 											class="btn {primary ? 'btn-pri' : 'btn-sec'} btn-sm"
+											onclick={() => openUpload(it)}
+										>
+											<Icon name="upload" size={14} />Upload ISO…
+										</button>
+										<button
+											type="button"
+											class="btn btn-gh btn-sm"
 											onclick={() => openRegister(it)}
 										>
-											{it.state === 'failed' ? 'Add a different file…' : 'Add the file…'}
+											{it.state === 'failed' ? 'Add a different host file…' : 'Use host file…'}
 										</button>
 									{/if}
 								{/if}
@@ -272,6 +296,15 @@
 		name={nameOf(registerFor)}
 		sourcePage={registerFor.label === 'Installer ISO' ? os.source_page : null}
 		{hostname}
+	/>
+{/if}
+
+{#if isAdmin && uploadFor}
+	<UploadIsoDialog
+		bind:open={uploadOpen}
+		catalogId={uploadFor.catalogId}
+		name={nameOf(uploadFor)}
+		sourcePage={uploadFor.label === 'Installer ISO' ? os.source_page : null}
 	/>
 {/if}
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BEFORE_AGENT, nowLines, snapshotMeta } from './snapshots.js';
+import { CLEAN_MEANS, CLEAN_MEANS_WITH_PACKS, nowLines, snapshotMeta } from './snapshots.js';
 
 describe('nowLines', () => {
 	it('never says the same thing twice', () => {
@@ -39,7 +39,8 @@ describe('snapshotMeta', () => {
 		).toBe('by gone@example.com');
 		expect(snapshotMeta({ created_by: null, size_bytes: null }, 'me@example.com', nameOf)).toBe('');
 	});
-	it('matches the name labd gives the snapshot before an agent install', () => {
-		expect(BEFORE_AGENT).toBe('before-agent');
+	it('provides clean snapshot explanations for both fresh and pack-baked machines', () => {
+		expect(CLEAN_MEANS).toContain('Clean');
+		expect(CLEAN_MEANS_WITH_PACKS).toContain('software baked into its base image');
 	});
 });

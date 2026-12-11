@@ -5,6 +5,7 @@ import type { Event } from '#lib/api/types/Event.js';
 import type { Job } from '#lib/api/types/Job.js';
 import type { JobsPage } from '#lib/api/types/JobsPage.js';
 import type { Machine } from '#lib/api/types/Machine.js';
+import { PACK_JOB_KINDS } from '#lib/domain/packs.js';
 import { keys } from './query.js';
 
 type WithId = { id: string };
@@ -172,6 +173,11 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 				if (TERMINAL.has(job.state)) {
 					if (SNAPSHOT_JOBS.has(job.kind))
 						void qc.invalidateQueries({ queryKey: keys.snapshots(mid) });
+					if (PACK_JOB_KINDS.has(job.kind)) {
+						void qc.invalidateQueries({ queryKey: keys.machinePacks(mid) });
+						void qc.invalidateQueries({ queryKey: keys.machine(mid) });
+						void qc.invalidateQueries({ queryKey: keys.machines });
+					}
 					if (job.kind === 'resize_machine') {
 						void qc.invalidateQueries({ queryKey: keys.machine(mid) });
 						void qc.invalidateQueries({ queryKey: keys.machines });

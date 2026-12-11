@@ -65,6 +65,7 @@ function img(p: Partial<Image> = {}): Image {
 		job_id: null,
 		error: null,
 		created_at: `2026-12-08T10:00:0${n % 10}Z`,
+		baked_packs: [],
 		...p
 	};
 }

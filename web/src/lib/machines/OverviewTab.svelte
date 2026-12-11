@@ -1,16 +1,16 @@
 <script lang="ts">
 	import type { Machine } from '#lib/api/types/Machine.js';
-	import { attempt, setShared } from '#lib/data/actions.js';
-	import { agentProfilesQuery, checkAgent } from '#lib/data/agent.svelte.js';
-	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { usableProfiles } from '#lib/domain/agent.js';
-	import Tip from '#lib/ui/Tip.svelte';
-	import AgentBadge from './AgentBadge.svelte';
 	import { api } from '#lib/api/client.js';
-	import { getSession } from '#lib/data/queries.svelte.js';
+	import { attempt, setShared } from '#lib/data/actions.js';
+	import { clock } from '#lib/data/clock.svelte.js';
+	import {
+		capacityQuery,
+		getSession,
+		lifecycleQuery,
+		packsQuery
+	} from '#lib/data/queries.svelte.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { osLabel, opensTerminal } from '#lib/domain/catalog.js';
-	import { SHARE_HELP } from '#lib/domain/sharing.js';
 	import {
 		ago,
 		dateTime,
@@ -20,17 +20,21 @@
 		plural,
 		utcTitle
 	} from '#lib/domain/format.js';
-	import { machineStatus } from '#lib/domain/status.js';
+	import { expiryDetail, idleDetail } from '#lib/domain/lifecycle.js';
+	import { isNodeOffline } from '#lib/domain/nodes.js';
+	import { packsForOs, summarizeMachinePacks } from '#lib/domain/packs.js';
 	import { resizeBlocker } from '#lib/domain/resize.js';
+	import { SHARE_HELP } from '#lib/domain/sharing.js';
+	import { machineStatus } from '#lib/domain/status.js';
+	import { jobs } from '#lib/data/jobs.svelte.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
+	import StatusShape from '#lib/ui/StatusShape.svelte';
+	import Tip from '#lib/ui/Tip.svelte';
 	import GuestLogin from './GuestLogin.svelte';
 	import LifecycleControls from './LifecycleControls.svelte';
 	import NetworkControl from './NetworkControl.svelte';
 	import { createLiveScreenshot } from './screenshot.svelte.js';
-	import { clock } from '#lib/data/clock.svelte.js';
-	import { lifecycleQuery } from '#lib/data/queries.svelte.js';
-	import { expiryDetail, idleDetail } from '#lib/domain/lifecycle.js';
 
 	let {
 		m,
@@ -40,35 +44,29 @@
 		ondelete,
 		onarchive,
 		onresize,
-		onagent
+		onsoftware
 	}: {
 		m: Machine;
 		canUse: boolean;
 		canManage: boolean;
 		snapshotCount: number | undefined;
 		ondelete: () => void;
-		/** Open the Archive dialog; undefined while archiving isn't possible (imported, busy). */
 		onarchive?: () => void;
-		/** Open the Resize dialog; undefined while resizing isn't possible (imported, busy, wrong state). */
 		onresize?: () => void;
-		onagent: () => void;
+		onsoftware: () => void;
 	} = $props();
 	const session = getSession();
 	const lifecycle = lifecycleQuery();
+	const cap = capacityQuery();
+	const allPacks = packsQuery();
 	const terminal = $derived(opensTerminal(m));
 	const isOwner = $derived(m.owner_id === session.me.id);
-	const profiles = agentProfilesQuery();
-	const agentPossible = $derived(!profiles.data || usableProfiles(profiles.data, m.os).length > 0);
-	const checkWhy = $derived(
-		m.state !== 'running'
-			? 'Start the machine first.'
-			: jobs.activeFor(m.id)
-				? 'Wait for the current job to finish.'
-				: ''
-	);
+	const nodeOffline = $derived(isNodeOffline(cap.data?.nodes, m.node_id));
+	const packBadge = $derived(summarizeMachinePacks(m.packs ?? []));
+	const packsPossible = $derived(!allPacks.data || packsForOs(allPacks.data, m.os).length > 0);
 	const resizeWhy = $derived(resizeBlocker(m, !!jobs.activeFor(m.id)));
 
-	const livePreview = $derived(m.state === 'running' && canUse && !m.imported);
+	const livePreview = $derived(m.state === 'running' && canUse && !m.imported && !nodeOffline);
 	const screenshot = createLiveScreenshot({
 		machineId: () => m.id,
 		enabled: () => livePreview,
@@ -77,6 +75,7 @@
 
 	const specs = $derived([
 		['System', osLabel(m)],
+		['Compute node', `${m.node_name || m.node_id}${nodeOffline ? ' (offline)' : ''}`],
 		['Size', `${gb(m.resources.memory_mib)} RAM, ${m.resources.vcpus} vCPU`],
 		[
 			'Status',
@@ -121,7 +120,6 @@
 		...(session.isAdmin ? [['Name on the host', m.backend_ref, 'mono']] : [])
 	] as [string, string, string?, string?][]);
 
-	// null = not edited: follow the machine's notes as they change live.
 	let draft = $state<string | null>(null);
 	let savingNotes = $state(false);
 	const notesDirty = $derived(draft !== null && draft !== m.notes);
@@ -157,7 +155,7 @@
 			style="padding:14px;display:flex;flex-direction:column;gap:10px"
 			aria-label="Screen"
 		>
-			{#if m.state === 'running' && canUse}
+			{#if m.state === 'running' && canUse && !nodeOffline}
 				<a
 					class="screen screen-link"
 					href="/machines/{m.id}/console"
@@ -190,7 +188,9 @@
 				class="sm muted"
 				style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center"
 			>
-				{#if m.state === 'running'}
+				{#if nodeOffline}
+					<span>Node {m.node_name} is offline.</span>
+				{:else if m.state === 'running'}
 					<span class="row" style="gap:10px">
 						<span>Running.</span>
 						{#if livePreview}
@@ -217,44 +217,32 @@
 
 		{#if canUse && !m.imported && m.state !== 'creating'}<GuestLogin {m} />{/if}
 
-		<section class="card pad stack" style="gap:14px" aria-labelledby="agent-t">
+		<section class="card pad stack" style="gap:14px" aria-labelledby="sw-summary-t">
 			<div
 				style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"
 			>
-				<h2 id="agent-t" class="sec-title">ControlUp agent</h2>
-				<AgentBadge state={m.agent_state} />
+				<h2 id="sw-summary-t" class="sec-title">Software</h2>
+				<span class="badge s-{packBadge.tone}" title={packBadge.title}>
+					<StatusShape shape={packBadge.shape} />{packBadge.label}
+				</span>
 			</div>
 			<p class="sm muted">
-				{#if m.agent_state === 'installed'}Reporting to ControlUp{m.agent_version
-						? `, version ${m.agent_version}`
-						: ''}.
-				{:else if m.agent_state === 'installing'}Installing.
-				{:else if m.agent_state === 'failed'}Last install failed. See the Agent tab for details.
-				{:else if !agentPossible}No agent profile supports this system yet.
-				{:else}Not reporting to ControlUp. Installing takes a “before-agent” snapshot first.{/if}
+				{#if packBadge.mode === 'none'}
+					{#if !packsPossible}
+						No software packs support this operating system yet.
+					{:else}
+						No software packs installed. Install packs or run runbooks on the Software tab.
+					{/if}
+				{:else}
+					{packBadge.count === 1
+						? (m.packs.find((p) => p.state !== 'not_installed')?.summary ?? packBadge.label)
+						: `${packBadge.count} managed software packs recorded on this machine.`}
+				{/if}
 			</p>
 			<div class="row">
-				{#if m.agent_state === 'installed'}
-					{#if canUse}
-						{#if checkWhy}<Tip text={checkWhy}>
-								<button type="button" class="btn btn-sec btn-sm" disabled>Check status</button>
-							</Tip>
-						{:else}<button
-								type="button"
-								class="btn btn-sec btn-sm"
-								onclick={() => void checkAgent(m)}
-							>
-								Check status
-							</button>{/if}
-					{/if}
-					<button type="button" class="btn btn-gh btn-sm" onclick={onagent}>Manage agent</button>
-				{:else if m.agent_state !== 'installing' && agentPossible && canUse}
-					<button type="button" class="btn btn-sec" onclick={onagent}>
-						{m.agent_state === 'failed' ? 'See what happened' : 'Install agent…'}
-					</button>
-				{:else}
-					<button type="button" class="link-btn sm" onclick={onagent}>Open the Agent tab</button>
-				{/if}
+				<button type="button" class="btn btn-sec btn-sm" onclick={onsoftware}>
+					Open Software tab
+				</button>
 			</div>
 		</section>
 
@@ -304,9 +292,9 @@
 				<div style="flex:1 1 320px">
 					<h2 id="arch-t" class="sec-title">Archive this machine</h2>
 					<p class="sm muted" style="margin-top:2px">
-						Moves it, compressed, to the archive drive{m.disk_used_gib !== null
+						Moves it, compressed, to archive storage{m.disk_used_gib !== null
 							? `, freeing ${m.disk_used_gib} GB`
-							: ''} on the host and in your disk quota. Restore it any time.
+							: ''} on the node and in your disk quota. Restore it any time.
 					</p>
 				</div>
 				<button

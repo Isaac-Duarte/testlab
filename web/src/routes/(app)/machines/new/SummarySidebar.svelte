@@ -17,7 +17,8 @@
 		base,
 		resources,
 		diskGib,
-		agentLabel,
+		softwareLabel,
+		nodeLabel,
 		ram,
 		capacityPending,
 		cost
@@ -29,7 +30,8 @@
 		base: Image | undefined;
 		resources: Resources;
 		diskGib: number;
-		agentLabel: string;
+		softwareLabel: string;
+		nodeLabel: string;
 		ram: HostRam | null;
 		capacityPending: boolean;
 		cost: Cost;
@@ -58,7 +60,10 @@
 			</span>
 		</div>
 		<div class="spec-row">
-			<span class="muted">Agent</span><span class="ta-r">{agentLabel}</span>
+			<span class="muted">Node</span><span class="ta-r">{nodeLabel}</span>
+		</div>
+		<div class="spec-row">
+			<span class="muted">Software</span><span class="ta-r">{softwareLabel}</span>
 		</div>
 		<div class="spec-row">
 			<span class="muted">Ready in</span><span class="ta-r">

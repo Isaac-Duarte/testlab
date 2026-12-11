@@ -66,7 +66,7 @@ export function checkMachineName(raw: string, taken: Iterable<string>): NameChec
 			suggestion: s
 		};
 	}
-	return { ok: true, message: 'Looks good. This name also appears in ControlUp.' };
+	return { ok: true, message: 'Looks good.' };
 }
 
 /** `base-1` to `base-N` for batch creation, as labd names them. */
@@ -103,7 +103,7 @@ export function checkBatchNames(raw: string, count: number, taken: Iterable<stri
 	const names = batchNames(base, count);
 	return {
 		ok: true,
-		message: `Creates ${names[0]} to ${names[names.length - 1]}. The names also appear in ControlUp.`
+		message: `Creates ${names[0]} to ${names[names.length - 1]}.`
 	};
 }
 

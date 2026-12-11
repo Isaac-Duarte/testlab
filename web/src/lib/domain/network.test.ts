@@ -29,7 +29,8 @@ const opts: NetworkOptions = {
 	},
 	offline: { available: true, reason: null },
 	isolated: { available: true, reason: null },
-	slow: { available: false, reason: 'labd needs CAP_NET_ADMIN.' }
+	slow: { available: false, reason: 'labd needs CAP_NET_ADMIN.' },
+	nodes: []
 };
 
 describe('network conditions', () => {

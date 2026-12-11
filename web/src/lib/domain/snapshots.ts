@@ -1,16 +1,12 @@
-// Words for the Snapshots tab: the "Now" row, who took each snapshot, and the snapshot the
-// agent install takes first.
+// Words for the Snapshots tab: the "Now" row, who took each snapshot, and clean snapshot copy.
 import type { Snapshot } from '#lib/api/types/Snapshot.js';
 import { gb } from './format.js';
 
-/** labd's snapshot taken right before an agent install (`agent::BEFORE_AGENT_SNAPSHOT`). */
-export const BEFORE_AGENT = 'before-agent';
-
 export const CLEAN_MEANS =
-	'Clean is the machine right after setup (or import), before the agent and your changes.';
-/** For machines whose base image carries the agent: clean has it, and Reset to clean keeps it. */
-export const CLEAN_MEANS_WITH_AGENT =
-	'Clean is the machine right after setup, with the ControlUp agent from its base image, before your changes.';
+	'Clean is the machine right after setup (or import), before later software installs and changes.';
+/** For machines whose base image carries baked-in software packs: clean keeps them. */
+export const CLEAN_MEANS_WITH_PACKS =
+	'Clean is the machine right after setup, with the software baked into its base image, before later changes.';
 
 /**
  * The "Now" row's lines: what the current state is based on (when there's something to

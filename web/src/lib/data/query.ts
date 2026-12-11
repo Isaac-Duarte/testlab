@@ -3,10 +3,16 @@ import { QueryClient } from '@tanstack/svelte-query';
 import { LabApiError } from '#lib/api/client.js';
 
 export const keys = {
+	authStatus: ['auth-status'] as const,
 	me: ['me'] as const,
+	security: ['me-security'] as const,
+	sessions: ['auth-sessions'] as const,
+	invites: ['auth-invites'] as const,
 	tokens: ['tokens'] as const,
 	users: ['users'] as const,
 	capacity: ['capacity'] as const,
+	nodes: ['nodes'] as const,
+	joinTokens: ['node-join-tokens'] as const,
 	/** `GET /api/host/lifecycle`: expiry on/off, idle stop hours. */
 	lifecycle: ['lifecycle'] as const,
 	/** `GET /api/team/settings`: default quota for new members, audit log retention. */
@@ -14,6 +20,7 @@ export const keys = {
 	/** The machines this user can see (admins: every machine). */
 	machines: ['machines'] as const,
 	machine: (id: string) => ['machine', id] as const,
+	machinePacks: (id: string) => ['machine-packs', id] as const,
 	snapshots: (id: string) => ['snapshots', id] as const,
 	recordings: (id: string) => ['recordings', id] as const,
 	machineJobs: (id: string) => ['jobs', id] as const,
@@ -28,7 +35,13 @@ export const keys = {
 	/** `GET /api/images`: the image library. */
 	images: ['images'] as const,
 	/** `GET /api/network-conditions`: presets and what this host can apply. */
-	networkOptions: ['network-options'] as const
+	networkOptions: ['network-options'] as const,
+	packs: ['packs'] as const,
+	pack: (id: string) => ['pack', id] as const,
+	packProfiles: (packId?: string) =>
+		packId ? (['pack-profiles', packId] as const) : (['pack-profiles'] as const),
+	runbooks: ['runbooks'] as const,
+	runbook: (id: string) => ['runbook', id] as const
 };
 
 export function createQueryClient() {

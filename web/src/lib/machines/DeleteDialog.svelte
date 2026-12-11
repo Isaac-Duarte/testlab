@@ -79,9 +79,9 @@
 			<li>The machine and its {m.resources.disk_gib} GB disk</li>
 		{/if}
 		{#if snapLine}<li>{snapLine}</li>{/if}
-		{#if m.agent_installed}<li>
-				Its ControlUp agent registration; it stops reporting to its tenant.
-			</li>{/if}
+		{#if (m.packs ?? []).some((p) => p.state === 'installed' || p.state === 'degraded')}
+			<li>Installed software packs and their guest state</li>
+		{/if}
 	</ul>
 	<form
 		class="field"

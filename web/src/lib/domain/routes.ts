@@ -3,9 +3,13 @@
 
 /** Lower-case path (no trailing slash) → real route. */
 const ALIASES: Record<string, string> = {
-	'/agent-profiles': '/agents',
-	'/agent': '/agents',
-	'/profiles': '/agents',
+	'/agents': '/admin/software',
+	'/agent-profiles': '/admin/software',
+	'/agent': '/admin/software',
+	'/profiles': '/admin/software',
+	'/software': '/admin/software',
+	'/packs': '/admin/software',
+	'/nodes': '/admin/nodes',
 	'/machines': '/',
 	'/machine': '/',
 	'/new': '/machines/new',
@@ -13,14 +17,17 @@ const ALIASES: Record<string, string> = {
 	'/machine/new': '/machines/new',
 	'/create': '/machines/new',
 	'/image': '/images',
-	'/team-and-capacity': '/team',
-	'/capacity': '/team',
-	'/settings': '/team',
-	'/admin': '/team',
-	'/users': '/team',
+	'/team': '/admin/team',
+	'/team-and-capacity': '/admin/team',
+	'/capacity': '/admin/team',
+	'/admin': '/admin/team',
+	'/admin/users': '/admin/team',
+	'/users': '/admin/team',
+	'/settings': '/settings/security',
+	'/security': '/settings/security',
 	'/api-tokens': '/tokens',
 	'/token': '/tokens',
-	'/account': '/tokens',
+	'/account': '/settings/security',
 	'/tour': '/help'
 };
 

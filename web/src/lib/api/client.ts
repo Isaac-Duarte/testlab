@@ -78,7 +78,7 @@ export const NETWORK_ERROR: ApiError = {
 export const SESSION_EXPIRED_ERROR: ApiError = {
 	code: 'unauthenticated',
 	message: 'Your session expired',
-	hint: 'Sign in through Cloudflare Access to continue.'
+	hint: 'Sign in again to continue.'
 };
 
 /** True when a request failed because the user is signed out or their CF Access session expired. */

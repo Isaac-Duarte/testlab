@@ -10,6 +10,7 @@
 	import { CUSTOM_LIMITS, PRESETS, presetBlurb, type OsChoice } from '#lib/domain/catalog.js';
 	import { EXPIRY_LIMITS } from '#lib/domain/lifecycle.js';
 	import type { NetChoice } from '#lib/domain/network.js';
+	import type { NodeCompatibility } from '#lib/domain/nodes.js';
 	import NetPicker from '#lib/machines/NetPicker.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -28,6 +29,8 @@
 		netShaping = $bindable(),
 		expiry = $bindable(),
 		expiryCustom = $bindable(),
+		nodeId = $bindable(''),
+		nodeOptions = [],
 		os,
 		presetCosts,
 		cost,
@@ -50,6 +53,8 @@
 		netShaping: NetShaping;
 		expiry: ExpiryOption;
 		expiryCustom: number;
+		nodeId?: string;
+		nodeOptions?: NodeCompatibility[];
 		os: OsChoice;
 		presetCosts: { p: PresetInfo; cost: Cost }[];
 		cost: Cost;
@@ -119,6 +124,27 @@
 	<span><span class="key m-add stripes"></span>This machine would add</span>
 	<span><span class="key free"></span>Free</span>
 </div>
+
+{#if nodeOptions.length > 0}
+	<div class="field" style="max-width:420px">
+		<label class="label" for="target-node">
+			Target compute node <span class="opt">(optional)</span>
+		</label>
+		<select id="target-node" class="input" bind:value={nodeId}>
+			<option value="">Automatic placement (best available node)</option>
+			{#each nodeOptions as opt (opt.node.id)}
+				<option value={opt.node.id} disabled={!opt.compatible}>
+					{opt.node.name} ({opt.node.provider}, {opt.node.arch}){opt.compatible
+						? ''
+						: ` — ${opt.reason}`}
+				</option>
+			{/each}
+		</select>
+		<span class="help">
+			Leave on automatic to schedule onto an eligible node with cached images and room.
+		</span>
+	</div>
+{/if}
 
 <div class="stack divider-top g-16">
 	<button

@@ -1039,14 +1039,32 @@ pub async fn require_user(
         st.config.auth.cloudflare_access.is_some(),
     );
 
-    if let Some(retry) = st.ratelimit.auth_failures.is_limited(&ip_key) {
-        return Ok(too_many_requests(
-            retry,
-            "Too many failed authentication attempts",
-        ));
+    let limited_retry = st.ratelimit.auth_failures.is_limited(&ip_key);
+    if let Some(retry) = limited_retry {
+        // Keep unauthenticated and Bearer-token brute-force traffic hard-blocked by IP lockout,
+        // while allowing already signed-in browser sessions (256-bit session cookie, no Bearer
+        // header) to authenticate so a stale tab or another device behind the same NAT cannot
+        // lock out an active user. Invalid/expired cookies still receive 429 below.
+        let has_bearer = req.headers().contains_key(header::AUTHORIZATION);
+        let has_cookie = crate::auth_local::has_session_cookie(
+            req.headers(),
+            st.config.auth.local.allow_insecure_lan_cookie,
+        );
+        if has_bearer || !has_cookie {
+            return Ok(too_many_requests(
+                retry,
+                "Too many failed authentication attempts",
+            ));
+        }
     }
 
     let Some(resolved) = st.auth.identify(peer, req.headers()).await? else {
+        if let Some(retry) = limited_retry {
+            return Ok(too_many_requests(
+                retry,
+                "Too many failed authentication attempts",
+            ));
+        }
         let _ = st.ratelimit.auth_failures.check(&ip_key);
         return Err(AppError::unauthenticated());
     };

@@ -1,0 +1,1183 @@
+//! Worker-side [`NodeHooks`] implementation wiring [`lab_node`] artifact cache, dual-client
+//! SSRF downloader, 64 MiB resumable uploader, node-local `SeedSpec` ISO builder, and cross-node
+//! `.tar` archive pack/unpack into `lab-node` RPCs (`EnsureImage`, `Create`, `FlattenAndUpload`,
+//! `ExportAndUpload`, `ImportFromArtifact`).
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use lab_core::node::UploadPurpose;
+use lab_core::{CreateSpec, LabResult, MachineExport, Provider};
+use lab_node::archive::{pack_archive_dir, unpack_archive_tar};
+use lab_node::cache::{
+    ArtifactHttpClients, EvictionReport, NodeArtifactCache, TransferObserver, normalize_sha256,
+    sha256_file,
+};
+use lab_node::client::{NodeHooks, RpcContext, WelcomeInfo};
+use lab_node::protocol::{
+    ArtifactRef, ImageRef, RemoteCreateSpec, RpcError, UploadGrant, UploadedArtifact,
+};
+use lab_node::seed::{IsoBuilder, XorrisoIsoBuilder, build_seed_iso_with};
+use lab_node::upload::{UploadSpec, upload_artifact};
+use uuid::Uuid;
+
+/// Scanner callback returning `(active_backing_paths, active_backing_sha256s)` for race-free
+/// LRU cache eviction.
+pub type BackingScanner =
+    Arc<dyn Fn() -> LabResult<(HashSet<PathBuf>, HashSet<String>)> + Send + Sync>;
+
+/// Composite [`NodeHooks`] delegating `Welcome` initialization to the platform hook
+/// (`LibvirtWelcomeHooks` / `TartWelcomeHooks`) while serving all Phase 3 distributed artifact
+/// RPCs end-to-end.
+pub struct ArtifactNodeHooks {
+    inner: Arc<dyn NodeHooks>,
+    provider: Arc<dyn Provider>,
+    clients: Arc<ArtifactHttpClients>,
+    cache: Arc<NodeArtifactCache>,
+    iso_builder: Arc<dyn IsoBuilder>,
+    machines_dir: PathBuf,
+    staging_dir: PathBuf,
+    max_cache_bytes: Option<u64>,
+    backing_scanner: BackingScanner,
+}
+
+impl ArtifactNodeHooks {
+    /// Construct a new [`ArtifactNodeHooks`] with default [`XorrisoIsoBuilder`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        inner: Arc<dyn NodeHooks>,
+        provider: Arc<dyn Provider>,
+        clients: Arc<ArtifactHttpClients>,
+        cache: Arc<NodeArtifactCache>,
+        machines_dir: PathBuf,
+        staging_dir: PathBuf,
+        max_cache_bytes: Option<u64>,
+        backing_scanner: BackingScanner,
+    ) -> Self {
+        Self {
+            inner,
+            provider,
+            clients,
+            cache,
+            iso_builder: Arc::new(XorrisoIsoBuilder),
+            machines_dir,
+            staging_dir,
+            max_cache_bytes,
+            backing_scanner,
+        }
+    }
+
+    /// Override the [`IsoBuilder`] implementation (used by tests to avoid requiring `xorriso`).
+    #[must_use]
+    pub fn with_iso_builder(mut self, builder: Arc<dyn IsoBuilder>) -> Self {
+        self.iso_builder = builder;
+        self
+    }
+
+    /// Access the underlying [`NodeArtifactCache`].
+    pub fn cache(&self) -> &Arc<NodeArtifactCache> {
+        &self.cache
+    }
+
+    /// Access the underlying [`ArtifactHttpClients`].
+    pub fn clients(&self) -> &Arc<ArtifactHttpClients> {
+        &self.clients
+    }
+
+    /// Trigger race-free LRU cache eviction against `max_bytes` using the configured backing
+    /// scanner.
+    pub async fn evict_cache(&self, max_bytes: u64) -> LabResult<EvictionReport> {
+        let scanner = self.backing_scanner.clone();
+        self.cache.evict_lru(max_bytes, move || scanner()).await
+    }
+
+    async fn maybe_evict(&self) {
+        if let Some(max_bytes) = self.max_cache_bytes {
+            match self.evict_cache(max_bytes).await {
+                Ok(rep) if !rep.evicted_files.is_empty() => {
+                    tracing::info!(
+                        evicted = rep.evicted_files.len(),
+                        freed_mib = rep.freed_bytes / (1024 * 1024),
+                        skipped_referenced = rep.skipped_referenced,
+                        "evicted unreferenced cache entries"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "cache LRU eviction failed");
+                }
+            }
+        }
+    }
+}
+
+struct StagingCleanup {
+    paths: Vec<PathBuf>,
+}
+
+impl StagingCleanup {
+    fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    fn track(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+}
+
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        for p in self.paths.iter().rev() {
+            if let Ok(meta) = std::fs::symlink_metadata(p) {
+                if meta.file_type().is_dir() {
+                    let _ = std::fs::remove_dir_all(p);
+                } else {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+}
+
+fn validate_backend_dir_name(name: &str) -> Result<(), RpcError> {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('\0')
+    {
+        return Err(RpcError::invalid(
+            format!("Unsafe backend_name {name:?}"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn parse_grant_uuid(upload: &UploadGrant) -> Result<Uuid, RpcError> {
+    Uuid::parse_str(upload.grant_id.trim()).map_err(|_| {
+        RpcError::invalid(
+            format!("Invalid UploadGrant grant_id {:?}", upload.grant_id),
+            None,
+        )
+    })
+}
+
+#[async_trait]
+impl NodeHooks for ArtifactNodeHooks {
+    async fn on_welcome(&self, welcome: &WelcomeInfo) -> Result<(), RpcError> {
+        self.inner.on_welcome(welcome).await?;
+        self.clients.apply_welcome(welcome);
+        Ok(())
+    }
+
+    async fn ensure_image(&self, image: &ImageRef, ctx: &RpcContext) -> Result<(), RpcError> {
+        match image {
+            ImageRef::Artifact {
+                sha256,
+                size_bytes,
+                format,
+                ..
+            } => {
+                let observer = TransferObserver::from_rpc_ctx(ctx);
+                self.cache
+                    .ensure_artifact(
+                        &self.clients,
+                        sha256,
+                        format,
+                        *size_bytes,
+                        &observer,
+                        ctx.cancel_token(),
+                    )
+                    .await
+                    .map_err(RpcError::from)?;
+                self.maybe_evict().await;
+                Ok(())
+            }
+            ImageRef::Oci { .. } | ImageRef::LocalPath { .. } => Ok(()),
+        }
+    }
+
+    async fn create_remote(
+        &self,
+        spec: &RemoteCreateSpec,
+        ctx: &RpcContext,
+    ) -> Result<Option<String>, RpcError> {
+        let observer = TransferObserver::from_rpc_ctx(ctx);
+        let mut held_locks = Vec::new();
+
+        // 1. Resolve base_image (pulling into node cache if ImageRef::Artifact) and hold its
+        //    per-sha256 lock across `provider.create` so LRU eviction cannot race with overlay
+        //    creation (§6.2).
+        let base_image = match &spec.base_image {
+            None => None,
+            Some(ImageRef::Oci { reference }) => Some(reference.clone()),
+            Some(ImageRef::LocalPath { path }) => Some(path.clone()),
+            Some(ImageRef::Artifact {
+                sha256,
+                size_bytes,
+                format,
+                ..
+            }) => {
+                let path = self
+                    .cache
+                    .ensure_artifact(
+                        &self.clients,
+                        sha256,
+                        format,
+                        *size_bytes,
+                        &observer.scaled(0.0, 0.5),
+                        ctx.cancel_token(),
+                    )
+                    .await
+                    .map_err(RpcError::from)?;
+                held_locks.push(
+                    self.cache
+                        .lock_sha256(sha256)
+                        .await
+                        .map_err(RpcError::from)?,
+                );
+                Some(path.to_string_lossy().into_owned())
+            }
+        };
+
+        // 2. Resolve install_media (ISOs / driver images).
+        let mut install_media = Vec::with_capacity(spec.install_media.len() + 1);
+        let media_count = spec.install_media.len().max(1) as f32;
+        for (idx, media) in spec.install_media.iter().enumerate() {
+            match media {
+                ImageRef::LocalPath { path } => install_media.push(path.clone()),
+                ImageRef::Oci { reference } => install_media.push(reference.clone()),
+                ImageRef::Artifact {
+                    sha256,
+                    size_bytes,
+                    format,
+                    ..
+                } => {
+                    let start = 0.5 + (idx as f32 / media_count) * 0.3;
+                    let end = 0.5 + ((idx + 1) as f32 / media_count) * 0.3;
+                    let path = self
+                        .cache
+                        .ensure_artifact(
+                            &self.clients,
+                            sha256,
+                            format,
+                            *size_bytes,
+                            &observer.scaled(start, end),
+                            ctx.cancel_token(),
+                        )
+                        .await
+                        .map_err(RpcError::from)?;
+                    held_locks.push(
+                        self.cache
+                            .lock_sha256(sha256)
+                            .await
+                            .map_err(RpcError::from)?,
+                    );
+                    install_media.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+
+        // 3. Build node-local SeedSpec ISO at <machines_dir>/<backend_name>/seed.iso (0640).
+        let mut created_seed_iso: Option<PathBuf> = None;
+        if let Some(seed_spec) = &spec.seed {
+            validate_backend_dir_name(&spec.backend_name)?;
+            let vm_dir = self.machines_dir.join(&spec.backend_name);
+            let seed_iso = vm_dir.join("seed.iso");
+            observer.log("Generating node-local seed ISO");
+            build_seed_iso_with(seed_spec, &seed_iso, self.iso_builder.as_ref())
+                .await
+                .map_err(RpcError::from)?;
+            install_media.push(seed_iso.to_string_lossy().into_owned());
+            created_seed_iso = Some(seed_iso);
+        }
+
+        observer.progress(0.85);
+        let local_spec = CreateSpec {
+            backend_name: spec.backend_name.clone(),
+            os: spec.os,
+            os_variant: spec.os_variant.clone(),
+            resources: spec.resources.clone(),
+            base_image,
+            install_media,
+            network: spec.network.clone(),
+        };
+
+        let res = self.provider.create(&local_spec).await;
+        drop(held_locks);
+
+        match res {
+            Ok(backend_ref) => {
+                self.maybe_evict().await;
+                observer.progress(1.0);
+                Ok(Some(backend_ref))
+            }
+            Err(e) => {
+                if let Some(seed_iso) = created_seed_iso {
+                    let _ = tokio::fs::remove_file(&seed_iso).await;
+                    if let Some(vm_dir) = seed_iso.parent() {
+                        let _ = tokio::fs::remove_dir(vm_dir).await;
+                    }
+                }
+                Err(RpcError::from(e))
+            }
+        }
+    }
+
+    async fn flatten_and_upload(
+        &self,
+        backend_ref: &str,
+        upload: &UploadGrant,
+        ctx: &RpcContext,
+    ) -> Result<UploadedArtifact, RpcError> {
+        let grant_id = parse_grant_uuid(upload)?;
+        let observer = TransferObserver::from_rpc_ctx(ctx);
+
+        tokio::fs::create_dir_all(&self.staging_dir)
+            .await
+            .map_err(|e| {
+                RpcError::backend(
+                    format!(
+                        "Couldn't create staging dir {}: {e}",
+                        self.staging_dir.display()
+                    ),
+                    None,
+                )
+            })?;
+
+        let staged = self
+            .staging_dir
+            .join(format!("flatten-{}.qcow2", Uuid::new_v4().simple()));
+        let mut cleanup = StagingCleanup::new();
+        cleanup.track(staged.clone());
+
+        observer.log(format!("Flattening disk for '{backend_ref}'"));
+        let flatten_obs = observer.scaled(0.0, 0.5);
+        let progress_cb = move |p: f32| flatten_obs.progress(p);
+        self.provider
+            .flatten_disk(backend_ref, &staged, &progress_cb)
+            .await
+            .map_err(RpcError::from)?;
+
+        observer.log("Computing SHA-256 of flattened disk");
+        let (sha256, _size) = sha256_file(&staged, ctx.cancel_token())
+            .await
+            .map_err(RpcError::from)?;
+
+        let mut spec = UploadSpec::new(&staged, UploadPurpose::Golden, grant_id, upload.max_bytes);
+        spec.sha256 = Some(sha256.clone());
+        spec.file_name = Some(format!("{sha256}.qcow2"));
+
+        let uploaded = upload_artifact(
+            &self.clients,
+            &spec,
+            &observer.scaled(0.5, 0.95),
+            ctx.cancel_token(),
+        )
+        .await
+        .map_err(RpcError::from)?;
+
+        // Warm local cache immediately with the flattened golden image (§6.5).
+        match self
+            .cache
+            .install_local_file(&staged, &uploaded.sha256, "qcow2", ctx.cancel_token())
+            .await
+        {
+            Ok((cached, method)) => {
+                tracing::info!(
+                    sha256 = %uploaded.sha256,
+                    method = ?method,
+                    path = %cached.display(),
+                    "warmed local cache from flattened golden disk"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    sha256 = %uploaded.sha256,
+                    error = %e,
+                    "couldn't warm local cache after MakeImage upload"
+                );
+            }
+        }
+
+        observer.progress(1.0);
+        Ok(uploaded)
+    }
+
+    async fn export_and_upload(
+        &self,
+        backend_ref: &str,
+        upload: &UploadGrant,
+        ctx: &RpcContext,
+    ) -> Result<UploadedArtifact, RpcError> {
+        let grant_id = parse_grant_uuid(upload)?;
+        let observer = TransferObserver::from_rpc_ctx(ctx);
+
+        tokio::fs::create_dir_all(&self.staging_dir)
+            .await
+            .map_err(|e| {
+                RpcError::backend(
+                    format!(
+                        "Couldn't create staging dir {}: {e}",
+                        self.staging_dir.display()
+                    ),
+                    None,
+                )
+            })?;
+
+        let run_id = Uuid::new_v4().simple().to_string();
+        let export_dir = self.staging_dir.join(format!("export-{run_id}"));
+        let tar_path = self.staging_dir.join(format!("export-{run_id}.tar"));
+        let mut cleanup = StagingCleanup::new();
+        cleanup.track(export_dir.clone());
+        cleanup.track(tar_path.clone());
+
+        observer.log(format!("Exporting compressed disks for '{backend_ref}'"));
+        let export_obs = observer.scaled(0.0, 0.45);
+        let progress_cb = move |p: f32| export_obs.progress(p);
+        let machine_export = self
+            .provider
+            .export(backend_ref, &export_dir, &progress_cb)
+            .await
+            .map_err(RpcError::from)?;
+
+        observer.log("Bundling archive into uncompressed .tar");
+        let packed = pack_archive_dir(&export_dir, &machine_export, &tar_path, ctx.cancel_token())
+            .await
+            .map_err(RpcError::from)?;
+        observer.progress(0.55);
+
+        // Reclaim export directory space before starting network upload.
+        let _ = tokio::fs::remove_dir_all(&export_dir).await;
+
+        let mut spec = UploadSpec::new(
+            &tar_path,
+            UploadPurpose::Archive,
+            grant_id,
+            upload.max_bytes,
+        );
+        spec.sha256 = Some(packed.sha256);
+        spec.file_name = Some(format!("{backend_ref}.tar"));
+
+        let mut uploaded = upload_artifact(
+            &self.clients,
+            &spec,
+            &observer.scaled(0.55, 1.0),
+            ctx.cancel_token(),
+        )
+        .await
+        .map_err(RpcError::from)?;
+        uploaded.export = Some(machine_export);
+        Ok(uploaded)
+    }
+
+    async fn import_from_artifact(
+        &self,
+        export: &MachineExport,
+        artifact: &ArtifactRef,
+        base_image: Option<&ImageRef>,
+        ctx: &RpcContext,
+    ) -> Result<String, RpcError> {
+        let observer = TransferObserver::from_rpc_ctx(ctx);
+        let sha_hex = normalize_sha256(&artifact.sha256).map_err(RpcError::from)?;
+
+        let mut _base_lock = None;
+        let resolved_base = match base_image {
+            None => None,
+            Some(ImageRef::LocalPath { path }) => Some(path.clone()),
+            Some(ImageRef::Oci { reference }) => Some(reference.clone()),
+            Some(ImageRef::Artifact {
+                sha256,
+                size_bytes,
+                format,
+                ..
+            }) => {
+                observer.log("Ensuring base golden image in node cache before restore");
+                let path = self
+                    .cache
+                    .ensure_artifact(
+                        &self.clients,
+                        sha256,
+                        format,
+                        *size_bytes,
+                        &observer.scaled(0.0, 0.25),
+                        ctx.cancel_token(),
+                    )
+                    .await
+                    .map_err(RpcError::from)?;
+                _base_lock = Some(
+                    self.cache
+                        .lock_sha256(sha256)
+                        .await
+                        .map_err(RpcError::from)?,
+                );
+                Some(path.to_string_lossy().into_owned())
+            }
+        };
+
+        tokio::fs::create_dir_all(&self.staging_dir)
+            .await
+            .map_err(|e| {
+                RpcError::backend(
+                    format!(
+                        "Couldn't create staging dir {}: {e}",
+                        self.staging_dir.display()
+                    ),
+                    None,
+                )
+            })?;
+
+        let run_id = Uuid::new_v4().simple().to_string();
+        let tar_path = self.staging_dir.join(format!("import-{run_id}.tar"));
+        let unpack_dir = self.staging_dir.join(format!("import-{run_id}"));
+        let mut cleanup = StagingCleanup::new();
+        cleanup.track(tar_path.clone());
+        cleanup.track(unpack_dir.clone());
+
+        observer.log(format!("Downloading archive bundle {}", &sha_hex[..12]));
+        self.cache
+            .download_artifact_to_path(
+                &self.clients,
+                &format!("/api/node/artifacts/{sha_hex}"),
+                &sha_hex,
+                artifact.size_bytes,
+                &tar_path,
+                false,
+                &observer.scaled(0.25, 0.55),
+                ctx.cancel_token(),
+            )
+            .await
+            .map_err(RpcError::from)?;
+
+        observer.log("Unpacking archive bundle");
+        unpack_archive_tar(&tar_path, &unpack_dir, true, ctx.cancel_token())
+            .await
+            .map_err(RpcError::from)?;
+        observer.progress(0.6);
+
+        observer.log(format!("Importing machine '{}'", export.backend_ref));
+        let import_obs = observer.scaled(0.6, 1.0);
+        let progress_cb = move |p: f32| import_obs.progress(p);
+        let backend_ref = self
+            .provider
+            .import_export(&unpack_dir, export, resolved_base.as_deref(), &progress_cb)
+            .await
+            .map_err(RpcError::from)?;
+
+        observer.progress(1.0);
+        Ok(backend_ref)
+    }
+}
+
+/// Default platform backing-file scanner for safe cache LRU eviction.
+pub fn default_backing_scanner(machines_dir: PathBuf) -> BackingScanner {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(move || {
+            Ok(lab_libvirt::storage::scan_active_backing_refs(
+                &machines_dir,
+            ))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = machines_dir;
+        Arc::new(|| Ok((HashSet::new(), HashSet::new())))
+    }
+}
+
+/// Remove leftover staging files under `staging_dir` on worker startup (best-effort).
+pub fn sweep_orphaned_staging(staging_dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(staging_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = std::fs::symlink_metadata(&p) {
+            if meta.file_type().is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use axum::Json;
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::{Path as AxumPath, Query, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::{get, head, post};
+    use lab_core::node::{
+        CompleteUploadRequest, StartUploadRequest, StartUploadResponse, UploadMode,
+    };
+    use lab_core::{
+        ConsoleEndpoint, DiscoveredMachine, ExecOutput, LabError, MachineState, OsFamily,
+        ProgressFn, ProviderKind, Resources, Snapshot,
+    };
+    use lab_node::cache::{ArtifactCacheConfig, ArtifactClientConfig};
+    use lab_node::client::{
+        DefaultNodeHooks, NodeClient, NodeClientConfig, NodeMetricsProbe, ProviderConsoleDialer,
+    };
+    use lab_node::protocol::{NodeMessage, NodeRpcOp, NodeRpcResult, SeedSpec, WsFrame};
+    use serde::Deserialize;
+    use sha2::{Digest as _, Sha256};
+    use time::OffsetDateTime;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+
+    struct FakeIsoBuilder;
+
+    #[async_trait]
+    impl IsoBuilder for FakeIsoBuilder {
+        async fn build_iso(
+            &self,
+            _stage_dir: &Path,
+            volume_label: &str,
+            out_iso: &Path,
+        ) -> LabResult<()> {
+            std::fs::write(out_iso, format!("ISO:{volume_label}")).unwrap();
+            Ok(())
+        }
+    }
+
+    struct RecordedImport {
+        export: MachineExport,
+        base_image: Option<String>,
+        files: Vec<String>,
+    }
+
+    #[derive(Default)]
+    struct FakeProvider {
+        created: Mutex<Vec<CreateSpec>>,
+        imported: Mutex<Vec<RecordedImport>>,
+    }
+
+    #[async_trait]
+    impl Provider for FakeProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Libvirt
+        }
+        async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
+            Ok(vec![])
+        }
+        async fn state(&self, _backend_ref: &str) -> LabResult<MachineState> {
+            Ok(MachineState::Stopped)
+        }
+        async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
+            self.created.lock().unwrap().push(spec.clone());
+            Ok(spec.backend_name.clone())
+        }
+        async fn start(&self, _backend_ref: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn stop(&self, _backend_ref: &str, _force: bool) -> LabResult<()> {
+            Ok(())
+        }
+        async fn reboot(&self, _backend_ref: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn delete(&self, _backend_ref: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn snapshots(&self, _backend_ref: &str) -> LabResult<Vec<Snapshot>> {
+            Ok(vec![])
+        }
+        async fn snapshot(&self, _: &str, _: &str, _: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn revert(&self, _: &str, _: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn delete_snapshot(&self, _: &str, _: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn consoles(&self, _: &str) -> LabResult<Vec<ConsoleEndpoint>> {
+            Ok(vec![])
+        }
+        async fn ip_address(&self, _: &str) -> LabResult<Option<String>> {
+            Ok(None)
+        }
+        async fn exec(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[String],
+            _: Option<Duration>,
+        ) -> LabResult<ExecOutput> {
+            Err(LabError::unsupported("exec"))
+        }
+        async fn push_file(&self, _: &str, _: &Path, _: &str) -> LabResult<u64> {
+            Ok(0)
+        }
+        async fn pull_file(&self, _: &str, _: &str, _: &Path) -> LabResult<u64> {
+            Ok(0)
+        }
+        async fn flatten_disk(
+            &self,
+            _backend_ref: &str,
+            dest: &Path,
+            progress: ProgressFn<'_>,
+        ) -> LabResult<u64> {
+            std::fs::write(dest, b"flattened-qcow2-content").unwrap();
+            progress(1.0);
+            Ok(23)
+        }
+        async fn export(
+            &self,
+            backend_ref: &str,
+            dest: &Path,
+            progress: ProgressFn<'_>,
+        ) -> LabResult<MachineExport> {
+            std::fs::create_dir_all(dest).unwrap();
+            std::fs::write(dest.join("disk0.qcow2"), b"compressed-disk-data").unwrap();
+            progress(1.0);
+            Ok(MachineExport {
+                backend_ref: backend_ref.to_owned(),
+                definition: format!("<domain><name>{backend_ref}</name></domain>"),
+                files: vec!["disk0.qcow2".into()],
+                size_bytes: 20,
+                base_image: None,
+            })
+        }
+        async fn import_export(
+            &self,
+            src: &Path,
+            export: &MachineExport,
+            base_image: Option<&str>,
+            progress: ProgressFn<'_>,
+        ) -> LabResult<String> {
+            let mut names: Vec<String> = std::fs::read_dir(src)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            self.imported.lock().unwrap().push(RecordedImport {
+                export: export.clone(),
+                base_image: base_image.map(str::to_owned),
+                files: names,
+            });
+            progress(1.0);
+            Ok(export.backend_ref.clone())
+        }
+    }
+
+    struct DummyMetrics;
+    #[async_trait]
+    impl NodeMetricsProbe for DummyMetrics {
+        async fn sample_capacity(&self, _: Option<u32>) -> lab_core::NodeCapacity {
+            lab_core::NodeCapacity {
+                hostname: "test-node".into(),
+                memory_total_mib: 16_384,
+                memory_available_mib: 8_192,
+                memory_reserved_mib: 2_048,
+                disk_total_gib: 500,
+                disk_free_gib: 200,
+                cpu_threads: 8,
+                max_vms: 0,
+                running_vms: 0,
+                cached_images: vec![],
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockControllerState {
+        artifacts: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+        uploads: Arc<Mutex<std::collections::HashMap<Uuid, Vec<u8>>>>,
+    }
+
+    #[derive(Deserialize)]
+    struct OffsetQ {
+        offset: u64,
+    }
+
+    async fn mock_get_artifact(
+        State(st): State<MockControllerState>,
+        AxumPath(sha): AxumPath<String>,
+    ) -> axum::response::Response {
+        match st.artifacts.lock().unwrap().get(&sha) {
+            Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    async fn mock_start_upload(
+        State(st): State<MockControllerState>,
+        Json(_req): Json<StartUploadRequest>,
+    ) -> Json<StartUploadResponse> {
+        let id = Uuid::new_v4();
+        st.uploads.lock().unwrap().insert(id, Vec::new());
+        Json(StartUploadResponse {
+            upload_id: id,
+            mode: UploadMode::Chunked,
+            part_size_bytes: 64 * 1024,
+            expires_at: OffsetDateTime::now_utc(),
+        })
+    }
+
+    async fn mock_head_upload(
+        State(st): State<MockControllerState>,
+        AxumPath(id): AxumPath<Uuid>,
+    ) -> axum::response::Response {
+        let len = st.uploads.lock().unwrap().get(&id).map_or(0, Vec::len);
+        (StatusCode::OK, [("Upload-Offset", len.to_string())]).into_response()
+    }
+
+    async fn mock_patch_upload(
+        State(st): State<MockControllerState>,
+        AxumPath(id): AxumPath<Uuid>,
+        Query(q): Query<OffsetQ>,
+        body: Bytes,
+    ) -> StatusCode {
+        let mut map = st.uploads.lock().unwrap();
+        let buf = map.entry(id).or_default();
+        assert_eq!(q.offset as usize, buf.len());
+        buf.extend_from_slice(&body);
+        StatusCode::NO_CONTENT
+    }
+
+    async fn mock_complete_upload(
+        State(st): State<MockControllerState>,
+        AxumPath(id): AxumPath<Uuid>,
+        Json(req): Json<CompleteUploadRequest>,
+    ) -> StatusCode {
+        let data = st.uploads.lock().unwrap().remove(&id).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&data)), req.sha256);
+        st.artifacts.lock().unwrap().insert(req.sha256, data);
+        StatusCode::OK
+    }
+
+    async fn call_rpc(
+        tx: &mpsc::Sender<Result<WsFrame, String>>,
+        rx: &mut mpsc::Receiver<WsFrame>,
+        id: u64,
+        op: NodeRpcOp,
+    ) -> Result<NodeRpcResult, RpcError> {
+        tx.send(Ok(WsFrame::Text(
+            serde_json::to_string(&NodeMessage::RpcRequest {
+                id,
+                timeout_ms: 15_000,
+                op,
+            })
+            .unwrap(),
+        )))
+        .await
+        .unwrap();
+        loop {
+            if let WsFrame::Text(t) = rx.recv().await.unwrap() {
+                let msg: NodeMessage = serde_json::from_str(&t).unwrap();
+                if let NodeMessage::RpcResponse { id: rid, result } = msg
+                    && rid == id
+                {
+                    return result;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_rpc_artifact_hooks_over_protocol_v2() {
+        let golden_bytes = b"golden-qcow2-image-bytes".to_vec();
+        let golden_sha = hex::encode(Sha256::digest(&golden_bytes));
+
+        let ctrl_state = MockControllerState {
+            artifacts: Arc::new(Mutex::new(std::collections::HashMap::from([(
+                golden_sha.clone(),
+                golden_bytes.clone(),
+            )]))),
+            uploads: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/api/node/artifacts/{sha}", get(mock_get_artifact))
+            .route("/api/node/artifacts/uploads", post(mock_start_upload))
+            .route(
+                "/api/node/artifacts/uploads/{id}",
+                head(mock_head_upload).patch(mock_patch_upload),
+            )
+            .route(
+                "/api/node/artifacts/uploads/{id}/complete",
+                post(mock_complete_upload),
+            )
+            .with_state(ctrl_state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FakeProvider::default());
+        let clients = Arc::new(
+            ArtifactHttpClients::new(ArtifactClientConfig::new(&base, "labnode_e2e_tok")).unwrap(),
+        );
+        let cache = Arc::new(NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path())));
+        let hooks = Arc::new(
+            ArtifactNodeHooks::new(
+                Arc::new(DefaultNodeHooks),
+                provider.clone(),
+                clients,
+                cache.clone(),
+                tmp.path().join("machines"),
+                tmp.path().join("staging"),
+                None,
+                Arc::new(|| Ok((HashSet::new(), HashSet::new()))),
+            )
+            .with_iso_builder(Arc::new(FakeIsoBuilder)),
+        );
+
+        let client_cfg = NodeClientConfig::new(
+            format!("{base}/api/node/ws"),
+            "kvm-test",
+            "KVM Test",
+            "labnode_e2e_tok",
+            vec![OsFamily::Linux],
+        );
+        let client = NodeClient::new(
+            client_cfg,
+            provider.clone(),
+            Arc::new(DummyMetrics),
+            Arc::new(ProviderConsoleDialer::new(provider.clone())),
+        )
+        .with_hooks(hooks);
+
+        // Wire an in-memory duplex WsFrame channel between a simulated controller and NodeClient.
+        let (srv_to_node_tx, srv_to_node_rx) = mpsc::channel::<Result<WsFrame, String>>(64);
+        let (node_to_srv_tx, mut node_to_srv_rx) = mpsc::channel::<WsFrame>(64);
+
+        let ws = ChannelWs {
+            rx: srv_to_node_rx,
+            tx: node_to_srv_tx,
+        };
+        let shutdown = CancellationToken::new();
+        let run_shutdown = shutdown.clone();
+        let client_task = tokio::spawn(async move { client.run_session(ws, run_shutdown).await });
+
+        // 1. Receive Hello, send Welcome.
+        let hello_frame = node_to_srv_rx.recv().await.unwrap();
+        assert!(matches!(hello_frame, WsFrame::Text(t) if t.contains("\"type\":\"hello\"")));
+        srv_to_node_tx
+            .send(Ok(WsFrame::Text(
+                serde_json::to_string(&NodeMessage::Welcome {
+                    protocol_version: 2,
+                    labd_instance_id: "inst-1".into(),
+                    effective_max_vms: None,
+                    memory_reserve_mib: 2048,
+                    artifact_chunk_bytes: 64 * 1024,
+                    artifact_storage_origin: None,
+                })
+                .unwrap(),
+            )))
+            .await
+            .unwrap();
+
+        // 2. EnsureImage pulls golden into node cache.
+        let r1 = call_rpc(
+            &srv_to_node_tx,
+            &mut node_to_srv_rx,
+            1,
+            NodeRpcOp::EnsureImage {
+                image: ImageRef::Artifact {
+                    image_id: Uuid::new_v4(),
+                    sha256: golden_sha.clone(),
+                    size_bytes: golden_bytes.len() as u64,
+                    format: "qcow2".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r1, NodeRpcResult::Unit));
+        assert!(cache.artifact_path(&golden_sha, "qcow2").unwrap().is_file());
+
+        // 3. Create with ImageRef::Artifact + SeedSpec resolves both locally.
+        let r2 = call_rpc(
+            &srv_to_node_tx,
+            &mut node_to_srv_rx,
+            2,
+            NodeRpcOp::Create {
+                spec: RemoteCreateSpec {
+                    backend_name: "tl-demo-1".into(),
+                    os: OsFamily::Linux,
+                    os_variant: "ubuntu".into(),
+                    resources: Resources {
+                        vcpus: 2,
+                        memory_mib: 2048,
+                        disk_gib: 20,
+                    },
+                    base_image: Some(ImageRef::Artifact {
+                        image_id: Uuid::new_v4(),
+                        sha256: golden_sha.clone(),
+                        size_bytes: golden_bytes.len() as u64,
+                        format: "qcow2".into(),
+                    }),
+                    install_media: vec![],
+                    seed: Some(SeedSpec {
+                        volume_label: "cidata".into(),
+                        files: vec![("user-data".into(), b"secret-pw".to_vec())],
+                    }),
+                    network: "default".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r2, NodeRpcResult::String(ref s) if s == "tl-demo-1"));
+        {
+            let created = provider.created.lock().unwrap();
+            assert_eq!(created.len(), 1);
+            assert!(
+                created[0]
+                    .base_image
+                    .as_deref()
+                    .unwrap()
+                    .ends_with(&format!("{golden_sha}.qcow2"))
+            );
+            assert_eq!(created[0].install_media.len(), 1);
+            assert!(created[0].install_media[0].ends_with("tl-demo-1/seed.iso"));
+        }
+
+        // 4. FlattenAndUpload flattens, uploads, and warms cache.
+        let r3 = call_rpc(
+            &srv_to_node_tx,
+            &mut node_to_srv_rx,
+            3,
+            NodeRpcOp::FlattenAndUpload {
+                backend_ref: "tl-demo-1".into(),
+                upload: UploadGrant {
+                    grant_id: Uuid::new_v4().to_string(),
+                    max_bytes: 1024 * 1024,
+                    expires_at: OffsetDateTime::now_utc(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let NodeRpcResult::Uploaded(flat) = r3 else {
+            panic!("expected Uploaded");
+        };
+        assert_eq!(flat.size_bytes, 23);
+        assert!(
+            cache
+                .artifact_path(&flat.sha256, "qcow2")
+                .unwrap()
+                .is_file()
+        );
+
+        // 5. ExportAndUpload packs tar + uploads -> ImportFromArtifact downloads + unpacks + imports.
+        let r4 = call_rpc(
+            &srv_to_node_tx,
+            &mut node_to_srv_rx,
+            4,
+            NodeRpcOp::ExportAndUpload {
+                backend_ref: "tl-demo-1".into(),
+                upload: UploadGrant {
+                    grant_id: Uuid::new_v4().to_string(),
+                    max_bytes: 1024 * 1024,
+                    expires_at: OffsetDateTime::now_utc(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let NodeRpcResult::Uploaded(exported) = r4 else {
+            panic!("expected Uploaded");
+        };
+        let export_meta = exported.export.clone().unwrap();
+
+        let r5 = call_rpc(
+            &srv_to_node_tx,
+            &mut node_to_srv_rx,
+            5,
+            NodeRpcOp::ImportFromArtifact {
+                export: export_meta,
+                artifact: ArtifactRef {
+                    artifact_id: exported.upload_id,
+                    sha256: exported.sha256,
+                    size_bytes: exported.size_bytes,
+                },
+                base_image: Some(ImageRef::Artifact {
+                    image_id: Uuid::new_v4(),
+                    sha256: golden_sha.clone(),
+                    size_bytes: golden_bytes.len() as u64,
+                    format: "qcow2".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r5, NodeRpcResult::String(ref s) if s == "tl-demo-1"));
+        {
+            let imported = provider.imported.lock().unwrap();
+            assert_eq!(imported.len(), 1);
+            assert_eq!(imported[0].export.backend_ref, "tl-demo-1");
+            assert!(
+                imported[0]
+                    .base_image
+                    .as_deref()
+                    .unwrap()
+                    .ends_with(&format!("{golden_sha}.qcow2"))
+            );
+            assert!(imported[0].files.contains(&"disk0.qcow2".to_owned()));
+            assert!(imported[0].files.contains(&"export.json".to_owned()));
+        }
+
+        shutdown.cancel();
+        let _ = client_task.await;
+    }
+
+    struct ChannelWs {
+        rx: mpsc::Receiver<Result<WsFrame, String>>,
+        tx: mpsc::Sender<WsFrame>,
+    }
+
+    impl futures_util::Stream for ChannelWs {
+        type Item = Result<WsFrame, String>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.rx.poll_recv(cx)
+        }
+    }
+
+    impl futures_util::Sink<WsFrame> for ChannelWs {
+        type Error = String;
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, item: WsFrame) -> Result<(), Self::Error> {
+            self.tx.try_send(item).map_err(|e| e.to_string())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+}

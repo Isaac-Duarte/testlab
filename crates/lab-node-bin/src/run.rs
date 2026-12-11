@@ -8,9 +8,13 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use lab_core::{OsFamily, Provider};
+use lab_node::cache::{
+    ArtifactCacheConfig, ArtifactClientConfig, ArtifactHttpClients, NodeArtifactCache,
+};
 use lab_node::client::{ConsoleDialer, NodeClient, NodeClientConfig, NodeHooks, NodeMetricsProbe};
 use tokio_util::sync::CancellationToken;
 
+use crate::artifacts::{ArtifactNodeHooks, default_backing_scanner, sweep_orphaned_staging};
 use crate::config::WorkerConfig;
 
 /// Platform-specific worker runtime components wired into [`NodeClient`].
@@ -107,11 +111,50 @@ pub async fn run_worker(cfg: WorkerConfig, shutdown: CancellationToken) -> anyho
         .context("failed to load persistent node token (run `lab-node join` first)")?;
     let cf_service_token = cfg.load_cf_service_token()?;
     let ws_url = cfg.ws_url()?;
+    let http_base = cfg.http_base_url()?;
 
     std::fs::create_dir_all(&cfg.data_dir)
         .with_context(|| format!("failed to create data_dir {}", cfg.data_dir.display()))?;
 
+    let staging_dir = cfg.data_dir.join("staging");
+    sweep_orphaned_staging(&staging_dir);
+
     let runtime = build_platform_runtime(&cfg);
+
+    let mut artifact_http_cfg = ArtifactClientConfig::new(&http_base, token.as_str());
+    artifact_http_cfg
+        .cf_service_token
+        .clone_from(&cf_service_token);
+    artifact_http_cfg.ca_cert.clone_from(&cfg.ca_cert);
+    artifact_http_cfg.insecure_http = cfg.insecure_http;
+    artifact_http_cfg
+        .allow_storage_origin
+        .clone_from(&cfg.allow_storage_origin);
+    let artifact_clients = Arc::new(
+        ArtifactHttpClients::new(artifact_http_cfg)
+            .map_err(|e| anyhow::anyhow!("failed to configure artifact HTTP clients: {e}"))?,
+    );
+
+    let mut cache_cfg = ArtifactCacheConfig::new(&cfg.data_dir);
+    cache_cfg
+        .local_artifact_dir
+        .clone_from(&cfg.local_artifact_dir);
+    let cache = Arc::new(NodeArtifactCache::new(cache_cfg));
+    let machines_dir = cfg.data_dir.join("machines");
+    let max_cache_bytes = cfg
+        .max_cache_gib
+        .map(|g| g.saturating_mul(1024 * 1024 * 1024));
+    let artifact_hooks = Arc::new(ArtifactNodeHooks::new(
+        runtime.hooks,
+        runtime.provider.clone(),
+        artifact_clients,
+        cache,
+        machines_dir.clone(),
+        staging_dir,
+        max_cache_bytes,
+        default_backing_scanner(machines_dir),
+    ));
+
     let mut client_cfg = NodeClientConfig::new(
         ws_url,
         cfg.node_id.clone(),
@@ -139,7 +182,7 @@ pub async fn run_worker(cfg: WorkerConfig, shutdown: CancellationToken) -> anyho
         runtime.metrics,
         runtime.console_dialer,
     )
-    .with_hooks(runtime.hooks);
+    .with_hooks(artifact_hooks);
 
     client
         .run_forever(shutdown)

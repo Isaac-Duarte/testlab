@@ -4,6 +4,7 @@
 //! `lab-tart` only on macOS, sharing the Protocol v2 transport in [`lab_node`] and pure doctor
 //! contracts in [`lab_core::doctor`].
 
+pub mod artifacts;
 pub mod cli;
 pub mod config;
 pub mod doctor;

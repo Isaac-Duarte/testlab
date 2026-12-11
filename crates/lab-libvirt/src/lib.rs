@@ -86,6 +86,7 @@ pub mod inspect;
 mod lifecycle;
 pub mod mouse;
 pub mod netcond;
+pub mod node_probe;
 pub mod plan;
 mod provider;
 mod qga;
@@ -104,6 +105,9 @@ use std::time::Duration;
 
 pub use error::CONNECT_HINT;
 pub use firmware::{Firmware, FirmwareSet};
+pub use node_probe::{
+    GatedLibvirtProvider, LibvirtConsoleDialer, LibvirtWelcomeHooks, LinuxNodeMetricsProbe,
+};
 pub use provider::LibvirtProvider;
 pub use state::map_state;
 

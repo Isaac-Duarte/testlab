@@ -16,6 +16,7 @@ path = "src/bin/lab-tart-node.rs"
 
 [dependencies]
 lab-core.workspace = true
+lab-node.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true

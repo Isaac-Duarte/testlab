@@ -218,6 +218,35 @@ impl LibvirtProvider {
         self.inner.machine_dir(name)
     }
 
+    /// Resolve the authoritative console TCP target for `(backend_ref, protocol)` directly from
+    /// libvirt after enforcing ADR-0003 [`guard::ensure_access`] with [`Access::Use`].
+    ///
+    /// Never trusts controller-supplied addresses (zero-SSRF invariant): `Vnc` and `Spice` must
+    /// bind loopback, while `Rdp` (`3389`) and `Ssh` (`22`) resolve strictly from the domain's
+    /// live guest IP.
+    pub async fn resolve_console_addr(
+        &self,
+        backend_ref: &str,
+        protocol: lab_core::ConsoleProtocol,
+    ) -> LabResult<std::net::SocketAddr> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| {
+            let dom = lookup_for(inner, conn, &name, Access::Use)?;
+            if !is_active(&dom, &name)? {
+                return Err(not_running(&name));
+            }
+            let f = facts(&dom, sys::VIR_DOMAIN_XML_SECURE, &name)?;
+            let ip = match protocol {
+                lab_core::ConsoleProtocol::Rdp | lab_core::ConsoleProtocol::Ssh => guest_ip(&dom),
+                lab_core::ConsoleProtocol::Vnc
+                | lab_core::ConsoleProtocol::Spice
+                | lab_core::ConsoleProtocol::Webrtc => None,
+            };
+            crate::node_probe::resolve_console_target(&name, &f, ip.as_deref(), protocol)
+        })
+        .await
+    }
+
     async fn blocking<T, F>(&self, f: F) -> LabResult<T>
     where
         T: Send + 'static,

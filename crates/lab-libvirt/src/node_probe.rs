@@ -1,0 +1,877 @@
+//! Linux KVM worker-node adapters for [`lab_node::client::NodeClient`].
+//!
+//! Provides:
+//! - [`GatedLibvirtProvider`]: ADR-0003 startup gating wrapper that refuses all hypervisor RPCs
+//!   until `Welcome` delivers the authoritative `labd_instance_id`.
+//! - [`LibvirtWelcomeHooks`]: [`lab_node::client::NodeHooks`] implementation that binds
+//!   [`GatedLibvirtProvider`] on `Welcome` and updates effective memory reservation.
+//! - [`LinuxNodeMetricsProbe`]: [`lab_node::client::NodeMetricsProbe`] sampling hostname,
+//!   `/proc/meminfo` RAM, CPU threads, `rustix::fs::statvfs` disk space, cached image SHA-256s
+//!   in `<data_dir>/cache/sha256/`, and dynamic [`NodeCapabilities`] (including real
+//!   `/proc/self/status` `CapEff` `CAP_NET_ADMIN` detection for `net_slow_tc`).
+//! - [`LibvirtConsoleDialer`]: SSRF-safe [`lab_node::client::ConsoleDialer`] enforcing ADR-0003
+//!   [`crate::guard::ensure_access`] (`Access::Use`) before resolving and dialing the domain's
+//!   authoritative local VNC/SPICE loopback port or live guest IP (`3389`/`22`).
+
+use std::collections::{BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use lab_core::procfs::parse_meminfo;
+use lab_core::{
+    CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, DiscoveredMachine, DomainSample,
+    ExecOutput, LabError, LabResult, MachineExport, MachineState, MouseInputEvent, NetworkPlan,
+    NicInfo, NodeCapabilities, NodeCapacity, ProgressFn, Provider, ProviderKind, Resources,
+    Snapshot,
+};
+use lab_node::client::{ConsoleDialer, NodeHooks, NodeMetricsProbe, WelcomeInfo};
+use lab_node::protocol::RpcError;
+use tokio::net::TcpStream;
+
+use crate::inspect::{self, DomainFacts};
+use crate::{LibvirtConfig, LibvirtProvider};
+
+/// Linux `CAP_NET_ADMIN` capability bit index (`<linux/capability.h>`).
+const CAP_NET_ADMIN_BIT: u32 = 12;
+
+/// Timeout when dialing a local graphics listener or guest console port.
+const CONSOLE_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Parse `/proc/self/status` text and report whether `CapEff` includes `CAP_NET_ADMIN` (bit 12).
+pub fn parse_cap_net_admin(proc_status: &str) -> bool {
+    proc_status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+        .is_some_and(|caps| caps & (1u64 << CAP_NET_ADMIN_BIT) != 0)
+}
+
+/// Probe the current process's `/proc/self/status` for effective `CAP_NET_ADMIN`.
+pub fn has_cap_net_admin() -> bool {
+    std::fs::read_to_string("/proc/self/status").is_ok_and(|text| parse_cap_net_admin(&text))
+}
+
+/// Probe `(total_gib, free_gib)` on the filesystem backing `path` via `rustix::fs::statvfs`.
+///
+/// Walks up ancestors when `path` does not yet exist (`ENOENT`).
+pub fn probe_disk_gib(path: &Path) -> Option<(u64, u64)> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        match rustix::fs::statvfs(p) {
+            Ok(st) => {
+                let block_size = if st.f_frsize > 0 {
+                    u128::from(st.f_frsize)
+                } else {
+                    u128::from(st.f_bsize)
+                };
+                let gib: u128 = 1024 * 1024 * 1024;
+                let total_gib = (u128::from(st.f_blocks).saturating_mul(block_size) / gib) as u64;
+                let free_gib = (u128::from(st.f_bavail).saturating_mul(block_size) / gib) as u64;
+                return Some((total_gib, free_gib));
+            }
+            Err(rustix::io::Errno::NOENT) => {
+                cur = p.parent();
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Scan `<data_dir>/cache/sha256/` for complete cached image artifacts and return sorted unique
+/// lowercase 64-character SHA-256 digests.
+///
+/// Incomplete `.part` / `.tmp` files, subdirectories, symlinks, and non-SHA-256 filenames are
+/// ignored.
+pub fn scan_cached_sha256s(data_dir: &Path) -> Vec<String> {
+    let cache_dir = data_dir.join("cache").join("sha256");
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return Vec::new();
+    };
+    let mut digests = BTreeSet::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("part" | "tmp")
+        ) {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if is_valid_sha256_hex(stem) {
+            digests.insert(stem.to_ascii_lowercase());
+        }
+    }
+    digests.into_iter().collect()
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Read the Linux host's hostname from `/proc/sys/kernel/hostname` (falling back to
+/// `/etc/hostname`, then `"kvm-node"`).
+pub fn read_hostname() -> String {
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    "kvm-node".to_owned()
+}
+
+/// Resolve the authoritative console TCP socket address from parsed libvirt domain facts and
+/// optional live guest IP without accepting any untrusted address from the controller.
+///
+/// - `Vnc` / `Spice`: requires an active host-loopback graphics port; non-loopback listen
+///   addresses are refused to prevent SSRF.
+/// - `Rdp` (`3389`) / `Ssh` (`22`): requires a live guest IP; loopback, link-local (metadata),
+///   unspecified, and multicast addresses are refused.
+pub fn resolve_console_target(
+    backend_ref: &str,
+    facts: &DomainFacts,
+    guest_ip: Option<&str>,
+    protocol: ConsoleProtocol,
+) -> LabResult<SocketAddr> {
+    match protocol {
+        ConsoleProtocol::Vnc | ConsoleProtocol::Spice => {
+            let ep = inspect::graphics_endpoints(facts)
+                .into_iter()
+                .find(|e| e.protocol == protocol)
+                .ok_or_else(|| {
+                    LabError::conflict(
+                        format!("'{backend_ref}' has no active {protocol:?} graphics listener"),
+                        Some("Ensure the machine is running with a local graphics device."),
+                    )
+                })?;
+            let ip: IpAddr = ep.host.parse().map_err(|_| {
+                LabError::invalid(
+                    format!("libvirt reported non-IP graphics host {:?}", ep.host),
+                    None,
+                )
+            })?;
+            if !ip.is_loopback() {
+                return Err(LabError::invalid(
+                    format!(
+                        "refusing non-loopback {protocol:?} graphics address {} for '{backend_ref}'",
+                        ep.host
+                    ),
+                    Some("Configure the VM graphics device to listen on 127.0.0.1 or ::1."),
+                ));
+            }
+            Ok(SocketAddr::new(ip, ep.port))
+        }
+        ConsoleProtocol::Rdp | ConsoleProtocol::Ssh => {
+            let port = match protocol {
+                ConsoleProtocol::Rdp => 3389,
+                ConsoleProtocol::Ssh => 22,
+                _ => unreachable!(),
+            };
+            let raw_ip = guest_ip.ok_or_else(|| {
+                LabError::conflict(
+                    format!("'{backend_ref}' has no known guest IP address for {protocol:?}"),
+                    Some("Wait for the guest OS network/agent to come up, or use VNC."),
+                )
+            })?;
+            let ip: IpAddr = raw_ip.trim().parse().map_err(|_| {
+                LabError::invalid(
+                    format!("libvirt reported invalid guest IP {raw_ip:?} for '{backend_ref}'"),
+                    None,
+                )
+            })?;
+            if is_disallowed_guest_ip(ip) {
+                return Err(LabError::invalid(
+                    format!("refusing disallowed guest IP {ip} for '{backend_ref}'"),
+                    None,
+                ));
+            }
+            Ok(SocketAddr::new(ip, port))
+        }
+        ConsoleProtocol::Webrtc => Err(LabError::unsupported(
+            "WebRTC TCP console dialing on libvirt worker",
+        )),
+    }
+}
+
+fn is_disallowed_guest_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback() || is_link_local || v6.is_unspecified() || v6.is_multicast()
+        }
+    }
+}
+
+/// ADR-0003 startup gating wrapper around [`LibvirtProvider`].
+///
+/// `lab-node` constructs this wrapper before connecting to `labd` so `Hello` can report
+/// `ProviderKind::Libvirt`, while refusing every hypervisor RPC until [`Self::bind_instance`]
+/// initializes the underlying [`LibvirtProvider`] with the exact `labd_instance_id` received in
+/// `Welcome`.
+pub struct GatedLibvirtProvider {
+    uri: String,
+    base_config: LibvirtConfig,
+    inner: RwLock<Option<Arc<LibvirtProvider>>>,
+}
+
+impl GatedLibvirtProvider {
+    /// Create an initially unbound [`GatedLibvirtProvider`].
+    ///
+    /// All hypervisor calls fail until [`Self::bind_instance`] succeeds.
+    pub fn new(uri: impl Into<String>, base_config: LibvirtConfig) -> Self {
+        Self {
+            uri: uri.into(),
+            base_config,
+            inner: RwLock::new(None),
+        }
+    }
+
+    /// Initialize (or re-bind if `labd_instance_id` changed) the underlying [`LibvirtProvider`]
+    /// using the authoritative `labd_instance_id` delivered by `Welcome`.
+    pub async fn bind_instance(&self, labd_instance_id: &str) -> LabResult<()> {
+        let trimmed = labd_instance_id.trim();
+        if trimmed.is_empty() {
+            return Err(LabError::invalid(
+                "Welcome.labd_instance_id must not be empty",
+                Some("Controller must supply a non-empty ADR-0003 instance id."),
+            ));
+        }
+        {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.as_ref()
+                && existing.config().instance_id == trimmed
+            {
+                return Ok(());
+            }
+        }
+        let mut cfg = self.base_config.clone();
+        cfg.instance_id = trimmed.to_owned();
+        let provider = Arc::new(LibvirtProvider::connect(&self.uri, cfg).await?);
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(provider);
+        Ok(())
+    }
+
+    /// Directly bind an already-connected [`LibvirtProvider`] (primarily for tests).
+    pub fn bind_existing(&self, provider: Arc<LibvirtProvider>) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(provider);
+    }
+
+    /// Clear any active [`LibvirtProvider`] binding, re-engaging the startup gate.
+    pub fn unbind(&self) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+
+    /// Whether a `labd_instance_id`-bound [`LibvirtProvider`] is currently active.
+    pub fn is_ready(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Currently bound `labd_instance_id`, if initialized.
+    pub fn instance_id(&self) -> Option<String> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|p| p.config().instance_id.clone())
+    }
+
+    /// Return the active [`LibvirtProvider`] or fail with an ADR-0003 startup-gating error.
+    pub fn require_ready(&self) -> LabResult<Arc<LibvirtProvider>> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                LabError::conflict(
+                    "libvirt provider is not initialized: awaiting Welcome.labd_instance_id",
+                    Some("Hypervisor RPCs are gated until the controller Welcome handshake completes."),
+                )
+            })
+    }
+}
+
+#[async_trait]
+impl Provider for GatedLibvirtProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Libvirt
+    }
+
+    async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
+        self.require_ready()?.list().await
+    }
+
+    async fn state(&self, backend_ref: &str) -> LabResult<MachineState> {
+        self.require_ready()?.state(backend_ref).await
+    }
+
+    async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
+        self.require_ready()?.create(spec).await
+    }
+
+    async fn start(&self, backend_ref: &str) -> LabResult<()> {
+        self.require_ready()?.start(backend_ref).await
+    }
+
+    async fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()> {
+        self.require_ready()?.stop(backend_ref, force).await
+    }
+
+    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
+        self.require_ready()?.hibernate(backend_ref).await
+    }
+
+    async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
+        self.require_ready()?.discard_saved_state(backend_ref).await
+    }
+
+    async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
+        self.require_ready()?.reboot(backend_ref).await
+    }
+
+    async fn delete(&self, backend_ref: &str) -> LabResult<()> {
+        self.require_ready()?.delete(backend_ref).await
+    }
+
+    async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
+        self.require_ready()?.snapshots(backend_ref).await
+    }
+
+    async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()> {
+        self.require_ready()?
+            .snapshot(backend_ref, name, description)
+            .await
+    }
+
+    async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
+        self.require_ready()?.revert(backend_ref, name).await
+    }
+
+    async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()> {
+        self.require_ready()?
+            .delete_snapshot(backend_ref, name)
+            .await
+    }
+
+    async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
+        self.require_ready()?.consoles(backend_ref).await
+    }
+
+    async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
+        self.require_ready()?.ip_address(backend_ref).await
+    }
+
+    async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
+        self.require_ready()?.guest_ping(backend_ref).await
+    }
+
+    async fn sync_time(&self, backend_ref: &str) -> LabResult<()> {
+        self.require_ready()?.sync_time(backend_ref).await
+    }
+
+    async fn exec(
+        &self,
+        backend_ref: &str,
+        program: &str,
+        args: &[String],
+        timeout: Option<Duration>,
+    ) -> LabResult<ExecOutput> {
+        self.require_ready()?
+            .exec(backend_ref, program, args, timeout)
+            .await
+    }
+
+    async fn push_file(&self, backend_ref: &str, local: &Path, guest_path: &str) -> LabResult<u64> {
+        self.require_ready()?
+            .push_file(backend_ref, local, guest_path)
+            .await
+    }
+
+    async fn pull_file(&self, backend_ref: &str, guest_path: &str, local: &Path) -> LabResult<u64> {
+        self.require_ready()?
+            .pull_file(backend_ref, guest_path, local)
+            .await
+    }
+
+    async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
+        self.require_ready()?.screenshot(backend_ref).await
+    }
+
+    async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
+        self.require_ready()?.send_key(backend_ref, keycodes).await
+    }
+
+    async fn send_mouse(&self, backend_ref: &str, events: &[MouseInputEvent]) -> LabResult<()> {
+        self.require_ready()?.send_mouse(backend_ref, events).await
+    }
+
+    async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
+        self.require_ready()?.export_size(backend_ref).await
+    }
+
+    async fn export(
+        &self,
+        backend_ref: &str,
+        dest: &Path,
+        progress: ProgressFn<'_>,
+    ) -> LabResult<MachineExport> {
+        self.require_ready()?
+            .export(backend_ref, dest, progress)
+            .await
+    }
+
+    async fn remove_exported(&self, backend_ref: &str) -> LabResult<()> {
+        self.require_ready()?.remove_exported(backend_ref).await
+    }
+
+    async fn import_export(
+        &self,
+        src: &Path,
+        export: &MachineExport,
+        base_image: Option<&str>,
+        progress: ProgressFn<'_>,
+    ) -> LabResult<String> {
+        self.require_ready()?
+            .import_export(src, export, base_image, progress)
+            .await
+    }
+
+    async fn discard_export(&self, export: &MachineExport) -> LabResult<()> {
+        self.require_ready()?.discard_export(export).await
+    }
+
+    async fn flatten_disk(
+        &self,
+        backend_ref: &str,
+        dest: &Path,
+        progress: ProgressFn<'_>,
+    ) -> LabResult<u64> {
+        self.require_ready()?
+            .flatten_disk(backend_ref, dest, progress)
+            .await
+    }
+
+    async fn nic(&self, backend_ref: &str) -> LabResult<NicInfo> {
+        self.require_ready()?.nic(backend_ref).await
+    }
+
+    async fn apply_network(&self, backend_ref: &str, plan: &NetworkPlan) -> LabResult<NicInfo> {
+        self.require_ready()?.apply_network(backend_ref, plan).await
+    }
+
+    async fn claim(&self, backend_ref: &str) -> LabResult<()> {
+        self.require_ready()?.claim(backend_ref).await
+    }
+
+    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
+        self.require_ready()?.domain_stats().await
+    }
+
+    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
+        self.require_ready()?.resize(backend_ref, resources).await
+    }
+
+    async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String> {
+        self.require_ready()?.clone_machine(spec, progress).await
+    }
+}
+
+/// [`NodeMetricsProbe`] implementation for Linux KVM/libvirt worker nodes.
+pub struct LinuxNodeMetricsProbe {
+    data_dir: PathBuf,
+    local_memory_reserve_mib: u64,
+    effective_memory_reserve_mib: AtomicU64,
+    tc_command: Vec<String>,
+    provider: Option<Arc<GatedLibvirtProvider>>,
+}
+
+impl LinuxNodeMetricsProbe {
+    /// Construct a new [`LinuxNodeMetricsProbe`] rooted at `data_dir`.
+    pub fn new(data_dir: impl Into<PathBuf>, memory_reserve_mib: u64) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            local_memory_reserve_mib: memory_reserve_mib,
+            effective_memory_reserve_mib: AtomicU64::new(memory_reserve_mib),
+            tc_command: vec!["tc".into()],
+            provider: None,
+        }
+    }
+
+    /// Attach a [`GatedLibvirtProvider`] so `running_vms` reflects live libvirt domains once bound.
+    #[must_use]
+    pub fn with_provider(mut self, provider: Arc<GatedLibvirtProvider>) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
+    /// Configure a custom `tc` command prefix (matches [`LibvirtConfig::tc_command`]).
+    #[must_use]
+    pub fn with_tc_command(mut self, tc_command: Vec<String>) -> Self {
+        if !tc_command.is_empty() {
+            self.tc_command = tc_command;
+        }
+        self
+    }
+
+    /// Apply a controller-supplied `memory_reserve_mib` floor from `Welcome`, taking
+    /// `max(server_override, node_local_reserve)` per §3.1.
+    pub fn update_memory_reserve_mib(&self, server_override_mib: u64) {
+        let effective = self.local_memory_reserve_mib.max(server_override_mib);
+        self.effective_memory_reserve_mib
+            .store(effective, Ordering::Relaxed);
+    }
+
+    /// Current effective memory reservation in MiB.
+    pub fn effective_memory_reserve_mib(&self) -> u64 {
+        self.effective_memory_reserve_mib.load(Ordering::Relaxed)
+    }
+}
+
+#[async_trait]
+impl NodeMetricsProbe for LinuxNodeMetricsProbe {
+    async fn sample_capacity(&self, effective_max_vms: Option<u32>) -> NodeCapacity {
+        let data_dir = self.data_dir.clone();
+        let (hostname, mem_total_mib, mem_avail_mib, disk_total_gib, disk_free_gib, cached_images) =
+            tokio::task::spawn_blocking(move || {
+                let hostname = read_hostname();
+                let (mem_total, mem_avail) = std::fs::read_to_string("/proc/meminfo")
+                    .ok()
+                    .and_then(|t| parse_meminfo(&t))
+                    .map_or((0, 0), |m| (m.total_mib(), m.available_mib()));
+                let (disk_total, disk_free) = probe_disk_gib(&data_dir).unwrap_or((0, 0));
+                let cached = scan_cached_sha256s(&data_dir);
+                (
+                    hostname, mem_total, mem_avail, disk_total, disk_free, cached,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| ("kvm-node".into(), 0, 0, 0, 0, Vec::new()));
+
+        let cpu_threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        let running_vms = match self.provider.as_ref().and_then(|p| p.require_ready().ok()) {
+            Some(p) => p.list().await.map_or(0, |vms| {
+                vms.iter()
+                    .filter(|m| m.state == MachineState::Running)
+                    .count() as u32
+            }),
+            None => 0,
+        };
+
+        NodeCapacity {
+            hostname,
+            memory_total_mib: mem_total_mib,
+            memory_available_mib: mem_avail_mib,
+            memory_reserved_mib: self.effective_memory_reserve_mib(),
+            disk_total_gib,
+            disk_free_gib,
+            cpu_threads,
+            max_vms: effective_max_vms.unwrap_or(0),
+            running_vms,
+            cached_images,
+        }
+    }
+
+    async fn probe_capabilities(&self) -> NodeCapabilities {
+        let custom_tc = self.tc_command.as_slice() != ["tc"];
+        let net_slow_tc = custom_tc || has_cap_net_admin();
+        NodeCapabilities {
+            live_snapshots: true,
+            hibernate: true,
+            send_key: true,
+            send_mouse: true,
+            net_offline: true,
+            net_isolated: true,
+            net_slow_tc,
+            flatten_disk: true,
+            archive_export: true,
+            domain_stats: true,
+        }
+    }
+}
+
+/// [`NodeHooks`] implementation enforcing the ADR-0003 `Welcome.labd_instance_id` startup gate
+/// on Linux KVM workers before admitting any hypervisor RPCs.
+pub struct LibvirtWelcomeHooks {
+    provider: Arc<GatedLibvirtProvider>,
+    metrics: Option<Arc<LinuxNodeMetricsProbe>>,
+}
+
+impl LibvirtWelcomeHooks {
+    /// Create new [`LibvirtWelcomeHooks`] binding `provider` upon `Welcome`.
+    pub fn new(
+        provider: Arc<GatedLibvirtProvider>,
+        metrics: Option<Arc<LinuxNodeMetricsProbe>>,
+    ) -> Self {
+        Self { provider, metrics }
+    }
+}
+
+#[async_trait]
+impl NodeHooks for LibvirtWelcomeHooks {
+    async fn on_welcome(&self, welcome: &WelcomeInfo) -> Result<(), RpcError> {
+        self.provider
+            .bind_instance(&welcome.labd_instance_id)
+            .await
+            .map_err(RpcError::from)?;
+        if let Some(metrics) = &self.metrics {
+            metrics.update_memory_reserve_mib(welcome.memory_reserve_mib);
+        }
+        Ok(())
+    }
+}
+
+/// SSRF-safe [`ConsoleDialer`] for Linux KVM workers.
+///
+/// Enforces ADR-0003 `guard::ensure_access(..., Access::Use)` via
+/// [`LibvirtProvider::resolve_console_addr`] BEFORE resolving or dialing the local graphics
+/// loopback port (`Vnc`/`Spice`) or live guest IP (`Rdp` `3389` / `Ssh` `22`).
+pub struct LibvirtConsoleDialer {
+    provider: Arc<GatedLibvirtProvider>,
+}
+
+impl LibvirtConsoleDialer {
+    /// Construct a [`LibvirtConsoleDialer`] backed by `provider`.
+    pub fn new(provider: Arc<GatedLibvirtProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+#[async_trait]
+impl ConsoleDialer for LibvirtConsoleDialer {
+    async fn dial_console(
+        &self,
+        backend_ref: &str,
+        protocol: ConsoleProtocol,
+    ) -> Result<TcpStream, RpcError> {
+        let provider = self.provider.require_ready().map_err(RpcError::from)?;
+        let addr = provider
+            .resolve_console_addr(backend_ref, protocol)
+            .await
+            .map_err(RpcError::from)?;
+        match tokio::time::timeout(CONSOLE_DIAL_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                Ok(stream)
+            }
+            Ok(Err(e)) => Err(RpcError::backend(
+                format!("Couldn't connect to {protocol:?} console for '{backend_ref}': {e}"),
+                None,
+            )),
+            Err(_) => Err(RpcError::timeout(
+                format!("Timed out connecting to {protocol:?} console for '{backend_ref}'"),
+                None,
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inspect::GraphicsFacts;
+
+    #[test]
+    fn cap_net_admin_parser_checks_bit_12() {
+        // Bit 12 = 0x1000
+        let with_cap = "Name:\tlab-node\nCapInh:\t0000000000000000\nCapEff:\t0000000000001000\n";
+        let full_root = "CapEff:\t000001ffffffffff\n";
+        let without_cap = "CapEff:\t0000000000000fff\n";
+        let missing = "Name:\tlab-node\nPid:\t1234\n";
+
+        assert!(parse_cap_net_admin(with_cap));
+        assert!(parse_cap_net_admin(full_root));
+        assert!(!parse_cap_net_admin(without_cap));
+        assert!(!parse_cap_net_admin(missing));
+    }
+
+    #[test]
+    fn scans_only_valid_complete_cached_sha256s() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sha_dir = tmp.path().join("cache").join("sha256");
+        std::fs::create_dir_all(&sha_dir).unwrap();
+
+        let h1 = "a".repeat(64);
+        let h2 = "0123456789abcdef".repeat(4);
+        std::fs::write(sha_dir.join(format!("{h1}.qcow2")), b"img").unwrap();
+        std::fs::write(sha_dir.join(format!("{h2}.iso")), b"iso").unwrap();
+        // Ignored entries: in-progress part/tmp files, wrong length, non-hex, subdirs.
+        std::fs::write(sha_dir.join(format!("{h1}.part")), b"partial").unwrap();
+        std::fs::write(sha_dir.join(format!("{h2}.tmp")), b"tmp").unwrap();
+        std::fs::write(sha_dir.join("not-a-sha.qcow2"), b"bad").unwrap();
+        std::fs::write(sha_dir.join(format!("{}.qcow2", "z".repeat(64))), b"bad").unwrap();
+        std::fs::create_dir(sha_dir.join(&h1)).unwrap();
+
+        let found = scan_cached_sha256s(tmp.path());
+        assert_eq!(found, vec![h2, h1]);
+    }
+
+    #[test]
+    fn resolve_console_target_enforces_zero_ssrf() {
+        let mut facts = DomainFacts {
+            graphics: vec![
+                GraphicsFacts {
+                    kind: "vnc".into(),
+                    port: Some(5901),
+                    listen: Some("127.0.0.1".into()),
+                    password: None,
+                },
+                GraphicsFacts {
+                    kind: "spice".into(),
+                    port: Some(5902),
+                    listen: Some("10.0.0.5".into()),
+                    password: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_console_target("tl-vm", &facts, None, ConsoleProtocol::Vnc).unwrap(),
+            "127.0.0.1:5901".parse().unwrap()
+        );
+        // Non-loopback SPICE address must be refused.
+        let err =
+            resolve_console_target("tl-vm", &facts, None, ConsoleProtocol::Spice).unwrap_err();
+        assert_eq!(err.code(), "invalid");
+        assert!(err.to_string().contains("non-loopback"), "{err}");
+
+        // RDP -> 3389, SSH -> 22 from live guest IP.
+        assert_eq!(
+            resolve_console_target(
+                "tl-vm",
+                &facts,
+                Some("192.168.122.42"),
+                ConsoleProtocol::Rdp
+            )
+            .unwrap(),
+            "192.168.122.42:3389".parse().unwrap()
+        );
+        assert_eq!(
+            resolve_console_target(
+                "tl-vm",
+                &facts,
+                Some("192.168.122.42"),
+                ConsoleProtocol::Ssh
+            )
+            .unwrap(),
+            "192.168.122.42:22".parse().unwrap()
+        );
+
+        // Cloud metadata / loopback guest IPs must be refused.
+        for bad in ["127.0.0.1", "169.254.169.254", "0.0.0.0", "::1", "fe80::1"] {
+            let e = resolve_console_target("tl-vm", &facts, Some(bad), ConsoleProtocol::Ssh)
+                .unwrap_err();
+            assert_eq!(e.code(), "invalid", "expected refusal for {bad}, got {e}");
+        }
+
+        // Wildcard 0.0.0.0 in libvirt graphics maps to 127.0.0.1 via inspect::graphics_endpoints.
+        facts.graphics[1].listen = Some("0.0.0.0".into());
+        assert_eq!(
+            resolve_console_target("tl-vm", &facts, None, ConsoleProtocol::Spice).unwrap(),
+            "127.0.0.1:5902".parse().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn gated_provider_refuses_rpcs_before_welcome_and_accepts_after_bind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = LibvirtConfig::new(tmp.path().join("machines"));
+        let gated = Arc::new(GatedLibvirtProvider::new("test:///default", cfg));
+
+        assert!(!gated.is_ready());
+        assert_eq!(gated.kind(), ProviderKind::Libvirt);
+        let err = gated.list().await.unwrap_err();
+        assert_eq!(err.code(), "conflict");
+        assert!(err.to_string().contains("Welcome.labd_instance_id"));
+
+        // Dialer also refuses before Welcome.
+        let dialer = LibvirtConsoleDialer::new(gated.clone());
+        let derr = dialer
+            .dial_console("test", ConsoleProtocol::Vnc)
+            .await
+            .unwrap_err();
+        assert!(derr.message.contains("Welcome.labd_instance_id"));
+
+        // Welcome hook rejects empty instance_id.
+        let metrics =
+            Arc::new(LinuxNodeMetricsProbe::new(tmp.path(), 4096).with_provider(gated.clone()));
+        let hooks = LibvirtWelcomeHooks::new(gated.clone(), Some(metrics.clone()));
+        let empty_welcome = WelcomeInfo {
+            labd_instance_id: "   ".into(),
+            effective_max_vms: None,
+            memory_reserve_mib: 8192,
+            artifact_chunk_bytes: 64 * 1024 * 1024,
+            artifact_storage_origin: None,
+        };
+        assert!(hooks.on_welcome(&empty_welcome).await.is_err());
+        assert!(!gated.is_ready());
+
+        // Valid Welcome binds LibvirtProvider on test:///default and raises memory reserve.
+        let welcome = WelcomeInfo {
+            labd_instance_id: "inst-1234".into(),
+            effective_max_vms: None,
+            memory_reserve_mib: 8192,
+            artifact_chunk_bytes: 64 * 1024 * 1024,
+            artifact_storage_origin: None,
+        };
+        hooks.on_welcome(&welcome).await.unwrap();
+        assert!(gated.is_ready());
+        assert_eq!(gated.instance_id().as_deref(), Some("inst-1234"));
+        assert_eq!(metrics.effective_memory_reserve_mib(), 8192);
+
+        // Now libvirt calls succeed against test:///default!
+        let vms = gated.list().await.unwrap();
+        assert!(!vms.is_empty(), "test:///default has a default domain");
+
+        // Capacity and capabilities probe work cleanly.
+        let cap = metrics.sample_capacity(None).await;
+        assert!(!cap.hostname.is_empty());
+        assert!(cap.cpu_threads >= 1);
+        assert_eq!(cap.memory_reserved_mib, 8192);
+        let caps = metrics.probe_capabilities().await;
+        assert!(caps.live_snapshots);
+        assert!(caps.hibernate);
+        assert!(caps.send_key);
+        assert!(caps.send_mouse);
+        assert!(caps.net_offline);
+        assert!(caps.net_isolated);
+        assert!(caps.flatten_disk);
+        assert!(caps.archive_export);
+        assert!(caps.domain_stats);
+    }
+}

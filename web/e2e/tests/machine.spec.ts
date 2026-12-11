@@ -47,7 +47,7 @@ test('clean says the agent is in it when the base image brought it', async ({ pa
 		page
 			.getByRole('tabpanel')
 			.getByText(
-				'Clean is the machine right after setup, with the ControlUp agent from its base image, before your changes.'
+				'Clean is the machine right after setup, with the software baked into its base image, before later changes.'
 			)
 	).toBeVisible();
 });

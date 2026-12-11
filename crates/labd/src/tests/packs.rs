@@ -9,7 +9,7 @@
 //! - `packs_dir` `GitOps` sync (`source = 'gitops'`)
 //! - Standalone runbook execution (`before-run-<slug>`, `$LAB_RESULT_FILE`, `$LAB_BUNDLE_DIR` zip)
 //! - RBAC §9.7 (hard-block `403` on authoring/import/export/sync/artifacts/secret-reveal for ALL bearer tokens, member/token sanitization, `lab:packs` curated execution without `lab:guest`)
-//! - End-to-end import + install + health + action + logs + uninstall of `docs/examples/controlup-edge-dx.pack.toml` against `FakeProvider` on real PostgreSQL 17.
+//! - End-to-end import + install + health + action + logs + uninstall of `docs/examples/endpoint-agent.pack.toml` against `FakeProvider` on real PostgreSQL 17.
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -1041,29 +1041,29 @@ script = "echo gitops-diag"
 }
 
 #[tokio::test]
-async fn controlup_example_pack_toml_full_e2e_and_runbook_bundle_scrubbing() {
+async fn endpoint_agent_example_pack_toml_full_e2e_and_runbook_bundle_scrubbing() {
     let app = test_app().await;
 
-    // Import the REAL docs/examples/controlup-edge-dx.pack.toml manifest!
+    // Import the REAL docs/examples/endpoint-agent.pack.toml manifest!
     let example_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/examples/controlup-edge-dx.pack.toml");
+        .join("../../docs/examples/endpoint-agent.pack.toml");
     let toml_text = std::fs::read_to_string(&example_path)
         .unwrap_or_else(|e| panic!("failed reading {}: {e}", example_path.display()));
     let (s, imported) = post_toml(&app, "/api/packs/import", ALICE, &toml_text).await;
     assert_eq!(s, StatusCode::OK, "import failed: {imported}");
-    assert_eq!(imported["slug"], "controlup-edge-dx");
+    assert_eq!(imported["slug"], "endpoint-agent");
     let pack_id = imported["id"].as_str().unwrap().to_owned();
 
     // Export back as canonical TOML and verify round-trip.
     let (s, exported_bytes) = get_bytes(&app, &format!("/api/packs/{pack_id}/export"), ALICE).await;
     assert_eq!(s, StatusCode::OK);
     let exported = String::from_utf8(exported_bytes).unwrap();
-    assert!(exported.contains("slug = \"controlup-edge-dx\""));
+    assert!(exported.contains("slug = \"endpoint-agent\""));
 
     // Upload dummy Windows MSI and Linux installer script artifacts.
     let (s, _) = put_bytes(
         &app,
-        &format!("/api/packs/{pack_id}/artifacts/windows?file_name=EdgeDX.msi"),
+        &format!("/api/packs/{pack_id}/artifacts/windows?file_name=acme-agent-setup.msi"),
         ALICE,
         b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1DUMMY_MSI".to_vec(),
     )

@@ -1,6 +1,6 @@
 <div class="page">
 <div class="ph">
-<div><h1>Agent profiles</h1><p class="lead">A profile is a ControlUp tenant plus its registration code. Teammates pick a profile when they create a machine and Testlab installs the agent for them. Only admins can see the codes.</p></div>
+<div><h1>Agent profiles</h1><p class="lead">A profile is a tenant plus its registration code. Teammates pick a profile when they create a machine and Testlab installs the agent for them. Only admins can see the codes.</p></div>
 <button type="button" class="btn btn-sec" onClick="{{ newProfile }}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New profile</button>
 </div>
 
@@ -20,7 +20,7 @@
 <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><h2 style="font-size:22px;line-height:28px">{{ title }}</h2><span class="xs muted">{{ edited }}</span></div>
 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px">
 <div class="field"><label class="label" for="pname">Profile name</label><input id="pname" class="input" value="{{ cur.name }}" onChange="{{ set.name }}"><span class="help">Shown to teammates in the New machine wizard.</span></div>
-<div class="field"><label class="label" for="ptenant">Tenant</label><input id="ptenant" class="input" value="{{ cur.tenant }}" onChange="{{ set.tenant }}"><span class="help">Your label for the ControlUp tenant it reports to.</span></div>
+<div class="field"><label class="label" for="ptenant">Tenant</label><input id="ptenant" class="input" value="{{ cur.tenant }}" onChange="{{ set.tenant }}"><span class="help">Your label for the tenant it reports to.</span></div>
 </div>
 <div class="field">
 <label class="label" for="pcode">Registration code</label>
@@ -36,8 +36,8 @@
 </div>
 <details style="border:1px solid var(--border);border-radius:10px;padding:12px 14px" open="{{ true }}">
 <summary style="cursor:pointer;font-weight:600;font-size:13px">Where do I find the registration code?</summary>
-<p class="sm" style="margin-top:10px">Ask whoever runs your ControlUp tenant. Paste the code here with Replace; Testlab stores it encrypted on lab-01. Teammates never need it.</p>
-<p class="xs muted" style="margin-top:6px">Step-by-step instructions for the ControlUp console will be added here.</p>
+<p class="sm" style="margin-top:10px">Ask whoever runs your agent tenant. Paste the code here with Replace; Testlab stores it encrypted on lab-01. Teammates never need it.</p>
+<p class="xs muted" style="margin-top:6px">Step-by-step instructions for your agent console will be added here.</p>
 </details>
 <fieldset style="border:0;padding:0;margin:0"><legend class="label" style="margin-bottom:8px">Use for</legend>
 <div style="display:flex;gap:20px;flex-wrap:wrap"><label class="check" for="w"><input id="w" type="checkbox" checked="{{ cur.win }}" onChange="{{ set.win }}">Windows</label><label class="check" for="l"><input id="l" type="checkbox" checked="{{ cur.linux }}" onChange="{{ set.linux }}">Ubuntu</label></div>
@@ -106,7 +106,7 @@ renderVals() {
     revealedS: shown ? 'true' : 'false',
     revealLabel: shown ? 'Hide' : 'Reveal', eye: shown ? 'M3 3l18 18M10.6 6.2A10 10 0 0 1 12 6c5 0 9 6 9 6a17 17 0 0 1-2.6 3.2M6.6 6.6C4.3 8.2 3 12 3 12s4 6 9 6a9 9 0 0 0 4.4-1.2' : 'M2.5 12S6.5 5.5 12 5.5 21.5 12 21.5 12 17.5 18.5 12 18.5 2.5 12 2.5 12Z',
     toggleReveal: () => this.setState({ shown: !st.shown }),
-    revealHelp: (!cur0.code || st.editCode) ? 'Paste the code from your ControlUp console. It’s stored encrypted and only admins can reveal it.' : shown ? 'Visible to you only. This reveal was written to the audit log. It hides again when you leave this page.' : 'Hidden. Only admins can reveal or copy it, and each time goes in the audit log.',
+    revealHelp: (!cur0.code || st.editCode) ? 'Paste the code from your agent console. It’s stored encrypted and only admins can reveal it.' : shown ? 'Visible to you only. This reveal was written to the audit log. It hides again when you leave this page.' : 'Hidden. Only admins can reveal or copy it, and each time goes in the audit log.',
     copy: () => this.setState({ copied: true }), savedTitle: 'Profile “' + cur.name + '” saved', copyLabel: st.copied ? 'Copied' : 'Copy',
     newProfile: () => this.setState({ isNew: true, shown: false, editCode: false, newCode: '' }),
     save: () => this.setState({ saved: true }), saveLabel: st.isNew ? 'Create profile' : 'Save profile', saved: st.saved, hideSaved: () => this.setState({ saved: false }),

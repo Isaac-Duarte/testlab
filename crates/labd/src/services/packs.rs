@@ -73,6 +73,40 @@ pub async fn get_pack(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<
     Ok(sanitize_pack_for_caller(pack, user))
 }
 
+fn validate_manifest_artifact_urls(manifest: &PackManifest, allow_private: bool) -> LabResult<()> {
+    for (os_key, spec) in [
+        ("windows", manifest.os.windows.as_ref()),
+        ("linux", manifest.os.linux.as_ref()),
+        ("mac_os", manifest.os.mac_os.as_ref()),
+    ] {
+        if let Some(url) = spec
+            .and_then(|s| s.artifact.as_ref())
+            .and_then(|a| a.default_url.as_deref())
+        {
+            crate::ssrf::validate_url_syntax(url, allow_private)
+                .map_err(|e| e.on_field(&format!("os.{os_key}.artifact.default_url")))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_profile_override_urls(
+    overrides: &lab_core::PackOsOverrides,
+    allow_private: bool,
+) -> LabResult<()> {
+    for (os_key, ov) in [
+        ("windows", overrides.windows.as_ref()),
+        ("linux", overrides.linux.as_ref()),
+        ("mac_os", overrides.mac_os.as_ref()),
+    ] {
+        if let Some(url) = ov.and_then(|o| o.download_url.as_deref()) {
+            crate::ssrf::validate_url_syntax(url, allow_private)
+                .map_err(|e| e.on_field(&format!("os_overrides.{os_key}.download_url")))?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_pack(
     st: &AppState,
     user: &CurrentUser,
@@ -80,6 +114,7 @@ pub async fn create_pack(
 ) -> LabResult<SoftwarePack> {
     require_admin_human(user)?;
     req.manifest.validate()?;
+    validate_manifest_artifact_urls(&req.manifest, st.config.allow_private_downloads_enabled())?;
     let pack = store::insert_pack(&st.db, &req.manifest, PackSource::Ui).await?;
     audit_pack(
         st,
@@ -101,6 +136,7 @@ pub async fn import_pack_toml(
     require_admin_human(user)?;
     let manifest = PackManifest::from_toml(raw_toml)?;
     manifest.validate()?;
+    validate_manifest_artifact_urls(&manifest, st.config.allow_private_downloads_enabled())?;
     let pack = if let Some(existing) = store::get_pack_by_slug(&st.db, &manifest.slug).await? {
         if existing.source == PackSource::Gitops {
             return Err(LabError::conflict(
@@ -169,6 +205,7 @@ pub async fn update_pack(
         manifest.category.clone_from(cat);
     }
     manifest.validate()?;
+    validate_manifest_artifact_urls(&manifest, st.config.allow_private_downloads_enabled())?;
     let updated = store::update_pack(&st.db, id, &manifest).await?;
     audit_pack(
         st,
@@ -424,6 +461,10 @@ pub async fn create_profile(
     let name = validate_profile_name(&req.name)?;
     let pack = store::require_pack(&st.db, req.pack_id).await?;
     validate_os_overrides(&req.os_overrides)?;
+    validate_profile_override_urls(
+        &req.os_overrides,
+        st.config.allow_private_downloads_enabled(),
+    )?;
     validate_bound_params(
         &pack.manifest.params,
         &req.params,
@@ -481,6 +522,7 @@ pub async fn update_profile(
         .unwrap_or(existing.help_overrides);
     let os_overrides = req.os_overrides.clone().unwrap_or(existing.os_overrides);
     validate_os_overrides(&os_overrides)?;
+    validate_profile_override_urls(&os_overrides, st.config.allow_private_downloads_enabled())?;
 
     // Effective set of present secrets after applying clear_secrets and req.secrets.
     let mut present_secrets: BTreeSet<String> = existing.secret_keys_set.into_iter().collect();

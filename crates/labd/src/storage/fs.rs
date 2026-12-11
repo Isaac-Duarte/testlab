@@ -285,7 +285,7 @@ mod tests {
 
     const MOUNTINFO: &str = "\
 66 1 259:3 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
-101 66 259:6 / /srv/controlup rw,relatime shared:50 - ext4 /dev/nvme2n1p1 rw
+101 66 259:6 / /srv/testlab rw,relatime shared:50 - ext4 /dev/nvme2n1p1 rw
 120 66 8:1 / /srv/lab\\040store rw,relatime shared:60 - ext4 /dev/sda1 rw
 130 66 0:45 / /home rw shared:70 - btrfs /dev/mapper/root rw,subvol=/home
 ";
@@ -305,10 +305,10 @@ mod tests {
         let m = parse_mountinfo(MOUNTINFO);
         let f = |p: &str| mount_for(&m, Path::new(p)).unwrap().mount_point.clone();
         assert_eq!(
-            f("/srv/controlup/testlab-data/machines"),
-            PathBuf::from("/srv/controlup")
+            f("/srv/testlab/testlab-data/machines"),
+            PathBuf::from("/srv/testlab")
         );
-        assert_eq!(f("/srv/controlupx"), PathBuf::from("/"));
+        assert_eq!(f("/srv/testlabx"), PathBuf::from("/"));
         assert_eq!(f("/srv/lab store/archive"), PathBuf::from("/srv/lab store"));
     }
 

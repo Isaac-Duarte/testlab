@@ -278,25 +278,25 @@ async fn large_stream_over_128_chunks_push_and_pull_is_lossless() {
         .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8)
         .collect();
     let tmp = TempDir::new().unwrap();
-    let src_file = tmp.path().join("ControlUpAgent.pkg");
+    let src_file = tmp.path().join("EndpointAgent.pkg");
     tokio::fs::write(&src_file, &expected).await.unwrap();
 
     let pushed = p
-        .push_file(&vm, &src_file, "/tmp/ControlUpAgent.pkg")
+        .push_file(&vm, &src_file, "/tmp/EndpointAgent.pkg")
         .await
         .unwrap();
     assert_eq!(pushed, expected.len() as u64);
     assert_eq!(
         harness
             .runner
-            .guest_file_bytes(&vm, "/tmp/ControlUpAgent.pkg")
+            .guest_file_bytes(&vm, "/tmp/EndpointAgent.pkg")
             .as_deref(),
         Some(expected.as_slice())
     );
 
     let dst_file = tmp.path().join("pulled-big.pkg");
     let pulled = p
-        .pull_file(&vm, "/tmp/ControlUpAgent.pkg", &dst_file)
+        .pull_file(&vm, "/tmp/EndpointAgent.pkg", &dst_file)
         .await
         .unwrap();
     assert_eq!(pulled, expected.len() as u64);
@@ -381,7 +381,7 @@ exit 0
     tokio::fs::write(&staged, secret_payload).await.unwrap();
 
     let written = runner
-        .push_staged_file("tl-alice-mac-1", &staged, "/tmp/ControlUpEdgeDX.json")
+        .push_staged_file("tl-alice-mac-1", &staged, "/tmp/EndpointAgent.json")
         .await
         .unwrap();
     assert_eq!(written, secret_payload.len() as u64);

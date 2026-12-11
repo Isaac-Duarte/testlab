@@ -485,20 +485,20 @@ mod tests {
         assert_eq!(meminfo("MemTotal: 1 kB\n"), None);
     }
 
-    const MOUNTS: &str = "proc /proc proc rw,nosuid 0 0\n/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n/dev/nvme2n1p1 /srv/controlup ext4 rw,relatime 0 0\n/dev/sdb1 /srv/controlup/my\\040disk xfs rw 0 0\n/dev/sdc1 /srv/controlupx btrfs rw 0 0\n";
+    const MOUNTS: &str = "proc /proc proc rw,nosuid 0 0\n/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n/dev/nvme2n1p1 /srv/testlab ext4 rw,relatime 0 0\n/dev/sdb1 /srv/testlab/my\\040disk xfs rw 0 0\n/dev/sdc1 /srv/testlabx btrfs rw 0 0\n";
 
     #[test]
     fn mounts_parsing() {
-        let m = mount_for(MOUNTS, Path::new("/srv/controlup/testlab-data")).unwrap();
-        assert_eq!(m.mount_point, PathBuf::from("/srv/controlup"));
+        let m = mount_for(MOUNTS, Path::new("/srv/testlab/testlab-data")).unwrap();
+        assert_eq!(m.mount_point, PathBuf::from("/srv/testlab"));
         assert_eq!(m.fstype, "ext4");
         assert_eq!(m.source, "/dev/nvme2n1p1");
-        // Component-wise prefix: /srv/controlupx doesn't contain /srv/controlup/...
-        let m = mount_for(MOUNTS, Path::new("/srv/controlupx/a")).unwrap();
+        // Component-wise prefix: /srv/testlabx doesn't contain /srv/testlab/...
+        let m = mount_for(MOUNTS, Path::new("/srv/testlabx/a")).unwrap();
         assert_eq!(m.fstype, "btrfs");
-        let m = mount_for(MOUNTS, Path::new("/srv/controlup/my disk/vm")).unwrap();
+        let m = mount_for(MOUNTS, Path::new("/srv/testlab/my disk/vm")).unwrap();
         assert_eq!(m.fstype, "xfs");
-        assert_eq!(m.mount_point, PathBuf::from("/srv/controlup/my disk"));
+        assert_eq!(m.mount_point, PathBuf::from("/srv/testlab/my disk"));
         let m = mount_for(MOUNTS, Path::new("/home/x")).unwrap();
         assert_eq!(m.mount_point, PathBuf::from("/"));
     }

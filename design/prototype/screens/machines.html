@@ -152,8 +152,8 @@
 <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="rs-t">
 <h2 id="rs-t">{{ resetTitle }}</h2>
 <p style="font-size:16px;line-height:24px">Clean is the machine right after Testlab set it up, before the agent and your changes. Everything since then is lost unless you snapshot it first. Your snapshots stay.</p>
-<sc-if value="{{ resetHasAgent }}" hint-placeholder-val="{{ false }}"><p class="sm" style="display:flex;gap:8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--status-busy)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:2px"><path d="M12 4L2.5 20h19Z"></path><path d="M12 10v4M12 17h.01"></path></svg><span>The ControlUp agent goes too: clean is from before it was installed.</span></p>
-<label class="check" for="rs-agent"><input id="rs-agent" type="checkbox" checked="{{ resetReinstall }}" onChange="{{ onResetReinstall }}"><span class="label">Install the ControlUp agent again afterwards (Default lab profile)</span></label></sc-if>
+<sc-if value="{{ resetHasAgent }}" hint-placeholder-val="{{ false }}"><p class="sm" style="display:flex;gap:8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--status-busy)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:2px"><path d="M12 4L2.5 20h19Z"></path><path d="M12 10v4M12 17h.01"></path></svg><span>The endpoint agent goes too: clean is from before it was installed.</span></p>
+<label class="check" for="rs-agent"><input id="rs-agent" type="checkbox" checked="{{ resetReinstall }}" onChange="{{ onResetReinstall }}"><span class="label">Install the endpoint agent again afterwards (Default lab profile)</span></label></sc-if>
 <label class="check" for="rs-keep"><input id="rs-keep" type="checkbox" checked="{{ resetKeep }}" onChange="{{ onResetKeep }}"><span><span class="label">Snapshot the current state first</span><span class="help" style="display:block;margin-top:2px">Saved as “before-reset”, so you can come back to now.</span></span></label>
 <sc-if value="{{ resetNoUndo }}" hint-placeholder-val="{{ false }}"><p class="sm" style="color:var(--status-error-text);font-weight:600">You can’t undo this.</p></sc-if>
 <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-gh" onClick="{{ closeReset }}">Keep current state</button><button type="button" class="btn {{ resetBtnCls }}" onClick="{{ doReset }}">{{ resetBtn }}</button></div>
@@ -194,13 +194,13 @@ renderVals() {
   const st = this.state, v = this.v(), me = v === 'empty' ? 'alex' : 'dana', admin = me === 'dana';
   const pct = st.pct;
   // Same step names as the wizard and the machine page.
-  const STEPS = ['copying the image', 'running Windows setup', 'taking the clean snapshot', 'installing the ControlUp agent'];
+  const STEPS = ['copying the image', 'running Windows setup', 'taking the clean snapshot', 'installing the endpoint agent'];
   const si = pct < 30 ? 0 : pct < 72 ? 1 : pct < 84 ? 2 : 3;
   const step = 'Step ' + (si + 1) + ' of 4: ' + STEPS[si];
   const mins = Math.max(1, Math.round((100 - pct) * 6 / 96));
   const eta = mins <= 1 ? 'less than a minute left' : 'about ' + mins + ' min left';
   const base = [
-    { name: 'win11-controlup', k: 'win', osl: 'Windows 11 24H2', size: '8 GB, 4 vCPU', st: 'run', owner: 'dana', ip: '192.168.122.41', agent: 'Agent: installed', agentOn: true, tags: ['Imported'], pv: 'win', open: 'desk', href: 'Machine.dc.html' },
+    { name: 'win11-demo', k: 'win', osl: 'Windows 11 24H2', size: '8 GB, 4 vCPU', st: 'run', owner: 'dana', ip: '192.168.122.41', agent: 'Agent: installed', agentOn: true, tags: ['Imported'], pv: 'win', open: 'desk', href: 'Machine.dc.html' },
     { name: 'chromeos-flex', k: 'cros', osl: 'ChromeOS Flex', size: '4 GB, 2 vCPU', st: 'run', owner: 'dana', ip: '192.168.122.57', agent: 'Agent: not supported on ChromeOS yet', tags: ['Graphics card'], pv: 'cros', open: 'desk' },
     { name: 'ubuntu-srv-01', k: 'linux', osl: 'Ubuntu Server 24.04', size: '2 GB, 2 vCPU', st: 'run', owner: 'dana', ip: '192.168.122.63', agent: 'Agent: installed', agentOn: true, tags: [], pv: 'term', open: 'term', href: 'MachineUbuntu.dc.html' },
     { name: 'win11-sales-demo', k: 'win', osl: 'Windows 11 24H2', size: '8 GB, 4 vCPU', st: 'stop', owner: 'dana', agentOn: true, note: 'Stopped 3 days ago. Uses no RAM while stopped.', tags: [] },
@@ -267,7 +267,7 @@ renderVals() {
     showToast: (v === 'created' && st.toast) || !!toastReset,
     toastHasBar: !toastReset,
     toastTitle: toastReset ? 'Resetting ' + toastReset.n + ' to clean' : 'Creating win11-dana-2',
-    toastBody: toastReset ? (toastReset.keep ? 'Saving “before-reset” first, then going back. ' : 'Going back now. ') + 'About 40 s.' + (toastReset.agent ? ' Then the ControlUp agent goes back on.' : '')
+    toastBody: toastReset ? (toastReset.keep ? 'Saving “before-reset” first, then going back. ' : 'Going back now. ') + 'About 40 s.' + (toastReset.agent ? ' Then the endpoint agent goes back on.' : '')
       : step + ', ' + eta + '. You can leave this page; it keeps building on the server and we’ll tell you when it’s ready.',
     hideToast: () => this.setState(toastReset ? { toastReset: null } : { toast: false }),
     newPctStr: pct + '%'

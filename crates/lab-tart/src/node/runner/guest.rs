@@ -201,7 +201,7 @@ impl RealTartRunner {
         }
 
         // Fallback for VMs started without VirtioFS: pipe base64 via `tart exec -i` stdin
-        // so file contents (e.g. ControlUp registration secrets) never appear in host/guest argv.
+        // so file contents (e.g. pack registration secrets) never appear in host/guest argv.
         if cp_out.exit_code == 44 && size <= MAX_BASE64_FALLBACK_BYTES {
             let bytes = tokio::fs::read(staged_host_path)
                 .await

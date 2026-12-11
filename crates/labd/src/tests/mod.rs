@@ -1097,7 +1097,7 @@ async fn imported_vs_managed_and_imported_cannot_be_deleted() {
         disk_gib: 20,
     };
     app.provider
-        .add_existing("win11-controlup", MachineState::Stopped, res.clone());
+        .add_existing("win11-legacy", MachineState::Stopped, res.clone());
     // A Testlab-made VM that labd's DB doesn't know (e.g. after a DB reset).
     let spec = lab_core::CreateSpec {
         backend_name: "tl-alice-lost-1234".into(),
@@ -1120,7 +1120,7 @@ async fn imported_vs_managed_and_imported_cannot_be_deleted() {
             .unwrap()
             .clone()
     };
-    let win = by("win11-controlup");
+    let win = by("win11-legacy");
     let lost = by("tl-alice-lost-1234");
     assert_eq!(win["imported"], true);
     assert_eq!(win["notes"], IMPORT_NOTE);
@@ -1133,7 +1133,7 @@ async fn imported_vs_managed_and_imported_cannot_be_deleted() {
         "DELETE",
         &format!("/api/machines/{}", win["id"].as_str().unwrap()),
         Some(ALICE),
-        Some(json!({"confirm_name": "win11-controlup"})),
+        Some(json!({"confirm_name": "win11-legacy"})),
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
@@ -1149,7 +1149,7 @@ async fn imported_vs_managed_and_imported_cannot_be_deleted() {
         "{:?}",
         app.provider.calls()
     );
-    assert!(app.provider.vm("win11-controlup").is_some());
+    assert!(app.provider.vm("win11-legacy").is_some());
 }
 
 #[tokio::test]
@@ -1235,8 +1235,8 @@ async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
     let before = libvirt.list().await.unwrap();
     let win_before = before
         .iter()
-        .find(|d| d.backend_ref == "win11-controlup")
-        .expect("win11-controlup exists on this host");
+        .find(|d| d.backend_ref == "win11-legacy")
+        .expect("win11-legacy exists on this host");
     assert!(!win_before.managed);
 
     let state = crate::AppState::new(crate::Deps {
@@ -1264,8 +1264,8 @@ async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
     let list: Vec<lab_core::Machine> = serde_json::from_slice(&body).unwrap();
     let m = list
         .iter()
-        .find(|m| m.backend_ref == "win11-controlup")
-        .expect("win11-controlup wasn't imported");
+        .find(|m| m.backend_ref == "win11-legacy")
+        .expect("win11-legacy wasn't imported");
     assert!(m.imported);
     assert_eq!(m.notes, IMPORT_NOTE);
     assert_eq!(m.owner_login, ALICE);
@@ -1275,7 +1275,7 @@ async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
         v.iter().find(|d| d.backend_ref == n).map(|d| d.state)
     };
     assert_eq!(
-        state_of(&before, "win11-controlup"),
-        state_of(&after, "win11-controlup")
+        state_of(&before, "win11-legacy"),
+        state_of(&after, "win11-legacy")
     );
 }

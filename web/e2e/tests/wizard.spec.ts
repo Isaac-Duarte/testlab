@@ -103,7 +103,7 @@ test('review shows the chosen size, and create shows progress then the finished 
 	await page.getByRole('button', { name: 'Next: size' }).click();
 	await page.getByRole('radio', { name: /^Large/ }).click();
 	await page.getByRole('button', { name: 'Next: agent' }).click();
-	await expect(page.getByRole('heading', { name: 'ControlUp agent' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Software packs' })).toBeVisible();
 	await page.getByRole('button', { name: 'Next: review and name' }).click();
 	await expect(page.getByRole('heading', { name: 'Review and name' })).toBeVisible();
 

@@ -110,7 +110,7 @@
 </sc-if>
 
 <sc-if value="{{ s3 }}" hint-placeholder-val="{{ false }}">
-<div><h2 style="font-size:22px;line-height:28px">ControlUp agent</h2><p class="sm muted" style="margin-top:4px">The agent lets ControlUp monitor this machine. Testlab installs it for you after setup, so the machine shows up in ControlUp a minute after it’s ready.</p></div>
+<div><h2 style="font-size:22px;line-height:28px">Endpoint agent</h2><p class="sm muted" style="margin-top:4px">The agent lets your telemetry platform monitor this machine. Testlab installs it for you after setup, so the machine registers a minute after it’s ready.</p></div>
 <sc-if value="{{ agentNA }}" hint-placeholder-val="{{ false }}"><div class="note info"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 11v5M12 8h.01"></path></svg><span>{{ agentNAText }}</span></div></sc-if>
 <sc-if value="{{ agentOK }}" hint-placeholder-val="{{ true }}">
 <div role="radiogroup" aria-label="Install the agent" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">
@@ -275,18 +275,18 @@ renderVals() {
   const profName = { default: 'Default lab profile', verbose: 'Verbose logging', demo: 'Sales demo' }[st.profile];
   const suggested = os.px + '-' + me.first + '-' + (os.px === 'win11' && admin ? 2 : 1);
   const name = st.name ?? suggested;
-  const TAKEN = ['win11-controlup', 'chromeos-flex', 'ubuntu-srv-01', 'win11-sales-demo', 'ubuntu-desk-sam', 'gpu-desktop-priya', 'macos-15-qa'];
+  const TAKEN = ['win11-demo', 'chromeos-flex', 'ubuntu-srv-01', 'win11-sales-demo', 'ubuntu-desk-sam', 'gpu-desktop-priya', 'macos-15-qa'];
   let nameErr = '';
   if (!name) nameErr = 'Give the machine a name. Try “' + suggested + '”.';
   else if (!/^[a-z0-9-]+$/.test(name)) nameErr = 'Use only lower-case letters, numbers and dashes. Try “' + name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') + '”.';
   else if (TAKEN.includes(name)) nameErr = 'That name is already used by another machine. Try ' + name + '-2.';
-  else if (name.length > 40) nameErr = 'Keep it under 40 characters so it fits on cards and in ControlUp.';
+  else if (name.length > 40) nameErr = 'Keep it under 40 characters so it fits on cards.';
   const net = !admin && st.net === 'lan' ? 'lab' : st.net;
   const netL = { lab: 'Lab network', iso: 'Isolated network', lan: 'Office LAN' }[net];
   const expL = st.exp === 'never' ? 'kept until you delete it' : 'deleted after ' + st.exp + (st.exp === '1' ? ' day' : ' days');
   const sizeText = ram + ' GB RAM, ' + cpu + ' vCPU, disk up to ' + disk + ' GB';
   const step = st.step;
-  const LABELS = ['Operating system', 'Size', 'ControlUp agent', 'Review and name'];
+  const LABELS = ['Operating system', 'Size', 'Endpoint agent', 'Review and name'];
   const SUBS = [os.name, custom ? 'Custom, ' + ram + ' GB' : pr.name + ', ' + ram + ' GB', agentYes ? profName : 'No agent', name];
   const steps = LABELS.map((label, i) => {
     const n = i + 1, done = n < step, cur = n === step;
@@ -297,14 +297,14 @@ renderVals() {
       dotBorder: done ? '0' : cur ? '2px solid var(--primary)' : '1.5px solid var(--input)', dotRing: cur ? '0 0 0 4px var(--accent)' : 'none',
       labelColor: n <= step ? 'var(--foreground)' : 'var(--muted-foreground)', go: () => { if (done) this.setState({ step: n }); } };
   });
-  const NEXT = ['Next: choose a size', 'Next: ControlUp agent', 'Next: review and name', 'Create machine'];
+  const NEXT = ['Next: choose a size', 'Next: endpoint agent', 'Next: review and name', 'Create machine'];
   const nextOff = (step === 1 && !!os.off) || (step === 2 && (!hostOk || !qOk || ram < 1)) || (step === 4 && !!nameErr);
   const go = (n) => () => this.setState({ step: n });
   const review = [
     { k: 'Operating system', v: os.name + (os.id === 'win11' ? ' 24H2 Enterprise' : ''), go: go(1) },
     { k: 'Size', v: sizeText, go: go(2) },
     { k: 'Options', v: netL + ', graphics card ' + (gpuOn ? 'on' : 'off') + ', ' + expL, go: go(2) },
-    { k: 'ControlUp agent', v: agentYes ? 'Install with ' + profName : agentOK ? 'Not installed' : 'Not supported on ' + os.name + ' yet', go: go(3) },
+    { k: 'Endpoint agent', v: agentYes ? 'Install with ' + profName : agentOK ? 'Not installed' : 'Not supported on ' + os.name + ' yet', go: go(3) },
     { k: 'Clean snapshot', v: st.snap ? (agentYes ? 'Taken before the agent goes on' : 'Taken when setup finishes') : 'Not taken', go: go(3) }
   ].map((r, i) => ({ ...r, aria: 'Change ' + r.k.toLowerCase(), edge: i ? '1px solid var(--border)' : '0' }));
   // One set of step names, shared with the machine card and the machine page.
@@ -312,7 +312,7 @@ renderVals() {
   const plan = [['Copying the image', 'copies the ' + os.name + ' image']];
   plan.push(winish ? ['Running Windows setup', 'runs Windows setup'] : ['Running first-boot setup', 'runs first-boot setup']);
   if (st.snap) plan.push(['Taking the clean snapshot', 'takes the clean snapshot']);
-  if (agentYes) plan.push(['Installing the ControlUp agent', 'installs the ControlUp agent']);
+  if (agentYes) plan.push(['Installing the endpoint agent', 'installs the endpoint agent']);
   const verbs = plan.map(p => p[1]);
   const said = verbs.length > 1 ? verbs.slice(0, -1).join(', ') + ', then ' + verbs[verbs.length - 1] : verbs[0];
   const pct = st.pct, per = 100 / plan.length, curIdx = Math.min(plan.length - 1, Math.floor(pct / per));
@@ -347,7 +347,7 @@ renderVals() {
     snapHelp: 'Clean = the machine right after Testlab sets it up, before the agent and your changes. Reset to clean then gives you that fresh machine in one click.',
     name, onName: (e) => this.setState({ name: e.target.value }),
     nameBad: nameErr ? 'true' : 'false', nameCls: nameErr ? 'bad' : '', nameHelpCls: nameErr ? 'err' : (st.name === null ? '' : 'ok'),
-    nameHelp: nameErr || (st.name === null ? 'Suggested from the system and your name. Lower case, numbers and dashes.' : 'Looks good. You’ll see this name everywhere, and in ControlUp.'),
+    nameHelp: nameErr || (st.name === null ? 'Suggested from the system and your name. Lower case, numbers and dashes.' : 'Looks good. You’ll see this name everywhere in Testlab.'),
     review, nextText: 'Testlab ' + said + '. About ' + (os.mins || 6) + ' min; you can close this tab.',
     hasBack: step > 1, noBack: step === 1, back: () => this.setState({ step: step - 1 }),
     nextLabel: NEXT[step - 1] || '', nextOff,

@@ -1,14 +1,14 @@
 //! Where live (`--ignored`) tests may keep their scratch files: `$LAB_TEST_ROOT`, default
 //! [`DEFAULT_TEST_ROOT`]. Never inside production data: [`live_test_root`] refuses a root
-//! inside `/srv/controlup/testlab-data` or inside the `data_dir` of `/etc/labd/labd.toml`
+//! inside `/srv/testlab/testlab-data` or inside the `data_dir` of `/etc/labd/labd.toml`
 //! (read only, if readable), so a test can never create or delete files there.
 
 use std::path::{Component, Path, PathBuf};
 
 /// Default scratch root of the live tests.
-pub const DEFAULT_TEST_ROOT: &str = "/srv/controlup/test-scratch";
+pub const DEFAULT_TEST_ROOT: &str = "/srv/testlab/test-scratch";
 /// The production data folder on the reference host.
-pub const PRODUCTION_DATA_DIR: &str = "/srv/controlup/testlab-data";
+pub const PRODUCTION_DATA_DIR: &str = "/srv/testlab/testlab-data";
 const PRODUCTION_CONFIG: &str = "/etc/labd/labd.toml";
 
 /// `p` without `.`/`..` components (lexically), so `a/../b` can't sneak past a prefix check.
@@ -88,18 +88,18 @@ mod tests {
 
     #[test]
     fn production_is_refused() {
-        let prod = vec![PathBuf::from("/srv/controlup/testlab-data")];
+        let prod = vec![PathBuf::from("/srv/testlab/testlab-data")];
         for bad in [
-            "/srv/controlup/testlab-data/test",
-            "/srv/controlup/testlab-data",
-            "/srv/controlup/test-scratch/../testlab-data/x",
-            "/srv/controlup",
+            "/srv/testlab/testlab-data/test",
+            "/srv/testlab/testlab-data",
+            "/srv/testlab/test-scratch/../testlab-data/x",
+            "/srv/testlab",
             "relative/dir",
         ] {
             assert!(check_test_root(Path::new(bad), &prod).is_err(), "{bad}");
         }
-        assert!(check_test_root(Path::new("/srv/controlup/test-scratch"), &prod).is_ok());
-        assert!(check_test_root(Path::new("/srv/controlup/testlab-data2"), &prod).is_ok());
+        assert!(check_test_root(Path::new("/srv/testlab/test-scratch"), &prod).is_ok());
+        assert!(check_test_root(Path::new("/srv/testlab/testlab-data2"), &prod).is_ok());
     }
 
     #[test]

@@ -143,9 +143,7 @@ test('create several at once: names, network, quota, and the batch on the machin
 	await page.getByLabel('Machine name').fill('agent');
 	await page.getByLabel('How many').fill('3');
 	await expect(page.getByLabel('Base name')).toHaveValue('agent');
-	await expect(
-		page.getByText('Creates agent-1 to agent-3. The names also appear in ControlUp.')
-	).toBeVisible();
+	await expect(page.getByText('Creates agent-1 to agent-3.')).toBeVisible();
 	await expect(page.getByText(/Network: Offline, kept until you delete it/)).toBeVisible();
 	// 3 running + 3 is over Max's 5: it says how many fit, and offers that.
 	const over = page.getByRole('alert');
@@ -155,9 +153,7 @@ test('create several at once: names, network, quota, and the batch on the machin
 	await page.setViewportSize({ width: 390, height: 844 });
 	await expectNoOverflow(page);
 	await over.getByRole('button', { name: 'Create 2 instead' }).click();
-	await expect(
-		page.getByText('Creates agent-1 to agent-2. The names also appear in ControlUp.')
-	).toBeVisible();
+	await expect(page.getByText('Creates agent-1 to agent-2.')).toBeVisible();
 	await page.getByRole('button', { name: 'Create 2 machines' }).click();
 
 	await expect(page).toHaveURL(/\/\?batch=/);
@@ -187,8 +183,6 @@ test('How many takes 1 to 10', async ({ page, request }) => {
 	await expect(page.getByText('Create 1 to 10 at once.')).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Create machine' })).toBeDisabled();
 	await page.getByLabel('How many').fill('2');
-	await expect(
-		page.getByText('Creates max-1 to max-2. The names also appear in ControlUp.')
-	).toBeVisible();
+	await expect(page.getByText('Creates max-1 to max-2.')).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Create 2 machines' })).toBeEnabled();
 });

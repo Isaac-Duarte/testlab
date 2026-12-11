@@ -23,7 +23,7 @@
 
 <div style="flex:1;position:relative;min-height:0;overflow:hidden">
 <sc-if value="{{ isDesk }}" hint-placeholder-val="{{ true }}">
-<div aria-label="Remote desktop of win11-controlup" role="img" style="position:absolute;inset:0;background:linear-gradient(165deg,#1A4C8C 0%,#0E2A55 45%,#071733 100%);opacity:{{ screenOpacity }};transition:opacity var(--duration-slow) var(--ease-standard)">
+<div aria-label="Remote desktop of win11-demo" role="img" style="position:absolute;inset:0;background:linear-gradient(165deg,#1A4C8C 0%,#0E2A55 45%,#071733 100%);opacity:{{ screenOpacity }};transition:opacity var(--duration-slow) var(--ease-standard)">
 <svg width="100%" height="100%" viewBox="0 0 1440 820" preserveAspectRatio="xMidYMid slice" aria-hidden="true" style="position:absolute;inset:0"><defs><linearGradient id="rb1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5AA9FF" stop-opacity="0.75"></stop><stop offset="1" stop-color="#1F72D6" stop-opacity="0.15"></stop></linearGradient><linearGradient id="rb2" x1="1" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9CC9FF" stop-opacity="0.55"></stop><stop offset="1" stop-color="#2D6FD0" stop-opacity="0.05"></stop></linearGradient></defs><path d="M520 820 C640 600 760 520 980 470 S1340 380 1500 300 V820Z" fill="url(#rb1)"></path><path d="M640 820 C760 660 900 600 1080 560 S1380 500 1500 460 V820Z" fill="url(#rb2)"></path><path d="M760 820 C880 700 1020 660 1180 640 S1420 610 1500 600 V820Z" fill="#071733" opacity="0.35"></path></svg>
 <div style="position:absolute;left:24px;top:24px;display:flex;flex-direction:column;gap:22px;color:#fff;font:12px var(--font-sans);text-align:center;text-shadow:0 1px 2px rgb(0 0 0 / 0.6)">
 <span style="display:flex;flex-direction:column;align-items:center;gap:6px;width:76px"><span style="width:40px;height:34px;border-radius:5px;background:linear-gradient(#DCE7F7,#A9C1E4);box-shadow:inset 0 -6px 0 rgb(0 0 0 / 0.12)"></span>This PC</span>
@@ -33,12 +33,12 @@
 <div style="position:absolute;left:15%;top:9%;width:54%;height:60%;border-radius:8px;background:#0C1220;border:1px solid #2B3A5A;box-shadow:0 24px 60px rgb(0 0 0 / 0.55);overflow:hidden;display:flex;flex-direction:column">
 <div style="height:32px;background:#161E31;display:flex;align-items:center;justify-content:space-between;padding-left:12px;font-size:12px;color:#C9D1E4;flex:none"><span>Administrator: Windows PowerShell</span><span style="display:flex;height:100%"><span style="width:44px;display:grid;place-items:center">–</span><span style="width:44px;display:grid;place-items:center">□</span><span style="width:44px;display:grid;place-items:center">×</span></span></div>
 <pre style="margin:0;padding:12px 14px;font:13px/1.6 var(--font-mono);color:#DCE3F2;white-space:pre-wrap;overflow:hidden;flex:1">PS C:\Users\labadmin&gt; hostname
-WIN11-CTRLUP
-PS C:\Users\labadmin&gt; Get-Service -DisplayName "*ControlUp*" | Format-Table Status, DisplayName
+WIN11-DEMO
+PS C:\Users\labadmin&gt; Get-Service -DisplayName "*Acme*Agent*" | Format-Table Status, DisplayName
 
 Status  DisplayName
 ------  -----------
-Running ControlUp Agent
+Running Acme Endpoint Agent
 
 PS C:\Users\labadmin&gt; gpupdate /force
 Updating policy...
@@ -132,9 +132,9 @@ renderVals() {
   const DOT = 'M5 1A4 4 0 1 1 5 9A4 4 0 1 1 5 1Z';
   return {
     themeClass: this.tc(), isDesk: desk, isTerm: !desk,
-    machine: desk ? 'win11-controlup' : 'ubuntu-srv-01', backHref: desk ? 'Machine.dc.html' : 'MachineUbuntu.dc.html',
+    machine: desk ? 'win11-demo' : 'ubuntu-srv-01', backHref: desk ? 'Machine.dc.html' : 'MachineUbuntu.dc.html',
     connTitle: desk ? 'Opening the desktop…' : 'Opening the terminal…',
-    connSub: 'Usually 5 to 10 s. ' + (desk ? 'win11-controlup' : 'ubuntu-srv-01') + ' is running; nothing on it changes while we connect.',
+    connSub: 'Usually 5 to 10 s. ' + (desk ? 'win11-demo' : 'ubuntu-srv-01') + ' is running; nothing on it changes while we connect.',
     openingText: desk ? 'Opening the desktop' : 'Opening the terminal',
     live, notLive: !live, connecting: conn === 'connecting', lost: conn === 'lost',
     statusText: live ? 'Connected' : conn === 'connecting' ? 'Connecting…' : 'Disconnected',

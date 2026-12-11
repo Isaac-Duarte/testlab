@@ -1,11 +1,11 @@
 //! Live Windows Secure Boot and Server checks against the host's libvirt: Secure Boot with Microsoft's keys, no
 //! automatic Store updates, base images keeping the inbox apps, and Windows Server.
 //!
-//! `LAB_TEST_ROOT=/srv/controlup/test-scratch/windows-secure-boot cargo test -p labd --test windows_secure_boot_live -- --ignored --nocapture --test-threads=1`
+//! `LAB_TEST_ROOT=/srv/testlab/test-scratch/windows-secure-boot cargo test -p labd --test windows_secure_boot_live -- --ignored --nocapture --test-threads=1`
 //!
 //! * `w24_win11`: builds (or reuses `$LAB_TEST_ROOT/cache/w24-win11-24h2-golden.qcow2`) a
 //!   Windows 11 golden image with this labd's templates, from `LAB_WIN_ISO` / `LAB_VIRTIO_ISO`
-//!   (defaults: the ISOs in `/srv/controlup/iso`, read only). Clones it and checks Secure
+//!   (defaults: the ISOs in `/srv/testlab/iso`, read only). Clones it and checks Secure
 //!   Boot is on (`Confirm-SecureBootUEFI`, Microsoft's CAs in db) and the Store policy is set.
 //!   Then makes a base image from the running clone (after `LAB_W24_DWELL_MIN` minutes online,
 //!   default 10, so the Store had its chance) and checks that no inbox app was removed and
@@ -52,7 +52,7 @@ const GIB: u64 = 1 << 30;
 
 fn test_root() -> PathBuf {
     let root = std::env::var("LAB_TEST_ROOT").map_or_else(
-        |_| PathBuf::from("/srv/controlup/test-scratch"),
+        |_| PathBuf::from("/srv/testlab/test-scratch"),
         PathBuf::from,
     );
     assert!(
@@ -283,7 +283,7 @@ fn check_disk(need: u64) {
 /// Register the installer + virtio ISOs, build the golden image, copy it into the cache.
 async fn build_golden_into_cache(catalog_id: &str, iso: &str) {
     let virtio = std::env::var("LAB_VIRTIO_ISO")
-        .unwrap_or_else(|_| "/srv/controlup/iso/virtio-win.iso".to_owned());
+        .unwrap_or_else(|_| "/srv/testlab/iso/virtio-win.iso".to_owned());
     let l = start(&format!("w24-golden-{catalog_id}")).await;
     for (id, path) in [(catalog_id, iso), ("virtio-win", virtio.as_str())] {
         let job = api(
@@ -625,7 +625,7 @@ async fn w24_win11() {
     const ID: &str = "win11-24h2";
     let t0 = Instant::now();
     let iso = std::env::var("LAB_WIN_ISO")
-        .unwrap_or_else(|_| "/srv/controlup/iso/Windows11_Client_x64_en-us_26300.iso".to_owned());
+        .unwrap_or_else(|_| "/srv/testlab/iso/Windows11_Client_x64_en-us_26300.iso".to_owned());
     let l = start("w24-win11").await;
     use_cached_golden(&l, ID, &iso).await;
 

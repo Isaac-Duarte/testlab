@@ -1,5 +1,5 @@
-// The ControlUp agent on a Linux machine, against labd-e2e's scripted Ubuntu guest:
-// install with ControlUp's install script, check, collect logs (files + journal), uninstall,
+// The endpoint agent on a Linux machine, against labd-e2e's scripted Ubuntu guest:
+// install with the agent install script, check, collect logs (files + journal), uninstall,
 // and a failed install that says why. Fixture: linux-agent.json.
 import { expect, loginAs, resetFixture, test, USERS } from '../support';
 import type { APIRequestContext, Page } from '@playwright/test';
@@ -8,10 +8,10 @@ const main = (page: Page) => page.getByRole('main');
 
 async function uploadScript(request: APIRequestContext, profileId: string) {
 	const r = await request.put(
-		`/api/agent-profiles/${profileId}/installers/linux?file_name=sip-install-v2.sh`,
+		`/api/agent-profiles/${profileId}/installers/linux?file_name=acme-agent-install.sh`,
 		{
 			headers: { 'x-testlab-test-user': USERS.admin, 'content-type': 'application/octet-stream' },
-			data: Buffer.from('#!/bin/sh\n# ControlUp Edge DX Linux Agent Installer\n')
+			data: Buffer.from('#!/bin/sh\n# Acme Endpoint Agent Linux Installer\n')
 		}
 	);
 	expect(r.ok(), await r.text()).toBeTruthy();
@@ -36,10 +36,10 @@ test('Linux: install, check status, collect logs, uninstall', async ({ page, req
 	await expect(
 		page
 			.getByRole('tabpanel', { name: 'Agent' })
-			.getByText('ControlUp Edge DX agent installed and running.')
+			.getByText('Acme Endpoint Agent installed and running.')
 	).toBeVisible({ timeout: 15_000 });
 	await expect(
-		main(page).getByText('ControlUp Edge DX Service (avaceesip.service): Running')
+		main(page).getByText('Acme Endpoint Agent Service (acme-agent.service): Running')
 	).toBeVisible();
 	await expect(
 		main(page).getByRole('definition').filter({ hasText: 'Linux tenant' })
@@ -54,7 +54,7 @@ test('Linux: install, check status, collect logs, uninstall', async ({ page, req
 	await expect(
 		page
 			.getByRole('tabpanel', { name: 'Agent' })
-			.getByText('ControlUp Edge DX agent installed and running.')
+			.getByText('Acme Endpoint Agent installed and running.')
 	).toBeVisible();
 
 	await main(page).getByRole('button', { name: 'Collect logs' }).click();
@@ -79,7 +79,7 @@ test('Linux: a failed install says why and can be tried again', async ({ page, r
 	const ids = await resetFixture(request, 'linux-agent');
 	await loginAs(page, 'member');
 	await page.goto(`/machines/${ids.machines['max-ubuntu']}?tab=agent`);
-	// "Download latest" can't reach ControlUp from labd-e2e (its proxy is a dead port).
+	// "Download latest" can't reach external hosts from labd-e2e (its proxy is a dead port).
 	await main(page).getByLabel('Agent profile').selectOption({ label: 'Linux download, automatic' });
 	await main(page).getByRole('button', { name: 'Install agent' }).click();
 	await expect(
@@ -113,7 +113,7 @@ test('admin: switching Linux to Automatic fills in the install script command', 
 	await expect(
 		edit
 			.getByRole('group', { name: 'Where the Linux installer comes from' })
-			.getByRole('button', { name: 'Download latest from ControlUp' })
+			.getByRole('button', { name: 'Download latest' })
 	).toHaveAttribute('aria-pressed', 'true');
 	await edit.getByRole('button', { name: 'Save profile' }).click();
 	await expect(

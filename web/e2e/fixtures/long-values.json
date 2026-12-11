@@ -36,17 +36,17 @@
 	"machines": [
 		{
 			"owner": "maximiliane.alexandra.von-hohenzollern-sigmaringen@engineering.subsidiary-holdings.example.com",
-			"name": "ubuntu-2404-controlup-agent-proxy-regression-01",
+			"name": "ubuntu-2404-endpoint-agent-proxy-regression-01",
 			"os_variant": "ubuntu-24.04-server",
 			"size": "large",
 			"clean_snapshot": true,
-			"snapshots": ["before-installing-controlup-agent-25-12-with-proxy-and-devicegrp"],
+			"snapshots": ["before-installing-endpoint-agent-25-12-with-proxy-and-devicegrp"],
 			"shared": true,
-			"notes": "Repro for the proxy regression. Steps: https://wiki.example.com/engineering/escalations/emea/2026/agent-proxy-regression-with-very-long-path-segments-and-query?ticket=ESC-0123456789&tab=steps\n\n- Install the agent with **PROXY=proxy-egress-01.emea-datacenter-frankfurt.corp.example.com:3128**\n- Check `/var/log/controlup/agentmanager-installation-and-registration-with-proxy.log`"
+			"notes": "Repro for the proxy regression. Steps: https://wiki.example.com/engineering/escalations/emea/2026/agent-proxy-regression-with-very-long-path-segments-and-query?ticket=ESC-0123456789&tab=steps\n\n- Install the agent with **PROXY=proxy-egress-01.emea-datacenter-frankfurt.corp.example.com:3128**\n- Check `/var/log/acme-agent/agentmanager-installation-and-registration-with-proxy.log`"
 		},
 		{
 			"owner": "maximiliane.alexandra.von-hohenzollern-sigmaringen@engineering.subsidiary-holdings.example.com",
-			"name": "ubuntuserver2404controlupagentregressionsuite01",
+			"name": "ubuntuserver2404endpointagentregressionsuite01",
 			"os_variant": "ubuntu-24.04-server",
 			"state": "stopped"
 		},

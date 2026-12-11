@@ -150,7 +150,7 @@ test('images: the creator edits their own, others only see it', async ({ page })
 	const made = page.getByRole('region', { name: 'Made from machines' });
 	await expect(made.getByText('Win11 with Office', { exact: true })).toBeVisible();
 	await expect(made.getByText(/from max-win, by Max Member/)).toBeVisible();
-	await expect(made.getByText(/ControlUp agent 9\.1\.0\.517/)).toBeVisible();
+	await expect(made.getByText(/Endpoint agent 9\.1\.0\.517/)).toBeVisible();
 	// The admin's image: no edit or delete for a member.
 	await expect(made.getByRole('button', { name: 'Edit Win11 dev tools' })).toHaveCount(0);
 
@@ -175,7 +175,7 @@ test('new machine from a base image made from a machine', async ({ page }) => {
 	await from.getByRole('radio', { name: /^Win11 with Office/ }).click();
 	await page.getByRole('button', { name: 'Next: size' }).click();
 	await page.getByRole('button', { name: 'Next: agent' }).click();
-	await expect(page.getByText(/already has the ControlUp agent/)).toBeVisible();
+	await expect(page.getByText(/already has the endpoint agent/)).toBeVisible();
 	await expect(page.getByRole('radio', { name: /^No agent/ })).toBeChecked();
 	await page.getByRole('button', { name: 'Next: review and name' }).click();
 	await expect(
@@ -296,7 +296,7 @@ test.describe('first-boot agent and base image registration state', () => {
 		await restart.click();
 		const dialog = page.getByRole('alertdialog', { name: 'Restart max-win now?' });
 		await expect(dialog).toContainText(
-			'Restarting starts the agent, which registers this machine with ControlUp as a device.'
+			'Restarting starts the agent, which registers this machine with the tenant as a device.'
 		);
 		await expect(dialog).toContainText('Make it first, without restarting.');
 		await noAxeViolations(page);
@@ -347,10 +347,10 @@ test.describe('first-boot agent and base image registration state', () => {
 		const row = (name: string) =>
 			made.getByRole('listitem').filter({ has: page.getByText(name, { exact: true }) });
 		await expect(row('Win11 first boot')).toContainText(
-			'ControlUp agent 2.18.1 (starts on first boot)'
+			'Endpoint agent 2.18.1 (starts on first boot)'
 		);
 		await expect(row('Win11 registered')).toContainText(
-			'ControlUp agent 2.18.1 (already started on max-win)'
+			'Endpoint agent 2.18.1 (already started on max-win)'
 		);
 		await expect(row('Win11 registered')).not.toContainText('starts on first boot');
 

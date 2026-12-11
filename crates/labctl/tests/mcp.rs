@@ -541,11 +541,11 @@ async fn full_e2e_vm_guest_agent_snapshot_network_and_base_image_flow() {
             json!({
                 "machine": "win-e2e",
                 "path": "C:\\Temp\\probe.txt",
-                "content": "controlup-mcp-ok\n"
+                "content": "testlab-mcp-ok\n"
             }),
         )
         .await;
-    assert_eq!(pushed["bytes_written"], 17);
+    assert_eq!(pushed["bytes_written"], 15);
 
     let pulled = mcp
         .call_tool_json(
@@ -557,7 +557,7 @@ async fn full_e2e_vm_guest_agent_snapshot_network_and_base_image_flow() {
         )
         .await;
     assert_eq!(pulled["encoding"], "utf-8");
-    assert_eq!(pulled["content"], "controlup-mcp-ok\n");
+    assert_eq!(pulled["content"], "testlab-mcp-ok\n");
     assert_eq!(pulled["truncated"], false);
 
     let pulled_b64 = mcp
@@ -574,7 +574,7 @@ async fn full_e2e_vm_guest_agent_snapshot_network_and_base_image_flow() {
     assert_eq!(
         B64.decode(pulled_b64["content_base64"].as_str().unwrap())
             .unwrap(),
-        b"controlup-mcp-ok\n"
+        b"testlab-mcp-ok\n"
     );
 
     // guest_screenshot -> MCP image content block with PNG magic header + text summary.

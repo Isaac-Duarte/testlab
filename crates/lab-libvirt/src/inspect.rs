@@ -374,7 +374,7 @@ mod tests {
     use super::*;
 
     const WIN11: &str = r#"<domain type='kvm' id='2'>
-  <name>win11-controlup</name>
+  <name>win11-legacy</name>
   <metadata>
     <libosinfo:libosinfo xmlns:libosinfo="http://libosinfo.org/xmlns/libvirt/domain/1.0">
       <libosinfo:os id="http://microsoft.com/win/11"/>
@@ -386,19 +386,19 @@ mod tests {
   <os firmware='efi'>
     <type arch='x86_64' machine='pc-q35-11.1'>hvm</type>
     <loader readonly='yes' secure='yes' type='pflash' format='raw'>/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd</loader>
-    <nvram template='/usr/share/edk2/x64/OVMF_VARS.4m.fd' templateFormat='raw' format='raw'>/var/lib/libvirt/qemu/nvram/win11-controlup_VARS.fd</nvram>
+    <nvram template='/usr/share/edk2/x64/OVMF_VARS.4m.fd' templateFormat='raw' format='raw'>/var/lib/libvirt/qemu/nvram/win11-legacy_VARS.fd</nvram>
   </os>
   <features><acpi/><hyperv mode='custom'><relaxed state='on'/></hyperv></features>
   <devices>
     <disk type='file' device='disk'>
       <driver name='qemu' type='qcow2' cache='none' discard='unmap'/>
-      <source file='/srv/controlup/images/win11-controlup.qcow2' index='3'/>
+      <source file='/srv/testlab/images/win11-legacy.qcow2' index='3'/>
       <backingStore/>
       <target dev='vda' bus='virtio'/>
     </disk>
     <disk type='file' device='cdrom'>
       <driver name='qemu' type='raw'/>
-      <source file='/srv/controlup/iso/virtio-win.iso' index='1'/>
+      <source file='/srv/testlab/iso/virtio-win.iso' index='1'/>
       <target dev='sdb' bus='sata'/>
       <readonly/>
     </disk>
@@ -435,7 +435,7 @@ mod tests {
     #[test]
     fn parses_existing_windows_domain() {
         let f = parse_domain(WIN11).unwrap();
-        assert_eq!(f.name, "win11-controlup");
+        assert_eq!(f.name, "win11-legacy");
         assert_eq!(f.vcpus, 4);
         assert_eq!(f.memory_mib, 8192);
         assert_eq!(f.os_hint(), OsFamily::Windows);

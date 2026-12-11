@@ -1,5 +1,5 @@
 //! Live Linux desktop and agent checks against the host's libvirt. Ignored by default:
-//! `LAB_TEST_ROOT=/srv/controlup/test-scratch/linux-desktop cargo test -p labd --test linux_desktop_and_agent_live -- --ignored --nocapture --test-threads=1`
+//! `LAB_TEST_ROOT=/srv/testlab/test-scratch/linux-desktop cargo test -p labd --test linux_desktop_and_agent_live -- --ignored --nocapture --test-threads=1`
 //!
 //! * `ubuntu_desktop_golden_and_clones`: downloads (or reuses `$LAB_TEST_ROOT/cache/`) the
 //!   Ubuntu Server cloud image, builds the Ubuntu Desktop golden image (needs the Ubuntu
@@ -8,10 +8,10 @@
 //!   `virsh screenshot` of each (kept in `$LAB_TEST_ROOT/evidence/`) and opens the VNC
 //!   console through guacd (`LABD_GUACD_ADDR`, default 127.0.0.1:4822).
 //! * `linux_agent_with_a_stand_in_installer`: on an Ubuntu Server clone, a profile with a fake
-//!   tenant and code and a stand-in for ControlUp's `sip-install-v2.sh` (same options and
+//!   tenant and code and a stand-in Linux agent installer script (same options and
 //!   layout, downloads nothing): install, check status, collect logs, uninstall, and the
-//!   secrets appear in none of the jobs, job logs, audit or the logs zip. The real ControlUp
-//!   installer is not run.
+//!   secrets appear in none of the jobs, job logs, audit or the logs zip. No external
+//!   installer is run.
 //!
 //! Only `tl-test-l12-*` domains are created and removed (machine names start with `l12-`; the
 //! build VM uses the `tl-test-l12-golden-` prefix); cleanup refuses any other name. Each run
@@ -56,7 +56,7 @@ const CODE: &str = "L12-FAKE-CODE-7Q2W9";
 
 fn test_root() -> PathBuf {
     let root = std::env::var("LAB_TEST_ROOT").map_or_else(
-        |_| PathBuf::from("/srv/controlup/test-scratch"),
+        |_| PathBuf::from("/srv/testlab/test-scratch"),
         PathBuf::from,
     );
     assert!(
@@ -155,7 +155,7 @@ async fn start(tag: &str) -> Live {
     let root = test_root();
     assert!(
         root.ends_with("linux-desktop"),
-        "set LAB_TEST_ROOT=/srv/controlup/test-scratch/linux-desktop (got {})",
+        "set LAB_TEST_ROOT=/srv/testlab/test-scratch/linux-desktop (got {})",
         root.display()
     );
     let _ = tracing_subscriber::fmt()
@@ -594,9 +594,9 @@ async fn ubuntu_desktop_golden_and_clones() {
     assert_ne!(ids[0].2, ids[1].2, "SSH host keys differ");
 }
 
-/// A stand-in for ControlUp's `sip-install-v2.sh`: the same options and the same layout
-/// (`/usr/local/avacee/sipagent`, `avaceesip.service`, `/var/log/avacee`), coloured output
-/// like the real one; it writes the tenant and code into its output, log and journal so the
+/// A stand-in Linux endpoint agent installer script: standard options and layout
+/// (`/opt/acme-agent/bin/acme-agentd`, `acme-agent.service`, `/var/log/acme-agent`), coloured output;
+/// it writes the tenant and code into its output, log and journal so the
 /// test can prove labd scrubs them. Downloads nothing.
 const STAND_IN: &str = r#"#!/bin/sh
 TENANT= CODE= PROXY= TESTIP= GROUP=
@@ -607,37 +607,37 @@ while getopts ":t:d:p:x:g:" o; do
   esac
 done
 [ -n "$TENANT" ] && [ -n "$CODE" ] || { echo "-t and -d are required"; exit 1; }
-printf '\033[0;32mControlUp Edge DX Agent Install Script (testlab stand-in)\033[0m\n'
+printf '\033[0;32mAcme Endpoint Agent Install Script (testlab stand-in)\033[0m\n'
 echo "Registering with tenant $TENANT, code $CODE, group ${GROUP:-none}"
-mkdir -p /usr/local/avacee /var/log/avacee
-printf '%s' "$TENANT" > /usr/local/avacee/tenant
-printf '%s' "$CODE" > /usr/local/avacee/code
-cat > /usr/local/avacee/sipagent <<'EOF'
+mkdir -p /opt/acme-agent/bin /var/log/acme-agent
+printf '%s' "$TENANT" > /opt/acme-agent/tenant
+printf '%s' "$CODE" > /opt/acme-agent/code
+cat > /opt/acme-agent/bin/acme-agentd <<'EOF'
 #!/bin/sh
 while true; do
-  echo "$(date -Is) sipagent tenant=$(cat /usr/local/avacee/tenant) devregcode=$(cat /usr/local/avacee/code)" >> /var/log/avacee/sipagent.log
-  echo "heartbeat devregcode=$(cat /usr/local/avacee/code)"
+  echo "$(date -Is) acme-agentd tenant=$(cat /opt/acme-agent/tenant) devregcode=$(cat /opt/acme-agent/code)" >> /var/log/acme-agent/agent.log
+  echo "heartbeat devregcode=$(cat /opt/acme-agent/code)"
   sleep 5
 done
 EOF
-chmod 755 /usr/local/avacee/sipagent
-cat > /etc/systemd/system/avaceesip.service <<'EOF'
+chmod 755 /opt/acme-agent/bin/acme-agentd
+cat > /etc/systemd/system/acme-agent.service <<'EOF'
 [Unit]
-Description=ControlUp Edge DX Service
+Description=Acme Endpoint Agent Service
 After=network-online.target
 
 [Service]
-ExecStart=/usr/local/avacee/sipagent
+ExecStart=/opt/acme-agent/bin/acme-agentd
 Restart=always
 
 [Install]
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable --now avaceesip.service
+systemctl enable --now acme-agent.service
 sleep 3
-pidof -x sipagent >/dev/null || { echo "sipagent didn't start"; exit 1; }
-echo "ControlUp Edge DX agent installed"
+pidof -x acme-agentd >/dev/null || { echo "acme-agentd didn't start"; exit 1; }
+echo "Acme Endpoint Agent installed"
 "#;
 
 fn no_secret(what: &str, text: &str) {
@@ -669,7 +669,7 @@ async fn linux_agent_with_a_stand_in_installer() {
     let (s, b) = raw(
         r,
         "PUT",
-        &format!("/api/agent-profiles/{pid}/installers/linux?file_name=sip-install-v2.sh"),
+        &format!("/api/agent-profiles/{pid}/installers/linux?file_name=acme-agent-install.sh"),
         "application/octet-stream",
         STAND_IN.as_bytes().to_vec(),
     )
@@ -716,18 +716,24 @@ async fn linux_agent_with_a_stand_in_installer() {
     assert_eq!(a["state"], "installed", "{a}");
     assert_eq!(
         a["message"],
-        "ControlUp Edge DX agent is installed and its service is running."
+        "Acme Endpoint Agent is installed and its service is running."
     );
     assert_eq!(
         a["service"],
-        "ControlUp Edge DX Service (avaceesip.service): Running"
+        "Acme Endpoint Agent Service (acme-agent.service): Running"
     );
 
     // The service stops: check says so; started again: running.
-    sh(&l, vm, "systemctl stop avaceesip", Duration::from_secs(60)).await;
+    sh(&l, vm, "systemctl stop acme-agent", Duration::from_secs(60)).await;
     let (_, a) = act("check", json!({})).await;
     assert_ne!(a["state"], "installed", "{a}");
-    sh(&l, vm, "systemctl start avaceesip", Duration::from_secs(60)).await;
+    sh(
+        &l,
+        vm,
+        "systemctl start acme-agent",
+        Duration::from_secs(60),
+    )
+    .await;
     tokio::time::sleep(Duration::from_secs(6)).await;
     let (_, a) = act("check", json!({})).await;
     assert_eq!(a["state"], "installed", "{a}");
@@ -744,8 +750,8 @@ async fn linux_agent_with_a_stand_in_installer() {
     for want in [
         "MANIFEST.txt",
         "var/tmp/testlab-agent/install-output.log",
-        "var/log/avacee/sipagent.log",
-        "var/tmp/testlab-agent/journal/avaceesip.service.txt",
+        "var/log/acme-agent/agent.log",
+        "var/tmp/testlab-agent/journal/acme-agent.service.txt",
     ] {
         assert!(names.iter().any(|n| n == want), "{want} in {names:?}");
     }
@@ -773,7 +779,7 @@ async fn linux_agent_with_a_stand_in_installer() {
     let left = sh(
         &l,
         vm,
-        "ls -d /usr/local/avacee /etc/systemd/system/avaceesip.service /var/log/avacee 2>/dev/null; pidof -x sipagent; true",
+        "ls -d /opt/acme-agent /etc/systemd/system/acme-agent.service /var/log/acme-agent 2>/dev/null; pidof -x acme-agentd; true",
         Duration::from_secs(60),
     )
     .await;

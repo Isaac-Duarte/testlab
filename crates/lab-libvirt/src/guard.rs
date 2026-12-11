@@ -1,6 +1,6 @@
 //! Safety guards: which domains Testlab may destroy, and which files it may delete.
 //!
-//! The host also runs people's hand-made VMs (e.g. `win11-controlup`).
+//! The host also runs people's hand-made VMs (e.g. `win11-legacy`).
 //! Testlab may *list* and *use* them, but destructive operations are limited to domains
 //! named with the configured prefix, and file deletion is limited to the machine's own
 //! directory `<machines_dir>/<domain name>/`. Base images are never deleted.
@@ -197,7 +197,7 @@ mod tests {
     #[test]
     fn names() {
         assert!(validate_new_name("tl-alice-win11-3f2a", "tl-").is_ok());
-        assert!(validate_new_name("win11-controlup", "tl-").is_err());
+        assert!(validate_new_name("win11-legacy", "tl-").is_err());
         assert!(validate_new_name("tl-../../etc", "tl-").is_err());
         assert!(validate_new_name("tl-a b", "tl-").is_err());
         assert!(validate_new_name(&format!("tl-{}", "x".repeat(80)), "tl-").is_err());
@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn managed_prefix_guard() {
-        let e = ensure_managed("win11-controlup", "tl-").unwrap_err();
+        let e = ensure_managed("win11-legacy", "tl-").unwrap_err();
         assert_eq!(e.code(), "invalid");
         assert!(e.hint().unwrap().contains("tl-"));
         assert!(ensure_managed("custom-vm", "tl-").is_err());
@@ -243,7 +243,7 @@ mod tests {
         assert_eq!(classify("x-a", Some(&old), "tl-", me), DomainClass::Legacy);
         assert_eq!(classify("tl-a", None, "tl-", me), DomainClass::Legacy);
         assert_eq!(
-            classify("win11-controlup", None, "tl-", me),
+            classify("win11-legacy", None, "tl-", me),
             DomainClass::PreExisting
         );
         // Our instance id on a domain without the prefix is still ours.
@@ -270,9 +270,9 @@ mod tests {
         assert!(ensure_access("tl-a", &DomainClass::Legacy, Read).is_ok());
         assert!(ensure_access("tl-a", &DomainClass::Legacy, Use).is_err());
         assert!(ensure_access("tl-a", &DomainClass::Legacy, Destroy).is_err());
-        assert!(ensure_access("win11-controlup", &DomainClass::PreExisting, Read).is_ok());
-        assert!(ensure_access("win11-controlup", &DomainClass::PreExisting, Use).is_ok());
-        assert!(ensure_access("win11-controlup", &DomainClass::PreExisting, Destroy).is_err());
+        assert!(ensure_access("win11-legacy", &DomainClass::PreExisting, Read).is_ok());
+        assert!(ensure_access("win11-legacy", &DomainClass::PreExisting, Use).is_ok());
+        assert!(ensure_access("win11-legacy", &DomainClass::PreExisting, Destroy).is_err());
     }
 
     #[test]

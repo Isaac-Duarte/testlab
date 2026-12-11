@@ -210,7 +210,7 @@ the space it needs). The field works in any fixture.
 
 ### `linux-agent`
 
-The ControlUp agent on Linux, used by `tests/linux-agent.spec.ts`. An admin and Max
+The endpoint agent on Linux, used by `tests/linux-agent.spec.ts`. An admin and Max
 (member); the Ubuntu Server base image; Max owns `max-ubuntu` (running). Two agent profiles
 with fake tenants and codes, Linux automatic: "Linux tenant" (uploaded installer; the test
 uploads a stand-in script first) and "Linux download" (its download address uses RFC 2606

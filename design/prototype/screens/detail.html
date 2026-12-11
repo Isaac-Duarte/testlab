@@ -101,7 +101,7 @@ enp1s0     UP     192.168.122.63/24
 <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap" class="sm"><span class="muted">{{ m.pvNote }}</span><span class="muted">{{ m.screen }}</span></div>
 </section>
 <section class="card pad" style="display:flex;flex-direction:column;gap:14px">
-<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><h2 class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">ControlUp agent</h2>
+<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><h2 class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">Endpoint agent</h2>
 <sc-if value="{{ agOk }}" hint-placeholder-val="{{ true }}"><span class="badge s-run"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><circle cx="5" cy="5" r="4"></circle></svg>Installed, reporting</span></sc-if>
 <sc-if value="{{ agBusy }}" hint-placeholder-val="{{ false }}"><span class="badge s-busy"><svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="15 8"></circle></svg>{{ agBusyLabel }}</span></sc-if>
 <sc-if value="{{ agNone }}" hint-placeholder-val="{{ false }}"><span class="badge s-stop"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="7" height="7" rx="1.5"></rect></svg>Not installed</span></sc-if>
@@ -172,7 +172,7 @@ enp1s0     UP     192.168.122.63/24
 <sc-if value="{{ tAgent }}" hint-placeholder-val="{{ false }}">
 <div style="display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start">
 <section class="card pad" style="flex:999 1 520px;display:flex;flex-direction:column;gap:18px">
-<div style="display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap"><h2 class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">ControlUp agent</h2>
+<div style="display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap"><h2 class="sec-title" style="font-family:var(--font-sans);letter-spacing:0">Endpoint agent</h2>
 <sc-if value="{{ agOk }}" hint-placeholder-val="{{ true }}"><span class="badge s-run"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><circle cx="5" cy="5" r="4"></circle></svg>Installed, reporting</span></sc-if>
 <sc-if value="{{ agBusy }}" hint-placeholder-val="{{ false }}"><span class="badge s-busy"><svg class="spin" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="15 8"></circle></svg>{{ agBusyLabel }}</span></sc-if>
 <sc-if value="{{ agNone }}" hint-placeholder-val="{{ false }}"><span class="badge s-stop"><svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="7" height="7" rx="1.5"></rect></svg>Not installed</span></sc-if>
@@ -256,8 +256,8 @@ enp1s0     UP     192.168.122.63/24
 <h2 id="rev-t">{{ revTitle }}</h2>
 <p style="font-size:16px;line-height:24px">{{ revBody }}</p>
 <sc-if value="{{ revAgent }}" hint-placeholder-val="{{ false }}">
-<p class="sm" style="display:flex;gap:8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--status-busy)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:2px"><path d="M12 4L2.5 20h19Z"></path><path d="M12 10v4M12 17h.01"></path></svg><span>The ControlUp agent goes too: clean is from before it was installed.</span></p>
-<label class="check" for="reinst"><input id="reinst" type="checkbox" checked="{{ reinstallAfter }}" onChange="{{ onReinstall }}"><span class="label">Install the ControlUp agent again afterwards (Default lab profile)</span></label>
+<p class="sm" style="display:flex;gap:8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--status-busy)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:2px"><path d="M12 4L2.5 20h19Z"></path><path d="M12 10v4M12 17h.01"></path></svg><span>The endpoint agent goes too: clean is from before it was installed.</span></p>
+<label class="check" for="reinst"><input id="reinst" type="checkbox" checked="{{ reinstallAfter }}" onChange="{{ onReinstall }}"><span class="label">Install the endpoint agent again afterwards (Default lab profile)</span></label>
 </sc-if>
 <label class="check" for="keepnow"><input id="keepnow" type="checkbox" checked="{{ keepNow }}" onChange="{{ onKeepNow }}"><span><span class="label">Snapshot the current state first</span><span class="help" style="display:block;margin-top:2px">{{ keepHelp }}</span></span></label>
 <sc-if value="{{ revNoUndo }}" hint-placeholder-val="{{ false }}"><p class="sm" style="color:var(--status-error-text);font-weight:600">You can’t undo this.</p></sc-if>
@@ -291,7 +291,7 @@ startCollect() {
 }
 installAgent(label) {
   clearTimeout(this.aT);
-  this.setState({ agent: 'installing', agentLabel: label || 'Installing agent', toast: { t: (label || 'Installing the ControlUp agent'), b: 'About 1 min. The machine keeps running.' } });
+  this.setState({ agent: 'installing', agentLabel: label || 'Installing agent', toast: { t: (label || 'Installing the endpoint agent'), b: 'About 1 min. The machine keeps running.' } });
   this.aT = setTimeout(() => this.setState({ agent: 'ok', toast: null }), 5000);
 }
 doReset(rev) {
@@ -308,14 +308,14 @@ renderVals() {
   const DESK = 'M3 4h18v13H3ZM8 21h8M12 17v4', TERM = 'M5 7l5 5-5 5M12.5 17.5H19';
   const WIN = 'M5.5 4.5h13a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17V7a2.5 2.5 0 0 1 2.5-2.5ZM3 9h18M6 6.75h.01M8.5 6.75h.01';
   const MS = {
-    controlup: { name: 'win11-controlup', d: WIN, kcls: 'k-win', sub: 'Windows 11 24H2, 8 GB, 4 vCPU. Up 2 days 4 hours.', tags: ['Imported'],
+    win11: { name: 'win11-demo', d: WIN, kcls: 'k-win', sub: 'Windows 11 24H2, 8 GB, 4 vCPU. Up 2 days 4 hours.', tags: ['Imported'],
       openHref: 'Console.dc.html', openLabel: 'Open desktop', openIcon: DESK, pv: 'win', pvNote: 'Live view, updated 10 s ago. Open the desktop to use it.', screen: 'Screen 1920 × 1080',
       disk: '31 of 80 GB', diskPct: '39%', snapDisk: 'Snapshots use 4.9 GB of lab-01’s disk.', installer: 'agent-x64.msi', installed: '2 Dec 2026, 11:12 by Dana Kim',
-      specs: [['System', 'Windows 11 24H2 Enterprise'], ['Size', '8 GB RAM, 4 vCPU'], ['IP address', '192.168.122.41', 'mono'], ['Hostname', 'WIN11-CTRLUP', 'mono'],
+      specs: [['System', 'Windows 11 24H2 Enterprise'], ['Size', '8 GB RAM, 4 vCPU'], ['IP address', '192.168.122.41', 'mono'], ['Hostname', 'WIN11-DEMO', 'mono'],
         ['Network', 'Lab network'], ['Graphics card', 'Not used'], ['Running since', '6 Dec 2026, 06:31'], ['Owner', 'Dana Kim'], ['Came from', 'Imported disk, 28 Nov 2026'], ['Deletes itself', 'Never. Stays until you delete it.']],
       snaps: [
         { name: 'before-gpo-test', desc: 'Before applying the new GPO baseline', meta: 'Today 09:31 by Dana Kim, 2.1 GB', when: 'today 09:31' },
-        { name: 'agent-installed', desc: 'Clean, plus the ControlUp agent with the Default lab profile', meta: '2 Dec 2026, 11:20 by Dana Kim, 1.4 GB', when: '2 Dec 2026, 11:20', agentSnap: true },
+        { name: 'agent-installed', desc: 'Clean, plus the endpoint agent with the Default lab profile', meta: '2 Dec 2026, 11:20 by Dana Kim, 1.4 GB', when: '2 Dec 2026, 11:20', agentSnap: true },
         { name: 'clean', desc: 'Right after it was imported, before the agent and your changes', meta: '28 Nov 2026, 14:05 by Dana Kim, 1.4 GB', when: '28 Nov 2026, 14:05', clean: true }],
       acts: [
         ['Today 11:02', '10:02 UTC', 'Dana Kim', 'Opened the desktop', 'Done', 'ok'],
@@ -324,8 +324,8 @@ renderVals() {
         ['7 Dec 18:40', '7 Dec 17:40 UTC', 'Lee Morgan', 'Tried to stop the machine', 'Not allowed: only Dana, people she shares with, and admins can', 'na'],
         ['6 Dec 07:31', '6 Dec 06:31 UTC', 'Dana Kim', 'Started the machine', 'Succeeded', 'ok'],
         ['2 Dec 12:20', '2 Dec 11:20 UTC', 'Dana Kim', 'Took snapshot “agent-installed”', 'Succeeded', 'ok'],
-        ['2 Dec 12:12', '2 Dec 11:12 UTC', 'Dana Kim', 'Installed the ControlUp agent (Default lab profile)', 'Succeeded on the 2nd try', 'ok'],
-        ['2 Dec 12:05', '2 Dec 11:05 UTC', 'Dana Kim', 'Installed the ControlUp agent', 'Couldn’t install: Windows blocked the installer (0x80070005)', 'err',
+        ['2 Dec 12:12', '2 Dec 11:12 UTC', 'Dana Kim', 'Installed the endpoint agent (Default lab profile)', 'Succeeded on the 2nd try', 'ok'],
+        ['2 Dec 12:05', '2 Dec 11:05 UTC', 'Dana Kim', 'Installed the endpoint agent', 'Couldn’t install: Windows blocked the installer (0x80070005)', 'err',
           'Why: Windows was still installing updates and locked the installer folder.', 'What to do: wait for updates to finish, then reinstall. If it fails again, collect logs and send them to an admin.', 'Reinstall agent'],
         ['28 Nov 15:05', '28 Nov 14:05 UTC', 'Dana Kim', 'Took snapshot “clean”', 'Succeeded', 'ok'],
         ['28 Nov 14:58', '28 Nov 13:58 UTC', 'Dana Kim', 'Imported a disk (31 GB)', 'Succeeded', 'ok']] },
@@ -335,15 +335,15 @@ renderVals() {
       specs: [['System', 'Ubuntu Server 24.04 LTS'], ['Size', '2 GB RAM, 2 vCPU'], ['IP address', '192.168.122.63', 'mono'], ['Hostname', 'ubuntu-srv-01', 'mono'],
         ['Network', 'Lab network'], ['Graphics card', 'Not used'], ['Running since', '3 Dec 2026, 09:10'], ['Owner', 'Dana Kim'], ['Came from', 'Ubuntu Server 24.04 image, 3 Dec 2026'], ['Deletes itself', 'Never. Stays until you delete it.']],
       snaps: [
-        { name: 'agent-installed', desc: 'Clean, plus the ControlUp agent with the Default lab profile', meta: '3 Dec 2026, 09:14 by Testlab, 0.4 GB', when: '3 Dec 2026, 09:14', agentSnap: true },
+        { name: 'agent-installed', desc: 'Clean, plus the endpoint agent with the Default lab profile', meta: '3 Dec 2026, 09:14 by Testlab, 0.4 GB', when: '3 Dec 2026, 09:14', agentSnap: true },
         { name: 'clean', desc: 'Right after Testlab set it up, before the agent and your changes', meta: '3 Dec 2026, 09:12 by Testlab, 0.5 GB', when: '3 Dec 2026, 09:12', clean: true }],
       acts: [
         ['Today 10:40', '09:40 UTC', 'Dana Kim', 'Opened the terminal', 'Done', 'ok'],
-        ['3 Dec 10:14', '3 Dec 09:14 UTC', 'Testlab', 'Installed the ControlUp agent (Default lab profile)', 'Succeeded', 'ok'],
+        ['3 Dec 10:14', '3 Dec 09:14 UTC', 'Testlab', 'Installed the endpoint agent (Default lab profile)', 'Succeeded', 'ok'],
         ['3 Dec 10:12', '3 Dec 09:12 UTC', 'Testlab', 'Took snapshot “clean”', 'Succeeded', 'ok'],
         ['3 Dec 10:10', '3 Dec 09:10 UTC', 'Dana Kim', 'Created the machine from Ubuntu Server 24.04', 'Succeeded, took 2 min', 'ok']] },
     creating: { name: 'win11-dana-2', d: WIN, kcls: 'k-win', sub: 'Windows 11 24H2, 8 GB, 4 vCPU. Started 2 min ago by Dana Kim.', tags: ['New'], openLabel: 'Open desktop', openHref: 'Console.dc.html', openIcon: DESK, pvNote: '', screen: '', disk: '', diskPct: '0%', snapDisk: '',
-      specs: [['System', 'Windows 11 24H2 Enterprise'], ['Size', '8 GB RAM, 4 vCPU, disk up to 64 GB'], ['Network', 'Lab network'], ['ControlUp agent', 'Default lab profile'], ['Deletes itself', 'Never. Stays until you delete it.']],
+      specs: [['System', 'Windows 11 24H2 Enterprise'], ['Size', '8 GB RAM, 4 vCPU, disk up to 64 GB'], ['Network', 'Lab network'], ['Endpoint agent', 'Default lab profile'], ['Deletes itself', 'Never. Stays until you delete it.']],
       snaps: [], acts: [] }
   };
   const mid = this.mid(), m = MS[mid], st = this.state, creating = mid === 'creating';
@@ -380,7 +380,7 @@ renderVals() {
   // Creating state
   const pct = st.pct;
   const PLAN = [['Copying the image', 'Copies the Windows 11 image from the image library.', 0, '11:01'], ['Running Windows setup', 'Windows installs itself and restarts a few times. The screen stays dark; that’s normal.', 30, '11:02'],
-    ['Taking the clean snapshot', 'Saves the fresh machine so you can always reset to it.', 72, ''], ['Installing the ControlUp agent', 'Default lab profile. The machine shows up in ControlUp a minute later.', 84, '']];
+    ['Taking the clean snapshot', 'Saves the fresh machine so you can always reset to it.', 72, ''], ['Installing the endpoint agent', 'Default lab profile. The machine registers with its tenant a minute later.', 84, '']];
   const ci = PLAN.filter(p => pct >= p[2]).length - 1;
   const cSteps = PLAN.map((p, i) => ({ label: 'Step ' + (i + 1) + ' of 4: ' + p[0].charAt(0).toLowerCase() + p[0].slice(1), help: i === ci ? p[1] : '', done: i < ci, now: i === ci,
     time: i < ci ? 'done' : i === ci ? 'now' : '',
@@ -389,7 +389,7 @@ renderVals() {
   const LOG = [[0, '11:01:04', 'Copying the image: Windows 11 24H2 Enterprise'], [14, '11:01:31', 'Copied 6.1 of 14.1 GB'], [29, '11:01:52', 'Image copied (14.1 GB)'],
     [30, '11:01:53', 'Running Windows setup (unattended)'], [38, '11:02:20', 'Windows setup: installing features, 35%'], [48, '11:02:58', 'Windows setup: restarting (1 of 3)'],
     [58, '11:03:31', 'Windows setup: applying settings'], [66, '11:03:59', 'Windows setup: first sign-in as labadmin'], [72, '11:04:12', 'Taking the clean snapshot'],
-    [80, '11:04:24', 'Clean snapshot saved (1.3 GB)'], [84, '11:04:25', 'Installing the ControlUp agent (Default lab profile)'], [90, '11:04:51', 'Agent installer running']];
+    [80, '11:04:24', 'Clean snapshot saved (1.3 GB)'], [84, '11:04:25', 'Installing the endpoint agent (Default lab profile)'], [90, '11:04:51', 'Agent installer running']];
   const logLines = LOG.filter(l => pct >= l[0]).slice(-6).map(l => ({ t: l[1], m: l[2] }));
   const mLeft = Math.max(1, Math.round((100 - pct) * 6 / 96));
   const revClean = !!(rev && rev.clean), revAgent = revClean && ag !== 'none';
@@ -404,7 +404,7 @@ renderVals() {
     pvWin: m.pv === 'win', pvTerm: m.pv === 'term',
     tOver: tab === 'overview', tSnap: tab === 'snapshots', tAgent: tab === 'agent', tAct: tab === 'activity',
     agOk: ag === 'ok', agBusy: ag === 'installing', agNone: ag === 'none', agBusyLabel: st.agentLabel || 'Installing',
-    agText: ag === 'ok' ? 'Reporting to the Lab tenant with the Default lab profile. Last check-in 30 s ago.' : ag === 'installing' ? 'Installing with the Default lab profile. About 1 min; the machine keeps running.' : 'This machine was reset to clean, which is from before the agent was installed. It isn’t reporting to ControlUp.',
+    agText: ag === 'ok' ? 'Reporting to the Lab tenant with the Default lab profile. Last check-in 30 s ago.' : ag === 'installing' ? 'Installing with the Default lab profile. About 1 min; the machine keeps running.' : 'This machine was reset to clean, which is from before the agent was installed. It isn’t reporting to its tenant.',
     agFacts: [['Agent profile', 'Default lab profile'], ['Reports to', 'Lab tenant'], ['Installed', m.installed || ''], ['Last check-in', '30 s ago'], ['Installer', m.installer || '', 'mono'], ['Clean snapshot', 'Taken before install']].map(([k, v, cls]) => ({ k, v, cls: cls || '' })),
     installAgent: () => this.installAgent(), reinstall: () => this.installAgent('Reinstalling the agent'),
     hasAgentSnap: !!agentSnap, goAgentSnap: () => this.setState({ rev: agentSnap, keepNow: true }),
@@ -414,7 +414,7 @@ renderVals() {
     toAgent: () => this.setState({ tab: 'agent' }),
     delCardText: 'Removes the machine, its disk and its ' + S.length + ' snapshots for good. Take what you need off it first.',
     delTitle: 'Delete ' + m.name + '?', confirmLabel: 'Type ' + m.name + ' to confirm',
-    delList: ['The machine and its disk (' + (m.disk || '') + ' used)', S.length + ' snapshots, including “clean”', ag === 'none' ? 'Nothing in ControlUp: the agent isn’t installed' : 'Its ControlUp agent registration. It stops reporting to the Lab tenant.'],
+    delList: ['The machine and its disk (' + (m.disk || '') + ' used)', S.length + ' snapshots, including “clean”', ag === 'none' ? 'Nothing in the tenant: the agent isn’t installed' : 'Its endpoint agent registration. It stops reporting to the Lab tenant.'],
     openDel: () => this.setState({ del: true, menu: false, confirmText: '' }), closeDel: () => this.setState({ del: false, confirmText: '' }),
     delOpen, confirmText: ct, onConfirm: (e) => this.setState({ confirmText: e.target.value }),
     delReady: match, delNotReady: !match, confirmCls: partial ? '' : 'bad',

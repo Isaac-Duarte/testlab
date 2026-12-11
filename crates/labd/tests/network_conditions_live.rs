@@ -1,5 +1,5 @@
 //! Live network-conditions check against the host's libvirt. Ignored by default:
-//! `LAB_TEST_ROOT=/srv/controlup/test-scratch/netcond LAB_TC_COMMAND=$PWD/crates/labd/tests/tc-via-docker
+//! `LAB_TEST_ROOT=/srv/testlab/test-scratch/netcond LAB_TC_COMMAND=$PWD/crates/labd/tests/tc-via-docker
 //!  cargo test -p labd --test network_conditions_live -- --ignored --nocapture --test-threads=1`
 //!
 //! `network_conditions_on_ubuntu`: one Ubuntu Server clone (`tl-test-n15-*`), its network
@@ -45,7 +45,7 @@ const OURS: &str = "tl-test-n15-";
 
 fn test_root() -> PathBuf {
     let root = std::env::var("LAB_TEST_ROOT").map_or_else(
-        |_| PathBuf::from("/srv/controlup/test-scratch"),
+        |_| PathBuf::from("/srv/testlab/test-scratch"),
         PathBuf::from,
     );
     assert!(
@@ -137,7 +137,7 @@ async fn start() -> Live {
     let root = test_root();
     assert!(
         root.ends_with("netcond"),
-        "set LAB_TEST_ROOT=/srv/controlup/test-scratch/netcond (got {})",
+        "set LAB_TEST_ROOT=/srv/testlab/test-scratch/netcond (got {})",
         root.display()
     );
     let _ = tracing_subscriber::fmt()

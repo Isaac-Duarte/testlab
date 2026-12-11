@@ -90,7 +90,7 @@ for (const width of WIDTHS) {
 			await page.getByRole('button', { name: 'Next: size' }).click();
 			await expectNoOverflow(page);
 			await page.getByRole('button', { name: 'Next: agent' }).click();
-			await expect(page.getByRole('heading', { name: 'ControlUp agent' })).toBeVisible();
+			await expect(page.getByRole('heading', { name: 'Software packs' })).toBeVisible();
 			// The long profile has no Linux method: its tile is shown, disabled, with the name.
 			await expect(
 				page.getByRole('radio', { name: new RegExp(`^${PROFILE.replace(/[()]/g, '\\$&')}`) })

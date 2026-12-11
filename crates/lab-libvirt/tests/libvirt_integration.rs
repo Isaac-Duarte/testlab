@@ -3,9 +3,9 @@
 //! Run with: `cargo test -p lab-libvirt -- --ignored --test-threads=1`
 //!
 //! Rules: every domain is named `tl-test-*`, all data lives under
-//! `$LAB_TEST_ROOT` (default `/srv/controlup/test-scratch`; a root inside production
+//! `$LAB_TEST_ROOT` (default `/srv/testlab/test-scratch`; a root inside production
 //! data is refused), and a Drop guard removes domain + files even
-//! when an assertion fails. Pre-existing VMs (`win11-controlup`) are only
+//! when an assertion fails. Pre-existing VMs (`win11-legacy`) are only
 //! listed.
 
 #![expect(
@@ -29,7 +29,7 @@ const ALPINE_URL: &str =
     "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/cloud/alpine-3.25.0-x86_64-tiny-r0.qcow2";
 const ALPINE_FILE: &str = "alpine-3.25.0-x86_64-tiny-r0.qcow2";
 
-/// Scratch root: `$LAB_TEST_ROOT` or `/srv/controlup/test-scratch`; never production data.
+/// Scratch root: `$LAB_TEST_ROOT` or `/srv/testlab/test-scratch`; never production data.
 fn test_root() -> PathBuf {
     lab_libvirt::testing::live_test_root()
 }
@@ -590,15 +590,15 @@ async fn list_includes_existing_vms_read_only() {
     let all = p.list().await.unwrap();
     let win = all
         .iter()
-        .find(|m| m.backend_ref == "win11-controlup")
-        .expect("win11-controlup is listed");
+        .find(|m| m.backend_ref == "win11-legacy")
+        .expect("win11-legacy is listed");
     assert_eq!(win.os_hint, Some(OsFamily::Windows));
     assert!(!win.managed, "pre-existing VMs are not Testlab-managed");
     assert!(win.resources.vcpus > 0 && win.resources.memory_mib > 0);
     assert!(win.resources.disk_gib > 0, "{:?}", win.resources);
     // Read-only peeks are fine.
-    let _ = p.state("win11-controlup").await.unwrap();
-    let _ = p.snapshots("win11-controlup").await.unwrap();
+    let _ = p.state("win11-legacy").await.unwrap();
+    let _ = p.snapshots("win11-legacy").await.unwrap();
 }
 
 #[tokio::test]
@@ -606,7 +606,7 @@ async fn list_includes_existing_vms_read_only() {
 async fn delete_refuses_foreign_domains() {
     let p = provider().await;
     // The prefix guard runs before any libvirt call, so these never touch the VMs.
-    for name in ["win11-controlup", "custom-vm"] {
+    for name in ["win11-legacy", "custom-vm"] {
         let e = p.delete(name).await.unwrap_err();
         assert_eq!(e.code(), "invalid");
         assert!(e.hint().unwrap().contains("tl-"));
@@ -618,7 +618,7 @@ async fn delete_refuses_foreign_domains() {
         .into_iter()
         .map(|m| m.backend_ref)
         .collect();
-    assert!(names.contains(&"win11-controlup".to_owned()));
+    assert!(names.contains(&"win11-legacy".to_owned()));
 }
 
 /// Two `labd` instances share the host: each lists and acts on only its own `tl-test-*`

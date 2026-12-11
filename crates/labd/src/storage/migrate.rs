@@ -1100,7 +1100,7 @@ mod tests {
         let new = s.root.join("fast/testlab");
         let (d1, x1) = dom("tl-a", false, true, &data.join("machines/tl-a/disk.qcow2"));
         let (d2, x2) = dom(
-            "win11-controlup",
+            "win11-legacy",
             true,
             false,
             Path::new("/var/lib/libvirt/images/w.qcow2"),
@@ -1139,10 +1139,7 @@ mod tests {
                 .contains(&new.join("machines/tl-a/disk.qcow2").display().to_string())
         );
         assert!(a.xml.contains("instance='abc'"), "metadata kept: {}", a.xml);
-        assert_eq!(
-            defs.iter().find(|d| d.name == "win11-controlup").unwrap(),
-            &x2
-        );
+        assert_eq!(defs.iter().find(|d| d.name == "win11-legacy").unwrap(), &x2);
         let toml = std::fs::read_to_string(&s.config_path).unwrap();
         assert!(
             toml.contains(&format!("data_dir = \"{}\"", new.display())),

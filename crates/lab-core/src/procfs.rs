@@ -148,18 +148,18 @@ mod tests {
 
     const SAMPLE_MOUNTINFO: &str = "\
 66 1 259:3 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
-101 66 259:6 / /srv/controlup rw,relatime shared:50 - ext4 /dev/nvme2n1p1 rw
+101 66 259:6 / /srv/testlab rw,relatime shared:50 - ext4 /dev/nvme2n1p1 rw
 120 66 8:1 / /srv/lab\\040store rw,relatime shared:60 - ext4 /dev/sda1 rw
 130 66 0:45 / /home rw shared:70 - btrfs /dev/mapper/root rw,subvol=/home
-140 66 8:2 / /srv/controlup rw,relatime - xfs /dev/nvme3n1p1 rw
+140 66 8:2 / /srv/testlab rw,relatime - xfs /dev/nvme3n1p1 rw
 ";
 
     const SAMPLE_MOUNTS: &str = "\
 proc /proc proc rw,nosuid 0 0
 /dev/nvme0n1p2 / ext4 rw,relatime 0 0
-/dev/nvme2n1p1 /srv/controlup ext4 rw,relatime 0 0
-/dev/sdb1 /srv/controlup/my\\040disk xfs rw 0 0
-/dev/sdc1 /srv/controlupx btrfs rw 0 0
+/dev/nvme2n1p1 /srv/testlab ext4 rw,relatime 0 0
+/dev/sdb1 /srv/testlab/my\\040disk xfs rw 0 0
+/dev/sdc1 /srv/testlabx btrfs rw 0 0
 ";
 
     #[test]
@@ -211,14 +211,14 @@ proc /proc proc rw,nosuid 0 0
         let entries = parse_mountinfo(SAMPLE_MOUNTINFO);
         let at = |p: &str| mount_for(&entries, Path::new(p)).unwrap();
 
-        // Stacked mount on /srv/controlup: later xfs entry wins over earlier ext4 entry.
-        let stacked = at("/srv/controlup/testlab-data/machines");
-        assert_eq!(stacked.mount_point, PathBuf::from("/srv/controlup"));
+        // Stacked mount on /srv/testlab: later xfs entry wins over earlier ext4 entry.
+        let stacked = at("/srv/testlab/testlab-data/machines");
+        assert_eq!(stacked.mount_point, PathBuf::from("/srv/testlab"));
         assert_eq!(stacked.fstype, "xfs");
         assert_eq!(stacked.source, "/dev/nvme3n1p1");
 
-        // Component-wise match: /srv/controlupx falls back to /.
-        assert_eq!(at("/srv/controlupx").mount_point, PathBuf::from("/"));
+        // Component-wise match: /srv/testlabx falls back to /.
+        assert_eq!(at("/srv/testlabx").mount_point, PathBuf::from("/"));
         assert_eq!(
             at("/srv/lab store/archive").mount_point,
             PathBuf::from("/srv/lab store")
@@ -231,18 +231,18 @@ proc /proc proc rw,nosuid 0 0
         let entries = parse_mounts(SAMPLE_MOUNTS);
         assert_eq!(entries.len(), 5);
 
-        let m = mount_for(&entries, Path::new("/srv/controlup/testlab-data")).unwrap();
-        assert_eq!(m.mount_point, PathBuf::from("/srv/controlup"));
+        let m = mount_for(&entries, Path::new("/srv/testlab/testlab-data")).unwrap();
+        assert_eq!(m.mount_point, PathBuf::from("/srv/testlab"));
         assert_eq!(m.fstype, "ext4");
         assert_eq!(m.source, "/dev/nvme2n1p1");
         assert_eq!(m.majmin, "");
 
-        let m = mount_for(&entries, Path::new("/srv/controlupx/a")).unwrap();
+        let m = mount_for(&entries, Path::new("/srv/testlabx/a")).unwrap();
         assert_eq!(m.fstype, "btrfs");
 
-        let m = mount_for(&entries, Path::new("/srv/controlup/my disk/vm")).unwrap();
+        let m = mount_for(&entries, Path::new("/srv/testlab/my disk/vm")).unwrap();
         assert_eq!(m.fstype, "xfs");
-        assert_eq!(m.mount_point, PathBuf::from("/srv/controlup/my disk"));
+        assert_eq!(m.mount_point, PathBuf::from("/srv/testlab/my disk"));
 
         let m = mount_for(&entries, Path::new("/home/x")).unwrap();
         assert_eq!(m.mount_point, PathBuf::from("/"));

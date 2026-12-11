@@ -30,7 +30,7 @@
     "start": {
       "fill": "blue",
       "size": 24,
-      "text": "Start here. Press Play on Machines (home), then: New machine, step through the wizard, Create machine, Go to machines (the new card fills up), Watch progress to see the machine being built, back to Machines, click win11-controlup, Open desktop, then Back to machine. Try Reset to clean from the ⋯ menu to see the agent warning. Every screen has a Theme tweak (dark is the default); the wizard also has Signed in as (admin or member). Built only from the Testlab design system tokens and components.",
+      "text": "Start here. Press Play on Machines (home), then: New machine, step through the wizard, Create machine, Go to machines (the new card fills up), Watch progress to see the machine being built, back to Machines, click win11-demo, Open desktop, then Back to machine. Try Reset to clean from the ⋯ menu to see the agent warning. Every screen has a Theme tweak (dark is the default); the wizard also has Signed in as (admin or member). Built only from the Testlab design system tokens and components.",
       "w": 440,
       "x": -560,
       "y": 0

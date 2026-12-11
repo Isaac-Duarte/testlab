@@ -14,7 +14,7 @@
 //! 7. `GuestScriptRunner` pack install, health check, hybrid log scrubbing (UTF-8 + UTF-16LE),
 //!    `pre_image_generalize` during distributed `MakeImage`, standalone runbook execution over real
 //!    loopback WS `RemoteProvider`, Bearer token `403` on `/api/packs/uploads`, and TOML validation of
-//!    `docs/examples/controlup-edge-dx.pack.toml`.
+//!    `docs/examples/endpoint-agent.pack.toml`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
@@ -2112,14 +2112,14 @@ async fn loopback_ws_rpc_cancel_and_node_offline_reconnect_reconciliation() {
 
 #[tokio::test]
 async fn loopback_ws_guest_script_runner_packs_scrub_utf16le_generalize_and_runbook() {
-    // 1. Validate reference ControlUp Edge DX pack TOML parses cleanly.
+    // 1. Validate reference Acme Endpoint Agent pack TOML parses cleanly.
     let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/examples/controlup-edge-dx.pack.toml");
+        .join("../../docs/examples/endpoint-agent.pack.toml");
     let example_toml = std::fs::read_to_string(&example_path)
-        .expect("read docs/examples/controlup-edge-dx.pack.toml");
+        .expect("read docs/examples/endpoint-agent.pack.toml");
     let parsed_example: lab_core::PackManifest =
-        toml::from_str(&example_toml).expect("controlup-edge-dx.pack.toml parses cleanly");
-    assert_eq!(parsed_example.slug, "controlup-edge-dx");
+        toml::from_str(&example_toml).expect("endpoint-agent.pack.toml parses cleanly");
+    assert_eq!(parsed_example.slug, "endpoint-agent");
 
     let cluster = LoopbackCluster::start(ClusterOpts {
         use_r2: false,
@@ -2162,7 +2162,7 @@ async fn loopback_ws_guest_script_runner_packs_scrub_utf16le_generalize_and_runb
         "Bearer API tokens must be hard-blocked on /api/packs/uploads (§9.7)"
     );
 
-    // 3. Import the real docs/examples/controlup-edge-dx.pack.toml manifest over HTTP!
+    // 3. Import the real docs/examples/endpoint-agent.pack.toml manifest over HTTP!
     let import_req = Request::builder()
         .method("POST")
         .uri("/api/packs/import")
@@ -2220,7 +2220,7 @@ async fn loopback_ws_guest_script_runner_packs_scrub_utf16le_generalize_and_runb
             "sha256": art_sha,
             "pack_id": pack_id,
             "os": "windows",
-            "file_name": "EdgeDX.msi",
+            "file_name": "acme-agent-setup.msi",
         }),
     )
     .await;
@@ -2288,7 +2288,7 @@ async fn loopback_ws_guest_script_runner_packs_scrub_utf16le_generalize_and_runb
             );
             return Some(ExecOutput {
                 exit_code: 0,
-                stdout: r#"[{"staged":"C:\\Windows\\Temp\\stage\\f-0001.bin","source":"C:\\ProgramData\\ControlUp\\demo-utf8.log","size":48,"copied":48,"truncated":false,"error":null},{"staged":"C:\\Windows\\Temp\\stage\\f-0002.bin","source":"C:\\Windows\\Temp\\demo-utf16.log","size":90,"copied":90,"truncated":false,"error":null}]"#.into(),
+                stdout: r#"[{"staged":"C:\\Windows\\Temp\\stage\\f-0001.bin","source":"C:\\ProgramData\\Acme\\EndpointAgent\\demo-utf8.log","size":48,"copied":48,"truncated":false,"error":null},{"staged":"C:\\Windows\\Temp\\stage\\f-0002.bin","source":"C:\\Windows\\Temp\\demo-utf16.log","size":90,"copied":90,"truncated":false,"error":null}]"#.into(),
                 stderr: String::new(),
             });
         }
@@ -2648,7 +2648,7 @@ async fn loopback_ws_r2_browser_uploads_without_upfront_sha256_and_direct_pack_p
     // 3. Browser-style R2 pack artifact upload omitting `sha256` on StartUploadRequest ->
     // `packs/pending/<uuid>` copied to canonical `packs/sha256/<hex>` + pending deleted!
     let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/examples/controlup-edge-dx.pack.toml");
+        .join("../../docs/examples/endpoint-agent.pack.toml");
     let example_toml = std::fs::read_to_string(&example_path).unwrap();
     let import_req = Request::builder()
         .method("POST")
@@ -2685,7 +2685,7 @@ async fn loopback_ws_r2_browser_uploads_without_upfront_sha256_and_direct_pack_p
             "size_bytes": pack_bytes.len(),
             "pack_id": pack_id,
             "os": "windows",
-            "file_name": "EdgeDX.msi",
+            "file_name": "acme-agent-setup.msi",
         }),
     )
     .await;

@@ -63,17 +63,17 @@ sudo iptables -I DOCKER-USER -o virbr0 -m conntrack --ctstate RELATED,ESTABLISHE
 </sc-if>
 
 <sc-if value="{{ s3 }}" hint-placeholder-val="{{ false }}">
-<div><h2 style="font-size:22px;line-height:28px">Create the first agent profile</h2><p class="sm muted" style="margin-top:4px">A profile tells Testlab which ControlUp tenant new machines should report to. Teammates pick it with one click and never see the code.</p></div>
+<div><h2 style="font-size:22px;line-height:28px">Create the first agent profile</h2><p class="sm muted" style="margin-top:4px">A profile tells Testlab which tenant new machines should report to. Teammates pick it with one click and never see the code.</p></div>
 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px">
 <div class="field"><label class="label" for="pn">Profile name</label><input id="pn" class="input" value="Default lab profile"><span class="help">What teammates see in the New machine wizard.</span></div>
-<div class="field"><label class="label" for="tn">Tenant</label><input id="tn" class="input" value="Lab tenant"><span class="help">A label for you. Use the tenant’s name in ControlUp.</span></div>
+<div class="field"><label class="label" for="tn">Tenant</label><input id="tn" class="input" value="Lab tenant"><span class="help">A label for you. Use the tenant’s name in your console.</span></div>
 </div>
 <div class="field"><label class="label" for="rc">Registration code</label>
 <div style="display:flex;gap:8px">
 <sc-if value="{{ codeVisible }}" hint-placeholder-val="{{ false }}"><input id="rc" class="input mono" type="text" value="{{ code }}" onChange="{{ onCode }}" spellcheck="false" autocomplete="off" aria-describedby="rc-help" style="flex:1"></sc-if>
 <sc-if value="{{ codeHidden }}" hint-placeholder-val="{{ true }}"><input id="rc" class="input mono" type="text" value="{{ codeMasked }}" readonly="{{ true }}" aria-describedby="rc-help" aria-label="Registration code, hidden" style="flex:1;letter-spacing:0.04em"></sc-if>
 <button type="button" class="btn btn-sec" onClick="{{ toggleCode }}" aria-pressed="{{ codeShown }}">{{ codeBtn }}</button></div>
-<span id="rc-help" class="help">Hidden on screen. Only admins can show it, and every time it’s shown goes in the audit log. Where to find it: ask whoever runs your ControlUp tenant; the exact steps will be added here.</span></div>
+<span id="rc-help" class="help">Hidden on screen. Only admins can show it, and every time it’s shown goes in the audit log. Where to find it: ask whoever runs your agent tenant; the exact steps will be added here.</span></div>
 <fieldset style="border:0;padding:0;margin:0;display:flex;flex-direction:column;gap:8px"><legend class="label" style="margin-bottom:8px">Use for</legend>
 <div style="display:flex;gap:20px;flex-wrap:wrap"><label class="check" for="u1"><input id="u1" type="checkbox" checked="{{ true }}">Windows machines</label><label class="check" for="u2"><input id="u2" type="checkbox" checked="{{ true }}">Ubuntu machines</label></div>
 <span class="help">Fedora, ChromeOS and macOS need an installer first. You can add one in Agent profiles.</span></fieldset>

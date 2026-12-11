@@ -72,9 +72,9 @@ renderVals() {
     ['Take snapshot', 'sec', 'Saves the whole machine as it is right now, disk and memory, so you can come back to this moment.', 'Always safe', 'ok'],
     ['Go back to this', 'sec', 'Returns the machine to a snapshot. Anything after it is lost, but we offer to snapshot the current state first.', 'Undo by snapshotting first', 'mid'],
     ['Reset to clean', 'sec', 'Goes back to clean: the machine right after Testlab set it up (or imported it), before the agent and your changes. The agent goes too, but you can have it put back. Your other snapshots stay.', 'Undo by snapshotting first', 'mid'],
-    ['Collect logs', 'sec', 'Zips the ControlUp agent’s logs so you can download them or attach them to a ticket.', 'Always safe', 'ok'],
-    ['Reinstall', 'sec', 'Takes the ControlUp agent off and puts it back with the same profile. Try it when the agent stops reporting.', 'Safe', 'ok'],
-    ['Uninstall', 'red', 'Removes the ControlUp agent. The machine stops reporting to its tenant.', 'Install again any time', 'mid'],
+    ['Collect logs', 'sec', 'Zips the endpoint agent’s logs so you can download them or attach them to a ticket.', 'Always safe', 'ok'],
+    ['Reinstall', 'sec', 'Takes the endpoint agent off and puts it back with the same profile. Try it when the agent stops reporting.', 'Safe', 'ok'],
+    ['Uninstall', 'red', 'Removes the endpoint agent. The machine stops reporting to its tenant.', 'Install again any time', 'mid'],
     ['Delete machine', 'red', 'Removes the machine, its disk and all its snapshots for good. You type its name to confirm.', 'Can’t be undone', 'care']
   ].map(([label, cls, what, safe, s]) => ({ label, lbl: cls === 'pri' ? 'var(--primary)' : cls === 'red' ? 'var(--status-error)' : 'var(--muted-foreground)', what, safe, safeColor: s === 'ok' ? 'var(--status-running-text)' : s === 'mid' ? 'var(--status-busy-text)' : 'var(--status-error-text)', safeShape: s === 'ok' ? OK : s === 'mid' ? MID : CARE }));
   const F = [
@@ -84,7 +84,7 @@ renderVals() {
     ['How do I sign in?', 'You don’t: Testlab knows you from Tailscale, the private network you’re already on. There’s no password. If Testlab doesn’t open, check that Tailscale is connected on your computer.'],
     ['Who can see and change my machines?', 'Everyone on the team can see every machine under Team. Only the owner, people the owner shares it with, and admins can open, start, stop, change or delete it.'],
     ['Snapshot or reset to clean?', 'A snapshot is a moment you chose to save. Clean = the machine right after Testlab set it up (or imported it), before the agent and your changes. Reset to clean goes back to that one. Want a fresh machine that still has the agent? Go back to agent-installed instead.'],
-    ['Does every machine need the ControlUp agent?', 'No. Choose No agent in the wizard for a plain machine. You can install it later from the machine’s Agent tab in one click. Today the agent installs on Windows and Ubuntu. ChromeOS, Fedora and macOS need an installer first; for ChromeOS it says Agent: not supported on ChromeOS yet.'],
+    ['Does every machine need the endpoint agent?', 'No. Choose No agent in the wizard for a plain machine. You can install it later from the machine’s Agent tab in one click. Today the agent installs on Windows and Ubuntu. ChromeOS, Fedora and macOS need an installer first; for ChromeOS it says Agent: not supported on ChromeOS yet.'],
     ['How do I copy text into a machine?', 'In the dark bar above the desktop, press Clipboard, paste your text and press Send text. It’s typed into the machine as keystrokes.'],
     ['Why is macOS unavailable?', 'macOS machines run on a separate Mac mini, the Mac node, which holds at most 2 of them. When it’s offline or full, macOS shows as unavailable with the reason.'],
     ['What happens when a machine deletes itself?', 'Only if you ask: machines stay until you delete them. If you set Delete automatically in the wizard, Testlab reminds you the day before. On the day it stops the machine and keeps it 7 days, so you can still restore it. After that it’s deleted with its snapshots.']

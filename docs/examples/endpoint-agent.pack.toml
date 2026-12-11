@@ -1,19 +1,19 @@
-# Reference Software Pack: ControlUp Edge DX (Windows, Linux, macOS)
+# Reference Software Pack: Acme Endpoint Agent (Windows, Linux, macOS)
 #
-# Demonstrates 100% feature parity with Testlab's legacy built-in ControlUp
-# integration using zero vendor-specific Rust code. Import via Admin -> Software
-# -> Import TOML, `labctl pack import docs/examples/controlup-edge-dx.pack.toml`,
+# Vendor-neutral reference manifest exercising every ADR-0008 software-pack
+# capability with zero vendor-specific Rust code. Import via Admin -> Software
+# -> Import TOML, `labctl pack import docs/examples/endpoint-agent.pack.toml`,
 # or by placing this file in `packs_dir` (GitOps).
 #
 # Secrets are NEVER stored in this file; bind `tenant`, `reg_code`, and optional
 # parameters in a Pack Profile (Admin -> Software -> Profiles).
 
 schema_version = 1
-slug = "controlup-edge-dx"
-name = "ControlUp Edge DX"
+slug = "endpoint-agent"
+name = "Acme Endpoint Agent"
 version = "1.0.0"
 category = "endpoint-agent"
-description = "ControlUp Edge DX Agent Manager and SIP Agent across Windows, Linux, and macOS."
+description = "Reference endpoint telemetry agent and manager across Windows, Linux, and macOS."
 
 [health]
 on_revert = true
@@ -31,7 +31,7 @@ required = true
 scrub = true
 member_visible = false
 pattern = "^[^\\s\"'`]+$"
-help_md = "Tenant host name exactly as shown in the ControlUp console (for Linux, use the tenant prefix shown in ControlUp's Linux command)."
+help_md = "Tenant host name or identifier exactly as shown in the agent management console."
 
 [[params]]
 key = "reg_code"
@@ -41,7 +41,7 @@ required = true
 scrub = true
 member_visible = false
 pattern = "^[^\\s\"'`]+$"
-help_md = "Opaque registration token from the ControlUp console. Copy it verbatim without splitting trailing `-xxxx` segments."
+help_md = "Opaque registration token from the agent console. Stored sealed and scrubbed from all logs and bundles."
 
 [[params]]
 key = "device_group"
@@ -50,7 +50,7 @@ kind = "string"
 required = false
 scrub = false
 member_visible = false
-help_md = "Optional ControlUp device group to join on registration."
+help_md = "Optional device group to assign on enrollment."
 
 [[params]]
 key = "proxy"
@@ -88,7 +88,7 @@ defer_start = true
 help_md = "Passes `ONLYSTARTONBOOT=1` so the agent registers on the next boot instead of right away. Enable before making a base image."
 
 # ===========================================================================
-# Windows (MSI + ONLYSTARTONBOOT + 90s usage-dialog hang detection + Event Log)
+# Windows (MSI + ProcessStartInfo + 90s usage-dialog hang check + Event Log)
 # ===========================================================================
 
 [os.windows]
@@ -97,8 +97,8 @@ shell = "powershell"
 
 [os.windows.artifact]
 default_source = "download"
-default_url = "https://downloads.sip.controlup.com/agentmanagersetup.msi"
-fallback_filename = "agentmanagersetup.msi"
+default_url = "https://downloads.acme-agent.example/acme-agent-setup.msi"
+fallback_filename = "acme-agent-setup.msi"
 cache_ttl_hours = 24
 magic_check = "msi"
 max_bytes = 536870912
@@ -195,7 +195,7 @@ $regPaths = @(
     'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
 )
-$products = @(Get-ItemProperty $regPaths | Where-Object { $_.DisplayName -like '*ControlUp*' } | ForEach-Object {
+$products = @(Get-ItemProperty $regPaths | Where-Object { $_.DisplayName -like '*Acme*Agent*' } | ForEach-Object {
     [PSCustomObject]@{
         name    = [string]$_.DisplayName
         version = [string]$_.DisplayVersion
@@ -203,7 +203,7 @@ $products = @(Get-ItemProperty $regPaths | Where-Object { $_.DisplayName -like '
     }
 })
 
-$services = @(Get-Service | Where-Object { $_.Name -like '*ControlUp*' -or $_.DisplayName -like '*ControlUp*' } | ForEach-Object {
+$services = @(Get-Service | Where-Object { $_.Name -like '*AcmeAgent*' -or $_.DisplayName -like '*Acme*Agent*' } | ForEach-Object {
     [PSCustomObject]@{
         name         = [string]$_.Name
         display_name = [string]$_.DisplayName
@@ -228,7 +228,7 @@ foreach ($s in $services) {
     }
 }
 
-# Prefer non-Manager product (Edge DX / SIP Agent) for primary version display.
+# Prefer non-Manager product (Endpoint Agent) for primary version display.
 $agentProd   = @($products | Where-Object { $_.name -notlike '*Agent Manager*' }) | Select-Object -First 1
 $managerProd = @($products | Where-Object { $_.name -like '*Agent Manager*' })    | Select-Object -First 1
 $primaryProd = if ($agentProd) { $agentProd } else { $managerProd }
@@ -243,7 +243,7 @@ if (-not $installed) {
         state            = 'not_installed'
         healthy          = $false
         version          = $null
-        summary          = 'ControlUp Edge DX is not installed.'
+        summary          = 'Acme Endpoint Agent is not installed.'
         deferred_cleared = $false
         details          = [PSCustomObject]@{ products = @(); services = @() }
         checks           = @()
@@ -254,11 +254,11 @@ if (-not $installed) {
 
 $healthy = $anySvcRunning
 $summary = if ($agentSvcRunning) {
-    'ControlUp Edge DX agent and Agent Manager are running.'
+    'Acme Endpoint Agent and Agent Manager are running.'
 } elseif ($anySvcRunning) {
-    'ControlUp Agent Manager is running; waiting for SIP Agent registration.'
+    'Acme Agent Manager is running; waiting for endpoint agent registration.'
 } else {
-    'ControlUp Edge DX is installed, but its services are stopped.'
+    'Acme Endpoint Agent is installed, but its services are stopped.'
 }
 
 $res = [PSCustomObject]@{
@@ -286,9 +286,9 @@ $regPaths = @(
     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
 )
 $items = @(Get-ItemProperty $regPaths -ErrorAction SilentlyContinue |
-    Where-Object { $_.DisplayName -like '*ControlUp*' -and $_.PSChildName -match '^\{[0-9A-Fa-f-]+\}$' })
+    Where-Object { $_.DisplayName -like '*Acme*Agent*' -and $_.PSChildName -match '^\{[0-9A-Fa-f-]+\}$' })
 
-# Uninstall Agent Manager FIRST so it does not reinstall the SIP Agent mid-removal.
+# Uninstall Agent Manager FIRST so it does not reinstall the endpoint agent mid-removal.
 $ordered = @($items | Sort-Object @{ Expression = { if ($_.DisplayName -like '*Agent Manager*') { 0 } else { 1 } } }, DisplayName)
 
 foreach ($item in $ordered) {
@@ -306,51 +306,41 @@ foreach ($item in $ordered) {
         exit $code
     }
 }
-Write-Output 'ControlUp products uninstalled.'
+Write-Output 'Acme Endpoint Agent products uninstalled.'
 '''
 
 [[os.windows.logs.paths]]
-root = 'C:\Program Files\ControlUp'
+root = 'C:\Program Files\Acme\EndpointAgent'
 extensions = [".log", ".txt", ".json", ".xml", ".config"]
 include_rotated = true
 
 [[os.windows.logs.paths]]
-root = 'C:\Program Files (x86)\ControlUp'
+root = 'C:\Program Files (x86)\Acme\EndpointAgent'
 extensions = [".log", ".txt", ".json", ".xml", ".config"]
 include_rotated = true
 
 [[os.windows.logs.paths]]
-root = 'C:\ProgramData\ControlUp'
-extensions = [".log", ".txt", ".json", ".xml", ".config"]
-include_rotated = true
-
-[[os.windows.logs.paths]]
-root = 'C:\Program Files\Smart-X'
-extensions = [".log", ".txt", ".json", ".xml", ".config"]
-include_rotated = true
-
-[[os.windows.logs.paths]]
-root = 'C:\ProgramData\Smart-X'
+root = 'C:\ProgramData\Acme\EndpointAgent'
 extensions = [".log", ".txt", ".json", ".xml", ".config"]
 include_rotated = true
 
 [os.windows.logs.native.windows_event_log]
-output_file = "Event Log/ControlUp events.txt"
-providers = ["SIP Agent", "ControlUp SIP Agent", "ControlUp Agent Manager"]
-log_name_globs = ["*ControlUp*", "*SIP*"]
-msi_match_regex = '(?i)controlup|sip\s*agent|avacee'
+output_file = "Event Log/Acme Agent events.txt"
+providers = ["Acme Endpoint Agent", "Acme Agent Manager"]
+log_name_globs = ["*AcmeAgent*"]
+msi_match_regex = '(?i)acme[\s_-]*agent'
 max_events_per_source = 2500
 
 # Optional fallback if an admin switches Windows to mode = "guided".
 [os.windows.guided]
 steps = [
-  "Download **agentmanagersetup.msi** from the ControlUp Edge DX portal.",
-  "Open an elevated Command Prompt and run `msiexec /i agentmanagersetup.msi /qn DEVREGCODE=<code> TENANT=<tenant> ALLUSERS=1`.",
-  "Confirm the **ControlUp Agent Manager** service is running in `services.msc`.",
+  "Download **acme-agent-setup.msi** from your artifact repository.",
+  "Open an elevated Command Prompt and run `msiexec /i acme-agent-setup.msi /qn DEVREGCODE=<code> TENANT=<tenant> ALLUSERS=1`.",
+  "Confirm the **Acme Agent Manager** service is running in `services.msc`.",
 ]
 
 # ===========================================================================
-# Linux (sip-install-v2.sh + systemd/dpkg/rpm + pre_image_generalize + journald)
+# Linux (install script + systemd/dpkg/rpm + pre_image_generalize + journald)
 # ===========================================================================
 
 [os.linux]
@@ -359,8 +349,8 @@ shell = "sh"
 
 [os.linux.artifact]
 default_source = "download"
-default_url = "https://downloads.sip.controlup.com/sip-install-v2.sh"
-fallback_filename = "sip-install-v2.sh"
+default_url = "https://downloads.acme-agent.example/acme-agent-install.sh"
+fallback_filename = "acme-agent-install.sh"
 cache_ttl_hours = 24
 magic_check = "elf_or_script"
 max_bytes = 536870912
@@ -387,7 +377,7 @@ set -- -t "$LAB_PARAM_TENANT" -d "$LAB_PARAM_REG_CODE"
 rc=0
 /bin/sh "$LAB_ARTIFACT" "$@" || rc=$?
 if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
-    echo "Installer could not download the Linux agent archive from ControlUp (exit $rc). Check VM internet access or proxy settings." >&2
+    echo "Installer could not download the Linux agent archive (exit $rc). Check VM internet access or proxy settings." >&2
 fi
 exit "$rc"
 '''
@@ -399,17 +389,17 @@ set -u
 
 pkgs=""
 if command -v dpkg-query >/dev/null 2>&1; then
-    pkgs="$(dpkg-query -W -f='${Package}\t${Version}\t${Status}\n' 2>/dev/null | grep -iE 'controlup|avacee' | grep 'install ok installed' || true)"
+    pkgs="$(dpkg-query -W -f='${Package}\t${Version}\t${Status}\n' 2>/dev/null | grep -iE 'acme-agent' | grep 'install ok installed' || true)"
 elif command -v rpm >/dev/null 2>&1; then
-    pkgs="$(rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\tinstalled\n' 2>/dev/null | grep -iE 'controlup|avacee' || true)"
+    pkgs="$(rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\tinstalled\n' 2>/dev/null | grep -iE 'acme-agent' || true)"
 fi
 
-units="$(systemctl list-units --type=service --all --no-legend --plain 2>/dev/null | grep -iE 'controlup|avacee' | awk '{print $1}'; \
-         systemctl list-unit-files --type=service --no-legend 2>/dev/null | grep -iE 'controlup|avacee' | awk '{print $1}')"
+units="$(systemctl list-units --type=service --all --no-legend --plain 2>/dev/null | grep -iE 'acme-agent' | awk '{print $1}'; \
+         systemctl list-unit-files --type=service --no-legend 2>/dev/null | grep -iE 'acme-agent' | awk '{print $1}')"
 units="$(printf '%s\n' "$units" | grep -v '@\.service$' | sort -u | grep -v '^$' || true)"
 
 binary_present=0
-[ -x /usr/local/avacee/sipagent ] && binary_present=1
+[ -x /opt/acme-agent/bin/acme-agentd ] && binary_present=1
 
 unit_rows=""
 any_running=0
@@ -430,30 +420,19 @@ for u in $units; do
 "
 done
 
-# Extract version from package first; fall back to bounded siplog.log read or journalctl
-# (matching real formats: "Worker StartAsync Version:", "Agent version: X, Agent build: Y",
-# and journald "[ControlUp Edge DX Agent X]").
+# Extract version from package first; fall back to bounded log read or journalctl.
 version=""
 if [ -n "$pkgs" ]; then
     version="$(printf '%s\n' "$pkgs" | grep -iv 'manager' | head -n1 | cut -f2 || true)"
     [ -z "$version" ] && version="$(printf '%s\n' "$pkgs" | head -n1 | cut -f2 || true)"
 fi
-if [ -z "$version" ] && [ -r /var/log/avacee/siplog.log ]; then
-    sample="$({ head -c 262144 /var/log/avacee/siplog.log; printf '\n'; tail -c 1048576 /var/log/avacee/siplog.log; } 2>/dev/null || true)"
-    version="$(printf '%s\n' "$sample" | sed -nE 's/.*Worker StartAsync Version:[[:space:]]*([0-9]+(\.[0-9]+){1,3}).*/\1/p' | tail -n1 || true)"
-    if [ -z "$version" ]; then
-        version="$(printf '%s\n' "$sample" | sed -nE 's/.*Agent version:[[:space:]]*([0-9]+(\.[0-9]+){1,3})[,[:space:]]+Agent build:[[:space:]]*([0-9]+).*/\1.\3/p' | tail -n1 || true)"
-    fi
-    if [ -z "$version" ]; then
-        version="$(printf '%s\n' "$sample" | sed -nE 's/.*Agent version:[[:space:]]*([0-9]+(\.[0-9]+){1,3}).*/\1/p' | tail -n1 || true)"
-    fi
+if [ -z "$version" ] && [ -r /var/log/acme-agent/agent.log ]; then
+    sample="$({ head -c 262144 /var/log/acme-agent/agent.log; printf '\n'; tail -c 1048576 /var/log/acme-agent/agent.log; } 2>/dev/null || true)"
+    version="$(printf '%s\n' "$sample" | sed -nE 's/.*Agent version:[[:space:]]*([0-9]+(\.[0-9]+){1,3}).*/\1/p' | tail -n1 || true)"
 fi
 if [ -z "$version" ] && command -v journalctl >/dev/null 2>&1; then
-    jout="$(journalctl -u avaceesip.service -n 200 --no-pager 2>/dev/null || true)"
-    version="$(printf '%s\n' "$jout" | sed -nE 's/.*\[ControlUp Edge DX Agent[[:space:]]+([0-9]+(\.[0-9]+){1,3})\].*/\1/p' | tail -n1 || true)"
-    if [ -z "$version" ]; then
-        version="$(printf '%s\n' "$jout" | sed -nE 's/.*Worker StartAsync Version:[[:space:]]*([0-9]+(\.[0-9]+){1,3}).*/\1/p' | tail -n1 || true)"
-    fi
+    jout="$(journalctl -u acme-agent.service -n 200 --no-pager 2>/dev/null || true)"
+    version="$(printf '%s\n' "$jout" | sed -nE 's/.*\[Acme Endpoint Agent[[:space:]]+([0-9]+(\.[0-9]+){1,3})\].*/\1/p' | tail -n1 || true)"
 fi
 
 installed=0
@@ -461,36 +440,36 @@ if [ -n "$pkgs" ] || [ -n "$units" ] || [ "$binary_present" -eq 1 ]; then
     installed=1
 fi
 
-export CU_PKGS="$pkgs" CU_UNITS="$unit_rows" CU_BIN="$binary_present" \
-       CU_VER="$version" CU_INST="$installed" CU_RUN="$any_running"
+export ACME_PKGS="$pkgs" ACME_UNITS="$unit_rows" ACME_BIN="$binary_present" \
+       ACME_VER="$version" ACME_INST="$installed" ACME_RUN="$any_running"
 
 if command -v python3 >/dev/null 2>&1; then
 python3 - <<'PY'
 import json, os
 
-installed = os.environ["CU_INST"] == "1"
-running = os.environ["CU_RUN"] == "1"
-version = os.environ["CU_VER"] or None
+installed = os.environ["ACME_INST"] == "1"
+running = os.environ["ACME_RUN"] == "1"
+version = os.environ["ACME_VER"] or None
 checks = []
-for line in os.environ["CU_PKGS"].splitlines():
+for line in os.environ["ACME_PKGS"].splitlines():
     if not line.strip():
         continue
     parts = line.split("\t")
     checks.append({"name": f"Package: {parts[0]}", "status": "ok", "detail": parts[1] if len(parts) > 1 else "installed"})
-for line in os.environ["CU_UNITS"].splitlines():
+for line in os.environ["ACME_UNITS"].splitlines():
     if not line.strip():
         continue
     u, st = line.split("\t", 1)
     checks.append({"name": f"Service: {u}", "status": "ok" if st == "Running" else "warn", "detail": st})
-if os.environ["CU_BIN"] == "1":
-    checks.append({"name": "Binary: /usr/local/avacee/sipagent", "status": "ok", "detail": "Present"})
+if os.environ["ACME_BIN"] == "1":
+    checks.append({"name": "Binary: /opt/acme-agent/bin/acme-agentd", "status": "ok", "detail": "Present"})
 
 if not installed:
     out = {
         "state": "not_installed",
         "healthy": False,
         "version": None,
-        "summary": "ControlUp Edge DX is not installed.",
+        "summary": "Acme Endpoint Agent is not installed.",
         "deferred_cleared": False,
         "checks": [],
     }
@@ -499,7 +478,7 @@ elif running:
         "state": "installed",
         "healthy": True,
         "version": version,
-        "summary": "ControlUp Edge DX agent is installed and its service is running.",
+        "summary": "Acme Endpoint Agent is installed and its service is running.",
         "deferred_cleared": True,
         "checks": checks,
     }
@@ -508,7 +487,7 @@ else:
         "state": "installed",
         "healthy": False,
         "version": version,
-        "summary": "ControlUp Edge DX is installed, but its service is not running.",
+        "summary": "Acme Endpoint Agent is installed, but its service is not running.",
         "deferred_cleared": False,
         "checks": checks,
     }
@@ -518,11 +497,11 @@ with open(os.environ["LAB_RESULT_FILE"], "w", encoding="utf-8") as fh:
 PY
 else
     if [ "$installed" -eq 0 ]; then
-        printf '{"state":"not_installed","healthy":false,"summary":"ControlUp Edge DX is not installed."}\n' > "$LAB_RESULT_FILE"
+        printf '{"state":"not_installed","healthy":false,"summary":"Acme Endpoint Agent is not installed."}\n' > "$LAB_RESULT_FILE"
     elif [ "$any_running" -eq 1 ]; then
-        printf '{"state":"installed","healthy":true,"summary":"ControlUp Edge DX agent is installed and its service is running."}\n' > "$LAB_RESULT_FILE"
+        printf '{"state":"installed","healthy":true,"summary":"Acme Endpoint Agent is installed and its service is running."}\n' > "$LAB_RESULT_FILE"
     else
-        printf '{"state":"installed","healthy":false,"summary":"ControlUp Edge DX is installed, but its service is not running."}\n' > "$LAB_RESULT_FILE"
+        printf '{"state":"installed","healthy":false,"summary":"Acme Endpoint Agent is installed, but its service is not running."}\n' > "$LAB_RESULT_FILE"
     fi
 fi
 
@@ -536,19 +515,20 @@ fi
 timeout_secs = 120
 script = '''
 set -eu
-# Parity with legacy crates/labd/src/images/custom.rs (linux_generalize_script):
-# stop the agent, scrub per-device identity/cache/logs, keep avaceesip enabled
-# so every clone created from the base image registers as a distinct device.
-systemctl stop avaceesip.service 2>/dev/null || true
-pkill -x sipagent 2>/dev/null || true
+# Stop the agent, scrub per-device identity/cache/logs without crossing mount
+# boundaries (`find -xdev`), and keep acme-agent.service enabled so every clone
+# created from the base image enrolls as a distinct device.
+systemctl stop acme-agent.service 2>/dev/null || true
+pkill -x acme-agentd 2>/dev/null || true
 
-rm -rf /usr/local/avacee/sip_agent/cachefiles/* \
-       /usr/local/ControlUp/EdgeDx/device_group.txt \
-       /usr/local/ControlUp/EdgeDx/device_tags.txt \
-       /usr/local/ControlUp/EdgeDx/Scheduler/* \
-       /var/log/avacee/*
+for dir in /var/cache/acme-agent /var/log/acme-agent; do
+    if [ -d "$dir" ]; then
+        find "$dir" -xdev -mindepth 1 -delete 2>/dev/null || true
+    fi
+done
+rm -f /etc/acme-agent/device_group.txt /etc/acme-agent/device_tags.txt
 
-settings="/usr/local/avacee/sip_agent/settings.json"
+settings="/etc/acme-agent/settings.json"
 if [ -s "$settings" ] && command -v python3 >/dev/null 2>&1; then
     python3 - "$settings" <<'PY'
 import json, sys
@@ -565,11 +545,11 @@ if isinstance(data, dict) and "device_id" in data:
 PY
 fi
 
-if [ -f /etc/systemd/system/avaceesip.service ]; then
-    systemctl enable avaceesip.service 2>/dev/null || true
+if [ -f /etc/systemd/system/acme-agent.service ]; then
+    systemctl enable acme-agent.service 2>/dev/null || true
 fi
 
-printf '{"ready_for_clones":true,"summary":"Cleared ControlUp Edge DX device_id and caches; service remains enabled for clone first boot."}\n' > "$LAB_RESULT_FILE"
+printf '{"ready_for_clones":true,"summary":"Cleared Acme Endpoint Agent device_id and caches; service remains enabled for clone first boot."}\n' > "$LAB_RESULT_FILE"
 '''
 
 [os.linux.uninstall]
@@ -580,13 +560,13 @@ export DEBIAN_FRONTEND=noninteractive
 
 # 1. Purge matching OS packages (Agent Manager first).
 if command -v dpkg-query >/dev/null 2>&1; then
-    pkgs="$(dpkg-query -W -f='${Package}\n' 2>/dev/null | grep -iE 'controlup|avacee' || true)"
+    pkgs="$(dpkg-query -W -f='${Package}\n' 2>/dev/null | grep -iE 'acme-agent' || true)"
     ordered="$(printf '%s\n' "$pkgs" | grep -i 'manager' || true; printf '%s\n' "$pkgs" | grep -iv 'manager' || true)"
     for p in $ordered; do
         apt-get purge -y -o DPkg::Lock::Timeout=300 "$p" || dpkg --purge "$p"
     done
 elif command -v rpm >/dev/null 2>&1; then
-    pkgs="$(rpm -qa --qf '%{NAME}\n' 2>/dev/null | grep -iE 'controlup|avacee' || true)"
+    pkgs="$(rpm -qa --qf '%{NAME}\n' 2>/dev/null | grep -iE 'acme-agent' || true)"
     ordered="$(printf '%s\n' "$pkgs" | grep -i 'manager' || true; printf '%s\n' "$pkgs" | grep -iv 'manager' || true)"
     for p in $ordered; do
         if command -v dnf >/dev/null 2>&1; then dnf remove -y "$p"
@@ -596,27 +576,18 @@ elif command -v rpm >/dev/null 2>&1; then
     done
 fi
 
-# 2. Remove sip-install-v2.sh artifacts.
-systemctl disable --now avaceesip.service 2>/dev/null || true
-pkill -x sipagent 2>/dev/null || true
-rm -f /etc/systemd/system/avaceesip.service
+# 2. Remove standalone install artifacts.
+systemctl disable --now acme-agent.service 2>/dev/null || true
+pkill -x acme-agentd 2>/dev/null || true
+rm -f /etc/systemd/system/acme-agent.service
 
-for link in /usr/lib/libedgesdk.so /lib/libedgesdk.so; do
-    if [ -L "$link" ]; then
-        target="$(readlink -f "$link" 2>/dev/null || true)"
-        case "$target" in
-            /usr/local/avacee/*) rm -f "$link" ;;
-        esac
-    fi
-done
-
-rm -rf /usr/local/avacee /var/log/avacee /usr/local/ControlUp
+rm -rf /opt/acme-agent /etc/acme-agent /var/log/acme-agent /var/cache/acme-agent
 systemctl daemon-reload 2>/dev/null || true
 systemctl reset-failed 2>/dev/null || true
 '''
 
 [[os.linux.logs.paths]]
-root = "/var/log/avacee"
+root = "/var/log/acme-agent"
 extensions = [".log", ".txt", ".json", ".xml", ".config"]
 include_rotated = true
 
@@ -625,28 +596,21 @@ root = "/var/log"
 extensions = [".log", ".txt", ".json", ".xml", ".config"]
 include_rotated = true
 max_depth = 4
-path_regex = '(?i)controlup|avacee'
+path_regex = '(?i)acme-agent'
 
 [[os.linux.logs.paths]]
-root = "/usr/local"
+root = "/opt/acme-agent"
 extensions = [".log", ".txt", ".json", ".xml", ".config"]
 include_rotated = true
 max_depth = 4
-path_regex = '(?i)controlup|avacee'
-
-[[os.linux.logs.paths]]
-root = "/opt"
-extensions = [".log", ".txt", ".json", ".xml", ".config"]
-include_rotated = true
-max_depth = 4
-path_regex = '(?i)controlup|avacee'
+path_regex = '(?i)acme-agent'
 
 [os.linux.logs.native.journald]
-unit_patterns = ["*controlup*", "*avacee*"]
+unit_patterns = ["*acme-agent*"]
 max_lines_per_unit = 50000
 
 # ===========================================================================
-# macOS (.pkg + 0600 ControlUpEdgeDX.json via osascript JXA + trap + BSD stat)
+# macOS (.pkg + 0600 JSON config via osascript JXA + trap EXIT + Unified Log)
 # ===========================================================================
 
 [os.mac_os]
@@ -655,8 +619,8 @@ shell = "sh"
 
 [os.mac_os.artifact]
 default_source = "download"
-default_url = "https://downloads.sip.controlup.com/ControlUp%20Agent%20Manager.pkg"
-fallback_filename = "ControlUp-Agent-Manager.pkg"
+default_url = "https://downloads.acme-agent.example/Acme-Agent-Manager.pkg"
+fallback_filename = "Acme-Agent-Manager.pkg"
 cache_ttl_hours = 24
 magic_check = "pkg_xar"
 max_bytes = 536870912
@@ -670,7 +634,7 @@ script = '''
 set -eu
 umask 077
 
-CONFIG_PATH="/tmp/ControlUpEdgeDX.json"
+CONFIG_PATH="/tmp/AcmeEndpointAgent.json"
 cleanup() {
     sudo rm -f "$CONFIG_PATH" 2>/dev/null || rm -f "$CONFIG_PATH" 2>/dev/null || true
 }
@@ -679,7 +643,7 @@ trap cleanup EXIT INT TERM
 # Remove any stale file or symlink before writing credentials.
 cleanup
 
-# Write /tmp/ControlUpEdgeDX.json via built-in osascript (JXA) reading
+# Write /tmp/AcmeEndpointAgent.json via built-in osascript (JXA) reading
 # NSProcessInfo.environment: zero secrets in `ps` args and zero Xcode CLT dependency.
 /usr/bin/osascript -l JavaScript <<'JXA'
 ObjC.import('Foundation');
@@ -696,8 +660,8 @@ const group = get('LAB_PARAM_DEVICE_GROUP');
 if (group) payload['Device Group'] = group;
 const json = JSON.stringify(payload);
 const ns = $.NSString.stringWithString(json);
-const ok = ns.writeToFileAtomicallyEncodingError('/tmp/ControlUpEdgeDX.json', true, $.NSUTF8StringEncoding, null);
-if (!ok) { throw new Error('Failed to write /tmp/ControlUpEdgeDX.json'); }
+const ok = ns.writeToFileAtomicallyEncodingError('/tmp/AcmeEndpointAgent.json', true, $.NSUTF8StringEncoding, null);
+if (!ok) { throw new Error('Failed to write /tmp/AcmeEndpointAgent.json'); }
 JXA
 
 sudo chmod 0600 "$CONFIG_PATH"
@@ -709,7 +673,7 @@ timeout_secs = 60
 script = '''
 set -u
 
-pkgs="$(pkgutil --pkgs 2>/dev/null | grep -iE 'controlup|avacee|sip' | grep -iv '^com\.apple\.' || true)"
+pkgs="$(pkgutil --pkgs 2>/dev/null | grep -iE 'com\.acme\.agent' | grep -iv '^com\.apple\.' || true)"
 pkg_rows=""
 for p in $pkgs; do
     ver="$(pkgutil --pkg-info "$p" 2>/dev/null | awk -F': ' '/^version:/{print $2; exit}')"
@@ -726,7 +690,7 @@ for plist in /Library/LaunchDaemons/*.plist; do
     base="$(basename "$plist" .plist)"
     label="$(/usr/libexec/PlistBuddy -c 'Print :Label' "$plist" 2>/dev/null || printf '%s' "$base")"
     case "$label" in com.apple.*) continue ;; esac
-    if printf '%s\n%s\n' "$base" "$label" | grep -qiE 'controlup|avacee|sip'; then
+    if printf '%s\n%s\n' "$base" "$label" | grep -qiE 'com\.acme\.agent|acme-agent'; then
         pid="$(printf '%s\n' "$launch_list" | awk -v lbl="$label" '$3 == lbl {print $1; exit}')"
         seen_labels="${seen_labels}|${label}|"
         if [ -n "$pid" ] && [ "$pid" != "-" ]; then
@@ -747,7 +711,7 @@ while IFS= read -r line; do
     [ -n "$lbl" ] || continue
     case "$lbl" in com.apple.*) continue ;; esac
     case "$seen_labels" in *"|${lbl}|"*) continue ;; esac
-    if printf '%s\n' "$lbl" | grep -qiE 'controlup|avacee|sip'; then
+    if printf '%s\n' "$lbl" | grep -qiE 'com\.acme\.agent|acme-agent'; then
         seen_labels="${seen_labels}|${lbl}|"
         if [ -n "$pid" ] && [ "$pid" != "-" ]; then
             daemon_rows="${daemon_rows}${lbl}	Running
@@ -763,7 +727,7 @@ $launch_list
 EOF
 
 dir_present=0
-for d in "/Library/Application Support/ControlUp" "/usr/local/avacee" /Applications/ControlUp*.app; do
+for d in "/Library/Application Support/Acme" "/opt/acme-agent" /Applications/Acme*.app; do
     [ -e "$d" ] && dir_present=1
 done
 
@@ -772,37 +736,37 @@ if [ -n "$pkg_rows" ] || [ -n "$daemon_rows" ] || [ "$dir_present" -eq 1 ]; then
     installed=1
 fi
 
-export CU_PKGS="$pkg_rows" CU_DAEMONS="$daemon_rows" CU_INST="$installed" CU_RUN="$any_running"
+export ACME_PKGS="$pkg_rows" ACME_DAEMONS="$daemon_rows" ACME_INST="$installed" ACME_RUN="$any_running"
 
 /usr/bin/osascript -l JavaScript <<'JXA'
 ObjC.import('Foundation');
 const env = $.NSProcessInfo.processInfo.environment;
 const get = (k) => { const v = env.objectForKey(k); return v ? ObjC.unwrap(v) : ''; };
 
-const installed = get('CU_INST') === '1';
-const running = get('CU_RUN') === '1';
+const installed = get('ACME_INST') === '1';
+const running = get('ACME_RUN') === '1';
 const checks = [];
 let agentVer = null;
 let managerVer = null;
 
-for (const line of get('CU_PKGS').split('\n')) {
+for (const line of get('ACME_PKGS').split('\n')) {
     if (!line.trim()) continue;
     const [id, ver] = line.split('\t');
     checks.push({ name: `Receipt: ${id}`, status: 'ok', detail: ver || 'Installed' });
     if (/manager/i.test(id)) { if (!managerVer && ver) managerVer = ver; }
     else { if (!agentVer && ver) agentVer = ver; }
 }
-for (const line of get('CU_DAEMONS').split('\n')) {
+for (const line of get('ACME_DAEMONS').split('\n')) {
     if (!line.trim()) continue;
     const [lbl, st] = line.split('\t');
     checks.push({ name: `Daemon: ${lbl}`, status: st === 'Running' ? 'ok' : 'warn', detail: st });
 }
 
 const out = !installed
-    ? { state: 'not_installed', healthy: false, version: null, summary: 'ControlUp Edge DX is not installed.', deferred_cleared: false, checks: [] }
+    ? { state: 'not_installed', healthy: false, version: null, summary: 'Acme Endpoint Agent is not installed.', deferred_cleared: false, checks: [] }
     : running
-    ? { state: 'installed', healthy: true, version: agentVer || managerVer, summary: 'ControlUp Edge DX daemon is running.', deferred_cleared: true, checks }
-    : { state: 'installed', healthy: false, version: agentVer || managerVer, summary: 'ControlUp Edge DX is installed, but its daemon is stopped.', deferred_cleared: false, checks };
+    ? { state: 'installed', healthy: true, version: agentVer || managerVer, summary: 'Acme Endpoint Agent daemon is running.', deferred_cleared: true, checks }
+    : { state: 'installed', healthy: false, version: agentVer || managerVer, summary: 'Acme Endpoint Agent is installed, but its daemon is stopped.', deferred_cleared: false, checks };
 
 const ns = $.NSString.stringWithString(JSON.stringify(out));
 ns.writeToFileAtomicallyEncodingError(get('LAB_RESULT_FILE'), true, $.NSUTF8StringEncoding, null);
@@ -824,7 +788,7 @@ for plist in /Library/LaunchDaemons/*.plist; do
     base="$(basename "$plist" .plist)"
     label="$(/usr/libexec/PlistBuddy -c 'Print :Label' "$plist" 2>/dev/null || printf '%s' "$base")"
     case "$label" in com.apple.*) continue ;; esac
-    if printf '%s\n%s\n' "$base" "$label" | grep -qiE 'controlup|avacee|sip'; then
+    if printf '%s\n%s\n' "$base" "$label" | grep -qiE 'com\.acme\.agent|acme-agent'; then
         sudo launchctl bootout system "$plist" 2>/dev/null || sudo launchctl unload -w "$plist" 2>/dev/null || true
         sudo rm -f "$plist"
     fi
@@ -832,17 +796,17 @@ done
 
 # Terminate remaining agent processes without killing this uninstall shell,
 # escalating to SIGKILL after 1 second if needed.
-pids="$(ps -ax -o pid=,args= 2>/dev/null | grep -iE 'controlup|avacee|sipagent' | grep -vE 'testlab-run-|grep' | awk -v s="$$" -v p="$PPID" '$1 != s && $1 != p {print $1}' || true)"
+pids="$(ps -ax -o pid=,args= 2>/dev/null | grep -iE 'acme-agentd|AcmeAgentManager' | grep -vE 'testlab-run-|grep' | awk -v s="$$" -v p="$PPID" '$1 != s && $1 != p {print $1}' || true)"
 if [ -n "$pids" ]; then
     sudo kill -TERM $pids 2>/dev/null || true
     sleep 1
-    pids="$(ps -ax -o pid=,args= 2>/dev/null | grep -iE 'controlup|avacee|sipagent' | grep -vE 'testlab-run-|grep' | awk -v s="$$" -v p="$PPID" '$1 != s && $1 != p {print $1}' || true)"
+    pids="$(ps -ax -o pid=,args= 2>/dev/null | grep -iE 'acme-agentd|AcmeAgentManager' | grep -vE 'testlab-run-|grep' | awk -v s="$$" -v p="$PPID" '$1 != s && $1 != p {print $1}' || true)"
     [ -n "$pids" ] && sudo kill -KILL $pids 2>/dev/null || true
 fi
-sudo rm -rf "/Library/Application Support/ControlUp" "/Library/Logs/ControlUp" \
-            /usr/local/avacee /Applications/ControlUp*.app /tmp/ControlUpEdgeDX.json
+sudo rm -rf "/Library/Application Support/Acme" "/Library/Logs/Acme" \
+            /opt/acme-agent /Applications/Acme*.app /tmp/AcmeEndpointAgent.json
 
-pkgs="$(pkgutil --pkgs 2>/dev/null | grep -iE 'controlup|avacee|sip' | grep -iv '^com\.apple\.' || true)"
+pkgs="$(pkgutil --pkgs 2>/dev/null | grep -iE 'com\.acme\.agent' | grep -iv '^com\.apple\.' || true)"
 ordered="$(printf '%s\n' "$pkgs" | grep -i 'manager' || true; printf '%s\n' "$pkgs" | grep -iv 'manager' || true)"
 for p in $ordered; do
     sudo pkgutil --forget "$p" 2>/dev/null || true
@@ -850,12 +814,12 @@ done
 '''
 
 [[os.mac_os.logs.paths]]
-root = "/Library/Logs/ControlUp"
+root = "/Library/Logs/Acme"
 extensions = [".log", ".txt", ".json", ".xml", ".config"]
 include_rotated = true
 
 [[os.mac_os.logs.paths]]
-root = "/Library/Application Support/ControlUp"
+root = "/Library/Application Support/Acme"
 extensions = [".log", ".txt", ".json", ".xml", ".config"]
 include_rotated = true
 
@@ -864,36 +828,36 @@ root = "/Library/Application Support"
 extensions = [".log", ".txt", ".json", ".xml", ".config"]
 include_rotated = true
 max_depth = 3
-path_regex = '(?i)controlup|avacee'
+path_regex = '(?i)acme-agent|acme'
 
 [[os.mac_os.logs.paths]]
 root = "/Library/Logs"
 extensions = [".log", ".txt", ".json", ".xml", ".config"]
 include_rotated = true
 max_depth = 3
-path_regex = '(?i)controlup|avacee|sip'
+path_regex = '(?i)acme-agent|acme'
 
 [[os.mac_os.logs.paths]]
 root = "/var/log"
 extensions = [".log", ".txt", ".json", ".xml", ".config"]
 include_rotated = true
 max_depth = 3
-path_regex = '(?i)controlup|avacee|sip'
+path_regex = '(?i)acme-agent'
 
 [os.mac_os.logs.native.macos_unified_log]
-output_file = "Unified Log/ControlUp unified.log"
-predicate = 'subsystem CONTAINS[c] "controlup" OR process CONTAINS[c] "sipagent" OR process CONTAINS[c] "AgentManager"'
+output_file = "Unified Log/Acme Agent unified.log"
+predicate = 'subsystem CONTAINS[c] "com.acme.agent" OR process CONTAINS[c] "acme-agentd" OR process CONTAINS[c] "AcmeAgentManager"'
 last = "24h"
 max_bytes = 20971520
 
 # ===========================================================================
-# Bonus Day-2 Custom Actions (beyond legacy install/uninstall/status/logs)
+# Day-2 Custom Actions (beyond install / uninstall / health / logs)
 # ===========================================================================
 
 [[actions]]
 slug = "restart"
 label = "Restart agent"
-description = "Restart ControlUp Edge DX services and recheck health."
+description = "Restart Acme Endpoint Agent services and recheck health."
 confirm = false
 requires_installed = true
 recheck_health = true
@@ -902,10 +866,10 @@ recheck_health = true
 shell = "powershell"
 timeout_secs = 120
 script = '''
-$svcs = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*ControlUp*' -or $_.DisplayName -like '*ControlUp*' })
-if ($svcs.Count -eq 0) { throw 'No ControlUp services found.' }
+$svcs = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*AcmeAgent*' -or $_.DisplayName -like '*Acme*Agent*' })
+if ($svcs.Count -eq 0) { throw 'No Acme Endpoint Agent services found.' }
 foreach ($s in $svcs) { Restart-Service -Name $s.Name -Force }
-Write-Output "Restarted $($svcs.Count) ControlUp service(s)."
+Write-Output "Restarted $($svcs.Count) Acme Endpoint Agent service(s)."
 '''
 
 [actions.os.linux]
@@ -913,8 +877,8 @@ shell = "sh"
 timeout_secs = 120
 script = '''
 set -eu
-systemctl restart avaceesip.service
-echo "Restarted avaceesip.service."
+systemctl restart acme-agent.service
+echo "Restarted acme-agent.service."
 '''
 
 [actions.os.mac_os]
@@ -928,18 +892,18 @@ for plist in /Library/LaunchDaemons/*.plist; do
     base="$(basename "$plist" .plist)"
     label="$(/usr/libexec/PlistBuddy -c 'Print :Label' "$plist" 2>/dev/null || printf '%s' "$base")"
     case "$label" in com.apple.*) continue ;; esac
-    if printf '%s\n%s\n' "$base" "$label" | grep -qiE 'controlup|avacee|sip'; then
+    if printf '%s\n%s\n' "$base" "$label" | grep -qiE 'com\.acme\.agent|acme-agent'; then
         sudo launchctl kickstart -k "system/$label"
         found=1
     fi
 done
-[ "$found" -eq 1 ] || { echo "No ControlUp LaunchDaemons found." >&2; exit 1; }
+[ "$found" -eq 1 ] || { echo "No Acme Endpoint Agent LaunchDaemons found." >&2; exit 1; }
 '''
 
 [[actions]]
 slug = "toggle-debug-logging"
 label = "Set log level"
-description = "Switch Edge DX diagnostic verbosity between info and debug."
+description = "Switch Acme Endpoint Agent diagnostic verbosity between info and debug."
 confirm = false
 requires_installed = true
 recheck_health = false
@@ -958,12 +922,12 @@ timeout_secs = 60
 script = '''
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$cfg = 'C:\ProgramData\ControlUp\AgentManager\settings.json'
+$cfg = 'C:\ProgramData\Acme\EndpointAgent\settings.json'
 if (-not (Test-Path $cfg)) { throw "Settings file not found at $cfg." }
 $obj = Get-Content -Raw $cfg | ConvertFrom-Json
 $obj | Add-Member -NotePropertyName 'log_level' -NotePropertyValue $env:LAB_PARAM_LEVEL -Force
 $obj | ConvertTo-Json -Depth 6 | Set-Content -Path $cfg -Encoding UTF8
-Write-Output "Set ControlUp log_level=$($env:LAB_PARAM_LEVEL)."
+Write-Output "Set Acme Endpoint Agent log_level=$($env:LAB_PARAM_LEVEL)."
 '''
 
 [actions.os.linux]
@@ -971,7 +935,7 @@ shell = "sh"
 timeout_secs = 60
 script = '''
 set -eu
-cfg="/usr/local/avacee/sip_agent/settings.json"
+cfg="/etc/acme-agent/settings.json"
 [ -f "$cfg" ] || { echo "Settings file not found at $cfg." >&2; exit 1; }
 python3 - "$cfg" "$LAB_PARAM_LEVEL" <<'PY'
 import json, sys
@@ -982,8 +946,8 @@ data["log_level"] = level
 with open(path, "w", encoding="utf-8") as fh:
     json.dump(data, fh, indent=2)
 PY
-systemctl restart avaceesip.service
-echo "Set ControlUp log_level=$LAB_PARAM_LEVEL and restarted avaceesip.service."
+systemctl restart acme-agent.service
+echo "Set Acme Endpoint Agent log_level=$LAB_PARAM_LEVEL and restarted acme-agent.service."
 '''
 
 [actions.os.mac_os]
@@ -991,7 +955,7 @@ shell = "sh"
 timeout_secs = 60
 script = '''
 set -eu
-cfg="/Library/Application Support/ControlUp/AgentManager/settings.json"
+cfg="/Library/Application Support/Acme/EndpointAgent/settings.json"
 [ -f "$cfg" ] || { echo "Settings file not found at $cfg." >&2; exit 1; }
 sudo /usr/bin/osascript -l JavaScript - "$cfg" "$LAB_PARAM_LEVEL" <<'JXA'
 ObjC.import('Foundation');
@@ -1004,5 +968,5 @@ function run(argv) {
         .writeToFileAtomicallyEncodingError(path, true, $.NSUTF8StringEncoding, null);
 }
 JXA
-echo "Set ControlUp log_level=$LAB_PARAM_LEVEL."
+echo "Set Acme Endpoint Agent log_level=$LAB_PARAM_LEVEL."
 '''

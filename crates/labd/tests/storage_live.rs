@@ -19,7 +19,7 @@ const INSTANCE: &str = "storage-live-test";
 
 fn live_test_root() -> PathBuf {
     let root = std::env::var("LAB_TEST_ROOT").map_or_else(
-        |_| PathBuf::from("/srv/controlup/test-scratch"),
+        |_| PathBuf::from("/srv/testlab/test-scratch"),
         PathBuf::from,
     );
     assert!(

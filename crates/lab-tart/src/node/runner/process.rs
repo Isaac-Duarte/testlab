@@ -28,7 +28,7 @@ pub(super) const GUEST_VIRTIOFS_DIR: &str = "/Volumes/My Shared Files/testlab-xf
 const MAX_EXEC_CAPTURE_BYTES: usize = 256 * 1024;
 
 /// Create `dir` (and parents) and restrict `dir` itself to `0700` on Unix so staged guest
-/// files (such as ControlUp registration configs) are never readable by other local users.
+/// files (such as pack registration configs) are never readable by other local users.
 pub(crate) async fn ensure_private_dir(dir: &std::path::Path) -> Result<(), RpcError> {
     tokio::fs::create_dir_all(dir)
         .await

@@ -2731,19 +2731,19 @@ mod tests {
     use super::*;
 
     const REFERENCE_PACK_TOML: &str =
-        include_str!("../../../docs/examples/controlup-edge-dx.pack.toml");
+        include_str!("../../../docs/examples/endpoint-agent.pack.toml");
 
     #[test]
-    fn reference_controlup_pack_parses_validates_and_roundtrips() {
+    fn reference_endpoint_agent_pack_parses_validates_and_roundtrips() {
         let manifest = PackManifest::from_toml(REFERENCE_PACK_TOML)
-            .expect("reference ControlUp Edge DX pack TOML should parse");
+            .expect("reference Acme Endpoint Agent pack TOML should parse");
         manifest
             .validate()
-            .expect("reference ControlUp Edge DX pack should pass validation");
+            .expect("reference Acme Endpoint Agent pack should pass validation");
 
         assert_eq!(manifest.schema_version, 1);
-        assert_eq!(manifest.slug, "controlup-edge-dx");
-        assert_eq!(manifest.name, "ControlUp Edge DX");
+        assert_eq!(manifest.slug, "endpoint-agent");
+        assert_eq!(manifest.name, "Acme Endpoint Agent");
         assert_eq!(manifest.version, "1.0.0");
         assert_eq!(manifest.category, "endpoint-agent");
         assert!(manifest.health.on_revert);
@@ -2793,7 +2793,7 @@ mod tests {
         assert!(win.uninstall.is_some());
         assert_eq!(win.guided.as_ref().unwrap().steps.len(), 3);
         let win_logs = win.logs.as_ref().unwrap();
-        assert_eq!(win_logs.paths.len(), 5);
+        assert_eq!(win_logs.paths.len(), 3);
         assert!(
             win_logs
                 .native
@@ -2812,7 +2812,7 @@ mod tests {
         );
         assert!(linux.pre_image_generalize.is_some());
         let linux_logs = linux.logs.as_ref().unwrap();
-        assert_eq!(linux_logs.paths.len(), 4);
+        assert_eq!(linux_logs.paths.len(), 3);
         assert!(
             linux_logs
                 .native

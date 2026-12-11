@@ -369,7 +369,7 @@ async fn imported_machines_are_never_touched() {
     })
     .await;
     app.provider.add_existing(
-        "win11-controlup",
+        "win11-legacy",
         MachineState::Running,
         Resources {
             vcpus: 2,

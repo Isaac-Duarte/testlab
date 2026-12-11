@@ -2,11 +2,11 @@
 //! guest agent, Make base image and its job log, the clean
 //! snapshot of a clone of it, and Secure Boot in new clones.
 //!
-//! `LAB_TEST_ROOT=/srv/controlup/test-scratch/job-progress cargo test -p labd --test job_progress_and_windows_live -- --ignored --nocapture --test-threads=1`
+//! `LAB_TEST_ROOT=/srv/testlab/test-scratch/job-progress cargo test -p labd --test job_progress_and_windows_live -- --ignored --nocapture --test-threads=1`
 //!
 //! * `w26_golden`: builds `$LAB_TEST_ROOT/cache/w26-win11-24h2-golden.qcow2` (once) with this
 //!   labd's templates from `LAB_WIN_ISO` / `LAB_VIRTIO_ISO` (defaults: the ISOs in
-//!   `/srv/controlup/iso`, read only), and checks its job log has "Still …" heartbeats and no
+//!   `/srv/testlab/iso`, read only), and checks its job log has "Still …" heartbeats and no
 //!   host paths.
 //! * `w26_win11`: on the cached golden: a clone (Secure Boot on), Restart (the job waits for
 //!   the guest agent; Check status right after works), Make base image (percent progress, no
@@ -53,7 +53,7 @@ const GIB: u64 = 1 << 30;
 
 fn test_root() -> PathBuf {
     let root = std::env::var("LAB_TEST_ROOT").map_or_else(
-        |_| PathBuf::from("/srv/controlup/test-scratch"),
+        |_| PathBuf::from("/srv/testlab/test-scratch"),
         PathBuf::from,
     );
     assert!(
@@ -338,7 +338,7 @@ fn check_disk(need: u64) {
 /// Register the installer + virtio ISOs, build the golden image, copy it into the cache.
 async fn build_golden_into_cache(catalog_id: &str, iso: &str) {
     let virtio = std::env::var("LAB_VIRTIO_ISO")
-        .unwrap_or_else(|_| "/srv/controlup/iso/virtio-win.iso".to_owned());
+        .unwrap_or_else(|_| "/srv/testlab/iso/virtio-win.iso".to_owned());
     let l = start(&format!("w26-golden-{catalog_id}")).await;
     for (id, path) in [(catalog_id, iso), ("virtio-win", virtio.as_str())] {
         let job = api(
@@ -728,7 +728,7 @@ const WIN11: &str = "win11-24h2";
 
 fn win11_iso() -> String {
     std::env::var("LAB_WIN_ISO")
-        .unwrap_or_else(|_| "/srv/controlup/iso/Windows11_Client_x64_en-us_26300.iso".to_owned())
+        .unwrap_or_else(|_| "/srv/testlab/iso/Windows11_Client_x64_en-us_26300.iso".to_owned())
 }
 
 /// Fix 1: the Windows 11 golden build (the one build of this run), with heartbeat lines in

@@ -4,16 +4,16 @@
 //!
 //! * `win11_test_golden`: makes sure a Windows 11 test golden image is cached at
 //!   `$LAB_TEST_ROOT/cache/win11-24h2-golden.qcow2`; builds it (about 20-45 minutes, 8 GB RAM)
-//!   from `LAB_WIN_ISO` / `LAB_VIRTIO_ISO` (defaults: the ISOs in `/srv/controlup/iso`, read
+//!   from `LAB_WIN_ISO` / `LAB_VIRTIO_ISO` (defaults: the ISOs in `/srv/testlab/iso`, read
 //!   only) when it isn't. The build VM is named `tl-test-golden-*`.
 //! * `windows_machine_to_base_image`: clones the cached golden, changes the clone (a file, a
-//!   registry key, optionally the ControlUp agent with a fake tenant and ONLYSTARTONBOOT),
+//!   registry key, optionally the endpoint agent pack with a fake tenant and ONLYSTARTONBOOT),
 //!   makes a base image from it while it runs, checks the source machine is back as it was,
 //!   clones the new image and checks the clone: new host name, signed-in desktop, the
 //!   change present, guest agent working. At most two Windows VMs run at once.
 //!
 //! Only `tl-test-*` domains are created, and removed again. Scratch data goes to
-//! `$LAB_TEST_ROOT/work/` (default `/srv/controlup/test-scratch`) and is deleted unless
+//! `$LAB_TEST_ROOT/work/` (default `/srv/testlab/test-scratch`) and is deleted unless
 //! `LAB_LIVE_KEEP` is set. The cached golden stays until you delete `$LAB_TEST_ROOT/cache`.
 
 #![expect(
@@ -45,7 +45,7 @@ const CATALOG_ID: &str = "win11-24h2";
 
 fn test_root() -> PathBuf {
     let root = std::env::var("LAB_TEST_ROOT").map_or_else(
-        |_| PathBuf::from("/srv/controlup/test-scratch"),
+        |_| PathBuf::from("/srv/testlab/test-scratch"),
         PathBuf::from,
     );
     assert!(
@@ -214,9 +214,9 @@ fn provider(l: &Live) -> Arc<dyn Provider> {
 /// Build the test golden through the API and copy it into the cache.
 async fn build_golden_into_cache() {
     let win = std::env::var("LAB_WIN_ISO")
-        .unwrap_or_else(|_| "/srv/controlup/iso/Windows11_Client_x64_en-us_26300.iso".to_owned());
+        .unwrap_or_else(|_| "/srv/testlab/iso/Windows11_Client_x64_en-us_26300.iso".to_owned());
     let virtio = std::env::var("LAB_VIRTIO_ISO")
-        .unwrap_or_else(|_| "/srv/controlup/iso/virtio-win.iso".to_owned());
+        .unwrap_or_else(|_| "/srv/testlab/iso/virtio-win.iso".to_owned());
     let l = start("golden").await;
     for (id, path) in [(CATALOG_ID, &win), ("virtio-win", &virtio)] {
         let job = api(
@@ -462,7 +462,7 @@ async fn windows_machine_to_base_image() {
     )
     .await;
 
-    // 2. The ControlUp agent with an obviously fake tenant, to start on first boot.
+    // 2. The endpoint agent pack with an obviously fake tenant, to start on first boot.
     if with_agent {
         let p = api(
             &l.router,
@@ -696,12 +696,12 @@ async fn windows_machine_to_base_image() {
         let svc = guest_ps(
             &l,
             &cvm,
-            "Get-Service | Where-Object { $_.DisplayName -like '*ControlUp*' } | ForEach-Object { \"$($_.DisplayName): $($_.Status)\" }",
+            "Get-Service | Where-Object { $_.DisplayName -like '*Acme*Agent*' } | ForEach-Object { \"$($_.DisplayName): $($_.Status)\" }",
             Duration::from_secs(60),
         )
         .await;
-        eprintln!("clone ControlUp services:\n{svc}");
-        assert!(svc.contains("ControlUp"), "{svc}");
+        eprintln!("clone endpoint agent services:\n{svc}");
+        assert!(svc.contains("Acme"), "{svc}");
     }
 
     // 6. Clean up: the image can't go while the clone uses it.

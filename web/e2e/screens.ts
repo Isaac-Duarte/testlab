@@ -18,8 +18,8 @@ export const LONG = {
 	/** Member who owns nothing: sees the shared machine read-only (notes as text). */
 	viewer: 'priyanka.venkataraghavan-subramanian@qa-automation.example.com',
 	/** Machine names: with dashes, and one long word with nowhere to break. */
-	shared: 'ubuntu-2404-controlup-agent-proxy-regression-01',
-	unbroken: 'ubuntuserver2404controlupagentregressionsuite01',
+	shared: 'ubuntu-2404-endpoint-agent-proxy-regression-01',
+	unbroken: 'ubuntuserver2404endpointagentregressionsuite01',
 	profile: 'Customer escalation repro: EMEA production tenant with proxy (2)'
 } as const;
 
@@ -296,9 +296,7 @@ export const SCREENS: Screen[] = [
 			await page.getByRole('button', { name: 'Next: review and name' }).click();
 			await page.getByLabel('Machine name').fill('agent');
 			await page.getByLabel('How many').fill('2');
-			await expect(
-				page.getByText('Creates agent-1 to agent-2. The names also appear in ControlUp.')
-			).toBeVisible();
+			await expect(page.getByText('Creates agent-1 to agent-2.')).toBeVisible();
 		}
 	}
 ];

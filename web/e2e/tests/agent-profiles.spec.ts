@@ -73,7 +73,7 @@ test('create a profile, edit it, use it for a new machine; a used profile can’
 	await page.goto('/machines/new');
 	await page.getByRole('button', { name: 'Next: size' }).click();
 	await page.getByRole('button', { name: 'Next: agent' }).click();
-	const agents = page.getByRole('radiogroup', { name: 'ControlUp agent' });
+	const agents = page.getByRole('radiogroup', { name: 'Software packs' });
 	await expect(agents.getByRole('radio', { name: /^Lab tenant/ })).toHaveAttribute(
 		'aria-disabled',
 		'true'
@@ -149,7 +149,7 @@ test('bad input says what’s wrong before saving; labd’s refusal is shown too
 	const create = form.getByRole('button', { name: 'Create profile' });
 	const problem = form.getByRole('status');
 	const TENANT =
-		'Enter the tenant as the ControlUp console shows it, without https://, slashes or spaces.';
+		'Enter the tenant as the management console shows it, without https://, slashes or spaces.';
 
 	// A pasted URL, a trailing slash, spaces.
 	await expect(problem).toHaveText(TENANT);

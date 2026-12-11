@@ -10,7 +10,7 @@
 //!   through guacd (needs guacd on `LABD_GUACD_ADDR`, default 127.0.0.1:4822).
 //!
 //! Only `tl-test-*` (clones) and `tl-golden-*` (build) domains are created, and removed
-//! again. Scratch data goes to `$LAB_TEST_ROOT/work/` (default `/srv/controlup/test-scratch`) and is deleted.
+//! again. Scratch data goes to `$LAB_TEST_ROOT/work/` (default `/srv/testlab/test-scratch`) and is deleted.
 
 #![expect(
     clippy::print_stderr,
@@ -39,11 +39,11 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::ServiceExt;
 
 const URI: &str = "qemu:///system";
-/// Scratch root: `$LAB_TEST_ROOT` or `/srv/controlup/test-scratch`; a root inside
+/// Scratch root: `$LAB_TEST_ROOT` or `/srv/testlab/test-scratch`; a root inside
 /// production data is refused.
 fn test_root() -> PathBuf {
     let root = std::env::var("LAB_TEST_ROOT").map_or_else(
-        |_| PathBuf::from("/srv/controlup/test-scratch"),
+        |_| PathBuf::from("/srv/testlab/test-scratch"),
         PathBuf::from,
     );
     assert!(

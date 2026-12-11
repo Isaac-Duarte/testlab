@@ -13,6 +13,7 @@ pub mod images;
 pub mod login;
 pub mod machines;
 pub mod network;
+pub mod nodes;
 pub mod packs;
 
 use std::io::Write;
@@ -139,9 +140,10 @@ pub(crate) async fn dispatch_api(
         Command::Me => host::me(ctx).await?,
         Command::Capacity => host::capacity(ctx).await?,
         Command::Nodes => host::nodes(ctx).await?,
+        Command::Node { command } => nodes::run(ctx, command).await?,
         Command::Catalog => host::catalog(ctx).await?,
         Command::Jobs { machine } => host::jobs(ctx, machine).await?,
-        Command::Machines { all } => machines::list(ctx, all).await?,
+        Command::Machines { all, node } => machines::list(ctx, all, node).await?,
         Command::Machine { machine } => machines::show(ctx, &machine).await?,
         Command::Create {
             name,
@@ -155,6 +157,7 @@ pub(crate) async fn dispatch_api(
             no_clean_snapshot,
             expires,
             net,
+            node,
             count,
             wait,
         } => {
@@ -172,6 +175,7 @@ pub(crate) async fn dispatch_api(
                     no_clean_snapshot,
                     expires,
                     net,
+                    node,
                     count,
                     wait,
                 },

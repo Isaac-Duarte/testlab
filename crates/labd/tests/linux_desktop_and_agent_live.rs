@@ -55,7 +55,16 @@ const TENANT: &str = "l12-fake-tenant";
 const CODE: &str = "L12-FAKE-CODE-7Q2W9";
 
 fn test_root() -> PathBuf {
-    lab_libvirt::testing::live_test_root()
+    let root = std::env::var("LAB_TEST_ROOT").map_or_else(
+        |_| PathBuf::from("/srv/controlup/test-scratch"),
+        PathBuf::from,
+    );
+    assert!(
+        !root.starts_with("/var/lib/testlab"),
+        "refusing live test root inside production data: {}",
+        root.display()
+    );
+    root
 }
 
 /// Wait until the host has `gib` GB of memory available (other live tests share the host).
@@ -176,10 +185,13 @@ async fn start(tag: &str) -> Live {
     config.validate().unwrap();
     let db = labd::db::open(&config.database_url).await.unwrap();
     let instance = labd::db::instance_id(&db).await.unwrap();
-    let (nodes, libvirt) = labd::providers::build_nodes_with_libvirt(&config, &db, &instance)
+    let nodes = labd::providers::build_nodes(&config, &db, &instance)
         .await
         .unwrap();
-    assert!(libvirt.is_some(), "libvirt isn't reachable at {URI}");
+    assert!(
+        nodes.first_for_provider(ProviderKind::Libvirt).is_some(),
+        "no libvirt worker node enrolled for live test"
+    );
     let mut lib = ImageLibrary::new(Catalog::embedded().clone(), data_dir.clone());
     lib.build_prefix = format!("{OURS}golden-");
     let state = AppState::new(Deps {

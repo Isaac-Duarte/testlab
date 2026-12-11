@@ -132,7 +132,7 @@ async fn windows_build_heartbeats_and_finishes_without_openssh() {
             std::fs::create_dir_all(&d).unwrap();
             let out = std::process::Command::new("qemu-img")
                 .args(["create", "-q", "-f", "qcow2"])
-                .arg(d.join(lab_libvirt::plan::DISK_FILE))
+                .arg(d.join("disk0.qcow2"))
                 .arg("1M")
                 .output()
                 .unwrap();

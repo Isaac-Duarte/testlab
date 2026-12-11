@@ -26,8 +26,8 @@ use crate::images::download::human_bytes;
 use crate::images::store as image_store;
 use crate::jobs::JobCtx;
 use crate::services::machines::{
-    FORCE_STOP_HINT, admit, audit, check_disk_quota, check_running_quota, emit_machine,
-    load_manageable, node_for_machine, node_for_provider, refresh_state, set_state,
+    FORCE_STOP_HINT, audit, check_disk_quota, check_running_quota, emit_machine, load_manageable,
+    node_for_machine, node_for_provider, refresh_state, set_state,
 };
 use crate::state::AppState;
 
@@ -458,8 +458,8 @@ pub async fn restore_machine(
     };
     st.jobs.ensure_idle(id)?;
     let target_node = match node_for_machine(st, &m).await {
-        Ok(n) => n,
-        Err(_) => node_for_provider(st, m.provider)?,
+        Ok(n) if n.is_schedulable_online() => n,
+        _ => node_for_provider(st, m.provider)?,
     };
     let target_node_id = target_node.id.clone();
     let provider = target_node.provider();
@@ -478,7 +478,15 @@ pub async fn restore_machine(
     let start = req.start.unwrap_or(false);
     if start {
         check_running_quota(&owner, user, &owned, Some(id), &m.resources)?;
-        admit(st, m.resources.memory_mib, Some(id)).await?;
+        crate::services::machines::admit_node(
+            st,
+            &target_node,
+            m.resources.memory_mib,
+            1,
+            0,
+            Some(id),
+        )
+        .await?;
     }
     let golden = manifest
         .export

@@ -24,11 +24,19 @@ use crate::state::AppState;
 pub async fn list_machines(
     State(st): State<AppState>,
     user: CurrentUser,
-    ApiQuery(_q): ApiQuery<ListMachinesQuery>,
+    ApiQuery(q): ApiQuery<ListMachinesQuery>,
 ) -> AppResult<ApiJson<Vec<Machine>>> {
     let mut ms = svc::list_machines(&st).await?;
     // Hide imported machines (and out-of-prefix machines) from Bearer API tokens, matching `load_visible`.
     ms.retain(|m| user.check_machine_prefix(m).is_ok());
+    if let Some(node_id) = q
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ms.retain(|m| m.node_id == node_id);
+    }
     Ok(ApiJson(ms))
 }
 

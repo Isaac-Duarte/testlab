@@ -16,9 +16,8 @@ use super::parse::{
     TartGetInfo, TartListEntry, is_vm_limit_error, parse_vnc_url_line, validate_safe_ident,
 };
 use super::{RealTartRunner, TartRunner as _};
-use crate::hub::lock_unpoison;
 use crate::node::config::NetworkMode;
-use crate::protocol::RpcError;
+use crate::{RpcError, lock_unpoison};
 
 /// Name of the VirtioFS share mounted inside Tart guests at `/Volumes/My Shared Files/testlab-xfer`.
 pub(super) const VIRTIOFS_SHARE_NAME: &str = "testlab-xfer";

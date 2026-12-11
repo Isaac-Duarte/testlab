@@ -13,6 +13,8 @@ pub const MAX_HTTP_IN_FLIGHT: usize = 256;
 pub const MAX_SSE_STREAMS: usize = 32;
 /// Maximum concurrent `/api/console/ws` Guacamole WebSocket tunnels before returning `503`.
 pub const MAX_CONSOLE_WS: usize = 16;
+/// Maximum concurrent `/api/node/ws` worker node WebSocket sessions before returning `503`.
+pub const MAX_NODE_WS: usize = 256;
 
 use crate::auth::IdentityResolver;
 use crate::auth_local::{LocalAuthState, SessionRevocationHub};
@@ -71,12 +73,16 @@ pub struct Inner {
     pub local_auth: Arc<LocalAuthState>,
     /// Optional Phase 5 OIDC + PKCE client manager (`[auth.oidc]`).
     pub oidc: Option<Arc<OidcAuth>>,
+    /// Dedicated IP rate limiter for `POST /api/node/join` failures (`5 fails / 5 min`, §8.1).
+    pub node_join_failures: crate::ratelimit::RateLimiter,
     /// Global in-flight HTTP request concurrency cap.
     pub http_concurrency: Arc<Semaphore>,
     /// Active `/api/events` SSE stream concurrency cap.
     pub sse_concurrency: Arc<Semaphore>,
     /// Active `/api/console/ws` Guacamole tunnel concurrency cap.
     pub ws_concurrency: Arc<Semaphore>,
+    /// Dedicated `/api/node/ws` worker session concurrency cap (outside `http_concurrency`, §8.2).
+    pub node_ws_concurrency: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -151,9 +157,14 @@ impl AppState {
             session_revocations: Arc::new(SessionRevocationHub::default()),
             local_auth: Arc::new(LocalAuthState::default()),
             oidc,
+            node_join_failures: crate::ratelimit::RateLimiter::new(
+                5,
+                std::time::Duration::from_secs(300),
+            ),
             http_concurrency: Arc::new(Semaphore::new(MAX_HTTP_IN_FLIGHT)),
             sse_concurrency: Arc::new(Semaphore::new(MAX_SSE_STREAMS)),
             ws_concurrency: Arc::new(Semaphore::new(MAX_CONSOLE_WS)),
+            node_ws_concurrency: Arc::new(Semaphore::new(MAX_NODE_WS)),
         }))
     }
 }

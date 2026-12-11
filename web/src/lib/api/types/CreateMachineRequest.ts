@@ -49,4 +49,8 @@ base_image_id?: string,
  * Network condition; omit for normal. Applied once initial machine setup
  * (clean snapshot and automatic software pack installs) completes.
  */
-network_condition?: NetworkCondition, };
+network_condition?: NetworkCondition, 
+/**
+ * Optional target compute node id to pin placement to (omit for automatic scheduling).
+ */
+node_id?: string, };

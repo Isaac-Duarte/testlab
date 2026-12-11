@@ -28,19 +28,124 @@
 //!    `ReadWritePaths`), start labd, run `labctl doctor`, and the command that removes the
 //!    old copy, which is kept until you've checked everything.
 
-use std::collections::HashSet;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, bail};
 use lab_core::StorageKind;
-use lab_libvirt::storage::SavedDefinition;
 
 use super::copy::{self, Entry};
 use super::{MARGIN_BYTES, label};
 use crate::config::Config;
 use crate::images::download::human_bytes;
+
+/// Saved VM domain XML definition (pure controller data model, decoupled from `lab-libvirt`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedDefinition {
+    pub name: String,
+    pub xml: String,
+    pub snapshots: Vec<(String, bool)>,
+}
+
+impl SavedDefinition {
+    /// Return a copy of this definition with every matching path prefix rewritten.
+    #[must_use]
+    pub fn rewritten(&self, map: &[(PathBuf, PathBuf)]) -> Self {
+        Self {
+            name: self.name.clone(),
+            xml: rewrite_xml_paths(&self.xml, map),
+            snapshots: self
+                .snapshots
+                .iter()
+                .map(|(xml, current)| (rewrite_xml_paths(xml, map), *current))
+                .collect(),
+        }
+    }
+}
+
+/// Replace path prefixes in XML strings (`map` is `(old folder, new folder)`).
+pub fn rewrite_xml_paths(xml: &str, map: &[(PathBuf, PathBuf)]) -> String {
+    let mut pairs: Vec<(String, String)> = map
+        .iter()
+        .map(|(o, n)| {
+            (
+                lab_core::xml::esc(o.to_string_lossy().trim_end_matches('/')),
+                lab_core::xml::esc(n.to_string_lossy().trim_end_matches('/')),
+            )
+        })
+        .filter(|(o, _)| !o.is_empty())
+        .collect();
+    pairs.sort_by_key(|(o, _)| std::cmp::Reverse(o.len()));
+    let bytes = xml.as_bytes();
+    let mut out = String::with_capacity(xml.len());
+    let mut i = 0;
+    let mut last = 0;
+    while i < bytes.len() {
+        let starts_value = i > 0 && matches!(bytes[i - 1], b'"' | b'\'' | b'>');
+        if starts_value && bytes[i] == b'/' {
+            let hit = pairs.iter().find(|(o, _)| {
+                xml[i..].starts_with(o.as_str())
+                    && matches!(bytes.get(i + o.len()), Some(b'/' | b'"' | b'\'' | b'<'))
+            });
+            if let Some((o, n)) = hit {
+                out.push_str(&xml[last..i]);
+                out.push_str(n);
+                i += o.len();
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&xml[last..]);
+    out
+}
+
+/// Read the backing-file path and format of a qcow2 image via `qemu-img info --output=json`.
+fn backing_of(path: &Path) -> anyhow::Result<Option<(String, String)>> {
+    let out = std::process::Command::new("qemu-img")
+        .args(["info", "--output=json", "-U", "--"])
+        .arg(path)
+        .output()
+        .with_context(|| format!("failed to run qemu-img info on {}", path.display()))?;
+    if !out.status.success() {
+        bail!(
+            "qemu-img info failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .with_context(|| format!("invalid qemu-img JSON for {}", path.display()))?;
+    let Some(backing) = val.get("backing-filename").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    let fmt = val
+        .get("backing-filename-format")
+        .and_then(|v| v.as_str())
+        .unwrap_or("qcow2");
+    Ok(Some((backing.to_owned(), fmt.to_owned())))
+}
+
+/// Re-point a qcow2 overlay's backing header without modifying data (`qemu-img rebase -u`).
+fn rebase_unsafe(path: &Path, backing: &Path, format: &str) -> anyhow::Result<()> {
+    let out = std::process::Command::new("qemu-img")
+        .args(["rebase", "-u", "-F", format, "-b"])
+        .arg(backing)
+        .arg("--")
+        .arg(path)
+        .output()
+        .with_context(|| format!("failed to run qemu-img rebase on {}", path.display()))?;
+    if !out.status.success() {
+        bail!(
+            "qemu-img rebase failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
 
 /// What to move.
 #[derive(Debug, Clone)]
@@ -70,7 +175,7 @@ pub trait Domains {
     fn apply(&self, def: &SavedDefinition) -> anyhow::Result<()>;
 }
 
-/// No hypervisor configured (dev setups with the fake provider).
+/// No local hypervisor domains (pure-controller `labd` storage migration).
 pub struct NoDomains;
 
 impl Domains for NoDomains {
@@ -82,67 +187,6 @@ impl Domains for NoDomains {
     }
     fn apply(&self, def: &SavedDefinition) -> anyhow::Result<()> {
         bail!("no hypervisor to define {} on", def.name)
-    }
-}
-
-/// The real host's libvirt.
-pub struct LibvirtDomains {
-    host: lab_libvirt::storage::Host,
-    prefix: String,
-    instance: String,
-    /// `backend_refs` in labd's database (legacy domains without an instance id are ours
-    /// only if listed here).
-    known: HashSet<String>,
-}
-
-impl LibvirtDomains {
-    pub fn connect(uri: &str, instance: &str, known: HashSet<String>) -> anyhow::Result<Self> {
-        let host = lab_libvirt::storage::Host::connect(uri).map_err(|e| anyhow!("{e}"))?;
-        Ok(Self {
-            host,
-            prefix: lab_libvirt::LibvirtConfig::new(PathBuf::new()).name_prefix,
-            instance: instance.to_owned(),
-            known,
-        })
-    }
-}
-
-impl Domains for LibvirtDomains {
-    fn list(&self) -> anyhow::Result<Vec<DomainInfo>> {
-        use lab_libvirt::guard::DomainClass;
-        let mut out = Vec::new();
-        for (name, running) in self.host.domains().map_err(|e| anyhow!("{e}"))? {
-            let class = self
-                .host
-                .class(&name, &self.prefix, &self.instance)
-                .map_err(|e| anyhow!("{e}"))?;
-            let ours = match class {
-                DomainClass::Ours => true,
-                DomainClass::Legacy => self.known.contains(&name),
-                _ => false,
-            };
-            let def = self
-                .host
-                .read_definition(&name)
-                .map_err(|e| anyhow!("{e}"))?;
-            let mut files = lab_libvirt::storage::referenced_files(&def.xml).unwrap_or_default();
-            for (x, _) in &def.snapshots {
-                files.extend(lab_libvirt::storage::referenced_files(x).unwrap_or_default());
-            }
-            out.push(DomainInfo {
-                name,
-                running,
-                ours,
-                files,
-            });
-        }
-        Ok(out)
-    }
-    fn read(&self, name: &str) -> anyhow::Result<SavedDefinition> {
-        self.host.read_definition(name).map_err(|e| anyhow!("{e}"))
-    }
-    fn apply(&self, def: &SavedDefinition) -> anyhow::Result<()> {
-        self.host.apply_definition(def).map_err(|e| anyhow!("{e}"))
     }
 }
 
@@ -489,9 +533,7 @@ pub fn rebase_copies(p: &Plan) -> anyhow::Result<usize> {
         if !is_qcow2(&f) {
             continue;
         }
-        let Some((backing, fmt)) =
-            lab_libvirt::storage::backing_of(&f).map_err(|e| anyhow!("{e}"))?
-        else {
+        let Some((backing, fmt)) = backing_of(&f)? else {
             continue;
         };
         let b = Path::new(&backing);
@@ -503,7 +545,7 @@ pub fn rebase_copies(p: &Plan) -> anyhow::Result<usize> {
         if let Some(nb) = moved(b, &p.from, &p.to) {
             // Keep the original modification time (rebase writes the header).
             let mtime = std::fs::metadata(&f).and_then(|m| m.modified()).ok();
-            lab_libvirt::storage::rebase_unsafe(&f, &nb, &fmt).map_err(|e| anyhow!("{e}"))?;
+            rebase_unsafe(&f, &nb, &fmt)?;
             if let (Some(t), Ok(h)) = (mtime, std::fs::File::options().write(true).open(&f)) {
                 let _ = h.set_modified(t);
             }
@@ -558,7 +600,7 @@ pub fn rewrite_json(v: &mut serde_json::Value, map: &[(PathBuf, PathBuf)]) -> bo
                     .find_map(|(f, t)| moved(Path::new(s.as_str()), f, t))
                     .map(|p| p.to_string_lossy().into_owned())
             } else if s.contains('<') {
-                let x = lab_libvirt::storage::rewrite_paths(s, map);
+                let x = rewrite_xml_paths(s, map);
                 (x != *s).then_some(x)
             } else {
                 None
@@ -962,7 +1004,7 @@ mod tests {
                 .iter()
                 .find(|d| d.name == name)
                 .cloned()
-                .ok_or_else(|| anyhow!("no {name}"))
+                .ok_or_else(|| anyhow::anyhow!("no {name}"))
         }
         fn apply(&self, def: &SavedDefinition) -> anyhow::Result<()> {
             if self.fail_apply.as_deref() == Some(def.name.as_str()) {

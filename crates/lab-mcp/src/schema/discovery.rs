@@ -9,7 +9,12 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "host_capacity",
-            description: "Inspect host CPU, RAM, disk, and storage capacity before creating VMs.",
+            description: "Inspect cluster storage locations and per-node compute capacity (RAM, disk, CPU, draining state, capabilities, cached images) before creating VMs.",
+            input_schema: empty_object(),
+        },
+        ToolDefinition {
+            name: "list_nodes",
+            description: "List enrolled compute nodes with online/offline status, arch, supported OS families, draining/schedulable flags, capabilities, version status, and live hardware capacity.",
             input_schema: empty_object(),
         },
         ToolDefinition {
@@ -24,14 +29,18 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "list_machines",
-            description: "List Testlab machines, optionally filtered by power state or ownership. When a machine prefix is configured, results are scoped to that prefix by default.",
+            description: "List Testlab machines, optionally filtered by power state, compute node_id, or ownership. When a machine prefix is configured, results are scoped to that prefix by default.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "state": {
                         "type": "string",
-                        "enum": ["creating", "stopped", "starting", "running", "paused", "stopping", "deleting", "error", "unknown", "archived"],
+                        "enum": ["creating", "stopped", "starting", "running", "paused", "hibernated", "stopping", "deleting", "error", "unknown", "archived"],
                         "description": "Optional machine state filter."
+                    },
+                    "node_id": {
+                        "type": "string",
+                        "description": "Optional compute node id filter (see list_nodes)."
                     },
                     "mine_only": {
                         "type": "boolean",

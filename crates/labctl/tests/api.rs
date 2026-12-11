@@ -815,6 +815,7 @@ async fn client_guest_ops_and_extended_methods() {
             expires_in_days: None,
             base_image_id: None,
             network_condition: None,
+            node_id: None,
         })
         .await
         .unwrap();
@@ -1618,14 +1619,26 @@ async fn resize_stopped_and_running_with_restart() {
 async fn nodes_command_and_capacity_with_nodes() {
     use axum::Json;
     use axum::routing::get;
-    use lab_core::{HostCapacity, NodeCapacity, NodeInfo, NodeStatus, ProviderKind};
+    use lab_core::{
+        HostCapacity, NodeCapabilities, NodeCapacity, NodeInfo, NodeStatus, NodeVersionStatus,
+        OsFamily, ProviderKind,
+    };
 
     let online = NodeInfo {
         id: "mac-node".into(),
         name: "MacBook Pro".into(),
         provider: ProviderKind::Tart,
+        arch: "aarch64".into(),
+        supported_os: vec![OsFamily::MacOs],
         status: NodeStatus::Online,
+        draining: false,
+        schedulable: true,
+        memory_reserve_mib: 16_384,
+        max_vms: Some(2),
+        labels: vec!["apple-silicon".into()],
+        capabilities: NodeCapabilities::default(),
         version: Some("0.1.0".into()),
+        version_status: NodeVersionStatus::UpToDate,
         last_seen_at: Some(time::OffsetDateTime::UNIX_EPOCH),
         capacity: Some(NodeCapacity {
             hostname: "macbook-pro.local".into(),
@@ -1702,7 +1715,7 @@ async fn nodes_command_and_capacity_with_nodes() {
     let empty_url = serve(empty_router).await;
     let o = labctl(&empty_url, &["nodes"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(o.stdout, "No remote compute nodes configured.\n");
+    assert_eq!(o.stdout, "No compute nodes registered.\n");
 }
 
 #[tokio::test]
@@ -1802,4 +1815,113 @@ async fn clone_machine_and_snapshot_via_cli() {
         "{}",
         o.stdout
     );
+}
+
+#[tokio::test]
+async fn node_subcommands_and_create_node_flag() {
+    let (_app, url) = labd_as_alice().await;
+
+    // `labctl node list` & `labctl node inspect local`
+    let o = labctl(&url, &["node", "list"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("local"), "{}", o.stdout);
+
+    let o = labctl(&url, &["node", "inspect", "local"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("ID:           local"), "{}", o.stdout);
+
+    // `labctl node drain` -> `create --node local` rejected while draining -> `undrain` -> succeeds.
+    let o = labctl(&url, &["node", "drain", "local"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("now draining"), "{}", o.stdout);
+
+    let o = labctl(
+        &url,
+        &[
+            "create",
+            "blocked-box",
+            "--os",
+            "ubuntu-24.04-server",
+            "--node",
+            "local",
+            "--no-clean-snapshot",
+        ],
+    )
+    .await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("draining"), "{}", o.stderr);
+
+    let o = labctl(&url, &["node", "undrain", "local"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+
+    let o = labctl(
+        &url,
+        &[
+            "node",
+            "update",
+            "local",
+            "--name",
+            "Primary KVM",
+            "--label",
+            "nvme",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("Primary KVM"), "{}", o.stdout);
+    assert!(o.stdout.contains("nvme"), "{}", o.stdout);
+
+    let o = labctl(
+        &url,
+        &[
+            "--json",
+            "create",
+            "pinned-box",
+            "--os",
+            "ubuntu-24.04-server",
+            "--node",
+            "local",
+            "--no-clean-snapshot",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let created: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(created[0]["machine"]["node_id"], "local");
+
+    // `labctl machines --node local`
+    let o = labctl(&url, &["machines", "--node", "local"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("pinned-box"), "{}", o.stdout);
+
+    // `labctl node token create / list / revoke`
+    let o = labctl(
+        &url,
+        &[
+            "--json",
+            "node",
+            "token",
+            "create",
+            "--name",
+            "worker-2",
+            "--provider",
+            "libvirt",
+            "--ttl",
+            "30m",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let tok: Value = serde_json::from_str(&o.stdout).unwrap();
+    let tok_id = tok["token"]["id"].as_str().unwrap().to_owned();
+    assert!(tok["secret"].as_str().unwrap().starts_with("labjoin_"));
+
+    let o = labctl(&url, &["node", "token", "list"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("worker-2"), "{}", o.stdout);
+
+    let o = labctl(&url, &["node", "token", "revoke", &tok_id]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("Revoked join token"), "{}", o.stdout);
 }

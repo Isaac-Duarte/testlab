@@ -24,6 +24,8 @@ use crate::state::AppState;
 
 /// Connecting to guacd plus the whole handshake.
 const GUACD_TIMEOUT: Duration = Duration::from_secs(15);
+/// Tight single-use accept window for a lazily bound remote console [`lab_node::TcpBridge`] (§5.3).
+const CONSOLE_BRIDGE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn connect_guacd(
     st: &AppState,
@@ -53,10 +55,31 @@ async fn connect_guacd(
             Err(e) => return Err(e),
         }
     }
-    let cfg = lab_guac::connection_config_with_options(&ticket.endpoint, ticket.read_only)?;
+    // Lazy TcpBridge binding (§5.3): for remote Protocol v2 nodes, bind a single-use loopback
+    // listener right before dialing guacd so POST /api/machines/{id}/console never leaks sockets.
+    let mut endpoint = ticket.endpoint.clone();
+    if let Some(node) = st.nodes.get(&ticket.node_id)
+        && let Some(session) = node.v2_session()
+    {
+        let bridge_port = lab_node::TcpBridge::bind(
+            session,
+            ticket.backend_ref.clone(),
+            endpoint.protocol,
+            CONSOLE_BRIDGE_ACCEPT_TIMEOUT,
+        )
+        .await
+        .map_err(|e| GuacError::Upstream {
+            status: Status::UpstreamError.code(),
+            message: e.to_string(),
+        })?;
+        "127.0.0.1".clone_into(&mut endpoint.host);
+        endpoint.port = bridge_port;
+    }
+
+    let cfg = lab_guac::connection_config_with_options(&endpoint, ticket.read_only)?;
     let session =
         lab_guac::connect(&st.config.guacd_addr, &cfg, &ticket.client, GUACD_TIMEOUT).await?;
-    Ok((session, ticket.endpoint.protocol, false))
+    Ok((session, endpoint.protocol, false))
 }
 
 async fn start_recording_row(

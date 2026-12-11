@@ -109,7 +109,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
         // ---- Network Conditions ----
         ToolDefinition {
             name: "get_network_options",
-            description: "List supported slow-network presets, custom shaping bounds, and host network condition capabilities.",
+            description: "List supported slow-network presets, custom shaping bounds, cluster-wide availability, and per-node network condition capabilities.",
             input_schema: empty_object(),
         },
         ToolDefinition {

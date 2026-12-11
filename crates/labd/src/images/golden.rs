@@ -734,7 +734,7 @@ async fn build_steps(
         .data_dir
         .join("machines")
         .join(vm)
-        .join(lab_libvirt::plan::DISK_FILE);
+        .join("disk0.qcow2");
     let golden_dir = st.config.data_dir.join("images").join("golden");
     let stamp = crate::db::fmt_ts(crate::db::now())[..16]
         .replace([':', '-'], "")

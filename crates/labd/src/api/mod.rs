@@ -88,6 +88,16 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         host::capacity,
         host::update_host,
         nodes::list_nodes,
+        nodes::get_node,
+        nodes::update_node,
+        nodes::delete_node,
+        nodes::revoke_node,
+        nodes::drain_node_vms,
+        nodes::warm_node_cache,
+        nodes::create_join_token,
+        nodes::list_join_tokens,
+        nodes::delete_join_token,
+        nodes::node_join,
         lifecycle::get_lifecycle,
         lifecycle::update_lifecycle,
         lifecycle::set_expiry,
@@ -228,8 +238,21 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::JobState,
         lab_core::HostCapacity,
         lab_core::NodeStatus,
+        lab_core::NodeCapabilities,
         lab_core::NodeCapacity,
         lab_core::NodeInfo,
+        lab_core::NodeVersionStatus,
+        lab_core::NodeJoinRequest,
+        lab_core::NodeJoinResponse,
+        lab_core::CreateJoinTokenRequest,
+        lab_core::NodeJoinTokenInfo,
+        lab_core::CreateJoinTokenResponse,
+        lab_core::UpdateNodeRequest,
+        lab_core::WarmCacheRequest,
+        lab_core::WarmCacheResponse,
+        lab_core::DrainNodeVmsAction,
+        lab_core::DrainNodeVmsRequest,
+        lab_core::DrainNodeVmsResponse,
         lab_core::StorageLocation,
         lab_core::StorageKind,
         lab_core::MachineArchive,
@@ -255,6 +278,7 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::NetPreset,
         lab_core::NetLimits,
         lab_core::NetAvailability,
+        lab_core::NodeNetworkOptions,
         lab_core::NetworkOptions,
         lab_core::StopRequest,
         lab_core::DeleteMachineRequest,
@@ -442,6 +466,23 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .route("/host", axum::routing::patch(host::update_host))
         .route("/host/capacity", get(host::capacity))
         .route("/nodes", get(nodes::list_nodes))
+        .route(
+            "/nodes/join-tokens",
+            get(nodes::list_join_tokens).post(nodes::create_join_token),
+        )
+        .route(
+            "/nodes/join-tokens/{id}",
+            axum::routing::delete(nodes::delete_join_token),
+        )
+        .route(
+            "/nodes/{id}",
+            get(nodes::get_node)
+                .patch(nodes::update_node)
+                .delete(nodes::delete_node),
+        )
+        .route("/nodes/{id}/revoke", post(nodes::revoke_node))
+        .route("/nodes/{id}/drain-vms", post(nodes::drain_node_vms))
+        .route("/nodes/{id}/cache/warm", post(nodes::warm_node_cache))
         .route(
             "/host/lifecycle",
             get(lifecycle::get_lifecycle).patch(lifecycle::update_lifecycle),
@@ -676,6 +717,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route("/auth/oidc/login", get(auth::oidc_login))
         .route("/auth/oidc/callback", get(auth::oidc_callback))
+        .route("/node/join", post(nodes::node_join))
         .route("/node/ws", get(nodes::node_ws))
         .fallback(not_found)
         .layer(axum::middleware::from_fn(run_to_completion))

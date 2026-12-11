@@ -154,7 +154,7 @@ async fn macos_create_lifecycle_guest_ops_and_offline_reconcile() {
     assert_api_error(&ui_err, "unsupported");
 
     // Disconnect Mac node: reconciler must preserve the macOS machine (never mark it unknown).
-    peer.disconnect(&env.hub).await;
+    peer.disconnect(&env.session).await;
     let r = reconciler::reconcile_once(&env.app.state).await.unwrap();
     assert_eq!(r.missing, 0);
     let (_, after) = get(&env.app, &format!("/api/machines/{machine_id}"), ALICE).await;
@@ -218,7 +218,11 @@ async fn tart_admission_slots_ram_disk_and_linux_isolation() {
     .await;
     assert_eq!(s, StatusCode::CONFLICT, "{err}");
     assert_api_error(&err, "capacity");
-    assert!(err["message"].as_str().unwrap().contains("Mac node"));
+    assert!(
+        err["message"].as_str().unwrap().contains("MacBook Pro")
+            || err["message"].as_str().unwrap().contains("can't fit"),
+        "{err}"
+    );
 
     // Restore plenty of Mac RAM: in-place resize+restart succeeds even at max_vms=1.
     peer.send_heartbeat(default_mac_capacity(1, 1)).await;
@@ -257,7 +261,11 @@ async fn tart_admission_slots_ram_disk_and_linux_isolation() {
     .await;
     assert_eq!(s, StatusCode::CONFLICT, "{err}");
     assert_api_error(&err, "capacity");
-    assert!(err["message"].as_str().unwrap().contains("Mac node"));
+    assert!(
+        err["message"].as_str().unwrap().contains("MacBook Pro")
+            || err["message"].as_str().unwrap().contains("can't fit"),
+        "{err}"
+    );
 
     // Mac disk < 20 GiB -> 409 capacity on start.
     let mut low_disk = default_mac_capacity(1, 0);
@@ -296,7 +304,7 @@ async fn tart_admission_slots_ram_disk_and_linux_isolation() {
     db::set_machine_state(&env.app.state.db, mac1_uuid, &MachineState::Stopped, None)
         .await
         .unwrap();
-    peer.disconnect(&env.hub).await;
+    peer.disconnect(&env.session).await;
     let (s, err) = post(
         &env.app,
         &format!("/api/machines/{mac1_id}/start"),

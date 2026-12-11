@@ -197,6 +197,8 @@ async fn bearer_token_enforces_scopes_prefix_and_hard_blocks() {
             os: lab_core::OsFamily::Linux,
             os_variant: "ubuntu-24.04-server".into(),
             provider: lab_core::ProviderKind::Libvirt,
+            node_id: db::LOCAL_NODE_ID.into(),
+            node_name: "Local host".into(),
             backend_ref: "preexisting-domain".into(),
             state: MachineState::Stopped,
             resources: Resources {

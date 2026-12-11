@@ -12,7 +12,7 @@ use lab_core::{
     GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
     GuestPushFileRequest, HostCapacity, Image, InstallPackRequest, Job, JobLogLine,
     KeepRunningRequest, Machine, MachinePackDetail, MakeImageRequest, MakeImageResponse,
-    MouseRequest, MouseResponse, NetworkCondition, NetworkOptions, PackProfile,
+    MouseRequest, MouseResponse, NetworkCondition, NetworkOptions, NodeInfo, PackProfile,
     ResizeMachineRequest, RunPackActionRequest, RunRunbookRequest, RunbookRunResult, RunbookScript,
     SendKeysRequest, SendKeysResponse, SetExpiryRequest, Snapshot, SoftwarePack,
     SoftwarePackSummary, UiTreeRequest, UiTreeResponse, UnlockGuestResponse, User,
@@ -86,6 +86,10 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
     pub async fn capacity(&self) -> ClientResult<HostCapacity> {
         self.decode(HttpMethod::Get, "/api/host/capacity", None, None)
             .await
+    }
+
+    pub async fn nodes(&self) -> ClientResult<Vec<NodeInfo>> {
+        self.decode(HttpMethod::Get, "/api/nodes", None, None).await
     }
 
     pub async fn catalog(&self) -> ClientResult<CatalogResponse> {

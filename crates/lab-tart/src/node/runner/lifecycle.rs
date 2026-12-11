@@ -10,8 +10,7 @@ use tokio::process::Command;
 use super::parse::{map_tart_state, snap_vm_name, validate_safe_ident};
 use super::process::VmMetadata;
 use super::{RealTartRunner, TartRunner as _};
-use crate::hub::lock_unpoison;
-use crate::protocol::{RpcError, RpcErrorCode};
+use crate::{RpcError, RpcErrorCode, lock_unpoison};
 
 /// How long `hibernate` waits for a supervised `tart run` child to exit after `tart suspend` succeeds.
 const SUSPEND_CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(30);

@@ -37,6 +37,7 @@ mod mcp_http;
 mod network_conditions_and_batch;
 mod no_backdoor;
 mod packs;
+mod phase2_multinode;
 mod resize;
 mod security_and_hardening;
 mod sharing_quotas;
@@ -369,12 +370,16 @@ async fn custom_size_and_validation() {
     let (s, v) = post(&app, "/api/machines", ALICE, req).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
     assert_eq!(v["machine"]["resources"]["vcpus"], 3);
-    // No Tart backend registered on this "host".
+    // No Tart node registered on this cluster.
     let mut mac = linux("m");
     mac["os"] = json!("mac_os");
     let (s, v) = post(&app, "/api/machines", ALICE, mac).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY);
-    assert!(v["hint"].as_str().unwrap().contains("labctl doctor"));
+    assert!(
+        v["hint"].as_str().unwrap().contains("node")
+            || v["hint"].as_str().unwrap().contains("lab-node"),
+        "{v}"
+    );
     // Duplicate names are rejected.
     wait_job(
         &app,

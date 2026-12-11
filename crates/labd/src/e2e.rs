@@ -776,12 +776,18 @@ async fn build_state(
     .await?;
     let provider = Arc::new(FakeProvider::new());
     let nodes = Arc::new(NodeRegistry::new());
-    nodes.register(Arc::new(NodeHandle::local(
+    let local_node = Arc::new(NodeHandle::local(
         db::LOCAL_NODE_ID,
         "Local host",
         provider.clone(),
         config.memory_reserve_mib,
-    )));
+    ));
+    if !net_shaping {
+        let mut caps = local_node.capabilities();
+        caps.net_slow_tc = false;
+        local_node.set_local_capabilities(caps);
+    }
+    nodes.register(local_node);
     let images = FixtureImages {
         library: ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone()),
         provider: provider.clone(),

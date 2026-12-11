@@ -310,6 +310,8 @@ async fn refusals_explain_themselves() {
             os: lab_core::OsFamily::Linux,
             os_variant: "imported".into(),
             provider: lab_core::ProviderKind::Libvirt,
+            node_id: db::LOCAL_NODE_ID.into(),
+            node_name: "Local host".into(),
             backend_ref: "foreign-box".into(),
             state: MachineState::Running,
             resources: Resources {

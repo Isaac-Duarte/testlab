@@ -7,4 +7,8 @@ export type ListMachinesQuery = {
 /**
  * Ignored: every member sees every machine. Accepted for backwards compatibility.
  */
-all: boolean, };
+all: boolean, 
+/**
+ * Optional compute node id filter (`GET /api/machines?node_id=...`).
+ */
+node_id?: string, };

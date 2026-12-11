@@ -69,7 +69,7 @@ fn build_guest(l: &Lib, exit_code: Arc<AtomicI32>) {
             std::fs::create_dir_all(&dir).unwrap();
             let out = std::process::Command::new("qemu-img")
                 .args(["create", "-q", "-f", "qcow2"])
-                .arg(dir.join(lab_libvirt::plan::DISK_FILE))
+                .arg(dir.join("disk0.qcow2"))
                 .arg("1M")
                 .output()
                 .unwrap();

@@ -126,6 +126,12 @@ api_type! {
         /// Catalog id, e.g. "win11-24h2", "ubuntu-24.04-desktop"
         pub os_variant: String,
         pub provider: ProviderKind,
+        /// Compute node id hosting this machine (e.g. `"kvm-main"`, `"mbp-m4"`).
+        #[serde(default)]
+        pub node_id: String,
+        /// Human-friendly display name of the compute node hosting this machine.
+        #[serde(default)]
+        pub node_name: String,
         /// The backend's own handle (libvirt domain name, container id, tart VM name).
         pub backend_ref: String,
         pub state: MachineState,
@@ -304,9 +310,9 @@ api_type! {
         pub field: Option<String>,
     }
 
-    /// Host capacity for the capacity meter and admission control.
+    /// Host / cluster capacity for the capacity meter and admission control.
     pub struct HostCapacity {
-        /// The host's name, e.g. "labhost".
+        /// The controller host's name, e.g. "labhost".
         pub hostname: String,
         pub memory_total_mib: u64,
         pub memory_available_mib: u64,
@@ -320,7 +326,7 @@ api_type! {
         /// location is usable right now (e.g. its USB drive is plugged in and mounted).
         #[serde(default)]
         pub storage: Vec<crate::StorageLocation>,
-        /// Remote compute nodes (e.g. Apple Silicon Mac Tart nodes) connected to this `labd`.
+        /// Compute nodes connected to or enrolled on this `labd` controller.
         #[serde(default)]
         pub nodes: Vec<crate::NodeInfo>,
     }
@@ -333,6 +339,9 @@ api_type! {
         pub message: String,
     }
 }
+
+/// Alias for multi-node cluster capacity responses (`GET /api/host/capacity`).
+pub type ClusterCapacity = HostCapacity;
 
 impl Resources {
     pub fn preset(p: &SizePreset, os: &OsFamily) -> Option<Self> {

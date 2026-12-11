@@ -24,6 +24,7 @@ pub(crate) struct CreateArgs {
     pub no_clean_snapshot: bool,
     pub expires: Option<String>,
     pub net: String,
+    pub node: Option<String>,
     pub count: Option<u32>,
     pub wait: bool,
 }
@@ -113,8 +114,12 @@ pub fn check_confirmation(name: &str, typed: &str) -> Result<(), ClientError> {
     }
 }
 
-pub(crate) async fn list(ctx: &mut Context<'_>, all: bool) -> Result<(), ClientError> {
-    let (ms, raw) = ctx.client.machines(all).await?;
+pub(crate) async fn list(
+    ctx: &mut Context<'_>,
+    all: bool,
+    node: Option<String>,
+) -> Result<(), ClientError> {
+    let (ms, raw) = ctx.client.machines_filtered(all, node.as_deref()).await?;
     ctx.emit(&raw, render::machines(&ms));
     Ok(())
 }
@@ -151,6 +156,7 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         no_clean_snapshot,
         expires,
         net,
+        node,
         count,
         wait,
     } = args;
@@ -224,6 +230,9 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
     }
     if !condition.is_normal() {
         body["network_condition"] = serde_json::to_value(&condition).unwrap_or_default();
+    }
+    if let Some(node_id) = node.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body["node_id"] = serde_json::json!(node_id);
     }
     let created: Vec<lab_core::CreateMachineResponse> = match count {
         None | Some(1) => {

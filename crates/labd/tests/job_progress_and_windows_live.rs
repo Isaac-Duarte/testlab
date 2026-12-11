@@ -52,7 +52,16 @@ const OURS: &str = "tl-test-w26-";
 const GIB: u64 = 1 << 30;
 
 fn test_root() -> PathBuf {
-    lab_libvirt::testing::live_test_root()
+    let root = std::env::var("LAB_TEST_ROOT").map_or_else(
+        |_| PathBuf::from("/srv/controlup/test-scratch"),
+        PathBuf::from,
+    );
+    assert!(
+        !root.starts_with("/var/lib/testlab"),
+        "refusing live test root inside production data: {}",
+        root.display()
+    );
+    root
 }
 
 fn cached_golden(catalog_id: &str) -> PathBuf {
@@ -134,22 +143,13 @@ async fn start(tag: &str) -> Live {
     config.validate().unwrap();
     let db = labd::db::open(&config.database_url).await.unwrap();
     let instance = labd::db::instance_id(&db).await.unwrap();
-    let (nodes, libvirt) = labd::providers::build_nodes_with_libvirt(&config, &db, &instance)
+    let nodes = labd::providers::build_nodes(&config, &db, &instance)
         .await
         .unwrap();
-    let libvirt = libvirt.expect("libvirt isn't reachable at qemu:///system");
-    let fw = libvirt
-        .firmware()
-        .secure
-        .clone()
-        .expect("Secure Boot firmware");
-    eprintln!(
-        "Secure Boot VARS template: {} (keys: {}, made by Testlab: {})",
-        fw.vars_template.display(),
-        fw.enrolled_keys,
-        fw.generated_keys
+    assert!(
+        nodes.first_for_provider(ProviderKind::Libvirt).is_some(),
+        "no libvirt worker node enrolled for live test"
     );
-    assert!(fw.enrolled_keys, "{fw:?}");
     let mut lib = ImageLibrary::new(Catalog::embedded().clone(), data_dir.clone());
     lib.build_prefix = format!("{OURS}golden-");
     let state = AppState::new(Deps {

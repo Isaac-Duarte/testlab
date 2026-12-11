@@ -386,6 +386,11 @@ async fn import(
         os: d.os_hint.unwrap_or(OsFamily::Linux),
         os_variant: IMPORTED_VARIANT.into(),
         provider: *kind,
+        node_id: node_id.to_owned(),
+        node_name: st
+            .nodes
+            .get(node_id)
+            .map_or_else(|| node_id.to_owned(), |n| n.display_name()),
         backend_ref: d.backend_ref.clone(),
         state: d.state,
         resources: d.resources.clone(),

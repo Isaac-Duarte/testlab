@@ -884,14 +884,15 @@ pub fn check_api_token_route(
             [
                 "auth" | "tokens" | "users" | "team" | "settings" | "audit" | "recordings",
                 ..,
-            ],
+            ]
+            | ["nodes", "join-tokens", ..],
         )
         | ("PATCH", ["host"] | ["host", "lifecycle"])
-        // Hard-blocked ADR-0008 §9.7: all pack, profile, and runbook authoring, import, export,
-        // GitOps sync, artifact upload/download, and secret reveal routes.
+        // Hard-blocked §8.1 + ADR-0008 §9.7: all compute node admin mutations and pack/profile/
+        // runbook authoring, import, export, GitOps sync, artifact upload/download, and secret reveal routes.
         | (
             "POST" | "PATCH" | "DELETE" | "PUT",
-            ["packs" | "pack-profiles" | "runbooks", ..],
+            ["nodes" | "packs" | "pack-profiles" | "runbooks", ..],
         )
         | (
             "GET",
@@ -977,7 +978,7 @@ pub fn check_api_token_route(
             ]
             | ["me", "tour"]
             | ["host", "capacity" | "lifecycle"]
-            | ["machines" | "jobs", _]
+            | ["nodes" | "machines" | "jobs", _]
             | ["machines", _, "snapshots" | "recordings" | "jobs"]
             | ["jobs", _, "log"]
             | ["images", "backups"],

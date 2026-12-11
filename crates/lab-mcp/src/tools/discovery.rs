@@ -28,6 +28,22 @@ pub(super) async fn host_capacity<T: ApiTransport + ?Sized>(
     }
 }
 
+pub(super) async fn list_nodes<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
+    if let Err(r) = parse_args::<EmptyArgs>(args) {
+        return r;
+    }
+    match client.nodes().await {
+        Ok(nodes) => CallToolResult::json(&json!({
+            "count": nodes.len(),
+            "nodes": nodes,
+        })),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
 pub(super) async fn list_catalog<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     args: Value,
@@ -58,6 +74,7 @@ pub(super) async fn list_images<T: ApiTransport + ?Sized>(
 #[serde(deny_unknown_fields)]
 struct ListMachinesArgs {
     state: Option<MachineState>,
+    node_id: Option<String>,
     #[serde(default)]
     mine_only: bool,
     #[serde(default = "default_true")]
@@ -91,6 +108,14 @@ pub(super) async fn list_machines<T: ApiTransport + ?Sized>(
     }
     if let Some(state) = args.state {
         machines.retain(|m| m.state == state);
+    }
+    if let Some(node_id) = args
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        machines.retain(|m| m.node_id == node_id);
     }
     CallToolResult::json(&json!({
         "prefix": config.prefix(),

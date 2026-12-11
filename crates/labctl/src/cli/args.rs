@@ -98,6 +98,9 @@ pub enum Command {
         /// No effect any more: every machine is listed. Kept so scripts keep working.
         #[arg(long, hide = true)]
         all: bool,
+        /// Filter to machines placed on this compute node id.
+        #[arg(long)]
+        node: Option<String>,
     },
     /// Show one machine and its snapshots.
     Machine {
@@ -144,6 +147,9 @@ pub enum Command {
         /// (`slow_wan`, lossy, satellite, `mobile_3g`; see `labctl net-conditions`).
         #[arg(long, default_value = "normal")]
         net: String,
+        /// Pin creation to a specific compute node id (default: automatic placement).
+        #[arg(long)]
+        node: Option<String>,
         /// How many to create (2-10).
         #[arg(long)]
         count: Option<u32>,
@@ -357,8 +363,13 @@ pub enum Command {
     },
     /// Host capacity: memory, disk, CPU, and any connected remote compute nodes.
     Capacity,
-    /// Remote compute nodes (e.g. Apple Silicon Mac Tart nodes): status, RAM, disk, and VM slots.
+    /// Compute nodes: status, RAM, disk, and VM slots (alias for `labctl node list`).
     Nodes,
+    /// Manage distributed compute nodes and enrollment join tokens.
+    Node {
+        #[command(subcommand)]
+        command: NodeCommand,
+    },
     /// What can be created right now (and why not), with the size presets.
     Catalog,
     /// The image library: installer discs and golden images.
@@ -812,6 +823,106 @@ pub enum ImageCommand {
     Log {
         /// Job id or id prefix (as shown by `labctl jobs`).
         job: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NodeCommand {
+    /// List all registered compute nodes.
+    List,
+    /// Inspect one compute node's status, capabilities, labels, and capacity.
+    Inspect {
+        /// Compute node id (as shown by `labctl node list`).
+        id: String,
+    },
+    /// Put a compute node into draining mode (blocks new placements; existing VMs remain controllable).
+    Drain {
+        /// Compute node id.
+        id: String,
+    },
+    /// Clear draining mode so the scheduler can place new VMs on this node again.
+    Undrain {
+        /// Compute node id.
+        id: String,
+    },
+    /// Stop or hibernate all running VMs on a compute node (admins).
+    DrainVms {
+        /// Compute node id.
+        id: String,
+        /// Action to apply to running VMs (`stop` or `hibernate`).
+        #[arg(long, default_value = "stop", value_parser = ["stop", "hibernate"])]
+        action: String,
+        /// Force power-off instead of graceful guest shutdown (only with `--action stop`).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Update a compute node's display name, scheduling policy, reserve, VM limit, or labels (admins).
+    Update {
+        /// Compute node id.
+        id: String,
+        /// New display name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Minimum RAM reserve kept free on this node, in MiB.
+        #[arg(long)]
+        memory_reserve_mib: Option<u64>,
+        /// Maximum concurrent VM slots allowed on this node.
+        #[arg(long)]
+        max_vms: Option<u32>,
+        /// Allow (`true`) or block (`false`) scheduling on this node.
+        #[arg(long)]
+        schedulable: Option<bool>,
+        /// Replace the node's placement labels (repeatable, e.g. `--label gpu --label fast-nvme`).
+        #[arg(long = "label", value_name = "LABEL")]
+        labels: Vec<String>,
+    },
+    /// Revoke a compute node's credential and immediately drop its WebSocket connection (admins).
+    Revoke {
+        /// Compute node id.
+        id: String,
+    },
+    /// Remove a compute node registration (refuses while VMs exist unless `--force`; admins).
+    Remove {
+        /// Compute node id.
+        id: String,
+        /// Force removal even if machines still reference this node.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Pre-populate a golden or custom image in a compute node's local cache (admins).
+    WarmCache {
+        /// Compute node id.
+        id: String,
+        /// Image name, id, or id prefix (as shown by `labctl images`).
+        image: String,
+    },
+    /// Manage single-use node enrollment join tokens (admins; human session only).
+    Token {
+        #[command(subcommand)]
+        command: NodeTokenCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NodeTokenCommand {
+    /// Mint a single-use node enrollment join token (`labjoin_...`).
+    Create {
+        /// Optional suggested node name applied if the joining worker does not override it.
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional provider restriction enforced at join time (`libvirt` or `tart`).
+        #[arg(long, value_parser = ["libvirt", "tart"])]
+        provider: Option<String>,
+        /// Token lifetime (e.g. `15m`, `1h`, or bare minutes like `30`; default `15m`).
+        #[arg(long, default_value = "15m")]
+        ttl: String,
+    },
+    /// List node join tokens (active, used, and expired).
+    List,
+    /// Revoke / delete a node join token by UUID.
+    Revoke {
+        /// Join token UUID (as shown by `labctl node token list`).
+        id: String,
     },
 }
 

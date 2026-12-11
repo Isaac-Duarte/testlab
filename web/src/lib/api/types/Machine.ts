@@ -19,6 +19,14 @@ owner_login: string, os: OsFamily,
  */
 os_variant: string, provider: ProviderKind, 
 /**
+ * Compute node id hosting this machine (e.g. `"kvm-main"`, `"mbp-m4"`).
+ */
+node_id: string, 
+/**
+ * Human-friendly display name of the compute node hosting this machine.
+ */
+node_name: string, 
+/**
  * The backend's own handle (libvirt domain name, container id, tart VM name).
  */
 backend_ref: string, state: MachineState, resources: Resources, 

@@ -165,18 +165,26 @@ async fn vnc_bridge_relays_tcp_bidirectionally_and_is_single_accept() {
     let vm = p.create(&make_spec("tl-alice-vnc")).await.unwrap();
     p.start(&vm).await.unwrap();
 
-    // consoles() binds an ephemeral loopback bridge on 127.0.0.1:<port>.
+    // consoles() returns logical endpoints without eagerly binding a bridge port.
     let endpoints = p.consoles(&vm).await.unwrap();
-    assert_eq!(endpoints.len(), 1);
-    let ep = &endpoints[0];
-    assert_eq!(ep.protocol, ConsoleProtocol::Vnc);
+    let ep = endpoints
+        .iter()
+        .find(|e| e.protocol == ConsoleProtocol::Vnc)
+        .expect("expected logical VNC console endpoint");
     assert_eq!(ep.scope, ConsoleScope::HostLoopback);
-    assert_eq!(ep.host, "127.0.0.1");
     assert_eq!(ep.password.as_deref(), Some("mock-vnc-passphrase"));
-    assert_ne!(ep.port, 0);
+
+    // Lazily bind a single-accept loopback TcpBridge right before connecting as `guacd`.
+    let bridge_port = p
+        .bind_console_bridge(&vm, ep.protocol, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_ne!(bridge_port, 0);
 
     // Connect as `guacd` would and verify RFB banner + bidirectional echo across the WS tunnel.
-    let mut guacd = TcpStream::connect(("127.0.0.1", ep.port)).await.unwrap();
+    let mut guacd = TcpStream::connect(("127.0.0.1", bridge_port))
+        .await
+        .unwrap();
     let mut banner = [0u8; 12];
     guacd.read_exact(&mut banner).await.unwrap();
     assert_eq!(&banner, b"RFB 003.008\n");
@@ -188,7 +196,7 @@ async fn vnc_bridge_relays_tcp_bidirectionally_and_is_single_accept() {
     assert_eq!(&echoed, payload);
 
     // Single-accept listener must have been dropped right after `guacd` attached.
-    let second = TcpStream::connect(("127.0.0.1", ep.port)).await;
+    let second = TcpStream::connect(("127.0.0.1", bridge_port)).await;
     assert!(
         second.is_err(),
         "VNC bridge should reject a second TCP client"

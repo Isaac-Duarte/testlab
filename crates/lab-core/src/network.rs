@@ -95,16 +95,30 @@ api_type! {
         pub reason: Option<String>,
     }
 
-    /// `GET /api/network-conditions`: presets, bounds and what this host supports.
+    /// Per-node network condition capability availability.
+    pub struct NodeNetworkOptions {
+        pub node_id: String,
+        pub node_name: String,
+        pub provider: crate::ProviderKind,
+        pub online: bool,
+        pub offline: NetAvailability,
+        pub isolated: NetAvailability,
+        pub slow: NetAvailability,
+    }
+
+    /// `GET /api/network-conditions`: presets, bounds and what this cluster and its nodes support.
     pub struct NetworkOptions {
         pub presets: Vec<NetPreset>,
         pub limits: NetLimits,
-        /// `offline` (always available on libvirt).
+        /// `offline` (available when at least one online node reports `net_offline`).
         pub offline: NetAvailability,
-        /// `isolated` (libvirt's network filters).
+        /// `isolated` (available when at least one online node reports `net_isolated`).
         pub isolated: NetAvailability,
-        /// `slow` (needs `CAP_NET_ADMIN` for labd).
+        /// `slow` (available when at least one online node reports `net_slow_tc` / `CAP_NET_ADMIN`).
         pub slow: NetAvailability,
+        /// Per-node capability availability breakdown.
+        #[serde(default)]
+        pub nodes: Vec<NodeNetworkOptions>,
     }
 }
 

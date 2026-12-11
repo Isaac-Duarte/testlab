@@ -428,20 +428,85 @@ pub async fn replace_node_token(
     Ok(res.rows_affected() > 0)
 }
 
-/// Delete a node row (fails if machines still reference it unless already removed).
+/// Delete a node row (fails with `409 Conflict` if machines still reference it unless `force` is true).
 pub async fn delete_node(db: &Db, id: &str) -> LabResult<bool> {
+    delete_node_with_force(db, id, false).await
+}
+
+/// Delete a node row, optionally force-deleting machine rows still referencing it first.
+pub async fn delete_node_with_force(db: &Db, id: &str, force: bool) -> LabResult<bool> {
+    let mut tx = db.begin().await.db()?;
+    if force {
+        sqlx::query("DELETE FROM machines WHERE node_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .db()?;
+    }
     let res = sqlx::query("DELETE FROM nodes WHERE id = $1")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await;
     match res {
-        Ok(r) => Ok(r.rows_affected() > 0),
+        Ok(r) => {
+            tx.commit().await.db()?;
+            Ok(r.rows_affected() > 0)
+        }
         Err(sqlx::Error::Database(d)) if d.is_foreign_key_violation() => Err(LabError::conflict(
             format!("Node \"{id}\" still has machines assigned to it"),
-            Some("Delete or archive the node's machines before removing the node."),
+            Some(
+                "Delete or archive the node's machines first, or pass ?force=true to force removal.",
+            ),
         )),
         Err(e) => Err(internal(e)),
     }
+}
+
+/// List all join tokens together with their creator's login email, newest first.
+pub async fn list_join_tokens_with_creator(
+    db: &Db,
+) -> LabResult<Vec<(NodeJoinTokenRecord, Option<String>)>> {
+    #[derive(FromRow)]
+    struct JoinTokenWithCreatorRow {
+        id: String,
+        token_prefix: String,
+        token_hash: String,
+        suggested_name: Option<String>,
+        expected_provider: Option<String>,
+        created_by: String,
+        created_by_login: Option<String>,
+        created_at: String,
+        expires_at: String,
+        used_at: Option<String>,
+        used_by_node_id: Option<String>,
+    }
+    let rows = sqlx::query_as::<_, JoinTokenWithCreatorRow>(
+        "SELECT t.*, u.login AS created_by_login
+         FROM node_join_tokens t
+         LEFT JOIN users u ON u.id = t.created_by
+         ORDER BY t.created_at DESC",
+    )
+    .fetch_all(db)
+    .await
+    .db()?;
+    rows.into_iter()
+        .map(|r| {
+            let login = r.created_by_login;
+            let rec = NodeJoinTokenRecord::try_from(JoinTokenRow {
+                id: r.id,
+                token_prefix: r.token_prefix,
+                token_hash: r.token_hash,
+                suggested_name: r.suggested_name,
+                expected_provider: r.expected_provider,
+                created_by: r.created_by,
+                created_at: r.created_at,
+                expires_at: r.expires_at,
+                used_at: r.used_at,
+                used_by_node_id: r.used_by_node_id,
+            })?;
+            Ok((rec, login))
+        })
+        .collect()
 }
 
 // ---------- node_join_tokens ----------
@@ -514,11 +579,208 @@ pub async fn delete_join_token(db: &Db, id: Uuid) -> LabResult<bool> {
     Ok(res.rows_affected() > 0)
 }
 
+/// Parameters supplied by a worker during `POST /api/node/join`.
+pub struct JoinEnrollParams<'a> {
+    pub raw_join_token: &'a str,
+    pub requested_name: Option<&'a str>,
+    pub hostname: &'a str,
+    pub provider: ProviderKind,
+    pub arch: &'a str,
+    pub node_version: &'a str,
+    pub capabilities: &'a NodeCapabilities,
+    pub memory_reserve_mib: u64,
+    pub max_vms: Option<u32>,
+    pub labels: &'a [String],
+}
+
+/// Derive a clean node slug (`[a-z0-9-]`, max 48 chars) from a display name or hostname.
+#[must_use]
+pub fn slugify_node_id(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "node".to_owned()
+    } else {
+        trimmed
+    }
+}
+
 /// Atomically claim a one-time `labjoin_...` token, insert the enrolled `nodes` row with a fresh
 /// persistent `labnode_...` credential, and record `used_by_node_id` in FK-safe order (§7.3).
 ///
 /// Uses an explicit RFC 3339 UTC `$now` binding (never `NOW()`, avoiding `TEXT > TIMESTAMPTZ`
 /// type errors in PostgreSQL).
+pub async fn enroll_node_with_join_token(
+    db: &Db,
+    p: &JoinEnrollParams<'_>,
+) -> LabResult<(NodeRecord, String)> {
+    let Some(prefix) = extract_token_prefix(p.raw_join_token, JOIN_TOKEN_PREFIX) else {
+        return Err(LabError::unauthenticated("Invalid join token format"));
+    };
+    let candidate_hash = hash_token(p.raw_join_token.trim());
+    let now_ts = now();
+    let now_str = fmt_ts(now_ts);
+
+    let mut tx = db.begin().await.db()?;
+
+    // Step 1: Atomically claim the token row inside the transaction (using RFC 3339 TEXT `$now`).
+    let claimed: Option<JoinTokenRow> = sqlx::query_as(
+        "UPDATE node_join_tokens
+         SET used_at = $2
+         WHERE token_prefix = $1
+           AND used_at IS NULL
+           AND expires_at > $2
+         RETURNING *",
+    )
+    .bind(&prefix)
+    .bind(&now_str)
+    .fetch_optional(&mut *tx)
+    .await
+    .db()?;
+
+    let Some(token_row) = claimed else {
+        return Err(LabError::unauthenticated(
+            "Join token is invalid, expired, or has already been used",
+        ));
+    };
+    let token = NodeJoinTokenRecord::try_from(token_row)?;
+
+    // Step 2: Constant-time SHA-256 verification (rollback on mismatch).
+    let hash_matches = token.token_hash.len() == candidate_hash.len()
+        && bool::from(token.token_hash.as_bytes().ct_eq(candidate_hash.as_bytes()));
+    if !hash_matches {
+        return Err(LabError::unauthenticated("Join token verification failed"));
+    }
+
+    // Step 3: Enforce optional provider pin.
+    if let Some(expected) = token.expected_provider
+        && expected != p.provider
+    {
+        return Err(LabError::invalid(
+            format!(
+                "This join token is pinned to provider {expected:?}, not {:?}",
+                p.provider
+            ),
+            Some("Mint a join token matching this worker's hypervisor provider."),
+        ));
+    }
+
+    // Step 4: Resolve effective node display name and unique node slug id.
+    let effective_name = p
+        .requested_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            token
+                .suggested_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let h = p.hostname.trim();
+            (!h.is_empty()).then_some(h)
+        })
+        .unwrap_or("worker-node")
+        .to_owned();
+
+    let base_slug = slugify_node_id(&effective_name);
+    let mut node_id = base_slug.clone();
+    for suffix in 2u32..=100 {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM nodes WHERE id = $1)")
+            .bind(&node_id)
+            .fetch_one(&mut *tx)
+            .await
+            .db()?;
+        if !exists {
+            break;
+        }
+        node_id = format!("{base_slug}-{suffix}");
+    }
+
+    // Step 5: Mint persistent node credential and INSERT into `nodes` BEFORE updating FK column.
+    let (node_secret, node_hash) = crate::api::nodes::generate_node_token();
+    let node_prefix = extract_token_prefix(&node_secret, crate::api::nodes::NODE_TOKEN_PREFIX)
+        .ok_or_else(|| LabError::Other("generated node token missing prefix".into()))?;
+    let labels_json = serde_json::to_string(p.labels).map_err(internal)?;
+    let caps_json = serde_json::to_string(p.capabilities).map_err(internal)?;
+    let version = (!p.node_version.trim().is_empty()).then(|| p.node_version.trim().to_owned());
+
+    let insert_res = sqlx::query(
+        "INSERT INTO nodes (id, name, provider, arch, token_prefix, token_hash, draining,
+                            schedulable, memory_reserve_mib, max_vms, labels_json,
+                            capabilities_json, version, last_seen_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, FALSE, TRUE, $7, $8, $9, $10, $11, NULL, $12)",
+    )
+    .bind(&node_id)
+    .bind(&effective_name)
+    .bind(enc(&p.provider)?)
+    .bind(p.arch)
+    .bind(&node_prefix)
+    .bind(&node_hash)
+    .bind(p.memory_reserve_mib as i64)
+    .bind(p.max_vms.map(|v| v as i32))
+    .bind(&labels_json)
+    .bind(&caps_json)
+    .bind(&version)
+    .bind(&now_str)
+    .execute(&mut *tx)
+    .await;
+
+    if let Err(e) = insert_res {
+        if is_unique_violation(&e) {
+            return Err(LabError::conflict(
+                format!("Node id \"{node_id}\" is already registered"),
+                Some("Pass a different --name or remove the existing node first."),
+            ));
+        }
+        return Err(internal(e));
+    }
+
+    // Step 6: Link `used_by_node_id` now that `nodes(id)` exists (FK-safe order).
+    sqlx::query("UPDATE node_join_tokens SET used_by_node_id = $2 WHERE id = $1")
+        .bind(token.id.to_string())
+        .bind(&node_id)
+        .execute(&mut *tx)
+        .await
+        .db()?;
+
+    tx.commit().await.db()?;
+
+    let node = NodeRecord {
+        id: node_id,
+        name: effective_name,
+        provider: p.provider,
+        arch: p.arch.to_owned(),
+        token_prefix: node_prefix,
+        token_hash: node_hash,
+        draining: false,
+        schedulable: true,
+        memory_reserve_mib: p.memory_reserve_mib,
+        max_vms: p.max_vms,
+        labels: p.labels.to_vec(),
+        capabilities: p.capabilities.clone(),
+        version,
+        last_seen_at: None,
+        created_at: now_ts,
+    };
+    Ok((node, node_secret))
+}
+
+/// Convenience wrapper for tests calling `claim_join_token_and_register_node` directly with explicit `node_id`.
 #[expect(
     clippy::too_many_arguments,
     reason = "atomic enrollment transaction parameters"

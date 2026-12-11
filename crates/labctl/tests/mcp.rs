@@ -323,7 +323,8 @@ async fn handshake_protocol_negotiation_and_tool_schemas() {
     // Every tool in tools/list has valid JSON Schema type:"object" and declared required fields.
     let list = mcp.request("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 47);
+    assert_eq!(tools.len(), 48);
+    assert!(tools.iter().any(|t| t["name"] == "list_nodes"));
 
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
@@ -838,6 +839,7 @@ async fn prefix_isolation_and_imported_machine_refusal() {
             expires_in_days: None,
             base_image_id: None,
             network_condition: None,
+            node_id: None,
         })
         .await
         .unwrap();
@@ -1055,6 +1057,54 @@ async fn create_machine_omitted_size_defaults_to_smallest_fitting_preset() {
             .contains("needs at least"),
         "{err}"
     );
+
+    mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_list_nodes_and_node_id_filter_and_unknown_field_rejection() {
+    let (_app, url) = labd_as_alice().await;
+    let mut mcp = McpHarness::spawn(&url, None);
+
+    let nodes = mcp.call_tool_json("list_nodes", json!({})).await;
+    assert_eq!(nodes["count"], 1);
+    let arr = nodes["nodes"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"], "local");
+    assert_eq!(arr[0]["status"], "online");
+
+    // Unknown argument is rejected by `deny_unknown_fields`.
+    let bad = mcp
+        .call_tool("list_nodes", json!({ "unexpected": true }))
+        .await;
+    assert_eq!(bad["isError"], true, "{bad}");
+
+    // create_machine with explicit node_id + list_machines filtered by node_id.
+    let created = mcp
+        .call_tool_json(
+            "create_machine",
+            json!({
+                "name": "mcp-node-box",
+                "os_variant": "ubuntu-24.04-server",
+                "node_id": "local",
+                "take_clean_snapshot": false,
+                "wait": true
+            }),
+        )
+        .await;
+    assert_eq!(created["machine"]["node_id"], "local");
+
+    let filtered = mcp
+        .call_tool_json("list_machines", json!({ "node_id": "local" }))
+        .await;
+    let filtered_arr = filtered["machines"].as_array().unwrap();
+    assert_eq!(filtered_arr.len(), 1);
+    assert_eq!(filtered_arr[0]["name"], "mcp-node-box");
+
+    let empty = mcp
+        .call_tool_json("list_machines", json!({ "node_id": "other-node" }))
+        .await;
+    assert!(empty["machines"].as_array().unwrap().is_empty());
 
     mcp.shutdown().await;
 }

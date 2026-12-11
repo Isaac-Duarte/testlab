@@ -463,13 +463,7 @@ async fn admins_are_exempt_from_quotas() {
     app.probe.set_available(16_384 + 1024);
     let (s, v) = post(&app, "/api/machines", ALICE, linux("too-big")).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    assert!(
-        v["message"]
-            .as_str()
-            .unwrap()
-            .contains("the host can't fit"),
-        "{v}"
-    );
+    assert!(v["message"].as_str().unwrap().contains("can't fit"), "{v}");
 }
 
 #[tokio::test]

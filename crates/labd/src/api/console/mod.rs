@@ -138,7 +138,8 @@ pub async fn open_console(
         )?;
     }
 
-    let provider = node_for_machine(&st, &m).await?.provider();
+    let node = node_for_machine(&st, &m).await?;
+    let provider = node.provider();
     let mut endpoints = provider.consoles(&m.backend_ref).await?;
     // When offline or isolated, the host can't reach the guest's own RDP/SSH: only the
     // screen console (a host-side display) works.
@@ -168,6 +169,8 @@ pub async fn open_console(
     let token = st.consoles.issue(Ticket {
         user_id: user.0.id,
         machine_id: m.id,
+        node_id: node.id.clone(),
+        backend_ref: m.backend_ref.clone(),
         endpoint: picked,
         client: ClientInfo {
             width: req.width,

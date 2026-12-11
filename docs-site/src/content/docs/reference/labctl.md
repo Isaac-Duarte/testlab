@@ -41,7 +41,8 @@ Commands:
   revert           Revert a machine to a snapshot
   jobs             Recent jobs (newest first)
   capacity         Host capacity: memory, disk, CPU, and any connected remote compute nodes
-  nodes            Remote compute nodes (e.g. Apple Silicon Mac Tart nodes): status, RAM, disk, and VM slots
+  nodes            Compute nodes: status, RAM, disk, and VM slots (alias for `labctl node list`)
+  node             Manage distributed compute nodes and enrollment join tokens
   catalog          What can be created right now (and why not), with the size presets
   images           The image library: installer discs and golden images
   image            Manage the image library (admins): add, download, build, delete
@@ -209,6 +210,9 @@ Options:
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
+      --node <NODE>
+          Filter to machines placed on this compute node id
+
       --token <TOKEN>
           Scoped Bearer API token (`Authorization: Bearer ...`)
           
@@ -340,6 +344,9 @@ Options:
           Network condition once it's set up: normal, offline, isolated, or a slow preset (`slow_wan`, lossy, satellite, `mobile_3g`; see `labctl net-conditions`)
           
           [default: normal]
+
+      --node <NODE>
+          Pin creation to a specific compute node id (default: automatic placement)
 
       --count <COUNT>
           How many to create (2-10)
@@ -1215,9 +1222,613 @@ Options:
 ## labctl nodes
 
 ```text
-Remote compute nodes (e.g. Apple Silicon Mac Tart nodes): status, RAM, disk, and VM slots
+Compute nodes: status, RAM, disk, and VM slots (alias for `labctl node list`)
 
 Usage: labctl nodes [OPTIONS]
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node
+
+```text
+Manage distributed compute nodes and enrollment join tokens
+
+Usage: labctl node [OPTIONS] <COMMAND>
+
+Commands:
+  list        List all registered compute nodes
+  inspect     Inspect one compute node's status, capabilities, labels, and capacity
+  drain       Put a compute node into draining mode (blocks new placements; existing VMs remain controllable)
+  undrain     Clear draining mode so the scheduler can place new VMs on this node again
+  drain-vms   Stop or hibernate all running VMs on a compute node (admins)
+  update      Update a compute node's display name, scheduling policy, reserve, VM limit, or labels (admins)
+  revoke      Revoke a compute node's credential and immediately drop its WebSocket connection (admins)
+  remove      Remove a compute node registration (refuses while VMs exist unless `--force`; admins)
+  warm-cache  Pre-populate a golden or custom image in a compute node's local cache (admins)
+  token       Manage single-use node enrollment join tokens (admins; human session only)
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node list
+
+```text
+List all registered compute nodes
+
+Usage: labctl node list [OPTIONS]
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node inspect
+
+```text
+Inspect one compute node's status, capabilities, labels, and capacity
+
+Usage: labctl node inspect [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+          Compute node id (as shown by `labctl node list`)
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node drain
+
+```text
+Put a compute node into draining mode (blocks new placements; existing VMs remain controllable)
+
+Usage: labctl node drain [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+          Compute node id
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node undrain
+
+```text
+Clear draining mode so the scheduler can place new VMs on this node again
+
+Usage: labctl node undrain [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+          Compute node id
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node drain-vms
+
+```text
+Stop or hibernate all running VMs on a compute node (admins)
+
+Usage: labctl node drain-vms [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+          Compute node id
+
+Options:
+      --action <ACTION>
+          Action to apply to running VMs (`stop` or `hibernate`)
+          
+          [default: stop]
+          [possible values: stop, hibernate]
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --force
+          Force power-off instead of graceful guest shutdown (only with `--action stop`)
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node update
+
+```text
+Update a compute node's display name, scheduling policy, reserve, VM limit, or labels (admins)
+
+Usage: labctl node update [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+          Compute node id
+
+Options:
+      --name <NAME>
+          New display name
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --memory-reserve-mib <MEMORY_RESERVE_MIB>
+          Minimum RAM reserve kept free on this node, in MiB
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --max-vms <MAX_VMS>
+          Maximum concurrent VM slots allowed on this node
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --schedulable <SCHEDULABLE>
+          Allow (`true`) or block (`false`) scheduling on this node
+          
+          [possible values: true, false]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+      --label <LABEL>
+          Replace the node's placement labels (repeatable, e.g. `--label gpu --label fast-nvme`)
+
+  -h, --help
+          Print help
+```
+
+## labctl node revoke
+
+```text
+Revoke a compute node's credential and immediately drop its WebSocket connection (admins)
+
+Usage: labctl node revoke [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+          Compute node id
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node remove
+
+```text
+Remove a compute node registration (refuses while VMs exist unless `--force`; admins)
+
+Usage: labctl node remove [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+          Compute node id
+
+Options:
+      --force
+          Force removal even if machines still reference this node
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node warm-cache
+
+```text
+Pre-populate a golden or custom image in a compute node's local cache (admins)
+
+Usage: labctl node warm-cache [OPTIONS] <ID> <IMAGE>
+
+Arguments:
+  <ID>
+          Compute node id
+
+  <IMAGE>
+          Image name, id, or id prefix (as shown by `labctl images`)
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node token
+
+```text
+Manage single-use node enrollment join tokens (admins; human session only)
+
+Usage: labctl node token [OPTIONS] <COMMAND>
+
+Commands:
+  create  Mint a single-use node enrollment join token (`labjoin_...`)
+  list    List node join tokens (active, used, and expired)
+  revoke  Revoke / delete a node join token by UUID
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node token create
+
+```text
+Mint a single-use node enrollment join token (`labjoin_...`)
+
+Usage: labctl node token create [OPTIONS]
+
+Options:
+      --name <NAME>
+          Optional suggested node name applied if the joining worker does not override it
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --provider <PROVIDER>
+          Optional provider restriction enforced at join time (`libvirt` or `tart`)
+          
+          [possible values: libvirt, tart]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --ttl <TTL>
+          Token lifetime (e.g. `15m`, `1h`, or bare minutes like `30`; default `15m`)
+          
+          [default: 15m]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node token list
+
+```text
+List node join tokens (active, used, and expired)
+
+Usage: labctl node token list [OPTIONS]
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+          [default: http://127.0.0.1:7610]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node token revoke
+
+```text
+Revoke / delete a node join token by UUID
+
+Usage: labctl node token revoke [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+          Join token UUID (as shown by `labctl node token list`)
 
 Options:
       --url <URL>

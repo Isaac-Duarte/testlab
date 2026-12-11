@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::parse::{snap_vm_name, validate_safe_ident};
 use super::process::{GUEST_VIRTIOFS_DIR, SnapMetadata, create_private_file, ensure_private_dir};
 use super::{RealTartRunner, TartRunner as _};
-use crate::protocol::RpcError;
+use crate::RpcError;
 use tokio::io::AsyncWriteExt as _;
 
 /// Maximum file size for the base64 `tart exec` fallback when VirtioFS isn't mounted (16 MiB).

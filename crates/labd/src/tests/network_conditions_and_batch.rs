@@ -77,24 +77,14 @@ async fn options_list_presets_limits_and_availability() {
 async fn slow_needs_cap_net_admin_with_the_default_tc() {
     let app = test_app().await;
     get(&app, "/api/me", ALICE).await;
+    // Simulate a worker node that reported `net_slow_tc = false` (no CAP_NET_ADMIN).
+    let local = app.state.nodes.get(db::LOCAL_NODE_ID).unwrap();
+    let mut caps = local.capabilities();
+    caps.net_slow_tc = false;
+    local.set_local_capabilities(caps);
+
     let m = create_ready(&app, ALICE, "box").await;
     let (_, o) = get(&app, "/api/network-conditions", ALICE).await;
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let caps = status
-        .lines()
-        .find_map(|l| l.strip_prefix("CapEff:"))
-        .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
-        .unwrap_or(0);
-    if caps & (1 << 12) != 0 {
-        #[expect(
-            clippy::print_stderr,
-            reason = "test diagnostic explaining why the unprivileged assertion is skipped"
-        )]
-        {
-            eprintln!("this test runs with CAP_NET_ADMIN: nothing to check");
-        }
-        return;
-    }
     assert_eq!(o["slow"]["available"], false, "{o}");
     assert!(
         o["slow"]["reason"]

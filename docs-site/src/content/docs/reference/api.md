@@ -150,7 +150,17 @@ Host capacity, the RAM reserve, expiry and idle stop.
 | `GET` | `/api/host/capacity` | RAM, disk (of the data dir), CPU threads, host name, and each storage location (data, library, archive): free space, whether it's usable now (e.g. its USB drive is mounted), and what kind of disk it's on. Members get the locations without paths, devices or commands (an unusable one says to ask an admin). |
 | `GET` | `/api/host/lifecycle` | What labd does on its own with expired and idle machines. Everyone can read it. |
 | `PATCH` | `/api/host/lifecycle` | Admins: switch automatic deletion of expired machines on or off, and set after how many idle hours running machines are stopped (0 = never). Kept in the database; audited. |
-| `GET` | `/api/nodes` | Configured remote compute nodes (e.g. Apple Silicon Mac Tart nodes) with live online/offline status and reported hardware capacity. |
+| `POST` | `/api/node/join` | One-time worker enrollment endpoint (`POST /api/node/join`, §7.3, §8.1). Mounted outside `require_user`: - Rejects any request carrying an `Origin` header (`403`). - IP rate-limited (`5 fails / 5 min`, `429` + `Retry-After`). - Atomically claims `Authorization: Bearer labjoin_...` inside a single PostgreSQL transaction using RFC 3339 `$now` and FK-safe insert order, minting a persistent `labnode_...` secret and hydrating the node immediately in `NodeRegistry` with zero restart. |
+| `GET` | `/api/nodes` | List all enrolled compute nodes with live online/offline status, capabilities, version skew, draining state, and reported hardware capacity (`lab:read` allowed). |
+| `GET` | `/api/nodes/join-tokens` | Admin human-only: list minted one-time node join tokens (metadata and prefixes only). |
+| `POST` | `/api/nodes/join-tokens` | Admin human-only: mint a short-lived one-time enrollment token (`labjoin_...`) for onboarding a new worker node with zero `labd` restart (§7.3). |
+| `DELETE` | `/api/nodes/join-tokens/{id}` | Admin human-only: revoke/delete an unused node join token by id. |
+| `GET` | `/api/nodes/{id}` | Inspect one compute node by id (`lab:read` allowed). |
+| `PATCH` | `/api/nodes/{id}` | Admin human-only: update a compute node's display name, draining/schedulable flags, RAM reserve, concurrent VM limit, or placement labels. |
+| `DELETE` | `/api/nodes/{id}` | Admin human-only: remove a compute node from the cluster (refuses while VMs are still assigned to it unless `?force=true` is passed). |
+| `POST` | `/api/nodes/{id}/cache/warm` | Admin human-only: pre-warm a ready golden image into a worker node's local cache via `NodeRpcOp::EnsureImage` (§6.2). |
+| `POST` | `/api/nodes/{id}/drain-vms` | Admin human-only convenience action (§5.2): stop or hibernate all running VMs on a node (typically after setting `draining = true` before host maintenance). |
+| `POST` | `/api/nodes/{id}/revoke` | Admin human-only: immediately disconnect a node's active WebSocket session and invalidate its persistent `labnode_...` credential (zero restart). |
 
 ## settings
 

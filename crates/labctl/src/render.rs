@@ -3,9 +3,9 @@
 use std::fmt::Write as _;
 
 use lab_core::{
-    CatalogResponse, ConsoleRecording, HostCapacity, Image, ImageState, Job, Machine, MachineLogin,
-    MachinePackDetail, NodeInfo, PackProfile, RunbookScript, Snapshot, SoftwarePack,
-    SoftwarePackSummary, User,
+    CatalogResponse, ConsoleRecording, CreateJoinTokenResponse, HostCapacity, Image, ImageState,
+    Job, Machine, MachineLogin, MachinePackDetail, NodeInfo, NodeJoinTokenInfo, PackProfile,
+    RunbookScript, Snapshot, SoftwarePack, SoftwarePackSummary, User,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -428,10 +428,10 @@ pub fn capacity(c: &HostCapacity) -> String {
     out
 }
 
-/// Remote compute nodes (`labctl nodes` and the `Nodes:` section of `labctl capacity`).
+/// Compute nodes (`labctl nodes`, `labctl node list`, and the `Nodes:` section of `labctl capacity`).
 pub fn nodes(ns: &[NodeInfo]) -> String {
     if ns.is_empty() {
-        return "No remote compute nodes configured.\n".into();
+        return "No compute nodes registered.\n".into();
     }
     let rows: Vec<Vec<String>> = ns
         .iter()
@@ -440,9 +440,14 @@ pub fn nodes(ns: &[NodeInfo]) -> String {
                 Some(cap) => {
                     let usable = cap
                         .memory_available_mib
-                        .saturating_sub(cap.memory_reserved_mib);
+                        .saturating_sub(cap.memory_reserved_mib.max(n.memory_reserve_mib));
+                    let vms = match n.max_vms {
+                        Some(limit) => format!("{}/{}", cap.running_vms, limit),
+                        None if cap.max_vms > 0 => format!("{}/{}", cap.running_vms, cap.max_vms),
+                        None => cap.running_vms.to_string(),
+                    };
                     (
-                        format!("{}/{}", cap.running_vms, cap.max_vms),
+                        vms,
                         format!("{} free of {}", mib(usable), mib(cap.memory_total_mib)),
                         format!(
                             "{} GiB free of {} GiB",
@@ -452,11 +457,17 @@ pub fn nodes(ns: &[NodeInfo]) -> String {
                 }
                 None => ("-".into(), "-".into(), "-".into()),
             };
+            let mut status = label(&n.status);
+            if n.draining {
+                status.push_str(" (draining)");
+            } else if !n.schedulable {
+                status.push_str(" (unschedulable)");
+            }
             vec![
                 n.name.clone(),
                 n.id.clone(),
                 label(&n.provider),
-                label(&n.status),
+                status,
                 vms,
                 ram,
                 disk,
@@ -475,6 +486,166 @@ pub fn nodes(ns: &[NodeInfo]) -> String {
             "DISK",
             "LAST SEEN",
         ],
+        &rows,
+    )
+}
+
+/// Detailed view of a single compute node (`labctl node inspect`).
+pub fn node_detail(n: &NodeInfo) -> String {
+    let oses = if n.supported_os.is_empty() {
+        "-".into()
+    } else {
+        n.supported_os
+            .iter()
+            .map(label)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let labels = if n.labels.is_empty() {
+        "-".into()
+    } else {
+        n.labels.join(", ")
+    };
+    let version = match &n.version {
+        Some(v) => format!("{v} ({})", label(&n.version_status)),
+        None => format!("- ({})", label(&n.version_status)),
+    };
+    let mut caps = Vec::new();
+    let c = &n.capabilities;
+    for (flag, name) in [
+        (c.live_snapshots, "live_snapshots"),
+        (c.hibernate, "hibernate"),
+        (c.send_key, "send_key"),
+        (c.send_mouse, "send_mouse"),
+        (c.net_offline, "net_offline"),
+        (c.net_isolated, "net_isolated"),
+        (c.net_slow_tc, "net_slow_tc"),
+        (c.flatten_disk, "flatten_disk"),
+        (c.archive_export, "archive_export"),
+        (c.domain_stats, "domain_stats"),
+    ] {
+        if flag {
+            caps.push(name);
+        }
+    }
+    let mut pairs = vec![
+        ("Name", n.name.clone()),
+        ("ID", n.id.clone()),
+        ("Provider", label(&n.provider)),
+        ("Arch", or_dash(non_empty(&n.arch))),
+        ("Supported OS", oses),
+        ("Status", label(&n.status)),
+        ("Draining", if n.draining { "yes" } else { "no" }.into()),
+        (
+            "Schedulable",
+            if n.schedulable { "yes" } else { "no" }.into(),
+        ),
+        ("RAM reserve", mib(n.memory_reserve_mib)),
+        (
+            "Max VMs",
+            n.max_vms
+                .map_or_else(|| "unlimited".into(), |v| v.to_string()),
+        ),
+        ("Labels", labels),
+        ("Version", version),
+        (
+            "Capabilities",
+            if caps.is_empty() {
+                "none".into()
+            } else {
+                caps.join(", ")
+            },
+        ),
+        (
+            "Last seen",
+            n.last_seen_at.as_ref().map_or_else(|| "-".into(), when),
+        ),
+    ];
+    if let Some(cap) = &n.capacity {
+        let usable = cap
+            .memory_available_mib
+            .saturating_sub(cap.memory_reserved_mib.max(n.memory_reserve_mib));
+        pairs.push(("Hostname", cap.hostname.clone()));
+        pairs.push(("CPU threads", cap.cpu_threads.to_string()));
+        pairs.push((
+            "RAM",
+            format!("{} usable of {}", mib(usable), mib(cap.memory_total_mib)),
+        ));
+        pairs.push((
+            "Disk",
+            format!(
+                "{} GiB free of {} GiB",
+                cap.disk_free_gib, cap.disk_total_gib
+            ),
+        ));
+        pairs.push(("Running VMs", cap.running_vms.to_string()));
+        if !cap.cached_images.is_empty() {
+            pairs.push(("Cached images", cap.cached_images.join(", ")));
+        }
+    }
+    kv(&pairs)
+}
+
+/// Output of `labctl node token create`.
+pub fn join_token_created(resp: &CreateJoinTokenResponse, base_url: &str) -> String {
+    let mut out = kv(&[
+        ("Token ID", resp.token.id.to_string()),
+        ("Prefix", resp.token.token_prefix.clone()),
+        (
+            "Suggested name",
+            or_dash(resp.token.suggested_name.as_deref()),
+        ),
+        (
+            "Provider",
+            resp.token
+                .expected_provider
+                .as_ref()
+                .map_or_else(|| "any".into(), label),
+        ),
+        ("Expires", when(&resp.token.expires_at)),
+        ("Secret", resp.secret.clone()),
+    ]);
+    let _ = writeln!(
+        out,
+        "\nRun on the worker host (secret shown once):\n  lab-node join {base_url} --token {}",
+        resp.secret
+    );
+    out
+}
+
+/// Table output for `labctl node token list`.
+pub fn join_tokens(tokens: &[NodeJoinTokenInfo]) -> String {
+    if tokens.is_empty() {
+        return "No join tokens. Mint one with `labctl node token create`.\n".into();
+    }
+    let now = OffsetDateTime::now_utc();
+    let rows: Vec<Vec<String>> = tokens
+        .iter()
+        .map(|t| {
+            let state = if t.used_at.is_some() {
+                match &t.used_by_node_id {
+                    Some(n) => format!("used ({n})"),
+                    None => "used".into(),
+                }
+            } else if t.expires_at <= now {
+                "expired".into()
+            } else {
+                "active".into()
+            };
+            vec![
+                t.id.to_string(),
+                t.token_prefix.clone(),
+                or_dash(t.suggested_name.as_deref()),
+                t.expected_provider
+                    .as_ref()
+                    .map_or_else(|| "any".into(), label),
+                state,
+                when(&t.expires_at),
+            ]
+        })
+        .collect();
+    table(
+        &["ID", "PREFIX", "NAME", "PROVIDER", "STATE", "EXPIRES"],
         &rows,
     )
 }
@@ -1029,16 +1200,27 @@ Member since: 1970-01-01 00:00Z
 
     #[test]
     fn nodes_table_and_capacity_with_nodes() {
-        use lab_core::{NodeCapacity, NodeStatus, ProviderKind};
+        use lab_core::{
+            NodeCapabilities, NodeCapacity, NodeStatus, NodeVersionStatus, OsFamily, ProviderKind,
+        };
 
-        assert_eq!(nodes(&[]), "No remote compute nodes configured.\n");
+        assert_eq!(nodes(&[]), "No compute nodes registered.\n");
 
         let online = NodeInfo {
             id: "mac-node".into(),
             name: "MacBook Pro".into(),
             provider: ProviderKind::Tart,
+            arch: "aarch64".into(),
+            supported_os: vec![OsFamily::MacOs],
             status: NodeStatus::Online,
+            draining: false,
+            schedulable: true,
+            memory_reserve_mib: 16_384,
+            max_vms: Some(2),
+            labels: vec!["apple-silicon".into()],
+            capabilities: NodeCapabilities::default(),
             version: Some("0.1.0".into()),
+            version_status: NodeVersionStatus::UpToDate,
             last_seen_at: Some(OffsetDateTime::UNIX_EPOCH),
             capacity: Some(NodeCapacity {
                 hostname: "macbook-pro.local".into(),
@@ -1057,8 +1239,17 @@ Member since: 1970-01-01 00:00Z
             id: "mac-mini".into(),
             name: "Mac mini".into(),
             provider: ProviderKind::Tart,
+            arch: "aarch64".into(),
+            supported_os: vec![OsFamily::MacOs],
             status: NodeStatus::Offline,
+            draining: false,
+            schedulable: true,
+            memory_reserve_mib: 8_192,
+            max_vms: None,
+            labels: vec![],
+            capabilities: NodeCapabilities::default(),
             version: None,
+            version_status: NodeVersionStatus::UpToDate,
             last_seen_at: None,
             capacity: None,
         };

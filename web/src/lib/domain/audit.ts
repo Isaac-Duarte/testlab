@@ -1050,6 +1050,81 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 				group: 'admin',
 				tone: 'admin'
 			};
+		case 'node.join':
+			return {
+				what: 'Enrolled compute node',
+				on: name,
+				details: [str(d.provider), str(d.arch)].filter(Boolean).join(', '),
+				group: 'admin',
+				tone: 'ok'
+			};
+		case 'node.update':
+			return {
+				what: 'Updated compute node',
+				on: name,
+				details: [
+					typeof d.draining === 'boolean' ? (d.draining ? 'draining' : 'active') : '',
+					typeof d.schedulable === 'boolean'
+						? d.schedulable
+							? 'schedulable'
+							: 'unschedulable'
+						: ''
+				]
+					.filter(Boolean)
+					.join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'node.revoke':
+			return {
+				what: 'Revoked compute node',
+				on: name,
+				details: '',
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'node.delete':
+			return {
+				what: 'Removed compute node',
+				on: name,
+				details: d.force ? 'forced' : '',
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'node.drain_vms':
+			return {
+				what: 'Drained VMs on compute node',
+				on: name,
+				details: [str(d.action), typeof d.queued === 'number' ? `${d.queued} queued` : '']
+					.filter(Boolean)
+					.join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'node.cache_warm':
+			return {
+				what: 'Warmed image cache on node',
+				on: name,
+				details: str(d.image_name) || str(d.image_id),
+				group: 'admin',
+				tone: 'neutral'
+			};
+		case 'node.join_token.create':
+			return {
+				what: 'Created node join token',
+				on: str(d.suggested_name) || str(d.token_prefix),
+				details: [str(d.token_prefix), str(d.expected_provider)].filter(Boolean).join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'node.join_token.delete':
+			return {
+				what: 'Revoked node join token',
+				on: str(a.target_id).slice(0, 8),
+				details: '',
+				group: 'admin',
+				tone: 'admin'
+			};
 		default:
 			return {
 				what: humanize(a.action),

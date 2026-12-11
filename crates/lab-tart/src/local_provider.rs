@@ -32,7 +32,7 @@ use crate::node::metrics::HostMetrics;
 use crate::node::runner::{
     TartRunner, create_private_file, ensure_private_dir, validate_safe_ident,
 };
-use crate::protocol::{MAX_MACOS_CONCURRENT_VMS, RpcError as TartRpcError, RpcErrorCode};
+use crate::{MAX_MACOS_CONCURRENT_VMS, RpcError as TartRpcError};
 
 const DEFAULT_STOP_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 600;
@@ -42,17 +42,8 @@ fn tart_err_to_lab(err: TartRpcError) -> LabError {
     err.into_lab_error()
 }
 
-fn tart_err_to_node(err: TartRpcError) -> NodeRpcError {
-    let hint = err.hint.as_deref();
-    match err.code {
-        RpcErrorCode::NotFound => NodeRpcError::not_found(err.message),
-        RpcErrorCode::Invalid => NodeRpcError::invalid(err.message, hint),
-        RpcErrorCode::Capacity => NodeRpcError::capacity(err.message, hint),
-        RpcErrorCode::Conflict => NodeRpcError::conflict(err.message, hint),
-        RpcErrorCode::Unsupported => NodeRpcError::unsupported(err.message, hint),
-        RpcErrorCode::Backend => NodeRpcError::backend(err.message, hint),
-        RpcErrorCode::Timeout => NodeRpcError::timeout(err.message, hint),
-    }
+const fn tart_err_to_node(err: TartRpcError) -> NodeRpcError {
+    err
 }
 
 /// Local [`Provider`] implementation backed directly by a local [`TartRunner`].
@@ -708,7 +699,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::protocol::ConsoleInfo;
+    use crate::ConsoleInfo;
 
     struct FakeTartRunner {
         stage_root: PathBuf,

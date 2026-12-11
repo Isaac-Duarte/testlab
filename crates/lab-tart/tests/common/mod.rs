@@ -12,12 +12,18 @@ use async_trait::async_trait;
 use futures_util::{Sink, Stream};
 use lab_core::{
     CloneSpec, CreateSpec, DiscoveredMachine, ExecOutput, MachineState, NodeCapacity, OsFamily,
-    Ownership, Resources, Snapshot,
+    Ownership, ProviderKind, Resources, Snapshot,
+};
+use lab_node::{
+    NodeClient, NodeClientConfig, NodeSession, NodeSessionConfig, RemoteProvider, WsFrame,
 };
 use lab_tart::node::{
-    HostMetrics, NetworkMode, NodeConfig, TartRunner, VncMode, run_session, validate_safe_ident,
+    HostMetrics, NetworkMode, NodeConfig, TartRunner, VncMode, validate_safe_ident,
 };
-use lab_tart::{ConsoleInfo, NodeHub, NodeHubConfig, RpcError, TartProvider, WsFrame};
+use lab_tart::{
+    ConsoleInfo, LocalTartProvider, MacNodeMetricsProbe, RpcError, TartConsoleDialer,
+    TartWelcomeHooks,
+};
 use tempfile::TempDir;
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -633,14 +639,6 @@ impl TartRunner for MockTartRunner {
 
 pub(crate) fn test_node_config(max_vms: u32) -> NodeConfig {
     NodeConfig {
-        server_url: "wss://testlab.example.test/api/node/ws".into(),
-        node_id: "mac-node".into(),
-        node_name: "Test MacBook".into(),
-        token: Some("test-token".into()),
-        token_file: None,
-        cf_client_id: None,
-        cf_client_secret: None,
-        cf_client_secret_file: None,
         max_vms,
         memory_reserve_mib: 8192,
         tart_bin: "tart".into(),
@@ -649,13 +647,12 @@ pub(crate) fn test_node_config(max_vms: u32) -> NodeConfig {
         vnc_mode: VncMode::Experimental,
         network_mode: NetworkMode::default(),
         suspendable: true,
-        pre_pull: Vec::new(),
     }
 }
 
 pub(crate) struct ConnectedHarness {
-    pub hub: Arc<NodeHub>,
-    pub provider: TartProvider,
+    pub hub: Arc<NodeSession>,
+    pub provider: RemoteProvider,
     pub runner: Arc<MockTartRunner>,
     pub server_shutdown: CancellationToken,
     pub client_shutdown: CancellationToken,
@@ -669,13 +666,36 @@ pub(crate) async fn spawn_connected_pair_with_suspendable(
     max_vms: u32,
     suspendable: bool,
 ) -> ConnectedHarness {
-    let hub_cfg = NodeHubConfig::new("mac-node", "MacBook Pro", "labd-instance-a", max_vms);
-    let hub = Arc::new(NodeHub::new(hub_cfg));
-    let provider = TartProvider::new(hub.clone(), 30);
+    let session_cfg = NodeSessionConfig::new("mac-node", "MacBook Pro", "labd-instance-a")
+        .with_expected_provider(ProviderKind::Tart)
+        .with_max_vms(Some(max_vms))
+        .with_memory_reserve_mib(8192);
+    let hub = Arc::new(NodeSession::new(session_cfg));
+    let provider = RemoteProvider::new(hub.clone(), ProviderKind::Tart, 30);
     let runner = Arc::new(MockTartRunner::with_suspendable(suspendable));
-    let metrics: Arc<dyn HostMetrics> = Arc::new(MockMetrics);
-    let mut node_cfg = test_node_config(max_vms);
-    node_cfg.suspendable = suspendable;
+    let local_provider = Arc::new(LocalTartProvider::new(runner.clone(), max_vms));
+    let host_metrics: Arc<dyn HostMetrics> = Arc::new(MockMetrics);
+    let metrics = Arc::new(MacNodeMetricsProbe::new(
+        runner.clone(),
+        host_metrics,
+        max_vms,
+        suspendable,
+    ));
+    let dialer = Arc::new(TartConsoleDialer::new(local_provider.clone()));
+    let hooks = Arc::new(TartWelcomeHooks::new(
+        local_provider.clone(),
+        Some(metrics.clone()),
+    ));
+    let mut client_cfg = NodeClientConfig::new(
+        "wss://testlab.example.test/api/node/ws",
+        "mac-node",
+        "Test MacBook",
+        "labnode_deadbeef_testtoken",
+        vec![OsFamily::MacOs],
+    );
+    client_cfg.arch = "aarch64".into();
+    client_cfg.max_vms = Some(max_vms);
+    let client = NodeClient::new(client_cfg, local_provider, metrics, dialer).with_hooks(hooks);
 
     let (server_ws, client_ws) = ws_pair();
     let server_shutdown = CancellationToken::new();
@@ -687,18 +707,17 @@ pub(crate) async fn spawn_connected_pair_with_suspendable(
         let _ = h.accept_session(server_ws, s_cancel).await;
     });
 
-    let r: Arc<dyn TartRunner> = runner.clone();
     let c_cancel = client_shutdown.clone();
     tokio::spawn(async move {
-        let _ = run_session(client_ws, &node_cfg, r, metrics, c_cancel).await;
+        let _ = client.run_session(client_ws, c_cancel).await;
     });
 
-    // Wait for Hello/Welcome handshake to bring the hub online.
+    // Wait for Hello/Welcome handshake to bring the session online.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !hub.is_online() {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for NodeHub to come online"
+            "timed out waiting for NodeSession to come online"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

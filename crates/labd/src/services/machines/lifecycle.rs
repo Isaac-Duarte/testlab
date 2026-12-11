@@ -49,7 +49,17 @@ pub async fn create_machine(
     user.check_create_name(&name)?;
     let _placement = st.scheduler_lock.lock().await;
     let checked = check_create(st, user, req, std::slice::from_ref(&name)).await?;
-    submit_create(st, user, req, &checked, &name, None, None).await
+    submit_create(
+        st,
+        user,
+        req,
+        &checked,
+        &checked.placements[0],
+        &name,
+        None,
+        None,
+    )
+    .await
 }
 
 pub async fn create_machines(
@@ -83,6 +93,7 @@ pub async fn create_machines(
             user,
             req,
             &checked,
+            &checked.placements[i],
             name,
             Some(gate.clone()),
             Some((i as u32 + 1, count)),

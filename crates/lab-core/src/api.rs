@@ -55,6 +55,10 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub network_condition: Option<crate::NetworkCondition>,
+        /// Optional target compute node id to pin placement to (omit for automatic scheduling).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub node_id: Option<String>,
     }
 
     /// `POST /api/machines/batch`: create several machines with the same choices.
@@ -276,6 +280,10 @@ api_type! {
         /// Ignored: every member sees every machine. Accepted for backwards compatibility.
         #[serde(default)]
         pub all: bool,
+        /// Optional compute node id filter (`GET /api/machines?node_id=...`).
+        #[serde(default)]
+        #[ts(optional)]
+        pub node_id: Option<String>,
     }
 
     /// `PATCH /api/host` (admins); omitted fields are unchanged.

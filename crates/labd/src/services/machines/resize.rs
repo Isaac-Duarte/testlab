@@ -9,7 +9,8 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use super::admission::{admit_for, check_disk_quota, check_minimum, check_running_quota};
+use super::admission::{check_disk_quota, check_minimum, check_running_quota};
+use super::scheduler;
 use super::{
     AuditedJobSpec, FORCE_STOP_HINT, audited_job, emit_machine, load_manageable, node_for_machine,
     not_archived, not_while_transient, refresh_state, set_state,
@@ -117,10 +118,12 @@ pub async fn resize_machine(
         if restart {
             check_running_quota(&owner, user, &owned, Some(m.id), &target)?;
             if target.memory_mib > m.resources.memory_mib {
-                admit_for(
+                let node = node_for_machine(st, &m).await?;
+                scheduler::admit_node(
                     st,
-                    m.provider,
+                    &node,
                     target.memory_mib - m.resources.memory_mib,
+                    0,
                     0,
                     Some(m.id),
                 )

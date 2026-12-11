@@ -32,9 +32,8 @@ e2e = ["test-support"]
 lab-core = { workspace = true, features = ["png"] }
 lab-node.workspace = true
 lab-guac.workspace = true
-lab-libvirt.workspace = true
 lab-mcp.workspace = true
-lab-tart.workspace = true
+semver = "1"
 anyhow.workspace = true
 argon2 = "0.6"
 async-trait.workspace = true
@@ -79,7 +78,6 @@ zeroize.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
-lab-libvirt = { path = "../lab-libvirt", features = ["testing"] }
 roxmltree.workspace = true
 tempfile.workspace = true
 tower.workspace = true

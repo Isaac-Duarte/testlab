@@ -10,6 +10,7 @@ use lab_core::{
 use uuid::Uuid;
 
 use super::admission::CheckedCreate;
+use super::scheduler::PlacedNode;
 use super::{FORCE_STOP_HINT, audit_submitted, refresh_state, set_state};
 use crate::auth::CurrentUser;
 use crate::db;
@@ -70,11 +71,16 @@ pub fn create_steps(os: &OsFamily, clean: bool) -> Vec<String> {
 ///
 /// `gate` limits concurrency for batch creations; `batch` records `(index_from_1, count)` in
 /// the audit entry.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper separating create job inputs cleanly"
+)]
 pub(crate) async fn submit_create(
     st: &AppState,
     user: &CurrentUser,
     req: &CreateMachineRequest,
     checked: &CheckedCreate,
+    placed: &PlacedNode,
     name: &str,
     gate: Option<Arc<tokio::sync::Semaphore>>,
     batch: Option<(u32, u32)>,
@@ -88,7 +94,9 @@ pub(crate) async fn submit_create(
         owner_login: user.0.login.clone(),
         os: req.os,
         os_variant: req.os_variant.clone(),
-        provider: checked.kind,
+        provider: placed.kind,
+        node_id: placed.node_id.clone(),
+        node_name: placed.node_name.clone(),
         backend_ref: backend_name(&user.0.login, name, id),
         state: MachineState::Creating,
         resources: resources.clone(),
@@ -114,7 +122,7 @@ pub(crate) async fn submit_create(
         forked_from_machine_name: None,
         forked_from_snapshot: None,
     };
-    db::insert_machine_on_node(&st.db, &machine, &checked.node_id).await?;
+    db::insert_machine_on_node(&st.db, &machine, &placed.node_id).await?;
     // Software packs baked into a custom base image propagate to every clone (§9.6).
     if let Some(r) = &checked.custom
         && !r.image.baked_packs.is_empty()
@@ -191,7 +199,7 @@ pub(crate) async fn submit_create(
     }
     let pack_plan = (auto_packs, user.0.clone());
     let st2 = st.clone();
-    let provider = checked.provider.clone();
+    let provider = placed.provider.clone();
     let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
     let job = st
         .jobs

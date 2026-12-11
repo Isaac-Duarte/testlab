@@ -1,14 +1,18 @@
-//! Compute node registry: manages every local (Phase 1 bridge) and remote worker node
-//! (`lab-node` Protocol v2 and legacy `lab-tart` v1) that `labd` can drive.
+//! Compute node registry: manages every enrolled Protocol v2 worker node
+//! (`lab-node::NodeSession` + `RemoteProvider`) and any in-memory fake/dev node that `labd`
+//! can schedule onto.
+//!
+//! Pure-controller invariant (§1.1): `labd` never links `lab-libvirt` or `lab-tart`. Every real
+//! Linux KVM/libvirt or Apple Silicon macOS Tart compute host connects outbound over
+//! `/api/node/ws` using Protocol v2 (`lab-node`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use lab_core::{
-    LabError, LabResult, NodeCapabilities, NodeCapacity, NodeInfo, NodeStatus, OsFamily, Provider,
-    ProviderKind,
+    LabError, LabResult, NodeCapabilities, NodeCapacity, NodeInfo, NodeStatus, NodeVersionStatus,
+    OsFamily, Provider, ProviderKind,
 };
 use time::OffsetDateTime;
 
@@ -26,12 +30,62 @@ pub fn default_supported_os(kind: ProviderKind) -> Vec<OsFamily> {
     }
 }
 
+/// Compute semver and wire-protocol compatibility status for a worker node relative to `labd` (§7.4).
+#[must_use]
+pub fn compute_version_status(
+    node_version: Option<&str>,
+    controller_version: &str,
+    protocol_version: Option<u32>,
+) -> NodeVersionStatus {
+    if let Some(pv) = protocol_version
+        && pv != lab_node::PROTOCOL_VERSION
+    {
+        return NodeVersionStatus::Incompatible;
+    }
+    let Some(raw_node) = node_version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return NodeVersionStatus::UpToDate;
+    };
+    let Ok(node_v) = semver::Version::parse(raw_node) else {
+        return NodeVersionStatus::Incompatible;
+    };
+    let Ok(ctrl_v) = semver::Version::parse(controller_version.trim()) else {
+        return NodeVersionStatus::UpToDate;
+    };
+    if node_v.major != ctrl_v.major {
+        return NodeVersionStatus::Incompatible;
+    }
+    if ctrl_v.major == 0 && node_v.minor != ctrl_v.minor {
+        return NodeVersionStatus::Incompatible;
+    }
+    if node_v < ctrl_v {
+        NodeVersionStatus::UpdateAvailable
+    } else {
+        NodeVersionStatus::UpToDate
+    }
+}
+
+/// Mutable administrative and persisted runtime metadata for a [`NodeHandle`].
+#[derive(Debug, Clone)]
+struct NodeMeta {
+    name: String,
+    arch: String,
+    draining: bool,
+    schedulable: bool,
+    memory_reserve_mib: u64,
+    max_vms: Option<u32>,
+    labels: Vec<String>,
+    persisted_capabilities: NodeCapabilities,
+    persisted_version: Option<String>,
+    persisted_last_seen_at: Option<OffsetDateTime>,
+}
+
 /// Transport backing a registered compute node.
 pub enum NodeTransport {
-    /// Phase 1 in-process local provider (`LibvirtProvider` or `FakeProvider`).
+    /// In-memory local provider used strictly for `dev_fake_provider`, `e2e`, and unit tests.
     Local {
         provider: Arc<dyn Provider>,
-        capabilities: NodeCapabilities,
+        capabilities: RwLock<NodeCapabilities>,
+        capacity: RwLock<Option<NodeCapacity>>,
         online: AtomicBool,
     },
     /// Protocol v2 outbound WebSocket worker (`lab-node::NodeSession` + `RemoteProvider`).
@@ -39,28 +93,19 @@ pub enum NodeTransport {
         session: Arc<lab_node::NodeSession>,
         provider: Arc<dyn Provider>,
     },
-    /// Legacy Tart v1 outbound WebSocket worker (`lab-tart::NodeHub` + `TartProvider`).
-    RemoteTartV1 {
-        hub: Arc<lab_tart::NodeHub>,
-        provider: Arc<dyn Provider>,
-    },
 }
 
 /// Runtime handle for one compute node registered with `labd`.
 pub struct NodeHandle {
     pub id: String,
-    pub name: String,
     pub kind: ProviderKind,
     pub supported_os: Vec<OsFamily>,
-    pub memory_reserve_mib: u64,
-    pub max_vms: Option<u32>,
-    /// Lowercase hex SHA-256 of the node's `labnode_...` secret (for pre-upgrade auth).
-    pub token_sha256: Option<String>,
+    meta: RwLock<NodeMeta>,
     pub transport: NodeTransport,
 }
 
 impl NodeHandle {
-    /// Construct a Phase 1 in-process local node handle (`id = "local"`).
+    /// Construct an in-memory local node handle (for `dev_fake_provider`, `e2e`, and tests).
     pub fn local(
         id: impl Into<String>,
         name: impl Into<String>,
@@ -68,28 +113,38 @@ impl NodeHandle {
         memory_reserve_mib: u64,
     ) -> Self {
         let kind = provider.kind();
+        let default_caps = NodeCapabilities {
+            live_snapshots: true,
+            hibernate: true,
+            send_key: true,
+            send_mouse: true,
+            net_offline: true,
+            net_isolated: true,
+            net_slow_tc: true,
+            flatten_disk: true,
+            archive_export: true,
+            domain_stats: true,
+        };
         Self {
             id: id.into(),
-            name: name.into(),
             kind,
             supported_os: default_supported_os(kind),
-            memory_reserve_mib,
-            max_vms: None,
-            token_sha256: None,
+            meta: RwLock::new(NodeMeta {
+                name: name.into(),
+                arch: std::env::consts::ARCH.to_owned(),
+                draining: false,
+                schedulable: true,
+                memory_reserve_mib,
+                max_vms: None,
+                labels: Vec::new(),
+                persisted_capabilities: default_caps.clone(),
+                persisted_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                persisted_last_seen_at: Some(OffsetDateTime::now_utc()),
+            }),
             transport: NodeTransport::Local {
                 provider,
-                capabilities: NodeCapabilities {
-                    live_snapshots: true,
-                    hibernate: true,
-                    send_key: true,
-                    send_mouse: true,
-                    net_offline: true,
-                    net_isolated: true,
-                    net_slow_tc: true,
-                    flatten_disk: true,
-                    archive_export: true,
-                    domain_stats: true,
-                },
+                capabilities: RwLock::new(default_caps),
+                capacity: RwLock::new(None),
                 online: AtomicBool::new(true),
             },
         }
@@ -108,54 +163,122 @@ impl NodeHandle {
         ));
         Self {
             id: record.id.clone(),
-            name: record.name.clone(),
             kind: record.provider,
             supported_os: default_supported_os(record.provider),
-            memory_reserve_mib: record.memory_reserve_mib,
-            max_vms: record.max_vms,
-            token_sha256: Some(record.token_hash.clone()),
+            meta: RwLock::new(NodeMeta {
+                name: record.name.clone(),
+                arch: record.arch.clone(),
+                draining: record.draining,
+                schedulable: record.schedulable,
+                memory_reserve_mib: record.memory_reserve_mib,
+                max_vms: record.max_vms,
+                labels: record.labels.clone(),
+                persisted_capabilities: record.capabilities.clone(),
+                persisted_version: record.version.clone(),
+                persisted_last_seen_at: record.last_seen_at,
+            }),
             transport: NodeTransport::RemoteV2 { session, provider },
         }
     }
 
-    /// Construct a legacy Tart v1 remote node handle backed by [`lab_tart::NodeHub`].
-    pub fn remote_tart_v1(
-        id: impl Into<String>,
-        name: impl Into<String>,
-        hub: Arc<lab_tart::NodeHub>,
-        stop_timeout_secs: u64,
-        memory_reserve_mib: u64,
-        max_vms: u32,
-        token_sha256: Option<String>,
-    ) -> Self {
-        let provider: Arc<dyn Provider> =
-            Arc::new(lab_tart::TartProvider::new(hub.clone(), stop_timeout_secs));
-        Self {
-            id: id.into(),
-            name: name.into(),
-            kind: ProviderKind::Tart,
-            supported_os: vec![OsFamily::MacOs],
-            memory_reserve_mib,
-            max_vms: Some(max_vms),
-            token_sha256,
-            transport: NodeTransport::RemoteTartV1 { hub, provider },
+    /// Synchronize live in-memory metadata from an updated PostgreSQL [`NodeRecord`].
+    pub fn apply_record(&self, rec: &NodeRecord) {
+        let mut meta = crate::write_unpoison(&self.meta);
+        meta.name.clone_from(&rec.name);
+        if !rec.arch.is_empty() {
+            meta.arch.clone_from(&rec.arch);
+        }
+        meta.draining = rec.draining;
+        meta.schedulable = rec.schedulable;
+        meta.memory_reserve_mib = rec.memory_reserve_mib;
+        meta.max_vms = rec.max_vms;
+        meta.labels.clone_from(&rec.labels);
+        meta.persisted_capabilities = rec.capabilities.clone();
+        if rec.version.is_some() {
+            meta.persisted_version.clone_from(&rec.version);
+        }
+        if rec.last_seen_at.is_some() {
+            meta.persisted_last_seen_at = rec.last_seen_at;
         }
     }
 
-    /// Human-readable name (live handshake name when connected, otherwise configured name).
+    /// Human-readable display name.
     #[must_use]
     pub fn display_name(&self) -> String {
+        let configured = crate::read_unpoison(&self.meta).name.clone();
+        if !configured.trim().is_empty() {
+            return configured;
+        }
         match &self.transport {
-            NodeTransport::Local { .. } => self.name.clone(),
+            NodeTransport::Local { .. } => self.id.clone(),
             NodeTransport::RemoteV2 { session, .. } => session.snapshot().node_name,
-            NodeTransport::RemoteTartV1 { hub, .. } => hub.node_info().name,
         }
     }
 
-    /// Whether this node is a remote worker (vs the Phase 1 in-process local bridge).
+    /// CPU architecture string.
+    #[must_use]
+    pub fn arch(&self) -> String {
+        match &self.transport {
+            NodeTransport::RemoteV2 { session, .. } => session
+                .snapshot()
+                .arch
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| crate::read_unpoison(&self.meta).arch.clone()),
+            NodeTransport::Local { .. } => crate::read_unpoison(&self.meta).arch.clone(),
+        }
+    }
+
+    /// Whether this node is currently draining (blocks new creates, builds, restores).
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        crate::read_unpoison(&self.meta).draining
+    }
+
+    /// Whether this node is marked schedulable.
+    #[must_use]
+    pub fn is_schedulable(&self) -> bool {
+        crate::read_unpoison(&self.meta).schedulable
+    }
+
+    /// Whether this node is online, schedulable, and not draining.
+    #[must_use]
+    pub fn is_schedulable_online(&self) -> bool {
+        self.is_online() && self.is_schedulable() && !self.is_draining()
+    }
+
+    /// Configured server-side minimum RAM reserve in MiB.
+    #[must_use]
+    pub fn memory_reserve_mib(&self) -> u64 {
+        crate::read_unpoison(&self.meta).memory_reserve_mib
+    }
+
+    /// Configured optional maximum concurrent VM slots.
+    #[must_use]
+    pub fn max_vms(&self) -> Option<u32> {
+        let configured = crate::read_unpoison(&self.meta).max_vms;
+        match &self.transport {
+            NodeTransport::RemoteV2 { session, .. } => {
+                let live = session.snapshot().effective_max_vms;
+                match (configured, live) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                }
+            }
+            NodeTransport::Local { .. } => configured,
+        }
+    }
+
+    /// Configured placement labels.
+    #[must_use]
+    pub fn labels(&self) -> Vec<String> {
+        crate::read_unpoison(&self.meta).labels.clone()
+    }
+
+    /// Whether this node is a remote Protocol v2 worker (vs an in-memory local fake/dev node).
     #[must_use]
     pub fn is_remote(&self) -> bool {
-        !matches!(self.transport, NodeTransport::Local { .. })
+        matches!(self.transport, NodeTransport::RemoteV2 { .. })
     }
 
     /// Whether the node is currently reachable.
@@ -164,11 +287,10 @@ impl NodeHandle {
         match &self.transport {
             NodeTransport::Local { online, .. } => online.load(Ordering::Acquire),
             NodeTransport::RemoteV2 { session, .. } => session.is_online(),
-            NodeTransport::RemoteTartV1 { hub, .. } => hub.is_online(),
         }
     }
 
-    /// Toggle online state on a local node handle (for offline-node unit/integration tests).
+    /// Toggle online state on a local fake node handle (for offline-node unit/integration tests).
     pub fn set_local_online(&self, online: bool) {
         if let NodeTransport::Local {
             online: ref flag, ..
@@ -178,13 +300,50 @@ impl NodeHandle {
         }
     }
 
+    /// Override capabilities on a local fake node handle (for `e2e` and unit tests).
+    pub fn set_local_capabilities(&self, caps: NodeCapabilities) {
+        if let NodeTransport::Local {
+            capabilities: ref lock,
+            ..
+        } = self.transport
+        {
+            *crate::write_unpoison(lock) = caps.clone();
+            crate::write_unpoison(&self.meta).persisted_capabilities = caps;
+        }
+    }
+
+    /// Override reported hardware capacity on a local fake node handle (for multi-node scheduler tests).
+    pub fn set_local_capacity(&self, cap: Option<NodeCapacity>) {
+        if let NodeTransport::Local {
+            capacity: ref lock, ..
+        } = self.transport
+        {
+            *crate::write_unpoison(lock) = cap;
+        }
+    }
+
+    /// Override `draining` flag in memory (tests; production mutates via DB + [`Self::apply_record`]).
+    pub fn set_draining(&self, draining: bool) {
+        crate::write_unpoison(&self.meta).draining = draining;
+    }
+
+    /// Override `schedulable` flag in memory (tests; production mutates via DB + [`Self::apply_record`]).
+    pub fn set_schedulable(&self, schedulable: bool) {
+        crate::write_unpoison(&self.meta).schedulable = schedulable;
+    }
+
+    /// Override `max_vms` in memory (tests).
+    pub fn set_max_vms(&self, max_vms: Option<u32>) {
+        crate::write_unpoison(&self.meta).max_vms = max_vms;
+    }
+
     /// Underlying [`Provider`] trait object.
     #[must_use]
     pub fn provider(&self) -> Arc<dyn Provider> {
         match &self.transport {
-            NodeTransport::Local { provider, .. }
-            | NodeTransport::RemoteV2 { provider, .. }
-            | NodeTransport::RemoteTartV1 { provider, .. } => provider.clone(),
+            NodeTransport::Local { provider, .. } | NodeTransport::RemoteV2 { provider, .. } => {
+                provider.clone()
+            }
         }
     }
 
@@ -211,23 +370,30 @@ impl NodeHandle {
                     snap.supported_os
                 }
             }
-            _ => self.supported_os.clone(),
+            NodeTransport::Local { .. } => self.supported_os.clone(),
         }
     }
 
-    /// Latest live capacity snapshot reported by this node (if remote and connected).
+    /// Latest live capacity snapshot reported by this node, if available.
     #[must_use]
     pub fn capacity(&self) -> Option<NodeCapacity> {
+        let reserve = self.memory_reserve_mib();
         match &self.transport {
-            NodeTransport::Local { .. } => None,
-            NodeTransport::RemoteV2 { session, .. } => {
-                let mut cap = session.capacity()?;
-                cap.memory_reserved_mib = cap.memory_reserved_mib.max(self.memory_reserve_mib);
+            NodeTransport::Local { capacity, .. } => {
+                let mut cap = crate::read_unpoison(capacity).clone()?;
+                cap.memory_reserved_mib = cap.memory_reserved_mib.max(reserve);
                 Some(cap)
             }
-            NodeTransport::RemoteTartV1 { hub, .. } => {
-                let mut cap = hub.capacity()?;
-                cap.memory_reserved_mib = cap.memory_reserved_mib.max(self.memory_reserve_mib);
+            NodeTransport::RemoteV2 { session, .. } => {
+                let mut cap = session.capacity()?;
+                cap.memory_reserved_mib = cap.memory_reserved_mib.max(reserve);
+                if let Some(limit) = self.max_vms() {
+                    cap.max_vms = if cap.max_vms == 0 {
+                        limit
+                    } else {
+                        cap.max_vms.min(limit)
+                    };
+                }
                 Some(cap)
             }
         }
@@ -237,56 +403,93 @@ impl NodeHandle {
     #[must_use]
     pub fn capabilities(&self) -> NodeCapabilities {
         match &self.transport {
-            NodeTransport::Local { capabilities, .. } => capabilities.clone(),
-            NodeTransport::RemoteV2 { session, .. } => session.capabilities(),
-            NodeTransport::RemoteTartV1 { .. } => NodeCapabilities {
-                net_offline: true,
-                hibernate: true,
-                ..NodeCapabilities::default()
-            },
+            NodeTransport::Local { capabilities, .. } => crate::read_unpoison(capabilities).clone(),
+            NodeTransport::RemoteV2 { session, .. } => {
+                if session.is_online() {
+                    session.capabilities()
+                } else {
+                    let live = session.capabilities();
+                    if live == NodeCapabilities::default() {
+                        crate::read_unpoison(&self.meta)
+                            .persisted_capabilities
+                            .clone()
+                    } else {
+                        live
+                    }
+                }
+            }
         }
     }
 
-    /// Public [`NodeInfo`] projection for `GET /api/nodes` and [`lab_core::HostCapacity::nodes`].
+    /// Public [`NodeInfo`] projection for `GET /api/nodes`, `GET /api/nodes/{id}`, and
+    /// [`lab_core::HostCapacity::nodes`].
     #[must_use]
     pub fn node_info(&self) -> NodeInfo {
-        match &self.transport {
-            NodeTransport::Local { .. } => NodeInfo {
-                id: self.id.clone(),
-                name: self.name.clone(),
-                provider: self.kind,
-                status: if self.is_online() {
-                    NodeStatus::Online
-                } else {
-                    NodeStatus::Offline
-                },
-                version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-                last_seen_at: Some(OffsetDateTime::now_utc()),
-                capacity: None,
-            },
-            NodeTransport::RemoteV2 { session, .. } => {
-                let mut info = session.node_info();
-                if let Some(cap) = info.capacity.as_mut() {
-                    cap.memory_reserved_mib = cap.memory_reserved_mib.max(self.memory_reserve_mib);
+        let meta = crate::read_unpoison(&self.meta).clone();
+        let (status, version, last_seen_at, capacity, capabilities, arch, supported_os, max_vms) =
+            match &self.transport {
+                NodeTransport::Local { .. } => (
+                    if self.is_online() {
+                        NodeStatus::Online
+                    } else {
+                        NodeStatus::Offline
+                    },
+                    meta.persisted_version.clone(),
+                    meta.persisted_last_seen_at
+                        .or_else(|| Some(OffsetDateTime::now_utc())),
+                    self.capacity(),
+                    self.capabilities(),
+                    meta.arch.clone(),
+                    self.supported_os.clone(),
+                    meta.max_vms,
+                ),
+                NodeTransport::RemoteV2 { session, .. } => {
+                    let snap = session.snapshot();
+                    let version = snap.version.or_else(|| meta.persisted_version.clone());
+                    let last_seen_at = snap.last_seen_at.or(meta.persisted_last_seen_at);
+                    let arch = snap
+                        .arch
+                        .filter(|a| !a.is_empty())
+                        .unwrap_or_else(|| meta.arch.clone());
+                    let supported_os = if snap.supported_os.is_empty() {
+                        self.supported_os.clone()
+                    } else {
+                        snap.supported_os
+                    };
+                    let max_vms = self.max_vms();
+                    let capabilities = self.capabilities();
+                    let capacity = self.capacity();
+                    (
+                        snap.status,
+                        version,
+                        last_seen_at,
+                        capacity,
+                        capabilities,
+                        arch,
+                        supported_os,
+                        max_vms,
+                    )
                 }
-                info
-            }
-            NodeTransport::RemoteTartV1 { hub, .. } => {
-                let mut info = hub.node_info();
-                if let Some(cap) = info.capacity.as_mut() {
-                    cap.memory_reserved_mib = cap.memory_reserved_mib.max(self.memory_reserve_mib);
-                }
-                info
-            }
-        }
-    }
-
-    /// Underlying legacy Tart v1 [`lab_tart::NodeHub`], if this handle wraps one.
-    #[must_use]
-    pub fn tart_hub(&self) -> Option<Arc<lab_tart::NodeHub>> {
-        match &self.transport {
-            NodeTransport::RemoteTartV1 { hub, .. } => Some(hub.clone()),
-            _ => None,
+            };
+        let version_status =
+            compute_version_status(version.as_deref(), env!("CARGO_PKG_VERSION"), None);
+        NodeInfo {
+            id: self.id.clone(),
+            name: self.display_name(),
+            provider: self.kind,
+            arch,
+            supported_os,
+            status,
+            draining: meta.draining,
+            schedulable: meta.schedulable,
+            memory_reserve_mib: meta.memory_reserve_mib,
+            max_vms,
+            labels: meta.labels,
+            capabilities,
+            version,
+            version_status,
+            last_seen_at,
+            capacity,
         }
     }
 
@@ -295,7 +498,7 @@ impl NodeHandle {
     pub fn v2_session(&self) -> Option<Arc<lab_node::NodeSession>> {
         match &self.transport {
             NodeTransport::RemoteV2 { session, .. } => Some(session.clone()),
-            _ => None,
+            NodeTransport::Local { .. } => None,
         }
     }
 
@@ -304,7 +507,6 @@ impl NodeHandle {
         match &self.transport {
             NodeTransport::RemoteV2 { session, .. } => session.disconnect(reason),
             NodeTransport::Local { online, .. } => online.store(false, Ordering::Release),
-            NodeTransport::RemoteTartV1 { .. } => {}
         }
     }
 }
@@ -355,8 +557,13 @@ impl NodeRegistry {
         self.list().into_iter().filter(|n| n.is_online()).collect()
     }
 
-    /// Public [`NodeInfo`] snapshots of all remote worker nodes (for `GET /api/nodes` and
-    /// [`lab_core::HostCapacity::nodes`]).
+    /// Public [`NodeInfo`] snapshots of all registered compute nodes.
+    #[must_use]
+    pub fn all_node_infos(&self) -> Vec<NodeInfo> {
+        self.list().into_iter().map(|n| n.node_info()).collect()
+    }
+
+    /// Public [`NodeInfo`] snapshots of remote Protocol v2 worker nodes.
     #[must_use]
     pub fn remote_node_infos(&self) -> Vec<NodeInfo> {
         self.list()
@@ -382,12 +589,13 @@ impl NodeRegistry {
             .any(|n| n.kind == kind)
     }
 
-    /// Find an online node matching `kind`, falling back to any registered node matching `kind`.
+    /// Find an online schedulable node matching `kind`, falling back to any online or registered node matching `kind`.
     #[must_use]
     pub fn first_for_provider(&self, kind: ProviderKind) -> Option<Arc<NodeHandle>> {
         let all = self.list();
         all.iter()
-            .find(|n| n.kind == kind && n.is_online())
+            .find(|n| n.kind == kind && n.is_schedulable_online())
+            .or_else(|| all.iter().find(|n| n.kind == kind && n.is_online()))
             .or_else(|| all.iter().find(|n| n.kind == kind))
             .cloned()
     }
@@ -401,12 +609,12 @@ impl NodeRegistry {
             .collect()
     }
 
-    /// First online node supporting `os`.
+    /// First online schedulable node supporting `os`.
     #[must_use]
     pub fn first_online_for_os(&self, os: OsFamily) -> Option<Arc<NodeHandle>> {
         self.list()
             .into_iter()
-            .find(|n| n.is_online() && n.supported_os().contains(&os))
+            .find(|n| n.is_schedulable_online() && n.supported_os().contains(&os))
     }
 
     #[must_use]
@@ -415,117 +623,37 @@ impl NodeRegistry {
     }
 }
 
-/// Build a [`NodeRegistry`] from config and PostgreSQL `nodes` rows.
+/// Build a [`NodeRegistry`] from PostgreSQL `nodes` rows (pure-controller mode, §1.1).
 ///
-/// Seeds the Phase 1 local `"local"` node row when a local `LibvirtProvider` or `FakeProvider`
-/// is active, seeds any statically configured `[tart]` node, and hydrates any DB-enrolled
-/// Protocol v2 worker nodes.
+/// When `config.dev_fake_provider` is enabled (dev/demo only), also seeds an in-memory
+/// [`crate::fake::FakeProvider`] local node. All real Linux KVM and macOS Tart compute nodes
+/// are hydrated exclusively from PostgreSQL `nodes` as Protocol v2 [`lab_node::NodeSession`]s.
 pub async fn build_nodes(
     config: &Config,
     db: &Db,
     instance_id: &str,
 ) -> anyhow::Result<Arc<NodeRegistry>> {
-    let (registry, _) = build_nodes_with_libvirt(config, db, instance_id).await?;
-    Ok(registry)
-}
-
-/// Same as [`build_nodes`], also returning the local `LibvirtProvider` handle if connected
-/// (used by live integration tests to inspect detected firmware).
-pub async fn build_nodes_with_libvirt(
-    config: &Config,
-    db: &Db,
-    instance_id: &str,
-) -> anyhow::Result<(Arc<NodeRegistry>, Option<Arc<lab_libvirt::LibvirtProvider>>)> {
     let registry = Arc::new(NodeRegistry::new());
-    let mut local_libvirt = None;
-
-    if !config.libvirt_uri.is_empty() && !config.dev_fake_provider {
-        let mut cfg = lab_libvirt::LibvirtConfig::new(config.data_dir.join("machines"));
-        cfg.default_network = config.network.clone();
-        cfg.shutdown_timeout = Duration::from_secs(config.stop_timeout_secs);
-        cfg.instance_id = instance_id.to_owned();
-        cfg.tc_command = config.tc_command.clone();
-        if config.secure_boot_keys {
-            cfg.secure_boot_keys_dir = Some(config.data_dir.join("firmware"));
-        }
-        match lab_libvirt::LibvirtProvider::connect(&config.libvirt_uri, cfg).await {
-            Ok(p) => {
-                let p = Arc::new(p);
-                tracing::info!(uri = %config.libvirt_uri, "libvirt backend connected");
-                db::ensure_local_node(db, ProviderKind::Libvirt, config.memory_reserve_mib).await?;
-                registry.register(Arc::new(NodeHandle::local(
-                    LOCAL_NODE_ID,
-                    "Local host",
-                    p.clone(),
-                    config.memory_reserve_mib,
-                )));
-                local_libvirt = Some(p);
-            }
-            Err(e) => tracing::error!(
-                uri = %config.libvirt_uri,
-                error = %e,
-                hint = e.hint().unwrap_or("run `labctl doctor`"),
-                "libvirt backend unavailable; VMs can't be managed until this is fixed"
-            ),
-        }
-    }
 
     if config.dev_fake_provider {
         tracing::warn!(
             "!!! dev_fake_provider is ON: machines are simulated in memory, nothing real is created !!!"
         );
-        db::ensure_local_node(db, ProviderKind::Libvirt, config.memory_reserve_mib).await?;
-        registry.register(Arc::new(NodeHandle::local(
+        let rec =
+            db::ensure_local_node(db, ProviderKind::Libvirt, config.memory_reserve_mib).await?;
+        let handle = Arc::new(NodeHandle::local(
             LOCAL_NODE_ID,
-            "Local host",
+            &rec.name,
             Arc::new(crate::fake::FakeProvider::new()),
-            config.memory_reserve_mib,
-        )));
+            rec.memory_reserve_mib,
+        ));
+        handle.apply_record(&rec);
+        registry.register(handle);
     }
 
-    let mut static_tart_id: Option<String> = None;
-    if config.tart.enabled {
-        let token_sha256 = config.tart.resolve_token_sha256()?;
-        let node_id = config.tart.node_id.trim().to_owned();
-        let node_name = config.tart.node_name.trim().to_owned();
-        if let Some(hash) = token_sha256.as_deref() {
-            db::ensure_static_node(
-                db,
-                &node_id,
-                &node_name,
-                ProviderKind::Tart,
-                hash,
-                Some(config.tart.max_vms),
-                config.tart.memory_reserve_mib,
-            )
-            .await?;
-        }
-        let hub_cfg =
-            lab_tart::NodeHubConfig::new(&node_id, &node_name, instance_id, config.tart.max_vms);
-        let hub = Arc::new(lab_tart::NodeHub::new(hub_cfg));
-        tracing::info!(
-            node_id = %hub.node_id(),
-            max_vms = hub.effective_max_vms(),
-            "remote Tart Mac node backend enabled (awaiting connection on /api/node/ws)"
-        );
-        registry.register(Arc::new(NodeHandle::remote_tart_v1(
-            node_id.clone(),
-            node_name,
-            hub,
-            config.stop_timeout_secs,
-            config.tart.memory_reserve_mib,
-            config.tart.max_vms,
-            token_sha256,
-        )));
-        static_tart_id = Some(node_id);
-    }
-
-    // Hydrate any DB-enrolled remote worker nodes as Protocol v2 NodeSessions.
+    // Hydrate all DB-enrolled worker nodes as Protocol v2 NodeSessions.
     for rec in db::list_nodes(db).await? {
-        if rec.id == LOCAL_NODE_ID
-            || static_tart_id.as_deref() == Some(rec.id.as_str())
-            || registry.get(&rec.id).is_some()
-        {
+        if rec.id == LOCAL_NODE_ID || registry.get(&rec.id).is_some() {
             continue;
         }
         let session_cfg = lab_node::NodeSessionConfig::new(&rec.id, &rec.name, instance_id)
@@ -541,7 +669,54 @@ pub async fn build_nodes_with_libvirt(
     }
 
     if registry.is_empty() {
-        tracing::warn!("no compute nodes are registered: creating or starting machines will fail");
+        tracing::info!(
+            "no compute nodes enrolled yet: mint a join token via POST /api/nodes/join-tokens and enroll a lab-node worker"
+        );
     }
-    Ok((registry, local_libvirt))
+    Ok(registry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_status_detects_up_to_date_update_and_incompatible() {
+        assert_eq!(
+            compute_version_status(Some("0.1.0"), "0.1.0", Some(lab_node::PROTOCOL_VERSION)),
+            NodeVersionStatus::UpToDate
+        );
+        assert_eq!(
+            compute_version_status(Some("0.1.0"), "0.1.2", Some(lab_node::PROTOCOL_VERSION)),
+            NodeVersionStatus::UpdateAvailable
+        );
+        assert_eq!(
+            compute_version_status(Some("0.1.3"), "0.1.2", Some(lab_node::PROTOCOL_VERSION)),
+            NodeVersionStatus::UpToDate
+        );
+        assert_eq!(
+            compute_version_status(Some("0.1.0"), "0.2.0", Some(lab_node::PROTOCOL_VERSION)),
+            NodeVersionStatus::Incompatible
+        );
+        assert_eq!(
+            compute_version_status(Some("1.0.0"), "1.2.0", Some(lab_node::PROTOCOL_VERSION)),
+            NodeVersionStatus::UpdateAvailable
+        );
+        assert_eq!(
+            compute_version_status(Some("1.0.0"), "2.0.0", Some(lab_node::PROTOCOL_VERSION)),
+            NodeVersionStatus::Incompatible
+        );
+        assert_eq!(
+            compute_version_status(Some("not-semver"), "0.1.0", None),
+            NodeVersionStatus::Incompatible
+        );
+        assert_eq!(
+            compute_version_status(Some("0.1.0"), "0.1.0", Some(1)),
+            NodeVersionStatus::Incompatible
+        );
+        assert_eq!(
+            compute_version_status(None, "0.1.0", None),
+            NodeVersionStatus::UpToDate
+        );
+    }
 }

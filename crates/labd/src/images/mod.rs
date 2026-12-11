@@ -348,17 +348,22 @@ impl ImageLibrary {
                 .as_ref()
                 .map(|r| r.nodes_for_os(OsFamily::MacOs))
                 .unwrap_or_default();
-            return Ok(if mac_nodes.iter().any(|n| n.is_online()) {
+            return Ok(if mac_nodes.iter().any(|n| n.is_schedulable_online()) {
                 None
+            } else if let Some(first) = mac_nodes.iter().find(|n| n.is_online()) {
+                Some(format!(
+                    "The Mac node ({}) is draining or not schedulable right now.",
+                    first.display_name()
+                ))
             } else if let Some(first) = mac_nodes.first() {
                 Some(format!(
-                    "The Mac node ({}) is offline. Start lab-tart-node on your Mac to create {} machines.",
+                    "The Mac node ({}) is offline. Start lab-node on your Mac to create {} machines.",
                     first.display_name(),
                     o.name
                 ))
             } else {
                 Some(format!(
-                    "No Mac node is configured on this host. Enable [tart] in labd.toml to create {} machines.",
+                    "No Mac node is enrolled on this controller. Join a macOS lab-node worker to create {} machines.",
                     o.name
                 ))
             });
@@ -817,7 +822,17 @@ impl ImageLibrary {
             crate::storage::golden_build_need(expected),
             &format!("Building the {} base image", o.name),
         )?;
-        crate::services::machines::admit(st, golden::BUILD_RESOURCES.memory_mib, None).await?;
+        let build_node =
+            crate::services::machines::node_for_provider(st, lab_core::ProviderKind::Libvirt)?;
+        crate::services::machines::admit_node(
+            st,
+            &build_node,
+            golden::BUILD_RESOURCES.memory_mib,
+            1,
+            0,
+            None,
+        )
+        .await?;
         let guard = self.claim(st, catalog_id, Activity::Building)?;
         let id = Uuid::new_v4();
         let rec = ImageRecord {
@@ -928,7 +943,10 @@ impl ImageLibrary {
             &format!("Building the {} base image", o.name),
         )?;
         let resources = desktop::build_resources(o);
-        crate::services::machines::admit(st, resources.memory_mib, None).await?;
+        let build_node =
+            crate::services::machines::node_for_provider(st, lab_core::ProviderKind::Libvirt)?;
+        crate::services::machines::admit_node(st, &build_node, resources.memory_mib, 1, 0, None)
+            .await?;
         let guard = self.claim(st, &o.id, Activity::Building)?;
         let id = Uuid::new_v4();
         let rec = ImageRecord {

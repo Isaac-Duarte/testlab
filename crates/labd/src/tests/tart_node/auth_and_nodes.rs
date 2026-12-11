@@ -6,16 +6,15 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use lab_core::TokenScope;
-use lab_tart::{NodeHub, NodeHubConfig};
+use lab_core::{ProviderKind, TokenScope};
+use lab_node::{NodeSession, NodeSessionConfig};
 use serde_json::json;
 use tower::ServiceExt as _;
 
 use super::harness::{connect_fake_node, default_mac_capacity, tart_env};
-use crate::api::nodes::generate_node_token;
 use crate::auth::{CloudflareAccessAuth, CompositeAuth};
 use crate::capacity::FixedProbe;
-use crate::config::{CloudflareAccessConfig, Config, TartConfig};
+use crate::config::{CloudflareAccessConfig, Config};
 use crate::db;
 use crate::images::FakeImages;
 use crate::providers::{NodeHandle, NodeRegistry};
@@ -25,9 +24,9 @@ use crate::tests::{ALICE, get};
 
 #[tokio::test]
 async fn node_ws_security_and_auth_boundaries() {
-    // 1. When [tart] is disabled, /api/node/ws returns 404.
-    let disabled = test_app().await;
-    let resp = disabled
+    // 1. With no matching node token in Postgres, /api/node/ws rejects unknown tokens with 401.
+    let empty_app = test_app().await;
+    let resp = empty_app
         .router
         .clone()
         .oneshot(
@@ -38,39 +37,39 @@ async fn node_ws_security_and_auth_boundaries() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    // 2. Build an app with real CompositeAuth + [tart] enabled to verify strict token isolation.
+    // 2. Build an app with real CompositeAuth + DB-enrolled node to verify strict token isolation.
     let dir = tempfile::tempdir().unwrap();
     let test_db = db::TestDb::create().await.unwrap();
-    let (node_token, node_sha) = generate_node_token();
     let config = Config {
         data_dir: dir.path().to_owned(),
         database_url: test_db.url.clone(),
-        tart: TartConfig {
-            enabled: true,
-            node_id: "mac-node".into(),
-            node_name: "MacBook Pro".into(),
-            token_sha256: Some(node_sha.clone()),
-            token_file: None,
-            max_vms: 1,
-            memory_reserve_mib: 16384,
-        },
         ..Config::default()
     };
     let db = test_db.pool.clone();
-    db::ensure_static_node(
+    let (alice, _) = db::upsert_user(&db, ALICE, "alice").await.unwrap();
+    let (_, raw_join) = db::create_join_token(
         &db,
-        "mac-node",
-        "MacBook Pro",
-        lab_core::ProviderKind::Tart,
-        &node_sha,
-        Some(1),
-        16384,
+        alice.id,
+        Some("MacBook Pro"),
+        Some(ProviderKind::Tart),
+        900,
     )
     .await
     .unwrap();
-    let (alice, _) = db::upsert_user(&db, ALICE, "alice").await.unwrap();
+    let (rec, node_token) = db::claim_join_token_and_register_node(
+        &db,
+        &raw_join,
+        "mac-node",
+        "MacBook Pro",
+        ProviderKind::Tart,
+        "aarch64",
+        16384,
+        Some(1),
+    )
+    .await
+    .unwrap();
     let (_, user_token) = db::create_token(
         &db,
         alice.id,
@@ -108,21 +107,16 @@ async fn node_ws_security_and_auth_boundaries() {
         }),
     );
 
-    let hub = Arc::new(NodeHub::new(NodeHubConfig::new(
-        "mac-node",
-        "MacBook Pro",
-        "inst-1",
-        1,
-    )));
+    let session_cfg = NodeSessionConfig::new(&rec.id, &rec.name, "inst-1")
+        .with_expected_provider(ProviderKind::Tart)
+        .with_max_vms(Some(1))
+        .with_memory_reserve_mib(16384);
+    let session = Arc::new(NodeSession::new(session_cfg));
     let nodes = Arc::new(NodeRegistry::new());
-    nodes.register(Arc::new(NodeHandle::remote_tart_v1(
-        "mac-node",
-        "MacBook Pro",
-        hub,
+    nodes.register(Arc::new(NodeHandle::remote_v2(
+        &rec,
+        session,
         config.stop_timeout_secs,
-        16384,
-        1,
-        Some(node_sha),
     )));
     let state = AppState::new(Deps {
         config,
@@ -229,22 +223,27 @@ async fn node_ws_security_and_auth_boundaries() {
 
 #[tokio::test]
 async fn nodes_api_host_capacity_and_token_scopes() {
-    // Disabled [tart] returns empty nodes list.
-    let disabled = test_app().await;
-    get(&disabled, "/api/me", ALICE).await;
-    let (s, nodes) = get(&disabled, "/api/nodes", ALICE).await;
+    // Pure-controller test_app registers the local in-memory node in NodeRegistry.
+    let base = test_app().await;
+    get(&base, "/api/me", ALICE).await;
+    let (s, nodes) = get(&base, "/api/nodes", ALICE).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(nodes, json!([]));
-    let (_, cap) = get(&disabled, "/api/host/capacity", ALICE).await;
-    assert_eq!(cap["nodes"], json!([]));
+    assert_eq!(nodes.as_array().unwrap().len(), 1);
+    assert_eq!(nodes[0]["id"], "local");
+    let (_, cap) = get(&base, "/api/host/capacity", ALICE).await;
+    assert_eq!(cap["nodes"], nodes);
 
-    // Enabled [tart] starts Offline and transitions to Online once the Mac node handshakes.
+    // Enrolled Tart node starts Offline and transitions to Online once the Mac node handshakes.
     let env = tart_env(1, 16_384).await;
     let (s, nodes) = get(&env.app, "/api/nodes", ALICE).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(nodes.as_array().unwrap().len(), 1);
-    assert_eq!(nodes[0]["id"], "mac-node");
-    assert_eq!(nodes[0]["status"], "offline");
+    let mac_node = nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "mac-node")
+        .expect("mac-node present");
+    assert_eq!(mac_node["status"], "offline");
 
     let (_, cat) = get(&env.app, "/api/catalog", ALICE).await;
     let mac = cat["os"]
@@ -260,11 +259,17 @@ async fn nodes_api_host_capacity_and_token_scopes() {
 
     let (s, nodes) = get(&env.app, "/api/nodes", ALICE).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(nodes[0]["status"], "online");
-    assert_eq!(nodes[0]["name"], "MacBook Pro M4");
+    let mac_node = nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "mac-node")
+        .expect("mac-node present");
+    assert_eq!(mac_node["status"], "online");
+    assert_eq!(mac_node["name"], "MacBook Pro");
     // Clamped to labd's max_vms=1 and reserve=max(16384, 8192)=16384.
-    assert_eq!(nodes[0]["capacity"]["max_vms"], 1);
-    assert_eq!(nodes[0]["capacity"]["memory_reserved_mib"], 16_384);
+    assert_eq!(mac_node["capacity"]["max_vms"], 1);
+    assert_eq!(mac_node["capacity"]["memory_reserved_mib"], 16_384);
 
     let (_, cap) = get(&env.app, "/api/host/capacity", ALICE).await;
     assert_eq!(cap["nodes"], nodes);
@@ -279,7 +284,8 @@ async fn nodes_api_host_capacity_and_token_scopes() {
     assert_eq!(mac["available"], true);
     assert!(mac.get("reason").is_none());
 
-    // Bearer API token with `lab:read` can access GET /api/nodes, while `lab:vm`-only gets 403.
+    // Bearer API token with `lab:read` can access GET /api/nodes and GET /api/nodes/{id},
+    // while `lab:vm`-only gets 403.
     let (read_tok_secret, vm_only_secret) = {
         let alice = db::get_user_by_login(&env.app.state.db, ALICE)
             .await
@@ -317,17 +323,19 @@ async fn nodes_api_host_capacity_and_token_scopes() {
         secrets: env.app.state.secrets.clone(),
     });
     let token_router = crate::app(token_state);
-    let resp = token_router
-        .clone()
-        .oneshot(
-            Request::get("/api/nodes")
-                .header(header::AUTHORIZATION, format!("Bearer {read_tok_secret}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    for path in ["/api/nodes", "/api/nodes/mac-node"] {
+        let resp = token_router
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::AUTHORIZATION, format!("Bearer {read_tok_secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    }
     let resp = token_router
         .oneshot(
             Request::get("/api/nodes")
@@ -339,5 +347,5 @@ async fn nodes_api_host_capacity_and_token_scopes() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    peer.disconnect(&env.hub).await;
+    peer.disconnect(&env.session).await;
 }

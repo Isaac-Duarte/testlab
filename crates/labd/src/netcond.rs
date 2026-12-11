@@ -22,12 +22,13 @@ use std::time::Duration;
 
 use lab_core::{
     LabError, LabResult, Machine, MachineState, NetAvailability, NetworkCondition, NetworkMode,
-    NetworkOptions, NetworkPlan, ProviderKind,
+    NetworkOptions, NetworkPlan, NodeNetworkOptions,
 };
 use uuid::Uuid;
 
 use crate::db;
 use crate::jobs::JobCtx;
+use crate::providers::NodeHandle;
 use crate::services::machines::{emit_machine, node_for_machine};
 use crate::state::AppState;
 
@@ -74,25 +75,63 @@ fn manageable(m: &Machine) -> bool {
     !m.imported && m.state != MachineState::Archived
 }
 
-/// Does this labd have `CAP_NET_ADMIN` (or run as root)? Read from /proc/self/status.
-fn has_net_admin() -> bool {
-    const CAP_NET_ADMIN: u32 = 12;
-    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
-        return false;
+pub const SLOW_UNAVAILABLE: &str = "No online compute node has the CAP_NET_ADMIN capability for slow networks. \
+     Admins: grant CAP_NET_ADMIN to lab-node on your Linux KVM compute node(s).";
+
+/// Network condition capability availability for a single compute node (§5.4).
+#[must_use]
+pub fn options_for_node(handle: &NodeHandle) -> NodeNetworkOptions {
+    let caps = handle.capabilities();
+    let online = handle.is_online();
+    let name = handle.display_name();
+    let avail = |supported: bool, reason: String| {
+        if supported && online {
+            NetAvailability {
+                available: true,
+                reason: None,
+            }
+        } else if !online {
+            NetAvailability {
+                available: false,
+                reason: Some(format!("Node '{name}' is offline.")),
+            }
+        } else {
+            NetAvailability {
+                available: false,
+                reason: Some(reason),
+            }
+        }
     };
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("CapEff:"))
-        .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
-        .is_some_and(|caps| caps & (1 << CAP_NET_ADMIN) != 0)
+    NodeNetworkOptions {
+        node_id: handle.id.clone(),
+        node_name: name.clone(),
+        provider: handle.kind,
+        online,
+        offline: avail(
+            caps.net_offline,
+            format!("Node '{name}' does not support offline networking."),
+        ),
+        isolated: avail(
+            caps.net_isolated,
+            format!("Node '{name}' does not support isolated network groups."),
+        ),
+        slow: avail(
+            caps.net_slow_tc,
+            format!(
+                "Node '{name}' lacks CAP_NET_ADMIN for slow networks. Grant CAP_NET_ADMIN to lab-node on '{name}'."
+            ),
+        ),
+    }
 }
 
-pub const SLOW_UNAVAILABLE: &str = "labd needs the CAP_NET_ADMIN capability for slow networks. \
-     Admins: apply the current labd.service (re-run sudo deploy/install.sh).";
-
-/// What the host can do (`GET /api/network-conditions`).
+/// Cluster-wide and per-node network condition availability (`GET /api/network-conditions`, §5.4).
 pub fn options(st: &AppState) -> NetworkOptions {
-    let libvirt = st.nodes.has_provider(lab_core::ProviderKind::Libvirt);
+    let nodes: Vec<NodeNetworkOptions> = st
+        .nodes
+        .list()
+        .into_iter()
+        .map(|h| options_for_node(&h))
+        .collect();
     let none = |why: &str| NetAvailability {
         available: false,
         reason: Some(why.to_owned()),
@@ -101,51 +140,58 @@ pub fn options(st: &AppState) -> NetworkOptions {
         available: true,
         reason: None,
     };
-    let no_backend = "No machine backend on this host supports network conditions.";
-    // The fake provider (dev, tests) and a configured tc wrapper need no capability.
-    let slow_ok = st.config.dev_fake_provider || st.config.tc_command != ["tc"] || has_net_admin();
+    let no_backend = "No online compute node supports network conditions.";
+    let any_online = nodes.iter().any(|n| n.online);
+    let any_offline = nodes.iter().any(|n| n.offline.available);
+    let any_isolated = nodes.iter().any(|n| n.isolated.available);
+    let any_slow = nodes.iter().any(|n| n.slow.available);
+
     NetworkOptions {
         presets: lab_core::network::presets(),
         limits: lab_core::network::limits(),
-        offline: if libvirt {
+        offline: if any_offline {
             yes.clone()
         } else {
             none(no_backend)
         },
-        isolated: if libvirt {
+        isolated: if any_isolated {
             yes.clone()
         } else {
             none(no_backend)
         },
-        slow: if !libvirt {
-            none(no_backend)
-        } else if slow_ok {
+        slow: if any_slow {
             yes
-        } else {
+        } else if any_online {
             none(SLOW_UNAVAILABLE)
+        } else {
+            none(no_backend)
         },
+        nodes,
     }
 }
 
-/// Check that this host and `provider` can apply `c` (already normalized).
-pub fn check_available_for(
-    st: &AppState,
-    provider: ProviderKind,
-    c: &NetworkCondition,
-) -> LabResult<()> {
+/// Check that a specific compute node's reported capabilities can apply `c` (already normalized, §5.4).
+pub fn check_available_for_node(handle: &NodeHandle, c: &NetworkCondition) -> LabResult<()> {
     if c.is_normal() {
         return Ok(());
     }
-    if provider == ProviderKind::Tart {
-        return Err(LabError::unsupported_with_hint(
-            format!("{} networks on macOS (Tart) machines", c.label()),
-            "Remote Mac node machines always use normal networking.",
-        ));
+    let o = options_for_node(handle);
+    let a = match c.mode {
+        NetworkMode::Normal => return Ok(()),
+        NetworkMode::Offline => o.offline,
+        NetworkMode::Isolated => o.isolated,
+        NetworkMode::Slow => o.slow,
+    };
+    if a.available {
+        return Ok(());
     }
-    check_available(st, c)
+    Err(LabError::unsupported_with_hint(
+        format!("{} networks on node '{}'", c.label(), handle.display_name()),
+        a.reason.as_deref().unwrap_or_default(),
+    ))
 }
 
-/// Check that this host can apply `c` (already normalized).
+/// Check whether at least one online compute node in the cluster supports `c`.
 pub fn check_available(st: &AppState, c: &NetworkCondition) -> LabResult<()> {
     let o = options(st);
     let a = match c.mode {
@@ -158,7 +204,7 @@ pub fn check_available(st: &AppState, c: &NetworkCondition) -> LabResult<()> {
         return Ok(());
     }
     Err(LabError::unsupported_with_hint(
-        format!("{} networks on this host", c.label()),
+        format!("{} networks on this cluster", c.label()),
         a.reason.as_deref().unwrap_or_default(),
     ))
 }
@@ -292,6 +338,14 @@ pub async fn after_boot(
                     .log(format!("Network: {}", m.network_condition.label()))
                     .await;
             }
+            if let Some(key) = group_key(&m) {
+                let node_id = if m.node_id.is_empty() {
+                    db::LOCAL_NODE_ID.to_owned()
+                } else {
+                    m.node_id.clone()
+                };
+                refresh_group(st, &node_id, &key, Some(id)).await;
+            }
         }
         Ok(()) => {}
         Err(e) => {
@@ -308,14 +362,16 @@ pub async fn after_boot(
     }
 }
 
-/// Give the running members of isolated group `key` the current member list (a machine
-/// joined, left or was deleted). `except`: a machine that already has it.
-pub async fn refresh_group(st: &AppState, key: &str, except: Option<Uuid>) {
-    let Ok(all) = db::list_machines(&st.db).await else {
+/// Give the running members of isolated group `key` on `node_id` the current member list
+/// (a machine joined, left or was deleted). `except`: a machine that already has it.
+pub async fn refresh_group(st: &AppState, node_id: &str, key: &str, except: Option<Uuid>) {
+    let Ok(all) = db::list_machines_with_nodes(&st.db).await else {
         return;
     };
-    for m in all {
+    for mw in all {
+        let m = mw.machine;
         if Some(m.id) == except
+            || mw.node_id != node_id
             || m.state != MachineState::Running
             || !manageable(&m)
             || group_key(&m).as_deref() != Some(key)
@@ -328,11 +384,22 @@ pub async fn refresh_group(st: &AppState, key: &str, except: Option<Uuid>) {
     }
 }
 
-/// A machine is gone (deleted): forget it, and tell its isolated group.
+/// A machine is gone (deleted): forget it, and tell its isolated group on the same node.
 pub async fn forget(st: &AppState, m: &Machine) {
     st.net.forget(m.id);
     if let Some(key) = group_key(m) {
-        refresh_group(st, &key, None).await;
+        let node_id = if !m.node_id.is_empty() {
+            m.node_id.clone()
+        } else {
+            db::machine_node_id(&st.db, m.id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        };
+        if !node_id.is_empty() {
+            refresh_group(st, &node_id, &key, None).await;
+        }
     }
 }
 
@@ -340,7 +407,34 @@ pub async fn forget(st: &AppState, m: &Machine) {
 /// update the isolated groups it left or joined. If it can't be applied, the old one is
 /// put back and the error returned.
 pub async fn set(st: &AppState, m: &Machine, new: NetworkCondition) -> LabResult<Machine> {
-    check_available_for(st, m.provider, &new)?;
+    let node = node_for_machine(st, m).await?;
+    check_available_for_node(&node, &new)?;
+
+    // §5.4: Node-pinned isolated groups — refuse moving a machine on Node B into an isolated
+    // group already active on Node A with 409 Conflict and an actionable hint.
+    if new.mode == NetworkMode::Isolated
+        && let Some(target_key) =
+            crate::services::machines::scheduler::isolated_group_key(&new, m.owner_id)
+    {
+        let all = db::list_machines_with_nodes(&st.db).await?;
+        if let Some((other_node_id, other_node_name)) =
+            crate::services::machines::scheduler::find_isolated_group_node(
+                &all,
+                &target_key,
+                Some(m.id),
+            )
+            && other_node_id != node.id
+        {
+            let group_label = new.group.as_deref().unwrap_or("default");
+            return Err(LabError::conflict(
+                format!("Isolated group '{group_label}' is on node '{other_node_name}'"),
+                Some(&format!(
+                    "Isolated group '{group_label}' is on node '{other_node_name}'. Create a machine on '{other_node_name}' or use a new group name."
+                )),
+            ));
+        }
+    }
+
     let old = m.network_condition.clone();
     db::set_network_condition(&st.db, m.id, &new).await?;
     let mut updated = m.clone();
@@ -358,7 +452,7 @@ pub async fn set(st: &AppState, m: &Machine, new: NetworkCondition) -> LabResult
     let (was, now) = (group_key(m), group_key(&updated));
     if was != now {
         for key in [was, now].into_iter().flatten() {
-            refresh_group(st, &key, Some(m.id)).await;
+            refresh_group(st, &node.id, &key, Some(m.id)).await;
         }
     }
     emit_machine(st, m.id).await

@@ -4,7 +4,7 @@
 use lab_core::MachineState;
 use serde::{Deserialize, Deserializer};
 
-use crate::protocol::RpcError;
+use crate::RpcError;
 
 /// Separator used for offline APFS copy-on-write snapshot clone VM names (`<vm>--snap--<name>`).
 pub const SNAP_SEPARATOR: &str = "--snap--";

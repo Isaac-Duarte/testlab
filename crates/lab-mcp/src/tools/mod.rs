@@ -67,6 +67,7 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
     let result = match name {
         // Discovery & Jobs
         "host_capacity" => discovery::host_capacity(client, args).await,
+        "list_nodes" => discovery::list_nodes(client, args).await,
         "list_catalog" => discovery::list_catalog(client, args).await,
         "list_images" => discovery::list_images(client, args).await,
         "list_packs" => packs::list_packs(client, args).await,

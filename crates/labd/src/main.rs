@@ -467,10 +467,10 @@ async fn migrate_storage(
     req: labd::storage::migrate::Request,
     config: Config,
 ) -> anyhow::Result<()> {
-    use labd::storage::migrate::{Domains, LibvirtDomains, NoDomains};
+    use labd::storage::migrate::NoDomains;
     if !rustix::process::geteuid().is_root() {
         anyhow::bail!(
-            "migrate-storage must run as root (it copies files owned by labd and qemu, and changes labd.toml); stop labd, then run `sudo labctl migrate-storage ...` (add --dry-run to see the plan first)"
+            "migrate-storage must run as root (it copies files owned by labd, and changes labd.toml); stop labd, then run `sudo labctl migrate-storage ...` (add --dry-run to see the plan first)"
         );
     }
     if !req.config_path.is_file() {
@@ -479,31 +479,12 @@ async fn migrate_storage(
             req.config_path.display()
         );
     }
-    let domains: Box<dyn Domains> = if config.libvirt_uri.is_empty() || config.dev_fake_provider {
-        Box::new(NoDomains)
-    } else {
-        let db = db::open(&config.database_url)
-            .await
-            .context("can't open PostgreSQL database")?;
-        let instance = db::instance_id(&db).await?;
-        let known = db::list_machines(&db)
-            .await?
-            .into_iter()
-            .map(|m| m.backend_ref)
-            .collect();
-        db.close().await;
-        Box::new(LibvirtDomains::connect(
-            &config.libvirt_uri,
-            &instance,
-            known,
-        )?)
-    };
     let mut out = std::io::stdout();
     labd::storage::migrate::run(
         &req,
         &config,
         &labd::storage::fs::RealFs,
-        &*domains,
+        &NoDomains,
         &mut out,
     )
     .await?;

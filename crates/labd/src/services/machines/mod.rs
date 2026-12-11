@@ -11,6 +11,7 @@ pub mod clone;
 pub mod jobs;
 pub mod lifecycle;
 pub mod resize;
+pub mod scheduler;
 
 pub use admission::{
     CheckedCreate, admit, batch_names, check_can_run, check_create, check_disk_quota,
@@ -27,6 +28,7 @@ pub use lifecycle::{
     hibernate_machine, list_machines, reboot_machine, start_machine, stop_machine, update_machine,
 };
 pub use resize::resize_machine;
+pub use scheduler::{PlacedNode, PlacementRequest, admit_node, select_nodes};
 
 use std::sync::Arc;
 
@@ -163,26 +165,13 @@ pub async fn node_for_machine(
     node_for(st, &node_id)
 }
 
-/// Resolve an online compute node for `kind` (for new placements / golden builds without an
-/// existing machine row).
+/// Resolve an online, schedulable, non-draining compute node for `kind` (for golden builds
+/// and cross-node archive restores without an existing machine placement).
 pub fn node_for_provider(
     st: &AppState,
     kind: ProviderKind,
 ) -> LabResult<Arc<crate::providers::NodeHandle>> {
-    let kind_name = db::enc(&kind)?;
-    let handle = st.nodes.first_for_provider(kind).ok_or_else(|| {
-        LabError::backend(
-            format!("No {kind_name} backend is set up on this host"),
-            Some("Ask an admin to run `labctl doctor` on the host."),
-        )
-    })?;
-    if !handle.is_online() {
-        return Err(LabError::backend(
-            format!("Node '{}' is offline", handle.display_name()),
-            Some("Wait for the worker node to reconnect and try again."),
-        ));
-    }
-    Ok(handle)
+    scheduler::select_schedulable_node_for_provider(st, kind)
 }
 
 /// Reload a machine from SQLite, decorate it with live runtime state, and broadcast it on

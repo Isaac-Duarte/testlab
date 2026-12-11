@@ -26,11 +26,10 @@ use parse::map_tart_state;
 use process::VncRuntime;
 pub(crate) use process::{create_private_file, ensure_private_dir};
 
-use crate::hub::lock_unpoison;
 use crate::node::config::{NetworkMode, NodeConfig, VncMode};
-use crate::protocol::{ConsoleInfo, MAX_MACOS_CONCURRENT_VMS, RpcError};
+use crate::{ConsoleInfo, MAX_MACOS_CONCURRENT_VMS, RpcError, lock_unpoison};
 
-/// Abstraction over local Tart operations so [`crate::node::client`] is fully unit-testable on Linux.
+/// Abstraction over local Tart operations so [`crate::LocalTartProvider`] is fully unit-testable on Linux.
 #[async_trait]
 pub trait TartRunner: Send + Sync {
     async fn list(&self, labd_instance_id: &str) -> Result<Vec<DiscoveredMachine>, RpcError>;

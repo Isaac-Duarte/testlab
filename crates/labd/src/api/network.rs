@@ -47,7 +47,6 @@ pub async fn set_network(
         return Err(LabError::conflict(format!("{} is being deleted", m.name), None).into());
     }
     let new = lab_core::network::normalize(&req)?;
-    crate::netcond::check_available(&st, &new)?;
     let before = m.network_condition.clone();
     let mut updated = crate::netcond::set(&st, &m, new.clone()).await?;
     if before != new {

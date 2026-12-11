@@ -135,6 +135,8 @@ fn sample_machine(
         os: OsFamily::Linux,
         os_variant: "debian-12".to_owned(),
         provider: ProviderKind::Libvirt,
+        node_id: String::new(),
+        node_name: String::new(),
         backend_ref: backend_ref.to_owned(),
         state,
         resources: Resources {

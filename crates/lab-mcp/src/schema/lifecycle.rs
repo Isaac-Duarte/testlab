@@ -80,6 +80,10 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                         "maximum": 365,
                         "description": "Auto-delete the machine after this many days (1-365)."
                     },
+                    "node_id": {
+                        "type": "string",
+                        "description": "Optional target compute node id to pin placement to (see list_nodes). Omit for automatic scheduling."
+                    },
                     "network_condition": {
                         "description": "Optional initial network condition applied after setup: either a mode/preset string ('normal', 'offline', 'isolated', 'slow_wan', etc.) or a NetworkCondition object.",
                         "oneOf": [
@@ -188,6 +192,10 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                         "minimum": 1,
                         "maximum": 365,
                         "description": "Auto-delete the machines after this many days (1-365)."
+                    },
+                    "node_id": {
+                        "type": "string",
+                        "description": "Optional target compute node id to pin the entire batch to (see list_nodes). Omit to spread automatically across eligible nodes."
                     },
                     "network_condition": {
                         "description": "Optional initial network condition applied after setup: either a mode/preset string or a NetworkCondition object.",

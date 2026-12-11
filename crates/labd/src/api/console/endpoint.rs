@@ -158,6 +158,8 @@ mod tests {
             os,
             os_variant: "x".into(),
             provider: ProviderKind::Libvirt,
+            node_id: "local".into(),
+            node_name: "Local host".into(),
             backend_ref: "tl-x".into(),
             state: MachineState::Running,
             resources: Resources {

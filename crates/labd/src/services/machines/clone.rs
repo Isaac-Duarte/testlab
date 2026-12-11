@@ -9,8 +9,9 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use super::admission::{admit_for, check_disk_quota, check_running_quota, validate_name};
+use super::admission::{check_disk_quota, check_running_quota, validate_name};
 use super::jobs::backend_name;
+use super::scheduler;
 use super::{
     audit_submitted, load_usable, node_for_machine, not_while_transient, refresh_state, set_state,
 };
@@ -103,8 +104,29 @@ pub async fn clone_machine(
         .map(validate_clone_snapshot)
         .transpose()?;
 
+    // Same-node clone pinning (§5.1): always clone on source.node_id for O(1) CoW/APFS clones.
+    let _placement = st.scheduler_lock.lock().await;
     let node = node_for_machine(st, &source).await?;
+    if node.is_draining() {
+        return Err(LabError::conflict(
+            format!(
+                "Compute node '{}' is draining and not accepting new clones",
+                node.display_name()
+            ),
+            Some("Undrain the node before cloning machines hosted on it."),
+        ));
+    }
+    if !node.is_schedulable() {
+        return Err(LabError::conflict(
+            format!(
+                "Compute node '{}' is marked unschedulable",
+                node.display_name()
+            ),
+            Some("Enable scheduling on the node before cloning machines hosted on it."),
+        ));
+    }
     let source_node_id = node.id.clone();
+    let source_node_name = node.display_name();
     let provider = node.provider();
 
     // Fail fast if a named snapshot does not exist on the source machine.
@@ -120,22 +142,41 @@ pub async fn clone_machine(
 
     let start = req.start.unwrap_or(false);
 
-    // Enforce caller's quotas (disk always; CPU/RAM/max_running + host RAM admission if starting).
+    // Enforce caller's quotas (disk always; CPU/RAM/max_running + target node admission if starting).
     let owned = db::list_owned_machines(&st.db, user.0.id).await?;
     check_disk_quota(&user.0, user, &owned, &source.resources)?;
+    let need_bytes = source
+        .disk_used_gib
+        .map_or(crate::storage::CLONE_NEED_BYTES, |g| {
+            (g.ceil().max(0.0) as u64).saturating_mul(1 << 30)
+        })
+        .max(crate::storage::CLONE_NEED_BYTES);
+    let min_disk_gib = if node.capacity().is_some() {
+        if source.provider == ProviderKind::Tart {
+            scheduler::TART_MIN_DISK_FREE_GIB
+        } else {
+            need_bytes.div_ceil(1 << 30)
+        }
+    } else {
+        0
+    };
     if start {
         check_running_quota(&user.0, user, &owned, None, &source.resources)?;
-        admit_for(st, source.provider, source.resources.memory_mib, 1, None).await?;
+        scheduler::admit_node(
+            st,
+            &node,
+            source.resources.memory_mib,
+            1,
+            min_disk_gib,
+            None,
+        )
+        .await?;
+    } else if min_disk_gib > 0 {
+        scheduler::admit_node(st, &node, 0, 0, min_disk_gib, None).await?;
     }
 
-    if source.provider != ProviderKind::Tart {
-        // Free-space preflight on the data disk (at least CLONE_NEED_BYTES or the source's used delta).
-        let need_bytes = source
-            .disk_used_gib
-            .map_or(crate::storage::CLONE_NEED_BYTES, |g| {
-                (g.ceil().max(0.0) as u64).saturating_mul(1 << 30)
-            })
-            .max(crate::storage::CLONE_NEED_BYTES);
+    if source.provider != ProviderKind::Tart && node.capacity().is_none() {
+        // Local fake provider fallback: free-space preflight on controller data disk.
         st.storage.require_space_as(
             lab_core::StorageKind::Data,
             need_bytes,
@@ -149,6 +190,7 @@ pub async fn clone_machine(
         user,
         &source,
         &source_node_id,
+        &source_node_name,
         provider,
         &name,
         snapshot,
@@ -169,6 +211,7 @@ async fn submit_clone(
     user: &CurrentUser,
     source: &Machine,
     source_node_id: &str,
+    source_node_name: &str,
     provider: Arc<dyn Provider>,
     name: &str,
     snapshot: Option<String>,
@@ -197,6 +240,8 @@ async fn submit_clone(
         os: source.os,
         os_variant: source.os_variant.clone(),
         provider: source.provider,
+        node_id: source_node_id.to_owned(),
+        node_name: source_node_name.to_owned(),
         backend_ref: backend_name(&user.0.login, name, id),
         state: MachineState::Creating,
         resources: source.resources.clone(),

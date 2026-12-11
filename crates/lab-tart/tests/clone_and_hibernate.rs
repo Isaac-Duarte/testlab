@@ -159,10 +159,16 @@ async fn hibernate_resume_discard_and_disabled_over_ws_tunnel() {
     assert_eq!(p.state(&vm).await.unwrap(), MachineState::Hibernated);
     assert!(p.consoles(&vm).await.unwrap().is_empty());
 
-    // Resume via start -> Running again with VNC available.
+    // Resume via start -> Running again with VNC (and SSH when IP is available) reported.
     p.start(&vm).await.unwrap();
     assert_eq!(p.state(&vm).await.unwrap(), MachineState::Running);
-    assert_eq!(p.consoles(&vm).await.unwrap().len(), 1);
+    let consoles = p.consoles(&vm).await.unwrap();
+    assert!(
+        consoles
+            .iter()
+            .any(|c| c.protocol == lab_core::ConsoleProtocol::Vnc),
+        "expected VNC console after resume, got {consoles:?}"
+    );
 
     // Hibernate again, verify non-force stop returns Conflict, then discard_saved_state -> Stopped.
     p.hibernate(&vm).await.unwrap();

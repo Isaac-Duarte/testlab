@@ -25,9 +25,8 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::Request;
 use futures_util::{SinkExt, StreamExt};
-use lab_core::{CreateSpec, OsFamily, Provider, Resources};
+use lab_core::{CreateSpec, OsFamily, ProviderKind, Resources};
 use lab_guac::{Instruction, LengthUnit};
-use lab_libvirt::{LibvirtConfig, LibvirtProvider};
 use labd::auth::DevIdentity;
 use labd::capacity::SystemProbe;
 use labd::config::Config;
@@ -42,7 +41,16 @@ const URI: &str = "qemu:///system";
 /// Scratch root: `$LAB_TEST_ROOT` or `/srv/controlup/test-scratch`; a root inside
 /// production data is refused.
 fn test_root() -> PathBuf {
-    lab_libvirt::testing::live_test_root()
+    let root = std::env::var("LAB_TEST_ROOT").map_or_else(
+        |_| PathBuf::from("/srv/controlup/test-scratch"),
+        PathBuf::from,
+    );
+    assert!(
+        !root.starts_with("/var/lib/testlab"),
+        "refusing live test root inside production data: {}",
+        root.display()
+    );
+    root
 }
 const ALPINE: &str = "cache/alpine-3.25.0-x86_64-tiny-r0.qcow2";
 const DEV_USER: &str = "console-live@example.com";
@@ -130,28 +138,6 @@ async fn vnc_console_through_real_guacd() {
         });
     let db = labd::db::open(&db_url).await.unwrap();
     let instance = labd::db::instance_id(&db).await.unwrap();
-    let mut lcfg = LibvirtConfig::new(test_root().join("machines"));
-    lcfg.instance_id = instance.clone();
-    let p = LibvirtProvider::connect(URI, lcfg).await.expect("libvirt");
-    p.create(&CreateSpec {
-        backend_name: name.clone(),
-        os: OsFamily::Linux,
-        os_variant: "integration-test".into(),
-        resources: Resources {
-            vcpus: 1,
-            memory_mib: 512,
-            disk_gib: 1,
-        },
-        base_image: Some(base.to_string_lossy().into_owned()),
-        install_media: vec![],
-        network: String::new(),
-    })
-    .await
-    .unwrap();
-    p.start(&name).await.unwrap();
-    eprintln!("created and started {name}");
-
-    // 2. labd in dev mode with a scratch data dir and the real libvirt backend.
     let port: u16 = std::env::var("LAB_CONSOLE_LIVE_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
@@ -169,6 +155,27 @@ async fn vnc_console_through_real_guacd() {
     let nodes = labd::providers::build_nodes(&config, &db, &instance)
         .await
         .unwrap();
+    let p = nodes
+        .first_for_provider(ProviderKind::Libvirt)
+        .expect("no libvirt worker node enrolled for live test")
+        .provider();
+    p.create(&CreateSpec {
+        backend_name: name.clone(),
+        os: OsFamily::Linux,
+        os_variant: "integration-test".into(),
+        resources: Resources {
+            vcpus: 1,
+            memory_mib: 512,
+            disk_gib: 1,
+        },
+        base_image: Some(base.to_string_lossy().into_owned()),
+        install_media: vec![],
+        network: String::new(),
+    })
+    .await
+    .unwrap();
+    p.start(&name).await.unwrap();
+    eprintln!("created and started {name}");
     let state = AppState::new(Deps {
         probe: Arc::new(SystemProbe {
             data_dir: data_dir.clone(),

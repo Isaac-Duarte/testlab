@@ -393,7 +393,7 @@ async fn build(run: &BuildRun<'_>, steps: &mut Steps<'_>, created: &mut bool) ->
         .data_dir
         .join("machines")
         .join(vm)
-        .join(lab_libvirt::plan::DISK_FILE);
+        .join("disk0.qcow2");
     let stamp = crate::db::fmt_ts(crate::db::now())[..16]
         .replace([':', '-'], "")
         .replace('T', "-");

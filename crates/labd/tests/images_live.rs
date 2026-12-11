@@ -42,7 +42,16 @@ const URI: &str = "qemu:///system";
 /// Scratch root: `$LAB_TEST_ROOT` or `/srv/controlup/test-scratch`; a root inside
 /// production data is refused.
 fn test_root() -> PathBuf {
-    lab_libvirt::testing::live_test_root()
+    let root = std::env::var("LAB_TEST_ROOT").map_or_else(
+        |_| PathBuf::from("/srv/controlup/test-scratch"),
+        PathBuf::from,
+    );
+    assert!(
+        !root.starts_with("/var/lib/testlab"),
+        "refusing live test root inside production data: {}",
+        root.display()
+    );
+    root
 }
 const UBUNTU_FILE: &str = "ubuntu-24.04-server-cloudimg-amd64.img";
 /// Backend names become `tl-test-<name>-<tag>`.
@@ -118,10 +127,13 @@ async fn start(tag: &str) -> Live {
     config.validate().unwrap();
     let db = labd::db::open(&config.database_url).await.unwrap();
     let instance = labd::db::instance_id(&db).await.unwrap();
-    let (nodes, libvirt) = labd::providers::build_nodes_with_libvirt(&config, &db, &instance)
+    let nodes = labd::providers::build_nodes(&config, &db, &instance)
         .await
         .unwrap();
-    assert!(libvirt.is_some(), "libvirt isn't reachable at {URI}");
+    assert!(
+        nodes.first_for_provider(ProviderKind::Libvirt).is_some(),
+        "no libvirt worker node enrolled for live test"
+    );
     let lib = ImageLibrary::new(Catalog::embedded().clone(), data_dir.clone());
     let state = AppState::new(Deps {
         probe: Arc::new(SystemProbe {

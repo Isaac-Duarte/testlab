@@ -10,15 +10,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lab_core::{
     ApiError, CatalogResponse, ClipboardRequest, ClipboardResponse, CloneMachineRequest,
-    ConsoleRecording, CreateMachineRequest, CreateMachineResponse, GuestExecRequest,
+    ConsoleRecording, CreateJoinTokenRequest, CreateJoinTokenResponse, CreateMachineRequest,
+    CreateMachineResponse, DrainNodeVmsRequest, DrainNodeVmsResponse, GuestExecRequest,
     GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest,
     HostCapacity, Image, InstallPackRequest, Job, JobLogLine, Machine, MachineLogin,
     MachinePackDetail, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
-    NetworkCondition, NetworkOptions, NodeInfo, PackProfile, PackSyncResponse,
+    NetworkCondition, NetworkOptions, NodeInfo, NodeJoinTokenInfo, PackProfile, PackSyncResponse,
     ResizeMachineRequest, RunPackActionRequest, RunRunbookRequest, RunbookRunResult, RunbookScript,
     SendKeysRequest, SendKeysResponse, Snapshot, SoftwarePack, SoftwarePackSummary, UiTreeRequest,
-    UiTreeResponse, UnlockGuestResponse, UpdateMachineRequest, User, WaitGuestRequest,
-    WaitGuestResponse,
+    UiTreeResponse, UnlockGuestResponse, UpdateMachineRequest, UpdateNodeRequest, User,
+    WaitGuestRequest, WaitGuestResponse, WarmCacheRequest, WarmCacheResponse,
 };
 pub use lab_mcp::error::{ClientError, ClientResult};
 pub use lab_mcp::helpers::{encode_segment, is_finished, resolve_image, resolve_machine};
@@ -581,12 +582,27 @@ impl Client {
     }
 
     pub async fn machines(&self, all: bool) -> ClientResult<(Vec<Machine>, Value)> {
-        self.get(if all {
-            "/api/machines?all=true"
+        self.machines_filtered(all, None).await
+    }
+
+    pub async fn machines_filtered(
+        &self,
+        all: bool,
+        node_id: Option<&str>,
+    ) -> ClientResult<(Vec<Machine>, Value)> {
+        let mut params = Vec::new();
+        if all {
+            params.push("all=true".to_owned());
+        }
+        if let Some(node) = node_id.filter(|s| !s.is_empty()) {
+            params.push(format!("node_id={}", encode_segment(node)));
+        }
+        let path = if params.is_empty() {
+            "/api/machines".to_owned()
         } else {
-            "/api/machines"
-        })
-        .await
+            format!("/api/machines?{}", params.join("&"))
+        };
+        self.get(&path).await
     }
 
     pub async fn machine(&self, id: Uuid) -> ClientResult<(Machine, Value)> {
@@ -969,6 +985,95 @@ impl Client {
         self.get("/api/nodes").await
     }
 
+    /// Inspect one compute node (`GET /api/nodes/{id}`).
+    pub async fn node(&self, id: &str) -> ClientResult<(NodeInfo, Value)> {
+        self.get(&format!("/api/nodes/{}", encode_segment(id)))
+            .await
+    }
+
+    /// Update a compute node (`PATCH /api/nodes/{id}`).
+    pub async fn update_node(
+        &self,
+        id: &str,
+        req: &UpdateNodeRequest,
+    ) -> ClientResult<(NodeInfo, Value)> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.patch(&format!("/api/nodes/{}", encode_segment(id)), body)
+            .await
+    }
+
+    /// Revoke a compute node's credential (`POST /api/nodes/{id}/revoke`).
+    pub async fn revoke_node(&self, id: &str) -> ClientResult<(NodeInfo, Value)> {
+        self.post(&format!("/api/nodes/{}/revoke", encode_segment(id)), None)
+            .await
+    }
+
+    /// Remove a compute node (`DELETE /api/nodes/{id}?force=...`).
+    pub async fn delete_node(&self, id: &str, force: bool) -> ClientResult<Value> {
+        let path = if force {
+            format!("/api/nodes/{}?force=true", encode_segment(id))
+        } else {
+            format!("/api/nodes/{}", encode_segment(id))
+        };
+        self.request(reqwest::Method::DELETE, &path, None).await
+    }
+
+    /// Stop or hibernate all running VMs on a node (`POST /api/nodes/{id}/drain-vms`).
+    pub async fn drain_node_vms(
+        &self,
+        id: &str,
+        req: &DrainNodeVmsRequest,
+    ) -> ClientResult<(DrainNodeVmsResponse, Value)> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.post(
+            &format!("/api/nodes/{}/drain-vms", encode_segment(id)),
+            Some(body),
+        )
+        .await
+    }
+
+    /// Pre-warm a golden/custom image on a node (`POST /api/nodes/{id}/cache/warm`).
+    pub async fn warm_node_cache(
+        &self,
+        id: &str,
+        image_id: Uuid,
+    ) -> ClientResult<(WarmCacheResponse, Value)> {
+        let body = serde_json::to_value(WarmCacheRequest { image_id })
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.post(
+            &format!("/api/nodes/{}/cache/warm", encode_segment(id)),
+            Some(body),
+        )
+        .await
+    }
+
+    /// Mint a single-use node join token (`POST /api/nodes/join-tokens`).
+    pub async fn create_join_token(
+        &self,
+        req: &CreateJoinTokenRequest,
+    ) -> ClientResult<(CreateJoinTokenResponse, Value)> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.post("/api/nodes/join-tokens", Some(body)).await
+    }
+
+    /// List node join tokens (`GET /api/nodes/join-tokens`).
+    pub async fn join_tokens(&self) -> ClientResult<(Vec<NodeJoinTokenInfo>, Value)> {
+        self.get("/api/nodes/join-tokens").await
+    }
+
+    /// Revoke a node join token (`DELETE /api/nodes/join-tokens/{id}`).
+    pub async fn delete_join_token(&self, id: Uuid) -> ClientResult<Value> {
+        self.request(
+            reqwest::Method::DELETE,
+            &format!("/api/nodes/join-tokens/{id}"),
+            None,
+        )
+        .await
+    }
+
     /// Find a machine by id, unique id prefix (as shown by `labctl machines`) or name.
     pub async fn resolve(&self, query: &str) -> ClientResult<Machine> {
         if let Ok(id) = query.parse::<Uuid>() {
@@ -1042,6 +1147,8 @@ pub(crate) mod tests {
             os: OsFamily::Linux,
             os_variant: "ubuntu-24.04-desktop".into(),
             provider: ProviderKind::Libvirt,
+            node_id: "local".into(),
+            node_name: "local".into(),
             backend_ref: format!("tl-{name}"),
             state: MachineState::Running,
             resources: Resources {

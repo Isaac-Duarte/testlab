@@ -22,6 +22,10 @@ const MAX_TICKETS: usize = 10_000;
 pub struct Ticket {
     pub user_id: Uuid,
     pub machine_id: Uuid,
+    /// Compute node id owning the machine (used to lazily bind a `TcpBridge` on remote nodes).
+    pub node_id: String,
+    /// Hypervisor backend reference passed to `StreamTarget::Console` when binding `TcpBridge`.
+    pub backend_ref: String,
     pub endpoint: ConsoleEndpoint,
     pub client: ClientInfo,
     /// Open in read-only watch mode (`read-only=true`, client input dropped).
@@ -223,6 +227,8 @@ mod tests {
         Ticket {
             user_id: Uuid::new_v4(),
             machine_id: Uuid::new_v4(),
+            node_id: "local".into(),
+            backend_ref: "tl-test-vm".into(),
             endpoint: ConsoleEndpoint {
                 protocol: ConsoleProtocol::Vnc,
                 scope: ConsoleScope::HostLoopback,

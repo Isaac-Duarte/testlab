@@ -2,20 +2,25 @@
 import type { NetAvailability } from "./NetAvailability.js";
 import type { NetLimits } from "./NetLimits.js";
 import type { NetPreset } from "./NetPreset.js";
+import type { NodeNetworkOptions } from "./NodeNetworkOptions.js";
 
 /**
- * `GET /api/network-conditions`: presets, bounds and what this host supports.
+ * `GET /api/network-conditions`: presets, bounds and what this cluster and its nodes support.
  */
 export type NetworkOptions = { presets: Array<NetPreset>, limits: NetLimits, 
 /**
- * `offline` (always available on libvirt).
+ * `offline` (available when at least one online node reports `net_offline`).
  */
 offline: NetAvailability, 
 /**
- * `isolated` (libvirt's network filters).
+ * `isolated` (available when at least one online node reports `net_isolated`).
  */
 isolated: NetAvailability, 
 /**
- * `slow` (needs `CAP_NET_ADMIN` for labd).
+ * `slow` (available when at least one online node reports `net_slow_tc` / `CAP_NET_ADMIN`).
  */
-slow: NetAvailability, };
+slow: NetAvailability, 
+/**
+ * Per-node capability availability breakdown.
+ */
+nodes: Array<NodeNetworkOptions>, };

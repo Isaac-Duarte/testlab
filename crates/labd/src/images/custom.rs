@@ -1149,6 +1149,8 @@ mod tests {
             os: OsFamily::Windows,
             os_variant: "win11-24h2".to_owned(),
             provider: lab_core::ProviderKind::Libvirt,
+            node_id: db::LOCAL_NODE_ID.to_owned(),
+            node_name: "Local host".to_owned(),
             backend_ref: backend_ref.to_owned(),
             state: MachineState::Running,
             resources: lab_core::Resources {

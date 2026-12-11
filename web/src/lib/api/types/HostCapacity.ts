@@ -3,11 +3,11 @@ import type { NodeInfo } from "./NodeInfo.js";
 import type { StorageLocation } from "./StorageLocation.js";
 
 /**
- * Host capacity for the capacity meter and admission control.
+ * Host / cluster capacity for the capacity meter and admission control.
  */
 export type HostCapacity = { 
 /**
- * The host's name, e.g. "labhost".
+ * The controller host's name, e.g. "labhost".
  */
 hostname: string, memory_total_mib: number, memory_available_mib: number, 
 /**
@@ -21,6 +21,6 @@ memory_reserved_mib: number, disk_total_gib: number, disk_free_gib: number, cpu_
  */
 storage: Array<StorageLocation>, 
 /**
- * Remote compute nodes (e.g. Apple Silicon Mac Tart nodes) connected to this `labd`.
+ * Compute nodes connected to or enrolled on this `labd` controller.
  */
 nodes: Array<NodeInfo>, };

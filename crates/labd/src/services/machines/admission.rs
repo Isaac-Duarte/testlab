@@ -1,16 +1,15 @@
 //! Machine creation validation, user quota checks, and host RAM/disk admission control.
 
-use std::sync::Arc;
-
 use lab_core::{
-    CreateMachineRequest, LabError, LabResult, Machine, MachineState, OsFamily, Provider,
+    CreateMachineRequest, ImageKind, ImageState, LabError, LabResult, Machine, MachineState,
     ProviderKind, Resources, Role, User,
 };
 use uuid::Uuid;
 
-use super::node_for_provider;
+use super::node_for_machine;
+use super::scheduler::{self, PlacedNode, PlacementRequest};
 use crate::auth::CurrentUser;
-use crate::capacity::{admit_memory, gib};
+use crate::capacity::gib;
 use crate::db;
 use crate::state::AppState;
 
@@ -104,14 +103,6 @@ pub fn check_minimum(os_variant: &str, r: &Resources) -> LabResult<()> {
         ),
         Some("Pick a bigger size, or raise the custom size to at least the minimum."),
     ))
-}
-
-/// Backend provider kind for a given OS family.
-fn provider_kind_for(os: OsFamily) -> ProviderKind {
-    match os {
-        OsFamily::MacOs => ProviderKind::Tart,
-        _ => ProviderKind::Libvirt,
-    }
 }
 
 /// States that hold (or are about to hold) host RAM and count against `max_running`.
@@ -260,34 +251,24 @@ pub fn check_running_quota_n(
     Ok(())
 }
 
-/// Minimum free disk space (GiB) required on the remote Mac node before creating or starting a Tart VM.
-const TART_MIN_DISK_FREE_GIB: u64 = 20;
-
-/// Check owner running quotas and host RAM before starting a stopped machine (or reverting
-/// to a running snapshot).
+/// Check owner running quotas and target node capacity before starting a stopped or hibernated
+/// machine (or reverting to a running snapshot).
 pub async fn check_can_run(st: &AppState, user: &CurrentUser, m: &Machine) -> LabResult<()> {
     let owner = db::get_user(&st.db, m.owner_id)
         .await?
         .ok_or_else(|| LabError::not_found("The machine's owner"))?;
     let owned = db::list_owned_machines(&st.db, owner.id).await?;
     check_running_quota(&owner, user, &owned, Some(m.id), &m.resources)?;
-    admit_for(st, m.provider, m.resources.memory_mib, 1, Some(m.id)).await
+    let node = node_for_machine(st, m).await?;
+    scheduler::admit_node(st, &node, m.resources.memory_mib, 1, 0, Some(m.id)).await
 }
 
-/// Local Linux host RAM admission control (convenience wrapper for [`admit_for`] with `Libvirt`).
+/// Uniform RAM/slot admission check on an available node supporting [`ProviderKind::Libvirt`].
 pub async fn admit(st: &AppState, need_mib: u64, except: Option<Uuid>) -> LabResult<()> {
     admit_for(st, ProviderKind::Libvirt, need_mib, 1, except).await
 }
 
-/// Provider-aware admission control at create, start, or resize-restart time.
-///
-/// - For [`ProviderKind::Libvirt`]: checks Linux host RAM minus reserve and pending non-Tart VMs.
-/// - For [`ProviderKind::Tart`]: checks that the remote Mac node is online, enforces the
-///   concurrent VM slot cap (`1..=2`), Mac node available RAM minus reserve and pending Tart VMs,
-///   and minimum free disk space (`20 GiB`).
-///
-/// `count` is the number of *additional* concurrent VM slots needed (`0` for an in-place resize
-/// restart of an already-running VM).
+/// Provider-aware admission control delegating to the unified per-node [`scheduler::admit_node`].
 pub async fn admit_for(
     st: &AppState,
     provider: ProviderKind,
@@ -295,120 +276,14 @@ pub async fn admit_for(
     count: u32,
     except: Option<Uuid>,
 ) -> LabResult<()> {
-    match provider {
-        ProviderKind::Tart => admit_tart(st, need_mib, count, except).await,
-        _ => admit_local_host(st, need_mib, except).await,
-    }
-}
-
-async fn admit_local_host(st: &AppState, need_mib: u64, except: Option<Uuid>) -> LabResult<()> {
-    let cap = crate::api::host::capacity_now(st).await?;
-    // Machines being created/started don't show in MemAvailable yet; count local-host ones as taken.
-    let pending: u64 = db::list_machines(&st.db)
-        .await?
-        .iter()
-        .filter(|m| m.provider != ProviderKind::Tart && Some(m.id) != except)
-        .filter(|m| matches!(m.state, MachineState::Creating | MachineState::Starting))
-        .map(|m| m.resources.memory_mib)
-        .sum();
-    admit_memory(&cap, need_mib, pending)
-}
-
-async fn admit_tart(
-    st: &AppState,
-    need_mib: u64,
-    count: u32,
-    except: Option<Uuid>,
-) -> LabResult<()> {
-    let Some(node) = st.nodes.first_for_provider(ProviderKind::Tart) else {
+    let Some(node) = st.nodes.first_for_provider(provider) else {
+        let kind_name = db::enc(&provider)?;
         return Err(LabError::backend(
-            "No tart backend is set up on this host",
-            Some("Enable [tart] in labd.toml and connect lab-tart-node from your Mac."),
+            format!("No {kind_name} compute node is registered on this controller"),
+            Some("Enroll a compatible lab-node worker and try again."),
         ));
     };
-    if !node.is_online() {
-        return Err(LabError::backend(
-            "The Mac node is offline",
-            Some("Start lab-tart-node on your Mac and wait a few seconds for it to reconnect."),
-        ));
-    }
-    let Some(node_cap) = node.capacity() else {
-        return Err(LabError::backend(
-            "The Mac node hasn't reported its capacity yet",
-            Some("Wait a few seconds for the Mac node handshake to complete and try again."),
-        ));
-    };
-
-    let all = db::list_machines(&st.db).await?;
-    let mut db_active_tart: u32 = 0;
-    let mut pending_tart_mib: u64 = 0;
-    for m in &all {
-        if m.provider != ProviderKind::Tart || Some(m.id) == except {
-            continue;
-        }
-        if is_active(&m.state) {
-            db_active_tart = db_active_tart.saturating_add(1);
-        }
-        if matches!(m.state, MachineState::Creating | MachineState::Starting) {
-            pending_tart_mib = pending_tart_mib.saturating_add(m.resources.memory_mib);
-        }
-    }
-
-    let max_vms = node
-        .max_vms
-        .unwrap_or(st.config.tart.max_vms)
-        .min(node_cap.max_vms)
-        .min(lab_tart::MAX_MACOS_CONCURRENT_VMS);
-    let used_slots = db_active_tart.max(node_cap.running_vms);
-    if count > 0 && used_slots.saturating_add(count) > max_vms {
-        return Err(LabError::Capacity {
-            message: format!(
-                "the Mac node can run at most {max_vms} macOS machine(s) at a time ({used_slots} already active)"
-            ),
-            hint: Some(
-                "Stop a running macOS machine first (Apple Silicon allows at most 2 concurrent macOS VMs)."
-                    .into(),
-            ),
-        });
-    }
-
-    let reserve = node
-        .memory_reserve_mib
-        .max(st.config.tart.memory_reserve_mib)
-        .max(node_cap.memory_reserved_mib);
-    let usable = node_cap
-        .memory_available_mib
-        .saturating_sub(reserve)
-        .saturating_sub(pending_tart_mib);
-    if usable < need_mib {
-        let short = need_mib - usable;
-        return Err(LabError::Capacity {
-            message: format!(
-                "the Mac node can't fit {} of RAM right now (only {} free after the {} reserved for macOS)",
-                gib(need_mib),
-                gib(usable),
-                gib(reserve),
-            ),
-            hint: Some(format!(
-                "Free at least {} of RAM on the Mac node: stop a running macOS machine, or pick a smaller size.",
-                gib(short)
-            )),
-        });
-    }
-
-    if node_cap.disk_free_gib < TART_MIN_DISK_FREE_GIB {
-        return Err(LabError::Capacity {
-            message: format!(
-                "the Mac node only has {} GiB of free disk space (needs at least {TART_MIN_DISK_FREE_GIB} GiB)",
-                node_cap.disk_free_gib
-            ),
-            hint: Some(
-                "Free disk space on the Mac node or delete unused macOS machines/snapshots.".into(),
-            ),
-        });
-    }
-
-    Ok(())
+    scheduler::admit_node(st, &node, need_mib, count, 0, except).await
 }
 
 /// Generate the machine names of a batch: `<base>-1` through `<base>-<count>`.
@@ -435,9 +310,8 @@ pub fn batch_names(base: &str, count: u32) -> LabResult<Vec<String>> {
 /// Everything validated before creating one or more machines, shared across a batch.
 pub struct CheckedCreate {
     pub resources: Resources,
-    pub kind: ProviderKind,
-    pub node_id: String,
-    pub provider: Arc<dyn Provider>,
+    /// Scheduled target node for each machine in the batch (length == `names.len()`).
+    pub placements: Vec<PlacedNode>,
     pub network: String,
     pub expires_at: Option<time::OffsetDateTime>,
     pub custom: Option<crate::images::store::ImageRecord>,
@@ -445,7 +319,7 @@ pub struct CheckedCreate {
     pub network_condition: lab_core::NetworkCondition,
 }
 
-fn batch_capacity_error(fit: u32, count: u32, reason: LabError) -> LabError {
+pub(crate) fn batch_capacity_error(fit: u32, count: u32, reason: LabError) -> LabError {
     if fit == 0 {
         return reason;
     }
@@ -462,8 +336,49 @@ fn batch_capacity_error(fit: u32, count: u32, reason: LabError) -> LabError {
     }
 }
 
-/// Validate a create request for `names` (single machine or batch) and check quotas, host
-/// RAM, image availability, agent profile, and data disk space up front.
+/// Collect candidate cache keys (SHA-256 hex digest and/or OCI reference) and approximate
+/// uncached image size in GiB for scheduler cache-affinity scoring and disk admission.
+async fn image_cache_hints(
+    st: &AppState,
+    req: &CreateMachineRequest,
+    custom: Option<&crate::images::store::ImageRecord>,
+) -> (Vec<String>, u64) {
+    let mut keys = Vec::new();
+    let mut size_gib = 0u64;
+    if let Some(rec) = custom {
+        if let Some(sha) = rec.image.sha256.as_deref().filter(|s| !s.is_empty()) {
+            keys.push(sha.to_owned());
+        }
+        if let Some(bytes) = rec.image.size_bytes {
+            size_gib = bytes.div_ceil(1 << 30);
+        }
+        return (keys, size_gib);
+    }
+    if let Some(entry) = crate::catalog::Catalog::embedded().os_entry(&req.os_variant)
+        && let Some(ref oci) = entry.source.oci
+    {
+        keys.push(oci.clone());
+    }
+    if let Ok(Some(golden)) = crate::images::store::find_image(
+        &st.db,
+        &req.os_variant,
+        ImageKind::Golden,
+        ImageState::Ready,
+    )
+    .await
+    {
+        if let Some(sha) = golden.image.sha256.as_deref().filter(|s| !s.is_empty()) {
+            keys.push(sha.to_owned());
+        }
+        if let Some(bytes) = golden.image.size_bytes {
+            size_gib = bytes.div_ceil(1 << 30);
+        }
+    }
+    (keys, size_gib)
+}
+
+/// Validate a create request for `names` (single machine or batch), check quotas, image
+/// availability, software packs, and schedule placements atomically across compute nodes.
 pub async fn check_create(
     st: &AppState,
     user: &CurrentUser,
@@ -474,10 +389,6 @@ pub async fn check_create(
     validate_variant(&req.os_variant)?;
     let resources = resolve_resources(req)?;
     check_minimum(&req.os_variant, &resources)?;
-    let kind = provider_kind_for(req.os);
-    let node = node_for_provider(st, kind)?;
-    let node_id = node.id.clone();
-    let provider = node.provider();
     let mut taken = Vec::new();
     for name in names {
         if db::machine_name_taken(&st.db, user.0.id, name).await? {
@@ -528,11 +439,7 @@ pub async fn check_create(
     };
     let network_condition = match &req.network_condition {
         None => lab_core::NetworkCondition::normal(),
-        Some(c) => {
-            let c = lab_core::network::normalize(c).map_err(|e| e.on_field("network_condition"))?;
-            crate::netcond::check_available_for(st, kind, &c)?;
-            c
-        }
+        Some(c) => lab_core::network::normalize(c).map_err(|e| e.on_field("network_condition"))?,
     };
     let custom = if let Some(id) = req.base_image_id {
         Some(
@@ -550,25 +457,25 @@ pub async fn check_create(
     {
         resources.disk_gib = c.disk_gib;
     }
-    // Creating also starts the machine, so both disk and running quotas + RAM admission apply.
+
+    // 1. Check owner quotas up front (supporting partial batch fit hints).
     let owned = db::list_owned_machines(&st.db, user.0.id).await?;
-    let fits = async |n: u32| -> LabResult<()> {
+    let quota_fits = |n: u32| -> LabResult<()> {
         let disk = Resources {
             disk_gib: resources.disk_gib * u64::from(n),
             ..resources.clone()
         };
         check_disk_quota(&user.0, user, &owned, &disk)?;
-        check_running_quota_n(&user.0, user, &owned, None, &resources, n)?;
-        admit_for(st, kind, resources.memory_mib * u64::from(n), n, None).await
+        check_running_quota_n(&user.0, user, &owned, None, &resources, n)
     };
-    if let Err(e) = fits(count).await {
+    if let Err(e) = quota_fits(count) {
         if count == 1 || !matches!(e, LabError::Capacity { .. }) {
             return Err(e);
         }
         let mut fit = 0;
         let mut reason = e;
         for n in (1..count).rev() {
-            match fits(n).await {
+            match quota_fits(n) {
                 Ok(()) => {
                     fit = n;
                     break;
@@ -577,12 +484,43 @@ pub async fn check_create(
             }
         }
         if fit + 1 < count {
-            reason = fits(fit + 1).await.err().unwrap_or(reason);
+            reason = quota_fits(fit + 1).err().unwrap_or(reason);
         }
         return Err(batch_capacity_error(fit, count, reason));
     }
+
+    // 2. Schedule target node(s) atomically (filtered by OS, draining, schedulable, net_* caps,
+    //    isolated-group pinning, uniform per-node admission, cache affinity, and batch spread).
+    let (image_cache_keys, uncached_image_gib) = image_cache_hints(st, req, custom.as_ref()).await;
+    let placements = scheduler::select_nodes(
+        st,
+        &PlacementRequest {
+            os: req.os,
+            resources: &resources,
+            requested_node_id: req.node_id.as_deref(),
+            network_condition: &network_condition,
+            owner_id: user.0.id,
+            image_cache_keys,
+            uncached_image_gib,
+            count,
+        },
+    )
+    .await?;
+
     let packs = crate::services::packs::check_create_packs(st, req.os, &req.packs).await?;
-    if kind != ProviderKind::Tart {
+
+    // Local fake provider fallback (no remote capacity reported): keep controller disk guard.
+    let local_non_tart_count = placements
+        .iter()
+        .filter(|p| {
+            p.kind != ProviderKind::Tart
+                && st
+                    .nodes
+                    .get(&p.node_id)
+                    .is_some_and(|h| h.capacity().is_none())
+        })
+        .count() as u64;
+    if local_non_tart_count > 0 {
         let what = if count == 1 {
             format!("A new machine ({})", names[0])
         } else {
@@ -590,16 +528,15 @@ pub async fn check_create(
         };
         st.storage.require_space_as(
             lab_core::StorageKind::Data,
-            crate::storage::CLONE_NEED_BYTES * u64::from(count),
+            crate::storage::CLONE_NEED_BYTES * local_non_tart_count,
             &what,
             user.is_admin(),
         )?;
     }
+
     Ok(CheckedCreate {
         resources,
-        kind,
-        node_id,
-        provider,
+        placements,
         network,
         expires_at,
         custom,

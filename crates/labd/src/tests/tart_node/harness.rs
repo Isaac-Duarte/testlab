@@ -1,4 +1,5 @@
-//! Shared WebSocket test harness and simulated remote Tart Mac node for `labd` integration tests.
+//! Shared WebSocket Protocol v2 test harness and simulated remote Tart Mac node for `labd`
+//! integration tests.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -8,21 +9,21 @@ use std::time::Duration;
 use axum::http::{StatusCode, header};
 use futures_util::{SinkExt as _, StreamExt as _};
 use lab_core::{
-    DiscoveredMachine, ExecOutput, MachineState, NodeCapacity, OsFamily, Ownership, Resources,
-    Snapshot,
+    DiscoveredMachine, ExecOutput, MachineState, NodeCapabilities, NodeCapacity, OsFamily,
+    Ownership, ProviderKind, Resources, Snapshot,
 };
-use lab_tart::{
-    NodeHub, NodeHubConfig, NodeMessage, NodeRpcOp, NodeRpcResult, PROTOCOL_VERSION, RpcError,
+use lab_node::{
+    NodeMessage, NodeRpcOp, NodeRpcResult, NodeSession, NodeSessionConfig, PROTOCOL_VERSION,
+    RpcError,
 };
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
-use crate::api::nodes::generate_node_token;
 use crate::capacity::FixedProbe;
 use crate::catalog::Catalog;
-use crate::config::{Config, TartConfig};
+use crate::config::Config;
 use crate::db;
 use crate::images::ImageLibrary;
 use crate::providers::{NodeHandle, NodeRegistry};
@@ -45,9 +46,24 @@ pub(super) fn default_mac_capacity(max_vms: u32, running_vms: u32) -> NodeCapaci
     }
 }
 
+pub(super) fn default_tart_capabilities() -> NodeCapabilities {
+    NodeCapabilities {
+        live_snapshots: false,
+        hibernate: true,
+        send_key: false,
+        send_mouse: false,
+        net_offline: false,
+        net_isolated: false,
+        net_slow_tc: false,
+        flatten_disk: false,
+        archive_export: false,
+        domain_stats: false,
+    }
+}
+
 pub(super) struct TartTestEnv {
     pub(super) app: TestApp,
-    pub(super) hub: Arc<NodeHub>,
+    pub(super) session: Arc<NodeSession>,
     pub(super) node_token: String,
     pub(super) ws_url: String,
     server: tokio::task::JoinHandle<()>,
@@ -63,48 +79,46 @@ impl Drop for TartTestEnv {
 pub(super) async fn tart_env(max_vms: u32, memory_reserve_mib: u64) -> TartTestEnv {
     let dir = tempfile::tempdir().expect("tempdir");
     let test_db = db::TestDb::create().await.expect("create test db");
-    let (node_token, sha256) = generate_node_token();
     let config = Config {
         data_dir: dir.path().to_owned(),
         database_url: test_db.url.clone(),
-        tart: TartConfig {
-            enabled: true,
-            node_id: "mac-node".into(),
-            node_name: "MacBook Pro".into(),
-            token_sha256: Some(sha256.clone()),
-            token_file: None,
-            max_vms,
-            memory_reserve_mib,
-        },
         ..Config::default()
     };
     let db = test_db.pool.clone();
     let instance_id = db::instance_id(&db).await.expect("instance_id");
-    db::ensure_local_node(
+    db::ensure_local_node(&db, ProviderKind::Libvirt, config.memory_reserve_mib)
+        .await
+        .expect("seed local node");
+    let (admin, _) = db::upsert_user(&db, ALICE, "alice")
+        .await
+        .expect("seed admin");
+    let (_, raw_join) = db::create_join_token(
         &db,
-        lab_core::ProviderKind::Libvirt,
-        config.memory_reserve_mib,
+        admin.id,
+        Some("MacBook Pro"),
+        Some(ProviderKind::Tart),
+        900,
     )
     .await
-    .expect("seed local node");
-    db::ensure_static_node(
+    .expect("create join token");
+    let (mac_rec, node_token) = db::claim_join_token_and_register_node(
         &db,
-        &config.tart.node_id,
-        &config.tart.node_name,
-        lab_core::ProviderKind::Tart,
-        &sha256,
-        Some(config.tart.max_vms),
-        config.tart.memory_reserve_mib,
+        &raw_join,
+        "mac-node",
+        "MacBook Pro",
+        ProviderKind::Tart,
+        "aarch64",
+        memory_reserve_mib,
+        Some(max_vms),
     )
     .await
-    .expect("seed mac-node");
+    .expect("enroll mac-node");
 
-    let hub = Arc::new(NodeHub::new(NodeHubConfig::new(
-        &config.tart.node_id,
-        &config.tart.node_name,
-        &instance_id,
-        config.tart.max_vms,
-    )));
+    let session_cfg = NodeSessionConfig::new(&mac_rec.id, &mac_rec.name, &instance_id)
+        .with_expected_provider(ProviderKind::Tart)
+        .with_max_vms(Some(max_vms))
+        .with_memory_reserve_mib(memory_reserve_mib);
+    let session = Arc::new(NodeSession::new(session_cfg));
     let fake_libvirt = Arc::new(FakeProvider::new());
     let nodes = Arc::new(NodeRegistry::new());
     nodes.register(Arc::new(NodeHandle::local(
@@ -113,14 +127,10 @@ pub(super) async fn tart_env(max_vms: u32, memory_reserve_mib: u64) -> TartTestE
         fake_libvirt.clone(),
         config.memory_reserve_mib,
     )));
-    nodes.register(Arc::new(NodeHandle::remote_tart_v1(
-        config.tart.node_id.clone(),
-        config.tart.node_name.clone(),
-        hub.clone(),
+    nodes.register(Arc::new(NodeHandle::remote_v2(
+        &mac_rec,
+        session.clone(),
         config.stop_timeout_secs,
-        config.tart.memory_reserve_mib,
-        config.tart.max_vms,
-        Some(sha256),
     )));
 
     let probe = Arc::new(FixedProbe::new(roomy_host()));
@@ -160,7 +170,7 @@ pub(super) async fn tart_env(max_vms: u32, memory_reserve_mib: u64) -> TartTestE
 
     TartTestEnv {
         app,
-        hub,
+        session,
         node_token,
         ws_url: format!("ws://{addr}/api/node/ws"),
         server,
@@ -199,15 +209,15 @@ impl ConnectedNode {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    pub(super) async fn disconnect(self, hub: &NodeHub) {
+    pub(super) async fn disconnect(self, session: &NodeSession) {
         self.task.abort();
         for _ in 0..50 {
-            if !hub.is_online() {
+            if !session.is_online() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("hub did not transition offline after peer disconnect");
+        panic!("session did not transition offline after peer disconnect");
     }
 }
 
@@ -230,14 +240,18 @@ pub(super) async fn connect_fake_node(
         protocol_version: PROTOCOL_VERSION,
         node_id: "mac-node".into(),
         node_name: "MacBook Pro M4".into(),
-        version: "0.1.0".into(),
+        node_version: env!("CARGO_PKG_VERSION").into(),
+        provider: ProviderKind::Tart,
+        arch: "aarch64".into(),
+        supported_os: vec![OsFamily::MacOs],
+        capabilities: default_tart_capabilities(),
         capacity: initial_cap,
     };
     sink.send(TungMsg::Text(serde_json::to_string(&hello).unwrap().into()))
         .await
         .unwrap();
 
-    // Wait for Welcome so the hub is guaranteed Online before returning.
+    // Wait for Welcome so the session is guaranteed Online before returning.
     let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await
         .expect("welcome timeout")
@@ -263,7 +277,10 @@ pub(super) async fn connect_fake_node(
         loop {
             tokio::select! {
                 Some(cap) = hb_rx.recv() => {
-                    let msg = NodeMessage::Heartbeat { capacity: cap };
+                    let msg = NodeMessage::Heartbeat {
+                        capacity: cap,
+                        capabilities: default_tart_capabilities(),
+                    };
                     if sink.send(TungMsg::Text(serde_json::to_string(&msg).unwrap().into())).await.is_err() {
                         break;
                     }
@@ -293,12 +310,12 @@ pub(super) async fn connect_fake_node(
     });
 
     for _ in 0..50 {
-        if env.hub.is_online() {
+        if env.session.is_online() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(env.hub.is_online());
+    assert!(env.session.is_online());
 
     ConnectedNode {
         state,
@@ -335,9 +352,14 @@ fn handle_rpc(
             .map(|(st, _, _)| NodeRpcResult::MachineState(*st))
             .ok_or_else(|| RpcError::not_found(format!("VM {backend_ref} not found"))),
         NodeRpcOp::Create { spec } => {
+            let base = spec.base_image.as_ref().map(|img| match img {
+                lab_node::ImageRef::Oci { reference } => reference.clone(),
+                lab_node::ImageRef::Artifact { sha256, .. } => sha256.clone(),
+                lab_node::ImageRef::LocalPath { path } => path.clone(),
+            });
             s.vms.insert(
                 spec.backend_name.clone(),
-                (MachineState::Stopped, spec.resources, spec.base_image),
+                (MachineState::Stopped, spec.resources, base),
             );
             Ok(NodeRpcResult::String(spec.backend_name))
         }
@@ -410,7 +432,7 @@ fn handle_rpc(
             if !s.suspendable {
                 return Err(RpcError::unsupported(
                     "Hibernating macOS VMs",
-                    Some("Enable suspendable = true in lab-tart-node.toml."),
+                    Some("Enable suspendable = true in lab-node config."),
                 ));
             }
             let entry = s

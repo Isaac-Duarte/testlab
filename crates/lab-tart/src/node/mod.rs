@@ -1,13 +1,10 @@
-//! Remote macOS Tart node daemon modules: configuration, host capacity probing, Tart CLI
-//! runner, and outbound WebSocket client.
+//! Local macOS Tart runner configuration, host capacity probing, and Tart CLI orchestration.
 
-pub mod client;
 pub mod config;
 pub mod metrics;
 pub mod runner;
 
-pub use client::{run_forever, run_session, run_session_with_timeouts};
-pub use config::{DEFAULT_NODE_CONFIG_PATH, NetworkMode, NodeConfig, VncMode, normalize_ws_url};
+pub use config::{NetworkMode, NodeConfig, VncMode};
 pub use metrics::{
     HostMetrics, MacOsMetrics, parse_sysctl_u64, parse_vm_stat_available_bytes, probe_disk_gib,
 };

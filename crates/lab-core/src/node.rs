@@ -7,9 +7,17 @@
 use std::fmt;
 
 use time::OffsetDateTime;
+use utoipa::IntoParams;
 use uuid::Uuid;
 
-use crate::{OsFamily, ProviderKind};
+use crate::{Job, OsFamily, ProviderKind};
+
+/// Apple Silicon Virtualization.framework hard cap on concurrent running macOS VMs.
+pub const MAX_MACOS_CONCURRENT_VMS: u32 = 2;
+
+const fn default_true() -> bool {
+    true
+}
 
 api_type! {
     /// Connectivity state of a configured remote compute node.
@@ -83,21 +91,50 @@ api_type! {
         pub cached_images: Vec<String>,
     }
 
-    /// Public view of a configured remote compute node (`GET /api/nodes` and [`crate::HostCapacity::nodes`]).
+    /// Public view of a compute node (`GET /api/nodes`, `GET /api/nodes/{id}`, and
+    /// [`crate::HostCapacity::nodes`]).
     #[derive(Eq)]
     pub struct NodeInfo {
-        /// Configured identifier of the node, e.g. `"mac-node"`.
+        /// Configured identifier of the node, e.g. `"kvm-main"`, `"mbp-m4"`.
         pub id: String,
         /// Human-friendly display name, e.g. `"MacBook Pro"`.
         pub name: String,
-        /// Backend provider driven through this node (e.g. `tart`).
+        /// Backend provider driven through this node (`libvirt` or `tart`).
         pub provider: ProviderKind,
+        /// CPU architecture reported by the node (e.g. `"x86_64"`, `"aarch64"`).
+        #[serde(default)]
+        pub arch: String,
+        /// OS families this node can schedule (e.g. `["windows", "linux"]` or `["mac_os"]`).
+        #[serde(default)]
+        pub supported_os: Vec<OsFamily>,
         /// Current online/offline connectivity state.
         pub status: NodeStatus,
+        /// When `true`, blocks new machine placements, golden builds, and archive restores.
+        #[serde(default)]
+        pub draining: bool,
+        /// When `false`, excludes this node from automatic scheduling and explicit placements.
+        #[serde(default = "default_true")]
+        pub schedulable: bool,
+        /// Configured minimum RAM reserve (MiB) left free on this node.
+        #[serde(default)]
+        pub memory_reserve_mib: u64,
+        /// Optional maximum concurrent VM slot limit (`None` = unlimited).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub max_vms: Option<u32>,
+        /// Optional placement labels configured on this node.
+        #[serde(default)]
+        pub labels: Vec<String>,
+        /// Dynamically probed feature capabilities reported by the worker.
+        #[serde(default)]
+        pub capabilities: NodeCapabilities,
         /// Remote node daemon version reported in its handshake, if ever connected.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub version: Option<String>,
+        /// Semver & protocol compatibility status relative to `labd`.
+        #[serde(default)]
+        pub version_status: NodeVersionStatus,
         /// Last time `labd` received a handshake, heartbeat, or frame from this node (UTC).
         #[ts(type = "string | null")]
         #[schema(value_type = Option<String>)]
@@ -110,10 +147,11 @@ api_type! {
     }
 
     /// Semver and protocol compatibility status of a worker node relative to `labd`.
-    #[derive(Copy, Eq, Hash)]
+    #[derive(Copy, Eq, Hash, Default)]
     #[serde(rename_all = "snake_case")]
     pub enum NodeVersionStatus {
         /// Worker version matches or is compatible with the current controller release.
+        #[default]
         UpToDate,
         /// Worker protocol is compatible, but a newer `lab-node` release is available.
         UpdateAvailable,
@@ -254,6 +292,55 @@ api_type! {
     #[serde(deny_unknown_fields)]
     pub struct WarmCacheRequest {
         pub image_id: Uuid,
+    }
+
+    /// Response of `POST /api/nodes/{id}/cache/warm`.
+    #[derive(Eq)]
+    pub struct WarmCacheResponse {
+        pub node_id: String,
+        pub image_id: Uuid,
+        pub status: String,
+    }
+
+    /// Query parameters for `DELETE /api/nodes/{id}`.
+    #[derive(Default, Eq, IntoParams)]
+    #[into_params(parameter_in = Query)]
+    pub struct DeleteNodeQuery {
+        /// Force removal even if machines still reference this node (deletes those machine rows first).
+        #[serde(default)]
+        pub force: bool,
+    }
+
+    /// Action to apply to running VMs on a node via `POST /api/nodes/{id}/drain-vms`.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DrainNodeVmsAction {
+        /// Shut down running VMs on the node.
+        #[default]
+        Stop,
+        /// Hibernate running VMs on the node.
+        Hibernate,
+    }
+
+    /// `POST /api/nodes/{id}/drain-vms` (admin human session only): stop or hibernate all running VMs on a node.
+    #[derive(Default, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct DrainNodeVmsRequest {
+        /// Action to perform (`stop` or `hibernate`, default `stop`).
+        #[serde(default)]
+        pub action: DrainNodeVmsAction,
+        /// When `action == stop`, force power off instead of graceful guest shutdown.
+        #[serde(default)]
+        pub force: bool,
+    }
+
+    /// Response of `POST /api/nodes/{id}/drain-vms`.
+    pub struct DrainNodeVmsResponse {
+        pub node_id: String,
+        pub action: DrainNodeVmsAction,
+        pub jobs: Vec<Job>,
+        #[serde(default)]
+        pub skipped_machine_ids: Vec<Uuid>,
     }
 
     /// Logical content-addressed or OCI image reference replacing raw controller host paths.
@@ -423,8 +510,17 @@ mod tests {
             id: "mac-node".into(),
             name: "MacBook Pro".into(),
             provider: ProviderKind::Tart,
+            arch: "aarch64".into(),
+            supported_os: vec![OsFamily::MacOs],
             status: NodeStatus::Online,
+            draining: false,
+            schedulable: true,
+            memory_reserve_mib: 8_192,
+            max_vms: Some(1),
+            labels: vec!["apple-silicon".into()],
+            capabilities: NodeCapabilities::default(),
             version: Some("0.1.0".into()),
+            version_status: NodeVersionStatus::UpToDate,
             last_seen_at: Some(OffsetDateTime::UNIX_EPOCH),
             capacity: Some(NodeCapacity {
                 hostname: "macbook.local".into(),

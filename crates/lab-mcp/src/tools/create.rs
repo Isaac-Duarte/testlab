@@ -42,6 +42,7 @@ struct CreateMachineArgs {
     #[serde(default = "default_true")]
     take_clean_snapshot: bool,
     expires_in_days: Option<u32>,
+    node_id: Option<String>,
     network_condition: Option<Value>,
     #[serde(default = "default_true")]
     wait: bool,
@@ -153,6 +154,7 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
         expires_in_days: args.expires_in_days,
         base_image_id: base_image.map(|i| i.id),
         network_condition,
+        node_id: args.node_id,
     })
 }
 
@@ -220,6 +222,7 @@ struct CreateMachinesArgs {
     #[serde(default = "default_true")]
     take_clean_snapshot: bool,
     expires_in_days: Option<u32>,
+    node_id: Option<String>,
     network_condition: Option<Value>,
     #[serde(default = "default_true")]
     wait: bool,
@@ -270,6 +273,7 @@ pub(super) async fn create_machines<T: ApiTransport + ?Sized>(
             packs: args.packs,
             take_clean_snapshot: args.take_clean_snapshot,
             expires_in_days: args.expires_in_days,
+            node_id: args.node_id,
             network_condition: args.network_condition,
             wait,
             timeout_secs: args.timeout_secs,

@@ -51,7 +51,7 @@ pub use model::*;
 pub use mouse::{MouseButton, MouseInputEvent};
 pub use network::{
     NetAvailability, NetLimits, NetPreset, NetShaping, NetworkCondition, NetworkMode,
-    NetworkOptions,
+    NetworkOptions, NodeNetworkOptions,
 };
 pub use node::*;
 pub use packs::*;

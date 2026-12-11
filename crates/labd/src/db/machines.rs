@@ -30,6 +30,8 @@ struct MachineRow {
     os_variant: String,
     provider: String,
     node_id: String,
+    #[sqlx(default)]
+    node_name: Option<String>,
     backend_ref: String,
     state: String,
     vcpus: i64,
@@ -82,6 +84,7 @@ impl TryFrom<MachineRow> for MachineWithNode {
     type Error = LabError;
     fn try_from(r: MachineRow) -> LabResult<Self> {
         let node_id = r.node_id;
+        let node_name = r.node_name.unwrap_or_else(|| node_id.clone());
         let setup_incomplete = r.setup_incomplete;
         let restore_target_node_id = r.restore_target_node_id;
         let machine = Machine {
@@ -92,6 +95,8 @@ impl TryFrom<MachineRow> for MachineWithNode {
             os: dec(&r.os)?,
             os_variant: r.os_variant,
             provider: dec(&r.provider)?,
+            node_id: node_id.clone(),
+            node_name,
             backend_ref: r.backend_ref,
             state: dec(&r.state)?,
             resources: Resources {
@@ -230,9 +235,10 @@ pub async fn get_machine(db: &Db, id: Uuid) -> LabResult<Option<Machine>> {
 
 pub async fn get_machine_with_node(db: &Db, id: Uuid) -> LabResult<Option<MachineWithNode>> {
     let mut mw = sqlx::query_as::<_, MachineRow>(
-        "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
+        "SELECT m.*, u.login AS owner_login, n.name AS node_name, a.path AS archive_path, a.size_bytes AS archive_bytes,
                 a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
          FROM machines m JOIN users u ON u.id = m.owner_id
+         LEFT JOIN nodes n ON n.id = m.node_id
          LEFT JOIN machine_archives a ON a.machine_id = m.id
          WHERE m.id = $1",
     )
@@ -325,9 +331,10 @@ pub async fn machine_name_taken(db: &Db, owner: Uuid, name: &str) -> LabResult<b
 pub async fn list_machines(db: &Db) -> LabResult<Vec<Machine>> {
     let mut list = machines(
         sqlx::query_as::<_, MachineRow>(
-            "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
+            "SELECT m.*, u.login AS owner_login, n.name AS node_name, a.path AS archive_path, a.size_bytes AS archive_bytes,
                 a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
          FROM machines m JOIN users u ON u.id = m.owner_id
+         LEFT JOIN nodes n ON n.id = m.node_id
          LEFT JOIN machine_archives a ON a.machine_id = m.id
              ORDER BY m.created_at",
         )
@@ -346,9 +353,10 @@ pub async fn list_machines(db: &Db) -> LabResult<Vec<Machine>> {
 
 pub async fn list_machines_with_nodes(db: &Db) -> LabResult<Vec<MachineWithNode>> {
     let mut list: Vec<MachineWithNode> = sqlx::query_as::<_, MachineRow>(
-        "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
+        "SELECT m.*, u.login AS owner_login, n.name AS node_name, a.path AS archive_path, a.size_bytes AS archive_bytes,
                 a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
          FROM machines m JOIN users u ON u.id = m.owner_id
+         LEFT JOIN nodes n ON n.id = m.node_id
          LEFT JOIN machine_archives a ON a.machine_id = m.id
          ORDER BY m.created_at",
     )
@@ -370,9 +378,10 @@ pub async fn list_machines_with_nodes(db: &Db) -> LabResult<Vec<MachineWithNode>
 pub async fn list_owned_machines(db: &Db, owner: Uuid) -> LabResult<Vec<Machine>> {
     let mut list = machines(
         sqlx::query_as::<_, MachineRow>(
-            "SELECT m.*, u.login AS owner_login, a.path AS archive_path, a.size_bytes AS archive_bytes,
+            "SELECT m.*, u.login AS owner_login, n.name AS node_name, a.path AS archive_path, a.size_bytes AS archive_bytes,
                 a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
          FROM machines m JOIN users u ON u.id = m.owner_id
+         LEFT JOIN nodes n ON n.id = m.node_id
          LEFT JOIN machine_archives a ON a.machine_id = m.id
              WHERE m.owner_id = $1 ORDER BY m.created_at",
         )
@@ -388,6 +397,40 @@ pub async fn list_owned_machines(db: &Db, owner: Uuid) -> LabResult<Vec<Machine>
         }
     }
     Ok(list)
+}
+
+pub async fn list_machines_on_node(db: &Db, node_id: &str) -> LabResult<Vec<Machine>> {
+    let mut list = machines(
+        sqlx::query_as::<_, MachineRow>(
+            "SELECT m.*, u.login AS owner_login, n.name AS node_name, a.path AS archive_path, a.size_bytes AS archive_bytes,
+                a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
+         FROM machines m JOIN users u ON u.id = m.owner_id
+         LEFT JOIN nodes n ON n.id = m.node_id
+         LEFT JOIN machine_archives a ON a.machine_id = m.id
+             WHERE m.node_id = $1 ORDER BY m.created_at",
+        )
+        .bind(node_id)
+        .fetch_all(db)
+        .await
+        .db()?,
+    )?;
+    let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
+    for m in &mut list {
+        if let Some(packs) = pack_map.remove(&m.id) {
+            m.packs = packs;
+        }
+    }
+    Ok(list)
+}
+
+/// Count how many machines are assigned to `node_id`.
+pub async fn count_machines_on_node(db: &Db, node_id: &str) -> LabResult<u64> {
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM machines WHERE node_id = $1")
+        .bind(node_id)
+        .fetch_one(db)
+        .await
+        .db()?;
+    Ok(n.max(0) as u64)
 }
 
 pub async fn set_machine_state(

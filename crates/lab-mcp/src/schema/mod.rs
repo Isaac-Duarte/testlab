@@ -49,6 +49,7 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
     match tool_name {
         // Discovery & Jobs + Read-only
         "host_capacity"
+        | "list_nodes"
         | "list_catalog"
         | "list_images"
         | "list_packs"
@@ -137,7 +138,7 @@ pub fn tool_definitions_for(allowed_scopes: Option<&[TokenScope]>) -> Vec<ToolDe
 
 /// Return every tool advertised by the Testlab MCP server.
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(47);
+    let mut defs = Vec::with_capacity(48);
     defs.extend(discovery::defs());
     defs.extend(lifecycle::defs());
     defs.extend(snapshots_and_net::defs());
@@ -153,7 +154,7 @@ mod tests {
     #[test]
     fn every_defined_tool_has_a_scope() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 47);
+        assert_eq!(defs.len(), 48);
         for d in &defs {
             assert!(
                 required_scope(d.name).is_some(),
@@ -162,7 +163,7 @@ mod tests {
             );
         }
         let read_only = tool_definitions_for(Some(&[TokenScope::Read]));
-        assert_eq!(read_only.len(), 15);
+        assert_eq!(read_only.len(), 16);
         assert!(
             read_only
                 .iter()

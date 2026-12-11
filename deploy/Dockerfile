@@ -17,7 +17,7 @@ FROM node:24-bookworm-slim AS web-builder
 WORKDIR /src/web
 
 COPY web/package.json web/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 
 COPY web/ ./
 RUN npm run build
@@ -29,7 +29,7 @@ FROM node:24-bookworm-slim AS docs-builder
 WORKDIR /src/docs-site
 
 COPY docs-site/package.json docs-site/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 
 COPY docs-site/ ./
 ENV ASTRO_TELEMETRY_DISABLED=1
@@ -51,7 +51,11 @@ COPY crates ./crates
 COPY --from=web-builder /src/web/build ./web/build
 COPY --from=docs-builder /src/docs-site/dist ./docs-site/dist
 
-RUN cargo build --release --locked -p labd --bin labd
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p labd --bin labd \
+    && cp /src/target/release/labd /usr/local/bin/labd
 
 # ---------------------------------------------------------------------------
 # Stage 4: Minimal pure-controller runtime image
@@ -72,7 +76,7 @@ RUN apt-get update \
          --comment "Testlab controller" labd \
     && install -d -m 0750 -o labd -g labd /var/lib/testlab /etc/labd
 
-COPY --from=rust-builder --chmod=0755 /src/target/release/labd /usr/local/bin/labd
+COPY --from=rust-builder --chmod=0755 /usr/local/bin/labd /usr/local/bin/labd
 
 USER labd:labd
 WORKDIR /var/lib/testlab

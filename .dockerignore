@@ -1,0 +1,11 @@
+# Exclude local build outputs, VCS metadata, and secrets from the Docker build context.
+.git
+target
+**/node_modules
+web/build
+web/.svelte-kit
+docs-site/dist
+docs-site/.astro
+deploy/.env
+deploy/secrets
+deploy/compose.override.yaml

@@ -4,9 +4,12 @@
 //! hardware capacity, running VM slot counts, and cached OCI images. `labd` exposes these
 //! records via `GET /api/nodes` and embeds them in [`crate::HostCapacity::nodes`].
 
-use time::OffsetDateTime;
+use std::fmt;
 
-use crate::ProviderKind;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{OsFamily, ProviderKind};
 
 api_type! {
     /// Connectivity state of a configured remote compute node.
@@ -104,6 +107,308 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub capacity: Option<NodeCapacity>,
+    }
+
+    /// Semver and protocol compatibility status of a worker node relative to `labd`.
+    #[derive(Copy, Eq, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeVersionStatus {
+        /// Worker version matches or is compatible with the current controller release.
+        UpToDate,
+        /// Worker protocol is compatible, but a newer `lab-node` release is available.
+        UpdateAvailable,
+        /// Worker protocol or version is incompatible and must be upgraded before scheduling.
+        Incompatible,
+    }
+
+    /// `POST /api/node/join`: one-time enrollment request sent by `lab-node join`.
+    #[serde(deny_unknown_fields)]
+    pub struct NodeJoinRequest {
+        /// Optional human-friendly display name (defaults to join token's `suggested_name` or hostname).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub name: Option<String>,
+        /// Worker host's reported hostname.
+        pub hostname: String,
+        /// Compute backend hosted by this worker (`libvirt` or `tart`).
+        pub provider: ProviderKind,
+        /// CPU architecture string (e.g. `"x86_64"` or `"aarch64"`).
+        pub arch: String,
+        /// Worker daemon semver version string.
+        pub node_version: String,
+        /// Dynamically probed worker feature capabilities.
+        #[serde(default)]
+        pub capabilities: NodeCapabilities,
+        /// Optional worker-local RAM reserve in MiB.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub memory_reserve_mib: Option<u64>,
+        /// Optional maximum concurrent VM slot limit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub max_vms: Option<u32>,
+        /// Optional placement labels advertised by this worker.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        pub labels: Vec<String>,
+    }
+
+    /// Response of `POST /api/node/join` with the newly minted persistent node credential.
+    #[derive(Eq)]
+    pub struct NodeJoinResponse {
+        /// Assigned node slug identifier (e.g. `"kvm-main"`).
+        pub node_id: String,
+        /// Persistent bearer token (`labnode_<8hex>_<secret>`), shown once.
+        pub node_token: String,
+        /// Outbound WebSocket URL for the worker control channel (e.g. `wss://.../api/node/ws`).
+        pub ws_url: String,
+        /// Required node wire protocol version.
+        pub protocol_version: u32,
+    }
+
+    /// `POST /api/nodes/join-tokens` (admin human session only): mint a single-use node enrollment token.
+    #[derive(Default, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct CreateJoinTokenRequest {
+        /// Optional suggested node name applied if the joining worker does not override it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub suggested_name: Option<String>,
+        /// Optional provider restriction (`libvirt` or `tart`) enforced at join time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub expected_provider: Option<ProviderKind>,
+        /// Token lifetime in minutes (default 15).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub ttl_minutes: Option<u32>,
+    }
+
+    /// Metadata for a single-use node join token (`GET /api/nodes/join-tokens`).
+    #[derive(Eq)]
+    pub struct NodeJoinTokenInfo {
+        pub id: Uuid,
+        /// Non-secret lookup prefix (`labjoin_<8hex>`).
+        pub token_prefix: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub suggested_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub expected_provider: Option<ProviderKind>,
+        pub created_by: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub created_by_login: Option<String>,
+        #[ts(type = "string")]
+        #[schema(value_type = String)]
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
+        #[ts(type = "string")]
+        #[schema(value_type = String)]
+        #[serde(with = "time::serde::rfc3339")]
+        pub expires_at: OffsetDateTime,
+        #[ts(type = "string | null")]
+        #[schema(value_type = Option<String>)]
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub used_at: Option<OffsetDateTime>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub used_by_node_id: Option<String>,
+    }
+
+    /// 201 response of `POST /api/nodes/join-tokens`: metadata plus the one-time plaintext secret.
+    #[derive(Eq)]
+    pub struct CreateJoinTokenResponse {
+        pub token: NodeJoinTokenInfo,
+        /// Plaintext join token (`labjoin_<8hex>_<secret>`), shown once.
+        pub secret: String,
+    }
+
+    /// `PATCH /api/nodes/{id}` (admin human session only); omitted fields are unchanged.
+    #[derive(Default, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct UpdateNodeRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub draining: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub schedulable: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub memory_reserve_mib: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub max_vms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub labels: Option<Vec<String>>,
+    }
+
+    /// `POST /api/nodes/{id}/cache/warm` (admin human session only): pre-pull a golden image onto a node.
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct WarmCacheRequest {
+        pub image_id: Uuid,
+    }
+
+    /// Logical content-addressed or OCI image reference replacing raw controller host paths.
+    #[derive(Eq)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    pub enum ImageRef {
+        /// Content-addressed golden disk or ISO managed by `labd`'s artifact store.
+        Artifact {
+            image_id: Uuid,
+            sha256: String,
+            size_bytes: u64,
+            format: String,
+        },
+        /// OCI VM image reference (e.g. macOS Tart base image).
+        Oci { reference: String },
+    }
+
+    /// Transfer mode selected by `labd` for a resumable artifact upload session.
+    #[derive(Copy, Eq, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum UploadMode {
+        /// Direct-to-object-storage presigned multipart `PUT`s (e.g. Cloudflare R2).
+        PresignedMultipart,
+        /// Controller-proxied `LocalFS` resumable chunked `PATCH` uploads.
+        Chunked,
+    }
+
+    /// Target artifact category for a resumable upload session.
+    #[derive(Copy, Eq, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum UploadPurpose {
+        /// Flattened golden base image (`goldens/sha256/<hex>.qcow2`).
+        Golden,
+        /// Self-contained machine archive bundle (`archives/<id>.tar`).
+        Archive,
+        /// Installer or driver ISO image (`library/sha256/<hex>.iso`).
+        Iso,
+        /// Software pack installer artifact (`packs/sha256/<hex>`).
+        PackArtifact,
+    }
+
+    /// Request body for starting a resumable multipart/chunked upload session.
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct StartUploadRequest {
+        pub purpose: UploadPurpose,
+        /// Scoped upload grant ID issued by `labd` for node-initiated uploads (`MakeImage`, archives).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub grant_id: Option<Uuid>,
+        /// Target catalog entry ID for admin ISO uploads (`purpose == iso`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub catalog_id: Option<String>,
+        /// Target software pack ID for pack artifact uploads (`purpose == pack_artifact`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub pack_id: Option<Uuid>,
+        /// Optional pack profile ID for profile-scoped artifact overrides.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub profile_id: Option<Uuid>,
+        /// Target OS family for pack artifact uploads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub os: Option<OsFamily>,
+        /// Original filename metadata (e.g. `"installer.msi"` or `"win11.iso"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub file_name: Option<String>,
+        /// Exact total byte length of the artifact to upload.
+        pub size_bytes: u64,
+        /// Expected lowercase hex SHA-256 digest, when already computed before upload start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub sha256: Option<String>,
+    }
+
+    /// Response returned when a resumable upload session is created.
+    #[derive(Eq)]
+    pub struct StartUploadResponse {
+        pub upload_id: Uuid,
+        pub mode: UploadMode,
+        /// Fixed uniform part/chunk size in bytes (64 MiB).
+        pub part_size_bytes: u64,
+        #[ts(type = "string")]
+        #[schema(value_type = String)]
+        #[serde(with = "time::serde::rfc3339")]
+        pub expires_at: OffsetDateTime,
+    }
+
+    /// `POST .../uploads/{upload_id}/parts`: request short-lived presigned `UploadPart` URLs.
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct SignPartsRequest {
+        /// 1-based multipart part numbers (`1..=10000`).
+        pub part_numbers: Vec<u32>,
+    }
+
+    /// One presigned multipart `UploadPart` URL returned by [`SignPartsResponse`].
+    #[derive(Eq)]
+    pub struct SignedPartUrl {
+        pub part_number: u32,
+        pub url: String,
+        #[ts(type = "string")]
+        #[schema(value_type = String)]
+        #[serde(with = "time::serde::rfc3339")]
+        pub expires_at: OffsetDateTime,
+    }
+
+    /// Response of `POST .../uploads/{upload_id}/parts`.
+    #[derive(Eq)]
+    pub struct SignPartsResponse {
+        pub parts: Vec<SignedPartUrl>,
+    }
+
+    /// One completed multipart upload part (`part_number` + response `ETag`).
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct CompletedPart {
+        pub part_number: u32,
+        pub etag: String,
+    }
+
+    /// `POST .../uploads/{upload_id}/complete`: finalize and promote a completed upload.
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct CompleteUploadRequest {
+        /// Full-object lowercase hex SHA-256 digest computed over the uploaded bytes.
+        pub sha256: String,
+        /// Ordered list of uploaded part `ETag` records (required for `presigned_multipart`; omitted for `chunked`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<CompletedPart>>", optional)]
+        pub parts: Vec<CompletedPart>,
+    }
+}
+
+/// Node-local seed ISO payload (cloud-init YAML or Windows unattend XML) generated on a worker node.
+///
+/// [`fmt::Debug`] deliberately redacts file contents so plaintext guest passwords are never logged.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SeedSpec {
+    /// ISO 9660 volume label (e.g. `"cidata"` or `"OEMDRV"`).
+    pub volume_label: String,
+    /// `(relative_path, raw_bytes)` entries to write into the ephemeral seed ISO.
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+impl fmt::Debug for SeedSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.files.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("SeedSpec")
+            .field("volume_label", &self.volume_label)
+            .field("files", &names)
+            .finish()
     }
 }
 
@@ -210,6 +515,57 @@ mod tests {
         assert_eq!(
             Resources::preset(&SizePreset::Custom, &OsFamily::MacOs),
             None
+        );
+    }
+
+    #[test]
+    fn seed_spec_debug_redacts_file_contents() {
+        let spec = SeedSpec {
+            volume_label: "cidata".into(),
+            files: vec![("user-data".into(), b"super-secret-password".to_vec())],
+        };
+        let rendered = format!("{spec:?}");
+        assert!(rendered.contains("cidata"));
+        assert!(rendered.contains("user-data"));
+        assert!(!rendered.contains("super-secret-password"));
+    }
+
+    #[test]
+    fn multi_node_and_upload_types_roundtrip_json() {
+        let status = NodeVersionStatus::UpdateAvailable;
+        assert_eq!(
+            serde_json::to_string(&status).unwrap(),
+            "\"update_available\""
+        );
+
+        let image_ref = ImageRef::Artifact {
+            image_id: Uuid::nil(),
+            sha256: "a".repeat(64),
+            size_bytes: 1_024,
+            format: "qcow2".into(),
+        };
+        let json = serde_json::to_string(&image_ref).unwrap();
+        assert!(json.contains("\"kind\":\"artifact\""));
+        assert_eq!(serde_json::from_str::<ImageRef>(&json).unwrap(), image_ref);
+
+        let oci = ImageRef::Oci {
+            reference: "ghcr.io/example/macos:latest".into(),
+        };
+        let oci_json = serde_json::to_string(&oci).unwrap();
+        assert!(oci_json.contains("\"kind\":\"oci\""));
+        assert_eq!(serde_json::from_str::<ImageRef>(&oci_json).unwrap(), oci);
+
+        let start_resp = StartUploadResponse {
+            upload_id: Uuid::nil(),
+            mode: UploadMode::PresignedMultipart,
+            part_size_bytes: 64 * 1024 * 1024,
+            expires_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let resp_json = serde_json::to_string(&start_resp).unwrap();
+        assert!(resp_json.contains("\"mode\":\"presigned_multipart\""));
+        assert_eq!(
+            serde_json::from_str::<StartUploadResponse>(&resp_json).unwrap(),
+            start_resp
         );
     }
 }

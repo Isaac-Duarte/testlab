@@ -3,4 +3,4 @@
 /**
  * Permission scope granted to a Bearer API token.
  */
-export type TokenScope = "lab:read" | "lab:vm" | "lab:agent" | "lab:guest";
+export type TokenScope = "lab:read" | "lab:vm" | "lab:agent" | "lab:packs" | "lab:guest";

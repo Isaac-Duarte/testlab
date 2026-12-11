@@ -830,6 +830,9 @@ api_type! {
         /// Install, check, collect logs, and uninstall the ControlUp agent.
         #[serde(rename = "lab:agent")]
         Agent,
+        /// Install, uninstall, check health, collect logs, run actions, and execute admin-curated runbooks.
+        #[serde(rename = "lab:packs")]
+        Packs,
         /// Execute guest commands, capture screenshots, and push/pull files inside guests.
         #[serde(rename = "lab:guest")]
         Guest,
@@ -891,7 +894,7 @@ api_type! {
 
 impl TokenScope {
     /// All supported API token scopes.
-    pub const ALL: &[Self] = &[Self::Read, Self::Vm, Self::Agent, Self::Guest];
+    pub const ALL: &[Self] = &[Self::Read, Self::Vm, Self::Agent, Self::Packs, Self::Guest];
 
     /// Wire string representation (e.g. `"lab:read"`).
     pub const fn as_str(self) -> &'static str {
@@ -899,6 +902,7 @@ impl TokenScope {
             Self::Read => "lab:read",
             Self::Vm => "lab:vm",
             Self::Agent => "lab:agent",
+            Self::Packs => "lab:packs",
             Self::Guest => "lab:guest",
         }
     }
@@ -918,9 +922,10 @@ impl std::str::FromStr for TokenScope {
             "lab:read" => Ok(Self::Read),
             "lab:vm" => Ok(Self::Vm),
             "lab:agent" => Ok(Self::Agent),
+            "lab:packs" => Ok(Self::Packs),
             "lab:guest" => Ok(Self::Guest),
             other => Err(format!(
-                "unknown scope '{other}' (expected one of: lab:read, lab:vm, lab:agent, lab:guest)"
+                "unknown scope '{other}' (expected one of: lab:read, lab:vm, lab:agent, lab:packs, lab:guest)"
             )),
         }
     }

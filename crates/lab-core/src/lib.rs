@@ -3,8 +3,9 @@
 //! This crate is a leaf dependency with no HTTP, database, or hypervisor runtime crates. It
 //! defines:
 //! - Domain models ([`model`]), HTTP API payloads ([`api`]), image catalog schemas ([`images`]),
-//!   agent profile schemas ([`agent`]), network condition validation ([`network`]), and storage
-//!   records ([`storage`]).
+//!   generic software pack & runbook schemas ([`packs`]), legacy agent profile schemas ([`agent`]),
+//!   distributed node & upload contracts ([`node`]), network condition validation ([`network`]),
+//!   and storage records ([`storage`]).
 //! - The [`Provider`] trait implemented by machine backends (libvirt, containers, Tart).
 //! - Actionable typed errors ([`LabError`], [`LabResult`]).
 //! - Pure `&str` Linux `/proc` parsers ([`procfs`]) shared by `labd` and `labctl`.
@@ -32,6 +33,7 @@ pub mod model;
 pub mod mouse;
 pub mod network;
 pub mod node;
+pub mod packs;
 pub mod png;
 pub mod procfs;
 pub mod provider;
@@ -49,7 +51,8 @@ pub use network::{
     NetAvailability, NetLimits, NetPreset, NetShaping, NetworkCondition, NetworkMode,
     NetworkOptions,
 };
-pub use node::{NodeCapabilities, NodeCapacity, NodeInfo, NodeStatus};
+pub use node::*;
+pub use packs::*;
 #[cfg(feature = "png")]
 pub use png::encode_rgb8_png;
 pub use provider::{

@@ -121,27 +121,34 @@ pub(crate) async fn list(
     all: bool,
     node: Option<String>,
 ) -> Result<(), ClientError> {
-    let (ms, raw) = ctx.client.machines_filtered(all, node.as_deref()).await?;
-    ctx.emit(&raw, render::machines(&ms));
+    let ms = ctx
+        .client
+        .api()
+        .machines_filtered(all, node.as_deref())
+        .await?;
+    ctx.emit(&ms, render::machines(&ms));
     Ok(())
 }
 
 pub(crate) async fn show(ctx: &mut Context<'_>, machine: &str) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
-    let (m, raw) = ctx.client.machine(m.id).await?;
-    let (snaps, raw_snaps) = ctx.client.snapshots(m.id).await?;
-    let mut raw = raw;
+    let m = ctx.client.api().resolve(machine).await?;
+    let m = ctx.client.api().machine(m.id).await?;
+    let snaps = ctx.client.api().snapshots(m.id).await?;
+    let mut raw = serde_json::to_value(&m).unwrap_or(Value::Null);
     if let Value::Object(o) = &mut raw {
-        o.insert("snapshots".into(), raw_snaps);
+        o.insert(
+            "snapshots".into(),
+            serde_json::to_value(&snaps).unwrap_or(Value::Null),
+        );
     }
     ctx.emit(&raw, render::machine(&m, &snaps));
     Ok(())
 }
 
 pub(crate) async fn recordings(ctx: &mut Context<'_>, machine: &str) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
-    let (recs, raw) = ctx.client.recordings(m.id).await?;
-    ctx.emit(&raw, render::recordings(&recs));
+    let m = ctx.client.api().resolve(machine).await?;
+    let recs = ctx.client.api().recordings(m.id).await?;
+    ctx.emit(&recs, render::recordings(&recs));
     Ok(())
 }
 
@@ -177,14 +184,18 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
                 Some("Pass memory in GiB (e.g. --memory-gib 8)."),
             )
         })?;
-        Some(serde_json::json!({ "vcpus": c, "memory_mib": memory_mib, "disk_gib": d }))
+        Some(lab_core::Resources {
+            vcpus: c,
+            memory_mib,
+            disk_gib: d,
+        })
     } else {
         None
     };
-    let (catalog, _) = ctx.client.catalog().await?;
+    let catalog = ctx.client.api().catalog().await?;
     let base_image = match &image {
         Some(q) => {
-            let (is, _) = ctx.client.images().await?;
+            let is = ctx.client.api().images().await?;
             Some(resolve_image(&is, q)?.clone())
         }
         None => None,
@@ -207,14 +218,15 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
     })?;
     let mut pack_specs = Vec::with_capacity(packs.len());
     if !packs.is_empty() {
-        let (all_packs, _) = ctx.client.packs().await?;
+        let all_packs = ctx.client.api().packs().await?;
         for raw_spec in &packs {
             let (pack_id, profile_id) =
                 resolve_create_pack_spec(ctx.client, &all_packs, raw_spec).await?;
-            pack_specs.push(serde_json::json!({
-                "pack_id": pack_id,
-                "profile_id": profile_id,
-            }));
+            pack_specs.push(lab_core::MachinePackInstallSpec {
+                pack_id,
+                profile_id,
+                options: std::collections::BTreeMap::new(),
+            });
         }
     }
     let expires_in_days = match &expires {
@@ -222,60 +234,48 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         None => None,
     };
     let condition = parse_condition(&net, None, None)?;
-    let size_value = if cpus.is_some() {
-        serde_json::json!(SizePreset::Custom)
-    } else if let Some(s) = size {
-        serde_json::json!(s)
+    let size_preset = if cpus.is_some() {
+        SizePreset::Custom
+    } else if let Some(s) = size.as_deref() {
+        parse_size_preset(s)?
     } else {
-        serde_json::json!(default_size_for(&catalog, entry))
+        default_size_for(&catalog, entry)
     };
-    let mut body = serde_json::json!({
-        "name": name,
-        "os": entry.os,
-        "os_variant": variant,
-        "size": size_value,
-        "take_clean_snapshot": !no_clean_snapshot,
-    });
-    if let Some(resources) = custom_resources {
-        body["resources"] = resources;
-    }
-    if let Some(i) = &base_image {
-        body["base_image_id"] = serde_json::json!(i.id);
-    }
-    if !pack_specs.is_empty() {
-        body["packs"] = serde_json::json!(pack_specs);
-    }
-    if let Some(d) = expires_in_days {
-        body["expires_in_days"] = serde_json::json!(d);
-    }
-    if !condition.is_normal() {
-        body["network_condition"] = serde_json::to_value(&condition).unwrap_or_default();
-    }
-    if let Some(node_id) = node.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        body["node_id"] = serde_json::json!(node_id);
-    }
+    let req = lab_core::CreateMachineRequest {
+        name,
+        os: entry.os,
+        os_variant: variant,
+        size: size_preset,
+        resources: custom_resources,
+        packs: pack_specs,
+        take_clean_snapshot: !no_clean_snapshot,
+        network: None,
+        expires_in_days,
+        base_image_id: base_image.as_ref().map(|i| i.id),
+        network_condition: (!condition.is_normal()).then_some(condition),
+        node_id: node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    };
     let created: Vec<lab_core::CreateMachineResponse> = match count {
-        None | Some(1) => {
-            let (c, _): (lab_core::CreateMachineResponse, Value) =
-                ctx.client.post("/api/machines", Some(body)).await?;
-            vec![c]
-        }
+        None | Some(1) => vec![ctx.client.api().create_machine(&req).await?],
         Some(n) => {
-            let (r, _): (lab_core::CreateMachinesResponse, Value) = ctx
-                .client
-                .post(
-                    "/api/machines/batch",
-                    Some(serde_json::json!({ "machine": body, "count": n })),
-                )
-                .await?;
-            r.machines
+            ctx.client
+                .api()
+                .create_machines(&lab_core::CreateMachinesRequest {
+                    machine: req,
+                    count: n,
+                })
+                .await?
+                .machines
         }
     };
     let names: Vec<&str> = created.iter().map(|c| c.machine.name.as_str()).collect();
-    let raw = serde_json::to_value(&created).unwrap_or(Value::Null);
     if !wait {
         ctx.emit(
-            &raw,
+            &created,
             format!(
                 "Creating {}: queued. Follow it with `labctl jobs`, or pass --wait.\n",
                 names.join(", ")
@@ -289,9 +289,10 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         let job = ctx.client.wait_job(c.job.id, BUILD_WAIT_TIMEOUT).await?;
         let refreshed_machine = if job.state == JobState::Succeeded {
             ctx.client
+                .api()
                 .machine(c.machine.id)
                 .await
-                .map_or_else(|_| c.machine.clone(), |(m, _)| m)
+                .unwrap_or_else(|_| c.machine.clone())
         } else {
             c.machine.clone()
         };
@@ -315,8 +316,7 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         });
     }
     if ctx.json {
-        let final_raw = serde_json::to_value(&final_created).unwrap_or(Value::Null);
-        ctx.emit(&final_raw, String::new());
+        ctx.emit(&final_created, String::new());
     }
     if !failed.is_empty() {
         return Err(ClientError::local(
@@ -333,10 +333,10 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
 }
 
 pub(crate) async fn start(ctx: &mut Context<'_>, machine: &str) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
-    let (job, raw) = ctx.client.start(m.id).await?;
+    let m = ctx.client.api().resolve(machine).await?;
+    let job = ctx.client.api().start(m.id).await?;
     let what = format!("Start {}", m.name);
-    ctx.finish_job(PendingJob::new(job, raw, &what, true)).await
+    ctx.finish_job(PendingJob::new(job, &what, true)).await
 }
 
 pub(crate) async fn stop(
@@ -344,28 +344,28 @@ pub(crate) async fn stop(
     machine: &str,
     force: bool,
 ) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
-    let (job, raw) = ctx.client.stop(m.id, force).await?;
+    let m = ctx.client.api().resolve(machine).await?;
+    let job = ctx.client.api().stop(m.id, force).await?;
     let what = if force {
         format!("Force stop {}", m.name)
     } else {
         format!("Stop {}", m.name)
     };
-    ctx.finish_job(PendingJob::new(job, raw, &what, true)).await
+    ctx.finish_job(PendingJob::new(job, &what, true)).await
 }
 
 pub(crate) async fn hibernate(ctx: &mut Context<'_>, machine: &str) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
-    let (job, raw) = ctx.client.hibernate(m.id).await?;
+    let m = ctx.client.api().resolve(machine).await?;
+    let job = ctx.client.api().hibernate(m.id).await?;
     let what = format!("Hibernate {}", m.name);
-    ctx.finish_job(PendingJob::new(job, raw, &what, true)).await
+    ctx.finish_job(PendingJob::new(job, &what, true)).await
 }
 
 pub(crate) async fn reboot(ctx: &mut Context<'_>, machine: &str) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
-    let (job, raw) = ctx.client.reboot(m.id).await?;
+    let m = ctx.client.api().resolve(machine).await?;
+    let job = ctx.client.api().reboot(m.id).await?;
     let what = format!("Reboot {}", m.name);
-    ctx.finish_job(PendingJob::new(job, raw, &what, true)).await
+    ctx.finish_job(PendingJob::new(job, &what, true)).await
 }
 
 pub(crate) async fn resize(ctx: &mut Context<'_>, args: ResizeArgs) -> Result<(), ClientError> {
@@ -395,9 +395,9 @@ pub(crate) async fn resize(ctx: &mut Context<'_>, args: ResizeArgs) -> Result<()
         ));
     }
 
-    let m = ctx.client.resolve(&machine).await?;
+    let m = ctx.client.api().resolve(&machine).await?;
     let catalog = if preset.is_some() {
-        Some(ctx.client.catalog().await?.0)
+        Some(ctx.client.api().catalog().await?)
     } else {
         None
     };
@@ -412,7 +412,7 @@ pub(crate) async fn resize(ctx: &mut Context<'_>, args: ResizeArgs) -> Result<()
             restart,
         },
     )?;
-    let (job, raw) = ctx.client.resize_machine(m.id, &req).await?;
+    let job = ctx.client.api().resize_machine(m.id, &req).await?;
     let what = format!(
         "Resize {} ({} vCPUs, {} RAM, {} GiB disk)",
         m.name,
@@ -420,7 +420,7 @@ pub(crate) async fn resize(ctx: &mut Context<'_>, args: ResizeArgs) -> Result<()
         render::mib(target.memory_mib),
         target.disk_gib
     );
-    ctx.finish_job(PendingJob::new(job, raw, &what, wait)).await
+    ctx.finish_job(PendingJob::new(job, &what, wait)).await
 }
 
 pub(crate) async fn clone(ctx: &mut Context<'_>, args: CloneArgs) -> Result<(), ClientError> {
@@ -440,7 +440,7 @@ pub(crate) async fn clone(ctx: &mut Context<'_>, args: CloneArgs) -> Result<(), 
             .map(|d| time::OffsetDateTime::now_utc() + time::Duration::days(i64::from(d))),
         None => None,
     };
-    let m = ctx.client.resolve(&source).await?;
+    let m = ctx.client.api().resolve(&source).await?;
     let effective_snap = snapshot.as_ref().or(from_snapshot.as_ref());
     let req = lab_core::CloneMachineRequest {
         name: name.clone(),
@@ -451,7 +451,7 @@ pub(crate) async fn clone(ctx: &mut Context<'_>, args: CloneArgs) -> Result<(), 
         warm_checkpoint,
         from_snapshot: from_snapshot.clone(),
     };
-    let (resp, raw) = ctx.client.clone_machine(m.id, &req).await?;
+    let resp = ctx.client.api().clone_machine(m.id, &req).await?;
     let what = match effective_snap {
         Some(snap) => format!("Clone {} @ {snap} into {name}", m.name),
         None => format!("Clone {} into {name}", m.name),
@@ -462,7 +462,7 @@ pub(crate) async fn clone(ctx: &mut Context<'_>, args: CloneArgs) -> Result<(), 
             render::short_id(&resp.job.id),
             render::short_id(&resp.machine.id),
         );
-        ctx.emit(&raw, text);
+        ctx.emit(&resp, text);
         return Ok(());
     }
     let job = ctx
@@ -471,9 +471,9 @@ pub(crate) async fn clone(ctx: &mut Context<'_>, args: CloneArgs) -> Result<(), 
         .await?;
     let machine = ctx
         .client
+        .api()
         .machine(resp.machine.id)
         .await
-        .map(|(m, _)| m)
         .unwrap_or(resp.machine);
     let final_raw = serde_json::json!({ "machine": machine, "job": job });
     if job.state == JobState::Succeeded {
@@ -490,17 +490,7 @@ pub(crate) async fn clone(ctx: &mut Context<'_>, args: CloneArgs) -> Result<(), 
         if ctx.json {
             ctx.emit(&final_raw, String::new());
         }
-        let (message, hint) = match &job.error {
-            Some(e) => (e.message.clone(), e.hint.clone()),
-            None => (
-                format!("the job ended as {}", render::label(&job.state)),
-                None,
-            ),
-        };
-        Err(ClientError::Local {
-            message: format!("{what} failed: {message}"),
-            hint,
-        })
+        Err(super::job_failure_err(&what, &job))
     }
 }
 
@@ -511,10 +501,10 @@ pub(crate) async fn snapshot(
     description: &str,
     wait: bool,
 ) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
-    let (job, raw) = ctx.client.snapshot(m.id, name, description).await?;
+    let m = ctx.client.api().resolve(machine).await?;
+    let job = ctx.client.api().snapshot(m.id, name, description).await?;
     let what = format!("Snapshot '{name}' of {}", m.name);
-    ctx.finish_job(PendingJob::new(job, raw, &what, wait)).await
+    ctx.finish_job(PendingJob::new(job, &what, wait)).await
 }
 
 pub(crate) async fn make_image(
@@ -524,12 +514,16 @@ pub(crate) async fn make_image(
     description: &str,
     wait: bool,
 ) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
-    let (resp, raw): (lab_core::MakeImageResponse, Value) = ctx
+    let m = ctx.client.api().resolve(machine).await?;
+    let resp = ctx
         .client
-        .post(
-            &format!("/api/machines/{}/make-image", m.id),
-            Some(serde_json::json!({ "name": name, "description": description })),
+        .api()
+        .make_image(
+            m.id,
+            &lab_core::MakeImageRequest {
+                name: name.to_owned(),
+                description: description.to_owned(),
+            },
         )
         .await?;
     let what = format!("Base image \"{name}\" from {}", m.name);
@@ -539,7 +533,7 @@ pub(crate) async fn make_image(
             render::short_id(&resp.job.id),
             render::short_id(&resp.image.id),
         );
-        ctx.emit(&raw, text);
+        ctx.emit(&resp, text);
         return Ok(());
     }
     let job = ctx
@@ -548,10 +542,11 @@ pub(crate) async fn make_image(
         .await?;
     let image = ctx
         .client
+        .api()
         .images()
         .await
         .ok()
-        .and_then(|(imgs, _)| imgs.into_iter().find(|i| i.id == resp.image.id))
+        .and_then(|imgs| imgs.into_iter().find(|i| i.id == resp.image.id))
         .unwrap_or(resp.image);
     let final_raw = serde_json::json!({ "image": image, "job": job });
     if job.state == JobState::Succeeded {
@@ -568,17 +563,7 @@ pub(crate) async fn make_image(
         if ctx.json {
             ctx.emit(&final_raw, String::new());
         }
-        let (message, hint) = match &job.error {
-            Some(e) => (e.message.clone(), e.hint.clone()),
-            None => (
-                format!("the job ended as {}", render::label(&job.state)),
-                None,
-            ),
-        };
-        Err(ClientError::Local {
-            message: format!("{what} failed: {message}"),
-            hint,
-        })
+        Err(super::job_failure_err(&what, &job))
     }
 }
 
@@ -587,14 +572,13 @@ pub(crate) async fn archive(
     machine: &str,
     wait: bool,
 ) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
-    let (job, raw) = ctx
+    let m = ctx.client.api().resolve(machine).await?;
+    let (job, _) = ctx
         .client
         .post(&format!("/api/machines/{}/archive", m.id), None)
         .await?;
     let what = format!("Archive of {}", m.name);
-    ctx.finish_job(PendingJob::long(job, raw, &what, wait))
-        .await
+    ctx.finish_job(PendingJob::long(job, &what, wait)).await
 }
 
 pub(crate) async fn restore(
@@ -603,8 +587,8 @@ pub(crate) async fn restore(
     start: bool,
     wait: bool,
 ) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
-    let (job, raw) = ctx
+    let m = ctx.client.api().resolve(machine).await?;
+    let (job, _) = ctx
         .client
         .post(
             &format!("/api/machines/{}/restore", m.id),
@@ -612,8 +596,7 @@ pub(crate) async fn restore(
         )
         .await?;
     let what = format!("Restore of {}", m.name);
-    ctx.finish_job(PendingJob::long(job, raw, &what, wait))
-        .await
+    ctx.finish_job(PendingJob::long(job, &what, wait)).await
 }
 
 pub(crate) async fn revert(
@@ -622,10 +605,10 @@ pub(crate) async fn revert(
     name: &str,
     wait: bool,
 ) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
-    let (job, raw) = ctx.client.revert(m.id, name).await?;
+    let m = ctx.client.api().resolve(machine).await?;
+    let job = ctx.client.api().revert(m.id, name).await?;
     let what = format!("Revert of {} to '{name}'", m.name);
-    ctx.finish_job(PendingJob::new(job, raw, &what, wait)).await
+    ctx.finish_job(PendingJob::new(job, &what, wait)).await
 }
 
 pub(crate) async fn delete(
@@ -634,26 +617,13 @@ pub(crate) async fn delete(
     yes: bool,
     wait: bool,
 ) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
+    let m = ctx.client.api().resolve(machine).await?;
     if !yes {
         confirm_name(&m.name)?;
     }
-    let raw = ctx
-        .client
-        .request(
-            reqwest::Method::DELETE,
-            &format!("/api/machines/{}", m.id),
-            Some(serde_json::json!({ "confirm_name": m.name })),
-        )
-        .await?;
-    let job: lab_core::Job = serde_json::from_value(raw.clone()).map_err(|e| {
-        ClientError::local(
-            format!("labd sent a response labctl doesn't understand: {e}"),
-            Some("labctl and labd may be different versions."),
-        )
-    })?;
+    let job = ctx.client.api().delete_machine(m.id, &m.name).await?;
     let what = format!("Delete {}", m.name);
-    ctx.finish_job(PendingJob::new(job, raw, &what, wait)).await
+    ctx.finish_job(PendingJob::new(job, &what, wait)).await
 }
 
 pub(crate) async fn extend(
@@ -662,15 +632,18 @@ pub(crate) async fn extend(
     when: &str,
 ) -> Result<(), ClientError> {
     let days = parse_days(when)?;
-    let m = ctx.client.resolve(machine).await?;
-    let (m, raw) = ctx
+    let m = ctx.client.api().resolve(machine).await?;
+    let m = ctx
         .client
-        .put(
-            &format!("/api/machines/{}/expiry", m.id),
-            serde_json::json!({ "expires_in_days": days }),
+        .api()
+        .set_expiry(
+            m.id,
+            &lab_core::SetExpiryRequest {
+                expires_in_days: days,
+            },
         )
         .await?;
-    ctx.emit(&raw, render::expiry(&m));
+    ctx.emit(&m, render::expiry(&m));
     Ok(())
 }
 
@@ -679,20 +652,23 @@ pub(crate) async fn keep_running(
     machine: &str,
     state: &str,
 ) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
-    let (m, raw) = ctx
+    let m = ctx.client.api().resolve(machine).await?;
+    let m = ctx
         .client
-        .put(
-            &format!("/api/machines/{}/keep-running", m.id),
-            serde_json::json!({ "keep_running": state == "on" }),
+        .api()
+        .set_keep_running(
+            m.id,
+            &lab_core::KeepRunningRequest {
+                keep_running: state == "on",
+            },
         )
         .await?;
-    ctx.emit(&raw, render::keep_running(&m));
+    ctx.emit(&m, render::keep_running(&m));
     Ok(())
 }
 
 pub(crate) async fn login(ctx: &mut Context<'_>, machine: &str) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
+    let m = ctx.client.api().resolve(machine).await?;
     let (l, raw) = ctx.client.login(m.id).await?;
     ctx.emit(&raw, render::login(&m, &l));
     Ok(())

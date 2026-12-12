@@ -837,7 +837,8 @@ async fn prefix_isolation_and_imported_machine_refusal() {
 
     // Pre-create a personal (non-prefixed) VM directly via labd API.
     let client = Client::new(&url).unwrap();
-    let (personal, _) = client
+    let personal = client
+        .api()
         .create_machine(&lab_core::CreateMachineRequest {
             name: "personal-vm".into(),
             os: lab_core::OsFamily::Linux,

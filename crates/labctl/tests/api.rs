@@ -810,9 +810,10 @@ async fn client_guest_ops_and_extended_methods() {
 
     let (_app, url) = labd_as_alice().await;
     let c = Client::new(&url).unwrap();
+    let api = c.api();
 
-    // Typed create_machine + wait_job + job_log
-    let (created, _) = c
+    // Typed create_machine + wait_job + job_log via shared lab_mcp::ApiClient
+    let created = api
         .create_machine(&CreateMachineRequest {
             name: "mcp-box".into(),
             os: OsFamily::Linux,
@@ -834,15 +835,14 @@ async fn client_guest_ops_and_extended_methods() {
         .await
         .unwrap();
     assert_eq!(job.state, lab_core::JobState::Succeeded);
-    let (_logs, _) = c.job_log(created.job.id, Some(50)).await.unwrap();
+    let _logs = api.job_log(created.job.id, Some(50)).await.unwrap();
 
     let id = created.machine.id;
-    let id_str = id.to_string();
 
-    // guest_exec works with both Uuid and &str
-    let exec_res = c
+    // guest_exec works for both shell and direct modes
+    let exec_res = api
         .guest_exec(
-            &id_str,
+            id,
             &GuestExecRequest {
                 command: "echo hello-mcp".into(),
                 args: vec![],
@@ -857,7 +857,7 @@ async fn client_guest_ops_and_extended_methods() {
     assert!(exec_res.stdout.contains("echo hello-mcp"), "{exec_res:?}");
     assert!(!exec_res.truncated);
 
-    let exec_res2 = c
+    let exec_res2 = api
         .guest_exec(
             id,
             &GuestExecRequest {
@@ -873,11 +873,11 @@ async fn client_guest_ops_and_extended_methods() {
     assert_eq!(exec_res2.exit_code, 0);
 
     // guest_screenshot returns valid PNG
-    let png = c.guest_screenshot(&id_str).await.unwrap();
+    let png = api.guest_screenshot(id, false, None).await.unwrap();
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     // guest_push_file + guest_pull_file roundtrip
-    c.guest_push_file(
+    api.guest_push_file(
         id,
         &GuestPushFileRequest {
             path: "/tmp/mcp-test.txt".into(),
@@ -886,9 +886,9 @@ async fn client_guest_ops_and_extended_methods() {
     )
     .await
     .unwrap();
-    let pulled = c
+    let pulled = api
         .guest_pull_file(
-            &id_str,
+            id,
             &GuestPullFileRequest {
                 path: "/tmp/mcp-test.txt".into(),
                 max_bytes: Some(5),
@@ -900,22 +900,27 @@ async fn client_guest_ops_and_extended_methods() {
     assert!(pulled.truncated);
     assert_eq!(pulled.content_base64, "aGVsbG8="); // "hello"
 
-    // update_machine + network_options + set_network
-    let (updated, _) = c
-        .update_machine(
-            id,
-            &UpdateMachineRequest {
-                notes: Some("created by mcp test".into()),
-                ..Default::default()
-            },
+    // PATCH machine + network_options + set_network
+    let updated_raw = c
+        .request(
+            reqwest::Method::PATCH,
+            &format!("/api/machines/{id}"),
+            Some(
+                serde_json::to_value(UpdateMachineRequest {
+                    notes: Some("created by mcp test".into()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
         )
         .await
         .unwrap();
+    let updated: lab_core::Machine = serde_json::from_value(updated_raw).unwrap();
     assert_eq!(updated.notes, "created by mcp test");
 
-    let (opts, _) = c.network_options().await.unwrap();
+    let opts = api.network_options().await.unwrap();
     assert!(!opts.presets.is_empty());
-    let (net_m, _) = c
+    let net_m = api
         .set_network(
             id,
             &NetworkCondition {
@@ -928,15 +933,15 @@ async fn client_guest_ops_and_extended_methods() {
     assert_eq!(net_m.network_condition.mode, NetworkMode::Offline);
 
     // snapshot + delete_snapshot + delete_machine
-    let (snap_job, _) = c.snapshot(id, "s1", "test").await.unwrap();
+    let snap_job = api.snapshot(id, "s1", "test").await.unwrap();
     c.wait_job(snap_job.id, std::time::Duration::from_secs(10))
         .await
         .unwrap();
-    let (del_snap_job, _) = c.delete_snapshot(id, "s1").await.unwrap();
+    let del_snap_job = api.delete_snapshot(id, "s1").await.unwrap();
     c.wait_job(del_snap_job.id, std::time::Duration::from_secs(10))
         .await
         .unwrap();
-    let (del_job, _) = c.delete_machine(id, "mcp-box").await.unwrap();
+    let del_job = api.delete_machine(id, "mcp-box").await.unwrap();
     let del_job = c
         .wait_job(del_job.id, std::time::Duration::from_secs(10))
         .await

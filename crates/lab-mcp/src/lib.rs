@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 pub use error::{ClientError, ClientResult};
-pub use lab_core::McpProfile as ToolProfile;
 pub use protocol::{
     ProgressEvent, ProgressSink, ToolAnnotations, extract_progress_token,
     progress_notification_json,

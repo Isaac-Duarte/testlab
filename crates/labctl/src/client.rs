@@ -3,28 +3,20 @@
 //! Every non-2xx response is decoded into [`ClientError::Api`] carrying `labd`'s [`ApiError`]
 //! message and hint verbatim, while transport failures become [`ClientError::Unreachable`].
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ApiError, CatalogResponse, ClipboardRequest, ClipboardResponse, CloneMachineRequest,
-    ConsoleRecording, CreateJoinTokenRequest, CreateJoinTokenResponse, CreateMachineRequest,
-    CreateMachineResponse, DrainNodeVmsRequest, DrainNodeVmsResponse, GuestExecRequest,
-    GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest,
-    HostCapacity, Image, InstallPackRequest, Job, JobLogLine, Machine, MachineLogin,
-    MachinePackDetail, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
-    NetworkCondition, NetworkOptions, NodeInfo, NodeJoinTokenInfo, OsFamily, PackArtifactInfo,
-    PackProfile, PackSyncResponse, ResizeMachineRequest, RunPackActionRequest, RunRunbookRequest,
-    RunbookRunResult, RunbookScript, ScreenshotFormat, SendKeysRequest, SendKeysResponse, Snapshot,
-    SoftwarePack, SoftwarePackSummary, StartUploadRequest, UiTreeRequest, UiTreeResponse,
-    UnlockGuestResponse, UpdateMachineRequest, UpdateNodeRequest, UploadPurpose, User,
-    WaitGuestRequest, WaitGuestResponse, WarmCacheRequest, WarmCacheResponse,
+    ApiError, CreateJoinTokenRequest, CreateJoinTokenResponse, DrainNodeVmsRequest,
+    DrainNodeVmsResponse, Image, Job, MachineLogin, NodeInfo, NodeJoinTokenInfo, OsFamily,
+    PackArtifactInfo, PackProfile, PackSyncResponse, SoftwarePack, StartUploadRequest,
+    UpdateNodeRequest, UploadPurpose, WarmCacheRequest, WarmCacheResponse,
 };
 pub use lab_mcp::error::{ClientError, ClientResult};
 pub use lab_mcp::helpers::{encode_segment, is_finished, resolve_image, resolve_machine};
-use lab_mcp::{ApiTransport, BinaryResponse, HttpMethod};
+use lab_mcp::{ApiClient, ApiTransport, BinaryResponse, HttpMethod};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -159,6 +151,37 @@ impl Client {
         &self.base
     }
 
+    /// Borrow a typed [`ApiClient`] backed by this HTTP client for all shared Testlab REST routes.
+    pub const fn api(&self) -> ApiClient<'_, Self> {
+        ApiClient::new(self)
+    }
+
+    fn map_transport_err(&self, e: &reqwest::Error) -> ClientError {
+        ClientError::Unreachable {
+            url: self.base.clone(),
+            detail: if e.is_connect() {
+                "connection refused".into()
+            } else if e.is_timeout() {
+                "timed out".into()
+            } else {
+                e.to_string()
+            },
+        }
+    }
+
+    fn decode_api_error(status: reqwest::StatusCode, bytes: &[u8]) -> ClientError {
+        let error = serde_json::from_slice::<ApiError>(bytes).unwrap_or_else(|_| ApiError {
+            code: format!("http_{}", status.as_u16()),
+            message: format!("labd answered HTTP {status} without an error body"),
+            hint: Some("Check that --url points at labd (not another service).".into()),
+            field: None,
+        });
+        ClientError::Api {
+            status: status.as_u16(),
+            error,
+        }
+    }
+
     /// Build a raw authenticated request to a `labd` API path (used by resumable chunked uploads).
     pub(crate) fn raw_request(
         &self,
@@ -213,32 +236,14 @@ impl Client {
         if let Some(b) = body {
             req = req.json(&b);
         }
-        let resp = req.send().await.map_err(|e| ClientError::Unreachable {
-            url: self.base.clone(),
-            detail: if e.is_connect() {
-                "connection refused".into()
-            } else if e.is_timeout() {
-                "timed out".into()
-            } else {
-                e.to_string()
-            },
-        })?;
+        let resp = req.send().await.map_err(|e| self.map_transport_err(&e))?;
         let status = resp.status();
         let bytes = resp.bytes().await.map_err(|e| ClientError::Unreachable {
             url: self.base.clone(),
             detail: format!("reading the response failed: {e}"),
         })?;
         if !status.is_success() {
-            let error = serde_json::from_slice::<ApiError>(&bytes).unwrap_or_else(|_| ApiError {
-                code: format!("http_{}", status.as_u16()),
-                message: format!("labd answered HTTP {status} without an error body"),
-                hint: Some("Check that --url points at labd (not another service).".into()),
-                field: None,
-            });
-            return Err(ClientError::Api {
-                status: status.as_u16(),
-                error,
-            });
+            return Err(Self::decode_api_error(status, &bytes));
         }
         if bytes.is_empty() {
             return Ok(Value::Null);
@@ -279,6 +284,17 @@ impl Client {
         Ok((typed, raw))
     }
 
+    async fn send_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        req: &B,
+    ) -> ClientResult<(T, Value)> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        self.call(method, path, Some(body)).await
+    }
+
     /// GET returning both the typed value and the raw JSON (for `--json`).
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> ClientResult<(T, Value)> {
         self.call(reqwest::Method::GET, path, None).await
@@ -301,38 +317,6 @@ impl Client {
     ) -> ClientResult<(T, Value)> {
         self.call_with_timeout(reqwest::Method::POST, path, body, Some(timeout))
             .await
-    }
-
-    pub async fn put<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: Value,
-    ) -> ClientResult<(T, Value)> {
-        self.call(reqwest::Method::PUT, path, Some(body)).await
-    }
-
-    pub async fn patch<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: Value,
-    ) -> ClientResult<(T, Value)> {
-        self.call(reqwest::Method::PATCH, path, Some(body)).await
-    }
-
-    pub async fn delete<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: Option<Value>,
-    ) -> ClientResult<(T, Value)> {
-        self.call(reqwest::Method::DELETE, path, body).await
-    }
-
-    pub async fn catalog(&self) -> ClientResult<(CatalogResponse, Value)> {
-        self.get("/api/catalog").await
-    }
-
-    pub async fn images(&self) -> ClientResult<(Vec<Image>, Value)> {
-        self.get("/api/images").await
     }
 
     pub async fn register_image(&self, catalog_id: &str, path: &str) -> ClientResult<(Job, Value)> {
@@ -380,16 +364,10 @@ impl Client {
 
     /// A build job's log (plain text).
     pub async fn build_log(&self, job: Uuid) -> ClientResult<String> {
-        let bytes = self.download(&format!("/api/images/logs/{job}")).await?;
+        let bytes = self
+            .download_with_timeout(&format!("/api/images/logs/{job}"), None)
+            .await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
-
-    pub async fn packs(&self) -> ClientResult<(Vec<SoftwarePackSummary>, Value)> {
-        self.get("/api/packs").await
-    }
-
-    pub async fn pack(&self, id: Uuid) -> ClientResult<(SoftwarePack, Value)> {
-        self.get(&format!("/api/packs/{id}")).await
     }
 
     pub async fn import_pack_toml(&self, toml: &str) -> ClientResult<(SoftwarePack, Value)> {
@@ -398,26 +376,14 @@ impl Client {
             .apply_auth(self.http.post(&url))
             .header(reqwest::header::CONTENT_TYPE, "application/toml")
             .body(toml.to_owned());
-        let resp = req.send().await.map_err(|e| ClientError::Unreachable {
-            url: self.base.clone(),
-            detail: e.to_string(),
-        })?;
+        let resp = req.send().await.map_err(|e| self.map_transport_err(&e))?;
         let status = resp.status();
         let bytes = resp.bytes().await.map_err(|e| ClientError::Unreachable {
             url: self.base.clone(),
             detail: format!("reading response failed: {e}"),
         })?;
         if !status.is_success() {
-            let error = serde_json::from_slice::<ApiError>(&bytes).unwrap_or_else(|_| ApiError {
-                code: format!("http_{}", status.as_u16()),
-                message: format!("labd answered HTTP {status}"),
-                hint: None,
-                field: None,
-            });
-            return Err(ClientError::Api {
-                status: status.as_u16(),
-                error,
-            });
+            return Err(Self::decode_api_error(status, &bytes));
         }
         let raw: Value = serde_json::from_slice(&bytes)
             .map_err(|e| ClientError::local(format!("labd returned invalid JSON: {e}"), None))?;
@@ -428,7 +394,9 @@ impl Client {
     }
 
     pub async fn export_pack_toml(&self, id: Uuid) -> ClientResult<String> {
-        let bytes = self.download(&format!("/api/packs/{id}/export")).await?;
+        let bytes = self
+            .download_with_timeout(&format!("/api/packs/{id}/export"), None)
+            .await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
@@ -459,135 +427,8 @@ impl Client {
         crate::upload::upload_resumable(self, "/api/packs/uploads", file_path, req).await
     }
 
-    pub async fn pack_profiles(
-        &self,
-        pack_id: Option<Uuid>,
-    ) -> ClientResult<(Vec<PackProfile>, Value)> {
-        let path = match pack_id {
-            Some(pid) => format!("/api/pack-profiles?pack_id={pid}"),
-            None => "/api/pack-profiles".to_owned(),
-        };
-        self.get(&path).await
-    }
-
     pub async fn pack_profile(&self, id: Uuid) -> ClientResult<(PackProfile, Value)> {
         self.get(&format!("/api/pack-profiles/{id}")).await
-    }
-
-    pub async fn machine_packs(
-        &self,
-        machine: Uuid,
-    ) -> ClientResult<(Vec<MachinePackDetail>, Value)> {
-        self.get(&format!("/api/machines/{machine}/packs")).await
-    }
-
-    pub async fn install_pack(
-        &self,
-        machine: Uuid,
-        pack_id: Uuid,
-        req: &InstallPackRequest,
-    ) -> ClientResult<(Job, Value)> {
-        let body = serde_json::to_value(req).map_err(|e| {
-            ClientError::local(format!("couldn't encode install request: {e}"), None)
-        })?;
-        self.post(
-            &format!("/api/machines/{machine}/packs/{pack_id}/install"),
-            Some(body),
-        )
-        .await
-    }
-
-    pub async fn uninstall_pack(&self, machine: Uuid, pack_id: Uuid) -> ClientResult<(Job, Value)> {
-        self.post(
-            &format!("/api/machines/{machine}/packs/{pack_id}/uninstall"),
-            None,
-        )
-        .await
-    }
-
-    pub async fn check_pack_health(
-        &self,
-        machine: Uuid,
-        pack_id: Uuid,
-    ) -> ClientResult<(Job, Value)> {
-        self.post(
-            &format!("/api/machines/{machine}/packs/{pack_id}/check"),
-            None,
-        )
-        .await
-    }
-
-    pub async fn collect_pack_logs(
-        &self,
-        machine: Uuid,
-        pack_id: Uuid,
-    ) -> ClientResult<(Job, Value)> {
-        self.post(
-            &format!("/api/machines/{machine}/packs/{pack_id}/logs"),
-            None,
-        )
-        .await
-    }
-
-    pub async fn run_pack_action(
-        &self,
-        machine: Uuid,
-        pack_id: Uuid,
-        action_slug: &str,
-        req: &RunPackActionRequest,
-    ) -> ClientResult<(Job, Value)> {
-        let body = serde_json::to_value(req).map_err(|e| {
-            ClientError::local(format!("couldn't encode action request: {e}"), None)
-        })?;
-        let seg = encode_segment(action_slug);
-        self.post(
-            &format!("/api/machines/{machine}/packs/{pack_id}/actions/{seg}"),
-            Some(body),
-        )
-        .await
-    }
-
-    pub async fn runbooks(&self) -> ClientResult<(Vec<RunbookScript>, Value)> {
-        self.get("/api/runbooks").await
-    }
-
-    pub async fn run_runbook(
-        &self,
-        machine: Uuid,
-        slug: &str,
-        req: &RunRunbookRequest,
-    ) -> ClientResult<(Job, Value)> {
-        let body = serde_json::to_value(req).map_err(|e| {
-            ClientError::local(format!("couldn't encode runbook request: {e}"), None)
-        })?;
-        let seg = encode_segment(slug);
-        self.post(
-            &format!("/api/machines/{machine}/runbooks/{seg}/run"),
-            Some(body),
-        )
-        .await
-    }
-
-    pub async fn runbook_result(
-        &self,
-        machine: Uuid,
-        job: Uuid,
-    ) -> ClientResult<(RunbookRunResult, Value)> {
-        self.get(&format!("/api/machines/{machine}/runbooks/runs/{job}"))
-            .await
-    }
-
-    pub async fn runbook_bundle_zip(&self, machine: Uuid, job: Uuid) -> ClientResult<Vec<u8>> {
-        self.download_with_timeout(
-            &format!("/api/machines/{machine}/runbooks/bundles/{job}"),
-            Some(Duration::from_secs(120)),
-        )
-        .await
-    }
-
-    /// GET a binary body (e.g. a logs zip) under the API.
-    pub async fn download(&self, path: &str) -> ClientResult<Vec<u8>> {
-        self.download_with_timeout(path, None).await
     }
 
     async fn download_with_timeout(
@@ -610,10 +451,7 @@ impl Client {
         if let Some(t) = timeout {
             req = req.timeout(t);
         }
-        let resp = req.send().await.map_err(|e| ClientError::Unreachable {
-            url: self.base.clone(),
-            detail: e.to_string(),
-        })?;
+        let resp = req.send().await.map_err(|e| self.map_transport_err(&e))?;
         let status = resp.status();
         let headers = resp
             .headers()
@@ -629,16 +467,7 @@ impl Client {
             detail: format!("reading the download failed: {e}"),
         })?;
         if !status.is_success() {
-            let error = serde_json::from_slice::<ApiError>(&bytes).unwrap_or_else(|_| ApiError {
-                code: format!("http_{}", status.as_u16()),
-                message: format!("labd answered HTTP {status}"),
-                hint: None,
-                field: None,
-            });
-            return Err(ClientError::Api {
-                status: status.as_u16(),
-                error,
-            });
+            return Err(Self::decode_api_error(status, &bytes));
         }
         Ok(BinaryResponse {
             bytes: bytes.to_vec(),
@@ -646,449 +475,8 @@ impl Client {
         })
     }
 
-    /// Download a machine's collected software pack logs zip (`GET /api/machines/{id}/packs/{pack_id}/logs/{job_id}`).
-    pub async fn pack_logs_zip(
-        &self,
-        machine: Uuid,
-        pack_id: Uuid,
-        job: Uuid,
-    ) -> ClientResult<Vec<u8>> {
-        self.download_with_timeout(
-            &format!("/api/machines/{machine}/packs/{pack_id}/logs/{job}"),
-            Some(Duration::from_secs(120)),
-        )
-        .await
-    }
-
     pub async fn login(&self, machine: Uuid) -> ClientResult<(MachineLogin, Value)> {
         self.get(&format!("/api/machines/{machine}/login")).await
-    }
-
-    pub async fn me(&self) -> ClientResult<(User, Value)> {
-        self.get("/api/me").await
-    }
-
-    pub async fn machines(&self, all: bool) -> ClientResult<(Vec<Machine>, Value)> {
-        self.machines_filtered(all, None).await
-    }
-
-    pub async fn machines_filtered(
-        &self,
-        all: bool,
-        node_id: Option<&str>,
-    ) -> ClientResult<(Vec<Machine>, Value)> {
-        let mut params = Vec::new();
-        if all {
-            params.push("all=true".to_owned());
-        }
-        if let Some(node) = node_id.filter(|s| !s.is_empty()) {
-            params.push(format!("node_id={}", encode_segment(node)));
-        }
-        let path = if params.is_empty() {
-            "/api/machines".to_owned()
-        } else {
-            format!("/api/machines?{}", params.join("&"))
-        };
-        self.get(&path).await
-    }
-
-    pub async fn machine(&self, id: Uuid) -> ClientResult<(Machine, Value)> {
-        self.get(&format!("/api/machines/{id}")).await
-    }
-
-    pub async fn create_machine(
-        &self,
-        req: &CreateMachineRequest,
-    ) -> ClientResult<(CreateMachineResponse, Value)> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.post("/api/machines", Some(body)).await
-    }
-
-    pub async fn update_machine(
-        &self,
-        id: Uuid,
-        req: &UpdateMachineRequest,
-    ) -> ClientResult<(Machine, Value)> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.patch(&format!("/api/machines/{id}"), body).await
-    }
-
-    pub async fn delete_machine(&self, id: Uuid, confirm_name: &str) -> ClientResult<(Job, Value)> {
-        self.delete(
-            &format!("/api/machines/{id}"),
-            Some(json!({ "confirm_name": confirm_name })),
-        )
-        .await
-    }
-
-    pub async fn make_image(
-        &self,
-        id: Uuid,
-        req: &MakeImageRequest,
-    ) -> ClientResult<(MakeImageResponse, Value)> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.post(&format!("/api/machines/{id}/make-image"), Some(body))
-            .await
-    }
-
-    pub async fn network_options(&self) -> ClientResult<(NetworkOptions, Value)> {
-        self.get("/api/network-conditions").await
-    }
-
-    pub async fn set_network(
-        &self,
-        id: Uuid,
-        cond: &NetworkCondition,
-    ) -> ClientResult<(Machine, Value)> {
-        let body = serde_json::to_value(cond)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.put(&format!("/api/machines/{id}/network"), body).await
-    }
-
-    pub async fn snapshots(&self, id: Uuid) -> ClientResult<(Vec<Snapshot>, Value)> {
-        self.get(&format!("/api/machines/{id}/snapshots")).await
-    }
-
-    pub async fn recordings(&self, id: Uuid) -> ClientResult<(Vec<ConsoleRecording>, Value)> {
-        self.get(&format!("/api/machines/{id}/recordings")).await
-    }
-
-    pub async fn start(&self, id: Uuid) -> ClientResult<(Job, Value)> {
-        self.post(&format!("/api/machines/{id}/start"), None).await
-    }
-
-    pub async fn stop(&self, id: Uuid, force: bool) -> ClientResult<(Job, Value)> {
-        self.post(
-            &format!("/api/machines/{id}/stop"),
-            Some(json!({ "force": force })),
-        )
-        .await
-    }
-
-    pub async fn hibernate(&self, id: Uuid) -> ClientResult<(Job, Value)> {
-        self.post(&format!("/api/machines/{id}/hibernate"), None)
-            .await
-    }
-
-    pub async fn reboot(&self, id: Uuid) -> ClientResult<(Job, Value)> {
-        self.post(&format!("/api/machines/{id}/reboot"), None).await
-    }
-
-    pub async fn resize_machine(
-        &self,
-        id: Uuid,
-        req: &ResizeMachineRequest,
-    ) -> ClientResult<(Job, Value)> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.post(&format!("/api/machines/{id}/resize"), Some(body))
-            .await
-    }
-
-    pub async fn clone_machine(
-        &self,
-        id: Uuid,
-        req: &CloneMachineRequest,
-    ) -> ClientResult<(CreateMachineResponse, Value)> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.post(&format!("/api/machines/{id}/clone"), Some(body))
-            .await
-    }
-
-    pub async fn snapshot(
-        &self,
-        id: Uuid,
-        name: &str,
-        description: &str,
-    ) -> ClientResult<(Job, Value)> {
-        self.post(
-            &format!("/api/machines/{id}/snapshots"),
-            Some(json!({ "name": name, "description": description })),
-        )
-        .await
-    }
-
-    pub async fn revert(&self, id: Uuid, name: &str) -> ClientResult<(Job, Value)> {
-        self.post(
-            &format!(
-                "/api/machines/{id}/snapshots/{}/revert",
-                encode_segment(name)
-            ),
-            None,
-        )
-        .await
-    }
-
-    pub async fn delete_snapshot(&self, id: Uuid, name: &str) -> ClientResult<(Job, Value)> {
-        self.delete(
-            &format!("/api/machines/{id}/snapshots/{}", encode_segment(name)),
-            None,
-        )
-        .await
-    }
-
-    /// Run a command inside a running guest (`POST /api/machines/{id}/exec`).
-    pub async fn guest_exec(
-        &self,
-        id: impl fmt::Display,
-        req: &GuestExecRequest,
-    ) -> ClientResult<GuestExecResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        let http_timeout =
-            Duration::from_secs(u64::from(req.timeout_secs.unwrap_or(60)).clamp(1, 600) + 30);
-        let id_seg = encode_segment(&id.to_string());
-        let (resp, _) = self
-            .call_with_timeout(
-                reqwest::Method::POST,
-                &format!("/api/machines/{id_seg}/exec"),
-                Some(body),
-                Some(http_timeout),
-            )
-            .await?;
-        Ok(resp)
-    }
-
-    /// Capture a PNG screenshot of a running guest (`GET /api/machines/{id}/screenshot`).
-    pub async fn guest_screenshot(&self, id: impl fmt::Display) -> ClientResult<Vec<u8>> {
-        self.guest_screenshot_with_options(id, false, None).await
-    }
-
-    /// Capture a PNG screenshot with optional coordinate grid overlay and crop region.
-    pub async fn guest_screenshot_with_options(
-        &self,
-        id: impl fmt::Display,
-        grid: bool,
-        region: Option<(u32, u32, u32, u32)>,
-    ) -> ClientResult<Vec<u8>> {
-        self.guest_screenshot_with_cua_options(id, grid, region, None, None)
-            .await
-    }
-
-    /// Capture a PNG or WebP screenshot with full CUA options (`grid`, `region`, `max_long_edge`, `format`).
-    pub async fn guest_screenshot_with_cua_options(
-        &self,
-        id: impl fmt::Display,
-        grid: bool,
-        region: Option<(u32, u32, u32, u32)>,
-        max_long_edge: Option<u32>,
-        format: Option<ScreenshotFormat>,
-    ) -> ClientResult<Vec<u8>> {
-        let id_seg = encode_segment(&id.to_string());
-        let mut params = Vec::new();
-        if grid {
-            params.push("grid=true".to_owned());
-        }
-        if let Some((x, y, w, h)) = region {
-            params.push(format!("x={x}&y={y}&w={w}&h={h}"));
-        }
-        if let Some(edge) = max_long_edge {
-            params.push(format!("max_long_edge={edge}"));
-        }
-        if let Some(fmt) = format {
-            params.push(format!("format={}", fmt.as_str()));
-        }
-        let path = if params.is_empty() {
-            format!("/api/machines/{id_seg}/screenshot")
-        } else {
-            format!("/api/machines/{id_seg}/screenshot?{}", params.join("&"))
-        };
-        self.download_with_timeout(&path, Some(Duration::from_secs(60)))
-            .await
-    }
-
-    /// Write a base64-encoded file into a running guest (`POST /api/machines/{id}/files/push`).
-    pub async fn guest_push_file(
-        &self,
-        id: impl fmt::Display,
-        req: &GuestPushFileRequest,
-    ) -> ClientResult<()> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        let id_seg = encode_segment(&id.to_string());
-        self.request_with_timeout(
-            reqwest::Method::POST,
-            &format!("/api/machines/{id_seg}/files/push"),
-            Some(body),
-            Some(Duration::from_secs(120)),
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Read a file from a running guest (`POST /api/machines/{id}/files/pull`).
-    pub async fn guest_pull_file(
-        &self,
-        id: impl fmt::Display,
-        req: &GuestPullFileRequest,
-    ) -> ClientResult<GuestPullFileResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        let id_seg = encode_segment(&id.to_string());
-        let (resp, _) = self
-            .call_with_timeout(
-                reqwest::Method::POST,
-                &format!("/api/machines/{id_seg}/files/pull"),
-                Some(body),
-                Some(Duration::from_secs(120)),
-            )
-            .await?;
-        Ok(resp)
-    }
-
-    /// Unlock or sign into a running guest's console desktop (`POST /api/machines/{id}/unlock`).
-    pub async fn guest_unlock(&self, id: impl fmt::Display) -> ClientResult<UnlockGuestResponse> {
-        let id_seg = encode_segment(&id.to_string());
-        let (resp, _) = self
-            .call_with_timeout(
-                reqwest::Method::POST,
-                &format!("/api/machines/{id_seg}/unlock"),
-                None,
-                Some(Duration::from_secs(60)),
-            )
-            .await?;
-        Ok(resp)
-    }
-
-    /// Send named keyboard chords and/or text to a running guest (`POST /api/machines/{id}/keys`).
-    pub async fn guest_send_keys(
-        &self,
-        id: impl fmt::Display,
-        req: &SendKeysRequest,
-    ) -> ClientResult<SendKeysResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        let id_seg = encode_segment(&id.to_string());
-        let (resp, _) = self
-            .call_with_timeout(
-                reqwest::Method::POST,
-                &format!("/api/machines/{id_seg}/keys"),
-                Some(body),
-                Some(Duration::from_secs(60)),
-            )
-            .await?;
-        Ok(resp)
-    }
-
-    /// Send pointer actions in framebuffer pixel coordinates to a running guest (`POST /api/machines/{id}/mouse`).
-    pub async fn guest_mouse(
-        &self,
-        id: impl fmt::Display,
-        req: &MouseRequest,
-    ) -> ClientResult<MouseResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        let id_seg = encode_segment(&id.to_string());
-        let (resp, _) = self
-            .call_with_timeout(
-                reqwest::Method::POST,
-                &format!("/api/machines/{id_seg}/mouse"),
-                Some(body),
-                Some(Duration::from_secs(60)),
-            )
-            .await?;
-        Ok(resp)
-    }
-
-    /// Wait until a running guest's QEMU guest agent answers `guest-ping` (`POST /api/machines/{id}/wait-guest`).
-    pub async fn wait_guest(
-        &self,
-        id: impl fmt::Display,
-        req: &WaitGuestRequest,
-    ) -> ClientResult<WaitGuestResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        let http_timeout =
-            Duration::from_secs(u64::from(req.timeout_secs.unwrap_or(120)).clamp(1, 600) + 30);
-        let id_seg = encode_segment(&id.to_string());
-        let (resp, _) = self
-            .call_with_timeout(
-                reqwest::Method::POST,
-                &format!("/api/machines/{id_seg}/wait-guest"),
-                Some(body),
-                Some(http_timeout),
-            )
-            .await?;
-        Ok(resp)
-    }
-
-    /// Inspect visible windows and interactive UI elements (`POST /api/machines/{id}/ui-tree`).
-    pub async fn guest_ui_tree(
-        &self,
-        id: impl fmt::Display,
-        req: &UiTreeRequest,
-    ) -> ClientResult<UiTreeResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        let id_seg = encode_segment(&id.to_string());
-        let (resp, _) = self
-            .call_with_timeout(
-                reqwest::Method::POST,
-                &format!("/api/machines/{id_seg}/ui-tree"),
-                Some(body),
-                Some(Duration::from_secs(60)),
-            )
-            .await?;
-        Ok(resp)
-    }
-
-    /// Read or write the active guest desktop clipboard (`POST /api/machines/{id}/clipboard`).
-    pub async fn guest_clipboard(
-        &self,
-        id: impl fmt::Display,
-        req: &ClipboardRequest,
-    ) -> ClientResult<ClipboardResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        let id_seg = encode_segment(&id.to_string());
-        let (resp, _) = self
-            .call_with_timeout(
-                reqwest::Method::POST,
-                &format!("/api/machines/{id_seg}/clipboard"),
-                Some(body),
-                Some(Duration::from_secs(45)),
-            )
-            .await?;
-        Ok(resp)
-    }
-
-    pub async fn jobs(&self, machine: Option<Uuid>) -> ClientResult<(Vec<Job>, Value)> {
-        match machine {
-            Some(m) => self.get(&format!("/api/jobs?machine_id={m}")).await,
-            None => self.get("/api/jobs").await,
-        }
-    }
-
-    pub async fn job(&self, id: Uuid) -> ClientResult<(Job, Value)> {
-        self.get(&format!("/api/jobs/{id}")).await
-    }
-
-    pub async fn job_log(
-        &self,
-        id: Uuid,
-        limit: Option<u32>,
-    ) -> ClientResult<(Vec<JobLogLine>, Value)> {
-        match limit {
-            Some(n) => self.get(&format!("/api/jobs/{id}/log?limit={n}")).await,
-            None => self.get(&format!("/api/jobs/{id}/log")).await,
-        }
-    }
-
-    pub async fn cancel_job(&self, id: Uuid) -> ClientResult<(Job, Value)> {
-        self.post(&format!("/api/jobs/{id}/cancel"), None).await
-    }
-
-    pub async fn capacity(&self) -> ClientResult<(HostCapacity, Value)> {
-        self.get("/api/host/capacity").await
-    }
-
-    /// List configured remote compute nodes (`GET /api/nodes`).
-    pub async fn nodes(&self) -> ClientResult<(Vec<NodeInfo>, Value)> {
-        self.get("/api/nodes").await
     }
 
     /// Inspect one compute node (`GET /api/nodes/{id}`).
@@ -1103,10 +491,12 @@ impl Client {
         id: &str,
         req: &UpdateNodeRequest,
     ) -> ClientResult<(NodeInfo, Value)> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.patch(&format!("/api/nodes/{}", encode_segment(id)), body)
-            .await
+        self.send_json(
+            reqwest::Method::PATCH,
+            &format!("/api/nodes/{}", encode_segment(id)),
+            req,
+        )
+        .await
     }
 
     /// Revoke a compute node's credential (`POST /api/nodes/{id}/revoke`).
@@ -1131,11 +521,10 @@ impl Client {
         id: &str,
         req: &DrainNodeVmsRequest,
     ) -> ClientResult<(DrainNodeVmsResponse, Value)> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.post(
+        self.send_json(
+            reqwest::Method::POST,
             &format!("/api/nodes/{}/drain-vms", encode_segment(id)),
-            Some(body),
+            req,
         )
         .await
     }
@@ -1146,11 +535,10 @@ impl Client {
         id: &str,
         image_id: Uuid,
     ) -> ClientResult<(WarmCacheResponse, Value)> {
-        let body = serde_json::to_value(WarmCacheRequest { image_id })
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.post(
+        self.send_json(
+            reqwest::Method::POST,
             &format!("/api/nodes/{}/cache/warm", encode_segment(id)),
-            Some(body),
+            &WarmCacheRequest { image_id },
         )
         .await
     }
@@ -1160,9 +548,8 @@ impl Client {
         &self,
         req: &CreateJoinTokenRequest,
     ) -> ClientResult<(CreateJoinTokenResponse, Value)> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.post("/api/nodes/join-tokens", Some(body)).await
+        self.send_json(reqwest::Method::POST, "/api/nodes/join-tokens", req)
+            .await
     }
 
     /// List node join tokens (`GET /api/nodes/join-tokens`).
@@ -1180,16 +567,6 @@ impl Client {
         .await
     }
 
-    /// Find a machine by id, unique id prefix (as shown by `labctl machines`) or name.
-    pub async fn resolve(&self, query: &str) -> ClientResult<Machine> {
-        if let Ok(id) = query.parse::<Uuid>() {
-            return Ok(self.machine(id).await?.0);
-        }
-        // `all=true` is ignored for non-admins, so this is "every machine I can see".
-        let (list, _) = self.machines(true).await?;
-        resolve_machine(&list, query).cloned()
-    }
-
     /// Poll a job until it finishes (or `timeout` passes), retrying transient gateway/network blips.
     pub async fn wait_job(&self, id: Uuid, timeout: Duration) -> ClientResult<Job> {
         const MAX_CONSECUTIVE_TRANSIENT: u32 = 5;
@@ -1197,8 +574,8 @@ impl Client {
         let mut consecutive_transient: u32 = 0;
         let mut polls: u32 = 0;
         loop {
-            match self.job(id).await {
-                Ok((job, _)) => {
+            match self.api().job(id).await {
+                Ok(job) => {
                     consecutive_transient = 0;
                     if is_finished(&job) {
                         return Ok(job);
@@ -1284,7 +661,9 @@ impl ApiTransport for Client {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use lab_core::{MachineState, OsFamily, ProviderKind, Resources};
+    use lab_core::{
+        Machine, MachineState, OsFamily, ProviderKind, ResizeMachineRequest, Resources,
+    };
 
     pub(crate) fn machine(name: &str, id: &str) -> Machine {
         Machine {
@@ -1553,11 +932,10 @@ pub(crate) mod tests {
             disk_gib: Some(80),
             restart: true,
         };
-        let (job, raw) = client.resize_machine(machine_id, &req).await.unwrap();
+        let job = client.api().resize_machine(machine_id, &req).await.unwrap();
         assert_eq!(job.id, job_id);
         assert_eq!(job.kind, JobKind::ResizeMachine);
         assert_eq!(job.machine_id, Some(machine_id));
-        assert_eq!(raw["kind"], "resize_machine");
 
         let (seen_id, seen_req) = captured.lock().unwrap().take().unwrap();
         assert_eq!(seen_id, machine_id);
@@ -1668,7 +1046,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let err = client.me().await.unwrap_err();
+        let err = client.api().me().await.unwrap_err();
         match err {
             ClientError::Api { status, .. } => assert_eq!(status, 302),
             other => panic!("expected 302 Api error without redirect follow, got {other:?}"),

@@ -21,6 +21,7 @@ use lab_core::{
     SoftwarePackSummary, TrajectoryEvent, UiTreeRequest, UiTreeResponse, UnlockGuestResponse, User,
     WaitGuestRequest, WaitGuestResponse,
 };
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -98,6 +99,11 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         Self { transport }
     }
 
+    fn encode_body<B: Serialize>(req: &B) -> ClientResult<Value> {
+        serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))
+    }
+
     async fn decode<R: DeserializeOwned>(
         &self,
         method: HttpMethod,
@@ -114,36 +120,51 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         })
     }
 
+    async fn get<R: DeserializeOwned>(&self, path: &str) -> ClientResult<R> {
+        self.decode(HttpMethod::Get, path, None, None).await
+    }
+
+    async fn post_empty<R: DeserializeOwned>(&self, path: &str) -> ClientResult<R> {
+        self.decode(HttpMethod::Post, path, None, None).await
+    }
+
+    async fn send_json<B: Serialize, R: DeserializeOwned>(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        req: &B,
+        timeout: Option<Duration>,
+    ) -> ClientResult<R> {
+        let body = Self::encode_body(req)?;
+        self.decode(method, path, Some(body), timeout).await
+    }
+
     pub async fn me(&self) -> ClientResult<User> {
-        self.decode(HttpMethod::Get, "/api/me", None, None).await
+        self.get("/api/me").await
     }
 
     pub async fn capacity(&self) -> ClientResult<HostCapacity> {
-        self.decode(HttpMethod::Get, "/api/host/capacity", None, None)
-            .await
+        self.get("/api/host/capacity").await
     }
 
     pub async fn nodes(&self) -> ClientResult<Vec<NodeInfo>> {
-        self.decode(HttpMethod::Get, "/api/nodes", None, None).await
+        self.get("/api/nodes").await
     }
 
     pub async fn catalog(&self) -> ClientResult<CatalogResponse> {
-        self.decode(HttpMethod::Get, "/api/catalog", None, None)
-            .await
+        self.get("/api/catalog").await
     }
 
     pub async fn images(&self) -> ClientResult<Vec<Image>> {
-        self.decode(HttpMethod::Get, "/api/images", None, None)
-            .await
+        self.get("/api/images").await
     }
 
     pub async fn packs(&self) -> ClientResult<Vec<SoftwarePackSummary>> {
-        self.decode(HttpMethod::Get, "/api/packs", None, None).await
+        self.get("/api/packs").await
     }
 
     pub async fn pack(&self, id: Uuid) -> ClientResult<SoftwarePack> {
-        self.decode(HttpMethod::Get, &format!("/api/packs/{id}"), None, None)
-            .await
+        self.get(&format!("/api/packs/{id}")).await
     }
 
     pub async fn pack_profiles(&self, pack_id: Option<Uuid>) -> ClientResult<Vec<PackProfile>> {
@@ -151,26 +172,39 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
             Some(pid) => format!("/api/pack-profiles?pack_id={pid}"),
             None => "/api/pack-profiles".to_owned(),
         };
-        self.decode(HttpMethod::Get, &path, None, None).await
+        self.get(&path).await
     }
 
     pub async fn runbooks(&self) -> ClientResult<Vec<RunbookScript>> {
-        self.decode(HttpMethod::Get, "/api/runbooks", None, None)
-            .await
+        self.get("/api/runbooks").await
     }
 
     pub async fn machines(&self, all: bool) -> ClientResult<Vec<Machine>> {
-        let path = if all {
-            "/api/machines?all=true"
+        self.machines_filtered(all, None).await
+    }
+
+    pub async fn machines_filtered(
+        &self,
+        all: bool,
+        node_id: Option<&str>,
+    ) -> ClientResult<Vec<Machine>> {
+        let mut params = Vec::new();
+        if all {
+            params.push("all=true".to_owned());
+        }
+        if let Some(node) = node_id.filter(|s| !s.is_empty()) {
+            params.push(format!("node_id={}", encode_segment(node)));
+        }
+        let path = if params.is_empty() {
+            "/api/machines".to_owned()
         } else {
-            "/api/machines"
+            format!("/api/machines?{}", params.join("&"))
         };
-        self.decode(HttpMethod::Get, path, None, None).await
+        self.get(&path).await
     }
 
     pub async fn machine(&self, id: Uuid) -> ClientResult<Machine> {
-        self.decode(HttpMethod::Get, &format!("/api/machines/{id}"), None, None)
-            .await
+        self.get(&format!("/api/machines/{id}")).await
     }
 
     /// Resolve a machine by full UUID, exact name, or unique UUID prefix.
@@ -183,23 +217,11 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
     }
 
     pub async fn snapshots(&self, id: Uuid) -> ClientResult<Vec<Snapshot>> {
-        self.decode(
-            HttpMethod::Get,
-            &format!("/api/machines/{id}/snapshots"),
-            None,
-            None,
-        )
-        .await
+        self.get(&format!("/api/machines/{id}/snapshots")).await
     }
 
     pub async fn recordings(&self, id: Uuid) -> ClientResult<Vec<ConsoleRecording>> {
-        self.decode(
-            HttpMethod::Get,
-            &format!("/api/machines/{id}/recordings"),
-            None,
-            None,
-        )
-        .await
+        self.get(&format!("/api/machines/{id}/recordings")).await
     }
 
     pub async fn jobs(&self, machine_id: Option<Uuid>) -> ClientResult<Vec<Job>> {
@@ -207,12 +229,11 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
             Some(id) => format!("/api/jobs?machine_id={id}"),
             None => "/api/jobs".to_owned(),
         };
-        self.decode(HttpMethod::Get, &path, None, None).await
+        self.get(&path).await
     }
 
     pub async fn job(&self, id: Uuid) -> ClientResult<Job> {
-        self.decode(HttpMethod::Get, &format!("/api/jobs/{id}"), None, None)
-            .await
+        self.get(&format!("/api/jobs/{id}")).await
     }
 
     pub async fn job_log(&self, id: Uuid, tail: Option<u32>) -> ClientResult<Vec<JobLogLine>> {
@@ -220,26 +241,18 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
             Some(n) => format!("/api/jobs/{id}/log?limit={n}"),
             None => format!("/api/jobs/{id}/log"),
         };
-        self.decode(HttpMethod::Get, &path, None, None).await
+        self.get(&path).await
     }
 
     pub async fn cancel_job(&self, id: Uuid) -> ClientResult<Job> {
-        self.decode(
-            HttpMethod::Post,
-            &format!("/api/jobs/{id}/cancel"),
-            None,
-            None,
-        )
-        .await
+        self.post_empty(&format!("/api/jobs/{id}/cancel")).await
     }
 
     pub async fn create_machine(
         &self,
         req: &CreateMachineRequest,
     ) -> ClientResult<CreateMachineResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(HttpMethod::Post, "/api/machines", Some(body), None)
+        self.send_json(HttpMethod::Post, "/api/machines", req, None)
             .await
     }
 
@@ -247,19 +260,15 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         &self,
         req: &CreateMachinesRequest,
     ) -> ClientResult<CreateMachinesResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(HttpMethod::Post, "/api/machines/batch", Some(body), None)
+        self.send_json(HttpMethod::Post, "/api/machines/batch", req, None)
             .await
     }
 
     pub async fn set_expiry(&self, id: Uuid, req: &SetExpiryRequest) -> ClientResult<Machine> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(
+        self.send_json(
             HttpMethod::Put,
             &format!("/api/machines/{id}/expiry"),
-            Some(body),
+            req,
             None,
         )
         .await
@@ -270,25 +279,17 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &KeepRunningRequest,
     ) -> ClientResult<Machine> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(
+        self.send_json(
             HttpMethod::Put,
             &format!("/api/machines/{id}/keep-running"),
-            Some(body),
+            req,
             None,
         )
         .await
     }
 
     pub async fn start(&self, id: Uuid) -> ClientResult<Job> {
-        self.decode(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/start"),
-            None,
-            None,
-        )
-        .await
+        self.post_empty(&format!("/api/machines/{id}/start")).await
     }
 
     pub async fn stop(&self, id: Uuid, force: bool) -> ClientResult<Job> {
@@ -302,32 +303,19 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
     }
 
     pub async fn hibernate(&self, id: Uuid) -> ClientResult<Job> {
-        self.decode(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/hibernate"),
-            None,
-            None,
-        )
-        .await
+        self.post_empty(&format!("/api/machines/{id}/hibernate"))
+            .await
     }
 
     pub async fn reboot(&self, id: Uuid) -> ClientResult<Job> {
-        self.decode(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/reboot"),
-            None,
-            None,
-        )
-        .await
+        self.post_empty(&format!("/api/machines/{id}/reboot")).await
     }
 
     pub async fn resize_machine(&self, id: Uuid, req: &ResizeMachineRequest) -> ClientResult<Job> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/resize"),
-            Some(body),
+            req,
             None,
         )
         .await
@@ -338,12 +326,10 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &CloneMachineRequest,
     ) -> ClientResult<CreateMachineResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/clone"),
-            Some(body),
+            req,
             None,
         )
         .await
@@ -371,13 +357,8 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
 
     pub async fn revert(&self, id: Uuid, name: &str) -> ClientResult<Job> {
         let seg = encode_segment(name);
-        self.decode(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/snapshots/{seg}/revert"),
-            None,
-            None,
-        )
-        .await
+        self.post_empty(&format!("/api/machines/{id}/snapshots/{seg}/revert"))
+            .await
     }
 
     pub async fn delete_snapshot(&self, id: Uuid, name: &str) -> ClientResult<Job> {
@@ -396,42 +377,31 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &MakeImageRequest,
     ) -> ClientResult<MakeImageResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/make-image"),
-            Some(body),
+            req,
             None,
         )
         .await
     }
 
     pub async fn network_options(&self) -> ClientResult<NetworkOptions> {
-        self.decode(HttpMethod::Get, "/api/network-conditions", None, None)
-            .await
+        self.get("/api/network-conditions").await
     }
 
     pub async fn set_network(&self, id: Uuid, cond: &NetworkCondition) -> ClientResult<Machine> {
-        let body = serde_json::to_value(cond)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(
+        self.send_json(
             HttpMethod::Put,
             &format!("/api/machines/{id}/network"),
-            Some(body),
+            cond,
             None,
         )
         .await
     }
 
     pub async fn machine_packs(&self, id: Uuid) -> ClientResult<Vec<MachinePackDetail>> {
-        self.decode(
-            HttpMethod::Get,
-            &format!("/api/machines/{id}/packs"),
-            None,
-            None,
-        )
-        .await
+        self.get(&format!("/api/machines/{id}/packs")).await
     }
 
     pub async fn install_pack(
@@ -440,45 +410,30 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         pack_id: Uuid,
         req: &InstallPackRequest,
     ) -> ClientResult<Job> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{machine_id}/packs/{pack_id}/install"),
-            Some(body),
+            req,
             None,
         )
         .await
     }
 
     pub async fn uninstall_pack(&self, machine_id: Uuid, pack_id: Uuid) -> ClientResult<Job> {
-        self.decode(
-            HttpMethod::Post,
-            &format!("/api/machines/{machine_id}/packs/{pack_id}/uninstall"),
-            None,
-            None,
-        )
+        self.post_empty(&format!(
+            "/api/machines/{machine_id}/packs/{pack_id}/uninstall"
+        ))
         .await
     }
 
     pub async fn check_pack_health(&self, machine_id: Uuid, pack_id: Uuid) -> ClientResult<Job> {
-        self.decode(
-            HttpMethod::Post,
-            &format!("/api/machines/{machine_id}/packs/{pack_id}/check"),
-            None,
-            None,
-        )
-        .await
+        self.post_empty(&format!("/api/machines/{machine_id}/packs/{pack_id}/check"))
+            .await
     }
 
     pub async fn collect_pack_logs(&self, machine_id: Uuid, pack_id: Uuid) -> ClientResult<Job> {
-        self.decode(
-            HttpMethod::Post,
-            &format!("/api/machines/{machine_id}/packs/{pack_id}/logs"),
-            None,
-            None,
-        )
-        .await
+        self.post_empty(&format!("/api/machines/{machine_id}/packs/{pack_id}/logs"))
+            .await
     }
 
     pub async fn pack_logs_zip(
@@ -502,13 +457,11 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         action_slug: &str,
         req: &RunPackActionRequest,
     ) -> ClientResult<Job> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
         let seg = encode_segment(action_slug);
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{machine_id}/packs/{pack_id}/actions/{seg}"),
-            Some(body),
+            req,
             None,
         )
         .await
@@ -520,13 +473,11 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         slug: &str,
         req: &RunRunbookRequest,
     ) -> ClientResult<Job> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
         let seg = encode_segment(slug);
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{machine_id}/runbooks/{seg}/run"),
-            Some(body),
+            req,
             None,
         )
         .await
@@ -537,12 +488,9 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         machine_id: Uuid,
         job_id: Uuid,
     ) -> ClientResult<RunbookRunResult> {
-        self.decode(
-            HttpMethod::Get,
-            &format!("/api/machines/{machine_id}/runbooks/runs/{job_id}"),
-            None,
-            None,
-        )
+        self.get(&format!(
+            "/api/machines/{machine_id}/runbooks/runs/{job_id}"
+        ))
         .await
     }
 
@@ -564,14 +512,12 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &GuestExecRequest,
     ) -> ClientResult<GuestExecResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
         let timeout =
             Duration::from_secs(u64::from(req.timeout_secs.unwrap_or(60)).clamp(1, 600) + 30);
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/exec"),
-            Some(body),
+            req,
             Some(timeout),
         )
         .await
@@ -615,13 +561,12 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
             format!("/api/machines/{id}/screenshot?{}", params.join("&"))
         };
         self.transport
-            .get_bytes_with_headers(&path, Some(Duration::from_secs(45)))
+            .get_bytes_with_headers(&path, Some(Duration::from_secs(60)))
             .await
     }
 
     pub async fn guest_push_file(&self, id: Uuid, req: &GuestPushFileRequest) -> ClientResult<()> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let body = Self::encode_body(req)?;
         self.transport
             .request_json(
                 HttpMethod::Post,
@@ -638,12 +583,10 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &GuestPullFileRequest,
     ) -> ClientResult<GuestPullFileResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/files/pull"),
-            Some(body),
+            req,
             Some(Duration::from_secs(120)),
         )
         .await
@@ -664,24 +607,20 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &SendKeysRequest,
     ) -> ClientResult<SendKeysResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/keys"),
-            Some(body),
+            req,
             Some(Duration::from_secs(60)),
         )
         .await
     }
 
     pub async fn guest_mouse(&self, id: Uuid, req: &MouseRequest) -> ClientResult<MouseResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/mouse"),
-            Some(body),
+            req,
             Some(Duration::from_secs(60)),
         )
         .await
@@ -692,14 +631,12 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &WaitGuestRequest,
     ) -> ClientResult<WaitGuestResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
         let http_timeout =
             Duration::from_secs(u64::from(req.timeout_secs.unwrap_or(120)).clamp(1, 600) + 30);
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/wait-guest"),
-            Some(body),
+            req,
             Some(http_timeout),
         )
         .await
@@ -710,12 +647,10 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &UiTreeRequest,
     ) -> ClientResult<UiTreeResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/ui-tree"),
-            Some(body),
+            req,
             Some(Duration::from_secs(60)),
         )
         .await
@@ -726,12 +661,10 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &ClipboardRequest,
     ) -> ClientResult<ClipboardResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/clipboard"),
-            Some(body),
+            req,
             Some(Duration::from_secs(45)),
         )
         .await
@@ -753,8 +686,7 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &FocusWindowRequest,
     ) -> ClientResult<Value> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let body = Self::encode_body(req)?;
         self.transport
             .request_json(
                 HttpMethod::Post,
@@ -770,8 +702,6 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &GuestActRequest,
     ) -> ClientResult<GuestActResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
         let steps_ms: u64 = req.steps.iter().fold(0u64, |acc, step| {
             let extra = match step {
                 GuestActStep::Sleep { ms } => u64::from(*ms),
@@ -792,10 +722,10 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
             .map_or(0, |s| u64::from(s.effective_timeout_ms()));
         let http_timeout =
             Duration::from_secs(steps_ms.saturating_add(settle_ms).div_ceil(1000).min(600) + 120);
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/act"),
-            Some(body),
+            req,
             Some(http_timeout),
         )
         .await
@@ -806,14 +736,12 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &GuestWaitForRequest,
     ) -> ClientResult<GuestWaitForResponse> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
         let wait_secs = u64::from(req.timeout_ms.unwrap_or(15_000)).div_ceil(1000);
         let http_timeout = Duration::from_secs(wait_secs.clamp(1, 300) + 30);
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/wait-for"),
-            Some(body),
+            req,
             Some(http_timeout),
         )
         .await
@@ -824,8 +752,7 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &GuestTypeSecretRequest,
     ) -> ClientResult<Value> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let body = Self::encode_body(req)?;
         self.transport
             .request_json(
                 HttpMethod::Post,
@@ -841,12 +768,10 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         id: Uuid,
         req: &HitlRequest,
     ) -> ClientResult<HitlApproval> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.decode(
+        self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/hitl/request"),
-            Some(body),
+            req,
             Some(Duration::from_secs(30)),
         )
         .await

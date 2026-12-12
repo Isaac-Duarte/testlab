@@ -46,8 +46,8 @@ fn parse_provider(raw: &str) -> Result<ProviderKind, ClientError> {
 pub(crate) async fn run(ctx: &mut Context<'_>, command: NodeCommand) -> Result<(), ClientError> {
     match command {
         NodeCommand::List => {
-            let (ns, raw) = ctx.client.nodes().await?;
-            ctx.emit(&raw, render::nodes(&ns));
+            let ns = ctx.client.api().nodes().await?;
+            ctx.emit(&ns, render::nodes(&ns));
         }
         NodeCommand::Inspect { id } => {
             let (n, raw) = ctx.client.node(&id).await?;
@@ -160,7 +160,7 @@ pub(crate) async fn run(ctx: &mut Context<'_>, command: NodeCommand) -> Result<(
             ctx.emit(&raw, format!("Removed node {id}.\n"));
         }
         NodeCommand::WarmCache { id, image } => {
-            let (images, _) = ctx.client.images().await?;
+            let images = ctx.client.api().images().await?;
             let img = resolve_image(&images, &image)?;
             let (resp, raw) = ctx.client.warm_node_cache(&id, img.id).await?;
             ctx.emit(

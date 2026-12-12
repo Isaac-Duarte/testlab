@@ -266,7 +266,7 @@ pub(crate) async fn exec(
         ));
     }
 
-    let m = ctx.client.resolve(machine).await?;
+    let m = ctx.client.api().resolve(machine).await?;
     let req = GuestExecRequest {
         command: cmd,
         args,
@@ -274,12 +274,11 @@ pub(crate) async fn exec(
         interactive,
         timeout_secs: timeout,
     };
-    let resp = ctx.client.guest_exec(m.id, &req).await?;
+    let resp = ctx.client.api().guest_exec(m.id, &req).await?;
     let exit_code = map_guest_exit_code(resp.exit_code);
 
     if ctx.json {
-        let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
-        ctx.emit(&raw, String::new());
+        ctx.emit(&resp, String::new());
     } else {
         ctx.out
             .write_all(resp.stdout.as_bytes())
@@ -307,13 +306,12 @@ pub(crate) async fn wait_guest(
     timeout: Option<u32>,
     wait_for_reboot: bool,
 ) -> Result<i32, ClientError> {
-    let m = ctx.client.resolve(machine).await?;
+    let m = ctx.client.api().resolve(machine).await?;
     let req = WaitGuestRequest {
         timeout_secs: timeout,
         wait_for_reboot,
     };
-    let resp = ctx.client.wait_guest(m.id, &req).await?;
-    let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+    let resp = ctx.client.api().wait_guest(m.id, &req).await?;
     let secs = resp.elapsed_ms as f64 / 1000.0;
     let text = if resp.ready {
         format!("Guest agent on {} is ready ({secs:.1}s).\n", m.name)
@@ -323,7 +321,7 @@ pub(crate) async fn wait_guest(
             m.name
         )
     };
-    ctx.emit(&raw, text);
+    ctx.emit(&resp, text);
     Ok(i32::from(!resp.ready))
 }
 
@@ -375,11 +373,13 @@ pub(crate) async fn screenshot(
             })?),
             None => None,
         };
-    let m = ctx.client.resolve(machine).await?;
+    let m = ctx.client.api().resolve(machine).await?;
     let img = ctx
         .client
-        .guest_screenshot_with_cua_options(m.id, grid, parsed_region, max_long_edge, parsed_format)
-        .await?;
+        .api()
+        .guest_screenshot_with_options(m.id, grid, parsed_region, max_long_edge, parsed_format)
+        .await?
+        .bytes;
 
     if output.as_deref() == Some(Path::new("-")) {
         ctx.out.write_all(&img).map_err(|e| {
@@ -427,19 +427,18 @@ pub(crate) async fn ui_tree(
             ));
         }
     };
-    let m = ctx.client.resolve(machine).await?;
+    let m = ctx.client.api().resolve(machine).await?;
     let req = UiTreeRequest {
         format: parsed_format,
         window,
         max_depth,
         max_elements,
     };
-    let resp = ctx.client.guest_ui_tree(m.id, &req).await?;
-    let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+    let resp = ctx.client.api().guest_ui_tree(m.id, &req).await?;
     if parsed_format == Some(UiTreeFormat::Yaml)
         && let Some(yaml) = &resp.yaml
     {
-        ctx.emit(&raw, yaml.clone());
+        ctx.emit(&resp, yaml.clone());
         return Ok(());
     }
     let mut text = format!("Windows ({}) on {}:\n", resp.windows.len(), m.name);
@@ -470,7 +469,7 @@ pub(crate) async fn ui_tree(
             el.control_type, el.name, el.center_x, el.center_y, el.width, el.height
         );
     }
-    ctx.emit(&raw, text);
+    ctx.emit(&resp, text);
     Ok(())
 }
 
@@ -480,7 +479,7 @@ pub(crate) async fn clipboard(
     machine: &str,
     action: ClipboardCommand,
 ) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
+    let m = ctx.client.api().resolve(machine).await?;
     match action {
         ClipboardCommand::Get => {
             let req = ClipboardRequest {
@@ -488,10 +487,9 @@ pub(crate) async fn clipboard(
                 text: None,
                 paste: None,
             };
-            let resp = ctx.client.guest_clipboard(m.id, &req).await?;
-            let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
-            let text = resp.text.unwrap_or_default();
-            ctx.emit(&raw, text);
+            let resp = ctx.client.api().guest_clipboard(m.id, &req).await?;
+            let text = resp.text.clone().unwrap_or_default();
+            ctx.emit(&resp, text);
             Ok(())
         }
         ClipboardCommand::Set { text, stdin, paste } => {
@@ -542,8 +540,7 @@ pub(crate) async fn clipboard(
                 text: Some(content),
                 paste: Some(paste),
             };
-            let resp = ctx.client.guest_clipboard(m.id, &req).await?;
-            let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+            let resp = ctx.client.api().guest_clipboard(m.id, &req).await?;
             let msg = if resp.pasted {
                 format!(
                     "Wrote {len} bytes to {} clipboard and sent Ctrl+V.\n",
@@ -552,7 +549,7 @@ pub(crate) async fn clipboard(
             } else {
                 format!("Wrote {len} bytes to {} clipboard.\n", m.name)
             };
-            ctx.emit(&raw, msg);
+            ctx.emit(&resp, msg);
             Ok(())
         }
     }
@@ -560,16 +557,15 @@ pub(crate) async fn clipboard(
 
 /// Unlock or sign into a running guest's console desktop (`labctl unlock`).
 pub(crate) async fn unlock(ctx: &mut Context<'_>, machine: &str) -> Result<(), ClientError> {
-    let m = ctx.client.resolve(machine).await?;
-    let resp = ctx.client.guest_unlock(m.id).await?;
-    let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+    let m = ctx.client.api().resolve(machine).await?;
+    let resp = ctx.client.api().guest_unlock(m.id).await?;
     let status = if resp.unlocked {
         "Unlocked"
     } else {
         "Unlock attempted (still locked)"
     };
     ctx.emit(
-        &raw,
+        &resp,
         format!("{status} {} ({}): {}\n", m.name, resp.method, resp.detail),
     );
     Ok(())
@@ -605,7 +601,7 @@ pub(crate) async fn send_keys(
             ));
         }
     };
-    let m = ctx.client.resolve(machine).await?;
+    let m = ctx.client.api().resolve(machine).await?;
     let req = SendKeysRequest {
         keys,
         text,
@@ -614,10 +610,9 @@ pub(crate) async fn send_keys(
         release_all: release_all.then_some(true),
         ..Default::default()
     };
-    let resp = ctx.client.guest_send_keys(m.id, &req).await?;
-    let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+    let resp = ctx.client.api().guest_send_keys(m.id, &req).await?;
     ctx.emit(
-        &raw,
+        &resp,
         format!("Sent {} key event(s) to {}\n", resp.events_sent, m.name),
     );
     Ok(())
@@ -678,7 +673,7 @@ pub(crate) async fn mouse(ctx: &mut Context<'_>, args: MouseArgs) -> Result<(), 
             ));
         }
     };
-    let m = ctx.client.resolve(&args.machine).await?;
+    let m = ctx.client.api().resolve(&args.machine).await?;
     let req = MouseRequest {
         action,
         x,
@@ -694,10 +689,9 @@ pub(crate) async fn mouse(ctx: &mut Context<'_>, args: MouseArgs) -> Result<(), 
         screen_height: args.screen_height,
         ..Default::default()
     };
-    let resp = ctx.client.guest_mouse(m.id, &req).await?;
-    let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+    let resp = ctx.client.api().guest_mouse(m.id, &req).await?;
     ctx.emit(
-        &raw,
+        &resp,
         format!(
             "Sent {} at ({}, {}) on {} ({}x{})\n",
             args.action, resp.x, resp.y, m.name, resp.screen_width, resp.screen_height
@@ -726,9 +720,10 @@ pub(crate) async fn cp(
                 ));
             }
             let (bytes, src_label) = read_local_for_push(&local)?;
-            let m = ctx.client.resolve(&machine).await?;
+            let m = ctx.client.api().resolve(&machine).await?;
             let content_base64 = B64.encode(&bytes);
             ctx.client
+                .api()
                 .guest_push_file(
                     m.id,
                     &GuestPushFileRequest {
@@ -759,9 +754,10 @@ pub(crate) async fn cp(
             guest_path,
             local,
         } => {
-            let m = ctx.client.resolve(&machine).await?;
+            let m = ctx.client.api().resolve(&machine).await?;
             let resp = ctx
                 .client
+                .api()
                 .guest_pull_file(
                     m.id,
                     &GuestPullFileRequest {

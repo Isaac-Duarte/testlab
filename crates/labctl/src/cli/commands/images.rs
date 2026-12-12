@@ -6,8 +6,8 @@ use crate::client::{ClientError, resolve_image};
 use crate::render;
 
 pub(crate) async fn list(ctx: &mut Context<'_>) -> Result<(), ClientError> {
-    let (is, raw) = ctx.client.images().await?;
-    ctx.emit(&raw, render::images(&is));
+    let is = ctx.client.api().images().await?;
+    ctx.emit(&is, render::images(&is));
     Ok(())
 }
 
@@ -18,9 +18,9 @@ pub(crate) async fn run(ctx: &mut Context<'_>, command: ImageCommand) -> Result<
             path,
             wait,
         } => {
-            let (job, raw) = ctx.client.register_image(&catalog_id, &path).await?;
+            let (job, _) = ctx.client.register_image(&catalog_id, &path).await?;
             let what = format!("Add {path} as {catalog_id}");
-            ctx.finish_job(PendingJob::new(job, raw, &what, wait)).await
+            ctx.finish_job(PendingJob::new(job, &what, wait)).await
         }
         ImageCommand::Upload { catalog_id, file } => {
             let (img, raw) = ctx.client.upload_iso_file(&catalog_id, &file).await?;
@@ -41,26 +41,24 @@ pub(crate) async fn run(ctx: &mut Context<'_>, command: ImageCommand) -> Result<
             Ok(())
         }
         ImageCommand::Download { catalog_id, wait } => {
-            let (job, raw) = ctx.client.download_image(&catalog_id).await?;
+            let (job, _) = ctx.client.download_image(&catalog_id).await?;
             let what = format!("Download of {catalog_id}");
-            ctx.finish_job(PendingJob::long(job, raw, &what, wait))
-                .await
+            ctx.finish_job(PendingJob::long(job, &what, wait)).await
         }
         ImageCommand::Build {
             catalog_id,
             wait,
             keep_vm_on_failure,
         } => {
-            let (job, raw) = ctx
+            let (job, _) = ctx
                 .client
                 .build_image(&catalog_id, keep_vm_on_failure)
                 .await?;
             let what = format!("Build of the {catalog_id} golden image");
-            ctx.finish_job(PendingJob::long(job, raw, &what, wait))
-                .await
+            ctx.finish_job(PendingJob::long(job, &what, wait)).await
         }
         ImageCommand::Delete { image } => {
-            let (is, _) = ctx.client.images().await?;
+            let is = ctx.client.api().images().await?;
             let img = resolve_image(&is, &image)?;
             ctx.client
                 .request(
@@ -83,15 +81,14 @@ pub(crate) async fn run(ctx: &mut Context<'_>, command: ImageCommand) -> Result<
             Ok(())
         }
         ImageCommand::Backup { image, wait } => {
-            let (is, _) = ctx.client.images().await?;
+            let is = ctx.client.api().images().await?;
             let img = resolve_image(&is, &image)?;
-            let (job, raw) = ctx
+            let (job, _) = ctx
                 .client
                 .post(&format!("/api/images/{}/backup", img.id), None)
                 .await?;
             let what = format!("Backup of {}", img.name);
-            ctx.finish_job(PendingJob::long(job, raw, &what, wait))
-                .await
+            ctx.finish_job(PendingJob::long(job, &what, wait)).await
         }
         ImageCommand::Backups => {
             let (bs, raw): (Vec<lab_core::ImageBackup>, _) =
@@ -100,7 +97,7 @@ pub(crate) async fn run(ctx: &mut Context<'_>, command: ImageCommand) -> Result<
             Ok(())
         }
         ImageCommand::Restore { path, wait } => {
-            let (job, raw) = ctx
+            let (job, _) = ctx
                 .client
                 .post(
                     "/api/images/restore",
@@ -108,11 +105,10 @@ pub(crate) async fn run(ctx: &mut Context<'_>, command: ImageCommand) -> Result<
                 )
                 .await?;
             let what = format!("Restore of {path}");
-            ctx.finish_job(PendingJob::long(job, raw, &what, wait))
-                .await
+            ctx.finish_job(PendingJob::long(job, &what, wait)).await
         }
         ImageCommand::Log { job } => {
-            let (js, _) = ctx.client.jobs(None).await?;
+            let js = ctx.client.api().jobs(None).await?;
             let q = job.to_lowercase();
             let found: Vec<_> = js
                 .iter()

@@ -1,7 +1,5 @@
 //! Network condition commands (`labctl net` and `labctl net-conditions`) and condition parsing.
 
-use serde_json::Value;
-
 use super::Context;
 use crate::client::ClientError;
 use crate::render;
@@ -29,10 +27,10 @@ pub(crate) async fn net(ctx: &mut Context<'_>, args: NetArgs) -> Result<(), Clie
         loss,
         rate,
     } = args;
-    let m = ctx.client.resolve(&machine).await?;
+    let m = ctx.client.api().resolve(&machine).await?;
     let Some(word) = condition else {
-        let (m, raw) = ctx.client.machine(m.id).await?;
-        ctx.emit(&raw, render::network(&m));
+        let m = ctx.client.api().machine(m.id).await?;
+        ctx.emit(&m, render::network(&m));
         return Ok(());
     };
     let custom =
@@ -45,21 +43,14 @@ pub(crate) async fn net(ctx: &mut Context<'_>, args: NetArgs) -> Result<(), Clie
             }
         });
     let c = parse_condition(&word, group, custom)?;
-    let (m, raw): (lab_core::Machine, Value) = ctx
-        .client
-        .put(
-            &format!("/api/machines/{}/network", m.id),
-            serde_json::to_value(&c).unwrap_or_default(),
-        )
-        .await?;
-    ctx.emit(&raw, render::network(&m));
+    let m = ctx.client.api().set_network(m.id, &c).await?;
+    ctx.emit(&m, render::network(&m));
     Ok(())
 }
 
 pub(crate) async fn net_conditions(ctx: &mut Context<'_>) -> Result<(), ClientError> {
-    let (o, raw): (lab_core::NetworkOptions, Value) =
-        ctx.client.get("/api/network-conditions").await?;
-    ctx.emit(&raw, render::network_options(&o));
+    let o = ctx.client.api().network_options().await?;
+    ctx.emit(&o, render::network_options(&o));
     Ok(())
 }
 

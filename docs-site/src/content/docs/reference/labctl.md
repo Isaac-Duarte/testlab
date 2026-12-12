@@ -118,13 +118,13 @@ Exit codes: 0 = OK. doctor: 1 = warnings only, 2 = at least one failure.
 ```text
 Check that this controller host is ready for Testlab (storage, Cloudflare Access, Docker, `labd` health...), with a "Fix:" line for anything that isn't. For hypervisor checks on compute workers, run `lab-node doctor`.
 
-Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run it with sudo to also verify Docker's firewall rules.
+Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run with sudo if `/etc/labd/labd.toml` is only readable by root/labd.
 
 Usage: labctl doctor [OPTIONS]
 
 Options:
       --data-dir <DATA_DIR>
-          Where Testlab keeps VM disks and images (labd's `data_dir`). Default: `data_dir` from --config, else /var/lib/testlab
+          Where Testlab keeps controller storage (labd's `data_dir`). Default: `data_dir` from --config, else /var/lib/testlab
 
       --url <URL>
           labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)

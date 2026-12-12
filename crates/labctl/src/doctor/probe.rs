@@ -1,14 +1,15 @@
-//! Host fact-gathering (I/O) layer for `labctl doctor`.
+//! Controller-host fact-gathering (I/O) layer for `labctl doctor`.
 //!
-//! Reads `/proc`, `/etc`, and `/sys` files, runs external diagnostic commands with bounded
-//! timeouts, and probes `labd`'s health endpoint concurrently to produce a raw [`Facts`] snapshot.
+//! Reads controller storage and host files, runs bounded-timeout diagnostic commands (`docker`,
+//! `systemctl`), and probes `labd`'s health endpoint and Cloudflare Access JWKS concurrently to
+//! produce a raw [`Facts`] snapshot.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use super::parse::{self, Distro};
-use super::{Cmd, DevAccess, DiskFacts, Facts, LabdProbe, StorageFacts};
+use super::{Cmd, DiskFacts, Facts, LabdProbe, StorageFacts};
 
 /// No external command may take longer than this.
 pub const CMD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -16,90 +17,13 @@ pub const CMD_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum HTTP body bytes read by doctor probes (64 KiB).
 const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
-/// Standard libvirt system daemon sockets (monolithic `libvirtd` or modular `virtqemud`).
-const LIBVIRT_SOCKETS: &[&str] = &[
-    "/run/libvirt/libvirt-sock",
-    "/var/run/libvirt/libvirt-sock",
-    "/run/libvirt/virtqemud-sock",
-    "/var/run/libvirt/virtqemud-sock",
-];
-/// Error returned when no libvirt system daemon socket exists on disk.
-const LIBVIRT_SOCKET_MISSING_MSG: &str =
-    "failed to connect socket to '/run/libvirt/libvirt-sock': No such file or directory";
 
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/testlab";
-pub const LIBVIRT_HOOK: &str = "/etc/libvirt/hooks/network";
-pub const LIBVIRT_SAVE_DIR: &str = "/var/lib/libvirt/qemu/save";
-/// Libvirt system URI with `no_tty=1` to suppress interactive TTY prompts.
-const LIBVIRT_URI: &str = "qemu:///system?no_tty=1";
-/// Error returned when non-interactive Polkit authorization fails before spawning `virsh`.
-pub(crate) const POLKIT_UNAUTHORIZED_MSG: &str =
-    "authentication required: not authorized for qemu:///system (polkit)";
 
 /// Multiply two filesystem counter integers into `u64` portably across Linux (`u64`) and
 /// macOS (`u32` `fsblkcnt_t`).
 fn mul_u64(a: impl Into<u64>, b: impl Into<u64>) -> u64 {
     a.into().saturating_mul(b.into())
-}
-
-/// OVMF code images to look for, Secure Boot builds first (Arch, Debian/Ubuntu, Fedora).
-pub const FIRMWARE_CANDIDATES: &[&str] = &[
-    "/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd",
-    "/usr/share/OVMF/x64/OVMF_CODE.secboot.4m.fd",
-    "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
-    "/usr/share/OVMF/OVMF_CODE_4M.ms.fd",
-    "/usr/share/OVMF/OVMF_CODE.secboot.fd",
-    "/usr/share/edk2/ovmf/OVMF_CODE_4M.secboot.qcow2",
-    "/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd",
-    "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
-    "/usr/share/OVMF/OVMF_CODE_4M.fd",
-    "/usr/share/OVMF/OVMF_CODE.fd",
-    "/usr/share/edk2/ovmf/OVMF_CODE_4M.qcow2",
-    "/usr/share/edk2/ovmf/OVMF_CODE.fd",
-];
-
-/// QEMU firmware descriptor folders (later ones override files with the same name).
-pub const FIRMWARE_DESCRIPTOR_DIRS: &[&str] = &["/usr/share/qemu/firmware", "/etc/qemu/firmware"];
-
-/// Where new Windows machines' Secure Boot keys come from: a descriptor listing an `x86_64`
-/// Secure Boot template with keys enrolled, else the empty template labd enrolls itself
-/// (and its copy in `<data_dir>/firmware` if made). Same choice as lab-libvirt's.
-pub fn secure_boot_vars(data_dir: &Path) -> super::SecureBootVars {
-    use std::collections::BTreeMap;
-    let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for dir in FIRMWARE_DESCRIPTOR_DIRS {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                if e.path().extension().and_then(|s| s.to_str()) == Some("json") {
-                    files.insert(e.file_name().to_string_lossy().into_owned(), e.path());
-                }
-            }
-        }
-    }
-    let docs: Vec<String> = files
-        .values()
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .collect();
-    let made = std::fs::read_dir(data_dir.join("firmware"))
-        .ok()
-        .and_then(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                        n.starts_with("OVMF_VARS.testlab-ms-")
-                            && std::path::Path::new(n)
-                                .extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("fd"))
-                    })
-                })
-                .max()
-        });
-    parse::secure_boot_vars(
-        docs.iter().map(String::as_str),
-        std::path::Path::exists,
-        made,
-    )
 }
 
 #[derive(Debug, Clone)]
@@ -205,50 +129,6 @@ async fn run_tool(bin: Option<&Path>, args: &[&str]) -> Cmd {
     }
 }
 
-/// Whether any standard libvirt system daemon socket exists on disk.
-fn any_socket_exists(paths: &[&str]) -> bool {
-    paths.iter().any(|p| Path::new(p).exists())
-}
-
-/// Whether the outcome of a non-interactive `pkcheck` allows invoking `virsh`.
-fn pkcheck_allows_virsh(res: &Cmd) -> bool {
-    matches!(res, Cmd::NotFound | Cmd::Exited { code: Some(0), .. })
-}
-
-/// Non-interactive Polkit check for `org.libvirt.unix.manage` so probing `qemu:///system`
-/// never triggers an interactive desktop password prompt.
-async fn libvirt_authorized_without_prompt(pkcheck: Option<&Path>) -> bool {
-    if rustix::process::geteuid().is_root() {
-        return true;
-    }
-    let Some(bin) = pkcheck else {
-        return true;
-    };
-    let pid = std::process::id().to_string();
-    // Explicitly omit `-u` / `--allow-user-interaction` so Polkit never spawns a prompt.
-    let res = run(
-        bin,
-        &["--action-id", "org.libvirt.unix.manage", "--process", &pid],
-    )
-    .await;
-    pkcheck_allows_virsh(&res)
-}
-
-fn kvm_access() -> DevAccess {
-    match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/kvm")
-    {
-        Ok(_) => DevAccess::Ok,
-        Err(e) => match e.kind() {
-            std::io::ErrorKind::NotFound => DevAccess::Missing,
-            std::io::ErrorKind::PermissionDenied => DevAccess::Denied,
-            _ => DevAccess::Other(e.to_string()),
-        },
-    }
-}
-
 /// Free space of the data dir, or of its nearest existing parent if it doesn't exist yet.
 pub fn disk(data_dir: &Path) -> Result<DiskFacts, String> {
     let exists = data_dir.exists();
@@ -267,34 +147,6 @@ pub fn disk(data_dir: &Path) -> Result<DiskFacts, String> {
         total_bytes: mul_u64(st.f_blocks, st.f_frsize),
         probed,
     })
-}
-
-/// Free space for libvirt's managed-save directory (`/var/lib/libvirt/qemu/save`).
-///
-/// Walks up ancestors only on `ENOENT`; returns `None` on permission or other errors so
-/// doctor never misreports `/` when `save` is restricted or bind-mounted elsewhere.
-pub fn hibernate_save_disk(save_dir: &Path) -> Option<DiskFacts> {
-    let mut cur = Some(save_dir);
-    while let Some(p) = cur {
-        match rustix::fs::statvfs(p) {
-            Ok(st) => {
-                let exists = p == save_dir;
-                let probed = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-                return Some(DiskFacts {
-                    data_dir: save_dir.to_owned(),
-                    exists,
-                    free_bytes: mul_u64(st.f_bavail, st.f_frsize),
-                    total_bytes: mul_u64(st.f_blocks, st.f_frsize),
-                    probed,
-                });
-            }
-            Err(rustix::io::Errno::NOENT) => {
-                cur = p.parent();
-            }
-            Err(_) => return None,
-        }
-    }
-    None
 }
 
 /// Normalize a Cloudflare Access `team_domain` by stripping any optional `https://` or `http://`
@@ -384,61 +236,33 @@ pub async fn labd_health_with_ca(url: &str, ca_cert: Option<&PathBuf>) -> LabdPr
     http_get_probe(&url, ca_cert).await
 }
 
-struct Who {
-    user: String,
-    uid: u32,
-    via_sudo: bool,
-    process_gids: Vec<u32>,
-    user_primary_gid: Option<u32>,
-}
-
-fn who() -> Who {
-    let (uid, process_gids) =
-        read("/proc/self/status").map_or((None, Vec::new()), |s| parse::proc_status_ids(&s));
-    let uid = uid.unwrap_or(u32::MAX);
+fn current_user() -> String {
+    let uid = read("/proc/self/status")
+        .and_then(|s| parse::proc_status_ids(&s).0)
+        .unwrap_or_else(|| rustix::process::getuid().as_raw());
     let passwd = read("/etc/passwd").unwrap_or_default();
     let sudo_user = std::env::var("SUDO_USER")
         .ok()
         .filter(|u| !u.is_empty() && u != "root");
-    let via_sudo = uid == 0 && sudo_user.is_some();
-    let user = match (&sudo_user, via_sudo) {
-        (Some(u), true) => u.clone(),
-        _ => parse::passwd_by_uid(&passwd, uid)
-            .map(|e| e.name)
-            .or_else(|| std::env::var("USER").ok())
-            .unwrap_or_else(|| "you".into()),
-    };
-    let user_primary_gid = parse::passwd_by_name(&passwd, &user).map(|e| e.gid);
-    Who {
-        user,
-        uid,
-        via_sudo,
-        process_gids,
-        user_primary_gid,
+    if uid == 0
+        && let Some(u) = sudo_user
+    {
+        return u;
     }
+    parse::passwd_by_uid(&passwd, uid)
+        .map(|e| e.name)
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "you".into())
 }
 
-/// A top-level `key = "value"` of a TOML file (like deploy/install.sh's `toml_get`: the last
-/// one before the first `[table]`).
+/// Read a top-level non-empty string key from a `labd.toml` document.
 pub fn toml_get(text: &str, key: &str) -> Option<String> {
-    let mut found = None;
-    for line in text.lines() {
-        let t = line.trim_start();
-        if t.starts_with('[') {
-            break;
-        }
-        if let Some(rest) = t.strip_prefix(key)
-            && let Some(v) = rest.trim_start().strip_prefix('=')
-        {
-            let v = v.trim();
-            if let Some(inner) = v.strip_prefix('"')
-                && let Some(end) = inner.find('"')
-            {
-                found = Some(inner[..end].to_owned());
-            }
-        }
-    }
-    found.filter(|v| !v.is_empty())
+    let doc: toml::Value = toml::from_str(text).ok()?;
+    doc.get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// The user labd runs as: install.sh's drop-in `User=`, else `labd`.
@@ -610,68 +434,15 @@ pub fn storage(opts: &Options, mounts: Option<&str>) -> Vec<StorageFacts> {
         .collect()
 }
 
-/// Collect every fact doctor needs. Commands run concurrently, each bounded by [`CMD_TIMEOUT`].
+/// Collect every controller fact doctor needs. Commands run concurrently, each bounded by [`CMD_TIMEOUT`].
 pub async fn gather(opts: &Options) -> Facts {
-    let virsh = which("virsh");
-    let pkcheck = which("pkcheck");
-    let swtpm = which("swtpm");
     let docker_bin = which("docker");
-    let iptables = which("iptables");
     let cloudflared_bin = which("cloudflared");
     let systemctl = which("systemctl");
-    let ldd = which("ldd");
-
-    let virsh_args = |extra: &'static [&'static str]| {
-        let mut a = vec!["-c", LIBVIRT_URI];
-        a.extend_from_slice(extra);
-        a
-    };
-    let ver_args = virsh_args(&["version"]);
-    let net_args = virsh_args(&["net-info", "default"]);
-    let swtpm_str = swtpm.as_ref().map(|p| p.to_string_lossy().into_owned());
-    let ldd_args: Vec<&str> = swtpm_str.as_deref().into_iter().collect();
     let docker_fmt = ["info", "--format", parse::DOCKER_INFO_FORMAT];
 
-    let (
-        (virsh_version, virsh_net_info),
-        swtpm_ldd,
-        docker_info,
-        iptables_docker_user,
-        iptables_forward,
-        cf_jwks_res,
-        cloudflared_service,
-        labd,
-    ) = tokio::join!(
-        async {
-            let Some(virsh_bin) = virsh.as_deref() else {
-                return (Cmd::NotFound, Cmd::NotFound);
-            };
-            // Check for the libvirt daemon socket before consulting Polkit so a stopped daemon
-            // is never misdiagnosed as a Polkit authorization failure.
-            if !any_socket_exists(LIBVIRT_SOCKETS) {
-                return (
-                    Cmd::err(1, LIBVIRT_SOCKET_MISSING_MSG),
-                    Cmd::err(1, LIBVIRT_SOCKET_MISSING_MSG),
-                );
-            }
-            if !libvirt_authorized_without_prompt(pkcheck.as_deref()).await {
-                return (
-                    Cmd::err(1, POLKIT_UNAUTHORIZED_MSG),
-                    Cmd::err(1, POLKIT_UNAUTHORIZED_MSG),
-                );
-            }
-            tokio::join!(run(virsh_bin, &ver_args), run(virsh_bin, &net_args))
-        },
-        async {
-            if swtpm.is_some() {
-                run_tool(ldd.as_deref(), &ldd_args).await
-            } else {
-                Cmd::NotFound
-            }
-        },
+    let (docker_info, cf_jwks_res, cloudflared_service, labd) = tokio::join!(
         run_tool(docker_bin.as_deref(), &docker_fmt),
-        run_tool(iptables.as_deref(), &["-S", "DOCKER-USER"]),
-        run_tool(iptables.as_deref(), &["-S", "FORWARD"]),
         async {
             match opts.cf_team_domain.as_deref() {
                 Some(domain) => Some(cf_jwks_with_ca(domain, opts.ca_cert.as_ref()).await),
@@ -694,47 +465,21 @@ pub async fn gather(opts: &Options) -> Facts {
         labd_health_with_ca(&opts.labd_url, opts.ca_cert.as_ref()),
     );
 
-    let who = who();
     let mounts = read("/proc/mounts");
     let storage = storage(opts, mounts.as_deref());
     Facts {
         distro: read("/etc/os-release").map_or(Distro::Other, |s| parse::distro(&s)),
-        user: who.user,
-        uid: who.uid,
-        via_sudo: who.via_sudo,
-        process_gids: who.process_gids,
-        user_primary_gid: who.user_primary_gid,
-        etc_group: read("/etc/group"),
-        cpuinfo: read("/proc/cpuinfo"),
-        kvm: kvm_access(),
-        virsh_version,
-        virsh_net_info,
-        swtpm,
-        swtpm_setup: which("swtpm_setup"),
-        swtpm_ldd,
-        firmware: FIRMWARE_CANDIDATES
-            .iter()
-            .map(PathBuf::from)
-            .filter(|p| p.exists())
-            .collect(),
-        secure_boot_vars: secure_boot_vars(&opts.data_dir),
-        qemu_img: which("qemu-img"),
-        xorriso: which("xorriso"),
+        user: current_user(),
         docker_bin,
         docker_info,
-        iptables_docker_user,
-        iptables_forward,
-        libvirt_hook: read(LIBVIRT_HOOK),
         cf_team_domain: opts.cf_team_domain.clone(),
         cf_jwks: cf_jwks_res,
         cloudflared_bin,
         cloudflared_service,
         disk: disk(&opts.data_dir),
-        hibernate_save: hibernate_save_disk(Path::new(LIBVIRT_SAVE_DIR)),
         storage,
         mounts,
         meminfo: read("/proc/meminfo"),
-        ksm_run: read("/sys/kernel/mm/ksm/run"),
         labd_url: opts.labd_url.clone(),
         labd,
         config_error: opts.config_error.clone(),
@@ -776,18 +521,6 @@ mod tests {
     }
 
     #[test]
-    fn pkcheck_decision_allows_only_authorized_or_missing_binary() {
-        assert!(pkcheck_allows_virsh(&Cmd::ok("")));
-        assert!(pkcheck_allows_virsh(&Cmd::NotFound));
-        assert!(!pkcheck_allows_virsh(&Cmd::err(
-            2,
-            "Authorization requires authentication and -u wasn't passed."
-        )));
-        assert!(!pkcheck_allows_virsh(&Cmd::err(1, "Not authorized.")));
-        assert!(!pkcheck_allows_virsh(&Cmd::TimedOut));
-    }
-
-    #[test]
     fn normalize_cf_team_domain_strips_scheme_and_trailing_slash() {
         assert_eq!(
             normalize_cf_team_domain("https://myteam.cloudflareaccess.com/"),
@@ -801,11 +534,6 @@ mod tests {
             normalize_cf_team_domain("  myteam.cloudflareaccess.com  "),
             "myteam.cloudflareaccess.com"
         );
-    }
-
-    #[test]
-    fn any_socket_exists_returns_false_when_missing() {
-        assert!(!any_socket_exists(&["/nonexistent/labctl-libvirt-sock"]));
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
-//! Host services and hardware checks: Docker daemon, system memory and KSM, and `labd`
-//! daemon health.
+//! Controller host services and hardware checks: Docker daemon, controller RAM, `labd` daemon
+//! health, and compute-node hypervisor reminder.
 
 use super::{RAM_WARN_AVAILABLE_KIB, RAM_WARN_TOTAL_KIB, fmt_bytes, install, pass, relogin, warn};
 use crate::doctor::parse;
@@ -59,7 +59,7 @@ pub fn docker(f: &Facts) -> CheckResult {
     }
 }
 
-/// Classify host RAM: under 32 GiB total or under 8 GiB available warns; never fails.
+/// Classify controller host RAM: under 2 GiB total or under 512 MiB available warns; never fails.
 pub fn memory_status(m: parse::MemInfo) -> Status {
     if m.total_kib < RAM_WARN_TOTAL_KIB || m.available_kib < RAM_WARN_AVAILABLE_KIB {
         Status::Warn
@@ -72,42 +72,31 @@ pub fn memory(f: &Facts) -> CheckResult {
     const ID: &str = "memory";
     const T: &str = "Memory";
     let Some(m) = f.meminfo.as_deref().and_then(parse::meminfo) else {
-        return warn(
+        return pass(
             ID,
             T,
-            "Couldn't read /proc/meminfo.",
-            "Run labctl doctor on the Linux host itself",
+            "Skipped /proc/meminfo check (not available on this OS; informational only).",
         );
     };
-    let kib = |k: u64| fmt_bytes(k * 1024);
+    let kib = |k: u64| fmt_bytes(k.saturating_mul(1024));
     let base = format!(
         "{} total, {} available.",
         kib(m.total_kib),
         kib(m.available_kib)
     );
-    let ksm_on = f.ksm_run.as_deref().map(str::trim) == Some("1");
-    let ksm = if ksm_on {
-        " KSM is on, so similar VMs share identical memory pages.".to_owned()
-    } else {
-        " Tip: with many Windows VMs, turning on KSM lets them share identical memory pages (echo 1 | sudo tee /sys/kernel/mm/ksm/run).".to_owned()
-    };
     match memory_status(m) {
-        Status::Pass => pass(ID, T, format!("{base}{ksm}")),
+        Status::Pass => pass(ID, T, base),
         _ if m.total_kib < RAM_WARN_TOTAL_KIB => warn(
             ID,
             T,
-            format!("{base} Under 32 GiB fits only a few Windows VMs (each wants 4-8 GiB)."),
-            if ksm_on {
-                "Add RAM, or plan on running only a few VMs at once".to_owned()
-            } else {
-                "Turn on KSM to stretch it: echo 1 | sudo tee /sys/kernel/mm/ksm/run (and consider adding RAM)".to_owned()
-            },
+            format!("{base} Under 2 GiB is tight for labd, PostgreSQL, and guacd."),
+            "Provision at least 2 GiB RAM on the controller host (compute RAM lives on lab-node workers)",
         ),
         _ => warn(
             ID,
             T,
-            format!("{base} Little is free right now, so few VMs can start."),
-            "Stop unused VMs or other memory-hungry services",
+            format!("{base} Under 512 MiB is currently available on the controller host."),
+            "Free memory or stop unused services on the controller host",
         ),
     }
 }
@@ -118,15 +107,13 @@ pub fn labd(f: &Facts) -> CheckResult {
     let url = &f.labd_url;
     match &f.labd {
         LabdProbe::Http { status: 200, body }
-            if parse::labd_health(body).is_some_and(|h| h.status == "ok") =>
+            if let Some(h) = parse::labd_health(body)
+                && h.status == "ok" =>
         {
-            let v = parse::labd_health(body)
-                .map(|h| h.version)
-                .unwrap_or_default();
-            if v.is_empty() {
+            if h.version.is_empty() {
                 pass(ID, T, format!("labd is running at {url}."))
             } else {
-                pass(ID, T, format!("labd {v} is running at {url}."))
+                pass(ID, T, format!("labd {} is running at {url}.", h.version))
             }
         }
         LabdProbe::Http { status, .. } => warn(
@@ -144,6 +131,15 @@ pub fn labd(f: &Facts) -> CheckResult {
     }
 }
 
+/// Informational note reminding operators that hypervisor checks run on compute workers.
+pub fn compute_nodes() -> CheckResult {
+    pass(
+        "compute-nodes",
+        "Compute nodes (hypervisors)",
+        "Hypervisors run on compute workers, not the controller. Run `lab-node doctor` on each Linux KVM or macOS Tart worker host.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,19 +151,17 @@ mod tests {
             total_kib: t,
             available_kib: a,
         };
-        assert_eq!(memory_status(m(64 << 20, 40 << 20)), Status::Pass);
-        assert_eq!(memory_status(m(16 << 20, 12 << 20)), Status::Warn);
-        assert_eq!(memory_status(m(64 << 20, 4 << 20)), Status::Warn);
-        let mut f = healthy();
-        f.ksm_run = Some("0\n".into());
+        assert_eq!(memory_status(m(4 << 20, 2 << 20)), Status::Pass);
+        assert_eq!(memory_status(m(1 << 20, 768 << 10)), Status::Warn);
+        assert_eq!(memory_status(m(8 << 20, 256 << 10)), Status::Warn);
+        let f = healthy();
         let r = one(&f, "memory");
         assert_eq!(r.status, Status::Pass);
         assert!(
-            r.detail.contains("64.0 GiB total, 48.0 GiB available"),
+            r.detail.contains("8.0 GiB total, 6.0 GiB available"),
             "{}",
             r.detail
         );
-        assert!(r.detail.contains("ksm/run"));
     }
 
     #[test]

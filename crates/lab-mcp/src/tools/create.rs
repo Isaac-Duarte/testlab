@@ -248,12 +248,6 @@ pub(super) async fn create_machines<T: ApiTransport + ?Sized>(
     if let Err(r) = check_create_prefix(config, &args.name) {
         return r;
     }
-    for i in 1..=args.count {
-        let generated = format!("{}-{i}", args.name);
-        if let Err(r) = check_create_prefix(config, &generated) {
-            return r;
-        }
-    }
     let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
         Ok(t) => t,
         Err(r) => return r,

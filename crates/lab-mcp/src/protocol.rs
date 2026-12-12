@@ -275,15 +275,6 @@ pub struct CallToolResult {
 }
 
 impl CallToolResult {
-    /// Return a plain text success result.
-    pub fn text(text: impl Into<String>) -> Self {
-        Self {
-            content: vec![ContentBlock::Text { text: text.into() }],
-            structured_content: None,
-            is_error: false,
-        }
-    }
-
     /// Return a pretty-printed JSON payload inside a text content block.
     pub fn json<T: Serialize>(value: &T) -> Self {
         Self::json_with_error(value, false)
@@ -312,15 +303,6 @@ impl CallToolResult {
         }
     }
 
-    /// Return an explicit list of content blocks (e.g. image + text summary).
-    pub fn blocks(content: Vec<ContentBlock>) -> Self {
-        Self {
-            content,
-            structured_content: None,
-            is_error: false,
-        }
-    }
-
     /// Return content blocks paired with machine-readable `structuredContent`.
     pub fn blocks_with_structured(
         content: Vec<ContentBlock>,
@@ -332,13 +314,6 @@ impl CallToolResult {
             structured_content: Some(structured),
             is_error,
         }
-    }
-
-    /// Attach or replace `structuredContent` on an existing result.
-    #[must_use]
-    pub fn with_structured(mut self, structured: Value) -> Self {
-        self.structured_content = Some(structured);
-        self
     }
 
     /// Return a tool-level error (`isError: true`).

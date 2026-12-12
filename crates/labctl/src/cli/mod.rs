@@ -384,7 +384,7 @@ mod tests {
         let (url, auth) = resolve_connection(&cli, prod_config());
         assert_eq!(url, target_url);
         let client = Client::with_auth(&url, auth).unwrap();
-        client.catalog().await.unwrap();
+        client.api().catalog().await.unwrap();
         assert_eq!(
             leaked.load(Ordering::SeqCst),
             0,

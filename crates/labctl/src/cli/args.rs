@@ -78,10 +78,10 @@ pub enum Command {
     /// `labd` health...), with a "Fix:" line for anything that isn't. For hypervisor checks on
     /// compute workers, run `lab-node doctor`.
     ///
-    /// Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run it with sudo
-    /// to also verify Docker's firewall rules.
+    /// Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run with sudo if
+    /// `/etc/labd/labd.toml` is only readable by root/labd.
     Doctor {
-        /// Where Testlab keeps VM disks and images (labd's `data_dir`). Default: `data_dir` from
+        /// Where Testlab keeps controller storage (labd's `data_dir`). Default: `data_dir` from
         /// --config, else /var/lib/testlab.
         #[arg(long)]
         data_dir: Option<PathBuf>,

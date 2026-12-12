@@ -1,8 +1,13 @@
-//! `labctl doctor`: is this host ready to run Testlab?
+//! `labctl doctor`: is this controller host ready to run Testlab (`labd`)?
+//!
+//! Under ADR-0007 `labd` is a pure controller with zero local hypervisor code; KVM/libvirt and
+//! macOS Tart worker checks live in `lab-node doctor`. `labctl doctor` checks controller-host
+//! readiness (config readability, Cloudflare Access & Tunnel, Docker for `guacd`, storage paths,
+//! host memory, and `labd` health) so pure-controller hosts never fail for missing local KVM.
 //!
 //! Three layers, so everything but the IO is unit-testable:
-//! - [`probe::gather`] does all the IO (files, external commands with timeouts, one HTTP
-//!   request) concurrently and returns raw [`Facts`].
+//! - [`probe::gather`] does all the IO (files, external commands with timeouts, HTTP probes)
+//!   concurrently and returns raw [`Facts`].
 //! - [`checks::evaluate`] turns `Facts` into [`CheckResult`]s. Pure: no IO, no clock.
 //! - [`parse`] holds the pure text parsers `checks` uses.
 //!
@@ -17,9 +22,7 @@ mod fixtures;
 pub mod probe;
 
 pub use checks::evaluate;
-pub use lab_core::doctor::{
-    CheckResult, SecureBootVars, Status, exit_code, parse, render_text, report, summary,
-};
+pub use lab_core::doctor::{CheckResult, Status, exit_code, parse, render_text, report, summary};
 
 /// Result of running an external command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,16 +96,7 @@ impl Cmd {
     }
 }
 
-/// Can the current user open `/dev/kvm` read-write?
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DevAccess {
-    Ok,
-    Missing,
-    Denied,
-    Other(String),
-}
-
-/// Free space where Testlab keeps its disks.
+/// Free space where Testlab keeps controller storage (`data_dir`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskFacts {
     /// The configured data dir.
@@ -114,7 +108,7 @@ pub struct DiskFacts {
     pub total_bytes: u64,
 }
 
-/// One storage location (see `docs/storage.md`).
+/// One storage location (see `/docs/admin/storage/`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageFacts {
     /// "data", "library" or "archive".
@@ -140,54 +134,23 @@ pub struct StorageFacts {
     pub usb: Option<bool>,
 }
 
-/// Outcome of probing `GET <url>/api/health` on `labd`.
+/// Outcome of probing an HTTP endpoint (such as `GET <url>/api/health` or Cloudflare JWKS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabdProbe {
     Http { status: u16, body: String },
     Unreachable(String),
 }
 
-/// Everything doctor learned about the host, raw. Produced by [`probe::gather`], consumed by
-/// [`checks::evaluate`]. Tests build this by hand from fixture strings.
+/// Everything doctor learned about the controller host, raw. Produced by [`probe::gather`],
+/// consumed by [`checks::evaluate`]. Tests build this by hand from fixture strings.
 #[derive(Debug, Clone)]
 pub struct Facts {
     pub distro: parse::Distro,
     /// The login the checks are about (the invoking user when run with sudo).
     pub user: String,
-    /// Real uid of this process.
-    pub uid: u32,
-    /// Run as root via sudo (so `user` is `$SUDO_USER`, and session groups are root's).
-    pub via_sudo: bool,
-    /// Supplementary groups of this process (from `/proc/self/status`).
-    pub process_gids: Vec<u32>,
-    /// `user`'s primary group from `/etc/passwd`.
-    pub user_primary_gid: Option<u32>,
-    pub etc_group: Option<String>,
-    pub cpuinfo: Option<String>,
-    pub kvm: DevAccess,
-    /// `virsh -c qemu:///system version`
-    pub virsh_version: Cmd,
-    /// `virsh -c qemu:///system net-info default`
-    pub virsh_net_info: Cmd,
-    pub swtpm: Option<PathBuf>,
-    pub swtpm_setup: Option<PathBuf>,
-    /// `ldd <swtpm>`
-    pub swtpm_ldd: Cmd,
-    /// Candidate OVMF firmware files that exist, in preference order.
-    pub firmware: Vec<PathBuf>,
-    /// Where new Windows machines' Secure Boot keys come from.
-    pub secure_boot_vars: SecureBootVars,
-    pub qemu_img: Option<PathBuf>,
-    pub xorriso: Option<PathBuf>,
     pub docker_bin: Option<PathBuf>,
     /// `docker info --format` [`parse::DOCKER_INFO_FORMAT`]
     pub docker_info: Cmd,
-    /// `iptables -S DOCKER-USER`
-    pub iptables_docker_user: Cmd,
-    /// `iptables -S FORWARD`
-    pub iptables_forward: Cmd,
-    /// Contents of `/etc/libvirt/hooks/network`, if present.
-    pub libvirt_hook: Option<String>,
     /// Configured `auth.cloudflare_access.team_domain` from `labd.toml`, if any.
     pub cf_team_domain: Option<String>,
     /// Result of probing `https://<team_domain>/cdn-cgi/access/certs`, when configured.
@@ -197,24 +160,19 @@ pub struct Facts {
     /// `systemctl is-active cloudflared-testlab` (or `cloudflared`).
     pub cloudflared_service: Cmd,
     pub disk: Result<DiskFacts, String>,
-    /// Free space where libvirt saves hibernated VM memory (`/var/lib/libvirt/qemu/save`),
-    /// or `None` if inaccessible.
-    pub hibernate_save: Option<DiskFacts>,
     /// Configured `data_dir`, `library_dir`, and `archive_dir` storage locations.
     pub storage: Vec<StorageFacts>,
     /// `/proc/mounts`
     pub mounts: Option<String>,
     /// `/proc/meminfo`
     pub meminfo: Option<String>,
-    /// `/sys/kernel/mm/ksm/run`
-    pub ksm_run: Option<String>,
     pub labd_url: String,
     pub labd: LabdProbe,
     /// Non-`NotFound` error reading `labd.toml` (e.g. `PermissionDenied` on `0640` config).
     pub config_error: Option<String>,
 }
 
-/// Run every check against this host.
+/// Run every controller readiness check against this host.
 pub async fn run(opts: &probe::Options) -> Vec<CheckResult> {
     evaluate(&probe::gather(opts).await)
 }

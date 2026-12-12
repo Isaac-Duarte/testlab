@@ -355,7 +355,7 @@ pub async fn run_login(args: LoginArgs, out: &mut dyn Write) -> ClientResult<i32
     )?;
 
     // Verify credentials against `/api/me` before saving anything to disk.
-    let (user, _raw) = client.me().await?;
+    let user = client.api().me().await?;
 
     let saved = SavedConfig {
         url: url.clone(),

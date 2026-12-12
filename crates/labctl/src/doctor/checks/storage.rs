@@ -33,7 +33,7 @@ pub fn disk_space(f: &Facts) -> CheckResult {
     let dir = d.data_dir.display();
     let status = disk_status(d.free_bytes);
     let mut detail = format!(
-        "{} free of {} for VM disks in {dir}.",
+        "{} free of {} for Testlab storage in {dir}.",
         fmt_bytes(d.free_bytes),
         fmt_bytes(d.total_bytes)
     );
@@ -50,13 +50,13 @@ pub fn disk_space(f: &Facts) -> CheckResult {
         Status::Fail => fail(
             ID,
             T,
-            format!("{detail} Under 20 GiB: not enough for even one Windows VM."),
+            format!("{detail} Under 20 GiB: too tight for images, archives, and recordings."),
             more,
         ),
         Status::Warn => warn(
             ID,
             T,
-            format!("{detail} Under 100 GiB fits only a few VMs."),
+            format!("{detail} Under 100 GiB fits only a few golden images and archives."),
             more,
         ),
         Status::Pass if !d.exists => warn(
@@ -87,20 +87,20 @@ pub fn filesystem(f: &Facts) -> CheckResult {
     let mp = m.mount_point.display();
     let detail = match m.fstype.as_str() {
         "xfs" => format!(
-            "XFS on {mp}: good. Full disk copies can be instant reflinks (XFS made with reflink=1, the default)."
+            "XFS on {mp}: good. Local file copies can be instant reflinks (XFS made with reflink=1, the default)."
         ),
         "btrfs" => format!(
-            "btrfs on {mp}: good. Full disk copies are instant reflinks; consider `chattr +C` on the images folder to avoid copy-on-write slowdowns."
+            "btrfs on {mp}: good. Local file copies are instant reflinks; consider `chattr +C` on the images folder to avoid copy-on-write slowdowns."
         ),
         fs => format!(
-            "{fs} on {mp}: works. Linked clones are fast anyway; XFS (reflink) or btrfs would also make full disk copies instant."
+            "{fs} on {mp}: works. XFS (reflink) or btrfs also makes full local file copies instant."
         ),
     };
     pass(ID, T, detail)
 }
 
 /// Evaluate each storage location (`data`, `library`, `archive`): existence, write permissions
-/// for the `labd` user, mount status, free space, and SSD/NVMe vs spinning/USB media for VM disks.
+/// for the `labd` user, mount status, free space, and SSD/NVMe vs spinning/USB media.
 pub fn storage(f: &Facts) -> Vec<CheckResult> {
     ["data", "library", "archive"]
         .iter()
@@ -113,7 +113,7 @@ pub fn storage(f: &Facts) -> Vec<CheckResult> {
 
 fn storage_title(kind: &str) -> String {
     match kind {
-        "data" => "Storage: data folder (VM disks)".into(),
+        "data" => "Storage: data folder".into(),
         "library" => "Storage: library (ISOs)".into(),
         _ => "Storage: archive".into(),
     }
@@ -137,7 +137,7 @@ fn storage_location(s: &StorageFacts) -> CheckResult {
             }
         );
         let fix = format!(
-            "Plug the drive in and run `sudo mount {0}` (it should be in /etc/fstab with `nofail`). Keep the empty mountpoint immutable so nothing is written there by mistake: `sudo chattr +i {0}` while unmounted (docs/storage.md).",
+            "Plug the drive in and run `sudo mount {0}` (it should be in /etc/fstab with `nofail`). Keep the empty mountpoint immutable so nothing is written there by mistake: `sudo chattr +i {0}` while unmounted (/docs/admin/storage/).",
             m.display()
         );
         return warn(&id, &t, detail, fix);
@@ -205,14 +205,14 @@ fn storage_location(s: &StorageFacts) -> CheckResult {
             &id,
             &t,
             format!(
-                "{dir} holds VM disks and golden images, but it's on a {} disk.{facts} Machines will be slow.",
+                "{dir} holds golden images and recordings, but it's on a {} disk.{facts} Transfers and uploads will be slower.",
                 if s.usb == Some(true) {
                     "USB"
                 } else {
                     "spinning"
                 }
             ),
-            "Move the data folder to an SSD/NVMe: `sudo systemctl stop labd`, then `sudo labctl migrate-storage --data-dir /new/path` (docs/storage.md). ISOs and archives can stay on the slower disk (library_dir, archive_dir).",
+            "Move the data folder to an SSD/NVMe: `sudo systemctl stop labd`, then `sudo labctl migrate-storage --data-dir /new/path` (/docs/admin/storage/). ISOs and archives can stay on the slower disk (library_dir, archive_dir).",
         );
     }
     if s.kind != "data"
@@ -224,52 +224,12 @@ fn storage_location(s: &StorageFacts) -> CheckResult {
             &t,
             format!("{dir}: only {} free.{facts}", fmt_bytes(free)),
             format!(
-                "Free up space there, or move it to a bigger disk: `sudo labctl migrate-storage --{} /new/path` (docs/storage.md)",
+                "Free up space there, or move it to a bigger disk: `sudo labctl migrate-storage --{} /new/path` (/docs/admin/storage/)",
                 key.replace('_', "-")
             ),
         );
     }
     pass(&id, &t, format!("{dir}: writable by {who}.{facts}"))
-}
-
-/// Non-blocking free-space hint for libvirt's managed-save directory (`/var/lib/libvirt/qemu/save`).
-pub fn hibernate_save(f: &Facts) -> CheckResult {
-    const ID: &str = "hibernate-save";
-    const T: &str = "Hibernation save space";
-    let Some(d) = &f.hibernate_save else {
-        return pass(
-            ID,
-            T,
-            "Couldn't read /var/lib/libvirt/qemu/save (informational; run as root or a libvirt group member to check).",
-        );
-    };
-    let dir = d.data_dir.display();
-    let detail = if d.exists {
-        format!(
-            "{} free of {} for hibernated VM memory in {dir}.",
-            fmt_bytes(d.free_bytes),
-            fmt_bytes(d.total_bytes)
-        )
-    } else {
-        format!(
-            "{} free of {} on {} ({dir} doesn't exist yet).",
-            fmt_bytes(d.free_bytes),
-            fmt_bytes(d.total_bytes),
-            d.probed.display()
-        )
-    };
-    if d.free_bytes < STORAGE_WARN_BYTES {
-        warn(
-            ID,
-            T,
-            format!(
-                "{detail} Under 20 GiB is tight for hibernating multiple VMs (idle hibernation falls back to stop if space runs low)."
-            ),
-            "Free space on that filesystem, or bind-mount /var/lib/libvirt/qemu/save onto your data_dir disk (docs/storage.md)",
-        )
-    } else {
-        pass(ID, T, detail)
-    }
 }
 
 #[cfg(test)]
@@ -317,7 +277,9 @@ mod tests {
         let r = one(&f, "storage-data");
         assert_eq!(r.status, Status::Warn);
         assert!(r.detail.contains("USB"), "{r:?}");
-        assert!(r.fix.unwrap().contains("migrate-storage --data-dir"));
+        let fix = r.fix.unwrap();
+        assert!(fix.contains("migrate-storage --data-dir"));
+        assert!(fix.contains("/docs/admin/storage/"), "{fix}");
 
         // The archive drive unplugged: warn, mount + chattr hint.
         f.storage[2] = StorageFacts {
@@ -391,29 +353,5 @@ mod tests {
         let r = one(&f, "disk-space");
         assert_eq!(r.status, Status::Warn);
         assert_eq!(r.fix.as_deref(), Some("sudo install -d -o alice /srv/data"));
-    }
-
-    #[test]
-    fn hibernate_save_is_non_blocking_and_warns_when_tight() {
-        let mut f = healthy();
-        let r = one(&f, "hibernate-save");
-        assert_eq!(r.status, Status::Pass, "{r:?}");
-
-        // Tight save space (< 20 GiB): warn (never fail) with actionable hint.
-        f.hibernate_save = Some(DiskFacts {
-            data_dir: "/var/lib/libvirt/qemu/save".into(),
-            exists: true,
-            probed: "/var/lib/libvirt/qemu/save".into(),
-            free_bytes: 12 * GIB,
-            total_bytes: 50 * GIB,
-        });
-        let r = one(&f, "hibernate-save");
-        assert_eq!(r.status, Status::Warn, "{r:?}");
-        assert!(r.fix.as_deref().unwrap().contains("docs/storage.md"));
-
-        // Inaccessible save directory: informational pass (non-blocking).
-        f.hibernate_save = None;
-        let r = one(&f, "hibernate-save");
-        assert_eq!(r.status, Status::Pass, "{r:?}");
     }
 }

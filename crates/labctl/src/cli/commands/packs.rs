@@ -64,7 +64,7 @@ pub(crate) async fn resolve_create_pack_spec(
         None => (raw, None),
     };
     let pack = resolve_pack(packs, pack_q)?;
-    let (profiles, _) = client.pack_profiles(Some(pack.id)).await?;
+    let profiles = client.api().pack_profiles(Some(pack.id)).await?;
     let profile_id = match prof_q {
         Some(q) => Some(resolve_pack_profile(&profiles, Some(q))?.id),
         None if profiles.len() == 1 => Some(profiles[0].id),
@@ -79,15 +79,15 @@ pub(crate) async fn run_pack(
 ) -> Result<(), ClientError> {
     match command {
         PackCommand::List => {
-            let (packs, raw) = ctx.client.packs().await?;
-            ctx.emit(&raw, render::packs(&packs));
+            let packs = ctx.client.api().packs().await?;
+            ctx.emit(&packs, render::packs(&packs));
             Ok(())
         }
         PackCommand::Inspect { pack } => {
-            let (packs, _) = ctx.client.packs().await?;
+            let packs = ctx.client.api().packs().await?;
             let found = resolve_pack(&packs, &pack)?;
-            let (full, raw) = ctx.client.pack(found.id).await?;
-            ctx.emit(&raw, render::pack_detail(&full));
+            let full = ctx.client.api().pack(found.id).await?;
+            ctx.emit(&full, render::pack_detail(&full));
             Ok(())
         }
         PackCommand::Import { file } => {
@@ -110,7 +110,7 @@ pub(crate) async fn run_pack(
             Ok(())
         }
         PackCommand::Export { pack, output } => {
-            let (packs, _) = ctx.client.packs().await?;
+            let packs = ctx.client.api().packs().await?;
             let found = resolve_pack(&packs, &pack)?;
             let toml = ctx.client.export_pack_toml(found.id).await?;
             match output {
@@ -158,11 +158,11 @@ pub(crate) async fn run_pack(
                     ));
                 }
             };
-            let (packs, _) = ctx.client.packs().await?;
+            let packs = ctx.client.api().packs().await?;
             let found = resolve_pack(&packs, &pack)?;
             let profile_id = match profile.as_deref() {
                 Some(q) => {
-                    let (profiles, _) = ctx.client.pack_profiles(Some(found.id)).await?;
+                    let profiles = ctx.client.api().pack_profiles(Some(found.id)).await?;
                     Some(resolve_pack_profile(&profiles, Some(q))?.id)
                 }
                 None => None,
@@ -192,17 +192,17 @@ pub(crate) async fn run_pack_profile(
         PackProfileCommand::List { pack } => {
             let pack_id = match pack {
                 Some(q) => {
-                    let (packs, _) = ctx.client.packs().await?;
+                    let packs = ctx.client.api().packs().await?;
                     Some(resolve_pack(&packs, &q)?.id)
                 }
                 None => None,
             };
-            let (profiles, raw) = ctx.client.pack_profiles(pack_id).await?;
-            ctx.emit(&raw, render::pack_profiles(&profiles));
+            let profiles = ctx.client.api().pack_profiles(pack_id).await?;
+            ctx.emit(&profiles, render::pack_profiles(&profiles));
             Ok(())
         }
         PackProfileCommand::Inspect { profile } => {
-            let (profiles, _) = ctx.client.pack_profiles(None).await?;
+            let profiles = ctx.client.api().pack_profiles(None).await?;
             let found = resolve_pack_profile(&profiles, Some(&profile))?;
             let (full, raw) = ctx.client.pack_profile(found.id).await?;
             ctx.emit(&raw, render::pack_profile_detail(&full));
@@ -217,9 +217,9 @@ pub(crate) async fn run_software(
 ) -> Result<(), ClientError> {
     match command {
         SoftwareCommand::List { machine } => {
-            let m = ctx.client.resolve(&machine).await?;
-            let (packs, raw) = ctx.client.machine_packs(m.id).await?;
-            ctx.emit(&raw, render::machine_packs(&m, &packs));
+            let m = ctx.client.api().resolve(&machine).await?;
+            let packs = ctx.client.api().machine_packs(m.id).await?;
+            ctx.emit(&packs, render::machine_packs(&m, &packs));
             Ok(())
         }
         SoftwareCommand::Install {
@@ -228,10 +228,10 @@ pub(crate) async fn run_software(
             profile,
             opt,
         } => {
-            let m = ctx.client.resolve(&machine).await?;
-            let (packs, _) = ctx.client.packs().await?;
+            let m = ctx.client.api().resolve(&machine).await?;
+            let packs = ctx.client.api().packs().await?;
             let found = resolve_pack(&packs, &pack)?;
-            let (profiles, _) = ctx.client.pack_profiles(Some(found.id)).await?;
+            let profiles = ctx.client.api().pack_profiles(Some(found.id)).await?;
             let profile_id = match profile.as_deref() {
                 Some(q) => Some(resolve_pack_profile(&profiles, Some(q))?.id),
                 None if profiles.len() == 1 => Some(profiles[0].id),
@@ -242,15 +242,15 @@ pub(crate) async fn run_software(
                 profile_id,
                 options,
             };
-            let (job, _) = ctx.client.install_pack(m.id, found.id, &req).await?;
+            let job = ctx.client.api().install_pack(m.id, found.id, &req).await?;
             let done = ctx.client.wait_job(job.id, WAIT_TIMEOUT).await?;
             finish_pack_job(ctx, &m, found, &done, "Install").await
         }
         SoftwareCommand::Uninstall { machine, pack } => {
-            let m = ctx.client.resolve(&machine).await?;
-            let (packs, _) = ctx.client.packs().await?;
+            let m = ctx.client.api().resolve(&machine).await?;
+            let packs = ctx.client.api().packs().await?;
             let found = resolve_pack(&packs, &pack)?;
-            let (job, _) = ctx.client.uninstall_pack(m.id, found.id).await?;
+            let job = ctx.client.api().uninstall_pack(m.id, found.id).await?;
             let done = ctx.client.wait_job(job.id, WAIT_TIMEOUT).await?;
             finish_pack_job(ctx, &m, found, &done, "Uninstall").await
         }
@@ -259,20 +259,22 @@ pub(crate) async fn run_software(
             pack,
             cached,
         } => {
-            let m = ctx.client.resolve(&machine).await?;
-            let (packs, _) = ctx.client.packs().await?;
+            let m = ctx.client.api().resolve(&machine).await?;
+            let packs = ctx.client.api().packs().await?;
             let found = resolve_pack(&packs, &pack)?;
             if !cached {
-                let (job, _) = ctx.client.check_pack_health(m.id, found.id).await?;
+                let job = ctx.client.api().check_pack_health(m.id, found.id).await?;
                 let done = ctx.client.wait_job(job.id, WAIT_TIMEOUT).await?;
                 if done.state != JobState::Succeeded {
-                    return fail_job(&format!("Check {} on {}", found.slug, m.name), &done);
+                    return Err(super::job_failure_err(
+                        &format!("Check {} on {}", found.slug, m.name),
+                        &done,
+                    ));
                 }
             }
-            let (list, raw) = ctx.client.machine_packs(m.id).await?;
+            let list = ctx.client.api().machine_packs(m.id).await?;
             if let Some(detail) = list.iter().find(|p| p.pack_id == found.id) {
-                let item_raw = serde_json::to_value(detail).unwrap_or(raw);
-                ctx.emit(&item_raw, render::machine_pack_detail(&m, detail));
+                ctx.emit(detail, render::machine_pack_detail(&m, detail));
             } else {
                 ctx.emit(
                     &serde_json::json!({ "machine_id": m.id, "pack_id": found.id, "state": "not_installed" }),
@@ -286,15 +288,22 @@ pub(crate) async fn run_software(
             pack,
             output,
         } => {
-            let m = ctx.client.resolve(&machine).await?;
-            let (packs, _) = ctx.client.packs().await?;
+            let m = ctx.client.api().resolve(&machine).await?;
+            let packs = ctx.client.api().packs().await?;
             let found = resolve_pack(&packs, &pack)?;
-            let (job, _) = ctx.client.collect_pack_logs(m.id, found.id).await?;
+            let job = ctx.client.api().collect_pack_logs(m.id, found.id).await?;
             let done = ctx.client.wait_job(job.id, WAIT_TIMEOUT).await?;
             if done.state != JobState::Succeeded {
-                return fail_job(&format!("Logs for {} on {}", found.slug, m.name), &done);
+                return Err(super::job_failure_err(
+                    &format!("Logs for {} on {}", found.slug, m.name),
+                    &done,
+                ));
             }
-            let bytes = ctx.client.pack_logs_zip(m.id, found.id, job.id).await?;
+            let bytes = ctx
+                .client
+                .api()
+                .pack_logs_zip(m.id, found.id, job.id)
+                .await?;
             let dest = choose_zip_dest(
                 output,
                 &format!("{}-logs-{}.zip", found.slug, sanitize_name(&m.name)),
@@ -322,19 +331,19 @@ pub(crate) async fn run_software(
             action,
             param,
         } => {
-            let m = ctx.client.resolve(&machine).await?;
-            let (packs, _) = ctx.client.packs().await?;
+            let m = ctx.client.api().resolve(&machine).await?;
+            let packs = ctx.client.api().packs().await?;
             let found = resolve_pack(&packs, &pack)?;
             let params = parse_kv_map(&param)?;
-            let (job, _) = ctx
+            let job = ctx
                 .client
+                .api()
                 .run_pack_action(m.id, found.id, &action, &RunPackActionRequest { params })
                 .await?;
             let done = ctx.client.wait_job(job.id, WAIT_TIMEOUT).await?;
-            let raw = serde_json::to_value(&done).unwrap_or(Value::Null);
             if done.state == JobState::Succeeded {
                 ctx.emit(
-                    &raw,
+                    &done,
                     format!(
                         "Action '{action}' on {} ({}) finished.\n",
                         found.slug, m.name
@@ -343,9 +352,12 @@ pub(crate) async fn run_software(
                 Ok(())
             } else {
                 if ctx.json {
-                    ctx.emit(&raw, String::new());
+                    ctx.emit(&done, String::new());
                 }
-                fail_job(&format!("Action '{action}' on {}", m.name), &done)
+                Err(super::job_failure_err(
+                    &format!("Action '{action}' on {}", m.name),
+                    &done,
+                ))
             }
         }
     }
@@ -357,8 +369,8 @@ pub(crate) async fn run_runbook(
 ) -> Result<(), ClientError> {
     match command {
         RunbookCommand::List => {
-            let (runbooks, raw) = ctx.client.runbooks().await?;
-            ctx.emit(&raw, render::runbooks(&runbooks));
+            let runbooks = ctx.client.api().runbooks().await?;
+            ctx.emit(&runbooks, render::runbooks(&runbooks));
             Ok(())
         }
         RunbookCommand::Run {
@@ -367,17 +379,18 @@ pub(crate) async fn run_runbook(
             param,
             output,
         } => {
-            let m = ctx.client.resolve(&machine).await?;
-            let (runbooks, _) = ctx.client.runbooks().await?;
+            let m = ctx.client.api().resolve(&machine).await?;
+            let runbooks = ctx.client.api().runbooks().await?;
             let rb = resolve_runbook(&runbooks, &slug)?;
             let params = parse_kv_map(&param)?;
-            let (job, _) = ctx
+            let job = ctx
                 .client
+                .api()
                 .run_runbook(m.id, &rb.slug, &RunRunbookRequest { params })
                 .await?;
             let done = ctx.client.wait_job(job.id, WAIT_TIMEOUT).await?;
-            let result = match ctx.client.runbook_result(m.id, job.id).await {
-                Ok((r, _)) => Some(r),
+            let result = match ctx.client.api().runbook_result(m.id, job.id).await {
+                Ok(r) => Some(r),
                 Err(e) if done.state == JobState::Succeeded => return Err(e),
                 Err(_) => None,
             };
@@ -387,7 +400,7 @@ pub(crate) async fn run_runbook(
                 && res.bundle_url.is_some()
                 && let Some(out_opt) = output
             {
-                let bytes = ctx.client.runbook_bundle_zip(m.id, job.id).await?;
+                let bytes = ctx.client.api().runbook_bundle_zip(m.id, job.id).await?;
                 let dest = choose_zip_dest(
                     Some(out_opt),
                     &format!("{}-bundle-{}.zip", rb.slug, sanitize_name(&m.name)),
@@ -425,7 +438,10 @@ pub(crate) async fn run_runbook(
                 if ctx.json {
                     ctx.emit(&payload, String::new());
                 }
-                fail_job(&format!("Runbook '{}' on {}", rb.slug, m.name), &done)
+                Err(super::job_failure_err(
+                    &format!("Runbook '{}' on {}", rb.slug, m.name),
+                    &done,
+                ))
             }
         }
     }
@@ -438,7 +454,7 @@ async fn finish_pack_job(
     done: &lab_core::Job,
     verb: &str,
 ) -> Result<(), ClientError> {
-    let list = ctx.client.machine_packs(m.id).await.ok().map(|(v, _)| v);
+    let list = ctx.client.api().machine_packs(m.id).await.ok();
     let detail = list
         .as_deref()
         .and_then(|v| v.iter().find(|p| p.pack_id == pack.id));
@@ -457,22 +473,11 @@ async fn finish_pack_job(
         if ctx.json {
             ctx.emit(&raw, String::new());
         }
-        fail_job(&format!("{verb} {} on {}", pack.slug, m.name), done)
+        Err(super::job_failure_err(
+            &format!("{verb} {} on {}", pack.slug, m.name),
+            done,
+        ))
     }
-}
-
-fn fail_job(what: &str, job: &lab_core::Job) -> Result<(), ClientError> {
-    let (message, hint) = match &job.error {
-        Some(e) => (e.message.clone(), e.hint.clone()),
-        None => (
-            format!("the job ended as {}", render::label(&job.state)),
-            None,
-        ),
-    };
-    Err(ClientError::Local {
-        message: format!("{what} failed: {message}"),
-        hint,
-    })
 }
 
 fn sanitize_name(s: &str) -> String {

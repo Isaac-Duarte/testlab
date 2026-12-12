@@ -187,55 +187,75 @@ pub fn parse_condition(
     Ok(c)
 }
 
-/// Resolve a [`SoftwarePackSummary`] by exact slug, case-insensitive name, UUID, or unique UUID prefix.
-pub fn resolve_pack<'a>(
-    packs: &'a [SoftwarePackSummary],
+/// Shared resolver for entities identified by UUID, exact slug, unique case-insensitive name, or
+/// unique UUID prefix.
+fn resolve_by_id_slug_or_name<'a, T>(
+    items: &'a [T],
     query: &str,
-) -> ClientResult<&'a SoftwarePackSummary> {
+    noun: &str,
+    list_hint: &str,
+    slug_noun: &str,
+    fields: impl Fn(&T) -> (Uuid, &str, &str),
+) -> ClientResult<&'a T> {
     if let Ok(id) = query.parse::<Uuid>()
-        && let Some(p) = packs.iter().find(|p| p.id == id)
+        && let Some(item) = items.iter().find(|it| fields(it).0 == id)
     {
-        return Ok(p);
+        return Ok(item);
     }
     let ql = query.trim().to_lowercase();
     if ql.is_empty() {
         return Err(ClientError::local(
-            format!("no software pack matching \"{query}\""),
-            Some("See `labctl pack list`."),
+            format!("no {noun} matching \"{query}\""),
+            Some(list_hint),
         ));
     }
-    if let Some(p) = packs.iter().find(|p| p.slug.to_lowercase() == ql) {
-        return Ok(p);
+    if let Some(item) = items.iter().find(|it| fields(it).1.to_lowercase() == ql) {
+        return Ok(item);
     }
-    let by_name: Vec<_> = packs
+    let by_name: Vec<_> = items
         .iter()
-        .filter(|p| p.name.to_lowercase() == ql)
+        .filter(|it| fields(it).2.to_lowercase() == ql)
         .collect();
     match by_name.as_slice() {
         [one] => return Ok(one),
         [_, ..] => {
             return Err(ClientError::local(
-                format!("\"{query}\" matches more than one software pack"),
-                Some("Use the pack slug or UUID instead."),
+                format!("\"{query}\" matches more than one {noun}"),
+                Some(&format!("Use the {slug_noun} slug or UUID instead.")),
             ));
         }
         [] => {}
     }
-    let by_id: Vec<_> = packs
+    let by_id: Vec<_> = items
         .iter()
-        .filter(|p| p.id.to_string().starts_with(&ql))
+        .filter(|it| fields(it).0.to_string().starts_with(&ql))
         .collect();
     match by_id.as_slice() {
         [one] => Ok(one),
         [] => Err(ClientError::local(
-            format!("no software pack matching \"{query}\""),
-            Some("See `labctl pack list`."),
+            format!("no {noun} matching \"{query}\""),
+            Some(list_hint),
         )),
         _ => Err(ClientError::local(
-            format!("\"{query}\" matches more than one software pack"),
+            format!("\"{query}\" matches more than one {noun}"),
             Some("Use the exact slug or more of the UUID."),
         )),
     }
+}
+
+/// Resolve a [`SoftwarePackSummary`] by exact slug, case-insensitive name, UUID, or unique UUID prefix.
+pub fn resolve_pack<'a>(
+    packs: &'a [SoftwarePackSummary],
+    query: &str,
+) -> ClientResult<&'a SoftwarePackSummary> {
+    resolve_by_id_slug_or_name(
+        packs,
+        query,
+        "software pack",
+        "See `labctl pack list`.",
+        "pack",
+        |p| (p.id, &p.slug, &p.name),
+    )
 }
 
 /// Resolve a [`PackProfile`] by exact UUID, unique case-insensitive name, or unique UUID prefix.
@@ -304,50 +324,14 @@ pub fn resolve_runbook<'a>(
     runbooks: &'a [RunbookScript],
     query: &str,
 ) -> ClientResult<&'a RunbookScript> {
-    if let Ok(id) = query.parse::<Uuid>()
-        && let Some(r) = runbooks.iter().find(|r| r.id == id)
-    {
-        return Ok(r);
-    }
-    let ql = query.trim().to_lowercase();
-    if ql.is_empty() {
-        return Err(ClientError::local(
-            format!("no runbook matching \"{query}\""),
-            Some("See `labctl runbook list`."),
-        ));
-    }
-    if let Some(r) = runbooks.iter().find(|r| r.slug.to_lowercase() == ql) {
-        return Ok(r);
-    }
-    let by_name: Vec<_> = runbooks
-        .iter()
-        .filter(|r| r.name.to_lowercase() == ql)
-        .collect();
-    match by_name.as_slice() {
-        [one] => return Ok(one),
-        [_, ..] => {
-            return Err(ClientError::local(
-                format!("\"{query}\" matches more than one runbook"),
-                Some("Use the runbook slug or UUID instead."),
-            ));
-        }
-        [] => {}
-    }
-    let by_id: Vec<_> = runbooks
-        .iter()
-        .filter(|r| r.id.to_string().starts_with(&ql))
-        .collect();
-    match by_id.as_slice() {
-        [one] => Ok(one),
-        [] => Err(ClientError::local(
-            format!("no runbook matching \"{query}\""),
-            Some("See `labctl runbook list`."),
-        )),
-        _ => Err(ClientError::local(
-            format!("\"{query}\" matches more than one runbook"),
-            Some("Use the exact slug or more of the UUID."),
-        )),
-    }
+    resolve_by_id_slug_or_name(
+        runbooks,
+        query,
+        "runbook",
+        "See `labctl runbook list`.",
+        "runbook",
+        |r| (r.id, &r.slug, &r.name),
+    )
 }
 
 /// Returns `true` when `job` has reached a terminal state.

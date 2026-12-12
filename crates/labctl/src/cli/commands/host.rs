@@ -20,15 +20,15 @@ fn labd_binary() -> PathBuf {
 
 /// Explain why `migrate-storage` cannot run as the current user, if applicable.
 ///
-/// Storage migration copies files owned by `labd` and `qemu`, edits `labd.toml`, and redefines
-/// libvirt domains, so it requires root unless the caller only asked for `--help`.
+/// Storage migration copies files owned by `labd` and edits `labd.toml`, so it requires root
+/// unless the caller only asked for `--help`.
 pub fn migrate_root_problem(euid_is_root: bool, args: &[String]) -> Option<String> {
     let help = args.iter().any(|a| a == "--help" || a == "-h");
     if euid_is_root || help {
         return None;
     }
     Some(
-        "Error: labctl migrate-storage must run as root (it copies files owned by labd and qemu, and changes labd.toml)\n\
+        "Error: labctl migrate-storage must run as root (it copies files owned by labd and changes labd.toml)\n\
          Hint: stop labd (`sudo systemctl stop labd`), then run it with sudo: `sudo labctl migrate-storage ...`. Add --dry-run to see the plan first.\n"
             .to_owned(),
     )
@@ -67,7 +67,7 @@ pub(crate) async fn run_doctor(opts: &probe::Options, json: bool, out: &mut dyn 
     } else {
         let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
         format!(
-            "Testlab doctor: checking that this host is ready for test machines\n\n{}",
+            "Testlab doctor: checking that this controller host is ready for labd\n\n{}",
             doctor::render_text(&results, color)
         )
     };
@@ -76,26 +76,26 @@ pub(crate) async fn run_doctor(opts: &probe::Options, json: bool, out: &mut dyn 
 }
 
 pub(crate) async fn me(ctx: &mut Context<'_>) -> Result<(), ClientError> {
-    let (u, raw) = ctx.client.me().await?;
-    ctx.emit(&raw, render::user(&u));
+    let u = ctx.client.api().me().await?;
+    ctx.emit(&u, render::user(&u));
     Ok(())
 }
 
 pub(crate) async fn capacity(ctx: &mut Context<'_>) -> Result<(), ClientError> {
-    let (c, raw) = ctx.client.capacity().await?;
-    ctx.emit(&raw, render::capacity(&c));
+    let c = ctx.client.api().capacity().await?;
+    ctx.emit(&c, render::capacity(&c));
     Ok(())
 }
 
 pub(crate) async fn nodes(ctx: &mut Context<'_>) -> Result<(), ClientError> {
-    let (ns, raw) = ctx.client.nodes().await?;
-    ctx.emit(&raw, render::nodes(&ns));
+    let ns = ctx.client.api().nodes().await?;
+    ctx.emit(&ns, render::nodes(&ns));
     Ok(())
 }
 
 pub(crate) async fn catalog(ctx: &mut Context<'_>) -> Result<(), ClientError> {
-    let (c, raw) = ctx.client.catalog().await?;
-    ctx.emit(&raw, render::catalog(&c));
+    let c = ctx.client.api().catalog().await?;
+    ctx.emit(&c, render::catalog(&c));
     Ok(())
 }
 
@@ -104,11 +104,11 @@ pub(crate) async fn jobs(
     machine: Option<String>,
 ) -> Result<(), ClientError> {
     let id = match machine {
-        Some(q) => Some(ctx.client.resolve(&q).await?.id),
+        Some(q) => Some(ctx.client.api().resolve(&q).await?.id),
         None => None,
     };
-    let (js, raw) = ctx.client.jobs(id).await?;
-    ctx.emit(&raw, render::jobs(&js));
+    let js = ctx.client.api().jobs(id).await?;
+    ctx.emit(&js, render::jobs(&js));
     Ok(())
 }
 

@@ -20,7 +20,6 @@ use std::io::Write;
 use std::time::Duration;
 
 use lab_core::JobState;
-use serde_json::Value;
 
 use crate::cli::args::Command;
 use crate::client::{Client, ClientError};
@@ -43,7 +42,6 @@ pub(crate) struct Context<'a> {
 /// Parameters describing how to report or await a newly queued `labd` [`lab_core::Job`].
 pub(crate) struct PendingJob<'a> {
     pub job: lab_core::Job,
-    pub raw: Value,
     pub what: &'a str,
     pub wait: bool,
     pub timeout: Duration,
@@ -51,10 +49,9 @@ pub(crate) struct PendingJob<'a> {
 
 impl<'a> PendingJob<'a> {
     /// Construct a [`PendingJob`] using the standard [`WAIT_TIMEOUT`].
-    pub(crate) fn new(job: lab_core::Job, raw: Value, what: &'a str, wait: bool) -> Self {
+    pub(crate) fn new(job: lab_core::Job, what: &'a str, wait: bool) -> Self {
         Self {
             job,
-            raw,
             what,
             wait,
             timeout: WAIT_TIMEOUT,
@@ -62,10 +59,9 @@ impl<'a> PendingJob<'a> {
     }
 
     /// Construct a [`PendingJob`] using the extended [`BUILD_WAIT_TIMEOUT`].
-    pub(crate) fn long(job: lab_core::Job, raw: Value, what: &'a str, wait: bool) -> Self {
+    pub(crate) fn long(job: lab_core::Job, what: &'a str, wait: bool) -> Self {
         Self {
             job,
-            raw,
             what,
             wait,
             timeout: BUILD_WAIT_TIMEOUT,
@@ -73,11 +69,26 @@ impl<'a> PendingJob<'a> {
     }
 }
 
+/// Format a terminal failed/cancelled [`lab_core::Job`] into an actionable [`ClientError`].
+pub(crate) fn job_failure_err(what: &str, job: &lab_core::Job) -> ClientError {
+    let (message, hint) = match &job.error {
+        Some(e) => (e.message.clone(), e.hint.clone()),
+        None => (
+            format!("the job ended as {}", render::label(&job.state)),
+            None,
+        ),
+    };
+    ClientError::Local {
+        message: format!("{what} failed: {message}"),
+        hint,
+    }
+}
+
 impl Context<'_> {
-    /// Write either pretty-printed raw JSON (when `--json` is set) or rendered human text.
-    pub(crate) fn emit(&mut self, raw: &Value, text: String) {
+    /// Write either pretty-printed JSON (when `--json` is set) or rendered human text.
+    pub(crate) fn emit<T: serde::Serialize + ?Sized>(&mut self, val: &T, text: String) {
         let s = if self.json {
-            serde_json::to_string_pretty(raw).unwrap_or_default() + "\n"
+            serde_json::to_string_pretty(val).unwrap_or_default() + "\n"
         } else {
             text
         };
@@ -91,7 +102,6 @@ impl Context<'_> {
     pub(crate) async fn finish_job(&mut self, pending: PendingJob<'_>) -> Result<(), ClientError> {
         let PendingJob {
             job,
-            raw,
             what,
             wait,
             timeout,
@@ -101,29 +111,18 @@ impl Context<'_> {
                 "{what}: queued as job {}. Follow it with `labctl jobs`, or pass --wait.\n",
                 render::short_id(&job.id)
             );
-            self.emit(&raw, text);
+            self.emit(&job, text);
             return Ok(());
         }
         let job = self.client.wait_job(job.id, timeout).await?;
-        let raw = serde_json::to_value(&job).unwrap_or(Value::Null);
         if job.state == JobState::Succeeded {
-            self.emit(&raw, format!("{what}: done.\n"));
+            self.emit(&job, format!("{what}: done.\n"));
             Ok(())
         } else {
             if self.json {
-                self.emit(&raw, String::new());
+                self.emit(&job, String::new());
             }
-            let (message, hint) = match &job.error {
-                Some(e) => (e.message.clone(), e.hint.clone()),
-                None => (
-                    format!("the job ended as {}", render::label(&job.state)),
-                    None,
-                ),
-            };
-            Err(ClientError::Local {
-                message: format!("{what} failed: {message}"),
-                hint,
-            })
+            Err(job_failure_err(what, &job))
         }
     }
 }

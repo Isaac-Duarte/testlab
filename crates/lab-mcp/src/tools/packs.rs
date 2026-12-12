@@ -234,6 +234,65 @@ struct InstallPackArgs {
     timeout_secs: Option<u64>,
 }
 
+async fn resolve_machine_and_pack<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    machine_query: &str,
+    pack_query: &str,
+) -> Result<(lab_core::Machine, lab_core::SoftwarePackSummary), CallToolResult> {
+    let m = resolve_target_machine(client, config, machine_query).await?;
+    let packs = client
+        .packs()
+        .await
+        .map_err(|e| CallToolResult::from_client_error(&e))?;
+    let pack = resolve_pack(&packs, pack_query)
+        .map_err(|e| CallToolResult::from_client_error(&e))?
+        .clone();
+    Ok((m, pack))
+}
+
+async fn finish_pack_job<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    machine_id: Uuid,
+    pack: &lab_core::SoftwarePackSummary,
+    action: Option<&str>,
+    job: lab_core::Job,
+    wait_timeout: Option<std::time::Duration>,
+    progress: Option<&ProgressSink>,
+) -> CallToolResult {
+    let Some(timeout) = wait_timeout else {
+        let mut payload = json!({
+            "machine_id": machine_id,
+            "pack_id": pack.id,
+            "pack_slug": pack.slug,
+            "job": job,
+        });
+        if let Some(a) = action {
+            payload["action"] = json!(a);
+        }
+        return CallToolResult::json(&payload);
+    };
+    match poll_job(client, job.id, timeout, progress).await {
+        Ok((done, logs)) => {
+            let failed = done.state != JobState::Succeeded;
+            let pack_state = fetch_machine_pack(client, machine_id, pack.id).await;
+            let mut payload = json!({
+                "machine_id": machine_id,
+                "pack_id": pack.id,
+                "pack_slug": pack.slug,
+                "pack": pack_state,
+                "job": done,
+                "logs": logs,
+            });
+            if let Some(a) = action {
+                payload["action"] = json!(a);
+            }
+            CallToolResult::json_with_error(&payload, failed)
+        }
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
 pub(super) async fn install_pack<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
@@ -248,25 +307,16 @@ pub(super) async fn install_pack<T: ApiTransport + ?Sized>(
         Ok(t) => t,
         Err(r) => return r,
     };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
+    let (m, pack) = match resolve_machine_and_pack(client, config, &args.machine, &args.pack).await
+    {
+        Ok(pair) => pair,
         Err(r) => return r,
     };
-    let packs = match client.packs().await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    let pack = match resolve_pack(&packs, &args.pack) {
-        Ok(p) => p,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-
     let profile_id = match resolve_optional_profile(client, pack.id, args.profile.as_deref()).await
     {
         Ok(id) => id,
         Err(r) => return r,
     };
-
     let req = InstallPackRequest {
         profile_id,
         options: args.options,
@@ -275,34 +325,16 @@ pub(super) async fn install_pack<T: ApiTransport + ?Sized>(
         Ok(j) => j,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-
-    if !args.wait {
-        return CallToolResult::json(&json!({
-            "machine_id": m.id,
-            "pack_id": pack.id,
-            "pack_slug": pack.slug,
-            "job": job,
-        }));
-    }
-
-    match poll_job(client, job.id, timeout, progress).await {
-        Ok((done, logs)) => {
-            let failed = done.state != JobState::Succeeded;
-            let pack_state = fetch_machine_pack(client, m.id, pack.id).await;
-            CallToolResult::json_with_error(
-                &json!({
-                    "machine_id": m.id,
-                    "pack_id": pack.id,
-                    "pack_slug": pack.slug,
-                    "pack": pack_state,
-                    "job": done,
-                    "logs": logs,
-                }),
-                failed,
-            )
-        }
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    finish_pack_job(
+        client,
+        m.id,
+        &pack,
+        None,
+        job,
+        args.wait.then_some(timeout),
+        progress,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -329,49 +361,25 @@ pub(super) async fn uninstall_pack<T: ApiTransport + ?Sized>(
         Ok(t) => t,
         Err(r) => return r,
     };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
+    let (m, pack) = match resolve_machine_and_pack(client, config, &args.machine, &args.pack).await
+    {
+        Ok(pair) => pair,
         Err(r) => return r,
     };
-    let packs = match client.packs().await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    let pack = match resolve_pack(&packs, &args.pack) {
-        Ok(p) => p,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-
     let job = match client.uninstall_pack(m.id, pack.id).await {
         Ok(j) => j,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    if !args.wait {
-        return CallToolResult::json(&json!({
-            "machine_id": m.id,
-            "pack_id": pack.id,
-            "pack_slug": pack.slug,
-            "job": job,
-        }));
-    }
-    match poll_job(client, job.id, timeout, progress).await {
-        Ok((done, logs)) => {
-            let failed = done.state != JobState::Succeeded;
-            let pack_state = fetch_machine_pack(client, m.id, pack.id).await;
-            CallToolResult::json_with_error(
-                &json!({
-                    "machine_id": m.id,
-                    "pack_id": pack.id,
-                    "pack_slug": pack.slug,
-                    "pack": pack_state,
-                    "job": done,
-                    "logs": logs,
-                }),
-                failed,
-            )
-        }
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    finish_pack_job(
+        client,
+        m.id,
+        &pack,
+        None,
+        job,
+        args.wait.then_some(timeout),
+        progress,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -396,17 +404,10 @@ pub(super) async fn check_pack_health<T: ApiTransport + ?Sized>(
         Ok(a) => a,
         Err(r) => return r,
     };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
+    let (m, pack) = match resolve_machine_and_pack(client, config, &args.machine, &args.pack).await
+    {
+        Ok(pair) => pair,
         Err(r) => return r,
-    };
-    let packs = match client.packs().await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    let pack = match resolve_pack(&packs, &args.pack) {
-        Ok(p) => p,
-        Err(e) => return CallToolResult::from_client_error(&e),
     };
 
     if args.cached {
@@ -432,32 +433,16 @@ pub(super) async fn check_pack_health<T: ApiTransport + ?Sized>(
         Ok(j) => j,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    if !args.wait {
-        return CallToolResult::json(&json!({
-            "machine_id": m.id,
-            "pack_id": pack.id,
-            "pack_slug": pack.slug,
-            "job": job,
-        }));
-    }
-    match poll_job(client, job.id, timeout, progress).await {
-        Ok((done, logs)) => {
-            let failed = done.state != JobState::Succeeded;
-            let pack_state = fetch_machine_pack(client, m.id, pack.id).await;
-            CallToolResult::json_with_error(
-                &json!({
-                    "machine_id": m.id,
-                    "pack_id": pack.id,
-                    "pack_slug": pack.slug,
-                    "pack": pack_state,
-                    "job": done,
-                    "logs": logs,
-                }),
-                failed,
-            )
-        }
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    finish_pack_job(
+        client,
+        m.id,
+        &pack,
+        None,
+        job,
+        args.wait.then_some(timeout),
+        progress,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -486,17 +471,10 @@ pub(super) async fn collect_pack_logs<T: ApiTransport + ?Sized>(
         Ok(t) => t,
         Err(r) => return r,
     };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
+    let (m, pack) = match resolve_machine_and_pack(client, config, &args.machine, &args.pack).await
+    {
+        Ok(pair) => pair,
         Err(r) => return r,
-    };
-    let packs = match client.packs().await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    let pack = match resolve_pack(&packs, &args.pack) {
-        Ok(p) => p,
-        Err(e) => return CallToolResult::from_client_error(&e),
     };
 
     let job = match client.collect_pack_logs(m.id, pack.id).await {
@@ -573,19 +551,11 @@ pub(super) async fn run_pack_action<T: ApiTransport + ?Sized>(
         Ok(t) => t,
         Err(r) => return r,
     };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
+    let (m, pack) = match resolve_machine_and_pack(client, config, &args.machine, &args.pack).await
+    {
+        Ok(pair) => pair,
         Err(r) => return r,
     };
-    let packs = match client.packs().await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    let pack = match resolve_pack(&packs, &args.pack) {
-        Ok(p) => p,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-
     let req = RunPackActionRequest {
         params: args.params,
     };
@@ -596,34 +566,16 @@ pub(super) async fn run_pack_action<T: ApiTransport + ?Sized>(
         Ok(j) => j,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    if !args.wait {
-        return CallToolResult::json(&json!({
-            "machine_id": m.id,
-            "pack_id": pack.id,
-            "pack_slug": pack.slug,
-            "action": args.action,
-            "job": job,
-        }));
-    }
-    match poll_job(client, job.id, timeout, progress).await {
-        Ok((done, logs)) => {
-            let failed = done.state != JobState::Succeeded;
-            let pack_state = fetch_machine_pack(client, m.id, pack.id).await;
-            CallToolResult::json_with_error(
-                &json!({
-                    "machine_id": m.id,
-                    "pack_id": pack.id,
-                    "pack_slug": pack.slug,
-                    "action": args.action,
-                    "pack": pack_state,
-                    "job": done,
-                    "logs": logs,
-                }),
-                failed,
-            )
-        }
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    finish_pack_job(
+        client,
+        m.id,
+        &pack,
+        Some(&args.action),
+        job,
+        args.wait.then_some(timeout),
+        progress,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -720,8 +672,7 @@ pub(super) async fn run_runbook<T: ApiTransport + ?Sized>(
 
 /// Resolve an optional pack profile reference for `pack_id`:
 /// - If `profile_query` is `Some(q)`, resolve within `pack_id`'s profiles (error if missing/ambiguous).
-/// - If `profile_query` is `None`, auto-select the pack's `is_default` profile if present, else the
-///   sole profile if exactly one exists, else `None`.
+/// - If `profile_query` is `None`, auto-select the sole profile if exactly one exists, else `None`.
 pub(super) async fn resolve_optional_profile<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     pack_id: Uuid,

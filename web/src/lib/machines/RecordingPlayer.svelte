@@ -4,6 +4,7 @@
 	// speeds (0.5x, 1x, 2x, 4x), responsive canvas scaling, and `.guac` download.
 	import { api } from '#lib/api/client.js';
 	import type { ConsoleRecording } from '#lib/api/types/ConsoleRecording.js';
+	import TrajectoryTimeline from '#lib/components/cua/TrajectoryTimeline.svelte';
 	import Guacamole, { type SessionRecording } from '#lib/console/guacamole.js';
 	import {
 		advancePlaybackPosition,
@@ -121,6 +122,16 @@
 			lastSpeedTick = Date.now();
 		}
 		p.seek(target);
+	}
+
+	function seekToOffset(raw: number) {
+		if (player && durationMs > 0) {
+			scrub(raw);
+			return;
+		}
+		const target = Math.max(0, Math.round(Number.isFinite(raw) ? raw : 0));
+		positionMs = target;
+		player?.seek(target);
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
@@ -312,6 +323,8 @@
 			{/each}
 		</div>
 	</div>
+
+	<TrajectoryTimeline recordingId={recording.id} currentMs={positionMs} onseek={seekToOffset} />
 </section>
 
 <style>

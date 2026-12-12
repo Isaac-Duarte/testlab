@@ -6,7 +6,7 @@
 //! before returning the handle and reconnects transparently if the connection dropped.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use lab_core::{LabError, LabResult};
 use virt::connect::Connect;
@@ -28,6 +28,7 @@ pub(crate) struct Inner {
     pub(crate) cfg: LibvirtConfig,
     pub(crate) firmware: FirmwareSet,
     pub(crate) conn: Mutex<Option<Connect>>,
+    pub(crate) input_state: Arc<crate::input::InputState>,
 }
 
 /// Open a new libvirt connection to `uri`.

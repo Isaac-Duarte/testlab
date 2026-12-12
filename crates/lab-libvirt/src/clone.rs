@@ -4,16 +4,20 @@
 //! qcow2 backing file. Parent and child are completely independent after cloning so mutating,
 //! snapshotting, or deleting the parent can never corrupt or break the child.
 //!
-//! Three source modes are supported:
+//! Four source modes are supported:
 //! 1. **Stopped machine, current state** (`snapshot: None`, inactive): uses instant filesystem
 //!    reflink copy (`cp --reflink=auto --sparse=always`) when the disk is qcow2 with no internal
 //!    snapshots and no backing file inside `machines_dir`; otherwise extracts only the delta
 //!    against the immutable golden base via `qemu-img convert -O qcow2 [-B <golden_base>]`.
-//! 2. **Specific internal snapshot** (`snapshot: Some(name)`, running or stopped): extracts the
-//!    snapshot's delta against the immutable golden base via
+//! 2. **Hibernated warm checkpoint** (`!running && has_managed_save`): the source VM's disks are
+//!    quiescent on disk and cloned via reflink/delta extraction into a completely independent
+//!    child with a fresh domain UUID and fresh MAC address (never mutating or sharing the
+//!    parent's managed-save memory image, avoiding DHCP/ARP collisions per ADR-0005).
+//! 3. **Specific internal snapshot** (`snapshot: Some(name)`, running, stopped, or hibernated):
+//!    extracts the snapshot's delta against the immutable golden base via
 //!    `qemu-img convert -U -f qcow2 -l snapshot.name=<name> -O qcow2 [-B <golden_base>]`.
-//! 3. **Running machine, current state** (`snapshot: None`, active): creates a temporary internal
-//!    snapshot (`_tl-fork-<8hex>`), extracts disks and NVRAM as in (2), and unconditionally
+//! 4. **Running machine, current state** (`snapshot: None`, active): creates a temporary internal
+//!    snapshot (`_tl-fork-<8hex>`), extracts disks and NVRAM as in (3), and unconditionally
 //!    deletes the temporary snapshot in a cleanup guard (even on error).
 
 use std::path::{Path, PathBuf};
@@ -26,13 +30,83 @@ use virt::error::ErrorNumber;
 use virt::sys;
 
 use crate::clone_xml::{self, CloneXmlParams};
-use crate::connection::{Inner, has_managed_save, hibernated_conflict, is_active, lookup_for};
+use crate::connection::{Inner, has_managed_save, is_active, lookup_for};
 use crate::disk::{self, DetailedImageInfo};
 use crate::error::from_virt;
 use crate::guard::{self, Access};
 use crate::inspect;
 use crate::storage::{self, ConvertOpts};
 use crate::xml;
+
+/// Source domain execution state observed before cloning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloneSourceState {
+    /// Inactive domain with no managed save image (standard cold/golden checkpoint).
+    Stopped,
+    /// Inactive domain with a libvirt managed save image (hibernated warm checkpoint).
+    ///
+    /// Its qcow2 disks are quiescent on disk and can be reflink-cloned or snapshot-forked into an
+    /// independent child with a fresh UUID and MAC address without touching or sharing the
+    /// parent's saved memory image.
+    Hibernated,
+    /// Active domain; current-state clones take a temporary internal snapshot (`_tl-fork-*`).
+    Running,
+}
+
+impl CloneSourceState {
+    pub(crate) const fn from_flags(running: bool, managed_save: bool) -> Self {
+        if running {
+            Self::Running
+        } else if managed_save {
+            Self::Hibernated
+        } else {
+            Self::Stopped
+        }
+    }
+
+    pub(crate) const fn is_running(self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    pub(crate) const fn is_hibernated(self) -> bool {
+        matches!(self, Self::Hibernated)
+    }
+
+    pub(crate) const fn needs_temp_snapshot(self, snapshot: Option<&str>) -> bool {
+        matches!(self, Self::Running) && snapshot.is_none()
+    }
+}
+
+/// Ensure a freshly reflinked child disk or NVRAM file is owner-writable even when cloned from
+/// an immutable read-only (`0444`) golden checkpoint file.
+fn ensure_owner_writable(path: &Path) -> LabResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = std::fs::metadata(path).map_err(|e| {
+            LabError::backend(
+                format!("couldn't stat cloned file {}: {e}", path.display()),
+                None,
+            )
+        })?;
+        let mode = meta.permissions().mode();
+        if mode & 0o200 == 0 {
+            let mut perms = meta.permissions();
+            perms.set_mode(mode | 0o200);
+            std::fs::set_permissions(path, perms).map_err(|e| {
+                LabError::backend(
+                    format!("couldn't mark cloned file {} writable: {e}", path.display()),
+                    None,
+                )
+            })?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
 
 fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
@@ -157,10 +231,11 @@ pub(crate) fn clone_disk_file(
         )?;
     } else if !running && info.format == "qcow2" && info.snapshots.is_empty() && !has_unsafe_backing
     {
-        // Fast path: stopped VM with no internal snapshots and either no backing file or an
-        // immutable golden base outside `machines_root`. Reflink is O(1) CoW on XFS/Btrfs/
-        // bcachefs and falls back to an independent sparse copy on ext4.
+        // Fast path: stopped or hibernated VM with no internal snapshots and either no backing
+        // file or an immutable golden base outside `machines_root`. Reflink is O(1) CoW on
+        // XFS/Btrfs/bcachefs and falls back to an independent sparse copy on ext4.
         storage::reflink_or_copy(src, dst)?;
+        ensure_owner_writable(dst)?;
         progress(1.0);
     } else {
         // Strip internal snapshots (or flatten external/raw backing chains inside `machines_root`),
@@ -212,6 +287,7 @@ pub(crate) fn clone_nvram_file(
         )?;
     } else if !running && info.format == "qcow2" && info.snapshots.is_empty() && !has_backing {
         storage::reflink_or_copy(src, dst)?;
+        ensure_owner_writable(dst)?;
     } else {
         storage::convert(
             src,
@@ -322,13 +398,10 @@ pub(crate) fn clone_blocking(
     }
 
     let dom = lookup_for(inner, conn, src_name, Access::Use)?;
-    let running = is_active(&dom, src_name)?;
-    if !running && has_managed_save(&dom) {
-        return Err(hibernated_conflict(
-            src_name,
-            "Resume it or use Force stop to discard its saved state before cloning.",
-        ));
-    }
+    let source_state =
+        CloneSourceState::from_flags(is_active(&dom, src_name)?, has_managed_save(&dom));
+    let running = source_state.is_running();
+    let hibernated = source_state.is_hibernated();
 
     if let Some(net) = spec
         .network
@@ -455,7 +528,7 @@ pub(crate) fn clone_blocking(
 
     let mut created_files: Vec<PathBuf> = Vec::new();
     let result = (|| -> LabResult<()> {
-        let mut temp_guard = if spec.snapshot.is_none() && running {
+        let mut temp_guard = if source_state.needs_temp_snapshot(spec.snapshot.as_deref()) {
             progress(0.05);
             Some(TempSnapshotGuard::create(&dom, src_name)?)
         } else {
@@ -569,6 +642,7 @@ pub(crate) fn clone_blocking(
         target = %dst_name,
         snapshot = ?spec.snapshot,
         running,
+        hibernated,
         "cloned machine"
     );
     Ok(dst_name.clone())
@@ -859,5 +933,147 @@ mod tests {
             "2M",
         ]);
         assert!(assert_independent_backing(&broken_disk, &machines_root).is_err());
+    }
+
+    #[test]
+    fn clone_source_state_allows_stopped_and_hibernated_checkpoints_without_temp_snapshot() {
+        let stopped = CloneSourceState::from_flags(false, false);
+        assert_eq!(stopped, CloneSourceState::Stopped);
+        assert!(!stopped.is_running());
+        assert!(!stopped.is_hibernated());
+        assert!(!stopped.needs_temp_snapshot(None));
+        assert!(!stopped.needs_temp_snapshot(Some("auth-ready")));
+
+        let hibernated = CloneSourceState::from_flags(false, true);
+        assert_eq!(hibernated, CloneSourceState::Hibernated);
+        assert!(!hibernated.is_running());
+        assert!(hibernated.is_hibernated());
+        assert!(!hibernated.needs_temp_snapshot(None));
+        assert!(!hibernated.needs_temp_snapshot(Some("auth-ready")));
+
+        let running = CloneSourceState::from_flags(true, false);
+        assert_eq!(running, CloneSourceState::Running);
+        assert!(running.is_running());
+        assert!(!running.is_hibernated());
+        assert!(running.needs_temp_snapshot(None));
+        assert!(!running.needs_temp_snapshot(Some("auth-ready")));
+    }
+
+    #[test]
+    fn immutable_readonly_checkpoint_disk_reflinks_to_writable_independent_child() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let images_dir = tmp.path().join("images");
+        let machines_dir = tmp.path().join("machines");
+        let checkpoint_dir = machines_dir.join("tl-checkpoint");
+        let child_dir = machines_dir.join("tl-child");
+        for d in [&images_dir, &checkpoint_dir, &child_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let golden = images_dir.join("golden.qcow2");
+        let checkpoint_disk = checkpoint_dir.join("disk0.qcow2");
+        let child_disk = child_dir.join("disk0.qcow2");
+
+        run_qemu_img(&["create", "-f", "qcow2", golden.to_str().unwrap(), "2M"]);
+        run_qemu_img(&[
+            "create",
+            "-f",
+            "qcow2",
+            "-F",
+            "qcow2",
+            "-b",
+            golden.to_str().unwrap(),
+            checkpoint_disk.to_str().unwrap(),
+        ]);
+
+        // Mark the golden checkpoint disk read-only (immutable checkpoint).
+        #[cfg(unix)]
+        std::fs::set_permissions(&checkpoint_disk, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let base = clone_disk_file(
+            &checkpoint_disk,
+            &child_disk,
+            &machines_dir.canonicalize().unwrap(),
+            None,
+            false,
+            &|_| {},
+        )
+        .unwrap();
+
+        assert_eq!(base, Some(golden.canonicalize().unwrap()));
+        // Child disk must be owner-writable while source checkpoint stays untouched and read-only.
+        #[cfg(unix)]
+        {
+            let child_mode = std::fs::metadata(&child_disk).unwrap().permissions().mode();
+            assert_ne!(child_mode & 0o200, 0, "cloned disk must be writable");
+            let src_mode = std::fs::metadata(&checkpoint_disk)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(src_mode & 0o200, 0, "source checkpoint must stay read-only");
+            // Restore permissions so tempdir cleanup succeeds everywhere.
+            std::fs::set_permissions(&checkpoint_disk, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        storage::check(&child_disk).unwrap();
+        assert_independent_backing(&child_disk, &machines_dir.canonicalize().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_outside_machines_dir_pointing_into_machines_dir_is_flattened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside");
+        let machines_dir = tmp.path().join("machines");
+        let parent_dir = machines_dir.join("tl-parent");
+        let child_dir = machines_dir.join("tl-child");
+        for d in [&outside_dir, &parent_dir, &child_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mutable_disk = parent_dir.join("mutable.qcow2");
+        let symlink_escape = outside_dir.join("sneaky.qcow2");
+        let parent_overlay = parent_dir.join("disk0.qcow2");
+        let child_disk = child_dir.join("disk0.qcow2");
+
+        run_qemu_img(&[
+            "create",
+            "-f",
+            "qcow2",
+            mutable_disk.to_str().unwrap(),
+            "2M",
+        ]);
+        std::os::unix::fs::symlink(&mutable_disk, &symlink_escape).unwrap();
+        run_qemu_img(&[
+            "create",
+            "-f",
+            "qcow2",
+            "-F",
+            "qcow2",
+            "-b",
+            symlink_escape.to_str().unwrap(),
+            parent_overlay.to_str().unwrap(),
+        ]);
+
+        let machines_root = machines_dir.canonicalize().unwrap();
+        assert!(assert_independent_backing(&parent_overlay, &machines_root).is_err());
+
+        // Cloning MUST flatten rather than link through the symlink into machines_root.
+        let base = clone_disk_file(
+            &parent_overlay,
+            &child_disk,
+            &machines_root,
+            None,
+            false,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(base, None);
+        assert_independent_backing(&child_disk, &machines_root).unwrap();
+        assert_eq!(
+            disk::detailed_info(&child_disk).unwrap().backing_filename,
+            None
+        );
     }
 }

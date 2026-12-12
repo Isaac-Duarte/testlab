@@ -23,10 +23,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lab_core::procfs::parse_meminfo;
 use lab_core::{
-    CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, DiscoveredMachine, DomainSample,
-    ExecOutput, LabError, LabResult, MachineExport, MachineState, MouseInputEvent, NetworkPlan,
-    NicInfo, NodeCapabilities, NodeCapacity, ProgressFn, Provider, ProviderKind, Resources,
-    Snapshot,
+    CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, DiscoveredMachine, DisplayGeometry,
+    DomainSample, ExecOutput, GuestActRequest, GuestActResponse, KeyChordStep, LabError, LabResult,
+    MachineExport, MachineState, MouseInputEvent, MouseStep, NetworkPlan, NicInfo,
+    NodeCapabilities, NodeCapacity, ProgressFn, Provider, ProviderKind, Resources, Snapshot,
 };
 use lab_node::client::{ConsoleDialer, NodeHooks, NodeMetricsProbe, WelcomeInfo};
 use lab_node::protocol::RpcError;
@@ -440,6 +440,41 @@ impl Provider for GatedLibvirtProvider {
         self.require_ready()?.send_mouse(backend_ref, events).await
     }
 
+    async fn send_key_sequence(
+        &self,
+        backend_ref: &str,
+        steps: &[KeyChordStep],
+        default_delay_ms: u32,
+    ) -> LabResult<()> {
+        self.require_ready()?
+            .send_key_sequence(backend_ref, steps, default_delay_ms)
+            .await
+    }
+
+    async fn send_mouse_sequence(&self, backend_ref: &str, steps: &[MouseStep]) -> LabResult<()> {
+        self.require_ready()?
+            .send_mouse_sequence(backend_ref, steps)
+            .await
+    }
+
+    async fn display_geometry(&self, backend_ref: &str) -> LabResult<DisplayGeometry> {
+        self.require_ready()?.display_geometry(backend_ref).await
+    }
+
+    async fn release_all_inputs(&self, backend_ref: &str) -> LabResult<()> {
+        self.require_ready()?.release_all_inputs(backend_ref).await
+    }
+
+    async fn execute_guest_act(
+        &self,
+        backend_ref: &str,
+        req: &GuestActRequest,
+    ) -> LabResult<GuestActResponse> {
+        self.require_ready()?
+            .execute_guest_act(backend_ref, req)
+            .await
+    }
+
     async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
         self.require_ready()?.export_size(backend_ref).await
     }
@@ -818,6 +853,40 @@ mod tests {
         let err = gated.list().await.unwrap_err();
         assert_eq!(err.code(), "conflict");
         assert!(err.to_string().contains("Welcome.labd_instance_id"));
+
+        // New CUA RPCs are also gated before Welcome.
+        assert_eq!(
+            gated
+                .send_key_sequence("tl-vm", &[KeyChordStep::press(vec![28])], 0)
+                .await
+                .unwrap_err()
+                .code(),
+            "conflict"
+        );
+        assert_eq!(
+            gated
+                .send_mouse_sequence("tl-vm", &[])
+                .await
+                .unwrap_err()
+                .code(),
+            "conflict"
+        );
+        assert_eq!(
+            gated.display_geometry("tl-vm").await.unwrap_err().code(),
+            "conflict"
+        );
+        assert_eq!(
+            gated.release_all_inputs("tl-vm").await.unwrap_err().code(),
+            "conflict"
+        );
+        assert_eq!(
+            gated
+                .execute_guest_act("tl-vm", &GuestActRequest::default())
+                .await
+                .unwrap_err()
+                .code(),
+            "conflict"
+        );
 
         // Dialer also refuses before Welcome.
         let dialer = LibvirtConsoleDialer::new(gated.clone());

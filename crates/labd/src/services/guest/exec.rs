@@ -7,7 +7,7 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use super::{load_running_guest, session, truncate_utf8};
+use super::{load_running_guest, require_hitl_unpaused, session, truncate_utf8};
 use crate::auth::CurrentUser;
 use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
@@ -112,8 +112,10 @@ pub(crate) async fn exec_command(
     }
 
     let m = load_running_guest(st, user, id).await?;
+    require_hitl_unpaused(st, m.id).await?;
     let resolved_shell = req.shell.resolve(m.os)?;
     let provider = node_for_machine(st, &m).await?.provider();
+    let scrub = crate::packs::scrub::all_secrets(st, Some(m.id)).await;
 
     let out = match session::run_guest_command(
         st,
@@ -128,14 +130,13 @@ pub(crate) async fn exec_command(
     .await
     {
         Ok(out) => out,
-        Err(e) => return Err(crate::guest::explain_no_agent(st, &m, e).await),
+        Err(e) => {
+            let explained = crate::guest::explain_no_agent(st, &m, e).await;
+            return Err(scrub.err(explained));
+        }
     };
 
-    let qga_truncated =
-        out.stdout.ends_with(QGA_TRUNCATED_MARKER) || out.stderr.ends_with(QGA_TRUNCATED_MARKER);
-    let (stdout, out_trunc) = truncate_utf8(out.stdout, MAX_EXEC_OUTPUT_BYTES);
-    let (stderr, err_trunc) = truncate_utf8(out.stderr, MAX_EXEC_OUTPUT_BYTES);
-    let truncated = qga_truncated || out_trunc || err_trunc;
+    let resp = build_scrubbed_exec_response(&out, &scrub);
 
     audit(
         st,
@@ -146,18 +147,30 @@ pub(crate) async fn exec_command(
             "command": preview_command(&req.command, &req.args, is_shell),
             "shell": resolved_shell.map_or("direct", lab_core::ExecShell::as_str),
             "interactive": req.interactive,
-            "exit_code": out.exit_code,
-            "truncated": truncated,
+            "exit_code": resp.exit_code,
+            "truncated": resp.truncated,
         }),
     )
     .await?;
 
-    Ok(GuestExecResponse {
+    Ok(resp)
+}
+
+fn build_scrubbed_exec_response(
+    out: &lab_core::ExecOutput,
+    scrub: &crate::packs::scrub::Scrub,
+) -> GuestExecResponse {
+    let qga_truncated =
+        out.stdout.ends_with(QGA_TRUNCATED_MARKER) || out.stderr.ends_with(QGA_TRUNCATED_MARKER);
+    let (stdout, out_trunc) = truncate_utf8(scrub.text(&out.stdout), MAX_EXEC_OUTPUT_BYTES);
+    let (stderr, err_trunc) = truncate_utf8(scrub.text(&out.stderr), MAX_EXEC_OUTPUT_BYTES);
+    let truncated = qga_truncated || out_trunc || err_trunc;
+    GuestExecResponse {
         exit_code: out.exit_code,
         stdout,
         stderr,
         truncated,
-    })
+    }
 }
 
 /// Poll `guest-ping` until the running machine's QEMU guest agent responds or the timeout elapses.
@@ -244,5 +257,32 @@ mod tests {
         let preview = preview_command(&long, &[], true);
         assert!(preview.ends_with('…'));
         assert_eq!(preview.chars().count(), AUDIT_COMMAND_PREVIEW_CHARS + 1);
+    }
+
+    #[test]
+    fn exec_response_scrubs_secrets_from_stdout_stderr_and_errors() {
+        let scrub = crate::packs::scrub::Scrub::from_values(vec![
+            "SuperSecretGuestPassword!".into(),
+            "PACK_API_TOKEN_987654".into(),
+        ]);
+        let resp = build_scrubbed_exec_response(
+            &lab_core::ExecOutput {
+                exit_code: 0,
+                stdout: "token=PACK_API_TOKEN_987654 ok\n".into(),
+                stderr: "auth failed for SuperSecretGuestPassword!\n".into(),
+            },
+            &scrub,
+        );
+        assert!(!resp.stdout.contains("PACK_API_TOKEN_987654"));
+        assert!(resp.stdout.contains("<redacted>"));
+        assert!(!resp.stderr.contains("SuperSecretGuestPassword!"));
+        assert!(resp.stderr.contains("<redacted>"));
+
+        let err = scrub.err(LabError::backend(
+            "failed with PACK_API_TOKEN_987654",
+            Some("check SuperSecretGuestPassword!"),
+        ));
+        assert!(!err.to_string().contains("PACK_API_TOKEN_987654"));
+        assert!(!err.hint().unwrap().contains("SuperSecretGuestPassword!"));
     }
 }

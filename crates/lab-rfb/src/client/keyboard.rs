@@ -1,0 +1,213 @@
+//! RFB keyboard input injection, key-event encoding, and RAII held-input cleanup.
+
+use std::time::Duration;
+
+use lab_core::{KeyAction, KeyChordStep};
+
+use super::pointer::encode_pointer_event;
+use super::{MSG_KEY_EVENT, RfbClient};
+use crate::keysym::chord_to_keysyms;
+use crate::{RfbError, RfbKeyEvent};
+
+impl Drop for RfbClient {
+    fn drop(&mut self) {
+        if self.held_keysyms.is_empty() && self.pointer_state.button_mask == 0 {
+            return;
+        }
+        let mut buf = Vec::with_capacity(self.held_keysyms.len() * 8 + 6);
+        for &ks in self.held_keysyms.iter().rev() {
+            buf.extend_from_slice(&encode_key_event(ks, false));
+        }
+        if self.pointer_state.button_mask != 0 {
+            buf.extend_from_slice(&encode_pointer_event(
+                0,
+                self.pointer_state.x,
+                self.pointer_state.y,
+            ));
+        }
+        // Non-blocking best-effort flush directly to the OS loopback socket buffer so a dropped
+        // or cancelled session never leaves stuck modifiers or pressed mouse buttons.
+        let _ = self.reader.get_ref().try_write(&buf);
+        self.held_keysyms.clear();
+        self.pointer_state.button_mask = 0;
+    }
+}
+
+impl RfbClient {
+    /// Send a single RFB `KeyEvent` (type 4) and update held-keysym tracking.
+    pub async fn send_key_event(&mut self, keysym: u32, down: bool) -> Result<(), RfbError> {
+        let frame = encode_key_event(keysym, down);
+        self.write_and_flush(&frame).await?;
+        self.record_key_state(keysym, down);
+        Ok(())
+    }
+
+    /// Send an explicit sequence of RFB `KeyEvent`s in order, updating held-keysym tracking.
+    pub async fn send_key_events(&mut self, events: &[RfbKeyEvent]) -> Result<(), RfbError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::with_capacity(events.len() * 8);
+        for ev in events {
+            buf.extend_from_slice(&encode_key_event(ev.keysym, ev.down));
+        }
+        self.write_and_flush(&buf).await?;
+        for ev in events {
+            self.record_key_state(ev.keysym, ev.down);
+        }
+        Ok(())
+    }
+
+    /// Press a simultaneous Linux evdev key chord (`VIR_KEYCODE_SET_LINUX`) in modifier-first order,
+    /// hold for `hold`, and release in reverse order.
+    ///
+    /// If any write fails mid-chord, any keysyms already pressed are immediately released on a
+    /// best-effort basis so modifiers never stick.
+    pub async fn send_key_chord(
+        &mut self,
+        evdev_codes: &[u32],
+        hold: Duration,
+    ) -> Result<(), RfbError> {
+        if evdev_codes.is_empty() {
+            return Ok(());
+        }
+        let keysyms = chord_to_keysyms(evdev_codes)?;
+        let mut pressed_here = Vec::with_capacity(keysyms.len());
+
+        for &ks in &keysyms {
+            if let Err(err) = self.send_key_event(ks, true).await {
+                let _ = self.release_keysyms_reverse(&pressed_here).await;
+                return Err(err);
+            }
+            pressed_here.push(ks);
+        }
+
+        if !hold.is_zero() {
+            tokio::time::sleep(hold).await;
+        }
+
+        self.release_keysyms_reverse(&pressed_here).await
+    }
+
+    /// Send a sequence of Linux evdev key chords with per-chord `hold` and inter-chord `delay`.
+    pub async fn send_key_sequence(
+        &mut self,
+        chords: &[Vec<u32>],
+        hold: Duration,
+        delay: Duration,
+    ) -> Result<(), RfbError> {
+        for (idx, chord) in chords.iter().enumerate() {
+            self.send_key_chord(chord, hold).await?;
+            if !delay.is_zero() && idx + 1 < chords.len() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute a sequence of [`KeyChordStep`]s (`Press`, `Down`, `Up`, `Hold`) with per-step
+    /// optional delays (falling back to `default_delay`) and held-keysym tracking.
+    pub async fn send_key_chord_steps(
+        &mut self,
+        steps: &[KeyChordStep],
+        default_hold: Duration,
+        default_delay: Duration,
+    ) -> Result<(), RfbError> {
+        for (idx, step) in steps.iter().enumerate() {
+            if !step.keycodes.is_empty() {
+                match step.action {
+                    KeyAction::Press => {
+                        self.send_key_chord(&step.keycodes, default_hold).await?;
+                    }
+                    KeyAction::Hold { hold_ms } => {
+                        self.send_key_chord(
+                            &step.keycodes,
+                            Duration::from_millis(u64::from(hold_ms)),
+                        )
+                        .await?;
+                    }
+                    KeyAction::Down => {
+                        let keysyms = chord_to_keysyms(&step.keycodes)?;
+                        let mut pressed_here = Vec::with_capacity(keysyms.len());
+                        for &ks in &keysyms {
+                            if let Err(err) = self.send_key_event(ks, true).await {
+                                let _ = self.release_keysyms_reverse(&pressed_here).await;
+                                return Err(err);
+                            }
+                            pressed_here.push(ks);
+                        }
+                    }
+                    KeyAction::Up => {
+                        let keysyms = chord_to_keysyms(&step.keycodes)?;
+                        self.release_keysyms_reverse(&keysyms).await?;
+                    }
+                }
+            }
+            if idx + 1 < steps.len() {
+                let pause = step
+                    .delay_ms
+                    .map_or(default_delay, |ms| Duration::from_millis(u64::from(ms)));
+                if !pause.is_zero() {
+                    tokio::time::sleep(pause).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Release all currently held keysyms in reverse order.
+    pub async fn release_all_keys(&mut self) -> Result<(), RfbError> {
+        let held = std::mem::take(&mut self.held_keysyms);
+        if held.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::with_capacity(held.len() * 8);
+        for &ks in held.iter().rev() {
+            buf.extend_from_slice(&encode_key_event(ks, false));
+        }
+        self.write_and_flush(&buf).await
+    }
+
+    /// Release all held keysyms and any held mouse buttons at the current pointer coordinates.
+    pub async fn release_all_inputs(&mut self) -> Result<(), RfbError> {
+        let key_res = self.release_all_keys().await;
+        let ptr_res = if self.pointer_state.button_mask != 0 {
+            self.send_pointer_event(0, self.pointer_state.x, self.pointer_state.y)
+                .await
+        } else {
+            Ok(())
+        };
+        key_res.and(ptr_res)
+    }
+
+    async fn release_keysyms_reverse(&mut self, keysyms: &[u32]) -> Result<(), RfbError> {
+        if keysyms.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::with_capacity(keysyms.len() * 8);
+        for &ks in keysyms.iter().rev() {
+            buf.extend_from_slice(&encode_key_event(ks, false));
+        }
+        let res = self.write_and_flush(&buf).await;
+        for &ks in keysyms.iter().rev() {
+            self.record_key_state(ks, false);
+        }
+        res
+    }
+
+    fn record_key_state(&mut self, keysym: u32, down: bool) {
+        if down {
+            if !self.held_keysyms.contains(&keysym) {
+                self.held_keysyms.push(keysym);
+            }
+        } else {
+            self.held_keysyms.retain(|&k| k != keysym);
+        }
+    }
+}
+
+/// Encode an 8-byte RFB `KeyEvent` (message type 4).
+pub const fn encode_key_event(keysym: u32, down: bool) -> [u8; 8] {
+    let ks = keysym.to_be_bytes();
+    [MSG_KEY_EVENT, down as u8, 0, 0, ks[0], ks[1], ks[2], ks[3]]
+}

@@ -881,12 +881,13 @@ pub fn check_api_token_route(
     // discovery is allowed for `lab:read` OR `lab:packs` per §9.7).
     let allowed_scopes: Option<&[TokenScope]> = match (method.as_str(), segs.as_slice()) {
         // Hard-blocked routes (never allowed for Bearer tokens, even for admins).
-        // Includes §8.1 + ADR-0008 §9.7 compute node admin mutations and pack/profile/runbook
-        // authoring, import, export, GitOps sync, artifact upload/download, and secret reveal.
+        // Includes §8.1 + ADR-0008 §9.7 compute node admin mutations, ADR-0006 HITL human
+        // takeover/resume, recording playback/deletion, and pack/profile/runbook authoring,
+        // import, export, GitOps sync, artifact upload/download, and secret reveal.
         (
             _,
             [
-                "auth" | "tokens" | "users" | "team" | "settings" | "audit" | "recordings",
+                "auth" | "tokens" | "users" | "team" | "settings" | "audit",
                 ..,
             ]
             | ["nodes", "join-tokens", ..]
@@ -902,30 +903,36 @@ pub fn check_api_token_route(
             ["packs" | "runbooks", _, "export"]
             | ["machines", _, "login" | "audit"]
             | ["console", "ws"]
+            | ["recordings", _, "stream"]
             | ["images", "logs", _],
         )
         | (
             "POST",
             ["machines", _, "console" | "archive" | "restore"]
+            | ["machines", _, "hitl", _, "takeover" | "resume"]
             | ["images", "download" | "register" | "build" | "restore"]
             | ["images", _, "backup"]
             | ["images", "builds", _, "console"],
         )
+        | ("DELETE", ["recordings", _])
         | ("DELETE" | "PATCH", ["images", _]) => return blocked(),
 
-        // Guest inspection & execution (`lab:guest`).
+        // Guest inspection, execution, CUA input, HITL request, and headless recording (`lab:guest`).
         (
             "POST",
             [
                 "machines",
                 _,
-                "exec" | "unlock" | "keys" | "mouse" | "ui-tree" | "clipboard",
+                "exec" | "unlock" | "keys" | "mouse" | "release-inputs" | "ui-tree"
+                | "focus-window" | "act" | "wait-for" | "clipboard" | "type-secret",
             ]
-            | ["machines", _, "files", "push" | "pull"],
+            | ["machines", _, "files", "push" | "pull"]
+            | ["machines", _, "hitl", "request"]
+            | ["machines", _, "recordings", "headless", "start" | "stop"],
         )
         | ("GET", ["machines", _, "screenshot"]) => Some(&[TokenScope::Guest]),
 
-        // Curated software packs & runbooks execution (`lab:packs`).
+        // Curated software packs, runbooks & verifier runbook execution (`lab:packs`).
         (
             "POST",
             [
@@ -936,7 +943,8 @@ pub fn check_api_token_route(
                 "install" | "uninstall" | "check" | "logs" | "guided-step" | "guided-complete",
             ]
             | ["machines", _, "packs", _, "actions", _]
-            | ["machines", _, "runbooks", _, "run"],
+            | ["machines", _, "runbooks", _, "run"]
+            | ["machines", _, "verify-runbook"],
         )
         | (
             "GET",
@@ -983,7 +991,13 @@ pub fn check_api_token_route(
             | ["me", "tour"]
             | ["host", "capacity" | "lifecycle"]
             | ["nodes" | "machines" | "jobs", _]
-            | ["machines", _, "snapshots" | "recordings" | "jobs"]
+            | [
+                "machines",
+                _,
+                "snapshots" | "recordings" | "jobs" | "hitl" | "trajectory",
+            ]
+            | ["machines", _, "hitl", _]
+            | ["recordings", _, "trajectory"]
             | ["jobs", _, "log"]
             | ["images", "backups"],
         ) => Some(&[TokenScope::Read]),
@@ -1006,6 +1020,34 @@ pub fn check_api_token_route(
         ));
     }
     Ok(())
+}
+
+/// Rate-limit bucket selected for `POST /api/*` routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostRateLimitBucket {
+    MachineCreate,
+    GuestExec,
+    GuestInput,
+}
+
+/// Classify a normalized `/api/*`-stripped `POST` path into its per-actor rate-limit bucket.
+///
+/// `GET /machines/{id}/screenshot` is intentionally excluded (unthrottled).
+pub(crate) fn classify_post_rate_limit(norm_path: &str) -> Option<PostRateLimitBucket> {
+    if norm_path == "/machines"
+        || norm_path == "/machines/batch"
+        || (norm_path.starts_with("/machines/") && norm_path.ends_with("/clone"))
+    {
+        return Some(PostRateLimitBucket::MachineCreate);
+    }
+    let rest = norm_path.strip_prefix("/machines/")?;
+    let (_id, action) = rest.split_once('/')?;
+    match action {
+        "exec" | "unlock" => Some(PostRateLimitBucket::GuestExec),
+        "mouse" | "keys" | "release-inputs" | "ui-tree" | "focus-window" | "act" | "wait-for"
+        | "clipboard" | "type-secret" => Some(PostRateLimitBucket::GuestInput),
+        _ => None,
+    }
 }
 
 fn too_many_requests(retry_after_secs: u64, message: &str) -> Response {
@@ -1106,29 +1148,32 @@ pub async fn require_user(
     let path = req.uri().path();
     let norm_path = path.strip_prefix("/api").unwrap_or(path);
     if *req.method() == Method::POST {
-        if (norm_path == "/machines"
-            || norm_path == "/machines/batch"
-            || (norm_path.starts_with("/machines/") && norm_path.ends_with("/clone")))
-            && let Err(retry) = st.ratelimit.machine_create.check(&actor_key)
-        {
-            return Ok(too_many_requests(
-                retry,
-                "Too many machine creation requests",
-            ));
-        }
-        if norm_path.starts_with("/machines/")
-            && (norm_path.ends_with("/exec")
-                || norm_path.ends_with("/unlock")
-                || norm_path.ends_with("/keys")
-                || norm_path.ends_with("/mouse")
-                || norm_path.ends_with("/ui-tree")
-                || norm_path.ends_with("/clipboard"))
-            && let Err(retry) = st.ratelimit.guest_exec.check(&actor_key)
-        {
-            return Ok(too_many_requests(
-                retry,
-                "Too many guest interaction requests",
-            ));
+        match classify_post_rate_limit(norm_path) {
+            Some(PostRateLimitBucket::MachineCreate) => {
+                if let Err(retry) = st.ratelimit.machine_create.check(&actor_key) {
+                    return Ok(too_many_requests(
+                        retry,
+                        "Too many machine creation requests",
+                    ));
+                }
+            }
+            Some(PostRateLimitBucket::GuestExec) => {
+                if let Err(retry) = st.ratelimit.guest_exec.check(&actor_key) {
+                    return Ok(too_many_requests(
+                        retry,
+                        "Too many guest execution requests",
+                    ));
+                }
+            }
+            Some(PostRateLimitBucket::GuestInput) => {
+                if let Err(retry) = st.ratelimit.guest_input.check(&actor_key) {
+                    return Ok(too_many_requests(
+                        retry,
+                        "Too many guest interaction requests",
+                    ));
+                }
+            }
+            None => {}
         }
     }
 
@@ -1408,18 +1453,134 @@ mod tests {
         };
         assert!(check_api_token_route(&Method::POST, "/machines/1/hibernate", &vm_only).is_ok());
 
-        // Guest scope allows exec/screenshot/files/unlock/keys.
+        // Guest scope allows exec/screenshot/files/unlock/keys/CUA routes.
         let guest_only = TokenClaims {
             scopes: vec![TokenScope::Guest],
+            ..all_scopes.clone()
+        };
+        for (m, p) in [
+            (Method::POST, "/machines/1/exec"),
+            (Method::GET, "/machines/1/screenshot"),
+            (Method::POST, "/machines/1/unlock"),
+            (Method::POST, "/machines/1/keys"),
+            (Method::POST, "/machines/1/mouse"),
+            (Method::POST, "/machines/1/release-inputs"),
+            (Method::POST, "/machines/1/ui-tree"),
+            (Method::POST, "/machines/1/focus-window"),
+            (Method::POST, "/machines/1/act"),
+            (Method::POST, "/machines/1/wait-for"),
+            (Method::POST, "/machines/1/clipboard"),
+            (Method::POST, "/machines/1/type-secret"),
+            (Method::POST, "/machines/1/hitl/request"),
+            (Method::POST, "/machines/1/recordings/headless/start"),
+            (Method::POST, "/machines/1/recordings/headless/stop"),
+        ] {
+            assert!(
+                check_api_token_route(&m, p, &guest_only).is_ok(),
+                "{m} {p} should allow TokenScope::Guest"
+            );
+            assert!(
+                check_api_token_route(&m, p, &read_only).is_err(),
+                "{m} {p} must reject TokenScope::Read"
+            );
+        }
+
+        // HITL takeover/resume remain human cookie-only (403 even with all scopes).
+        for p in [
+            "/machines/1/hitl/abc/takeover",
+            "/machines/1/hitl/abc/resume",
+        ] {
+            assert!(
+                check_api_token_route(&Method::POST, p, &all_scopes).is_err(),
+                "POST {p} must be hard-blocked for API tokens"
+            );
+        }
+
+        // HITL read & trajectory routes require TokenScope::Read.
+        for p in [
+            "/machines/1/hitl",
+            "/machines/1/hitl/abc",
+            "/machines/1/trajectory",
+            "/recordings/abc/trajectory",
+        ] {
+            assert!(
+                check_api_token_route(&Method::GET, p, &read_only).is_ok(),
+                "GET {p} should allow TokenScope::Read"
+            );
+            assert!(
+                check_api_token_route(&Method::GET, p, &guest_only).is_err(),
+                "GET {p} must reject TokenScope::Guest without Read"
+            );
+        }
+
+        // Out-of-band verifier runbook requires TokenScope::Packs.
+        let packs_only = TokenClaims {
+            scopes: vec![TokenScope::Packs],
             ..all_scopes
         };
-        assert!(check_api_token_route(&Method::POST, "/machines/1/exec", &guest_only).is_ok());
-        assert!(check_api_token_route(&Method::GET, "/machines/1/screenshot", &guest_only).is_ok());
-        assert!(check_api_token_route(&Method::POST, "/machines/1/unlock", &guest_only).is_ok());
-        assert!(check_api_token_route(&Method::POST, "/machines/1/keys", &guest_only).is_ok());
-        assert!(check_api_token_route(&Method::POST, "/machines/1/mouse", &guest_only).is_ok());
-        assert!(check_api_token_route(&Method::POST, "/machines/1/unlock", &read_only).is_err());
-        assert!(check_api_token_route(&Method::POST, "/machines/1/keys", &read_only).is_err());
-        assert!(check_api_token_route(&Method::POST, "/machines/1/mouse", &read_only).is_err());
+        assert!(
+            check_api_token_route(&Method::POST, "/machines/1/verify-runbook", &packs_only).is_ok()
+        );
+        assert!(
+            check_api_token_route(&Method::POST, "/machines/1/verify-runbook", &guest_only)
+                .is_err()
+        );
+        assert!(
+            check_api_token_route(&Method::POST, "/machines/1/verify-runbook", &read_only).is_err()
+        );
+    }
+
+    #[test]
+    fn post_rate_limit_splits_guest_exec_and_guest_input_buckets() {
+        assert_eq!(
+            classify_post_rate_limit("/machines"),
+            Some(PostRateLimitBucket::MachineCreate)
+        );
+        assert_eq!(
+            classify_post_rate_limit("/machines/batch"),
+            Some(PostRateLimitBucket::MachineCreate)
+        );
+        assert_eq!(
+            classify_post_rate_limit("/machines/m1/clone"),
+            Some(PostRateLimitBucket::MachineCreate)
+        );
+        for p in ["/machines/m1/exec", "/machines/m1/unlock"] {
+            assert_eq!(
+                classify_post_rate_limit(p),
+                Some(PostRateLimitBucket::GuestExec),
+                "{p}"
+            );
+        }
+        for p in [
+            "/machines/m1/mouse",
+            "/machines/m1/keys",
+            "/machines/m1/release-inputs",
+            "/machines/m1/ui-tree",
+            "/machines/m1/focus-window",
+            "/machines/m1/act",
+            "/machines/m1/wait-for",
+            "/machines/m1/clipboard",
+            "/machines/m1/type-secret",
+        ] {
+            assert_eq!(
+                classify_post_rate_limit(p),
+                Some(PostRateLimitBucket::GuestInput),
+                "{p}"
+            );
+        }
+        assert_eq!(classify_post_rate_limit("/machines/m1/screenshot"), None);
+        assert_eq!(classify_post_rate_limit("/machines/m1/start"), None);
+
+        // Verify distinct capacities in RateLimiters::default() (60 vs 300).
+        let rl = crate::ratelimit::RateLimiters::default();
+        for _ in 0..60 {
+            assert!(rl.guest_exec.check("actor-a").is_ok());
+        }
+        assert!(rl.guest_exec.check("actor-a").is_err());
+        // High-frequency guest_input bucket is independent and permits 300 burst.
+        for _ in 0..300 {
+            assert!(rl.guest_input.check("actor-a").is_ok());
+        }
+        assert!(rl.guest_input.check("actor-a").is_err());
     }
 }

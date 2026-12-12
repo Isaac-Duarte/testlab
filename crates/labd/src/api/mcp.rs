@@ -1,15 +1,17 @@
 //! Native Streamable HTTP MCP endpoint (`POST /mcp`).
 //!
-//! Stateless MCP server sharing all 40 tools from [`lab_mcp`] via an in-process
+//! Stateless MCP server sharing all tools from [`lab_mcp`] via an in-process
 //! [`tower::ServiceExt::oneshot`] transport against [`crate::api::protected_routes`].
 //!
-//! - `POST /mcp`: requires Bearer API token authentication (or `dev_user` in local dev);
+//! - `POST /mcp` (optional `?profile=full|cua|infra` or `x-testlab-mcp-profile` header):
+//!   requires Bearer API token authentication (or `dev_user` in local dev);
 //!   rejects browser session cookies and Cloudflare Access JWTs with `401`.
 //! - `GET /mcp` and `DELETE /mcp`: return `405 Method Not Allowed` (stateless).
 //! - Long-running tool calls stream `text/event-stream` with 15s `: keep-alive\n\n` heartbeats
 //!   when the client sends `Accept: text/event-stream` (defeating Cloudflare's 100s timeout).
 //!   JSON-only callers have synchronous job waits capped at 60s.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -17,21 +19,22 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use lab_core::{ApiError, Role};
+use lab_core::{ApiError, McpProfile, Role};
 use lab_mcp::protocol::{
     INVALID_REQUEST, JsonRpcRequest, JsonRpcResponse, PARSE_ERROR, ProgressEvent, ProgressSink,
     SUPPORTED_PROTOCOL_VERSIONS, extract_progress_token, progress_notification_json,
 };
 use lab_mcp::schema::is_long_running_tool;
 use lab_mcp::{
-    ApiTransport, ClientError, ClientResult, HttpMethod, McpConfig, handle_request,
+    ApiTransport, BinaryResponse, ClientError, ClientResult, HttpMethod, McpConfig, handle_request,
     handle_request_with_progress,
 };
+use serde::Deserialize;
 use serde_json::Value;
 use tower::ServiceExt as _;
 
@@ -135,8 +138,32 @@ fn should_stream_sse(headers: &HeaderMap, req: &JsonRpcRequest) -> bool {
         .is_some_and(is_long_running_tool)
 }
 
+/// Optional query parameters on `POST /mcp`.
+#[derive(Debug, Default, Deserialize)]
+struct McpQuery {
+    profile: Option<String>,
+}
+
+/// Optional HTTP header selecting the MCP tool surface profile (`full`, `cua`, `infra`).
+const MCP_PROFILE_HEADER: &str = "x-testlab-mcp-profile";
+
+/// Resolve the active [`McpProfile`] from `?profile=...` (takes precedence) or
+/// `x-testlab-mcp-profile`, defaulting to [`McpProfile::Full`].
+fn resolve_mcp_profile(query: &McpQuery, headers: &HeaderMap) -> Result<McpProfile, String> {
+    let raw = query.profile.as_deref().or_else(|| {
+        headers
+            .get(MCP_PROFILE_HEADER)
+            .and_then(|v| v.to_str().ok())
+    });
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(McpProfile::Full),
+        Some(s) => s.parse::<McpProfile>(),
+    }
+}
+
 async fn handle_mcp_post(
     State(st): State<AppState>,
+    Query(query): Query<McpQuery>,
     extensions: axum::http::Extensions,
     headers: HeaderMap,
     body: axum::body::Bytes,
@@ -215,6 +242,19 @@ async fn handle_mcp_post(
             Some("Supported versions: 2024-11-05, 2025-03-26, 2025-06-18."),
         );
     }
+    let profile = match resolve_mcp_profile(&query, &headers) {
+        Ok(p) => p,
+        Err(msg) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                &msg,
+                Some(
+                    "Pass ?profile=full, ?profile=cua, or ?profile=infra (or header x-testlab-mcp-profile).",
+                ),
+            );
+        }
+    };
 
     // 3. Upsert/load the user.
     let (user, created) = match db::upsert_user(
@@ -302,14 +342,17 @@ async fn handle_mcp_post(
                 .unwrap_or_default()
                 .with_allowed_scopes(claims.scopes.clone())
                 .with_enforce_prefix_on_list(true)
-                .with_server_name("labd");
+                .with_server_name("labd")
+                .with_profile(profile);
             if !stream_sse {
                 c = c.with_max_sync_wait_secs(JSON_ONLY_MAX_WAIT_SECS);
             }
             c
         }
         AuthMethod::Dev | AuthMethod::CloudflareAccess | AuthMethod::LocalSession { .. } => {
-            let mut c = McpConfig::default().with_server_name("labd");
+            let mut c = McpConfig::default()
+                .with_server_name("labd")
+                .with_profile(profile);
             if !stream_sse {
                 c = c.with_max_sync_wait_secs(JSON_ONLY_MAX_WAIT_SECS);
             }
@@ -421,7 +464,7 @@ impl InProcessTransport {
         method: Method,
         path: &str,
         body: Option<Value>,
-    ) -> ClientResult<(StatusCode, Vec<u8>)> {
+    ) -> ClientResult<(StatusCode, HeaderMap, Vec<u8>)> {
         let inner_path = path.strip_prefix("/api").unwrap_or(path);
         // Strip query string only for policy check; keep full path+query for Axum routing.
         let path_only = inner_path.split('?').next().unwrap_or(inner_path);
@@ -460,7 +503,12 @@ impl InProcessTransport {
                     || path_only.ends_with("/keys")
                     || path_only.ends_with("/mouse")
                     || path_only.ends_with("/ui-tree")
-                    || path_only.ends_with("/clipboard"))
+                    || path_only.ends_with("/clipboard")
+                    || path_only.ends_with("/act")
+                    || path_only.ends_with("/wait-for")
+                    || path_only.ends_with("/focus-window")
+                    || path_only.ends_with("/release-inputs")
+                    || path_only.ends_with("/type-secret"))
                 && let Err(retry) = self.state.ratelimit.guest_exec.check(&actor_key)
             {
                 return Err(ClientError::Api {
@@ -495,12 +543,13 @@ impl InProcessTransport {
             .await
             .map_err(|e| ClientError::local(format!("internal dispatch error: {e}"), None))?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         let bytes = axum::body::to_bytes(resp.into_body(), 32 * 1024 * 1024)
             .await
             .map_err(|e| {
                 ClientError::local(format!("couldn't read internal response: {e}"), None)
             })?;
-        Ok((status, bytes.to_vec()))
+        Ok((status, headers, bytes.to_vec()))
     }
 }
 
@@ -527,6 +576,17 @@ fn decode_api_error(status: StatusCode, bytes: &[u8]) -> ClientError {
     }
 }
 
+fn headers_to_map(headers: &HeaderMap) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|val| (k.as_str().to_ascii_lowercase(), val.to_owned()))
+        })
+        .collect()
+}
+
 #[async_trait]
 impl ApiTransport for InProcessTransport {
     async fn request_json(
@@ -536,7 +596,7 @@ impl ApiTransport for InProcessTransport {
         body: Option<Value>,
         _timeout: Option<Duration>,
     ) -> ClientResult<Value> {
-        let (status, bytes) = self.dispatch(to_axum_method(method), path, body).await?;
+        let (status, _headers, bytes) = self.dispatch(to_axum_method(method), path, body).await?;
         if !status.is_success() {
             return Err(decode_api_error(status, &bytes));
         }
@@ -548,10 +608,25 @@ impl ApiTransport for InProcessTransport {
     }
 
     async fn get_bytes(&self, path: &str, _timeout: Option<Duration>) -> ClientResult<Vec<u8>> {
-        let (status, bytes) = self.dispatch(Method::GET, path, None).await?;
+        let (status, _headers, bytes) = self.dispatch(Method::GET, path, None).await?;
         if !status.is_success() {
             return Err(decode_api_error(status, &bytes));
         }
         Ok(bytes)
+    }
+
+    async fn get_bytes_with_headers(
+        &self,
+        path: &str,
+        _timeout: Option<Duration>,
+    ) -> ClientResult<BinaryResponse> {
+        let (status, headers, bytes) = self.dispatch(Method::GET, path, None).await?;
+        if !status.is_success() {
+            return Err(decode_api_error(status, &bytes));
+        }
+        Ok(BinaryResponse {
+            bytes,
+            headers: headers_to_map(&headers),
+        })
     }
 }

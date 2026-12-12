@@ -1,0 +1,208 @@
+//! Human-in-the-loop (`HITL`) takeover/approval gates and per-machine agent input locking.
+//!
+//! Backed by the PostgreSQL `hitl_approvals` table and an in-memory [`HitlManager`] cache so
+//! guest input handlers can check pause state without a database round-trip on the hot path while
+//! remaining restart-safe.
+//!
+//! Per ADR-0006, approval records expose only a human web UI deep-link (`/machines/{id}`), never
+//! a `Bearer`-usable console stream URL, and both `takeover` and `resume` require a human browser
+//! session (rejecting API tokens with `403 Forbidden`).
+
+mod ops;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use lab_core::{HitlApproval, LabError, LabResult};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use self::ops::latest_pending_approval_id;
+use crate::db::Db;
+
+pub use ops::{
+    get_approval, list_approvals, machine_console_deep_link, request_human, resume, takeover,
+};
+
+#[cfg(test)]
+pub(crate) use tests::test_helpers;
+
+/// Request body for `POST /api/machines/{id}/hitl/{approval_id}/resume`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HitlResumeRequest {
+    /// `true` to mark the gate `approved`, `false` to mark it `denied`.
+    pub approved: bool,
+    /// Optional human operator note recorded in PostgreSQL and the audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Response body for `GET /api/machines/{id}/hitl`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HitlMachineState {
+    /// Whether agent input is currently paused on this machine (`HITL` gate or verifier lock).
+    pub paused: bool,
+    /// Active pending `HITL` approval identifier pausing this machine, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_approval_id: Option<Uuid>,
+    /// Whether an out-of-band verifier Runbook currently holds the agent input lock.
+    pub verifier_locked: bool,
+    /// Recent `HITL` approval records for this machine, newest first.
+    pub approvals: Vec<HitlApproval>,
+}
+
+#[derive(Default)]
+struct HitlInner {
+    /// Pending `HITL` approval currently pausing agent input on each machine.
+    paused_by_approval: HashMap<Uuid, Uuid>,
+    /// Temporary out-of-band verifier Runbook input lock per machine.
+    verifier_locks: HashMap<Uuid, Uuid>,
+    /// Monotonic generation bumped whenever a human resumes a machine (hooks AX epoch bumps).
+    resume_generations: HashMap<Uuid, u64>,
+}
+
+/// In-memory coordinator for per-machine `HITL` pause gates and out-of-band verifier input locks.
+#[derive(Clone, Default)]
+pub struct HitlManager {
+    inner: Arc<Mutex<HitlInner>>,
+}
+
+/// `RAII` guard that releases a machine's temporary out-of-band verifier input lock on drop.
+pub struct VerifierInputLockGuard {
+    inner: Arc<Mutex<HitlInner>>,
+    machine_id: Uuid,
+    lock_id: Uuid,
+}
+
+impl Drop for VerifierInputLockGuard {
+    fn drop(&mut self) {
+        let mut inner = crate::lock_unpoison(&self.inner);
+        if inner.verifier_locks.get(&self.machine_id) == Some(&self.lock_id) {
+            inner.verifier_locks.remove(&self.machine_id);
+        }
+    }
+}
+
+impl HitlManager {
+    /// Return the active blocking `UUID` (pending `HITL` approval id or verifier lock id) if
+    /// agent input is currently paused on `machine_id`.
+    #[must_use]
+    pub fn is_paused(&self, machine_id: Uuid) -> Option<Uuid> {
+        let inner = crate::lock_unpoison(&self.inner);
+        inner
+            .paused_by_approval
+            .get(&machine_id)
+            .copied()
+            .or_else(|| inner.verifier_locks.get(&machine_id).copied())
+    }
+
+    /// Return whether an out-of-band verifier Runbook currently locks `machine_id`.
+    #[must_use]
+    pub fn is_verifier_locked(&self, machine_id: Uuid) -> bool {
+        let inner = crate::lock_unpoison(&self.inner);
+        inner.verifier_locks.contains_key(&machine_id)
+    }
+
+    /// Return the monotonic human-resume generation counter for `machine_id`.
+    #[must_use]
+    pub fn resume_generation(&self, machine_id: Uuid) -> u64 {
+        let inner = crate::lock_unpoison(&self.inner);
+        inner
+            .resume_generations
+            .get(&machine_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Check in-memory pause state first, falling back to PostgreSQL `hitl_approvals` for
+    /// restart safety if the machine is not currently cached as paused.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if querying pending `HITL` approvals fails.
+    pub async fn is_paused_checked(&self, db: &Db, machine_id: Uuid) -> LabResult<Option<Uuid>> {
+        if let Some(id) = self.is_paused(machine_id) {
+            return Ok(Some(id));
+        }
+        let pending = latest_pending_approval_id(db, machine_id).await?;
+        if let Some(approval_id) = pending {
+            self.set_approval_paused(machine_id, approval_id);
+        }
+        Ok(pending)
+    }
+
+    /// Reject agent input with `409 Conflict` (`hitl_paused`) when `machine_id` is paused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LabError::Conflict`] containing `"hitl_paused"` if agent input is paused.
+    pub fn require_unpaused(&self, machine_id: Uuid) -> LabResult<()> {
+        if let Some(lock_id) = self.is_paused(machine_id) {
+            return Err(LabError::conflict(
+                format!("hitl_paused: agent input on this machine is paused ({lock_id})"),
+                Some(
+                    "Wait for the human operator to resolve the HITL gate or for verification to finish, then retry.",
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Acquire a temporary `RAII` agent input lock on `machine_id` for an out-of-band verifier
+    /// Runbook.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LabError::Conflict`] if the machine is already paused by a `HITL` gate or another
+    /// verifier run.
+    pub fn acquire_verifier_lock(&self, machine_id: Uuid) -> LabResult<VerifierInputLockGuard> {
+        let mut inner = crate::lock_unpoison(&self.inner);
+        if let Some(approval_id) = inner.paused_by_approval.get(&machine_id) {
+            return Err(LabError::conflict(
+                format!("hitl_paused: machine is paused pending human approval ({approval_id})"),
+                Some("Resolve the active HITL gate before running an out-of-band verifier."),
+            ));
+        }
+        if inner.verifier_locks.contains_key(&machine_id) {
+            return Err(LabError::conflict(
+                "A verifier Runbook is already running on this machine",
+                Some("Wait for the current verification run to complete and try again."),
+            ));
+        }
+        let lock_id = Uuid::new_v4();
+        inner.verifier_locks.insert(machine_id, lock_id);
+        Ok(VerifierInputLockGuard {
+            inner: self.inner.clone(),
+            machine_id,
+            lock_id,
+        })
+    }
+
+    fn set_approval_paused(&self, machine_id: Uuid, approval_id: Uuid) {
+        let mut inner = crate::lock_unpoison(&self.inner);
+        inner.paused_by_approval.insert(machine_id, approval_id);
+    }
+
+    fn sync_pending_approval(&self, machine_id: Uuid, latest_pending: Option<Uuid>) {
+        let mut inner = crate::lock_unpoison(&self.inner);
+        match latest_pending {
+            Some(id) => {
+                inner.paused_by_approval.insert(machine_id, id);
+            }
+            None => {
+                inner.paused_by_approval.remove(&machine_id);
+            }
+        }
+    }
+
+    fn bump_resume_generation(&self, machine_id: Uuid) -> u64 {
+        let mut inner = crate::lock_unpoison(&self.inner);
+        let generation = inner.resume_generations.entry(machine_id).or_insert(0);
+        *generation = generation.saturating_add(1);
+        *generation
+    }
+}

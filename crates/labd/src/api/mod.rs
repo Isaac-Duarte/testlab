@@ -17,6 +17,7 @@ pub mod auth;
 pub mod console;
 pub mod events;
 pub mod guest;
+pub mod hitl;
 pub mod host;
 pub mod images;
 pub mod jobs;
@@ -33,6 +34,7 @@ pub mod snapshots;
 pub mod team;
 pub mod tokens;
 pub mod tour;
+pub mod trajectory;
 pub mod users;
 
 /// Default body size cap for `/api/*` requests (1 MiB).
@@ -138,9 +140,24 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         guest::unlock,
         guest::send_keys,
         guest::mouse,
+        guest::release_inputs,
         guest::wait_guest,
         guest::ui_tree,
+        guest::focus_window,
+        guest::act,
+        guest::wait_for,
         guest::clipboard,
+        hitl::type_secret,
+        hitl::request_human,
+        hitl::list_approvals,
+        hitl::get_approval,
+        hitl::takeover,
+        hitl::resume,
+        hitl::verify_runbook,
+        trajectory::start_headless_recording,
+        trajectory::stop_headless_recording,
+        trajectory::recording_trajectory,
+        trajectory::machine_trajectory,
         snapshots::list_snapshots,
         snapshots::create_snapshot,
         snapshots::revert_snapshot,
@@ -322,18 +339,49 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::GuestPullFileRequest,
         lab_core::GuestPullFileResponse,
         lab_core::UnlockGuestResponse,
+        lab_core::KeyAction,
+        lab_core::UnicodeMode,
+        lab_core::DisplayGeometry,
+        lab_core::CropRegion,
+        lab_core::ScreenshotFormat,
+        lab_core::ScreenshotMeta,
         lab_core::SendKeysRequest,
         lab_core::SendKeysResponse,
         lab_core::MouseAction,
+        lab_core::MouseButton,
         lab_core::MouseRequest,
         lab_core::MouseResponse,
+        lab_core::UiTreeFormat,
         lab_core::UiTreeRequest,
         lab_core::UiWindow,
         lab_core::UiElement,
         lab_core::UiTreeResponse,
+        lab_core::FocusWindowRequest,
+        crate::services::guest::FocusWindowResponse,
+        lab_core::SettleOptions,
+        lab_core::SettleReport,
+        lab_core::GuestActStep,
+        lab_core::GuestActRequest,
+        lab_core::GuestActResponse,
+        lab_core::GuestWaitCondition,
+        lab_core::GuestWaitForRequest,
+        lab_core::GuestWaitForResponse,
         lab_core::ClipboardAction,
         lab_core::ClipboardRequest,
         lab_core::ClipboardResponse,
+        lab_core::GuestTypeSecretRequest,
+        lab_core::HitlStatus,
+        lab_core::HitlRequest,
+        lab_core::HitlApproval,
+        lab_core::TrajectoryEvent,
+        crate::services::hitl::HitlResumeRequest,
+        crate::services::hitl::HitlMachineState,
+        crate::services::secret_input::TypeSecretResponse,
+        crate::packs::verify::VerifyRunbookRequest,
+        crate::packs::verify::VerifyRunbookResponse,
+        crate::services::trajectory::StartHeadlessRecordingRequest,
+        crate::services::trajectory::StartHeadlessRecordingResponse,
+        crate::services::trajectory::StopHeadlessRecordingResponse,
         lab_core::CatalogResponse,
         lab_core::CatalogOs,
         lab_core::CatalogPreset,
@@ -557,21 +605,7 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
             "/recordings/{id}",
             axum::routing::delete(recordings::delete_recording),
         )
-        .route("/machines/{id}/exec", post(guest::exec_command))
-        .route("/machines/{id}/screenshot", get(guest::screenshot))
-        .route(
-            "/machines/{id}/files/push",
-            post(guest::push_file).layer(axum::extract::DefaultBodyLimit::max(
-                guest::PUSH_BODY_LIMIT_BYTES,
-            )),
-        )
-        .route("/machines/{id}/files/pull", post(guest::pull_file))
-        .route("/machines/{id}/unlock", post(guest::unlock))
-        .route("/machines/{id}/keys", post(guest::send_keys))
-        .route("/machines/{id}/mouse", post(guest::mouse))
-        .route("/machines/{id}/wait-guest", post(guest::wait_guest))
-        .route("/machines/{id}/ui-tree", post(guest::ui_tree))
-        .route("/machines/{id}/clipboard", post(guest::clipboard))
+        .merge(guest::router())
         .route(
             "/machines/{id}/snapshots",
             get(snapshots::list_snapshots).post(snapshots::create_snapshot),
@@ -749,6 +783,8 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
             "/machines/{id}/runbooks/bundles/{job_id}",
             get(runbooks::download_runbook_bundle),
         )
+        .merge(hitl::router())
+        .merge(trajectory::router())
         // Inside require_user: only signed-in, successful actions count as activity.
         .route_layer(from_fn_with_state(state, crate::lifecycle::track_activity))
         .layer(axum::middleware::from_fn(run_to_completion))

@@ -1028,7 +1028,7 @@ async fn guest_mouse_all_actions_validation_and_audit() {
         sent.clear();
     }
 
-    // 3. Drag from (0, 0) to (1279, 799) -> AbsMove(0,0), Left down, 4 interpolated moves ending at (32767, 32767), Left up.
+    // 3. Drag from (0, 0) to (1279, 799) -> AbsMove(0,0), Left down, 10 interpolated moves ending at (32767, 32767), Left up.
     let (s, v) = post(
         &app,
         &format!("/api/machines/{id}/mouse"),
@@ -1047,17 +1047,17 @@ async fn guest_mouse_all_actions_validation_and_audit() {
     assert_eq!(s, StatusCode::OK, "{v}");
     {
         let mut sent = app.provider.sent_mouse.lock().unwrap();
-        assert_eq!(sent.len(), 7);
+        assert_eq!(sent.len(), 13);
         assert_eq!(sent[0].1, vec![MouseInputEvent::AbsMove { x: 0, y: 0 }]);
         assert_eq!(
-            sent[5].1,
+            sent[11].1,
             vec![MouseInputEvent::AbsMove {
                 x: lab_core::mouse::TABLET_MAX,
                 y: lab_core::mouse::TABLET_MAX,
             }]
         );
         assert_eq!(
-            sent[6].1,
+            sent[12].1,
             vec![MouseInputEvent::Button {
                 button: MouseButton::Left,
                 down: false,
@@ -1631,4 +1631,297 @@ async fn ui_tree_and_clipboard_enforce_validation_audit_privacy_and_isolation() 
         .await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
     }
+}
+
+#[tokio::test]
+async fn hitl_pause_blocks_mouse_until_human_cookie_resume_and_rejects_bearer() {
+    use axum::http::header;
+    use lab_core::TokenScope;
+
+    use crate::auth::CompositeAuth;
+    use crate::capacity::FixedProbe;
+    use crate::config::{AuthConfig, Config, LocalAuthConfig};
+    use crate::providers::{NodeHandle, NodeRegistry};
+    use crate::state::{AppState, Deps};
+
+    let dir = tempfile::tempdir().unwrap();
+    let test_db = db::TestDb::create().await.unwrap();
+    let config = Config {
+        data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
+        auth: AuthConfig {
+            local: LocalAuthConfig {
+                allow_insecure_lan_cookie: true,
+                ..LocalAuthConfig::default()
+            },
+            ..AuthConfig::default()
+        },
+        ..Config::default()
+    };
+    let db_pool = test_db.pool.clone();
+    db::ensure_local_node(
+        &db_pool,
+        lab_core::ProviderKind::Libvirt,
+        config.memory_reserve_mib,
+    )
+    .await
+    .unwrap();
+    let provider = Arc::new(FakeProvider::new());
+    let nodes = Arc::new(NodeRegistry::new());
+    nodes.register(Arc::new(NodeHandle::local(
+        "local",
+        "Local",
+        provider.clone(),
+        config.memory_reserve_mib,
+    )));
+    let auth = Arc::new(CompositeAuth::with_options(
+        db_pool.clone(),
+        None,
+        true,
+        true,
+    ));
+    let state = AppState::try_new(Deps {
+        config,
+        db: db_pool.clone(),
+        nodes,
+        auth,
+        probe: Arc::new(FixedProbe::new(roomy_host())),
+        images: Arc::new(FakeImages),
+        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+    })
+    .unwrap();
+    crate::lifecycle::init(&state).await.unwrap();
+    let router = crate::app(state.clone());
+
+    let (alice, _) = db::upsert_user(&db_pool, ALICE, "Alice").await.unwrap();
+    let (_, raw_session) = db::create_session(&db_pool, alice.id, time::Duration::hours(1))
+        .await
+        .unwrap();
+    let (_, raw_token) = db::create_token(
+        &db_pool,
+        alice.id,
+        "cua-bot",
+        &[TokenScope::Read, TokenScope::Vm, TokenScope::Guest],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let cookie_hdr = format!(
+        "{}={raw_session}",
+        crate::auth_local::INSECURE_LAN_SESSION_COOKIE_NAME
+    );
+
+    let call_cookie = |method: &'static str, uri: String, body: Option<Value>| {
+        let router = router.clone();
+        let cookie_hdr = cookie_hdr.clone();
+        async move {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::COOKIE, cookie_hdr);
+            let req = match body {
+                Some(b) => req
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(b.to_string())),
+                None => req.body(Body::empty()),
+            }
+            .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, v)
+        }
+    };
+
+    let call_bearer = |method: &'static str, uri: String, body: Option<Value>| {
+        let router = router.clone();
+        let raw_token = raw_token.clone();
+        async move {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {raw_token}"));
+            let req = match body {
+                Some(b) => req
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(b.to_string())),
+                None => req.body(Body::empty()),
+            }
+            .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, v)
+        }
+    };
+
+    // 1. Create a running machine via Bearer token.
+    let (s, created) = call_bearer(
+        "POST",
+        "/api/machines".into(),
+        Some(json!({
+            "name": "hitl-box",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04-server",
+            "size": "small",
+            "take_clean_snapshot": false
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{created}");
+    let jid = created["job"]["id"].as_str().unwrap().to_owned();
+    let mid = created["machine"]["id"].as_str().unwrap().to_owned();
+    let mid_uuid: Uuid = mid.parse().unwrap();
+    for _ in 0..200 {
+        let (_, j) = call_bearer("GET", format!("/api/jobs/{jid}"), None).await;
+        if j["state"] == "succeeded" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Record a UI-tree epoch so we can verify HITL resume invalidates stale refs.
+    let mut ref_map = std::collections::HashMap::new();
+    ref_map.insert(
+        "e1".to_owned(),
+        crate::services::guest::ui_tree::epoch::ElementBounds {
+            x: 100,
+            y: 100,
+            width: 80,
+            height: 30,
+            center_x: 140,
+            center_y: 115,
+        },
+    );
+    let epoch_before = state.ui_epochs.record_snapshot(mid_uuid, ref_map);
+
+    // 2. Before HITL pause, POST /mouse succeeds and appends a trajectory event.
+    let (s, v) = call_bearer(
+        "POST",
+        format!("/api/machines/{mid}/mouse"),
+        Some(json!({
+            "action": "click",
+            "x": 100,
+            "y": 100,
+            "screen_width": 1280,
+            "screen_height": 800,
+            "intent": "Click sign-in button"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // 3. Agent requests human takeover -> machine is paused.
+    let (s, approval) = call_bearer(
+        "POST",
+        format!("/api/machines/{mid}/hitl/request"),
+        Some(json!({ "reason": "MFA challenge requires human approval" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{approval}");
+    let approval_id = approval["id"].as_str().unwrap().to_owned();
+    assert_eq!(approval["console_url"], format!("/machines/{mid}"));
+
+    // 4. While paused, POST /mouse is rejected with 409 Conflict (`hitl_paused`).
+    let (s, err) = call_bearer(
+        "POST",
+        format!("/api/machines/{mid}/mouse"),
+        Some(json!({
+            "action": "click",
+            "x": 120,
+            "y": 120,
+            "screen_width": 1280,
+            "screen_height": 800
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{err}");
+    assert!(
+        err.to_string().contains("hitl_paused"),
+        "expected hitl_paused in {err}"
+    );
+
+    // 5. Bearer token receives 403 Forbidden on human-only /takeover and /resume (ADR-0006).
+    let (s, err) = call_bearer(
+        "POST",
+        format!("/api/machines/{mid}/hitl/{approval_id}/takeover"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bearer takeover: {err}");
+    let (s, err) = call_bearer(
+        "POST",
+        format!("/api/machines/{mid}/hitl/{approval_id}/resume"),
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bearer resume: {err}");
+
+    // 6. Human browser cookie succeeds on /takeover and /resume, invalidating prior UI epochs.
+    let (s, v) = call_cookie(
+        "POST",
+        format!("/api/machines/{mid}/hitl/{approval_id}/takeover"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "cookie takeover: {v}");
+    let (s, v) = call_cookie(
+        "POST",
+        format!("/api/machines/{mid}/hitl/{approval_id}/resume"),
+        Some(json!({ "approved": true, "note": "Completed MFA" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "cookie resume: {v}");
+    assert_eq!(v["status"], "approved");
+
+    // 7. Prior target_ref epoch was invalidated on HITL resume -> 409 stale_ref.
+    let (s, err) = call_bearer(
+        "POST",
+        format!("/api/machines/{mid}/mouse"),
+        Some(json!({
+            "action": "click",
+            "x": 0,
+            "y": 0,
+            "target_ref": "e1",
+            "epoch": epoch_before
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{err}");
+    assert!(
+        err.to_string().contains("stale_ref"),
+        "expected stale_ref after HITL resume: {err}"
+    );
+
+    // 8. Normal POST /mouse succeeds again after resume, and trajectory recorded the workflow.
+    let (s, v) = call_bearer(
+        "POST",
+        format!("/api/machines/{mid}/mouse"),
+        Some(json!({
+            "action": "click",
+            "x": 200,
+            "y": 200,
+            "screen_width": 1280,
+            "screen_height": 800,
+            "intent": "Continue after MFA"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let (s, traj) = call_bearer("GET", format!("/api/machines/{mid}/trajectory"), None).await;
+    assert_eq!(s, StatusCode::OK, "{traj}");
+    let events = traj.as_array().unwrap();
+    let tools: Vec<&str> = events.iter().filter_map(|e| e["tool"].as_str()).collect();
+    assert!(tools.contains(&"guest_mouse"), "{tools:?}");
+    assert!(tools.contains(&"guest_request_human"), "{tools:?}");
+    assert!(tools.contains(&"hitl_takeover"), "{tools:?}");
+    assert!(tools.contains(&"hitl_resume"), "{tools:?}");
 }

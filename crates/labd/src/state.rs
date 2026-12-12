@@ -64,6 +64,10 @@ pub struct Inner {
     pub consoles: ConsoleTickets,
     /// Active browser console sessions per machine (memory only).
     pub active_consoles: ActiveConsoles,
+    /// Per-machine `HITL` pause gates and out-of-band verifier Runbook input locks.
+    pub hitl: crate::services::hitl::HitlManager,
+    /// Active headless background `.guac` recorders and trajectory coordinator.
+    pub trajectory: crate::services::trajectory::TrajectoryManager,
     /// Storage locations (data, library, archive): availability and free space.
     pub storage: Arc<Storage>,
     /// Unified central artifact store (`R2ArtifactStore` primary or `LocalFsArtifactStore` fallback, §6.1).
@@ -74,6 +78,10 @@ pub struct Inner {
     pub lifecycle: crate::lifecycle::Lifecycle,
     /// Network conditions: what was applied, one apply at a time per machine.
     pub net: crate::netcond::NetState,
+    /// Per-machine monotonic accessibility-tree epoch store for `target_ref` resolution.
+    pub ui_epochs: crate::services::guest::ui_tree::epoch::UiEpochStore,
+    /// Bounded per-machine authoritative display geometry cache.
+    pub display_geometry_cache: crate::services::guest::input::DisplayGeometryCache,
     /// In-memory rate limiters (auth failures, machine create, guest exec).
     pub ratelimit: Arc<RateLimiters>,
     /// Pre-parsed `trusted_proxies` CIDRs for rightmost-untrusted XFF / proxy header checks.
@@ -213,8 +221,12 @@ impl AppState {
             tracker: TaskTracker::new(),
             consoles: ConsoleTickets::default(),
             active_consoles: ActiveConsoles::default(),
+            hitl: crate::services::hitl::HitlManager::default(),
+            trajectory: crate::services::trajectory::TrajectoryManager::default(),
             lifecycle: crate::lifecycle::Lifecycle::new(),
             net: crate::netcond::NetState::default(),
+            ui_epochs: crate::services::guest::ui_tree::epoch::UiEpochStore::default(),
+            display_geometry_cache: crate::services::guest::input::DisplayGeometryCache::default(),
             ratelimit: Arc::new(RateLimiters::default()),
             trusted_proxies: backends.trusted_proxies,
             session_revocations: Arc::new(SessionRevocationHub::default()),

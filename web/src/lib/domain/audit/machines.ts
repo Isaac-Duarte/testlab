@@ -231,6 +231,32 @@ export function describeMachineAudit({
 				group: 'machines',
 				tone: 'neutral'
 			};
+		case 'recording.headless.start': {
+			const parts = [str(d.protocol).toUpperCase(), str(d.recording_id).slice(0, 8)].filter(
+				Boolean
+			);
+			return {
+				what: 'Started a background recording',
+				on: name,
+				details: parts.join(', '),
+				group: 'machines',
+				tone: 'neutral'
+			};
+		}
+		case 'recording.headless.stop': {
+			const parts = [
+				str(d.reason),
+				d.capped === true ? 'size limit reached' : '',
+				str(d.recording_id).slice(0, 8)
+			].filter(Boolean);
+			return {
+				what: 'Stopped a background recording',
+				on: name,
+				details: parts.join(', '),
+				group: 'machines',
+				tone: 'neutral'
+			};
+		}
 		case 'snapshot.create':
 			return {
 				what: 'Took snapshot',

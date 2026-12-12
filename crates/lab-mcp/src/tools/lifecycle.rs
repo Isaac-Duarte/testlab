@@ -331,6 +331,9 @@ struct CloneMachineArgs {
     machine: String,
     name: String,
     snapshot: Option<String>,
+    from_snapshot: Option<String>,
+    #[serde(default)]
+    warm_checkpoint: bool,
     #[serde(default)]
     start: bool,
     notes: Option<String>,
@@ -366,7 +369,8 @@ pub(super) async fn clone_machine<T: ApiTransport + ?Sized>(
         start: Some(args.start),
         notes: args.notes,
         expires_at: None,
-        ..Default::default()
+        warm_checkpoint: args.warm_checkpoint,
+        from_snapshot: args.from_snapshot,
     };
     let created = match client.clone_machine(source.id, &req).await {
         Ok(v) => v,

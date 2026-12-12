@@ -33,6 +33,7 @@
 	import ActivityTab from '#lib/machines/ActivityTab.svelte';
 	import ArchiveDialog from '#lib/machines/ArchiveDialog.svelte';
 	import ArchivedPanel from '#lib/machines/ArchivedPanel.svelte';
+	import HitlBanner from '#lib/components/cua/HitlBanner.svelte';
 	import SoftwareTab from '#lib/machines/SoftwareTab.svelte';
 	import CloneDialog from '#lib/machines/CloneDialog.svelte';
 	import CreatingView from '#lib/machines/CreatingView.svelte';
@@ -450,6 +451,9 @@
 							back to a snapshot and sharing are limited to {ownerFirst} and admins.
 						</span>
 					</div>
+				{/if}
+				{#if m.state === 'running'}
+					<HitlBanner machineId={m.id} machineName={m.name} canAct={canUse} />
 				{/if}
 				{#if busy && !creating}
 					<div

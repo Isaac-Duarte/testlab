@@ -250,6 +250,12 @@ pub enum Command {
         /// Optional snapshot name on the source machine to fork from.
         #[arg(long)]
         snapshot: Option<String>,
+        /// Alias for `--snapshot` used by checkpoint-oriented CUA callers.
+        #[arg(long)]
+        from_snapshot: Option<String>,
+        /// Clone a warm/hibernated checkpoint (including saved RAM state when supported).
+        #[arg(long)]
+        warm_checkpoint: bool,
         /// Start the forked machine once disk cloning finishes.
         #[arg(long)]
         start: bool,
@@ -467,6 +473,12 @@ pub enum Command {
         /// Crop rectangle in full-screen pixels as `X,Y,W,H` (e.g. `100,100,400,300`).
         #[arg(long, value_name = "X,Y,W,H")]
         region: Option<String>,
+        /// Optional maximum long-edge pixel dimension for aspect-preserving downscaling (e.g. `1280`).
+        #[arg(long, value_name = "PX", value_parser = clap::value_parser!(u32).range(64..=8192))]
+        max_long_edge: Option<u32>,
+        /// Lossless image format (`png` or `webp`; default: `png`).
+        #[arg(long, value_parser = ["png", "webp"])]
+        format: Option<String>,
     },
     /// Copy a single file between this computer and a running machine (up to 16 MiB).
     ///
@@ -516,11 +528,18 @@ pub enum Command {
         /// Milliseconds between keyboard events (0..=500, default 40).
         #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u32).range(0..=500))]
         delay_ms: Option<u32>,
+        /// Text typing strategy (`ascii`, `clipboard`, or `auto`).
+        #[arg(long, value_parser = ["ascii", "clipboard", "auto"])]
+        unicode_mode: Option<String>,
+        /// Release all currently held keys, modifiers, and mouse buttons.
+        #[arg(long)]
+        release_all: bool,
         /// Named keys or `+`-joined chords to press (e.g. `Enter`, `Escape`, `Ctrl+Alt+Delete`, `Win+R`).
         keys: Vec<String>,
     },
-    /// Send mouse actions (`click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, `scroll`)
-    /// in framebuffer pixel coordinates to a running machine's console.
+    /// Send mouse actions (`click`, `double_click`, `triple_click`, `right_click`, `middle_click`,
+    /// `move`, `mouse_down`, `mouse_up`, `drag`, `scroll`) in framebuffer pixel coordinates or by
+    /// UI tree `--target-ref` to a running machine's console.
     ///
     /// Examples:
     ///   `labctl mouse win11-1 click 640 400`
@@ -529,22 +548,34 @@ pub enum Command {
     Mouse {
         /// Machine name, id, or id prefix.
         machine: String,
-        /// Pointer action: `click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, or `scroll`.
-        #[arg(value_parser = ["click", "double_click", "right_click", "middle_click", "move", "drag", "scroll"])]
+        /// Pointer action: `click`, `double_click`, `triple_click`, `right_click`, `middle_click`, `move`, `mouse_down`, `mouse_up`, `drag`, or `scroll`.
+        #[arg(value_parser = ["click", "double_click", "triple_click", "right_click", "middle_click", "move", "mouse_down", "mouse_up", "drag", "scroll"])]
         action: String,
-        /// Target X coordinate in framebuffer pixels.
-        x: u32,
-        /// Target Y coordinate in framebuffer pixels.
-        y: u32,
+        /// Target X coordinate in framebuffer pixels (omit when using `--target-ref`).
+        x: Option<u32>,
+        /// Target Y coordinate in framebuffer pixels (omit when using `--target-ref`).
+        y: Option<u32>,
         /// Destination X coordinate in pixels (required for `drag`).
         #[arg(long)]
         to_x: Option<u32>,
         /// Destination Y coordinate in pixels (required for `drag`).
         #[arg(long)]
         to_y: Option<u32>,
-        /// Scroll ticks: positive = up, negative = down, non-zero in -20..=20 (required for `scroll`).
+        /// Vertical scroll ticks: positive = up, negative = down, in -20..=20.
         #[arg(long, allow_hyphen_values = true, value_parser = clap::value_parser!(i32).range(-20..=20))]
         scroll_delta: Option<i32>,
+        /// Horizontal scroll ticks: positive = right, negative = left, in -20..=20.
+        #[arg(long, allow_hyphen_values = true, value_parser = clap::value_parser!(i32).range(-20..=20))]
+        scroll_dx: Option<i32>,
+        /// Optional modifier keys held during the pointer action (repeatable, e.g. `--modifier Ctrl`).
+        #[arg(long = "modifier", value_name = "KEY")]
+        modifiers: Vec<String>,
+        /// Epoch-scoped UI element reference from `labctl ui-tree` (e.g. `e5`).
+        #[arg(long)]
+        target_ref: Option<String>,
+        /// UI tree snapshot epoch paired with `--target-ref`.
+        #[arg(long)]
+        epoch: Option<u64>,
         /// Optional framebuffer width in pixels (omit with --screen-height to auto-detect).
         #[arg(long)]
         screen_width: Option<u32>,
@@ -558,6 +589,9 @@ pub enum Command {
     UiTree {
         /// Machine name, id, or id prefix.
         machine: String,
+        /// Output format (`json` or `yaml`).
+        #[arg(long, value_parser = ["json", "yaml"])]
+        format: Option<String>,
         /// Optional case-insensitive window title substring filter.
         #[arg(long, value_name = "SUBSTR")]
         window: Option<String>,
@@ -616,6 +650,9 @@ pub enum Command {
         /// prefix (e.g. `e2e-`). Also filters `list_machines` to matching machines by default.
         #[arg(long)]
         prefix: Option<String>,
+        /// Selectable MCP tool surface profile (`full`, `cua`, or `infra`; default: `full`).
+        #[arg(long, default_value = "full", value_parser = ["full", "cua", "infra"])]
+        profile: String,
     },
 }
 

@@ -27,6 +27,11 @@ pub(crate) const NO_SESSION_MARKER: &str = "TESTLAB_NO_SESSION";
 /// Sentinel prefix framing the structured JSON result printed by the Windows interactive wrapper.
 pub(crate) const WIN_IX_RESULT_PREFIX: &str = "TESTLAB_IX_JSON:";
 
+/// Opt-in Windows user-session named-pipe name (`\\.\pipe\testlab-interactive`) used when a
+/// generic reusable interactive helper is running in the guest, falling back to a transient
+/// Scheduled Task when absent (ADR-0008).
+pub(crate) const WIN_INTERACTIVE_PIPE_NAME: &str = "testlab-interactive";
+
 /// PowerShell prelude injected before user commands to suppress verbose `CategoryInfo` formatting
 /// and prevent native command stderr from terminating scripts under PowerShell 7+.
 pub(crate) const POWERSHELL_CLEAN_PRELUDE: &str =
@@ -450,6 +455,39 @@ try {{
         exit {NO_SESSION_EXIT_CODE}
     }}
 
+    # Fast path: if an opt-in user-session named-pipe helper (\\.\pipe\{WIN_INTERACTIVE_PIPE_NAME})
+    # is listening inside the guest, dispatch through it to avoid Scheduled Task spawn latency.
+    # Any connection or protocol error falls through transparently to the transient Scheduled Task.
+    # Runs inside the outer try/finally so an early `exit 0` still removes `$wrapperPath`.
+    try {{
+        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', '{WIN_INTERACTIVE_PIPE_NAME}', [System.IO.Pipes.PipeDirection]::InOut)
+        try {{
+            $pipe.Connect(150)
+            $utf8 = [Text.UTF8Encoding]::new($false)
+            $writer = New-Object System.IO.StreamWriter($pipe, $utf8, 4096, $true)
+            $writer.AutoFlush = $true
+            $reader = New-Object System.IO.StreamReader($pipe, $utf8, $false, 4096, $true)
+            $pipeReq = [ordered]@{{
+                run_id = '{run_id}'
+                user = $user
+                kind = '{payload_ext}'
+                payload_b64 = '{payload_b64}'
+                timeout_secs = {timeout_secs}
+            }} | ConvertTo-Json -Compress
+            $writer.WriteLine($pipeReq)
+            $pipeLine = $reader.ReadLine()
+            if (-not [string]::IsNullOrWhiteSpace($pipeLine)) {{
+                $parsedPipe = $pipeLine | ConvertFrom-Json
+                if ($null -ne $parsedPipe.exit_code -and $null -ne $parsedPipe.timed_out) {{
+                    Write-Output ('{WIN_IX_RESULT_PREFIX}' + $pipeLine.Trim())
+                    exit 0
+                }}
+            }}
+        }} finally {{
+            $pipe.Dispose()
+        }}
+    }} catch {{}}
+
     New-Item -ItemType Directory -Path $runDir -Force | Out-Null
     try {{
         & 'C:\Windows\System32\icacls.exe' $runDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>$null | Out-Null
@@ -869,6 +907,7 @@ At line:1 char:1\n\
         );
         // Raw command must never be interpolated directly into the outer script.
         assert!(!win.contains("$(whoami)"));
+        assert!(win.contains("NamedPipeClientStream('.', 'testlab-interactive'"));
         assert!(win.contains(
             "New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest"
         ));
@@ -881,12 +920,15 @@ At line:1 char:1\n\
         assert!(win.contains("($user + ':(OI)(CI)F')"));
         assert!(win.contains(NO_SESSION_MARKER));
 
-        // The NO_SESSION check must sit inside `try { ... } finally { ... }` so early exits
-        // still delete the staged wrapper `.ps1`.
+        // Both the NO_SESSION check and the named-pipe fast path must sit inside the outer
+        // `try { ... } finally { ... }` so early exits still delete the staged wrapper `.ps1`.
         let try_pos = win.find("try {").expect("outer try block");
         let no_session_pos = win.find(NO_SESSION_MARKER).expect("NO_SESSION_MARKER");
+        let pipe_pos = win
+            .find("NamedPipeClientStream")
+            .expect("named-pipe fast path");
         let finally_pos = win.rfind("finally {").expect("outer finally block");
-        assert!(try_pos < no_session_pos && no_session_pos < finally_pos);
+        assert!(try_pos < no_session_pos && no_session_pos < pipe_pos && pipe_pos < finally_pos);
 
         // Decoded inner PowerShell payload and inner runner both start with UTF-8 BOM for PS 5.1.
         let b64_payload = extract_b64_arg(&win, "$payloadPath");
@@ -1076,7 +1118,7 @@ At line:1 char:1\n\
         const CREATE_PROCESS_W_LIMIT: usize = 32_767;
 
         let ui_tree_script =
-            super::super::ui_tree::build_windows_ui_tree_script(Some("Notepad"), 6, 500);
+            super::super::ui_tree::windows::build_ui_tree_script(Some("Notepad"), 6, 500);
         let large_script = format!(
             "$data = '{}'\nWrite-Output $data.Length",
             "é".repeat(12_000)

@@ -1760,6 +1760,7 @@ dependencies = [
  "lab-core",
  "lab-libvirt",
  "lab-node",
+ "lab-rfb",
  "roxmltree",
  "rustix",
  "serde_json",

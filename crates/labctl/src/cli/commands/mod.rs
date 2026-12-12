@@ -214,6 +214,8 @@ pub(crate) async fn dispatch_api(
             source,
             name,
             snapshot,
+            from_snapshot,
+            warm_checkpoint,
             start,
             notes,
             expires,
@@ -225,6 +227,8 @@ pub(crate) async fn dispatch_api(
                     source,
                     name,
                     snapshot,
+                    from_snapshot,
+                    warm_checkpoint,
                     start,
                     notes,
                     expires,
@@ -281,7 +285,11 @@ pub(crate) async fn dispatch_api(
             output,
             grid,
             region,
-        } => guest::screenshot(ctx, &machine, output, grid, region).await?,
+            max_long_edge,
+            format,
+        } => {
+            guest::screenshot(ctx, &machine, output, grid, region, max_long_edge, format).await?;
+        }
         Command::Cp {
             src,
             dst,
@@ -292,8 +300,21 @@ pub(crate) async fn dispatch_api(
             machine,
             text,
             delay_ms,
+            unicode_mode,
+            release_all,
             keys,
-        } => guest::send_keys(ctx, &machine, keys, text, delay_ms).await?,
+        } => {
+            guest::send_keys(
+                ctx,
+                &machine,
+                keys,
+                text,
+                delay_ms,
+                unicode_mode,
+                release_all,
+            )
+            .await?;
+        }
         Command::Mouse {
             machine,
             action,
@@ -302,6 +323,10 @@ pub(crate) async fn dispatch_api(
             to_x,
             to_y,
             scroll_delta,
+            scroll_dx,
+            modifiers,
+            target_ref,
+            epoch,
             screen_width,
             screen_height,
         } => {
@@ -315,6 +340,10 @@ pub(crate) async fn dispatch_api(
                     to_x,
                     to_y,
                     scroll_delta,
+                    scroll_dx,
+                    modifiers,
+                    target_ref,
+                    epoch,
                     screen_width,
                     screen_height,
                 },
@@ -323,10 +352,11 @@ pub(crate) async fn dispatch_api(
         }
         Command::UiTree {
             machine,
+            format,
             window,
             max_depth,
             max_elements,
-        } => guest::ui_tree(ctx, &machine, window, max_depth, max_elements).await?,
+        } => guest::ui_tree(ctx, &machine, format, window, max_depth, max_elements).await?,
         Command::Clipboard { machine, action } => guest::clipboard(ctx, &machine, action).await?,
         Command::Net {
             machine,

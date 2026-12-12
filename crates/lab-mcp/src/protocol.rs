@@ -161,6 +161,75 @@ pub struct JsonRpcError {
     pub data: Option<Value>,
 }
 
+/// Behavioral hints attached to a [`ToolDefinition`] per MCP `2025-06-18`.
+///
+/// Every Testlab tool explicitly sets all four boolean hints so clients never rely on MCP's
+/// conservative defaults (`destructiveHint: true`, `openWorldHint: true`).
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAnnotations {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
+impl ToolAnnotations {
+    /// Read-only inspection or waiting tool (`readOnlyHint: true`, `destructiveHint: false`).
+    #[must_use]
+    pub const fn read_only(title: &'static str) -> Self {
+        Self {
+            title: Some(title),
+            read_only_hint: Some(true),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(true),
+            open_world_hint: Some(false),
+        }
+    }
+
+    /// Non-destructive state mutation (`destructiveHint: false`, `idempotentHint: false`).
+    #[must_use]
+    pub const fn write(title: &'static str) -> Self {
+        Self {
+            title: Some(title),
+            read_only_hint: Some(false),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(false),
+            open_world_hint: Some(false),
+        }
+    }
+
+    /// Non-destructive idempotent state mutation (`destructiveHint: false`, `idempotentHint: true`).
+    #[must_use]
+    pub const fn idempotent_write(title: &'static str) -> Self {
+        Self {
+            title: Some(title),
+            read_only_hint: Some(false),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(true),
+            open_world_hint: Some(false),
+        }
+    }
+
+    /// Irreversible or destructive operation (`destructiveHint: true`).
+    #[must_use]
+    pub const fn destructive(title: &'static str) -> Self {
+        Self {
+            title: Some(title),
+            read_only_hint: Some(false),
+            destructive_hint: Some(true),
+            idempotent_hint: Some(false),
+            open_world_hint: Some(false),
+        }
+    }
+}
+
 /// MCP tool descriptor returned by `tools/list`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +237,7 @@ pub struct ToolDefinition {
     pub name: &'static str,
     pub description: &'static str,
     pub input_schema: Value,
+    pub annotations: ToolAnnotations,
 }
 
 /// Content item inside an MCP `tools/call` response.
@@ -189,6 +259,8 @@ pub enum ContentBlock {
 #[serde(rename_all = "camelCase")]
 pub struct CallToolResult {
     pub content: Vec<ContentBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_error: bool,
 }
@@ -198,6 +270,7 @@ impl CallToolResult {
     pub fn text(text: impl Into<String>) -> Self {
         Self {
             content: vec![ContentBlock::Text { text: text.into() }],
+            structured_content: None,
             is_error: false,
         }
     }
@@ -207,12 +280,25 @@ impl CallToolResult {
         Self::json_with_error(value, false)
     }
 
+    /// Return a pretty-printed JSON payload with typed `structuredContent` attached.
+    pub fn json_structured<T: Serialize>(value: &T) -> Self {
+        let structured = serde_json::to_value(value).ok();
+        let text = serde_json::to_string_pretty(value)
+            .unwrap_or_else(|e| format!("{{\"serialization_error\": \"{e}\"}}"));
+        Self {
+            content: vec![ContentBlock::Text { text }],
+            structured_content: structured,
+            is_error: false,
+        }
+    }
+
     /// Return a pretty-printed JSON payload, optionally marking `isError: true`.
     pub fn json_with_error<T: Serialize>(value: &T, is_error: bool) -> Self {
         let text = serde_json::to_string_pretty(value)
             .unwrap_or_else(|e| format!("{{\"serialization_error\": \"{e}\"}}"));
         Self {
             content: vec![ContentBlock::Text { text }],
+            structured_content: None,
             is_error,
         }
     }
@@ -221,8 +307,29 @@ impl CallToolResult {
     pub fn blocks(content: Vec<ContentBlock>) -> Self {
         Self {
             content,
+            structured_content: None,
             is_error: false,
         }
+    }
+
+    /// Return content blocks paired with machine-readable `structuredContent`.
+    pub fn blocks_with_structured(
+        content: Vec<ContentBlock>,
+        structured: Value,
+        is_error: bool,
+    ) -> Self {
+        Self {
+            content,
+            structured_content: Some(structured),
+            is_error,
+        }
+    }
+
+    /// Attach or replace `structuredContent` on an existing result.
+    #[must_use]
+    pub fn with_structured(mut self, structured: Value) -> Self {
+        self.structured_content = Some(structured);
+        self
     }
 
     /// Return a tool-level error (`isError: true`).
@@ -231,17 +338,125 @@ impl CallToolResult {
             content: vec![ContentBlock::Text {
                 text: message.into(),
             }],
+            structured_content: None,
             is_error: true,
         }
     }
 
-    /// Convert a [`ClientError`] into an MCP tool error (`isError: true`), preserving any hint.
+    /// Return a tool-level error (`isError: true`) paired with machine-readable `structuredContent`.
+    pub fn error_structured(message: impl Into<String>, structured: Value) -> Self {
+        Self {
+            content: vec![ContentBlock::Text {
+                text: message.into(),
+            }],
+            structured_content: Some(structured),
+            is_error: true,
+        }
+    }
+
+    /// Convert a [`ClientError`] into an MCP tool error (`isError: true`), preserving any hint
+    /// and enriching recoverable CUA HTTP errors with machine-readable `structuredContent` and
+    /// concrete recovery guidance so agents self-correct instead of aborting.
     pub fn from_client_error(err: &ClientError) -> Self {
+        if let ClientError::Api { status, error } = err {
+            if let Some(recovery) = cua_recovery_guidance(*status, &error.code) {
+                let mut msg = error.message.clone();
+                if let Some(ref hint) = error.hint {
+                    msg.push_str("\nHint: ");
+                    msg.push_str(hint);
+                }
+                msg.push_str("\nRecovery: ");
+                msg.push_str(recovery.instruction);
+
+                let mut structured = serde_json::Map::new();
+                structured.insert("code".into(), Value::String(error.code.clone()));
+                structured.insert("status".into(), json!(status));
+                structured.insert("recoverable".into(), Value::Bool(true));
+                structured.insert(
+                    "hint".into(),
+                    Value::String(
+                        error
+                            .hint
+                            .clone()
+                            .unwrap_or_else(|| recovery.instruction.to_owned()),
+                    ),
+                );
+                structured.insert(
+                    "recovery".into(),
+                    Value::String(recovery.instruction.to_owned()),
+                );
+                structured.insert(
+                    "suggested_tool".into(),
+                    Value::String(recovery.suggested_tool.to_owned()),
+                );
+                if let Some(ref field) = error.field {
+                    structured.insert("field".into(), Value::String(field.clone()));
+                }
+                return Self::error_structured(msg, Value::Object(structured));
+            }
+
+            let mut msg = error.message.clone();
+            if let Some(ref hint) = error.hint {
+                msg.push_str("\nHint: ");
+                msg.push_str(hint);
+            }
+            let mut structured = serde_json::Map::new();
+            structured.insert("code".into(), Value::String(error.code.clone()));
+            structured.insert("status".into(), json!(status));
+            structured.insert("recoverable".into(), Value::Bool(false));
+            if let Some(ref hint) = error.hint {
+                structured.insert("hint".into(), Value::String(hint.clone()));
+            }
+            if let Some(ref field) = error.field {
+                structured.insert("field".into(), Value::String(field.clone()));
+            }
+            return Self::error_structured(msg, Value::Object(structured));
+        }
+
         let mut msg = err.message();
         if let Some(hint) = err.hint() {
             msg.push_str("\nHint: ");
             msg.push_str(&hint);
         }
         Self::error(msg)
+    }
+}
+
+struct CuaRecovery {
+    suggested_tool: &'static str,
+    instruction: &'static str,
+}
+
+fn cua_recovery_guidance(status: u16, code: &str) -> Option<CuaRecovery> {
+    match code {
+        "stale_ref" => Some(CuaRecovery {
+            suggested_tool: "guest_ui_tree",
+            instruction: "Call guest_ui_tree to refresh the accessibility tree and obtain a fresh epoch and target_ref, then retry.",
+        }),
+        "hitl_paused" => Some(CuaRecovery {
+            suggested_tool: "guest_check_human",
+            instruction: "Agent input is paused pending human takeover/approval. Poll guest_check_human with the active approval_id until status is 'approved' before retrying.",
+        }),
+        "vm_locked" => Some(CuaRecovery {
+            suggested_tool: "guest_unlock",
+            instruction: "The guest desktop is locked or disconnected. Call guest_unlock on this machine, then retry.",
+        }),
+        "settle_timeout" => Some(CuaRecovery {
+            suggested_tool: "guest_screenshot",
+            instruction: "The display did not visually settle before timeout_ms. Inspect the current screen with guest_screenshot or call guest_wait_for before issuing the next action.",
+        }),
+        "window_not_found" => Some(CuaRecovery {
+            suggested_tool: "guest_ui_tree",
+            instruction: "No visible window matched the filter. Call guest_ui_tree without a window filter to list open window titles and process names, then retry guest_focus_window.",
+        }),
+        "rate_limited" if status == 429 => Some(CuaRecovery {
+            suggested_tool: "guest_act",
+            instruction: "Wait for the rate-limit window to reset, and batch consecutive pointer/key steps into guest_act to reduce request frequency.",
+        }),
+        _ if status == 409 => Some(CuaRecovery {
+            suggested_tool: "get_machine",
+            instruction: "Inspect the machine state with get_machine or refresh the UI state before retrying the operation.",
+        }),
+        _ => None,
     }
 }

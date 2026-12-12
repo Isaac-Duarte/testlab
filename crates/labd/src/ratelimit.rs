@@ -111,8 +111,10 @@ pub struct RateLimiters {
     pub totp_account: RateLimiter,
     /// `POST /api/machines` & `/api/machines/batch` per actor: 20 / 60s.
     pub machine_create: RateLimiter,
-    /// `POST /api/machines/{id}/exec` per actor: 60 / 60s.
+    /// `POST /api/machines/{id}/{exec,unlock}` per actor: 60 / 60s.
     pub guest_exec: RateLimiter,
+    /// High-frequency guest CUA input & observation `POST` endpoints per actor: 300 / 60s.
+    pub guest_input: RateLimiter,
 }
 
 impl Default for RateLimiters {
@@ -125,6 +127,7 @@ impl Default for RateLimiters {
             totp_account: RateLimiter::new(5, Duration::from_mins(15)),
             machine_create: RateLimiter::new(20, Duration::from_secs(60)),
             guest_exec: RateLimiter::new(60, Duration::from_secs(60)),
+            guest_input: RateLimiter::new(300, Duration::from_secs(60)),
         }
     }
 }

@@ -7,8 +7,8 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use lab_core::{ConsoleProtocol, ConsoleRecording, Machine};
 use lab_guac::{
-    ClientFrame, GuacError, GuacdSession, RecordingTarget, RelayConfig, RelayStats, ServerFrame,
-    Status,
+    ClientFrame, GuacError, GuacdSession, RecordingControl, RecordingTarget, RelayConfig,
+    RelayStats, ServerFrame, Status,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -338,6 +338,7 @@ pub(super) async fn run_tunnel(
     let recording_target = recording_setup
         .as_ref()
         .map(|(_, path)| RecordingTarget::new(path, st.config.max_recording_bytes()));
+    let recording_control = recording_target.as_ref().map(|_| RecordingControl::new());
 
     let cfg = RelayConfig {
         // Read-only viewers don't send keyboard/mouse input, so disable inactivity disconnect.
@@ -345,6 +346,7 @@ pub(super) async fn run_tunnel(
             .then(|| Duration::from_secs(st.config.console_idle_timeout_secs)),
         read_only: ticket.read_only,
         recording: recording_target,
+        recording_control: recording_control.clone(),
         ..RelayConfig::default()
     };
     let tunnel_id = cfg.tunnel_id;
@@ -409,17 +411,21 @@ pub(super) async fn run_tunnel(
         }
     }
 
-    // Track active session in memory so viewers see live badge & can join read-only.
-    let active_guard = st.active_consoles.register(LiveConsoleEntry {
-        session_id: tunnel_id,
-        machine_id: target.session_key(),
-        user_login: user.0.login.clone(),
-        guacd_connection_id: guacd_connection,
-        protocol,
-        read_only: ticket.read_only,
-        recording_id,
-        started_at,
-    });
+    // Track active session in memory so viewers see live badge, can join read-only,
+    // and secret typing can atomically pause/blank its `.guac` recording.
+    let active_guard = st.active_consoles.register_with_recording_control(
+        LiveConsoleEntry {
+            session_id: tunnel_id,
+            machine_id: target.session_key(),
+            user_login: user.0.login.clone(),
+            guacd_connection_id: guacd_connection,
+            protocol,
+            read_only: ticket.read_only,
+            recording_id,
+            started_at,
+        },
+        recording_control,
+    );
     // An open machine console keeps the machine from counting as idle; closing it counts as activity.
     let open = match &target {
         ResolvedTarget::Machine(m) => {

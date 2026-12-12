@@ -3,7 +3,7 @@
 use serde_json::json;
 
 use super::{empty_object, machine_prop, timeout_prop};
-use crate::protocol::ToolDefinition;
+use crate::protocol::{ToolAnnotations, ToolDefinition};
 
 pub(super) fn defs() -> Vec<ToolDefinition> {
     vec![
@@ -11,21 +11,25 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
             name: "host_capacity",
             description: "Inspect cluster storage locations and per-node compute capacity (RAM, disk, CPU, draining state, capabilities, cached images) before creating VMs.",
             input_schema: empty_object(),
+            annotations: ToolAnnotations::read_only("Host Capacity"),
         },
         ToolDefinition {
             name: "list_nodes",
             description: "List enrolled compute nodes with online/offline status, arch, supported OS families, draining/schedulable flags, capabilities, version status, and live hardware capacity.",
             input_schema: empty_object(),
+            annotations: ToolAnnotations::read_only("List Compute Nodes"),
         },
         ToolDefinition {
             name: "list_catalog",
             description: "List available OS catalog entries (with readiness status) and VM size presets.",
             input_schema: empty_object(),
+            annotations: ToolAnnotations::read_only("List OS Catalog"),
         },
         ToolDefinition {
             name: "list_images",
             description: "List installer ISOs, golden images, and reusable custom base images.",
             input_schema: empty_object(),
+            annotations: ToolAnnotations::read_only("List Images"),
         },
         ToolDefinition {
             name: "list_machines",
@@ -55,6 +59,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::read_only("List Machines"),
         },
         ToolDefinition {
             name: "get_machine",
@@ -67,6 +72,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::read_only("Get Machine"),
         },
         ToolDefinition {
             name: "list_recordings",
@@ -79,6 +85,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::read_only("List Console Recordings"),
         },
         ToolDefinition {
             name: "get_job",
@@ -94,6 +101,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::read_only("Get Job"),
         },
         ToolDefinition {
             name: "get_job_logs",
@@ -116,6 +124,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::read_only("Get Job Logs"),
         },
         ToolDefinition {
             name: "wait_for_job",
@@ -132,6 +141,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::read_only("Wait For Job"),
         },
     ]
 }

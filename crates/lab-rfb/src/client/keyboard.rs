@@ -6,7 +6,9 @@ use lab_core::{KeyAction, KeyChordStep};
 
 use super::pointer::encode_pointer_event;
 use super::{MSG_KEY_EVENT, RfbClient};
-use crate::keysym::chord_to_keysyms;
+use crate::keysym::{
+    chord_to_keysyms_with_shift, evdev_to_keysym, is_modifier_evdev, is_shift_evdev, x11,
+};
 use crate::{RfbError, RfbKeyEvent};
 
 impl Drop for RfbClient {
@@ -71,7 +73,7 @@ impl RfbClient {
         if evdev_codes.is_empty() {
             return Ok(());
         }
-        let keysyms = chord_to_keysyms(evdev_codes)?;
+        let keysyms = chord_to_keysyms_with_shift(evdev_codes, self.is_shift_held())?;
         let mut pressed_here = Vec::with_capacity(keysyms.len());
 
         for &ks in &keysyms {
@@ -127,7 +129,8 @@ impl RfbClient {
                         .await?;
                     }
                     KeyAction::Down => {
-                        let keysyms = chord_to_keysyms(&step.keycodes)?;
+                        let keysyms =
+                            chord_to_keysyms_with_shift(&step.keycodes, self.is_shift_held())?;
                         let mut pressed_here = Vec::with_capacity(keysyms.len());
                         for &ks in &keysyms {
                             if let Err(err) = self.send_key_event(ks, true).await {
@@ -138,7 +141,7 @@ impl RfbClient {
                         }
                     }
                     KeyAction::Up => {
-                        let keysyms = chord_to_keysyms(&step.keycodes)?;
+                        let keysyms = self.resolve_release_keysyms(&step.keycodes)?;
                         self.release_keysyms_reverse(&keysyms).await?;
                     }
                 }
@@ -193,6 +196,75 @@ impl RfbClient {
             self.record_key_state(ks, false);
         }
         res
+    }
+
+    fn is_shift_held(&self) -> bool {
+        self.held_keysyms
+            .iter()
+            .any(|&ks| ks == x11::SHIFT_L || ks == x11::SHIFT_R)
+    }
+
+    /// Resolve the keysyms to release for an `Up` step, honoring whichever shifted or unshifted
+    /// variant is actually held in `self.held_keysyms` so split `Down`/`Up` sequences never leave
+    /// a shifted keysym stuck even if Shift was released first.
+    ///
+    /// Returned in modifier-first order so [`Self::release_keysyms_reverse`] releases non-modifier
+    /// keys before modifiers.
+    fn resolve_release_keysyms(&self, evdev_codes: &[u32]) -> Result<Vec<u32>, RfbError> {
+        let shift_held = self.is_shift_held() || evdev_codes.iter().copied().any(is_shift_evdev);
+        let mut modifiers = Vec::new();
+        let mut keys = Vec::new();
+
+        for &kc in evdev_codes {
+            let Some(unshifted) = evdev_to_keysym(kc, false) else {
+                return Err(RfbError::InvalidInput(format!(
+                    "unsupported Linux evdev keycode {kc} for RFB key injection"
+                )));
+            };
+            let shifted = evdev_to_keysym(kc, true).unwrap_or(unshifted);
+            let target = if is_modifier_evdev(kc) {
+                &mut modifiers
+            } else {
+                &mut keys
+            };
+            if unshifted == shifted {
+                if !target.contains(&unshifted) {
+                    target.push(unshifted);
+                }
+            } else {
+                let unshifted_held = self.held_keysyms.contains(&unshifted);
+                let shifted_held = self.held_keysyms.contains(&shifted);
+                match (shifted_held, unshifted_held) {
+                    (true, true) => {
+                        if !target.contains(&shifted) {
+                            target.push(shifted);
+                        }
+                        if !target.contains(&unshifted) {
+                            target.push(unshifted);
+                        }
+                    }
+                    (true, false) => {
+                        if !target.contains(&shifted) {
+                            target.push(shifted);
+                        }
+                    }
+                    (false, true) => {
+                        if !target.contains(&unshifted) {
+                            target.push(unshifted);
+                        }
+                    }
+                    (false, false) => {
+                        let fallback = if shift_held { shifted } else { unshifted };
+                        if !target.contains(&fallback) {
+                            target.push(fallback);
+                        }
+                    }
+                }
+            }
+        }
+
+        modifiers.extend(keys);
+        Ok(modifiers)
     }
 
     fn record_key_state(&mut self, keysym: u32, down: bool) {

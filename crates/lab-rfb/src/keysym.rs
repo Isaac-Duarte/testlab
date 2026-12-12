@@ -230,7 +230,16 @@ pub const fn evdev_to_keysym(evdev: u32, shifted: bool) -> Option<u32> {
 /// duplicates removed. When Shift is present in the chord, printable keys resolve to their shifted
 /// keysym. Release order is simply the reverse of the returned vector.
 pub fn chord_to_keysyms(evdev_codes: &[u32]) -> Result<Vec<u32>, RfbError> {
-    let shift_held = evdev_codes.iter().copied().any(is_shift_evdev);
+    chord_to_keysyms_with_shift(evdev_codes, false)
+}
+
+/// Same as [`chord_to_keysyms`], also treating Shift as active when `shift_already_held` is `true`
+/// (e.g. a prior `KeyAction::Down` step left Shift held on the RFB client).
+pub(crate) fn chord_to_keysyms_with_shift(
+    evdev_codes: &[u32],
+    shift_already_held: bool,
+) -> Result<Vec<u32>, RfbError> {
+    let shift_held = shift_already_held || evdev_codes.iter().copied().any(is_shift_evdev);
     let mut modifiers = Vec::new();
     let mut keys = Vec::new();
 

@@ -608,3 +608,207 @@ async fn send_key_chord_steps_and_mouse_steps_support_split_keys_and_hscroll() {
         ]
     );
 }
+
+#[tokio::test]
+async fn rejects_oversized_raw_rect_before_allocating() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(RFB_VERSION_3_8).await.unwrap();
+        let mut cver = [0u8; 12];
+        s.read_exact(&mut cver).await.unwrap();
+        s.write_all(&[1, 1]).await.unwrap();
+        assert_eq!(s.read_u8().await.unwrap(), 1);
+        s.write_all(&0u32.to_be_bytes()).await.unwrap();
+        let _shared = s.read_u8().await.unwrap();
+
+        // Advertise a tiny 2x2 framebuffer.
+        let mut init = Vec::new();
+        init.extend_from_slice(&2u16.to_be_bytes());
+        init.extend_from_slice(&2u16.to_be_bytes());
+        init.extend_from_slice(&PixelFormat::bgra32_le().to_wire());
+        init.extend_from_slice(&4u32.to_be_bytes());
+        init.extend_from_slice(b"tiny");
+        s.write_all(&init).await.unwrap();
+
+        while let Ok(msg) = s.read_u8().await {
+            match msg {
+                MSG_SET_PIXEL_FORMAT => {
+                    let mut b = [0u8; 19];
+                    if s.read_exact(&mut b).await.is_err() {
+                        break;
+                    }
+                }
+                MSG_SET_ENCODINGS => {
+                    let _ = s.read_u8().await;
+                    let Ok(n) = s.read_u16().await else {
+                        break;
+                    };
+                    let mut b = vec![0u8; usize::from(n) * 4];
+                    if s.read_exact(&mut b).await.is_err() {
+                        break;
+                    }
+                }
+                MSG_FRAMEBUFFER_UPDATE_REQUEST => {
+                    let mut req = [0u8; 9];
+                    if s.read_exact(&mut req).await.is_err() {
+                        break;
+                    }
+                    // Malicious 65535x65535 Raw rect header (~17.2 GiB) with no payload.
+                    let mut out = Vec::new();
+                    out.push(SRV_FRAMEBUFFER_UPDATE);
+                    out.push(0);
+                    out.extend_from_slice(&1u16.to_be_bytes());
+                    out.extend_from_slice(&0u16.to_be_bytes());
+                    out.extend_from_slice(&0u16.to_be_bytes());
+                    out.extend_from_slice(&u16::MAX.to_be_bytes());
+                    out.extend_from_slice(&u16::MAX.to_be_bytes());
+                    out.extend_from_slice(&ENCODING_RAW.to_be_bytes());
+                    let _ = s.write_all(&out).await;
+                    break;
+                }
+                _ => break,
+            }
+        }
+    });
+
+    let mut client = RfbClient::connect_loopback(addr, None, Duration::from_secs(3))
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(2), client.capture_rgb_frame())
+        .await
+        .expect("oversized Raw rect should fail immediately without reading/allocating")
+        .unwrap_err();
+    assert!(
+        matches!(err, RfbError::Protocol(ref msg) if msg.contains("exceeds framebuffer")),
+        "expected Protocol error, got {err:?}"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn split_key_steps_track_shift_state_and_release_matching_keysyms() {
+    let (addr, recorded) = spawn_mock_rfb(MockRfbConfig {
+        require_password: None,
+        width: 100,
+        height: 100,
+        bgra_pixels: vec![0u8; 100 * 100 * 4],
+        split_tiles: false,
+        resize_on_first_update: None,
+    })
+    .await;
+
+    let mut client = RfbClient::connect_loopback(addr, None, Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    // 1. Down([LEFTSHIFT]) -> Press([A]) -> Press([KEY_1]) -> Up([LEFTSHIFT])
+    //    must emit 'A' and '!' while Shift is held and leave zero stuck keys.
+    client
+        .send_key_chord_steps(
+            &[
+                KeyChordStep {
+                    keycodes: vec![code::LEFTSHIFT],
+                    action: KeyAction::Down,
+                    delay_ms: None,
+                },
+                KeyChordStep::press(vec![code::A]),
+                KeyChordStep::press(vec![code::KEY_1]),
+                KeyChordStep {
+                    keycodes: vec![code::LEFTSHIFT],
+                    action: KeyAction::Up,
+                    delay_ms: None,
+                },
+            ],
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert!(client.held_keysyms().is_empty());
+
+    // 2. Down([LEFTSHIFT, A]) -> Up([A]) -> Up([LEFTSHIFT])
+    //    must release 'A' (not 'a') and leave zero stuck keys.
+    client
+        .send_key_chord_steps(
+            &[
+                KeyChordStep {
+                    keycodes: vec![code::LEFTSHIFT, code::A],
+                    action: KeyAction::Down,
+                    delay_ms: None,
+                },
+                KeyChordStep {
+                    keycodes: vec![code::A],
+                    action: KeyAction::Up,
+                    delay_ms: None,
+                },
+                KeyChordStep {
+                    keycodes: vec![code::LEFTSHIFT],
+                    action: KeyAction::Up,
+                    delay_ms: None,
+                },
+            ],
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert!(client.held_keysyms().is_empty());
+
+    // 3. Down([LEFTSHIFT, B]) -> Up([LEFTSHIFT]) -> Up([B]) (Shift released before B!)
+    //    must still release held 'B' instead of leaking it as stuck.
+    client
+        .send_key_chord_steps(
+            &[
+                KeyChordStep {
+                    keycodes: vec![code::LEFTSHIFT, code::B],
+                    action: KeyAction::Down,
+                    delay_ms: None,
+                },
+                KeyChordStep {
+                    keycodes: vec![code::LEFTSHIFT],
+                    action: KeyAction::Up,
+                    delay_ms: None,
+                },
+                KeyChordStep {
+                    keycodes: vec![code::B],
+                    action: KeyAction::Up,
+                    delay_ms: None,
+                },
+            ],
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert!(client.held_keysyms().is_empty());
+
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let rec = recorded.lock().unwrap();
+    assert_eq!(
+        rec.key_events,
+        vec![
+            // Sequence 1:
+            (true, x11::SHIFT_L),
+            (true, u32::from(b'A')),
+            (false, u32::from(b'A')),
+            (true, u32::from(b'!')),
+            (false, u32::from(b'!')),
+            (false, x11::SHIFT_L),
+            // Sequence 2:
+            (true, x11::SHIFT_L),
+            (true, u32::from(b'A')),
+            (false, u32::from(b'A')),
+            (false, x11::SHIFT_L),
+            // Sequence 3:
+            (true, x11::SHIFT_L),
+            (true, u32::from(b'B')),
+            (false, x11::SHIFT_L),
+            (false, u32::from(b'B')),
+        ]
+    );
+}

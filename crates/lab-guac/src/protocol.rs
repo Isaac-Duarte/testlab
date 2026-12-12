@@ -125,7 +125,7 @@ impl Parser {
 
     /// The next complete instruction, `Ok(None)` if more bytes are needed.
     pub fn next_instruction(&mut self) -> Result<Option<Instruction>, ParseError> {
-        match scan(&self.buf, self.unit)? {
+        match scan(&self.buf, self.unit, self.max)? {
             Scan::Incomplete => {
                 if self.buf.len() > self.max {
                     return Err(ParseError::TooLong(self.max));
@@ -164,7 +164,7 @@ enum Scan {
 }
 
 /// Find the first complete instruction in `buf` without copying.
-fn scan(buf: &[u8], unit: LengthUnit) -> Result<Scan, ParseError> {
+fn scan(buf: &[u8], unit: LengthUnit, max: usize) -> Result<Scan, ParseError> {
     let mut pos = 0;
     let mut spans = Vec::new();
     loop {
@@ -185,6 +185,9 @@ fn scan(buf: &[u8], unit: LengthUnit) -> Result<Scan, ParseError> {
                         return Err(ParseError::Malformed("length is too long"));
                     }
                     pos += 1;
+                    if pos > max || len > max {
+                        return Err(ParseError::TooLong(max));
+                    }
                 }
                 b'.' if pos > digits_start => {
                     pos += 1;
@@ -192,6 +195,15 @@ fn scan(buf: &[u8], unit: LengthUnit) -> Result<Scan, ParseError> {
                 }
                 _ => return Err(ParseError::Malformed("expected a digit or '.'")),
             }
+        }
+        // Every code point / UTF-16 unit occupies at least 1 UTF-8 byte, plus 1 byte for ',' or ';'.
+        if len > max
+            || pos
+                .checked_add(len)
+                .and_then(|n| n.checked_add(1))
+                .is_none_or(|min_end| min_end > max)
+        {
+            return Err(ParseError::TooLong(max));
         }
         // VALUE: `len` units of UTF-8 text.
         let value_start = pos;
@@ -202,13 +214,29 @@ fn scan(buf: &[u8], unit: LengthUnit) -> Result<Scan, ParseError> {
             };
             let (width, u) = match b {
                 0x00..=0x7f => (1, 1),
-                0xc0..=0xdf => (2, 1),
+                0xc2..=0xdf => (2, 1),
                 0xe0..=0xef => (3, 1),
-                0xf0..=0xf7 => (4, if unit == LengthUnit::Utf16 { 2 } else { 1 }),
+                0xf0..=0xf4 => (4, if unit == LengthUnit::Utf16 { 2 } else { 1 }),
                 _ => return Err(ParseError::BadUtf8),
             };
+            if pos
+                .checked_add(width)
+                .and_then(|n| n.checked_add(1))
+                .is_none_or(|min_end| min_end > max)
+            {
+                return Err(ParseError::TooLong(max));
+            }
+            let avail_end = buf.len().min(pos + width);
+            for &cont in &buf[pos + 1..avail_end] {
+                if !(0x80..=0xbf).contains(&cont) {
+                    return Err(ParseError::BadUtf8);
+                }
+            }
             if buf.len() < pos + width {
                 return Ok(Scan::Incomplete);
+            }
+            if width > 1 && std::str::from_utf8(&buf[pos..pos + width]).is_err() {
+                return Err(ParseError::BadUtf8);
             }
             pos += width;
             units += u;
@@ -220,12 +248,18 @@ fn scan(buf: &[u8], unit: LengthUnit) -> Result<Scan, ParseError> {
         // Terminator
         match buf.get(pos) {
             None => return Ok(Scan::Incomplete),
-            Some(b',') => pos += 1,
+            Some(b',') => {
+                pos += 1;
+                if pos > max {
+                    return Err(ParseError::TooLong(max));
+                }
+            }
             Some(b';') => {
-                return Ok(Scan::Complete {
-                    end: pos + 1,
-                    spans,
-                });
+                let end = pos + 1;
+                if end > max {
+                    return Err(ParseError::TooLong(max));
+                }
+                return Ok(Scan::Complete { end, spans });
             }
             Some(_) => return Err(ParseError::Malformed("expected ',' or ';'")),
         }
@@ -341,12 +375,48 @@ mod tests {
 
     #[test]
     fn enforces_size_limit() {
+        // Reject oversized length prefix immediately without waiting for buffer to fill.
         let mut p = Parser::with_limit(LengthUnit::CodePoints, 16);
         p.push(b"100.");
-        p.push(&[b'a'; 20]);
         assert_eq!(p.next_instruction(), Err(ParseError::TooLong(16)));
+
+        // Reject oversized length prefix even before the dot when len already exceeds max.
+        let mut p = Parser::with_limit(LengthUnit::CodePoints, 16);
+        p.push(b"99");
+        assert_eq!(p.next_instruction(), Err(ParseError::TooLong(16)));
+
+        // Reject valid-looking prefix whose total encoded length (pos + len + 1) exceeds max.
+        let mut p = Parser::with_limit(LengthUnit::CodePoints, 16);
+        p.push(b"15.");
+        assert_eq!(p.next_instruction(), Err(ParseError::TooLong(16)));
+
         let mut p = Parser::with_limit(LengthUnit::CodePoints, 16);
         p.push(b"3.abc;");
         assert!(p.next_instruction().unwrap().is_some());
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_lead_and_continuation_bytes_immediately() {
+        for bad in [
+            // Invalid overlong lead bytes 0xc0 / 0xc1
+            &[b'1', b'.', 0xc0, b';'][..],
+            &[b'1', b'.', 0xc1, 0x80, b';'][..],
+            // Invalid 4-byte lead > 0xf4
+            &[b'1', b'.', 0xf5, 0x80, 0x80, 0x80, b';'][..],
+            // Valid lead byte with invalid continuation byte ';'
+            &[b'1', b'.', 0xc2, b';'][..],
+            // Partial 3-byte sequence whose second byte is not a continuation byte
+            &[b'1', b'.', 0xe2, b';'][..],
+            // UTF-16 surrogate half (U+D800)
+            &[b'1', b'.', 0xed, 0xa0, 0x80, b';'][..],
+        ] {
+            let mut p = Parser::new(LengthUnit::CodePoints);
+            p.push(bad);
+            assert_eq!(
+                p.next_instruction(),
+                Err(ParseError::BadUtf8),
+                "expected BadUtf8 for {bad:x?}"
+            );
+        }
     }
 }

@@ -105,20 +105,31 @@ fn validate_regex(pattern: &str, field: &str) -> LabResult<regex::Regex> {
         })
 }
 
+fn has_control_char(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f) || s.chars().any(char::is_control)
+}
+
 fn validate_relative_zip_path(path: &str, field: &str) -> LabResult<()> {
+    if has_control_char(path) {
+        return Err(LabError::invalid(
+            "output_file must not contain control characters",
+            Some("Use a relative path like 'Event Log/events.txt'."),
+        )
+        .on_field(field));
+    }
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err(LabError::invalid("output_file cannot be empty", None).on_field(field));
     }
     if trimmed.starts_with('/')
         || trimmed.starts_with('\\')
-        || trimmed.contains('\0')
+        || trimmed.contains(':')
         || trimmed
             .split(['/', '\\'])
             .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
         return Err(LabError::invalid(
-            format!("output_file '{path}' must be a clean relative path without '..'"),
+            format!("output_file '{path}' must be a clean relative path without '..' or ':'"),
             Some("Use a relative path like 'Event Log/events.txt'."),
         )
         .on_field(field));
@@ -127,15 +138,17 @@ fn validate_relative_zip_path(path: &str, field: &str) -> LabResult<()> {
 }
 
 fn validate_safe_filename(name: &str, field: &str) -> LabResult<()> {
-    if name.is_empty()
+    if name.trim().is_empty()
+        || name.trim() != name
         || name == "."
         || name == ".."
         || name.contains('/')
         || name.contains('\\')
-        || name.contains('\0')
+        || name.contains(':')
+        || has_control_char(name)
     {
         return Err(LabError::invalid(
-            format!("fallback_filename '{name}' must be a plain file name without path separators"),
+            "fallback_filename must be a plain file name without path separators, drive letters, control characters, or leading/trailing whitespace",
             None,
         )
         .on_field(field));
@@ -255,6 +268,8 @@ fn validate_param_list(
                 param.kind,
                 &param.values,
                 compiled_pattern.as_ref(),
+                "default value",
+                param.effective_scrub(),
                 &format!("{pf}.default"),
             )?;
         }
@@ -307,16 +322,6 @@ fn validate_param_list(
             }
             cursor = next;
         }
-        if !visited.insert(cursor) {
-            return Err(LabError::invalid(
-                format!(
-                    "parameter '{}' has a cyclic requires_param chain",
-                    param.key
-                ),
-                None,
-            )
-            .on_field(&field));
-        }
     }
 
     Ok(())
@@ -327,51 +332,56 @@ fn validate_value_for_kind(
     kind: ParamKind,
     enum_values: &[String],
     pattern: Option<&regex::Regex>,
+    label: &str,
+    scrub: bool,
     field: &str,
 ) -> LabResult<()> {
     match kind {
         ParamKind::String | ParamKind::Secret => {
             let Some(s) = value.as_str() else {
                 return Err(
-                    LabError::invalid("default value must be a string", None).on_field(field)
+                    LabError::invalid(format!("{label} must be a string"), None).on_field(field)
                 );
             };
             if let Some(re) = pattern
                 && !re.is_match(s)
             {
-                return Err(LabError::invalid(
-                    format!("default value '{s}' does not match pattern"),
-                    None,
-                )
-                .on_field(field));
+                let msg = if scrub {
+                    format!("{label} does not match required pattern")
+                } else {
+                    format!("{label} '{s}' does not match pattern")
+                };
+                return Err(LabError::invalid(msg, None).on_field(field));
             }
         }
         ParamKind::Bool => {
             if !value.is_boolean() {
                 return Err(
-                    LabError::invalid("default value must be a boolean", None).on_field(field)
+                    LabError::invalid(format!("{label} must be a boolean"), None).on_field(field),
                 );
             }
         }
         ParamKind::Int => {
             if !(value.is_i64() || value.is_u64()) {
                 return Err(
-                    LabError::invalid("default value must be an integer", None).on_field(field)
+                    LabError::invalid(format!("{label} must be an integer"), None).on_field(field),
                 );
             }
         }
         ParamKind::Enum => {
             let Some(s) = value.as_str() else {
                 return Err(
-                    LabError::invalid("enum default value must be a string", None).on_field(field),
+                    LabError::invalid(format!("enum {label} must be a string"), None)
+                        .on_field(field),
                 );
             };
             if !enum_values.iter().any(|allowed| allowed == s) {
-                return Err(LabError::invalid(
-                    format!("default value '{s}' is not in allowed enum values"),
-                    None,
-                )
-                .on_field(field));
+                let msg = if scrub {
+                    format!("{label} is not in allowed enum values")
+                } else {
+                    format!("{label} '{s}' is not in allowed enum values")
+                };
+                return Err(LabError::invalid(msg, None).on_field(field));
             }
         }
     }
@@ -458,6 +468,8 @@ fn validate_install_options(options: &[InstallOptionDef]) -> LabResult<()> {
                 opt.kind,
                 &opt.values,
                 None,
+                "default value",
+                false,
                 &format!("{pf}.default"),
             )?;
         }
@@ -784,37 +796,56 @@ fn validate_os_pack_spec(spec: &OsPackSpec, os: OsFamily, field_prefix: &str) ->
     Ok(())
 }
 
+fn validate_manifest_header(
+    kind: &str,
+    schema_version: u32,
+    slug: &str,
+    name: &str,
+    version: &str,
+    category: &str,
+) -> LabResult<()> {
+    if schema_version != MANIFEST_SCHEMA_VERSION {
+        return Err(LabError::invalid(
+            format!(
+                "unsupported {kind} schema_version {schema_version} (expected {MANIFEST_SCHEMA_VERSION})"
+            ),
+            None,
+        )
+        .on_field("schema_version"));
+    }
+    validate_slug(slug)?;
+    if name.trim().is_empty() || name.len() > 128 {
+        return Err(
+            LabError::invalid(format!("{kind} name must be 1 to 128 characters"), None)
+                .on_field("name"),
+        );
+    }
+    if version.trim().is_empty() || version.len() > 64 {
+        return Err(
+            LabError::invalid(format!("{kind} version must be 1 to 64 characters"), None)
+                .on_field("version"),
+        );
+    }
+    if category.trim().is_empty() || category.len() > 64 {
+        return Err(
+            LabError::invalid(format!("{kind} category must be 1 to 64 characters"), None)
+                .on_field("category"),
+        );
+    }
+    Ok(())
+}
+
 impl PackManifest {
     /// Perform strict structural and semantic validation on this pack manifest.
     pub fn validate(&self) -> LabResult<()> {
-        if self.schema_version != MANIFEST_SCHEMA_VERSION {
-            return Err(LabError::invalid(
-                format!(
-                    "unsupported pack schema_version {} (expected {MANIFEST_SCHEMA_VERSION})",
-                    self.schema_version
-                ),
-                None,
-            )
-            .on_field("schema_version"));
-        }
-        validate_slug(&self.slug)?;
-        if self.name.trim().is_empty() || self.name.len() > 128 {
-            return Err(
-                LabError::invalid("pack name must be 1 to 128 characters", None).on_field("name"),
-            );
-        }
-        if self.version.trim().is_empty() || self.version.len() > 64 {
-            return Err(
-                LabError::invalid("pack version must be 1 to 64 characters", None)
-                    .on_field("version"),
-            );
-        }
-        if self.category.trim().is_empty() || self.category.len() > 64 {
-            return Err(
-                LabError::invalid("pack category must be 1 to 64 characters", None)
-                    .on_field("category"),
-            );
-        }
+        validate_manifest_header(
+            "pack",
+            self.schema_version,
+            &self.slug,
+            &self.name,
+            &self.version,
+            &self.category,
+        )?;
 
         validate_param_list(&self.params, "params", true)?;
         validate_install_options(&self.install_options)?;
@@ -868,35 +899,14 @@ impl PackManifest {
 impl RunbookManifest {
     /// Perform strict structural and semantic validation on this runbook manifest.
     pub fn validate(&self) -> LabResult<()> {
-        if self.schema_version != MANIFEST_SCHEMA_VERSION {
-            return Err(LabError::invalid(
-                format!(
-                    "unsupported runbook schema_version {} (expected {MANIFEST_SCHEMA_VERSION})",
-                    self.schema_version
-                ),
-                None,
-            )
-            .on_field("schema_version"));
-        }
-        validate_slug(&self.slug)?;
-        if self.name.trim().is_empty() || self.name.len() > 128 {
-            return Err(
-                LabError::invalid("runbook name must be 1 to 128 characters", None)
-                    .on_field("name"),
-            );
-        }
-        if self.version.trim().is_empty() || self.version.len() > 64 {
-            return Err(
-                LabError::invalid("runbook version must be 1 to 64 characters", None)
-                    .on_field("version"),
-            );
-        }
-        if self.category.trim().is_empty() || self.category.len() > 64 {
-            return Err(
-                LabError::invalid("runbook category must be 1 to 64 characters", None)
-                    .on_field("category"),
-            );
-        }
+        validate_manifest_header(
+            "runbook",
+            self.schema_version,
+            &self.slug,
+            &self.name,
+            &self.version,
+            &self.category,
+        )?;
 
         validate_param_list(&self.params, "params", true)?;
 
@@ -1027,6 +1037,8 @@ pub fn validate_bound_params(
                     def.kind,
                     &def.values,
                     re.as_ref(),
+                    "value",
+                    def.effective_scrub(),
                     &format!("params.{}", def.key),
                 )?;
                 active_keys.insert(def.key.as_str());
@@ -1114,6 +1126,8 @@ pub fn resolve_install_options(
                     def.kind,
                     &def.values,
                     None,
+                    "value",
+                    false,
                     &format!("options.{}", def.key),
                 )?;
                 v.clone()

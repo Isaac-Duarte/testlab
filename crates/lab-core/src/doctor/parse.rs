@@ -226,7 +226,9 @@ pub fn iptables_allows_iface(rules: &str, iface: &str) -> bool {
         rules.lines().any(|l| {
             let w: Vec<&str> = l.split_whitespace().collect();
             w.first() == Some(&"-A")
-                && w.windows(2).any(|p| p[0] == dir && matches(p[1]))
+                && w.windows(2)
+                    .enumerate()
+                    .any(|(idx, p)| p[0] == dir && matches(p[1]) && (idx == 0 || w[idx - 1] != "!"))
                 && w.windows(2).any(|p| p[0] == "-j" && p[1] == "ACCEPT")
         })
     };
@@ -292,7 +294,7 @@ pub fn distro(os_release: &str) -> Distro {
         os_release
             .lines()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
-            .map(|v| v.trim().trim_matches('"').to_ascii_lowercase())
+            .map(|v| v.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
             .unwrap_or_default()
     };
     let ids = format!("{} {}", get("ID"), get("ID_LIKE"));
@@ -310,10 +312,17 @@ pub fn distro(os_release: &str) -> Distro {
 
 // ---------- labd ----------
 
+fn deserialize_option_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Health {
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_option_string")]
     pub version: String,
 }
 
@@ -537,6 +546,15 @@ mod tests {
         assert!(!iptables_allows_iface(other, "virbr0"));
         let half = "-N DOCKER-USER\n-A DOCKER-USER -i virbr0 -j ACCEPT\n";
         assert!(!iptables_allows_iface(half, "virbr0"));
+        let negated_in =
+            "-A DOCKER-USER ! -i virbr0 -j ACCEPT\n-A DOCKER-USER -o virbr0 -j ACCEPT\n";
+        assert!(!iptables_allows_iface(negated_in, "virbr0"));
+        let negated_out =
+            "-A DOCKER-USER -i virbr0 -j ACCEPT\n-A DOCKER-USER ! -o virbr0 -j ACCEPT\n";
+        assert!(!iptables_allows_iface(negated_out, "virbr0"));
+        let negated_both =
+            "-A DOCKER-USER ! -i virbr+ -j ACCEPT\n-A DOCKER-USER ! -o virbr+ -j ACCEPT\n";
+        assert!(!iptables_allows_iface(negated_both, "virbr0"));
         assert!(!iptables_allows_iface(
             "-N DOCKER-USER\n-A DOCKER-USER -j RETURN\n",
             "virbr0"
@@ -570,6 +588,11 @@ mod tests {
         assert_eq!(distro("ID=ubuntu\nID_LIKE=debian\n"), Distro::Debian);
         assert_eq!(
             distro("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n"),
+            Distro::Fedora
+        );
+        assert_eq!(distro("ID='ubuntu'\n"), Distro::Debian);
+        assert_eq!(
+            distro("ID='rocky'\nID_LIKE='rhel centos fedora'\n"),
             Distro::Fedora
         );
         assert_eq!(distro("ID=nixos\n"), Distro::Other);
@@ -620,6 +643,12 @@ mod tests {
         let h = labd_health(r#"{"status":"ok","version":"0.1.0"}"#).unwrap();
         assert_eq!(h.status, "ok");
         assert_eq!(h.version, "0.1.0");
+        let null_ver = labd_health(r#"{"status":"ok","version":null}"#).unwrap();
+        assert_eq!(null_ver.status, "ok");
+        assert_eq!(null_ver.version, "");
+        let missing_ver = labd_health(r#"{"status":"ok"}"#).unwrap();
+        assert_eq!(missing_ver.status, "ok");
+        assert_eq!(missing_ver.version, "");
         assert!(labd_health("<html>").is_none());
     }
 }

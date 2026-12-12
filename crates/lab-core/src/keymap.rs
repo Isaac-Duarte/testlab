@@ -316,29 +316,12 @@ pub fn parse_key_chord(spec: &str) -> LabResult<Vec<u32>> {
         .on_field("keys"));
     }
     // Special case: literal "+" means Shift + '='.
-    if trimmed == "+" || trimmed.eq_ignore_ascii_case("plus") {
+    if trimmed == "+" {
         return Ok(vec![code::LEFTSHIFT, code::EQUAL]);
     }
 
     let mut codes = Vec::new();
-    for part in trimmed.split('+') {
-        let p = part.trim();
-        if p.is_empty() {
-            return Err(LabError::invalid(
-                format!("Malformed key chord {spec:?}"),
-                Some("Join key names with '+', e.g. \"Ctrl+Alt+Delete\"."),
-            )
-            .on_field("keys"));
-        }
-        let Some(kc) = named_key_to_code(p) else {
-            return Err(LabError::invalid(
-                format!("Unknown key name {p:?} in {spec:?}"),
-                Some(
-                    "Use named keys (Enter, Escape, Tab, Space, Backspace, Delete, Up/Down/Left/Right, Home, End, PageUp, PageDown, F1-F12), modifiers (Ctrl, Alt, Shift, Win/Meta/Super), or single ASCII letters/digits.",
-                ),
-            )
-            .on_field("keys"));
-        };
+    let mut push_code = |kc: u32| -> LabResult<()> {
         if !codes.contains(&kc) {
             codes.push(kc);
         }
@@ -349,6 +332,32 @@ pub fn parse_key_chord(spec: &str) -> LabResult<Vec<u32>> {
             )
             .on_field("keys"));
         }
+        Ok(())
+    };
+    for part in trimmed.split('+') {
+        let p = part.trim();
+        if p.is_empty() {
+            return Err(LabError::invalid(
+                format!("Malformed key chord {spec:?}"),
+                Some("Join key names with '+', e.g. \"Ctrl+Alt+Delete\"."),
+            )
+            .on_field("keys"));
+        }
+        if p.eq_ignore_ascii_case("plus") {
+            push_code(code::LEFTSHIFT)?;
+            push_code(code::EQUAL)?;
+            continue;
+        }
+        let Some(kc) = named_key_to_code(p) else {
+            return Err(LabError::invalid(
+                format!("Unknown key name {p:?} in {spec:?}"),
+                Some(
+                    "Use named keys (Enter, Escape, Tab, Space, Backspace, Delete, Up/Down/Left/Right, Home, End, PageUp, PageDown, F1-F12), modifiers (Ctrl, Alt, Shift, Win/Meta/Super), or single ASCII letters/digits.",
+                ),
+            )
+            .on_field("keys"));
+        };
+        push_code(kc)?;
     }
     Ok(codes)
 }
@@ -417,6 +426,22 @@ mod tests {
         assert_eq!(
             parse_key_chord("+").unwrap(),
             vec![code::LEFTSHIFT, code::EQUAL]
+        );
+        assert_eq!(
+            parse_key_chord("plus").unwrap(),
+            vec![code::LEFTSHIFT, code::EQUAL]
+        );
+        assert_eq!(
+            parse_key_chord("Ctrl+Plus").unwrap(),
+            vec![code::LEFTCTRL, code::LEFTSHIFT, code::EQUAL]
+        );
+        assert_eq!(
+            parse_key_chord("Cmd+Plus").unwrap(),
+            vec![code::LEFTMETA, code::LEFTSHIFT, code::EQUAL]
+        );
+        assert_eq!(
+            parse_key_chord("Ctrl+Shift+Plus").unwrap(),
+            vec![code::LEFTCTRL, code::LEFTSHIFT, code::EQUAL]
         );
     }
 

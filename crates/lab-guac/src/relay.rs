@@ -15,6 +15,7 @@
 //! [`ClientFrame`]s and a [`Sink`] of [`ServerFrame`]s.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -223,11 +224,57 @@ where
     Tx: Sink<ServerFrame> + Unpin,
 {
     let err = Instruction::new("error", [message.to_owned(), status.code().to_string()]);
-    let _ = tx
-        .send(ServerFrame::Text(err.encode(LengthUnit::Utf16)))
-        .await;
-    let _ = tx.send(ServerFrame::close(status)).await;
-    let _ = tx.close().await;
+    let _ = tokio::time::timeout(crate::TEARDOWN_TIMEOUT, async {
+        let _ = tx
+            .send(ServerFrame::Text(err.encode(LengthUnit::Utf16)))
+            .await;
+        let _ = tx.send(ServerFrame::close(status)).await;
+        let _ = tx.close().await;
+    })
+    .await;
+}
+
+async fn send_to_client<Tx, Stop>(
+    tx: &mut Tx,
+    frame: ServerFrame,
+    timeout: Duration,
+    stop: &mut Pin<&mut Stop>,
+) -> Result<(), EndReason>
+where
+    Tx: Sink<ServerFrame> + Unpin,
+    Tx::Error: std::fmt::Display,
+    Stop: Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        () = &mut *stop => Err(EndReason::Stopped),
+        res = tokio::time::timeout(timeout, tx.send(frame)) => match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(EndReason::ClientIo(e.to_string())),
+            Err(_) => Err(EndReason::ClientIdle),
+        },
+    }
+}
+
+async fn write_to_guacd<S, Stop>(
+    guacd: &mut S,
+    bytes: &[u8],
+    timeout: Duration,
+    stop: &mut Pin<&mut Stop>,
+) -> Result<(), EndReason>
+where
+    S: AsyncWrite + Unpin,
+    Stop: Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        () = &mut *stop => Err(EndReason::Stopped),
+        res = tokio::time::timeout(timeout, crate::write_and_flush(guacd, bytes)) => match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(EndReason::GuacdIo(e.to_string())),
+            Err(_) => Err(EndReason::GuacdIdle),
+        },
+    }
 }
 
 /// Relay until either side ends, a side goes idle, or `stop` resolves, wiring `pause` into
@@ -312,20 +359,22 @@ where
     // A `disconnect` from either side ends the session right away: guacd keeps the TCP
     // connection open after its side has ended until the client writes or hangs up (its
     // parent process relays each user over a socketpair), so EOF can't be relied on.
+    tokio::pin!(stop);
     let end = 'relay: {
         let first = match first {
             Ok(d) => d,
             Err(e) => break 'relay EndReason::GuacdProtocol(e),
         };
         to_client_bytes += out.len() as u64;
-        if let Err(e) = tx.send(ServerFrame::Text(out)).await {
-            break 'relay EndReason::ClientIo(e.to_string());
+        if let Err(reason) =
+            send_to_client(&mut tx, ServerFrame::Text(out), cfg.client_idle, &mut stop).await
+        {
+            break 'relay reason;
         }
         if first.disconnect {
             break 'relay EndReason::GuacdClosed;
         }
 
-        tokio::pin!(stop);
         let mut buf = vec![0u8; 16 * 1024];
         let client_deadline = tokio::time::sleep(cfg.client_idle);
         let guacd_deadline = tokio::time::sleep(cfg.guacd_idle);
@@ -337,12 +386,9 @@ where
                 () = &mut stop => break 'relay EndReason::Stopped,
                 () = &mut client_deadline => break 'relay EndReason::ClientIdle,
                 () = &mut guacd_deadline => break 'relay EndReason::GuacdIdle,
-                () = async {
-                    match inactivity_deadline.as_mut().as_pin_mut() {
-                        Some(sleep) => sleep.await,
-                        None => std::future::pending().await,
-                    }
-                } => break 'relay EndReason::IdleTimeout,
+                () = crate::wait_optional_sleep(inactivity_deadline.as_mut()) => {
+                    break 'relay EndReason::IdleTimeout
+                }
                 read = guacd.read(&mut buf) => {
                     let n = match read {
                         Ok(0) => break 'relay EndReason::GuacdClosed,
@@ -365,8 +411,15 @@ where
                         };
                         if !frame.is_empty() {
                             to_client_bytes += frame.len() as u64;
-                            if let Err(e) = tx.send(ServerFrame::Text(frame)).await {
-                                break 'relay EndReason::ClientIo(e.to_string());
+                            if let Err(reason) = send_to_client(
+                                &mut tx,
+                                ServerFrame::Text(frame),
+                                cfg.client_idle,
+                                &mut stop,
+                            )
+                            .await
+                            {
+                                break 'relay reason;
                             }
                         }
                         if d.disconnect {
@@ -424,14 +477,28 @@ where
                     }
                     if !pongs.is_empty() {
                         to_client_bytes += pongs.len() as u64;
-                        if let Err(e) = tx.send(ServerFrame::Text(pongs)).await {
-                            break 'relay EndReason::ClientIo(e.to_string());
+                        if let Err(reason) = send_to_client(
+                            &mut tx,
+                            ServerFrame::Text(pongs),
+                            cfg.client_idle,
+                            &mut stop,
+                        )
+                        .await
+                        {
+                            break 'relay reason;
                         }
                     }
                     if !to_guacd.is_empty() {
                         to_guacd_bytes += to_guacd.len() as u64;
-                        if let Err(e) = guacd.write_all(to_guacd.as_bytes()).await {
-                            break 'relay EndReason::GuacdIo(e.to_string());
+                        if let Err(reason) = write_to_guacd(
+                            &mut guacd,
+                            to_guacd.as_bytes(),
+                            cfg.guacd_idle,
+                            &mut stop,
+                        )
+                        .await
+                        {
+                            break 'relay reason;
                         }
                     }
                     if disconnect {
@@ -447,21 +514,24 @@ where
         end,
         EndReason::GuacdClosed | EndReason::GuacdIo(_) | EndReason::ClientDisconnected
     ) {
-        let bye = Instruction::new("disconnect", Vec::<String>::new()).to_string();
-        let _ = tokio::time::timeout(Duration::from_secs(1), guacd.write_all(bye.as_bytes())).await;
+        crate::disconnect_guacd(&mut guacd).await;
+    } else {
+        let _ = tokio::time::timeout(crate::TEARDOWN_TIMEOUT, guacd.shutdown()).await;
     }
-    let _ = tokio::time::timeout(Duration::from_secs(1), guacd.shutdown()).await;
-    if matches!(end, EndReason::IdleTimeout) {
-        let msg = idle_timeout_message(cfg.inactivity_timeout.filter(|d| !d.is_zero()));
-        let err = Instruction::new("error", [msg, Status::SessionTimeout.code().to_string()]);
-        let encoded = err.encode(unit);
-        to_client_bytes += encoded.len() as u64;
-        let _ = tx.send(ServerFrame::Text(encoded)).await;
-    }
-    if !matches!(end, EndReason::ClientClosed | EndReason::ClientIo(_)) {
-        let _ = tx.send(ServerFrame::close(end.status())).await;
-    }
-    let _ = tx.close().await;
+    let _ = tokio::time::timeout(crate::TEARDOWN_TIMEOUT, async {
+        if matches!(end, EndReason::IdleTimeout) {
+            let msg = idle_timeout_message(cfg.inactivity_timeout.filter(|d| !d.is_zero()));
+            let err = Instruction::new("error", [msg, Status::SessionTimeout.code().to_string()]);
+            let encoded = err.encode(unit);
+            to_client_bytes += encoded.len() as u64;
+            let _ = tx.send(ServerFrame::Text(encoded)).await;
+        }
+        if !matches!(end, EndReason::ClientClosed | EndReason::ClientIo(_)) {
+            let _ = tx.send(ServerFrame::close(end.status())).await;
+        }
+        let _ = tx.close().await;
+    })
+    .await;
 
     let recording = match recorder {
         Some(r) => Some(r.finish()),
@@ -1082,5 +1152,50 @@ mod tests {
         .unwrap();
         let ops: Vec<&str> = parsed.iter().map(|i| i.opcode.as_str()).collect();
         assert_eq!(ops, ["rect", "sync"]);
+    }
+
+    #[tokio::test]
+    async fn stalled_client_sink_unblocks_and_tears_down_within_timeout() {
+        use futures_channel::oneshot;
+
+        let (client, mut server) = duplex(1 << 16);
+        let guacd_task = tokio::spawn(async move {
+            fake_guacd(&mut server, ARGS).await;
+            server
+        });
+        let conn = ConnectionConfig::new("vnc")
+            .set("hostname", "h")
+            .set("port", "1");
+        let sess = handshake(client, &conn, &ClientInfo::default())
+            .await
+            .unwrap();
+        let _guacd = guacd_task.await.unwrap();
+
+        let (_to_relay, rx) = mpsc::unbounded();
+        // Zero-capacity bounded sink with receiver kept alive and never polled -> `tx.send` stalls.
+        let (tx, _stalled_rx) = mpsc::channel::<ServerFrame>(0);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+        let cfg = RelayConfig {
+            client_idle: Duration::from_secs(30),
+            guacd_idle: Duration::from_secs(30),
+            ..RelayConfig::default()
+        };
+        let relay_handle = tokio::spawn(async move {
+            relay(sess, rx, tx, &cfg, async {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+
+        // Give relay a moment to enter the initial/in-loop send on the full channel, then stop it.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = stop_tx.send(());
+
+        let stats = tokio::time::timeout(Duration::from_secs(2), relay_handle)
+            .await
+            .expect("relay with stalled client sink must finish within teardown timeout")
+            .unwrap();
+        assert_eq!(stats.end, EndReason::Stopped);
     }
 }

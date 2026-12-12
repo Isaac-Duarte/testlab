@@ -40,7 +40,7 @@ api_type! {
         pub packs: Vec<crate::MachinePackInstallSpec>,
         /// Take a snapshot called "clean" once the new machine is ready (default true).
         /// labd takes it as part of the create job, so it happens even if you close the tab.
-        #[serde(default = "default_true")]
+        #[serde(default = "crate::default_true")]
         #[ts(as = "Option<bool>", optional)]
         pub take_clean_snapshot: bool,
         /// Network to attach it to (e.g. `"lab"` for the private lab network); omit for
@@ -930,10 +930,6 @@ impl std::str::FromStr for TokenScope {
             )),
         }
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Default for ExecShellOption {

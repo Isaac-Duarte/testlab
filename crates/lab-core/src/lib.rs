@@ -23,6 +23,11 @@ macro_rules! api_type {
     )*};
 }
 
+/// Shared serde default helper returning `true`.
+pub(crate) const fn default_true() -> bool {
+    true
+}
+
 pub mod agent;
 pub mod api;
 pub mod auth;

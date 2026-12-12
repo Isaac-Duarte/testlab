@@ -15,10 +15,6 @@ use crate::{Job, OsFamily, ProviderKind};
 /// Apple Silicon Virtualization.framework hard cap on concurrent running macOS VMs.
 pub const MAX_MACOS_CONCURRENT_VMS: u32 = 2;
 
-const fn default_true() -> bool {
-    true
-}
-
 api_type! {
     /// Connectivity state of a configured remote compute node.
     #[derive(Copy, Eq, Hash)]
@@ -113,7 +109,7 @@ api_type! {
         #[serde(default)]
         pub draining: bool,
         /// When `false`, excludes this node from automatic scheduling and explicit placements.
-        #[serde(default = "default_true")]
+        #[serde(default = "crate::default_true")]
         pub schedulable: bool,
         /// Configured minimum RAM reserve (MiB) left free on this node.
         #[serde(default)]

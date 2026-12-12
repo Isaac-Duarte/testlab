@@ -16,6 +16,14 @@ pub fn encode_rgb8_png(width: u32, height: u32, rgb: &[u8]) -> crate::LabResult<
 
     use crate::LabError;
 
+    const MAX_PNG_DIM: u32 = i32::MAX as u32;
+    if width == 0 || height == 0 || width > MAX_PNG_DIM || height > MAX_PNG_DIM {
+        return Err(LabError::invalid(
+            format!("invalid PNG dimensions {width}x{height} (must be 1..={MAX_PNG_DIM})"),
+            None,
+        ));
+    }
+
     let row_bytes = (width as usize)
         .checked_mul(3)
         .ok_or_else(|| LabError::backend("PNG row width overflow", None))?;
@@ -55,21 +63,24 @@ pub fn encode_rgb8_png(width: u32, height: u32, rgb: &[u8]) -> crate::LabResult<
 
     let mut out = Vec::with_capacity(8 + 25 + 12 + idat.len() + 12);
     out.extend_from_slice(PNG_MAGIC);
-    write_png_chunk(&mut out, *b"IHDR", &ihdr);
-    write_png_chunk(&mut out, *b"IDAT", &idat);
-    write_png_chunk(&mut out, *b"IEND", &[]);
+    write_png_chunk(&mut out, *b"IHDR", &ihdr)?;
+    write_png_chunk(&mut out, *b"IDAT", &idat)?;
+    write_png_chunk(&mut out, *b"IEND", &[])?;
     Ok(out)
 }
 
 #[cfg(feature = "png")]
-fn write_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+fn write_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) -> crate::LabResult<()> {
+    let len = u32::try_from(data.len())
+        .map_err(|_| crate::LabError::invalid("PNG chunk length exceeds 32-bit maximum", None))?;
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&kind);
     out.extend_from_slice(data);
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&kind);
     hasher.update(data);
     out.extend_from_slice(&hasher.finalize().to_be_bytes());
+    Ok(())
 }
 
 #[cfg(all(test, feature = "png"))]
@@ -134,5 +145,21 @@ mod tests {
     #[test]
     fn rejects_mismatched_rgb_buffer_length() {
         assert!(encode_rgb8_png(2, 2, &[0u8; 3]).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_and_oversized_dimensions() {
+        let oversized = (i32::MAX as u32) + 1;
+        for (w, h) in [
+            (0, 0),
+            (0, 4),
+            (4, 0),
+            (oversized, 1),
+            (1, oversized),
+            (u32::MAX, 1),
+        ] {
+            let err = encode_rgb8_png(w, h, &[]).expect_err(&format!("expected error for {w}x{h}"));
+            assert_eq!(err.code(), "invalid", "unexpected error for {w}x{h}: {err}");
+        }
     }
 }

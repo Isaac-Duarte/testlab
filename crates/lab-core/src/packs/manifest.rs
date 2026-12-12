@@ -11,10 +11,6 @@ use super::{
     MAX_HEALTH_JSON_BYTES,
 };
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_pack_version() -> String {
     "1.0.0".to_owned()
 }
@@ -209,7 +205,7 @@ api_type! {
     #[serde(deny_unknown_fields)]
     pub struct PackHealthPolicy {
         /// Re-run `health_check` automatically after reverting a running VM snapshot (default `true`).
-        #[serde(default = "default_true")]
+        #[serde(default = "crate::default_true")]
         pub on_revert: bool,
         /// Re-run `health_check` automatically after machine boot (default `false`, throttled 30s).
         #[serde(default)]
@@ -295,7 +291,7 @@ api_type! {
         #[ts(optional)]
         pub sha256_pin: Option<String>,
         /// Remove the staged artifact from the guest after the hook finishes (default `true`).
-        #[serde(default = "default_true")]
+        #[serde(default = "crate::default_true")]
         pub guest_cleanup: bool,
     }
 
@@ -353,7 +349,7 @@ api_type! {
         #[serde(default)]
         pub confirm: bool,
         /// Whether the pack must currently be installed on the machine to run this action.
-        #[serde(default = "default_true")]
+        #[serde(default = "crate::default_true")]
         pub requires_installed: bool,
         /// Whether to trigger `health_check` automatically after the action completes.
         #[serde(default)]

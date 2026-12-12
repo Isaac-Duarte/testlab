@@ -57,7 +57,9 @@ pub enum ConsoleScope {
 }
 
 /// Where and how to reach a machine's console. labd turns this into a guacd session.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+///
+/// [`std::fmt::Debug`] redacts `password` so console credentials are never logged in plaintext.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConsoleEndpoint {
     pub protocol: ConsoleProtocol,
     pub scope: ConsoleScope,
@@ -65,6 +67,19 @@ pub struct ConsoleEndpoint {
     pub port: u16,
     pub password: Option<String>,
     pub username: Option<String>,
+}
+
+impl std::fmt::Debug for ConsoleEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsoleEndpoint")
+            .field("protocol", &self.protocol)
+            .field("scope", &self.scope)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("username", &self.username)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -705,5 +720,34 @@ mod default_cua_tests {
         assert_eq!(fail_resp.steps_executed, 1);
         assert_eq!(fail_resp.failed_step, Some(1));
         assert!(fail_resp.error.as_deref().unwrap().contains("target_ref"));
+    }
+
+    #[test]
+    fn console_endpoint_debug_redacts_password() {
+        let ep = ConsoleEndpoint {
+            protocol: ConsoleProtocol::Vnc,
+            scope: ConsoleScope::HostLoopback,
+            host: "127.0.0.1".into(),
+            port: 5900,
+            password: Some("super-secret-vnc-pw".into()),
+            username: Some("admin".into()),
+        };
+        let dbg = format!("{ep:?}");
+        assert!(
+            !dbg.contains("super-secret-vnc-pw"),
+            "password leaked in Debug: {dbg}"
+        );
+        assert!(
+            dbg.contains("[REDACTED]"),
+            "expected redaction marker: {dbg}"
+        );
+        assert!(dbg.contains("127.0.0.1"));
+
+        let no_pw = ConsoleEndpoint {
+            password: None,
+            ..ep
+        };
+        let dbg_none = format!("{no_pw:?}");
+        assert!(dbg_none.contains("password: None"), "{dbg_none}");
     }
 }

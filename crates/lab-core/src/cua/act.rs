@@ -368,12 +368,13 @@ impl SettleOptions {
         }
     }
 
-    /// Effective changed-pixel fraction threshold.
+    /// Effective changed-pixel fraction threshold (`0.0..=1.0`), falling back to
+    /// [`DEFAULT_SETTLE_THRESHOLD`] when unset or non-finite (`NaN` / `±inf`).
     #[must_use]
     pub const fn effective_threshold(&self) -> f32 {
         match self.threshold {
-            Some(v) => v,
-            None => DEFAULT_SETTLE_THRESHOLD,
+            Some(v) if v.is_finite() => v.clamp(0.0, 1.0),
+            _ => DEFAULT_SETTLE_THRESHOLD,
         }
     }
 }
@@ -491,5 +492,53 @@ mod tests {
         let json = serde_json::to_string(&req).unwrap();
         let back: GuestActRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn effective_threshold_rejects_non_finite_and_clamps_range() {
+        assert!(
+            (SettleOptions::default().effective_threshold() - DEFAULT_SETTLE_THRESHOLD).abs()
+                < f32::EPSILON
+        );
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let opts = SettleOptions {
+                threshold: Some(bad),
+                ..SettleOptions::default()
+            };
+            assert!(
+                (opts.effective_threshold() - DEFAULT_SETTLE_THRESHOLD).abs() < f32::EPSILON,
+                "expected fallback for {bad}"
+            );
+        }
+        assert!(
+            (SettleOptions {
+                threshold: Some(-0.25),
+                ..SettleOptions::default()
+            }
+            .effective_threshold()
+                - 0.0)
+                .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (SettleOptions {
+                threshold: Some(1.5),
+                ..SettleOptions::default()
+            }
+            .effective_threshold()
+                - 1.0)
+                .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (SettleOptions {
+                threshold: Some(0.05),
+                ..SettleOptions::default()
+            }
+            .effective_threshold()
+                - 0.05)
+                .abs()
+                < f32::EPSILON
+        );
     }
 }

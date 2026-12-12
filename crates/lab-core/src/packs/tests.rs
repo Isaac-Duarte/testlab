@@ -438,3 +438,249 @@ fn structured_health_result_enforces_caps() {
     );
     assert!(StructuredHealthResult::from_json_bounded(&raw_oversized).is_err());
 }
+
+#[test]
+fn rejects_windows_drive_letters_control_chars_and_whitespace_in_paths_and_filenames() {
+    let base_toml = r#"
+schema_version = 1
+slug = "path-test"
+name = "Path Test"
+
+[os.windows]
+mode = "automatic"
+shell = "powershell"
+
+[os.windows.artifact]
+default_source = "upload"
+fallback_filename = "installer.msi"
+
+[os.windows.install]
+script = "Write-Output 'ok'"
+"#;
+    let base = PackManifest::from_toml(base_toml).unwrap();
+    base.validate().unwrap();
+
+    // Unsafe output_file values (Windows drive traversal and control characters).
+    for bad_path in [
+        "C:/Windows/System32/evil.txt",
+        "C:evil.txt",
+        "Event Log/bad\nname.txt",
+        "Event Log/bad\rname.txt",
+        "Event Log/bad\x7fname.txt",
+        "\x01events.txt",
+        "../escape.txt",
+    ] {
+        let mut m = base.clone();
+        m.os.windows.as_mut().unwrap().logs = Some(LogCollectorSpec {
+            paths: vec![],
+            native: Some(NativeLogCollector {
+                windows_event_log: Some(WindowsEventLogSpec {
+                    output_file: Some(bad_path.into()),
+                    max_events_per_source: 100,
+                    ..WindowsEventLogSpec::default()
+                }),
+                journald: None,
+                macos_unified_log: None,
+            }),
+            script: None,
+        });
+        let err = m
+            .validate()
+            .expect_err(&format!("expected output_file {bad_path:?} to be rejected"));
+        assert_eq!(
+            err.field(),
+            Some("os.windows.logs.native.windows_event_log.output_file")
+        );
+    }
+
+    // Unsafe fallback_filename values (drive prefix, whitespace, control chars).
+    for bad_name in [
+        "C:evil.msi",
+        "   ",
+        " leading.msi",
+        "trailing.msi ",
+        "a\nb.msi",
+        "a\rb.msi",
+        "a\x7fb.msi",
+        "a/b.msi",
+    ] {
+        let mut m = base.clone();
+        m.os.windows
+            .as_mut()
+            .unwrap()
+            .artifact
+            .as_mut()
+            .unwrap()
+            .fallback_filename = Some(bad_name.into());
+        let err = m.validate().expect_err(&format!(
+            "expected fallback_filename {bad_name:?} to be rejected"
+        ));
+        assert_eq!(err.field(), Some("os.windows.artifact.fallback_filename"));
+    }
+}
+
+#[test]
+fn validate_bound_params_redacts_scrubbed_values_and_uses_value_wording() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let defs = vec![
+        ParamDef {
+            key: "tenant".into(),
+            label: "Tenant".into(),
+            kind: ParamKind::String,
+            required: true,
+            scrub: true,
+            member_visible: false,
+            allow_type_secret: false,
+            default: None,
+            values: vec![],
+            pattern: Some("^[a-z0-9-]+$".into()),
+            os_only: vec![],
+            requires_param: None,
+            help_md: None,
+        },
+        ParamDef {
+            key: "hostname".into(),
+            label: "Hostname".into(),
+            kind: ParamKind::String,
+            required: false,
+            scrub: false,
+            member_visible: true,
+            allow_type_secret: false,
+            default: None,
+            values: vec![],
+            pattern: Some("^[a-z0-9.-]+$".into()),
+            os_only: vec![],
+            requires_param: None,
+            help_md: None,
+        },
+        ParamDef {
+            key: "mode".into(),
+            label: "Mode".into(),
+            kind: ParamKind::Enum,
+            required: false,
+            scrub: false,
+            member_visible: true,
+            allow_type_secret: false,
+            default: None,
+            values: vec!["fast".into(), "safe".into()],
+            pattern: None,
+            os_only: vec![],
+            requires_param: None,
+            help_md: None,
+        },
+    ];
+
+    // Scrubbed string regex mismatch must NOT leak the sensitive value or say "default value".
+    let mut params = BTreeMap::new();
+    params.insert("tenant".into(), serde_json::json!("TOP_SECRET_TENANT!"));
+    let err = validate_bound_params(
+        &defs,
+        &params,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        None,
+        true,
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("TOP_SECRET_TENANT!"),
+        "scrubbed value leaked: {msg}"
+    );
+    assert!(!msg.contains("default value"), "wrong wording: {msg}");
+    assert_eq!(err.field(), Some("params.tenant"));
+
+    // Non-scrubbed string mismatch uses "value" (not "default value").
+    let mut params = BTreeMap::new();
+    params.insert("tenant".into(), serde_json::json!("acme-corp"));
+    params.insert("hostname".into(), serde_json::json!("BAD HOST"));
+    let err = validate_bound_params(
+        &defs,
+        &params,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        None,
+        true,
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(!msg.contains("default value"), "wrong wording: {msg}");
+    assert!(msg.contains("value"), "expected 'value' wording: {msg}");
+
+    // Non-default enum mismatch in resolve_install_options uses "value" (not "default value").
+    let opt_defs = vec![InstallOptionDef {
+        key: "channel".into(),
+        label: "Channel".into(),
+        kind: ParamKind::Enum,
+        default: Some(serde_json::json!("stable")),
+        values: vec!["stable".into(), "beta".into()],
+        os_only: vec![],
+        defer_start: false,
+        help_md: None,
+    }];
+    let mut provided = BTreeMap::new();
+    provided.insert("channel".into(), serde_json::json!("nightly"));
+    let err = resolve_install_options(&opt_defs, &provided, OsFamily::Linux).unwrap_err();
+    let msg = err.to_string();
+    assert!(!msg.contains("default value"), "wrong wording: {msg}");
+    assert!(msg.contains("value"), "expected 'value' wording: {msg}");
+}
+
+#[test]
+fn requires_param_detects_cycles_and_allows_acyclic_chains() {
+    let base_toml = r#"
+schema_version = 1
+slug = "cycle-test"
+name = "Cycle Test"
+
+[os.linux]
+mode = "automatic"
+shell = "sh"
+
+[os.linux.install]
+script = "echo ok"
+"#;
+    let base = PackManifest::from_toml(base_toml).unwrap();
+    let make_param = |key: &str, req: Option<&str>| ParamDef {
+        key: key.into(),
+        label: key.into(),
+        kind: ParamKind::String,
+        required: false,
+        scrub: false,
+        member_visible: true,
+        allow_type_secret: false,
+        default: None,
+        values: vec![],
+        pattern: None,
+        os_only: vec![],
+        requires_param: req.map(str::to_owned),
+        help_md: None,
+    };
+
+    // Valid acyclic chain: a -> b -> c
+    let mut ok = base.clone();
+    ok.params = vec![
+        make_param("a", Some("b")),
+        make_param("b", Some("c")),
+        make_param("c", None),
+    ];
+    ok.validate().unwrap();
+
+    // Direct 2-node cycle: a -> b -> a
+    let mut cyc2 = base.clone();
+    cyc2.params = vec![make_param("a", Some("b")), make_param("b", Some("a"))];
+    let err = cyc2.validate().unwrap_err();
+    assert!(err.to_string().contains("cyclic"), "unexpected err: {err}");
+    assert_eq!(err.field(), Some("params[0].requires_param"));
+
+    // 3-node lollipop cycle: a -> b -> c -> b
+    let mut cyc3 = base;
+    cyc3.params = vec![
+        make_param("a", Some("b")),
+        make_param("b", Some("c")),
+        make_param("c", Some("b")),
+    ];
+    let err = cyc3.validate().unwrap_err();
+    assert!(err.to_string().contains("cyclic"), "unexpected err: {err}");
+}

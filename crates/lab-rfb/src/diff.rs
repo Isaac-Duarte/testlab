@@ -245,7 +245,12 @@ pub async fn wait_for_visual_settle_from(
     let poll = Duration::from_millis(u64::from(opts.effective_poll_ms()).max(1));
     let stable_req = Duration::from_millis(u64::from(opts.effective_stable_ms()));
     let timeout = Duration::from_millis(u64::from(opts.effective_timeout_ms()));
-    let threshold = opts.effective_threshold().clamp(0.0, 1.0);
+    let raw_threshold = opts.effective_threshold();
+    let threshold = if raw_threshold.is_finite() {
+        raw_threshold.clamp(0.0, 1.0)
+    } else {
+        lab_core::DEFAULT_SETTLE_THRESHOLD
+    };
 
     let grace_sleep = grace.min(timeout);
     if !grace_sleep.is_zero() {
@@ -625,5 +630,29 @@ mod tests {
         let (_frame, report) = wait_for_visual_settle(&mut client, &opts).await.unwrap();
         assert!(!report.settled, "expected timeout to report settled=false");
         assert!(report.elapsed_ms >= 70);
+    }
+
+    #[tokio::test]
+    async fn wait_for_visual_settle_handles_non_finite_thresholds_on_static_frame() {
+        let frame = solid_frame(20, 20, [42, 42, 42]);
+        let (addr, _) = spawn_frame_sequence_rfb(vec![frame]).await;
+        let mut client = RfbClient::connect_loopback(addr, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        for bad_threshold in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let opts = SettleOptions {
+                grace_ms: Some(5),
+                poll_ms: Some(10),
+                stable_ms: Some(20),
+                timeout_ms: Some(500),
+                threshold: Some(bad_threshold),
+            };
+            let (_frame, report) = wait_for_visual_settle(&mut client, &opts).await.unwrap();
+            assert!(
+                report.settled,
+                "expected static frame to settle when threshold is {bad_threshold}: {report:?}"
+            );
+        }
     }
 }

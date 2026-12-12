@@ -7,6 +7,7 @@
 //! caller's stop signal fires.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -206,7 +207,7 @@ where
     ) {
         Ok(r) => r,
         Err(e) => {
-            disconnect_guacd(&mut guacd).await;
+            crate::disconnect_guacd(&mut guacd).await;
             return Err(GuacError::Io(e));
         }
     };
@@ -215,6 +216,7 @@ where
     let mut reply_buf = String::with_capacity(64);
     let keepalive_interval = cfg.keepalive_interval.filter(|d| !d.is_zero());
 
+    tokio::pin!(stop);
     let end = 'record: {
         // Drain any instructions guacd already sent immediately after `ready`.
         match drain_headless(
@@ -227,13 +229,15 @@ where
             DrainOutcome::Stop(reason) => break 'record reason,
         }
         if !reply_buf.is_empty() {
-            if let Err(e) = write_and_flush(&mut guacd, reply_buf.as_bytes()).await {
-                break 'record HeadlessEndReason::GuacdIo(e.to_string());
+            if let Err(reason) =
+                write_guacd_bounded(&mut guacd, reply_buf.as_bytes(), cfg.guacd_idle, &mut stop)
+                    .await
+            {
+                break 'record reason;
             }
             reply_buf.clear();
         }
 
-        tokio::pin!(stop);
         let guacd_deadline = tokio::time::sleep(cfg.guacd_idle);
         let keepalive_deadline = keepalive_interval.map(tokio::time::sleep);
         tokio::pin!(guacd_deadline, keepalive_deadline);
@@ -244,15 +248,17 @@ where
                 biased;
                 () = &mut stop => break 'record HeadlessEndReason::Stopped,
                 () = &mut guacd_deadline => break 'record HeadlessEndReason::GuacdIdle,
-                () = async {
-                    match keepalive_deadline.as_mut().as_pin_mut() {
-                        Some(sleep) => sleep.await,
-                        None => std::future::pending().await,
-                    }
-                } => {
+                () = crate::wait_optional_sleep(keepalive_deadline.as_mut()) => {
                     let nop = Instruction::new("nop", Vec::<String>::new()).to_string();
-                    if let Err(e) = write_and_flush(&mut guacd, nop.as_bytes()).await {
-                        break 'record HeadlessEndReason::GuacdIo(e.to_string());
+                    if let Err(reason) = write_guacd_bounded(
+                        &mut guacd,
+                        nop.as_bytes(),
+                        cfg.guacd_idle,
+                        &mut stop,
+                    )
+                    .await
+                    {
+                        break 'record reason;
                     }
                     if let (Some(interval), Some(sleep)) = (
                         keepalive_interval,
@@ -282,8 +288,15 @@ where
                         DrainOutcome::Stop(reason) => break 'record reason,
                     }
                     if !reply_buf.is_empty() {
-                        if let Err(e) = write_and_flush(&mut guacd, reply_buf.as_bytes()).await {
-                            break 'record HeadlessEndReason::GuacdIo(e.to_string());
+                        if let Err(reason) = write_guacd_bounded(
+                            &mut guacd,
+                            reply_buf.as_bytes(),
+                            cfg.guacd_idle,
+                            &mut stop,
+                        )
+                        .await
+                        {
+                            break 'record reason;
                         }
                         reply_buf.clear();
                         if let (Some(interval), Some(sleep)) = (
@@ -302,9 +315,9 @@ where
         end,
         HeadlessEndReason::GuacdClosed | HeadlessEndReason::GuacdIo(_)
     ) {
-        disconnect_guacd(&mut guacd).await;
+        crate::disconnect_guacd(&mut guacd).await;
     } else {
-        let _ = tokio::time::timeout(Duration::from_secs(1), guacd.shutdown()).await;
+        let _ = tokio::time::timeout(crate::TEARDOWN_TIMEOUT, guacd.shutdown()).await;
     }
 
     let recording = recorder.finish();
@@ -355,22 +368,25 @@ fn drain_headless(
     }
 }
 
-async fn write_and_flush<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn write_guacd_bounded<S, Stop>(
+    guacd: &mut S,
     bytes: &[u8],
-) -> std::io::Result<()> {
-    stream.write_all(bytes).await?;
-    stream.flush().await
-}
-
-async fn disconnect_guacd<S: AsyncWrite + Unpin>(guacd: &mut S) {
-    let bye = Instruction::new("disconnect", Vec::<String>::new()).to_string();
-    let _ = tokio::time::timeout(
-        Duration::from_secs(1),
-        write_and_flush(guacd, bye.as_bytes()),
-    )
-    .await;
-    let _ = tokio::time::timeout(Duration::from_secs(1), guacd.shutdown()).await;
+    timeout: Duration,
+    stop: &mut Pin<&mut Stop>,
+) -> Result<(), HeadlessEndReason>
+where
+    S: AsyncWrite + Unpin,
+    Stop: Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        () = &mut *stop => Err(HeadlessEndReason::Stopped),
+        res = tokio::time::timeout(timeout, crate::write_and_flush(guacd, bytes)) => match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(HeadlessEndReason::GuacdIo(e.to_string())),
+            Err(_) => Err(HeadlessEndReason::GuacdIdle),
+        },
+    }
 }
 
 #[cfg(test)]

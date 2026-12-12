@@ -18,7 +18,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::protocol::{Instruction, LengthUnit};
@@ -91,6 +91,7 @@ fn is_suppressed_stream_open(opcode: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct RecordingControl {
     paused: Arc<AtomicBool>,
+    guard_count: Arc<AtomicUsize>,
     started_at: Instant,
 }
 
@@ -111,6 +112,7 @@ impl RecordingControl {
     pub fn with_pause_flag(paused: Arc<AtomicBool>) -> Self {
         Self {
             paused,
+            guard_count: Arc::new(AtomicUsize::new(0)),
             started_at: Instant::now(),
         }
     }
@@ -131,9 +133,10 @@ impl RecordingControl {
         self.paused.store(paused, Ordering::SeqCst);
     }
 
-    /// Whether recording is currently paused.
+    /// Whether recording is currently paused (manually or via one or more active
+    /// [`RecordingPauseGuard`]s).
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::SeqCst)
+        self.paused.load(Ordering::SeqCst) || self.guard_count.load(Ordering::SeqCst) > 0
     }
 
     /// Clone the underlying shared atomic pause flag.
@@ -141,16 +144,14 @@ impl RecordingControl {
         Arc::clone(&self.paused)
     }
 
-    /// Pause recording until the returned RAII guard is dropped, restoring the previous
-    /// pause state.
+    /// Pause recording until the returned RAII guard is dropped.
     ///
-    /// Intended for serialized secret-injection sections; avoid overlapping concurrent
-    /// guards on the same flag.
+    /// Reference-counted via an [`AtomicUsize`] so overlapping guards on the same
+    /// [`RecordingControl`] (or clones of it) keep recording paused until the last guard drops.
     pub fn pause_guard(&self) -> RecordingPauseGuard {
-        let prev = self.paused.swap(true, Ordering::SeqCst);
+        self.guard_count.fetch_add(1, Ordering::SeqCst);
         RecordingPauseGuard {
-            paused: Arc::clone(&self.paused),
-            prev,
+            guard_count: Arc::clone(&self.guard_count),
         }
     }
 
@@ -167,18 +168,17 @@ impl RecordingControl {
     }
 }
 
-/// RAII guard returned by [`RecordingControl::pause_guard`] that restores the previous
-/// pause state when dropped.
-#[must_use = "dropping the guard immediately restores the previous recording pause state"]
+/// RAII guard returned by [`RecordingControl::pause_guard`] that decrements the active guard
+/// count when dropped, resuming recording only once no guards remain and manual pause is off.
+#[must_use = "dropping the guard immediately releases its pause hold"]
 #[derive(Debug)]
 pub struct RecordingPauseGuard {
-    paused: Arc<AtomicBool>,
-    prev: bool,
+    guard_count: Arc<AtomicUsize>,
 }
 
 impl Drop for RecordingPauseGuard {
     fn drop(&mut self) {
-        self.paused.store(self.prev, Ordering::SeqCst);
+        self.guard_count.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -646,5 +646,37 @@ mod tests {
         let r1 = rec.elapsed_ms();
         assert!(t1 > t0, "expected elapsed_ms to advance: t0={t0}, t1={t1}");
         assert!(r1 >= t1);
+    }
+
+    #[test]
+    fn overlapping_pause_guards_stay_paused_until_last_drops() {
+        let control = RecordingControl::new();
+        let clone = control.clone();
+        assert!(!control.is_paused());
+
+        // FIFO drop order: Guard A drops first while Guard B is still live.
+        let guard_a = control.pause_guard();
+        let guard_b = clone.pause_guard();
+        assert!(control.is_paused());
+        assert!(clone.is_paused());
+
+        drop(guard_a);
+        assert!(
+            control.is_paused(),
+            "dropping first overlapping guard must not unpause while second guard is active"
+        );
+        assert!(clone.is_paused());
+
+        drop(guard_b);
+        assert!(!control.is_paused());
+
+        // Manual pause remains active after a nested pause_guard drops.
+        control.pause();
+        let guard_c = control.pause_guard();
+        assert!(control.is_paused());
+        drop(guard_c);
+        assert!(control.is_paused());
+        control.resume();
+        assert!(!control.is_paused());
     }
 }

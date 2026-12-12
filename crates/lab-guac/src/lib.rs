@@ -41,3 +41,35 @@ pub use relay::{
     relay_with_pause,
 };
 pub use status::Status;
+
+/// Timeout applied to best-effort disconnect/close teardown I/O.
+pub(crate) const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Write all `bytes` to `stream` and flush so `guacd` sees the instruction promptly.
+pub(crate) async fn write_and_flush<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    stream.write_all(bytes).await?;
+    stream.flush().await
+}
+
+/// Best-effort bounded `disconnect` instruction + graceful TCP shutdown toward `guacd`.
+pub(crate) async fn disconnect_guacd<S: tokio::io::AsyncWrite + Unpin>(guacd: &mut S) {
+    use tokio::io::AsyncWriteExt as _;
+    let bye = Instruction::new("disconnect", Vec::<String>::new()).to_string();
+    let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, async {
+        let _ = write_and_flush(guacd, bye.as_bytes()).await;
+        let _ = guacd.shutdown().await;
+    })
+    .await;
+}
+
+/// Poll an optional pinned [`tokio::time::Sleep`], pending forever when `None`.
+pub(crate) async fn wait_optional_sleep(sleep: std::pin::Pin<&mut Option<tokio::time::Sleep>>) {
+    match sleep.as_pin_mut() {
+        Some(s) => s.await,
+        None => std::future::pending().await,
+    }
+}

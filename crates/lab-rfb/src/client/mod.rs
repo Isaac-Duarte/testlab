@@ -131,6 +131,13 @@ impl RfbClient {
 
                         match encoding {
                             ENCODING_RAW => {
+                                if x.checked_add(w).is_none_or(|end| end > fb_w)
+                                    || y.checked_add(h).is_none_or(|end| end > fb_h)
+                                {
+                                    return Err(RfbError::Protocol(format!(
+                                        "RFB rectangle ({x},{y} {w}x{h}) exceeds framebuffer {fb_w}x{fb_h}"
+                                    )));
+                                }
                                 let byte_len = usize::from(w)
                                     .checked_mul(usize::from(h))
                                     .and_then(|n| n.checked_mul(bpp))

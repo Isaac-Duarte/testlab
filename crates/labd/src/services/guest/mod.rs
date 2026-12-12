@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::auth::CurrentUser;
 use crate::screenshot::{ProcessedScreenshot, ScreenshotOptions};
 use crate::services::machines::{load_usable, node_for_machine};
+use crate::services::trajectory::{NewTrajectoryEvent, actor_label, append_event};
 use crate::state::AppState;
 
 pub(crate) use act::act;
@@ -84,6 +85,57 @@ pub(super) async fn pause_ms(ms: u64) {
     }
 }
 
+/// Ensure agent input on `machine_id` is not paused by a pending `HITL` gate or active
+/// out-of-band verifier Runbook (with restart-safe PostgreSQL fallback on cache miss).
+pub(super) async fn require_hitl_unpaused(st: &AppState, machine_id: Uuid) -> LabResult<()> {
+    if st
+        .hitl
+        .is_paused_checked(&st.db, machine_id)
+        .await?
+        .is_some()
+    {
+        st.hitl.require_unpaused(machine_id)?;
+    }
+    Ok(())
+}
+
+/// Best-effort non-fatal trajectory event emission for guest CUA endpoints.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "concise helper forwarding structured trajectory fields without boilerplate"
+)]
+pub(super) async fn emit_trajectory(
+    st: &AppState,
+    user: &CurrentUser,
+    machine_id: Uuid,
+    tool: &str,
+    intent: Option<String>,
+    args_redacted: serde_json::Value,
+    settled: Option<bool>,
+    changed_ratio: Option<f32>,
+    error: Option<String>,
+) {
+    if let Err(e) = append_event(
+        st,
+        NewTrajectoryEvent {
+            machine_id,
+            actor: actor_label(user),
+            tool: tool.to_owned(),
+            intent,
+            args_redacted,
+            settled,
+            changed_ratio,
+            pre_hash: None,
+            post_hash: None,
+            error,
+        },
+    )
+    .await
+    {
+        tracing::warn!(error = %e, machine_id = %machine_id, tool, "trajectory append failed");
+    }
+}
+
 /// Capture and optionally crop, grid-overlay, downscale, and PNG/WebP-encode a live screenshot
 /// of a running guest, refreshing the per-machine [`input::DisplayGeometryCache`].
 pub(crate) async fn capture_screenshot(
@@ -94,14 +146,63 @@ pub(crate) async fn capture_screenshot(
 ) -> LabResult<ProcessedScreenshot> {
     let m = load_running_guest(st, user, id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
-    let raw_png = provider.screenshot(&m.backend_ref).await?;
+    let grid = opts.grid;
+    let has_crop = opts.crop.is_some();
+    let max_long_edge = opts.max_long_edge;
+    let requested_format = opts.format;
+
+    let raw_png = match provider.screenshot(&m.backend_ref).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            emit_trajectory(
+                st,
+                user,
+                m.id,
+                "guest_screenshot",
+                None,
+                serde_json::json!({
+                    "format": requested_format,
+                    "grid": grid,
+                    "has_crop": has_crop,
+                    "max_long_edge": max_long_edge,
+                }),
+                None,
+                None,
+                Some(err.to_string()),
+            )
+            .await;
+            return Err(err);
+        }
+    };
 
     // Use cached geometry for logical/scale metadata when available, avoiding an extra RPC.
     if opts.geometry.is_none() {
         opts.geometry = st.display_geometry_cache.get(m.id);
     }
 
-    let processed = crate::screenshot::process_screenshot_with_options(&raw_png, opts)?;
+    let processed = match crate::screenshot::process_screenshot_with_options(&raw_png, opts) {
+        Ok(p) => p,
+        Err(err) => {
+            emit_trajectory(
+                st,
+                user,
+                m.id,
+                "guest_screenshot",
+                None,
+                serde_json::json!({
+                    "format": requested_format,
+                    "grid": grid,
+                    "has_crop": has_crop,
+                    "max_long_edge": max_long_edge,
+                }),
+                None,
+                None,
+                Some(err.to_string()),
+            )
+            .await;
+            return Err(err);
+        }
+    };
 
     if processed.full_width > 0 && processed.full_height > 0 {
         st.display_geometry_cache.put(
@@ -113,6 +214,28 @@ pub(crate) async fn capture_screenshot(
             ),
         );
     }
+
+    emit_trajectory(
+        st,
+        user,
+        m.id,
+        "guest_screenshot",
+        None,
+        serde_json::json!({
+            "format": processed.format,
+            "width": processed.width,
+            "height": processed.height,
+            "full_width": processed.full_width,
+            "full_height": processed.full_height,
+            "grid": grid,
+            "has_crop": has_crop,
+            "max_long_edge": max_long_edge,
+        }),
+        None,
+        None,
+        None,
+    )
+    .await;
 
     Ok(processed)
 }

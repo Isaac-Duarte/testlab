@@ -214,6 +214,8 @@ async fn run_resize(
             return Err(e);
         }
         db::update_machine_resources(&st.db, m.id, &target, needs_expand).await?;
+        st.ui_epochs.invalidate(m.id);
+        st.display_geometry_cache.invalidate(m.id);
         emit_machine(&st, m.id).await?;
         return ctx.update(format!("Resized {}", m.name), Some(1.0)).await;
     }
@@ -234,6 +236,8 @@ async fn run_resize(
             )),
         };
     let now = refresh_state(&st, &provider, &m, MachineState::Unknown).await?;
+    st.ui_epochs.invalidate(m.id);
+    st.display_geometry_cache.invalidate(m.id);
     match stop_res {
         Ok(()) => {}
         Err(e) if now.state != MachineState::Stopped => {

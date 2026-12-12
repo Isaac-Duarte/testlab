@@ -7,7 +7,7 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use super::{load_running_guest, session, truncate_utf8};
+use super::{load_running_guest, require_hitl_unpaused, session, truncate_utf8};
 use crate::auth::CurrentUser;
 use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
@@ -112,6 +112,7 @@ pub(crate) async fn exec_command(
     }
 
     let m = load_running_guest(st, user, id).await?;
+    require_hitl_unpaused(st, m.id).await?;
     let resolved_shell = req.shell.resolve(m.os)?;
     let provider = node_for_machine(st, &m).await?.provider();
     let scrub = crate::packs::scrub::all_secrets(st, Some(m.id)).await;

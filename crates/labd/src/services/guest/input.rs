@@ -15,7 +15,7 @@ use lab_core::{
 use uuid::Uuid;
 
 use super::clipboard::{self, CLIPBOARD_PASTE_SETTLE_MS, MAX_CLIPBOARD_BYTES};
-use super::{load_running_guest, pause_ms};
+use super::{emit_trajectory, load_running_guest, pause_ms, require_hitl_unpaused};
 use crate::auth::CurrentUser;
 use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
@@ -327,26 +327,60 @@ pub(crate) async fn send_keys(
     }
 
     let m = load_running_guest(st, user, id).await?;
+    require_hitl_unpaused(st, m.id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
 
-    if release_all {
-        provider.release_all_inputs(&m.backend_ref).await?;
-    }
+    let traj_args = serde_json::json!({
+        "key_count": req.keys.len(),
+        "text_len": text_chars,
+        "unicode_mode": unicode_mode,
+        "clipboard_paste": use_clipboard,
+        "release_all": release_all,
+        "action": req.action,
+        "hold_ms": req.hold_ms,
+    });
 
-    let pace = if cfg!(test) { 0 } else { delay_ms };
-    if !steps.is_empty() {
-        provider
-            .send_key_sequence(&m.backend_ref, &steps, pace)
-            .await?;
-    }
+    let send_res: LabResult<u32> = async {
+        if release_all {
+            provider.release_all_inputs(&m.backend_ref).await?;
+        }
 
-    let mut events_sent = steps.len() as u32;
-    if use_clipboard {
-        paste_text_via_clipboard(st, &m, provider.as_ref(), text).await?;
-        events_sent = events_sent.saturating_add(1);
-    }
+        let pace = if cfg!(test) { 0 } else { delay_ms };
+        if !steps.is_empty() {
+            provider
+                .send_key_sequence(&m.backend_ref, &steps, pace)
+                .await?;
+        }
 
-    // Never log raw `text`, clipboard contents, or key names in audit logs.
+        let mut events_sent = steps.len() as u32;
+        if use_clipboard {
+            paste_text_via_clipboard(st, &m, provider.as_ref(), text).await?;
+            events_sent = events_sent.saturating_add(1);
+        }
+        Ok(events_sent)
+    }
+    .await;
+
+    let events_sent = match send_res {
+        Ok(n) => n,
+        Err(err) => {
+            emit_trajectory(
+                st,
+                user,
+                m.id,
+                "guest_send_keys",
+                req.intent.clone(),
+                traj_args,
+                None,
+                None,
+                Some(err.to_string()),
+            )
+            .await;
+            return Err(err);
+        }
+    };
+
+    // Never log raw `text`, clipboard contents, or key names in audit or trajectory logs.
     audit(
         st,
         user,
@@ -362,6 +396,28 @@ pub(crate) async fn send_keys(
         }),
     )
     .await?;
+
+    emit_trajectory(
+        st,
+        user,
+        m.id,
+        "guest_send_keys",
+        req.intent.clone(),
+        serde_json::json!({
+            "key_count": req.keys.len(),
+            "text_len": text_chars,
+            "events_sent": events_sent,
+            "unicode_mode": unicode_mode,
+            "clipboard_paste": use_clipboard,
+            "release_all": release_all,
+            "action": req.action,
+            "hold_ms": req.hold_ms,
+        }),
+        None,
+        None,
+        None,
+    )
+    .await;
 
     Ok(SendKeysResponse { events_sent })
 }
@@ -396,8 +452,23 @@ fn resolve_key_action(action: Option<KeyAction>, hold_ms: Option<u32>) -> LabRes
 /// Release all held virtual keyboard keys, modifiers, and mouse buttons on a running guest.
 pub(crate) async fn release_inputs(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<()> {
     let m = load_running_guest(st, user, id).await?;
+    require_hitl_unpaused(st, m.id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
-    provider.release_all_inputs(&m.backend_ref).await?;
+    if let Err(err) = provider.release_all_inputs(&m.backend_ref).await {
+        emit_trajectory(
+            st,
+            user,
+            m.id,
+            "guest_release_inputs",
+            None,
+            serde_json::json!({}),
+            None,
+            None,
+            Some(err.to_string()),
+        )
+        .await;
+        return Err(err);
+    }
     audit(
         st,
         user,
@@ -406,6 +477,18 @@ pub(crate) async fn release_inputs(st: &AppState, user: &CurrentUser, id: Uuid) 
         serde_json::json!({}),
     )
     .await?;
+    emit_trajectory(
+        st,
+        user,
+        m.id,
+        "guest_release_inputs",
+        None,
+        serde_json::json!({}),
+        None,
+        None,
+        None,
+    )
+    .await;
     Ok(())
 }
 
@@ -684,6 +767,7 @@ pub(crate) async fn mouse(
     let modifier_codes = parse_modifier_keycodes(&req.modifiers)?;
 
     let m = load_running_guest(st, user, id).await?;
+    require_hitl_unpaused(st, m.id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
 
     // Resolve `target_ref` + `epoch` when supplied (returns 409 Conflict with "stale_ref" on mismatch).
@@ -765,10 +849,38 @@ pub(crate) async fn mouse(
 
     let steps = build_mouse_steps(req.action, tx, ty, drag_target, scroll_dy, scroll_dx);
 
-    with_modifiers(provider.as_ref(), &m.backend_ref, &modifier_codes, async {
+    let traj_args = serde_json::json!({
+        "action": req.action,
+        "x": raw_x,
+        "y": raw_y,
+        "to_x": req.to_x,
+        "to_y": req.to_y,
+        "scroll_delta": req.scroll_delta,
+        "scroll_dx": req.scroll_dx,
+        "modifiers": req.modifiers,
+        "target_ref": req.target_ref,
+        "epoch": req.epoch,
+    });
+
+    if let Err(err) = with_modifiers(provider.as_ref(), &m.backend_ref, &modifier_codes, async {
         provider.send_mouse_sequence(&m.backend_ref, &steps).await
     })
-    .await?;
+    .await
+    {
+        emit_trajectory(
+            st,
+            user,
+            m.id,
+            "guest_mouse",
+            req.intent.clone(),
+            traj_args,
+            None,
+            None,
+            Some(err.to_string()),
+        )
+        .await;
+        return Err(err);
+    }
 
     audit(
         st,
@@ -783,6 +895,19 @@ pub(crate) async fn mouse(
         }),
     )
     .await?;
+
+    emit_trajectory(
+        st,
+        user,
+        m.id,
+        "guest_mouse",
+        req.intent.clone(),
+        traj_args,
+        None,
+        None,
+        None,
+    )
+    .await;
 
     Ok(MouseResponse {
         action: req.action,

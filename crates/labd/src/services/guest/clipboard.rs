@@ -11,7 +11,7 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use super::{load_running_guest, pause_ms, session};
+use super::{load_running_guest, pause_ms, require_hitl_unpaused, session};
 use crate::auth::CurrentUser;
 use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
@@ -168,6 +168,7 @@ pub(crate) async fn clipboard(
     }
 
     let m = load_running_guest(st, user, id).await?;
+    require_hitl_unpaused(st, m.id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
 
     let (resp_text, text_len, pasted) = match req.action {

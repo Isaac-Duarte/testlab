@@ -634,6 +634,8 @@ pub(crate) async fn run_stop(
         }
     };
     let now = refresh_state(&st, &provider, &m, MachineState::Unknown).await?;
+    st.ui_epochs.invalidate(m.id);
+    st.display_geometry_cache.invalidate(m.id);
     match result {
         Ok(()) => {
             ctx.update(format!("{} is stopped", m.name), Some(1.0))
@@ -658,6 +660,8 @@ pub(crate) async fn run_hibernate(
         .await?;
     let result = provider.hibernate(&m.backend_ref).await;
     refresh_state(&st, &provider, &m, MachineState::Unknown).await?;
+    st.ui_epochs.invalidate(m.id);
+    st.display_geometry_cache.invalidate(m.id);
     match result {
         Ok(()) => {
             ctx.update(format!("{} is hibernated", m.name), Some(1.0))
@@ -681,6 +685,8 @@ pub(crate) async fn run_reboot(
         .is_some();
     let asked = std::time::Instant::now();
     provider.reboot(&m.backend_ref).await?;
+    st.ui_epochs.invalidate(m.id);
+    st.display_geometry_cache.invalidate(m.id);
     crate::netcond::after_boot(&st, m.id, Some(&ctx), false).await;
     let limit = Duration::from_secs(st.config.ready_timeout_secs);
     if !has_agent || limit.is_zero() {
@@ -738,6 +744,8 @@ pub(crate) async fn run_delete(
         .ok()
         .flatten();
     crate::api::recordings::cleanup_machine_recordings(&st, m.id).await;
+    st.ui_epochs.invalidate(m.id);
+    st.display_geometry_cache.invalidate(m.id);
     db::delete_machine(&st.db, m.id).await?;
     crate::netcond::forget(&st, &m).await;
     st.images.release(guest.as_ref()).await;

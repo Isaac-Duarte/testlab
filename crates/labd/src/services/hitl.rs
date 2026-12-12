@@ -615,6 +615,7 @@ pub async fn resume(
     let remaining_pending = latest_pending_approval_id(&st.db, m.id).await?;
     st.hitl.sync_pending_approval(m.id, remaining_pending);
     let resume_gen = st.hitl.bump_resume_generation(m.id);
+    st.ui_epochs.invalidate(m.id);
 
     let approval = load_approval_row(&st.db, m.id, approval_id).await?;
 

@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use super::clipboard::MAX_CLIPBOARD_BYTES;
 use super::input::{rescale_downscaled_point, resolve_display_geometry};
-use super::load_running_guest;
 use super::ui_tree::epoch::UiEpochStore;
+use super::{emit_trajectory, load_running_guest, require_hitl_unpaused};
 use crate::auth::CurrentUser;
 use crate::screenshot::{ScreenshotOptions, process_screenshot_with_options};
 use crate::services::machines::{audit, node_for_machine};
@@ -44,6 +44,7 @@ pub(crate) async fn act(
     validate_act_request(req)?;
 
     let m = load_running_guest(st, user, id).await?;
+    require_hitl_unpaused(st, m.id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
 
     let geom = resolve_display_geometry(st, &m, provider.as_ref())
@@ -78,9 +79,34 @@ pub(crate) async fn act(
         screen_height: eff_h,
     };
 
-    let mut resp = provider
+    let step_kinds: Vec<&'static str> = req.steps.iter().map(act_step_kind).collect();
+
+    let mut resp = match provider
         .execute_guest_act(&m.backend_ref, &worker_req)
-        .await?;
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            emit_trajectory(
+                st,
+                user,
+                m.id,
+                "guest_act",
+                req.intent.clone(),
+                serde_json::json!({
+                    "step_count": req.steps.len(),
+                    "step_kinds": &step_kinds,
+                    "include_screenshot": req.include_screenshot,
+                    "format": req.format.unwrap_or(ScreenshotFormat::Png),
+                }),
+                None,
+                None,
+                Some(err.to_string()),
+            )
+            .await;
+            return Err(err);
+        }
+    };
 
     // Post-process any returned screenshot so `max_long_edge`, `format` (PNG/WebP), and
     // authoritative `ScreenshotMeta` (including logical dimensions and scale factor) always match
@@ -135,7 +161,7 @@ pub(crate) async fn act(
         }
     }
 
-    // Never log typed text, keys, or base64 screenshots in audit entries.
+    // Never log typed text, keys, or base64 screenshots in audit or trajectory entries.
     audit(
         st,
         user,
@@ -152,7 +178,46 @@ pub(crate) async fn act(
     )
     .await?;
 
+    emit_trajectory(
+        st,
+        user,
+        m.id,
+        "guest_act",
+        req.intent.clone(),
+        serde_json::json!({
+            "step_count": req.steps.len(),
+            "step_kinds": step_kinds,
+            "steps_executed": resp.steps_executed,
+            "failed_step": resp.failed_step,
+            "include_screenshot": req.include_screenshot,
+            "format": req.format.unwrap_or(ScreenshotFormat::Png),
+        }),
+        resp.settle.as_ref().map(|s| s.settled),
+        resp.settle.as_ref().map(|s| s.changed_ratio),
+        resp.error.clone(),
+    )
+    .await;
+
     Ok(resp)
+}
+
+const fn act_step_kind(step: &GuestActStep) -> &'static str {
+    match step {
+        GuestActStep::Click { .. } => "click",
+        GuestActStep::DoubleClick { .. } => "double_click",
+        GuestActStep::TripleClick { .. } => "triple_click",
+        GuestActStep::RightClick { .. } => "right_click",
+        GuestActStep::MiddleClick { .. } => "middle_click",
+        GuestActStep::Move { .. } => "move",
+        GuestActStep::MouseDown { .. } => "mouse_down",
+        GuestActStep::MouseUp { .. } => "mouse_up",
+        GuestActStep::Drag { .. } => "drag",
+        GuestActStep::Scroll { .. } => "scroll",
+        GuestActStep::Key { .. } => "key",
+        GuestActStep::HoldKey { .. } => "hold_key",
+        GuestActStep::Type { .. } => "type",
+        GuestActStep::Sleep { .. } => "sleep",
+    }
 }
 
 fn validate_act_request(req: &GuestActRequest) -> LabResult<()> {

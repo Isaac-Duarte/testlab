@@ -175,6 +175,8 @@ pub async fn revert_snapshot(
             ctx.update(format!("Reverting to \"{snap}\""), Some(0.2))
                 .await?;
             provider.revert(&backend_ref, &snap).await?;
+            st2.ui_epochs.invalidate(id);
+            st2.display_geometry_cache.invalidate(id);
             // Reverting can change power state (snapshots of running machines resume running).
             let mut is_running = false;
             if let Ok(state) = provider.state(&backend_ref).await {

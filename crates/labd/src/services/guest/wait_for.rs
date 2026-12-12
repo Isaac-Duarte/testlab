@@ -14,7 +14,7 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use super::{load_running_guest, session, ui_tree};
+use super::{emit_trajectory, load_running_guest, session, ui_tree};
 use crate::auth::CurrentUser;
 use crate::screenshot::decode_png_to_rgb8;
 use crate::services::machines::{audit, node_for_machine};
@@ -56,7 +56,7 @@ pub(crate) async fn wait_for(
     let provider = node_for_machine(st, &m).await?.provider();
 
     let kind_label = condition_kind_label(&req.condition);
-    let resp = match &req.condition {
+    let wait_res = match &req.condition {
         GuestWaitCondition::ScreenChange { threshold } => {
             wait_screen_change(
                 provider.as_ref(),
@@ -65,7 +65,7 @@ pub(crate) async fn wait_for(
                 timeout_ms,
                 poll_ms,
             )
-            .await?
+            .await
         }
         GuestWaitCondition::ScreenSettle { settle } => {
             wait_screen_settle(
@@ -74,7 +74,7 @@ pub(crate) async fn wait_for(
                 settle.unwrap_or_default(),
                 timeout_ms,
             )
-            .await?
+            .await
         }
         GuestWaitCondition::UiElement {
             name,
@@ -91,10 +91,10 @@ pub(crate) async fn wait_for(
                 timeout_ms,
                 poll_ms,
             )
-            .await?
+            .await
         }
         GuestWaitCondition::Window { title } => {
-            wait_window(st, &m, provider.as_ref(), title, timeout_ms, poll_ms).await?
+            wait_window(st, &m, provider.as_ref(), title, timeout_ms, poll_ms).await
         }
         GuestWaitCondition::Port { port, host } => {
             wait_port(
@@ -106,10 +106,32 @@ pub(crate) async fn wait_for(
                 timeout_ms,
                 poll_ms,
             )
-            .await?
+            .await
         }
         GuestWaitCondition::Process { name } => {
-            wait_process(st, &m, provider.as_ref(), name, timeout_ms, poll_ms).await?
+            wait_process(st, &m, provider.as_ref(), name, timeout_ms, poll_ms).await
+        }
+    };
+
+    let resp = match wait_res {
+        Ok(resp) => resp,
+        Err(err) => {
+            emit_trajectory(
+                st,
+                user,
+                m.id,
+                "guest_wait_for",
+                req.intent.clone(),
+                serde_json::json!({
+                    "kind": kind_label,
+                    "timeout_ms": timeout_ms,
+                }),
+                None,
+                None,
+                Some(err.to_string()),
+            )
+            .await;
+            return Err(err);
         }
     };
 
@@ -125,6 +147,24 @@ pub(crate) async fn wait_for(
         }),
     )
     .await?;
+
+    emit_trajectory(
+        st,
+        user,
+        m.id,
+        "guest_wait_for",
+        req.intent.clone(),
+        serde_json::json!({
+            "kind": kind_label,
+            "matched": resp.matched,
+            "elapsed_ms": resp.elapsed_ms,
+            "timeout_ms": timeout_ms,
+        }),
+        resp.settle.as_ref().map(|s| s.settled),
+        resp.settle.as_ref().map(|s| s.changed_ratio),
+        None,
+    )
+    .await;
 
     Ok(resp)
 }

@@ -217,7 +217,7 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::ACCEPTED);
     assert!(body.is_empty());
 
-    // 3. tools/list only advertises lab:read + lab:vm tools (33 of 48; no guest/packs tools)
+    // 3. tools/list only advertises lab:read + lab:vm tools (34 of 58, including get_trajectory; no guest/packs tools)
     let (s, _, body) = mcp_post(
         &router,
         &secret,
@@ -228,7 +228,8 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::OK);
     let v: Value = serde_json::from_str(&body).unwrap();
     let tools = v["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 33);
+    assert_eq!(tools.len(), 34);
+    assert!(tools.iter().any(|t| t["name"] == "get_trajectory"));
     assert!(tools.iter().any(|t| t["name"] == "list_nodes"));
     assert!(tools.iter().any(|t| t["name"] == "hibernate_machine"));
     assert!(tools.iter().any(|t| t["name"] == "list_recordings"));
@@ -1458,10 +1459,12 @@ async fn mcp_http_ui_tree_clipboard_and_screenshot_grid_crop() {
     assert_eq!(s, StatusCode::OK, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     assert!(v["result"].get("isError").is_none(), "{body}");
-    let tree: Value =
-        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let yaml_text = v["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(yaml_text.contains("Apply"), "{yaml_text}");
+    let tree = &v["result"]["structuredContent"];
     assert_eq!(tree["elements"][0]["name"], "Apply");
     assert_eq!(tree["elements"][0]["center_x"], 350);
+    assert!(tree["epoch"].as_u64().is_some_and(|e| e >= 1), "{tree}");
 
     *provider.exec_handler.lock().unwrap() = Some(Arc::new(move |_prog, _args| {
         let wrap = json!({
@@ -1531,4 +1534,143 @@ async fn mcp_http_ui_tree_clipboard_and_screenshot_grid_crop() {
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["result"]["isError"], true, "{tool} must enforce prefix");
     }
+}
+
+#[tokio::test]
+async fn mcp_http_cua_profile_annotations_and_structured_content() {
+    let (router, state, provider, _kp, _dir) = mcp_app_with_provider().await;
+    let (alice, _) = db::upsert_user(&state.db, ALICE, "Alice").await.unwrap();
+
+    let (_, secret) = db::create_token(
+        &state.db,
+        alice.id,
+        "cua-agent",
+        &[TokenScope::Read, TokenScope::Vm, TokenScope::Guest],
+        Some("ai-"),
+        Some(db::now() + time::Duration::days(1)),
+    )
+    .await
+    .unwrap();
+
+    // 1. `?profile=cua` filters tools/list to the focused 20-tool CUA profile and exposes ToolAnnotations.
+    let req = Request::post("/mcp?profile=cua")
+        .header(header::HOST, "testlab.example.com")
+        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json")
+        .body(Body::from(
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string(),
+        ))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let tools = v["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 20, "CUA profile must expose 20 tools");
+    assert!(tools.iter().any(|t| t["name"] == "guest_act"));
+    assert!(tools.iter().any(|t| t["name"] == "guest_screenshot"));
+    assert!(tools.iter().any(|t| t["name"] == "guest_ui_tree"));
+    assert!(tools.iter().any(|t| t["name"] == "guest_request_human"));
+    assert!(tools.iter().any(|t| t["name"] == "get_trajectory"));
+    assert!(!tools.iter().any(|t| t["name"] == "list_nodes"));
+    assert!(!tools.iter().any(|t| t["name"] == "install_pack"));
+
+    // Verify truthful MCP 2025-06-18 ToolAnnotations on every returned tool.
+    for tool in tools {
+        let ann = tool
+            .get("annotations")
+            .unwrap_or_else(|| panic!("missing annotations on {}", tool["name"]));
+        assert!(ann["title"].is_string(), "{}", tool["name"]);
+        assert!(ann["readOnlyHint"].is_boolean(), "{}", tool["name"]);
+        assert!(ann["destructiveHint"].is_boolean(), "{}", tool["name"]);
+    }
+    let shot_tool = tools
+        .iter()
+        .find(|t| t["name"] == "guest_screenshot")
+        .unwrap();
+    assert_eq!(shot_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(shot_tool["annotations"]["destructiveHint"], false);
+    let mouse_tool = tools.iter().find(|t| t["name"] == "guest_mouse").unwrap();
+    assert_eq!(mouse_tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(mouse_tool["annotations"]["destructiveHint"], false);
+
+    // 2. `x-testlab-mcp-profile: cua` header selects the same CUA profile.
+    let req = Request::post("/mcp")
+        .header(header::HOST, "testlab.example.com")
+        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json")
+        .header("x-testlab-mcp-profile", "cua")
+        .body(Body::from(
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string(),
+        ))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 20);
+
+    // 3. Create a running VM and verify `structuredContent` on `guest_screenshot` over `?profile=cua`.
+    let (s, _, body) = mcp_post(
+        &router,
+        &secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "create_machine",
+                "arguments": {
+                    "name": "ai-cua-1",
+                    "os_variant": "ubuntu-24.04-server",
+                    "take_clean_snapshot": false,
+                    "wait": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+
+    let test_png = lab_core::png::encode_rgb8_png(320, 200, &vec![42u8; 320 * 200 * 3]).unwrap();
+    *provider.screenshot_bytes.lock().unwrap() = Some(test_png);
+
+    let req = Request::post("/mcp?profile=cua")
+        .header(header::HOST, "testlab.example.com")
+        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json")
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "guest_screenshot",
+                    "arguments": { "machine": "ai-cua-1", "max_long_edge": 160 }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{v}");
+    let sc = &v["result"]["structuredContent"];
+    assert_eq!(sc["width"], 160, "{sc}");
+    assert_eq!(sc["height"], 100, "{sc}");
+    assert_eq!(sc["full_width"], 320, "{sc}");
+    assert_eq!(sc["full_height"], 200, "{sc}");
+    assert_eq!(sc["format"], "png", "{sc}");
 }

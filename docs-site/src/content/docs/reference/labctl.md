@@ -53,7 +53,7 @@ Commands:
   cp               Copy a single file between this computer and a running machine (up to 16 MiB)
   unlock           Unlock or sign into a running machine's graphical console desktop server-side
   send-keys        Send named keyboard chords and/or printable ASCII text to a running machine's console
-  mouse            Send mouse actions (`click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, `scroll`) in framebuffer pixel coordinates to a running machine's console
+  mouse            Send mouse actions (`click`, `double_click`, `triple_click`, `right_click`, `middle_click`, `move`, `mouse_down`, `mouse_up`, `drag`, `scroll`) in framebuffer pixel coordinates or by UI tree `--target-ref` to a running machine's console
   ui-tree          Inspect visible desktop windows and interactive UI elements with pixel bounds and centers
   clipboard        Read or write the active guest desktop clipboard (`get` or `set`)
   pack             Manage software packs (list, inspect, import, export, sync)
@@ -699,8 +699,8 @@ Options:
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
-      --start
-          Start the forked machine once disk cloning finishes
+      --from-snapshot <FROM_SNAPSHOT>
+          Alias for `--snapshot` used by checkpoint-oriented CUA callers
 
       --token <TOKEN>
           Scoped Bearer API token (`Authorization: Bearer ...`)
@@ -712,19 +712,25 @@ Options:
           
           [env: CF_ACCESS_CLIENT_ID]
 
-      --notes <NOTES>
-          Optional notes for the forked machine
+      --warm-checkpoint
+          Clone a warm/hibernated checkpoint (including saved RAM state when supported)
 
       --cf-client-secret <CF_CLIENT_SECRET>
           Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
           
           [env: CF_ACCESS_CLIENT_SECRET]
 
-      --expires <EXPIRES>
-          Auto-delete after this many days (1d-365d, or `never`)
+      --start
+          Start the forked machine once disk cloning finishes
 
       --json
           Print raw JSON instead of tables (for scripts)
+
+      --notes <NOTES>
+          Optional notes for the forked machine
+
+      --expires <EXPIRES>
+          Auto-delete after this many days (1d-365d, or `never`)
 
       --wait
           Wait for the clone job to finish
@@ -2562,6 +2568,14 @@ Options:
           
           [env: CF_ACCESS_CLIENT_SECRET]
 
+      --max-long-edge <PX>
+          Optional maximum long-edge pixel dimension for aspect-preserving downscaling (e.g. `1280`)
+
+      --format <FORMAT>
+          Lossless image format (`png` or `webp`; default: `png`)
+          
+          [possible values: png, webp]
+
       --json
           Print raw JSON instead of tables (for scripts)
 
@@ -2700,10 +2714,18 @@ Options:
           
           [env: CF_ACCESS_CLIENT_ID]
 
+      --unicode-mode <UNICODE_MODE>
+          Text typing strategy (`ascii`, `clipboard`, or `auto`)
+          
+          [possible values: ascii, clipboard, auto]
+
       --cf-client-secret <CF_CLIENT_SECRET>
           Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
           
           [env: CF_ACCESS_CLIENT_SECRET]
+
+      --release-all
+          Release all currently held keys, modifiers, and mouse buttons
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -2715,26 +2737,26 @@ Options:
 ## labctl mouse
 
 ```text
-Send mouse actions (`click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, `scroll`) in framebuffer pixel coordinates to a running machine's console.
+Send mouse actions (`click`, `double_click`, `triple_click`, `right_click`, `middle_click`, `move`, `mouse_down`, `mouse_up`, `drag`, `scroll`) in framebuffer pixel coordinates or by UI tree `--target-ref` to a running machine's console.
 
 Examples: `labctl mouse win11-1 click 640 400` `labctl mouse win11-1 drag 100 100 --to-x 400 --to-y 300` `labctl mouse win11-1 scroll 500 500 --scroll-delta -3`
 
-Usage: labctl mouse [OPTIONS] <MACHINE> <ACTION> <X> <Y>
+Usage: labctl mouse [OPTIONS] <MACHINE> <ACTION> [X] [Y]
 
 Arguments:
   <MACHINE>
           Machine name, id, or id prefix
 
   <ACTION>
-          Pointer action: `click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, or `scroll`
+          Pointer action: `click`, `double_click`, `triple_click`, `right_click`, `middle_click`, `move`, `mouse_down`, `mouse_up`, `drag`, or `scroll`
           
-          [possible values: click, double_click, right_click, middle_click, move, drag, scroll]
+          [possible values: click, double_click, triple_click, right_click, middle_click, move, mouse_down, mouse_up, drag, scroll]
 
-  <X>
-          Target X coordinate in framebuffer pixels
+  [X]
+          Target X coordinate in framebuffer pixels (omit when using `--target-ref`)
 
-  <Y>
-          Target Y coordinate in framebuffer pixels
+  [Y]
+          Target Y coordinate in framebuffer pixels (omit when using `--target-ref`)
 
 Options:
       --to-x <TO_X>
@@ -2760,18 +2782,30 @@ Options:
           [env: CF_ACCESS_CLIENT_ID]
 
       --scroll-delta <SCROLL_DELTA>
-          Scroll ticks: positive = up, negative = down, non-zero in -20..=20 (required for `scroll`)
+          Vertical scroll ticks: positive = up, negative = down, in -20..=20
 
       --cf-client-secret <CF_CLIENT_SECRET>
           Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
           
           [env: CF_ACCESS_CLIENT_SECRET]
 
-      --screen-width <SCREEN_WIDTH>
-          Optional framebuffer width in pixels (omit with --screen-height to auto-detect)
+      --scroll-dx <SCROLL_DX>
+          Horizontal scroll ticks: positive = right, negative = left, in -20..=20
 
       --json
           Print raw JSON instead of tables (for scripts)
+
+      --modifier <KEY>
+          Optional modifier keys held during the pointer action (repeatable, e.g. `--modifier Ctrl`)
+
+      --target-ref <TARGET_REF>
+          Epoch-scoped UI element reference from `labctl ui-tree` (e.g. `e5`)
+
+      --epoch <EPOCH>
+          UI tree snapshot epoch paired with `--target-ref`
+
+      --screen-width <SCREEN_WIDTH>
+          Optional framebuffer width in pixels (omit with --screen-height to auto-detect)
 
       --screen-height <SCREEN_HEIGHT>
           Optional framebuffer height in pixels (omit with --screen-width to auto-detect)
@@ -2794,35 +2828,40 @@ Arguments:
           Machine name, id, or id prefix
 
 Options:
+      --format <FORMAT>
+          Output format (`json` or `yaml`)
+          
+          [possible values: json, yaml]
+
       --url <URL>
           labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
 
-      --window <SUBSTR>
-          Optional case-insensitive window title substring filter
-
-      --max-depth <N>
-          Maximum UI tree traversal depth (1..=6, default 3)
-
       --token <TOKEN>
           Scoped Bearer API token (`Authorization: Bearer ...`)
           
           [env: LABCTL_TOKEN]
+
+      --window <SUBSTR>
+          Optional case-insensitive window title substring filter
 
       --cf-client-id <CF_CLIENT_ID>
           Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
           
           [env: CF_ACCESS_CLIENT_ID]
 
-      --max-elements <N>
-          Maximum interactive UI elements to return (1..=500, default 150)
+      --max-depth <N>
+          Maximum UI tree traversal depth (1..=6, default 3)
 
       --cf-client-secret <CF_CLIENT_SECRET>
           Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
           
           [env: CF_ACCESS_CLIENT_SECRET]
+
+      --max-elements <N>
+          Maximum interactive UI elements to return (1..=500, default 150)
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -3868,6 +3907,12 @@ Options:
           
           [env: LABCTL_URL]
           [default: http://127.0.0.1:7610]
+
+      --profile <PROFILE>
+          Selectable MCP tool surface profile (`full`, `cua`, or `infra`; default: `full`)
+          
+          [default: full]
+          [possible values: full, cua, infra]
 
       --token <TOKEN>
           Scoped Bearer API token (`Authorization: Bearer ...`)

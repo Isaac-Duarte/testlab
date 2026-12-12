@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{load_running_guest, session};
+use super::{emit_trajectory, load_running_guest, require_hitl_unpaused, session};
 use crate::auth::CurrentUser;
 use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
@@ -188,9 +188,10 @@ pub(crate) async fn ui_tree(
     let format = req.format.unwrap_or_default();
 
     let m = load_running_guest(st, user, id).await?;
+    require_hitl_unpaused(st, m.id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
 
-    let resp = fetch_ui_tree_raw(
+    let resp = match fetch_ui_tree_raw(
         st,
         &m,
         provider.as_ref(),
@@ -199,8 +200,32 @@ pub(crate) async fn ui_tree(
         max_elements,
         format,
     )
-    .await?;
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            emit_trajectory(
+                st,
+                user,
+                m.id,
+                "guest_ui_tree",
+                None,
+                serde_json::json!({
+                    "window": window_filter,
+                    "format": format,
+                    "max_depth": max_depth,
+                    "max_elements": max_elements,
+                }),
+                None,
+                None,
+                Some(err.to_string()),
+            )
+            .await;
+            return Err(err);
+        }
+    };
 
+    let element_count = count_elements(&resp.elements);
     audit(
         st,
         user,
@@ -208,13 +233,35 @@ pub(crate) async fn ui_tree(
         &m,
         serde_json::json!({
             "window_count": resp.windows.len(),
-            "element_count": count_elements(&resp.elements),
+            "element_count": element_count,
             "truncated": resp.truncated,
             "epoch": resp.epoch,
             "format": format,
         }),
     )
     .await?;
+
+    emit_trajectory(
+        st,
+        user,
+        m.id,
+        "guest_ui_tree",
+        None,
+        serde_json::json!({
+            "window": window_filter,
+            "format": format,
+            "max_depth": max_depth,
+            "max_elements": max_elements,
+            "window_count": resp.windows.len(),
+            "element_count": element_count,
+            "truncated": resp.truncated,
+            "epoch": resp.epoch,
+        }),
+        None,
+        None,
+        None,
+    )
+    .await;
 
     Ok(resp)
 }
@@ -263,6 +310,7 @@ pub(crate) async fn focus_window(
     }
 
     let m = load_running_guest(st, user, id).await?;
+    require_hitl_unpaused(st, m.id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
 
     let (shell, script) = match m.os {
@@ -291,15 +339,70 @@ pub(crate) async fn focus_window(
     .await
     {
         Ok(out) => out,
-        Err(e) => return Err(crate::guest::explain_no_agent(st, &m, e).await),
+        Err(e) => {
+            let err = crate::guest::explain_no_agent(st, &m, e).await;
+            emit_trajectory(
+                st,
+                user,
+                m.id,
+                "guest_focus_window",
+                req.intent.clone(),
+                serde_json::json!({
+                    "title": title,
+                    "process_name": process_name,
+                }),
+                None,
+                None,
+                Some(err.to_string()),
+            )
+            .await;
+            return Err(err);
+        }
     };
 
-    let resp = parse_focus_window_output(&out.stdout, &out.stderr, out.exit_code)?;
+    let resp = match parse_focus_window_output(&out.stdout, &out.stderr, out.exit_code) {
+        Ok(resp) => resp,
+        Err(err) => {
+            emit_trajectory(
+                st,
+                user,
+                m.id,
+                "guest_focus_window",
+                req.intent.clone(),
+                serde_json::json!({
+                    "title": title,
+                    "process_name": process_name,
+                }),
+                None,
+                None,
+                Some(err.to_string()),
+            )
+            .await;
+            return Err(err);
+        }
+    };
     if !resp.focused {
-        return Err(LabError::conflict(
+        let err = LabError::conflict(
             "window_not_found: no visible desktop window matched the requested filter",
             Some("Call guest_ui_tree to inspect open window titles and process names."),
-        ));
+        );
+        emit_trajectory(
+            st,
+            user,
+            m.id,
+            "guest_focus_window",
+            req.intent.clone(),
+            serde_json::json!({
+                "title": title,
+                "process_name": process_name,
+                "focused": false,
+            }),
+            None,
+            None,
+            Some(err.to_string()),
+        )
+        .await;
+        return Err(err);
     }
 
     // Focusing a window alters foreground z-order, so invalidate prior UI refs.
@@ -317,6 +420,23 @@ pub(crate) async fn focus_window(
         }),
     )
     .await?;
+
+    emit_trajectory(
+        st,
+        user,
+        m.id,
+        "guest_focus_window",
+        req.intent.clone(),
+        serde_json::json!({
+            "title": title,
+            "process_name": process_name,
+            "focused": resp.focused,
+        }),
+        None,
+        None,
+        None,
+    )
+    .await;
 
     Ok(resp)
 }

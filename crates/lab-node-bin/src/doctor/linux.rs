@@ -13,6 +13,30 @@ const DISK_WARN_BYTES: u64 = 100 << 30;
 const SAVE_WARN_BYTES: u64 = 16 << 30;
 const RAM_WARN_TOTAL_KIB: u64 = 16 << 20;
 const RAM_WARN_AVAIL_KIB: u64 = 4 << 20;
+const LIBVIRT_URI: &str = "qemu:///system?no_tty=1";
+const POLKIT_UNAUTHORIZED_MSG: &str =
+    "authentication required: not authorized for qemu:///system (polkit)";
+
+/// Whether the outcome of a non-interactive `pkcheck` allows invoking `virsh`.
+fn pkcheck_allows_virsh(res: &Cmd) -> bool {
+    matches!(res, Cmd::NotFound | Cmd::Exited { code: Some(0), .. })
+}
+
+/// Non-interactive Polkit check for `org.libvirt.unix.manage` so probing `qemu:///system`
+/// never triggers an interactive desktop password prompt.
+async fn libvirt_authorized_without_prompt() -> bool {
+    if rustix::process::geteuid().is_root() {
+        return true;
+    }
+    let pid = std::process::id().to_string();
+    // Explicitly omit `-u` / `--allow-user-interaction` so Polkit never spawns a prompt.
+    let res = run_cmd(
+        "pkcheck",
+        &["--action-id", "org.libvirt.unix.manage", "--process", &pid],
+    )
+    .await;
+    pkcheck_allows_virsh(&res)
+}
 
 /// Access status for `/dev/kvm`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,13 +97,27 @@ pub async fn probe(data_dir: &Path) -> LinuxFacts {
         Err(e) => DevAccess::Other(e.to_string()),
     };
 
+    let virsh = which::which("virsh").ok();
     let qemu_img = which::which("qemu-img").ok();
     let swtpm = which::which("swtpm").ok();
     let docker_bin = which::which("docker").ok();
 
-    let (virsh_version, virsh_net_info, swtpm_ldd, iptables_docker_user, iptables_forward) = tokio::join!(
-        run_cmd("virsh", &["-c", "qemu:///system", "version"]),
-        run_cmd("virsh", &["-c", "qemu:///system", "net-info", "default"]),
+    let ((virsh_version, virsh_net_info), swtpm_ldd, iptables_docker_user, iptables_forward) = tokio::join!(
+        async {
+            if virsh.is_none() {
+                return (Cmd::NotFound, Cmd::NotFound);
+            }
+            if !libvirt_authorized_without_prompt().await {
+                return (
+                    Cmd::err(1, POLKIT_UNAUTHORIZED_MSG),
+                    Cmd::err(1, POLKIT_UNAUTHORIZED_MSG),
+                );
+            }
+            tokio::join!(
+                run_cmd("virsh", &["-c", LIBVIRT_URI, "version"]),
+                run_cmd("virsh", &["-c", LIBVIRT_URI, "net-info", "default"]),
+            )
+        },
         async {
             match &swtpm {
                 Some(p) => run_cmd("ldd", &[&p.to_string_lossy()]).await,
@@ -289,6 +327,7 @@ fn check_libvirt(f: &LinuxFacts) -> CheckResult {
             }
             let text = c.text().to_ascii_lowercase();
             if text.contains("permission denied")
+                || text.contains("authentication")
                 || text.contains("polkit")
                 || text.contains("access denied")
             {
@@ -684,6 +723,43 @@ mod tests {
             results
                 .iter()
                 .find(|r| r.id == "save-space")
+                .unwrap()
+                .status,
+            Status::Warn
+        );
+    }
+
+    #[test]
+    fn polkit_unauthorized_error_is_classified_as_libvirt_auth_failure() {
+        assert!(pkcheck_allows_virsh(&Cmd::ok("")));
+        assert!(pkcheck_allows_virsh(&Cmd::NotFound));
+        assert!(!pkcheck_allows_virsh(&Cmd::err(
+            2,
+            "Authorization requires authentication and -u wasn't passed."
+        )));
+
+        let mut f = healthy_facts();
+        f.virsh_version = Cmd::err(1, POLKIT_UNAUTHORIZED_MSG);
+        f.virsh_net_info = Cmd::err(1, POLKIT_UNAUTHORIZED_MSG);
+
+        let results = evaluate(&f);
+        let lv = results.iter().find(|r| r.id == "libvirt").unwrap();
+        assert_eq!(lv.status, Status::Fail);
+        assert!(
+            lv.detail.contains("not authorized for qemu:///system"),
+            "{}",
+            lv.detail
+        );
+        assert!(
+            lv.fix
+                .as_deref()
+                .unwrap()
+                .contains("usermod -aG libvirt lab-node")
+        );
+        assert_eq!(
+            results
+                .iter()
+                .find(|r| r.id == "libvirt-network")
                 .unwrap()
                 .status,
             Status::Warn

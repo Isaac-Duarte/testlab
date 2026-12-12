@@ -426,6 +426,24 @@ mod tests {
         // The network check is skipped (warn), not failed twice.
         f.virsh_net_info = Cmd::err(1, "error: failed to connect to the hypervisor");
         assert_eq!(one(&f, "libvirt-network").status, Status::Warn);
+
+        // Non-interactive Polkit pre-check rejection classifies as unauthorized, not generic error.
+        f.virsh_version = Cmd::err(1, crate::doctor::probe::POLKIT_UNAUTHORIZED_MSG);
+        f.virsh_net_info = Cmd::err(1, crate::doctor::probe::POLKIT_UNAUTHORIZED_MSG);
+        let r = one(&f, "libvirt");
+        assert_eq!(r.status, Status::Fail);
+        assert!(
+            r.detail.contains("isn't allowed to manage system VMs"),
+            "{}",
+            r.detail
+        );
+        assert!(
+            r.fix
+                .as_deref()
+                .unwrap()
+                .contains("usermod -aG libvirt alice")
+        );
+        assert_eq!(one(&f, "libvirt-network").status, Status::Warn);
     }
 
     #[test]

@@ -18,6 +18,11 @@ pub const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/testlab";
 pub const LIBVIRT_HOOK: &str = "/etc/libvirt/hooks/network";
 pub const LIBVIRT_SAVE_DIR: &str = "/var/lib/libvirt/qemu/save";
+/// Libvirt system URI with `no_tty=1` to suppress interactive TTY prompts.
+const LIBVIRT_URI: &str = "qemu:///system?no_tty=1";
+/// Error returned when non-interactive Polkit authorization fails before spawning `virsh`.
+pub(crate) const POLKIT_UNAUTHORIZED_MSG: &str =
+    "authentication required: not authorized for qemu:///system (polkit)";
 
 /// Multiply two filesystem counter integers into `u64` portably across Linux (`u64`) and
 /// macOS (`u32` `fsblkcnt_t`).
@@ -180,6 +185,30 @@ async fn run_tool(bin: Option<&Path>, args: &[&str]) -> Cmd {
         Some(b) => run(b, args).await,
         None => Cmd::NotFound,
     }
+}
+
+/// Whether the outcome of a non-interactive `pkcheck` allows invoking `virsh`.
+fn pkcheck_allows_virsh(res: &Cmd) -> bool {
+    matches!(res, Cmd::NotFound | Cmd::Exited { code: Some(0), .. })
+}
+
+/// Non-interactive Polkit check for `org.libvirt.unix.manage` so probing `qemu:///system`
+/// never triggers an interactive desktop password prompt.
+async fn libvirt_authorized_without_prompt(pkcheck: Option<&Path>) -> bool {
+    if rustix::process::geteuid().is_root() {
+        return true;
+    }
+    let Some(bin) = pkcheck else {
+        return true;
+    };
+    let pid = std::process::id().to_string();
+    // Explicitly omit `-u` / `--allow-user-interaction` so Polkit never spawns a prompt.
+    let res = run(
+        bin,
+        &["--action-id", "org.libvirt.unix.manage", "--process", &pid],
+    )
+    .await;
+    pkcheck_allows_virsh(&res)
 }
 
 fn kvm_access() -> DevAccess {
@@ -516,6 +545,7 @@ pub fn storage(opts: &Options, mounts: Option<&str>) -> Vec<StorageFacts> {
 /// Collect every fact doctor needs. Commands run concurrently, each bounded by [`CMD_TIMEOUT`].
 pub async fn gather(opts: &Options) -> Facts {
     let virsh = which("virsh");
+    let pkcheck = which("pkcheck");
     let swtpm = which("swtpm");
     let docker_bin = which("docker");
     let iptables = which("iptables");
@@ -524,7 +554,7 @@ pub async fn gather(opts: &Options) -> Facts {
     let ldd = which("ldd");
 
     let virsh_args = |extra: &'static [&'static str]| {
-        let mut a = vec!["-c", "qemu:///system"];
+        let mut a = vec!["-c", LIBVIRT_URI];
         a.extend_from_slice(extra);
         a
     };
@@ -535,8 +565,7 @@ pub async fn gather(opts: &Options) -> Facts {
     let docker_fmt = ["info", "--format", parse::DOCKER_INFO_FORMAT];
 
     let (
-        virsh_version,
-        virsh_net_info,
+        (virsh_version, virsh_net_info),
         swtpm_ldd,
         docker_info,
         iptables_docker_user,
@@ -545,8 +574,18 @@ pub async fn gather(opts: &Options) -> Facts {
         cloudflared_service,
         labd,
     ) = tokio::join!(
-        run_tool(virsh.as_deref(), &ver_args),
-        run_tool(virsh.as_deref(), &net_args),
+        async {
+            let Some(virsh_bin) = virsh.as_deref() else {
+                return (Cmd::NotFound, Cmd::NotFound);
+            };
+            if !libvirt_authorized_without_prompt(pkcheck.as_deref()).await {
+                return (
+                    Cmd::err(1, POLKIT_UNAUTHORIZED_MSG),
+                    Cmd::err(1, POLKIT_UNAUTHORIZED_MSG),
+                );
+            }
+            tokio::join!(run(virsh_bin, &ver_args), run(virsh_bin, &net_args))
+        },
         async {
             if swtpm.is_some() {
                 run_tool(ldd.as_deref(), &ldd_args).await
@@ -657,5 +696,17 @@ mod tests {
         assert!(!d.exists);
         assert_eq!(d.probed, PathBuf::from("/"));
         assert!(d.total_bytes >= d.free_bytes && d.total_bytes > 0);
+    }
+
+    #[test]
+    fn pkcheck_decision_allows_only_authorized_or_missing_binary() {
+        assert!(pkcheck_allows_virsh(&Cmd::ok("")));
+        assert!(pkcheck_allows_virsh(&Cmd::NotFound));
+        assert!(!pkcheck_allows_virsh(&Cmd::err(
+            2,
+            "Authorization requires authentication and -u wasn't passed."
+        )));
+        assert!(!pkcheck_allows_virsh(&Cmd::err(1, "Not authorized.")));
+        assert!(!pkcheck_allows_virsh(&Cmd::TimedOut));
     }
 }

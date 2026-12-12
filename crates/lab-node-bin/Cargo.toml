@@ -26,7 +26,7 @@ futures-util.workspace = true
 hex.workspace = true
 minisign-verify = "0.3"
 reqwest.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
 rustls.workspace = true
 semver = "1"
 serde.workspace = true

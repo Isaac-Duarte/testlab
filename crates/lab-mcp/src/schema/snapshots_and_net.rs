@@ -3,7 +3,7 @@
 use serde_json::json;
 
 use super::{empty_object, machine_prop, timeout_prop, wait_prop};
-use crate::protocol::ToolDefinition;
+use crate::protocol::{ToolAnnotations, ToolDefinition};
 
 pub(super) fn defs() -> Vec<ToolDefinition> {
     vec![
@@ -19,6 +19,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::read_only("List Snapshots"),
         },
         ToolDefinition {
             name: "create_snapshot",
@@ -42,6 +43,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::write("Create Snapshot"),
         },
         ToolDefinition {
             name: "revert_snapshot",
@@ -64,6 +66,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::destructive("Revert Snapshot"),
         },
         ToolDefinition {
             name: "delete_snapshot",
@@ -82,6 +85,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::destructive("Delete Snapshot"),
         },
         ToolDefinition {
             name: "make_base_image",
@@ -105,12 +109,14 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::write("Make Base Image"),
         },
         // ---- Network Conditions ----
         ToolDefinition {
             name: "get_network_options",
             description: "List supported slow-network presets, custom shaping bounds, cluster-wide availability, and per-node network condition capabilities.",
             input_schema: empty_object(),
+            annotations: ToolAnnotations::read_only("Get Network Options"),
         },
         ToolDefinition {
             name: "set_network_condition",
@@ -156,6 +162,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::idempotent_write("Set Network Condition"),
         },
     ]
 }

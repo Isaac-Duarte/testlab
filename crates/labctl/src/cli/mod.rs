@@ -132,9 +132,16 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             }
         };
     }
-    if let Command::Mcp { prefix } = &cli.command {
+    if let Command::Mcp { prefix, profile } = &cli.command {
+        let parsed_profile = match profile.parse::<lab_core::McpProfile>() {
+            Ok(p) => p,
+            Err(msg) => {
+                let _ = writeln!(err, "error: {msg}");
+                return 1;
+            }
+        };
         let config = match crate::mcp::McpConfig::new(prefix.clone()) {
-            Ok(c) => c,
+            Ok(c) => c.with_profile(parsed_profile),
             Err(e) => {
                 let _ = err.write_all(e.render().as_bytes());
                 return 1;

@@ -17,14 +17,14 @@ use lab_core::{
     MachinePackDetail, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
     NetworkCondition, NetworkOptions, NodeInfo, NodeJoinTokenInfo, OsFamily, PackArtifactInfo,
     PackProfile, PackSyncResponse, ResizeMachineRequest, RunPackActionRequest, RunRunbookRequest,
-    RunbookRunResult, RunbookScript, SendKeysRequest, SendKeysResponse, Snapshot, SoftwarePack,
-    SoftwarePackSummary, StartUploadRequest, UiTreeRequest, UiTreeResponse, UnlockGuestResponse,
-    UpdateMachineRequest, UpdateNodeRequest, UploadPurpose, User, WaitGuestRequest,
-    WaitGuestResponse, WarmCacheRequest, WarmCacheResponse,
+    RunbookRunResult, RunbookScript, ScreenshotFormat, SendKeysRequest, SendKeysResponse, Snapshot,
+    SoftwarePack, SoftwarePackSummary, StartUploadRequest, UiTreeRequest, UiTreeResponse,
+    UnlockGuestResponse, UpdateMachineRequest, UpdateNodeRequest, UploadPurpose, User,
+    WaitGuestRequest, WaitGuestResponse, WarmCacheRequest, WarmCacheResponse,
 };
 pub use lab_mcp::error::{ClientError, ClientResult};
 pub use lab_mcp::helpers::{encode_segment, is_finished, resolve_image, resolve_machine};
-use lab_mcp::{ApiTransport, HttpMethod};
+use lab_mcp::{ApiTransport, BinaryResponse, HttpMethod};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -604,6 +604,16 @@ impl Client {
         path: &str,
         timeout: Option<Duration>,
     ) -> ClientResult<Vec<u8>> {
+        self.download_with_headers(path, timeout)
+            .await
+            .map(|r| r.bytes)
+    }
+
+    async fn download_with_headers(
+        &self,
+        path: &str,
+        timeout: Option<Duration>,
+    ) -> ClientResult<BinaryResponse> {
         let url = format!("{}{path}", self.base);
         let mut req = self.apply_auth(self.http.get(&url));
         if let Some(t) = timeout {
@@ -614,6 +624,15 @@ impl Client {
             detail: e.to_string(),
         })?;
         let status = resp.status();
+        let headers = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|val| (k.as_str().to_ascii_lowercase(), val.to_owned()))
+            })
+            .collect();
         let bytes = resp.bytes().await.map_err(|e| ClientError::Unreachable {
             url: self.base.clone(),
             detail: format!("reading the download failed: {e}"),
@@ -630,7 +649,10 @@ impl Client {
                 error,
             });
         }
-        Ok(bytes.to_vec())
+        Ok(BinaryResponse {
+            bytes: bytes.to_vec(),
+            headers,
+        })
     }
 
     /// Download a machine's collected software pack logs zip (`GET /api/machines/{id}/packs/{pack_id}/logs/{job_id}`).
@@ -852,6 +874,19 @@ impl Client {
         grid: bool,
         region: Option<(u32, u32, u32, u32)>,
     ) -> ClientResult<Vec<u8>> {
+        self.guest_screenshot_with_cua_options(id, grid, region, None, None)
+            .await
+    }
+
+    /// Capture a PNG or WebP screenshot with full CUA options (`grid`, `region`, `max_long_edge`, `format`).
+    pub async fn guest_screenshot_with_cua_options(
+        &self,
+        id: impl fmt::Display,
+        grid: bool,
+        region: Option<(u32, u32, u32, u32)>,
+        max_long_edge: Option<u32>,
+        format: Option<ScreenshotFormat>,
+    ) -> ClientResult<Vec<u8>> {
         let id_seg = encode_segment(&id.to_string());
         let mut params = Vec::new();
         if grid {
@@ -859,6 +894,12 @@ impl Client {
         }
         if let Some((x, y, w, h)) = region {
             params.push(format!("x={x}&y={y}&w={w}&h={h}"));
+        }
+        if let Some(edge) = max_long_edge {
+            params.push(format!("max_long_edge={edge}"));
+        }
+        if let Some(fmt) = format {
+            params.push(format!("format={}", fmt.as_str()));
         }
         let path = if params.is_empty() {
             format!("/api/machines/{id_seg}/screenshot")
@@ -1202,6 +1243,14 @@ impl ApiTransport for Client {
 
     async fn get_bytes(&self, path: &str, timeout: Option<Duration>) -> ClientResult<Vec<u8>> {
         self.download_with_timeout(path, timeout).await
+    }
+
+    async fn get_bytes_with_headers(
+        &self,
+        path: &str,
+        timeout: Option<Duration>,
+    ) -> ClientResult<BinaryResponse> {
+        self.download_with_headers(path, timeout).await
     }
 }
 

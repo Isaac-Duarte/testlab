@@ -6,20 +6,26 @@
 
 pub mod error;
 pub mod helpers;
+pub mod profiles;
 pub mod protocol;
 pub mod schema;
 pub mod tools;
 pub mod transport;
 
-use lab_core::TokenScope;
+#[cfg(test)]
+mod tests;
+
+use lab_core::{McpProfile, TokenScope};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 pub use error::{ClientError, ClientResult};
+pub use lab_core::McpProfile as ToolProfile;
 pub use protocol::{
-    ProgressEvent, ProgressSink, extract_progress_token, progress_notification_json,
+    ProgressEvent, ProgressSink, ToolAnnotations, extract_progress_token,
+    progress_notification_json,
 };
-pub use transport::{ApiClient, ApiTransport, HttpMethod};
+pub use transport::{ApiClient, ApiTransport, BinaryResponse, HttpMethod};
 
 use protocol::{
     INVALID_PARAMS, INVALID_REQUEST, JsonRpcRequest, JsonRpcResponse, METHOD_NOT_FOUND,
@@ -35,6 +41,7 @@ pub struct McpConfig {
     max_sync_wait_secs: Option<u64>,
     enforce_prefix_on_list: bool,
     server_name: Option<String>,
+    profile: McpProfile,
 }
 
 impl McpConfig {
@@ -57,6 +64,7 @@ impl McpConfig {
             max_sync_wait_secs: None,
             enforce_prefix_on_list: false,
             server_name: None,
+            profile: McpProfile::Full,
         })
     }
 
@@ -88,6 +96,13 @@ impl McpConfig {
         self
     }
 
+    /// Select which MCP tool catalog profile (`full`, `cua`, or `infra`) is advertised by `tools/list`.
+    #[must_use]
+    pub const fn with_profile(mut self, profile: McpProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
     /// The configured machine-name prefix, if any.
     pub fn prefix(&self) -> Option<&str> {
         self.prefix.as_deref()
@@ -106,6 +121,11 @@ impl McpConfig {
     /// Whether `list_machines` enforces prefix filtering unconditionally.
     pub const fn enforce_prefix_on_list(&self) -> bool {
         self.enforce_prefix_on_list
+    }
+
+    /// Active MCP tool surface profile (`full`, `cua`, or `infra`).
+    pub const fn profile(&self) -> McpProfile {
+        self.profile
     }
 }
 
@@ -211,7 +231,12 @@ pub async fn handle_request_with_progress<T: ApiTransport + ?Sized>(
         "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
         "tools/list" => Some(JsonRpcResponse::ok(
             id,
-            json!({ "tools": schema::tool_definitions_for(config.allowed_scopes()) }),
+            json!({
+                "tools": schema::tool_definitions_for_profile(
+                    config.allowed_scopes(),
+                    config.profile(),
+                )
+            }),
         )),
         "tools/call" => {
             let client = ApiClient::new(transport);
@@ -225,21 +250,37 @@ pub async fn handle_request_with_progress<T: ApiTransport + ?Sized>(
     }
 }
 
+const CUA_WORKFLOW_INSTRUCTIONS: &str = "Computer-use workflow: \
+(1) Prefer guest_exec and guest_push_file/guest_pull_file over GUI clicks whenever a shell or file transfer suffices. \
+(2) Before pixel clicks, call guest_ui_tree (defaults to compact YAML) and target controls via target_ref + epoch; fall back to guest_screenshot (format='webp', max_long_edge=1280) with full-screen coordinates when AX data is unavailable. \
+(3) Batch predictable UI steps into guest_act with settle gating and include_screenshot=true instead of separate round-trips. \
+(4) Never put passwords or tokens in guest_send_keys or guest_clipboard—use guest_type_secret for vault/pack credentials. \
+(5) Call guest_request_human and poll guest_check_human for 2FA, CAPTCHA, or irreversible approvals. \
+(6) Imported machines are always refused.";
+
 fn handle_initialize(id: Value, config: &McpConfig, params: Option<&Value>) -> JsonRpcResponse {
     let requested = params
         .and_then(|p| p.get("protocolVersion"))
         .and_then(Value::as_str);
     let version = negotiate_protocol_version(requested);
+    let profile_note = match config.profile() {
+        McpProfile::Full => "",
+        McpProfile::Cua => " Active profile: 'cua' (focused computer-use tool surface).",
+        McpProfile::Infra => {
+            " Active profile: 'infra' (VM lifecycle, packs, nodes, images, and network surface)."
+        }
+    };
     let instructions = match config.prefix() {
         Some(prefix) => format!(
-            "Testlab MCP server (scoped to machine prefix '{prefix}'). \
-             Created machines and every machine-targeting tool must use names starting with '{prefix}'; \
-             imported machines are always refused."
+            "Testlab MCP server (scoped to machine prefix '{prefix}').{profile_note} \
+             Created machines and every machine-targeting tool must use names starting with '{prefix}'. \
+             {CUA_WORKFLOW_INSTRUCTIONS}"
         ),
-        None => "Testlab MCP server for VM lifecycle, snapshots, network conditions, \
-                 software packs & runbooks, and guest exec/screenshot/file operations. \
-                 Imported machines are always refused."
-            .to_owned(),
+        None => format!(
+            "Testlab MCP server for VM lifecycle, snapshots, network conditions, \
+             software packs & runbooks, and computer-use guest automation.{profile_note} \
+             {CUA_WORKFLOW_INSTRUCTIONS}"
+        ),
     };
     let server_name = config.server_name.as_deref().unwrap_or("labctl");
     JsonRpcResponse::ok(

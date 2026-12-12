@@ -11,8 +11,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::{
     ClipboardAction, ClipboardRequest, ExecShell, ExecShellOption, GuestExecRequest,
-    GuestPullFileRequest, GuestPushFileRequest, MouseAction, MouseRequest, SendKeysRequest,
-    UiTreeRequest, WaitGuestRequest,
+    GuestPullFileRequest, GuestPushFileRequest, MouseAction, MouseRequest, ScreenshotFormat,
+    SendKeysRequest, UiTreeFormat, UiTreeRequest, UnicodeMode, WaitGuestRequest,
 };
 use serde_json::json;
 
@@ -357,38 +357,52 @@ pub fn parse_region(raw: &str) -> Result<(u32, u32, u32, u32), ClientError> {
     Ok((x, y, w, h))
 }
 
-/// Capture a PNG screenshot of a running guest (`labctl screenshot`).
+/// Capture a PNG or WebP screenshot of a running guest (`labctl screenshot`).
 pub(crate) async fn screenshot(
     ctx: &mut Context<'_>,
     machine: &str,
     output: Option<PathBuf>,
     grid: bool,
     region: Option<String>,
+    max_long_edge: Option<u32>,
+    format: Option<String>,
 ) -> Result<(), ClientError> {
     let parsed_region = region.as_deref().map(parse_region).transpose()?;
+    let parsed_format =
+        match format.as_deref() {
+            Some(f) => Some(f.parse::<ScreenshotFormat>().map_err(|msg| {
+                ClientError::local(msg, Some("Pass --format png or --format webp."))
+            })?),
+            None => None,
+        };
     let m = ctx.client.resolve(machine).await?;
-    let png = ctx
+    let img = ctx
         .client
-        .guest_screenshot_with_options(m.id, grid, parsed_region)
+        .guest_screenshot_with_cua_options(m.id, grid, parsed_region, max_long_edge, parsed_format)
         .await?;
 
     if output.as_deref() == Some(Path::new("-")) {
-        ctx.out
-            .write_all(&png)
-            .map_err(|e| ClientError::local(format!("couldn't write PNG to stdout: {e}"), None))?;
+        ctx.out.write_all(&img).map_err(|e| {
+            ClientError::local(format!("couldn't write image to stdout: {e}"), None)
+        })?;
         return Ok(());
     }
 
-    let default_name = default_screenshot_filename(&m.name);
+    let mut default_name = default_screenshot_filename(&m.name);
+    if parsed_format == Some(ScreenshotFormat::Webp)
+        && let Some(stem) = default_name.strip_suffix(".png")
+    {
+        default_name = format!("{stem}.webp");
+    }
     let path = match output {
         Some(dir) if dir.is_dir() => dir.join(default_name),
         Some(file) => file,
         None => PathBuf::from(default_name),
     };
-    write_file_atomic(&path, &png)?;
+    write_file_atomic(&path, &img)?;
     ctx.emit(
-        &json!({ "path": path.to_string_lossy(), "bytes": png.len() }),
-        format!("Saved {} ({} bytes)\n", path.display(), png.len()),
+        &json!({ "path": path.to_string_lossy(), "bytes": img.len() }),
+        format!("Saved {} ({} bytes)\n", path.display(), img.len()),
     );
     Ok(())
 }
@@ -397,19 +411,37 @@ pub(crate) async fn screenshot(
 pub(crate) async fn ui_tree(
     ctx: &mut Context<'_>,
     machine: &str,
+    format: Option<String>,
     window: Option<String>,
     max_depth: Option<u32>,
     max_elements: Option<u32>,
 ) -> Result<(), ClientError> {
+    let parsed_format = match format.as_deref() {
+        None => None,
+        Some("json") => Some(UiTreeFormat::Json),
+        Some("yaml") => Some(UiTreeFormat::Yaml),
+        Some(other) => {
+            return Err(ClientError::local(
+                format!("unknown ui-tree format \"{other}\""),
+                Some("Pass --format json or --format yaml."),
+            ));
+        }
+    };
     let m = ctx.client.resolve(machine).await?;
     let req = UiTreeRequest {
+        format: parsed_format,
         window,
         max_depth,
         max_elements,
-        ..Default::default()
     };
     let resp = ctx.client.guest_ui_tree(m.id, &req).await?;
     let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+    if parsed_format == Some(UiTreeFormat::Yaml)
+        && let Some(yaml) = &resp.yaml
+    {
+        ctx.emit(&raw, yaml.clone());
+        return Ok(());
+    }
     let mut text = format!("Windows ({}) on {}:\n", resp.windows.len(), m.name);
     for w in &resp.windows {
         let active = if w.active { " [active]" } else { "" };
@@ -543,27 +575,43 @@ pub(crate) async fn unlock(ctx: &mut Context<'_>, machine: &str) -> Result<(), C
     Ok(())
 }
 
-/// Send named keyboard chords and/or printable ASCII text to a running guest (`labctl send-keys`).
+/// Send named keyboard chords and/or text to a running guest (`labctl send-keys`).
 pub(crate) async fn send_keys(
     ctx: &mut Context<'_>,
     machine: &str,
     keys: Vec<String>,
     text: Option<String>,
     delay_ms: Option<u32>,
+    unicode_mode: Option<String>,
+    release_all: bool,
 ) -> Result<(), ClientError> {
-    if keys.is_empty() && text.as_deref().is_none_or(str::is_empty) {
+    if !release_all && keys.is_empty() && text.as_deref().is_none_or(str::is_empty) {
         return Err(ClientError::local(
-            "provide at least one key chord or --text",
+            "provide at least one key chord, --text, or --release-all",
             Some(
                 "Example: `labctl send-keys myvm Enter` or `labctl send-keys myvm --text \"hello\"`.",
             ),
         ));
     }
+    let parsed_unicode_mode = match unicode_mode.as_deref() {
+        None => None,
+        Some("ascii") => Some(UnicodeMode::Ascii),
+        Some("clipboard") => Some(UnicodeMode::Clipboard),
+        Some("auto") => Some(UnicodeMode::Auto),
+        Some(other) => {
+            return Err(ClientError::local(
+                format!("unknown unicode mode \"{other}\""),
+                Some("Pass --unicode-mode ascii, clipboard, or auto."),
+            ));
+        }
+    };
     let m = ctx.client.resolve(machine).await?;
     let req = SendKeysRequest {
         keys,
         text,
         delay_ms,
+        unicode_mode: parsed_unicode_mode,
+        release_all: release_all.then_some(true),
         ..Default::default()
     };
     let resp = ctx.client.guest_send_keys(m.id, &req).await?;
@@ -579,40 +627,69 @@ pub(crate) async fn send_keys(
 pub(crate) struct MouseArgs {
     pub machine: String,
     pub action: String,
-    pub x: u32,
-    pub y: u32,
+    pub x: Option<u32>,
+    pub y: Option<u32>,
     pub to_x: Option<u32>,
     pub to_y: Option<u32>,
     pub scroll_delta: Option<i32>,
+    pub scroll_dx: Option<i32>,
+    pub modifiers: Vec<String>,
+    pub target_ref: Option<String>,
+    pub epoch: Option<u64>,
     pub screen_width: Option<u32>,
     pub screen_height: Option<u32>,
 }
 
-/// Send pointer actions in framebuffer pixel coordinates to a running guest (`labctl mouse`).
+/// Send pointer actions in framebuffer pixel coordinates (or by `--target-ref`) to a running guest (`labctl mouse`).
 pub(crate) async fn mouse(ctx: &mut Context<'_>, args: MouseArgs) -> Result<(), ClientError> {
     let action = match args.action.as_str() {
         "click" => MouseAction::Click,
         "double_click" => MouseAction::DoubleClick,
+        "triple_click" => MouseAction::TripleClick,
         "right_click" => MouseAction::RightClick,
         "middle_click" => MouseAction::MiddleClick,
         "move" => MouseAction::Move,
+        "mouse_down" => MouseAction::MouseDown,
+        "mouse_up" => MouseAction::MouseUp,
         "drag" => MouseAction::Drag,
         "scroll" => MouseAction::Scroll,
         other => {
             return Err(ClientError::local(
                 format!("unknown mouse action \"{other}\""),
-                Some("Use click, double_click, right_click, middle_click, move, drag, or scroll."),
+                Some(
+                    "Use click, double_click, triple_click, right_click, middle_click, move, mouse_down, mouse_up, drag, or scroll.",
+                ),
+            ));
+        }
+    };
+    let has_ref = args
+        .target_ref
+        .as_deref()
+        .is_some_and(|r| !r.trim().is_empty());
+    let (x, y) = match (args.x, args.y, has_ref) {
+        (Some(x), Some(y), _) => (x, y),
+        (None, None, true) => (0, 0),
+        _ => {
+            return Err(ClientError::local(
+                "provide both X and Y coordinates or --target-ref",
+                Some(
+                    "Example: `labctl mouse myvm click 640 400` or `labctl mouse myvm click --target-ref e5 --epoch 1`.",
+                ),
             ));
         }
     };
     let m = ctx.client.resolve(&args.machine).await?;
     let req = MouseRequest {
         action,
-        x: args.x,
-        y: args.y,
+        x,
+        y,
         to_x: args.to_x,
         to_y: args.to_y,
         scroll_delta: args.scroll_delta,
+        scroll_dx: args.scroll_dx,
+        modifiers: args.modifiers,
+        target_ref: args.target_ref,
+        epoch: args.epoch,
         screen_width: args.screen_width,
         screen_height: args.screen_height,
         ..Default::default()
@@ -1103,6 +1180,10 @@ mod tests {
             "--grid",
             "--region",
             "10,20,300,200",
+            "--max-long-edge",
+            "1280",
+            "--format",
+            "webp",
         ])
         .unwrap();
         match cli.command {
@@ -1111,11 +1192,15 @@ mod tests {
                 output,
                 grid,
                 region,
+                max_long_edge,
+                format,
             } => {
                 assert_eq!(machine, "web-1");
                 assert_eq!(output, Some(PathBuf::from("-")));
                 assert!(grid);
                 assert_eq!(region.as_deref(), Some("10,20,300,200"));
+                assert_eq!(max_long_edge, Some(1280));
+                assert_eq!(format.as_deref(), Some("webp"));
                 assert_eq!(parse_region("10,20,300,200").unwrap(), (10, 20, 300, 200));
             }
             other => panic!("unexpected command: {other:?}"),
@@ -1128,6 +1213,8 @@ mod tests {
             "labctl",
             "ui-tree",
             "win11-1",
+            "--format",
+            "yaml",
             "--window",
             "Notepad",
             "--max-depth",
@@ -1139,17 +1226,31 @@ mod tests {
         match cli.command {
             Command::UiTree {
                 machine,
+                format,
                 window,
                 max_depth,
                 max_elements,
             } => {
                 assert_eq!(machine, "win11-1");
+                assert_eq!(format.as_deref(), Some("yaml"));
                 assert_eq!(window.as_deref(), Some("Notepad"));
                 assert_eq!(max_depth, Some(4));
                 assert_eq!(max_elements, Some(200));
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        // `mcp --profile` parses cleanly and rejects invalid profile names.
+        let cli =
+            Cli::try_parse_from(["labctl", "mcp", "--prefix", "cua-", "--profile", "cua"]).unwrap();
+        match cli.command {
+            Command::Mcp { prefix, profile } => {
+                assert_eq!(prefix.as_deref(), Some("cua-"));
+                assert_eq!(profile, "cua");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["labctl", "mcp", "--profile", "bogus"]).is_err());
 
         let cli =
             Cli::try_parse_from(["labctl", "clipboard", "win11-1", "set", "hello", "--paste"])

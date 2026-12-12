@@ -23,7 +23,14 @@ use crate::connection::{Inner, is_active, join_err, lookup_for_with_facts};
 use crate::guard::{Access, DomainClass};
 
 /// Default key hold dwell for [`KeyAction::Press`] steps in a QMP key sequence.
-pub const DEFAULT_KEY_HOLD: Duration = Duration::from_millis(25);
+///
+/// Kept lean (12 ms, matching QEMU's native `sendkey` default) and further tightened when callers
+/// pass a smaller per-step `delay_ms` so 150+ char typing batches stay fast without dropping keys.
+pub const DEFAULT_KEY_HOLD: Duration = Duration::from_millis(12);
+
+/// Minimum key hold dwell when a caller requests fast typing (`delay_ms < DEFAULT_KEY_HOLD`)
+/// while `default_hold` is non-zero.
+const MIN_FAST_KEY_HOLD: Duration = Duration::from_millis(4);
 
 /// Safety auto-release timeout for keys or mouse buttons intentionally left held down via
 /// [`KeyAction::Down`] or `MouseDown`, preventing stuck modifiers if a caller disconnects.
@@ -81,14 +88,19 @@ impl DisplayGeometryCache {
 /// deterministically without a live libvirt daemon.
 #[async_trait]
 pub(crate) trait QmpInputSink: Send + Sync {
-    /// Verify `vm` is owned by this instance (`DomainClass::Ours`) and currently running.
-    async fn verify_running_ours(&self, vm: &str) -> LabResult<()>;
+    /// Verify `vm` is owned by this instance (`DomainClass::Ours`) and currently running,
+    /// returning an opaque domain token (UUID on libvirt) for zero-XML-dump batch QMP sends.
+    async fn verify_running_ours_token(&self, vm: &str) -> LabResult<String>;
 
     /// Verify `vm` is owned by this instance (`DomainClass::Ours`) and return whether it is
     /// currently running (`Ok(false)` when stopped/hibernated).
     async fn verify_ours_and_active(&self, vm: &str) -> LabResult<bool>;
 
-    /// Send one QMP `input-send-event` JSON command string to a running, owned VM.
+    /// Send one QMP `input-send-event` JSON command string to an already-verified domain token.
+    async fn send_qmp_verified(&self, vm: &str, token: &str, cmd: String) -> LabResult<()>;
+
+    /// Send one QMP `input-send-event` JSON command string to a running, owned VM (re-verifying
+    /// ownership on standalone calls such as watchdog auto-release).
     async fn send_qmp(&self, vm: &str, cmd: String) -> LabResult<()>;
 
     /// Non-blocking best-effort QMP release dispatched from synchronous `Drop` guards.
@@ -108,13 +120,12 @@ impl LibvirtQmpSink {
 
 #[async_trait]
 impl QmpInputSink for LibvirtQmpSink {
-    async fn verify_running_ours(&self, vm: &str) -> LabResult<()> {
+    async fn verify_running_ours_token(&self, vm: &str) -> LabResult<String> {
         let inner = self.inner.clone();
         let name = vm.to_owned();
         tokio::task::spawn_blocking(move || {
             let conn = inner.conn()?;
-            let _ = qmp_mouse::verify_running_ours_blocking(&inner, &conn, &name)?;
-            Ok(())
+            qmp_mouse::verify_running_ours_uuid_blocking(&inner, &conn, &name)
         })
         .await
         .map_err(|e| join_err(&e))?
@@ -135,6 +146,18 @@ impl QmpInputSink for LibvirtQmpSink {
                 ));
             }
             is_active(&dom, &name)
+        })
+        .await
+        .map_err(|e| join_err(&e))?
+    }
+
+    async fn send_qmp_verified(&self, vm: &str, token: &str, cmd: String) -> LabResult<()> {
+        let inner = self.inner.clone();
+        let name = vm.to_owned();
+        let uuid = token.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.conn()?;
+            qmp_mouse::send_qmp_cmd_by_uuid_blocking(&conn, &name, &uuid, &cmd)
         })
         .await
         .map_err(|e| join_err(&e))?
@@ -180,6 +203,7 @@ impl QmpInputSink for LibvirtQmpSink {
 struct VmHeldInput {
     keys: Vec<u32>,
     buttons: Vec<MouseButton>,
+    generation: u64,
     watchdog: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -235,6 +259,7 @@ impl InputTracker {
                 entry.keys.push(kc);
             }
         }
+        entry.generation = entry.generation.wrapping_add(1);
         self.arm_watchdog_locked(vm, entry, sink);
     }
 
@@ -246,6 +271,7 @@ impl InputTracker {
         let mut map = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = map.get_mut(vm) {
             entry.keys.retain(|k| !keycodes.contains(k));
+            entry.generation = entry.generation.wrapping_add(1);
             if entry.is_empty() {
                 entry.abort_watchdog();
                 map.remove(vm);
@@ -282,6 +308,7 @@ impl InputTracker {
             return;
         }
         if let Some(entry) = map.get_mut(vm) {
+            entry.generation = entry.generation.wrapping_add(1);
             if entry.is_empty() {
                 entry.abort_watchdog();
                 map.remove(vm);
@@ -294,6 +321,27 @@ impl InputTracker {
     /// Drain all currently held keys and buttons for `vm` and cancel its safety watchdog.
     pub fn take_held(&self, vm: &str) -> (Vec<u32>, Vec<MouseButton>) {
         let mut map = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(mut entry) = map.remove(vm) else {
+            return (Vec::new(), Vec::new());
+        };
+        entry.abort_watchdog();
+        (entry.keys, entry.buttons)
+    }
+
+    /// Drain held keys and buttons ONLY if `vm`'s mutation generation still equals `expected_gen`.
+    ///
+    /// Prevents a stale watchdog timer that already finished sleeping from releasing inputs that
+    /// were pressed after the watchdog was superseded.
+    pub fn take_held_if_generation(
+        &self,
+        vm: &str,
+        expected_gen: u64,
+    ) -> (Vec<u32>, Vec<MouseButton>) {
+        let mut map = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
+        let matches_gen = map.get(vm).is_some_and(|e| e.generation == expected_gen);
+        if !matches_gen {
+            return (Vec::new(), Vec::new());
+        }
         let Some(mut entry) = map.remove(vm) else {
             return (Vec::new(), Vec::new());
         };
@@ -338,9 +386,10 @@ impl InputTracker {
         let tracker = Arc::clone(self);
         let vm_owned = vm.to_owned();
         let timeout = self.hold_timeout;
+        let expected_gen = entry.generation;
         entry.watchdog = Some(handle.spawn(async move {
             tokio::time::sleep(timeout).await;
-            let (keys, buttons) = tracker.take_held(&vm_owned);
+            let (keys, buttons) = tracker.take_held_if_generation(&vm_owned, expected_gen);
             let cmds = build_release_commands(&keys, &buttons);
             if !cmds.is_empty() {
                 tracing::warn!(
@@ -447,8 +496,22 @@ impl Drop for SequenceCancelGuard {
     }
 }
 
+/// Compute the effective key hold dwell for a [`KeyAction::Press`] step so fast typing batches
+/// (`delay_ms < DEFAULT_KEY_HOLD`) are not artificially throttled by a 25ms per-character floor.
+pub(crate) fn effective_press_hold(default_hold: Duration, step_delay: Duration) -> Duration {
+    if default_hold.is_zero() {
+        return Duration::ZERO;
+    }
+    if step_delay.is_zero() {
+        default_hold.min(MIN_FAST_KEY_HOLD)
+    } else {
+        default_hold.min(step_delay.max(MIN_FAST_KEY_HOLD))
+    }
+}
+
 /// Execute a batched sequence of [`KeyChordStep`]s (`Press`, `Down`, `Up`, `Hold { hold_ms }`)
-/// via QMP `input-send-event` with RAII cancellation/error release and per-VM held-input tracking.
+/// via QMP `input-send-event` with once-per-batch ownership verification, RAII cancellation/error
+/// release, and per-VM held-input tracking.
 pub(crate) async fn execute_key_sequence(
     tracker: &Arc<InputTracker>,
     sink: &Arc<dyn QmpInputSink>,
@@ -459,23 +522,31 @@ pub(crate) async fn execute_key_sequence(
 ) -> LabResult<()> {
     // Validate every keycode upfront before touching the guest.
     qmp_key::validate_key_steps(steps)?;
+    // Verify ADR-0003 ownership & running state ONCE for the entire batch (avoiding 2x XML dumps
+    // per keystroke on 150+ char typing sequences).
+    let token = sink.verify_running_ours_token(vm).await?;
     if steps.is_empty() {
-        return sink.verify_running_ours(vm).await;
+        return Ok(());
     }
 
     let mut guard = SequenceCancelGuard::new(vm, Arc::clone(tracker), Arc::clone(sink));
 
     for (idx, step) in steps.iter().enumerate() {
+        let step_delay = step
+            .delay_ms
+            .map_or(default_delay, |ms| Duration::from_millis(u64::from(ms)));
         if !step.keycodes.is_empty() {
             let res = match step.action {
                 KeyAction::Press => {
-                    execute_press_or_hold(tracker, sink, vm, &step.keycodes, default_hold).await
+                    let hold = effective_press_hold(default_hold, step_delay);
+                    execute_press_or_hold(tracker, sink, vm, &token, &step.keycodes, hold).await
                 }
                 KeyAction::Hold { hold_ms } => {
                     execute_press_or_hold(
                         tracker,
                         sink,
                         vm,
+                        &token,
                         &step.keycodes,
                         Duration::from_millis(u64::from(hold_ms)),
                     )
@@ -483,7 +554,7 @@ pub(crate) async fn execute_key_sequence(
                 }
                 KeyAction::Down => {
                     let cmd = qmp_key::qmp_key_chord_event(&step.keycodes, true)?;
-                    let r = sink.send_qmp(vm, cmd).await;
+                    let r = sink.send_qmp_verified(vm, &token, cmd).await;
                     if r.is_ok() {
                         tracker.record_keys_down(vm, &step.keycodes, Some(Arc::clone(sink)));
                     }
@@ -491,7 +562,7 @@ pub(crate) async fn execute_key_sequence(
                 }
                 KeyAction::Up => {
                     let cmd = qmp_key::qmp_key_chord_event(&step.keycodes, false)?;
-                    let r = sink.send_qmp(vm, cmd).await;
+                    let r = sink.send_qmp_verified(vm, &token, cmd).await;
                     if r.is_ok() {
                         tracker.record_keys_up(vm, &step.keycodes);
                     }
@@ -505,13 +576,8 @@ pub(crate) async fn execute_key_sequence(
             }
         }
 
-        if idx + 1 < steps.len() {
-            let pause = step
-                .delay_ms
-                .map_or(default_delay, |ms| Duration::from_millis(u64::from(ms)));
-            if !pause.is_zero() {
-                tokio::time::sleep(pause).await;
-            }
+        if idx + 1 < steps.len() && !step_delay.is_zero() {
+            tokio::time::sleep(step_delay).await;
         }
     }
 
@@ -523,11 +589,12 @@ async fn execute_press_or_hold(
     tracker: &Arc<InputTracker>,
     sink: &Arc<dyn QmpInputSink>,
     vm: &str,
+    token: &str,
     keycodes: &[u32],
     hold: Duration,
 ) -> LabResult<()> {
     let down_cmd = qmp_key::qmp_key_chord_event(keycodes, true)?;
-    sink.send_qmp(vm, down_cmd).await?;
+    sink.send_qmp_verified(vm, token, down_cmd).await?;
     tracker.record_keys_down(vm, keycodes, Some(Arc::clone(sink)));
 
     if !hold.is_zero() {
@@ -535,7 +602,7 @@ async fn execute_press_or_hold(
     }
 
     let up_cmd = qmp_key::qmp_key_chord_event(keycodes, false)?;
-    let up_res = sink.send_qmp(vm, up_cmd).await;
+    let up_res = sink.send_qmp_verified(vm, token, up_cmd).await;
     if up_res.is_ok() {
         tracker.record_keys_up(vm, keycodes);
     }
@@ -543,15 +610,17 @@ async fn execute_press_or_hold(
 }
 
 /// Execute a batched sequence of [`MouseStep`]s via QMP `input-send-event`, honoring each step's
-/// `dwell_ms` with RAII cancellation/error release and per-VM latching button tracking.
+/// `dwell_ms` with once-per-batch ownership verification, RAII cancellation/error release, and
+/// per-VM latching button tracking.
 pub(crate) async fn execute_mouse_sequence(
     tracker: &Arc<InputTracker>,
     sink: &Arc<dyn QmpInputSink>,
     vm: &str,
     steps: &[MouseStep],
 ) -> LabResult<()> {
+    let token = sink.verify_running_ours_token(vm).await?;
     if steps.is_empty() {
-        return sink.verify_running_ours(vm).await;
+        return Ok(());
     }
 
     let mut guard = SequenceCancelGuard::new(vm, Arc::clone(tracker), Arc::clone(sink));
@@ -559,7 +628,7 @@ pub(crate) async fn execute_mouse_sequence(
     for step in steps {
         if !step.events.is_empty() {
             let cmd = qmp_mouse::qmp_input_send_event(&step.events);
-            if let Err(err) = sink.send_qmp(vm, cmd).await {
+            if let Err(err) = sink.send_qmp_verified(vm, &token, cmd).await {
                 let _ = release_tracked_inputs_now(tracker, sink, vm).await;
                 guard.disarm();
                 return Err(err);
@@ -627,6 +696,8 @@ mod tests {
         sent: Mutex<Vec<(String, String)>>,
         fail_on_call: Option<usize>,
         calls: AtomicUsize,
+        verify_calls: AtomicUsize,
+        unverified_qmp_calls: AtomicUsize,
         active: bool,
     }
 
@@ -636,6 +707,8 @@ mod tests {
                 sent: Mutex::new(Vec::new()),
                 fail_on_call: None,
                 calls: AtomicUsize::new(0),
+                verify_calls: AtomicUsize::new(0),
+                unverified_qmp_calls: AtomicUsize::new(0),
                 active: true,
             })
         }
@@ -645,6 +718,8 @@ mod tests {
                 sent: Mutex::new(Vec::new()),
                 fail_on_call: Some(call_index),
                 calls: AtomicUsize::new(0),
+                verify_calls: AtomicUsize::new(0),
+                unverified_qmp_calls: AtomicUsize::new(0),
                 active: true,
             })
         }
@@ -661,9 +736,10 @@ mod tests {
 
     #[async_trait]
     impl QmpInputSink for MockQmpSink {
-        async fn verify_running_ours(&self, _vm: &str) -> LabResult<()> {
+        async fn verify_running_ours_token(&self, _vm: &str) -> LabResult<String> {
+            self.verify_calls.fetch_add(1, Ordering::SeqCst);
             if self.active {
-                Ok(())
+                Ok("mock-uuid-1".into())
             } else {
                 Err(LabError::invalid("not running", None))
             }
@@ -673,7 +749,18 @@ mod tests {
             Ok(self.active)
         }
 
+        async fn send_qmp_verified(&self, vm: &str, token: &str, cmd: String) -> LabResult<()> {
+            assert_eq!(token, "mock-uuid-1");
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_on_call == Some(idx) {
+                return Err(LabError::backend("injected QMP failure", None));
+            }
+            self.sent.lock().unwrap().push((vm.to_owned(), cmd));
+            Ok(())
+        }
+
         async fn send_qmp(&self, vm: &str, cmd: String) -> LabResult<()> {
+            self.unverified_qmp_calls.fetch_add(1, Ordering::SeqCst);
             let idx = self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_on_call == Some(idx) {
                 return Err(LabError::backend("injected QMP failure", None));
@@ -902,5 +989,91 @@ mod tests {
 
         cache.invalidate("tl-vm1");
         assert_eq!(cache.get("tl-vm1"), None);
+    }
+
+    #[tokio::test]
+    async fn batch_typing_150_chars_verifies_ownership_once_and_runs_fast() {
+        let tracker = Arc::new(InputTracker::with_hold_timeout(Duration::from_secs(30)));
+        let mock = MockQmpSink::new();
+        let sink: Arc<dyn QmpInputSink> = mock.clone();
+
+        let steps: Vec<KeyChordStep> = (0..150)
+            .map(|_| KeyChordStep::press(vec![code::A]))
+            .collect();
+        let started = std::time::Instant::now();
+        execute_key_sequence(
+            &tracker,
+            &sink,
+            "tl-vm1",
+            &steps,
+            DEFAULT_KEY_HOLD,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        // Ownership / XML dump must happen ONCE for the whole 150-char batch, not 300x!
+        assert_eq!(mock.verify_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.unverified_qmp_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.commands().len(), 300);
+        // With tightened 4ms fast hold (vs old 25ms * 150 = 3.75s), 150 chars finishes well under 2s.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "150-char fast batch typing took too long: {elapsed:?}"
+        );
+        assert_eq!(
+            effective_press_hold(DEFAULT_KEY_HOLD, Duration::from_millis(0)),
+            Duration::from_millis(4)
+        );
+        assert_eq!(
+            effective_press_hold(DEFAULT_KEY_HOLD, Duration::from_millis(5)),
+            Duration::from_millis(5)
+        );
+        assert_eq!(
+            effective_press_hold(DEFAULT_KEY_HOLD, Duration::from_millis(25)),
+            DEFAULT_KEY_HOLD
+        );
+    }
+
+    #[test]
+    fn input_tracker_stale_watchdog_generation_never_releases_newly_pressed_keys() {
+        let tracker = Arc::new(InputTracker::with_hold_timeout(Duration::from_secs(30)));
+        tracker.record_keys_down("tl-vm1", &[code::LEFTCTRL], None);
+        let gen1 = tracker
+            .vms
+            .lock()
+            .unwrap()
+            .get("tl-vm1")
+            .unwrap()
+            .generation;
+
+        // A second key press advances generation, superseding the prior watchdog.
+        tracker.record_keys_down("tl-vm1", &[code::LEFTSHIFT], None);
+        let gen2 = tracker
+            .vms
+            .lock()
+            .unwrap()
+            .get("tl-vm1")
+            .unwrap()
+            .generation;
+        assert_ne!(gen1, gen2);
+
+        // Stale watchdog firing with `gen1` MUST be a no-op.
+        assert_eq!(
+            tracker.take_held_if_generation("tl-vm1", gen1),
+            (vec![], vec![])
+        );
+        assert_eq!(
+            tracker.snapshot_held("tl-vm1"),
+            (vec![code::LEFTCTRL, code::LEFTSHIFT], vec![])
+        );
+
+        // Matching generation `gen2` drains cleanly.
+        assert_eq!(
+            tracker.take_held_if_generation("tl-vm1", gen2),
+            (vec![code::LEFTCTRL, code::LEFTSHIFT], vec![])
+        );
+        assert_eq!(tracker.snapshot_held("tl-vm1"), (vec![], vec![]));
     }
 }

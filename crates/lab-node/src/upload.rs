@@ -35,6 +35,10 @@ use crate::protocol::{DEFAULT_ARTIFACT_CHUNK_BYTES, UploadedArtifact};
 
 /// Default number of presigned `UploadPart` URLs requested per `POST .../parts` batch.
 pub const DEFAULT_PARTS_BATCH_SIZE: usize = 16;
+/// Maximum allowed upload part size (256 MiB) to prevent OOM allocations from bogus responses.
+const MAX_UPLOAD_PART_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum bytes read from HTTP error response bodies.
+const MAX_ERROR_BODY_BYTES: usize = 4096;
 
 /// Specification for uploading a local file (flattened golden disk or archive `.tar`) to `labd`.
 #[derive(Debug, Clone)]
@@ -139,13 +143,17 @@ pub async fn upload_artifact(
     };
 
     let start_resp = start_upload_session(clients, &start_req, cancel).await?;
-    let part_size = if start_resp.part_size_bytes > 0 {
+    let raw_part_size = if start_resp.part_size_bytes > 0 {
         start_resp.part_size_bytes
     } else {
-        clients
-            .artifact_chunk_bytes()
-            .max(DEFAULT_ARTIFACT_CHUNK_BYTES)
+        let configured = clients.artifact_chunk_bytes();
+        if configured > 0 {
+            configured
+        } else {
+            DEFAULT_ARTIFACT_CHUNK_BYTES
+        }
     };
+    let part_size = raw_part_size.clamp(1, MAX_UPLOAD_PART_BYTES);
 
     observer.log(format!(
         "Uploading {} ({:.1} MiB, mode={:?}, part={} MiB)",
@@ -213,7 +221,7 @@ async fn start_upload_session(
     };
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_bounded_error_body(resp, cancel).await;
         return Err(LabError::backend(
             format!(
                 "Controller rejected upload start ({status}): {}",
@@ -248,7 +256,7 @@ async fn request_signed_parts(
     };
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_bounded_error_body(resp, cancel).await;
         return Err(LabError::backend(
             format!(
                 "Controller rejected presigned part request ({status}): {}",
@@ -280,7 +288,7 @@ async fn complete_upload_session(
     };
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_bounded_error_body(resp, cancel).await;
         return Err(LabError::backend(
             format!(
                 "Controller rejected upload completion ({status}): {}",
@@ -440,6 +448,13 @@ async fn put_single_part_with_retry(
                     .find(|p| p.part_number == part_number)
                 {
                     *current_url = p.url;
+                } else {
+                    return Err(LabError::backend(
+                        format!(
+                            "Controller omitted refreshed presigned URL for part {part_number}"
+                        ),
+                        None,
+                    ));
                 }
             }
             Ok(resp) if resp.status().is_redirection() => {
@@ -471,7 +486,7 @@ async fn put_single_part_with_retry(
             }
             Ok(resp) => {
                 let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
+                let text = read_bounded_error_body(resp, cancel).await;
                 return Err(LabError::backend(
                     format!(
                         "Part {part_number} upload rejected ({status}): {}",
@@ -517,8 +532,8 @@ async fn upload_chunked(
         }
 
         let len = size_bytes.saturating_sub(offset).min(chunk_size);
-        let chunk = read_file_slice(file_path, offset, len as usize, cancel).await?;
-        let chunk_sha = hex::encode(Sha256::digest(&chunk));
+        let (chunk, chunk_sha) =
+            read_file_slice_with_sha256(file_path, offset, len as usize, cancel).await?;
 
         loop {
             if cancel.is_cancelled() {
@@ -585,7 +600,7 @@ async fn upload_chunked(
                 }
                 Ok(resp) => {
                     let status = resp.status();
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = read_bounded_error_body(resp, cancel).await;
                     return Err(LabError::backend(
                         format!(
                             "Chunk upload at offset {offset} rejected ({status}): {}",
@@ -668,6 +683,34 @@ async fn query_chunked_resume_offset(
     ))
 }
 
+async fn read_bounded_error_body(
+    mut resp: reqwest::Response,
+    cancel: &CancellationToken,
+) -> String {
+    let mut out = Vec::new();
+    loop {
+        let next = tokio::select! {
+            chunk = resp.chunk() => chunk,
+            () = cancel.cancelled() => break,
+        };
+        match next {
+            Ok(Some(bytes)) => {
+                let room = MAX_ERROR_BODY_BYTES.saturating_sub(out.len());
+                if room == 0 {
+                    break;
+                }
+                let take = bytes.len().min(room);
+                out.extend_from_slice(&bytes[..take]);
+                if out.len() >= MAX_ERROR_BODY_BYTES {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 async fn read_file_slice(
     path: &Path,
     offset: u64,
@@ -696,6 +739,37 @@ async fn read_file_slice(
     })
     .await
     .map_err(|e| LabError::backend(format!("read slice task panicked: {e}"), None))?
+}
+
+async fn read_file_slice_with_sha256(
+    path: &Path,
+    offset: u64,
+    len: usize,
+    cancel: &CancellationToken,
+) -> LabResult<(Bytes, String)> {
+    if cancel.is_cancelled() {
+        return Err(LabError::backend("Artifact upload cancelled", None));
+    }
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> LabResult<(Bytes, String)> {
+        let mut f = File::open(&path).map_err(|e| {
+            LabError::backend(format!("Couldn't open {}: {e}", path.display()), None)
+        })?;
+        f.seek(SeekFrom::Start(offset)).map_err(|e| {
+            LabError::backend(format!("Couldn't seek {}: {e}", path.display()), None)
+        })?;
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf).map_err(|e| {
+            LabError::backend(
+                format!("Couldn't read slice from {}: {e}", path.display()),
+                None,
+            )
+        })?;
+        let sha = hex::encode(Sha256::digest(&buf));
+        Ok((Bytes::from(buf), sha))
+    })
+    .await
+    .map_err(|e| LabError::backend(format!("read/hash slice task panicked: {e}"), None))?
 }
 
 #[cfg(test)]

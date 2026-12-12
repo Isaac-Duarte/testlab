@@ -202,31 +202,61 @@ fn parse_store(fd: &[u8]) -> Result<Store, String> {
         Some(_) => return Err(bad("the store doesn't hold authenticated variables")),
         None => return Err(bad("short store header")),
     }
-    let size = u32_at(fd, hl + 16).ok_or_else(|| bad("short store header"))? as usize;
-    if fd.get(hl + 20) != Some(&0x5a) || fd.get(hl + 21) != Some(&0xfe) {
+    let size_off = hl
+        .checked_add(16)
+        .ok_or_else(|| bad("store header offset overflow"))?;
+    let size = u32_at(fd, size_off).ok_or_else(|| bad("short store header"))? as usize;
+    let fmt_off = hl
+        .checked_add(20)
+        .ok_or_else(|| bad("store header offset overflow"))?;
+    let state_off = hl
+        .checked_add(21)
+        .ok_or_else(|| bad("store header offset overflow"))?;
+    if fd.get(fmt_off) != Some(&0x5a) || fd.get(state_off) != Some(&0xfe) {
         return Err(bad("the store isn't formatted and healthy"));
     }
-    let limit = hl + size;
+    let limit = hl
+        .checked_add(size)
+        .ok_or_else(|| bad("store size overflow"))?;
     if limit > fd.len() {
         return Err(bad("the store is larger than the file"));
     }
-    let mut off = hl + 28;
-    off += pad4(off);
+    let raw_off = hl
+        .checked_add(28)
+        .ok_or_else(|| bad("store header offset overflow"))?;
+    let mut off = raw_off
+        .checked_add(pad4(raw_off))
+        .ok_or_else(|| bad("store header alignment overflow"))?;
+    if off > limit {
+        return Err(bad("variable store smaller than header"));
+    }
     let mut vars = Vec::new();
-    while off + AUTH_HEADER <= limit && u16_at(fd, off) == Some(VAR_START_ID) {
+    while off
+        .checked_add(AUTH_HEADER)
+        .is_some_and(|hdr_end| hdr_end <= limit)
+        && u16_at(fd, off) == Some(VAR_START_ID)
+    {
         let state = fd[off + 2];
         let attributes = u32_at(fd, off + 4).unwrap_or(0);
         let name_size = u32_at(fd, off + 36).unwrap_or(0) as usize;
         let data_size = u32_at(fd, off + 40).unwrap_or(0) as usize;
         let vendor = guid_at(fd, off + 44).unwrap_or_default();
-        let name_at = off + AUTH_HEADER;
-        let data_at = name_at + name_size;
-        let end = data_at + data_size;
-        let next = end + pad4(end);
+        let name_at = off
+            .checked_add(AUTH_HEADER)
+            .ok_or_else(|| bad("variable header overflow"))?;
+        let data_at = name_at
+            .checked_add(name_size)
+            .ok_or_else(|| bad("variable name size overflow"))?;
+        let end = data_at
+            .checked_add(data_size)
+            .ok_or_else(|| bad("variable data size overflow"))?;
+        let next = end
+            .checked_add(pad4(end))
+            .ok_or_else(|| bad("variable alignment overflow"))?;
         if next > limit {
             return Err(bad("a variable runs past the end of the store"));
         }
-        let name: Vec<u16> = fd[name_at..name_at + name_size]
+        let name: Vec<u16> = fd[name_at..data_at]
             .as_chunks::<2>()
             .0
             .iter()
@@ -238,7 +268,7 @@ fn parse_store(fd: &[u8]) -> Result<Store, String> {
             vendor,
             attributes,
             state,
-            data: fd[data_at..data_at + data_size].to_vec(),
+            data: fd[data_at..end].to_vec(),
         });
         off = next;
     }
@@ -510,6 +540,14 @@ mod tests {
         let mut t = empty_template();
         t[0x200] = 0; // garbage after the (empty) variable list
         assert!(enroll_microsoft_keys(&t).is_err());
+
+        // Corrupt store with size < 28 (off > limit) must return Err, never panic on fd[off..limit].
+        for bad_size in [0u32, 16u32, 27u32] {
+            let mut t = empty_template();
+            t[0x48 + 16..0x48 + 20].copy_from_slice(&bad_size.to_le_bytes());
+            assert!(read_variables(&t).is_err());
+            assert!(enroll_microsoft_keys(&t).is_err());
+        }
     }
 
     #[test]

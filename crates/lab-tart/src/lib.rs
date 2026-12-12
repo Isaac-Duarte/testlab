@@ -16,10 +16,19 @@ pub mod node;
 pub const MAX_MACOS_CONCURRENT_VMS: u32 = 2;
 
 /// Local VNC console availability and passphrase reported by [`node::TartRunner::console_info`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConsoleInfo {
     pub available: bool,
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for ConsoleInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsoleInfo")
+            .field("available", &self.available)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 pub use lab_node::protocol::{RpcError, RpcErrorCode};
@@ -29,4 +38,23 @@ pub use local_provider::{
 
 pub(crate) fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_info_debug_redacts_password() {
+        let info = ConsoleInfo {
+            available: true,
+            password: Some("super-secret-vnc-passphrase".into()),
+        };
+        let rendered = format!("{info:?}");
+        assert!(
+            !rendered.contains("super-secret-vnc-passphrase"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
 }

@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use lab_core::{CloneSpec, CreateSpec, MachineState};
 use time::OffsetDateTime;
-use tokio::process::Command;
 
-use super::parse::{is_snapshot_clone, map_tart_state, snap_vm_name, validate_safe_ident};
+use super::parse::{
+    is_snapshot_clone, map_tart_state, snap_vm_name, validate_safe_ident, validate_vm_ident,
+};
 use super::process::VmMetadata;
 use super::{RealTartRunner, TartRunner as _};
 use crate::{RpcError, RpcErrorCode, lock_unpoison};
@@ -151,9 +152,9 @@ impl RealTartRunner {
             }
         }
 
-        // ADR-0003 isolation: only clone VMs owned by this labd instance.
-        match self.read_meta(&spec.source_backend_ref) {
-            Some(src_meta) if src_meta.instance_id == labd_instance_id => {}
+        // ADR-0003 isolation: only clone VMs owned by this labd instance (fail-closed on corrupt meta).
+        let src_meta = match self.read_meta(&spec.source_backend_ref).await? {
+            Some(src_meta) if src_meta.instance_id == labd_instance_id => src_meta,
             Some(src_meta) => {
                 return Err(RpcError::forbidden(
                     format!(
@@ -172,7 +173,7 @@ impl RealTartRunner {
                     Some("Only VMs owned by this controller instance may be cloned."),
                 ));
             }
-        }
+        };
 
         let clone_source = if let Some(snap) = spec.snapshot.as_deref() {
             let snap_ref = snap_vm_name(&spec.source_backend_ref, snap);
@@ -293,9 +294,7 @@ impl RealTartRunner {
             ));
         }
 
-        let inherited_oci = self
-            .read_meta(&spec.source_backend_ref)
-            .and_then(|meta| meta.oci_image);
+        let inherited_oci = src_meta.oci_image;
         if let Err(err) = self.write_meta(
             &spec.target_backend_name,
             &VmMetadata {
@@ -324,7 +323,7 @@ impl RealTartRunner {
         force: bool,
         timeout_secs: u64,
     ) -> Result<(), RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
+        validate_vm_ident(backend_ref, "VM name")?;
 
         if let Ok(st) = self.state(backend_ref).await {
             if st == MachineState::Hibernated {
@@ -364,13 +363,17 @@ impl RealTartRunner {
 
         let removed = lock_unpoison(&self.running).remove(backend_ref);
         if force
-            && let Some(rt) = removed
-            && let Some(pid) = rt.child_pid
+            && let Some(mut rt) = removed
+            && let Some(kill_tx) = rt.kill_tx.take()
         {
-            let _ = Command::new("kill")
-                .args(["-9", &pid.to_string()])
-                .status()
-                .await;
+            // Signal `watch_child` to call `child.start_kill()` on its owned unreaped Child handle
+            // instead of spawning `/bin/kill -9 <pid>` (eliminates PID-reuse race).
+            let _ = kill_tx.send(());
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                rt.exit_rx.wait_for(|&exited| exited),
+            )
+            .await;
         }
         if let Ok(dir) = self.checked_staging_dir(backend_ref) {
             let _ = tokio::fs::remove_dir_all(dir).await;
@@ -391,7 +394,7 @@ impl RealTartRunner {
     }
 
     pub(super) async fn hibernate_impl(&self, backend_ref: &str) -> Result<(), RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
+        validate_vm_ident(backend_ref, "VM name")?;
         if !self.suspendable {
             return Err(RpcError::unsupported(
                 "Hibernating macOS VMs",
@@ -449,6 +452,7 @@ impl RealTartRunner {
     }
 
     pub(super) async fn discard_saved_state_impl(&self, backend_ref: &str) -> Result<(), RpcError> {
+        validate_vm_ident(backend_ref, "VM name")?;
         let state_file = self.saved_state_path(backend_ref)?;
         match tokio::fs::remove_file(&state_file).await {
             Ok(()) => Ok(()),

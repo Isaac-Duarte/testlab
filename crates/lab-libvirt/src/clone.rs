@@ -20,6 +20,7 @@
 //!    snapshot (`_tl-fork-<8hex>`), extracts disks and NVRAM as in (3), and unconditionally
 //!    deletes the temporary snapshot in a cleanup guard (even on error).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use lab_core::{CloneSpec, LabError, LabResult};
@@ -133,20 +134,87 @@ fn resolve_backing_path(img_path: &Path, raw_backing: &str) -> PathBuf {
     }
 }
 
-/// Determine if a disk's backing file is a safe, immutable golden base image outside
-/// `machines_root`. Returns `None` if there is no backing file, it doesn't exist, or it lives
-/// inside `machines_root` (e.g. another machine's disk or an external snapshot overlay).
+/// Maximum backing-chain depth walked when verifying independence from `machines_root`.
+const MAX_BACKING_CHAIN_DEPTH: usize = 16;
+
+/// Walk the entire backing chain starting from `(first_parent, first_backing_raw)`, verifying
+/// every single hop resolves to an existing regular file strictly outside `machines_root`, with
+/// no cycles and depth `<= MAX_BACKING_CHAIN_DEPTH`.
+fn verify_backing_chain_independent(
+    first_parent: &Path,
+    first_backing_raw: &str,
+    machines_root: &Path,
+) -> Result<PathBuf, String> {
+    let canon_root = machines_root
+        .canonicalize()
+        .unwrap_or_else(|_| machines_root.to_path_buf());
+    let mut visited = HashSet::new();
+    let mut cur_parent = first_parent.to_path_buf();
+    let mut cur_raw = first_backing_raw.to_owned();
+    let mut first_canon: Option<PathBuf> = None;
+
+    for depth in 0..MAX_BACKING_CHAIN_DEPTH {
+        let resolved = resolve_backing_path(&cur_parent, &cur_raw);
+        let canon = resolved.canonicalize().map_err(|e| {
+            format!(
+                "unresolvable backing file '{cur_raw}' (hop {}): {e}",
+                depth + 1
+            )
+        })?;
+        if !canon.is_file() {
+            return Err(format!(
+                "backing file {} (hop {}) is not a regular file",
+                canon.display(),
+                depth + 1
+            ));
+        }
+        if canon.starts_with(&canon_root) || canon.starts_with(machines_root) {
+            return Err(format!(
+                "backing file {} (hop {}) lives inside the machines directory",
+                canon.display(),
+                depth + 1
+            ));
+        }
+        if !visited.insert(canon.clone()) {
+            return Err(format!(
+                "backing chain cycle detected at {}",
+                canon.display()
+            ));
+        }
+        if first_canon.is_none() {
+            first_canon = Some(canon.clone());
+        }
+        match storage::backing_of(&canon) {
+            Ok(Some((next_backing, _))) => {
+                cur_parent = canon;
+                cur_raw = next_backing;
+            }
+            Ok(None) => return Ok(first_canon.unwrap_or(canon)),
+            Err(e) => {
+                return Err(format!(
+                    "couldn't inspect backing file {} (hop {}): {e}",
+                    canon.display(),
+                    depth + 1
+                ));
+            }
+        }
+    }
+
+    Err(format!(
+        "backing chain exceeds maximum supported depth ({MAX_BACKING_CHAIN_DEPTH})"
+    ))
+}
+
+/// Determine if a disk's full backing chain consists solely of safe, immutable golden base images
+/// outside `machines_root`. Returns `None` if there is no backing file, any hop doesn't exist,
+/// cycles, exceeds depth limits, or lives inside `machines_root`.
 pub(crate) fn safe_golden_backing(
     src_img: &Path,
     info: &DetailedImageInfo,
     machines_root: &Path,
 ) -> Option<(PathBuf, String)> {
     let raw = info.backing_filename.as_deref()?;
-    let resolved = resolve_backing_path(src_img, raw);
-    let canon = resolved.canonicalize().ok()?;
-    if !canon.is_file() || canon.starts_with(machines_root) {
-        return None;
-    }
+    let canon = verify_backing_chain_independent(src_img, raw, machines_root).ok()?;
     let fmt = info
         .backing_format
         .clone()
@@ -154,8 +222,9 @@ pub(crate) fn safe_golden_backing(
     Some((canon, fmt))
 }
 
-/// Belt-and-suspenders post-copy check: refuse any output disk whose backing chain points
-/// inside `machines_root` or cannot be resolved to an existing absolute file outside it.
+/// Belt-and-suspenders post-copy check: walk the full backing chain and refuse any output disk
+/// whose backing chain points inside `machines_root` at any hop or cannot be resolved to existing
+/// regular files outside it.
 pub(crate) fn assert_independent_backing(
     dst: &Path,
     machines_root: &Path,
@@ -163,26 +232,12 @@ pub(crate) fn assert_independent_backing(
     let Some((backing, _)) = storage::backing_of(dst)? else {
         return Ok(None);
     };
-    let resolved = resolve_backing_path(dst, &backing);
-    let canon = resolved.canonicalize().map_err(|e| {
+    let canon = verify_backing_chain_independent(dst, &backing, machines_root).map_err(|reason| {
         LabError::backend(
-            format!(
-                "refused unsafe clone: {} references unresolvable backing file '{backing}': {e}",
-                dst.display()
-            ),
-            Some("Cloned disks must only reference an existing immutable base image outside the machines directory."),
+            format!("refused unsafe clone: {} ({reason})", dst.display()),
+            Some("Cloned disks must only reference immutable base images outside the machines directory."),
         )
     })?;
-    if !canon.is_file() || canon.starts_with(machines_root) {
-        return Err(LabError::backend(
-            format!(
-                "refused unsafe clone: {} references backing file {} inside the machines directory",
-                dst.display(),
-                canon.display()
-            ),
-            Some("Report this bug; cloned disks must never depend on another machine's disk."),
-        ));
-    }
     Ok(Some(canon))
 }
 
@@ -1073,6 +1128,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(base, None);
+        assert_independent_backing(&child_disk, &machines_root).unwrap();
+        assert_eq!(
+            disk::detailed_info(&child_disk).unwrap().backing_filename,
+            None
+        );
+    }
+
+    #[test]
+    fn multi_hop_backing_chain_into_machines_dir_is_rejected_and_flattened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside");
+        let machines_dir = tmp.path().join("machines");
+        let other_dir = machines_dir.join("tl-other");
+        let parent_dir = machines_dir.join("tl-parent");
+        let child_dir = machines_dir.join("tl-child");
+        for d in [&outside_dir, &other_dir, &parent_dir, &child_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let other_disk = other_dir.join("disk0.qcow2");
+        let mid_outside = outside_dir.join("mid.qcow2");
+        let parent_overlay = parent_dir.join("disk0.qcow2");
+        let child_disk = child_dir.join("disk0.qcow2");
+
+        // 2-hop chain: tl-parent/disk0.qcow2 -> outside/mid.qcow2 -> machines/tl-other/disk0.qcow2
+        run_qemu_img(&["create", "-f", "qcow2", other_disk.to_str().unwrap(), "2M"]);
+        run_qemu_img(&[
+            "create",
+            "-f",
+            "qcow2",
+            "-F",
+            "qcow2",
+            "-b",
+            other_disk.to_str().unwrap(),
+            mid_outside.to_str().unwrap(),
+        ]);
+        run_qemu_img(&[
+            "create",
+            "-f",
+            "qcow2",
+            "-F",
+            "qcow2",
+            "-b",
+            mid_outside.to_str().unwrap(),
+            parent_overlay.to_str().unwrap(),
+        ]);
+
+        let machines_root = machines_dir.canonicalize().unwrap();
+        // Multi-hop check MUST reject parent_overlay even though hop 1 is outside machines_root.
+        assert!(assert_independent_backing(&parent_overlay, &machines_root).is_err());
+
+        let base = clone_disk_file(
+            &parent_overlay,
+            &child_disk,
+            &machines_root,
+            None,
+            false,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(base, None, "multi-hop unsafe chain must be flattened");
         assert_independent_backing(&child_disk, &machines_root).unwrap();
         assert_eq!(
             disk::detailed_info(&child_disk).unwrap().backing_filename,

@@ -327,6 +327,36 @@ pub(crate) fn verify_running_ours_blocking(
     Ok(dom)
 }
 
+/// Verify ownership (`DomainClass::Ours`, `Access::Destroy`) and running state once, returning
+/// the domain's UUID string so subsequent QMP commands in the same batch can target the exact
+/// verified domain instance without re-dumping or re-parsing libvirt domain XML.
+pub(crate) fn verify_running_ours_uuid_blocking(
+    inner: &Inner,
+    conn: &Connect,
+    name: &str,
+) -> LabResult<String> {
+    let dom = verify_running_ours_blocking(inner, conn, name)?;
+    dom.uuid_string()
+        .map_err(|e| from_virt(&e, &format!("read UUID for '{name}'")))
+}
+
+/// Send one raw QMP JSON command string to an already-verified domain UUID without dumping or
+/// parsing libvirt domain XML on every keystroke/mouse step.
+pub(crate) fn send_qmp_cmd_by_uuid_blocking(
+    conn: &Connect,
+    name: &str,
+    uuid: &str,
+    cmd: &str,
+) -> LabResult<()> {
+    let dom = conn
+        .lookup_domain_by_uuid_string(uuid)
+        .map_err(|e| from_virt(&e, &format!("lookup verified domain '{name}'")))?;
+    let reply = dom
+        .qemu_monitor_command(cmd, 0)
+        .map_err(|e| from_virt(&e, &format!("send input event to '{name}'")))?;
+    check_qmp_reply(&reply)
+}
+
 /// Send one raw QMP JSON command string to a running, Testlab-owned domain (`DomainClass::Ours`).
 pub(crate) fn send_qmp_cmd_blocking(
     inner: &Inner,

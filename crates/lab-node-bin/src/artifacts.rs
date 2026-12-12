@@ -297,17 +297,30 @@ impl NodeHooks for ArtifactNodeHooks {
         }
 
         // 3. Build node-local SeedSpec ISO at <machines_dir>/<backend_name>/seed.iso (0640).
-        let mut created_seed_iso: Option<PathBuf> = None;
+        //    Check for an existing seed.iso first so a duplicate create NEVER overwrites or
+        //    deletes an existing VM's seed.iso on rollback.
+        let mut created_seed_iso: Option<(PathBuf, bool)> = None;
         if let Some(seed_spec) = &spec.seed {
             validate_backend_dir_name(&spec.backend_name)?;
             let vm_dir = self.machines_dir.join(&spec.backend_name);
+            let vm_dir_existed = tokio::fs::symlink_metadata(&vm_dir).await.is_ok();
             let seed_iso = vm_dir.join("seed.iso");
+            if tokio::fs::symlink_metadata(&seed_iso).await.is_ok() {
+                return Err(RpcError::conflict(
+                    format!(
+                        "Seed ISO already exists for VM '{}' at {}",
+                        spec.backend_name,
+                        seed_iso.display()
+                    ),
+                    Some("Delete the existing VM or choose a different backend name."),
+                ));
+            }
             observer.log("Generating node-local seed ISO");
             build_seed_iso_with(seed_spec, &seed_iso, self.iso_builder.as_ref())
                 .await
                 .map_err(RpcError::from)?;
             install_media.push(seed_iso.to_string_lossy().into_owned());
-            created_seed_iso = Some(seed_iso);
+            created_seed_iso = Some((seed_iso, !vm_dir_existed));
         }
 
         observer.progress(0.85);
@@ -331,9 +344,9 @@ impl NodeHooks for ArtifactNodeHooks {
                 Ok(Some(backend_ref))
             }
             Err(e) => {
-                if let Some(seed_iso) = created_seed_iso {
+                if let Some((seed_iso, remove_vm_dir)) = created_seed_iso {
                     let _ = tokio::fs::remove_file(&seed_iso).await;
-                    if let Some(vm_dir) = seed_iso.parent() {
+                    if remove_vm_dir && let Some(vm_dir) = seed_iso.parent() {
                         let _ = tokio::fs::remove_dir(vm_dir).await;
                     }
                 }
@@ -1533,6 +1546,44 @@ mod tests {
         .expect("concurrent reversed-order creates must not ABBA-deadlock");
         assert!(matches!(r1.unwrap(), NodeRpcResult::String(ref s) if s == "tl-ab"));
         assert!(matches!(r2.unwrap(), NodeRpcResult::String(ref s) if s == "tl-ba"));
+
+        // 3. Duplicate create targeting a VM with an existing seed.iso must return Conflict
+        //    WITHOUT overwriting or deleting the existing VM's seed.iso.
+        let existing_seed = tmp.path().join("machines/tl-existing/seed.iso");
+        std::fs::create_dir_all(existing_seed.parent().unwrap()).unwrap();
+        std::fs::write(&existing_seed, b"original-seed-iso-bytes").unwrap();
+        let dup_seed_spec = RemoteCreateSpec {
+            backend_name: "tl-existing".into(),
+            os: OsFamily::Linux,
+            os_variant: "ubuntu".into(),
+            resources: Resources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 10,
+            },
+            base_image: None,
+            install_media: Vec::new(),
+            network: "default".into(),
+            seed: Some(lab_node::SeedSpec {
+                volume_label: "CIDATA".into(),
+                files: vec![("user-data".into(), b"#cloud-config\n".to_vec())],
+            }),
+        };
+        let dup_seed_err = session
+            .call(
+                NodeRpcOp::Create {
+                    spec: dup_seed_spec,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(dup_seed_err.code(), "conflict");
+        assert_eq!(
+            std::fs::read(&existing_seed).unwrap(),
+            b"original-seed-iso-bytes",
+            "existing VM seed.iso must remain untouched on duplicate create"
+        );
 
         shutdown.cancel();
         let _ = client_task.await;

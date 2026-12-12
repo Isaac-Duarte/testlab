@@ -205,7 +205,12 @@ pub fn rewrite_for_clone(
             edits.push((tl.range(), testlab_el));
         } else {
             let meta_slice = &xml[meta.range()];
-            if let Some(close_rel) = meta_slice.rfind("</metadata>") {
+            if meta_slice.trim_end().ends_with("/>") {
+                edits.push((
+                    meta.range(),
+                    format!("<metadata>\n    {testlab_el}\n  </metadata>"),
+                ));
+            } else if let Some(close_rel) = meta_slice.rfind("</metadata>") {
                 let pos = meta.range().start + close_rel;
                 edits.push((pos..pos, format!("  {testlab_el}\n  ")));
             }
@@ -311,13 +316,18 @@ pub fn rewrite_for_clone(
                     }
                     if !replaced_mac {
                         let iface_slice = &xml[child.range()];
-                        if let Some(close_rel) = iface_slice.rfind("</interface>") {
+                        if let Some(prefix) = iface_slice.trim_end().strip_suffix("/>") {
+                            edits.push((
+                                child.range(),
+                                format!("{prefix}>\n      <mac address='{fresh_mac}'/>\n    </interface>"),
+                            ));
+                        } else if let Some(close_rel) = iface_slice.rfind("</interface>") {
                             let pos = child.range().start + close_rel;
                             edits.push((pos..pos, format!("  <mac address='{fresh_mac}'/>\n    ")));
                         }
                     }
                 }
-                "graphics" if child.attribute("type") == Some("vnc") => {
+                "graphics" if matches!(child.attribute("type"), Some("vnc" | "spice")) => {
                     let updated =
                         rewrite_vnc_password(&xml[child.range()], params.console_password);
                     edits.push((child.range(), updated));
@@ -573,5 +583,61 @@ mod tests {
         assert_ne!(mac_a, "52:54:00:11:22:33");
         assert_ne!(mac_b, "52:54:00:11:22:33");
         assert_ne!(mac_a, mac_b);
+    }
+
+    #[test]
+    fn self_closing_metadata_and_interface_receive_instance_and_mac_on_clone() {
+        let src_xml = "<domain type='kvm'>\
+            <name>preexisting-vm</name>\
+            <uuid>11111111-1111-1111-1111-111111111111</uuid>\
+            <metadata/>\
+            <memory unit='MiB'>2048</memory>\
+            <vcpu>2</vcpu>\
+            <devices>\
+              <interface type='network'/>\
+              <graphics type='spice' port='-1' passwd='oldsecret'/>\
+            </devices>\
+          </domain>";
+        let out = rewrite_for_clone(
+            src_xml,
+            &CloneXmlParams {
+                target_name: "tl-child",
+                uuid: uuid::Uuid::new_v4(),
+                created: "2026-01-01T00:00:00Z",
+                instance: "inst-42",
+                console_password: "newpassword",
+                os_hint: OsFamily::Linux,
+                variant_hint: "ubuntu-24.04",
+                base_image: None,
+                src_dir: Path::new("/srv/machines/preexisting-vm"),
+                disk_renames: &[],
+                nvram_dest: None,
+                resources: None,
+                network: None,
+            },
+            |_| true,
+        )
+        .unwrap();
+
+        let facts = crate::inspect::parse_domain(&out).unwrap();
+        assert_eq!(facts.name, "tl-child");
+        assert_eq!(
+            facts.testlab.as_ref().and_then(|t| t.instance.as_deref()),
+            Some("inst-42"),
+            "self-closing <metadata/> must be expanded with <testlab:machine instance='...'/>"
+        );
+        let nics = crate::netcond::nics(&out).unwrap();
+        assert!(
+            nics[0]
+                .mac
+                .as_deref()
+                .is_some_and(|m| m.starts_with("52:54:00:")),
+            "self-closing <interface/> must get a fresh MAC: {out}"
+        );
+        assert!(
+            out.contains("passwd='newpassword'"),
+            "SPICE password must rotate: {out}"
+        );
+        assert!(!out.contains("oldsecret"));
     }
 }

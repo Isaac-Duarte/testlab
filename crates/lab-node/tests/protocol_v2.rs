@@ -1816,3 +1816,131 @@ async fn binary_screenshot_stream_and_cua_rpcs_round_trip_over_ws() {
 
     shutdown.cancel();
 }
+
+#[tokio::test]
+async fn tcp_bridge_bidirectional_blast_exceeding_credit_window_never_deadlocks() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // Tiny 4 KiB credit window with 128 KiB blasted simultaneously in BOTH directions (32x window).
+    // Before splitting rx/tx in bridge.rs & client/streams.rs, this deadlocked permanently!
+    let credit_window = 4 * 1024;
+    let payload_len = 128 * 1024;
+    let cfg = NodeSessionConfig::new("kvm-bidir", "KVM Bidir", "inst-bidir")
+        .with_stream_credit_window(credit_window);
+    let (session, _remote, fake, _hooks, shutdown, _tmp) =
+        spawn_loopback_ws_pair(cfg, credit_window).await;
+
+    let c2s_payload: Vec<u8> = (0..payload_len)
+        .map(|i| ((i * 7 + 3) % 251) as u8)
+        .collect();
+    let s2c_payload: Vec<u8> = (0..payload_len)
+        .map(|i| ((i * 13 + 11) % 241) as u8)
+        .collect();
+
+    // Start local fake console server that simultaneously sends s2c_payload AND reads c2s_payload.
+    let console_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let console_addr = console_listener.local_addr().unwrap();
+    fake.vms
+        .lock()
+        .unwrap()
+        .get_mut("tl-vm-1")
+        .unwrap()
+        .vnc_addr = Some(console_addr);
+
+    let s2c_for_srv = s2c_payload.clone();
+    let c2s_expected = c2s_payload.clone();
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = console_listener.accept().await.unwrap();
+        let (mut rd, mut wr) = tcp.into_split();
+        let writer = async move {
+            wr.write_all(&s2c_for_srv).await.unwrap();
+            wr.shutdown().await.unwrap();
+        };
+        let reader = async move {
+            let mut got = vec![0u8; c2s_expected.len()];
+            rd.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, c2s_expected);
+        };
+        tokio::join!(writer, reader);
+    });
+
+    let bridge_port = lab_node::TcpBridge::bind(
+        session,
+        "tl-vm-1".into(),
+        ConsoleProtocol::Vnc,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let client = tokio::net::TcpStream::connect(("127.0.0.1", bridge_port))
+        .await
+        .unwrap();
+    let (mut rd, mut wr) = client.into_split();
+
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        let writer = async {
+            wr.write_all(&c2s_payload).await.unwrap();
+            wr.shutdown().await.unwrap();
+        };
+        let reader = async {
+            let mut got = vec![0u8; s2c_payload.len()];
+            rd.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, s2c_payload);
+        };
+        tokio::join!(writer, reader);
+    })
+    .await;
+    assert!(res.is_ok(), "bidirectional console relay deadlocked!");
+    server_task.await.unwrap();
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn screenshot_stream_ignores_spurious_fin_without_dropping_chunks() {
+    let credit_window = 4 * 1024;
+    let cfg = NodeSessionConfig::new("kvm-shot", "KVM Shot", "inst-shot")
+        .with_stream_credit_window(credit_window);
+    let (session, _remote, fake, _hooks, shutdown, _tmp) =
+        spawn_loopback_ws_pair(cfg, credit_window).await;
+
+    let mut big_png = Vec::with_capacity(64 * 1024);
+    big_png.extend_from_slice(lab_core::png::PNG_MAGIC);
+    for i in 0..(64 * 1024 - lab_core::png::PNG_MAGIC.len()) {
+        big_png.push((i % 239) as u8);
+    }
+    fake.vms
+        .lock()
+        .unwrap()
+        .get_mut("tl-vm-1")
+        .unwrap()
+        .screenshot_bytes = big_png.clone();
+
+    let mut stream = session
+        .open_stream(
+            StreamTarget::Screenshot {
+                backend_ref: "tl-vm-1".into(),
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    // Send a spurious StreamFin from the controller while the worker is streaming PNG chunks.
+    stream.send_fin().await.unwrap();
+
+    let mut received = Vec::new();
+    while let Some(ev) = stream.recv().await {
+        match ev {
+            lab_node::StreamEvent::Data(chunk) => received.extend_from_slice(&chunk),
+            lab_node::StreamEvent::Close { error, .. } => {
+                assert!(error.is_none(), "unexpected screenshot error: {error:?}");
+                break;
+            }
+            lab_node::StreamEvent::Fin => {}
+        }
+    }
+    assert_eq!(received.len(), big_png.len());
+    assert_eq!(received, big_png);
+    shutdown.cancel();
+}

@@ -36,6 +36,30 @@ pub(super) struct NodeStreamSlot {
     pub(super) in_tx: mpsc::UnboundedSender<NodeStreamInbound>,
     pub(super) send_credits: Arc<Semaphore>,
     pub(super) inbound_queued: Arc<AtomicU64>,
+    pub(super) fin_seen: bool,
+}
+
+struct TempFileCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileCleanup {
+    const fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -138,14 +162,18 @@ async fn send_credited_chunk(
     let max_piece = MAX_STREAM_CHUNK_BYTES.min(credit_window as usize).max(1);
     for piece in payload.chunks(max_piece) {
         let need = u32::try_from(piece.len()).unwrap_or(u32::MAX);
-        let permit = tokio::select! {
+        let credit_permit = tokio::select! {
             () = cancel.cancelled() => return Err(()),
             res = send_credits.acquire_many(need) => res.map_err(|_| ())?,
         };
-        permit.forget();
+        let tx_permit = tokio::select! {
+            () = cancel.cancelled() => return Err(()),
+            res = data_tx.reserve() => res.map_err(|_| ())?,
+        };
 
         let frame = encode_stream_frame(stream_id, piece);
-        data_tx.send(WsFrame::Binary(frame)).await.map_err(|_| ())?;
+        credit_permit.forget();
+        tx_permit.send(WsFrame::Binary(frame));
     }
     Ok(())
 }
@@ -155,22 +183,25 @@ async fn replenish_rx_credits(
     unacked: &mut u64,
     credit_window: u32,
     control_tx: &mpsc::Sender<WsFrame>,
+    cancel: &CancellationToken,
 ) -> Result<(), ()> {
     let threshold = (u64::from(credit_window) / 4).max(1);
     if *unacked < threshold {
         return Ok(());
     }
     while *unacked > 0 {
+        let permit = tokio::select! {
+            () = cancel.cancelled() => return Err(()),
+            res = control_tx.reserve() => res.map_err(|_| ())?,
+        };
         let grant = u32::try_from(*unacked).unwrap_or(u32::MAX);
+        let msg = NodeMessage::StreamCredit {
+            stream_id,
+            bytes: grant,
+        };
+        let text = serde_json::to_string(&msg).map_err(|_| ())?;
         *unacked -= u64::from(grant);
-        send_json(
-            control_tx,
-            &NodeMessage::StreamCredit {
-                stream_id,
-                bytes: grant,
-            },
-        )
-        .await?;
+        permit.send(WsFrame::Text(text));
     }
     Ok(())
 }
@@ -206,70 +237,110 @@ async fn handle_console_stream(
 
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     let max_read = MAX_STREAM_CHUNK_BYTES.min(credit_window as usize).max(1);
-    let mut buf = vec![0u8; max_read];
-    let mut unacked_rx = 0u64;
+    let stream_cancel = cancel.child_token();
 
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            read_res = tcp_read.read(&mut buf) => {
-                match read_res {
-                    Ok(0) => {
-                        // Send clean EOF on the data lane so it never overtakes trailing console frames.
-                        let _ = send_stream_close(&outbound.data, stream_id, None, None).await;
-                        break;
-                    }
-                    Ok(n) => {
-                        if send_credited_chunk(
-                            stream_id,
-                            &buf[..n],
-                            send_credits,
-                            credit_window,
-                            &outbound.data,
-                            &cancel,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = send_stream_close(
-                            &outbound.control,
-                            stream_id,
-                            None,
-                            Some(RpcError::backend(format!("local console read error: {e}"), None)),
-                        )
-                        .await;
+    // Run TCP->WS and WS->TCP concurrently so backpressure on outbound `send_credits` never
+    // starves inbound draining and `StreamCredit` replenishment (preventing >credit_window
+    // bidirectional deadlock).
+    let tcp_to_ws = async {
+        let mut buf = vec![0u8; max_read];
+        loop {
+            let read_res = tokio::select! {
+                () = stream_cancel.cancelled() => break,
+                res = tcp_read.read(&mut buf) => res,
+            };
+            match read_res {
+                Ok(0) => {
+                    // Send half-close on the data lane so it never overtakes trailing console frames
+                    // and allows the reverse WS->TCP direction to finish draining cleanly.
+                    let _ = send_json(&outbound.data, &NodeMessage::StreamFin { stream_id }).await;
+                    break;
+                }
+                Ok(n) => {
+                    if send_credited_chunk(
+                        stream_id,
+                        &buf[..n],
+                        send_credits,
+                        credit_window,
+                        &outbound.data,
+                        &stream_cancel,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        stream_cancel.cancel();
                         break;
                     }
                 }
-            }
-            inbound = in_rx.recv() => {
-                match inbound {
-                    Some(NodeStreamInbound::Data(bytes)) => {
-                        let len = bytes.len() as u64;
-                        saturating_sub_atomic(inbound_queued, len);
-                        if tcp_write.write_all(&bytes).await.is_err() {
-                            let _ = send_stream_close(&outbound.control, stream_id, None, None).await;
-                            break;
-                        }
-                        unacked_rx = unacked_rx.saturating_add(len);
-                        if replenish_rx_credits(stream_id, &mut unacked_rx, credit_window, &outbound.control)
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Some(NodeStreamInbound::Fin | NodeStreamInbound::Close) | None => {
-                        let _ = tcp_write.shutdown().await;
-                        break;
-                    }
+                Err(e) => {
+                    let _ = send_stream_close(
+                        &outbound.control,
+                        stream_id,
+                        None,
+                        Some(RpcError::backend(
+                            format!("local console read error: {e}"),
+                            None,
+                        )),
+                    )
+                    .await;
+                    stream_cancel.cancel();
+                    break;
                 }
             }
         }
+    };
+
+    let ws_to_tcp = async {
+        let mut unacked_rx = 0u64;
+        loop {
+            let inbound = tokio::select! {
+                () = stream_cancel.cancelled() => break,
+                ev = in_rx.recv() => ev,
+            };
+            match inbound {
+                Some(NodeStreamInbound::Data(bytes)) => {
+                    let len = bytes.len() as u64;
+                    saturating_sub_atomic(inbound_queued, len);
+                    let write_res = tokio::select! {
+                        () = stream_cancel.cancelled() => break,
+                        res = tcp_write.write_all(&bytes) => res,
+                    };
+                    if write_res.is_err() {
+                        let _ = send_stream_close(&outbound.control, stream_id, None, None).await;
+                        stream_cancel.cancel();
+                        break;
+                    }
+                    unacked_rx = unacked_rx.saturating_add(len);
+                    if replenish_rx_credits(
+                        stream_id,
+                        &mut unacked_rx,
+                        credit_window,
+                        &outbound.control,
+                        &stream_cancel,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        stream_cancel.cancel();
+                        break;
+                    }
+                }
+                Some(NodeStreamInbound::Fin) => {
+                    let _ = tcp_write.shutdown().await;
+                    break;
+                }
+                Some(NodeStreamInbound::Close) | None => {
+                    let _ = tcp_write.shutdown().await;
+                    stream_cancel.cancel();
+                    break;
+                }
+            }
+        }
+    };
+
+    tokio::join!(tcp_to_ws, ws_to_tcp);
+    if !stream_cancel.is_cancelled() {
+        let _ = send_stream_close(&outbound.data, stream_id, None, None).await;
     }
 }
 
@@ -300,6 +371,7 @@ async fn handle_push_file_stream(
             return;
         }
     };
+    let mut tmp_cleanup = TempFileCleanup::new(tmp_path.clone());
 
     if send_json(control_tx, &NodeMessage::StreamReady { stream_id })
         .await
@@ -347,9 +419,15 @@ async fn handle_push_file_stream(
                         return;
                     }
                     unacked_rx = unacked_rx.saturating_add(len);
-                    if replenish_rx_credits(stream_id, &mut unacked_rx, credit_window, control_tx)
-                        .await
-                        .is_err()
+                    if replenish_rx_credits(
+                        stream_id,
+                        &mut unacked_rx,
+                        credit_window,
+                        control_tx,
+                        &cancel,
+                    )
+                    .await
+                    .is_err()
                     {
                         break false;
                     }
@@ -386,6 +464,7 @@ async fn handle_push_file_stream(
         .await
         .map_err(RpcError::from);
     let _ = tokio::fs::remove_file(&tmp_path).await;
+    tmp_cleanup.disarm();
 
     match res {
         Ok(bytes) => {
@@ -416,6 +495,15 @@ async fn handle_pull_file_stream(
         return;
     }
     let tmp_path = staging_dir.join(format!("pull-{}.tmp", Uuid::new_v4().simple()));
+    let staged_handle = match create_private_file(&tmp_path).await {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = send_stream_close(&outbound.control, stream_id, None, Some(err)).await;
+            return;
+        }
+    };
+    drop(staged_handle);
+    let mut tmp_cleanup = TempFileCleanup::new(tmp_path.clone());
 
     let total = match provider
         .pull_file(backend_ref, guest_path, &tmp_path)
@@ -540,6 +628,7 @@ async fn handle_pull_file_stream(
         }
     }
     let _ = tokio::fs::remove_file(&tmp_path).await;
+    tmp_cleanup.disarm();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -599,16 +688,21 @@ async fn handle_screenshot_stream(
             &outbound.data,
             &cancel,
         );
-        tokio::select! {
-            () = cancel.cancelled() => return,
-            ctrl = in_rx.recv() => {
-                if matches!(ctrl, Some(NodeStreamInbound::Close) | None) {
-                    return;
+        tokio::pin!(send_fut);
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                ctrl = in_rx.recv() => {
+                    if matches!(ctrl, Some(NodeStreamInbound::Close) | None) {
+                        return;
+                    }
+                    // Ignore spurious non-Close events (e.g. Fin/Data) without dropping `send_fut`.
                 }
-            }
-            res = send_fut => {
-                if res.is_err() {
-                    return;
+                res = &mut send_fut => {
+                    if res.is_err() {
+                        return;
+                    }
+                    break;
                 }
             }
         }
@@ -622,9 +716,32 @@ async fn ensure_private_dir(path: &Path) -> Result<(), RpcError> {
     tokio::fs::create_dir_all(path)
         .await
         .map_err(|e| RpcError::backend(format!("Couldn't create staging dir: {e}"), None))?;
+    let meta = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|e| RpcError::backend(format!("Couldn't stat staging dir: {e}"), None))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(RpcError::invalid(
+            format!(
+                "Refusing non-directory or symlink staging dir {}",
+                path.display()
+            ),
+            None,
+        ));
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let my_uid = rustix::process::geteuid().as_raw();
+        if meta.uid() != my_uid {
+            return Err(RpcError::forbidden(
+                format!(
+                    "Staging dir {} is not owned by current user (uid {})",
+                    path.display(),
+                    my_uid
+                ),
+                None,
+            ));
+        }
         tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
             .await
             .map_err(|e| {

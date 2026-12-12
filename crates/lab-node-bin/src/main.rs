@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 
 use clap::Parser as _;
-use lab_node_bin::cli::{Cli, dispatch};
+use lab_node_bin::cli::{Cli, Command, dispatch};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -18,18 +18,27 @@ async fn main() -> ExitCode {
 
     let cli = Cli::parse();
     let shutdown = CancellationToken::new();
-    let sig_shutdown = shutdown.clone();
-    tokio::spawn(async move {
-        wait_for_signal().await;
-        tracing::info!("received shutdown signal");
-        sig_shutdown.cancel();
-    });
+    // Only trap SIGINT/SIGTERM for the long-running `run` daemon so interactive CLI commands
+    // (`join`, `upgrade`, `status`, `doctor`, `service`, `leave`) keep immediate Ctrl-C termination.
+    if matches!(cli.command, Command::Run) {
+        let sig_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            wait_for_signal().await;
+            tracing::info!("received shutdown signal");
+            sig_shutdown.cancel();
+        });
+    }
 
-    let stdin = std::io::stdin();
-    let mut stdin_lock = stdin.lock();
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
-    let code = dispatch(cli, &mut stdin_lock, &mut stdout, &mut stderr, shutdown).await;
+    let code = if matches!(cli.command, Command::Join(_)) {
+        let stdin = std::io::stdin();
+        let mut stdin_lock = stdin.lock();
+        dispatch(cli, &mut stdin_lock, &mut stdout, &mut stderr, shutdown).await
+    } else {
+        let mut empty = std::io::empty();
+        dispatch(cli, &mut empty, &mut stdout, &mut stderr, shutdown).await
+    };
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 

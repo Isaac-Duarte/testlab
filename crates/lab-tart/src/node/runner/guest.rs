@@ -1,6 +1,7 @@
 //! Offline APFS copy-on-write snapshot operations, VirtioFS / base64 guest file transfer,
 //! and guest screenshot helpers for [`RealTartRunner`].
 
+use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -10,14 +11,20 @@ use lab_core::{MachineState, Snapshot};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::parse::{SNAP_SEPARATOR, is_snapshot_clone, snap_vm_name, validate_safe_ident};
-use super::process::{GUEST_VIRTIOFS_DIR, SnapMetadata, create_private_file, ensure_private_dir};
+use super::parse::{
+    SNAP_SEPARATOR, is_snapshot_clone, snap_vm_name, validate_safe_ident, validate_vm_ident,
+};
+use super::process::{
+    GUEST_VIRTIOFS_DIR, SnapMetadata, ensure_private_dir, open_regular_nofollow_sync,
+};
 use super::{RealTartRunner, TartRunner as _};
 use crate::RpcError;
 use tokio::io::AsyncWriteExt as _;
 
 /// Maximum file size for the base64 `tart exec` fallback when VirtioFS isn't mounted (16 MiB).
 const MAX_BASE64_FALLBACK_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum allowed guest screenshot size read from VirtioFS staging (matches `lab-node` 32 MiB cap).
+const MAX_GUEST_SCREENSHOT_BYTES: u64 = lab_node::DEFAULT_MAX_SCREENSHOT_BYTES;
 
 impl RealTartRunner {
     pub(super) async fn snapshots_impl(
@@ -133,8 +140,14 @@ impl RealTartRunner {
     }
 
     pub(super) async fn revert_impl(&self, backend_ref: &str, name: &str) -> Result<(), RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
+        validate_vm_ident(backend_ref, "VM name")?;
         validate_safe_ident(name, "snapshot name")?;
+        if is_snapshot_clone(name) {
+            return Err(RpcError::invalid(
+                "Snapshot name must not contain reserved snapshot separator",
+                None,
+            ));
+        }
         let clone_name = snap_vm_name(backend_ref, name);
         let _ = self
             .tart_get(&clone_name)
@@ -233,12 +246,32 @@ impl RealTartRunner {
         backend_ref: &str,
         name: &str,
     ) -> Result<(), RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
+        validate_vm_ident(backend_ref, "VM name")?;
         validate_safe_ident(name, "snapshot name")?;
+        if is_snapshot_clone(name) {
+            return Err(RpcError::invalid(
+                "Snapshot name must not contain reserved snapshot separator",
+                None,
+            ));
+        }
         let clone_name = snap_vm_name(backend_ref, name);
-        let _ = self
+        let out = self
             .run_tart(&["delete".into(), clone_name], Duration::from_secs(60))
             .await?;
+        if out.exit_code != 0 {
+            let msg = out.stderr.trim();
+            if msg.to_ascii_lowercase().contains("does not exist")
+                || msg.to_ascii_lowercase().contains("not found")
+            {
+                return Err(RpcError::not_found(format!(
+                    "Snapshot {name:?} for {backend_ref}"
+                )));
+            }
+            return Err(RpcError::backend(
+                format!("Couldn't delete APFS snapshot clone for {name:?}: {msg}"),
+                None,
+            ));
+        }
         let _ = tokio::fs::remove_file(self.snap_meta_path(backend_ref, name)).await;
         Ok(())
     }
@@ -249,7 +282,7 @@ impl RealTartRunner {
         staged_host_path: &Path,
         guest_path: &str,
     ) -> Result<u64, RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
+        validate_vm_ident(backend_ref, "VM name")?;
         let size = tokio::fs::metadata(staged_host_path)
             .await
             .map_err(|e| RpcError::backend(format!("Staged file missing: {e}"), None))?
@@ -262,13 +295,14 @@ impl RealTartRunner {
         let guest_share_path = format!("{GUEST_VIRTIOFS_DIR}/{file_name}");
 
         // Primary path: VirtioFS share copy inside the guest (fast, handles large .pkg files cleanly).
+        // Uses `--` before path operands and enforces `0600` mode for secret safety.
         let cp_out = self
             .exec(
                 backend_ref,
                 "/bin/sh",
                 &[
                     "-c".into(),
-                    "if [ -f \"$1\" ]; then sudo cp \"$1\" \"$2\" && exit 0; else exit 44; fi"
+                    "if [ -f \"$1\" ]; then umask 077 && sudo cp -- \"$1\" \"$2\" && sudo chmod 0600 -- \"$2\" && exit 0; else exit 44; fi"
                         .into(),
                     "sh".into(),
                     guest_share_path,
@@ -294,7 +328,7 @@ impl RealTartRunner {
                 backend_ref.to_owned(),
                 "/bin/sh".into(),
                 "-c".into(),
-                "umask 077 && base64 -D | sudo sh -c 'cat > \"$1\" && chmod 0600 \"$1\"' sh \"$1\""
+                "umask 077 && base64 -D | sudo sh -c 'cat > \"$1\" && chmod 0600 -- \"$1\"' sh \"$1\""
                     .into(),
                 "sh".into(),
                 guest_path.to_owned(),
@@ -330,7 +364,7 @@ impl RealTartRunner {
         guest_path: &str,
         staged_host_path: &Path,
     ) -> Result<u64, RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
+        validate_vm_ident(backend_ref, "VM name")?;
         if let Some(parent) = staged_host_path.parent() {
             ensure_private_dir(parent).await?;
         }
@@ -346,7 +380,7 @@ impl RealTartRunner {
                 "/bin/sh",
                 &[
                     "-c".into(),
-                    "if [ -d \"$2\" ]; then sudo cp \"$1\" \"$3\" && sudo chmod 600 \"$3\" && exit 0; else exit 44; fi".into(),
+                    "if [ -d \"$2\" ]; then sudo cp -- \"$1\" \"$3\" && sudo chmod 600 -- \"$3\" && exit 0; else exit 44; fi".into(),
                     "sh".into(),
                     guest_path.to_owned(),
                     GUEST_VIRTIOFS_DIR.to_owned(),
@@ -357,26 +391,36 @@ impl RealTartRunner {
             .await?;
 
         if cp_out.exit_code == 0 {
-            let meta = tokio::fs::metadata(staged_host_path).await.map_err(|e| {
-                RpcError::backend(format!("Pulled file missing in staging dir: {e}"), None)
-            })?;
-            return Ok(meta.len());
+            // Verify with O_NOFOLLOW + fstat(is_file) so a malicious guest cannot plant a
+            // VirtioFS symlink to a host secret file in `xfer/<vm>/pull-*.tmp`.
+            let path = staged_host_path.to_path_buf();
+            let len = tokio::task::spawn_blocking(move || -> Result<u64, RpcError> {
+                let (_f, meta) = open_regular_nofollow_sync(&path)?;
+                Ok(meta.len())
+            })
+            .await
+            .map_err(|e| {
+                RpcError::backend(format!("pull verification task panicked: {e}"), None)
+            })??;
+            return Ok(len);
         }
 
-        // Base64 fallback for small files when VirtioFS share isn't mounted.
+        // Base64 fallback for files up to `MAX_BASE64_FALLBACK_BYTES` when VirtioFS isn't mounted.
+        // Uses a dedicated stdout cap sized for 16 MiB base64 and fails explicitly on truncation
+        // instead of silently decoding a 256 KiB truncated payload!
         if cp_out.exit_code == 44 {
-            let b64_out = self
-                .exec(
-                    backend_ref,
-                    "/bin/sh",
-                    &[
-                        "-c".into(),
-                        "sudo base64 -i \"$1\"".into(),
-                        "sh".into(),
-                        guest_path.to_owned(),
-                    ],
-                    60,
-                )
+            let max_b64_stdout = (MAX_BASE64_FALLBACK_BYTES as usize).div_ceil(3) * 4 + 4096;
+            let args = vec![
+                "exec".into(),
+                backend_ref.to_owned(),
+                "/bin/sh".into(),
+                "-c".into(),
+                "sudo base64 -i -- \"$1\"".into(),
+                "sh".into(),
+                guest_path.to_owned(),
+            ];
+            let (b64_out, truncated) = self
+                .run_tart_bounded_stdout(&args, max_b64_stdout, Duration::from_secs(60))
                 .await?;
             if b64_out.exit_code != 0 {
                 return Err(RpcError::backend(
@@ -387,6 +431,14 @@ impl RealTartRunner {
                     None,
                 ));
             }
+            if truncated {
+                return Err(RpcError::invalid(
+                    format!(
+                        "Guest file {guest_path} exceeds the {MAX_BASE64_FALLBACK_BYTES}-byte base64 fallback limit"
+                    ),
+                    Some("Restart the VM with VirtioFS enabled or pull a smaller file."),
+                ));
+            }
             let compact: String = b64_out
                 .stdout
                 .chars()
@@ -395,7 +447,29 @@ impl RealTartRunner {
             let decoded = B64
                 .decode(compact.as_bytes())
                 .map_err(|e| RpcError::backend(format!("Invalid base64 from guest: {e}"), None))?;
-            let mut file = create_private_file(staged_host_path).await?;
+            if (decoded.len() as u64) > MAX_BASE64_FALLBACK_BYTES {
+                return Err(RpcError::invalid(
+                    format!(
+                        "Guest file {guest_path} ({} bytes) exceeds the {MAX_BASE64_FALLBACK_BYTES}-byte base64 fallback limit",
+                        decoded.len()
+                    ),
+                    None,
+                ));
+            }
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                #[expect(
+                    clippy::cast_possible_wrap,
+                    reason = "POSIX O_NOFOLLOW bit fits cleanly in c_int on Unix targets"
+                )]
+                let nofollow = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
+                opts.mode(0o600).custom_flags(nofollow);
+            }
+            let mut file = opts.open(staged_host_path).await.map_err(|e| {
+                RpcError::backend(format!("Couldn't create staged file: {e}"), None)
+            })?;
             file.write_all(&decoded)
                 .await
                 .map_err(|e| RpcError::backend(format!("Couldn't save pulled file: {e}"), None))?;
@@ -416,35 +490,102 @@ impl RealTartRunner {
     }
 
     pub(super) async fn screenshot_impl(&self, backend_ref: &str) -> Result<Vec<u8>, RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
+        validate_vm_ident(backend_ref, "VM name")?;
         let dir = self.checked_staging_dir(backend_ref)?;
         ensure_private_dir(&dir).await?;
         let fname = format!("shot-{}.png", Uuid::new_v4().simple());
         let host_file = dir.join(&fname);
         let guest_file = format!("{GUEST_VIRTIOFS_DIR}/{fname}");
 
-        let out = self
+        let exec_res = self
             .exec(
                 backend_ref,
-                "screencapture",
+                "/usr/sbin/screencapture",
                 &["-x".into(), "-t".into(), "png".into(), guest_file],
                 15,
             )
-            .await?;
+            .await;
 
-        let png = tokio::fs::read(&host_file).await.ok();
+        let out = match exec_res {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&host_file).await;
+                return Err(err);
+            }
+        };
+
+        let host_file_read = host_file.clone();
+        let read_res =
+            tokio::task::spawn_blocking(move || read_guest_screenshot_safe(&host_file_read))
+                .await
+                .map_err(|e| {
+                    RpcError::backend(format!("screenshot read task panicked: {e}"), None)
+                })?;
         let _ = tokio::fs::remove_file(&host_file).await;
 
-        match png {
-            Some(bytes) if out.exit_code == 0 && !bytes.is_empty() => Ok(bytes),
-            _ => Err(RpcError::unsupported(
+        let bytes = match read_res {
+            Ok(b) => b,
+            Err(e)
+                if e.code == crate::RpcErrorCode::Forbidden
+                    || e.code == crate::RpcErrorCode::Invalid =>
+            {
+                return Err(e);
+            }
+            Err(_) => {
+                return Err(RpcError::unsupported(
+                    "Screenshots on macOS",
+                    Some(
+                        "macOS Screen Recording permission (TCC) is required inside the guest, or open the browser VNC console instead.",
+                    ),
+                ));
+            }
+        };
+
+        if out.exit_code == 0 && !bytes.is_empty() {
+            Ok(bytes)
+        } else {
+            Err(RpcError::unsupported(
                 "Screenshots on macOS",
                 Some(
                     "macOS Screen Recording permission (TCC) is required inside the guest, or open the browser VNC console instead.",
                 ),
-            )),
+            ))
         }
     }
+}
+
+/// Safely read a guest-written PNG screenshot from the VirtioFS transfer directory using
+/// `O_NOFOLLOW` + regular-file verification, bounding total bytes to [`MAX_GUEST_SCREENSHOT_BYTES`]
+/// and validating [`lab_core::png::PNG_MAGIC`].
+pub(crate) fn read_guest_screenshot_safe(path: &Path) -> Result<Vec<u8>, RpcError> {
+    let (file, meta) = open_regular_nofollow_sync(path)?;
+    if meta.len() > MAX_GUEST_SCREENSHOT_BYTES {
+        return Err(RpcError::invalid(
+            format!(
+                "Guest screenshot ({} bytes) exceeds the {MAX_GUEST_SCREENSHOT_BYTES}-byte limit",
+                meta.len()
+            ),
+            None,
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
+    let cap = MAX_GUEST_SCREENSHOT_BYTES.saturating_add(1);
+    file.take(cap)
+        .read_to_end(&mut bytes)
+        .map_err(|e| RpcError::backend(format!("Couldn't read guest screenshot: {e}"), None))?;
+    if (bytes.len() as u64) > MAX_GUEST_SCREENSHOT_BYTES {
+        return Err(RpcError::invalid(
+            format!("Guest screenshot exceeded the {MAX_GUEST_SCREENSHOT_BYTES}-byte limit"),
+            None,
+        ));
+    }
+    if !bytes.starts_with(lab_core::png::PNG_MAGIC) {
+        return Err(RpcError::invalid(
+            "Guest screenshot is not a valid PNG image",
+            None,
+        ));
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -503,6 +644,193 @@ mod tests {
         assert!(
             !calls.lines().any(|l| l == "delete tl-live-vm"),
             "revert must never delete live VM when clone fails; calls:\n{calls}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn virtiofs_symlink_is_rejected_for_screenshot_and_pull_and_b64_over_192kib_roundtrips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret_file = tmp.path().join("host-secret.txt");
+        std::fs::write(&secret_file, b"TOP_SECRET_TOKEN").unwrap();
+
+        // 1. Symlink in screenshot staging is rejected via O_NOFOLLOW; non-PNG rejected via PNG_MAGIC.
+        let sym_shot = tmp.path().join("shot-sym.png");
+        std::os::unix::fs::symlink(&secret_file, &sym_shot).unwrap();
+        let err = read_guest_screenshot_safe(&sym_shot).unwrap_err();
+        assert_eq!(err.code, crate::RpcErrorCode::Forbidden, "{err:?}");
+
+        let bad_png = tmp.path().join("shot-bad.png");
+        std::fs::write(&bad_png, b"not a png file").unwrap();
+        let err = read_guest_screenshot_safe(&bad_png).unwrap_err();
+        assert_eq!(err.code, crate::RpcErrorCode::Invalid, "{err:?}");
+
+        let mut good_png_bytes = Vec::from(lab_core::png::PNG_MAGIC);
+        good_png_bytes.extend_from_slice(b"rest-of-png");
+        let good_png = tmp.path().join("shot-ok.png");
+        std::fs::write(&good_png, &good_png_bytes).unwrap();
+        assert_eq!(
+            read_guest_screenshot_safe(&good_png).unwrap(),
+            good_png_bytes
+        );
+
+        // 2. Base64 fallback > 192 KiB (256 KiB payload) round-trips byte-exact without truncation!
+        let payload: Vec<u8> = (0..(256 * 1024))
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect();
+        let b64_file = tmp.path().join("payload.b64");
+        std::fs::write(&b64_file, B64.encode(&payload)).unwrap();
+
+        let script = tmp.path().join("fake-tart-b64.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                   *\"base64 -i\"*)\n\
+                     cat '{}'\n\
+                     exit 0\n\
+                     ;;\n\
+                   *\"sudo cp --\"*)\n\
+                     exit 44\n\
+                     ;;\n\
+                   *)\n\
+                     exit 1\n\
+                     ;;\n\
+                 esac\n",
+                b64_file.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cfg = NodeConfig {
+            tart_bin: script.to_string_lossy().into_owned(),
+            data_dir: tmp.path().join("data"),
+            ..NodeConfig::default()
+        };
+        let runner = RealTartRunner::new(&cfg).with_tart_home(tmp.path().join("tart-home"));
+
+        let staged_out = tmp.path().join("data/xfer/tl-vm1/pull-big.tmp");
+        let n = runner
+            .pull_to_staged_file_impl("tl-vm1", "/tmp/big.bin", &staged_out)
+            .await
+            .unwrap();
+        assert_eq!(n, payload.len() as u64);
+        assert_eq!(std::fs::read(&staged_out).unwrap(), payload);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_and_delete_snapshot_preserve_metadata_when_tart_delete_fails_and_reject_snap_names()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("fake-tart-fail-del.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               get)\n\
+                 echo '{\"CPU\":4,\"Memory\":8192,\"Disk\":50,\"State\":\"stopped\",\"Running\":false,\"OS\":\"darwin\"}'\n\
+                 exit 0\n\
+                 ;;\n\
+               delete)\n\
+                 echo 'disk busy' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+               *)\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cfg = NodeConfig {
+            tart_bin: script.to_string_lossy().into_owned(),
+            data_dir: tmp.path().join("data"),
+            ..NodeConfig::default()
+        };
+        let runner = RealTartRunner::new(&cfg).with_tart_home(tmp.path().join("tart-home"));
+
+        // Reject --snap-- names on start/delete/resize/revert/delete_snapshot.
+        assert_eq!(
+            runner
+                .start("tl-vm1--snap--clean", 1)
+                .await
+                .unwrap_err()
+                .code,
+            crate::RpcErrorCode::Invalid
+        );
+        assert_eq!(
+            runner.delete("tl-vm1--snap--clean").await.unwrap_err().code,
+            crate::RpcErrorCode::Invalid
+        );
+        assert_eq!(
+            runner
+                .resize(
+                    "tl-vm1--snap--clean",
+                    &lab_core::Resources {
+                        vcpus: 4,
+                        memory_mib: 8192,
+                        disk_gib: 50,
+                    }
+                )
+                .await
+                .unwrap_err()
+                .code,
+            crate::RpcErrorCode::Invalid
+        );
+        assert_eq!(
+            runner
+                .revert("tl-vm1--snap--clean", "s1")
+                .await
+                .unwrap_err()
+                .code,
+            crate::RpcErrorCode::Invalid
+        );
+        assert_eq!(
+            runner
+                .delete_snapshot("tl-vm1--snap--clean", "s1")
+                .await
+                .unwrap_err()
+                .code,
+            crate::RpcErrorCode::Invalid
+        );
+
+        // Write VM metadata + snapshot metadata.
+        runner
+            .write_meta(
+                "tl-vm1",
+                &super::super::process::VmMetadata {
+                    instance_id: "inst-1".into(),
+                    oci_image: None,
+                    cloned_from: None,
+                    cloned_from_snapshot: None,
+                    created_at: OffsetDateTime::now_utc(),
+                },
+            )
+            .unwrap();
+        let snap_meta = runner.snap_meta_path("tl-vm1", "clean");
+        std::fs::create_dir_all(snap_meta.parent().unwrap()).unwrap();
+        std::fs::write(&snap_meta, "{}").unwrap();
+
+        // Failing `tart delete` on snapshot MUST fail and preserve snapshot metadata.
+        assert!(runner.delete_snapshot("tl-vm1", "clean").await.is_err());
+        assert!(
+            snap_meta.exists(),
+            "snapshot metadata must be preserved on failed tart delete"
+        );
+
+        // Failing `tart delete` on VM MUST fail and preserve VM ownership metadata.
+        assert!(runner.delete("tl-vm1").await.is_err());
+        assert!(
+            runner.meta_path("tl-vm1").exists(),
+            "VM ownership metadata must be preserved when tart delete fails"
         );
     }
 }

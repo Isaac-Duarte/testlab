@@ -16,6 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::protocol::{MAX_STREAM_CHUNK_BYTES, StreamTarget};
 use crate::session::{NodeSession, StreamEvent};
+use tokio_util::sync::CancellationToken;
 
 /// Timeout for the remote worker node to dial its local console socket and reply `StreamReady`.
 const CONSOLE_STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -94,7 +95,7 @@ async fn pump_console(
     protocol: ConsoleProtocol,
 ) -> LabResult<()> {
     let _ = tcp.set_nodelay(true);
-    let mut stream = session
+    let stream = session
         .open_stream(
             StreamTarget::Console {
                 backend_ref: backend_ref.to_owned(),
@@ -105,49 +106,81 @@ async fn pump_console(
         .await?;
 
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
-    let mut buf = vec![0u8; MAX_STREAM_CHUNK_BYTES];
+    let (writer, mut reader) = stream.split();
+    let stop = CancellationToken::new();
 
-    loop {
-        tokio::select! {
-            read_res = tcp_read.read(&mut buf) => {
-                match read_res {
-                    Ok(0) => {
-                        stream.close(None).await;
-                        break;
+    // Run TCP->WS and WS->TCP concurrently so backpressure on outbound `send_credits` never
+    // starves inbound draining and `StreamCredit` replenishment (preventing >credit_window
+    // bidirectional deadlock).
+    let tcp_to_ws = async {
+        let mut buf = vec![0u8; MAX_STREAM_CHUNK_BYTES];
+        loop {
+            let read_res = tokio::select! {
+                () = stop.cancelled() => return Ok(()),
+                res = tcp_read.read(&mut buf) => res,
+            };
+            match read_res {
+                Ok(0) => {
+                    // Propagate TCP half-close without aborting the reverse direction.
+                    let _ = writer.send_fin().await;
+                    return Ok(());
+                }
+                Ok(n) => {
+                    let send_res = tokio::select! {
+                        () = stop.cancelled() => return Ok(()),
+                        res = writer.send_chunk(&buf[..n]) => res,
+                    };
+                    if let Err(e) = send_res {
+                        stop.cancel();
+                        return Err(e);
                     }
-                    Ok(n) => {
-                        if let Err(e) = stream.send_chunk(&buf[..n]).await {
-                            stream.close(None).await;
-                            return Err(e);
-                        }
-                    }
-                    Err(e) => {
-                        stream.close(None).await;
+                }
+                Err(e) => {
+                    stop.cancel();
+                    return Err(LabError::backend(
+                        format!("Console bridge TCP read error: {e}"),
+                        None,
+                    ));
+                }
+            }
+        }
+    };
+
+    let ws_to_tcp = async {
+        loop {
+            let ev = tokio::select! {
+                () = stop.cancelled() => return Ok(()),
+                ev = reader.recv() => ev,
+            };
+            match ev {
+                Some(StreamEvent::Data(data)) => {
+                    let write_res = tokio::select! {
+                        () = stop.cancelled() => return Ok(()),
+                        res = tcp_write.write_all(&data) => res,
+                    };
+                    if let Err(e) = write_res {
+                        stop.cancel();
                         return Err(LabError::backend(
-                            format!("Console bridge TCP read error: {e}"),
+                            format!("Console bridge TCP write error: {e}"),
                             None,
                         ));
                     }
                 }
-            }
-            ev = stream.recv() => {
-                match ev {
-                    Some(StreamEvent::Data(data)) => {
-                        if let Err(e) = tcp_write.write_all(&data).await {
-                            stream.close(None).await;
-                            return Err(LabError::backend(
-                                format!("Console bridge TCP write error: {e}"),
-                                None,
-                            ));
-                        }
-                    }
-                    Some(StreamEvent::Fin | StreamEvent::Close { .. }) | None => {
-                        let _ = tcp_write.shutdown().await;
-                        break;
-                    }
+                Some(StreamEvent::Fin) => {
+                    let _ = tcp_write.shutdown().await;
+                    return Ok(());
+                }
+                Some(StreamEvent::Close { .. }) | None => {
+                    let _ = tcp_write.shutdown().await;
+                    stop.cancel();
+                    return Ok(());
                 }
             }
         }
-    }
-    Ok(())
+    };
+
+    let (tx_res, rx_res) = tokio::join!(tcp_to_ws, ws_to_tcp);
+    writer.close(None).await;
+    tx_res?;
+    rx_res
 }

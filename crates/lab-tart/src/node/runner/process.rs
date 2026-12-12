@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use lab_core::ExecOutput;
@@ -12,10 +13,11 @@ use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
 };
 use tokio::process::{Child, Command};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::parse::{
-    TartGetInfo, TartListEntry, is_vm_limit_error, parse_vnc_url_line, validate_safe_ident,
+    TartGetInfo, TartListEntry, is_vm_limit_error, parse_vnc_url_line, redact_vnc_urls,
+    validate_safe_ident,
 };
 use super::{RealTartRunner, TartRunner as _};
 use crate::node::config::NetworkMode;
@@ -63,10 +65,64 @@ pub(crate) async fn create_private_file(
         .map_err(|e| RpcError::backend(format!("Couldn't create staged file: {e}"), None))
 }
 
+/// Open an existing regular file without following symlinks (`O_NOFOLLOW` on Unix) and verify
+/// `fstat().is_file()`, mitigating guest-to-host VirtioFS symlink attacks.
+pub(crate) fn open_regular_nofollow_sync(
+    path: &std::path::Path,
+) -> Result<(std::fs::File, std::fs::Metadata), RpcError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "POSIX O_NOFOLLOW bit fits cleanly in c_int on Unix targets"
+        )]
+        let nofollow = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
+        opts.custom_flags(nofollow);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| RpcError::backend(format!("Couldn't stat staged file: {e}"), None))?;
+        if meta.file_type().is_symlink() {
+            return Err(RpcError::forbidden(
+                format!("Refusing symlink in guest transfer dir: {}", path.display()),
+                None,
+            ));
+        }
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            return RpcError::forbidden(
+                format!("Refusing symlink in guest transfer dir: {}", path.display()),
+                None,
+            );
+        }
+        RpcError::backend(format!("Couldn't open staged file: {e}"), None)
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| RpcError::backend(format!("Couldn't fstat staged file: {e}"), None))?;
+    if !meta.file_type().is_file() {
+        return Err(RpcError::forbidden(
+            format!(
+                "Refusing non-regular file in guest transfer dir: {}",
+                path.display()
+            ),
+            None,
+        ));
+    }
+    Ok((file, meta))
+}
+
 pub(super) struct VncRuntime {
+    pub(super) run_id: u64,
     pub(super) port: u16,
     pub(super) password: String,
-    pub(super) child_pid: Option<u32>,
+    pub(super) kill_tx: Option<oneshot::Sender<()>>,
     pub(super) exit_rx: watch::Receiver<bool>,
 }
 
@@ -138,9 +194,33 @@ impl RealTartRunner {
             .join("state.vzvmsave"))
     }
 
-    pub(super) fn read_meta(&self, backend_ref: &str) -> Option<VmMetadata> {
-        let text = std::fs::read_to_string(self.meta_path(backend_ref)).ok()?;
-        serde_json::from_str(&text).ok()
+    /// Read a VM's ownership metadata sidecar, failing closed on I/O or JSON parse errors.
+    ///
+    /// Returns `Ok(None)` ONLY when `<data_dir>/meta/<backend_ref>.json` does not exist
+    /// (`ErrorKind::NotFound`), ensuring corrupt or unreadable sidecars can NEVER downgrade a
+    /// `Foreign` VM to `Ownership::Unmanaged` (ADR-0003).
+    pub(super) async fn read_meta(
+        &self,
+        backend_ref: &str,
+    ) -> Result<Option<VmMetadata>, RpcError> {
+        let path = self.meta_path(backend_ref);
+        let text = match tokio::fs::read_to_string(&path).await {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(RpcError::backend(
+                    format!("Couldn't read ownership metadata {}: {e}", path.display()),
+                    None,
+                ));
+            }
+        };
+        let meta = serde_json::from_str::<VmMetadata>(&text).map_err(|e| {
+            RpcError::backend(
+                format!("Corrupt ownership metadata {}: {e}", path.display()),
+                Some("Inspect or repair the metadata sidecar before operating on this VM."),
+            )
+        })?;
+        Ok(Some(meta))
     }
 
     pub(super) fn write_meta(&self, backend_ref: &str, meta: &VmMetadata) -> Result<(), RpcError> {
@@ -171,7 +251,10 @@ impl RealTartRunner {
         args: &[String],
         timeout: Duration,
     ) -> Result<ExecOutput, RpcError> {
-        self.run_tart_inner(args, None, timeout).await
+        let (out, _) = self
+            .run_tart_inner(args, None, MAX_EXEC_CAPTURE_BYTES, timeout)
+            .await?;
+        Ok(out)
     }
 
     pub(super) async fn run_tart_with_stdin(
@@ -180,15 +263,29 @@ impl RealTartRunner {
         stdin_bytes: &[u8],
         timeout: Duration,
     ) -> Result<ExecOutput, RpcError> {
-        self.run_tart_inner(args, Some(stdin_bytes), timeout).await
+        let (out, _) = self
+            .run_tart_inner(args, Some(stdin_bytes), MAX_EXEC_CAPTURE_BYTES, timeout)
+            .await?;
+        Ok(out)
+    }
+
+    pub(super) async fn run_tart_bounded_stdout(
+        &self,
+        args: &[String],
+        max_stdout_bytes: usize,
+        timeout: Duration,
+    ) -> Result<(ExecOutput, bool), RpcError> {
+        self.run_tart_inner(args, None, max_stdout_bytes, timeout)
+            .await
     }
 
     async fn run_tart_inner(
         &self,
         args: &[String],
         stdin_bytes: Option<&[u8]>,
+        max_stdout_bytes: usize,
         timeout: Duration,
-    ) -> Result<ExecOutput, RpcError> {
+    ) -> Result<(ExecOutput, bool), RpcError> {
         let mut cmd = Command::new(&self.tart_bin);
         cmd.args(args)
             .stdin(if stdin_bytes.is_some() {
@@ -209,58 +306,62 @@ impl RealTartRunner {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        let (status, stdout_bytes, stderr_bytes) = tokio::time::timeout(timeout, async {
-            let stdin_fut = async move {
-                if let (Some(mut pipe), Some(bytes)) = (stdin_pipe, stdin_bytes) {
-                    if let Err(e) = pipe.write_all(bytes).await
-                        && e.kind() != std::io::ErrorKind::BrokenPipe
-                    {
-                        return Err(e);
+        let (status, (stdout_bytes, stdout_truncated), (stderr_bytes, _)) =
+            tokio::time::timeout(timeout, async {
+                let stdin_fut = async move {
+                    if let (Some(mut pipe), Some(bytes)) = (stdin_pipe, stdin_bytes) {
+                        if let Err(e) = pipe.write_all(bytes).await
+                            && e.kind() != std::io::ErrorKind::BrokenPipe
+                        {
+                            return Err(e);
+                        }
+                        let _ = pipe.shutdown().await;
+                        drop(pipe);
                     }
-                    let _ = pipe.shutdown().await;
-                    drop(pipe);
-                }
-                Ok::<(), std::io::Error>(())
-            };
-            let stdout_fut = async move {
-                match stdout_pipe {
-                    Some(pipe) => read_bounded(pipe, MAX_EXEC_CAPTURE_BYTES).await,
-                    None => Ok(Vec::new()),
-                }
-            };
-            let stderr_fut = async move {
-                match stderr_pipe {
-                    Some(pipe) => read_bounded(pipe, MAX_EXEC_CAPTURE_BYTES).await,
-                    None => Ok(Vec::new()),
-                }
-            };
+                    Ok::<(), std::io::Error>(())
+                };
+                let stdout_fut = async move {
+                    match stdout_pipe {
+                        Some(pipe) => read_bounded(pipe, max_stdout_bytes).await,
+                        None => Ok((Vec::new(), false)),
+                    }
+                };
+                let stderr_fut = async move {
+                    match stderr_pipe {
+                        Some(pipe) => read_bounded(pipe, MAX_EXEC_CAPTURE_BYTES).await,
+                        None => Ok((Vec::new(), false)),
+                    }
+                };
 
-            let (stdin_res, stdout_res, stderr_res, status_res) =
-                tokio::join!(stdin_fut, stdout_fut, stderr_fut, child.wait());
-            stdin_res?;
-            Ok::<_, std::io::Error>((status_res?, stdout_res?, stderr_res?))
-        })
-        .await
-        .map_err(|_| {
-            RpcError::timeout(
-                format!(
-                    "`tart {}` timed out after {}s",
-                    args.first().map_or("", String::as_str),
-                    timeout.as_secs()
-                ),
-                None,
-            )
-        })?
-        .map_err(|e| RpcError::backend(format!("Failed waiting for tart: {e}"), None))?;
+                let (stdin_res, stdout_res, stderr_res, status_res) =
+                    tokio::join!(stdin_fut, stdout_fut, stderr_fut, child.wait());
+                stdin_res?;
+                Ok::<_, std::io::Error>((status_res?, stdout_res?, stderr_res?))
+            })
+            .await
+            .map_err(|_| {
+                RpcError::timeout(
+                    format!(
+                        "`tart {}` timed out after {}s",
+                        args.first().map_or("", String::as_str),
+                        timeout.as_secs()
+                    ),
+                    None,
+                )
+            })?
+            .map_err(|e| RpcError::backend(format!("Failed waiting for tart: {e}"), None))?;
 
         let exit_code = status.code().unwrap_or(-1);
         let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
         let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-        Ok(ExecOutput {
-            exit_code,
-            stdout,
-            stderr,
-        })
+        Ok((
+            ExecOutput {
+                exit_code,
+                stdout,
+                stderr,
+            },
+            stdout_truncated,
+        ))
     }
 
     pub(super) async fn tart_list_raw(&self) -> Result<Vec<TartListEntry>, RpcError> {
@@ -335,6 +436,7 @@ impl RealTartRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| {
                 RpcError::backend(
@@ -343,7 +445,6 @@ impl RealTartRunner {
                 )
             })?;
 
-        let child_pid = child.id();
         let stdout = child
             .stdout
             .take()
@@ -361,14 +462,15 @@ impl RealTartRunner {
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(parsed) = parse_vnc_url_line(&line) {
                     let _ = vnc_tx.send(Ok(parsed)).await;
-                } else {
-                    tracing::debug!(vm = %vm_out, "tart run stdout: {line}");
+                } else if tracing::enabled!(tracing::Level::DEBUG) {
+                    let safe = redact_vnc_urls(&line);
+                    tracing::debug!(vm = %vm_out, "tart run stdout: {safe}");
                 }
             }
         });
 
         let vm_err = backend_ref.to_owned();
-        tokio::spawn(async move {
+        let stderr_handle = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             let mut buf = String::new();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -376,7 +478,10 @@ impl RealTartRunner {
                     let _ = vnc_tx_err.send(Ok(parsed)).await;
                     continue;
                 }
-                tracing::debug!(vm = %vm_err, "tart run stderr: {line}");
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    let safe = redact_vnc_urls(&line);
+                    tracing::debug!(vm = %vm_err, "tart run stderr: {safe}");
+                }
                 if buf.len() < 4096 {
                     buf.push_str(&line);
                     buf.push('\n');
@@ -386,8 +491,9 @@ impl RealTartRunner {
                 }
             }
             if !buf.is_empty() {
-                let _ = vnc_tx_err.send(Err(buf)).await;
+                let _ = vnc_tx_err.send(Err(buf.clone())).await;
             }
+            buf
         });
 
         let wait_vnc = tokio::time::timeout(Duration::from_secs(30), async {
@@ -400,9 +506,20 @@ impl RealTartRunner {
                     }
                 }
                 status = child.wait() => {
-                    match status {
-                        Ok(s) => Err(format!("`tart run` exited early with status {s}")),
-                        Err(e) => Err(format!("`tart run` wait error: {e}")),
+                    // Drain stderr task to completion (short 2s bound) so early-exit errors
+                    // such as VZErrorVirtualMachineLimitExceeded are never lost in a select! race.
+                    let drained = tokio::time::timeout(Duration::from_secs(2), stderr_handle)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
+                    if !drained.trim().is_empty() {
+                        Err(drained)
+                    } else {
+                        match status {
+                            Ok(s) => Err(format!("`tart run` exited early with status {s}")),
+                            Err(e) => Err(format!("`tart run` wait error: {e}")),
+                        }
                     }
                 }
             }
@@ -411,14 +528,17 @@ impl RealTartRunner {
 
         match wait_vnc {
             Ok(Ok((port, password))) => {
+                let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
+                let (kill_tx, kill_rx) = oneshot::channel();
                 let (exit_tx, exit_rx) = watch::channel(false);
                 let runtime = VncRuntime {
+                    run_id,
                     port,
                     password,
-                    child_pid,
+                    kill_tx: Some(kill_tx),
                     exit_rx,
                 };
-                self.watch_child(backend_ref.to_owned(), child, port, exit_tx);
+                self.watch_child(backend_ref.to_owned(), child, run_id, kill_rx, exit_tx);
                 Ok(runtime)
             }
             Ok(Err(stderr_text)) => {
@@ -439,7 +559,7 @@ impl RealTartRunner {
                 let _ = child.kill().await;
                 Err(RpcError::timeout(
                     format!("Timed out waiting for VNC URL from `tart run {backend_ref}`"),
-                    Some("Check `vnc_mode` and `network_mode` in lab-tart-node.toml."),
+                    Some("Check `vnc_mode` and `network_mode` in config.toml."),
                 ))
             }
         }
@@ -449,17 +569,30 @@ impl RealTartRunner {
         &self,
         backend_ref: String,
         mut child: Child,
-        expected_port: u16,
+        expected_run_id: u64,
+        mut kill_rx: oneshot::Receiver<()>,
         exit_tx: watch::Sender<bool>,
     ) {
         let running = self.running.clone();
         tokio::spawn(async move {
-            let status = child.wait().await;
+            let mut kill_rx_done = false;
+            let status = loop {
+                tokio::select! {
+                    s = child.wait() => break s,
+                    res = &mut kill_rx, if !kill_rx_done => {
+                        kill_rx_done = true;
+                        if res.is_ok() {
+                            // Owned Child handle has not been reaped yet -> zero PID reuse race.
+                            let _ = child.start_kill();
+                        }
+                    }
+                }
+            };
             tracing::info!(vm = %backend_ref, ?status, "tart run process exited");
             let mut map = lock_unpoison(&running);
             if map
                 .get(&backend_ref)
-                .is_some_and(|r| r.port == expected_port)
+                .is_some_and(|r| r.run_id == expected_run_id)
             {
                 map.remove(&backend_ref);
             }
@@ -470,11 +603,15 @@ impl RealTartRunner {
 
 /// Read up to `limit` bytes into memory while continuing to drain the pipe to EOF so the child
 /// process can never deadlock on a full pipe and memory stays bounded.
+///
+/// Returns `(captured_bytes, truncated)` so callers that cannot tolerate silent truncation (such
+/// as base64 file pulls) can fail loudly.
 async fn read_bounded<R: AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
-) -> std::io::Result<Vec<u8>> {
+) -> std::io::Result<(Vec<u8>, bool)> {
     let mut captured = Vec::new();
+    let mut truncated = false;
     let mut chunk = vec![0u8; 8192];
     loop {
         let n = reader.read(&mut chunk).await?;
@@ -484,9 +621,14 @@ async fn read_bounded<R: AsyncRead + Unpin>(
         if captured.len() < limit {
             let take = (limit - captured.len()).min(n);
             captured.extend_from_slice(&chunk[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
         }
     }
-    Ok(captured)
+    Ok((captured, truncated))
 }
 
 #[cfg(test)]
@@ -528,5 +670,114 @@ mod tests {
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout.len(), MAX_EXEC_CAPTURE_BYTES);
         assert_eq!(out.stderr.len(), MAX_EXEC_CAPTURE_BYTES);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_meta_fails_closed_on_corrupt_json_and_early_exit_drains_stderr_for_capacity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("fake-tart-limit.sh");
+        // Immediately print Apple's 2-VM limit error on stderr and exit 1.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               run)\n\
+                 echo 'Error Domain=VZErrorDomain Code=6 \"VZErrorVirtualMachineLimitExceeded\"' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+               list)\n\
+                 echo '[{\"Source\":\"local\",\"Name\":\"tl-corrupt\",\"Disk\":50,\"Size\":10,\"State\":\"stopped\",\"Running\":false}]'\n\
+                 exit 0\n\
+                 ;;\n\
+               *)\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cfg = NodeConfig {
+            tart_bin: script.to_string_lossy().into_owned(),
+            data_dir: tmp.path().join("data"),
+            ..NodeConfig::default()
+        };
+        let runner = RealTartRunner::new(&cfg).with_tart_home(tmp.path().join("tart-home"));
+
+        // 1. Corrupt meta JSON must fail closed (never downgrade to None/Unmanaged).
+        let meta_path = runner.meta_path("tl-corrupt");
+        std::fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+        std::fs::write(&meta_path, "{corrupt json").unwrap();
+        assert!(runner.read_meta("tl-corrupt").await.is_err());
+        assert!(runner.vm_ownership("tl-corrupt", "inst-1").await.is_err());
+        // list() skips corrupt VMs rather than exposing them as Unmanaged.
+        assert!(runner.list("inst-1").await.unwrap().is_empty());
+
+        // 2. Missing meta JSON returns Ok(None) (genuinely unmanaged).
+        assert!(runner.read_meta("tl-absent").await.unwrap().is_none());
+
+        // 3. Early exit from `tart run` drains stderr and classifies VZErrorVirtualMachineLimitExceeded as Capacity.
+        let Err(err) = runner.spawn_supervised_run("tl-vm1").await else {
+            panic!("expected spawn_supervised_run to fail with Capacity");
+        };
+        assert_eq!(
+            err.code,
+            crate::RpcErrorCode::Capacity,
+            "expected Capacity, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn force_stop_terminates_supervised_child_via_oneshot_start_kill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("fake-tart-run.sh");
+        // Emits VNC URL on stdout then sleeps (ignoring SIGTERM), while `stop` exits 0 immediately.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               run)\n\
+                 trap '' TERM\n\
+                 echo 'VNC server is running at vnc://:test-pw@127.0.0.1:59199'\n\
+                 sleep 60\n\
+                 ;;\n\
+               get)\n\
+                 echo '{\"CPU\":4,\"Memory\":8192,\"Disk\":50,\"State\":\"running\",\"Running\":true,\"OS\":\"darwin\"}'\n\
+                 exit 0\n\
+                 ;;\n\
+               stop)\n\
+                 exit 0\n\
+                 ;;\n\
+               *)\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cfg = NodeConfig {
+            tart_bin: script.to_string_lossy().into_owned(),
+            data_dir: tmp.path().join("data"),
+            ..NodeConfig::default()
+        };
+        let runner = RealTartRunner::new(&cfg).with_tart_home(tmp.path().join("tart-home"));
+
+        let rt = runner.spawn_supervised_run("tl-force").await.unwrap();
+        let mut exit_rx = rt.exit_rx.clone();
+        lock_unpoison(&runner.running).insert("tl-force".into(), rt);
+
+        runner.stop("tl-force", true, 1).await.unwrap();
+        // watch_child must have killed and reaped the child promptly via oneshot kill_tx.
+        tokio::time::timeout(Duration::from_secs(3), exit_rx.wait_for(|&exited| exited))
+            .await
+            .expect("supervised child must exit promptly via start_kill")
+            .unwrap();
     }
 }

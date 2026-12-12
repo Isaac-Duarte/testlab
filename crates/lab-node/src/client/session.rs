@@ -351,6 +351,9 @@ fn handle_server_binary(
         tracing::warn!(len = bytes.len(), "ignoring short binary frame from server");
         return;
     };
+    if payload.is_empty() {
+        return;
+    }
     let payload_len = payload.len() as u64;
     let max_buffered = u64::from(credit_window).saturating_add(MAX_STREAM_CHUNK_BYTES as u64);
 
@@ -484,6 +487,7 @@ fn handle_server_text(
                     in_tx,
                     send_credits: send_credits.clone(),
                     inbound_queued: inbound_queued.clone(),
+                    fin_seen: false,
                 },
             );
             let out = outbound.clone();
@@ -521,9 +525,17 @@ fn handle_server_text(
             }
         }
         NodeMessage::StreamFin { stream_id } => {
-            let tx = lock_unpoison(streams)
-                .get(&stream_id)
-                .map(|s| s.in_tx.clone());
+            let tx = {
+                let mut guard = lock_unpoison(streams);
+                guard.get_mut(&stream_id).and_then(|s| {
+                    if s.fin_seen {
+                        None
+                    } else {
+                        s.fin_seen = true;
+                        Some(s.in_tx.clone())
+                    }
+                })
+            };
             if let Some(tx) = tx
                 && tx.send(NodeStreamInbound::Fin).is_err()
             {

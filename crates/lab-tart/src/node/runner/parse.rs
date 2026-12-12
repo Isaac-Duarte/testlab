@@ -138,11 +138,13 @@ pub(super) fn map_tart_state(state: &str, running: bool) -> MachineState {
     }
 }
 
-/// Validate that a VM name or snapshot identifier contains no path traversal or unsafe characters.
+/// Validate that a VM name or snapshot identifier contains no path traversal, leading `-`
+/// (preventing CLI flag injection into `tart`), or unsafe characters.
 pub fn validate_safe_ident(value: &str, label: &str) -> Result<(), RpcError> {
     let ok = !value.is_empty()
         && value.len() <= 128
         && !value.starts_with('.')
+        && !value.starts_with('-')
         && !value.contains("..")
         && value
             .chars()
@@ -154,6 +156,34 @@ pub fn validate_safe_ident(value: &str, label: &str) -> Result<(), RpcError> {
         ));
     }
     Ok(())
+}
+
+/// Validate a user-facing VM identifier: enforces [`validate_safe_ident`] AND rejects internal
+/// `--snap--` snapshot clone names so snapshot clones cannot be booted, resized, or mutated directly.
+pub fn validate_vm_ident(value: &str, label: &str) -> Result<(), RpcError> {
+    validate_safe_ident(value, label)?;
+    if is_snapshot_clone(value) {
+        return Err(RpcError::invalid(
+            format!("{label} {value:?} must not contain reserved snapshot separator"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// Redact any `vnc://...` URLs (which embed plaintext passphrases) before debug logging.
+pub(super) fn redact_vnc_urls(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(idx) = rest.find("vnc://") {
+        out.push_str(&rest[..idx]);
+        out.push_str("vnc://[REDACTED]");
+        let after = &rest[idx + "vnc://".len()..];
+        let tok_len = after.find(char::is_whitespace).unwrap_or(after.len());
+        rest = &after[tok_len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -230,5 +260,27 @@ mod tests {
         );
         assert_eq!(map_tart_state("", true), MachineState::Running);
         assert_eq!(map_tart_state("", false), MachineState::Stopped);
+    }
+
+    #[test]
+    fn validate_safe_and_vm_ident_reject_flags_traversal_and_snapshot_clones() {
+        assert!(validate_safe_ident("tl-mac-1", "VM name").is_ok());
+        assert!(validate_safe_ident("-f", "VM name").is_err());
+        assert!(validate_safe_ident("--help", "VM name").is_err());
+        assert!(validate_safe_ident(".hidden", "VM name").is_err());
+        assert!(validate_safe_ident("a..b", "VM name").is_err());
+        assert!(validate_safe_ident("", "VM name").is_err());
+
+        assert!(validate_vm_ident("tl-mac-1", "VM name").is_ok());
+        assert!(validate_vm_ident("tl-mac-1--snap--clean", "VM name").is_err());
+    }
+
+    #[test]
+    fn redact_vnc_urls_strips_embedded_passphrases() {
+        let raw = "VNC server at vnc://:super-secret-pw@127.0.0.1:59123 ready";
+        let redacted = redact_vnc_urls(raw);
+        assert!(!redacted.contains("super-secret-pw"), "{redacted}");
+        assert!(redacted.contains("vnc://[REDACTED]"), "{redacted}");
+        assert!(redacted.ends_with(" ready"), "{redacted}");
     }
 }

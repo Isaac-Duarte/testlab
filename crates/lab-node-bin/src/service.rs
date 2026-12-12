@@ -7,6 +7,8 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use lab_core::xml::esc as xml_esc;
@@ -303,27 +305,62 @@ pub async fn install_service(
         let docker_unit = install_docker_unit.then(render_docker_user_unit);
 
         if dry_run {
+            writeln!(
+                out,
+                "# Would ensure system user/group {}:{} and ownership on {} and {}",
+                opts.user,
+                opts.group,
+                cfg.data_dir.display(),
+                cfg.token_file.display()
+            )?;
             writeln!(out, "# Would write {SYSTEMD_UNIT_PATH}")?;
             write!(out, "{unit}")?;
             if let Some(du) = docker_unit {
                 writeln!(out, "\n# Would write {DOCKER_USER_HELPER_PATH} (0755)")?;
                 writeln!(out, "\n# Would write {DOCKER_USER_UNIT_PATH}")?;
                 write!(out, "{du}")?;
+                writeln!(
+                    out,
+                    "# Would run: systemctl enable --now testlab-docker-user.service"
+                )?;
             }
+            writeln!(
+                out,
+                "# Would run: systemctl enable lab-node.service && systemctl restart lab-node.service"
+            )?;
             return Ok(());
         }
+
+        ensure_linux_service_ownership(config_path, cfg, &opts.user, &opts.group).await?;
 
         write_atomic_file(Path::new(SYSTEMD_UNIT_PATH), unit.as_bytes(), 0o644)?;
         if let Some(du) = &docker_unit {
             write_docker_user_helper(Path::new(DOCKER_USER_HELPER_PATH))?;
             write_atomic_file(Path::new(DOCKER_USER_UNIT_PATH), du.as_bytes(), 0o644)?;
         }
-        run_service_cmd("systemctl", &["daemon-reload"]).await?;
+        run_service_cmd("systemctl", &["--no-ask-password", "daemon-reload"]).await?;
         if docker_unit.is_some() {
-            run_service_cmd("systemctl", &["enable", "testlab-docker-user.service"]).await?;
-            let _ = run_service_cmd("systemctl", &["start", "testlab-docker-user.service"]).await;
+            run_service_cmd(
+                "systemctl",
+                &["--no-ask-password", "enable", "testlab-docker-user.service"],
+            )
+            .await?;
+            let _ = run_service_cmd(
+                "systemctl",
+                &["--no-ask-password", "start", "testlab-docker-user.service"],
+            )
+            .await;
         }
-        run_service_cmd("systemctl", &["enable", "--now", "lab-node.service"]).await?;
+        run_service_cmd(
+            "systemctl",
+            &["--no-ask-password", "enable", "lab-node.service"],
+        )
+        .await?;
+        run_service_cmd(
+            "systemctl",
+            &["--no-ask-password", "restart", "lab-node.service"],
+        )
+        .await?;
         writeln!(out, "Installed and started {SYSTEMD_UNIT_PATH}")?;
         Ok(())
     }
@@ -407,44 +444,125 @@ pub async fn restart_service(dry_run: bool, out: &mut dyn Write) -> anyhow::Resu
     }
 }
 
+const SERVICE_CMD_TIMEOUT: Duration = Duration::from_secs(15);
+const SERVICE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(not(target_os = "macos"))]
+async fn ensure_linux_service_ownership(
+    config_path: &Path,
+    cfg: &WorkerConfig,
+    user: &str,
+    group: &str,
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        if !rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        // Ensure the system service user exists before starting `User=lab-node`.
+        let user_exists = run_service_cmd("id", &["-u", user]).await.is_ok();
+        if !user_exists {
+            run_service_cmd(
+                "useradd",
+                &[
+                    "--system",
+                    "--no-create-home",
+                    "--shell",
+                    "/usr/sbin/nologin",
+                    "--user-group",
+                    user,
+                ],
+            )
+            .await
+            .with_context(|| {
+                format!("failed to create system user `{user}` for lab-node.service")
+            })?;
+        }
+
+        let owner_spec = format!("{user}:{group}");
+        tokio::fs::create_dir_all(&cfg.data_dir)
+            .await
+            .with_context(|| format!("failed to create data_dir {}", cfg.data_dir.display()))?;
+        let data_dir_str = cfg.data_dir.to_string_lossy().into_owned();
+        run_service_cmd("chown", &[&owner_spec, &data_dir_str]).await?;
+
+        if std::fs::symlink_metadata(&cfg.token_file).is_ok() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let token_str = cfg.token_file.to_string_lossy().into_owned();
+            run_service_cmd("chown", &[&owner_spec, &token_str]).await?;
+            std::fs::set_permissions(&cfg.token_file, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!("failed to preserve 0600 on {}", cfg.token_file.display())
+                })?;
+        }
+        if let Some(cf_secret) = &cfg.cf_client_secret_file
+            && std::fs::symlink_metadata(cf_secret).is_ok()
+        {
+            let secret_str = cf_secret.to_string_lossy().into_owned();
+            if let Err(e) = run_service_cmd("chown", &[&owner_spec, &secret_str]).await {
+                tracing::warn!(
+                    path = %cf_secret.display(),
+                    error = %e,
+                    "couldn't chown cf_client_secret_file to service user"
+                );
+            }
+        }
+        let _ = config_path;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (config_path, cfg, user, group);
+    }
+    Ok(())
+}
+
 /// Query a short human-readable OS service state string for `lab-node status`.
 pub async fn query_service_state() -> String {
     #[cfg(target_os = "macos")]
     {
         let uid = rustix::process::getuid().as_raw();
         let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
-        match tokio::process::Command::new("launchctl")
-            .args(["print", &target])
-            .output()
-            .await
-        {
-            Ok(out) if out.status.success() => "loaded (launchd)".into(),
-            Ok(_) => "not loaded".into(),
-            Err(_) => "unknown (launchctl unavailable)".into(),
+        let mut cmd = tokio::process::Command::new("launchctl");
+        cmd.args(["print", &target])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(SERVICE_QUERY_TIMEOUT, cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => "loaded (launchd)".into(),
+            Ok(Ok(_)) => "not loaded".into(),
+            Ok(Err(_)) => "unknown (launchctl unavailable)".into(),
+            Err(_) => "unknown (launchctl timed out)".into(),
         }
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        match tokio::process::Command::new("systemctl")
-            .args(["is-active", "lab-node.service"])
-            .output()
-            .await
-        {
-            Ok(out) => {
+        let mut cmd = tokio::process::Command::new("systemctl");
+        cmd.args(["--no-ask-password", "is-active", "lab-node.service"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(SERVICE_QUERY_TIMEOUT, cmd.output()).await {
+            Ok(Ok(out)) => {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
                 if s.is_empty() { "inactive".into() } else { s }
             }
-            Err(_) => "unknown (systemctl unavailable)".into(),
+            Ok(Err(_)) => "unknown (systemctl unavailable)".into(),
+            Err(_) => "unknown (systemctl timed out)".into(),
         }
     }
 }
 
 async fn run_service_cmd(program: &str, args: &[&str]) -> anyhow::Result<()> {
-    let out = tokio::process::Command::new(program)
-        .args(args)
-        .output()
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(SERVICE_CMD_TIMEOUT, cmd.output())
         .await
+        .with_context(|| {
+            format!(
+                "`{program} {}` timed out after {}s",
+                args.join(" "),
+                SERVICE_CMD_TIMEOUT.as_secs()
+            )
+        })?
         .with_context(|| format!("failed to run `{program} {}`", args.join(" ")))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -549,8 +667,10 @@ mod tests {
         .await
         .unwrap();
         let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("lab-node:lab-node"), "{text}");
         assert!(text.contains(DOCKER_USER_HELPER_PATH), "{text}");
         assert!(text.contains(DOCKER_USER_UNIT_PATH), "{text}");
+        assert!(text.contains("testlab-docker-user.service"), "{text}");
         assert!(text.contains(SYSTEMD_UNIT_PATH), "{text}");
     }
 }

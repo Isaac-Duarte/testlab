@@ -636,7 +636,10 @@ pub fn convert(
         .map_err(|e| {
             LabError::backend(format!("could not run qemu-img: {e}"), Some(QEMU_IMG_HINT))
         })?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| LabError::backend("qemu-img stdout was not piped", None))?;
     let stderr_handle = child.stderr.take().map(|mut stderr| {
         std::thread::spawn(move || {
             const MAX_STDERR_BYTES: usize = 64 * 1024;
@@ -666,9 +669,7 @@ pub fn convert(
                 if let Some(p) = parse_progress(&tail) {
                     progress(p);
                 }
-                if tail.len() > 512 {
-                    tail.drain(..tail.len() - 64);
-                }
+                trim_progress_tail(&mut tail);
             }
         }
     }
@@ -895,6 +896,172 @@ impl Host {
 
 // ------------------------------------------------------- export/import ---
 
+/// Trim a rolling UTF-8 progress buffer without panicking on multi-byte character boundaries.
+fn trim_progress_tail(tail: &mut String) {
+    if tail.len() > 512 {
+        let mut cut = tail.len() - 64;
+        while cut < tail.len() && !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail.drain(..cut);
+    }
+}
+
+/// Check that `path` stays strictly inside `dir` lexically (rejecting `..` traversal components).
+fn is_confined_to_dir(path: &Path, dir: &Path) -> bool {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return false;
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    path.starts_with(dir)
+}
+
+/// Validate a single relative filename in `MachineExport.files` (no path separators, `..`,
+/// leading `.`, NUL bytes, or empty names).
+pub(crate) fn validate_export_filenames(files: &[String]) -> LabResult<()> {
+    let mut seen = std::collections::HashSet::with_capacity(files.len());
+    for file in files {
+        if file.is_empty()
+            || file.starts_with('.')
+            || file.contains('/')
+            || file.contains('\\')
+            || file.contains('\0')
+        {
+            return Err(LabError::invalid(
+                format!("the archive names an odd file: {file:?}"),
+                Some("Archive entries must be simple relative file names."),
+            ));
+        }
+        if !seen.insert(file.as_str()) {
+            return Err(LabError::invalid(
+                format!("the archive lists duplicate file: {file:?}"),
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verify that restored domain XML after `{{dir}}` substitution still belongs to this instance
+/// and keeps every non-cdrom `<disk>` and `<nvram>` path confined inside `mdir` (with no raw
+/// host block devices).
+pub(crate) fn validate_import_restored_xml(
+    xml: &str,
+    expected_name: &str,
+    mdir: &Path,
+    name_prefix: &str,
+    instance_id: &str,
+) -> LabResult<()> {
+    let facts = crate::inspect::parse_domain(xml)?;
+    if facts.name != expected_name {
+        return Err(LabError::invalid(
+            format!(
+                "restored domain <name> '{}' does not match backend_ref '{expected_name}'",
+                facts.name
+            ),
+            None,
+        ));
+    }
+    let class = crate::guard::classify(
+        expected_name,
+        facts.testlab.as_ref(),
+        name_prefix,
+        instance_id,
+    );
+    if class != crate::guard::DomainClass::Ours {
+        return Err(LabError::forbidden(
+            format!("restored archive '{expected_name}' does not belong to this Testlab instance"),
+            None,
+        ));
+    }
+
+    // Reject any non-cdrom raw block device (<disk type='block'> or <source dev=...>).
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| LabError::invalid(format!("invalid restored domain XML: {e}"), None))?;
+    if let Some(devs) = doc
+        .root_element()
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("devices"))
+    {
+        for disk in devs
+            .children()
+            .filter(|n| n.is_element() && n.has_tag_name("disk"))
+        {
+            let device = disk.attribute("device").unwrap_or("disk");
+            if device == "cdrom" {
+                continue;
+            }
+            if disk.attribute("type") != Some("file") {
+                return Err(LabError::invalid(
+                    format!(
+                        "restored archive disk uses unsupported type {:?}",
+                        disk.attribute("type")
+                    ),
+                    Some("Restored disks must use type='file' confined to the machine directory."),
+                ));
+            }
+            if disk
+                .children()
+                .any(|c| c.is_element() && c.has_tag_name("source") && c.attribute("dev").is_some())
+            {
+                return Err(LabError::invalid(
+                    "restored archive disk references a host block device",
+                    None,
+                ));
+            }
+        }
+    }
+
+    let canon_mdir = mdir.canonicalize().ok();
+    let check_path = |p: &Path, kind: &str| -> LabResult<()> {
+        if !is_confined_to_dir(p, mdir) {
+            return Err(LabError::invalid(
+                format!(
+                    "restored archive {kind} path '{}' escapes machine directory '{}'",
+                    p.display(),
+                    mdir.display()
+                ),
+                None,
+            ));
+        }
+        if let Some(ref cdir) = canon_mdir
+            && p.exists()
+        {
+            let canon_p = p.canonicalize().map_err(|e| {
+                LabError::invalid(
+                    format!(
+                        "couldn't resolve restored {kind} path '{}': {e}",
+                        p.display()
+                    ),
+                    None,
+                )
+            })?;
+            if !canon_p.starts_with(cdir) {
+                return Err(LabError::invalid(
+                    format!(
+                        "restored archive {kind} path '{}' resolves outside machine directory",
+                        p.display()
+                    ),
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    for d in facts.disks.iter().filter(|d| d.device != "cdrom") {
+        let Some(src) = &d.source else { continue };
+        check_path(src, "disk")?;
+    }
+    if let Some(nv) = &facts.nvram {
+        check_path(nv, "nvram")?;
+    }
+    Ok(())
+}
+
 /// Name of the files an export writes for the machine's disk `source`: its own file name.
 fn export_name(source: &Path) -> String {
     source
@@ -912,7 +1079,7 @@ pub(crate) fn export_plan(xml: &str, machine_dir: &Path) -> LabResult<ExportPlan
     let mut files = Vec::new();
     for d in f.disks.iter().filter(|d| d.device == "disk") {
         let Some(src) = &d.source else { continue };
-        if !src.starts_with(machine_dir) {
+        if !is_confined_to_dir(src, machine_dir) {
             return Err(LabError::unsupported_with_hint(
                 "Archiving a machine with disks outside its own folder",
                 "Only machines Testlab created can be archived.",
@@ -921,7 +1088,7 @@ pub(crate) fn export_plan(xml: &str, machine_dir: &Path) -> LabResult<ExportPlan
         files.push((src.clone(), export_name(src)));
     }
     if let Some(nv) = &f.nvram
-        && nv.starts_with(machine_dir)
+        && is_confined_to_dir(nv, machine_dir)
     {
         files.push((nv.clone(), export_name(nv)));
     }
@@ -1023,7 +1190,7 @@ pub(crate) fn system_disk(xml: &str, machine_dir: &Path) -> LabResult<PathBuf> {
         .iter()
         .filter(|d| d.device == "disk")
         .find_map(|d| d.source.clone())
-        .filter(|s| s.starts_with(machine_dir))
+        .filter(|s| is_confined_to_dir(s, machine_dir))
         .ok_or_else(|| {
             LabError::unsupported_with_hint(
                 "Making a base image from a machine whose disk is outside its own folder",
@@ -1115,6 +1282,9 @@ pub(crate) fn import_blocking(
 ) -> LabResult<String> {
     let name = &export.backend_ref;
     validate_import_definition(export, &inner.cfg.name_prefix, &inner.cfg.instance_id)?;
+    // Validate ALL archive file names BEFORE creating directories, staging, or rollback tracking
+    // so a malicious absolute or `..` entry can NEVER trigger arbitrary host file deletion!
+    validate_export_filenames(&export.files)?;
     if conn.lookup_domain_by_name(name).is_ok() {
         return Err(LabError::conflict(
             format!("a machine called '{name}' already exists on the host"),
@@ -1152,15 +1322,12 @@ pub(crate) fn import_blocking(
         .map(|f| allocated_bytes(&src.join(f)).max(1))
         .collect();
     let total: u64 = sizes.iter().sum();
-    let build = || -> LabResult<()> {
+    let mut created_files: Vec<PathBuf> = Vec::with_capacity(export.files.len());
+    let build = |created_files: &mut Vec<PathBuf>| -> LabResult<()> {
         let mut done = 0u64;
         for (file, size) in export.files.iter().zip(&sizes) {
-            if file.contains('/') || file.starts_with('.') {
-                return Err(LabError::invalid(
-                    format!("the archive names an odd file: {file}"),
-                    None,
-                ));
-            }
+            let dst = mdir.join(file);
+            created_files.push(dst.clone());
             let before = done;
             let backing = base
                 .as_ref()
@@ -1168,7 +1335,7 @@ pub(crate) fn import_blocking(
                 .map(|(b, f)| (b.as_path(), f.as_str()));
             convert(
                 &src.join(file),
-                &mdir.join(file),
+                &dst,
                 &ConvertOpts {
                     compress: false,
                     backing,
@@ -1182,7 +1349,17 @@ pub(crate) fn import_blocking(
         let xml = export.definition.replace(DIR_PLACEHOLDER, &dir);
         let xml = strip_missing_media(&xml, std::path::Path::exists)?;
         let xml = rewrite_firmware_paths(&xml, &inner.firmware)?;
-        // Best-effort restore of bundled swtpm state (BitLocker is disabled; warn on error).
+        validate_import_restored_xml(
+            &xml,
+            name,
+            &mdir,
+            &inner.cfg.name_prefix,
+            &inner.cfg.instance_id,
+        )?;
+        conn.define_domain_xml_flags(&xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+            .map_err(|e| from_virt(&e, &format!("define '{name}'")))?;
+        // Best-effort restore of bundled swtpm state AFTER define succeeds so define failures
+        // never leak /var/lib/libvirt/swtpm/<uuid> directories.
         if let Some(uuid) = domain_uuid(&xml) {
             match restore_swtpm_state(src, Path::new(DEFAULT_SWTPM_DIR), &uuid) {
                 Ok(true) => tracing::info!(%name, "restored bundled swtpm state"),
@@ -1196,13 +1373,11 @@ pub(crate) fn import_blocking(
                 }
             }
         }
-        conn.define_domain_xml_flags(&xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
-            .map_err(|e| from_virt(&e, &format!("define '{name}'")))?;
         Ok(())
     };
-    if let Err(e) = build() {
-        for f in &export.files {
-            let _ = std::fs::remove_file(mdir.join(f));
+    if let Err(e) = build(&mut created_files) {
+        for f in &created_files {
+            let _ = std::fs::remove_file(f);
         }
         let _ = std::fs::remove_dir(&mdir);
         return Err(e);
@@ -1220,17 +1395,27 @@ pub(crate) fn discard_blocking(
 ) -> LabResult<()> {
     let name = &export.backend_ref;
     crate::guard::ensure_managed(name, &inner.cfg.name_prefix)?;
-    // Only an export of this labd's own machine.
+    // Only an export of this labd's own machine, and `<name>` MUST match `export.backend_ref`
+    // (ADR-0003: prevents redefining/undefining a different domain named in crafted XML).
     let facts = crate::inspect::parse_domain(&export.definition)?;
+    if facts.name != *name {
+        return Err(LabError::invalid(
+            format!(
+                "archive domain <name> '{}' does not match backend_ref '{name}'",
+                facts.name
+            ),
+            Some("Archive XML metadata must match its declared backend_ref."),
+        ));
+    }
     let class = crate::guard::classify(
-        name,
+        &facts.name,
         facts.testlab.as_ref(),
         &inner.cfg.name_prefix,
         &inner.cfg.instance_id,
     );
     if class != crate::guard::DomainClass::Ours
         || !export.definition.contains("<tpm")
-        || conn.lookup_domain_by_name(name).is_ok()
+        || conn.lookup_domain_by_name(&facts.name).is_ok()
     {
         return Ok(());
     }
@@ -1598,5 +1783,90 @@ mod tests {
         let err = validate_import_definition(&make_export("tl-a", "tl-a", ""), "tl-", "inst-1")
             .unwrap_err();
         assert_eq!(err.code(), "forbidden");
+    }
+
+    #[test]
+    fn storage_security_guards_reject_traversal_bad_filenames_and_utf8_tail_never_panics() {
+        // 1. validate_export_filenames rejects absolute, .., empty, leading dot, and duplicates.
+        assert!(validate_export_filenames(&["disk0.qcow2".into(), "VARS.qcow2".into()]).is_ok());
+        assert!(validate_export_filenames(&["/etc/passwd".into()]).is_err());
+        assert!(validate_export_filenames(&["../tl-victim/disk0.qcow2".into()]).is_err());
+        assert!(validate_export_filenames(&[".hidden".into()]).is_err());
+        assert!(validate_export_filenames(&[String::new()]).is_err());
+        assert!(validate_export_filenames(&["disk0.qcow2".into(), "disk0.qcow2".into()]).is_err());
+
+        // 2. export_plan and system_disk reject lexical `..` traversal bypass.
+        let traversal_xml = "<domain type='kvm'><name>tl-a</name><devices>\
+            <disk type='file' device='disk'>\
+            <source file='/data/machines/tl-a/../tl-b/disk0.qcow2'/>\
+            <target dev='vda'/></disk></devices></domain>";
+        assert!(export_plan(traversal_xml, Path::new("/data/machines/tl-a")).is_err());
+        assert!(system_disk(traversal_xml, Path::new("/data/machines/tl-a")).is_err());
+
+        // 3. validate_import_restored_xml rejects external disks, .. escape, and raw block devices.
+        let mdir = Path::new("/data/machines/tl-a");
+        let make_xml = |disk_el: &str| {
+            format!(
+                "<domain type='kvm'><name>tl-a</name><metadata>\
+                 <testlab:machine xmlns:testlab='{}' os='linux' instance='inst-1'/>\
+                 </metadata><devices>{disk_el}</devices></domain>",
+                crate::xml::TESTLAB_NS
+            )
+        };
+        assert!(
+            validate_import_restored_xml(
+                &make_xml(
+                    "<disk type='file' device='disk'><source file='/data/machines/tl-a/disk0.qcow2'/><target dev='vda'/></disk>"
+                ),
+                "tl-a",
+                mdir,
+                "tl-",
+                "inst-1",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_import_restored_xml(
+                &make_xml(
+                    "<disk type='file' device='disk'><source file='/data/machines/tl-other/disk0.qcow2'/><target dev='vda'/></disk>"
+                ),
+                "tl-a",
+                mdir,
+                "tl-",
+                "inst-1",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_import_restored_xml(
+                &make_xml(
+                    "<disk type='file' device='disk'><source file='/data/machines/tl-a/../tl-other/disk0.qcow2'/><target dev='vda'/></disk>"
+                ),
+                "tl-a",
+                mdir,
+                "tl-",
+                "inst-1",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_import_restored_xml(
+                &make_xml(
+                    "<disk type='block' device='disk'><source dev='/dev/null'/><target dev='vda'/></disk>"
+                ),
+                "tl-a",
+                mdir,
+                "tl-",
+                "inst-1",
+            )
+            .is_err()
+        );
+
+        // 4. trim_progress_tail handles multi-byte UTF-8 without panicking on char boundary.
+        let mut tail = "é".repeat(300);
+        tail.push_str(" (50.00/100%)");
+        trim_progress_tail(&mut tail);
+        assert!(tail.len() <= 64);
+        assert_eq!(parse_progress(&tail), Some(0.5));
     }
 }

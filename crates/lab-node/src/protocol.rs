@@ -1219,6 +1219,10 @@ mod tests {
         let cases = [
             (RpcError::not_found("vm-1"), "not_found"),
             (RpcError::invalid("bad", Some("fix")), "invalid"),
+            (
+                RpcError::forbidden("not ours", Some("check instance")),
+                "forbidden",
+            ),
             (RpcError::capacity("full", None), "capacity"),
             (RpcError::conflict("busy", None), "conflict"),
             (RpcError::unsupported("snap", None), "unsupported"),
@@ -1230,5 +1234,15 @@ mod tests {
             let lab: LabError = err.into();
             assert_eq!(lab.code(), expected_code);
         }
+
+        // Verify LabError::Forbidden survives a full wire round-trip without collapsing to Backend.
+        let orig = LabError::forbidden("ADR-0003 ownership mismatch", Some("Use owning instance"));
+        let wire: RpcError = RpcError::from(&orig);
+        assert_eq!(wire.code, RpcErrorCode::Forbidden);
+        let json = serde_json::to_string(&wire).unwrap();
+        let decoded: RpcError = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.code, RpcErrorCode::Forbidden);
+        let round_tripped = decoded.into_lab_error();
+        assert_eq!(round_tripped.code(), "forbidden");
     }
 }

@@ -8,6 +8,7 @@ mod process;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,12 +20,12 @@ use lab_core::{
 
 pub use parse::{
     SNAP_SEPARATOR, TartGetInfo, TartListEntry, is_snapshot_clone, is_vm_limit_error,
-    parse_vnc_url_line, snap_vm_name, validate_safe_ident,
+    parse_vnc_url_line, snap_vm_name, validate_safe_ident, validate_vm_ident,
 };
 
 use parse::map_tart_state;
 use process::VncRuntime;
-pub(crate) use process::{create_private_file, ensure_private_dir};
+pub(crate) use process::{create_private_file, ensure_private_dir, open_regular_nofollow_sync};
 
 use crate::node::config::{NetworkMode, NodeConfig, VncMode};
 use crate::{ConsoleInfo, MAX_MACOS_CONCURRENT_VMS, RpcError, lock_unpoison};
@@ -172,6 +173,7 @@ pub struct RealTartRunner {
     suspendable: bool,
     tart_home: Option<PathBuf>,
     running: Arc<Mutex<HashMap<String, VncRuntime>>>,
+    next_run_id: AtomicU64,
 }
 
 impl RealTartRunner {
@@ -186,6 +188,7 @@ impl RealTartRunner {
             suspendable: config.suspendable,
             tart_home: None,
             running: Arc::new(Mutex::new(HashMap::new())),
+            next_run_id: AtomicU64::new(1),
         }
     }
 
@@ -208,13 +211,22 @@ impl TartRunner for RealTartRunner {
             if entry.source != "local" || is_snapshot_clone(&entry.name) {
                 continue;
             }
-            let ownership = match self.read_meta(&entry.name) {
-                Some(meta) if meta.instance_id == labd_instance_id => Ownership::Ours,
-                Some(_) => {
+            let ownership = match self.read_meta(&entry.name).await {
+                Ok(Some(meta)) if meta.instance_id == labd_instance_id => Ownership::Ours,
+                Ok(Some(_)) => {
                     // Owned by a different labd instance (ADR-0003): omit completely.
                     continue;
                 }
-                None => Ownership::Unmanaged,
+                Ok(None) => Ownership::Unmanaged,
+                Err(err) => {
+                    // ADR-0003 fail-closed: never downgrade corrupt/unreadable metadata to Unmanaged.
+                    tracing::error!(
+                        vm = %entry.name,
+                        error = %err.message,
+                        "skipping Tart VM with unreadable or corrupt ownership metadata"
+                    );
+                    continue;
+                }
             };
 
             let (resources, state, os_hint, disk_used_bytes) =
@@ -271,8 +283,8 @@ impl TartRunner for RealTartRunner {
         backend_ref: &str,
         labd_instance_id: &str,
     ) -> Result<VmOwnership, RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
-        Ok(match self.read_meta(backend_ref) {
+        validate_vm_ident(backend_ref, "VM name")?;
+        Ok(match self.read_meta(backend_ref).await? {
             Some(meta) if meta.instance_id == labd_instance_id => VmOwnership::Ours,
             Some(meta) => VmOwnership::Foreign {
                 instance_id: meta.instance_id,
@@ -307,6 +319,7 @@ impl TartRunner for RealTartRunner {
     }
 
     async fn state(&self, backend_ref: &str) -> Result<MachineState, RpcError> {
+        validate_vm_ident(backend_ref, "VM name")?;
         let info = self.tart_get(backend_ref).await?;
         Ok(map_tart_state(&info.state, info.running))
     }
@@ -324,7 +337,7 @@ impl TartRunner for RealTartRunner {
     }
 
     async fn start(&self, backend_ref: &str, max_vms: u32) -> Result<(), RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
+        validate_vm_ident(backend_ref, "VM name")?;
         let info = self.tart_get(backend_ref).await?;
         if map_tart_state(&info.state, info.running) == MachineState::Running {
             return Ok(());
@@ -364,7 +377,7 @@ impl TartRunner for RealTartRunner {
     }
 
     async fn reboot(&self, backend_ref: &str) -> Result<(), RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
+        validate_vm_ident(backend_ref, "VM name")?;
         let out = self
             .exec(
                 backend_ref,
@@ -383,8 +396,8 @@ impl TartRunner for RealTartRunner {
     }
 
     async fn delete(&self, backend_ref: &str) -> Result<(), RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
-        if self.read_meta(backend_ref).is_none() {
+        validate_vm_ident(backend_ref, "VM name")?;
+        if self.read_meta(backend_ref).await?.is_none() {
             return Err(RpcError::forbidden(
                 format!("'{backend_ref}' is not managed by Testlab and will not be deleted"),
                 Some("Only Tart VMs created by Testlab may be deleted."),
@@ -393,10 +406,33 @@ impl TartRunner for RealTartRunner {
         if let Ok(st) = self.state(backend_ref).await
             && st != MachineState::Stopped
         {
-            let _ = self.stop(backend_ref, true, 5).await;
+            self.stop(backend_ref, true, 5).await?;
         }
 
-        // Remove any APFS copy-on-write snapshot clones associated with this VM.
+        // Delete the primary VM FIRST and verify `tart delete` succeeds BEFORE wiping ownership
+        // metadata or APFS snapshots, so a failed `tart delete` never strands an unmanaged VM.
+        let out = self
+            .run_tart(
+                &["delete".into(), backend_ref.to_owned()],
+                Duration::from_secs(60),
+            )
+            .await?;
+        let mut not_found_err = None;
+        if out.exit_code != 0 {
+            let msg = out.stderr.trim();
+            if msg.to_ascii_lowercase().contains("does not exist")
+                || msg.to_ascii_lowercase().contains("not found")
+            {
+                not_found_err = Some(RpcError::not_found(backend_ref));
+            } else {
+                return Err(RpcError::backend(
+                    format!("`tart delete {backend_ref}` failed: {msg}"),
+                    None,
+                ));
+            }
+        }
+
+        // Now that the primary VM is gone, remove its APFS snapshot clones and local metadata.
         if let Ok(entries) = self.tart_list_raw().await {
             let prefix = format!("{backend_ref}{SNAP_SEPARATOR}");
             for e in entries {
@@ -407,30 +443,14 @@ impl TartRunner for RealTartRunner {
                 }
             }
         }
-
-        let out = self
-            .run_tart(
-                &["delete".into(), backend_ref.to_owned()],
-                Duration::from_secs(60),
-            )
-            .await?;
         let _ = tokio::fs::remove_file(self.meta_path(backend_ref)).await;
         let _ = tokio::fs::remove_dir_all(self.snap_dir(backend_ref)).await;
         if let Ok(dir) = self.checked_staging_dir(backend_ref) {
             let _ = tokio::fs::remove_dir_all(dir).await;
         }
 
-        if out.exit_code != 0 {
-            let msg = out.stderr.trim();
-            if msg.to_ascii_lowercase().contains("does not exist")
-                || msg.to_ascii_lowercase().contains("not found")
-            {
-                return Err(RpcError::not_found(backend_ref));
-            }
-            return Err(RpcError::backend(
-                format!("`tart delete {backend_ref}` failed: {msg}"),
-                None,
-            ));
+        if let Some(err) = not_found_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -561,7 +581,7 @@ impl TartRunner for RealTartRunner {
     }
 
     async fn resize(&self, backend_ref: &str, resources: &Resources) -> Result<(), RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
+        validate_vm_ident(backend_ref, "VM name")?;
         let info = self.tart_get(backend_ref).await?;
         let st = map_tart_state(&info.state, info.running);
         if st == MachineState::Hibernated {

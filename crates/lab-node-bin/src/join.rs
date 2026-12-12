@@ -150,6 +150,47 @@ pub fn local_hostname() -> String {
     }
 }
 
+/// Origin-pin `NodeJoinResponse.ws_url` against the operator-supplied `http_base` server URL.
+///
+/// Enforces matching `(host, port)` and requires `wss://` whenever `http_base` uses `https://`
+/// so a compromised response or misconfigured proxy cannot redirect `node_token` and
+/// `CF-Access-Client-Secret` to an attacker-controlled or unintended origin.
+pub fn pin_ws_url_to_server(
+    http_base: &str,
+    joined_ws_url: &str,
+    insecure_http: bool,
+) -> anyhow::Result<String> {
+    if joined_ws_url.trim().is_empty() {
+        return server_url_to_ws_url(http_base, insecure_http);
+    }
+    let validated = crate::config::validate_server_url(joined_ws_url, insecure_http)?;
+    let base = reqwest::Url::parse(http_base)
+        .with_context(|| format!("invalid server URL {http_base:?}"))?;
+    let ws = reqwest::Url::parse(&validated)
+        .with_context(|| format!("invalid WebSocket URL {validated:?}"))?;
+
+    match (base.scheme(), ws.scheme()) {
+        ("https", "wss") | ("http", "ws" | "wss") => {}
+        ("https", other) => {
+            bail!(
+                "refusing WebSocket scheme {other:?} returned by controller for HTTPS server {http_base:?}; expected wss://"
+            );
+        }
+        (_, other) => {
+            bail!("refusing non-WebSocket scheme {other:?} in controller ws_url {validated:?}");
+        }
+    }
+
+    if ws.host_str() != base.host_str()
+        || ws.port_or_known_default() != base.port_or_known_default()
+    {
+        bail!(
+            "controller returned ws_url {validated:?} whose origin does not match server URL {http_base:?}"
+        );
+    }
+    Ok(validated)
+}
+
 /// Run the full `lab-node join` onboarding flow.
 pub async fn run_join(
     opts: JoinOptions,
@@ -256,12 +297,9 @@ pub async fn run_join(
     cfg.validate()?;
     cfg.save(&opts.config_path)?;
 
-    // 4. Verify live WebSocket Hello -> Welcome handshake (15s bound).
-    let ws_url = if joined.ws_url.trim().is_empty() {
-        server_url_to_ws_url(&http_base, opts.insecure_http)?
-    } else {
-        crate::config::validate_server_url(&joined.ws_url, opts.insecure_http)?
-    };
+    // 4. Verify live WebSocket Hello -> Welcome handshake (15s bound), strictly origin-pinned to
+    //    `http_base` so `node_token` and `CF-Access-Client-Secret` are never sent to another host/port.
+    let ws_url = pin_ws_url_to_server(&http_base, &joined.ws_url, opts.insecure_http)?;
     let welcome_instance_id = verify_live_ws_handshake(
         &ws_url,
         &cfg.node_id,
@@ -362,7 +400,7 @@ pub async fn verify_live_ws_handshake(
         provider: local_provider_kind(),
         arch: std::env::consts::ARCH.to_owned(),
         supported_os: local_supported_os(),
-        capabilities: NodeCapabilities::default(),
+        capabilities: local_capabilities(),
         capacity: NodeCapacity {
             hostname: hostname.to_owned(),
             memory_total_mib: 0,
@@ -377,11 +415,15 @@ pub async fn verify_live_ws_handshake(
         },
     };
     let hello_text = serde_json::to_string(&hello)?;
-    ws.send(TungMessage::Text(hello_text.into()))
-        .await
-        .context("failed sending Hello frame")?;
+    tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        ws.send(TungMessage::Text(hello_text.into())),
+    )
+    .await
+    .context("timed out sending Hello frame")?
+    .context("failed sending Hello frame")?;
 
-    let welcome_msg = tokio::time::timeout(Duration::from_secs(15), async {
+    let welcome_msg = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         while let Some(frame) = ws.next().await {
             match frame.context("WebSocket read error during handshake")? {
                 TungMessage::Text(t) => return Ok(t.to_string()),
@@ -404,7 +446,7 @@ pub async fn verify_live_ws_handshake(
 
     let parsed: NodeMessage =
         serde_json::from_str(&welcome_msg).context("invalid Welcome JSON from controller")?;
-    let _ = ws.close(None).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), ws.close(None)).await;
 
     match parsed {
         NodeMessage::Welcome {
@@ -466,16 +508,14 @@ mod tests {
     #[tokio::test]
     async fn join_exchanges_token_writes_0600_and_verifies_live_ws_handshake() {
         // Spawn a tiny loopback mock controller serving POST /api/node/join and WS /api/node/ws.
-        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let http_addr = http_listener.local_addr().unwrap();
-
-        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ws_addr = ws_listener.local_addr().unwrap();
-        let ws_url = format!("ws://{ws_addr}/api/node/ws");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/api/node/ws");
 
         let ws_url_for_http = ws_url.clone();
-        let http_task = tokio::spawn(async move {
-            let (mut sock, _) = http_listener.accept().await.unwrap();
+        let server_task = tokio::spawn(async move {
+            // 1. Handle POST /api/node/join on the same origin as the WebSocket endpoint.
+            let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 4096];
             let n = sock.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
@@ -498,10 +538,10 @@ mod tests {
                 body
             );
             sock.write_all(resp.as_bytes()).await.unwrap();
-        });
+            drop(sock);
 
-        let ws_task = tokio::spawn(async move {
-            let (stream, _) = ws_listener.accept().await.unwrap();
+            // 2. Handle live WebSocket Hello -> Welcome handshake on the same origin.
+            let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_hdr_async(
                 stream,
                 |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
@@ -556,7 +596,7 @@ mod tests {
 
         let cfg = run_join(
             JoinOptions {
-                server_url: format!("http://{http_addr}"),
+                server_url: format!("http://{addr}"),
                 token: Some("labjoin_1234abcd_secret".into()),
                 token_stdin: false,
                 node_name: Some("Test KVM 1".into()),
@@ -580,8 +620,7 @@ mod tests {
         .await
         .unwrap();
 
-        http_task.await.unwrap();
-        ws_task.await.unwrap();
+        server_task.await.unwrap();
 
         assert_eq!(cfg.node_id, "kvm-test-1");
         assert_eq!(cfg.node_name, "Test KVM 1");
@@ -599,5 +638,56 @@ mod tests {
         }
         let output = String::from_utf8(out).unwrap();
         assert!(output.contains("labd-inst-uuid-1"), "{output}");
+    }
+
+    #[test]
+    fn pin_ws_url_rejects_foreign_host_port_and_tls_downgrade() {
+        // Exact same origin passes.
+        assert_eq!(
+            pin_ws_url_to_server(
+                "https://lab.example:8443",
+                "wss://lab.example:8443/api/node/ws",
+                false
+            )
+            .unwrap(),
+            "wss://lab.example:8443/api/node/ws"
+        );
+        // Empty ws_url derives from server_url.
+        assert_eq!(
+            pin_ws_url_to_server("https://lab.example", "", false).unwrap(),
+            "wss://lab.example/api/node/ws"
+        );
+        // Foreign host rejected.
+        assert!(
+            pin_ws_url_to_server(
+                "https://lab.example",
+                "wss://attacker.example/api/node/ws",
+                false
+            )
+            .is_err()
+        );
+        // Different port rejected.
+        assert!(
+            pin_ws_url_to_server(
+                "https://lab.example:8443",
+                "wss://lab.example:9443/api/node/ws",
+                false
+            )
+            .is_err()
+        );
+        // TLS downgrade (https -> ws) rejected even when insecure_http=true.
+        assert!(
+            pin_ws_url_to_server("https://lab.example", "ws://lab.example/api/node/ws", true)
+                .is_err()
+        );
+        // Loopback hijack rejected.
+        assert!(
+            pin_ws_url_to_server(
+                "https://lab.example",
+                "ws://127.0.0.1:7610/api/node/ws",
+                true
+            )
+            .is_err()
+        );
     }
 }

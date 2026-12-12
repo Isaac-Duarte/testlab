@@ -190,6 +190,25 @@ impl Default for WorkerConfig {
 
 impl WorkerConfig {
     /// Load configuration from `path` and apply `LAB_NODE_*` environment overrides WITHOUT
+    /// validating yet, returning `Ok(None)` ONLY when `path` does not exist.
+    ///
+    /// Parse errors and non-`NotFound` I/O errors (such as permission denied) are propagated so
+    /// callers never silently ignore a corrupt or unreadable config file.
+    pub fn load_optional_unvalidated(path: &Path) -> anyhow::Result<Option<Self>> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to read config {}", path.display()));
+            }
+        };
+        let mut cfg: Self =
+            toml::from_str(&text).with_context(|| format!("invalid TOML in {}", path.display()))?;
+        cfg.apply_env(|k| std::env::var(k).ok())?;
+        Ok(Some(cfg))
+    }
+
+    /// Load configuration from `path` and apply `LAB_NODE_*` environment overrides WITHOUT
     /// validating yet, so callers can layer CLI overrides (e.g. `--insecure-http`) before
     /// invoking [`Self::validate`].
     pub fn load_unvalidated(path: &Path) -> anyhow::Result<Self> {

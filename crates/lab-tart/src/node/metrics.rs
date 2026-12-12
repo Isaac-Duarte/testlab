@@ -134,8 +134,17 @@ fn nearest_existing_dir(path: &Path) -> &Path {
     cur
 }
 
+const METRICS_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).output().await.ok()?;
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(METRICS_CMD_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())

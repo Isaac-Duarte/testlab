@@ -70,6 +70,7 @@ pub use seed::{
 };
 pub use session::{
     NodeSession, NodeSessionConfig, NodeSessionSnapshot, OpenedStream, RpcOptions, StreamEvent,
+    StreamReader, StreamWriter,
 };
 pub use ssrf::{
     SafeDnsResolver, build_download_client, build_download_client_with_user_agent,

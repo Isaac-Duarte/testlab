@@ -245,15 +245,18 @@ pub async fn dispatch(
             .map(|_| 0)
         }
         Command::Doctor(args) => {
-            let data_dir = cli
-                .data_dir
-                .clone()
-                .or_else(|| {
-                    WorkerConfig::load_unvalidated(&config_path)
-                        .ok()
-                        .map(|c| c.data_dir)
-                })
-                .unwrap_or_else(default_data_dir);
+            let data_dir = if let Some(dir) = cli.data_dir.clone() {
+                dir
+            } else {
+                match WorkerConfig::load_optional_unvalidated(&config_path) {
+                    Ok(Some(c)) => c.data_dir,
+                    Ok(None) => default_data_dir(),
+                    Err(e) => {
+                        let _ = writeln!(err_out, "error: {e:#}");
+                        return 1;
+                    }
+                }
+            };
             let color = std::io::stdout().is_terminal() && !args.json;
             doctor::run_doctor(&data_dir, args.json, color, out).await
         }
@@ -270,13 +273,16 @@ pub async fn dispatch(
             ServiceAction::Install {
                 dry_run,
                 with_docker_user,
-            } => {
-                let mut cfg = WorkerConfig::load_unvalidated(&config_path).unwrap_or_default();
-                cli.apply_overrides(&mut cfg);
-                service::install_service(&config_path, &cfg, dry_run, with_docker_user, out)
-                    .await
-                    .map(|()| 0)
-            }
+            } => match WorkerConfig::load_optional_unvalidated(&config_path) {
+                Ok(maybe_cfg) => {
+                    let mut cfg = maybe_cfg.unwrap_or_default();
+                    cli.apply_overrides(&mut cfg);
+                    service::install_service(&config_path, &cfg, dry_run, with_docker_user, out)
+                        .await
+                        .map(|()| 0)
+                }
+                Err(e) => Err(e),
+            },
             ServiceAction::Uninstall { dry_run } => {
                 service::uninstall_service(dry_run, out).await.map(|()| 0)
             }
@@ -401,5 +407,36 @@ mod tests {
         cli.apply_overrides(&mut loaded);
         loaded.validate().unwrap();
         assert!(loaded.insecure_http);
+    }
+
+    #[tokio::test]
+    async fn service_install_rejects_malformed_config_instead_of_using_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(&cfg_path, "data_dir = [unclosed").unwrap();
+
+        let cli = Cli::try_parse_from([
+            "lab-node",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "service",
+            "install",
+            "--dry-run",
+        ])
+        .unwrap();
+        let mut stdin = Cursor::new(b"" as &[u8]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = dispatch(
+            cli,
+            &mut stdin,
+            &mut out,
+            &mut err,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(code, 1, "malformed config must fail service install");
+        let stderr = String::from_utf8_lossy(&err);
+        assert!(stderr.contains("invalid TOML"), "{stderr}");
     }
 }

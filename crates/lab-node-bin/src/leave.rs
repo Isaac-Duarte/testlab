@@ -33,21 +33,19 @@ pub async fn run_leave_with_overrides(
     dry_run: bool,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    let loaded = WorkerConfig::load_unvalidated(config_path)
-        .and_then(|mut cfg| {
-            if let Some(ca) = ca_cert_override {
-                cfg.ca_cert = Some(ca.to_path_buf());
-            }
-            if insecure_http_override {
-                cfg.insecure_http = true;
-            }
-            cfg.validate()?;
-            Ok(cfg)
-        })
-        .ok();
+    let mut loaded = WorkerConfig::load_optional_unvalidated(config_path)?.map(|mut cfg| {
+        if let Some(ca) = ca_cert_override {
+            cfg.ca_cert = Some(ca.to_path_buf());
+        }
+        if insecure_http_override {
+            cfg.insecure_http = true;
+        }
+        cfg
+    });
 
-    if let Some(cfg) = &loaded
+    if let Some(cfg) = &mut loaded
         && !dry_run
+        && cfg.validate().is_ok()
         && let (Ok(base), Ok(token), Ok(client)) = (
             cfg.http_base_url(),
             cfg.load_token(),
@@ -92,7 +90,7 @@ pub async fn run_leave_with_overrides(
                 "# Would remove token file {}",
                 cfg.token_file.display()
             )?;
-        } else if cfg.token_file.exists() {
+        } else if std::fs::symlink_metadata(&cfg.token_file).is_ok() {
             std::fs::remove_file(&cfg.token_file)
                 .with_context(|| format!("failed to remove {}", cfg.token_file.display()))?;
             writeln!(out, "Removed token file {}", cfg.token_file.display())?;
@@ -101,7 +99,7 @@ pub async fn run_leave_with_overrides(
 
     if dry_run {
         writeln!(out, "# Would remove config file {}", config_path.display())?;
-    } else if config_path.exists() {
+    } else if std::fs::symlink_metadata(config_path).is_ok() {
         std::fs::remove_file(config_path)
             .with_context(|| format!("failed to remove {}", config_path.display()))?;
         writeln!(out, "Removed config file {}", config_path.display())?;
@@ -150,5 +148,26 @@ mod tests {
             b"precious-vm-data",
             "VM disk data must never be touched by leave"
         );
+    }
+
+    #[tokio::test]
+    async fn leave_surfaces_malformed_config_instead_of_orphaning_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let tok_path = tmp.path().join("node.token");
+        write_secret_file_0600(&tok_path, "labnode_12345678_secret").unwrap();
+        std::fs::write(&cfg_path, "server_url = [broken toml").unwrap();
+
+        let mut out = Vec::new();
+        let err = run_leave(&cfg_path, true, false, &mut out)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("invalid TOML"),
+            "expected TOML error, got: {err:#}"
+        );
+        // Neither file was deleted on parse failure.
+        assert!(cfg_path.exists());
+        assert!(tok_path.exists());
     }
 }

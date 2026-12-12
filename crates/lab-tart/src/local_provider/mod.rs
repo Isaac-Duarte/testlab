@@ -422,7 +422,7 @@ impl Provider for LocalTartProvider {
             .await
             .map_err(tart_err_to_lab)?;
         let staged = stage_dir.join(format!("pull-{}.tmp", Uuid::new_v4().simple()));
-        let bytes = match self
+        let _bytes = match self
             .runner
             .pull_to_staged_file(backend_ref, guest_path, &staged)
             .await
@@ -434,21 +434,47 @@ impl Provider for LocalTartProvider {
             }
         };
 
-        let copy_res = if tokio::fs::rename(&staged, local).await.is_ok() {
-            Ok(())
-        } else {
-            let res = tokio::fs::copy(&staged, local).await.map(|_| ());
-            let _ = tokio::fs::remove_file(&staged).await;
-            res
-        };
-        if let Err(e) = copy_res {
-            let _ = tokio::fs::remove_file(&staged).await;
-            return Err(LabError::backend(
-                format!("couldn't move pulled Tart file to {}: {e}", local.display()),
-                None,
-            ));
+        let staged_read = staged.clone();
+        let dest_path = local.to_path_buf();
+        let copy_res = tokio::task::spawn_blocking(move || -> Result<u64, crate::RpcError> {
+            // Open staged file with O_NOFOLLOW + fstat regular-file verification instead of
+            // renaming/copying by path, defeating guest-to-host VirtioFS symlink attacks.
+            let (mut src_file, _meta) =
+                crate::node::runner::open_regular_nofollow_sync(&staged_read)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut dst_file = opts.open(&dest_path).map_err(|e| {
+                crate::RpcError::backend(
+                    format!(
+                        "couldn't write pulled Tart file to {}: {e}",
+                        dest_path.display()
+                    ),
+                    None,
+                )
+            })?;
+            let copied = std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
+                crate::RpcError::backend(
+                    format!(
+                        "couldn't copy pulled Tart file to {}: {e}",
+                        dest_path.display()
+                    ),
+                    None,
+                )
+            })?;
+            Ok(copied)
+        })
+        .await
+        .map_err(|e| LabError::backend(format!("pull copy task panicked: {e}"), None))?;
+        let _ = tokio::fs::remove_file(&staged).await;
+        match copy_res {
+            Ok(copied) => Ok(copied),
+            Err(e) => Err(tart_err_to_lab(e)),
         }
-        Ok(bytes)
     }
 
     async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {

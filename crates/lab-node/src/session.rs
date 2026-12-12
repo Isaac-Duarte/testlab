@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,10 @@ use crate::protocol::{
 const CONTROL_QUEUE_CAP: usize = 256;
 /// Bounded outbound bulk data queue (binary stream chunks and in-band clean end-of-stream markers).
 const DATA_QUEUE_CAP: usize = 256;
+/// Bounded per-RPC update queue (`RpcProgress`/`RpcLog`) to prevent OOM `DoS` from noisy workers.
+const RPC_UPDATES_QUEUE_CAP: usize = 512;
+/// Maximum wait when sending a clean `StreamClose` frame on a potentially wedged socket.
+const STREAM_CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Server-side configuration for a [`NodeSession`] bound to one authenticated node identity.
 #[derive(Debug, Clone)]
@@ -159,7 +163,8 @@ enum RpcUpdate {
 
 struct PendingRpc {
     reply_tx: oneshot::Sender<Result<NodeRpcResult, RpcError>>,
-    updates_tx: Option<mpsc::UnboundedSender<RpcUpdate>>,
+    updates_tx: Option<mpsc::Sender<RpcUpdate>>,
+    dropped_updates: Arc<AtomicU64>,
 }
 
 struct StreamSlot {
@@ -167,6 +172,59 @@ struct StreamSlot {
     events_tx: mpsc::UnboundedSender<StreamEvent>,
     send_credits: Arc<Semaphore>,
     inbound_queued: Arc<AtomicU64>,
+    fin_seen: bool,
+}
+
+struct PendingRpcGuard {
+    id: u64,
+    pending_rpcs: RpcMap,
+    control_tx: mpsc::Sender<WsFrame>,
+    armed: bool,
+}
+
+impl PendingRpcGuard {
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingRpcGuard {
+    fn drop(&mut self) {
+        if self.armed && lock_unpoison(&self.pending_rpcs).remove(&self.id).is_some() {
+            try_send_json(&self.control_tx, &NodeMessage::RpcCancel { id: self.id });
+        }
+    }
+}
+
+struct OpeningStreamGuard {
+    stream_id: u32,
+    streams: StreamMap,
+    control_tx: mpsc::Sender<WsFrame>,
+    armed: bool,
+}
+
+impl OpeningStreamGuard {
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OpeningStreamGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(slot) = lock_unpoison(&self.streams).remove(&self.stream_id)
+        {
+            slot.send_credits.close();
+            try_send_json(
+                &self.control_tx,
+                &NodeMessage::StreamClose {
+                    stream_id: self.stream_id,
+                    bytes_transferred: None,
+                    error: Some(RpcError::cancelled("Stream open cancelled")),
+                },
+            );
+        }
+    }
 }
 
 type RpcMap = Arc<Mutex<HashMap<u64, PendingRpc>>>;
@@ -236,6 +294,7 @@ pub struct NodeSession {
     next_session_id: AtomicU64,
     next_rpc_id: AtomicU64,
     next_stream_id: AtomicU32,
+    dropped_rpc_updates: AtomicU64,
 }
 
 impl NodeSession {
@@ -262,7 +321,13 @@ impl NodeSession {
             next_session_id: AtomicU64::new(1),
             next_rpc_id: AtomicU64::new(1),
             next_stream_id: AtomicU32::new(1),
+            dropped_rpc_updates: AtomicU64::new(0),
         }
+    }
+
+    /// Total `RpcProgress`/`RpcLog` updates dropped due to bounded queue saturation.
+    pub fn dropped_rpc_updates(&self) -> u64 {
+        self.dropped_rpc_updates.load(Ordering::Relaxed)
     }
 
     /// Configured authoritative node id.
@@ -373,29 +438,47 @@ impl NodeSession {
         let id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, mut reply_rx) = oneshot::channel();
         let (updates_tx, mut updates_rx) = if opts.on_progress.is_some() || opts.on_log.is_some() {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(RPC_UPDATES_QUEUE_CAP);
             (Some(tx), Some(rx))
         } else {
             (None, None)
         };
+        let dropped_updates = Arc::new(AtomicU64::new(0));
 
         lock_unpoison(&session.pending_rpcs).insert(
             id,
             PendingRpc {
                 reply_tx,
                 updates_tx,
+                dropped_updates: dropped_updates.clone(),
             },
         );
+        let mut guard = PendingRpcGuard {
+            id,
+            pending_rpcs: session.pending_rpcs.clone(),
+            control_tx: session.control_tx.clone(),
+            armed: true,
+        };
 
         let req = NodeMessage::RpcRequest {
             id,
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             op,
         };
-        let text = serde_json::to_string(&req)
-            .map_err(|e| LabError::backend(format!("failed to encode node RPC: {e}"), None))?;
+        let text = match serde_json::to_string(&req) {
+            Ok(t) => t,
+            Err(e) => {
+                guard.disarm();
+                lock_unpoison(&session.pending_rpcs).remove(&id);
+                return Err(LabError::backend(
+                    format!("failed to encode node RPC: {e}"),
+                    None,
+                ));
+            }
+        };
 
         if session.control_tx.send(WsFrame::Text(text)).await.is_err() {
+            guard.disarm();
             lock_unpoison(&session.pending_rpcs).remove(&id);
             return Err(self.offline_error());
         }
@@ -421,10 +504,21 @@ impl NodeSession {
                     }
                 }
                 res = &mut reply_rx => {
+                    guard.disarm();
+                    lock_unpoison(&session.pending_rpcs).remove(&id);
                     if let Some(rx) = updates_rx.as_mut() {
                         while let Ok(update) = rx.try_recv() {
                             dispatch_rpc_update(&opts, update);
                         }
+                    }
+                    let dropped = dropped_updates.load(Ordering::Relaxed);
+                    if dropped > 0 {
+                        tracing::warn!(
+                            node_id = %self.config.node_id,
+                            rpc_id = id,
+                            dropped,
+                            "dropped excess RPC progress/log updates because receiver queue was full"
+                        );
                     }
                     return match res {
                         Ok(Ok(val)) => Ok(val),
@@ -441,16 +535,18 @@ impl NodeSession {
                         None => std::future::pending().await,
                     }
                 } => {
+                    guard.disarm();
                     lock_unpoison(&session.pending_rpcs).remove(&id);
-                    let _ = send_json(&session.control_tx, &NodeMessage::RpcCancel { id }).await;
+                    try_send_json(&session.control_tx, &NodeMessage::RpcCancel { id });
                     return Err(LabError::backend(
                         format!("Request on node '{}' was cancelled", self.config.node_id),
                         None,
                     ));
                 }
                 () = &mut deadline => {
+                    guard.disarm();
                     lock_unpoison(&session.pending_rpcs).remove(&id);
-                    let _ = send_json(&session.control_tx, &NodeMessage::RpcCancel { id }).await;
+                    try_send_json(&session.control_tx, &NodeMessage::RpcCancel { id });
                     return Err(LabError::backend(
                         format!(
                             "Node '{}' did not answer within {}s",
@@ -485,53 +581,89 @@ impl NodeSession {
                 events_tx,
                 send_credits: send_credits.clone(),
                 inbound_queued: inbound_queued.clone(),
+                fin_seen: false,
             },
         );
+        let mut guard = OpeningStreamGuard {
+            stream_id,
+            streams: session.streams.clone(),
+            control_tx: session.control_tx.clone(),
+            armed: true,
+        };
 
         let open_msg = NodeMessage::StreamOpen { stream_id, target };
-        let text = serde_json::to_string(&open_msg).map_err(|e| {
-            lock_unpoison(&session.streams).remove(&stream_id);
-            LabError::backend(format!("failed to encode StreamOpen: {e}"), None)
-        })?;
+        let text = match serde_json::to_string(&open_msg) {
+            Ok(t) => t,
+            Err(e) => {
+                guard.disarm();
+                lock_unpoison(&session.streams).remove(&stream_id);
+                return Err(LabError::backend(
+                    format!("failed to encode StreamOpen: {e}"),
+                    None,
+                ));
+            }
+        };
 
         if session.control_tx.send(WsFrame::Text(text)).await.is_err() {
+            guard.disarm();
             lock_unpoison(&session.streams).remove(&stream_id);
             return Err(self.offline_error());
         }
 
         match tokio::time::timeout(open_timeout, ready_rx).await {
-            Ok(Ok(Ok(()))) => Ok(OpenedStream {
-                stream_id,
-                node_id: self.config.node_id.clone(),
-                control_tx: session.control_tx,
-                data_tx: session.data_tx,
-                events_rx,
-                send_credits,
-                inbound_queued,
-                credit_window,
-                unacked_rx_bytes: 0,
-                streams: session.streams,
-                closed: false,
-            }),
+            Ok(Ok(Ok(()))) => {
+                guard.disarm();
+                let closer = Arc::new(StreamCloseGuard {
+                    stream_id,
+                    control_tx: session.control_tx.clone(),
+                    data_tx: session.data_tx.clone(),
+                    send_credits: send_credits.clone(),
+                    streams: session.streams,
+                    closed: AtomicBool::new(false),
+                });
+                Ok(OpenedStream {
+                    writer: StreamWriter {
+                        stream_id,
+                        node_id: self.config.node_id.clone(),
+                        data_tx: session.data_tx,
+                        send_credits,
+                        credit_window,
+                        closer: closer.clone(),
+                    },
+                    reader: StreamReader {
+                        stream_id,
+                        control_tx: session.control_tx,
+                        events_rx,
+                        inbound_queued,
+                        credit_window,
+                        unacked_rx_bytes: 0,
+                        _closer: closer,
+                    },
+                })
+            }
             Ok(Ok(Err(rpc_err))) => {
+                guard.disarm();
                 lock_unpoison(&session.streams).remove(&stream_id);
                 Err(rpc_err.into_lab_error())
             }
             Ok(Err(_)) => {
+                guard.disarm();
                 lock_unpoison(&session.streams).remove(&stream_id);
                 Err(self.offline_error())
             }
             Err(_) => {
-                lock_unpoison(&session.streams).remove(&stream_id);
-                let _ = send_json(
+                guard.disarm();
+                if let Some(slot) = lock_unpoison(&session.streams).remove(&stream_id) {
+                    slot.send_credits.close();
+                }
+                try_send_json(
                     &session.control_tx,
                     &NodeMessage::StreamClose {
                         stream_id,
                         bytes_transferred: None,
                         error: Some(RpcError::timeout("Stream open timed out", None)),
                     },
-                )
-                .await;
+                );
                 Err(LabError::backend(
                     format!("Timed out opening stream to node '{}'", self.config.node_id),
                     Some("Check that the worker node is online and retry."),
@@ -891,19 +1023,31 @@ impl NodeSession {
                 }
             }
             NodeMessage::RpcProgress { id, progress } => {
-                let tx = lock_unpoison(&session.pending_rpcs)
-                    .get(&id)
-                    .and_then(|p| p.updates_tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.send(RpcUpdate::Progress(progress.clamp(0.0, 1.0)));
+                let target = lock_unpoison(&session.pending_rpcs).get(&id).and_then(|p| {
+                    p.updates_tx
+                        .clone()
+                        .map(|tx| (tx, p.dropped_updates.clone()))
+                });
+                if let Some((tx, dropped)) = target
+                    && let Err(mpsc::error::TrySendError::Full(_)) =
+                        tx.try_send(RpcUpdate::Progress(progress.clamp(0.0, 1.0)))
+                {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                    self.dropped_rpc_updates.fetch_add(1, Ordering::Relaxed);
                 }
             }
             NodeMessage::RpcLog { id, message } => {
-                let tx = lock_unpoison(&session.pending_rpcs)
-                    .get(&id)
-                    .and_then(|p| p.updates_tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.send(RpcUpdate::Log(message));
+                let target = lock_unpoison(&session.pending_rpcs).get(&id).and_then(|p| {
+                    p.updates_tx
+                        .clone()
+                        .map(|tx| (tx, p.dropped_updates.clone()))
+                });
+                if let Some((tx, dropped)) = target
+                    && let Err(mpsc::error::TrySendError::Full(_)) =
+                        tx.try_send(RpcUpdate::Log(message))
+                {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                    self.dropped_rpc_updates.fetch_add(1, Ordering::Relaxed);
                 }
             }
             NodeMessage::RpcResponse { id, result } => {
@@ -927,9 +1071,17 @@ impl NodeSession {
                 }
             }
             NodeMessage::StreamFin { stream_id } => {
-                let tx = lock_unpoison(&session.streams)
-                    .get(&stream_id)
-                    .map(|s| s.events_tx.clone());
+                let tx = {
+                    let mut guard = lock_unpoison(&session.streams);
+                    guard.get_mut(&stream_id).and_then(|s| {
+                        if s.fin_seen {
+                            None
+                        } else {
+                            s.fin_seen = true;
+                            Some(s.events_tx.clone())
+                        }
+                    })
+                };
                 if let Some(tx) = tx
                     && tx.send(StreamEvent::Fin).is_err()
                 {
@@ -967,6 +1119,9 @@ impl NodeSession {
             tracing::warn!(node_id = %self.config.node_id, len = bytes.len(), "ignoring short binary frame");
             return;
         };
+        if payload.is_empty() {
+            return;
+        }
         let payload_len = payload.len() as u64;
         let max_buffered =
             u64::from(session.credit_window).saturating_add(MAX_STREAM_CHUNK_BYTES as u64);
@@ -1017,22 +1172,70 @@ impl NodeSession {
     }
 }
 
-/// Handle to an open bidirectional credit-controlled binary stream between `labd` and a worker.
-pub struct OpenedStream {
+struct StreamCloseGuard {
     stream_id: u32,
-    node_id: String,
     control_tx: mpsc::Sender<WsFrame>,
     data_tx: mpsc::Sender<WsFrame>,
-    events_rx: mpsc::UnboundedReceiver<StreamEvent>,
     send_credits: Arc<Semaphore>,
-    inbound_queued: Arc<AtomicU64>,
-    credit_window: u32,
-    unacked_rx_bytes: u64,
     streams: StreamMap,
-    closed: bool,
+    closed: AtomicBool,
 }
 
-impl OpenedStream {
+impl StreamCloseGuard {
+    async fn close(&self, error: Option<RpcError>) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.send_credits.close();
+        lock_unpoison(&self.streams).remove(&self.stream_id);
+        let lane = if error.is_some() {
+            &self.control_tx
+        } else {
+            &self.data_tx
+        };
+        let _ = tokio::time::timeout(
+            STREAM_CLOSE_SEND_TIMEOUT,
+            send_json(
+                lane,
+                &NodeMessage::StreamClose {
+                    stream_id: self.stream_id,
+                    bytes_transferred: None,
+                    error,
+                },
+            ),
+        )
+        .await;
+    }
+}
+
+impl Drop for StreamCloseGuard {
+    fn drop(&mut self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.send_credits.close();
+            lock_unpoison(&self.streams).remove(&self.stream_id);
+            try_send_json(
+                &self.control_tx,
+                &NodeMessage::StreamClose {
+                    stream_id: self.stream_id,
+                    bytes_transferred: None,
+                    error: None,
+                },
+            );
+        }
+    }
+}
+
+/// Outbound write half of a split [`OpenedStream`].
+pub struct StreamWriter {
+    stream_id: u32,
+    node_id: String,
+    data_tx: mpsc::Sender<WsFrame>,
+    send_credits: Arc<Semaphore>,
+    credit_window: u32,
+    closer: Arc<StreamCloseGuard>,
+}
+
+impl StreamWriter {
     /// Stream identifier carried in binary frames.
     pub const fn id(&self) -> u32 {
         self.stream_id
@@ -1045,24 +1248,29 @@ impl OpenedStream {
 
     /// Send a raw binary chunk, splitting to `<= min(MAX_STREAM_CHUNK_BYTES, credit_window)` and
     /// waiting on per-stream credits so bulk streams never saturate the shared WebSocket.
+    ///
+    /// Cancel-safe with respect to send credits: permits are only consumed once `data_tx` has
+    /// reserved capacity for the frame.
     pub async fn send_chunk(&self, data: &[u8]) -> LabResult<()> {
         let max_piece = MAX_STREAM_CHUNK_BYTES
             .min(self.credit_window as usize)
             .max(1);
         for piece in data.chunks(max_piece) {
             let need = u32::try_from(piece.len()).unwrap_or(u32::MAX);
-            let permit = self
+            let credit_permit = self
                 .send_credits
                 .acquire_many(need)
                 .await
                 .map_err(|_| offline_error(&self.node_id))?;
-            permit.forget();
-
-            let frame = encode_stream_frame(self.stream_id, piece);
-            self.data_tx
-                .send(WsFrame::Binary(frame))
+            let tx_permit = self
+                .data_tx
+                .reserve()
                 .await
                 .map_err(|_| offline_error(&self.node_id))?;
+
+            let frame = encode_stream_frame(self.stream_id, piece);
+            credit_permit.forget();
+            tx_permit.send(WsFrame::Binary(frame));
         }
         Ok(())
     }
@@ -1081,75 +1289,138 @@ impl OpenedStream {
         .map_err(|()| offline_error(&self.node_id))
     }
 
+    /// Explicitly close the stream and notify the worker node.
+    pub async fn close(self, error: Option<RpcError>) {
+        self.closer.close(error).await;
+    }
+}
+
+/// Inbound read half of a split [`OpenedStream`].
+pub struct StreamReader {
+    stream_id: u32,
+    control_tx: mpsc::Sender<WsFrame>,
+    events_rx: mpsc::UnboundedReceiver<StreamEvent>,
+    inbound_queued: Arc<AtomicU64>,
+    credit_window: u32,
+    unacked_rx_bytes: u64,
+    _closer: Arc<StreamCloseGuard>,
+}
+
+impl StreamReader {
+    /// Stream identifier carried in binary frames.
+    pub const fn id(&self) -> u32 {
+        self.stream_id
+    }
+
     /// Receive the next [`StreamEvent`] from the worker node (`None` once closed), automatically
     /// replenishing peer send credits via [`NodeMessage::StreamCredit`] as data is drained.
+    ///
+    /// Cancel-safe: pending credit flushes happen before popping from `events_rx` (reserving
+    /// `control_tx` capacity before decrementing `unacked_rx_bytes`), and post-pop flushes use
+    /// non-blocking `try_reserve` so dropping the future inside `tokio::select!` never loses data
+    /// or credits.
     pub async fn recv(&mut self) -> Option<StreamEvent> {
+        let threshold = (u64::from(self.credit_window) / 4).max(1);
+        if self.unacked_rx_bytes >= threshold {
+            self.flush_rx_credits().await;
+        }
         let ev = self.events_rx.recv().await?;
         if let StreamEvent::Data(ref bytes) = ev {
             let n = bytes.len() as u64;
             saturating_sub_atomic(&self.inbound_queued, n);
             self.unacked_rx_bytes = self.unacked_rx_bytes.saturating_add(n);
-            let threshold = (u64::from(self.credit_window) / 4).max(1);
             if self.unacked_rx_bytes >= threshold {
-                self.flush_rx_credits().await;
+                self.try_flush_rx_credits();
             }
         }
         Some(ev)
     }
 
-    async fn flush_rx_credits(&mut self) {
+    fn try_flush_rx_credits(&mut self) {
         while self.unacked_rx_bytes > 0 {
+            let Ok(permit) = self.control_tx.try_reserve() else {
+                break;
+            };
             let grant = u32::try_from(self.unacked_rx_bytes).unwrap_or(u32::MAX);
-            self.unacked_rx_bytes -= u64::from(grant);
             let msg = NodeMessage::StreamCredit {
                 stream_id: self.stream_id,
                 bytes: grant,
             };
-            if send_json(&self.control_tx, &msg).await.is_err() {
+            let Ok(text) = serde_json::to_string(&msg) else {
                 break;
-            }
+            };
+            self.unacked_rx_bytes -= u64::from(grant);
+            permit.send(WsFrame::Text(text));
         }
+    }
+
+    async fn flush_rx_credits(&mut self) {
+        while self.unacked_rx_bytes > 0 {
+            let Ok(permit) = self.control_tx.reserve().await else {
+                break;
+            };
+            let grant = u32::try_from(self.unacked_rx_bytes).unwrap_or(u32::MAX);
+            let msg = NodeMessage::StreamCredit {
+                stream_id: self.stream_id,
+                bytes: grant,
+            };
+            let Ok(text) = serde_json::to_string(&msg) else {
+                break;
+            };
+            self.unacked_rx_bytes -= u64::from(grant);
+            permit.send(WsFrame::Text(text));
+        }
+    }
+}
+
+/// Handle to an open bidirectional credit-controlled binary stream between `labd` and a worker.
+pub struct OpenedStream {
+    writer: StreamWriter,
+    reader: StreamReader,
+}
+
+impl OpenedStream {
+    /// Split into independent [`StreamWriter`] and [`StreamReader`] halves so bidirectional
+    /// pumps can send and drain concurrently without credit-window deadlock.
+    pub fn split(self) -> (StreamWriter, StreamReader) {
+        (self.writer, self.reader)
+    }
+
+    /// Stream identifier carried in binary frames.
+    pub const fn id(&self) -> u32 {
+        self.writer.id()
+    }
+
+    /// Remaining outbound send credit currently available without waiting for peer replenishment.
+    pub fn available_send_credits(&self) -> usize {
+        self.writer.available_send_credits()
+    }
+
+    /// Send a raw binary chunk, splitting to `<= min(MAX_STREAM_CHUNK_BYTES, credit_window)` and
+    /// waiting on per-stream credits so bulk streams never saturate the shared WebSocket.
+    pub async fn send_chunk(&self, data: &[u8]) -> LabResult<()> {
+        self.writer.send_chunk(data).await
+    }
+
+    /// Send a half-close (`StreamFin`) indicating `labd` has finished writing.
+    ///
+    /// Sent on the data lane so it cannot overtake preceding binary chunks for this stream.
+    pub async fn send_fin(&self) -> LabResult<()> {
+        self.writer.send_fin().await
+    }
+
+    /// Receive the next [`StreamEvent`] from the worker node (`None` once closed), automatically
+    /// replenishing peer send credits via [`NodeMessage::StreamCredit`] as data is drained.
+    pub async fn recv(&mut self) -> Option<StreamEvent> {
+        self.reader.recv().await
     }
 
     /// Explicitly close the stream and notify the worker node.
     ///
     /// Clean closes (`error.is_none()`) travel on the data lane to preserve ordering after any
     /// preceding binary chunks; error/abortive closes travel on the high-priority control lane.
-    pub async fn close(mut self, error: Option<RpcError>) {
-        self.closed = true;
-        self.send_credits.close();
-        lock_unpoison(&self.streams).remove(&self.stream_id);
-        let lane = if error.is_some() {
-            &self.control_tx
-        } else {
-            &self.data_tx
-        };
-        let _ = send_json(
-            lane,
-            &NodeMessage::StreamClose {
-                stream_id: self.stream_id,
-                bytes_transferred: None,
-                error,
-            },
-        )
-        .await;
-    }
-}
-
-impl Drop for OpenedStream {
-    fn drop(&mut self) {
-        if !self.closed {
-            self.send_credits.close();
-            lock_unpoison(&self.streams).remove(&self.stream_id);
-            try_send_json(
-                &self.control_tx,
-                &NodeMessage::StreamClose {
-                    stream_id: self.stream_id,
-                    bytes_transferred: None,
-                    error: None,
-                },
-            );
-        }
+    pub async fn close(self, error: Option<RpcError>) {
+        self.writer.close(error).await;
     }
 }
 
@@ -1217,4 +1488,229 @@ pub(crate) fn read_unpoison<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, 
 
 pub(crate) fn write_unpoison<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     m.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_active_session(
+        control_cap: usize,
+        data_cap: usize,
+        credit_window: u32,
+    ) -> (
+        NodeSession,
+        ActiveSession,
+        mpsc::Receiver<WsFrame>,
+        mpsc::Receiver<WsFrame>,
+    ) {
+        let cfg = NodeSessionConfig::new("node-1", "Node 1", "inst-1")
+            .with_stream_credit_window(credit_window);
+        let ns = NodeSession::new(cfg);
+        let (control_tx, control_rx) = mpsc::channel(control_cap);
+        let (data_tx, data_rx) = mpsc::channel(data_cap);
+        let active = ActiveSession {
+            session_id: 1,
+            control_tx,
+            data_tx,
+            pending_rpcs: Arc::new(Mutex::new(HashMap::new())),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            cancel: CancellationToken::new(),
+            credit_window,
+        };
+        {
+            let mut st = write_unpoison(&ns.state);
+            st.status = NodeStatus::Online;
+            st.active = Some(active.clone());
+        }
+        (ns, active, control_rx, data_rx)
+    }
+
+    #[tokio::test]
+    async fn opened_stream_recv_is_cancel_safe_when_control_tx_full() {
+        let (ns, active, mut control_rx, _data_rx) = make_active_session(1, 4, 16);
+        // Fill control_tx so credit flush cannot proceed immediately.
+        active
+            .control_tx
+            .try_send(WsFrame::Text("filler".into()))
+            .unwrap();
+
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let send_credits = Arc::new(Semaphore::new(16));
+        let inbound_queued = Arc::new(AtomicU64::new(0));
+        let closer = Arc::new(StreamCloseGuard {
+            stream_id: 7,
+            control_tx: active.control_tx.clone(),
+            data_tx: active.data_tx.clone(),
+            send_credits: send_credits.clone(),
+            streams: active.streams.clone(),
+            closed: AtomicBool::new(false),
+        });
+        let mut reader = StreamReader {
+            stream_id: 7,
+            control_tx: active.control_tx.clone(),
+            events_rx,
+            inbound_queued: inbound_queued.clone(),
+            credit_window: 16,
+            unacked_rx_bytes: 0,
+            _closer: closer,
+        };
+
+        // Enqueue two 8-byte chunks (>= threshold=4).
+        inbound_queued.fetch_add(16, Ordering::AcqRel);
+        events_tx
+            .send(StreamEvent::Data(Bytes::from_static(b"12345678")))
+            .unwrap();
+        events_tx
+            .send(StreamEvent::Data(Bytes::from_static(b"abcdefgh")))
+            .unwrap();
+
+        // First recv succeeds immediately (try_reserve sees Full, leaves unacked_rx_bytes = 8).
+        let first = reader.recv().await.unwrap();
+        match first {
+            StreamEvent::Data(b) => assert_eq!(&b[..], b"12345678"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(reader.unacked_rx_bytes, 8);
+
+        // Second recv must await control_tx capacity BEFORE popping the second event;
+        // cancelling it inside select! must NOT lose the second chunk or the 8 unacked bytes.
+        tokio::select! {
+            biased;
+            _ = reader.recv() => panic!("recv should have blocked on full control_tx"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(reader.unacked_rx_bytes, 8);
+
+        // Drain the filler so credit flush can proceed; second chunk must arrive intact!
+        let _ = control_rx.recv().await.unwrap();
+        let second = reader.recv().await.unwrap();
+        match second {
+            StreamEvent::Data(b) => assert_eq!(&b[..], b"abcdefgh"),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Credit frame for the first 8 bytes was sent before popping the second chunk.
+        let WsFrame::Text(credit_txt) = control_rx.recv().await.unwrap() else {
+            panic!("expected StreamCredit");
+        };
+        let msg: NodeMessage = serde_json::from_str(&credit_txt).unwrap();
+        assert!(matches!(
+            msg,
+            NodeMessage::StreamCredit {
+                stream_id: 7,
+                bytes: 8
+            }
+        ));
+        let _ = ns;
+    }
+
+    #[tokio::test]
+    async fn zero_byte_frames_duplicate_fin_and_rpc_update_flood_are_bounded() {
+        let (ns, active, _control_rx, _data_rx) = make_active_session(16, 16, 64);
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        lock_unpoison(&active.streams).insert(
+            9,
+            StreamSlot {
+                ready_tx: None,
+                events_tx,
+                send_credits: Arc::new(Semaphore::new(64)),
+                inbound_queued: Arc::new(AtomicU64::new(0)),
+                fin_seen: false,
+            },
+        );
+
+        // Flood 10_000 zero-byte binary frames -> all dropped.
+        let zero_frame = encode_stream_frame(9, &[]);
+        for _ in 0..10_000 {
+            ns.handle_binary(&active, &zero_frame);
+        }
+        assert!(events_rx.try_recv().is_err());
+
+        // Flood 1_000 duplicate StreamFin messages -> only 1 delivered.
+        let fin_json = serde_json::to_string(&NodeMessage::StreamFin { stream_id: 9 }).unwrap();
+        for _ in 0..1_000 {
+            ns.handle_text(&active, 1, &fin_json);
+        }
+        assert!(matches!(events_rx.try_recv(), Ok(StreamEvent::Fin)));
+        assert!(events_rx.try_recv().is_err());
+
+        // Flood 2_000 RpcLog messages without draining -> bounded at RPC_UPDATES_QUEUE_CAP with drops counted.
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let (updates_tx, mut updates_rx) = mpsc::channel(RPC_UPDATES_QUEUE_CAP);
+        let dropped = Arc::new(AtomicU64::new(0));
+        lock_unpoison(&active.pending_rpcs).insert(
+            42,
+            PendingRpc {
+                reply_tx,
+                updates_tx: Some(updates_tx),
+                dropped_updates: dropped.clone(),
+            },
+        );
+        let log_json = serde_json::to_string(&NodeMessage::RpcLog {
+            id: 42,
+            message: "spam".into(),
+        })
+        .unwrap();
+        for _ in 0..2_000 {
+            ns.handle_text(&active, 1, &log_json);
+        }
+        let mut drained = 0usize;
+        while updates_rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, RPC_UPDATES_QUEUE_CAP);
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            (2_000 - RPC_UPDATES_QUEUE_CAP) as u64
+        );
+        assert_eq!(
+            ns.dropped_rpc_updates(),
+            (2_000 - RPC_UPDATES_QUEUE_CAP) as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_rpc_and_open_stream_futures_clean_maps_and_notify_worker() {
+        let (ns, active, mut control_rx, _data_rx) = make_active_session(16, 16, 64);
+
+        // Start call_with_options and drop it before any reply arrives.
+        {
+            let fut = ns.call(NodeRpcOp::List, Duration::from_secs(30));
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("should not resolve"),
+                () = tokio::task::yield_now() => {}
+            }
+            // `fut` drops here -> PendingRpcGuard must remove entry and send RpcCancel.
+        }
+        assert!(lock_unpoison(&active.pending_rpcs).is_empty());
+        let _req = control_rx.recv().await.unwrap();
+        let WsFrame::Text(cancel_txt) = control_rx.recv().await.unwrap() else {
+            panic!("expected RpcCancel");
+        };
+        let cancel_msg: NodeMessage = serde_json::from_str(&cancel_txt).unwrap();
+        assert!(matches!(cancel_msg, NodeMessage::RpcCancel { .. }));
+
+        // Start open_stream and drop it before StreamReady arrives.
+        {
+            let fut = ns.open_stream(
+                StreamTarget::Screenshot {
+                    backend_ref: "vm-1".into(),
+                },
+                Duration::from_secs(30),
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("should not resolve"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert!(lock_unpoison(&active.streams).is_empty());
+        let _open = control_rx.recv().await.unwrap();
+        let WsFrame::Text(close_txt) = control_rx.recv().await.unwrap() else {
+            panic!("expected StreamClose");
+        };
+        let close_msg: NodeMessage = serde_json::from_str(&close_txt).unwrap();
+        assert!(matches!(close_msg, NodeMessage::StreamClose { .. }));
+    }
 }

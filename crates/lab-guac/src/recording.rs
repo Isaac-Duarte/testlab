@@ -17,6 +17,9 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::protocol::{Instruction, LengthUnit};
 
@@ -80,6 +83,105 @@ fn is_suppressed_stream_open(opcode: &str) -> bool {
     matches!(opcode, "clipboard" | "file" | "pipe" | "argv")
 }
 
+/// Shared, cheaply cloneable control handle for an active [`GuacRecorder`].
+///
+/// Allows callers (such as `labd` during secret injection or trajectory logging) to:
+/// - pause and resume `.guac` frame capture atomically without closing the session, and
+/// - query the monotonic elapsed milliseconds since recording start (`guac_offset_ms`).
+#[derive(Debug, Clone)]
+pub struct RecordingControl {
+    paused: Arc<AtomicBool>,
+    started_at: Instant,
+}
+
+impl Default for RecordingControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecordingControl {
+    /// Create a fresh unpaused recording control handle anchored at `Instant::now()`.
+    pub fn new() -> Self {
+        Self::with_pause_flag(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Create a recording control handle backed by an externally shared `paused` flag
+    /// (for example, a per-machine pause flag shared across multiple active recordings).
+    pub fn with_pause_flag(paused: Arc<AtomicBool>) -> Self {
+        Self {
+            paused,
+            started_at: Instant::now(),
+        }
+    }
+
+    /// Pause recording so incoming server canvas/draw instructions are dropped instead of
+    /// written to the `.guac` file.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    /// Resume recording after a previous [`Self::pause`].
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    /// Set the pause state directly.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+    }
+
+    /// Whether recording is currently paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Clone the underlying shared atomic pause flag.
+    pub fn pause_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.paused)
+    }
+
+    /// Pause recording until the returned RAII guard is dropped, restoring the previous
+    /// pause state.
+    ///
+    /// Intended for serialized secret-injection sections; avoid overlapping concurrent
+    /// guards on the same flag.
+    pub fn pause_guard(&self) -> RecordingPauseGuard {
+        let prev = self.paused.swap(true, Ordering::SeqCst);
+        RecordingPauseGuard {
+            paused: Arc::clone(&self.paused),
+            prev,
+        }
+    }
+
+    /// Monotonic milliseconds elapsed since this recording control was created.
+    ///
+    /// Suitable for `guac_offset_ms` in trajectory logs aligned with `.guac` playback.
+    pub fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Monotonic [`Instant`] when this recording control was created.
+    pub fn started_at(&self) -> Instant {
+        self.started_at
+    }
+}
+
+/// RAII guard returned by [`RecordingControl::pause_guard`] that restores the previous
+/// pause state when dropped.
+#[must_use = "dropping the guard immediately restores the previous recording pause state"]
+#[derive(Debug)]
+pub struct RecordingPauseGuard {
+    paused: Arc<AtomicBool>,
+    prev: bool,
+}
+
+impl Drop for RecordingPauseGuard {
+    fn drop(&mut self) {
+        self.paused.store(self.prev, Ordering::SeqCst);
+    }
+}
+
 /// Streams complete Guacamole server-to-client instructions into a bounded `.guac` file.
 pub struct GuacRecorder {
     writer: BufWriter<File>,
@@ -93,12 +195,23 @@ pub struct GuacRecorder {
     suppressed_streams: HashSet<String>,
     scratch: String,
     path: PathBuf,
+    control: RecordingControl,
 }
 
 impl GuacRecorder {
     /// Create (or truncate) a `.guac` file at `path` (mode `0600` on Unix) bounded by
     /// `max_bytes`.
     pub fn create(path: impl AsRef<Path>, max_bytes: u64) -> std::io::Result<Self> {
+        Self::create_with_control(path, max_bytes, RecordingControl::new())
+    }
+
+    /// Create (or truncate) a `.guac` file at `path` bounded by `max_bytes`, wired to a
+    /// shared [`RecordingControl`] for atomic pause/blanking and monotonic `elapsed_ms`.
+    pub fn create_with_control(
+        path: impl AsRef<Path>,
+        max_bytes: u64,
+        control: RecordingControl,
+    ) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -118,7 +231,47 @@ impl GuacRecorder {
             suppressed_streams: HashSet::new(),
             scratch: String::with_capacity(1024),
             path,
+            control,
         })
+    }
+
+    /// Convenience constructor wiring an existing shared `Arc<AtomicBool>` pause flag.
+    pub fn create_with_pause(
+        path: impl AsRef<Path>,
+        max_bytes: u64,
+        paused: Arc<AtomicBool>,
+    ) -> std::io::Result<Self> {
+        Self::create_with_control(path, max_bytes, RecordingControl::with_pause_flag(paused))
+    }
+
+    /// Access this recorder's shared [`RecordingControl`].
+    pub fn control(&self) -> &RecordingControl {
+        &self.control
+    }
+
+    /// Monotonic milliseconds elapsed since this recording started.
+    pub fn elapsed_ms(&self) -> u64 {
+        self.control.elapsed_ms()
+    }
+
+    /// Whether recording is currently paused via its [`RecordingControl`].
+    pub fn is_paused(&self) -> bool {
+        self.control.is_paused()
+    }
+
+    /// Whether `max_bytes` has been reached and subsequent writes are suppressed.
+    pub fn is_capped(&self) -> bool {
+        self.capped
+    }
+
+    /// First I/O error encountered while writing to the recording file, if any.
+    pub fn io_error(&self) -> Option<&str> {
+        self.io_error.as_deref()
+    }
+
+    /// Total valid instruction bytes written to the `.guac` file so far.
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
     }
 
     /// Tee one complete server-to-client instruction into the recording.
@@ -129,6 +282,7 @@ impl GuacRecorder {
             }
             return;
         }
+        let paused = self.control.is_paused();
         if matches!(instr.opcode.as_str(), "blob" | "ack" | "end")
             && let Some(stream_idx) = instr.args.first()
             && self.suppressed_streams.contains(stream_idx)
@@ -141,9 +295,19 @@ impl GuacRecorder {
         if matches!(instr.opcode.as_str(), "img" | "audio" | "video")
             && let Some(stream_idx) = instr.args.first()
         {
+            if paused {
+                // Suppress the entire visual stream started while paused so trailing
+                // `blob`/`end` packets cannot leak secret pixels if unpaused mid-stream.
+                self.suppressed_streams.insert(stream_idx.clone());
+                return;
+            }
             self.suppressed_streams.remove(stream_idx);
         }
-        if self.capped || self.io_error.is_some() || !should_record_instruction(&instr.opcode) {
+        if paused
+            || self.capped
+            || self.io_error.is_some()
+            || !should_record_instruction(&instr.opcode)
+        {
             return;
         }
         self.scratch.clear();
@@ -363,5 +527,124 @@ mod tests {
                 ("sync", Some("1000")),
             ]
         );
+    }
+
+    #[test]
+    fn pause_suppresses_frames_and_streams_then_resumes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paused.guac");
+        let control = RecordingControl::new();
+        let mut rec =
+            GuacRecorder::create_with_control(&path, 1024 * 1024, control.clone()).unwrap();
+
+        // Pre-pause frames are recorded.
+        rec.record(&Instruction::new("size", ["0", "1024", "768"]));
+        rec.record(&Instruction::new("rect", ["0", "0", "0", "10", "10"]));
+        rec.record(&Instruction::new("sync", ["1000"]));
+
+        // Pause: canvas draws, syncs, visual image streams, and clipboard opened during pause
+        // must never be written.
+        {
+            let _guard = control.pause_guard();
+            assert!(control.is_paused());
+            assert!(rec.is_paused());
+
+            rec.record(&Instruction::new("rect", ["0", "10", "10", "20", "20"]));
+            rec.record(&Instruction::new(
+                "cfill",
+                ["14", "0", "255", "0", "0", "255"],
+            ));
+            rec.record(&Instruction::new(
+                "img",
+                ["5", "14", "0", "image/png", "0", "0"],
+            ));
+            rec.record(&Instruction::new("blob", ["5", "c2VjcmV0LWZyYW1lLTE="]));
+            rec.record(&Instruction::new("sync", ["2000"]));
+            // Clipboard opened during pause stays suppressed even after unpausing.
+            rec.record(&Instruction::new("clipboard", ["6", "text/plain"]));
+            // Pipe/argv opened during pause also stay suppressed.
+            rec.record(&Instruction::new("pipe", ["7", "text/plain", "secret"]));
+            rec.record(&Instruction::new("argv", ["8", "text/plain", "secret-arg"]));
+        }
+        assert!(!control.is_paused());
+
+        // Trailing blobs for stream 5 (img started during pause) and streams 6/7/8
+        // (clipboard/pipe/argv started during pause) must still be dropped after unpause.
+        rec.record(&Instruction::new("blob", ["5", "c2VjcmV0LWZyYW1lLTI="]));
+        rec.record(&Instruction::new("end", ["5"]));
+        rec.record(&Instruction::new("blob", ["6", "c2VjcmV0LWNsaXA="]));
+        rec.record(&Instruction::new("end", ["6"]));
+        rec.record(&Instruction::new("blob", ["7", "c2VjcmV0LXBpcGU="]));
+        rec.record(&Instruction::new("end", ["7"]));
+        rec.record(&Instruction::new("blob", ["8", "c2VjcmV0LWFyZ3Y="]));
+        rec.record(&Instruction::new("end", ["8"]));
+
+        // Post-pause frames and reused stream 5 record cleanly again.
+        rec.record(&Instruction::new(
+            "img",
+            ["5", "14", "0", "image/png", "5", "5"],
+        ));
+        rec.record(&Instruction::new("blob", ["5", "cHVibGljLWZyYW1l"]));
+        rec.record(&Instruction::new("end", ["5"]));
+        rec.record(&Instruction::new("sync", ["3500"]));
+
+        let out = rec.finish();
+        assert!(!out.capped);
+        assert_eq!(out.io_error, None);
+        assert_eq!(out.frames, 2);
+        assert_eq!(out.duration_ms, Some(2500));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("c2VjcmV0"),
+            "secret payload leaked into .guac"
+        );
+        assert!(text.contains("cHVibGljLWZyYW1l"));
+
+        let parsed = parse_all(&text, LengthUnit::CodePoints).unwrap();
+        let ops: Vec<&str> = parsed.iter().map(|i| i.opcode.as_str()).collect();
+        assert_eq!(ops, ["size", "rect", "sync", "img", "blob", "end", "sync"]);
+    }
+
+    #[test]
+    fn shared_atomic_pause_flag_controls_recorder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("atomic.guac");
+        let paused = Arc::new(AtomicBool::new(false));
+        let mut rec =
+            GuacRecorder::create_with_pause(&path, 1024 * 1024, Arc::clone(&paused)).unwrap();
+
+        rec.record(&Instruction::new("size", ["0", "640", "480"]));
+        paused.store(true, Ordering::SeqCst);
+        rec.record(&Instruction::new("rect", ["0", "1", "2", "3", "4"]));
+        paused.store(false, Ordering::SeqCst);
+        rec.record(&Instruction::new("sync", ["500"]));
+
+        let out = rec.finish();
+        assert_eq!(out.frames, 1);
+        let parsed = parse_all(
+            &std::fs::read_to_string(&path).unwrap(),
+            LengthUnit::CodePoints,
+        )
+        .unwrap();
+        let ops: Vec<&str> = parsed.iter().map(|i| i.opcode.as_str()).collect();
+        assert_eq!(ops, ["size", "sync"]);
+    }
+
+    #[tokio::test]
+    async fn elapsed_ms_advances_monotonically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("elapsed.guac");
+        let control = RecordingControl::new();
+        let rec = GuacRecorder::create_with_control(&path, 1024, control.clone()).unwrap();
+
+        let t0 = control.elapsed_ms();
+        let r0 = rec.elapsed_ms();
+        assert!(r0 >= t0);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let t1 = control.elapsed_ms();
+        let r1 = rec.elapsed_ms();
+        assert!(t1 > t0, "expected elapsed_ms to advance: t0={t0}, t1={t1}");
+        assert!(r1 >= t1);
     }
 }

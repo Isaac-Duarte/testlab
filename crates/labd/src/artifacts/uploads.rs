@@ -173,6 +173,15 @@ impl UploadManager {
         Ok(rec.clone())
     }
 
+    /// Roll back a single-use grant consumption when session creation fails before an upload
+    /// session is created (e.g. transient `5xx` from R2 or PostgreSQL), allowing the worker to
+    /// safely retry `POST /api/node/artifacts/uploads`. No-op if the grant was already revoked.
+    pub fn release_node_grant(&self, grant_id: Uuid) {
+        if let Some(rec) = crate::write_unpoison(&self.grants).get_mut(&grant_id) {
+            rec.consumed = false;
+        }
+    }
+
     /// Revoke an issued upload grant once the job finishes or fails.
     pub fn revoke_grant(&self, grant_id: Uuid) {
         crate::write_unpoison(&self.grants).remove(&grant_id);
@@ -465,5 +474,40 @@ mod tests {
             matches!(replay, LabError::Forbidden { .. }),
             "got {replay:?}"
         );
+    }
+
+    #[test]
+    fn release_node_grant_allows_retry_unless_revoked() {
+        let mgr = UploadManager::new();
+        let grant = mgr.issue_node_grant(
+            "node-1",
+            None,
+            UploadPurpose::Golden,
+            4096,
+            time::Duration::hours(6),
+            None,
+        );
+        let grant_id = Uuid::parse_str(&grant.grant_id).unwrap();
+
+        // First claim consumes the grant, blocking concurrent duplicates.
+        mgr.validate_node_grant(grant_id, "node-1", UploadPurpose::Golden, 2048)
+            .expect("first claim should succeed");
+        assert!(matches!(
+            mgr.validate_node_grant(grant_id, "node-1", UploadPurpose::Golden, 2048),
+            Err(LabError::Forbidden { .. })
+        ));
+
+        // Rolling back consumption after a transient failure permits a clean retry.
+        mgr.release_node_grant(grant_id);
+        mgr.validate_node_grant(grant_id, "node-1", UploadPurpose::Golden, 2048)
+            .expect("retry after release_node_grant should succeed");
+
+        // Releasing a revoked grant must never resurrect it.
+        mgr.revoke_grant(grant_id);
+        mgr.release_node_grant(grant_id);
+        assert!(matches!(
+            mgr.validate_node_grant(grant_id, "node-1", UploadPurpose::Golden, 2048),
+            Err(LabError::Forbidden { .. })
+        ));
     }
 }

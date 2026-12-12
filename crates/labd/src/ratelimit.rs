@@ -99,8 +99,10 @@ impl RateLimiter {
 /// Collection of rate limiters owned by [`crate::state::AppState`].
 #[derive(Debug)]
 pub struct RateLimiters {
-    /// Auth failures (`401`) per client IP: 10 failures / 60s.
+    /// Auth failures (`401`) on human/API/MCP routes per client IP: 10 failures / 60s.
     pub auth_failures: RateLimiter,
+    /// Node bearer auth failures (`401`) on `/api/node/ws` and `/api/node/artifacts/*` per client IP: 10 failures / 60s.
+    pub node_auth_failures: RateLimiter,
     /// Local login failures per client IP: 10 / 60s.
     pub login_ip: RateLimiter,
     /// Local login failures per account email: 5 / 300s.
@@ -121,6 +123,7 @@ impl Default for RateLimiters {
     fn default() -> Self {
         Self {
             auth_failures: RateLimiter::new(10, Duration::from_secs(60)),
+            node_auth_failures: RateLimiter::new(10, Duration::from_secs(60)),
             login_ip: RateLimiter::new(10, Duration::from_secs(60)),
             login_account: RateLimiter::new(5, Duration::from_secs(300)),
             totp_ip: RateLimiter::new(10, Duration::from_secs(60)),

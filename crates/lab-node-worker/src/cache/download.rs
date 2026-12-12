@@ -2,6 +2,7 @@
 //! full-object SHA-256 verification, and atomic promotion into the cache.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use lab_core::{LabError, LabResult};
@@ -10,7 +11,7 @@ use reqwest::header::{CONTENT_RANGE, LOCATION, RANGE};
 use tokio::io::AsyncWriteExt as _;
 use tokio_util::sync::CancellationToken;
 
-use super::http::ArtifactHttpClients;
+use super::http::{ArtifactHttpClients, parse_retry_after};
 use super::local::{normalize_sha256, sha256_file_blocking};
 use super::{NodeArtifactCache, TransferObserver};
 use lab_node_proto::fsutil::part_path_for;
@@ -69,22 +70,26 @@ impl NodeArtifactCache {
             {
                 Ok(()) => break,
                 Err(AttemptError::Fatal(err)) => return Err(err),
-                Err(AttemptError::Retryable(reason)) => {
+                Err(AttemptError::Retryable {
+                    reason,
+                    retry_after,
+                }) => {
                     let Some(delay) = backoff.next() else {
                         return Err(LabError::backend(
                             format!("Artifact download failed after retries: {reason}"),
                             Some("Check connectivity to the controller and artifact storage."),
                         ));
                     };
+                    let wait = retry_after.map_or(delay, |ra| delay.max(ra));
                     tracing::warn!(
                         endpoint = endpoint_path,
-                        delay_ms = delay.as_millis(),
+                        delay_ms = wait.as_millis(),
                         reason = %reason,
                         "transient artifact download failure; retrying with resume"
                     );
                     observer.log(format!("Download interrupted ({reason}); retrying..."));
                     tokio::select! {
-                        () = tokio::time::sleep(delay) => {}
+                        () = tokio::time::sleep(wait) => {}
                         () = cancel.cancelled() => {
                             return Err(LabError::backend("Artifact download cancelled", None));
                         }
@@ -140,8 +145,20 @@ impl NodeArtifactCache {
 }
 
 enum AttemptError {
-    Retryable(String),
+    Retryable {
+        reason: String,
+        retry_after: Option<Duration>,
+    },
     Fatal(LabError),
+}
+
+impl AttemptError {
+    fn retryable(reason: impl Into<String>) -> Self {
+        Self::Retryable {
+            reason: reason.into(),
+            retry_after: None,
+        }
+    }
 }
 
 async fn download_attempt(
@@ -171,7 +188,7 @@ async fn download_attempt(
     }
 
     let ctrl_resp = tokio::select! {
-        res = ctrl_req.send() => res.map_err(|e| AttemptError::Retryable(format!("controller request error: {e}")))?,
+        res = ctrl_req.send() => res.map_err(|e| AttemptError::retryable(format!("controller request error: {e}")))?,
         () = cancel.cancelled() => return Err(AttemptError::Fatal(LabError::backend("Artifact download cancelled", None))),
     };
 
@@ -199,15 +216,15 @@ async fn download_attempt(
             obj_req = obj_req.header(RANGE, format!("bytes={offset}-"));
         }
         let resp = tokio::select! {
-            res = obj_req.send() => res.map_err(|e| AttemptError::Retryable(format!("object storage request error: {e}")))?,
+            res = obj_req.send() => res.map_err(|e| AttemptError::retryable(format!("object storage request error: {e}")))?,
             () = cancel.cancelled() => return Err(AttemptError::Fatal(LabError::backend("Artifact download cancelled", None))),
         };
         let obj_status = resp.status();
         if obj_status == StatusCode::FORBIDDEN {
             // Presigned URL likely expired mid-resume: retry so the next iteration asks
             // control_client for a fresh 15-min presigned URL.
-            return Err(AttemptError::Retryable(
-                "presigned object URL returned 403 Forbidden (expired); re-signing".into(),
+            return Err(AttemptError::retryable(
+                "presigned object URL returned 403 Forbidden (expired); re-signing",
             ));
         }
         if obj_status.is_redirection() {
@@ -225,14 +242,18 @@ async fn download_attempt(
     if data_status == StatusCode::RANGE_NOT_SATISFIABLE {
         // Partial file no longer aligns with server object: reset and retry cleanly.
         let _ = tokio::fs::remove_file(part_path).await;
-        return Err(AttemptError::Retryable(
-            "server returned 416 Range Not Satisfiable; resetting partial download".into(),
+        return Err(AttemptError::retryable(
+            "server returned 416 Range Not Satisfiable; resetting partial download",
         ));
     }
     if data_status == StatusCode::TOO_MANY_REQUESTS || data_status.is_server_error() {
-        return Err(AttemptError::Retryable(format!(
-            "artifact server returned {data_status}"
-        )));
+        let retry_after = (data_status == StatusCode::TOO_MANY_REQUESTS)
+            .then(|| parse_retry_after(data_resp.headers()))
+            .flatten();
+        return Err(AttemptError::Retryable {
+            reason: format!("artifact server returned {data_status}"),
+            retry_after,
+        });
     }
     if data_status != StatusCode::OK && data_status != StatusCode::PARTIAL_CONTENT {
         return Err(AttemptError::Fatal(LabError::backend(
@@ -264,7 +285,7 @@ async fn download_attempt(
         let expected_prefix = format!("bytes {offset}-");
         if !cr.starts_with(&expected_prefix) {
             let _ = tokio::fs::remove_file(part_path).await;
-            return Err(AttemptError::Retryable(format!(
+            return Err(AttemptError::retryable(format!(
                 "unexpected Content-Range '{cr}' for offset {offset}"
             )));
         }
@@ -339,7 +360,7 @@ async fn download_attempt(
             Ok(c) => c,
             Err(e) => {
                 let _ = file.flush().await;
-                return Err(AttemptError::Retryable(format!("stream read error: {e}")));
+                return Err(AttemptError::retryable(format!("stream read error: {e}")));
             }
         };
         let next_written = written.saturating_add(chunk.len() as u64);
@@ -377,7 +398,7 @@ async fn download_attempt(
     })?;
 
     if expected_size > 0 && written < expected_size {
-        return Err(AttemptError::Retryable(format!(
+        return Err(AttemptError::retryable(format!(
             "stream ended early at {written}/{expected_size} bytes"
         )));
     }

@@ -25,6 +25,7 @@ pub use http::{
     ArtifactClientConfig, ArtifactHttpClients, build_control_client, is_loopback_host,
     validate_origin_url,
 };
+pub(crate) use http::{parse_retry_after, parse_retry_after_value};
 pub use local::{
     LocalCloneMethod, clone_local_artifact, copy_sparse, normalize_sha256, sha256_file,
     sha256_file_blocking,

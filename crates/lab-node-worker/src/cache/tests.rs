@@ -681,3 +681,74 @@ async fn oversized_download_is_capped_before_writing_excess_bytes() {
     assert!(!part.exists(), "oversized .part must be removed");
     assert!(!dest.exists());
 }
+
+#[tokio::test]
+async fn download_retries_on_429_with_retry_after() {
+    struct GuardedServer {
+        base: String,
+        handle: tokio::task::JoinHandle<()>,
+    }
+    impl Drop for GuardedServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    let payload = b"retry-after-download-payload".to_vec();
+    let sha = hex::encode(Sha256::digest(&payload));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let body = payload.clone();
+
+    let app = Router::new().route(
+        "/api/node/artifacts/{sha}",
+        get(move || {
+            let h = h.clone();
+            let body = body.clone();
+            async move {
+                if h.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (
+                        AxumStatus::TOO_MANY_REQUESTS,
+                        [(header::RETRY_AFTER, "0")],
+                        "rate limited",
+                    )
+                        .into_response();
+                }
+                (AxumStatus::OK, body).into_response()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let server = GuardedServer { base, handle };
+
+    let mut cfg = ArtifactClientConfig::new(&server.base, "labnode_tok");
+    cfg.max_retries = 2;
+    cfg.retry_min_delay = Duration::from_millis(1);
+    cfg.retry_max_delay = Duration::from_millis(2);
+    let clients = ArtifactHttpClients::new(cfg).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path()));
+    let dest = cache.artifact_path(&sha, "qcow2").unwrap();
+
+    let out = cache
+        .download_artifact_to_path(
+            &clients,
+            &format!("/api/node/artifacts/{sha}"),
+            &sha,
+            payload.len() as u64,
+            &dest,
+            false,
+            &TransferObserver::noop(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out, dest);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+}

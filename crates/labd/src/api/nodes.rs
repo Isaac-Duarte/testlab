@@ -25,7 +25,7 @@ use chacha20poly1305::aead::Generate as _;
 use futures_util::{Sink, Stream};
 use lab_core::{
     ApiError, CreateJoinTokenRequest, CreateJoinTokenResponse, DeleteNodeQuery, DrainNodeVmsAction,
-    DrainNodeVmsRequest, DrainNodeVmsResponse, ImageKind, ImageState, LabError,
+    DrainNodeVmsRequest, DrainNodeVmsResponse, ImageKind, ImageState, LabError, LabResult,
     MAX_MACOS_CONCURRENT_VMS, MachineState, NodeInfo, NodeJoinRequest, NodeJoinResponse,
     NodeJoinTokenInfo, ProviderKind, StopRequest, UpdateNodeRequest, WarmCacheRequest,
     WarmCacheResponse,
@@ -991,24 +991,173 @@ pub async fn node_join(
 
 /// Authenticate a `labnode_...` bearer token strictly against the PostgreSQL `nodes` table
 /// (O(1) lookup by `token_prefix` + constant-time SHA-256 verification).
-pub(crate) async fn authenticate_node(st: &AppState, raw_token: &str) -> Option<Arc<NodeHandle>> {
+///
+/// Propagates PostgreSQL / hydration errors as `Err` so transient backend failures return `500`
+/// instead of being misclassified as `401` and burning `node_auth_failures`.
+pub(crate) async fn authenticate_node(
+    st: &AppState,
+    raw_token: &str,
+) -> LabResult<Option<Arc<NodeHandle>>> {
     let token = raw_token.trim();
-    let prefix = db::extract_token_prefix(token, NODE_TOKEN_PREFIX)?;
-    let rec = db::find_node_by_token_prefix(&st.db, &prefix)
-        .await
-        .ok()??;
+    let Some(prefix) = db::extract_token_prefix(token, NODE_TOKEN_PREFIX) else {
+        return Ok(None);
+    };
+    let Some(rec) = db::find_node_by_token_prefix(&st.db, &prefix).await? else {
+        return Ok(None);
+    };
     if !verify_node_token(token, &rec.token_hash) {
-        return None;
+        return Ok(None);
     }
-    hydrate_remote_node(st, &rec).await.ok()
+    hydrate_remote_node(st, &rec).await.map(Some)
+}
+
+/// Returns the lowercase `labnode_<8hex>` prefix only when `raw_token` has the exact syntactic
+/// shape of a generated 256-bit node bearer token (`labnode_<8hex>_<43-char base64url>`).
+fn plausible_node_token_prefix(raw_token: &str) -> Option<String> {
+    let trimmed = raw_token.trim();
+    let prefix = db::extract_token_prefix(trimmed, NODE_TOKEN_PREFIX)?;
+    let (_, body) = trimmed.strip_prefix(NODE_TOKEN_PREFIX)?.split_once('_')?;
+    if body.len() == 43
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+/// Machine-to-machine node route family selecting route-specific `Origin`, `401`, and `429` messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeAuthSurface {
+    /// Outbound Protocol v2 worker WebSocket (`GET /api/node/ws`).
+    Ws,
+    /// Scoped worker artifact transfer & upload routes (`/api/node/artifacts/*`).
+    Artifacts,
+}
+
+/// Authenticate a machine-to-machine worker node request on `/api/node/ws` or `/api/node/artifacts/*`:
+/// - Rejects any browser `Origin` header (`403`).
+/// - Enforces dedicated `node_auth_failures` IP rate limiting (`429`), isolated from human
+///   `/api/*` and `/mcp` `auth_failures`.
+/// - During IP lockout, hard-blocks missing/implausible tokens, rate-limited per-`(ip, prefix)`
+///   tokens (e.g. a looping revoked worker), and random-prefix sprays (bounded via
+///   `node-lockout:{ip}`), while allowing healthy enrolled workers carrying a valid `labnode_...`
+///   token behind the same NAT/host/proxy IP to authenticate.
+/// - Verifies `Authorization: Bearer labnode_...` in constant time against PostgreSQL `nodes`,
+///   propagating transient DB errors as `500` instead of penalizing auth rate limits.
+pub(crate) async fn require_node_request_auth(
+    st: &AppState,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+    surface: NodeAuthSurface,
+) -> Result<Arc<NodeHandle>, Response> {
+    // Only worker daemons connect here, never a browser -> reject any Origin header (CSWSH defense).
+    if headers.contains_key(header::ORIGIN) {
+        let msg = match surface {
+            NodeAuthSurface::Ws => "Browser Origin headers are not allowed on /api/node/ws",
+            NodeAuthSurface::Artifacts => {
+                "Browser Origin headers are not allowed on /api/node/artifacts/*"
+            }
+        };
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            msg,
+            Some("Connect using lab-node without an Origin header."),
+        ));
+    }
+
+    let ip_key = resolve_client_ip(
+        peer,
+        headers,
+        &st.trusted_proxies,
+        st.config.auth.cloudflare_access.is_some(),
+    );
+    let raw_bearer = extract_bearer(headers);
+    let plausible_prefix = raw_bearer.and_then(plausible_node_token_prefix);
+    let prefix_key = plausible_prefix
+        .as_deref()
+        .map(|prefix| format!("node-prefix:{ip_key}:{prefix}"));
+
+    let rate_limit_msg = match surface {
+        NodeAuthSurface::Ws => "Too many failed authentication attempts",
+        NodeAuthSurface::Artifacts => "Too many failed node authentication attempts",
+    };
+
+    // Per-(ip, token_prefix) lockout blocks a looping revoked/misconfigured worker at zero DB cost
+    // without touching distinct healthy workers sharing the same IP.
+    if let Some(ref pk) = prefix_key
+        && let Some(retry) = st.ratelimit.node_auth_failures.is_limited(pk)
+    {
+        return Err(rate_limited_response(retry, rate_limit_msg));
+    }
+
+    let limited_retry = st.ratelimit.node_auth_failures.is_limited(&ip_key);
+    let lockout_probe_key = limited_retry.map(|_| format!("node-lockout:{ip_key}"));
+    if let Some(retry) = limited_retry {
+        // Keep missing/malformed tokens and random-prefix sprays hard-blocked by IP lockout,
+        // while allowing healthy enrolled workers carrying a syntactically plausible 256-bit
+        // `labnode_...` token to authenticate so another misconfigured worker behind the same
+        // NAT/host/proxy cannot lock them out.
+        let probe_limited = lockout_probe_key
+            .as_deref()
+            .and_then(|k| st.ratelimit.node_auth_failures.is_limited(k))
+            .is_some();
+        if plausible_prefix.is_none() || probe_limited {
+            return Err(rate_limited_response(retry, rate_limit_msg));
+        }
+    }
+
+    let authed_handle = match raw_bearer {
+        Some(tok) => match authenticate_node(st, tok).await {
+            Ok(handle) => handle,
+            Err(e) => return Err(crate::error::AppError::from(e).into_response()),
+        },
+        None => None,
+    };
+    let Some(handle) = authed_handle else {
+        if let Some(ref pk) = prefix_key {
+            let _ = st.ratelimit.node_auth_failures.check(pk);
+        }
+        if let Some(retry) = limited_retry {
+            // Penalize failed plausible-token probes during IP lockout (2 tokens -> max 5 probes/60s)
+            // so even syntactically valid random-prefix sprays cannot hammer PostgreSQL.
+            if let Some(ref probe_key) = lockout_probe_key {
+                let _ = st.ratelimit.node_auth_failures.check(probe_key);
+                let _ = st.ratelimit.node_auth_failures.check(probe_key);
+            }
+            return Err(rate_limited_response(retry, rate_limit_msg));
+        }
+        let _ = st.ratelimit.node_auth_failures.check(&ip_key);
+        let (msg, hint) = match surface {
+            NodeAuthSurface::Ws => (
+                "Invalid or missing remote node token",
+                "Pass Authorization: Bearer labnode_... matching an enrolled compute node.",
+            ),
+            NodeAuthSurface::Artifacts => (
+                "Invalid or missing node bearer token",
+                "Authenticate with a valid labnode_... token.",
+            ),
+        };
+        return Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            msg,
+            Some(hint),
+        ));
+    };
+
+    Ok(handle)
 }
 
 /// Outbound WebSocket endpoint for Protocol v2 worker nodes (`GET /api/node/ws`, §3.1, §8.1–8.2).
 ///
 /// Mounted outside `require_user`; authenticates strictly with `Authorization: Bearer labnode_...`
-/// against PostgreSQL `nodes`, rejects any `Origin` header (`403`), enforces `auth_failures` IP
-/// rate limiting (`429`), and uses a dedicated `node_ws_concurrency` semaphore outside
-/// `hardening.rs`'s 256-permit cap.
+/// against PostgreSQL `nodes`, rejects any `Origin` header (`403`), enforces dedicated
+/// `node_auth_failures` IP rate limiting (`429`), and uses a dedicated `node_ws_concurrency`
+/// semaphore outside `hardening.rs`'s 256-permit cap.
 #[utoipa::path(
     get,
     path = "/api/node/ws",
@@ -1026,38 +1175,9 @@ pub async fn node_ws(
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    // Only worker daemons connect here, never a browser -> reject any Origin header (CSWSH defense).
-    if headers.contains_key(header::ORIGIN) {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Browser Origin headers are not allowed on /api/node/ws",
-            Some("Connect using lab-node without an Origin header."),
-        );
-    }
-
-    let ip_key = resolve_client_ip(
-        peer,
-        &headers,
-        &st.trusted_proxies,
-        st.config.auth.cloudflare_access.is_some(),
-    );
-    if let Some(retry) = st.ratelimit.auth_failures.is_limited(&ip_key) {
-        return rate_limited_response(retry, "Too many failed authentication attempts");
-    }
-
-    let authed_handle = match extract_bearer(&headers) {
-        Some(tok) => authenticate_node(&st, tok).await,
-        None => None,
-    };
-    let Some(handle) = authed_handle else {
-        let _ = st.ratelimit.auth_failures.check(&ip_key);
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthenticated",
-            "Invalid or missing remote node token",
-            Some("Pass Authorization: Bearer labnode_... matching an enrolled compute node."),
-        );
+    let handle = match require_node_request_auth(&st, peer, &headers, NodeAuthSurface::Ws).await {
+        Ok(h) => h,
+        Err(resp) => return resp,
     };
 
     let Ok(node_ws_permit) = st.node_ws_concurrency.clone().try_acquire_owned() else {
@@ -1306,6 +1426,25 @@ mod tests {
         assert!(!verify_node_token("lab_12345678_secret", &sha));
         assert!(!verify_node_token("labnode_wrong_secret", &sha));
         assert!(!verify_node_token(&secret, "short"));
+    }
+
+    #[test]
+    fn plausible_node_token_prefix_matches_generated_shape_only() {
+        let (secret, _) = generate_node_token();
+        let prefix = plausible_node_token_prefix(&secret)
+            .expect("generated token must pass syntactic plausibility check");
+        assert!(prefix.starts_with("labnode_"));
+        assert_eq!(prefix.len(), 16);
+
+        // Short/malformed/non-base64url/wrong-prefix tokens must be rejected at zero DB cost.
+        assert!(plausible_node_token_prefix("labnode_deadbeef_short").is_none());
+        assert!(plausible_node_token_prefix(&format!("lab_12345678_{}", "a".repeat(43))).is_none());
+        assert!(
+            plausible_node_token_prefix(&format!("labnode_12345678_{}!", "a".repeat(42))).is_none()
+        );
+        assert!(
+            plausible_node_token_prefix(&format!("labnode_12345678_{}", "a".repeat(44))).is_none()
+        );
     }
 
     #[test]

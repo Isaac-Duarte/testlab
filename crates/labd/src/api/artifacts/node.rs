@@ -23,6 +23,28 @@ use super::engine::{
 };
 use super::{ChunkOffsetQuery, require_node_auth};
 
+/// RAII rollback guard that clears a grant's `consumed` flag if upload-session startup fails
+/// before succeeding (keeping concurrent duplicate claims blocked while allowing worker retries
+/// after transient errors).
+struct GrantConsumeGuard<'a> {
+    uploads: &'a crate::artifacts::UploadManager,
+    grant_id: Option<Uuid>,
+}
+
+impl GrantConsumeGuard<'_> {
+    fn commit(&mut self) {
+        self.grant_id = None;
+    }
+}
+
+impl Drop for GrantConsumeGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(gid) = self.grant_id.take() {
+            self.uploads.release_node_grant(gid);
+        }
+    }
+}
+
 /// Worker node: start a 64 MiB resumable upload session backed by a controller-issued `UploadGrant`.
 #[utoipa::path(
     post,
@@ -61,6 +83,10 @@ pub async fn node_start_upload(
             Ok(g) => g,
             Err(e) => return AppError::from(e).into_response(),
         };
+    let mut grant_guard = GrantConsumeGuard {
+        uploads: &st.uploads,
+        grant_id: Some(grant_id),
+    };
 
     let expected_sha256 = match req.sha256.as_deref() {
         Some(raw) => match normalize_sha256(raw) {
@@ -122,7 +148,10 @@ pub async fn node_start_upload(
     )
     .await
     {
-        Ok(resp) => (StatusCode::CREATED, ApiJson(resp)).into_response(),
+        Ok(resp) => {
+            grant_guard.commit();
+            (StatusCode::CREATED, ApiJson(resp)).into_response()
+        }
         Err(e) => AppError::from(e).into_response(),
     }
 }

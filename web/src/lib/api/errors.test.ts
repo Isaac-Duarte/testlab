@@ -112,6 +112,32 @@ describe('toUiError', () => {
 		expect(
 			toUiError(new LabApiError(401, { code: 'unauthenticated', message: 'x', hint: null })).hint
 		).toBe('Sign in again to continue.');
+		expect(
+			toUiError(
+				new LabApiError(429, {
+					code: 'rate_limited',
+					message: 'Too many requests',
+					hint: null
+				})
+			)
+		).toMatchObject({
+			code: 'rate_limited',
+			retryable: true,
+			hint: 'Wait a moment, then try again.'
+		});
+		expect(
+			toUiError(
+				new LabApiError(429, {
+					code: 'rate_limited',
+					message: 'Too many requests',
+					hint: 'Try again in 3 seconds.'
+				})
+			)
+		).toMatchObject({
+			code: 'rate_limited',
+			retryable: true,
+			hint: 'Try again in 3 seconds.'
+		});
 	});
 	it('keeps the field a validation error is about', () => {
 		const u = toUiError(

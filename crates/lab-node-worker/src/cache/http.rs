@@ -24,6 +24,27 @@ const HTTP_USER_AGENT: &str = concat!("lab-node/", env!("CARGO_PKG_VERSION"));
 const DEFAULT_MAX_RETRIES: usize = 5;
 const DEFAULT_RETRY_MIN_DELAY: Duration = Duration::from_millis(250);
 const DEFAULT_RETRY_MAX_DELAY: Duration = Duration::from_secs(10);
+/// Upper cap on honored `Retry-After` delays (seconds) to avoid stalling indefinitely on bogus headers.
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+
+/// Parse a numeric `Retry-After` header value (RFC 9110 delta-seconds), capped at
+/// [`MAX_RETRY_AFTER_SECS`]. Invalid, empty, or negative values return `None`.
+pub(crate) fn parse_retry_after_value(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs = trimmed.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)))
+}
+
+/// Extract and parse a numeric `Retry-After` header from an HTTP response's [`reqwest::header::HeaderMap`].
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after_value)
+}
 
 /// Configuration for [`ArtifactHttpClients`]'s dual-client SSRF boundary (§8.2).
 #[derive(Clone)]
@@ -434,5 +455,34 @@ mod tests {
                 .get("CF-Access-Client-Secret")
                 .is_some_and(HeaderValue::is_sensitive)
         );
+    }
+
+    #[test]
+    fn parse_retry_after_handles_valid_capped_and_invalid_values() {
+        assert_eq!(parse_retry_after_value("0"), Some(Duration::from_secs(0)));
+        assert_eq!(parse_retry_after_value("3"), Some(Duration::from_secs(3)));
+        assert_eq!(
+            parse_retry_after_value("  15  "),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(parse_retry_after_value("60"), Some(Duration::from_secs(60)));
+        assert_eq!(
+            parse_retry_after_value("9999"),
+            Some(Duration::from_secs(MAX_RETRY_AFTER_SECS))
+        );
+        assert_eq!(parse_retry_after_value(""), None);
+        assert_eq!(parse_retry_after_value("   "), None);
+        assert_eq!(parse_retry_after_value("-3"), None);
+        assert_eq!(parse_retry_after_value("+3"), None);
+        assert_eq!(parse_retry_after_value("3.5"), None);
+        assert_eq!(
+            parse_retry_after_value("Wed, 21 Oct 2026 07:28:00 GMT"),
+            None
+        );
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), None);
+        headers.insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("4"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(4)));
     }
 }

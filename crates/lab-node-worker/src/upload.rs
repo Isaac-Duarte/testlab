@@ -17,20 +17,24 @@
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use bytes::Bytes;
 use lab_core::node::{
     CompleteUploadRequest, CompletedPart, SignPartsRequest, SignPartsResponse, StartUploadRequest,
     StartUploadResponse, UploadMode, UploadPurpose,
 };
-use lab_core::{LabError, LabResult};
+use lab_core::{ApiError, LabError, LabResult};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG};
+use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::cache::{ArtifactHttpClients, TransferObserver, normalize_sha256, sha256_file};
+use crate::cache::{
+    ArtifactHttpClients, TransferObserver, normalize_sha256, parse_retry_after, sha256_file,
+};
 use lab_node_proto::protocol::{DEFAULT_ARTIFACT_CHUNK_BYTES, UploadedArtifact};
 
 /// Default number of presigned `UploadPart` URLs requested per `POST .../parts` batch.
@@ -39,6 +43,8 @@ pub const DEFAULT_PARTS_BATCH_SIZE: usize = 16;
 const MAX_UPLOAD_PART_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum bytes read from HTTP error response bodies.
 const MAX_ERROR_BODY_BYTES: usize = 4096;
+/// Maximum UTF-8 bytes kept when falling back to a raw non-JSON controller error body.
+const MAX_FALLBACK_ERROR_SNIPPET_BYTES: usize = 256;
 
 /// Specification for uploading a local file (flattened golden disk or archive `.tar`) to `labd`.
 #[derive(Debug, Clone)]
@@ -208,28 +214,129 @@ pub async fn upload_artifact(
     })
 }
 
+fn effective_retry_delay(backoff_delay: Duration, retry_after: Option<Duration>) -> Duration {
+    retry_after.map_or(backoff_delay, |ra| backoff_delay.max(ra))
+}
+
+fn truncate_utf8_snippet(text: &str, max_bytes: usize) -> String {
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() <= max_bytes {
+        return collapsed;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !collapsed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &collapsed[..end])
+}
+
+/// Format a non-2xx controller response into a clean [`LabError`], parsing structured
+/// [`ApiError`] JSON when present so raw JSON never leaks into user-facing UI errors.
+fn format_controller_error(action: &str, status: StatusCode, body: &str) -> LabError {
+    let trimmed = body.trim();
+    if let Ok(api) = serde_json::from_str::<ApiError>(trimmed) {
+        let message = api.message.trim();
+        if !message.is_empty() {
+            let hint = api.hint.as_deref().map(str::trim).filter(|h| !h.is_empty());
+            return LabError::backend(format!("{action} ({status}): {message}"), hint);
+        }
+    }
+    if trimmed.is_empty() {
+        return LabError::backend(format!("{action} ({status})"), None);
+    }
+    let snippet = truncate_utf8_snippet(trimmed, MAX_FALLBACK_ERROR_SNIPPET_BYTES);
+    LabError::backend(format!("{action} ({status}): {snippet}"), None)
+}
+
+async fn send_control_json_with_retry<T: Serialize + Sync>(
+    clients: &ArtifactHttpClients,
+    method: reqwest::Method,
+    path: &str,
+    payload: &T,
+    action: &str,
+    network_err_prefix: &str,
+    cancel: &CancellationToken,
+) -> LabResult<reqwest::Response> {
+    let mut backoff = clients.retry_backoff();
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(LabError::backend("Artifact upload cancelled", None));
+        }
+
+        let send_res = tokio::select! {
+            r = clients.control_request(method.clone(), path).json(payload).send() => r,
+            () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
+        };
+
+        match send_res {
+            Ok(resp) if resp.status().is_success() => return Ok(resp),
+            Ok(resp)
+                if resp.status() == StatusCode::TOO_MANY_REQUESTS
+                    || resp.status().is_server_error() =>
+            {
+                let status = resp.status();
+                let retry_after = (status == StatusCode::TOO_MANY_REQUESTS)
+                    .then(|| parse_retry_after(resp.headers()))
+                    .flatten();
+                let Some(delay) = backoff.next() else {
+                    let body = read_bounded_error_body(resp, cancel).await;
+                    return Err(format_controller_error(action, status, &body));
+                };
+                let wait = effective_retry_delay(delay, retry_after);
+                tracing::warn!(
+                    path,
+                    %status,
+                    delay_ms = wait.as_millis(),
+                    "transient controller upload control-plane error; retrying"
+                );
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
+                }
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let body = read_bounded_error_body(resp, cancel).await;
+                return Err(format_controller_error(action, status, &body));
+            }
+            Err(e) => {
+                let Some(delay) = backoff.next() else {
+                    return Err(LabError::backend(
+                        format!("{network_err_prefix}: {e}"),
+                        None,
+                    ));
+                };
+                tracing::warn!(
+                    path,
+                    error = %e,
+                    delay_ms = delay.as_millis(),
+                    "transient controller upload network error; retrying"
+                );
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
+                }
+            }
+        }
+    }
+}
+
 async fn start_upload_session(
     clients: &ArtifactHttpClients,
     req: &StartUploadRequest,
     cancel: &CancellationToken,
 ) -> LabResult<StartUploadResponse> {
-    let resp = tokio::select! {
-        r = clients.control_request(reqwest::Method::POST, "/api/node/artifacts/uploads").json(req).send() => {
-            r.map_err(|e| LabError::backend(format!("Failed to start artifact upload: {e}"), None))?
-        }
-        () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
-    };
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = read_bounded_error_body(resp, cancel).await;
-        return Err(LabError::backend(
-            format!(
-                "Controller rejected upload start ({status}): {}",
-                body.trim()
-            ),
-            None,
-        ));
-    }
+    let resp = send_control_json_with_retry(
+        clients,
+        reqwest::Method::POST,
+        "/api/node/artifacts/uploads",
+        req,
+        "Controller rejected upload start",
+        "Failed to start artifact upload",
+        cancel,
+    )
+    .await?;
     resp.json::<StartUploadResponse>().await.map_err(|e| {
         LabError::backend(
             format!("Invalid StartUploadResponse from controller: {e}"),
@@ -248,23 +355,16 @@ async fn request_signed_parts(
     let body = SignPartsRequest {
         part_numbers: part_numbers.to_vec(),
     };
-    let resp = tokio::select! {
-        r = clients.control_request(reqwest::Method::POST, &path).json(&body).send() => {
-            r.map_err(|e| LabError::backend(format!("Failed requesting presigned part URLs: {e}"), None))?
-        }
-        () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
-    };
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = read_bounded_error_body(resp, cancel).await;
-        return Err(LabError::backend(
-            format!(
-                "Controller rejected presigned part request ({status}): {}",
-                text.trim()
-            ),
-            None,
-        ));
-    }
+    let resp = send_control_json_with_retry(
+        clients,
+        reqwest::Method::POST,
+        &path,
+        &body,
+        "Controller rejected presigned part request",
+        "Failed requesting presigned part URLs",
+        cancel,
+    )
+    .await?;
     resp.json::<SignPartsResponse>().await.map_err(|e| {
         LabError::backend(
             format!("Invalid SignPartsResponse from controller: {e}"),
@@ -280,23 +380,16 @@ async fn complete_upload_session(
     cancel: &CancellationToken,
 ) -> LabResult<()> {
     let path = format!("/api/node/artifacts/uploads/{upload_id}/complete");
-    let resp = tokio::select! {
-        r = clients.control_request(reqwest::Method::POST, &path).json(req).send() => {
-            r.map_err(|e| LabError::backend(format!("Failed completing artifact upload: {e}"), None))?
-        }
-        () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
-    };
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = read_bounded_error_body(resp, cancel).await;
-        return Err(LabError::backend(
-            format!(
-                "Controller rejected upload completion ({status}): {}",
-                text.trim()
-            ),
-            None,
-        ));
-    }
+    let _resp = send_control_json_with_retry(
+        clients,
+        reqwest::Method::POST,
+        &path,
+        req,
+        "Controller rejected upload completion",
+        "Failed completing artifact upload",
+        cancel,
+    )
+    .await?;
     Ok(())
 }
 
@@ -474,6 +567,9 @@ async fn put_single_part_with_retry(
                     || resp.status().is_server_error() =>
             {
                 let status = resp.status();
+                let retry_after = (status == StatusCode::TOO_MANY_REQUESTS)
+                    .then(|| parse_retry_after(resp.headers()))
+                    .flatten();
                 let Some(delay) = backoff.next() else {
                     return Err(LabError::backend(
                         format!(
@@ -482,8 +578,9 @@ async fn put_single_part_with_retry(
                         None,
                     ));
                 };
+                let wait = effective_retry_delay(delay, retry_after);
                 tokio::select! {
-                    () = tokio::time::sleep(delay) => {}
+                    () = tokio::time::sleep(wait) => {}
                     () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
                 }
             }
@@ -565,10 +662,27 @@ async fn upload_chunked(
                     }
                     break;
                 }
+                Ok(resp) if resp.status() == StatusCode::TOO_MANY_REQUESTS => {
+                    let status = resp.status();
+                    let retry_after = parse_retry_after(resp.headers());
+                    let Some(delay) = backoff.next() else {
+                        let text = read_bounded_error_body(resp, cancel).await;
+                        return Err(format_controller_error(
+                            &format!("Chunk upload at offset {offset} failed after retries"),
+                            status,
+                            &text,
+                        ));
+                    };
+                    let wait = effective_retry_delay(delay, retry_after);
+                    observer.log(format!("Chunk upload rate-limited ({status}); retrying..."));
+                    // Skip the HEAD resume probe on 429: the server rejected PATCH before writing.
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => {}
+                        () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
+                    }
+                }
                 Ok(resp)
-                    if resp.status() == StatusCode::CONFLICT
-                        || resp.status() == StatusCode::TOO_MANY_REQUESTS
-                        || resp.status().is_server_error() =>
+                    if resp.status() == StatusCode::CONFLICT || resp.status().is_server_error() =>
                 {
                     let status = resp.status();
                     let Some(delay) = backoff.next() else {
@@ -602,12 +716,10 @@ async fn upload_chunked(
                 Ok(resp) => {
                     let status = resp.status();
                     let text = read_bounded_error_body(resp, cancel).await;
-                    return Err(LabError::backend(
-                        format!(
-                            "Chunk upload at offset {offset} rejected ({status}): {}",
-                            text.trim()
-                        ),
-                        None,
+                    return Err(format_controller_error(
+                        &format!("Chunk upload at offset {offset} rejected"),
+                        status,
+                        &text,
                     ));
                 }
                 Err(e) => {
@@ -1250,5 +1362,396 @@ mod tests {
         // Initial attempt + 3 retries = 4 PATCH attempts, 3 HEAD resume queries.
         assert_eq!(patch_hits.load(Ordering::SeqCst), 4);
         assert_eq!(head_hits.load(Ordering::SeqCst), 3);
+    }
+
+    struct MockServer {
+        base: String,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn spawn_mock_server(app: Router) -> MockServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        MockServer { base, handle }
+    }
+
+    #[test]
+    fn format_controller_error_parses_api_error_json_and_truncates_plain_fallback() {
+        let json_body = r#"{"code":"rate_limited","message":"Too many failed node authentication attempts","hint":"Try again in 3 seconds."}"#;
+        let err = format_controller_error(
+            "Controller rejected upload start",
+            StatusCode::TOO_MANY_REQUESTS,
+            json_body,
+        );
+        match err {
+            LabError::Backend { message, hint } => {
+                assert_eq!(
+                    message,
+                    "Controller rejected upload start (429 Too Many Requests): Too many failed node authentication attempts"
+                );
+                assert!(!message.contains('{'), "must not leak raw JSON: {message}");
+                assert_eq!(hint.as_deref(), Some("Try again in 3 seconds."));
+            }
+            other => panic!("expected Backend error, got {other:?}"),
+        }
+
+        // ApiError without hint keeps hint = None.
+        let no_hint = r#"{"code":"forbidden","message":"Upload grant expired","hint":null}"#;
+        let err = format_controller_error(
+            "Controller rejected upload start",
+            StatusCode::FORBIDDEN,
+            no_hint,
+        );
+        match err {
+            LabError::Backend { message, hint } => {
+                assert_eq!(
+                    message,
+                    "Controller rejected upload start (403 Forbidden): Upload grant expired"
+                );
+                assert!(hint.is_none());
+            }
+            other => panic!("expected Backend error, got {other:?}"),
+        }
+
+        // Non-JSON body is whitespace-collapsed and truncated cleanly on UTF-8 boundary.
+        let long_body = format!("<html>\n{}\n</html>", "é".repeat(200));
+        let err = format_controller_error(
+            "Controller rejected upload start",
+            StatusCode::BAD_GATEWAY,
+            &long_body,
+        );
+        match err {
+            LabError::Backend { message, hint } => {
+                assert!(
+                    message.starts_with("Controller rejected upload start (502 Bad Gateway): ")
+                );
+                assert!(message.ends_with("..."), "{message}");
+                assert!(message.len() < 350, "snippet too long: {}", message.len());
+                assert!(hint.is_none());
+            }
+            other => panic!("expected Backend error, got {other:?}"),
+        }
+
+        // Empty body omits trailing colon.
+        let err = format_controller_error(
+            "Controller rejected upload start",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "   ",
+        );
+        match err {
+            LabError::Backend { message, hint } => {
+                assert_eq!(
+                    message,
+                    "Controller rejected upload start (503 Service Unavailable)"
+                );
+                assert!(hint.is_none());
+            }
+            other => panic!("expected Backend error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn effective_retry_delay_takes_max_of_backoff_and_retry_after() {
+        assert_eq!(
+            effective_retry_delay(Duration::from_millis(250), Some(Duration::from_secs(3))),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            effective_retry_delay(Duration::from_secs(5), Some(Duration::from_secs(1))),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            effective_retry_delay(Duration::from_millis(400), None),
+            Duration::from_millis(400)
+        );
+    }
+
+    #[tokio::test]
+    async fn control_plane_upload_steps_retry_429_and_503_then_succeed() {
+        let upload_id = Uuid::new_v4();
+        let start_hits = Arc::new(AtomicUsize::new(0));
+        let parts_hits = Arc::new(AtomicUsize::new(0));
+        let complete_hits = Arc::new(AtomicUsize::new(0));
+
+        let r2_server = spawn_mock_server(Router::new().route(
+            "/upload/{id}/part/{part}",
+            put(|AxumPath((_id, part)): AxumPath<(Uuid, u32)>| async move {
+                (AxumStatus::OK, [(header::ETAG, format!("\"etag-{part}\""))]).into_response()
+            }),
+        ))
+        .await;
+        let r2_origin = r2_server.base.clone();
+
+        let sh = start_hits.clone();
+        let ph = parts_hits.clone();
+        let ch = complete_hits.clone();
+        let r2_for_parts = r2_origin.clone();
+        let ctrl_server = spawn_mock_server(
+            Router::new()
+                .route(
+                    "/api/node/artifacts/uploads",
+                    post(move || {
+                        let sh = sh.clone();
+                        async move {
+                            let n = sh.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                return (
+                                    AxumStatus::TOO_MANY_REQUESTS,
+                                    [(header::RETRY_AFTER, "0")],
+                                    Json(ApiError {
+                                        code: "rate_limited".into(),
+                                        message: "Too many failed node authentication attempts"
+                                            .into(),
+                                        hint: Some("Try again in 3 seconds.".into()),
+                                        field: None,
+                                    }),
+                                )
+                                    .into_response();
+                            }
+                            if n == 1 {
+                                return AxumStatus::SERVICE_UNAVAILABLE.into_response();
+                            }
+                            Json(StartUploadResponse {
+                                upload_id,
+                                mode: UploadMode::PresignedMultipart,
+                                part_size_bytes: 1024,
+                                expires_at: OffsetDateTime::now_utc(),
+                            })
+                            .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/api/node/artifacts/uploads/{id}/parts",
+                    post(move |Json(req): Json<SignPartsRequest>| {
+                        let ph = ph.clone();
+                        let origin = r2_for_parts.clone();
+                        async move {
+                            let n = ph.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                return (
+                                    AxumStatus::TOO_MANY_REQUESTS,
+                                    [(header::RETRY_AFTER, "0")],
+                                    "rate limited",
+                                )
+                                    .into_response();
+                            }
+                            let parts = req
+                                .part_numbers
+                                .into_iter()
+                                .map(|p| SignedPartUrl {
+                                    part_number: p,
+                                    url: format!("{origin}/upload/{upload_id}/part/{p}"),
+                                    expires_at: OffsetDateTime::now_utc(),
+                                })
+                                .collect();
+                            Json(SignPartsResponse { parts }).into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/api/node/artifacts/uploads/{id}/complete",
+                    post(move || {
+                        let ch = ch.clone();
+                        async move {
+                            let n = ch.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                return (
+                                    AxumStatus::TOO_MANY_REQUESTS,
+                                    [(header::RETRY_AFTER, "0")],
+                                )
+                                    .into_response();
+                            }
+                            if n == 1 {
+                                return AxumStatus::BAD_GATEWAY.into_response();
+                            }
+                            AxumStatus::OK.into_response()
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("win11.qcow2");
+        std::fs::write(&file, vec![42u8; 1500]).unwrap();
+
+        let mut cfg = ArtifactClientConfig::new(&ctrl_server.base, "labnode_tok");
+        cfg.welcome_storage_origin = Some(r2_origin.clone());
+        cfg.allow_storage_origin = Some(r2_origin);
+        cfg.max_retries = 4;
+        cfg.retry_min_delay = Duration::from_millis(1);
+        cfg.retry_max_delay = Duration::from_millis(2);
+        let clients = ArtifactHttpClients::new(cfg).unwrap();
+
+        let spec = UploadSpec::new(&file, UploadPurpose::Golden, Uuid::new_v4(), 4096);
+        let res = upload_artifact(
+            &clients,
+            &spec,
+            &TransferObserver::noop(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.upload_id, upload_id.to_string());
+        assert_eq!(start_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(parts_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(complete_hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn start_upload_formats_api_error_cleanly_when_retries_exhaust_or_4xx() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let ctrl_server = spawn_mock_server(Router::new().route(
+            "/api/node/artifacts/uploads",
+            post(move || {
+                let h = h.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (
+                        AxumStatus::TOO_MANY_REQUESTS,
+                        [(header::RETRY_AFTER, "0")],
+                        Json(ApiError {
+                            code: "rate_limited".into(),
+                            message: "Too many failed node authentication attempts".into(),
+                            hint: Some("Try again in 3 seconds.".into()),
+                            field: None,
+                        }),
+                    )
+                }
+            }),
+        ))
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("disk.qcow2");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let mut cfg = ArtifactClientConfig::new(&ctrl_server.base, "tok");
+        cfg.max_retries = 2;
+        cfg.retry_min_delay = Duration::from_millis(1);
+        cfg.retry_max_delay = Duration::from_millis(2);
+        let clients = ArtifactHttpClients::new(cfg).unwrap();
+
+        let spec = UploadSpec::new(&file, UploadPurpose::Golden, Uuid::new_v4(), 4096);
+        let err = upload_artifact(
+            &clients,
+            &spec,
+            &TransferObserver::noop(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        // 1 initial attempt + 2 retries = 3 hits.
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        match err {
+            LabError::Backend { message, hint } => {
+                assert_eq!(
+                    message,
+                    "Controller rejected upload start (429 Too Many Requests): Too many failed node authentication attempts"
+                );
+                assert!(!message.contains('{'));
+                assert_eq!(hint.as_deref(), Some("Try again in 3 seconds."));
+            }
+            other => panic!("expected Backend error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_chunked_skips_head_probe_on_429() {
+        let upload_id = Uuid::new_v4();
+        let patch_hits = Arc::new(AtomicUsize::new(0));
+        let head_hits = Arc::new(AtomicUsize::new(0));
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+        let ph = patch_hits.clone();
+        let hh = head_hits.clone();
+        let b = buf.clone();
+        let ctrl_server = spawn_mock_server(
+            Router::new()
+                .route(
+                    "/api/node/artifacts/uploads",
+                    post(move || async move {
+                        Json(StartUploadResponse {
+                            upload_id,
+                            mode: UploadMode::Chunked,
+                            part_size_bytes: 1024,
+                            expires_at: OffsetDateTime::now_utc(),
+                        })
+                    }),
+                )
+                .route(
+                    "/api/node/artifacts/uploads/{id}",
+                    head(move || {
+                        let hh = hh.clone();
+                        async move {
+                            hh.fetch_add(1, Ordering::SeqCst);
+                            (AxumStatus::OK, [("Upload-Offset", "0")]).into_response()
+                        }
+                    })
+                    .patch(move |body: Bytes| {
+                        let ph = ph.clone();
+                        let b = b.clone();
+                        async move {
+                            let n = ph.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                return (
+                                    AxumStatus::TOO_MANY_REQUESTS,
+                                    [(header::RETRY_AFTER, "0")],
+                                    "rate limited",
+                                )
+                                    .into_response();
+                            }
+                            b.lock().unwrap().extend_from_slice(&body);
+                            AxumStatus::NO_CONTENT.into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/api/node/artifacts/uploads/{id}/complete",
+                    post(|| async { AxumStatus::OK }),
+                ),
+        )
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("chunked.qcow2");
+        let payload = vec![7u8; 512];
+        std::fs::write(&file, &payload).unwrap();
+
+        let mut cfg = ArtifactClientConfig::new(&ctrl_server.base, "tok");
+        cfg.max_retries = 3;
+        cfg.retry_min_delay = Duration::from_millis(1);
+        cfg.retry_max_delay = Duration::from_millis(2);
+        let clients = ArtifactHttpClients::new(cfg).unwrap();
+
+        let spec = UploadSpec::new(&file, UploadPurpose::Golden, Uuid::new_v4(), 4096);
+        upload_artifact(
+            &clients,
+            &spec,
+            &TransferObserver::noop(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(patch_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            head_hits.load(Ordering::SeqCst),
+            0,
+            "429 on PATCH must not issue a redundant HEAD resume probe"
+        );
+        assert_eq!(*buf.lock().unwrap(), payload);
     }
 }

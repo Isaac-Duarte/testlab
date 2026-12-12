@@ -30,10 +30,11 @@ const DEFAULT_HINTS: Record<string, string> = {
 	not_found: 'It may have been deleted. Refresh the page.',
 	conflict: 'Wait a moment, then try again.',
 	capacity: 'Stop a machine you aren’t using, pick a smaller size, or ask an admin.',
-	invalid: 'Check what you entered, then try again.'
+	invalid: 'Check what you entered, then try again.',
+	rate_limited: 'Wait a moment, then try again.'
 };
 
-const RETRYABLE = new Set(['network', 'internal', 'backend', 'conflict', 'http']);
+const RETRYABLE = new Set(['network', 'internal', 'backend', 'conflict', 'http', 'rate_limited']);
 
 /** Server prefixes that read like log lines; the UI says the rest as a sentence. */
 const PREFIXES = [/^not enough capacity:\s*/i, /^backend error:\s*/i];

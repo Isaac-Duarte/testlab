@@ -229,7 +229,9 @@
 										</a>
 									{/if}
 								{:else if i.state === 'failed' && i.error}
-									<span class="xs err-text" style="overflow-wrap:anywhere">{i.error}</span>
+									<span class="xs err-text" style="overflow-wrap:anywhere">
+										{sentence(i.error)}
+									</span>
 								{:else if i.state === 'ready'}
 									<a class="sm" href="/machines/new?base={i.id}" style="align-self:flex-start">
 										New machine from it

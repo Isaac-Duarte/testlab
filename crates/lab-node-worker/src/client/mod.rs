@@ -32,10 +32,14 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+use crate::cache::parse_retry_after_value;
+
 pub use tls::{build_ws_tls_config, load_root_certs_from_pem};
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const AUTH_FAILURE_MIN_BACKOFF: Duration = Duration::from_secs(30);
+const AUTH_FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(300);
 const STABLE_SESSION_RESET: Duration = Duration::from_secs(30);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum UTF-8 byte length of a WebSocket Close frame reason (RFC 6455: 125 - 2 byte code).
@@ -49,6 +53,61 @@ pub fn reconnect_backoff() -> ExponentialBackoff {
         .with_jitter()
         .without_max_times()
         .build()
+}
+
+fn auth_failure_backoff() -> ExponentialBackoff {
+    ExponentialBuilder::default()
+        .with_min_delay(AUTH_FAILURE_MIN_BACKOFF)
+        .with_max_delay(AUTH_FAILURE_MAX_BACKOFF)
+        .with_jitter()
+        .without_max_times()
+        .build()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsConnectOutcome {
+    Connected,
+    AuthRejected(u16),
+    RateLimited(Option<Duration>),
+    OtherError,
+}
+
+fn classify_ws_connect_error(err: &tokio_tungstenite::tungstenite::Error) -> WsConnectOutcome {
+    let tokio_tungstenite::tungstenite::Error::Http(resp) = err else {
+        return WsConnectOutcome::OtherError;
+    };
+    match resp.status().as_u16() {
+        status @ (401 | 403) => WsConnectOutcome::AuthRejected(status),
+        429 => {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after_value);
+            WsConnectOutcome::RateLimited(retry_after)
+        }
+        _ => WsConnectOutcome::OtherError,
+    }
+}
+
+fn next_reconnect_wait(
+    outcome: WsConnectOutcome,
+    backoff: &mut ExponentialBackoff,
+    auth_backoff: &mut ExponentialBackoff,
+) -> Duration {
+    match outcome {
+        WsConnectOutcome::AuthRejected(_) => auth_backoff
+            .next()
+            .unwrap_or(AUTH_FAILURE_MAX_BACKOFF)
+            .clamp(AUTH_FAILURE_MIN_BACKOFF, AUTH_FAILURE_MAX_BACKOFF),
+        WsConnectOutcome::RateLimited(retry_after) => {
+            let base = backoff.next().unwrap_or(MAX_BACKOFF);
+            retry_after.map_or(base, |ra| base.max(ra))
+        }
+        WsConnectOutcome::Connected | WsConnectOutcome::OtherError => {
+            backoff.next().unwrap_or(MAX_BACKOFF)
+        }
+    }
 }
 
 /// Static identity and connection configuration for [`NodeClient`].
@@ -179,6 +238,7 @@ impl NodeClient {
         };
 
         let mut backoff = reconnect_backoff();
+        let mut auth_backoff = auth_failure_backoff();
         loop {
             if shutdown.is_cancelled() {
                 break;
@@ -215,7 +275,7 @@ impl NodeClient {
                 res = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_fut) => res,
             };
 
-            match connected {
+            let outcome = match connected {
                 Ok(Ok((ws, _resp))) => {
                     tracing::info!(
                         url = %self.config.server_url,
@@ -231,14 +291,37 @@ impl NodeClient {
                             tracing::warn!(node_id = %self.config.node_id, error = %e, "node session ended with error");
                         }
                     }
+                    WsConnectOutcome::Connected
                 }
                 Ok(Err(e)) => {
-                    tracing::warn!(
-                        url = %self.config.server_url,
-                        node_id = %self.config.node_id,
-                        error = %e,
-                        "failed to connect to controller"
-                    );
+                    let outcome = classify_ws_connect_error(&e);
+                    match outcome {
+                        WsConnectOutcome::AuthRejected(status) => {
+                            tracing::warn!(
+                                url = %self.config.server_url,
+                                node_id = %self.config.node_id,
+                                http_status = status,
+                                "controller rejected node authentication; backing off before retrying"
+                            );
+                        }
+                        WsConnectOutcome::RateLimited(retry_after) => {
+                            tracing::warn!(
+                                url = %self.config.server_url,
+                                node_id = %self.config.node_id,
+                                retry_after_secs = retry_after.map(|d| d.as_secs()),
+                                "controller rate-limited WebSocket connect (HTTP 429); backing off"
+                            );
+                        }
+                        WsConnectOutcome::Connected | WsConnectOutcome::OtherError => {
+                            tracing::warn!(
+                                url = %self.config.server_url,
+                                node_id = %self.config.node_id,
+                                error = %e,
+                                "failed to connect to controller"
+                            );
+                        }
+                    }
+                    outcome
                 }
                 Err(_) => {
                     tracing::warn!(
@@ -247,17 +330,19 @@ impl NodeClient {
                         timeout_secs = WS_CONNECT_TIMEOUT.as_secs(),
                         "timed out connecting to controller"
                     );
+                    WsConnectOutcome::OtherError
                 }
-            }
+            };
 
             if shutdown.is_cancelled() {
                 break;
             }
 
-            if started.elapsed() >= STABLE_SESSION_RESET {
+            if outcome == WsConnectOutcome::Connected && started.elapsed() >= STABLE_SESSION_RESET {
                 backoff = reconnect_backoff();
+                auth_backoff = auth_failure_backoff();
             }
-            let wait = backoff.next().unwrap_or(MAX_BACKOFF);
+            let wait = next_reconnect_wait(outcome, &mut backoff, &mut auth_backoff);
             tracing::info!(
                 node_id = %self.config.node_id,
                 retry_secs = wait.as_secs_f32(),
@@ -463,5 +548,69 @@ mod tests {
                 .get("CF-Access-Client-Id")
                 .is_some_and(HeaderValue::is_sensitive)
         );
+    }
+
+    #[test]
+    fn ws_connect_error_classification_and_backoff_hardening() {
+        use tokio_tungstenite::tungstenite::Error as TungError;
+        use tokio_tungstenite::tungstenite::http::Response as HttpResponse;
+
+        let resp_401 = HttpResponse::builder().status(401).body(None).unwrap();
+        assert_eq!(
+            classify_ws_connect_error(&TungError::Http(Box::new(resp_401))),
+            WsConnectOutcome::AuthRejected(401)
+        );
+
+        let resp_403 = HttpResponse::builder().status(403).body(None).unwrap();
+        assert_eq!(
+            classify_ws_connect_error(&TungError::Http(Box::new(resp_403))),
+            WsConnectOutcome::AuthRejected(403)
+        );
+
+        let resp_429 = HttpResponse::builder()
+            .status(429)
+            .header("Retry-After", "45")
+            .body(None)
+            .unwrap();
+        assert_eq!(
+            classify_ws_connect_error(&TungError::Http(Box::new(resp_429))),
+            WsConnectOutcome::RateLimited(Some(Duration::from_secs(45)))
+        );
+
+        let resp_429_capped = HttpResponse::builder()
+            .status(429)
+            .header("Retry-After", "999")
+            .body(None)
+            .unwrap();
+        assert_eq!(
+            classify_ws_connect_error(&TungError::Http(Box::new(resp_429_capped))),
+            WsConnectOutcome::RateLimited(Some(Duration::from_secs(60)))
+        );
+
+        let resp_503 = HttpResponse::builder().status(503).body(None).unwrap();
+        assert_eq!(
+            classify_ws_connect_error(&TungError::Http(Box::new(resp_503))),
+            WsConnectOutcome::OtherError
+        );
+
+        // Auth-failure backoff stays strictly within [30s, 5m].
+        let mut normal = reconnect_backoff();
+        let mut auth = auth_failure_backoff();
+        for _ in 0..8 {
+            let wait =
+                next_reconnect_wait(WsConnectOutcome::AuthRejected(401), &mut normal, &mut auth);
+            assert!(wait >= AUTH_FAILURE_MIN_BACKOFF, "got {wait:?}");
+            assert!(wait <= AUTH_FAILURE_MAX_BACKOFF, "got {wait:?}");
+        }
+
+        // 429 honors Retry-After when it exceeds the current exponential backoff delay.
+        let mut normal2 = reconnect_backoff();
+        let mut auth2 = auth_failure_backoff();
+        let wait = next_reconnect_wait(
+            WsConnectOutcome::RateLimited(Some(Duration::from_secs(45))),
+            &mut normal2,
+            &mut auth2,
+        );
+        assert!(wait >= Duration::from_secs(45), "got {wait:?}");
     }
 }

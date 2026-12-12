@@ -16,6 +16,40 @@ use crate::state::AppState;
 
 const MAX_NAME_LEN: usize = 64;
 const MAX_PREFIX_LEN: usize = 32;
+const MAX_ALLOWED_SECRET_REFS: usize = 64;
+
+/// Validate and normalize an optional per-token `allowed_secret_refs` allowlist.
+///
+/// Preserves the distinction between `None` (unrestricted beyond manifest opt-in + machine/OS
+/// scope) and `Some([])` (deny all `type-secret` calls).
+pub fn validate_allowed_secret_refs(
+    refs: Option<&[String]>,
+) -> lab_core::LabResult<Option<Vec<String>>> {
+    let Some(list) = refs else {
+        return Ok(None);
+    };
+    if list.len() > MAX_ALLOWED_SECRET_REFS {
+        return Err(LabError::invalid(
+            format!("allowed_secret_refs cannot exceed {MAX_ALLOWED_SECRET_REFS} entries"),
+            None,
+        )
+        .on_field("allowed_secret_refs"));
+    }
+    let mut normalized = Vec::with_capacity(list.len());
+    for raw in list {
+        let canonical = crate::services::secret_input::validate_secret_ref(raw).map_err(|_| {
+            LabError::invalid(
+                format!("Invalid secret reference '{raw}' in allowed_secret_refs"),
+                Some("Use 'pack:<pack_slug>/<param_key>' or 'runbook:<runbook_slug>/<param_key>'."),
+            )
+            .on_field("allowed_secret_refs")
+        })?;
+        if !normalized.contains(&canonical) {
+            normalized.push(canonical);
+        }
+    }
+    Ok(Some(normalized))
+}
 
 /// Validate token name, scopes, optional machine prefix, and expiry days.
 pub fn validate_token_request(
@@ -119,13 +153,15 @@ pub async fn create_token(
         req.machine_prefix.as_deref(),
         req.expires_in_days,
     )?;
+    let allowed_secret_refs = validate_allowed_secret_refs(req.allowed_secret_refs.as_deref())?;
     let expires_at = db::now() + Duration::days(i64::from(days));
-    let (token, secret) = db::create_token(
+    let (token, secret) = db::create_token_with_secret_allowlist(
         &st.db,
         user.0.id,
         &name,
         &scopes,
         machine_prefix.as_deref(),
+        allowed_secret_refs.as_deref(),
         Some(expires_at),
     )
     .await?;
@@ -135,6 +171,7 @@ pub async fn create_token(
         "token_prefix": token.token_prefix,
         "scopes": token.scopes,
         "machine_prefix": token.machine_prefix,
+        "allowed_secret_refs": token.allowed_secret_refs,
         "expires_in_days": days,
     }));
     db::audit(

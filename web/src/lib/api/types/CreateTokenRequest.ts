@@ -18,6 +18,13 @@ scopes: Array<TokenScope>,
  */
 machine_prefix?: string, 
 /**
+ * Optional server-enforced allowlist of `secret_ref`s (`pack:<slug>/<key>` or
+ * `runbook:<slug>/<key>`) this token may inject via `POST /api/machines/{id}/type-secret`.
+ * Omit (`null`) to allow any manifest-opted-in secret within machine/OS scope; pass `[]`
+ * to deny all `type-secret` calls for this token.
+ */
+allowed_secret_refs?: Array<string>, 
+/**
  * Days until expiration (default 90, max 365).
  */
 expires_in_days?: number, };

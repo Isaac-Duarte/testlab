@@ -14,6 +14,7 @@ mod ops;
 mod tests;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lab_core::{HitlApproval, LabError, LabResult};
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use self::ops::latest_pending_approval_id;
+use self::ops::all_pending_approval_ids;
 use crate::db::Db;
 
 pub use ops::{
@@ -69,6 +70,8 @@ struct HitlInner {
 #[derive(Clone, Default)]
 pub struct HitlManager {
     inner: Arc<Mutex<HitlInner>>,
+    warmed: Arc<AtomicBool>,
+    warm_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// `RAII` guard that releases a machine's temporary out-of-band verifier input lock on drop.
@@ -118,21 +121,61 @@ impl HitlManager {
             .unwrap_or(0)
     }
 
-    /// Check in-memory pause state first, falling back to PostgreSQL `hitl_approvals` for
-    /// restart safety if the machine is not currently cached as paused.
+    /// Return whether pending `HITL` approvals have already been loaded from PostgreSQL.
+    #[must_use]
+    pub fn is_warmed(&self) -> bool {
+        self.warmed.load(Ordering::Acquire)
+    }
+
+    /// Populate the in-memory `HITL` pause map from PostgreSQL `hitl_approvals` once.
+    ///
+    /// Because `labd` runs as a single-active leader (ADR-0007), loading all pending approvals
+    /// once at startup or on the first check keeps subsequent [`Self::is_paused_checked`] calls
+    /// completely free of database round-trips while remaining restart-safe.
     ///
     /// # Errors
     ///
     /// Returns a database error if querying pending `HITL` approvals fails.
+    pub async fn ensure_warmed(&self, db: &Db) -> LabResult<()> {
+        if self.warmed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.warm_lock.lock().await;
+        if self.warmed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let pending = all_pending_approval_ids(db).await?;
+        {
+            let mut inner = crate::lock_unpoison(&self.inner);
+            for (machine_id, approval_id) in pending {
+                // Preserve any newer approval inserted concurrently while the warm-up query ran.
+                inner
+                    .paused_by_approval
+                    .entry(machine_id)
+                    .or_insert(approval_id);
+            }
+        }
+        self.warmed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Clear cached pending approvals and mark the warm-up cache cold (for restart-recovery tests).
+    #[cfg(test)]
+    pub fn reset_warm_cache(&self) {
+        let mut inner = crate::lock_unpoison(&self.inner);
+        inner.paused_by_approval.clear();
+        self.warmed.store(false, Ordering::Release);
+    }
+
+    /// Ensure pending `HITL` approvals have been warmed once from PostgreSQL, then return the
+    /// in-memory pause state with zero database round-trips on the hot path.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the initial one-shot warm-up query fails.
     pub async fn is_paused_checked(&self, db: &Db, machine_id: Uuid) -> LabResult<Option<Uuid>> {
-        if let Some(id) = self.is_paused(machine_id) {
-            return Ok(Some(id));
-        }
-        let pending = latest_pending_approval_id(db, machine_id).await?;
-        if let Some(approval_id) = pending {
-            self.set_approval_paused(machine_id, approval_id);
-        }
-        Ok(pending)
+        self.ensure_warmed(db).await?;
+        Ok(self.is_paused(machine_id))
     }
 
     /// Reject agent input with `409 Conflict` (`hitl_paused`) when `machine_id` is paused.

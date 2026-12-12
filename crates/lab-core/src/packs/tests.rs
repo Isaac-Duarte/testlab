@@ -221,6 +221,7 @@ script = "Write-Output 'ok'"
         required: true,
         scrub: true,
         member_visible: false,
+        allow_type_secret: false,
         default: Some(serde_json::json!("leaked")),
         values: vec![],
         pattern: None,
@@ -243,6 +244,7 @@ script = "Write-Output 'ok'"
         required: false,
         scrub: false,
         member_visible: false,
+        allow_type_secret: false,
         default: None,
         values: vec![],
         pattern: Some("[unclosed".into()),
@@ -251,6 +253,28 @@ script = "Write-Output 'ok'"
         help_md: None,
     });
     assert!(bad.validate().is_err());
+
+    // allow_type_secret on a non-secret parameter is rejected
+    let mut bad = base.clone();
+    bad.params.push(ParamDef {
+        key: "username".into(),
+        label: "Username".into(),
+        kind: ParamKind::String,
+        required: false,
+        scrub: false,
+        member_visible: false,
+        allow_type_secret: true,
+        default: None,
+        values: vec![],
+        pattern: None,
+        os_only: vec![],
+        requires_param: None,
+        help_md: None,
+    });
+    assert_eq!(
+        bad.validate().unwrap_err().field(),
+        Some("params[0].allow_type_secret")
+    );
 
     // Incompatible shell for OS
     let mut bad = base.clone();
@@ -273,6 +297,7 @@ script = "Write-Output 'ok'"
             required: true,
             scrub: true,
             member_visible: false,
+            allow_type_secret: false,
             default: None,
             values: vec![],
             pattern: None,

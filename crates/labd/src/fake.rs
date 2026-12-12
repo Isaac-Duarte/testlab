@@ -12,6 +12,8 @@ use lab_core::{
     ProviderKind, Resources, Snapshot,
 };
 
+use crate::lock_unpoison;
+
 #[derive(Debug, Clone)]
 pub struct FakeVm {
     pub state: MachineState,
@@ -207,7 +209,7 @@ impl FakeProvider {
         ownership: Ownership,
         foreign: bool,
     ) {
-        self.vms.lock().unwrap().insert(
+        lock_unpoison(&self.vms).insert(
             backend_ref.to_owned(),
             FakeVm {
                 state,
@@ -226,7 +228,7 @@ impl FakeProvider {
     /// Change whose VM it is (e.g. to simulate a VM made before instance ids, or one that
     /// turns out to be another labd's).
     pub fn set_ownership(&self, backend_ref: &str, ownership: Ownership, foreign: bool) {
-        if let Some(vm) = self.vms.lock().unwrap().get_mut(backend_ref) {
+        if let Some(vm) = lock_unpoison(&self.vms).get_mut(backend_ref) {
             vm.ownership = ownership;
             vm.foreign = foreign;
         }
@@ -235,7 +237,7 @@ impl FakeProvider {
     /// Like the libvirt provider: another instance's VMs are refused for everything,
     /// unclaimed legacy ones for anything but reading.
     fn check_access(&self, backend_ref: &str, mutating: bool) -> LabResult<()> {
-        let vms = self.vms.lock().unwrap();
+        let vms = lock_unpoison(&self.vms);
         let Some(vm) = vms.get(backend_ref) else {
             return Ok(());
         };
@@ -255,61 +257,55 @@ impl FakeProvider {
     }
 
     pub fn vm(&self, backend_ref: &str) -> Option<FakeVm> {
-        self.vms.lock().unwrap().get(backend_ref).cloned()
+        lock_unpoison(&self.vms).get(backend_ref).cloned()
     }
 
     pub fn set_state(&self, backend_ref: &str, state: MachineState) {
-        if let Some(vm) = self.vms.lock().unwrap().get_mut(backend_ref) {
+        if let Some(vm) = lock_unpoison(&self.vms).get_mut(backend_ref) {
             vm.state = state;
         }
     }
 
     /// Inject a [`DomainSample`] reading returned by `domain_stats` for `backend_ref`.
     pub fn set_domain_sample(&self, backend_ref: &str, sample: DomainSample) {
-        self.domain_samples
-            .lock()
-            .unwrap()
-            .insert(backend_ref.to_owned(), sample);
+        lock_unpoison(&self.domain_samples).insert(backend_ref.to_owned(), sample);
     }
 
     /// Remove any injected [`DomainSample`] reading for `backend_ref`.
     pub fn clear_domain_sample(&self, backend_ref: &str) {
-        self.domain_samples.lock().unwrap().remove(backend_ref);
+        lock_unpoison(&self.domain_samples).remove(backend_ref);
     }
 
     /// Every method called so far, as `"name"` or `"name:backend_ref"`.
     pub fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap().clone()
+        lock_unpoison(&self.calls).clone()
     }
 
     pub fn clear_calls(&self) {
-        self.calls.lock().unwrap().clear();
+        lock_unpoison(&self.calls).clear();
     }
 
     fn record(&self, method: &str, backend_ref: &str) {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("{method}:{backend_ref}"));
+        lock_unpoison(&self.calls).push(format!("{method}:{backend_ref}"));
     }
 
     fn mutate(&self, method: &str, backend_ref: &str) -> LabResult<()> {
         self.record(method, backend_ref);
-        let hook = self.on_mutate.lock().unwrap().clone();
+        let hook = lock_unpoison(&self.on_mutate).clone();
         if let Some(cb) = hook {
             cb(method);
         }
         self.check_access(backend_ref, true)?;
-        if let Some(msg) = self.fail_next.lock().unwrap().take() {
+        if let Some(msg) = lock_unpoison(&self.fail_next).take() {
             return Err(LabError::backend(msg, Some("This is the fake provider.")));
         }
-        let mut fm = self.fail_method.lock().unwrap();
+        let mut fm = lock_unpoison(&self.fail_method);
         if fm.as_ref().is_some_and(|(m, _)| m == method) {
             let (_, msg) = fm.take().unwrap_or_default();
             return Err(LabError::backend(msg, Some("This is the fake provider.")));
         }
         drop(fm);
-        let mut fme = self.fail_method_error.lock().unwrap();
+        let mut fme = lock_unpoison(&self.fail_method_error);
         if fme.as_ref().is_some_and(|(m, _)| m == method)
             && let Some((_, err)) = fme.take()
         {
@@ -320,7 +316,7 @@ impl FakeProvider {
 
     /// Sleep for `op_delay` (if any).
     async fn pause(&self) {
-        let delay = *self.op_delay.lock().unwrap();
+        let delay = *lock_unpoison(&self.op_delay);
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
@@ -332,7 +328,7 @@ impl FakeProvider {
         f: impl FnOnce(&mut FakeVm) -> LabResult<T>,
     ) -> LabResult<T> {
         self.check_access(backend_ref, false)?;
-        let mut vms = self.vms.lock().unwrap();
+        let mut vms = lock_unpoison(&self.vms);
         let vm = vms
             .get_mut(backend_ref)
             .ok_or_else(|| LabError::not_found(format!("VM {backend_ref}")))?;
@@ -369,7 +365,7 @@ impl Provider for FakeProvider {
 
     async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
         self.record("list", "");
-        let vms = self.vms.lock().unwrap();
+        let vms = lock_unpoison(&self.vms);
         let mut out: Vec<_> = vms
             .iter()
             .filter(|(_, vm)| !vm.foreign)
@@ -394,11 +390,11 @@ impl Provider for FakeProvider {
 
     async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
         self.mutate("create", &spec.backend_name)?;
-        let delay = *self.create_delay.lock().unwrap();
+        let delay = *lock_unpoison(&self.create_delay);
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-        let mut vms = self.vms.lock().unwrap();
+        let mut vms = lock_unpoison(&self.vms);
         if vms.contains_key(&spec.backend_name) {
             return Err(LabError::backend(
                 format!("{} already exists", spec.backend_name),
@@ -499,9 +495,7 @@ impl Provider for FakeProvider {
     async fn delete(&self, backend_ref: &str) -> LabResult<()> {
         self.mutate("delete", backend_ref)?;
         self.pause().await;
-        self.vms
-            .lock()
-            .unwrap()
+        lock_unpoison(&self.vms)
             .remove(backend_ref)
             .map(|_| ())
             .ok_or_else(|| LabError::not_found(format!("VM {backend_ref}")))
@@ -583,7 +577,7 @@ impl Provider for FakeProvider {
 
     async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
         self.record("consoles", backend_ref);
-        let set = self.consoles.lock().unwrap().clone();
+        let set = lock_unpoison(&self.consoles).clone();
         self.with_vm(backend_ref, |_| {
             if let Some(list) = set {
                 return Ok(list);
@@ -610,7 +604,7 @@ impl Provider for FakeProvider {
     async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
         self.record("guest_ping", backend_ref);
         self.check_access(backend_ref, false)?;
-        if let Some(next) = self.ping_responses.lock().unwrap().pop_front() {
+        if let Some(next) = lock_unpoison(&self.ping_responses).pop_front() {
             return Ok(next);
         }
         self.with_vm(backend_ref, |vm| Ok(vm.state == MachineState::Running))
@@ -637,18 +631,18 @@ impl Provider for FakeProvider {
         _timeout: Option<Duration>,
     ) -> LabResult<ExecOutput> {
         self.mutate("exec", backend_ref)?;
-        self.execs.lock().unwrap().push((
+        lock_unpoison(&self.execs).push((
             backend_ref.to_owned(),
             program.to_owned(),
             args.to_vec(),
         ));
-        let guest = self.guest_handler.lock().unwrap().clone();
+        let guest = lock_unpoison(&self.guest_handler).clone();
         if let Some(h) = guest
             && let Some(out) = h(backend_ref, program, args)
         {
             return Ok(out);
         }
-        let handler = self.exec_handler.lock().unwrap().clone();
+        let handler = lock_unpoison(&self.exec_handler).clone();
         if let Some(h) = handler
             && let Some(out) = h(program, args)
         {
@@ -701,7 +695,7 @@ impl Provider for FakeProvider {
             });
         }
         if program.ends_with("hostname") || program.ends_with("hostname.exe") {
-            let name = self.hostnames.lock().unwrap().get(backend_ref).cloned();
+            let name = lock_unpoison(&self.hostnames).get(backend_ref).cloned();
             return Ok(ExecOutput {
                 exit_code: 0,
                 stdout: format!("{}\r\n", name.as_deref().unwrap_or("fake-guest")),
@@ -724,14 +718,8 @@ impl Provider for FakeProvider {
         self.mutate("push_file", backend_ref)?;
         let data = std::fs::read(local).unwrap_or_default();
         let n = data.len() as u64;
-        self.guest_files
-            .lock()
-            .unwrap()
-            .insert(guest_path.to_owned(), data);
-        self.pushes
-            .lock()
-            .unwrap()
-            .push((backend_ref.to_owned(), guest_path.to_owned(), n));
+        lock_unpoison(&self.guest_files).insert(guest_path.to_owned(), data);
+        lock_unpoison(&self.pushes).push((backend_ref.to_owned(), guest_path.to_owned(), n));
         Ok(n)
     }
 
@@ -742,10 +730,7 @@ impl Provider for FakeProvider {
         local: &std::path::Path,
     ) -> LabResult<u64> {
         self.mutate("pull_file", backend_ref)?;
-        let data = self
-            .guest_files
-            .lock()
-            .unwrap()
+        let data = lock_unpoison(&self.guest_files)
             .get(guest_path)
             .cloned()
             .unwrap_or_default();
@@ -773,13 +758,13 @@ impl Provider for FakeProvider {
             Ok(())
         });
         ours_and_running?;
-        let mut fm = self.fail_method.lock().unwrap();
+        let mut fm = lock_unpoison(&self.fail_method);
         if fm.as_ref().is_some_and(|(m, _)| m == "screenshot") {
             let (_, msg) = fm.take().unwrap_or_default();
             return Err(LabError::backend(msg, Some("This is the fake provider.")));
         }
         drop(fm);
-        if let Some(custom) = self.screenshot_bytes.lock().unwrap().clone() {
+        if let Some(custom) = lock_unpoison(&self.screenshot_bytes).clone() {
             return Ok(custom);
         }
         // Valid 1x1 RGB PNG generated by lab_core::png::encode_rgb8_png.
@@ -805,10 +790,7 @@ impl Provider for FakeProvider {
             }
             Ok(())
         })?;
-        self.sent_keys
-            .lock()
-            .unwrap()
-            .push((backend_ref.to_owned(), keycodes.to_vec()));
+        lock_unpoison(&self.sent_keys).push((backend_ref.to_owned(), keycodes.to_vec()));
         Ok(())
     }
 
@@ -835,10 +817,7 @@ impl Provider for FakeProvider {
             }
             Ok(())
         })?;
-        self.sent_mouse
-            .lock()
-            .unwrap()
-            .push((backend_ref.to_owned(), events.to_vec()));
+        lock_unpoison(&self.sent_mouse).push((backend_ref.to_owned(), events.to_vec()));
         Ok(())
     }
 
@@ -978,9 +957,7 @@ impl Provider for FakeProvider {
 
     async fn remove_exported(&self, backend_ref: &str) -> LabResult<()> {
         self.mutate("remove_exported", backend_ref)?;
-        self.vms
-            .lock()
-            .unwrap()
+        lock_unpoison(&self.vms)
             .remove(backend_ref)
             .map(|_| ())
             .ok_or_else(|| LabError::not_found(format!("VM {backend_ref}")))
@@ -1007,7 +984,7 @@ impl Provider for FakeProvider {
             serde_json::from_str(&export.definition).map_err(crate::error::internal)?;
         let resources: Resources =
             serde_json::from_value(def["resources"].clone()).map_err(crate::error::internal)?;
-        let mut vms = self.vms.lock().unwrap();
+        let mut vms = lock_unpoison(&self.vms);
         if vms.contains_key(name) {
             return Err(LabError::conflict(
                 format!("a machine called '{name}' already exists on the host"),
@@ -1039,8 +1016,8 @@ impl Provider for FakeProvider {
 
     async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
         self.record("domain_stats", "");
-        let vms = self.vms.lock().unwrap();
-        let samples = self.domain_samples.lock().unwrap();
+        let vms = lock_unpoison(&self.vms);
+        let samples = lock_unpoison(&self.domain_samples);
         let mut out = HashMap::new();
         for (backend_ref, sample) in samples.iter() {
             if vms.get(backend_ref).is_some_and(|vm| {
@@ -1100,7 +1077,7 @@ impl Provider for FakeProvider {
         self.check_access(&spec.source_backend_ref, false)?;
         self.pause().await;
         let (src_resources, src_os) = {
-            let vms = self.vms.lock().unwrap();
+            let vms = lock_unpoison(&self.vms);
             if vms.contains_key(&spec.target_backend_name) {
                 return Err(LabError::conflict(
                     format!(
@@ -1131,7 +1108,7 @@ impl Provider for FakeProvider {
         };
         progress(0.5);
         let resources = spec.resources.clone().unwrap_or(src_resources);
-        self.vms.lock().unwrap().insert(
+        lock_unpoison(&self.vms).insert(
             spec.target_backend_name.clone(),
             FakeVm {
                 state: MachineState::Stopped,

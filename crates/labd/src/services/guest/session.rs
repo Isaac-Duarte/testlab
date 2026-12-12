@@ -178,7 +178,10 @@ pub(crate) fn build_direct_invocation(
 
 /// Run a command inside a running guest — either directly via QGA (`interactive = false`) or inside
 /// the active logged-in desktop session (`interactive = true`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit guest command parameters keep direct vs interactive dispatch clear"
+)]
 pub(crate) async fn run_guest_command(
     st: &AppState,
     m: &Machine,

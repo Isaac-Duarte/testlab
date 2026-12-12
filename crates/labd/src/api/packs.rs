@@ -13,37 +13,13 @@ use lab_core::{
     UpdatePackProfileRequest, UpdatePackRequest, UploadPackArtifactQuery,
 };
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
-use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
+use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult, OptionalApiJson, parse_body_no_echo};
 use crate::services::packs as svc;
 use crate::state::AppState;
-
-/// Parse a JSON body without echoing secret values in `400` validation errors (§9.3).
-pub(crate) fn parse_body_no_echo<T: DeserializeOwned>(body: &Bytes) -> LabResult<T> {
-    serde_json::from_slice(body).map_err(|e| {
-        let what = match e.classify() {
-            serde_json::error::Category::Data => {
-                let t = e.to_string();
-                if let Some(i) = t.find("missing field") {
-                    t[i..].split(" at line").next().unwrap_or("").to_owned()
-                } else if let Some(i) = t.find("unknown field") {
-                    t[i..].split(" at line").next().unwrap_or("").to_owned()
-                } else {
-                    "a field has the wrong type or value".to_owned()
-                }
-            }
-            _ => "it isn't valid JSON".to_owned(),
-        };
-        LabError::invalid(
-            format!("Invalid request body: {what}"),
-            Some("Check the request against /api/openapi.json."),
-        )
-    })
-}
 
 /// Extract TOML manifest text from either raw TOML (`text/plain`, `application/toml`) or JSON
 /// (`{"toml": "..."}`).
@@ -245,14 +221,9 @@ pub async fn download_pack_artifact(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath((id, os)): ApiPath<(Uuid, String)>,
-    body: Bytes,
+    OptionalApiJson(req): OptionalApiJson<DownloadPackArtifactRequest>,
 ) -> AppResult<ApiJson<PackArtifactInfo>> {
     user.require_human_session()?;
-    let req: DownloadPackArtifactRequest = if body.is_empty() {
-        DownloadPackArtifactRequest::default()
-    } else {
-        parse_body_no_echo(&body)?
-    };
     Ok(ApiJson(
         svc::download_pack_artifact(&st, &user, id, &os, req.url.as_deref()).await?,
     ))
@@ -388,14 +359,9 @@ pub async fn download_profile_artifact(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath((id, os)): ApiPath<(Uuid, String)>,
-    body: Bytes,
+    OptionalApiJson(req): OptionalApiJson<DownloadPackArtifactRequest>,
 ) -> AppResult<ApiJson<PackArtifactInfo>> {
     user.require_human_session()?;
-    let req: DownloadPackArtifactRequest = if body.is_empty() {
-        DownloadPackArtifactRequest::default()
-    } else {
-        parse_body_no_echo(&body)?
-    };
     Ok(ApiJson(
         svc::download_profile_artifact(&st, &user, id, &os, req.url.as_deref()).await?,
     ))
@@ -430,13 +396,8 @@ pub async fn install_pack(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath((id, pack_id)): ApiPath<(Uuid, Uuid)>,
-    body: Bytes,
+    OptionalApiJson(req): OptionalApiJson<InstallPackRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
-    let req: InstallPackRequest = if body.is_empty() {
-        InstallPackRequest::default()
-    } else {
-        parse_body_no_echo(&body)?
-    };
     let job = svc::start_install_pack(&st, &user, id, pack_id, &req).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
@@ -548,13 +509,8 @@ pub async fn guided_complete(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath((id, pack_id)): ApiPath<(Uuid, Uuid)>,
-    body: Bytes,
+    OptionalApiJson(req): OptionalApiJson<GuidedPackCompleteRequest>,
 ) -> AppResult<ApiJson<MachinePackDetail>> {
-    let req: GuidedPackCompleteRequest = if body.is_empty() {
-        GuidedPackCompleteRequest::default()
-    } else {
-        parse_body_no_echo(&body)?
-    };
     Ok(ApiJson(
         svc::guided_complete(&st, &user, id, pack_id, &req).await?,
     ))
@@ -574,13 +530,8 @@ pub async fn run_pack_action(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath((id, pack_id, action_slug)): ApiPath<(Uuid, Uuid, String)>,
-    body: Bytes,
+    OptionalApiJson(req): OptionalApiJson<RunPackActionRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
-    let req: RunPackActionRequest = if body.is_empty() {
-        RunPackActionRequest::default()
-    } else {
-        parse_body_no_echo(&body)?
-    };
     let job = svc::start_pack_action(&st, &user, id, pack_id, &action_slug, &req).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }

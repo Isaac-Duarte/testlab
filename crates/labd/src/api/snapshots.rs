@@ -47,6 +47,7 @@ fn refuse_clean(name: &str) -> LabResult<()> {
     Ok(())
 }
 
+/// List snapshots saved on a machine, enriched with creator and installed-pack metadata.
 #[utoipa::path(get, path = "/api/machines/{id}/snapshots", tag = "snapshots",
     params(("id" = Uuid, Path, description = "Machine id")),
     responses((status = 200, body = Vec<Snapshot>)))]
@@ -79,6 +80,7 @@ pub async fn list_snapshots(
     Ok(ApiJson(list))
 }
 
+/// Take a named snapshot of a machine (runs asynchronously as a job).
 #[utoipa::path(post, path = "/api/machines/{id}/snapshots", tag = "snapshots",
     params(("id" = Uuid, Path, description = "Machine id")),
     request_body = CreateSnapshotRequest,
@@ -197,6 +199,7 @@ pub async fn revert_snapshot(
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
+/// Delete a named snapshot from a machine (the baseline `clean` snapshot cannot be deleted).
 #[utoipa::path(delete, path = "/api/machines/{id}/snapshots/{name}", tag = "snapshots",
     params(("id" = Uuid, Path, description = "Machine id"), ("name" = String, Path, description = "Snapshot name")),
     responses((status = 202, body = Job), (status = 404, body = lab_core::ApiError)))]

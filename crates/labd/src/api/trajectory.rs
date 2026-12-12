@@ -6,16 +6,15 @@
 //! * `GET  /api/machines/{id}/trajectory` — list recent trajectory events for a machine
 
 use axum::Router;
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::routing::{get, post};
-use lab_core::{LabError, TrajectoryEvent};
+use lab_core::TrajectoryEvent;
 use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
-use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
+use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult, OptionalApiJson};
 use crate::services::trajectory::{
     self, StartHeadlessRecordingRequest, StartHeadlessRecordingResponse,
     StopHeadlessRecordingResponse,
@@ -66,18 +65,8 @@ pub async fn start_headless_recording(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
-    body: Bytes,
+    OptionalApiJson(req): OptionalApiJson<StartHeadlessRecordingRequest>,
 ) -> AppResult<ApiJson<StartHeadlessRecordingResponse>> {
-    let req: StartHeadlessRecordingRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        StartHeadlessRecordingRequest::default()
-    } else {
-        serde_json::from_slice(&body).map_err(|e| {
-            LabError::invalid(
-                format!("Invalid request body: {e}"),
-                Some("Send {} or {\"protocol\": \"vnc\"}."),
-            )
-        })?
-    };
     Ok(ApiJson(
         trajectory::start_headless_recording(&st, &user, id, &req).await?,
     ))

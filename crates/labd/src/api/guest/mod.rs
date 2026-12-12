@@ -29,13 +29,13 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use lab_core::{
     ClipboardRequest, ClipboardResponse, GuestExecRequest, GuestExecResponse, GuestPullFileRequest,
-    GuestPullFileResponse, GuestPushFileRequest, LabError, UnlockGuestResponse, WaitGuestRequest,
+    GuestPullFileResponse, GuestPushFileRequest, UnlockGuestResponse, WaitGuestRequest,
     WaitGuestResponse,
 };
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
-use crate::error::{ApiJson, ApiPath, AppResult};
+use crate::error::{ApiJson, ApiPath, AppResult, OptionalApiJson};
 use crate::services::guest as svc;
 use crate::state::AppState;
 
@@ -190,18 +190,8 @@ pub async fn wait_guest(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
-    body: axum::body::Bytes,
+    OptionalApiJson(req): OptionalApiJson<WaitGuestRequest>,
 ) -> AppResult<ApiJson<WaitGuestResponse>> {
-    let req: WaitGuestRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        WaitGuestRequest::default()
-    } else {
-        serde_json::from_slice(&body).map_err(|e| {
-            LabError::invalid(
-                format!("Invalid request body: {e}"),
-                Some("Send {\"timeout_secs\": 120, \"wait_for_reboot\": false}."),
-            )
-        })?
-    };
     Ok(ApiJson(svc::wait_guest(&st, &user, id, &req).await?))
 }
 

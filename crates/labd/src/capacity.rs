@@ -72,31 +72,6 @@ fn disk_usage(dir: &Path) -> LabResult<(u64, u64)> {
     Ok((st.f_blocks * frag / gib, st.f_bavail * frag / gib))
 }
 
-/// RAM admission control: may a machine needing `need_mib` start now?
-/// `pending_mib` is memory promised to machines that are starting but not yet using RAM.
-pub fn admit_memory(cap: &HostCapacity, need_mib: u64, pending_mib: u64) -> LabResult<()> {
-    let usable = cap
-        .memory_available_mib
-        .saturating_sub(cap.memory_reserved_mib)
-        .saturating_sub(pending_mib);
-    if usable >= need_mib {
-        return Ok(());
-    }
-    let short = need_mib - usable;
-    Err(LabError::Capacity {
-        message: format!(
-            "the host can't fit {} of RAM right now (only {} free after the {} reserved for other services)",
-            gib(need_mib),
-            gib(usable),
-            gib(cap.memory_reserved_mib),
-        ),
-        hint: Some(format!(
-            "Free at least {} of RAM: stop a running machine you don't need, or pick a smaller size.",
-            gib(short)
-        )),
-    })
-}
-
 /// MiB → "3.5 GiB" / "512 MiB".
 pub fn gib(mib: u64) -> String {
     if mib < 1024 {
@@ -136,29 +111,6 @@ mod tests {
         let t = "MemTotal:       131072000 kB\nMemFree:  1 kB\nMemAvailable:   65536000 kB\n";
         assert_eq!(parse_meminfo(t), Some((128_000, 64_000)));
         assert_eq!(parse_meminfo("MemTotal: 1 kB\n"), None);
-    }
-
-    #[test]
-    fn admission_hint_names_amount() {
-        let cap = HostCapacity {
-            hostname: "h".into(),
-            memory_total_mib: 65536,
-            memory_available_mib: 20480,
-            memory_reserved_mib: 16384,
-            disk_total_gib: 1,
-            disk_free_gib: 1,
-            cpu_threads: 1,
-            storage: vec![],
-            nodes: vec![],
-        };
-        assert!(admit_memory(&cap, 4096, 0).is_ok());
-        let e = admit_memory(&cap, 8192, 0).unwrap_err();
-        assert_eq!(e.code(), "capacity");
-        assert!(
-            e.hint().unwrap().contains("Free at least 4 GiB"),
-            "{:?}",
-            e.hint()
-        );
     }
 
     #[tokio::test]

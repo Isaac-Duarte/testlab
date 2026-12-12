@@ -1,10 +1,11 @@
 //! One mapping from errors to HTTP responses: every non-2xx body is a `lab_core::ApiError`.
 
-use axum::extract::FromRequest;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::http::StatusCode;
+use axum::extract::{FromRequest, Request};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use lab_core::{ApiError, LabError};
+use lab_core::{ApiError, LabError, LabResult};
+use serde::de::DeserializeOwned;
 
 pub const SIGN_IN_HINT: &str =
     "Sign in with a local account, OIDC, or Cloudflare Access, or pass a Bearer API token";
@@ -230,3 +231,85 @@ pub struct ApiPath<T>(pub T);
 #[derive(axum::extract::FromRequestParts)]
 #[from_request(via(axum::extract::Query), rejection(AppError))]
 pub struct ApiQuery<T>(pub T);
+
+/// Build a JSON [`ApiError`] HTTP response with an explicit status and error code.
+pub fn json_error(status: StatusCode, code: &str, message: &str, hint: Option<&str>) -> Response {
+    (
+        status,
+        axum::Json(ApiError {
+            code: code.to_owned(),
+            message: message.to_owned(),
+            hint: hint.map(str::to_owned),
+            field: None,
+        }),
+    )
+        .into_response()
+}
+
+/// Build a `429 Too Many Requests` JSON [`ApiError`] response with a `Retry-After` header.
+pub fn rate_limited_response(retry_after_secs: u64, message: &str) -> Response {
+    let mut resp = json_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        message,
+        Some(&format!("Try again in {retry_after_secs} seconds.")),
+    );
+    if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
+}
+
+/// Parse a JSON body without echoing secret values in `400` validation errors (§9.3).
+pub(crate) fn parse_body_no_echo<T: DeserializeOwned>(body: &[u8]) -> LabResult<T> {
+    serde_json::from_slice(body).map_err(|e| {
+        let what = match e.classify() {
+            serde_json::error::Category::Data => {
+                let t = e.to_string();
+                if let Some(i) = t.find("missing field") {
+                    t[i..].split(" at line").next().unwrap_or("").to_owned()
+                } else if let Some(i) = t.find("unknown field") {
+                    t[i..].split(" at line").next().unwrap_or("").to_owned()
+                } else {
+                    "a field has the wrong type or value".to_owned()
+                }
+            }
+            _ => "it isn't valid JSON".to_owned(),
+        };
+        LabError::invalid(format!("Invalid request body: {what}"), Some(BODY_HINT))
+    })
+}
+
+/// Optional JSON body extractor: an empty or whitespace-only request body deserializes as
+/// `T::default()`; non-empty bodies are parsed with [`parse_body_no_echo`] so malformed inputs
+/// never echo secrets back to callers.
+pub struct OptionalApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for OptionalApiJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Default,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|r| {
+                if r.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    return r.into_response();
+                }
+                AppError::from(LabError::invalid(
+                    format!("Invalid request body: {}", r.body_text()),
+                    Some(BODY_HINT),
+                ))
+                .into_response()
+            })?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self(T::default()));
+        }
+        parse_body_no_echo(&bytes)
+            .map(Self)
+            .map_err(|e| AppError::from(e).into_response())
+    }
+}

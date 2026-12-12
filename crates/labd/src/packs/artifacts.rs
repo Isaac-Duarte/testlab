@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::body::Body;
-use futures_util::StreamExt as _;
+use axum::body::{Body, Bytes};
+use futures_util::{Stream, StreamExt as _, stream};
 use lab_core::{
     ArtifactSource, LabError, LabResult, MAX_PACK_ARTIFACT_BYTES, MagicCheck, OsFamily,
     PackArtifactInfo, PackArtifactSpec, PackManifest, PackProfile,
@@ -197,6 +197,103 @@ pub async fn gc_artifact_blob(db: &Db, data_dir: &Path, sha256: &str) {
 }
 
 /// Download an artifact for `(pack_id, profile_id, os)` using `SafeDnsResolver`, validate magic
+struct StageArtifactParams<'a> {
+    db: &'a Db,
+    data_dir: &'a Path,
+    pack_id: Uuid,
+    profile_id: Option<Uuid>,
+    os: OsFamily,
+    source: ArtifactSource,
+    file_name: String,
+    download_url: Option<String>,
+    spec: &'a PackArtifactSpec,
+    max_bytes: u64,
+    stage_prefix: &'static str,
+}
+
+/// Shared staging pipeline for downloaded and directly-uploaded pack artifacts: streams chunks
+/// to a unique `.part` file, enforces `max_bytes` and non-empty body, verifies leading magic bytes
+/// and optional `sha256_pin`, promotes into content-addressed storage, upserts `pack_artifacts`,
+/// and ref-count GCs any replaced blob.
+async fn stage_verify_and_store<S, FTooBig, FEmpty>(
+    p: StageArtifactParams<'_>,
+    chunks: S,
+    too_big_err: FTooBig,
+    empty_err: FEmpty,
+) -> LabResult<PackArtifactInfo>
+where
+    S: Stream<Item = LabResult<Bytes>>,
+    FTooBig: FnOnce(u64) -> LabError,
+    FEmpty: FnOnce() -> LabError,
+{
+    let staging_dir = packs_root(p.data_dir).join("artifacts").join(".staging");
+    tokio::fs::create_dir_all(&staging_dir)
+        .await
+        .map_err(internal)?;
+    let part = staging_dir.join(format!("{}-{}.part", p.stage_prefix, Uuid::new_v4()));
+
+    let res = async {
+        let mut file = tokio::fs::File::create(&part).await.map_err(internal)?;
+        let mut chunks = std::pin::pin!(chunks);
+        let mut hash = Sha256::new();
+        let mut head = Vec::with_capacity(128);
+        let mut size: u64 = 0;
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            size += chunk.len() as u64;
+            if size > p.max_bytes {
+                return Err(too_big_err(p.max_bytes));
+            }
+            if head.len() < 128 {
+                let take = (128 - head.len()).min(chunk.len());
+                head.extend_from_slice(&chunk[..take]);
+            }
+            hash.update(&chunk);
+            file.write_all(&chunk).await.map_err(internal)?;
+        }
+        file.sync_all().await.map_err(internal)?;
+        if size == 0 {
+            return Err(empty_err());
+        }
+        check_magic(p.spec.magic_check, &p.file_name, &head)?;
+        let sha256 = hex::encode(hash.finalize());
+        verify_sha256_pin(&sha256, p.spec.sha256_pin.as_deref())?;
+        Ok((size, sha256))
+    }
+    .await;
+
+    let (size_bytes, sha256) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(e);
+        }
+    };
+
+    promote_blob(p.data_dir, &part, &sha256).await?;
+    let (info, old_sha) = store::upsert_pack_artifact(
+        p.db,
+        store::UpsertArtifact {
+            pack_id: p.pack_id,
+            profile_id: p.profile_id,
+            os: p.os,
+            source: p.source,
+            file_name: p.file_name,
+            sha256: sha256.clone(),
+            size_bytes,
+            download_url: p.download_url,
+        },
+    )
+    .await?;
+    if let Some(prev) = old_sha
+        && prev != sha256
+    {
+        gc_artifact_blob(p.db, p.data_dir, &prev).await;
+    }
+    Ok(info)
+}
+
+/// Download a pack artifact from `url` with SSRF + redirect protection, verify leading magic
 /// bytes and optional `sha256_pin`, promote into content-addressed storage, upsert `pack_artifacts`,
 /// and run ref-counted GC on any replaced blob.
 #[expect(
@@ -218,12 +315,6 @@ pub async fn download_artifact(
     let max_bytes = spec.max_bytes.min(MAX_PACK_ARTIFACT_BYTES);
     let file_name = file_name_from_url(url, spec.fallback_filename.as_deref(), os);
 
-    let staging_dir = packs_root(data_dir).join("artifacts").join(".staging");
-    tokio::fs::create_dir_all(&staging_dir)
-        .await
-        .map_err(internal)?;
-    let part = staging_dir.join(format!("dl-{}.part", Uuid::new_v4()));
-
     let net_err = |msg: String| {
         LabError::backend(
             format!("Couldn't download pack artifact from {url}: {msg}"),
@@ -233,73 +324,44 @@ pub async fn download_artifact(
         )
     };
 
-    let dl_res = async {
-        let mut resp = client
-            .get(url)
-            .timeout(Duration::from_mins(30))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| net_err(e.to_string()))?;
-        if resp.content_length().is_some_and(|l| l > max_bytes) {
-            return Err(net_err(format!("file exceeds max_bytes ({max_bytes})")));
-        }
-        let mut file = tokio::fs::File::create(&part).await.map_err(internal)?;
-        let mut hash = Sha256::new();
-        let mut head = Vec::with_capacity(128);
-        let mut size: u64 = 0;
-        while let Some(chunk) = resp.chunk().await.map_err(|e| net_err(e.to_string()))? {
-            size += chunk.len() as u64;
-            if size > max_bytes {
-                return Err(net_err(format!("file exceeds max_bytes ({max_bytes})")));
-            }
-            if head.len() < 128 {
-                let take = (128 - head.len()).min(chunk.len());
-                head.extend_from_slice(&chunk[..take]);
-            }
-            hash.update(&chunk);
-            file.write_all(&chunk).await.map_err(internal)?;
-        }
-        file.sync_all().await.map_err(internal)?;
-        if size == 0 {
-            return Err(net_err("server returned an empty response".into()));
-        }
-        check_magic(spec.magic_check, &file_name, &head)?;
-        let sha256 = hex::encode(hash.finalize());
-        verify_sha256_pin(&sha256, spec.sha256_pin.as_deref())?;
-        Ok((size, sha256))
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_mins(30))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| net_err(e.to_string()))?;
+    if resp.content_length().is_some_and(|l| l > max_bytes) {
+        return Err(net_err(format!("file exceeds max_bytes ({max_bytes})")));
     }
-    .await;
 
-    let (size_bytes, sha256) = match dl_res {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&part).await;
-            return Err(e);
+    let chunks = stream::try_unfold(resp, move |mut resp| async move {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => Ok(Some((chunk, resp))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(net_err(e.to_string())),
         }
-    };
+    });
 
-    promote_blob(data_dir, &part, &sha256).await?;
-    let (info, old_sha) = store::upsert_pack_artifact(
-        db,
-        store::UpsertArtifact {
+    stage_verify_and_store(
+        StageArtifactParams {
+            db,
+            data_dir,
             pack_id,
             profile_id,
             os,
             source: ArtifactSource::Download,
             file_name,
-            sha256: sha256.clone(),
-            size_bytes,
             download_url: Some(url.to_owned()),
+            spec,
+            max_bytes,
+            stage_prefix: "dl",
         },
+        chunks,
+        |limit| net_err(format!("file exceeds max_bytes ({limit})")),
+        || net_err("server returned an empty response".into()),
     )
-    .await?;
-    if let Some(prev) = old_sha
-        && prev != sha256
-    {
-        gc_artifact_blob(db, data_dir, &prev).await;
-    }
-    Ok(info)
+    .await
 }
 
 /// Stream a direct `PUT` artifact upload (< 64 MiB), validate magic bytes & `sha256_pin`,
@@ -324,82 +386,44 @@ pub async fn upload_artifact(
         .min(MAX_DIRECT_UPLOAD_BYTES as u64)
         .min(MAX_PACK_ARTIFACT_BYTES);
 
-    let staging_dir = packs_root(data_dir).join("artifacts").join(".staging");
-    tokio::fs::create_dir_all(&staging_dir)
-        .await
-        .map_err(internal)?;
-    let part = staging_dir.join(format!("up-{}.part", Uuid::new_v4()));
+    let chunks = body.into_data_stream().map(|res| {
+        res.map_err(|e| {
+            LabError::invalid(
+                format!("upload stream failed: {e}"),
+                Some("Retry uploading the artifact file."),
+            )
+        })
+    });
 
-    let res = async {
-        let mut file = tokio::fs::File::create(&part).await.map_err(internal)?;
-        let mut stream = body.into_data_stream();
-        let mut hash = Sha256::new();
-        let mut head = Vec::with_capacity(128);
-        let mut size: u64 = 0;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| {
-                LabError::invalid(
-                    format!("upload stream failed: {e}"),
-                    Some("Retry uploading the artifact file."),
-                )
-            })?;
-            size += chunk.len() as u64;
-            if size > max_bytes {
-                return Err(LabError::invalid(
-                    format!("uploaded artifact exceeds maximum size of {max_bytes} bytes"),
-                    Some("Use a smaller file or increase artifact.max_bytes in the pack manifest."),
-                ));
-            }
-            if head.len() < 128 {
-                let take = (128 - head.len()).min(chunk.len());
-                head.extend_from_slice(&chunk[..take]);
-            }
-            hash.update(&chunk);
-            file.write_all(&chunk).await.map_err(internal)?;
-        }
-        file.sync_all().await.map_err(internal)?;
-        if size == 0 {
-            return Err(LabError::invalid(
-                "uploaded artifact file is empty",
-                Some("Select a non-empty installer file."),
-            ));
-        }
-        check_magic(spec.magic_check, &file_name, &head)?;
-        let sha256 = hex::encode(hash.finalize());
-        verify_sha256_pin(&sha256, spec.sha256_pin.as_deref())?;
-        Ok((size, sha256))
-    }
-    .await;
-
-    let (size_bytes, sha256) = match res {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&part).await;
-            return Err(e);
-        }
-    };
-
-    promote_blob(data_dir, &part, &sha256).await?;
-    let (info, old_sha) = store::upsert_pack_artifact(
-        db,
-        store::UpsertArtifact {
+    stage_verify_and_store(
+        StageArtifactParams {
+            db,
+            data_dir,
             pack_id,
             profile_id,
             os,
             source: ArtifactSource::Upload,
             file_name,
-            sha256: sha256.clone(),
-            size_bytes,
             download_url: None,
+            spec,
+            max_bytes,
+            stage_prefix: "up",
+        },
+        chunks,
+        |limit| {
+            LabError::invalid(
+                format!("uploaded artifact exceeds maximum size of {limit} bytes"),
+                Some("Use a smaller file or increase artifact.max_bytes in the pack manifest."),
+            )
+        },
+        || {
+            LabError::invalid(
+                "uploaded artifact file is empty",
+                Some("Select a non-empty installer file."),
+            )
         },
     )
-    .await?;
-    if let Some(prev) = old_sha
-        && prev != sha256
-    {
-        gc_artifact_blob(db, data_dir, &prev).await;
-    }
-    Ok(info)
+    .await
 }
 
 /// Resolved local artifact ready to be pushed into the guest run directory.

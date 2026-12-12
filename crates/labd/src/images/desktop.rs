@@ -26,8 +26,8 @@ use lab_core::{
 use uuid::Uuid;
 
 use super::golden::{
-    BuildLog, BuildTimeouts, build_vm_name_with, image_ref_for_record, remote_flatten_golden,
-    save_golden,
+    BuildLog, BuildTimeouts, Steps, build_vm_name_with, finalize_build_vm, image_ref_for_record,
+    remote_flatten_golden, save_golden,
 };
 use super::seed;
 use super::store::{self, ImageRecord};
@@ -75,37 +75,6 @@ pub struct CloudBuild {
     pub vm_prefix: String,
 }
 
-struct Steps<'a> {
-    ctx: &'a JobCtx,
-    log: &'a BuildLog<'a>,
-    index: usize,
-}
-
-impl Steps<'_> {
-    async fn begin(&mut self, title: &str) -> LabResult<()> {
-        let i = STEPS
-            .iter()
-            .position(|s| *s == title)
-            .expect("a step from STEPS");
-        self.index = i;
-        self.log
-            .file(format!("== Step {} of {}: {title}", i + 1, STEPS.len()))
-            .await;
-        self.ctx.step(i, None).await
-    }
-
-    async fn within(&self, frac: f32, detail: Option<&str>) -> LabResult<()> {
-        let n = STEPS.len() as f32;
-        let overall = (self.index as f32 + frac.clamp(0.0, 0.99)) / n;
-        let title = STEPS[self.index];
-        let msg = match detail {
-            Some(d) => format!("{title} ({d})"),
-            None => title.to_owned(),
-        };
-        self.ctx.update(msg, Some(overall)).await
-    }
-}
-
 /// Runs in its own task, like the Windows build: a cancelled job still cleans up.
 pub async fn run(st: AppState, ctx: JobCtx, b: CloudBuild) -> LabResult<()> {
     tokio::spawn(task(st, ctx, b))
@@ -136,11 +105,7 @@ async fn task(st: AppState, ctx: JobCtx, b: CloudBuild) -> LabResult<()> {
         b.entry.name, b.entry.id, b.base.image.name
     ))
     .await;
-    let mut steps = Steps {
-        ctx: &ctx,
-        log: &log,
-        index: 0,
-    };
+    let mut steps = Steps::new(&ctx, &log, &STEPS);
     let mut created = false;
     let run = BuildRun {
         st: &st,
@@ -159,49 +124,18 @@ async fn task(st: AppState, ctx: JobCtx, b: CloudBuild) -> LabResult<()> {
         )),
     };
     let _ = tokio::fs::remove_dir_all(&work).await;
-    match &result {
-        Ok(()) => {
-            let _ = crate::db::clear_active_build_vm(&st.db, &node.id, &vm).await;
-            log.line("Build finished").await;
-        }
-        Err(e) => {
-            log.line(format!("BUILD FAILED: {e}")).await;
-            if let Some(h) = e.hint() {
-                log.line(format!("Hint: {h}")).await;
-            }
-            store::set_image_result(
-                &st.db,
-                b.golden_id,
-                ImageState::Failed,
-                None,
-                None,
-                Some(&e.to_string()),
-            )
-            .await
-            .ok();
-            if created {
-                if b.keep_vm_on_failure {
-                    let _ = provider.stop(&vm, true).await;
-                    let _ = crate::db::clear_active_build_vm(&st.db, &node.id, &vm).await;
-                    log.line(format!("Kept the stopped build VM {vm} for inspection (delete it with `virsh undefine` when done)")).await;
-                } else {
-                    let _ = provider.stop(&vm, true).await;
-                    if provider.delete(&vm).await.is_ok() {
-                        let _ = crate::db::clear_active_build_vm(&st.db, &node.id, &vm).await;
-                        log.line(format!("Deleted the build VM {vm}")).await;
-                    } else {
-                        log.line(format!(
-                            "Could not delete build VM {vm} immediately; it will be reaped when node {} reconnects",
-                            node.id
-                        ))
-                        .await;
-                    }
-                }
-            } else {
-                let _ = crate::db::clear_active_build_vm(&st.db, &node.id, &vm).await;
-            }
-        }
-    }
+    finalize_build_vm(
+        &st,
+        &node,
+        &provider,
+        &vm,
+        b.golden_id,
+        created,
+        b.keep_vm_on_failure,
+        &log,
+        &result,
+    )
+    .await;
     result
 }
 
@@ -237,7 +171,11 @@ struct BuildRun<'a> {
     log: &'a BuildLog<'a>,
 }
 
-async fn build(run: &BuildRun<'_>, steps: &mut Steps<'_>, created: &mut bool) -> LabResult<()> {
+async fn build(
+    run: &BuildRun<'_>,
+    steps: &mut Steps<'_, { STEPS.len() }>,
+    created: &mut bool,
+) -> LabResult<()> {
     let BuildRun {
         st,
         node,

@@ -11,23 +11,21 @@ mod pack;
 
 use std::net::SocketAddr;
 
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use lab_core::ApiError;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::Response;
 use serde::Deserialize;
 use utoipa::IntoParams;
 
 use crate::api::nodes::authenticate_node;
 use crate::auth::extract_bearer;
+pub(super) use crate::error::json_error;
+use crate::error::rate_limited_response;
 use crate::ratelimit::resolve_client_ip;
 use crate::state::AppState;
 
-pub use download::{node_download_artifact, node_download_pack_artifact};
+pub use download::*;
 pub use iso::*;
-pub use node::{
-    node_complete_upload, node_head_upload, node_patch_upload_chunk, node_sign_upload_parts,
-    node_start_upload,
-};
+pub use node::*;
 pub use pack::*;
 
 /// Maximum `PATCH` chunk body size (64 MiB + small headroom; fixed uniform part size per §6.4).
@@ -40,37 +38,6 @@ pub struct ChunkOffsetQuery {
     /// Byte offset where this chunk starts (must match the session's current `written_bytes`).
     #[serde(default)]
     pub offset: u64,
-}
-
-pub(super) fn json_error(
-    status: StatusCode,
-    code: &str,
-    message: &str,
-    hint: Option<&str>,
-) -> Response {
-    (
-        status,
-        axum::Json(ApiError {
-            code: code.to_owned(),
-            message: message.to_owned(),
-            hint: hint.map(str::to_owned),
-            field: None,
-        }),
-    )
-        .into_response()
-}
-
-fn rate_limited(retry_after_secs: u64) -> Response {
-    let mut resp = json_error(
-        StatusCode::TOO_MANY_REQUESTS,
-        "rate_limited",
-        "Too many failed node authentication attempts",
-        Some(&format!("Try again in {retry_after_secs} seconds.")),
-    );
-    if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-        resp.headers_mut().insert(header::RETRY_AFTER, v);
-    }
-    resp
 }
 
 /// Authenticate a machine-to-machine worker node request on `/api/node/artifacts/*`:
@@ -97,7 +64,10 @@ pub(super) async fn require_node_auth(
         st.config.auth.cloudflare_access.is_some(),
     );
     if let Some(retry) = st.ratelimit.auth_failures.is_limited(&ip_key) {
-        return Err(rate_limited(retry));
+        return Err(rate_limited_response(
+            retry,
+            "Too many failed node authentication attempts",
+        ));
     }
 
     let authed = match extract_bearer(headers) {

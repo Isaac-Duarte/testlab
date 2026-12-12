@@ -24,6 +24,18 @@ use super::engine::{
 use super::{ChunkOffsetQuery, require_node_auth};
 
 /// Worker node: start a 64 MiB resumable upload session backed by a controller-issued `UploadGrant`.
+#[utoipa::path(
+    post,
+    path = "/api/node/artifacts/uploads",
+    tag = "host",
+    request_body = StartUploadRequest,
+    responses(
+        (status = 201, body = lab_core::StartUploadResponse),
+        (status = 400, body = lab_core::ApiError),
+        (status = 401, body = lab_core::ApiError),
+        (status = 403, body = lab_core::ApiError),
+    )
+)]
 pub async fn node_start_upload(
     State(st): State<AppState>,
     OptionalPeer(peer): OptionalPeer,
@@ -116,6 +128,19 @@ pub async fn node_start_upload(
 }
 
 /// Worker node: request short-lived (15-min) presigned R2 `UploadPart` URLs.
+#[utoipa::path(
+    post,
+    path = "/api/node/artifacts/uploads/{id}/parts",
+    tag = "host",
+    params(("id" = Uuid, Path, description = "Upload session ID")),
+    request_body = SignPartsRequest,
+    responses(
+        (status = 200, body = lab_core::SignPartsResponse),
+        (status = 400, body = lab_core::ApiError),
+        (status = 401, body = lab_core::ApiError),
+        (status = 403, body = lab_core::ApiError),
+    )
+)]
 pub async fn node_sign_upload_parts(
     State(st): State<AppState>,
     OptionalPeer(peer): OptionalPeer,
@@ -139,6 +164,19 @@ pub async fn node_sign_upload_parts(
 }
 
 /// Worker node: upload one ≤ 64 MiB chunk in `LocalFS` fallback mode (`PATCH ?offset=`).
+#[utoipa::path(
+    patch,
+    path = "/api/node/artifacts/uploads/{id}",
+    tag = "host",
+    params(("id" = Uuid, Path, description = "Upload session ID"), ChunkOffsetQuery),
+    request_body(content = Vec<u8>, content_type = "application/octet-stream"),
+    responses(
+        (status = 204, description = "Chunk accepted; new byte offset returned in Upload-Offset header"),
+        (status = 400, body = lab_core::ApiError),
+        (status = 401, body = lab_core::ApiError),
+        (status = 409, body = lab_core::ApiError),
+    )
+)]
 pub async fn node_patch_upload_chunk(
     State(st): State<AppState>,
     OptionalPeer(peer): OptionalPeer,
@@ -169,6 +207,17 @@ pub async fn node_patch_upload_chunk(
 }
 
 /// Worker node: query committed `Upload-Offset` for resuming a `LocalFS` chunked upload.
+#[utoipa::path(
+    head,
+    path = "/api/node/artifacts/uploads/{id}",
+    tag = "host",
+    params(("id" = Uuid, Path, description = "Upload session ID")),
+    responses(
+        (status = 200, description = "Committed byte offset returned in Upload-Offset header"),
+        (status = 401, body = lab_core::ApiError),
+        (status = 404, body = lab_core::ApiError),
+    )
+)]
 pub async fn node_head_upload(
     State(st): State<AppState>,
     OptionalPeer(peer): OptionalPeer,
@@ -189,6 +238,18 @@ pub async fn node_head_upload(
 
 /// Worker node: finalize a multipart or chunked upload, verify SHA-256 / `HeadObject.size`, and
 /// record the promoted artifact for the awaiting controller job.
+#[utoipa::path(
+    post,
+    path = "/api/node/artifacts/uploads/{id}/complete",
+    tag = "host",
+    params(("id" = Uuid, Path, description = "Upload session ID")),
+    request_body = CompleteUploadRequest,
+    responses(
+        (status = 200, description = "Upload finalized and promoted"),
+        (status = 400, body = lab_core::ApiError),
+        (status = 401, body = lab_core::ApiError),
+    )
+)]
 pub async fn node_complete_upload(
     State(st): State<AppState>,
     OptionalPeer(peer): OptionalPeer,

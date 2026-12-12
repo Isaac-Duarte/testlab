@@ -556,7 +556,6 @@ impl ImageLibrary {
                         if golden {
                             golden::make_read_only(&dest).await?;
                         }
-                        let mut stored_path = dest.to_string_lossy().into_owned();
                         if st2.artifacts.backend() == crate::config::ArtifactBackend::R2 {
                             let key = if golden {
                                 crate::artifacts::golden_key(&sha)?
@@ -577,9 +576,7 @@ impl ImageLibrary {
                             }
                             let _ = tokio::fs::remove_file(&dest).await;
                             store::set_image_path(&st2.db, id, &key).await?;
-                            stored_path = key;
                         }
-                        let _ = stored_path;
                         store::set_image_result(
                             &st2.db,
                             id,
@@ -1140,64 +1137,89 @@ impl ImageLibrary {
         Ok(img)
     }
 
+    /// Prepare seed media and guest credentials for cloning `golden`.
+    /// When `remote` is true, returns an in-memory `SeedSpec` + logical `ImageRef` for a
+    /// Protocol v2 worker without running `xorriso` or writing plaintext seeds to `labd`'s disk.
     async fn prepare_clone(
         &self,
-        db: &Db,
         o: &OsEntry,
-        golden: ImageRecord,
+        golden: &ImageRecord,
         m: &NewMachine,
+        remote: bool,
     ) -> LabResult<Prepared> {
         let windows = o.os == OsFamily::Windows;
         let hostname = seed::guest_hostname(&m.name, m.id, windows);
         let password = seed::generate_password();
-        let seed_path = self.seeds_dir().join(format!("{}.iso", m.backend_ref));
-        match o.install {
-            InstallMethod::Autounattend => {
-                let locale = o.windows.as_ref().map_or("en-US", |w| w.locale.as_str());
-                let server = o.windows.as_ref().is_some_and(|w| w.server);
-                let xml = seed::windows_clone_unattend(
-                    locale,
-                    &hostname,
-                    seed::GUEST_USER,
-                    &password,
-                    server,
-                );
-                seed::write_iso(
-                    &seed_path,
-                    "TLSEED",
-                    &[
-                        ("autounattend.xml", xml),
-                        (
-                            "testlab/specialize.ps1",
-                            seed::WIN_CLONE_SPECIALIZE.to_owned(),
-                        ),
-                    ],
-                )
-                .await?;
-            }
-            // Desktop clones too: the golden image has no identity of its own.
-            InstallMethod::CloudInit | InstallMethod::CloudBuild => {
-                let ud = seed::cloud_init_user_data(
-                    &hostname,
-                    seed::GUEST_USER,
-                    &password,
-                    &self.ssh_keys,
-                );
-                let md = seed::cloud_init_meta_data(m.id, &hostname);
-                seed::write_iso(
-                    &seed_path,
-                    "cidata",
-                    &[("user-data", ud), ("meta-data", md)],
-                )
-                .await?;
-            }
-            InstallMethod::Manual | InstallMethod::Tart => return Err(no_image(&o.id)),
+        let (volume_label, seed_files): (&'static str, Vec<(&'static str, String)>) =
+            match o.install {
+                InstallMethod::Autounattend => {
+                    let locale = o.windows.as_ref().map_or("en-US", |w| w.locale.as_str());
+                    let server = o.windows.as_ref().is_some_and(|w| w.server);
+                    let xml = seed::windows_clone_unattend(
+                        locale,
+                        &hostname,
+                        seed::GUEST_USER,
+                        &password,
+                        server,
+                    );
+                    (
+                        "TLSEED",
+                        vec![
+                            ("autounattend.xml", xml),
+                            (
+                                "testlab/specialize.ps1",
+                                seed::WIN_CLONE_SPECIALIZE.to_owned(),
+                            ),
+                        ],
+                    )
+                }
+                // Desktop clones too: the golden image has no identity of its own.
+                InstallMethod::CloudInit | InstallMethod::CloudBuild => {
+                    let ud = seed::cloud_init_user_data(
+                        &hostname,
+                        seed::GUEST_USER,
+                        &password,
+                        &self.ssh_keys,
+                    );
+                    let md = seed::cloud_init_meta_data(m.id, &hostname);
+                    ("cidata", vec![("user-data", ud), ("meta-data", md)])
+                }
+                InstallMethod::Manual | InstallMethod::Tart => return Err(no_image(&o.id)),
+            };
+
+        if remote {
+            let seed_spec = lab_node::SeedSpec {
+                volume_label: volume_label.into(),
+                files: seed_files
+                    .into_iter()
+                    .map(|(path, content)| (path.into(), content.into_bytes()))
+                    .collect(),
+            };
+            return Ok(Prepared {
+                media: ResolvedMedia {
+                    base_image: Some(golden.image.path.clone()),
+                    install_media: vec![],
+                },
+                remote_base_image: Some(golden::image_ref_for_record(golden)),
+                seed_spec: Some(seed_spec),
+                guest: Some(GuestRecord {
+                    machine_id: m.id,
+                    image_id: Some(golden.image.id),
+                    hostname,
+                    username: seed::GUEST_USER.into(),
+                    password,
+                    seed_path: None,
+                }),
+            });
         }
-        let _ = db;
+
+        let seed_path = self.seeds_dir().join(format!("{}.iso", m.backend_ref));
+        seed::write_iso(&seed_path, volume_label, &seed_files).await?;
+        let seed_path_str = seed_path.to_string_lossy().into_owned();
         Ok(Prepared {
             media: ResolvedMedia {
                 base_image: Some(golden.image.path.clone()),
-                install_media: vec![seed_path.to_string_lossy().into_owned()],
+                install_media: vec![seed_path_str.clone()],
             },
             remote_base_image: None,
             seed_spec: None,
@@ -1207,93 +1229,33 @@ impl ImageLibrary {
                 hostname,
                 username: seed::GUEST_USER.into(),
                 password,
-                seed_path: Some(seed_path.to_string_lossy().into_owned()),
+                seed_path: Some(seed_path_str),
             }),
         })
     }
 
-    /// Build a logical `ImageRef` + in-memory `SeedSpec` for a remote Protocol v2 worker node
-    /// without running `xorriso` or writing plaintext seed files to `labd`'s disk (§6.1, §6.3).
-    fn prepare_clone_remote(
-        &self,
-        o: &OsEntry,
-        golden: &ImageRecord,
-        m: &NewMachine,
-    ) -> LabResult<Prepared> {
-        let windows = o.os == OsFamily::Windows;
-        let hostname = seed::guest_hostname(&m.name, m.id, windows);
-        let password = seed::generate_password();
-        let seed_spec = match o.install {
-            InstallMethod::Autounattend => {
-                let locale = o.windows.as_ref().map_or("en-US", |w| w.locale.as_str());
-                let server = o.windows.as_ref().is_some_and(|w| w.server);
-                let xml = seed::windows_clone_unattend(
-                    locale,
-                    &hostname,
-                    seed::GUEST_USER,
-                    &password,
-                    server,
-                );
-                lab_node::SeedSpec {
-                    volume_label: "TLSEED".into(),
-                    files: vec![
-                        ("autounattend.xml".into(), xml.into_bytes()),
-                        (
-                            "testlab/specialize.ps1".into(),
-                            seed::WIN_CLONE_SPECIALIZE.as_bytes().to_vec(),
-                        ),
-                    ],
-                }
-            }
-            InstallMethod::CloudInit | InstallMethod::CloudBuild => {
-                let ud = seed::cloud_init_user_data(
-                    &hostname,
-                    seed::GUEST_USER,
-                    &password,
-                    &self.ssh_keys,
-                );
-                let md = seed::cloud_init_meta_data(m.id, &hostname);
-                lab_node::SeedSpec {
-                    volume_label: "cidata".into(),
-                    files: vec![
-                        ("user-data".into(), ud.into_bytes()),
-                        ("meta-data".into(), md.into_bytes()),
-                    ],
-                }
-            }
-            InstallMethod::Manual | InstallMethod::Tart => return Err(no_image(&o.id)),
-        };
-
-        let remote_base =
-            if let Some(sha) = golden.image.sha256.as_deref().filter(|s| s.len() == 64) {
-                lab_node::ImageRef::Artifact {
-                    image_id: golden.image.id,
-                    sha256: sha.to_ascii_lowercase(),
-                    size_bytes: golden.image.size_bytes.unwrap_or(0),
-                    format: "qcow2".into(),
-                }
-            } else {
-                lab_node::ImageRef::LocalPath {
-                    path: golden.image.path.clone(),
-                }
-            };
-
-        Ok(Prepared {
-            media: ResolvedMedia {
-                base_image: Some(golden.image.path.clone()),
-                install_media: vec![],
-            },
-            remote_base_image: Some(remote_base),
-            seed_spec: Some(seed_spec),
-            guest: Some(GuestRecord {
-                machine_id: m.id,
-                image_id: Some(golden.image.id),
-                hostname,
-                username: seed::GUEST_USER.into(),
-                password,
-                seed_path: None,
-            }),
-        })
+    async fn prepare_inner(&self, db: &Db, m: &NewMachine, remote: bool) -> LabResult<Prepared> {
+        if let Some(id) = m.base_image {
+            let golden = self.check_custom(db, &m.os, &m.os_variant, id).await?;
+            let o = self
+                .catalog
+                .os_entry(&m.os_variant)
+                .cloned()
+                .ok_or_else(|| no_image(&m.os_variant))?;
+            return self.prepare_clone(&o, &golden, m, remote).await;
+        }
+        let o = self
+            .resolve_os_entry(db, &m.os, &m.os_variant)
+            .await?
+            .clone();
+        if o.install == InstallMethod::Tart {
+            return Self::prepare_tart(&o, m);
+        }
+        let golden = self
+            .ready(db, &o.id, ImageKind::Golden)
+            .await?
+            .ok_or_else(|| no_image(&m.os_variant))?;
+        self.prepare_clone(&o, &golden, m, remote).await
     }
 
     fn prepare_tart(o: &OsEntry, m: &NewMachine) -> LabResult<Prepared> {
@@ -1370,51 +1332,11 @@ impl ImageCatalog for ImageLibrary {
     }
 
     async fn prepare(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared> {
-        if let Some(id) = m.base_image {
-            let golden = self.check_custom(db, &m.os, &m.os_variant, id).await?;
-            let o = self
-                .catalog
-                .os_entry(&m.os_variant)
-                .cloned()
-                .ok_or_else(|| no_image(&m.os_variant))?;
-            return self.prepare_clone(db, &o, golden, m).await;
-        }
-        let o = self
-            .resolve_os_entry(db, &m.os, &m.os_variant)
-            .await?
-            .clone();
-        if o.install == InstallMethod::Tart {
-            return Self::prepare_tart(&o, m);
-        }
-        let golden = self
-            .ready(db, &o.id, ImageKind::Golden)
-            .await?
-            .ok_or_else(|| no_image(&m.os_variant))?;
-        self.prepare_clone(db, &o, golden, m).await
+        self.prepare_inner(db, m, false).await
     }
 
     async fn prepare_remote(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared> {
-        if let Some(id) = m.base_image {
-            let golden = self.check_custom(db, &m.os, &m.os_variant, id).await?;
-            let o = self
-                .catalog
-                .os_entry(&m.os_variant)
-                .cloned()
-                .ok_or_else(|| no_image(&m.os_variant))?;
-            return self.prepare_clone_remote(&o, &golden, m);
-        }
-        let o = self
-            .resolve_os_entry(db, &m.os, &m.os_variant)
-            .await?
-            .clone();
-        if o.install == InstallMethod::Tart {
-            return Self::prepare_tart(&o, m);
-        }
-        let golden = self
-            .ready(db, &o.id, ImageKind::Golden)
-            .await?
-            .ok_or_else(|| no_image(&m.os_variant))?;
-        self.prepare_clone_remote(&o, &golden, m)
+        self.prepare_inner(db, m, true).await
     }
 
     async fn release(&self, guest: Option<&GuestRecord>) {

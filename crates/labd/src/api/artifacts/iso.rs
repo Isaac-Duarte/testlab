@@ -212,6 +212,13 @@ pub async fn patch_iso_upload_chunk(
 }
 
 /// Admins: query committed `Upload-Offset` for an in-progress ISO upload.
+#[utoipa::path(
+    head,
+    path = "/api/images/uploads/{id}",
+    tag = "images",
+    params(("id" = Uuid, Path, description = "Upload session ID")),
+    responses((status = 200, description = "Committed byte offset returned in Upload-Offset header"), (status = 403, body = ApiError), (status = 404, body = ApiError))
+)]
 pub async fn head_iso_upload(
     State(st): State<AppState>,
     user: CurrentUser,

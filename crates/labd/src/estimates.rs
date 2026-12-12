@@ -3,6 +3,8 @@
 //! last [`RUNS`] of them, or the catalog's typical figure until there are any. The catalog
 //! API returns them with each OS (`CatalogOs::ready`, `build`, `snapshot`, `make_image`).
 
+use std::collections::HashMap;
+
 use lab_core::{CatalogResponse, Estimate, EstimateSource, ImageSetup, LabResult, OsFamily};
 
 use crate::db::{self, Db};
@@ -50,19 +52,9 @@ pub async fn record(db: &Db, kind: &str, key: &str, seconds: u64) -> LabResult<(
     Ok(())
 }
 
-/// The median of the last [`RUNS`] runs, if there are any.
-pub async fn from_history(db: &Db, kind: &str, key: &str) -> LabResult<Option<Estimate>> {
-    let mut secs: Vec<i64> = sqlx::query_scalar(
-        "SELECT seconds FROM job_timings WHERE kind = $1 AND key = $2 ORDER BY id DESC LIMIT $3",
-    )
-    .bind(kind)
-    .bind(key)
-    .bind(i64::from(RUNS))
-    .fetch_all(db)
-    .await
-    .map_err(internal)?;
+fn median_estimate(mut secs: Vec<i64>) -> Option<Estimate> {
     if secs.is_empty() {
-        return Ok(None);
+        return None;
     }
     secs.sort_unstable();
     let n = secs.len();
@@ -71,11 +63,25 @@ pub async fn from_history(db: &Db, kind: &str, key: &str) -> LabResult<Option<Es
     } else {
         i64::midpoint(secs[n / 2 - 1], secs[n / 2])
     };
-    Ok(Some(Estimate {
+    Some(Estimate {
         seconds: median.max(0) as u64,
         source: EstimateSource::History,
         runs: n as u32,
-    }))
+    })
+}
+
+/// The median of the last [`RUNS`] runs, if there are any.
+pub async fn from_history(db: &Db, kind: &str, key: &str) -> LabResult<Option<Estimate>> {
+    let secs: Vec<i64> = sqlx::query_scalar(
+        "SELECT seconds FROM job_timings WHERE kind = $1 AND key = $2 ORDER BY id DESC LIMIT $3",
+    )
+    .bind(kind)
+    .bind(key)
+    .bind(i64::from(RUNS))
+    .fetch_all(db)
+    .await
+    .map_err(internal)?;
+    Ok(median_estimate(secs))
 }
 
 fn catalog(seconds: u64) -> Estimate {
@@ -86,37 +92,65 @@ fn catalog(seconds: u64) -> Estimate {
     }
 }
 
-async fn or_catalog(db: &Db, kind: &str, key: &str, seconds: u64) -> LabResult<Estimate> {
-    Ok(from_history(db, kind, key)
-        .await?
-        .unwrap_or_else(|| catalog(seconds)))
-}
-
-/// Fill in every OS's estimates.
+/// Fill in every OS's estimates in a single batched `GROUP BY` query.
 pub async fn fill(db: &Db, resp: &mut CatalogResponse) -> LabResult<()> {
+    if resp.os.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<String> = resp.os.iter().map(|o| o.id.clone()).collect();
+    let kinds: Vec<&str> = vec![CREATE, BUILD, SNAPSHOT, MAKE_IMAGE];
+    let rows: Vec<(String, String, Vec<i64>)> = sqlx::query_as(
+        "WITH ranked AS (
+             SELECT kind, key, seconds,
+                    ROW_NUMBER() OVER (PARTITION BY kind, key ORDER BY id DESC) AS rn
+             FROM job_timings
+             WHERE key = ANY($1) AND kind = ANY($2)
+         )
+         SELECT kind, key, ARRAY_AGG(seconds ORDER BY seconds) AS secs
+         FROM ranked
+         WHERE rn <= $3
+         GROUP BY kind, key",
+    )
+    .bind(&keys)
+    .bind(&kinds)
+    .bind(i64::from(RUNS))
+    .fetch_all(db)
+    .await
+    .map_err(internal)?;
+
+    let mut history: HashMap<(String, String), Estimate> = HashMap::with_capacity(rows.len());
+    for (kind, key, secs) in rows {
+        if let Some(est) = median_estimate(secs) {
+            history.insert((kind, key), est);
+        }
+    }
+
+    let lookup = |kind: &str, key: &str| -> Option<Estimate> {
+        history.get(&(kind.to_owned(), key.to_owned())).cloned()
+    };
+    let lookup_or = |kind: &str, key: &str, fallback: u64| -> Estimate {
+        lookup(kind, key).unwrap_or_else(|| catalog(fallback))
+    };
+
     for o in &mut resp.os {
-        o.ready = or_catalog(db, CREATE, &o.id, u64::from(o.minutes) * 60).await?;
-        o.snapshot = or_catalog(db, SNAPSHOT, &o.id, SNAPSHOT_SECS).await?;
+        o.ready = lookup_or(CREATE, &o.id, u64::from(o.minutes) * 60);
+        o.snapshot = lookup_or(SNAPSHOT, &o.id, SNAPSHOT_SECS);
         o.build = match o.setup {
-            ImageSetup::Build => Some(
-                or_catalog(
-                    db,
-                    BUILD,
-                    &o.id,
-                    o.build_minutes.map_or(BUILD_DEFAULT_MIN, u64::from) * 60,
-                )
-                .await?,
-            ),
+            ImageSetup::Build => Some(lookup_or(
+                BUILD,
+                &o.id,
+                o.build_minutes.map_or(BUILD_DEFAULT_MIN, u64::from) * 60,
+            )),
             // A download: only what this host has seen (no typical figure).
-            ImageSetup::Download => from_history(db, BUILD, &o.id).await?,
+            ImageSetup::Download => lookup(BUILD, &o.id),
             ImageSetup::Manual => None,
         };
         o.make_image = match (o.os, o.setup) {
             (OsFamily::Windows, ImageSetup::Build) => {
-                Some(or_catalog(db, MAKE_IMAGE, &o.id, MAKE_IMAGE_SECS).await?)
+                Some(lookup_or(MAKE_IMAGE, &o.id, MAKE_IMAGE_SECS))
             }
             (OsFamily::Linux, ImageSetup::Download | ImageSetup::Build) => {
-                Some(or_catalog(db, MAKE_IMAGE, &o.id, LINUX_MAKE_IMAGE_SECS).await?)
+                Some(lookup_or(MAKE_IMAGE, &o.id, LINUX_MAKE_IMAGE_SECS))
             }
             _ => None,
         };
@@ -127,6 +161,7 @@ pub async fn fill(db: &Db, resp: &mut CatalogResponse) -> LabResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::images::{FakeImages, ImageCatalog as _};
 
     #[tokio::test]
     async fn median_of_recent_runs_else_none() {
@@ -163,5 +198,92 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kept, KEEP);
+    }
+
+    #[tokio::test]
+    async fn batched_fill_matches_per_image_from_history() {
+        let db = db::TestDb::create().await.unwrap();
+        let base = FakeImages.catalog(&db).await.unwrap();
+        assert!(base.os.len() >= 3);
+
+        // Seed history across odd counts, even counts, > RUNS counts, and multiple kinds.
+        let ids: Vec<String> = base.os.iter().map(|o| o.id.clone()).collect();
+        for s in [120, 40, 200] {
+            record(&db, CREATE, &ids[0], s).await.unwrap();
+        }
+        for s in [10, 20, 30, 40] {
+            record(&db, SNAPSHOT, &ids[0], s).await.unwrap();
+        }
+        for s in 1..=15_u64 {
+            record(&db, BUILD, &ids[1], s * 10).await.unwrap();
+        }
+        for s in [300, 600] {
+            record(&db, MAKE_IMAGE, &ids[0], s).await.unwrap();
+            record(&db, MAKE_IMAGE, &ids[2], s + 50).await.unwrap();
+        }
+        // Unrelated kind and unrelated key should be ignored.
+        record(&db, "other_kind", &ids[0], 999).await.unwrap();
+        record(&db, CREATE, "nonexistent-os", 999).await.unwrap();
+
+        // Compute batched result.
+        let mut batched = base.clone();
+        fill(&db, &mut batched).await.unwrap();
+
+        // Compute reference per-item result using individual `from_history` calls.
+        let mut expected = base;
+        for o in &mut expected.os {
+            o.ready = from_history(&db, CREATE, &o.id)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| catalog(u64::from(o.minutes) * 60));
+            o.snapshot = from_history(&db, SNAPSHOT, &o.id)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| catalog(SNAPSHOT_SECS));
+            o.build = match o.setup {
+                ImageSetup::Build => Some(
+                    from_history(&db, BUILD, &o.id)
+                        .await
+                        .unwrap()
+                        .unwrap_or_else(|| {
+                            catalog(o.build_minutes.map_or(BUILD_DEFAULT_MIN, u64::from) * 60)
+                        }),
+                ),
+                ImageSetup::Download => from_history(&db, BUILD, &o.id).await.unwrap(),
+                ImageSetup::Manual => None,
+            };
+            o.make_image = match (o.os, o.setup) {
+                (OsFamily::Windows, ImageSetup::Build) => Some(
+                    from_history(&db, MAKE_IMAGE, &o.id)
+                        .await
+                        .unwrap()
+                        .unwrap_or_else(|| catalog(MAKE_IMAGE_SECS)),
+                ),
+                (OsFamily::Linux, ImageSetup::Download | ImageSetup::Build) => Some(
+                    from_history(&db, MAKE_IMAGE, &o.id)
+                        .await
+                        .unwrap()
+                        .unwrap_or_else(|| catalog(LINUX_MAKE_IMAGE_SECS)),
+                ),
+                _ => None,
+            };
+        }
+
+        assert_eq!(batched.os.len(), expected.os.len());
+        for (got, want) in batched.os.iter().zip(expected.os.iter()) {
+            assert_eq!(got.id, want.id);
+            assert_eq!(got.ready, want.ready, "ready mismatch for {}", got.id);
+            assert_eq!(
+                got.snapshot, want.snapshot,
+                "snapshot mismatch for {}",
+                got.id
+            );
+            assert_eq!(got.build, want.build, "build mismatch for {}", got.id);
+            assert_eq!(
+                got.make_image, want.make_image,
+                "make_image mismatch for {}",
+                got.id
+            );
+        }
     }
 }

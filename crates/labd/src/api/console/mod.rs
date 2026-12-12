@@ -14,10 +14,9 @@ pub use endpoint::{add_guest_credentials, pick_endpoint};
 use axum::extract::State;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use lab_core::{
-    ApiError, ConsoleEndpoint, ConsoleProtocol, Job, JobKind, JobState, LabError, Machine,
+    ConsoleEndpoint, ConsoleProtocol, Job, JobKind, JobState, LabError, LabResult, Machine,
     MachineState, OpenConsoleRequest, OpenConsoleResponse, StorageKind,
 };
 use lab_guac::{ClientInfo, GuacError};
@@ -28,7 +27,7 @@ use uuid::Uuid;
 use crate::auth::CurrentUser;
 use crate::console::{Ticket, TicketTarget};
 use crate::db;
-use crate::error::{ApiJson, ApiPath, ApiQuery, AppError};
+use crate::error::{ApiJson, ApiPath, ApiQuery, AppError, AppResult};
 use crate::services::machines::{can_use, node_for_machine};
 use crate::state::AppState;
 
@@ -43,44 +42,6 @@ const RECORDING_PREFLIGHT_BYTES: u64 = 64 * 1024 * 1024;
 /// with the team, admins). Same rule as start/stop, see [`can_use`].
 pub fn can_open_console(user: &CurrentUser, m: &Machine) -> bool {
     can_use(user, m)
-}
-
-/// The error type of the console endpoint: an [`AppError`], or an "unsupported" with a
-/// specific hint (`LabError::Unsupported` has no hint of its own).
-#[derive(Debug)]
-pub enum ConsoleError {
-    App(AppError),
-    Unsupported { message: String, hint: String },
-}
-
-impl From<LabError> for ConsoleError {
-    fn from(e: LabError) -> Self {
-        Self::App(e.into())
-    }
-}
-
-impl From<AppError> for ConsoleError {
-    fn from(e: AppError) -> Self {
-        Self::App(e)
-    }
-}
-
-impl IntoResponse for ConsoleError {
-    fn into_response(self) -> Response {
-        match self {
-            Self::App(e) => e.into_response(),
-            Self::Unsupported { message, hint } => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                axum::Json(ApiError {
-                    code: "unsupported".into(),
-                    message,
-                    hint: Some(hint),
-                    field: None,
-                }),
-            )
-                .into_response(),
-        }
-    }
 }
 
 /// Get a single-use token (valid 60 s) to open a machine's console in the browser.
@@ -98,7 +59,7 @@ pub async fn open_console(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<OpenConsoleRequest>,
-) -> Result<ApiJson<OpenConsoleResponse>, ConsoleError> {
+) -> AppResult<ApiJson<OpenConsoleResponse>> {
     user.require_human_session()?;
     endpoint::validate(&req)?;
     let m = db::get_machine(&st.db, id)
@@ -228,19 +189,17 @@ fn is_post_shutdown_phase(job: &Job) -> bool {
     false
 }
 
-fn build_unavailable_error(job: &Job) -> ConsoleError {
+fn build_unavailable_error(job: &Job) -> LabError {
     if is_post_shutdown_phase(job) {
         LabError::conflict(
             "The build machine has shut down to save the image",
             Some("The image is being finalized and will be ready shortly."),
         )
-        .into()
     } else {
         LabError::conflict(
             "The build machine hasn't started yet",
             Some("Wait a moment for the build machine to boot, then try again."),
         )
-        .into()
     }
 }
 
@@ -249,7 +208,7 @@ fn pick_build_endpoint(
     endpoints: &[ConsoleEndpoint],
     requested: Option<ConsoleProtocol>,
     read_only: bool,
-) -> Result<ConsoleEndpoint, ConsoleError> {
+) -> LabResult<ConsoleEndpoint> {
     if endpoints.is_empty() {
         return Err(build_unavailable_error(job));
     }
@@ -282,10 +241,7 @@ fn pick_build_endpoint(
     if let Err(e @ GuacError::Unsupported { .. }) =
         lab_guac::connection_config_with_options(picked, read_only)
     {
-        return Err(ConsoleError::Unsupported {
-            message: e.to_string(),
-            hint: e.hint().to_owned(),
-        });
+        return Err(LabError::unsupported_with_hint(e.to_string(), e.hint()));
     }
     Ok(picked.clone())
 }
@@ -306,7 +262,7 @@ pub async fn open_build_console(
     user: CurrentUser,
     ApiPath(job_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<OpenConsoleRequest>,
-) -> Result<ApiJson<OpenConsoleResponse>, ConsoleError> {
+) -> AppResult<ApiJson<OpenConsoleResponse>> {
     user.require_human_session()?;
     user.require_admin()?;
     endpoint::validate(&req)?;
@@ -340,7 +296,7 @@ pub async fn open_build_console(
     }
 
     let Some((node_id, vm_name)) = db::get_active_build_vm_by_job(&st.db, job_id).await? else {
-        return Err(build_unavailable_error(&job));
+        return Err(build_unavailable_error(&job).into());
     };
     let Some(node) = st.nodes.get(&node_id).filter(|n| n.is_online()) else {
         return Err(LabError::conflict(

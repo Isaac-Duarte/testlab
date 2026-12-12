@@ -228,62 +228,13 @@ impl ArtifactStore for LocalFsArtifactStore {
     async fn put_local_file(&self, key: &str, src: &Path) -> LabResult<u64> {
         let (kind, dest) = self.resolve_key(key)?;
         self.storage.require(kind)?;
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                LabError::backend(format!("Couldn't create {}: {e}", parent.display()), None)
-            })?;
-        }
-        let part = dest.with_extension("part");
-        let src_owned = src.to_path_buf();
-        let part_owned = part.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::storage::copy::copy_sparse(&src_owned, &part_owned, &mut |_| {})
-        })
-        .await
-        .map_err(|e| LabError::backend(format!("copy task panicked: {e}"), None))?
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&part);
-            LabError::backend(
-                format!("Couldn't copy artifact to {}: {e}", dest.display()),
-                None,
-            )
-        })?;
-        tokio::fs::rename(&part, &dest).await.map_err(|e| {
-            let _ = std::fs::remove_file(&part);
-            LabError::backend(format!("Couldn't promote {}: {e}", dest.display()), None)
-        })?;
-        let copied = tokio::fs::metadata(&dest).await.map_or(0, |m| m.len());
-        Ok(copied)
+        copy_sparse_atomic(src, &dest).await
     }
 
     async fn get_to_local_file(&self, key: &str, dest: &Path) -> LabResult<u64> {
         let (kind, src) = self.resolve_key(key)?;
         self.storage.require(kind)?;
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                LabError::backend(format!("Couldn't create {}: {e}", parent.display()), None)
-            })?;
-        }
-        let part = dest.with_extension("part");
-        let part_owned = part.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::storage::copy::copy_sparse(&src, &part_owned, &mut |_| {})
-        })
-        .await
-        .map_err(|e| LabError::backend(format!("copy task panicked: {e}"), None))?
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&part);
-            LabError::backend(
-                format!("Couldn't copy artifact to {}: {e}", dest.display()),
-                None,
-            )
-        })?;
-        tokio::fs::rename(&part, dest).await.map_err(|e| {
-            let _ = std::fs::remove_file(&part);
-            LabError::backend(format!("Couldn't promote {}: {e}", dest.display()), None)
-        })?;
-        let copied = tokio::fs::metadata(dest).await.map_or(0, |m| m.len());
-        Ok(copied)
+        copy_sparse_atomic(&src, dest).await
     }
 
     async fn create_multipart(&self, _key: &str) -> LabResult<String> {
@@ -389,6 +340,37 @@ impl ArtifactStore for LocalFsArtifactStore {
         })?;
         Ok(dest)
     }
+}
+
+async fn copy_sparse_atomic(src: &Path, dest: &Path) -> LabResult<u64> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            LabError::backend(format!("Couldn't create {}: {e}", parent.display()), None)
+        })?;
+    }
+    let part = dest.with_extension(format!("part-{}", uuid::Uuid::new_v4().simple()));
+    let src_owned = src.to_path_buf();
+    let part_owned = part.clone();
+    let copy_res = tokio::task::spawn_blocking(move || {
+        crate::storage::copy::copy_sparse(&src_owned, &part_owned, &mut |_| {})
+    })
+    .await
+    .map_err(|e| LabError::backend(format!("copy task panicked: {e}"), None))?;
+    if let Err(e) = copy_res {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(LabError::backend(
+            format!("Couldn't copy artifact to {}: {e}", dest.display()),
+            None,
+        ));
+    }
+    if let Err(e) = tokio::fs::rename(&part, dest).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(LabError::backend(
+            format!("Couldn't promote {}: {e}", dest.display()),
+            None,
+        ));
+    }
+    Ok(tokio::fs::metadata(dest).await.map_or(0, |m| m.len()))
 }
 
 fn collect_files_recursive(root: &Path, dir: &Path, base_key: &str, out: &mut Vec<ArtifactMeta>) {

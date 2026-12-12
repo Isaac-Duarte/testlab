@@ -106,13 +106,7 @@ pub async fn start_headless_recording(
         add_guest_credentials(&mut endpoints, &g.username, &g.password);
     }
 
-    let mut picked = pick_endpoint(&m, &endpoints, req.protocol, true).map_err(|e| match e {
-        crate::api::console::ConsoleError::App(app_err) => app_err.0,
-        crate::api::console::ConsoleError::Unsupported { message, hint } => LabError::Unsupported {
-            action: message,
-            hint: Some(hint),
-        },
-    })?;
+    let mut picked = pick_endpoint(&m, &endpoints, req.protocol, true)?;
 
     // Lazy zero-SSRF TcpBridge binding for remote Protocol v2 nodes (same contract as browser console).
     if let Some(session) = node.v2_session() {

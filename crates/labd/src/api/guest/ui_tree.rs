@@ -4,11 +4,11 @@
 //! - `POST /api/machines/{id}/focus-window`
 
 use axum::extract::State;
-use lab_core::{FocusWindowRequest, LabError, UiTreeRequest, UiTreeResponse};
+use lab_core::{FocusWindowRequest, UiTreeRequest, UiTreeResponse};
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
-use crate::error::{ApiJson, ApiPath, AppResult};
+use crate::error::{ApiJson, ApiPath, AppResult, OptionalApiJson};
 use crate::services::guest as svc;
 use crate::services::guest::FocusWindowResponse;
 use crate::state::AppState;
@@ -33,20 +33,8 @@ pub async fn ui_tree(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
-    body: axum::body::Bytes,
+    OptionalApiJson(req): OptionalApiJson<UiTreeRequest>,
 ) -> AppResult<ApiJson<UiTreeResponse>> {
-    let req: UiTreeRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        UiTreeRequest::default()
-    } else {
-        serde_json::from_slice(&body).map_err(|e| {
-            LabError::invalid(
-                format!("Invalid request body: {e}"),
-                Some(
-                    "Send {\"format\": \"yaml\", \"window\": \"...\", \"max_depth\": 3, \"max_elements\": 150}.",
-                ),
-            )
-        })?
-    };
     Ok(ApiJson(svc::ui_tree(&st, &user, id, &req).await?))
 }
 

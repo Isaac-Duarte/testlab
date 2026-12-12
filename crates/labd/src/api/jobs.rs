@@ -99,6 +99,7 @@ pub const DEFAULT_PAGE_LIMIT: u32 = 25;
 /// Maximum page size for paginated machine activity endpoints.
 pub const MAX_PAGE_LIMIT: u32 = 200;
 
+/// List recent jobs visible to the caller (newest first, optional `machine_id` filter).
 #[utoipa::path(get, path = "/api/jobs", tag = "jobs", params(JobsQuery),
     responses((status = 200, body = Vec<Job>)))]
 pub async fn list_jobs(
@@ -156,6 +157,7 @@ pub async fn list_machine_jobs(
     ))
 }
 
+/// Inspect one job's current state, progress, and step status.
 #[utoipa::path(get, path = "/api/jobs/{id}", tag = "jobs",
     params(("id" = Uuid, Path, description = "Job id")),
     responses((status = 200, body = Job), (status = 404, body = lab_core::ApiError)))]

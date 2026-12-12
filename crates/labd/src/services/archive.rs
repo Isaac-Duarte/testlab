@@ -41,7 +41,7 @@ pub struct MachineManifest {
     pub format: u32,
     pub kind: String,
     pub machine: Machine,
-    /// The guest's login exactly as stored in SQLite (password sealed with labd's key,
+    /// The guest's login exactly as stored in PostgreSQL (password sealed with labd's key,
     /// bound to the machine id).
     pub guest: Option<serde_json::Value>,
     pub snapshots: Vec<lab_core::Snapshot>,
@@ -479,7 +479,10 @@ async fn run_archive(
             ));
         }
     }
-    let size = manifest.archive_size_bytes.unwrap_or(dir_size(&dir).await);
+    let size = match manifest.archive_size_bytes {
+        Some(s) => s,
+        None => dir_size(&dir).await,
+    };
     db::set_archive(
         &st.db,
         m.id,

@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use lab_core::{
     AcceptInviteRequest, ApiError, AuthSessionInfo, AuthStatusResponse, BootstrapRequest,
@@ -22,16 +22,17 @@ use time::{Duration, OffsetDateTime};
 use utoipa::IntoParams;
 use uuid::Uuid;
 
-use crate::api::packs::parse_body_no_echo;
 use crate::auth::CurrentUser;
 use crate::auth_local::{
-    self, build_clear_session_cookie, build_otpauth_uri, build_session_set_cookie,
+    build_clear_session_cookie, build_otpauth_uri, build_session_set_cookie,
     generate_recovery_codes, generate_totp_secret_base32, hash_password, hash_recovery_code,
     normalize_email, open_totp_secret, seal_totp_secret, validate_password, verify_password,
     verify_totp_code,
 };
 use crate::db;
-use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
+use crate::error::{
+    ApiJson, ApiPath, ApiQuery, AppResult, parse_body_no_echo, rate_limited_response,
+};
 use crate::ratelimit::resolve_client_ip;
 use crate::state::AppState;
 
@@ -42,23 +43,6 @@ const MAX_INVITE_HOURS: u32 = 720;
 
 /// Pre-computed dummy Argon2id hash verified on unknown emails to narrow timing differences.
 const DUMMY_ARGON2_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-
-fn rate_limited_response(retry_after_secs: u64, message: &str) -> Response {
-    let mut resp = (
-        StatusCode::TOO_MANY_REQUESTS,
-        axum::Json(ApiError {
-            code: "rate_limited".into(),
-            message: message.into(),
-            hint: Some(format!("Try again in {retry_after_secs} seconds.")),
-            field: None,
-        }),
-    )
-        .into_response();
-    if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-        resp.headers_mut().insert(header::RETRY_AFTER, v);
-    }
-    resp
-}
 
 fn require_local_auth_enabled(st: &AppState) -> Result<(), LabError> {
     if !st.config.auth.local.enabled {
@@ -565,7 +549,7 @@ pub async fn confirm_password_reset(
 /// Redirect browser to the configured OIDC provider with PKCE S256, `state`, and `nonce`.
 #[utoipa::path(get, path = "/api/auth/oidc/login", tag = "auth",
     responses(
-        (status = 302, description = "Redirect to OIDC identity provider"),
+        (status = 307, description = "Temporary redirect to OIDC identity provider"),
         (status = 404, body = ApiError, description = "OIDC is not configured"),
     ))]
 pub async fn oidc_login(State(st): State<AppState>) -> AppResult<Response> {
@@ -592,7 +576,7 @@ pub struct OidcCallbackQuery {
 #[utoipa::path(get, path = "/api/auth/oidc/callback", tag = "auth",
     params(OidcCallbackQuery),
     responses(
-        (status = 302, description = "Authenticated; session cookie set and redirecting to /"),
+        (status = 303, description = "Authenticated; session cookie set and redirecting to /"),
         (status = 401, body = ApiError),
         (status = 403, body = ApiError),
     ))]
@@ -1276,6 +1260,3 @@ pub async fn admin_reset_password(
         }),
     ))
 }
-
-/// Suppress unused-import warning when `auth_local` helper re-exports evolve.
-const _: fn() -> &'static str = || auth_local::SECURE_SESSION_COOKIE_NAME;

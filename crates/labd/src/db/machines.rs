@@ -154,8 +154,34 @@ impl TryFrom<MachineRow> for Machine {
     }
 }
 
-fn machines(rows: Vec<MachineRow>) -> LabResult<Vec<Machine>> {
-    rows.into_iter().map(Machine::try_from).collect()
+macro_rules! machine_select {
+    ($tail:literal) => {
+        concat!(
+            "SELECT m.*, u.login AS owner_login, n.name AS node_name, ",
+            "a.path AS archive_path, a.size_bytes AS archive_bytes, ",
+            "a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots ",
+            "FROM machines m JOIN users u ON u.id = m.owner_id ",
+            "LEFT JOIN nodes n ON n.id = m.node_id ",
+            "LEFT JOIN machine_archives a ON a.machine_id = m.id ",
+            $tail
+        )
+    };
+}
+
+async fn hydrate_machines(db: &Db, rows: Vec<MachineRow>) -> LabResult<Vec<Machine>> {
+    let mut list: Vec<Machine> = rows
+        .into_iter()
+        .map(Machine::try_from)
+        .collect::<LabResult<Vec<_>>>()?;
+    if !list.is_empty() {
+        let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
+        for m in &mut list {
+            if let Some(packs) = pack_map.remove(&m.id) {
+                m.packs = packs;
+            }
+        }
+    }
+    Ok(list)
 }
 
 /// The stored form of a network condition: `NULL` for normal.
@@ -225,20 +251,13 @@ pub async fn get_machine(db: &Db, id: Uuid) -> LabResult<Option<Machine>> {
 }
 
 pub async fn get_machine_with_node(db: &Db, id: Uuid) -> LabResult<Option<MachineWithNode>> {
-    let mut mw = sqlx::query_as::<_, MachineRow>(
-        "SELECT m.*, u.login AS owner_login, n.name AS node_name, a.path AS archive_path, a.size_bytes AS archive_bytes,
-                a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
-         FROM machines m JOIN users u ON u.id = m.owner_id
-         LEFT JOIN nodes n ON n.id = m.node_id
-         LEFT JOIN machine_archives a ON a.machine_id = m.id
-         WHERE m.id = $1",
-    )
-    .bind(id)
-    .fetch_optional(db)
-    .await
-    .db()?
-    .map(MachineWithNode::try_from)
-    .transpose()?;
+    let mut mw = sqlx::query_as::<_, MachineRow>(machine_select!("WHERE m.id = $1"))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .db()?
+        .map(MachineWithNode::try_from)
+        .transpose()?;
     if let Some(ref mut item) = mw {
         item.machine.packs = crate::packs::store::list_machine_pack_summaries(db, id).await?;
     }
@@ -320,98 +339,53 @@ pub async fn machine_name_taken(db: &Db, owner: Uuid, name: &str) -> LabResult<b
 }
 
 pub async fn list_machines(db: &Db) -> LabResult<Vec<Machine>> {
-    let mut list = machines(
-        sqlx::query_as::<_, MachineRow>(
-            "SELECT m.*, u.login AS owner_login, n.name AS node_name, a.path AS archive_path, a.size_bytes AS archive_bytes,
-                a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
-         FROM machines m JOIN users u ON u.id = m.owner_id
-         LEFT JOIN nodes n ON n.id = m.node_id
-         LEFT JOIN machine_archives a ON a.machine_id = m.id
-             ORDER BY m.created_at",
-        )
+    let rows = sqlx::query_as::<_, MachineRow>(machine_select!("ORDER BY m.created_at"))
         .fetch_all(db)
         .await
-        .db()?,
-    )?;
-    let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
-    for m in &mut list {
-        if let Some(packs) = pack_map.remove(&m.id) {
-            m.packs = packs;
-        }
-    }
-    Ok(list)
+        .db()?;
+    hydrate_machines(db, rows).await
 }
 
 pub async fn list_machines_with_nodes(db: &Db) -> LabResult<Vec<MachineWithNode>> {
-    let mut list: Vec<MachineWithNode> = sqlx::query_as::<_, MachineRow>(
-        "SELECT m.*, u.login AS owner_login, n.name AS node_name, a.path AS archive_path, a.size_bytes AS archive_bytes,
-                a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
-         FROM machines m JOIN users u ON u.id = m.owner_id
-         LEFT JOIN nodes n ON n.id = m.node_id
-         LEFT JOIN machine_archives a ON a.machine_id = m.id
-         ORDER BY m.created_at",
-    )
-    .fetch_all(db)
-    .await
-    .db()?
-    .into_iter()
-    .map(MachineWithNode::try_from)
-    .collect::<LabResult<Vec<_>>>()?;
-    let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
-    for mw in &mut list {
-        if let Some(packs) = pack_map.remove(&mw.machine.id) {
-            mw.machine.packs = packs;
+    let mut list: Vec<MachineWithNode> =
+        sqlx::query_as::<_, MachineRow>(machine_select!("ORDER BY m.created_at"))
+            .fetch_all(db)
+            .await
+            .db()?
+            .into_iter()
+            .map(MachineWithNode::try_from)
+            .collect::<LabResult<Vec<_>>>()?;
+    if !list.is_empty() {
+        let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
+        for mw in &mut list {
+            if let Some(packs) = pack_map.remove(&mw.machine.id) {
+                mw.machine.packs = packs;
+            }
         }
     }
     Ok(list)
 }
 
 pub async fn list_owned_machines(db: &Db, owner: Uuid) -> LabResult<Vec<Machine>> {
-    let mut list = machines(
-        sqlx::query_as::<_, MachineRow>(
-            "SELECT m.*, u.login AS owner_login, n.name AS node_name, a.path AS archive_path, a.size_bytes AS archive_bytes,
-                a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
-         FROM machines m JOIN users u ON u.id = m.owner_id
-         LEFT JOIN nodes n ON n.id = m.node_id
-         LEFT JOIN machine_archives a ON a.machine_id = m.id
-             WHERE m.owner_id = $1 ORDER BY m.created_at",
-        )
-        .bind(owner)
-        .fetch_all(db)
-        .await
-        .db()?,
-    )?;
-    let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
-    for m in &mut list {
-        if let Some(packs) = pack_map.remove(&m.id) {
-            m.packs = packs;
-        }
-    }
-    Ok(list)
+    let rows = sqlx::query_as::<_, MachineRow>(machine_select!(
+        "WHERE m.owner_id = $1 ORDER BY m.created_at"
+    ))
+    .bind(owner)
+    .fetch_all(db)
+    .await
+    .db()?;
+    hydrate_machines(db, rows).await
 }
 
 pub async fn list_machines_on_node(db: &Db, node_id: &str) -> LabResult<Vec<Machine>> {
-    let mut list = machines(
-        sqlx::query_as::<_, MachineRow>(
-            "SELECT m.*, u.login AS owner_login, n.name AS node_name, a.path AS archive_path, a.size_bytes AS archive_bytes,
-                a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots
-         FROM machines m JOIN users u ON u.id = m.owner_id
-         LEFT JOIN nodes n ON n.id = m.node_id
-         LEFT JOIN machine_archives a ON a.machine_id = m.id
-             WHERE m.node_id = $1 ORDER BY m.created_at",
-        )
-        .bind(node_id)
-        .fetch_all(db)
-        .await
-        .db()?,
-    )?;
-    let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
-    for m in &mut list {
-        if let Some(packs) = pack_map.remove(&m.id) {
-            m.packs = packs;
-        }
-    }
-    Ok(list)
+    let rows = sqlx::query_as::<_, MachineRow>(machine_select!(
+        "WHERE m.node_id = $1 ORDER BY m.created_at"
+    ))
+    .bind(node_id)
+    .fetch_all(db)
+    .await
+    .db()?;
+    hydrate_machines(db, rows).await
 }
 
 /// Count how many machines are assigned to `node_id`.

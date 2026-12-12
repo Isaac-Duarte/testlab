@@ -5,8 +5,6 @@ use lab_core::{
 };
 use lab_guac::GuacError;
 
-use super::ConsoleError;
-
 pub(super) fn label(p: ConsoleProtocol) -> &'static str {
     match p {
         ConsoleProtocol::Vnc => "VNC",
@@ -37,7 +35,7 @@ pub fn pick_endpoint(
     endpoints: &[ConsoleEndpoint],
     requested: Option<ConsoleProtocol>,
     read_only: bool,
-) -> Result<ConsoleEndpoint, ConsoleError> {
+) -> LabResult<ConsoleEndpoint> {
     let find = |p: ConsoleProtocol| endpoints.iter().find(|e| e.protocol == p);
     let picked = if let Some(p) = requested {
         find(p).ok_or_else(|| {
@@ -95,10 +93,7 @@ pub fn pick_endpoint(
     if let Err(e @ GuacError::Unsupported { .. }) =
         lab_guac::connection_config_with_options(picked, read_only)
     {
-        return Err(ConsoleError::Unsupported {
-            message: e.to_string(),
-            hint: e.hint().to_owned(),
-        });
+        return Err(LabError::unsupported_with_hint(e.to_string(), e.hint()));
     }
     Ok(picked.clone())
 }
@@ -145,7 +140,6 @@ pub(super) fn validate(req: &OpenConsoleRequest) -> LabResult<()> {
 mod tests {
     use super::*;
     use crate::db;
-    use crate::error::AppError;
     use lab_core::{ConsoleScope, MachineState, ProviderKind, Resources};
     use uuid::Uuid;
 
@@ -253,9 +247,9 @@ mod tests {
     #[test]
     fn spice_only_is_unsupported_with_hint() {
         match pick_endpoint(&machine(OsFamily::Linux), &[ep(Spice, false)], None, false) {
-            Err(ConsoleError::Unsupported { hint, message }) => {
-                assert_eq!(hint, lab_guac::SPICE_HINT);
-                assert!(message.contains("SPICE"));
+            Err(LabError::Unsupported { action, hint }) => {
+                assert_eq!(hint.as_deref(), Some(lab_guac::SPICE_HINT));
+                assert!(action.contains("SPICE"));
             }
             other => panic!("{other:?}"),
         }
@@ -269,14 +263,14 @@ mod tests {
             Some(Ssh),
             false,
         ) {
-            Err(ConsoleError::App(AppError(LabError::Conflict { hint, .. }))) => {
+            Err(LabError::Conflict { hint, .. }) => {
                 assert_eq!(hint.as_deref(), Some("Open it with VNC instead."));
             }
             other => panic!("{other:?}"),
         }
         assert!(matches!(
             pick_endpoint(&machine(OsFamily::Linux), &[], None, false),
-            Err(ConsoleError::App(AppError(LabError::Conflict { .. })))
+            Err(LabError::Conflict { .. })
         ));
     }
 }

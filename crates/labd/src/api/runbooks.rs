@@ -10,9 +10,9 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use super::packs::{extract_toml_body, parse_body_no_echo};
+use super::packs::extract_toml_body;
 use crate::auth::CurrentUser;
-use crate::error::{ApiJson, ApiPath, AppResult};
+use crate::error::{ApiJson, ApiPath, AppResult, OptionalApiJson, parse_body_no_echo};
 use crate::services::runbooks as svc;
 use crate::state::AppState;
 
@@ -141,13 +141,8 @@ pub async fn run_runbook(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath((id, slug)): ApiPath<(Uuid, String)>,
-    body: Bytes,
+    OptionalApiJson(req): OptionalApiJson<RunRunbookRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
-    let req: RunRunbookRequest = if body.is_empty() {
-        RunRunbookRequest::default()
-    } else {
-        parse_body_no_echo(&body)?
-    };
     let job = svc::start_run_runbook(&st, &user, id, &slug, &req).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }

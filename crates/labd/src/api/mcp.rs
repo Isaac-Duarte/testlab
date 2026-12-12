@@ -50,6 +50,7 @@ use crate::auth::{
 };
 use crate::auth_local::SessionRevocation;
 use crate::db::{self, Db};
+use crate::error::{json_error, rate_limited_response};
 use crate::hardening::service_unavailable_json;
 use crate::ratelimit::resolve_client_ip;
 use crate::state::AppState;
@@ -114,19 +115,6 @@ async fn method_not_allowed() -> Response {
             code: "method_not_allowed".into(),
             message: "This stateless MCP endpoint only accepts POST".into(),
             hint: Some("Send JSON-RPC 2.0 requests via POST /mcp.".into()),
-            field: None,
-        }),
-    )
-        .into_response()
-}
-
-fn json_error(status: StatusCode, code: &str, message: &str, hint: Option<&str>) -> Response {
-    (
-        status,
-        axum::Json(ApiError {
-            code: code.into(),
-            message: message.into(),
-            hint: hint.map(str::to_owned),
             field: None,
         }),
     )
@@ -219,16 +207,7 @@ async fn handle_mcp_post(
         st.config.auth.cloudflare_access.is_some(),
     );
     if let Some(retry) = st.ratelimit.auth_failures.is_limited(&ip_key) {
-        let mut resp = json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "Too many failed authentication attempts",
-            Some(&format!("Try again in {retry} seconds.")),
-        );
-        if let Ok(v) = HeaderValue::from_str(&retry.to_string()) {
-            resp.headers_mut().insert(header::RETRY_AFTER, v);
-        }
-        return resp;
+        return rate_limited_response(retry, "Too many failed authentication attempts");
     }
 
     // 1. Authenticate strictly via Bearer API token (or Dev mode for local development/tests).

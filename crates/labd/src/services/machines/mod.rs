@@ -174,7 +174,7 @@ pub fn node_for_provider(
     scheduler::select_schedulable_node_for_provider(st, kind)
 }
 
-/// Reload a machine from SQLite, decorate it with live runtime state, and broadcast it on
+/// Reload a machine from PostgreSQL, decorate it with live runtime state, and broadcast it on
 /// the event bus.
 pub async fn emit_machine(st: &AppState, id: Uuid) -> LabResult<Machine> {
     let mut m = db::get_machine(&st.db, id)

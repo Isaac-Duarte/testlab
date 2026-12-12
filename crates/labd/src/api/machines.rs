@@ -3,18 +3,17 @@
 //! Access control, quota/RAM admission, and asynchronous job orchestration live in
 //! [`crate::services::machines`].
 
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use lab_core::{
     CloneMachineRequest, CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest,
-    CreateMachinesResponse, DeleteMachineRequest, Job, LabError, ListMachinesQuery, Machine,
+    CreateMachinesResponse, DeleteMachineRequest, Job, ListMachinesQuery, Machine,
     ResizeMachineRequest, StopRequest, UpdateMachineRequest,
 };
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
-use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
+use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult, OptionalApiJson};
 use crate::services::machines as svc;
 use crate::state::AppState;
 
@@ -40,6 +39,7 @@ pub async fn list_machines(
     Ok(ApiJson(ms))
 }
 
+/// Inspect one machine's current state, resources, network condition, and installed packs.
 #[utoipa::path(get, path = "/api/machines/{id}", tag = "machines",
     params(("id" = Uuid, Path, description = "Machine id")),
     responses((status = 200, body = Machine), (status = 404, body = lab_core::ApiError)))]
@@ -125,18 +125,8 @@ pub async fn stop_machine(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
-    body: Bytes,
+    OptionalApiJson(req): OptionalApiJson<StopRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
-    let req: StopRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        StopRequest::default()
-    } else {
-        serde_json::from_slice(&body).map_err(|e| {
-            LabError::invalid(
-                format!("Invalid request body: {e}"),
-                Some("Send {\"force\": true|false}."),
-            )
-        })?
-    };
     let job = svc::stop_machine(&st, &user, id, req).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
@@ -155,6 +145,7 @@ pub async fn hibernate_machine(
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
+/// Gracefully reboot a running machine.
 #[utoipa::path(post, path = "/api/machines/{id}/reboot", tag = "machines",
     params(("id" = Uuid, Path, description = "Machine id")),
     responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError, description = "Not running / busy")))]

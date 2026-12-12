@@ -147,12 +147,12 @@ impl FakeFs {
 
     /// A folder (and its parents).
     pub fn dir(&self, p: &str) {
-        Self::add_dir(&mut self.s.lock().unwrap(), Path::new(p));
+        Self::add_dir(&mut crate::lock_unpoison(&self.s), Path::new(p));
     }
 
     /// Mount a filesystem at `p` (device `dev`, `/dev/...` source, "maj:min").
     pub fn mount(&self, p: &str, dev: u64, source: &str, majmin: &str, total: u64, free: u64) {
-        let mut s = self.s.lock().unwrap();
+        let mut s = crate::lock_unpoison(&self.s);
         Self::add_dir(&mut s, Path::new(p));
         s.mounts.insert(
             PathBuf::from(p),
@@ -171,10 +171,7 @@ impl FakeFs {
     }
 
     pub fn set_free(&self, mount_point: &str, free: u64) {
-        if let Some(m) = self
-            .s
-            .lock()
-            .unwrap()
+        if let Some(m) = crate::lock_unpoison(&self.s)
             .mounts
             .get_mut(Path::new(mount_point))
         {
@@ -183,23 +180,34 @@ impl FakeFs {
     }
 
     pub fn read_only(&self, p: &str) {
-        self.s.lock().unwrap().read_only.insert(p.into());
+        crate::lock_unpoison(&self.s).read_only.insert(p.into());
     }
 
     pub fn hide_mountinfo(&self) {
-        self.s.lock().unwrap().hide_mountinfo = true;
+        crate::lock_unpoison(&self.s).hide_mountinfo = true;
     }
 
     /// `/sys/dev/block/<majmin>` → `sysfs_path`; a partition if its parent folder's name
     /// starts its own name (sda/sda1, nvme0n1/nvme0n1p2).
     pub fn sys_block(&self, majmin: &str, sysfs_path: &str, rotational: bool) {
-        let mut s = self.s.lock().unwrap();
+        let mut s = crate::lock_unpoison(&self.s);
         let p = PathBuf::from(sysfs_path);
         s.links
             .insert(Path::new("/sys/dev/block").join(majmin), p.clone());
-        let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        let parent = p.parent().unwrap().to_path_buf();
-        let pname = parent.file_name().unwrap().to_string_lossy().into_owned();
+        let name = p
+            .file_name()
+            .expect("sysfs_path must have a file name")
+            .to_string_lossy()
+            .into_owned();
+        let parent = p
+            .parent()
+            .expect("sysfs_path must have a parent directory")
+            .to_path_buf();
+        let pname = parent
+            .file_name()
+            .expect("sysfs_path parent must have a name")
+            .to_string_lossy()
+            .into_owned();
         let disk = if name.starts_with(&pname) && name != pname {
             s.files.insert(p.join("partition"), "1".into());
             parent
@@ -214,7 +222,7 @@ impl FakeFs {
 
     /// Folders created through [`Fs::create_dir_all`].
     pub fn created(&self) -> Vec<PathBuf> {
-        self.s.lock().unwrap().created.clone()
+        crate::lock_unpoison(&self.s).created.clone()
     }
 
     fn mount_of(s: &FakeState, p: &Path) -> Option<(MountEntry, u64, u64, u64)> {
@@ -229,39 +237,39 @@ impl FakeFs {
 #[cfg(any(test, feature = "test-support"))]
 impl Fs for FakeFs {
     fn is_dir(&self, p: &Path) -> bool {
-        self.s.lock().unwrap().dirs.contains(p)
+        crate::lock_unpoison(&self.s).dirs.contains(p)
     }
     fn exists(&self, p: &Path) -> bool {
-        let s = self.s.lock().unwrap();
+        let s = crate::lock_unpoison(&self.s);
         s.dirs.contains(p) || s.files.contains_key(p) || s.links.contains_key(p)
     }
     fn dev(&self, p: &Path) -> Option<u64> {
-        let s = self.s.lock().unwrap();
+        let s = crate::lock_unpoison(&self.s);
         s.dirs
             .contains(p)
             .then(|| Self::mount_of(&s, p).map(|m| m.1))
             .flatten()
     }
     fn statvfs(&self, p: &Path) -> Option<(u64, u64)> {
-        Self::mount_of(&self.s.lock().unwrap(), p).map(|m| (m.2, m.3))
+        Self::mount_of(&crate::lock_unpoison(&self.s), p).map(|m| (m.2, m.3))
     }
     fn writable(&self, p: &Path) -> bool {
-        let s = self.s.lock().unwrap();
+        let s = crate::lock_unpoison(&self.s);
         s.dirs.contains(p) && !p.ancestors().any(|a| s.read_only.contains(a))
     }
     fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
-        let s = self.s.lock().unwrap();
+        let s = crate::lock_unpoison(&self.s);
         if let Some(t) = s.links.get(p) {
             return Some(t.clone());
         }
         (s.dirs.contains(p) || s.files.contains_key(p)).then(|| p.to_path_buf())
     }
     fn mounts(&self) -> Option<Vec<MountEntry>> {
-        let s = self.s.lock().unwrap();
+        let s = crate::lock_unpoison(&self.s);
         (!s.hide_mountinfo).then(|| s.mounts.values().map(|m| m.0.clone()).collect())
     }
     fn read_to_string(&self, p: &Path) -> Option<String> {
-        self.s.lock().unwrap().files.get(p).cloned()
+        crate::lock_unpoison(&self.s).files.get(p).cloned()
     }
     fn read_dir_names(&self, _p: &Path) -> Vec<String> {
         vec![]
@@ -270,7 +278,7 @@ impl Fs for FakeFs {
         if !self.writable(&super::existing_ancestor(self, p)) {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         }
-        let mut s = self.s.lock().unwrap();
+        let mut s = crate::lock_unpoison(&self.s);
         if !s.dirs.contains(p) {
             s.created.push(p.to_path_buf());
             Self::add_dir(&mut s, p);

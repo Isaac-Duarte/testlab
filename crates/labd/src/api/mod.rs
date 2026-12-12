@@ -54,6 +54,7 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
     ),
     paths(
         health,
+        openapi_json,
         auth::auth_status,
         auth::bootstrap,
         auth::login,
@@ -102,6 +103,14 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         nodes::list_join_tokens,
         nodes::delete_join_token,
         nodes::node_join,
+        nodes::node_ws,
+        artifacts::node_download_artifact,
+        artifacts::node_download_pack_artifact,
+        artifacts::node_start_upload,
+        artifacts::node_sign_upload_parts,
+        artifacts::node_patch_upload_chunk,
+        artifacts::node_head_upload,
+        artifacts::node_complete_upload,
         lifecycle::get_lifecycle,
         lifecycle::update_lifecycle,
         lifecycle::set_expiry,
@@ -181,10 +190,12 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         artifacts::start_iso_upload,
         artifacts::sign_iso_upload_parts,
         artifacts::patch_iso_upload_chunk,
+        artifacts::head_iso_upload,
         artifacts::complete_iso_upload,
         artifacts::start_pack_upload,
         artifacts::sign_pack_upload_parts,
         artifacts::patch_pack_upload_chunk,
+        artifacts::head_pack_upload,
         artifacts::complete_pack_upload,
         packs::list_packs,
         packs::get_pack,
@@ -880,6 +891,8 @@ pub async fn health() -> ApiJson<Health> {
     })
 }
 
+/// Return the machine-readable OpenAPI 3.1 document for all `/api/*` endpoints.
+#[utoipa::path(get, path = "/api/openapi.json", tag = "host", responses((status = 200, description = "OpenAPI 3.1 JSON document")))]
 async fn openapi_json() -> impl IntoResponse {
     axum::Json(ApiDoc::openapi())
 }
@@ -894,4 +907,84 @@ async fn not_found() -> impl IntoResponse {
             field: None,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn every_openapi_operation_has_description_and_valid_tag() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).expect("serialize OpenAPI doc");
+        let declared_tags: std::collections::HashSet<&str> = doc["tags"]
+            .as_array()
+            .expect("tags array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        let paths = doc["paths"].as_object().expect("paths object");
+        assert!(
+            paths.len() >= 100,
+            "expected comprehensive OpenAPI paths, got {}",
+            paths.len()
+        );
+
+        let mut missing_desc = Vec::new();
+        let mut unknown_tags = Vec::new();
+        for (path, item) in paths {
+            for method in ["get", "post", "put", "patch", "delete", "head", "options"] {
+                let Some(op) = item.get(method) else {
+                    continue;
+                };
+                let summary = op
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let desc = op
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if summary.is_empty() && desc.is_empty() {
+                    missing_desc.push(format!("{} {path}", method.to_uppercase()));
+                }
+                for tag in op
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if !declared_tags.contains(tag) {
+                        unknown_tags.push(format!("{} {path} -> {tag}", method.to_uppercase()));
+                    }
+                }
+            }
+        }
+        assert!(
+            missing_desc.is_empty(),
+            "OpenAPI operations missing summary/description: {missing_desc:?}"
+        );
+        assert!(
+            unknown_tags.is_empty(),
+            "OpenAPI operations using undeclared tags: {unknown_tags:?}"
+        );
+
+        // Verify HEAD upload status probes and OIDC redirect status codes are accurate.
+        assert!(paths["/api/images/uploads/{id}"].get("head").is_some());
+        assert!(paths["/api/packs/uploads/{id}"].get("head").is_some());
+        assert!(paths["/api/openapi.json"].get("get").is_some());
+        assert!(
+            paths["/api/auth/oidc/login"]["get"]["responses"]
+                .get("307")
+                .is_some()
+        );
+        assert!(
+            paths["/api/auth/oidc/callback"]["get"]["responses"]
+                .get("303")
+                .is_some()
+        );
+    }
 }

@@ -247,27 +247,6 @@ pub fn resolve_client_ip(
     peer_ip.to_string()
 }
 
-/// Resolve the client IP for rate limiting / logging only.
-///
-/// Trusts `CF-Connecting-IP` ONLY when the TCP peer is loopback (i.e. `cloudflared` on the
-/// same host). Never used for authentication.
-pub fn client_ip_key(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
-    if let Some(p) = peer {
-        let ip = p.ip().to_canonical();
-        if ip.is_loopback()
-            && let Some(cf_ip) = headers
-                .get("cf-connecting-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            return cf_ip.to_owned();
-        }
-        return ip.to_string();
-    }
-    "local".to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,20 +261,6 @@ mod tests {
         assert!(rl.is_limited("1.2.3.4").is_some());
         // Different IP is independent.
         assert!(rl.check("5.6.7.8").is_ok());
-    }
-
-    #[test]
-    fn cf_connecting_ip_only_trusted_from_loopback() {
-        let mut h = HeaderMap::new();
-        h.insert("cf-connecting-ip", "203.0.113.9".parse().unwrap());
-        assert_eq!(
-            client_ip_key(Some("127.0.0.1:1234".parse().unwrap()), &h),
-            "203.0.113.9"
-        );
-        assert_eq!(
-            client_ip_key(Some("198.51.100.7:1234".parse().unwrap()), &h),
-            "198.51.100.7"
-        );
     }
 
     #[test]

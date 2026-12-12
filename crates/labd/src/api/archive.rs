@@ -3,14 +3,13 @@
 //! Archiving, restore, manifest I/O, and sparse-copy verification live in
 //! [`crate::services::archive`].
 
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
-use lab_core::{ImageBackup, Job, LabError, RestoreImageRequest, RestoreMachineRequest};
+use lab_core::{ImageBackup, Job, RestoreImageRequest, RestoreMachineRequest};
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
-use crate::error::{ApiJson, ApiPath, AppResult};
+use crate::error::{ApiJson, ApiPath, AppResult, OptionalApiJson};
 use crate::services::archive as svc;
 use crate::state::AppState;
 
@@ -40,18 +39,8 @@ pub async fn restore_machine(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
-    body: Bytes,
+    OptionalApiJson(req): OptionalApiJson<RestoreMachineRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
-    let req: RestoreMachineRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        RestoreMachineRequest::default()
-    } else {
-        serde_json::from_slice(&body).map_err(|e| {
-            LabError::invalid(
-                format!("Invalid request body: {e}"),
-                Some("Send {\"start\": true|false}."),
-            )
-        })?
-    };
     let job = svc::restore_machine(&st, &user, id, req).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }

@@ -65,7 +65,7 @@ Test machines.
 | `GET` | `/api/machines` | Every machine: everyone sees the whole team's machines (ADR-0002 #2). |
 | `POST` | `/api/machines` | Create a machine. Validates, checks quota and RAM, then returns 202 with a job. |
 | `POST` | `/api/machines/batch` | Create 2-10 machines with the same choices, named `<name>-1` to `<name>-<count>`. Quota, host RAM and disk space are checked for all of them up front: if they don't all fit, nothing is created and the error says how many would. The create jobs queue; at most half the job workers run them at a time, so other jobs keep moving. |
-| `GET` | `/api/machines/{id}` |  |
+| `GET` | `/api/machines/{id}` | Inspect one machine's current state, resources, network condition, and installed packs. |
 | `PATCH` | `/api/machines/{id}` | Rename, edit notes, or share a machine. |
 | `DELETE` | `/api/machines/{id}` | Delete a machine and its disks. `confirm_name` must equal the machine's name. Imported machines (ones Testlab didn't create) can't be deleted here. |
 | `POST` | `/api/machines/{id}/act` | Execute a sequential batch of guest input steps on the worker node with optional visual-settle gating and a single post-action screenshot. |
@@ -89,7 +89,7 @@ Test machines.
 | `GET` | `/api/machines/{id}/login` | The local account inside the machine, for anyone who may use it (owner, admins, and everyone when it is shared). Every reveal is audited; the password is never logged. |
 | `POST` | `/api/machines/{id}/mouse` | Send virtual pointer actions (click, double/triple-click, right/middle-click, mouse down/up, move, drag, vertical/horizontal scroll) in framebuffer pixel coordinates or by `target_ref`. |
 | `PUT` | `/api/machines/{id}/network` | Change a machine's network condition: normal, offline (cable unplugged), isolated (reaches its group only) or slow (latency, loss, bandwidth). Takes effect at once, no restart; a stopped machine gets it when it starts. Anyone who can use the machine. |
-| `POST` | `/api/machines/{id}/reboot` |  |
+| `POST` | `/api/machines/{id}/reboot` | Gracefully reboot a running machine. |
 | `GET` | `/api/machines/{id}/recordings` | List recorded console sessions for a machine, newest first. |
 | `POST` | `/api/machines/{id}/recordings/headless/start` | Start a headless background read-only `.guac` recording on a running machine. |
 | `POST` | `/api/machines/{id}/recordings/headless/stop` | Stop an active headless background `.guac` recording on a machine (idempotent). |
@@ -117,9 +117,9 @@ Machine snapshots.
 
 | Method | Path | |
 |---|---|---|
-| `GET` | `/api/machines/{id}/snapshots` |  |
-| `POST` | `/api/machines/{id}/snapshots` |  |
-| `DELETE` | `/api/machines/{id}/snapshots/{name}` |  |
+| `GET` | `/api/machines/{id}/snapshots` | List snapshots saved on a machine, enriched with creator and installed-pack metadata. |
+| `POST` | `/api/machines/{id}/snapshots` | Take a named snapshot of a machine (runs asynchronously as a job). |
+| `DELETE` | `/api/machines/{id}/snapshots/{name}` | Delete a named snapshot from a machine (the baseline `clean` snapshot cannot be deleted). |
 | `POST` | `/api/machines/{id}/snapshots/{name}/revert` | Roll the machine back to a snapshot (everything since is lost). |
 
 ## jobs
@@ -128,8 +128,8 @@ Long-running operations.
 
 | Method | Path | |
 |---|---|---|
-| `GET` | `/api/jobs` |  |
-| `GET` | `/api/jobs/{id}` |  |
+| `GET` | `/api/jobs` | List recent jobs visible to the caller (newest first, optional `machine_id` filter). |
+| `GET` | `/api/jobs/{id}` | Inspect one job's current state, progress, and step status. |
 | `POST` | `/api/jobs/{id}/cancel` | Ask a queued or running job to stop. Returns 202; watch the job for `cancelled`. |
 | `GET` | `/api/jobs/{id}/log` | What a job reported, line by line: the most recent `limit` lines, oldest first. Kept after the job finishes (up to 500 lines per job). |
 | `GET` | `/api/machines/{id}/jobs` | Paginated jobs for one machine, newest first. |
@@ -165,7 +165,14 @@ Host capacity, the RAM reserve, expiry and idle stop.
 | `GET` | `/api/host/capacity` | RAM, disk (of the data dir), CPU threads, host name, and each storage location (data, library, archive): free space, whether it's usable now (e.g. its USB drive is mounted), and what kind of disk it's on. Members get the locations without paths, devices or commands (an unusable one says to ask an admin). |
 | `GET` | `/api/host/lifecycle` | What labd does on its own with expired and idle machines. Everyone can read it. |
 | `PATCH` | `/api/host/lifecycle` | Admins: switch automatic deletion of expired machines on or off, and set after how many idle hours running machines are stopped (0 = never). Kept in the database; audited. |
+| `GET` | `/api/node/artifacts/pack/{sha256}` | Worker node download for content-addressed software pack artifacts (`GET /api/node/artifacts/pack/{sha256}`, §9.3). |
+| `POST` | `/api/node/artifacts/uploads` | Worker node: start a 64 MiB resumable upload session backed by a controller-issued `UploadGrant`. |
+| `PATCH` | `/api/node/artifacts/uploads/{id}` | Worker node: upload one ≤ 64 MiB chunk in `LocalFS` fallback mode (`PATCH ?offset=`). |
+| `POST` | `/api/node/artifacts/uploads/{id}/complete` | Worker node: finalize a multipart or chunked upload, verify SHA-256 / `HeadObject.size`, and record the promoted artifact for the awaiting controller job. |
+| `POST` | `/api/node/artifacts/uploads/{id}/parts` | Worker node: request short-lived (15-min) presigned R2 `UploadPart` URLs. |
+| `GET` | `/api/node/artifacts/{sha256}` | Worker node download for content-addressed golden images, ISOs, or an active archive restore explicitly assigned to the authenticated `node_id` (§6.2, §8.2). Returns `302 Found` to a 15-minute presigned R2 `GET` URL in R2 mode, or streams `200`/`206` RFC 9110 `Range`/`If-Range`/`HEAD` responses via `tower-http/fs` `ServeFile` in `LocalFS` mode. |
 | `POST` | `/api/node/join` | One-time worker enrollment endpoint (`POST /api/node/join`, §7.3, §8.1). Mounted outside `require_user`: - Rejects any request carrying an `Origin` header (`403`). - IP rate-limited (`5 fails / 5 min`, `429` + `Retry-After`). - Atomically claims `Authorization: Bearer labjoin_...` inside a single PostgreSQL transaction using RFC 3339 `$now` and FK-safe insert order, minting a persistent `labnode_...` secret and hydrating the node immediately in `NodeRegistry` with zero restart. |
+| `GET` | `/api/node/ws` | Outbound WebSocket endpoint for Protocol v2 worker nodes (`GET /api/node/ws`, §3.1, §8.1–8.2). Mounted outside `require_user`; authenticates strictly with `Authorization: Bearer labnode_...` against PostgreSQL `nodes`, rejects any `Origin` header (`403`), enforces `auth_failures` IP rate limiting (`429`), and uses a dedicated `node_ws_concurrency` semaphore outside `hardening.rs`'s 256-permit cap. |
 | `GET` | `/api/nodes` | List all enrolled compute nodes with live online/offline status, capabilities, version skew, draining state, and reported hardware capacity (`lab:read` allowed). |
 | `GET` | `/api/nodes/join-tokens` | Admin human-only: list minted one-time node join tokens (metadata and prefixes only). |
 | `POST` | `/api/nodes/join-tokens` | Admin human-only: mint a short-lived one-time enrollment token (`labjoin_...`) for onboarding a new worker node with zero `labd` restart (§7.3). |
@@ -176,6 +183,7 @@ Host capacity, the RAM reserve, expiry and idle stop.
 | `POST` | `/api/nodes/{id}/cache/warm` | Admin human-only: pre-warm a ready golden image into a worker node's local cache via `NodeRpcOp::EnsureImage` (§6.2). |
 | `POST` | `/api/nodes/{id}/drain-vms` | Admin human-only convenience action (§5.2): stop or hibernate all running VMs on a node (typically after setting `draining = true` before host maintenance). |
 | `POST` | `/api/nodes/{id}/revoke` | Admin human-only: immediately disconnect a node's active WebSocket session and invalidate its persistent `labnode_...` credential (zero restart). |
+| `GET` | `/api/openapi.json` | Return the machine-readable OpenAPI 3.1 document for all `/api/*` endpoints. |
 
 ## settings
 
@@ -192,7 +200,7 @@ Live updates (Server-Sent Events).
 
 | Method | Path | |
 |---|---|---|
-| `GET` | `/api/events` |  |
+| `GET` | `/api/events` | Stream live machine and job updates over Server-Sent Events (filtered by caller permissions and token prefix). |
 
 ## images
 

@@ -18,12 +18,12 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts};
+use axum::http::{HeaderMap, Method, header, request::Parts};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use lab_core::{ApiError, LabError, LabResult, Machine, Role, TokenScope, User};
+use lab_core::{LabError, LabResult, Machine, Role, TokenScope, User};
 use serde::Deserialize;
 use serde_json::Value;
 use subtle::ConstantTimeEq as _;
@@ -34,6 +34,7 @@ use crate::auth_local::LocalSessionAuth;
 use crate::config::CloudflareAccessConfig;
 use crate::db::{self, Db};
 use crate::error::AppError;
+use crate::error::rate_limited_response;
 use crate::ratelimit::resolve_client_ip;
 use crate::state::AppState;
 
@@ -643,7 +644,7 @@ struct CfAccessClaims {
     email: Option<String>,
 }
 
-/// Authenticates `Authorization: Bearer lab_...` API tokens against SQLite `api_tokens`.
+/// Authenticates `Authorization: Bearer lab_...` API tokens against PostgreSQL `api_tokens`.
 pub struct ApiTokenAuth {
     db: Db,
 }
@@ -1171,23 +1172,6 @@ pub(crate) fn classify_post_rate_limit(norm_path: &str) -> Option<PostRateLimitB
     }
 }
 
-fn too_many_requests(retry_after_secs: u64, message: &str) -> Response {
-    let mut resp = (
-        StatusCode::TOO_MANY_REQUESTS,
-        axum::Json(ApiError {
-            code: "rate_limited".into(),
-            message: message.into(),
-            hint: Some(format!("Try again in {retry_after_secs} seconds.")),
-            field: None,
-        }),
-    )
-        .into_response();
-    if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-        resp.headers_mut().insert(header::RETRY_AFTER, v);
-    }
-    resp
-}
-
 /// Subscribe synchronously to revocation events for `user` across ALL authentication methods:
 /// - `SessionRevocation::User(user.0.id)` terminates live sessions for local, Cloudflare Access,
 ///   API token, and dev users (e.g. account disablement or role demotion).
@@ -1331,7 +1315,7 @@ pub async fn require_user(
             .and_then(|k| st.ratelimit.auth_failures.is_limited(k))
             .is_some();
         if has_bearer || (!has_cookie && !has_cf_jwt) || probe_limited {
-            return Ok(too_many_requests(
+            return Ok(rate_limited_response(
                 retry,
                 "Too many failed authentication attempts",
             ));
@@ -1347,7 +1331,7 @@ pub async fn require_user(
                 let _ = st.ratelimit.auth_failures.check(probe_key);
                 let _ = st.ratelimit.auth_failures.check(probe_key);
             }
-            return Ok(too_many_requests(
+            return Ok(rate_limited_response(
                 retry,
                 "Too many failed authentication attempts",
             ));
@@ -1420,7 +1404,7 @@ pub async fn require_user(
         match classify_post_rate_limit(norm_path) {
             Some(PostRateLimitBucket::MachineCreate) => {
                 if let Err(retry) = st.ratelimit.machine_create.check(&actor_key) {
-                    return Ok(too_many_requests(
+                    return Ok(rate_limited_response(
                         retry,
                         "Too many machine creation requests",
                     ));
@@ -1428,7 +1412,7 @@ pub async fn require_user(
             }
             Some(PostRateLimitBucket::GuestExec) => {
                 if let Err(retry) = st.ratelimit.guest_exec.check(&actor_key) {
-                    return Ok(too_many_requests(
+                    return Ok(rate_limited_response(
                         retry,
                         "Too many guest execution requests",
                     ));
@@ -1436,7 +1420,7 @@ pub async fn require_user(
             }
             Some(PostRateLimitBucket::GuestInput) => {
                 if let Err(retry) = st.ratelimit.guest_input.check(&actor_key) {
-                    return Ok(too_many_requests(
+                    return Ok(rate_limited_response(
                         retry,
                         "Too many guest interaction requests",
                     ));
@@ -1455,6 +1439,7 @@ pub async fn require_user(
 mod tests {
     use super::*;
     use crate::test_support::{sign_rs256_jwt as sign_jwt, test_rsa_keypair};
+    use axum::http::StatusCode;
 
     fn cf_auth(kid: &str, jwk: RsaPublicKeyJwk) -> CloudflareAccessAuth {
         let mut keys = HashMap::new();

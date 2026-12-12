@@ -218,6 +218,13 @@ pub async fn patch_pack_upload_chunk(
 }
 
 /// Admin human-only: query committed `Upload-Offset` for an in-progress pack artifact upload.
+#[utoipa::path(
+    head,
+    path = "/api/packs/uploads/{id}",
+    tag = "packs",
+    params(("id" = Uuid, Path, description = "Upload session ID")),
+    responses((status = 200, description = "Committed byte offset returned in Upload-Offset header"), (status = 403, body = ApiError), (status = 404, body = ApiError))
+)]
 pub async fn head_pack_upload(
     State(st): State<AppState>,
     user: CurrentUser,

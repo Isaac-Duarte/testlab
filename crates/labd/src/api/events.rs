@@ -56,6 +56,7 @@ fn can_view_deleted_machine(user: &CurrentUser, meta: Option<&DeletedMachineMeta
     true
 }
 
+/// Stream live machine and job updates over Server-Sent Events (filtered by caller permissions and token prefix).
 #[utoipa::path(get, path = "/api/events", tag = "events",
     responses((status = 200, content_type = "text/event-stream", body = Event,
         description = "Stream of `data: {\"type\": ..., \"data\": ...}` messages")))]

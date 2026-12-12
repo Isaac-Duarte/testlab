@@ -492,43 +492,11 @@ async fn make(
     // 4. Flatten into an independent image (remote worker uses UploadGrant + FlattenAndUpload;
     //    local FakeProvider uses provider.flatten_disk).
     ctx.step(4, None).await?;
-    let (size, sha, stored_path) = if let Some(session) = node.v2_session() {
-        let max_bytes = provider
-            .export_size(vm)
-            .await
-            .unwrap_or(64 << 30)
-            .saturating_mul(2)
-            .max(16 << 30);
-        let grant = st.uploads.issue_node_grant(
-            &node.id,
-            Some(ctx.id()),
-            lab_core::UploadPurpose::Golden,
-            max_bytes,
-            time::Duration::hours(6),
-            None,
-        );
-        let grant_uuid = Uuid::parse_str(&grant.grant_id).ok();
-        let remote = lab_node::RemoteProvider::new(session, node.kind, st.config.stop_timeout_secs);
-        let bridge = crate::artifacts::JobRpcBridge::start(ctx, 4, MAKE_STEPS.len());
-        let uploaded = remote.flatten_and_upload(vm, grant, bridge.options()).await;
-        bridge.finish().await;
-        if let Some(gid) = grant_uuid {
-            st.uploads.revoke_grant(gid);
-        }
-        let uploaded = uploaded?;
-        let sha = crate::artifacts::normalize_sha256(&uploaded.sha256)?;
-        let stored_path = Uuid::parse_str(&uploaded.upload_id)
-            .ok()
-            .and_then(|uid| st.uploads.take_completed(uid))
-            .map_or_else(
-                || crate::artifacts::golden_key(&sha).unwrap_or_default(),
-                |info| {
-                    info.local_path
-                        .map_or(info.object_key, |lp| lp.to_string_lossy().into_owned())
-                },
-            );
+    let (size, sha, stored_path) = if node.is_remote() {
+        let (stored_path, size, sha) =
+            golden::remote_flatten_golden(st, ctx, node, vm, 4, MAKE_STEPS.len()).await?;
         store::set_image_path(&st.db, p.image_id, &stored_path).await?;
-        (uploaded.size_bytes, sha, stored_path)
+        (size, sha, stored_path)
     } else {
         let part = part_path(&p.dest);
         let _ = tokio::fs::remove_file(&part).await;

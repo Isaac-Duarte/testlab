@@ -351,10 +351,7 @@ impl IdentityResolver for TestIdentity {
         h: &HeaderMap,
     ) -> LabResult<Option<ResolvedAuth>> {
         Ok(identity_from(h).map(|login| {
-            let display_name = self
-                .names
-                .read()
-                .unwrap()
+            let display_name = crate::read_unpoison(&self.names)
                 .get(&login)
                 .cloned()
                 .unwrap_or_else(|| login.split('@').next().unwrap_or(&login).to_owned());
@@ -393,10 +390,7 @@ impl ImageCatalog for FixtureImages {
                 let mut p = FakeImages.prepare(db, m).await?;
                 let hostname = format!("TL-{}", &m.id.simple().to_string()[..8]).to_uppercase();
                 // Create jobs always wait until the guest reports its expected hostname.
-                self.provider
-                    .hostnames
-                    .lock()
-                    .unwrap()
+                crate::lock_unpoison(&self.provider.hostnames)
                     .insert(m.backend_ref.clone(), hostname.clone());
                 p.guest = Some(GuestRecord {
                     machine_id: m.id,
@@ -467,9 +461,7 @@ impl FakeLab {
 
     /// The app every non-`/__test` request goes to.
     fn router(&self) -> Option<Router> {
-        self.current
-            .read()
-            .unwrap()
+        crate::read_unpoison(&self.current)
             .as_ref()
             .map(|c| c.router.clone())
     }
@@ -539,14 +531,14 @@ impl FakeLab {
                 .or(self.opts.job_delay_ms)
                 .unwrap_or(fixture.job_delay_ms),
         );
-        *provider.create_delay.lock().unwrap() = delay;
-        *provider.op_delay.lock().unwrap() = delay;
+        *crate::lock_unpoison(&provider.create_delay) = delay;
+        *crate::lock_unpoison(&provider.op_delay) = delay;
         let reconciler = crate::reconciler::spawn(state.clone());
         let lifecycle = crate::lifecycle::spawn(state.clone());
         let netcond = crate::netcond::spawn(state.clone());
         let db_name = test_db.name().to_owned();
-        *self.names.write().unwrap() = new_names;
-        let old = self.current.write().unwrap().replace(Current {
+        *crate::write_unpoison(&self.names) = new_names;
+        let old = crate::write_unpoison(&self.current).replace(Current {
             state,
             router,
             dir,
@@ -582,7 +574,7 @@ impl FakeLab {
 
     /// Stop the current state's streams, reconciler and jobs (for a graceful exit).
     pub fn shutdown(&self) {
-        if let Some(c) = self.current.write().unwrap().take() {
+        if let Some(c) = crate::write_unpoison(&self.current).take() {
             c.state.shutdown.cancel();
             c.state.jobs.cancel_all();
             c.reconciler.abort();
@@ -646,10 +638,7 @@ async fn reset_handler(State(lab): State<Arc<FakeLab>>, body: axum::body::Bytes)
 /// `POST /__test/lifecycle-pass`: run labd's expiry and idle-stop pass now (it otherwise
 /// runs once a minute), e.g. to stop a fixture machine that has been idle for hours.
 async fn lifecycle_handler(State(lab): State<Arc<FakeLab>>) -> Response {
-    let state = lab
-        .current
-        .read()
-        .unwrap()
+    let state = crate::read_unpoison(&lab.current)
         .as_ref()
         .map(|c| c.state.clone());
     let Some(st) = state else {
@@ -685,10 +674,10 @@ async fn drive_handler(State(lab): State<Arc<FakeLab>>, body: axum::body::Bytes)
                 .into_response();
         }
     };
-    let cur = lab.current.read().unwrap();
+    let cur = crate::read_unpoison(&lab.current);
     match cur.as_ref().and_then(|c| c.drive.as_ref()) {
         Some(d) => {
-            *d.write().unwrap() = req.state;
+            *crate::write_unpoison(d) = req.state;
             axum::Json(json!({ "state": req.state })).into_response()
         }
         None => (
@@ -729,14 +718,14 @@ impl Fs for DriveFs {
         RealFs.exists(p)
     }
     fn dev(&self, p: &Path) -> Option<u64> {
-        if self.on_drive(p) && *self.state.read().unwrap() != DriveState::Unplugged {
+        if self.on_drive(p) && *crate::read_unpoison(&self.state) != DriveState::Unplugged {
             return Some(0xE2E);
         }
         RealFs.dev(p)
     }
     fn statvfs(&self, p: &Path) -> Option<(u64, u64)> {
         if self.on_drive(p) {
-            match *self.state.read().unwrap() {
+            match *crate::read_unpoison(&self.state) {
                 DriveState::Connected => return Some((2 << 40, 1 << 40)),
                 DriveState::Full => return Some((2 << 40, FULL_DRIVE_FREE)),
                 DriveState::Unplugged => {}
@@ -752,7 +741,7 @@ impl Fs for DriveFs {
     }
     fn mounts(&self) -> Option<Vec<MountEntry>> {
         let mut m = RealFs.mounts().unwrap_or_default();
-        if *self.state.read().unwrap() != DriveState::Unplugged {
+        if *crate::read_unpoison(&self.state) != DriveState::Unplugged {
             m.push(MountEntry {
                 mount_point: self.mount.clone(),
                 majmin: "0:3634".into(),

@@ -16,7 +16,7 @@ use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 
 use crate::auth::{CurrentUser, extract_bearer};
 use crate::db::{self, JoinEnrollParams, NodeJoinTokenRecord};
-use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
+use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult, json_error, rate_limited_response};
 use crate::providers::{NodeHandle, NodeTransport};
 use crate::ratelimit::resolve_client_ip;
 use crate::state::AppState;
@@ -841,7 +841,7 @@ pub async fn node_join(
         st.config.auth.cloudflare_access.is_some(),
     );
     if let Some(retry) = st.node_join_failures.is_limited(&ip_key) {
-        return rate_limited(retry);
+        return rate_limited_response(retry, "Too many failed authentication attempts");
     }
 
     let Some(raw_token) = extract_bearer(&headers) else {
@@ -980,6 +980,17 @@ pub(crate) async fn authenticate_node(st: &AppState, raw_token: &str) -> Option<
 /// against PostgreSQL `nodes`, rejects any `Origin` header (`403`), enforces `auth_failures` IP
 /// rate limiting (`429`), and uses a dedicated `node_ws_concurrency` semaphore outside
 /// `hardening.rs`'s 256-permit cap.
+#[utoipa::path(
+    get,
+    path = "/api/node/ws",
+    tag = "host",
+    responses(
+        (status = 101, description = "Upgraded to Protocol v2 worker control WebSocket"),
+        (status = 401, body = ApiError),
+        (status = 403, body = ApiError),
+        (status = 429, body = ApiError),
+    )
+)]
 pub async fn node_ws(
     State(st): State<AppState>,
     OptionalPeer(peer): OptionalPeer,
@@ -1003,7 +1014,7 @@ pub async fn node_ws(
         st.config.auth.cloudflare_access.is_some(),
     );
     if let Some(retry) = st.ratelimit.auth_failures.is_limited(&ip_key) {
-        return rate_limited(retry);
+        return rate_limited_response(retry, "Too many failed authentication attempts");
     }
 
     let authed_handle = match extract_bearer(&headers) {
@@ -1241,32 +1252,6 @@ fn to_axum_v2_msg(frame: lab_node::WsFrame) -> Message {
             reason: r.into(),
         })),
     }
-}
-
-fn json_error(status: StatusCode, code: &str, message: &str, hint: Option<&str>) -> Response {
-    (
-        status,
-        axum::Json(ApiError {
-            code: code.into(),
-            message: message.into(),
-            hint: hint.map(str::to_owned),
-            field: None,
-        }),
-    )
-        .into_response()
-}
-
-fn rate_limited(retry_after_secs: u64) -> Response {
-    let mut resp = json_error(
-        StatusCode::TOO_MANY_REQUESTS,
-        "rate_limited",
-        "Too many failed authentication attempts",
-        Some(&format!("Try again in {retry_after_secs} seconds.")),
-    );
-    if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-        resp.headers_mut().insert(header::RETRY_AFTER, v);
-    }
-    resp
 }
 
 #[cfg(test)]

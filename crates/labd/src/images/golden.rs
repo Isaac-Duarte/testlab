@@ -195,40 +195,113 @@ impl<'a> BuildLog<'a> {
     }
 }
 
-/// Moves through [`BUILD_STEPS`] with `JobCtx::step`, with progress inside a step.
-struct Steps<'a> {
-    ctx: &'a JobCtx,
+/// Moves through a fixed step list with `JobCtx::step`, with progress inside a step.
+pub(crate) struct Steps<'a, const N: usize> {
+    pub(crate) ctx: &'a JobCtx,
     log: &'a BuildLog<'a>,
+    titles: &'static [&'static str; N],
     index: usize,
 }
 
-impl Steps<'_> {
-    async fn begin(&mut self, title: &str) -> LabResult<()> {
-        let i = BUILD_STEPS
+impl<'a, const N: usize> Steps<'a, N> {
+    pub(crate) fn new(
+        ctx: &'a JobCtx,
+        log: &'a BuildLog<'a>,
+        titles: &'static [&'static str; N],
+    ) -> Self {
+        Self {
+            ctx,
+            log,
+            titles,
+            index: 0,
+        }
+    }
+
+    pub(crate) async fn begin(&mut self, title: &str) -> LabResult<()> {
+        let i = self
+            .titles
             .iter()
             .position(|s| *s == title)
-            .expect("a step from BUILD_STEPS");
+            .ok_or_else(|| LabError::Other(format!("unknown build step: {title}").into()))?;
         self.index = i;
         self.log
-            .file(format!(
-                "== Step {} of {}: {title}",
-                i + 1,
-                BUILD_STEPS.len()
-            ))
+            .file(format!("== Step {} of {N}: {title}", i + 1))
             .await;
         self.ctx.step(i, None).await
     }
 
     /// Progress inside the current step (0..1), with an optional detail.
-    async fn within(&self, frac: f32, detail: Option<&str>) -> LabResult<()> {
-        let n = BUILD_STEPS.len() as f32;
+    pub(crate) async fn within(&self, frac: f32, detail: Option<&str>) -> LabResult<()> {
+        let n = N as f32;
         let overall = (self.index as f32 + frac.clamp(0.0, 0.99)) / n;
-        let title = BUILD_STEPS[self.index];
+        let title = self.titles[self.index];
         let msg = match detail {
             Some(d) => format!("{title} ({d})"),
             None => title.to_owned(),
         };
         self.ctx.update(msg, Some(overall)).await
+    }
+}
+
+/// Shared post-build cleanup for golden and Linux desktop image builds: clears active-build
+/// tracking, marks failed images, and stops/deletes (or keeps) the temporary build VM.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "build cleanup needs state, node, provider, VM identity, options, log, and outcome"
+)]
+pub(crate) async fn finalize_build_vm(
+    st: &AppState,
+    node: &Arc<crate::providers::NodeHandle>,
+    provider: &Arc<dyn Provider>,
+    vm: &str,
+    golden_id: Uuid,
+    created: bool,
+    keep_vm_on_failure: bool,
+    log: &BuildLog<'_>,
+    result: &LabResult<()>,
+) {
+    match result {
+        Ok(()) => {
+            let _ = crate::db::clear_active_build_vm(&st.db, &node.id, vm).await;
+            log.line("Build finished").await;
+        }
+        Err(e) => {
+            log.line(format!("BUILD FAILED: {e}")).await;
+            if let Some(h) = e.hint() {
+                log.line(format!("Hint: {h}")).await;
+            }
+            store::set_image_result(
+                &st.db,
+                golden_id,
+                ImageState::Failed,
+                None,
+                None,
+                Some(&e.to_string()),
+            )
+            .await
+            .ok();
+            if created {
+                let _ = provider.stop(vm, true).await;
+                if keep_vm_on_failure {
+                    let _ = crate::db::clear_active_build_vm(&st.db, &node.id, vm).await;
+                    log.line(format!(
+                        "Kept the stopped build VM {vm} for inspection (delete it with `virsh undefine` when done)"
+                    ))
+                    .await;
+                } else if provider.delete(vm).await.is_ok() {
+                    let _ = crate::db::clear_active_build_vm(&st.db, &node.id, vm).await;
+                    log.line(format!("Deleted the build VM {vm}")).await;
+                } else {
+                    log.line(format!(
+                        "Could not delete build VM {vm} immediately; it will be reaped when node {} reconnects",
+                        node.id
+                    ))
+                    .await;
+                }
+            } else {
+                let _ = crate::db::clear_active_build_vm(&st.db, &node.id, vm).await;
+            }
+        }
     }
 }
 
@@ -397,11 +470,7 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
         b.entry.name, b.entry.id
     ))
     .await;
-    let mut steps = Steps {
-        ctx: &ctx,
-        log: &log,
-        index: 0,
-    };
+    let mut steps = Steps::new(&ctx, &log, &BUILD_STEPS);
     let mut created = false;
     let run = BuildRun {
         st: &st,
@@ -420,46 +489,18 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
         )),
     };
     let _ = tokio::fs::remove_dir_all(&work).await;
-    match &result {
-        Ok(()) => {
-            let _ = crate::db::clear_active_build_vm(&st.db, &node.id, &vm).await;
-            log.line("Build finished").await;
-        }
-        Err(e) => {
-            log.line(format!("BUILD FAILED: {e}")).await;
-            if let Some(h) = e.hint() {
-                log.line(format!("Hint: {h}")).await;
-            }
-            store::set_image_result(
-                &st.db,
-                b.golden_id,
-                ImageState::Failed,
-                None,
-                None,
-                Some(&e.to_string()),
-            )
-            .await
-            .ok();
-            if created {
-                if b.keep_vm_on_failure {
-                    let _ = provider.stop(&vm, true).await;
-                    let _ = crate::db::clear_active_build_vm(&st.db, &node.id, &vm).await;
-                    log.line(format!("Kept the stopped build VM {vm} for inspection (delete it with `virsh undefine` when done)")).await;
-                } else if provider.delete(&vm).await.is_ok() {
-                    let _ = crate::db::clear_active_build_vm(&st.db, &node.id, &vm).await;
-                    log.line(format!("Deleted the build VM {vm}")).await;
-                } else {
-                    log.line(format!(
-                        "Could not delete build VM {vm} immediately; it will be reaped when node {} reconnects",
-                        node.id
-                    ))
-                    .await;
-                }
-            } else {
-                let _ = crate::db::clear_active_build_vm(&st.db, &node.id, &vm).await;
-            }
-        }
-    }
+    finalize_build_vm(
+        &st,
+        &node,
+        &provider,
+        &vm,
+        b.golden_id,
+        created,
+        b.keep_vm_on_failure,
+        &log,
+        &result,
+    )
+    .await;
     result
 }
 
@@ -546,7 +587,7 @@ pub(crate) async fn remote_flatten_golden(
 
 async fn build_steps(
     run: &BuildRun<'_>,
-    steps: &mut Steps<'_>,
+    steps: &mut Steps<'_, { BUILD_STEPS.len() }>,
     created: &mut bool,
 ) -> LabResult<()> {
     let BuildRun {

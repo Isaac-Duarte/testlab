@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use lab_core::node::UploadPurpose;
-use lab_core::{CreateSpec, LabResult, MachineExport, Provider};
+use lab_core::{CreateSpec, LabError, LabResult, MachineExport, Provider};
 use lab_node_proto::fsutil::part_path_for;
 use lab_node_proto::protocol::{
     ArtifactRef, ImageRef, RemoteCreateSpec, RpcError, UploadGrant, UploadedArtifact,
@@ -172,6 +172,15 @@ fn parse_grant_uuid(upload: &UploadGrant) -> Result<Uuid, RpcError> {
     })
 }
 
+async fn cleanup_seed_iso(created_seed_iso: Option<&(PathBuf, bool)>) {
+    if let Some((seed_iso, remove_vm_dir)) = created_seed_iso {
+        let _ = tokio::fs::remove_file(seed_iso).await;
+        if *remove_vm_dir && let Some(vm_dir) = seed_iso.parent() {
+            let _ = tokio::fs::remove_dir(vm_dir).await;
+        }
+    }
+}
+
 #[async_trait]
 impl NodeHooks for ArtifactNodeHooks {
     async fn on_welcome(&self, welcome: &WelcomeInfo) -> Result<(), RpcError> {
@@ -305,6 +314,9 @@ impl NodeHooks for ArtifactNodeHooks {
         // 3. Build node-local SeedSpec ISO at <machines_dir>/<backend_name>/seed.iso (0640).
         //    Check for an existing seed.iso first so a duplicate create NEVER overwrites or
         //    deletes an existing VM's seed.iso on rollback.
+        if ctx.cancel_token().is_cancelled() {
+            return Err(RpcError::cancelled("Machine creation cancelled"));
+        }
         let mut created_seed_iso: Option<(PathBuf, bool)> = None;
         if let Some(seed_spec) = &spec.seed {
             validate_backend_dir_name(&spec.backend_name)?;
@@ -329,6 +341,11 @@ impl NodeHooks for ArtifactNodeHooks {
             created_seed_iso = Some((seed_iso, !vm_dir_existed));
         }
 
+        if ctx.cancel_token().is_cancelled() {
+            cleanup_seed_iso(created_seed_iso.as_ref()).await;
+            return Err(RpcError::cancelled("Machine creation cancelled"));
+        }
+
         observer.progress(0.85);
         let local_spec = CreateSpec {
             backend_name: spec.backend_name.clone(),
@@ -340,22 +357,70 @@ impl NodeHooks for ArtifactNodeHooks {
             network: spec.network.clone(),
         };
 
-        let res = self.provider.create(&local_spec).await;
+        // Run `provider.create` in a child task selected against `ctx.cancel_token()` so
+        // non-cancellable blocking operations (e.g. libvirt `spawn_blocking` overlay/define)
+        // that finish after `RpcCancel` are rolled back automatically instead of stranding a
+        // zombie VM on the node.
+        let provider = self.provider.clone();
+        let mut create_task = tokio::spawn(async move { provider.create(&local_spec).await });
+        let outcome = tokio::select! {
+            biased;
+            res = &mut create_task => Some(res),
+            () = ctx.cancel_token().cancelled() => None,
+        };
+
+        let Some(join_res) = outcome else {
+            let provider = self.provider.clone();
+            tokio::spawn(async move {
+                let res = create_task.await;
+                drop(held_locks);
+                match res {
+                    Ok(Ok(backend_ref)) => {
+                        if let Err(e) = provider.delete(&backend_ref).await {
+                            tracing::warn!(
+                                backend_ref = %backend_ref,
+                                error = %e,
+                                "failed to roll back late-finishing VM after create cancellation"
+                            );
+                        }
+                        cleanup_seed_iso(created_seed_iso.as_ref()).await;
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        cleanup_seed_iso(created_seed_iso.as_ref()).await;
+                    }
+                }
+            });
+            return Err(RpcError::cancelled("Machine creation cancelled"));
+        };
+
         drop(held_locks);
+        let res = match join_res {
+            Ok(r) => r,
+            Err(e) => Err(LabError::backend(
+                format!("Worker create task panicked: {e}"),
+                None,
+            )),
+        };
 
         match res {
             Ok(backend_ref) => {
+                if ctx.cancel_token().is_cancelled() {
+                    if let Err(e) = self.provider.delete(&backend_ref).await {
+                        tracing::warn!(
+                            backend_ref = %backend_ref,
+                            error = %e,
+                            "failed to roll back VM created as cancellation arrived"
+                        );
+                    }
+                    cleanup_seed_iso(created_seed_iso.as_ref()).await;
+                    return Err(RpcError::cancelled("Machine creation cancelled"));
+                }
                 self.maybe_evict().await;
                 observer.progress(1.0);
                 Ok(Some(backend_ref))
             }
             Err(e) => {
-                if let Some((seed_iso, remove_vm_dir)) = created_seed_iso {
-                    let _ = tokio::fs::remove_file(&seed_iso).await;
-                    if remove_vm_dir && let Some(vm_dir) = seed_iso.parent() {
-                        let _ = tokio::fs::remove_dir(vm_dir).await;
-                    }
-                }
+                cleanup_seed_iso(created_seed_iso.as_ref()).await;
                 Err(RpcError::from(e))
             }
         }
@@ -1627,5 +1692,149 @@ mod tests {
                 "expected {bad:?} to be rejected"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn create_remote_rolls_back_late_finishing_vm_and_seed_iso_on_cancel() {
+        use lab_node_proto::protocol::RpcErrorCode;
+        use tokio::sync::Notify;
+
+        struct BlockingCreateProvider {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            deleted_notify: Arc<Notify>,
+            deleted: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl Provider for BlockingCreateProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Libvirt
+            }
+            async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
+                Ok(Vec::new())
+            }
+            async fn state(&self, _r: &str) -> LabResult<MachineState> {
+                Ok(MachineState::Stopped)
+            }
+            async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(spec.backend_name.clone())
+            }
+            async fn start(&self, _r: &str) -> LabResult<()> {
+                Ok(())
+            }
+            async fn stop(&self, _r: &str, _force: bool) -> LabResult<()> {
+                Ok(())
+            }
+            async fn reboot(&self, _r: &str) -> LabResult<()> {
+                Ok(())
+            }
+            async fn delete(&self, r: &str) -> LabResult<()> {
+                self.deleted.lock().unwrap().push(r.to_owned());
+                self.deleted_notify.notify_one();
+                Ok(())
+            }
+            async fn consoles(&self, _r: &str) -> LabResult<Vec<ConsoleEndpoint>> {
+                Ok(Vec::new())
+            }
+            async fn ip_address(&self, _r: &str) -> LabResult<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let deleted_notify = Arc::new(Notify::new());
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(BlockingCreateProvider {
+            entered: entered.clone(),
+            release: release.clone(),
+            deleted_notify: deleted_notify.clone(),
+            deleted: deleted.clone(),
+        });
+        let clients = Arc::new(
+            ArtifactHttpClients::new(ArtifactClientConfig::new(
+                "http://127.0.0.1:9",
+                "labnode_00000000_test",
+            ))
+            .unwrap(),
+        );
+        let cache = Arc::new(NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path())));
+        let hooks = ArtifactNodeHooks::new(
+            Arc::new(DefaultNodeHooks),
+            provider,
+            clients,
+            cache,
+            tmp.path().join("machines"),
+            tmp.path().join("staging"),
+            None,
+            Arc::new(|| Ok((HashSet::new(), HashSet::new()))),
+        )
+        .with_iso_builder(Arc::new(FakeIsoBuilder));
+
+        let spec = RemoteCreateSpec {
+            backend_name: "tl-zombie".into(),
+            os: OsFamily::Linux,
+            os_variant: "ubuntu".into(),
+            resources: Resources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 10,
+            },
+            base_image: None,
+            install_media: Vec::new(),
+            network: "default".into(),
+            seed: Some(SeedSpec {
+                volume_label: "CIDATA".into(),
+                files: vec![("user-data".into(), b"#cloud-config\n".to_vec())],
+            }),
+        };
+
+        let (tx, _rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let ctx = RpcContext::new(1, tx, cancel.clone());
+        let seed_path = tmp.path().join("machines/tl-zombie/seed.iso");
+
+        let hooks = Arc::new(hooks);
+        let hooks_call = hooks.clone();
+        let call_task = tokio::spawn(async move { hooks_call.create_remote(&spec, &ctx).await });
+
+        // Wait until `provider.create` has been entered (seed.iso already built).
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("provider.create should be entered");
+        assert!(seed_path.exists(), "seed.iso must exist before create");
+
+        // Cancel while `provider.create` is still running: `create_remote` returns Cancelled at once.
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(5), call_task)
+            .await
+            .expect("create_remote must return promptly on cancel")
+            .unwrap()
+            .expect_err("cancelled create_remote must return Err");
+        assert_eq!(err.code, RpcErrorCode::Cancelled);
+
+        // Now let the blocking `provider.create` finish late: the detached rollback task must
+        // immediately delete the late-finishing VM and remove `seed.iso`.
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), deleted_notify.notified())
+            .await
+            .expect("late-finishing VM must be rolled back via provider.delete");
+        assert_eq!(*deleted.lock().unwrap(), vec!["tl-zombie".to_owned()]);
+        // Wait briefly for `cleanup_seed_iso` right after `provider.delete` in the rollback task.
+        for _ in 0..50 {
+            if !seed_path.exists() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !seed_path.exists(),
+            "rollback task must remove seed.iso for cancelled create"
+        );
     }
 }

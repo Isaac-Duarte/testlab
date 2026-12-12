@@ -518,6 +518,7 @@ async fn cancel_running_job() {
     assert_eq!(s, StatusCode::ACCEPTED);
     let job_id = v["job"]["id"].as_str().unwrap();
     let machine_id = v["machine"]["id"].as_str().unwrap();
+    let backend_ref = v["machine"]["backend_ref"].as_str().unwrap();
 
     // Busy machine: other operations are refused while the job runs.
     let (s, b) = post(
@@ -554,10 +555,21 @@ async fn cancel_running_job() {
     .await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
 
-    // The half-created machine is flagged as an error by the reconciler.
+    // Cancelling a create job automatically deletes the partly created machine and frees its name.
     reconciler::reconcile_once(&app.state).await.unwrap();
-    let (_, m) = get(&app, &format!("/api/machines/{machine_id}"), ALICE).await;
-    assert_eq!(m["state"], "error");
+    let (s, _) = get(&app, &format!("/api/machines/{machine_id}"), ALICE).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(
+        app.provider.state(backend_ref).await.is_err(),
+        "cancelled create must not leave a backend VM behind"
+    );
+
+    // The freed name can be reused immediately.
+    *app.provider.create_delay.lock().unwrap() = Duration::ZERO;
+    let (s, recreated) = post(&app, "/api/machines", ALICE, linux("slow")).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{recreated}");
+    let recreated_job = wait_job(&app, recreated["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(recreated_job.state, JobState::Succeeded);
 }
 
 #[tokio::test]

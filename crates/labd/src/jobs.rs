@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,10 +28,19 @@ use crate::events::{Event, EventBus};
 pub const BUSY_HINT: &str =
     "Wait for it to finish (see its progress on the machine page), or cancel it.";
 
+/// Maximum time granted to a user-cancel cleanup hook (e.g. deleting a partly created VM).
+const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Async cleanup callback run when a job is explicitly cancelled by a user (never on shutdown),
+/// while the job still holds its `active` machine lock.
+pub type CancelHook = Box<dyn FnOnce(JobCtx) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
 #[derive(Clone)]
 struct Active {
     kind: JobKind,
     token: CancellationToken,
+    /// `true` only when explicitly cancelled via [`JobManager::cancel`], never on shutdown.
+    user_cancelled: Arc<AtomicBool>,
     machine_id: Option<Uuid>,
     /// Additional machines locked for the duration of this job (e.g. clone source machine).
     extra_machines: Vec<Uuid>,
@@ -66,6 +77,9 @@ pub struct JobSpec {
     pub message: String,
     pub steps: Vec<String>,
     pub gate: Option<Arc<Semaphore>>,
+    /// Optional async cleanup callback run when explicitly cancelled by a user (not on shutdown),
+    /// whether cancelled while `Queued` or `Running`, before releasing the machine lock.
+    pub on_cancel: Option<CancelHook>,
 }
 
 #[derive(Clone)]
@@ -90,6 +104,7 @@ pub struct JobCtx {
     db: Db,
     events: EventBus,
     token: CancellationToken,
+    user_cancelled: Arc<AtomicBool>,
     /// What to record this run's duration as, if it succeeds (see [`Self::time_as`]).
     timing: Arc<Mutex<Option<(&'static str, String)>>>,
 }
@@ -199,6 +214,11 @@ impl JobCtx {
     /// For work that wants to stop cleanly at its own checkpoints.
     pub fn cancellation(&self) -> &CancellationToken {
         &self.token
+    }
+
+    /// Returns `true` when this job was explicitly cancelled by a user (not controller shutdown).
+    pub fn is_user_cancelled(&self) -> bool {
+        self.user_cancelled.load(Ordering::SeqCst)
     }
 }
 
@@ -320,6 +340,7 @@ impl JobManager {
                 message: message.into(),
                 steps,
                 gate: None,
+                on_cancel: None,
             },
             work,
         )
@@ -342,6 +363,7 @@ impl JobManager {
             message,
             steps,
             gate,
+            on_cancel,
         } = spec;
         let id = Uuid::new_v4();
         let token = self
@@ -354,6 +376,7 @@ impl JobManager {
                 Some("Try again once Testlab has restarted."),
             ));
         }
+        let user_cancelled = Arc::new(AtomicBool::new(false));
         {
             let mut active = crate::lock_unpoison(&self.active);
             let conflict = machine_id
@@ -371,6 +394,7 @@ impl JobManager {
                 Active {
                     kind,
                     token: token.clone(),
+                    user_cancelled: user_cancelled.clone(),
                     machine_id,
                     extra_machines,
                     task: None,
@@ -413,7 +437,8 @@ impl JobManager {
             }
             this.events.send(Event::Job(job.clone()));
             let _ = queued_tx.send(Ok(job.clone()));
-            this.run(job, token, gate, work).await;
+            this.run(job, token, user_cancelled, gate, on_cancel, work)
+                .await;
         };
         let task = match self.tracker.get() {
             Some(tracker) => tracker.spawn(fut),
@@ -474,6 +499,7 @@ impl JobManager {
     pub fn cancel(&self, job_id: Uuid) -> bool {
         match crate::lock_unpoison(&self.active).get(&job_id) {
             Some(a) => {
+                a.user_cancelled.store(true, Ordering::SeqCst);
                 a.token.cancel();
                 true
             }
@@ -492,7 +518,9 @@ impl JobManager {
         self,
         job: Job,
         token: CancellationToken,
+        user_cancelled: Arc<AtomicBool>,
         gate: Option<Arc<Semaphore>>,
+        on_cancel: Option<CancelHook>,
         work: F,
     ) where
         F: FnOnce(JobCtx) -> Fut + Send + 'static,
@@ -505,6 +533,7 @@ impl JobManager {
             db: self.db.clone(),
             events: self.events.clone(),
             token: token.clone(),
+            user_cancelled: user_cancelled.clone(),
             timing: timing.clone(),
         };
         let mut ran_for = Duration::ZERO;
@@ -537,7 +566,7 @@ impl JobManager {
             }
             self.events.send(Event::Job(running));
             let started = Instant::now();
-            let work_fut = work(ctx);
+            let work_fut = work(ctx.clone());
             tokio::pin!(work_fut);
             let outcome = tokio::select! {
                 r = &mut work_fut => {
@@ -560,6 +589,36 @@ impl JobManager {
             ran_for = started.elapsed();
             outcome
         };
+        let shutdown_cancelled = self
+            .shutdown
+            .get()
+            .is_some_and(CancellationToken::is_cancelled);
+        if matches!(outcome, Outcome::Cancelled)
+            && user_cancelled.load(Ordering::SeqCst)
+            && !shutdown_cancelled
+            && let Some(cleanup) = on_cancel
+        {
+            // Run user-cancel cleanup with a bounded timeout racing only against controller
+            // shutdown (not the job's cancel token) while `self.active` still holds the machine
+            // lock so the reconciler and concurrent requests cannot race with deletion.
+            let cleanup_fut = cleanup(ctx);
+            let completed = match self.shutdown.get().cloned() {
+                Some(st_tok) => tokio::select! {
+                    r = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, cleanup_fut) => r.is_ok(),
+                    () = st_tok.cancelled() => false,
+                },
+                None => tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, cleanup_fut)
+                    .await
+                    .is_ok(),
+            };
+            if !completed {
+                let job_id = crate::lock_unpoison(&shared).id;
+                tracing::warn!(
+                    job = %job_id,
+                    "user-cancel cleanup did not finish before timeout or shutdown"
+                );
+            }
+        }
         let done = {
             let mut j = crate::lock_unpoison(&shared);
             // Free the machine before anyone can see the job as finished: a client that

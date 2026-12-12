@@ -237,7 +237,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "cancel_job",
-            description: "Request cancellation of a queued or running background job (clone, build, pack install, etc.).",
+            description: "Request cancellation of a queued or running background job (create, clone, build, pack install, etc.). Cancelling a machine create or clone job automatically cleans up the partly created machine.",
             input_schema: json!({
                 "type": "object",
                 "required": ["job_id"],

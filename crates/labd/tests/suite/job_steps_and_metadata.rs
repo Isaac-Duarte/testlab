@@ -252,30 +252,38 @@ async fn cancel_during_ip_wait_does_not_log_timeout_or_take_snapshot() {
         app.provider.calls()
     );
 
-    let (_, snaps) = get(
-        &app,
-        &format!("/api/machines/{machine_id}/snapshots"),
-        ALICE,
-    )
-    .await;
-    assert!(snaps.as_array().unwrap().is_empty(), "{snaps}");
-
-    // Half-initialized cancelled VM stays in error + setup_incomplete across reconciliation
-    // rather than flipping to healthy running, and can still be deleted cleanly.
+    // Cancelling a create job automatically cleans up both the partly initialized backend VM and
+    // its DB row across reconciliation, freeing the machine name for immediate reuse.
     reconciler::reconcile_once(&app.state).await.unwrap();
-    let (_, m) = get(&app, &format!("/api/machines/{machine_id}"), ALICE).await;
-    assert_eq!(m["state"], "error", "{m}");
-    let (s, del) = call(
+    let (s, _) = get(&app, &format!("/api/machines/{machine_id}"), ALICE).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(
+        app.provider.state(backend_ref).await.is_err(),
+        "cancelled create must delete the backend VM"
+    );
+
+    // Re-creating a machine with the exact same name succeeds immediately.
+    app.provider.no_ip.store(false, Ordering::SeqCst);
+    let (s, recreated) = post(
         &app,
-        "DELETE",
-        &format!("/api/machines/{machine_id}"),
-        Some(ALICE),
-        Some(json!({ "confirm_name": "stuck-ip" })),
+        "/api/machines",
+        ALICE,
+        json!({
+            "name": "stuck-ip",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04-server",
+            "size": "medium",
+            "take_clean_snapshot": false,
+        }),
     )
     .await;
-    assert_eq!(s, StatusCode::ACCEPTED, "{del}");
-    let del_job = wait_job(&app, del["id"].as_str().unwrap()).await;
-    assert_eq!(del_job.state, JobState::Succeeded, "{del_job:?}");
+    assert_eq!(s, StatusCode::ACCEPTED, "{recreated}");
+    let recreated_job = wait_job(&app, recreated["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(
+        recreated_job.state,
+        JobState::Succeeded,
+        "{recreated_job:?}"
+    );
 }
 
 #[tokio::test]
@@ -685,4 +693,203 @@ async fn job_log_access_and_cap() {
     );
     let (_, default) = get(&app, &format!("/api/jobs/{id}/log"), CAROL).await;
     assert_eq!(default.as_array().unwrap().len(), 200);
+}
+
+#[tokio::test]
+async fn cancel_queued_create_deletes_machine_row() {
+    // Limit job_workers to 1 so the second create stays Queued while the first is blocked.
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.job_workers = 1).await;
+    get(&app, "/api/me", ALICE).await;
+
+    let barrier = labd::fake::FakeBarrier::new();
+    *app.provider.create_gate.lock().unwrap() = Some(barrier.clone());
+
+    let (s1, v1) = post(&app, "/api/machines", ALICE, linux("first-holder")).await;
+    assert_eq!(s1, StatusCode::ACCEPTED, "{v1}");
+    barrier.wait_entered(1, Duration::from_secs(5)).await;
+
+    // Second create is guaranteed to remain Queued waiting for the single worker permit.
+    let (s2, v2) = post(&app, "/api/machines", ALICE, linux("queued-victim")).await;
+    assert_eq!(s2, StatusCode::ACCEPTED, "{v2}");
+    let queued_job_id = v2["job"]["id"].as_str().unwrap();
+    let queued_machine_id = v2["machine"]["id"].as_str().unwrap();
+    let (_, j_before) = get(&app, &format!("/api/jobs/{queued_job_id}"), ALICE).await;
+    assert_eq!(j_before["state"], "queued", "{j_before}");
+
+    let (sc, vc) = post(
+        &app,
+        &format!("/api/jobs/{queued_job_id}/cancel"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(sc, StatusCode::ACCEPTED, "{vc}");
+    let cancelled = wait_job(&app, queued_job_id).await;
+    assert_eq!(cancelled.state, JobState::Cancelled, "{cancelled:?}");
+
+    // Even though work() never ran, on_cancel deleted the placeholder machine row cleanly.
+    reconciler::reconcile_once(&app.state).await.unwrap();
+    let (sg, _) = get(&app, &format!("/api/machines/{queued_machine_id}"), ALICE).await;
+    assert_eq!(sg, StatusCode::NOT_FOUND);
+
+    // Release the first job so the test tears down cleanly.
+    *app.provider.create_gate.lock().unwrap() = None;
+    barrier.release();
+    let j1 = wait_job(&app, v1["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(j1.state, JobState::Succeeded, "{j1:?}");
+}
+
+#[tokio::test]
+async fn cancel_create_when_node_offline_preserves_error_for_reconnect_safety() {
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.ready_timeout_secs = 900).await;
+    get(&app, "/api/me", ALICE).await;
+    app.provider.no_ip.store(true, Ordering::SeqCst);
+
+    let (s, created) = post(
+        &app,
+        "/api/machines",
+        ALICE,
+        json!({
+            "name": "offline-cancel",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04-server",
+            "size": "medium",
+            "take_clean_snapshot": false,
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{created}");
+    let job_id = created["job"]["id"].as_str().unwrap();
+    let machine_id = created["machine"]["id"].as_str().unwrap();
+    let backend_ref = created["machine"]["backend_ref"].as_str().unwrap();
+
+    // Wait until the create job has created + started the VM and entered IP wait.
+    let mut entered_wait = false;
+    for _ in 0..200 {
+        if app
+            .provider
+            .calls()
+            .iter()
+            .any(|c| c == &format!("ip_address:{backend_ref}"))
+        {
+            entered_wait = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(entered_wait, "create job never reached IP wait");
+
+    // Simulate compute node going offline right before the user cancels.
+    let local_node = app.state.nodes.get(db::LOCAL_NODE_ID).unwrap();
+    local_node.set_local_online(false);
+
+    let (sc, vc) = post(
+        &app,
+        &format!("/api/jobs/{job_id}/cancel"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(sc, StatusCode::ACCEPTED, "{vc}");
+    let job = wait_job(&app, job_id).await;
+    assert_eq!(job.state, JobState::Cancelled, "{job:?}");
+
+    // §3.2 safety: DB row MUST stay in `error` + `setup_incomplete = true` under the owner so
+    // reconnecting the node never re-adopts the backend VM under first_admin.
+    let (sm, m) = get(&app, &format!("/api/machines/{machine_id}"), ALICE).await;
+    assert_eq!(sm, StatusCode::OK, "{m}");
+    assert_eq!(m["state"], "error", "{m}");
+    local_node.set_local_online(true);
+    reconciler::reconcile_once(&app.state).await.unwrap();
+    let (_, m_after) = get(&app, &format!("/api/machines/{machine_id}"), ALICE).await;
+    assert_eq!(
+        m_after["state"], "error",
+        "setup_incomplete machine must stay error across reconnect reconcile: {m_after}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_clone_deletes_child_without_touching_source() {
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.ready_timeout_secs = 900).await;
+    get(&app, "/api/me", ALICE).await;
+    let src = create_ready(&app, ALICE, "clone-src").await;
+    let src_id = src["id"].as_str().unwrap();
+    let src_uuid: Uuid = src_id.parse().unwrap();
+    let src_ref = src["backend_ref"].as_str().unwrap();
+
+    // Seed a guest login on the source so `run_clone` copies it to the child and enters `wait_up`.
+    labd::images::store::insert_guest(
+        &app.state.db,
+        &app.state.secrets,
+        &labd::images::store::GuestRecord {
+            machine_id: src_uuid,
+            image_id: None,
+            username: "lab".into(),
+            password: "secret".into(),
+            hostname: "clone-src".into(),
+            seed_path: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Hold the child in `wait_up` after cloning + starting it.
+    *app.provider.guest_handler.lock().unwrap() = Some(Arc::new(|_vm, _prog, _args| {
+        Some(lab_core::ExecOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }));
+    let (s, cloned) = post(
+        &app,
+        &format!("/api/machines/{src_id}/clone"),
+        ALICE,
+        json!({ "name": "clone-child", "start": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{cloned}");
+    let job_id = cloned["job"]["id"].as_str().unwrap();
+    let child_id = cloned["machine"]["id"].as_str().unwrap();
+    let child_ref = cloned["machine"]["backend_ref"].as_str().unwrap();
+
+    let mut entered_wait = false;
+    for _ in 0..200 {
+        if app
+            .provider
+            .execs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(vm, _, _)| vm == child_ref)
+        {
+            entered_wait = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(entered_wait, "clone job never reached child guest wait");
+
+    let (sc, vc) = post(
+        &app,
+        &format!("/api/jobs/{job_id}/cancel"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(sc, StatusCode::ACCEPTED, "{vc}");
+    let job = wait_job(&app, job_id).await;
+    assert_eq!(job.state, JobState::Cancelled, "{job:?}");
+
+    reconciler::reconcile_once(&app.state).await.unwrap();
+    // Child row and backend VM are completely gone.
+    let (sg, _) = get(&app, &format!("/api/machines/{child_id}"), ALICE).await;
+    assert_eq!(sg, StatusCode::NOT_FOUND);
+    assert!(app.provider.state(child_ref).await.is_err());
+
+    // Source machine is completely untouched.
+    let (ss, src_after) = get(&app, &format!("/api/machines/{src_id}"), ALICE).await;
+    assert_eq!(ss, StatusCode::OK, "{src_after}");
+    assert_eq!(src_after["name"], "clone-src");
+    assert!(app.provider.state(src_ref).await.is_ok());
 }

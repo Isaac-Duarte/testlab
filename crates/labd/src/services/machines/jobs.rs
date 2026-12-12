@@ -207,8 +207,11 @@ pub(crate) async fn submit_create(
     }
     let pack_plan = (auto_packs, user.0.clone());
     let st2 = st.clone();
+    let st_cancel = st.clone();
     let provider = placed.provider.clone();
+    let provider_cancel = placed.provider.clone();
     let node_id = placed.node_id.clone();
+    let node_id_cancel = placed.node_id.clone();
     let step_count = steps.len();
     let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
     let job = st
@@ -222,6 +225,15 @@ pub(crate) async fn submit_create(
                 message: format!("Waiting to create {name}"),
                 steps,
                 gate,
+                on_cancel: Some(Box::new(move |cancel_ctx| {
+                    Box::pin(cleanup_cancelled_machine(
+                        st_cancel,
+                        cancel_ctx,
+                        id,
+                        node_id_cancel,
+                        provider_cancel,
+                    ))
+                })),
             },
             move |ctx| async move {
                 let _ = audited_rx.await;
@@ -457,9 +469,11 @@ async fn run_create(
         ctx.update(done, Some(1.0)).await
     }
     .await;
-    if result.is_err() {
+    if result.is_err() && !ctx.is_user_cancelled() {
         // §3.2 Create disconnect recovery: keep node_id + backend_ref and mark setup_incomplete
         // so the reconciler never silently flips a half-initialized VM to healthy Running/Stopped.
+        // User-initiated cancellations skip this because `on_cancel` cleans up and deletes the
+        // partly created machine immediately before the job finishes.
         let _ = db::set_machine_setup_incomplete(&st.db, id, true).await;
         let _ = set_state(&st, id, MachineState::Error, None).await;
         if let Some(p) = &prepared
@@ -469,6 +483,85 @@ async fn run_create(
         }
     }
     result
+}
+
+/// Remove all controller-side DB rows, recordings, network conditions, cached guest handles, and
+/// seed files for a machine whose backend domain has already been removed, then broadcast
+/// `Event::MachineDeleted`.
+pub(super) async fn cleanup_machine_records(st: &AppState, m: &Machine) -> LabResult<()> {
+    let guest = image_store::get_guest(&st.db, &st.secrets, m.id)
+        .await
+        .ok()
+        .flatten();
+    crate::api::recordings::cleanup_machine_recordings(st, m.id).await;
+    st.ui_epochs.invalidate(m.id);
+    st.display_geometry_cache.invalidate(m.id);
+    db::delete_machine(&st.db, m.id).await?;
+    crate::netcond::forget(st, m).await;
+    st.images.release(guest.as_ref()).await;
+    st.events.send_machine_deleted(m);
+    Ok(())
+}
+
+/// Clean up a partly created or cloned machine after a user explicitly cancels its job.
+///
+/// When the compute node is online and deleting the backend VM succeeds (or confirms `NotFound`),
+/// removes all controller records and broadcasts `Event::MachineDeleted`. When the node is offline
+/// or deletion fails, preserves §3.2 disconnect-recovery safety by keeping the row under its owner
+/// in `MachineState::Error` + `setup_incomplete = true`.
+pub(super) async fn cleanup_cancelled_machine(
+    st: AppState,
+    ctx: JobCtx,
+    machine_id: Uuid,
+    node_id: String,
+    provider: Arc<dyn Provider>,
+) {
+    let Ok(Some(m)) = db::get_machine(&st.db, machine_id).await else {
+        return;
+    };
+    let _ = ctx.log("Cleaning up partly created machine").await;
+    let node_online = st.nodes.get(&node_id).is_some_and(|n| n.is_online());
+    if !node_online {
+        let _ = db::set_machine_setup_incomplete(&st.db, m.id, true).await;
+        let _ = set_state(&st, m.id, MachineState::Error, None).await;
+        let _ = ctx
+            .log(format!(
+                "Compute node '{node_id}' is offline; left {} in error state — delete it once the node reconnects.",
+                m.name
+            ))
+            .await;
+        return;
+    }
+    match provider.delete(&m.backend_ref).await {
+        Ok(()) | Err(LabError::NotFound { .. }) => {
+            if let Err(e) = cleanup_machine_records(&st, &m).await {
+                tracing::warn!(
+                    machine = %m.name,
+                    id = %m.id,
+                    error = %e,
+                    "couldn't remove DB records for cancelled machine"
+                );
+                let _ = db::set_machine_setup_incomplete(&st.db, m.id, true).await;
+                let _ = set_state(&st, m.id, MachineState::Error, None).await;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                machine = %m.name,
+                id = %m.id,
+                backend_ref = %m.backend_ref,
+                error = %e,
+                "couldn't delete partly created machine on cancel; keeping row in Error for retry"
+            );
+            let _ = db::set_machine_setup_incomplete(&st.db, m.id, true).await;
+            let _ = set_state(&st, m.id, MachineState::Error, None).await;
+            let _ = ctx
+                .log(format!(
+                    "Couldn't delete partly created machine ({e}); delete it from the machine page."
+                ))
+                .await;
+        }
+    }
 }
 
 enum ReadyCheck {
@@ -784,17 +877,7 @@ pub(super) async fn run_delete_maybe_provider(
             return Err(e);
         }
     }
-    let guest = image_store::get_guest(&st.db, &st.secrets, m.id)
-        .await
-        .ok()
-        .flatten();
-    crate::api::recordings::cleanup_machine_recordings(&st, m.id).await;
-    st.ui_epochs.invalidate(m.id);
-    st.display_geometry_cache.invalidate(m.id);
-    db::delete_machine(&st.db, m.id).await?;
-    crate::netcond::forget(&st, &m).await;
-    st.images.release(guest.as_ref()).await;
-    st.events.send_machine_deleted(&m);
+    cleanup_machine_records(&st, &m).await?;
     ctx.update(format!("Deleted {}", m.name), Some(1.0)).await
 }
 

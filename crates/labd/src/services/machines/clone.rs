@@ -10,7 +10,7 @@ use lab_core::{
 use uuid::Uuid;
 
 use super::admission::{check_disk_quota, check_running_quota, validate_name};
-use super::jobs::backend_name;
+use super::jobs::{backend_name, cleanup_cancelled_machine};
 use super::scheduler;
 use super::{
     audit_submitted, load_usable, node_for_machine, not_while_transient, refresh_state, set_state,
@@ -327,9 +327,12 @@ async fn submit_clone(
     }
 
     let st2 = st.clone();
+    let st_cancel = st.clone();
     let child_for_job = child.clone();
     let source_id = source.id;
     let source_name = source.name.clone();
+    let source_node_id_cancel = source_node_id.to_owned();
+    let provider_cancel = provider.clone();
     let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
     let job = st
         .jobs
@@ -344,6 +347,15 @@ async fn submit_clone(
                 message: format!("Waiting to clone {source_name} into {name}"),
                 steps,
                 gate: None,
+                on_cancel: Some(Box::new(move |cancel_ctx| {
+                    Box::pin(cleanup_cancelled_machine(
+                        st_cancel,
+                        cancel_ctx,
+                        id,
+                        source_node_id_cancel,
+                        provider_cancel,
+                    ))
+                })),
             },
             move |ctx| async move {
                 let _ = audited_rx.await;
@@ -396,6 +408,7 @@ async fn run_clone(
 
     let backend_ref = match clone_res {
         Ok(r) => r,
+        Err(e) if ctx.is_user_cancelled() => return Err(e),
         Err(e @ LabError::Backend { .. }) => {
             // §3.2 Clone disconnect recovery: distinguish a confirmed rollback while the node is
             // still online (child domain confirmed NotFound) from an uncertain disconnect / online

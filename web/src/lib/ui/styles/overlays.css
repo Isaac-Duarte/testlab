@@ -5,7 +5,43 @@
 	position: fixed;
 	inset: 0;
 	background: var(--overlay);
+	-webkit-backdrop-filter: blur(2px);
+	backdrop-filter: blur(2px);
 	z-index: var(--z-dialog);
+}
+.overlay[data-state='open'] {
+	animation: tl-fade-in var(--duration-base) var(--ease-enter) both;
+}
+.overlay[data-state='closed'] {
+	animation: tl-fade-out var(--duration-fast) var(--ease-exit) both;
+}
+@keyframes tl-fade-out {
+	from {
+		opacity: 1;
+	}
+	to {
+		opacity: 0;
+	}
+}
+@keyframes tl-dialog-in {
+	from {
+		opacity: 0;
+		transform: translateX(-50%) translateY(10px) scale(0.975);
+	}
+	to {
+		opacity: 1;
+		transform: translateX(-50%) translateY(0) scale(1);
+	}
+}
+@keyframes tl-dialog-out {
+	from {
+		opacity: 1;
+		transform: translateX(-50%) translateY(0) scale(1);
+	}
+	to {
+		opacity: 0;
+		transform: translateX(-50%) translateY(6px) scale(0.985);
+	}
 }
 .dialog {
 	position: fixed;
@@ -25,6 +61,12 @@
 	display: flex;
 	flex-direction: column;
 	gap: 16px;
+}
+.dialog[data-state='open'] {
+	animation: tl-dialog-in var(--t-mid) var(--ease-spring) both;
+}
+.dialog[data-state='closed'] {
+	animation: tl-dialog-out var(--duration-fast) var(--ease-exit) both;
 }
 .dialog.dialog-wide {
 	width: min(640px, calc(100% - 32px));
@@ -75,6 +117,7 @@
 	padding: 4px;
 	display: flex;
 	flex-direction: column;
+	transform-origin: var(--bits-floating-transform-origin, center);
 }
 .menu-item {
 	display: flex;
@@ -87,6 +130,9 @@
 	cursor: pointer;
 	color: var(--foreground);
 	outline: none;
+	transition:
+		background var(--duration-instant) var(--ease-snappy),
+		color var(--duration-instant) var(--ease-snappy);
 }
 .menu-item[data-highlighted] {
 	background: var(--hover);
@@ -123,6 +169,7 @@
 	padding: 8px 10px;
 	font-size: 13px;
 	line-height: 1.45;
+	transform-origin: var(--bits-floating-transform-origin, center);
 }
 .popover {
 	z-index: var(--z-dropdown);
@@ -135,6 +182,66 @@
 	padding: 12px 14px;
 	font-size: 13px;
 	line-height: 1.5;
+	transform-origin: var(--bits-floating-transform-origin, center);
+}
+.menu[data-side='bottom'],
+.popover[data-side='bottom'],
+.tooltip[data-side='bottom'] {
+	--pop-x: 0px;
+	--pop-y: -5px;
+}
+.menu[data-side='top'],
+.popover[data-side='top'],
+.tooltip[data-side='top'] {
+	--pop-x: 0px;
+	--pop-y: 5px;
+}
+.menu[data-side='right'],
+.popover[data-side='right'],
+.tooltip[data-side='right'] {
+	--pop-x: -5px;
+	--pop-y: 0px;
+}
+.menu[data-side='left'],
+.popover[data-side='left'],
+.tooltip[data-side='left'] {
+	--pop-x: 5px;
+	--pop-y: 0px;
+}
+@keyframes tl-pop-in {
+	from {
+		opacity: 0;
+		transform: translate3d(var(--pop-x, 0px), var(--pop-y, -4px), 0) scale(0.965);
+	}
+	to {
+		opacity: 1;
+		transform: translate3d(0, 0, 0) scale(1);
+	}
+}
+@keyframes tl-pop-out {
+	from {
+		opacity: 1;
+		transform: translate3d(0, 0, 0) scale(1);
+	}
+	to {
+		opacity: 0;
+		transform: translate3d(var(--pop-x, 0px), var(--pop-y, -4px), 0) scale(0.975);
+	}
+}
+.menu[data-state='open'],
+.popover[data-state='open'] {
+	animation: tl-pop-in var(--duration-fast) var(--ease-spring) both;
+}
+.menu[data-state='closed'],
+.popover[data-state='closed'] {
+	animation: tl-pop-out var(--duration-instant) var(--ease-exit) both;
+}
+.tooltip[data-state='delayed-open'],
+.tooltip[data-state='instant-open'] {
+	animation: tl-pop-in var(--duration-fast) var(--ease-snappy) both;
+}
+.tooltip[data-state='closed'] {
+	animation: tl-pop-out var(--duration-instant) var(--ease-exit) both;
 }
 .toasts {
 	position: fixed;
@@ -311,14 +418,55 @@ code.mono {
 @media (prefers-reduced-motion: reduce) {
 	.spin,
 	.skel,
-	.prog.indeterminate > span {
+	.reveal-rise,
+	.prog.indeterminate > span,
+	.prog:not(.indeterminate) > span::after,
+	.m-add.stripes,
+	.m-warn.stripes,
+	.m-err.stripes,
+	.badge.s-busy,
+	.status-pulse,
+	.overlay[data-state='open'],
+	.overlay[data-state='closed'],
+	.dialog[data-state='open'],
+	.dialog[data-state='closed'],
+	.menu[data-state='open'],
+	.menu[data-state='closed'],
+	.popover[data-state='open'],
+	.popover[data-state='closed'],
+	.tooltip[data-state='delayed-open'],
+	.tooltip[data-state='instant-open'],
+	.tooltip[data-state='closed'] {
 		animation: none;
+	}
+	.status-pulse,
+	.prog:not(.indeterminate) > span::after {
+		opacity: 0;
 	}
 	.prog > span,
 	.btn,
+	.input,
 	.tile,
+	.radio,
+	.radio > span,
+	.seg-pill.animated,
+	.seg button,
+	.tab,
+	.tab::after,
+	.nav a,
+	.nav a::before,
+	.nav svg,
+	.crumb a,
+	.menu-item,
+	.trow:not(.head),
 	.meter > span {
 		transition: none;
+	}
+	.btn:active:not(:disabled):not([aria-disabled='true']),
+	.tile:hover,
+	.tile:active:not(.off):not([data-disabled]),
+	.nav a:active {
+		transform: none;
 	}
 }
 
@@ -348,6 +496,18 @@ code.mono {
 	.nav {
 		flex-direction: row;
 		flex-wrap: wrap;
+	}
+	.nav a::before {
+		left: 8px;
+		right: 8px;
+		top: auto;
+		bottom: 0;
+		width: auto;
+		height: 2px;
+		transform: scaleX(0.35);
+	}
+	.nav a[aria-current='page']::before {
+		transform: scaleX(1);
 	}
 	.side .hide-sm,
 	.nav-label {

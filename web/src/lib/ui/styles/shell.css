@@ -96,6 +96,7 @@ html.console-page body {
 	gap: 2px;
 }
 .nav a {
+	position: relative;
 	display: flex;
 	align-items: center;
 	gap: 10px;
@@ -105,19 +106,49 @@ html.console-page body {
 	color: var(--sidebar-foreground);
 	text-decoration: none;
 	font-weight: 500;
-	transition: background var(--duration-instant) var(--ease-standard);
+	transition:
+		background var(--duration-fast) var(--ease-snappy),
+		color var(--duration-fast) var(--ease-snappy),
+		transform var(--duration-instant) var(--ease-snappy);
+}
+.nav a::before {
+	content: '';
+	position: absolute;
+	left: 0;
+	top: 8px;
+	bottom: 8px;
+	width: 2.5px;
+	border-radius: 9999px;
+	background: var(--primary);
+	opacity: 0;
+	transform: scaleY(0.35);
+	transition:
+		opacity var(--duration-fast) var(--ease-snappy),
+		transform var(--t-mid) var(--ease-spring);
 }
 .nav a:hover {
 	background: var(--hover);
 	color: var(--sidebar-foreground);
 }
+.nav a:active {
+	transform: scale(0.985);
+}
 .nav a[aria-current='page'] {
 	background: var(--sidebar-accent);
 	color: var(--sidebar-accent-foreground);
 }
+.nav a[aria-current='page']::before {
+	opacity: 1;
+	transform: scaleY(1);
+}
 .nav svg {
 	flex: none;
 	opacity: 0.85;
+	transition: opacity var(--duration-fast) var(--ease-snappy);
+}
+.nav a:hover svg,
+.nav a[aria-current='page'] svg {
+	opacity: 1;
 }
 .nav-label {
 	font-size: 12px;
@@ -160,6 +191,7 @@ html.console-page body {
 .crumb a {
 	color: var(--muted-foreground);
 	text-decoration: none;
+	transition: color var(--duration-fast) var(--ease-snappy);
 }
 .crumb a:hover {
 	color: var(--foreground);

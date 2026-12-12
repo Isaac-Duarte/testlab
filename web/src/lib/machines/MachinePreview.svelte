@@ -49,15 +49,34 @@
 
 <div bind:this={container} aria-hidden="true" class="pv {pvClass}">
 	{#if busy}
-		<div class="fill" style:height="{pct ?? 30}%"></div>
+		<div class="fill" style:height="{pct ?? 30}%">
+			<svg
+				class="wave wave-back"
+				viewBox="0 0 240 16"
+				preserveAspectRatio="none"
+				aria-hidden="true"
+			>
+				<path d="M0,8 Q30,3 60,8 T120,8 T180,8 T240,8 L240,16 L0,16 Z" />
+			</svg>
+			<svg
+				class="wave wave-front"
+				viewBox="0 0 240 16"
+				preserveAspectRatio="none"
+				aria-hidden="true"
+			>
+				<path d="M0,8 Q30,13 60,8 T120,8 T180,8 T240,8 L240,16 L0,16 Z" />
+				<path class="wave-crest" d="M0,8 Q30,13 60,8 T120,8 T180,8 T240,8" fill="none" />
+			</svg>
+		</div>
 		{#if pct !== null}<span class="num pct">{pct}%</span>{/if}
 	{:else if tone === 'run'}
 		{#if screenshot.url}
 			<img class="pv-img" src={screenshot.url} alt="" />
 		{:else if terminal}
+			<div class="term-scan"></div>
 			<div class="term">
 				<span class="t1"></span><span class="t2"></span><span class="t3"></span><span class="t4"
-				></span><span class="t5"></span>
+				></span><span class="t5-row"><span class="t5"></span><span class="cursor"></span></span>
 			</div>
 		{:else}
 			<div class="win">
@@ -90,6 +109,7 @@
 		display: grid;
 		place-items: center;
 		color: var(--muted-foreground);
+		pointer-events: none;
 	}
 	.pv-img {
 		position: absolute;
@@ -139,6 +159,9 @@
 		border-radius: 5px;
 		background: var(--card);
 		box-shadow: var(--shadow-sm);
+		transition:
+			transform 320ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+			box-shadow 320ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1));
 	}
 	.win .bar {
 		height: 9px;
@@ -167,6 +190,9 @@
 		background: var(--card);
 		opacity: 0.85;
 		box-shadow: var(--shadow-sm);
+		transition:
+			transform 340ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+			opacity 240ms var(--ease-standard);
 	}
 	.task {
 		position: absolute;
@@ -175,6 +201,32 @@
 		bottom: 0;
 		height: 16px;
 		background: color-mix(in srgb, var(--foreground) 14%, transparent);
+		transition: background-color 240ms var(--ease-standard);
+	}
+	:global(.machine-card:hover) .win {
+		transform: translate(-3px, -4px) scale(1.02);
+		box-shadow: var(--shadow-md);
+	}
+	:global(.machine-card:hover) .win2 {
+		transform: translate(4px, 2px) scale(0.985);
+		opacity: 0.96;
+	}
+	:global(.machine-card:hover) .task {
+		background: color-mix(in srgb, var(--foreground) 18%, transparent);
+	}
+	.term-scan {
+		position: absolute;
+		left: 0;
+		right: 0;
+		top: -32px;
+		height: 32px;
+		background: linear-gradient(
+			180deg,
+			transparent 0%,
+			color-mix(in srgb, var(--console-status-running) 10%, transparent) 50%,
+			transparent 100%
+		);
+		animation: term-scan 5.5s linear infinite;
 	}
 	.term {
 		position: absolute;
@@ -183,7 +235,8 @@
 		flex-direction: column;
 		gap: 7px;
 	}
-	.term span {
+	.term > span:not(.t5-row),
+	.term .t5 {
 		height: 5px;
 		border-radius: 2px;
 		background: color-mix(in srgb, var(--console-foreground) 45%, transparent);
@@ -194,16 +247,31 @@
 	}
 	.term .t2 {
 		width: 72%;
+		animation: term-shimmer 4.2s ease-in-out infinite;
 	}
 	.term .t3 {
 		width: 64%;
+		animation: term-shimmer 4.2s ease-in-out 0.9s infinite;
 	}
 	.term .t4 {
 		width: 30%;
 	}
+	.term .t5-row {
+		display: flex;
+		align-items: center;
+		gap: 5px;
+	}
 	.term .t5 {
-		width: 52%;
+		width: 48%;
 		background: var(--console-status-running);
+	}
+	.term .cursor {
+		width: 6px;
+		height: 9px;
+		border-radius: 1px;
+		background: var(--console-foreground-strong);
+		flex: none;
+		animation: term-blink 1.1s steps(2, start) infinite;
 	}
 	.fill {
 		position: absolute;
@@ -213,11 +281,101 @@
 		background: color-mix(in srgb, var(--primary) 22%, var(--muted));
 		transition: height var(--duration-slow) var(--ease-standard);
 	}
+	.wave {
+		position: absolute;
+		left: 0;
+		bottom: calc(100% - 1px);
+		width: 200%;
+		height: 11px;
+		display: block;
+	}
+	.wave-back {
+		animation: pv-wave-rev 6.5s linear infinite;
+	}
+	.wave-back path {
+		fill: color-mix(in srgb, var(--primary) 12%, transparent);
+	}
+	.wave-front {
+		animation: pv-wave 4.2s linear infinite;
+	}
+	.wave-front path {
+		fill: color-mix(in srgb, var(--primary) 22%, var(--muted));
+	}
+	.wave-front .wave-crest {
+		fill: none;
+		stroke: color-mix(in srgb, var(--primary) 34%, transparent);
+		stroke-width: 1.25;
+		vector-effect: non-scaling-stroke;
+	}
 	.pct {
 		position: absolute;
 		left: 12px;
 		top: 10px;
+		z-index: 2;
 		font: 600 22px/1 var(--font-display);
 		color: var(--foreground);
+	}
+	@keyframes term-blink {
+		0%,
+		49% {
+			opacity: 1;
+		}
+		50%,
+		100% {
+			opacity: 0;
+		}
+	}
+	@keyframes term-scan {
+		from {
+			transform: translateY(0);
+		}
+		to {
+			transform: translateY(156px);
+		}
+	}
+	@keyframes term-shimmer {
+		0%,
+		100% {
+			opacity: 1;
+		}
+		50% {
+			opacity: 0.65;
+		}
+	}
+	@keyframes pv-wave {
+		from {
+			transform: translateX(0);
+		}
+		to {
+			transform: translateX(-50%);
+		}
+	}
+	@keyframes pv-wave-rev {
+		from {
+			transform: translateX(-50%);
+		}
+		to {
+			transform: translateX(0);
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.term-scan,
+		.term .t2,
+		.term .t3,
+		.term .cursor,
+		.wave-back,
+		.wave-front {
+			animation: none;
+		}
+		.term-scan {
+			display: none;
+		}
+		.term .cursor {
+			opacity: 1;
+		}
+		:global(.machine-card:hover) .win,
+		:global(.machine-card:hover) .win2 {
+			transform: none;
+		}
 	}
 </style>

@@ -550,62 +550,61 @@
 				/>
 				<ActivityTab {m} />
 			{:else}
-				<Tabs.Root value={tab} onValueChange={(v) => setTab(v as Tab)}>
-					<Tabs.List class="tabs" aria-label="Machine sections">
-						<Tabs.Trigger class="tab" value="overview">Overview</Tabs.Trigger>
-						<Tabs.Trigger class="tab" value="snapshots">
-							Snapshots{#if snapshots.data}<span class="count">{snapshots.data.length}</span>{/if}
-						</Tabs.Trigger>
-						<Tabs.Trigger class="tab" value="recordings">
-							Recordings{#if recordings.data?.length}<span class="count">
-									{recordings.data.length}
-								</span>{/if}
-						</Tabs.Trigger>
-						<Tabs.Trigger class="tab" value="software">
-							Software{#if activePackCount}<span class="count">{activePackCount}</span>{/if}
-						</Tabs.Trigger>
-						<Tabs.Trigger class="tab" value="activity">Activity</Tabs.Trigger>
-					</Tabs.List>
-					<Tabs.Content value="overview" style="padding-top:24px">
-						<OverviewTab
-							{m}
-							{canUse}
-							{canManage}
-							snapshotCount={snapshots.data?.length}
-							ondelete={() => (deleteOpen = true)}
-							onarchive={archiveBlocker(m, busy) ? undefined : () => (archiveOpen = true)}
-							onresize={resizeBlocker(m, busy) ? undefined : () => (resizeOpen = true)}
-							onsoftware={() => setTab('software')}
-						/>
-					</Tabs.Content>
-					<Tabs.Content value="snapshots" style="padding-top:24px">
-						<SnapshotsTab
-							{m}
-							{canUse}
-							{canManage}
-							{nodeOffline}
-							query={snapshots}
-							bind:formOpen={snapFormOpen}
-							onfork={(snap: string) => openClone(snap)}
-						/>
-					</Tabs.Content>
-					<Tabs.Content value="recordings" style="padding-top:24px">
-						<RecordingsTab {m} {canUse} {canManage} query={recordings} />
-					</Tabs.Content>
-					<Tabs.Content value="software" style="padding-top:24px">
-						<SoftwareTab
-							{m}
-							canAct={canUse}
-							onmakeimage={canMakeImage ? () => (makeImageOpen = true) : undefined}
-						/>
-					</Tabs.Content>
-					<Tabs.Content
-						value="activity"
-						style="padding-top:24px;display:flex;flex-direction:column;gap:20px"
-					>
-						<ActivityTab {m} />
-					</Tabs.Content>
-				</Tabs.Root>
+				<div class="machine-tabs">
+					<Tabs.Root value={tab} onValueChange={(v) => setTab(v as Tab)}>
+						<Tabs.List class="tabs" aria-label="Machine sections">
+							<Tabs.Trigger class="tab" value="overview">Overview</Tabs.Trigger>
+							<Tabs.Trigger class="tab" value="snapshots">
+								Snapshots{#if snapshots.data}<span class="count">{snapshots.data.length}</span>{/if}
+							</Tabs.Trigger>
+							<Tabs.Trigger class="tab" value="recordings">
+								Recordings{#if recordings.data?.length}<span class="count">
+										{recordings.data.length}
+									</span>{/if}
+							</Tabs.Trigger>
+							<Tabs.Trigger class="tab" value="software">
+								Software{#if activePackCount}<span class="count">{activePackCount}</span>{/if}
+							</Tabs.Trigger>
+							<Tabs.Trigger class="tab" value="activity">Activity</Tabs.Trigger>
+						</Tabs.List>
+						<Tabs.Content value="overview" class="tab-panel">
+							<OverviewTab
+								{m}
+								{canUse}
+								{canManage}
+								snapshotCount={snapshots.data?.length}
+								ondelete={() => (deleteOpen = true)}
+								onarchive={archiveBlocker(m, busy) ? undefined : () => (archiveOpen = true)}
+								onresize={resizeBlocker(m, busy) ? undefined : () => (resizeOpen = true)}
+								onsoftware={() => setTab('software')}
+							/>
+						</Tabs.Content>
+						<Tabs.Content value="snapshots" class="tab-panel">
+							<SnapshotsTab
+								{m}
+								{canUse}
+								{canManage}
+								{nodeOffline}
+								query={snapshots}
+								bind:formOpen={snapFormOpen}
+								onfork={(snap: string) => openClone(snap)}
+							/>
+						</Tabs.Content>
+						<Tabs.Content value="recordings" class="tab-panel">
+							<RecordingsTab {m} {canUse} {canManage} query={recordings} />
+						</Tabs.Content>
+						<Tabs.Content value="software" class="tab-panel">
+							<SoftwareTab
+								{m}
+								canAct={canUse}
+								onmakeimage={canMakeImage ? () => (makeImageOpen = true) : undefined}
+							/>
+						</Tabs.Content>
+						<Tabs.Content value="activity" class="tab-panel tab-panel-activity">
+							<ActivityTab {m} />
+						</Tabs.Content>
+					</Tabs.Root>
+				</div>
 			{/if}
 
 			{#if canManage && !m.imported}<DeleteDialog
@@ -703,3 +702,32 @@
 		{/if}
 	{/key}
 </div>
+
+<style>
+	.machine-tabs :global(.tab-panel) {
+		padding-top: 24px;
+	}
+	.machine-tabs :global(.tab-panel-activity) {
+		display: flex;
+		flex-direction: column;
+		gap: 20px;
+	}
+	.machine-tabs :global(.tab-panel[data-state='active']) {
+		animation: tab-rise 190ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) backwards;
+	}
+	@keyframes tab-rise {
+		from {
+			opacity: 0;
+			transform: translateY(6px);
+		}
+		to {
+			opacity: 1;
+			transform: none;
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.machine-tabs :global(.tab-panel[data-state='active']) {
+			animation: none;
+		}
+	}
+</style>

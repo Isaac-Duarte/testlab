@@ -26,6 +26,7 @@
 		osLabelShort,
 		versionStatusLook
 	} from '#lib/domain/nodes.js';
+	import FleetTopology from '#lib/nodes/FleetTopology.svelte';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -243,6 +244,7 @@
 				</button>
 			</section>
 		{:else}
+			<FleetTopology nodes={nodes.data} machines={machines.data ?? []} />
 			<div class="stack g-16">
 				{#each nodes.data as n (n.id)}
 					{@const look = nodeStatusLook(n)}

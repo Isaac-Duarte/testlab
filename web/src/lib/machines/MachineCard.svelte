@@ -44,7 +44,8 @@
 		ownerName,
 		showOwner,
 		isMine,
-		fresh = false
+		fresh = false,
+		index = 0
 	}: {
 		m: Machine;
 		job: Job | undefined;
@@ -56,6 +57,7 @@
 		showOwner: boolean;
 		isMine: boolean;
 		fresh?: boolean;
+		index?: number;
 	} = $props();
 
 	const kind = $derived(kindOf(m.os));
@@ -148,6 +150,7 @@
 	class="card machine-card"
 	class:card-fresh={fresh}
 	class:card-err={!fresh && look.tone === 'err'}
+	style:--i={Math.min(index, 8)}
 	aria-labelledby="m-{m.id}"
 >
 	<MachinePreview
@@ -294,13 +297,66 @@
 		display: flex;
 		flex-direction: column;
 		gap: 12px;
+		min-width: 0;
+		transition:
+			transform var(--duration-base) var(--ease-snappy, cubic-bezier(0.16, 1, 0.3, 1)),
+			border-color var(--duration-fast) var(--ease-standard),
+			box-shadow var(--duration-base) var(--ease-snappy, cubic-bezier(0.16, 1, 0.3, 1));
+		animation: card-enter 280ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1))
+			calc(var(--i, 0) * 35ms) backwards;
+	}
+	.machine-card:hover {
+		transform: translateY(-2px);
+		border-color: color-mix(in srgb, var(--foreground) 22%, var(--border));
+		box-shadow: var(--shadow-md);
 	}
 	.card-fresh {
 		border-color: var(--primary);
-		box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 25%, transparent);
+		box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 22%, transparent);
+		animation:
+			card-enter 280ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) calc(var(--i, 0) * 35ms)
+				backwards,
+			fresh-ring 1.5s var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1))
+				calc(var(--i, 0) * 35ms + 180ms) 2;
+	}
+	.card-fresh:hover {
+		border-color: var(--primary);
+		box-shadow:
+			0 0 0 3px color-mix(in srgb, var(--primary) 28%, transparent),
+			var(--shadow-md);
 	}
 	.card-err {
 		border-color: color-mix(in srgb, var(--status-error) 55%, var(--border));
+	}
+	.card-err:hover {
+		border-color: color-mix(in srgb, var(--status-error) 75%, var(--border));
+	}
+	@keyframes card-enter {
+		from {
+			opacity: 0;
+			transform: translateY(10px) scale(0.99);
+		}
+		to {
+			opacity: 1;
+			transform: none;
+		}
+	}
+	@keyframes fresh-ring {
+		0% {
+			box-shadow:
+				0 0 0 2px color-mix(in srgb, var(--primary) 34%, transparent),
+				0 0 0 2px color-mix(in srgb, var(--primary) 28%, transparent);
+		}
+		70% {
+			box-shadow:
+				0 0 0 3px color-mix(in srgb, var(--primary) 24%, transparent),
+				0 0 0 11px color-mix(in srgb, var(--primary) 0%, transparent);
+		}
+		100% {
+			box-shadow:
+				0 0 0 3px color-mix(in srgb, var(--primary) 22%, transparent),
+				0 0 0 11px color-mix(in srgb, var(--primary) 0%, transparent);
+		}
 	}
 	.head-row {
 		display: flex;
@@ -318,6 +374,10 @@
 	.name-link {
 		color: var(--foreground);
 		text-decoration: none;
+	}
+	.name-link:hover {
+		text-decoration: underline;
+		text-underline-offset: 3px;
 	}
 	.meta-line,
 	.state-copy {
@@ -351,5 +411,14 @@
 		align-items: center;
 		font-size: 12.5px;
 		color: var(--muted-foreground);
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.machine-card,
+		.card-fresh {
+			animation: none;
+		}
+		.machine-card:hover {
+			transform: none;
+		}
 	}
 </style>

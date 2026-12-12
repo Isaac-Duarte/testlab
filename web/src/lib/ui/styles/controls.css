@@ -15,8 +15,14 @@
 	cursor: pointer;
 	text-decoration: none;
 	transition:
-		background var(--duration-instant) var(--ease-standard),
-		color var(--duration-instant) var(--ease-standard);
+		background var(--duration-fast) var(--ease-snappy),
+		color var(--duration-fast) var(--ease-snappy),
+		border-color var(--duration-fast) var(--ease-snappy),
+		box-shadow var(--duration-fast) var(--ease-snappy),
+		transform var(--duration-instant) var(--ease-snappy);
+}
+.btn:active:not(:disabled):not([aria-disabled='true']) {
+	transform: scale(0.98);
 }
 .btn svg {
 	flex: none;
@@ -145,6 +151,9 @@
 	color: var(--foreground);
 	font: 400 14px var(--font-sans);
 	width: 100%;
+	transition:
+		border-color var(--duration-fast) var(--ease-snappy),
+		box-shadow var(--duration-fast) var(--ease-snappy);
 }
 .input:focus,
 .input:focus-visible {
@@ -267,10 +276,19 @@ textarea.input {
 	cursor: pointer;
 	box-shadow: var(--shadow-xs);
 	width: 100%;
-	transition: border-color var(--duration-fast) var(--ease-standard);
+	transition:
+		border-color var(--duration-fast) var(--ease-snappy),
+		background var(--duration-fast) var(--ease-snappy),
+		box-shadow var(--duration-fast) var(--ease-snappy),
+		transform var(--duration-fast) var(--ease-spring);
 }
 .tile:hover {
 	border-color: var(--input);
+	transform: translateY(-1px);
+	box-shadow: var(--shadow-sm);
+}
+.tile:active:not(.off):not([data-disabled]) {
+	transform: translateY(0) scale(0.99);
 }
 .tile[aria-checked='true'],
 .tile[data-state='checked'],
@@ -292,6 +310,8 @@ textarea.input {
 .tile.off:hover,
 .tile[data-disabled]:hover {
 	border-color: var(--border);
+	transform: none;
+	box-shadow: none;
 }
 .radio {
 	width: 20px;
@@ -302,12 +322,18 @@ textarea.input {
 	display: grid;
 	place-items: center;
 	flex: none;
+	transition: border-color var(--duration-fast) var(--ease-snappy);
 }
 .radio > span {
 	width: 8px;
 	height: 8px;
 	border-radius: 9999px;
-	background: transparent;
+	background: var(--primary);
+	transform: scale(0);
+	opacity: 0;
+	transition:
+		transform var(--t-mid) var(--ease-spring),
+		opacity var(--duration-fast) var(--ease-snappy);
 }
 [aria-checked='true'] .radio,
 [data-state='checked'] .radio {
@@ -316,10 +342,13 @@ textarea.input {
 [aria-checked='true'] .radio > span,
 [data-state='checked'] .radio > span {
 	background: var(--primary);
+	transform: scale(1);
+	opacity: 1;
 }
 
 /* Segmented control and tabs */
 .seg {
+	position: relative;
 	display: inline-flex;
 	max-width: 100%;
 	overflow-x: auto;
@@ -330,7 +359,25 @@ textarea.input {
 	padding: 3px;
 	gap: 2px;
 }
+.seg-pill {
+	position: absolute;
+	top: 0;
+	left: 0;
+	z-index: 0;
+	border-radius: 6px;
+	background: var(--card);
+	box-shadow: var(--shadow-sm);
+	pointer-events: none;
+}
+.seg-pill.animated {
+	transition:
+		transform var(--t-mid) var(--ease-spring),
+		width var(--t-mid) var(--ease-spring),
+		height var(--t-mid) var(--ease-spring);
+}
 .seg button {
+	position: relative;
+	z-index: 1;
 	height: 30px;
 	padding: 0 12px;
 	border: 0;
@@ -344,11 +391,21 @@ textarea.input {
 	display: inline-flex;
 	gap: 6px;
 	align-items: center;
+	transition:
+		color var(--duration-fast) var(--ease-snappy),
+		background var(--duration-fast) var(--ease-snappy);
+}
+.seg button:hover:not([aria-pressed='true']) {
+	color: var(--foreground);
 }
 .seg button[aria-pressed='true'] {
 	background: var(--card);
 	color: var(--foreground);
 	box-shadow: var(--shadow-sm);
+}
+.seg[data-glide='ready'] button[aria-pressed='true'] {
+	background: transparent;
+	box-shadow: none;
 }
 .seg.wrap {
 	flex-wrap: wrap;
@@ -365,19 +422,34 @@ textarea.input {
 	display: none;
 }
 .tab {
+	position: relative;
 	height: 42px;
 	padding: 0 12px;
 	border: 0;
 	background: none;
 	font: 500 14px var(--font-sans);
 	color: var(--muted-foreground);
-	border-bottom: 2px solid transparent;
 	cursor: pointer;
 	display: inline-flex;
 	gap: 7px;
 	align-items: center;
 	white-space: nowrap;
 	flex: none;
+	transition: color var(--duration-fast) var(--ease-snappy);
+}
+.tab::after {
+	content: '';
+	position: absolute;
+	left: 0;
+	right: 0;
+	bottom: 0;
+	height: 2px;
+	background: var(--primary);
+	transform: scaleX(0);
+	opacity: 0;
+	transition:
+		transform var(--t-mid) var(--ease-spring),
+		opacity var(--duration-fast) var(--ease-snappy);
 }
 .tab:hover {
 	color: var(--foreground);
@@ -385,7 +457,11 @@ textarea.input {
 .tab[aria-selected='true'],
 .tab[data-state='active'] {
 	color: var(--foreground);
-	border-bottom-color: var(--primary);
+}
+.tab[aria-selected='true']::after,
+.tab[data-state='active']::after {
+	transform: scaleX(1);
+	opacity: 1;
 }
 @media (max-width: 760px) {
 	.tabs {

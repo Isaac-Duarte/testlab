@@ -1,17 +1,32 @@
 <script lang="ts">
 	import type { Shape } from '#lib/domain/status.js';
 
-	let { shape, size = 10 }: { shape: Shape; size?: number } = $props();
+	let {
+		shape,
+		size = 10,
+		pulse = false
+	}: { shape: Shape; size?: number; pulse?: boolean } = $props();
 </script>
 
 <svg
-	class={shape === 'ring' ? 'spin' : ''}
+	class="status-svg {shape === 'ring' ? 'spin' : ''}"
 	width={size}
 	height={size}
 	viewBox="0 0 10 10"
 	aria-hidden="true"
 >
 	{#if shape === 'circle'}
+		{#if pulse}
+			<circle
+				class="status-pulse"
+				cx="5"
+				cy="5"
+				r="4"
+				fill="none"
+				stroke="currentColor"
+				stroke-width="1.2"
+			/>
+		{/if}
 		<circle cx="5" cy="5" r="4" fill="currentColor" />
 	{:else if shape === 'square'}
 		<rect x="1.5" y="1.5" width="7" height="7" rx="1.5" fill="currentColor" />
@@ -22,8 +37,18 @@
 			r="3.6"
 			fill="none"
 			stroke="currentColor"
+			stroke-opacity="0.22"
+			stroke-width="1.8"
+		/>
+		<circle
+			cx="5"
+			cy="5"
+			r="3.6"
+			fill="none"
+			stroke="currentColor"
 			stroke-width="1.8"
 			stroke-dasharray="15 8"
+			stroke-linecap="round"
 		/>
 	{:else if shape === 'triangle'}
 		<path d="M5 0.6L9.6 9H0.4Z" fill="currentColor" />

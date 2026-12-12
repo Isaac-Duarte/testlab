@@ -18,11 +18,9 @@
 		{@const done = n < current}
 		{@const cur = n === current}
 		<li aria-current={cur ? 'step' : undefined}>
-			{#if i > 0}<span
-					aria-hidden="true"
-					class="line"
-					style:background={n <= current ? 'var(--primary)' : 'var(--border)'}
-				></span>{/if}
+			{#if i > 0}<span aria-hidden="true" class="line" class:filled={n <= current}>
+					<span class="line-fill"></span>
+				</span>{/if}
 			<button
 				type="button"
 				disabled={!done}
@@ -30,15 +28,16 @@
 				class="step {done ? 'done' : cur ? 'cur' : ''}"
 			>
 				<span class="dot">
-					{#if done}<Icon name="check" size={15} stroke={2.6} /><span class="sr-only">
+					{#if done}<span class="dot-check"><Icon name="check" size={15} stroke={2.6} /></span><span
+							class="sr-only"
+						>
 							Done:
 						</span>{:else}{n}{/if}
 				</span>
 				<span class="stack step-text" style="line-height:1.3">
 					<span
-						style="font-weight:600;font-size:14px;color:{n <= current
-							? 'var(--foreground)'
-							: 'var(--muted-foreground)'}"
+						class="step-label"
+						style="color:{n <= current ? 'var(--foreground)' : 'var(--muted-foreground)'}"
 					>
 						{s.label}
 					</span>
@@ -64,9 +63,24 @@
 		flex: 1 1 180px;
 	}
 	.line {
+		position: relative;
 		flex: 0 1 36px;
 		height: 2px;
 		border-radius: 2px;
+		background: var(--border);
+		overflow: hidden;
+	}
+	.line-fill {
+		display: block;
+		width: 100%;
+		height: 100%;
+		background: var(--primary);
+		transform: scaleX(0);
+		transform-origin: left center;
+		transition: transform var(--t-slow) var(--ease-spring);
+	}
+	.line.filled .line-fill {
+		transform: scaleX(1);
 	}
 	.step {
 		display: flex;
@@ -80,12 +94,23 @@
 		color: inherit;
 		text-align: left;
 		cursor: default;
+		transition:
+			background var(--duration-fast) var(--ease-snappy),
+			transform var(--duration-instant) var(--ease-snappy);
 	}
 	.step.done {
 		cursor: pointer;
 	}
 	.step.done:hover {
 		background: var(--hover);
+	}
+	.step.done:active {
+		transform: scale(0.985);
+	}
+	.step-label {
+		font-weight: 600;
+		font-size: 14px;
+		transition: color var(--duration-fast) var(--ease-snappy);
 	}
 	.dot {
 		width: 28px;
@@ -99,6 +124,16 @@
 		background: var(--card);
 		color: var(--muted-foreground);
 		border: 1.5px solid var(--input);
+		transition:
+			background var(--t-mid) var(--ease-spring),
+			color var(--duration-fast) var(--ease-snappy),
+			border-color var(--t-mid) var(--ease-spring),
+			box-shadow var(--t-mid) var(--ease-spring);
+	}
+	.dot-check {
+		display: grid;
+		place-items: center;
+		animation: step-check-in var(--t-mid) var(--ease-spring) both;
 	}
 	.done .dot {
 		background: var(--primary);
@@ -109,9 +144,44 @@
 		color: var(--primary);
 		border: 2px solid var(--primary);
 		box-shadow: 0 0 0 4px var(--accent);
+		animation: step-halo 2.4s ease-in-out infinite;
+	}
+	@keyframes step-check-in {
+		from {
+			opacity: 0;
+			transform: scale(0.55);
+		}
+		to {
+			opacity: 1;
+			transform: scale(1);
+		}
+	}
+	@keyframes step-halo {
+		0%,
+		100% {
+			box-shadow: 0 0 0 4px var(--accent);
+		}
+		50% {
+			box-shadow: 0 0 0 6px color-mix(in srgb, var(--primary) 16%, transparent);
+		}
 	}
 	.narrow {
 		display: none;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.line-fill,
+		.step,
+		.step-label,
+		.dot {
+			transition: none;
+		}
+		.dot-check,
+		.cur .dot {
+			animation: none;
+		}
+		.step.done:active {
+			transform: none;
+		}
 	}
 	@media (max-width: 640px) {
 		.stepper {

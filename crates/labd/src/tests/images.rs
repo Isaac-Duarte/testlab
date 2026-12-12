@@ -266,13 +266,7 @@ async fn build_needs_iso_and_drivers_and_explains() {
         v["message"].as_str().unwrap().contains("installer ISO"),
         "{v}"
     );
-    assert!(
-        v["hint"]
-            .as_str()
-            .unwrap()
-            .contains("labctl image add win11-24h2"),
-        "{v}"
-    );
+    assert!(v["hint"].as_str().unwrap().contains("Images page"), "{v}");
 
     let iso = l.dir.path().join("win.iso");
     std::fs::write(&iso, b"win").unwrap();
@@ -294,10 +288,8 @@ async fn build_needs_iso_and_drivers_and_explains() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert!(v["message"].as_str().unwrap().contains("virtio-win"), "{v}");
     assert!(
-        v["hint"]
-            .as_str()
-            .unwrap()
-            .contains("labctl image download virtio-win"),
+        v["hint"].as_str().unwrap().contains("virtio-win")
+            && v["hint"].as_str().unwrap().contains("Images page"),
         "{v}"
     );
 

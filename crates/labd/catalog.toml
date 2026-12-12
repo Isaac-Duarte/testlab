@@ -50,7 +50,7 @@ build_minutes = 15
 [os.source]
 provide = "iso"
 page = "https://www.microsoft.com/software-download/windows11"
-hint = "Download the Windows 11 (x64) ISO from https://www.microsoft.com/software-download/windows11, copy it to the host, then run `labctl image add win11-24h2 /path/to/Win11.iso`."
+hint = "Download the Windows 11 (x64) ISO from https://www.microsoft.com/software-download/windows11, then upload or register it on the Images page."
 
 [os.windows]
 # Edition inside install.wim, and Microsoft's generic installation key for it
@@ -78,7 +78,7 @@ provide = "iso"
 page = "https://www.microsoft.com/software-download/windows10ISO"
 # The download page shows SHA-256 hashes per language for the current ISO only, and
 # they change with each refresh, so none is pinned here.
-hint = "Download the Windows 10 (22H2, 64-bit) ISO from https://www.microsoft.com/software-download/windows10ISO, copy it to the host, then run `labctl image add win10-22h2 /path/to/Win10.iso`."
+hint = "Download the Windows 10 (22H2, 64-bit) ISO from https://www.microsoft.com/software-download/windows10ISO, then upload or register it on the Images page."
 
 [os.windows]
 # Consumer ISO (Home, Pro, Education...): install Pro with its generic setup key.
@@ -103,7 +103,7 @@ build_minutes = 20
 provide = "iso"
 page = "https://www.microsoft.com/evalcenter/download-windows-server-2025"
 # Microsoft publishes no checksums for evaluation ISOs and refreshes them.
-hint = "Download the Windows Server 2025 evaluation ISO (64-bit, English) from https://www.microsoft.com/evalcenter/download-windows-server-2025, copy it to the host, then run `labctl image add winsrv-2025 /path/to/SERVER_EVAL_x64FRE_en-us.iso`."
+hint = "Download the Windows Server 2025 evaluation ISO (64-bit, English) from https://www.microsoft.com/evalcenter/download-windows-server-2025, then upload or register it on the Images page."
 
 [os.windows]
 # Index 4 of the evaluation ISO's install.wim (Datacenter, Desktop Experience; checked
@@ -129,7 +129,7 @@ build_minutes = 20
 [os.source]
 provide = "iso"
 page = "https://www.microsoft.com/evalcenter/download-windows-server-2022"
-hint = "Download the Windows Server 2022 evaluation ISO (64-bit, English) from https://www.microsoft.com/evalcenter/download-windows-server-2022, copy it to the host, then run `labctl image add winsrv-2022 /path/to/SERVER_EVAL_x64FRE_en-us.iso`."
+hint = "Download the Windows Server 2022 evaluation ISO (64-bit, English) from https://www.microsoft.com/evalcenter/download-windows-server-2022, then upload or register it on the Images page."
 
 [os.windows]
 # Index 4 of the evaluation ISO's install.wim (Datacenter, Desktop Experience).

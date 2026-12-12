@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub use args::{
-    Cli, Command, ImageCommand, PackCommand, PackProfileCommand, RunbookCommand, SoftwareCommand,
+    Cli, Command, NodeCommand, PackCommand, PackProfileCommand, RunbookCommand, SoftwareCommand,
 };
 pub use commands::guest::{
     CpEndpoint, CpPlan, default_screenshot_filename, map_guest_exit_code, parse_cp_endpoint,
@@ -78,17 +78,6 @@ fn read_labd_config(path: &Path) -> (String, Option<String>) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), None),
         Err(e) => (String::new(), Some(format!("{}: {e}", path.display()))),
     }
-}
-
-/// Case-insensitive check for an `http://` or `https://` URL prefix (UTF-8 safe).
-fn looks_like_http_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    trimmed
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-        || trimmed
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
 /// Normalized `(scheme, host, port)` origin tuple for comparing two HTTP(S) URLs.
@@ -187,15 +176,14 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         return commands::host::exec_migrate(args, err);
     }
     if let Command::Login {
-        target,
+        url,
         token_stdin,
         ca_cert,
         config,
     } = &cli.command
-        && (looks_like_http_url(target) || *token_stdin || ca_cert.is_some() || config.is_some())
     {
         let args = commands::login::LoginArgs {
-            url: target.clone(),
+            url: url.clone(),
             token: cli.token.clone(),
             token_stdin: *token_stdin,
             cf_client_id: cli.cf_client_id.clone(),
@@ -391,17 +379,6 @@ mod tests {
             "saved credentials from another origin must never be sent over HTTP"
         );
         srv.abort();
-    }
-
-    #[test]
-    fn looks_like_http_url_handles_case_and_multibyte_utf8() {
-        assert!(looks_like_http_url("https://example.com"));
-        assert!(looks_like_http_url("HTTPS://example.com"));
-        assert!(looks_like_http_url("Http://127.0.0.1:7610"));
-        assert!(!looks_like_http_url("my-vm"));
-        // Multi-byte UTF-8 shorter or longer than 8 bytes must never panic.
-        assert!(!looks_like_http_url("日本語マシン"));
-        assert!(!looks_like_http_url("🚀"));
     }
 
     #[test]

@@ -567,38 +567,6 @@ pub(crate) async fn make_image(
     }
 }
 
-pub(crate) async fn archive(
-    ctx: &mut Context<'_>,
-    machine: &str,
-    wait: bool,
-) -> Result<(), ClientError> {
-    let m = ctx.client.api().resolve(machine).await?;
-    let (job, _) = ctx
-        .client
-        .post(&format!("/api/machines/{}/archive", m.id), None)
-        .await?;
-    let what = format!("Archive of {}", m.name);
-    ctx.finish_job(PendingJob::long(job, &what, wait)).await
-}
-
-pub(crate) async fn restore(
-    ctx: &mut Context<'_>,
-    machine: &str,
-    start: bool,
-    wait: bool,
-) -> Result<(), ClientError> {
-    let m = ctx.client.api().resolve(machine).await?;
-    let (job, _) = ctx
-        .client
-        .post(
-            &format!("/api/machines/{}/restore", m.id),
-            Some(serde_json::json!({ "start": start })),
-        )
-        .await?;
-    let what = format!("Restore of {}", m.name);
-    ctx.finish_job(PendingJob::long(job, &what, wait)).await
-}
-
 pub(crate) async fn revert(
     ctx: &mut Context<'_>,
     machine: &str,
@@ -664,13 +632,6 @@ pub(crate) async fn keep_running(
         )
         .await?;
     ctx.emit(&m, render::keep_running(&m));
-    Ok(())
-}
-
-pub(crate) async fn login(ctx: &mut Context<'_>, machine: &str) -> Result<(), ClientError> {
-    let m = ctx.client.api().resolve(machine).await?;
-    let (l, raw) = ctx.client.login(m.id).await?;
-    ctx.emit(&raw, render::login(&m, &l));
     Ok(())
 }
 

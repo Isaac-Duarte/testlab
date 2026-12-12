@@ -82,7 +82,7 @@ pub async fn start_iso_upload(
                 "{} is a cloud golden image and cannot be uploaded as an ISO",
                 entry.name()
             ),
-            Some("Use `labctl image download` instead."),
+            Some("Download it from the Images page instead."),
         )
         .into());
     }

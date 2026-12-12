@@ -40,7 +40,7 @@ Replace `AgentProfile` and `MachineAgent` with four vendor-neutral primitives ba
 Use **TOML** (`.pack.toml`, `.runbook.toml`, `schema_version = 1`) as the canonical portable interchange format, supported across three authoring paths:
 
 1. **Admin Web UI:** Visual editor for packs, profiles, scripts, health checks, log rules, and guided steps, with one-click TOML import/export.
-2. **CLI & REST (`labctl pack import|export`, `/api/packs/{import,export}`):** Scriptable import/export without touching server filesystems.
+2. **Human-session REST (`/api/packs/{import,export}`):** Portable TOML import/export without touching server filesystems (human admin session only).
 3. **Optional `packs_dir` GitOps:** A configured directory of `.pack.toml` / `.runbook.toml` files synced at startup and via `POST /api/packs/sync` (`source = 'gitops'`, read-only in the UI). Secrets never live in TOML or Git—they stay strictly in PostgreSQL `pack_profile_secrets` / `runbook_secrets`.
 
 - **Why TOML over YAML:** Matches `labd.toml` and `catalog.toml`, avoids YAML implicit type coercion (`on`/`off`/Norway problem) and whitespace/indentation fragility, and TOML literal multi-line strings (`'''...'''`) embed Windows PowerShell backslashes/quotes and POSIX shell scripts verbatim without escaping.

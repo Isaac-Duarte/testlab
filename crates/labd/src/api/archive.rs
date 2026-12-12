@@ -45,7 +45,7 @@ pub async fn restore_machine(
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
-/// Admins: copy a ready golden image into the archive (`labctl image backup`).
+/// Admins: copy a ready golden image into the archive.
 #[utoipa::path(post, path = "/api/images/{id}/backup", tag = "images",
     params(("id" = Uuid, Path, description = "Image id")),
     responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError)))]

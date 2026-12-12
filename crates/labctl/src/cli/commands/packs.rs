@@ -5,8 +5,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use lab_core::{
-    InstallPackRequest, JobState, OsFamily, RunPackActionRequest, RunRunbookRequest,
-    SoftwarePackSummary,
+    InstallPackRequest, JobState, RunPackActionRequest, RunRunbookRequest, SoftwarePackSummary,
 };
 use serde_json::Value;
 
@@ -88,97 +87,6 @@ pub(crate) async fn run_pack(
             let found = resolve_pack(&packs, &pack)?;
             let full = ctx.client.api().pack(found.id).await?;
             ctx.emit(&full, render::pack_detail(&full));
-            Ok(())
-        }
-        PackCommand::Import { file } => {
-            let toml = std::fs::read_to_string(&file).map_err(|e| {
-                ClientError::local(
-                    format!("couldn't read {}: {e}", file.display()),
-                    Some("Check the file path and permissions."),
-                )
-            })?;
-            let (pack, raw) = ctx.client.import_pack_toml(&toml).await?;
-            ctx.emit(
-                &raw,
-                format!(
-                    "Imported pack {} ({}, id {}).\n",
-                    pack.name,
-                    pack.slug,
-                    render::short_id(&pack.id)
-                ),
-            );
-            Ok(())
-        }
-        PackCommand::Export { pack, output } => {
-            let packs = ctx.client.api().packs().await?;
-            let found = resolve_pack(&packs, &pack)?;
-            let toml = ctx.client.export_pack_toml(found.id).await?;
-            match output {
-                Some(path) => {
-                    std::fs::write(&path, toml.as_bytes()).map_err(|e| {
-                        ClientError::local(
-                            format!("couldn't write {}: {e}", path.display()),
-                            Some("Check the output directory and permissions."),
-                        )
-                    })?;
-                    let _ = writeln!(ctx.out, "Exported {} to {}.", found.slug, path.display());
-                }
-                None => {
-                    let _ = ctx.out.write_all(toml.as_bytes());
-                }
-            }
-            Ok(())
-        }
-        PackCommand::Sync => {
-            let (resp, raw) = ctx.client.sync_packs().await?;
-            ctx.emit(
-                &raw,
-                format!(
-                    "Synced {} pack(s) and {} runbook(s) from packs_dir.\n",
-                    resp.synced_packs.len(),
-                    resp.synced_runbooks.len()
-                ),
-            );
-            Ok(())
-        }
-        PackCommand::UploadArtifact {
-            pack,
-            os,
-            file,
-            profile,
-        } => {
-            let guest_os = match os.as_str() {
-                "linux" => OsFamily::Linux,
-                "windows" => OsFamily::Windows,
-                "macos" => OsFamily::MacOs,
-                other => {
-                    return Err(ClientError::local(
-                        format!("unsupported OS \"{other}\""),
-                        Some("Use linux, windows, or macos."),
-                    ));
-                }
-            };
-            let packs = ctx.client.api().packs().await?;
-            let found = resolve_pack(&packs, &pack)?;
-            let profile_id = match profile.as_deref() {
-                Some(q) => {
-                    let profiles = ctx.client.api().pack_profiles(Some(found.id)).await?;
-                    Some(resolve_pack_profile(&profiles, Some(q))?.id)
-                }
-                None => None,
-            };
-            let (info, raw) = ctx
-                .client
-                .upload_pack_artifact_file(found.id, profile_id, guest_os, &file)
-                .await?;
-            let sha = render::short_sha(&info.sha256);
-            ctx.emit(
-                &raw,
-                format!(
-                    "Uploaded {} for pack {} ({os}, {} bytes, sha256 {sha}...).\n",
-                    info.file_name, found.slug, info.size_bytes
-                ),
-            );
             Ok(())
         }
     }

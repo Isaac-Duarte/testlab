@@ -268,26 +268,6 @@ pub enum Command {
         #[arg(long)]
         wait: bool,
     },
-    /// Archive a machine: stop it, copy it (compressed, self-contained) into the archive
-    /// folder, and remove it from the host. It stays listed as archived until restored.
-    Archive {
-        /// Machine name, id, or id prefix.
-        machine: String,
-        /// Wait for the archive to finish.
-        #[arg(long)]
-        wait: bool,
-    },
-    /// Bring an archived machine back onto the host (the archive copy is then removed).
-    Restore {
-        /// Machine name, id, or id prefix.
-        machine: String,
-        /// Start it once it's back.
-        #[arg(long)]
-        start: bool,
-        /// Wait for the restore to finish.
-        #[arg(long)]
-        wait: bool,
-    },
     /// Make a base image from a Windows or Linux machine (its owner or an admin). The machine
     /// is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put
     /// back as it was; the new image shows up in `labctl images` and the New machine wizard.
@@ -370,7 +350,7 @@ pub enum Command {
     Capacity,
     /// Compute nodes: status, RAM, disk, and VM slots (alias for `labctl node list`).
     Nodes,
-    /// Manage distributed compute nodes and enrollment join tokens.
+    /// Inspect distributed compute nodes (`list`, `inspect`).
     Node {
         #[command(subcommand)]
         command: NodeCommand,
@@ -379,17 +359,11 @@ pub enum Command {
     Catalog,
     /// The image library: installer discs and golden images.
     Images,
-    /// Manage the image library (admins): add, download, build, delete.
-    Image {
-        #[command(subcommand)]
-        command: ImageCommand,
-    },
-    /// Sign in to a Testlab server (`labctl login https://...`, saving mode-0600 credentials to
-    /// `~/.config/labctl/config.toml` and verifying `/api/me`), or show the local guest account
-    /// inside a machine when passed a machine name/id (`labctl login <machine>`).
+    /// Sign in to a Testlab server (`labctl login https://...`), saving mode-0600 credentials to
+    /// `~/.config/labctl/config.toml` and verifying `/api/me`.
     Login {
-        /// Server base URL (`https://...` / `http://...`) or a machine name, id, or id prefix.
-        target: String,
+        /// Server base URL (`https://...` or `http://...`).
+        url: String,
         /// Read the Bearer API token from stdin (for scripts and CI).
         #[arg(long)]
         token_stdin: bool,
@@ -608,7 +582,7 @@ pub enum Command {
         #[command(subcommand)]
         action: ClipboardCommand,
     },
-    /// Manage software packs (list, inspect, import, export, sync).
+    /// List and inspect software packs.
     Pack {
         #[command(subcommand)]
         command: PackCommand,
@@ -680,35 +654,6 @@ pub enum PackCommand {
     Inspect {
         /// Pack slug, name, or UUID.
         pack: String,
-    },
-    /// Import a `.pack.toml` manifest file (admins only; requires human session).
-    Import {
-        /// Path to the `.pack.toml` file.
-        file: PathBuf,
-    },
-    /// Export a software pack as canonical `.pack.toml` (admins only).
-    Export {
-        /// Pack slug, name, or UUID.
-        pack: String,
-        /// Write TOML to this file instead of stdout.
-        #[arg(long, short)]
-        output: Option<PathBuf>,
-    },
-    /// Trigger `GitOps` sync from labd's configured `packs_dir` (admins only).
-    Sync,
-    /// Upload a local installer artifact for a software pack or profile using 64 MiB resumable
-    /// uploads (admins only; requires human session).
-    UploadArtifact {
-        /// Pack slug, name, or UUID.
-        pack: String,
-        /// Target guest OS (`linux`, `windows`, or `macos`).
-        #[arg(value_parser = ["linux", "windows", "macos"])]
-        os: String,
-        /// Path to the local installer binary/archive (up to 2 GiB).
-        file: PathBuf,
-        /// Optional pack profile name, UUID, or unique prefix to attach a profile-specific override.
-        #[arg(long)]
-        profile: Option<String>,
     },
 }
 
@@ -814,171 +759,12 @@ pub enum RunbookCommand {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ImageCommand {
-    /// Register a file that's already on the host, e.g. a Windows ISO you downloaded
-    /// (never moved, modified or deleted by Testlab).
-    Add {
-        /// Catalog id (see `labctl catalog`), e.g. win11-24h2 or virtio-win.
-        catalog_id: String,
-        /// Absolute path on the host.
-        path: String,
-        /// Wait for the checksum to finish.
-        #[arg(long)]
-        wait: bool,
-    },
-    /// Upload a local ISO file from this computer using 64 MiB resumable uploads (admins only).
-    Upload {
-        /// Catalog id (see `labctl catalog`), e.g. win11-24h2 or virtio-win.
-        catalog_id: String,
-        /// Path to the local ISO file on this computer.
-        file: PathBuf,
-    },
-    /// Download a catalog entry's file (checked against its published SHA-256).
-    Download {
-        /// Catalog id, e.g. ubuntu-24.04-server or virtio-win.
-        catalog_id: String,
-        /// Wait for the download to finish.
-        #[arg(long)]
-        wait: bool,
-    },
-    /// Build the golden image machines are cloned from (Windows: about 15 minutes,
-    /// fully unattended; cloud images: the download).
-    Build {
-        /// Catalog id, e.g. win11-24h2.
-        catalog_id: String,
-        /// Wait for the build to finish (up to 3 hours).
-        #[arg(long)]
-        wait: bool,
-        /// If the build fails, keep the stopped build VM to look at.
-        #[arg(long)]
-        keep_vm_on_failure: bool,
-    },
-    /// Delete an image (refused while machines or golden images depend on it).
-    Delete {
-        /// Image name, id, or id prefix (as shown by `labctl images`).
-        image: String,
-    },
-    /// Copy a golden image into the archive folder (admins).
-    Backup {
-        /// Image name, id, or id prefix (as shown by `labctl images`).
-        image: String,
-        /// Wait for the backup to finish.
-        #[arg(long)]
-        wait: bool,
-    },
-    /// List golden-image backups in the archive folder (admins).
-    Backups,
-    /// Put a golden-image backup back into the library, under its old id (admins).
-    Restore {
-        /// The backup's folder (as shown by `labctl image backups`).
-        path: String,
-        /// Wait for the restore to finish.
-        #[arg(long)]
-        wait: bool,
-    },
-    /// Print a build job's log.
-    Log {
-        /// Job id or id prefix (as shown by `labctl jobs`).
-        job: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
 pub enum NodeCommand {
     /// List all registered compute nodes.
     List,
     /// Inspect one compute node's status, capabilities, labels, and capacity.
     Inspect {
         /// Compute node id (as shown by `labctl node list`).
-        id: String,
-    },
-    /// Put a compute node into draining mode (blocks new placements; existing VMs remain controllable).
-    Drain {
-        /// Compute node id.
-        id: String,
-    },
-    /// Clear draining mode so the scheduler can place new VMs on this node again.
-    Undrain {
-        /// Compute node id.
-        id: String,
-    },
-    /// Stop or hibernate all running VMs on a compute node (admins).
-    DrainVms {
-        /// Compute node id.
-        id: String,
-        /// Action to apply to running VMs (`stop` or `hibernate`).
-        #[arg(long, default_value = "stop", value_parser = ["stop", "hibernate"])]
-        action: String,
-        /// Force power-off instead of graceful guest shutdown (only with `--action stop`).
-        #[arg(long)]
-        force: bool,
-    },
-    /// Update a compute node's display name, scheduling policy, reserve, VM limit, or labels (admins).
-    Update {
-        /// Compute node id.
-        id: String,
-        /// New display name.
-        #[arg(long)]
-        name: Option<String>,
-        /// Minimum RAM reserve kept free on this node, in MiB.
-        #[arg(long)]
-        memory_reserve_mib: Option<u64>,
-        /// Maximum concurrent VM slots allowed on this node.
-        #[arg(long)]
-        max_vms: Option<u32>,
-        /// Allow (`true`) or block (`false`) scheduling on this node.
-        #[arg(long)]
-        schedulable: Option<bool>,
-        /// Replace the node's placement labels (repeatable, e.g. `--label gpu --label fast-nvme`).
-        #[arg(long = "label", value_name = "LABEL")]
-        labels: Vec<String>,
-    },
-    /// Revoke a compute node's credential and immediately drop its WebSocket connection (admins).
-    Revoke {
-        /// Compute node id.
-        id: String,
-    },
-    /// Remove a compute node registration (refuses while VMs exist unless `--force`; admins).
-    Remove {
-        /// Compute node id.
-        id: String,
-        /// Force removal even if machines still reference this node.
-        #[arg(long)]
-        force: bool,
-    },
-    /// Pre-populate a golden or custom image in a compute node's local cache (admins).
-    WarmCache {
-        /// Compute node id.
-        id: String,
-        /// Image name, id, or id prefix (as shown by `labctl images`).
-        image: String,
-    },
-    /// Manage single-use node enrollment join tokens (admins; human session only).
-    Token {
-        #[command(subcommand)]
-        command: NodeTokenCommand,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum NodeTokenCommand {
-    /// Mint a single-use node enrollment join token (`labjoin_...`).
-    Create {
-        /// Optional suggested node name applied if the joining worker does not override it.
-        #[arg(long)]
-        name: Option<String>,
-        /// Optional provider restriction enforced at join time (`libvirt` or `tart`).
-        #[arg(long, value_parser = ["libvirt", "tart"])]
-        provider: Option<String>,
-        /// Token lifetime (e.g. `15m`, `1h`, or bare minutes like `30`; default `15m`).
-        #[arg(long, default_value = "15m")]
-        ttl: String,
-    },
-    /// List node join tokens (active, used, and expired).
-    List,
-    /// Revoke / delete a node join token by UUID.
-    Revoke {
-        /// Join token UUID (as shown by `labctl node token list`).
         id: String,
     },
 }

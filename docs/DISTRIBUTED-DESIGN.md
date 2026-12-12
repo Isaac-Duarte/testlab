@@ -684,7 +684,7 @@ Built-in invite-only `local` auth and bundled Caddy are **architecturally orthog
 Replaces today's 10-step manual TOML + plist + `systemctl restart labd` procedure:
 
 1. **Mint a one-time join token (human admin only; zero `labd` restart):**
-   - Web UI (*Nodes → Add Node*) or CLI: `labctl node token create --name kvm-2 --ttl 15m [--provider libvirt|tart]`
+   - Web UI (*Admin → Nodes → Add Node*, human admin session only)
    - Generates 256-bit `labjoin_<8hex>_<32B>` (15m default TTL, single-use, SHA-256 stored in `node_join_tokens`, audit-logged) and prints a copyable one-liner.
 2. **Install & join on the worker host:**
    - Linux: Download signed `lab-node` release binary + `.minisig`/Ed25519 signature (or run the signed `install-node.sh`, which verifies the release signature before installing to `/usr/local/bin/lab-node`).
@@ -705,7 +705,7 @@ Replaces today's 10-step manual TOML + plist + `systemctl restart labd` procedur
 
 ### 7.4 Day-2 Lifecycle & `labctl login`
 
-- **Day-2 server controls (Web UI + `labctl node`):** `list`, `inspect`, `drain`/`undrain`, `update` (`memory_reserve_mib`, `max_vms`, `labels`, `name`), `revoke` (immediately drops active WS + invalidates `token_hash`, zero restart), `remove` (refuses while VMs exist unless `--force`).
+- **Day-2 server controls (Web UI admin mutations + read-only `labctl node list|inspect`):** `list`, `inspect`, `drain`/`undrain`, `update` (`memory_reserve_mib`, `max_vms`, `labels`, `name`), `revoke` (immediately drops active WS + invalidates `token_hash`, zero restart), `remove` (refuses while VMs exist unless `--force`).
 - **Day-2 node controls (`lab-node`):** `status`, `doctor`, `logs`, `leave` (deregisters + removes service, never touches VMs), `service install|uninstall|restart`, `upgrade` (fetches the server-matched version from the **pinned official release origin**, verifies a **cryptographic `.minisig` signature + signed trusted comments via `minisign-verify 0.3` against a public key embedded in `lab-node`**, enforces **anti-downgrade** `target_version >= current_version` via `semver` unless `--allow-downgrade`, then atomically swaps via same-dir rename or `self-replace` and restarts; running QEMU/Tart VMs survive daemon restart and re-sync on reconnect).
 - **Version skew visibility:** `GET /api/nodes` surfaces `version_status: up_to_date | update_available | incompatible` comparing `Hello.node_version` / `protocol_version` against `labd` using `semver`.
 - **Clean DB-only node registry (no `[tart]` TOML shim):** Remove `[tart]` and `LABD_TART_*` config keys completely from `labd.toml`—all KVM and Tart nodes live exclusively in the PostgreSQL `nodes` table via `lab-node join`.
@@ -794,7 +794,7 @@ Testlab removes all vendor-specific schemas, URLs, and scripts from core Rust an
 - **Canonical interchange format — TOML (`.pack.toml`, `.runbook.toml`, `schema_version = 1`):** Matches `labd.toml` and `catalog.toml`, avoids YAML implicit type coercion and indentation errors, and TOML literal multi-line strings (`'''...'''`) embed Windows PowerShell backslashes/quotes and POSIX shell scripts verbatim with zero escaping.
 - **Three authoring paths:**
   1. **Admin Web UI:** Visual editor for packs, profiles, scripts, health checks, log rules, and guided checklists, with one-click TOML import and export.
-  2. **REST & CLI (`labctl pack import|export`, `/api/packs/{import,export}`):** Scriptable authoring and CI validation without host filesystem access.
+  2. **Human-session REST (`/api/packs/{import,export}`):** Scriptable authoring and CI validation without host filesystem access (human admin session only).
   3. **Optional `packs_dir` GitOps:** When `packs_dir` is configured in `labd.toml`, `labd` loads `*.pack.toml` and `*.runbook.toml` on startup and on `POST /api/packs/sync` (human admin only), marking rows `source = 'gitops'` (read-only in the UI). Secrets never appear in TOML or Git—they live solely in PostgreSQL `pack_profile_secrets` and `runbook_secrets`.
 
 ### 9.3 `GuestScriptRunner`, Secret Safety & Distributed `lab-node` Execution
@@ -915,7 +915,7 @@ Diagnostic collection composes three optional layers into one hardened Rust stag
   - *Profiles (admin human write, sanitized `lab:read` read):* `GET/POST /api/pack-profiles`, `GET/PATCH/DELETE /api/pack-profiles/{id}`, `POST /api/pack-profiles/{id}/secrets/{key}/reveal` (admin human only, audited), `PUT /api/pack-profiles/{id}/artifacts/{os}`, `POST /api/pack-profiles/{id}/artifacts/{os}/download`.
   - *Machine Packs (`lab:read` GET, `lab:packs` POST):* `GET /api/machines/{id}/packs`, `POST /api/machines/{id}/packs/{pack_id}/{install,uninstall,check,logs,guided-step,guided-complete}`, `GET /api/machines/{id}/packs/{pack_id}/logs/{job_id}`, `POST /api/machines/{id}/packs/{pack_id}/actions/{action_slug}`.
   - *Runbooks (admin human write, sanitized `lab:read` read, `lab:packs` run):* `GET/POST /api/runbooks`, `GET/PATCH/DELETE /api/runbooks/{id}`, `POST /api/runbooks/import`, `GET /api/runbooks/{id}/export`, `POST /api/machines/{id}/runbooks/{slug}/run`, `GET /api/machines/{id}/runbooks/bundles/{job_id}`.
-- **`labctl` CLI:** `labctl pack {list, inspect, import, export, sync}`, `labctl pack-profile {list, inspect}`, `labctl software {list, install [--profile] [--opt k=v], uninstall, check [--cached], logs [-o], action <pack> <action>}`, `labctl runbook {list, run <machine> <slug> [--param k=v] [-o]}`, and `labctl create --pack <slug[:profile]>`.
+- **`labctl` CLI:** `labctl pack {list, inspect}`, `labctl pack-profile {list, inspect}`, `labctl software {list, install [--profile] [--opt k=v], uninstall, check [--cached], logs [-o], action <pack> <action>}`, `labctl runbook {list, run <machine> <slug> [--param k=v] [-o]}`, and `labctl create --pack <slug[:profile]>`.
 - **MCP (`crates/lab-mcp`, `deny_unknown_fields`):**
   - `lab:read`: `list_packs`, `list_pack_profiles`, `list_runbooks`
   - `lab:packs` (all support `wait`, `timeout_secs`, SSE `notifications/progress`, `machine_prefix` enforcement): `install_pack`, `uninstall_pack`, `check_pack_health`, `collect_pack_logs` (bounded zip extraction), `run_pack_action`, `run_runbook`, plus `packs` parameter on `create_machine` and `create_machines`.

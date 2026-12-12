@@ -1362,7 +1362,6 @@ async fn create_with_image_name_prefix_ambiguity_and_missing() {
     let base_id: Uuid = "11223344-0000-4000-8000-000000000001".parse().unwrap();
     let dup1_id: Uuid = "aaaa0000-0000-4000-8000-000000000002".parse().unwrap();
     let dup2_id: Uuid = "bbbb0000-0000-4000-8000-000000000003".parse().unwrap();
-    let del_id: Uuid = "cccc0000-0000-4000-8000-000000000004".parse().unwrap();
     store::insert_image(&app.state.db, &insert_custom(base_id, "ifd-lin-agent-base"))
         .await
         .unwrap();
@@ -1375,9 +1374,6 @@ async fn create_with_image_name_prefix_ambiguity_and_missing() {
     let mut dup2 = insert_custom(dup2_id, "ambig-base");
     dup2.image.custom = None;
     store::insert_image(&app.state.db, &dup2).await.unwrap();
-    store::insert_image(&app.state.db, &insert_custom(del_id, "deletable-base"))
-        .await
-        .unwrap();
 
     // 1. Create using exact image name (no --os needed: inferred from base image).
     let o = labctl(
@@ -1449,11 +1445,6 @@ async fn create_with_image_name_prefix_ambiguity_and_missing() {
         o.stderr,
         "error: There's no image called 'no-such-base'\n  hint: Run `labctl images` to list names and ids.\n"
     );
-
-    // 6. `labctl image delete <name>` also resolves by name.
-    let o = labctl(&url, &["image", "delete", "deletable-base"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("Deleted deletable-base"), "{}", o.stdout);
 }
 
 #[tokio::test]
@@ -1840,6 +1831,7 @@ async fn clone_machine_and_snapshot_via_cli() {
 #[tokio::test]
 async fn node_subcommands_and_create_node_flag() {
     let (_app, url) = labd_as_alice().await;
+    let c = Client::new(&url).unwrap();
 
     // `labctl node list` & `labctl node inspect local`
     let o = labctl(&url, &["node", "list"]).await;
@@ -1850,10 +1842,14 @@ async fn node_subcommands_and_create_node_flag() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(o.stdout.contains("ID:           local"), "{}", o.stdout);
 
-    // `labctl node drain` -> `create --node local` rejected while draining -> `undrain` -> succeeds.
-    let o = labctl(&url, &["node", "drain", "local"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("now draining"), "{}", o.stdout);
+    // Draining a node via admin API blocks `create --node local`, and undraining allows it again.
+    c.request(
+        reqwest::Method::PATCH,
+        "/api/nodes/local",
+        Some(json!({ "draining": true })),
+    )
+    .await
+    .unwrap();
 
     let o = labctl(
         &url,
@@ -1871,25 +1867,13 @@ async fn node_subcommands_and_create_node_flag() {
     assert_ne!(o.code, 0);
     assert!(o.stderr.contains("draining"), "{}", o.stderr);
 
-    let o = labctl(&url, &["node", "undrain", "local"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-
-    let o = labctl(
-        &url,
-        &[
-            "node",
-            "update",
-            "local",
-            "--name",
-            "Primary KVM",
-            "--label",
-            "nvme",
-        ],
+    c.request(
+        reqwest::Method::PATCH,
+        "/api/nodes/local",
+        Some(json!({ "draining": false })),
     )
-    .await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("Primary KVM"), "{}", o.stdout);
-    assert!(o.stdout.contains("nvme"), "{}", o.stdout);
+    .await
+    .unwrap();
 
     let o = labctl(
         &url,
@@ -1914,36 +1898,6 @@ async fn node_subcommands_and_create_node_flag() {
     let o = labctl(&url, &["machines", "--node", "local"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(o.stdout.contains("pinned-box"), "{}", o.stdout);
-
-    // `labctl node token create / list / revoke`
-    let o = labctl(
-        &url,
-        &[
-            "--json",
-            "node",
-            "token",
-            "create",
-            "--name",
-            "worker-2",
-            "--provider",
-            "libvirt",
-            "--ttl",
-            "30m",
-        ],
-    )
-    .await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let tok: Value = serde_json::from_str(&o.stdout).unwrap();
-    let tok_id = tok["token"]["id"].as_str().unwrap().to_owned();
-    assert!(tok["secret"].as_str().unwrap().starts_with("labjoin_"));
-
-    let o = labctl(&url, &["node", "token", "list"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("worker-2"), "{}", o.stdout);
-
-    let o = labctl(&url, &["node", "token", "revoke", &tok_id]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("Revoked join token"), "{}", o.stdout);
 }
 
 #[tokio::test]

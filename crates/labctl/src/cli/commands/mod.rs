@@ -1,15 +1,14 @@
 //! Domain-grouped subcommand handlers and shared execution context for `labctl`.
 //!
-//! - [`host`]: local doctor/migration commands and host-wide API views (`me`, `capacity`, `nodes`, `catalog`, `jobs`).
-//! - [`machines`]: machine creation, lifecycle, snapshots, archiving, expiry, and login reveal.
+//! - [`host`]: local doctor/migration commands and host-wide API views (`me`, `capacity`, `nodes`, `catalog`, `images`, `jobs`).
+//! - [`machines`]: machine creation, lifecycle, snapshots, resizing, cloning, and expiry.
 //! - [`network`]: live network condition management and preset listing.
-//! - [`images`]: image library management and build logs.
+//! - [`nodes`]: read-only compute node listing and inspection.
 //! - [`packs`]: software packs, pack profiles, machine software lifecycle, and runbooks.
-//! - [`guest`]: direct guest operations (`exec`, `screenshot`, `cp`).
+//! - [`guest`]: direct guest operations (`exec`, `screenshot`, `cp`, desktop input).
 
 pub mod guest;
 pub mod host;
-pub mod images;
 pub mod login;
 pub mod machines;
 pub mod network;
@@ -28,7 +27,7 @@ use crate::render;
 /// Default wait limit for `--wait` on standard machine and pack jobs.
 pub const WAIT_TIMEOUT: Duration = Duration::from_mins(30);
 
-/// Extended wait limit for long-running image builds, downloads, archives, and restores.
+/// Extended wait limit for long-running machine creation and base-image generalization.
 pub const BUILD_WAIT_TIMEOUT: Duration = Duration::from_hours(3);
 
 /// Shared API client, output format flag, and stdout/stderr sinks threaded through command handlers.
@@ -55,16 +54,6 @@ impl<'a> PendingJob<'a> {
             what,
             wait,
             timeout: WAIT_TIMEOUT,
-        }
-    }
-
-    /// Construct a [`PendingJob`] using the extended [`BUILD_WAIT_TIMEOUT`].
-    pub(crate) fn long(job: lab_core::Job, what: &'a str, wait: bool) -> Self {
-        Self {
-            job,
-            what,
-            wait,
-            timeout: BUILD_WAIT_TIMEOUT,
         }
     }
 }
@@ -133,7 +122,10 @@ pub(crate) async fn dispatch_api(
     command: Command,
 ) -> Result<i32, ClientError> {
     match command {
-        Command::Doctor { .. } | Command::MigrateStorage { .. } | Command::Mcp { .. } => {
+        Command::Doctor { .. }
+        | Command::MigrateStorage { .. }
+        | Command::Login { .. }
+        | Command::Mcp { .. } => {
             unreachable!("handled in run()")
         }
         Command::Me => host::me(ctx).await?,
@@ -248,12 +240,6 @@ pub(crate) async fn dispatch_api(
             description,
             wait,
         } => machines::make_image(ctx, &machine, &name, &description, wait).await?,
-        Command::Archive { machine, wait } => machines::archive(ctx, &machine, wait).await?,
-        Command::Restore {
-            machine,
-            start,
-            wait,
-        } => machines::restore(ctx, &machine, start, wait).await?,
         Command::Revert {
             machine,
             name,
@@ -266,7 +252,6 @@ pub(crate) async fn dispatch_api(
         Command::KeepRunning { machine, state } => {
             machines::keep_running(ctx, &machine, &state).await?;
         }
-        Command::Login { target, .. } => machines::login(ctx, &target).await?,
         Command::Exec {
             machine,
             shell,
@@ -381,8 +366,7 @@ pub(crate) async fn dispatch_api(
             .await?;
         }
         Command::NetConditions => network::net_conditions(ctx).await?,
-        Command::Images => images::list(ctx).await?,
-        Command::Image { command } => images::run(ctx, command).await?,
+        Command::Images => host::images(ctx).await?,
         Command::Pack { command } => packs::run_pack(ctx, command).await?,
         Command::PackProfile { command } => packs::run_pack_profile(ctx, command).await?,
         Command::Software { command } => packs::run_software(ctx, command).await?,

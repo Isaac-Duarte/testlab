@@ -1075,7 +1075,7 @@ pub async fn restore_image(
     if !inside {
         return Err(LabError::invalid(
             format!("{} isn't a backup in the archive", req.path),
-            Some("Pick one from `labctl image backups`."),
+            Some("Pick one from the Images page (Backups) in the web portal."),
         ));
     }
     let text = tokio::fs::read_to_string(dir.join(MANIFEST))

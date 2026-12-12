@@ -943,7 +943,9 @@ pub async fn node_join(
                 "unauthenticated",
                 "Join token is invalid, expired, or has already been used.",
                 if hint.is_empty() {
-                    Some("Mint a fresh join token with `labctl node token create` and try again.")
+                    Some(
+                        "Mint a fresh join token from Admin -> Nodes -> Add Node in the web portal and try again.",
+                    )
                 } else {
                     Some(hint.as_str())
                 },

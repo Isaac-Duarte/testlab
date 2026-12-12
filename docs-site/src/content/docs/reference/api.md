@@ -223,7 +223,7 @@ OS catalog and image library.
 | `POST` | `/api/images/uploads/{id}/parts` | Admins: presign 64 MiB R2 `UploadPart` URLs for an ISO upload session. |
 | `PATCH` | `/api/images/{id}` | Rename a custom image or change its description (its creator or an admin). |
 | `DELETE` | `/api/images/{id}` | Delete an image: admins any, members a custom image they made. Refused while a machine is cloned from it or a golden image was built from it (ADR-0002 #9). Registered host files are only forgotten, never deleted. |
-| `POST` | `/api/images/{id}/backup` | Admins: copy a ready golden image into the archive (`labctl image backup`). |
+| `POST` | `/api/images/{id}/backup` | Admins: copy a ready golden image into the archive. |
 | `POST` | `/api/machines/{id}/make-image` | Make a base image from a Windows or Linux machine (its owner or an admin). The machine is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put back as it was afterwards; the image is independent of the image the machine came from. 202 + the image (pending) and the job. |
 
 ## packs

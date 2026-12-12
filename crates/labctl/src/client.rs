@@ -3,22 +3,16 @@
 //! Every non-2xx response is decoded into [`ClientError::Api`] carrying `labd`'s [`ApiError`]
 //! message and hint verbatim, while transport failures become [`ClientError::Unreachable`].
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use lab_core::{
-    ApiError, CreateJoinTokenRequest, CreateJoinTokenResponse, DrainNodeVmsRequest,
-    DrainNodeVmsResponse, Image, Job, MachineLogin, NodeInfo, NodeJoinTokenInfo, OsFamily,
-    PackArtifactInfo, PackProfile, PackSyncResponse, SoftwarePack, StartUploadRequest,
-    UpdateNodeRequest, UploadPurpose, WarmCacheRequest, WarmCacheResponse,
-};
+use lab_core::{ApiError, Job, NodeInfo, PackProfile};
 pub use lab_mcp::error::{ClientError, ClientResult};
 pub use lab_mcp::helpers::{encode_segment, is_finished, resolve_image, resolve_machine};
 use lab_mcp::{ApiClient, ApiTransport, BinaryResponse, HttpMethod};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
 use uuid::Uuid;
 
 pub const DEFAULT_URL: &str = "http://127.0.0.1:7610";
@@ -182,35 +176,6 @@ impl Client {
         }
     }
 
-    /// Build a raw authenticated request to a `labd` API path (used by resumable chunked uploads).
-    pub(crate) fn raw_request(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-    ) -> reqwest::RequestBuilder {
-        let url = format!("{}{path}", self.base);
-        self.apply_auth(self.http.request(method, &url))
-    }
-
-    /// Build a zero-auth HTTP client (`redirect::Policy::none()`, no `Authorization` or
-    /// `CF-Access-*` headers) for direct `PUT` requests to presigned object-storage URLs.
-    pub(crate) fn object_http_client(&self) -> ClientResult<reqwest::Client> {
-        let extra_certs = load_extra_ca_certs(self.auth.ca_cert.as_ref())?;
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("labctl/", env!("CARGO_PKG_VERSION")));
-        if !extra_certs.is_empty() {
-            builder = builder.tls_certs_merge(extra_certs);
-        }
-        builder.build().map_err(|e| {
-            ClientError::local(
-                format!("can't set up object storage HTTP client: {e}"),
-                None,
-            )
-        })
-    }
-
     /// Send a request and return the raw JSON body (or `Null` for an empty 2xx body).
     pub async fn request(
         &self,
@@ -284,147 +249,9 @@ impl Client {
         Ok((typed, raw))
     }
 
-    async fn send_json<B: Serialize, T: DeserializeOwned>(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        req: &B,
-    ) -> ClientResult<(T, Value)> {
-        let body = serde_json::to_value(req)
-            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        self.call(method, path, Some(body)).await
-    }
-
     /// GET returning both the typed value and the raw JSON (for `--json`).
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> ClientResult<(T, Value)> {
         self.call(reqwest::Method::GET, path, None).await
-    }
-
-    pub async fn post<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: Option<Value>,
-    ) -> ClientResult<(T, Value)> {
-        self.call(reqwest::Method::POST, path, body).await
-    }
-
-    /// `POST` with an explicit per-request timeout (e.g., long-running upload `/complete`).
-    pub(crate) async fn post_with_timeout<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: Option<Value>,
-        timeout: Duration,
-    ) -> ClientResult<(T, Value)> {
-        self.call_with_timeout(reqwest::Method::POST, path, body, Some(timeout))
-            .await
-    }
-
-    pub async fn register_image(&self, catalog_id: &str, path: &str) -> ClientResult<(Job, Value)> {
-        let body = json!({ "catalog_id": catalog_id, "path": path });
-        self.post("/api/images/register", Some(body)).await
-    }
-
-    /// Upload a local ISO file into `labd`'s image library using the 64 MiB resumable upload API
-    /// (`/api/images/uploads/*`, supporting both R2 `presigned_multipart` and `LocalFS` `chunked`).
-    pub async fn upload_iso_file(
-        &self,
-        catalog_id: &str,
-        file_path: &Path,
-    ) -> ClientResult<(Image, Value)> {
-        let req = StartUploadRequest {
-            purpose: UploadPurpose::Iso,
-            size_bytes: 0,
-            sha256: None,
-            grant_id: None,
-            catalog_id: Some(catalog_id.to_owned()),
-            pack_id: None,
-            profile_id: None,
-            os: None,
-            file_name: None,
-        };
-        crate::upload::upload_resumable(self, "/api/images/uploads", file_path, req).await
-    }
-
-    pub async fn download_image(&self, catalog_id: &str) -> ClientResult<(Job, Value)> {
-        self.post(
-            "/api/images/download",
-            Some(json!({ "catalog_id": catalog_id })),
-        )
-        .await
-    }
-
-    pub async fn build_image(
-        &self,
-        catalog_id: &str,
-        keep_vm_on_failure: bool,
-    ) -> ClientResult<(Job, Value)> {
-        let body = json!({ "catalog_id": catalog_id, "keep_vm_on_failure": keep_vm_on_failure });
-        self.post("/api/images/build", Some(body)).await
-    }
-
-    /// A build job's log (plain text).
-    pub async fn build_log(&self, job: Uuid) -> ClientResult<String> {
-        let bytes = self
-            .download_with_timeout(&format!("/api/images/logs/{job}"), None)
-            .await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
-
-    pub async fn import_pack_toml(&self, toml: &str) -> ClientResult<(SoftwarePack, Value)> {
-        let url = format!("{}/api/packs/import", self.base);
-        let req = self
-            .apply_auth(self.http.post(&url))
-            .header(reqwest::header::CONTENT_TYPE, "application/toml")
-            .body(toml.to_owned());
-        let resp = req.send().await.map_err(|e| self.map_transport_err(&e))?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| ClientError::Unreachable {
-            url: self.base.clone(),
-            detail: format!("reading response failed: {e}"),
-        })?;
-        if !status.is_success() {
-            return Err(Self::decode_api_error(status, &bytes));
-        }
-        let raw: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| ClientError::local(format!("labd returned invalid JSON: {e}"), None))?;
-        let pack: SoftwarePack = serde_json::from_value(raw.clone()).map_err(|e| {
-            ClientError::local(format!("labd returned an unexpected shape: {e}"), None)
-        })?;
-        Ok((pack, raw))
-    }
-
-    pub async fn export_pack_toml(&self, id: Uuid) -> ClientResult<String> {
-        let bytes = self
-            .download_with_timeout(&format!("/api/packs/{id}/export"), None)
-            .await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
-
-    pub async fn sync_packs(&self) -> ClientResult<(PackSyncResponse, Value)> {
-        self.post("/api/packs/sync", None).await
-    }
-
-    /// Upload a local software pack installer artifact (up to 2 GiB, optional `profile_id`) using
-    /// the 64 MiB resumable upload API (`/api/packs/uploads/*`).
-    pub async fn upload_pack_artifact_file(
-        &self,
-        pack_id: Uuid,
-        profile_id: Option<Uuid>,
-        os: OsFamily,
-        file_path: &Path,
-    ) -> ClientResult<(PackArtifactInfo, Value)> {
-        let req = StartUploadRequest {
-            purpose: UploadPurpose::PackArtifact,
-            size_bytes: 0,
-            sha256: None,
-            grant_id: None,
-            catalog_id: None,
-            pack_id: Some(pack_id),
-            profile_id,
-            os: Some(os),
-            file_name: None,
-        };
-        crate::upload::upload_resumable(self, "/api/packs/uploads", file_path, req).await
     }
 
     pub async fn pack_profile(&self, id: Uuid) -> ClientResult<(PackProfile, Value)> {
@@ -475,96 +302,10 @@ impl Client {
         })
     }
 
-    pub async fn login(&self, machine: Uuid) -> ClientResult<(MachineLogin, Value)> {
-        self.get(&format!("/api/machines/{machine}/login")).await
-    }
-
     /// Inspect one compute node (`GET /api/nodes/{id}`).
     pub async fn node(&self, id: &str) -> ClientResult<(NodeInfo, Value)> {
         self.get(&format!("/api/nodes/{}", encode_segment(id)))
             .await
-    }
-
-    /// Update a compute node (`PATCH /api/nodes/{id}`).
-    pub async fn update_node(
-        &self,
-        id: &str,
-        req: &UpdateNodeRequest,
-    ) -> ClientResult<(NodeInfo, Value)> {
-        self.send_json(
-            reqwest::Method::PATCH,
-            &format!("/api/nodes/{}", encode_segment(id)),
-            req,
-        )
-        .await
-    }
-
-    /// Revoke a compute node's credential (`POST /api/nodes/{id}/revoke`).
-    pub async fn revoke_node(&self, id: &str) -> ClientResult<(NodeInfo, Value)> {
-        self.post(&format!("/api/nodes/{}/revoke", encode_segment(id)), None)
-            .await
-    }
-
-    /// Remove a compute node (`DELETE /api/nodes/{id}?force=...`).
-    pub async fn delete_node(&self, id: &str, force: bool) -> ClientResult<Value> {
-        let path = if force {
-            format!("/api/nodes/{}?force=true", encode_segment(id))
-        } else {
-            format!("/api/nodes/{}", encode_segment(id))
-        };
-        self.request(reqwest::Method::DELETE, &path, None).await
-    }
-
-    /// Stop or hibernate all running VMs on a node (`POST /api/nodes/{id}/drain-vms`).
-    pub async fn drain_node_vms(
-        &self,
-        id: &str,
-        req: &DrainNodeVmsRequest,
-    ) -> ClientResult<(DrainNodeVmsResponse, Value)> {
-        self.send_json(
-            reqwest::Method::POST,
-            &format!("/api/nodes/{}/drain-vms", encode_segment(id)),
-            req,
-        )
-        .await
-    }
-
-    /// Pre-warm a golden/custom image on a node (`POST /api/nodes/{id}/cache/warm`).
-    pub async fn warm_node_cache(
-        &self,
-        id: &str,
-        image_id: Uuid,
-    ) -> ClientResult<(WarmCacheResponse, Value)> {
-        self.send_json(
-            reqwest::Method::POST,
-            &format!("/api/nodes/{}/cache/warm", encode_segment(id)),
-            &WarmCacheRequest { image_id },
-        )
-        .await
-    }
-
-    /// Mint a single-use node join token (`POST /api/nodes/join-tokens`).
-    pub async fn create_join_token(
-        &self,
-        req: &CreateJoinTokenRequest,
-    ) -> ClientResult<(CreateJoinTokenResponse, Value)> {
-        self.send_json(reqwest::Method::POST, "/api/nodes/join-tokens", req)
-            .await
-    }
-
-    /// List node join tokens (`GET /api/nodes/join-tokens`).
-    pub async fn join_tokens(&self) -> ClientResult<(Vec<NodeJoinTokenInfo>, Value)> {
-        self.get("/api/nodes/join-tokens").await
-    }
-
-    /// Revoke a node join token (`DELETE /api/nodes/join-tokens/{id}`).
-    pub async fn delete_join_token(&self, id: Uuid) -> ClientResult<Value> {
-        self.request(
-            reqwest::Method::DELETE,
-            &format!("/api/nodes/join-tokens/{id}"),
-            None,
-        )
-        .await
     }
 
     /// Poll a job until it finishes (or `timeout` passes), retrying transient gateway/network blips.
@@ -662,7 +403,7 @@ impl ApiTransport for Client {
 pub(crate) mod tests {
     use super::*;
     use lab_core::{
-        Machine, MachineState, OsFamily, ProviderKind, ResizeMachineRequest, Resources,
+        Image, Machine, MachineState, OsFamily, ProviderKind, ResizeMachineRequest, Resources,
     };
 
     pub(crate) fn machine(name: &str, id: &str) -> Machine {
@@ -1062,19 +803,19 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn build_log_sends_auth_headers_and_returns_plain_text() {
+    async fn binary_download_sends_auth_headers_and_decodes_401() {
         use axum::extract::Path;
         use axum::http::{HeaderMap, StatusCode};
         use axum::response::IntoResponse;
         use axum::{Router, routing::get};
 
-        let job_id = Uuid::new_v4();
+        let machine_id = Uuid::new_v4();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = Router::new().route(
-            "/api/images/logs/{id}",
+            "/api/machines/{id}/screenshot",
             get(move |Path(id): Path<Uuid>, headers: HeaderMap| async move {
-                assert_eq!(id, job_id);
+                assert_eq!(id, machine_id);
                 let auth = headers
                     .get(reqwest::header::AUTHORIZATION)
                     .and_then(|v| v.to_str().ok());
@@ -1084,7 +825,7 @@ pub(crate) mod tests {
                 let cf_sec = headers
                     .get("cf-access-client-secret")
                     .and_then(|v| v.to_str().ok());
-                if auth != Some("Bearer lab_build_log_tok")
+                if auth != Some("Bearer lab_download_tok")
                     || cf_id != Some("cf-id-1")
                     || cf_sec != Some("cf-sec-1")
                 {
@@ -1094,7 +835,7 @@ pub(crate) mod tests {
                     )
                         .into_response();
                 }
-                (StatusCode::OK, "step 1: building image\nstep 2: done\n").into_response()
+                (StatusCode::OK, b"\x89PNG\r\n\x1a\nfake".to_vec()).into_response()
             }),
         );
         let srv = tokio::spawn(async move {
@@ -1104,7 +845,7 @@ pub(crate) mod tests {
         let client = Client::with_auth(
             &format!("http://{addr}"),
             ClientAuth {
-                token: Some("lab_build_log_tok".into()),
+                token: Some("lab_download_tok".into()),
                 cf_client_id: Some("cf-id-1".into()),
                 cf_client_secret: Some("cf-sec-1".into()),
                 ca_cert: None,
@@ -1112,12 +853,20 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let text = client.build_log(job_id).await.unwrap();
-        assert_eq!(text, "step 1: building image\nstep 2: done\n");
+        let bytes = client
+            .api()
+            .guest_screenshot(machine_id, false, None)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"\x89PNG\r\n\x1a\nfake");
 
         // Unauthenticated client receives 401 ApiError cleanly.
         let unauth = Client::new(&format!("http://{addr}")).unwrap();
-        let err = unauth.build_log(job_id).await.unwrap_err();
+        let err = unauth
+            .api()
+            .guest_screenshot(machine_id, false, None)
+            .await
+            .unwrap_err();
         match err {
             ClientError::Api { status, error } => {
                 assert_eq!(status, 401);

@@ -59,7 +59,7 @@
   </g>
   <text x="58" y="158" class="sans card-title">Three Portable Authoring Paths</text>
   <text x="58" y="180" class="sans body">• Admin Web UI visual editor + TOML import/export</text>
-  <text x="58" y="198" class="mono code" fill="#e4e4e7">labctl pack import|export (.pack/.runbook.toml)</text>
+  <text x="58" y="198" class="mono code" fill="#e4e4e7">POST /api/packs/import • GET …/export (.toml)</text>
   <text x="58" y="218" class="sans body">• Optional packs_dir GitOps sync (read-only UI)</text>
   <text x="58" y="246" class="sans meta">schema_version = 1 • Zero secrets in TOML or Git</text>
 

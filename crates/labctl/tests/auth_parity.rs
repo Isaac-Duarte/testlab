@@ -1,0 +1,726 @@
+//! ADR-0006 Bearer-token auth-parity tests for `labctl`.
+//!
+//! 1. Verifies all 26 pruned human-only subcommands are absent from the CLI surface (and that
+//!    `labctl login <machine>` is rejected as an invalid URL instead of calling
+//!    `GET /api/machines/{id}/login`).
+//! 2. Runs **every remaining API-backed `labctl` leaf subcommand** end-to-end against a real
+//!    `CompositeAuth` `labd` instance (zero `DevUser` / `TEST_USER_HEADER` bypass) using minted
+//!    PostgreSQL-backed Bearer API tokens (`Authorization: Bearer lab_...`) belonging to a
+//!    non-admin Member — proving 100% of `labctl` works with scoped Bearer tokens and ZERO
+//!    commands hit a `403` human-only route.
+
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use clap::{CommandFactory as _, Parser as _};
+use lab_core::{
+    CreatePackProfileRequest, CreatePackRequest, CreateRunbookRequest, ExecOutput, Image,
+    ImageKind, ImageState, PackManifest, PackOsOverrides, ProviderKind, RunbookManifest,
+    TokenScope,
+};
+use labctl::cli::{Cli, run};
+use labd::auth::{AuthMethod, CompositeAuth, CurrentUser};
+use labd::capacity::FixedProbe;
+use labd::catalog::Catalog;
+use labd::config::Config;
+use labd::db;
+use labd::images::ImageLibrary;
+use labd::images::store::{ImageRecord, insert_image};
+use labd::providers::{NodeHandle, NodeRegistry};
+use labd::test_support::{FakeProvider, roomy_host};
+use labd::{AppState, Deps};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+struct ServerGuard(JoinHandle<()>);
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+async fn run_labctl(url: &str, token: &str, args: &[&str]) -> Out {
+    let argv = ["labctl", "--url", url, "--token", token]
+        .into_iter()
+        .chain(args.iter().copied());
+    let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("args {args:?} failed: {e}"));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        run(cli, &mut out, &mut err),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("`labctl {}` timed out after 15s", args.join(" ")));
+    Out {
+        code,
+        stdout: String::from_utf8(out).unwrap(),
+        stderr: String::from_utf8(err).unwrap(),
+    }
+}
+
+/// Recursively collect every non-hidden leaf command path from `clap` (e.g. `"node inspect"`,
+/// `"software install"`, `"me"`).
+fn collect_leaf_commands(cmd: &clap::Command, prefix: &str, out: &mut BTreeSet<String>) {
+    let subs: Vec<&clap::Command> = cmd
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+        .collect();
+    if subs.is_empty() {
+        if !prefix.is_empty() {
+            out.insert(prefix.to_owned());
+        }
+        return;
+    }
+    for sub in subs {
+        let next = if prefix.is_empty() {
+            sub.get_name().to_owned()
+        } else {
+            format!("{prefix} {}", sub.get_name())
+        };
+        collect_leaf_commands(sub, &next, out);
+    }
+}
+
+#[tokio::test]
+async fn pruned_human_only_subcommands_are_absent_from_cli() {
+    // 25 pruned subcommand paths that must no longer parse.
+    let pruned: &[&[&str]] = &[
+        &["archive", "vm-1"],
+        &["restore", "vm-1"],
+        &["node", "drain", "local"],
+        &["node", "undrain", "local"],
+        &["node", "drain-vms", "local"],
+        &["node", "update", "local", "--name", "x"],
+        &["node", "revoke", "local"],
+        &["node", "remove", "local"],
+        &["node", "warm-cache", "local", "img"],
+        &["node", "token", "create"],
+        &["node", "token", "list"],
+        &[
+            "node",
+            "token",
+            "revoke",
+            "00000000-0000-4000-8000-000000000000",
+        ],
+        &["image", "add", "win11-24h2", "/tmp/win.iso"],
+        &["image", "upload", "win11-24h2", "/tmp/win.iso"],
+        &["image", "download", "virtio-win"],
+        &["image", "build", "win11-24h2"],
+        &["image", "delete", "img-1"],
+        &["image", "backup", "img-1"],
+        &["image", "backups"],
+        &["image", "restore", "/var/lib/testlab/archive/img"],
+        &["image", "log", "12345678"],
+        &["pack", "import", "test.pack.toml"],
+        &["pack", "export", "sample-pack"],
+        &["pack", "sync"],
+        &[
+            "pack",
+            "upload-artifact",
+            "sample-pack",
+            "linux",
+            "/tmp/a.bin",
+        ],
+    ];
+    for args in pruned {
+        let argv = std::iter::once("labctl").chain(args.iter().copied());
+        assert!(
+            Cli::try_parse_from(argv).is_err(),
+            "pruned human-only command `labctl {}` must not parse",
+            args.join(" ")
+        );
+    }
+
+    // 26th pruned mode: `labctl login <machine>` is now purely CLI login (`<URL>`), so passing a
+    // machine name is rejected locally as an invalid URL without calling `/api/machines/{id}/login`.
+    let cli = Cli::try_parse_from(["labctl", "login", "my-vm"]).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(cli, &mut out, &mut err).await;
+    assert_eq!(code, 1);
+    let stderr = String::from_utf8(err).unwrap();
+    assert!(
+        stderr.contains("Invalid Testlab URL"),
+        "expected invalid URL error for `labctl login my-vm`, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let test_db = db::TestDb::create().await.unwrap();
+    let config = Config {
+        data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
+        ready_timeout_secs: 0,
+        ..Config::default()
+    };
+    let pool = test_db.pool.clone();
+    db::ensure_local_node(&pool, ProviderKind::Libvirt, config.memory_reserve_mib)
+        .await
+        .unwrap();
+
+    // First user is Admin (used ONLY to seed test pack/profile/runbook fixtures in-process).
+    let (admin, _) = db::upsert_user(&pool, "admin@example.com", "Admin")
+        .await
+        .unwrap();
+    // Second user is a regular non-admin Member: proves ZERO remaining `labctl` commands require
+    // either a human session OR admin privileges.
+    let (member, _) = db::upsert_user(&pool, "member@example.com", "Member")
+        .await
+        .unwrap();
+
+    let (_, read_token) = db::create_token(
+        &pool,
+        member.id,
+        "parity-read",
+        &[TokenScope::Read],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, vm_token) = db::create_token(
+        &pool,
+        member.id,
+        "parity-vm",
+        &[TokenScope::Read, TokenScope::Vm],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, packs_token) = db::create_token(
+        &pool,
+        member.id,
+        "parity-packs",
+        &[TokenScope::Read, TokenScope::Packs],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, guest_token) = db::create_token(
+        &pool,
+        member.id,
+        "parity-guest",
+        &[TokenScope::Read, TokenScope::Guest],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let provider = Arc::new(FakeProvider::new());
+    // Hook Linux script execution for software pack + runbook + log staging + clipboard/ui-tree.
+    {
+        let installed = Arc::new(AtomicBool::new(false));
+        let prov = Arc::clone(&provider);
+        *provider.exec_handler.lock().unwrap() = Some(Arc::new(move |program, args| {
+            let ok = |s: String| {
+                Some(ExecOutput {
+                    exit_code: 0,
+                    stdout: s,
+                    stderr: String::new(),
+                })
+            };
+            let joined = format!("{program} {}", args.join(" "));
+            if joined.contains(labd::images::custom::LINUX_GENERALIZE_MARKER) {
+                return None;
+            }
+            if joined.contains("loginctl") {
+                return ok("UNLOCKED=1;LOCKED=0;GREETER=0\n".into());
+            }
+            // Staging pack log files on Linux (`GuestScriptRunner::collect_logs`).
+            if joined.contains("testlab-stage") || joined.contains("sample-pack") {
+                prov.guest_files.lock().unwrap().insert(
+                    "/tmp/testlab-stage/f-0001.bin".to_owned(),
+                    b"2026-12-12 INFO sample-pack ok\n".to_vec(),
+                );
+                return ok(
+                    r#"[{"staged":"/tmp/testlab-stage/f-0001.bin","source":"/var/log/sample-pack/app.log","size":31,"copied":31,"truncated":false,"error":null}]"#
+                        .into(),
+                );
+            }
+            // Let GuestScriptRunner's `chmod 0600` / `mkdir -p` / cleanup steps succeed without
+            // falling through to the previous pushed script.sh.
+            if joined.contains("chmod 0600") || joined.contains("chmod 600") {
+                return ok(String::new());
+            }
+            if !joined.contains("script.sh") {
+                return None;
+            }
+            // Check latest pushed script.sh inside the guest.
+            let pushed = {
+                let latest = prov
+                    .pushes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|(_, p, _)| p.ends_with("script.sh"))
+                    .map(|(_, p, _)| p.clone());
+                latest
+                    .and_then(|p| prov.guest_files.lock().unwrap().get(&p).cloned())
+                    .map(|v| String::from_utf8_lossy(&v).into_owned())
+                    .unwrap_or_default()
+            };
+            if pushed.contains("HOOK=INSTALL") {
+                installed.store(true, Ordering::SeqCst);
+                return ok("installed ok\n".into());
+            }
+            if pushed.contains("HOOK=UNINSTALL") {
+                installed.store(false, Ordering::SeqCst);
+                return ok("uninstalled ok\n".into());
+            }
+            if pushed.contains("HOOK=CHECK") {
+                if installed.load(Ordering::SeqCst) {
+                    return ok(
+                        r#"{"state":"installed","healthy":true,"version":"1.0.0","summary":"ok"}"#
+                            .into(),
+                    );
+                }
+                return Some(ExecOutput {
+                    exit_code: 3,
+                    stdout:
+                        r#"{"state":"not_installed","healthy":false,"summary":"not installed"}"#
+                            .into(),
+                    stderr: String::new(),
+                });
+            }
+            if pushed.contains("HOOK=ACTION") {
+                return ok("action ok\n".into());
+            }
+            if pushed.contains("HOOK=RUNBOOK") {
+                return ok("runbook ok\n".into());
+            }
+            None
+        }));
+    }
+
+    let nodes = Arc::new(NodeRegistry::new());
+    nodes.register(Arc::new(NodeHandle::local(
+        "local",
+        "Local",
+        provider.clone() as Arc<dyn lab_core::Provider>,
+        config.memory_reserve_mib,
+    )));
+    let lib = ImageLibrary::new(Catalog::embedded().clone(), dir.path().to_owned());
+    let state = AppState::try_new(Deps {
+        config,
+        db: pool.clone(),
+        nodes,
+        // Real production CompositeAuth — no DevUser / TEST_USER_HEADER bypass!
+        auth: Arc::new(CompositeAuth::new(pool.clone(), None)),
+        probe: Arc::new(FixedProbe::new(roomy_host())),
+        images: Arc::new(lib),
+        secrets: Arc::new(labd::secrets::SecretBox::ephemeral()),
+    })
+    .unwrap();
+    labd::lifecycle::init(&state).await.unwrap();
+
+    // Seed a ready golden image so `create` and `make-image` run end-to-end against ImageLibrary.
+    let golden_dir = dir.path().join("images/golden");
+    std::fs::create_dir_all(&golden_dir).unwrap();
+    let golden_path = golden_dir.join("ubuntu-24.04-server.qcow2");
+    std::fs::write(&golden_path, b"qcow2-stub").unwrap();
+    insert_image(
+        &state.db,
+        &ImageRecord {
+            image: Image {
+                id: Uuid::new_v4(),
+                catalog_id: "ubuntu-24.04-server".into(),
+                kind: ImageKind::Golden,
+                name: "Ubuntu Server 24.04".into(),
+                path: golden_path.to_string_lossy().into_owned(),
+                state: ImageState::Ready,
+                size_bytes: Some(10),
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: db::now(),
+                custom: None,
+                baked_packs: Vec::new(),
+            },
+            source_url: None,
+            built_from: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Seed one Linux pack, one pack profile, and one runbook in-process as an admin human session.
+    let admin_human = CurrentUser(
+        admin,
+        AuthMethod::LocalSession {
+            session_id: Uuid::new_v4(),
+        },
+        None,
+    );
+    let pack_manifest: PackManifest = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "slug": "sample-pack",
+        "name": "Sample Pack",
+        "category": "monitoring",
+        "params": [
+            { "key": "env", "label": "Env", "kind": "string", "required": true, "member_visible": true }
+        ],
+        "actions": [
+            {
+                "slug": "ping",
+                "label": "Ping",
+                "os": { "linux": { "shell": "sh", "script": "# HOOK=ACTION\necho ok" } }
+            }
+        ],
+        "os": {
+            "linux": {
+                "mode": "automatic",
+                "shell": "sh",
+                "install": { "script": "# HOOK=INSTALL\necho ok" },
+                "health_check": { "script": "# HOOK=CHECK\necho ok" },
+                "uninstall": { "script": "# HOOK=UNINSTALL\necho ok" },
+                "logs": { "paths": [{ "root": "/var/log/sample-pack", "extensions": [".log"] }] }
+            }
+        }
+    }))
+    .unwrap();
+    let pack = labd::services::packs::create_pack(
+        &state,
+        &admin_human,
+        &CreatePackRequest {
+            manifest: pack_manifest,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut params = BTreeMap::new();
+    params.insert("env".to_owned(), serde_json::json!("staging"));
+    labd::services::packs::create_profile(
+        &state,
+        &admin_human,
+        &CreatePackProfileRequest {
+            pack_id: pack.id,
+            name: "staging".into(),
+            params,
+            secrets: BTreeMap::new(),
+            os_overrides: PackOsOverrides::default(),
+            help_overrides: BTreeMap::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let rb_manifest: RunbookManifest = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "slug": "diag-check",
+        "name": "Diag Check",
+        "category": "diagnostics",
+        "os": { "linux": { "shell": "sh", "script": "# HOOK=RUNBOOK\necho ok" } }
+    }))
+    .unwrap();
+    labd::services::runbooks::create_runbook(
+        &state,
+        &admin_human,
+        &CreateRunbookRequest {
+            manifest: rb_manifest,
+            secrets: BTreeMap::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = ServerGuard(tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            labd::app(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    }));
+    let url = format!("http://{addr}");
+
+    let mut exercised = BTreeSet::<String>::new();
+    let assert_ok = |leaf: &str, o: &Out, set: &mut BTreeSet<String>| {
+        assert!(
+            !o.stderr.contains("API tokens cannot access this endpoint")
+                && !o.stderr.contains("human session"),
+            "`labctl {leaf}` hit a human-only 403 route! stderr: {}",
+            o.stderr
+        );
+        assert_eq!(
+            o.code, 0,
+            "`labctl {leaf}` failed (code {}): stdout={} stderr={}",
+            o.code, o.stdout, o.stderr
+        );
+        set.insert(leaf.to_owned());
+    };
+
+    // --- Scope enforcement sanity check (proves CompositeAuth is really active) ---
+    let unauth = run_labctl(&url, "lab_invalid_token", &["me"]).await;
+    assert_eq!(unauth.code, 1);
+
+    // --- `lab:read` commands ---
+    let login_cfg = dir.path().join("login-cfg.toml");
+    let o = run_labctl(
+        &url,
+        &read_token,
+        &["login", &url, "--config", login_cfg.to_str().unwrap()],
+    )
+    .await;
+    assert_ok("login", &o, &mut exercised);
+
+    for (leaf, args) in [
+        ("me", &["me"][..]),
+        ("capacity", &["capacity"][..]),
+        ("nodes", &["nodes"][..]),
+        ("node list", &["node", "list"][..]),
+        ("node inspect", &["node", "inspect", "local"][..]),
+        ("catalog", &["catalog"][..]),
+        ("images", &["images"][..]),
+        ("jobs", &["jobs"][..]),
+        ("net-conditions", &["net-conditions"][..]),
+        ("machines", &["machines"][..]),
+        ("pack list", &["pack", "list"][..]),
+        ("pack inspect", &["pack", "inspect", "sample-pack"][..]),
+        ("pack-profile list", &["pack-profile", "list"][..]),
+        (
+            "pack-profile inspect",
+            &["pack-profile", "inspect", "staging"][..],
+        ),
+        ("runbook list", &["runbook", "list"][..]),
+    ] {
+        let o = run_labctl(&url, &read_token, args).await;
+        assert_ok(leaf, &o, &mut exercised);
+    }
+
+    // --- `lab:vm` commands (create, lifecycle, network, snapshots, clone, make-image) ---
+    let o = run_labctl(
+        &url,
+        &vm_token,
+        &[
+            "create",
+            "parity-vm",
+            "--os",
+            "ubuntu-24.04-server",
+            "--no-clean-snapshot",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_ok("create", &o, &mut exercised);
+
+    // Verify `lab:read` token is properly scope-blocked on `lab:vm` and `lab:guest` mutations.
+    let denied_vm = run_labctl(&url, &read_token, &["stop", "parity-vm"]).await;
+    assert_eq!(denied_vm.code, 1);
+    assert!(
+        denied_vm.stderr.contains("lacks required scope 'lab:vm'"),
+        "expected scope error, got: {}",
+        denied_vm.stderr
+    );
+    let denied_guest =
+        run_labctl(&url, &read_token, &["exec", "parity-vm", "--", "/bin/true"]).await;
+    assert_eq!(denied_guest.code, 1);
+    assert!(
+        denied_guest
+            .stderr
+            .contains("lacks required scope 'lab:guest'"),
+        "expected scope error, got: {}",
+        denied_guest.stderr
+    );
+
+    // Per-machine `lab:read` commands.
+    for (leaf, args) in [
+        ("machine", &["machine", "parity-vm"][..]),
+        ("recordings", &["recordings", "parity-vm"][..]),
+        (
+            "wait-guest",
+            &["wait-guest", "parity-vm", "--timeout", "5"][..],
+        ),
+        ("software list", &["software", "list", "parity-vm"][..]),
+    ] {
+        let o = run_labctl(&url, &read_token, args).await;
+        assert_ok(leaf, &o, &mut exercised);
+    }
+
+    // `lab:vm` per-machine mutations.
+    for (leaf, args) in [
+        ("net", &["net", "parity-vm", "offline"][..]),
+        ("extend", &["extend", "parity-vm", "7d"][..]),
+        ("keep-running", &["keep-running", "parity-vm", "on"][..]),
+        ("snapshot", &["snapshot", "parity-vm", "s1", "--wait"][..]),
+        ("revert", &["revert", "parity-vm", "s1", "--wait"][..]),
+        (
+            "clone",
+            &[
+                "clone",
+                "parity-vm",
+                "parity-fork",
+                "--snapshot",
+                "s1",
+                "--wait",
+            ][..],
+        ),
+        (
+            "make-image",
+            &["make-image", "parity-vm", "Parity Base", "--wait"][..],
+        ),
+        ("hibernate", &["hibernate", "parity-vm"][..]),
+        ("start", &["start", "parity-vm"][..]),
+        ("reboot", &["reboot", "parity-vm"][..]),
+    ] {
+        let o = run_labctl(&url, &vm_token, args).await;
+        assert_ok(leaf, &o, &mut exercised);
+    }
+
+    // --- `lab:packs` commands ---
+    let log_zip = dir.path().join("pack-logs.zip");
+    for (leaf, args) in [
+        (
+            "software install",
+            &["software", "install", "parity-vm", "sample-pack"][..],
+        ),
+        (
+            "software check",
+            &["software", "check", "parity-vm", "sample-pack"][..],
+        ),
+        (
+            "software action",
+            &["software", "action", "parity-vm", "sample-pack", "ping"][..],
+        ),
+        (
+            "software logs",
+            &[
+                "software",
+                "logs",
+                "parity-vm",
+                "sample-pack",
+                "-o",
+                log_zip.to_str().unwrap(),
+            ][..],
+        ),
+        (
+            "runbook run",
+            &["runbook", "run", "parity-vm", "diag-check"][..],
+        ),
+        (
+            "software uninstall",
+            &["software", "uninstall", "parity-vm", "sample-pack"][..],
+        ),
+    ] {
+        let o = run_labctl(&url, &packs_token, args).await;
+        assert_ok(leaf, &o, &mut exercised);
+    }
+
+    // --- `lab:guest` commands ---
+    let shot_path = dir.path().join("shot.png");
+    let push_src = dir.path().join("push.txt");
+    std::fs::write(&push_src, b"bearer-cp-test").unwrap();
+    let pull_dst = dir.path().join("pull.txt");
+    for (leaf, args) in [
+        ("exec", &["exec", "parity-vm", "--", "/bin/echo", "hi"][..]),
+        (
+            "screenshot",
+            &["screenshot", "parity-vm", "-o", shot_path.to_str().unwrap()][..],
+        ),
+        (
+            "cp",
+            &[
+                "cp",
+                push_src.to_str().unwrap(),
+                "parity-vm:/tmp/parity.txt",
+            ][..],
+        ),
+        (
+            "cp",
+            &[
+                "cp",
+                "parity-vm:/tmp/parity.txt",
+                pull_dst.to_str().unwrap(),
+            ][..],
+        ),
+        ("unlock", &["unlock", "parity-vm"][..]),
+        ("send-keys", &["send-keys", "parity-vm", "Enter"][..]),
+        ("mouse", &["mouse", "parity-vm", "click", "0", "0"][..]),
+    ] {
+        let o = run_labctl(&url, &guest_token, args).await;
+        assert_ok(leaf, &o, &mut exercised);
+    }
+
+    // Linux `ui-tree` and `clipboard` run base64-encoded interactive session wrappers; stub their
+    // guest responses explicitly just like `labd::tests::guest_ops`.
+    *provider.exec_handler.lock().unwrap() = Some(Arc::new(|_, _| {
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: "TESTLAB_UITREE_JSON:{\"windows\":[],\"elements\":[],\"truncated\":false}\n"
+                .into(),
+            stderr: String::new(),
+        })
+    }));
+    let o = run_labctl(&url, &guest_token, &["ui-tree", "parity-vm"]).await;
+    assert_ok("ui-tree", &o, &mut exercised);
+
+    *provider.exec_handler.lock().unwrap() = Some(Arc::new(|_, _| {
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: "TESTLAB_CLIP_B64:aGVsbG8=\n".into(),
+            stderr: String::new(),
+        })
+    }));
+    for (leaf, args) in [
+        (
+            "clipboard set",
+            &["clipboard", "parity-vm", "set", "hello"][..],
+        ),
+        ("clipboard get", &["clipboard", "parity-vm", "get"][..]),
+    ] {
+        let o = run_labctl(&url, &guest_token, args).await;
+        assert_ok(leaf, &o, &mut exercised);
+    }
+    *provider.exec_handler.lock().unwrap() = None;
+
+    // --- Remaining `lab:vm` lifecycle commands: stop, resize, delete ---
+    let o = run_labctl(&url, &vm_token, &["stop", "parity-vm", "--force"]).await;
+    assert_ok("stop", &o, &mut exercised);
+
+    let o = run_labctl(
+        &url,
+        &vm_token,
+        &["resize", "parity-vm", "--cpus", "3", "--wait"],
+    )
+    .await;
+    assert_ok("resize", &o, &mut exercised);
+
+    let o = run_labctl(&url, &vm_token, &["delete", "parity-vm", "--yes", "--wait"]).await;
+    assert_ok("delete", &o, &mut exercised);
+
+    // Exhaustiveness guard: EVERY non-local leaf command in `Cli::command()` must have been
+    // exercised against `CompositeAuth` above, so future CLI additions can never drift into 403.
+    let mut all_leaves = BTreeSet::new();
+    collect_leaf_commands(&Cli::command(), "", &mut all_leaves);
+    for local_only in ["doctor", "migrate-storage", "mcp"] {
+        assert!(
+            all_leaves.remove(local_only),
+            "expected local command `{local_only}` in CLI"
+        );
+    }
+    assert_eq!(
+        exercised, all_leaves,
+        "every API-backed labctl leaf command must be verified against CompositeAuth Bearer tokens"
+    );
+}

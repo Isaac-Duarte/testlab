@@ -3,9 +3,9 @@
 use std::fmt::Write as _;
 
 use lab_core::{
-    CatalogResponse, ConsoleRecording, CreateJoinTokenResponse, HostCapacity, Image, ImageState,
-    Job, Machine, MachineLogin, MachinePackDetail, NodeInfo, NodeJoinTokenInfo, PackProfile,
-    RunbookScript, Snapshot, SoftwarePack, SoftwarePackSummary, User,
+    CatalogResponse, ConsoleRecording, HostCapacity, Image, ImageState, Job, Machine,
+    MachinePackDetail, NodeInfo, PackProfile, RunbookScript, Snapshot, SoftwarePack,
+    SoftwarePackSummary, User,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -71,11 +71,6 @@ pub fn kv(pairs: &[(&str, String)]) -> String {
 
 pub fn short_id(id: &uuid::Uuid) -> String {
     id.to_string()[..8].to_owned()
-}
-
-/// First 12 Unicode scalar values of a digest string (UTF-8 safe, never slices mid-codepoint).
-pub fn short_sha(s: &str) -> String {
-    s.chars().take(12).collect()
 }
 
 pub fn mib(m: u64) -> String {
@@ -276,11 +271,10 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
     if let Some(a) = &m.archive {
         let _ = writeln!(
             out,
-            "Archived {} in {} ({}). Bring it back with `labctl restore {}`.",
+            "Archived {} in {} ({}). Restore it from the Machines page in the web portal.",
             when(&a.archived_at),
             a.path,
             bytes(Some(a.size_bytes)),
-            m.name
         );
         if !a.snapshots.is_empty() {
             let _ = writeln!(
@@ -597,70 +591,6 @@ pub fn node_detail(n: &NodeInfo) -> String {
     kv(&pairs)
 }
 
-/// Output of `labctl node token create`.
-pub fn join_token_created(resp: &CreateJoinTokenResponse, base_url: &str) -> String {
-    let mut out = kv(&[
-        ("Token ID", resp.token.id.to_string()),
-        ("Prefix", resp.token.token_prefix.clone()),
-        (
-            "Suggested name",
-            or_dash(resp.token.suggested_name.as_deref()),
-        ),
-        (
-            "Provider",
-            resp.token
-                .expected_provider
-                .as_ref()
-                .map_or_else(|| "any".into(), label),
-        ),
-        ("Expires", when(&resp.token.expires_at)),
-        ("Secret", resp.secret.clone()),
-    ]);
-    let _ = writeln!(
-        out,
-        "\nRun on the worker host (secret shown once):\n  lab-node join {base_url} --token {}",
-        resp.secret
-    );
-    out
-}
-
-/// Table output for `labctl node token list`.
-pub fn join_tokens(tokens: &[NodeJoinTokenInfo]) -> String {
-    if tokens.is_empty() {
-        return "No join tokens. Mint one with `labctl node token create`.\n".into();
-    }
-    let now = OffsetDateTime::now_utc();
-    let rows: Vec<Vec<String>> = tokens
-        .iter()
-        .map(|t| {
-            let state = if t.used_at.is_some() {
-                match &t.used_by_node_id {
-                    Some(n) => format!("used ({n})"),
-                    None => "used".into(),
-                }
-            } else if t.expires_at <= now {
-                "expired".into()
-            } else {
-                "active".into()
-            };
-            vec![
-                t.id.to_string(),
-                t.token_prefix.clone(),
-                or_dash(t.suggested_name.as_deref()),
-                t.expected_provider
-                    .as_ref()
-                    .map_or_else(|| "any".into(), label),
-                state,
-                when(&t.expires_at),
-            ]
-        })
-        .collect();
-    table(
-        &["ID", "PREFIX", "NAME", "PROVIDER", "STATE", "EXPIRES"],
-        &rows,
-    )
-}
-
 fn gb(b: u64) -> String {
     format!("{:.1} GB", b as f64 / 1e9)
 }
@@ -737,29 +667,9 @@ pub fn bytes(n: Option<u64>) -> String {
     }
 }
 
-pub fn image_backups(bs: &[lab_core::ImageBackup]) -> String {
-    if bs.is_empty() {
-        return "No golden-image backups yet. Make one with `labctl image backup <image>`.\n"
-            .into();
-    }
-    let rows: Vec<Vec<String>> = bs
-        .iter()
-        .map(|b| {
-            vec![
-                b.name.clone(),
-                b.catalog_id.clone(),
-                bytes(Some(b.size_bytes)),
-                when(&b.created_at),
-                b.path.clone(),
-            ]
-        })
-        .collect();
-    table(&["IMAGE", "CATALOG", "SIZE", "BACKED UP", "PATH"], &rows)
-}
-
 pub fn images(is: &[Image]) -> String {
     if is.is_empty() {
-        return "No images yet. See `labctl catalog`, then `labctl image add|download|build`.\n"
+        return "No images yet. See `labctl catalog`, then add or build images on the Images page in the web portal.\n"
             .into();
     }
     let rows: Vec<Vec<String>> = is
@@ -1047,19 +957,6 @@ pub fn runbooks(rbs: &[RunbookScript]) -> String {
     table(&["ID", "SLUG", "NAME", "CATEGORY", "OS", "SOURCE"], &rows)
 }
 
-pub fn login(m: &Machine, l: &MachineLogin) -> String {
-    let mut out = kv(&[
-        ("Machine", m.name.clone()),
-        ("Host name", l.hostname.clone()),
-        ("User", l.username.clone()),
-        ("Password", l.password.clone()),
-    ]);
-    if let Some(ip) = &m.ip_address {
-        let _ = writeln!(out, "Address:   {ip}");
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1320,15 +1217,5 @@ Member since: 1970-01-01 00:00Z
         assert!(out.contains("H1     H2"));
         assert!(out.contains("short\n"));
         assert!(out.contains("alpha  beta  extra-col-wider-than-nothing  col4\n"));
-    }
-
-    #[test]
-    fn short_sha_handles_multibyte_utf8_without_panicking() {
-        assert_eq!(short_sha("0123456789abcdef"), "0123456789ab");
-        assert_eq!(short_sha("abc"), "abc");
-        // 3-byte UTF-8 characters straddling byte index 12 must not panic.
-        let non_ascii = "日本語テスト文字列あいうえおかき";
-        assert_eq!(short_sha(non_ascii).chars().count(), 12);
-        assert_eq!(short_sha(non_ascii), "日本語テスト文字列あいう");
     }
 }

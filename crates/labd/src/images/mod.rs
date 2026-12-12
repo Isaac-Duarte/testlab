@@ -443,7 +443,7 @@ impl ImageLibrary {
             return Err(LabError::invalid(
                 format!("{} can't be downloaded automatically", entry.name()),
                 Some(src.hint.as_deref().unwrap_or(
-                    "Download it manually, copy it to the host and register it with `labctl image add`.",
+                    "Download it manually, then upload or register it on the Images page.",
                 )),
             ));
         };
@@ -670,7 +670,7 @@ impl ImageLibrary {
                     "{} images are cloned directly, so they must be downloaded by Testlab",
                     entry.name()
                 ),
-                Some("Use `labctl image download` instead."),
+                Some("Download it from the Images page instead."),
             ));
         }
         let guard = self.claim(st, catalog_id, Activity::Checking)?;
@@ -836,13 +836,21 @@ impl ImageLibrary {
         let mut virtio = None;
         let mut build_inputs = vec![iso.image.id];
         for need in &o.needs {
-            let r = self.ready(&st.db, need, ImageKind::Iso).await?.ok_or_else(|| {
-                let name = self.catalog.entry(need).map_or(need.as_str(), |e| e.name());
-                LabError::invalid(
-                    format!("Building {} needs the {name} disc, which isn't in the library yet", o.name),
-                    Some(&format!("Run `labctl image download {need}`, or register a copy you have with `labctl image add {need} /path/to/file.iso`.")),
-                )
-            })?;
+            let r = self
+                .ready(&st.db, need, ImageKind::Iso)
+                .await?
+                .ok_or_else(|| {
+                    let name = self.catalog.entry(need).map_or(need.as_str(), |e| e.name());
+                    LabError::invalid(
+                        format!(
+                            "Building {} needs the {name} disc, which isn't in the library yet",
+                            o.name
+                        ),
+                        Some(&format!(
+                            "Download or upload `{need}` on the Images page first."
+                        )),
+                    )
+                })?;
             build_inputs.push(r.image.id);
             if need == "virtio-win" {
                 virtio = Some(r);
@@ -973,7 +981,7 @@ impl ImageLibrary {
                         o.name, base_entry.name
                     ),
                     Some(&format!(
-                        "Download it first on the Images page (`labctl image download {}`).",
+                        "Download {} first on the Images page.",
                         base_entry.id
                     )),
                 )

@@ -116,10 +116,8 @@ async fn desktop_catalog_entry_explains_what_it_needs() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert!(
-        v["hint"]
-            .as_str()
-            .unwrap()
-            .contains("labctl image download ubuntu-24.04-server"),
+        v["hint"].as_str().unwrap().contains("ubuntu-24.04-server")
+            && v["hint"].as_str().unwrap().contains("Images page"),
         "{v}"
     );
     fake_golden(&l, SERVER).await;

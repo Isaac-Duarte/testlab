@@ -61,7 +61,7 @@
   <rect x="306" y="148" width="112" height="18" rx="9" fill="#2e2410"/>
   <text x="315" y="160.5" class="sans pill" fill="#f7c866">Human Admin Only</text>
 
-  <text x="58" y="190" class="mono code" fill="#e4e4e7">labctl node token create --name kvm-2 --ttl 15m</text>
+  <text x="58" y="190" class="mono code" fill="#e4e4e7">Web UI: Admin → Nodes → Add Node (15m TTL)</text>
   <text x="58" y="212" class="sans body">• Generates 256-bit single-use token:</text>
   <text x="70" y="230" class="mono code" fill="#f7c866">labjoin_&lt;8hex&gt;_&lt;32B secret&gt;</text>
   <text x="58" y="252" class="sans body">• Stores only SHA-256 in Postgres node_join_tokens</text>

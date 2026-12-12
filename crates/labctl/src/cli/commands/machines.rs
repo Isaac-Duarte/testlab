@@ -162,6 +162,25 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         count,
         wait,
     } = args;
+    if let Some(n) = count
+        && !(1..=10).contains(&n)
+    {
+        return Err(ClientError::local(
+            format!("--count must be between 1 and 10 (got {n})"),
+            Some("Omit --count for a single machine, or pass --count 2..=10 for a batch."),
+        ));
+    }
+    let custom_resources = if let (Some(c), Some(m), Some(d)) = (cpus, memory_gib, disk_gib) {
+        let memory_mib = m.checked_mul(1024).ok_or_else(|| {
+            ClientError::local(
+                format!("--memory-gib {m} is too large"),
+                Some("Pass memory in GiB (e.g. --memory-gib 8)."),
+            )
+        })?;
+        Some(serde_json::json!({ "vcpus": c, "memory_mib": memory_mib, "disk_gib": d }))
+    } else {
+        None
+    };
     let (catalog, _) = ctx.client.catalog().await?;
     let base_image = match &image {
         Some(q) => {
@@ -217,9 +236,8 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         "size": size_value,
         "take_clean_snapshot": !no_clean_snapshot,
     });
-    if let (Some(c), Some(m), Some(d)) = (cpus, memory_gib, disk_gib) {
-        body["resources"] =
-            serde_json::json!({ "vcpus": c, "memory_mib": m * 1024, "disk_gib": d });
+    if let Some(resources) = custom_resources {
+        body["resources"] = resources;
     }
     if let Some(i) = &base_image {
         body["base_image_id"] = serde_json::json!(i.id);
@@ -266,11 +284,20 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         return Ok(());
     }
     let mut failed = Vec::new();
+    let mut final_created = Vec::with_capacity(created.len());
     for c in &created {
         let job = ctx.client.wait_job(c.job.id, BUILD_WAIT_TIMEOUT).await?;
+        let refreshed_machine = if job.state == JobState::Succeeded {
+            ctx.client
+                .machine(c.machine.id)
+                .await
+                .map_or_else(|_| c.machine.clone(), |(m, _)| m)
+        } else {
+            c.machine.clone()
+        };
         if job.state == JobState::Succeeded {
             if !ctx.json {
-                let _ = writeln!(ctx.out, "{}: ready.", c.machine.name);
+                let _ = writeln!(ctx.out, "{}: ready.", refreshed_machine.name);
             }
         } else {
             let why = job
@@ -278,13 +305,18 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
                 .as_ref()
                 .map_or_else(|| render::label(&job.state), |e| e.message.clone());
             if !ctx.json {
-                let _ = writeln!(ctx.out, "{}: failed: {why}", c.machine.name);
+                let _ = writeln!(ctx.out, "{}: failed: {why}", refreshed_machine.name);
             }
-            failed.push(c.machine.name.clone());
+            failed.push(refreshed_machine.name.clone());
         }
+        final_created.push(lab_core::CreateMachineResponse {
+            machine: refreshed_machine,
+            job,
+        });
     }
     if ctx.json {
-        ctx.emit(&raw, String::new());
+        let final_raw = serde_json::to_value(&final_created).unwrap_or(Value::Null);
+        ctx.emit(&final_raw, String::new());
     }
     if !failed.is_empty() {
         return Err(ClientError::local(

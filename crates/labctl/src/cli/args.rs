@@ -7,8 +7,6 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use crate::client::DEFAULT_URL;
-
 const AUTH_HELP: &str = "\
 Authentication:
   labctl authenticates to labd using a scoped Bearer API token (minted in the Testlab web
@@ -33,8 +31,8 @@ Exit codes: 0 = OK. doctor: 1 = warnings only, 2 = at least one failure.
 #[command(name = "labctl", version, after_long_help = AUTH_HELP)]
 pub struct Cli {
     /// labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`).
-    #[arg(long, global = true, env = "LABCTL_URL", default_value = DEFAULT_URL)]
-    pub url: String,
+    #[arg(long, global = true, env = "LABCTL_URL")]
+    pub url: Option<String>,
     /// Scoped Bearer API token (`Authorization: Bearer ...`).
     #[arg(long, global = true, env = "LABCTL_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
@@ -76,8 +74,9 @@ pub enum CliExecShell {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Check that this host is ready for Testlab (KVM, libvirt, TPM, Cloudflare Access, disk...),
-    /// with a "Fix:" line for anything that isn't.
+    /// Check that this controller host is ready for Testlab (storage, Cloudflare Access, Docker,
+    /// `labd` health...), with a "Fix:" line for anything that isn't. For hypervisor checks on
+    /// compute workers, run `lab-node doctor`.
     ///
     /// Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run it with sudo
     /// to also verify Docker's firewall rules.

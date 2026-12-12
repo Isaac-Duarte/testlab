@@ -40,9 +40,27 @@ pub(super) async fn guest_act<T: ApiTransport + ?Sized>(
         Ok(m) => m,
         Err(r) => return r,
     };
+    let mut settle = args.settle;
+    if let Some(cap_secs) = config.max_sync_wait_secs() {
+        let cap_ms = u32::try_from(cap_secs.saturating_mul(1000))
+            .unwrap_or(u32::MAX)
+            .max(100);
+        let step_wait_ms: u32 = args.steps.iter().fold(0u32, |acc, step| {
+            let extra = match step {
+                GuestActStep::Sleep { ms } => *ms,
+                GuestActStep::HoldKey { hold_ms, .. } => *hold_ms,
+                _ => 0,
+            };
+            acc.saturating_add(extra)
+        });
+        if let Some(ref mut s) = settle {
+            let remaining = cap_ms.saturating_sub(step_wait_ms).max(100);
+            s.timeout_ms = Some(s.effective_timeout_ms().min(remaining));
+        }
+    }
     let req = GuestActRequest {
         steps: args.steps,
-        settle: args.settle,
+        settle,
         include_screenshot: args.include_screenshot,
         max_long_edge: args.max_long_edge,
         format: args.format,

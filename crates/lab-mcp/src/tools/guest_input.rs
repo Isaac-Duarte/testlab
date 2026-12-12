@@ -17,8 +17,6 @@ use crate::transport::{ApiClient, ApiTransport};
 #[serde(deny_unknown_fields)]
 struct GuestUnlockArgs {
     machine: String,
-    #[serde(default, rename = "intent")]
-    _intent: Option<String>,
 }
 
 pub(super) async fn guest_unlock<T: ApiTransport + ?Sized>(
@@ -196,8 +194,6 @@ pub(super) async fn guest_mouse<T: ApiTransport + ?Sized>(
 #[serde(deny_unknown_fields)]
 struct GuestReleaseInputsArgs {
     machine: String,
-    #[serde(default, rename = "intent")]
-    _intent: Option<String>,
 }
 
 pub(super) async fn guest_release_inputs<T: ApiTransport + ?Sized>(
@@ -230,8 +226,6 @@ struct GuestClipboardArgs {
     action: ClipboardAction,
     text: Option<String>,
     paste: Option<bool>,
-    #[serde(default, rename = "intent")]
-    _intent: Option<String>,
 }
 
 pub(super) async fn guest_clipboard<T: ApiTransport + ?Sized>(

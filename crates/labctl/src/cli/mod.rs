@@ -57,26 +57,66 @@ fn load_user_config() -> UserConfig {
         .unwrap_or_default()
 }
 
-fn build_client(cli: &Cli) -> Result<Client, crate::client::ClientError> {
-    let file_cfg = load_user_config();
-    let url = if cli.url == DEFAULT_URL
-        && std::env::var_os("LABCTL_URL").is_none()
-        && let Some(u) = file_cfg.url
-        && !u.trim().is_empty()
-    {
-        u
-    } else {
-        cli.url.clone()
-    };
+/// Normalized `(scheme, host, port)` origin tuple for comparing two HTTP(S) URLs.
+fn normalized_origin(raw: &str) -> Option<(String, String, u16)> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some((scheme, host, port))
+}
+
+fn origins_match(a: &str, b: &str) -> bool {
+    match (normalized_origin(a), normalized_origin(b)) {
+        (Some(oa), Some(ob)) => oa == ob,
+        _ => false,
+    }
+}
+
+fn resolve_connection(cli: &Cli, file_cfg: UserConfig) -> (String, ClientAuth) {
+    let cli_url = cli
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let cfg_url = file_cfg
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let url = cli_url
+        .or_else(|| cfg_url.clone())
+        .unwrap_or_else(|| DEFAULT_URL.to_owned());
+
+    // Only attach saved credentials from `config.toml` when the target URL's normalized origin
+    // matches `file_cfg.url`, preventing credential leakage to unrelated `--url` hosts.
+    let use_saved_creds = cfg_url
+        .as_deref()
+        .is_some_and(|saved| origins_match(&url, saved));
     let auth = ClientAuth {
-        token: cli.token.clone().or(file_cfg.token),
-        cf_client_id: cli.cf_client_id.clone().or(file_cfg.cf_access_client_id),
-        cf_client_secret: cli
-            .cf_client_secret
+        token: cli
+            .token
             .clone()
-            .or(file_cfg.cf_access_client_secret),
+            .or_else(|| use_saved_creds.then_some(file_cfg.token).flatten()),
+        cf_client_id: cli.cf_client_id.clone().or_else(|| {
+            use_saved_creds
+                .then_some(file_cfg.cf_access_client_id)
+                .flatten()
+        }),
+        cf_client_secret: cli.cf_client_secret.clone().or_else(|| {
+            use_saved_creds
+                .then_some(file_cfg.cf_access_client_secret)
+                .flatten()
+        }),
         ca_cert: file_cfg.ca_cert,
     };
+    (url, auth)
+}
+
+fn build_client(cli: &Cli) -> Result<Client, crate::client::ClientError> {
+    let (url, auth) = resolve_connection(cli, load_user_config());
     Client::with_auth(&url, auth)
 }
 
@@ -94,7 +134,11 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             library_mount: get("library_mount"),
             archive_dir: get("archive_dir"),
             archive_mount: get("archive_mount"),
-            labd_url: cli.url.clone(),
+            labd_url: cli
+                .url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_URL.to_owned()),
             cf_team_domain: probe::cf_team_domain_from_toml(&text),
         };
         return commands::host::run_doctor(&opts, cli.json, out).await;
@@ -181,5 +225,135 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             let _ = ctx.err.write_all(e.render().as_bytes());
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+
+    fn prod_config() -> UserConfig {
+        UserConfig {
+            url: Some("https://testlab.example.com".into()),
+            token: Some("lab_prod_secret".into()),
+            cf_access_client_id: Some("cf-id-prod".into()),
+            cf_access_client_secret: Some("cf-secret-prod".into()),
+            ca_cert: None,
+        }
+    }
+
+    #[test]
+    fn explicit_default_url_overrides_config_toml_and_isolates_creds() {
+        let cli = Cli::try_parse_from(["labctl", "--url", DEFAULT_URL, "me"]).unwrap();
+        let (url, auth) = resolve_connection(&cli, prod_config());
+        assert_eq!(url, DEFAULT_URL);
+        assert!(
+            auth.token.is_none(),
+            "saved prod token must not attach to --url {DEFAULT_URL}"
+        );
+        assert!(auth.cf_client_id.is_none());
+        assert!(auth.cf_client_secret.is_none());
+    }
+
+    #[test]
+    fn omitted_url_uses_config_toml_and_attaches_saved_creds() {
+        let cli = Cli::try_parse_from(["labctl", "me"]).unwrap();
+        let (url, auth) = resolve_connection(&cli, prod_config());
+        assert_eq!(url, "https://testlab.example.com");
+        assert_eq!(auth.token.as_deref(), Some("lab_prod_secret"));
+        assert_eq!(auth.cf_client_id.as_deref(), Some("cf-id-prod"));
+        assert_eq!(auth.cf_client_secret.as_deref(), Some("cf-secret-prod"));
+    }
+
+    #[test]
+    fn omitted_url_and_empty_config_falls_back_to_default_url() {
+        let cli = Cli::try_parse_from(["labctl", "me"]).unwrap();
+        let (url, auth) = resolve_connection(&cli, UserConfig::default());
+        assert_eq!(url, DEFAULT_URL);
+        assert!(auth.token.is_none());
+    }
+
+    #[test]
+    fn normalized_origin_match_loads_saved_creds_and_rejects_mismatched_origin() {
+        // Same origin (uppercase host, explicit default port 443, trailing slash) -> loads saved creds.
+        let same =
+            Cli::try_parse_from(["labctl", "--url", "https://TESTLAB.EXAMPLE.COM:443/", "me"])
+                .unwrap();
+        let (_, auth) = resolve_connection(&same, prod_config());
+        assert_eq!(auth.token.as_deref(), Some("lab_prod_secret"));
+        assert_eq!(auth.cf_client_id.as_deref(), Some("cf-id-prod"));
+        assert_eq!(auth.cf_client_secret.as_deref(), Some("cf-secret-prod"));
+
+        // Different scheme (http vs https) -> must NOT attach saved creds.
+        let diff_scheme =
+            Cli::try_parse_from(["labctl", "--url", "http://testlab.example.com", "me"]).unwrap();
+        let (_, auth) = resolve_connection(&diff_scheme, prod_config());
+        assert!(auth.token.is_none());
+        assert!(auth.cf_client_id.is_none());
+        assert!(auth.cf_client_secret.is_none());
+
+        // Different host -> must NOT attach saved creds, but explicit CLI flags still apply.
+        let diff_host = Cli::try_parse_from([
+            "labctl",
+            "--url",
+            "https://staging.example.com",
+            "--token",
+            "lab_staging",
+            "me",
+        ])
+        .unwrap();
+        let (url, auth) = resolve_connection(&diff_host, prod_config());
+        assert_eq!(url, "https://staging.example.com");
+        assert_eq!(auth.token.as_deref(), Some("lab_staging"));
+        assert!(auth.cf_client_id.is_none());
+        assert!(auth.cf_client_secret.is_none());
+    }
+
+    #[tokio::test]
+    async fn cross_origin_cli_url_never_sends_saved_credentials_over_http() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::{Router, routing::get};
+
+        let leaked = Arc::new(AtomicUsize::new(0));
+        let leaked_srv = Arc::clone(&leaked);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/api/catalog",
+            get(move |headers: HeaderMap| {
+                let leaked = Arc::clone(&leaked_srv);
+                async move {
+                    if headers.contains_key("authorization")
+                        || headers.contains_key("cf-access-client-id")
+                        || headers.contains_key("cf-access-client-secret")
+                    {
+                        leaked.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (StatusCode::OK, r#"{"os":[],"presets":[],"media":[]}"#)
+                }
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let target_url = format!("http://{addr}");
+        let cli = Cli::try_parse_from(["labctl", "--url", &target_url, "catalog"]).unwrap();
+        let (url, auth) = resolve_connection(&cli, prod_config());
+        assert_eq!(url, target_url);
+        let client = Client::with_auth(&url, auth).unwrap();
+        client.catalog().await.unwrap();
+        assert_eq!(
+            leaked.load(Ordering::SeqCst),
+            0,
+            "saved credentials from another origin must never be sent over HTTP"
+        );
+        srv.abort();
     }
 }

@@ -482,6 +482,20 @@ async fn new_cua_tools_dispatch_to_pinned_rest_routes_with_structured_outputs() 
                 assert_eq!(body, Some(&json!({})));
                 return Ok(json!({ "stopped": true }));
             }
+            if method == HttpMethod::Get && path == format!("/api/machines/{mid}/recordings") {
+                return Ok(json!([{
+                    "id": rec_id,
+                    "machine_id": mid,
+                    "machine_name": "cua-vm",
+                    "started_by": "alice@example.com",
+                    "started_at": "2026-01-01T00:00:00Z",
+                    "ended_at": null,
+                    "duration_secs": null,
+                    "size_bytes": 128,
+                    "protocol": "vnc",
+                    "capped": false
+                }]));
+            }
             if method == HttpMethod::Get && path == format!("/api/recordings/{rec_id}/trajectory") {
                 return Ok(json!([{
                     "seq": 1,
@@ -808,4 +822,445 @@ async fn guest_act_marks_failed_step_as_is_error_while_returning_fail_fast_scree
     let sc = res.structured_content.unwrap();
     assert_eq!(sc["steps_executed"], 1);
     assert_eq!(sc["failed_step"], 1);
+}
+
+#[tokio::test]
+async fn job_tools_enforce_prefix_and_non_imported_isolation() {
+    let ok_mid = Uuid::new_v4();
+    let foreign_mid = Uuid::new_v4();
+    let imported_mid = Uuid::new_v4();
+
+    let ok_machine = sample_machine(ok_mid, "e2e-web");
+    let foreign_machine = sample_machine(foreign_mid, "prod-db");
+    let mut imported_machine = sample_machine(imported_mid, "e2e-imported");
+    imported_machine.imported = true;
+
+    let ok_job_id = Uuid::new_v4();
+    let foreign_job_id = Uuid::new_v4();
+    let imported_job_id = Uuid::new_v4();
+    let orphan_job_id = Uuid::new_v4();
+
+    let make_job = |id: Uuid, mid: Option<Uuid>| {
+        json!({
+            "id": id,
+            "kind": "start_machine",
+            "state": "succeeded",
+            "machine_id": mid,
+            "user_id": Uuid::nil(),
+            "message": "done",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        })
+    };
+
+    let transport = MockTransport::new(
+        Box::new(move |method, path, _| {
+            if method == HttpMethod::Get && path == format!("/api/machines/{ok_mid}") {
+                return Ok(serde_json::to_value(&ok_machine).unwrap());
+            }
+            if method == HttpMethod::Get && path == format!("/api/machines/{foreign_mid}") {
+                return Ok(serde_json::to_value(&foreign_machine).unwrap());
+            }
+            if method == HttpMethod::Get && path == format!("/api/machines/{imported_mid}") {
+                return Ok(serde_json::to_value(&imported_machine).unwrap());
+            }
+            if method == HttpMethod::Get && path == format!("/api/jobs/{ok_job_id}") {
+                return Ok(make_job(ok_job_id, Some(ok_mid)));
+            }
+            if method == HttpMethod::Get && path == format!("/api/jobs/{foreign_job_id}") {
+                return Ok(make_job(foreign_job_id, Some(foreign_mid)));
+            }
+            if method == HttpMethod::Get && path == format!("/api/jobs/{imported_job_id}") {
+                return Ok(make_job(imported_job_id, Some(imported_mid)));
+            }
+            if method == HttpMethod::Get && path == format!("/api/jobs/{orphan_job_id}") {
+                return Ok(make_job(orphan_job_id, None));
+            }
+            if method == HttpMethod::Get && path.starts_with(&format!("/api/jobs/{ok_job_id}/log"))
+            {
+                return Ok(json!([]));
+            }
+            if method == HttpMethod::Post && path == format!("/api/jobs/{ok_job_id}/cancel") {
+                return Ok(make_job(ok_job_id, Some(ok_mid)));
+            }
+            panic!("disallowed or unexpected API call: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let prefixed = McpConfig::new(Some("e2e-".into())).unwrap();
+    let unprefixed = McpConfig::default();
+
+    for tool in ["get_job", "get_job_logs", "wait_for_job", "cancel_job"] {
+        // Out-of-prefix job refused under --prefix.
+        let r = call_tool(
+            &transport,
+            &prefixed,
+            tool,
+            json!({ "job_id": foreign_job_id.to_string() }),
+        )
+        .await;
+        assert!(r.is_error, "{tool} must reject out-of-prefix job");
+
+        // Orphan (no machine_id) job refused under --prefix.
+        let r = call_tool(
+            &transport,
+            &prefixed,
+            tool,
+            json!({ "job_id": orphan_job_id.to_string() }),
+        )
+        .await;
+        assert!(
+            r.is_error,
+            "{tool} must reject non-machine job under prefix"
+        );
+
+        // Imported-VM job refused even WITHOUT --prefix!
+        let r = call_tool(
+            &transport,
+            &unprefixed,
+            tool,
+            json!({ "job_id": imported_job_id.to_string() }),
+        )
+        .await;
+        assert!(r.is_error, "{tool} must reject imported-VM job");
+
+        // In-prefix non-imported machine job succeeds.
+        let r = call_tool(
+            &transport,
+            &prefixed,
+            tool,
+            json!({ "job_id": ok_job_id.to_string() }),
+        )
+        .await;
+        assert!(!r.is_error, "{tool} should allow in-prefix job: {r:?}");
+    }
+}
+
+#[tokio::test]
+async fn get_trajectory_by_recording_id_enforces_prefix_and_non_imported_isolation() {
+    let ok_mid = Uuid::new_v4();
+    let foreign_mid = Uuid::new_v4();
+    let imported_mid = Uuid::new_v4();
+
+    let ok_machine = sample_machine(ok_mid, "e2e-web");
+    let foreign_machine = sample_machine(foreign_mid, "prod-db");
+    let mut imported_machine = sample_machine(imported_mid, "e2e-imported");
+    imported_machine.imported = true;
+
+    let ok_rec = Uuid::new_v4();
+    let foreign_rec = Uuid::new_v4();
+    let imported_rec = Uuid::new_v4();
+
+    let machines = vec![ok_machine, foreign_machine, imported_machine];
+
+    let transport = MockTransport::new(
+        Box::new(move |method, path, _| {
+            if method == HttpMethod::Get && path.starts_with("/api/machines?all=true") {
+                return Ok(serde_json::to_value(&machines).unwrap());
+            }
+            if method == HttpMethod::Get && path == format!("/api/machines/{ok_mid}/recordings") {
+                return Ok(json!([{
+                    "id": ok_rec,
+                    "machine_id": ok_mid,
+                    "machine_name": "e2e-web",
+                    "started_by": "alice@example.com",
+                    "started_at": "2026-01-01T00:00:00Z",
+                    "ended_at": null,
+                    "duration_secs": null,
+                    "size_bytes": 64,
+                    "protocol": "vnc",
+                    "capped": false
+                }]));
+            }
+            if method == HttpMethod::Get && path == format!("/api/recordings/{ok_rec}/trajectory") {
+                return Ok(json!([{
+                    "seq": 1,
+                    "ts_ms": 1_733_961_600_000_i64,
+                    "actor": "lab_1234",
+                    "tool": "guest_act",
+                    "intent": "ok",
+                    "args_redacted": {},
+                    "settled": true
+                }]));
+            }
+            if method == HttpMethod::Get
+                && path == format!("/api/machines/{foreign_mid}/recordings")
+            {
+                return Ok(json!([{
+                    "id": foreign_rec,
+                    "machine_id": foreign_mid,
+                    "machine_name": "prod-db",
+                    "started_by": "alice@example.com",
+                    "started_at": "2026-01-01T00:00:00Z",
+                    "ended_at": null,
+                    "duration_secs": null,
+                    "size_bytes": 64,
+                    "protocol": "vnc",
+                    "capped": false
+                }]));
+            }
+            panic!("disallowed or unexpected API call: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let prefixed = McpConfig::new(Some("e2e-".into())).unwrap();
+    let unprefixed = McpConfig::default();
+
+    // Out-of-prefix recording rejected without touching /api/recordings/{foreign_rec}/trajectory.
+    let r = call_tool(
+        &transport,
+        &prefixed,
+        "get_trajectory",
+        json!({ "recording_id": foreign_rec.to_string() }),
+    )
+    .await;
+    assert!(r.is_error, "must reject out-of-prefix recording");
+
+    // Imported-VM recording rejected even when unprefixed.
+    let r = call_tool(
+        &transport,
+        &unprefixed,
+        "get_trajectory",
+        json!({ "recording_id": imported_rec.to_string() }),
+    )
+    .await;
+    assert!(r.is_error, "must reject imported-VM recording");
+
+    // In-prefix non-imported recording succeeds.
+    let r = call_tool(
+        &transport,
+        &prefixed,
+        "get_trajectory",
+        json!({ "recording_id": ok_rec.to_string() }),
+    )
+    .await;
+    assert!(!r.is_error, "must allow in-prefix recording: {r:?}");
+    assert_eq!(r.structured_content.unwrap()["count"], 1);
+}
+
+#[tokio::test]
+async fn jsonrpc_distinguishes_parse_error_invalid_request_null_id_and_oversized_frames() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    async fn send_recv(
+        w: &mut tokio::io::DuplexStream,
+        r: &mut BufReader<tokio::io::DuplexStream>,
+        payload: &str,
+    ) -> Value {
+        w.write_all(payload.as_bytes()).await.unwrap();
+        w.write_all(b"\n").await.unwrap();
+        w.flush().await.unwrap();
+        let mut line = String::new();
+        let n = r.read_line(&mut line).await.unwrap();
+        assert!(n > 0, "expected response line");
+        serde_json::from_str::<Value>(&line).unwrap()
+    }
+
+    let transport = noop_transport();
+    let cfg = McpConfig::default();
+
+    let (mut cw, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        crate::serve_with_max_line_bytes(&transport, cfg, BufReader::new(server_r), server_w, 256)
+            .await
+    });
+    let mut reader = BufReader::new(client_r);
+
+    // 1. Malformed JSON -> -32700 Parse error.
+    let resp = send_recv(&mut cw, &mut reader, "{not-valid-json").await;
+    assert_eq!(resp["error"]["code"], crate::protocol::PARSE_ERROR);
+    assert!(resp["id"].is_null());
+
+    // 2. Valid JSON, not a request object -> -32600 Invalid Request.
+    let resp = send_recv(&mut cw, &mut reader, "[]").await;
+    assert_eq!(resp["error"]["code"], crate::protocol::INVALID_REQUEST);
+
+    // 3. Valid JSON object missing `method` -> -32600 Invalid Request preserving valid `id`.
+    let resp = send_recv(&mut cw, &mut reader, r#"{"jsonrpc":"2.0","id":7}"#).await;
+    assert_eq!(resp["error"]["code"], crate::protocol::INVALID_REQUEST);
+    assert_eq!(resp["id"], 7);
+
+    // 4. Explicit `"id": null` is NOT treated as a silent notification -> -32600 Invalid Request.
+    let resp = send_recv(
+        &mut cw,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+    )
+    .await;
+    assert_eq!(resp["error"]["code"], crate::protocol::INVALID_REQUEST);
+    assert!(resp["id"].is_null());
+
+    // 5. Oversized frame (>256 bytes) is drained safely -> -32600 Invalid Request, and server stays healthy.
+    let huge = format!(
+        r#"{{"jsonrpc":"2.0","id":9,"method":"{}"}}"#,
+        "x".repeat(600)
+    );
+    let resp = send_recv(&mut cw, &mut reader, &huge).await;
+    assert_eq!(resp["error"]["code"], crate::protocol::INVALID_REQUEST);
+
+    // 6. True notification (no `id`) produces no response; subsequent `ping` still succeeds!
+    cw.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    let resp = send_recv(
+        &mut cw,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":10,"method":"ping"}"#,
+    )
+    .await;
+    assert_eq!(resp["id"], 10);
+    assert_eq!(resp["result"], json!({}));
+
+    drop(cw);
+    drop(reader);
+    task.await.unwrap().unwrap();
+}
+
+#[test]
+fn extract_logs_zip_skips_binaries_without_consuming_text_budget() {
+    use std::io::Write as _;
+
+    let mut raw = Vec::new();
+    {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut raw));
+        let opts = zip::write::SimpleFileOptions::default();
+        // Write 5 binary files of 64 KiB each (320 KiB total > 256 KiB text budget).
+        let bin_blob = vec![0u8; 64 * 1024];
+        for i in 0..5 {
+            w.start_file(format!("dump-{i}.bin"), opts).unwrap();
+            w.write_all(&bin_blob).unwrap();
+        }
+        w.start_file("app.log", opts).unwrap();
+        w.write_all(b"INFO service healthy\n").unwrap();
+        w.finish().unwrap();
+    }
+
+    let extracted = crate::tools::extract_logs_zip(&raw).unwrap();
+    assert!(
+        !extracted.truncated,
+        "skipped binaries must not trip truncated"
+    );
+    assert_eq!(
+        extracted.total_extracted_bytes,
+        "INFO service healthy\n".len()
+    );
+    let log = extracted
+        .files
+        .iter()
+        .find(|f| f.path == "app.log")
+        .expect("app.log present");
+    assert_eq!(log.text.as_deref(), Some("INFO service healthy\n"));
+    assert!(log.note.is_none());
+}
+
+#[test]
+fn resolve_pack_profile_rejects_cross_pack_name_collision_and_empty_query() {
+    let make_profile = |id: Uuid, pack_slug: &str, name: &str| -> lab_core::PackProfile {
+        serde_json::from_value(json!({
+            "id": id,
+            "pack_id": Uuid::new_v4(),
+            "pack_slug": pack_slug,
+            "name": name,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap()
+    };
+
+    let p1 = make_profile(Uuid::new_v4(), "pack-a", "default");
+    let p2 = make_profile(Uuid::new_v4(), "pack-b", "default");
+    let p2_id = p2.id;
+    let profiles = vec![p1, p2];
+
+    // Empty / whitespace query must never match via starts_with("").
+    assert!(crate::helpers::resolve_pack_profile(&profiles[..1], Some("")).is_err());
+    assert!(crate::helpers::resolve_pack_profile(&profiles[..1], Some("   ")).is_err());
+
+    // Duplicate name across packs must return ambiguity error instead of silently picking first.
+    let err = crate::helpers::resolve_pack_profile(&profiles, Some("default")).unwrap_err();
+    assert!(err.message().contains("more than one"), "{err:?}");
+
+    // Exact UUID disambiguates cleanly.
+    let resolved =
+        crate::helpers::resolve_pack_profile(&profiles, Some(&p2_id.to_string())).unwrap();
+    assert_eq!(resolved.id, p2_id);
+}
+
+#[tokio::test]
+async fn guest_exec_and_guest_act_enforce_timeout_validation_and_max_sync_wait_cap() {
+    let mid = Uuid::new_v4();
+    let machine = sample_machine(mid, "cua-vm");
+    let transport = MockTransport::new(
+        Box::new(move |method, path, body| {
+            if method == HttpMethod::Get && path.starts_with("/api/machines") {
+                return Ok(serde_json::to_value(vec![machine.clone()]).unwrap());
+            }
+            if method == HttpMethod::Post && path == format!("/api/machines/{mid}/exec") {
+                let req = body.unwrap();
+                assert_eq!(
+                    req["timeout_secs"], 45,
+                    "guest_exec timeout must be capped to max_sync_wait_secs"
+                );
+                return Ok(json!({
+                    "exit_code": 0,
+                    "stdout": "ok\n",
+                    "stderr": "",
+                    "truncated": false
+                }));
+            }
+            if method == HttpMethod::Post && path == format!("/api/machines/{mid}/act") {
+                let req = body.unwrap();
+                assert_eq!(
+                    req["settle"]["timeout_ms"], 5000,
+                    "guest_act settle.timeout_ms must be capped to remaining max_sync_wait_secs"
+                );
+                return Ok(json!({
+                    "steps_executed": 1,
+                    "failed_step": null,
+                    "error": null
+                }));
+            }
+            panic!("unexpected request: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let capped = McpConfig::default().with_max_sync_wait_secs(45);
+
+    // Invalid guest_exec timeout_secs = 0 rejected locally.
+    let bad = call_tool(
+        &transport,
+        &capped,
+        "guest_exec",
+        json!({ "machine": "cua-vm", "command": "true", "timeout_secs": 0 }),
+    )
+    .await;
+    assert!(bad.is_error);
+
+    // Valid timeout_secs = 300 capped to 45s.
+    let ok_exec = call_tool(
+        &transport,
+        &capped,
+        "guest_exec",
+        json!({ "machine": "cua-vm", "command": "true", "timeout_secs": 300 }),
+    )
+    .await;
+    assert!(!ok_exec.is_error, "{ok_exec:?}");
+
+    // guest_act with 40s sleep + 60s settle under 45s cap -> settle capped to 5000ms.
+    let ok_act = call_tool(
+        &transport,
+        &capped,
+        "guest_act",
+        json!({
+            "machine": "cua-vm",
+            "steps": [{ "action": "sleep", "ms": 40_000 }],
+            "settle": { "timeout_ms": 60_000 }
+        }),
+    )
+    .await;
+    assert!(!ok_act.is_error, "{ok_act:?}");
 }

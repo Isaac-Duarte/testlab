@@ -108,10 +108,66 @@ fn resolve_token(explicit: Option<String>, token_stdin: bool) -> ClientResult<St
     ))
 }
 
-/// Write `config_path` with mode `0600` (and parent dir `0700` on Unix).
+/// Drop guard that removes a temporary file unless disarmed after a successful atomic rename.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Write `config_path` atomically with mode `0600` (temp file + rename), refusing symlinks and
+/// never chmodding pre-existing parent directories.
 pub fn write_config_0600(path: &Path, cfg: &SavedConfig) -> ClientResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ClientError::local(
+                format!(
+                    "Refusing to write credentials through symlink {}",
+                    path.display()
+                ),
+                Some("Remove the symlink or pass a regular file path with --config."),
+            ));
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(ClientError::local(
+                format!("Config path {} is a directory", path.display()),
+                Some("Pass a file path with --config."),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(ClientError::local(
+                format!("Failed inspecting config path {}: {e}", path.display()),
+                None,
+            ));
+        }
+    }
+
+    let parent_dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
+        && !parent.exists()
     {
         std::fs::create_dir_all(parent).map_err(|e| {
             ClientError::local(
@@ -122,30 +178,63 @@ pub fn write_config_0600(path: &Path, cfg: &SavedConfig) -> ClientResult<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+                |e| {
+                    ClientError::local(
+                        format!(
+                            "Failed setting 0700 permissions on config directory {}: {e}",
+                            parent.display()
+                        ),
+                        None,
+                    )
+                },
+            )?;
         }
     }
+
     let body = toml::to_string_pretty(cfg)
         .map_err(|e| ClientError::local(format!("Failed serializing labctl config: {e}"), None))?;
 
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let tmp_path = parent_dir.join(format!(
+        ".{base_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    let mut f = opts.open(path).map_err(|e| {
+    let mut f = opts.open(&tmp_path).map_err(|e| {
         ClientError::local(
-            format!("Failed writing config file {}: {e}", path.display()),
+            format!(
+                "Failed creating temp config file {}: {e}",
+                tmp_path.display()
+            ),
             None,
         )
     })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        // Enforce 0600 even when overwriting a pre-existing file with looser permissions.
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        // Enforce 0600 explicitly regardless of process umask, and propagate any error.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                ClientError::local(
+                    format!(
+                        "Failed setting 0600 permissions on temp config file {}: {e}",
+                        tmp_path.display()
+                    ),
+                    None,
+                )
+            })?;
     }
     f.write_all(body.as_bytes()).map_err(|e| {
         ClientError::local(
@@ -159,6 +248,15 @@ pub fn write_config_0600(path: &Path, cfg: &SavedConfig) -> ClientResult<()> {
             None,
         )
     })?;
+    drop(f);
+
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        ClientError::local(
+            format!("Failed replacing config file {}: {e}", path.display()),
+            None,
+        )
+    })?;
+    guard.disarm();
     Ok(())
 }
 
@@ -214,4 +312,80 @@ pub async fn run_login(args: LoginArgs, out: &mut dyn Write) -> ClientResult<i32
         );
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_saved() -> SavedConfig {
+        SavedConfig {
+            url: "https://testlab.example.com".into(),
+            token: "lab_unit_secret".into(),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            ca_cert: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_config_0600_preserves_existing_parent_refuses_symlinks_and_replaces_atomically() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let existing_parent = dir.path().join("shared-dir");
+        std::fs::create_dir(&existing_parent).unwrap();
+        std::fs::set_permissions(&existing_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Pre-existing parent directory keeps its 0755 permissions; file is 0600.
+        let cfg_in_existing = existing_parent.join("config.toml");
+        write_config_0600(&cfg_in_existing, &sample_saved()).unwrap();
+        let parent_mode = std::fs::metadata(&existing_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            parent_mode, 0o755,
+            "must not chmod pre-existing parent directory"
+        );
+        let file_mode = std::fs::metadata(&cfg_in_existing)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+
+        // 2. Newly created parent directory gets 0700 and file gets 0600.
+        let new_parent = dir.path().join("fresh-dir");
+        let cfg_in_new = new_parent.join("config.toml");
+        write_config_0600(&cfg_in_new, &sample_saved()).unwrap();
+        let new_parent_mode = std::fs::metadata(&new_parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(new_parent_mode, 0o700);
+        let new_file_mode = std::fs::metadata(&cfg_in_new).unwrap().permissions().mode() & 0o777;
+        assert_eq!(new_file_mode, 0o600);
+
+        // 3. Overwriting an existing 0644 file atomically restores 0600.
+        std::fs::set_permissions(&cfg_in_new, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_config_0600(&cfg_in_new, &sample_saved()).unwrap();
+        let replaced_mode = std::fs::metadata(&cfg_in_new).unwrap().permissions().mode() & 0o777;
+        assert_eq!(replaced_mode, 0o600);
+
+        // 4. Symlink target is refused and the underlying file is never touched.
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "original-content").unwrap();
+        let link = existing_parent.join("symlink.toml");
+        symlink(&victim, &link).unwrap();
+        let err = write_config_0600(&link, &sample_saved()).unwrap_err();
+        assert!(
+            err.message().contains("symlink"),
+            "expected symlink refusal, got: {}",
+            err.message()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "original-content"
+        );
+    }
 }

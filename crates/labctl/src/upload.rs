@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use backon::{BackoffBuilder as _, ExponentialBuilder};
+use bytes::Bytes;
 use lab_core::{
     ApiError, CompleteUploadRequest, CompletedPart, SignPartsRequest, SignPartsResponse,
     StartUploadRequest, StartUploadResponse, UploadMode,
@@ -23,8 +24,10 @@ use uuid::Uuid;
 use crate::client::{Client, ClientError, ClientResult};
 
 const DEFAULT_PART_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PART_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 const PARTS_BATCH_SIZE: usize = 16;
 const CHUNK_TIMEOUT: Duration = Duration::from_mins(10);
+const COMPLETE_TIMEOUT: Duration = Duration::from_mins(10);
 
 fn retry_backoff() -> backon::ExponentialBackoff {
     ExponentialBuilder::default()
@@ -67,7 +70,7 @@ pub fn hash_local_file(path: &Path) -> ClientResult<(u64, String)> {
     Ok((total, hex::encode(hasher.finalize())))
 }
 
-fn read_slice(path: &Path, offset: u64, len: usize) -> ClientResult<Vec<u8>> {
+fn read_slice(path: &Path, offset: u64, len: usize) -> ClientResult<Bytes> {
     let mut f = File::open(path)
         .map_err(|e| ClientError::local(format!("couldn't open {}: {e}", path.display()), None))?;
     f.seek(SeekFrom::Start(offset))
@@ -75,7 +78,7 @@ fn read_slice(path: &Path, offset: u64, len: usize) -> ClientResult<Vec<u8>> {
     let mut buf = vec![0u8; len];
     f.read_exact(&mut buf)
         .map_err(|e| ClientError::local(format!("couldn't read {}: {e}", path.display()), None))?;
-    Ok(buf)
+    Ok(Bytes::from(buf))
 }
 
 /// Upload `file_path` to `base_path` (`/api/images/uploads` or `/api/packs/uploads`) using
@@ -112,7 +115,7 @@ pub(crate) async fn upload_resumable<T: DeserializeOwned>(
     let (start_resp, _): (StartUploadResponse, Value) =
         client.post(base_path, Some(start_body)).await?;
     let part_size = if start_resp.part_size_bytes > 0 {
-        start_resp.part_size_bytes
+        start_resp.part_size_bytes.clamp(1, MAX_PART_SIZE_BYTES)
     } else {
         DEFAULT_PART_SIZE_BYTES
     };
@@ -154,7 +157,9 @@ pub(crate) async fn upload_resumable<T: DeserializeOwned>(
         )
     })?;
     let complete_path = format!("{base_path}/{}/complete", start_resp.upload_id);
-    client.post(&complete_path, Some(complete_body)).await
+    client
+        .post_with_timeout(&complete_path, Some(complete_body), COMPLETE_TIMEOUT)
+        .await
 }
 
 async fn upload_presigned_multipart(
@@ -200,7 +205,7 @@ async fn upload_presigned_multipart(
                 upload_id,
                 part_number,
                 &mut current_url,
-                &data,
+                data,
             )
             .await?;
             completed.push(CompletedPart { part_number, etag });
@@ -239,7 +244,7 @@ async fn put_part_with_retry(
     upload_id: Uuid,
     part_number: u32,
     current_url: &mut String,
-    data: &[u8],
+    data: Bytes,
 ) -> ClientResult<String> {
     let mut backoff = retry_backoff();
     loop {
@@ -247,7 +252,7 @@ async fn put_part_with_retry(
             .put(current_url.as_str())
             .timeout(CHUNK_TIMEOUT)
             .header(CONTENT_LENGTH, data.len())
-            .body(data.to_vec())
+            .body(data.clone())
             .send()
             .await;
 

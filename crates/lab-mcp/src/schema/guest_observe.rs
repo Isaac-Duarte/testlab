@@ -75,8 +75,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                         "maximum": 600,
                         "default": 60,
                         "description": "Command timeout in seconds (1-600, default: 60)."
-                    },
-                    "intent": intent_prop()
+                    }
                 },
                 "additionalProperties": false
             }),
@@ -143,8 +142,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                     "content_base64": {
                         "type": "string",
                         "description": "Standard base64-encoded binary content to write (mutually exclusive with content)."
-                    },
-                    "intent": intent_prop()
+                    }
                 },
                 "additionalProperties": false
             }),

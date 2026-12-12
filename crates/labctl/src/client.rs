@@ -120,6 +120,7 @@ impl Client {
         let mut builder = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("labctl/", env!("CARGO_PKG_VERSION")));
         if !extra_certs.is_empty() {
             builder = builder.tls_certs_merge(extra_certs);
@@ -289,6 +290,17 @@ impl Client {
         self.call(reqwest::Method::POST, path, body).await
     }
 
+    /// `POST` with an explicit per-request timeout (e.g., long-running upload `/complete`).
+    pub(crate) async fn post_with_timeout<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> ClientResult<(T, Value)> {
+        self.call_with_timeout(reqwest::Method::POST, path, body, Some(timeout))
+            .await
+    }
+
     pub async fn put<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -366,30 +378,7 @@ impl Client {
 
     /// A build job's log (plain text).
     pub async fn build_log(&self, job: Uuid) -> ClientResult<String> {
-        let url = format!("{}/api/images/logs/{job}", self.base);
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| ClientError::Unreachable {
-                url: self.base.clone(),
-                detail: e.to_string(),
-            })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.unwrap_or_default();
-        if !status.is_success() {
-            let error = serde_json::from_slice::<ApiError>(&bytes).unwrap_or_else(|_| ApiError {
-                code: format!("http_{}", status.as_u16()),
-                message: format!("labd answered HTTP {status}"),
-                hint: None,
-                field: None,
-            });
-            return Err(ClientError::Api {
-                status: status.as_u16(),
-                error,
-            });
-        }
+        let bytes = self.download(&format!("/api/images/logs/{job}")).await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
@@ -1580,6 +1569,148 @@ pub(crate) mod tests {
             },
         )
         .expect("valid PEM CA bundle must merge cleanly with OS native roots");
+    }
+
+    #[tokio::test]
+    async fn client_does_not_follow_redirects_or_leak_credentials_cross_origin() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::{Router, routing::get};
+
+        let sink_hits = Arc::new(AtomicUsize::new(0));
+        let sink_hits_srv = Arc::clone(&sink_hits);
+
+        // Second origin representing an attacker / external redirect target.
+        let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        let sink_app = Router::new().route(
+            "/steal",
+            get(move |_headers: HeaderMap| {
+                let hits = Arc::clone(&sink_hits_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let sink_srv = tokio::spawn(async move {
+            let _ = axum::serve(sink_listener, sink_app).await;
+        });
+
+        let redirect_target = format!("http://{sink_addr}/steal");
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let api_app = Router::new().route(
+            "/api/me",
+            get(move || {
+                let loc = redirect_target.clone();
+                async move {
+                    let mut resp = StatusCode::FOUND.into_response();
+                    resp.headers_mut()
+                        .insert(header::LOCATION, HeaderValue::from_str(&loc).unwrap());
+                    resp
+                }
+            }),
+        );
+        let api_srv = tokio::spawn(async move {
+            let _ = axum::serve(api_listener, api_app).await;
+        });
+
+        let client = Client::with_auth(
+            &format!("http://{api_addr}"),
+            ClientAuth {
+                token: Some("lab_secret_tok".into()),
+                cf_client_id: Some("cf-id-secret".into()),
+                cf_client_secret: Some("cf-secret-val".into()),
+                ca_cert: None,
+            },
+        )
+        .unwrap();
+
+        let err = client.me().await.unwrap_err();
+        match err {
+            ClientError::Api { status, .. } => assert_eq!(status, 302),
+            other => panic!("expected 302 Api error without redirect follow, got {other:?}"),
+        }
+        assert_eq!(
+            sink_hits.load(Ordering::SeqCst),
+            0,
+            "client must never follow redirects or send credentials to redirect target"
+        );
+
+        api_srv.abort();
+        sink_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn build_log_sends_auth_headers_and_returns_plain_text() {
+        use axum::extract::Path;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::{Router, routing::get};
+
+        let job_id = Uuid::new_v4();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/api/images/logs/{id}",
+            get(move |Path(id): Path<Uuid>, headers: HeaderMap| async move {
+                assert_eq!(id, job_id);
+                let auth = headers
+                    .get(reqwest::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok());
+                let cf_id = headers
+                    .get("cf-access-client-id")
+                    .and_then(|v| v.to_str().ok());
+                let cf_sec = headers
+                    .get("cf-access-client-secret")
+                    .and_then(|v| v.to_str().ok());
+                if auth != Some("Bearer lab_build_log_tok")
+                    || cf_id != Some("cf-id-1")
+                    || cf_sec != Some("cf-sec-1")
+                {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        r#"{"code":"unauthenticated","message":"missing auth"}"#,
+                    )
+                        .into_response();
+                }
+                (StatusCode::OK, "step 1: building image\nstep 2: done\n").into_response()
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::with_auth(
+            &format!("http://{addr}"),
+            ClientAuth {
+                token: Some("lab_build_log_tok".into()),
+                cf_client_id: Some("cf-id-1".into()),
+                cf_client_secret: Some("cf-sec-1".into()),
+                ca_cert: None,
+            },
+        )
+        .unwrap();
+
+        let text = client.build_log(job_id).await.unwrap();
+        assert_eq!(text, "step 1: building image\nstep 2: done\n");
+
+        // Unauthenticated client receives 401 ApiError cleanly.
+        let unauth = Client::new(&format!("http://{addr}")).unwrap();
+        let err = unauth.build_log(job_id).await.unwrap_err();
+        match err {
+            ClientError::Api { status, error } => {
+                assert_eq!(status, 401);
+                assert_eq!(error.code, "unauthenticated");
+            }
+            other => panic!("expected 401 ApiError, got {other:?}"),
+        }
+
+        srv.abort();
     }
 
     // Minimal valid self-signed ECDSA P-256 test CA certificate (ephemeral public test fixture; private key discarded).

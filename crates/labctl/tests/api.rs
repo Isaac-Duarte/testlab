@@ -685,15 +685,25 @@ async fn delete_needs_confirmation_or_yes() {
     let (_app, url) = labd_as_alice().await;
     create(&url, "web-3").await;
 
-    // No terminal in tests: without --yes it refuses and deletes nothing.
-    let o = labctl(&url, &["delete", "web-3"]).await;
-    assert_eq!(o.code, 1);
+    // Run as a child process with `Stdio::null()` so stdin is guaranteed non-TTY even when
+    // `cargo test` runs from an interactive PTY/terminal (otherwise `stdin.is_terminal()` blocks).
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_labctl"))
+        .args(["--url", &url, "delete", "web-3"])
+        .env_remove("LABCTL_URL")
+        .env_remove("LABCTL_TOKEN")
+        .env_remove("CF_ACCESS_CLIENT_ID")
+        .env_remove("CF_ACCESS_CLIENT_SECRET")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .expect("spawn labctl binary");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        o.stderr.contains("Deleting web-3 needs confirmation"),
-        "{}",
-        o.stderr
+        stderr.contains("Deleting web-3 needs confirmation"),
+        "{stderr}"
     );
-    assert!(o.stderr.contains("--yes"), "{}", o.stderr);
+    assert!(stderr.contains("--yes"), "{stderr}");
     let o = labctl(&url, &["machine", "web-3"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
 
@@ -1924,4 +1934,71 @@ async fn node_subcommands_and_create_node_flag() {
     let o = labctl(&url, &["node", "token", "revoke", &tok_id]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(o.stdout.contains("Revoked join token"), "{}", o.stdout);
+}
+
+#[tokio::test]
+async fn create_validates_count_memory_overflow_and_emits_fresh_wait_json() {
+    let (_app, url) = labd_as_alice().await;
+
+    // Invalid --count bounds rejected locally.
+    for bad in ["0", "11"] {
+        let o = labctl(
+            &url,
+            &[
+                "create",
+                "bad-count",
+                "--os",
+                "ubuntu-24.04-server",
+                "--count",
+                bad,
+            ],
+        )
+        .await;
+        assert_eq!(o.code, 1, "count={bad} must fail");
+        assert!(
+            o.stderr.contains("--count must be between 1 and 10"),
+            "{}",
+            o.stderr
+        );
+    }
+
+    // Overflowing --memory-gib rejected locally without panic.
+    let huge = (u64::MAX / 1024 + 1).to_string();
+    let o = labctl(
+        &url,
+        &[
+            "create",
+            "huge-ram",
+            "--os",
+            "ubuntu-24.04-server",
+            "--cpus",
+            "2",
+            "--memory-gib",
+            &huge,
+            "--disk-gib",
+            "20",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("is too large"), "{}", o.stderr);
+
+    // `create --wait --json` returns the refreshed post-wait machine and terminal job.
+    let o = labctl(
+        &url,
+        &[
+            "--json",
+            "create",
+            "fresh-json-box",
+            "--os",
+            "ubuntu-24.04-server",
+            "--no-clean-snapshot",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let created: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(created[0]["job"]["state"], "succeeded");
+    assert_eq!(created[0]["machine"]["state"], "running");
 }

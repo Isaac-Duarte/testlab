@@ -10,10 +10,12 @@ use lab_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::polling::{DEFAULT_GUEST_WAIT_SECS, MAX_GUEST_WAIT_SECS, wait_for_guest_with_progress};
 use super::{decode_utf8_prefix, default_true, parse_args, parse_uuid, resolve_target_machine};
 use crate::McpConfig;
+use crate::error::ClientError;
 use crate::protocol::{CallToolResult, ContentBlock, ProgressSink};
 use crate::transport::{ApiClient, ApiTransport, BinaryResponse};
 
@@ -82,8 +84,6 @@ struct GuestExecArgs {
     #[serde(default)]
     wait_for_guest: bool,
     timeout_secs: Option<u32>,
-    #[serde(default, rename = "intent")]
-    _intent: Option<String>,
 }
 
 pub(super) async fn guest_exec<T: ApiTransport + ?Sized>(
@@ -96,14 +96,25 @@ pub(super) async fn guest_exec<T: ApiTransport + ?Sized>(
         Ok(a) => a,
         Err(r) => return r,
     };
+    if let Some(t) = args.timeout_secs
+        && !(1..=MAX_GUEST_WAIT_SECS).contains(&t)
+    {
+        return CallToolResult::error(format!(
+            "timeout_secs must be between 1 and {MAX_GUEST_WAIT_SECS} (got {t})."
+        ));
+    }
     let m = match resolve_target_machine(client, config, &args.machine).await {
         Ok(m) => m,
         Err(r) => return r,
     };
+    let started = tokio::time::Instant::now();
+    let cap_secs = config
+        .max_sync_wait_secs()
+        .map(|cap| cap.clamp(1, u64::from(MAX_GUEST_WAIT_SECS)) as u32);
     if args.wait_for_guest {
         let mut wait_secs = DEFAULT_GUEST_WAIT_SECS;
-        if let Some(cap) = config.max_sync_wait_secs() {
-            wait_secs = wait_secs.min(cap.clamp(1, u64::from(MAX_GUEST_WAIT_SECS)) as u32);
+        if let Some(cap) = cap_secs {
+            wait_secs = wait_secs.min(cap);
         }
         match wait_for_guest_with_progress(client, m.id, &m.name, wait_secs, false, progress).await
         {
@@ -117,12 +128,18 @@ pub(super) async fn guest_exec<T: ApiTransport + ?Sized>(
             Err(e) => return CallToolResult::from_client_error(&e),
         }
     }
+    let mut exec_timeout_secs = args.timeout_secs;
+    if let Some(cap) = cap_secs {
+        let elapsed = u32::try_from(started.elapsed().as_secs()).unwrap_or(u32::MAX);
+        let remaining = cap.saturating_sub(elapsed).max(1);
+        exec_timeout_secs = Some(exec_timeout_secs.unwrap_or(60).min(remaining));
+    }
     let req = GuestExecRequest {
         command: args.command,
         args: args.args,
         shell: args.shell,
         interactive: args.interactive,
-        timeout_secs: args.timeout_secs,
+        timeout_secs: exec_timeout_secs,
     };
     match client.guest_exec(m.id, &req).await {
         Ok(resp) => CallToolResult::json(&resp),
@@ -298,8 +315,6 @@ struct GuestPushFileArgs {
     path: String,
     content: Option<String>,
     content_base64: Option<String>,
-    #[serde(default, rename = "intent")]
-    _intent: Option<String>,
 }
 
 pub(super) async fn guest_push_file<T: ApiTransport + ?Sized>(
@@ -546,6 +561,49 @@ pub(super) async fn guest_wait_for<T: ApiTransport + ?Sized>(
     }
 }
 
+/// Verify that `recording_id` belongs to an accessible, non-imported machine matching any active
+/// `--prefix` guardrail before returning its trajectory events.
+async fn enforce_recording_access<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    recording_id: Uuid,
+) -> Result<(), CallToolResult> {
+    let machines = client
+        .machines(true)
+        .await
+        .map_err(|e| CallToolResult::from_client_error(&e))?;
+    for machine in machines {
+        if machine.imported {
+            continue;
+        }
+        if let Some(prefix) = config.prefix()
+            && !machine.name.starts_with(prefix)
+        {
+            continue;
+        }
+        match client.recordings(machine.id).await {
+            Ok(recs) => {
+                if recs.iter().any(|r| r.id == recording_id) {
+                    return Ok(());
+                }
+            }
+            Err(ClientError::Api {
+                status: 403 | 404, ..
+            }) => {}
+            Err(e) => return Err(CallToolResult::from_client_error(&e)),
+        }
+    }
+    let msg = match config.prefix() {
+        Some(prefix) => format!(
+            "Refused: recording '{recording_id}' does not belong to an accessible non-imported '{prefix}*' machine."
+        ),
+        None => format!(
+            "Refused: recording '{recording_id}' does not belong to an accessible non-imported machine."
+        ),
+    };
+    Err(CallToolResult::error(msg))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GetTrajectoryArgs {
@@ -579,6 +637,9 @@ pub(super) async fn get_trajectory<T: ApiTransport + ?Sized>(
                 Ok(id) => id,
                 Err(r) => return r,
             };
+            if let Err(r) = enforce_recording_access(client, config, rec_id).await {
+                return r;
+            }
             match client.recording_trajectory(rec_id).await {
                 Ok(evs) => evs,
                 Err(e) => return CallToolResult::from_client_error(&e),

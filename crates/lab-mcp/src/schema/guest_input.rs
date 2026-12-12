@@ -14,8 +14,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 "type": "object",
                 "required": ["machine"],
                 "properties": {
-                    "machine": machine_prop(),
-                    "intent": intent_prop()
+                    "machine": machine_prop()
                 },
                 "additionalProperties": false
             }),
@@ -171,8 +170,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 "type": "object",
                 "required": ["machine"],
                 "properties": {
-                    "machine": machine_prop(),
-                    "intent": intent_prop()
+                    "machine": machine_prop()
                 },
                 "additionalProperties": false
             }),
@@ -199,8 +197,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                         "type": "boolean",
                         "default": false,
                         "description": "When true with action='set', send Ctrl+V after writing the clipboard."
-                    },
-                    "intent": intent_prop()
+                    }
                 },
                 "additionalProperties": false
             }),

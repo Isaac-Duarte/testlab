@@ -164,6 +164,8 @@ pub fn is_long_running_tool(tool_name: &str) -> bool {
             | "run_runbook"
             | "guest_exec"
             | "guest_screenshot"
+            | "guest_push_file"
+            | "guest_pull_file"
             | "guest_unlock"
             | "guest_wait"
             | "guest_ui_tree"
@@ -366,7 +368,13 @@ mod tests {
 
     #[test]
     fn long_running_tools_include_cua_streaming_ops() {
-        for name in ["guest_screenshot", "guest_act", "guest_wait_for"] {
+        for name in [
+            "guest_screenshot",
+            "guest_push_file",
+            "guest_pull_file",
+            "guest_act",
+            "guest_wait_for",
+        ] {
             assert!(
                 is_long_running_tool(name),
                 "'{name}' must be classified as long-running for SSE keep-alive"

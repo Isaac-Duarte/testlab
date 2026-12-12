@@ -104,11 +104,20 @@ pub fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     DEFAULT_PROTOCOL_VERSION
 }
 
+/// Deserialize a present `"id"` JSON field (preserving explicit `"id": null` as `Some(Value::Null)`
+/// so it is distinguished from an omitted `"id"` notification).
+fn deserialize_present_id<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 /// Incoming JSON-RPC 2.0 request or notification frame.
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_id")]
     pub id: Option<Value>,
     pub method: String,
     #[serde(default)]

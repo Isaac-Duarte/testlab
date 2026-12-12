@@ -96,22 +96,26 @@ pub fn extract_logs_zip(bytes: &[u8]) -> Result<ExtractedZip, String> {
         let file_truncated = buf.len() > budget;
         if file_truncated {
             buf.truncate(budget);
-            truncated = true;
         }
-        total_extracted += buf.len();
 
         match decode_utf8_prefix(&buf, file_truncated) {
-            Some(text) => files.push(ExtractedZipFile {
-                path,
-                size_bytes,
-                truncated: file_truncated,
-                text: Some(text),
-                note: None,
-            }),
+            Some(text) => {
+                total_extracted += text.len();
+                if file_truncated {
+                    truncated = true;
+                }
+                files.push(ExtractedZipFile {
+                    path,
+                    size_bytes,
+                    truncated: file_truncated,
+                    text: Some(text),
+                    note: None,
+                });
+            }
             None => files.push(ExtractedZipFile {
                 path,
                 size_bytes,
-                truncated: file_truncated,
+                truncated: false,
                 text: None,
                 note: Some("binary or non-UTF-8 file omitted".to_owned()),
             }),

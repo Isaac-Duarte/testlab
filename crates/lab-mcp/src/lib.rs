@@ -139,39 +139,162 @@ pub async fn serve_stdio<T: ApiTransport + ?Sized>(
     serve(transport, config, stdin, stdout).await
 }
 
+/// Maximum byte length of a single newline-delimited JSON-RPC frame read over stdio (32 MiB,
+/// comfortably accommodating a 16 MiB base64-encoded `guest_push_file` call while preventing OOM).
+const MAX_STDIO_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Outcome of reading a single bounded newline-delimited line from an async buffered reader.
+enum ReadLineOutcome {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+/// Read up to `max_bytes` bytes until `\n` or EOF. If the line exceeds `max_bytes`, drain the
+/// remainder of the line up to `\n` (or EOF) without buffering it into memory and return
+/// [`ReadLineOutcome::TooLong`].
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<ReadLineOutcome> {
+    buf.clear();
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if exceeded {
+                return Ok(ReadLineOutcome::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(ReadLineOutcome::Eof);
+            }
+            break;
+        }
+        let (chunk_len, saw_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !exceeded {
+            if buf.len().saturating_add(chunk_len) > max_bytes {
+                buf.clear();
+                exceeded = true;
+            } else {
+                buf.extend_from_slice(&available[..chunk_len]);
+            }
+        }
+        reader.consume(chunk_len);
+        if saw_newline {
+            if exceeded {
+                return Ok(ReadLineOutcome::TooLong);
+            }
+            break;
+        }
+    }
+    String::from_utf8(std::mem::take(buf))
+        .map(ReadLineOutcome::Line)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn is_valid_request_id(id: &Value) -> bool {
+    id.is_string() || id.is_number()
+}
+
+/// Decode one trimmed JSON-RPC 2.0 text frame, distinguishing `-32700` Parse error (invalid JSON)
+/// from `-32600` Invalid Request (valid JSON that is not a well-formed JSON-RPC 2.0 request).
+fn parse_jsonrpc_frame(trimmed: &str) -> Result<JsonRpcRequest, Box<JsonRpcResponse>> {
+    let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+        Box::new(JsonRpcResponse::err(
+            Value::Null,
+            PARSE_ERROR,
+            format!("Parse error: {e}"),
+        ))
+    })?;
+    let Some(obj) = val.as_object() else {
+        return Err(Box::new(JsonRpcResponse::err(
+            Value::Null,
+            INVALID_REQUEST,
+            "Invalid Request: expected a JSON object",
+        )));
+    };
+    let err_id = obj
+        .get("id")
+        .filter(|id| is_valid_request_id(id))
+        .cloned()
+        .unwrap_or(Value::Null);
+    serde_json::from_value::<JsonRpcRequest>(val).map_err(|e| {
+        Box::new(JsonRpcResponse::err(
+            err_id,
+            INVALID_REQUEST,
+            format!("Invalid Request: {e}"),
+        ))
+    })
+}
+
 /// Run the MCP server over caller-provided async line reader and writer streams.
 ///
 /// Never writes anything other than newline-delimited JSON-RPC 2.0 responses to `writer`.
 pub async fn serve<T, R, W>(
     transport: &T,
     config: McpConfig,
-    mut reader: R,
-    mut writer: W,
+    reader: R,
+    writer: W,
 ) -> std::io::Result<()>
 where
     T: ApiTransport + ?Sized,
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut line = String::new();
+    serve_with_max_line_bytes(transport, config, reader, writer, MAX_STDIO_LINE_BYTES).await
+}
+
+async fn serve_with_max_line_bytes<T, R, W>(
+    transport: &T,
+    config: McpConfig,
+    mut reader: R,
+    mut writer: W,
+    max_line_bytes: usize,
+) -> std::io::Result<()>
+where
+    T: ApiTransport + ?Sized,
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut raw_buf = Vec::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            break;
-        }
+        let line = match read_bounded_line(&mut reader, &mut raw_buf, max_line_bytes).await {
+            Ok(ReadLineOutcome::Eof) => break,
+            Ok(ReadLineOutcome::TooLong) => {
+                let resp = JsonRpcResponse::err(
+                    Value::Null,
+                    INVALID_REQUEST,
+                    format!(
+                        "Invalid Request: frame exceeds maximum allowed size ({max_line_bytes} bytes)"
+                    ),
+                );
+                write_response(&mut writer, &resp).await?;
+                continue;
+            }
+            Ok(ReadLineOutcome::Line(line)) => line,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let resp = JsonRpcResponse::err(
+                    Value::Null,
+                    PARSE_ERROR,
+                    format!("Parse error: invalid UTF-8: {e}"),
+                );
+                write_response(&mut writer, &resp).await?;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
 
-        let response = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
+        let response = match parse_jsonrpc_frame(trimmed) {
             Ok(req) => handle_request(transport, &config, req).await,
-            Err(e) => Some(JsonRpcResponse::err(
-                Value::Null,
-                PARSE_ERROR,
-                format!("Parse error: {e}"),
-            )),
+            Err(err_resp) => Some(*err_resp),
         };
 
         if let Some(resp) = response {
@@ -212,8 +335,13 @@ pub async fn handle_request_with_progress<T: ApiTransport + ?Sized>(
 ) -> Option<JsonRpcResponse> {
     if req.jsonrpc != "2.0" {
         return req.id.map(|id| {
+            let err_id = if is_valid_request_id(&id) {
+                id
+            } else {
+                Value::Null
+            };
             JsonRpcResponse::err(
-                id,
+                err_id,
                 INVALID_REQUEST,
                 format!(
                     "Unsupported jsonrpc version '{}'; expected '2.0'",
@@ -225,6 +353,13 @@ pub async fn handle_request_with_progress<T: ApiTransport + ?Sized>(
 
     // Notifications carry no `id` and must never receive a response.
     let id = req.id?;
+    if !is_valid_request_id(&id) {
+        return Some(JsonRpcResponse::err(
+            Value::Null,
+            INVALID_REQUEST,
+            "Invalid Request: 'id' must be a string or number (not null)",
+        ));
+    }
 
     match req.method.as_str() {
         "initialize" => Some(handle_initialize(id, config, req.params.as_ref())),

@@ -1,8 +1,9 @@
 //! Discovery and job inspection MCP tool handlers.
 
-use lab_core::{JobState, MachineState};
+use lab_core::{Job, JobState, MachineState};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::polling::poll_job;
 use super::{
@@ -181,6 +182,34 @@ pub(super) async fn list_recordings<T: ApiTransport + ?Sized>(
     }
 }
 
+/// Verify that `job_id` is accessible under the active MCP safety guardrails (`--prefix` and
+/// non-imported machine isolation) and return the fetched [`Job`].
+async fn enforce_job_access<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    job_id: Uuid,
+) -> Result<Job, CallToolResult> {
+    let job = client
+        .job(job_id)
+        .await
+        .map_err(|e| CallToolResult::from_client_error(&e))?;
+    match job.machine_id {
+        Some(mid) => {
+            // Enforce both --prefix and non-imported checks (and fail closed if the target
+            // machine cannot be verified).
+            resolve_target_machine(client, config, &mid.to_string()).await?;
+        }
+        None => {
+            if let Some(prefix) = config.prefix() {
+                return Err(CallToolResult::error(format!(
+                    "Refused: job '{job_id}' is not associated with a '{prefix}*' machine."
+                )));
+            }
+        }
+    }
+    Ok(job)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GetJobArgs {
@@ -189,6 +218,7 @@ struct GetJobArgs {
 
 pub(super) async fn get_job<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
+    config: &McpConfig,
     args: Value,
 ) -> CallToolResult {
     let args: GetJobArgs = match parse_args(args) {
@@ -199,9 +229,9 @@ pub(super) async fn get_job<T: ApiTransport + ?Sized>(
         Ok(id) => id,
         Err(r) => return r,
     };
-    match client.job(id).await {
+    match enforce_job_access(client, config, id).await {
         Ok(job) => CallToolResult::json(&job),
-        Err(e) => CallToolResult::from_client_error(&e),
+        Err(r) => r,
     }
 }
 
@@ -214,6 +244,7 @@ struct GetJobLogsArgs {
 
 pub(super) async fn get_job_logs<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
+    config: &McpConfig,
     args: Value,
 ) -> CallToolResult {
     let args: GetJobLogsArgs = match parse_args(args) {
@@ -228,6 +259,9 @@ pub(super) async fn get_job_logs<T: ApiTransport + ?Sized>(
         && !(1..=1000).contains(&n)
     {
         return CallToolResult::error(format!("tail must be between 1 and 1000 (got {n})."));
+    }
+    if let Err(r) = enforce_job_access(client, config, id).await {
+        return r;
     }
     match client.job_log(id, args.tail).await {
         Ok(logs) => CallToolResult::json(&json!({ "job_id": id, "logs": logs })),
@@ -260,6 +294,9 @@ pub(super) async fn wait_for_job<T: ApiTransport + ?Sized>(
         Ok(t) => t,
         Err(r) => return r,
     };
+    if let Err(r) = enforce_job_access(client, config, id).await {
+        return r;
+    }
     match poll_job(client, id, timeout, progress).await {
         Ok((job, logs)) => {
             let failed = job.state != JobState::Succeeded;
@@ -288,24 +325,8 @@ pub(super) async fn cancel_job<T: ApiTransport + ?Sized>(
         Ok(id) => id,
         Err(r) => return r,
     };
-    // Enforce --prefix / non-imported isolation even in stdio mode where labd may not see --prefix.
-    if let Some(prefix) = config.prefix() {
-        let job = match client.job(id).await {
-            Ok(j) => j,
-            Err(e) => return CallToolResult::from_client_error(&e),
-        };
-        match job.machine_id {
-            Some(mid) => {
-                if let Err(r) = resolve_target_machine(client, config, &mid.to_string()).await {
-                    return r;
-                }
-            }
-            None => {
-                return CallToolResult::error(format!(
-                    "Refused: job '{id}' is not associated with a '{prefix}*' machine."
-                ));
-            }
-        }
+    if let Err(r) = enforce_job_access(client, config, id).await {
+        return r;
     }
     match client.cancel_job(id).await {
         Ok(job) => CallToolResult::json(&job),

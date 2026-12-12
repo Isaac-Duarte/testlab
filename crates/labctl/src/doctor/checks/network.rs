@@ -154,7 +154,7 @@ pub fn docker_forward(f: &Facts) -> CheckResult {
         T,
         "Docker's firewall drops forwarded traffic, so VMs get an IP address but no internet.",
         format!(
-            "{add_rules}; to keep them across reboots and Docker restarts, run deploy/install.sh (it installs testlab-docker-user.service)"
+            "{add_rules}; to keep them across reboots and Docker restarts, run `sudo lab-node service install --with-docker-user` (it installs testlab-docker-user.service)"
         ),
     )
 }
@@ -308,6 +308,12 @@ mod tests {
         let r = one(&f, "docker-forward");
         assert_eq!(r.status, Status::Fail);
         assert!(r.fix.as_deref().unwrap().contains("-i virbr0 -j ACCEPT"));
+        assert!(
+            r.fix
+                .as_deref()
+                .unwrap()
+                .contains("lab-node service install --with-docker-user")
+        );
         // Root, hook present but rules not loaded → warn.
         f.libvirt_hook = healthy().libvirt_hook;
         assert_eq!(one(&f, "docker-forward").status, Status::Warn);

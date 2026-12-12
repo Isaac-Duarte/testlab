@@ -50,6 +50,23 @@ fn job_status_summary(job: &Job) -> String {
     }
 }
 
+/// Compute the index into `curr` where genuinely unseen log lines start, using longest
+/// suffix-prefix overlap against `prev` so sliding 50-line windows keep emitting past line 50.
+fn unseen_log_start(prev: &[JobLogLine], curr: &[JobLogLine]) -> usize {
+    let max_overlap = prev.len().min(curr.len());
+    for overlap in (1..=max_overlap).rev() {
+        let prev_suffix = &prev[prev.len() - overlap..];
+        let matches = prev_suffix
+            .iter()
+            .zip(curr.iter().take(overlap))
+            .all(|(p, c)| p.at == c.at && p.message == c.message);
+        if matches {
+            return overlap;
+        }
+    }
+    0
+}
+
 /// Poll `job_id` with gentle backoff (500 ms -> 2 s) until it reaches a terminal state or
 /// `timeout` elapses, emitting incremental [`crate::protocol::ProgressEvent`] updates when `progress` is set,
 /// then return the terminal [`Job`] and its recent log lines.
@@ -61,30 +78,33 @@ pub(super) async fn poll_job<T: ApiTransport + ?Sized>(
 ) -> ClientResult<(Job, Vec<JobLogLine>)> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut delay = Duration::from_millis(POLL_INITIAL_MS);
-    let mut seen_logs: usize = 0;
+    let mut prev_logs: Vec<JobLogLine> = Vec::new();
     let mut last_status: Option<String> = None;
     loop {
         let job = client.job(job_id).await?;
-        let logs = if progress.is_some() || is_finished(&job) {
+        let fetched_logs = if progress.is_some() || is_finished(&job) {
             client
                 .job_log(job_id, Some(RECENT_JOB_LOG_LINES))
                 .await
-                .unwrap_or_default()
+                .ok()
         } else {
-            Vec::new()
+            None
         };
 
         if let Some(sink) = progress {
             let mut emitted_log = false;
-            if logs.len() > seen_logs {
-                for line in &logs[seen_logs..] {
+            if let Some(ref logs) = fetched_logs {
+                let start = unseen_log_start(&prev_logs, logs);
+                for line in &logs[start..] {
                     let msg = line.message.trim();
                     if !msg.is_empty() {
                         sink.emit(None, msg);
                         emitted_log = true;
                     }
                 }
-                seen_logs = logs.len();
+                if !logs.is_empty() {
+                    prev_logs.clone_from(logs);
+                }
             }
             let status = job_status_summary(&job);
             if !emitted_log && last_status.as_deref() != Some(status.as_str()) {
@@ -100,7 +120,7 @@ pub(super) async fn poll_job<T: ApiTransport + ?Sized>(
         }
 
         if is_finished(&job) {
-            return Ok((job, logs));
+            return Ok((job, fetched_logs.unwrap_or_default()));
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -371,5 +391,36 @@ mod tests {
             ..opts
         };
         assert!(!needs_reboot_drop_wait(&start_opts, &unwaited));
+    }
+
+    #[test]
+    fn unseen_log_start_tracks_sliding_50_line_window_without_stopping_or_duplicating() {
+        let make = |n: u32| -> JobLogLine {
+            let mins = n / 60;
+            let secs = n % 60;
+            serde_json::from_value(json!({
+                "at": format!("2026-01-01T00:{mins:02}:{secs:02}Z"),
+                "message": format!("line-{n}"),
+            }))
+            .expect("sample log line deserializes")
+        };
+
+        // Initial 50 lines (1..=50).
+        let w1: Vec<JobLogLine> = (1..=50).map(make).collect();
+        assert_eq!(unseen_log_start(&[], &w1), 0);
+
+        // Identical poll -> 0 new lines.
+        assert_eq!(unseen_log_start(&w1, &w1), 50);
+
+        // 3 new lines slide the 50-line window to 4..=53 -> only lines 51, 52, 53 are unseen!
+        let w2: Vec<JobLogLine> = (4..=53).map(make).collect();
+        let start = unseen_log_start(&w1, &w2);
+        assert_eq!(start, 47);
+        let new_msgs: Vec<&str> = w2[start..].iter().map(|l| l.message.as_str()).collect();
+        assert_eq!(new_msgs, vec!["line-51", "line-52", "line-53"]);
+
+        // Disjoint jump (>50 new lines in one interval) -> all 50 visible lines are unseen.
+        let w3: Vec<JobLogLine> = (120..=169).map(make).collect();
+        assert_eq!(unseen_log_start(&w2, &w3), 0);
     }
 }

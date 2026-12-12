@@ -10,16 +10,16 @@ use async_trait::async_trait;
 use lab_core::{
     CatalogResponse, ClipboardRequest, ClipboardResponse, CloneMachineRequest, ConsoleRecording,
     CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
-    FocusWindowRequest, GuestActRequest, GuestActResponse, GuestExecRequest, GuestExecResponse,
-    GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest, GuestTypeSecretRequest,
-    GuestWaitForRequest, GuestWaitForResponse, HitlApproval, HitlRequest, HostCapacity, Image,
-    InstallPackRequest, Job, JobLogLine, KeepRunningRequest, Machine, MachinePackDetail,
-    MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse, NetworkCondition,
-    NetworkOptions, NodeInfo, PackProfile, ResizeMachineRequest, RunPackActionRequest,
-    RunRunbookRequest, RunbookRunResult, RunbookScript, ScreenshotFormat, SendKeysRequest,
-    SendKeysResponse, SetExpiryRequest, Snapshot, SoftwarePack, SoftwarePackSummary,
-    TrajectoryEvent, UiTreeRequest, UiTreeResponse, UnlockGuestResponse, User, WaitGuestRequest,
-    WaitGuestResponse,
+    FocusWindowRequest, GuestActRequest, GuestActResponse, GuestActStep, GuestExecRequest,
+    GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest,
+    GuestTypeSecretRequest, GuestWaitForRequest, GuestWaitForResponse, HitlApproval, HitlRequest,
+    HostCapacity, Image, InstallPackRequest, Job, JobLogLine, KeepRunningRequest, Machine,
+    MachinePackDetail, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
+    NetworkCondition, NetworkOptions, NodeInfo, PackProfile, ResizeMachineRequest,
+    RunPackActionRequest, RunRunbookRequest, RunbookRunResult, RunbookScript, ScreenshotFormat,
+    SendKeysRequest, SendKeysResponse, SetExpiryRequest, Snapshot, SoftwarePack,
+    SoftwarePackSummary, TrajectoryEvent, UiTreeRequest, UiTreeResponse, UnlockGuestResponse, User,
+    WaitGuestRequest, WaitGuestResponse,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -566,7 +566,8 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
     ) -> ClientResult<GuestExecResponse> {
         let body = serde_json::to_value(req)
             .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
-        let timeout = Duration::from_secs(u64::from(req.timeout_secs.unwrap_or(60)) + 30);
+        let timeout =
+            Duration::from_secs(u64::from(req.timeout_secs.unwrap_or(60)).clamp(1, 600) + 30);
         self.decode(
             HttpMethod::Post,
             &format!("/api/machines/{id}/exec"),
@@ -771,11 +772,26 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
     ) -> ClientResult<GuestActResponse> {
         let body = serde_json::to_value(req)
             .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let steps_ms: u64 = req.steps.iter().fold(0u64, |acc, step| {
+            let extra = match step {
+                GuestActStep::Sleep { ms } => u64::from(*ms),
+                GuestActStep::HoldKey { hold_ms, .. } => u64::from(*hold_ms),
+                GuestActStep::Type { text, delay_ms, .. } => {
+                    u64::from(delay_ms.unwrap_or(40)).saturating_mul(text.chars().count() as u64)
+                }
+                GuestActStep::Key { keys, delay_ms } => {
+                    u64::from(delay_ms.unwrap_or(40)).saturating_mul(keys.len() as u64)
+                }
+                _ => 0,
+            };
+            acc.saturating_add(extra)
+        });
         let settle_ms = req
             .settle
             .as_ref()
             .map_or(0, |s| u64::from(s.effective_timeout_ms()));
-        let http_timeout = Duration::from_secs((settle_ms / 1000) + 120);
+        let http_timeout =
+            Duration::from_secs(steps_ms.saturating_add(settle_ms).div_ceil(1000).min(600) + 120);
         self.decode(
             HttpMethod::Post,
             &format!("/api/machines/{id}/act"),

@@ -198,6 +198,12 @@ pub fn resolve_pack<'a>(
         return Ok(p);
     }
     let ql = query.trim().to_lowercase();
+    if ql.is_empty() {
+        return Err(ClientError::local(
+            format!("no software pack matching \"{query}\""),
+            Some("See `labctl pack list`."),
+        ));
+    }
     if let Some(p) = packs.iter().find(|p| p.slug.to_lowercase() == ql) {
         return Ok(p);
     }
@@ -232,10 +238,9 @@ pub fn resolve_pack<'a>(
     }
 }
 
-/// Resolve a [`PackProfile`] by case-insensitive name, UUID, or unique UUID prefix.
+/// Resolve a [`PackProfile`] by exact UUID, unique case-insensitive name, or unique UUID prefix.
 ///
-/// When `query` is `None`, returns the `is_default` profile if present, or succeeds if exactly
-/// one profile exists.
+/// When `query` is `None`, succeeds if exactly one profile exists.
 pub fn resolve_pack_profile<'a>(
     ps: &'a [PackProfile],
     query: Option<&str>,
@@ -253,9 +258,29 @@ pub fn resolve_pack_profile<'a>(
             )),
         };
     };
-    let ql = q.trim().to_lowercase();
-    if let Some(p) = ps.iter().find(|p| p.name.to_lowercase() == ql) {
+    let trimmed = q.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::local(
+            format!("no pack profile called \"{q}\""),
+            Some("See `labctl pack-profile list`."),
+        ));
+    }
+    if let Ok(id) = trimmed.parse::<Uuid>()
+        && let Some(p) = ps.iter().find(|p| p.id == id)
+    {
         return Ok(p);
+    }
+    let ql = trimmed.to_lowercase();
+    let by_name: Vec<_> = ps.iter().filter(|p| p.name.to_lowercase() == ql).collect();
+    match by_name.as_slice() {
+        [one] => return Ok(one),
+        [_, ..] => {
+            return Err(ClientError::local(
+                format!("\"{q}\" matches more than one profile"),
+                Some("Use the profile UUID instead (see `labctl pack-profile list`)."),
+            ));
+        }
+        [] => {}
     }
     let found: Vec<_> = ps
         .iter()
@@ -285,6 +310,12 @@ pub fn resolve_runbook<'a>(
         return Ok(r);
     }
     let ql = query.trim().to_lowercase();
+    if ql.is_empty() {
+        return Err(ClientError::local(
+            format!("no runbook matching \"{query}\""),
+            Some("See `labctl runbook list`."),
+        ));
+    }
     if let Some(r) = runbooks.iter().find(|r| r.slug.to_lowercase() == ql) {
         return Ok(r);
     }

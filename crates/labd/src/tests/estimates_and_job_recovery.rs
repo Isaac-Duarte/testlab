@@ -175,6 +175,18 @@ async fn windows_build_heartbeats_and_finishes_without_openssh() {
     );
     let data = data.to_string_lossy().to_string();
     assert!(!log.iter().any(|l| l.contains(&data)), "host path: {log:?}");
+    let sent = app.provider.sent_keys.lock().unwrap().clone();
+    assert!(!sent.is_empty(), "expected boot-prompt key presses");
+    for (_, codes) in &sent {
+        assert_eq!(
+            codes.as_slice(),
+            &[lab_core::keymap::code::DOWN],
+            "Windows golden build must send DOWN (108), not Enter/Space/Esc"
+        );
+        assert!(!codes.contains(&lab_core::keymap::code::ENTER));
+        assert!(!codes.contains(&lab_core::keymap::code::SPACE));
+        assert!(!codes.contains(&lab_core::keymap::code::ESC));
+    }
     // The image is ready and usable.
     let (_, images) = get(&app, "/api/images", ALICE).await;
     assert!(

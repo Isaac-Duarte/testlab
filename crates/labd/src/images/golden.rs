@@ -35,7 +35,16 @@ const CMD: &str = r"C:\Windows\System32\cmd.exe";
 pub(crate) const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
 const SETUP_DONE: &str = r"C:\Windows\Temp\testlab-setup.done";
 const SETUP_LOG: &str = r"C:\Windows\Temp\testlab-setup.log";
-const KEY_ENTER: u32 = 28;
+/// Non-activating key sent during Step 3 to answer UEFI `cdboot.efi`'s
+/// "Press any key to boot from CD or DVD..." prompt (`ConIn->ReadKeyStroke`).
+///
+/// Do NOT send `ENTER` (28), `SPACE` (57), or `ESC` (1): once Windows 11 Setup
+/// advances past `cdboot.efi` into the unattended "Installing Windows" screen,
+/// default keyboard focus lands on `[ Cancel ]`, so late `Enter`/`Space`/`Esc`
+/// presses abort installation and reboot the build VM before anything is written
+/// to disk.
+const BOOT_PROMPT_KEY: u32 = lab_core::keymap::code::DOWN;
+const BOOT_PROMPT_PRESSES: usize = 20;
 
 /// Timeouts of the slow steps.
 #[derive(Debug, Clone)]
@@ -48,7 +57,7 @@ pub struct BuildTimeouts {
     pub poll: Duration,
     /// How often a long step says it is still working (in the job log).
     pub heartbeat: Duration,
-    /// Delay between repeated Enter presses to answer "Press any key to boot from CD".
+    /// Delay between repeated key presses to answer "Press any key to boot from CD".
     pub boot_key_interval: Duration,
 }
 
@@ -626,19 +635,8 @@ async fn build_steps(
     // 3. Boot it and answer "Press any key to boot from CD or DVD".
     steps.begin("Starting the installer").await?;
     provider.start(vm).await?;
-    for _ in 0..20 {
-        if let Err(e) = provider.send_key(vm, &[KEY_ENTER]).await
-            && e.code() == "unsupported"
-        {
-            log.line(
-                "No keyboard access: if the VM waits at 'Press any key', press Enter in its console",
-            )
-            .await;
-            break;
-        }
-        if !b.timeouts.boot_key_interval.is_zero() {
-            tokio::time::sleep(b.timeouts.boot_key_interval).await;
-        }
+    if let Some(note) = send_boot_prompt_keys(provider, vm, b.timeouts.boot_key_interval).await {
+        log.line(note).await;
     }
 
     // 4. Windows Setup until the guest agent (installed by our setup script) answers.
@@ -878,6 +876,54 @@ async fn build_steps(
     steps.ctx.update(done, Some(1.0)).await
 }
 
+/// Repeatedly press [`BOOT_PROMPT_KEY`] to answer UEFI `cdboot.efi`'s
+/// "Press any key to boot from CD or DVD..." prompt.
+///
+/// Returns an optional single-line note for the job log when keyboard injection is
+/// unsupported or when every attempt fails.
+async fn send_boot_prompt_keys(
+    provider: &Arc<dyn Provider>,
+    vm: &str,
+    interval: Duration,
+) -> Option<String> {
+    let mut succeeded = 0usize;
+    let mut last_error: Option<String> = None;
+    for attempt in 0..BOOT_PROMPT_PRESSES {
+        match provider.send_key(vm, &[BOOT_PROMPT_KEY]).await {
+            Ok(()) => {
+                succeeded += 1;
+            }
+            Err(e) if e.code() == "unsupported" => {
+                return Some(
+                    "No keyboard access: if the VM waits at 'Press any key', press a key in its console"
+                        .to_owned(),
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    vm,
+                    attempt = attempt + 1,
+                    total = BOOT_PROMPT_PRESSES,
+                    error = %e,
+                    "failed to send boot-prompt key to build VM"
+                );
+                last_error = Some(e.to_string());
+            }
+        }
+        if !interval.is_zero() {
+            tokio::time::sleep(interval).await;
+        }
+    }
+    if succeeded == 0
+        && let Some(err) = last_error
+    {
+        return Some(format!(
+            "Warning: could not send boot-prompt key to build VM ({err}); if the VM waits at 'Press any key', press a key in its console"
+        ));
+    }
+    None
+}
+
 /// `qemu-img convert` `src` → `dest` (qcow2, via `.part`), then make it read-only.
 pub async fn save_golden(src: &Path, dest: &Path) -> LabResult<(u64, String)> {
     if let Some(d) = dest.parent() {
@@ -1033,5 +1079,91 @@ mod tests {
     fn encoded_command_is_utf16le_base64() {
         // "a" → 61 00 → "YQA="
         assert_eq!(encoded("a"), "YQA=");
+    }
+
+    #[tokio::test]
+    async fn boot_prompt_sends_down_and_never_activating_keys() {
+        let fake = Arc::new(crate::fake::FakeProvider::new());
+        let vm = "tl-golden-win11-24h2-boot";
+        fake.add_ours(vm, MachineState::Running, BUILD_RESOURCES);
+        let provider: Arc<dyn Provider> = fake.clone();
+
+        let note = send_boot_prompt_keys(&provider, vm, Duration::ZERO).await;
+        assert_eq!(note, None);
+
+        let sent = fake.sent_keys.lock().unwrap().clone();
+        assert_eq!(sent.len(), BOOT_PROMPT_PRESSES);
+        for (target, codes) in &sent {
+            assert_eq!(target, vm);
+            assert_eq!(
+                codes.as_slice(),
+                &[lab_core::keymap::code::DOWN],
+                "Step 3 must press DOWN (108), not an activating key"
+            );
+            assert!(!codes.contains(&lab_core::keymap::code::ENTER));
+            assert!(!codes.contains(&lab_core::keymap::code::SPACE));
+            assert!(!codes.contains(&lab_core::keymap::code::ESC));
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_prompt_handles_unsupported_and_non_unsupported_errors() {
+        // 1. Unsupported stops immediately and returns a console hint.
+        let fake = Arc::new(crate::fake::FakeProvider::new());
+        let vm = "tl-golden-win11-24h2-unsup";
+        fake.add_ours(vm, MachineState::Running, BUILD_RESOURCES);
+        *fake.fail_method_error.lock().unwrap() =
+            Some(("send_key".to_owned(), LabError::unsupported("no keyboard")));
+        let provider: Arc<dyn Provider> = fake.clone();
+
+        let note = send_boot_prompt_keys(&provider, vm, Duration::ZERO).await;
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.contains("No keyboard access")),
+            "{note:?}"
+        );
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|c| c.starts_with("send_key:"))
+                .count(),
+            1
+        );
+
+        // 2. A transient single error does not spam the job log when later presses succeed.
+        let fake = Arc::new(crate::fake::FakeProvider::new());
+        let vm = "tl-golden-win11-24h2-transient";
+        fake.add_ours(vm, MachineState::Running, BUILD_RESOURCES);
+        *fake.fail_method.lock().unwrap() =
+            Some(("send_key".to_owned(), "transient monitor error".to_owned()));
+        let provider: Arc<dyn Provider> = fake.clone();
+
+        let note = send_boot_prompt_keys(&provider, vm, Duration::ZERO).await;
+        assert_eq!(note, None);
+        assert_eq!(
+            fake.sent_keys.lock().unwrap().len(),
+            BOOT_PROMPT_PRESSES - 1
+        );
+
+        // 3. If all 20 attempts fail with non-unsupported errors, emit a single warning note.
+        let fake = Arc::new(crate::fake::FakeProvider::new());
+        let vm = "tl-golden-win11-24h2-stopped";
+        fake.add_ours(vm, MachineState::Stopped, BUILD_RESOURCES);
+        let provider: Arc<dyn Provider> = fake.clone();
+
+        let note = send_boot_prompt_keys(&provider, vm, Duration::ZERO).await;
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.starts_with("Warning: could not send boot-prompt key")
+                    && n.contains("is not running")),
+            "{note:?}"
+        );
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|c| c.starts_with("send_key:"))
+                .count(),
+            BOOT_PROMPT_PRESSES
+        );
     }
 }

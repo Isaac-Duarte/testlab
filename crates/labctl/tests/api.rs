@@ -1362,9 +1362,12 @@ async fn create_with_image_name_prefix_ambiguity_and_missing() {
     store::insert_image(&app.state.db, &insert_custom(dup1_id, "ambig-base"))
         .await
         .unwrap();
-    store::insert_image(&app.state.db, &insert_custom(dup2_id, "ambig-base"))
-        .await
-        .unwrap();
+    // Migration 0007 enforces case-insensitive uniqueness across custom images;
+    // pair one custom image with a non-custom golden image of the same name to
+    // exercise `labctl`'s ambiguous-name error handling.
+    let mut dup2 = insert_custom(dup2_id, "ambig-base");
+    dup2.image.custom = None;
+    store::insert_image(&app.state.db, &dup2).await.unwrap();
     store::insert_image(&app.state.db, &insert_custom(del_id, "deletable-base"))
         .await
         .unwrap();

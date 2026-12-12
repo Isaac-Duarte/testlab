@@ -125,7 +125,7 @@ async fn two_node_env(cap_a: NodeCapacity, cap_b: NodeCapacity) -> TwoNodeEnv {
     nodes.register(handle_b.clone());
 
     let probe = Arc::new(FixedProbe::new(roomy_host()));
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db: pool,
         nodes,
@@ -133,7 +133,8 @@ async fn two_node_env(cap_a: NodeCapacity, cap_b: NodeCapacity) -> TwoNodeEnv {
         probe: probe.clone(),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     crate::lifecycle::init(&state).await.unwrap();
     let router = crate::app(state.clone());
     let app = TestApp::from_parts_with_db(state, provider_a.clone(), probe, router, dir, test_db);
@@ -595,7 +596,7 @@ async fn lazy_tcp_bridge_console_binds_only_on_ws_connect_and_relays_bytes() {
     let nodes = Arc::new(NodeRegistry::new());
     nodes.register(handle.clone());
 
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db: pool.clone(),
         nodes,
@@ -603,7 +604,8 @@ async fn lazy_tcp_bridge_console_binds_only_on_ws_connect_and_relays_bytes() {
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     crate::lifecycle::init(&state).await.unwrap();
     let router = crate::app(state.clone());
 
@@ -859,7 +861,7 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
 
     let nodes = Arc::new(NodeRegistry::new());
     let probe = Arc::new(FixedProbe::new(roomy_host()));
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db: pool.clone(),
         nodes,
@@ -867,7 +869,8 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
         probe: probe.clone(),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     crate::lifecycle::init(&state).await.unwrap();
     let router = crate::app(state.clone());
 
@@ -884,7 +887,7 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
 
     // 1. Bearer token isolation: even a full-scope admin Bearer token is hard-blocked (403)
     //    on `/api/nodes/join-tokens` and all mutating `/api/nodes/*` routes!
-    let bearer_state = AppState::new(Deps {
+    let bearer_state = AppState::try_new(Deps {
         config: state.config.clone(),
         db: pool.clone(),
         nodes: state.nodes.clone(),
@@ -892,7 +895,8 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
         probe: probe.clone(),
         images: Arc::new(FakeImages),
         secrets: state.secrets.clone(),
-    });
+    })
+    .unwrap();
     let bearer_router = crate::app(bearer_state);
     for (method, path, body) in [
         ("POST", "/api/nodes/join-tokens", Some(json!({}))),

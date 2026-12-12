@@ -18,7 +18,7 @@ use labd::catalog::Catalog;
 use labd::config::{Config, DEFAULT_CONFIG_PATH};
 use labd::images::{FakeImages, ImageCatalog, ImageLibrary, store as image_store};
 use labd::secrets::{self, KeyOrigin, SecretBox};
-use labd::{AppState, Deps, db, providers, reconciler};
+use labd::{AppState, Deps, StartupBackends, db, providers, reconciler};
 use tracing_subscriber::EnvFilter;
 
 /// Testlab daemon: JSON API, Streamable HTTP MCP, jobs, Cloudflare Access & token auth, embedded web UI.
@@ -255,12 +255,10 @@ async fn main() -> anyhow::Result<()> {
         "starting labd"
     );
 
-    // Fail fast at startup if `[artifacts] backend = "r2"` is misconfigured (e.g. unreadable
-    // `secret_access_key_file` or invalid R2 settings) instead of silently falling back to LocalFS.
-    if config.artifacts.backend == labd::config::ArtifactBackend::R2 {
-        labd::artifacts::R2ArtifactStore::from_config(&config.artifacts)
-            .context("failed to initialize configured [artifacts] R2 backend")?;
-    }
+    // Fail fast before acquiring the leader lock or opening the database if configured artifact
+    // storage (e.g. R2), `trusted_proxies`, or `[auth.oidc]` cannot be initialized. The built
+    // backends are passed straight into `AppState::from_parts` so nothing is initialized twice.
+    let backends = StartupBackends::from_config(&config)?;
 
     // Enforce single-active controller invariant before opening the pool or mutating DB state (§4.3).
     let leader_lock = db::LeaderLock::acquire(&config.database_url)
@@ -366,15 +364,18 @@ async fn main() -> anyhow::Result<()> {
     };
     let listen = config.listen;
 
-    let state = AppState::new(Deps {
-        config,
-        db,
-        nodes,
-        auth,
-        probe,
-        images,
-        secrets: Arc::new(secret_box),
-    });
+    let state = AppState::from_parts(
+        Deps {
+            config,
+            db,
+            nodes,
+            auth,
+            probe,
+            images,
+            secrets: Arc::new(secret_box),
+        },
+        backends,
+    );
 
     if state.config.auth.local.enabled
         && state.config.dev_user.is_none()

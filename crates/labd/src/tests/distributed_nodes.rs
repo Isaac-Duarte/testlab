@@ -98,7 +98,7 @@ async fn multi_node_env() -> MultiNodeEnv {
     nodes.register(handle_b.clone());
 
     let probe = Arc::new(FixedProbe::new(roomy_host()));
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db: pool,
         nodes,
@@ -106,7 +106,8 @@ async fn multi_node_env() -> MultiNodeEnv {
         probe: probe.clone(),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     crate::lifecycle::init(&state).await.unwrap();
     let router = crate::app(state.clone());
     let app = TestApp::from_parts_with_db(state, provider_a.clone(), probe, router, dir, test_db);
@@ -747,7 +748,7 @@ async fn protocol_v2_node_session_ws_handshake_and_rpc_round_trip() {
     let nodes = Arc::new(NodeRegistry::new());
     nodes.register(handle.clone());
 
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db: pool,
         nodes,
@@ -755,7 +756,8 @@ async fn protocol_v2_node_session_ws_handshake_and_rpc_round_trip() {
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     crate::lifecycle::init(&state).await.unwrap();
     let router = crate::app(state.clone());
 
@@ -921,7 +923,7 @@ async fn disconnect_recovery_make_image_preserves_safety_snapshot_and_image_row(
         crate::catalog::Catalog::embedded().clone(),
         dir.path().to_owned(),
     ));
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db: pool.clone(),
         nodes,
@@ -929,7 +931,8 @@ async fn disconnect_recovery_make_image_preserves_safety_snapshot_and_image_row(
         probe: probe.clone(),
         images: lib,
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     crate::lifecycle::init(&state).await.unwrap();
     let router = crate::app(state.clone());
     let app = TestApp::from_parts_with_db(state, provider.clone(), probe, router, dir, test_db);

@@ -792,7 +792,7 @@ async fn build_state(
         library: ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone()),
         provider: provider.clone(),
     };
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db,
         nodes,
@@ -800,7 +800,7 @@ async fn build_state(
         probe: Arc::new(FixedProbe::new(crate::test_support::roomy_host())),
         images: Arc::new(images),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })?;
     crate::lifecycle::init(&state).await?;
     let drive = match (drive, drive_dir) {
         (Some(d), Some(mount)) => {

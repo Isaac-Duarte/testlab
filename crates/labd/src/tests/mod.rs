@@ -1239,7 +1239,7 @@ async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
         .expect("win11-legacy exists on this host");
     assert!(!win_before.managed);
 
-    let state = crate::AppState::new(crate::Deps {
+    let state = crate::AppState::try_new(crate::Deps {
         config,
         db,
         nodes,
@@ -1247,7 +1247,8 @@ async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
         probe: Arc::new(crate::capacity::FixedProbe::new(roomy_host())),
         images: Arc::new(NoImages),
         secrets: std::sync::Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     let router = crate::app(state.clone());
     let req = |uri: &str| {
         Request::get(uri)

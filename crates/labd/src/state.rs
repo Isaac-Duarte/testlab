@@ -3,6 +3,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -21,7 +22,7 @@ pub const MAX_NODE_ARTIFACTS: usize = 64;
 /// before returning `503` (§6.4).
 pub const MAX_UPLOADS: usize = 32;
 
-use crate::artifacts::{ArtifactStore, LocalFsArtifactStore, UploadManager, build_artifact_store};
+use crate::artifacts::{ArtifactStore, UploadManager, build_artifact_store};
 use crate::auth::IdentityResolver;
 use crate::auth_local::{LocalAuthState, SessionRevocationHub};
 use crate::auth_oidc::OidcAuth;
@@ -120,8 +121,69 @@ pub struct Deps {
     pub secrets: Arc<SecretBox>,
 }
 
+/// Fallible config-derived backends (`Storage`, [`ArtifactStore`], `trusted_proxies`, and optional
+/// [`OidcAuth`]) initialized once at startup so binaries can fail fast before acquiring the leader
+/// lock or opening the database without initializing backends twice.
+pub struct StartupBackends {
+    storage: Arc<Storage>,
+    artifacts: Arc<dyn ArtifactStore>,
+    trusted_proxies: Vec<ipnet::IpNet>,
+    oidc: Option<Arc<OidcAuth>>,
+}
+
+impl StartupBackends {
+    /// Initialize all config-derived startup backends, failing immediately if the configured
+    /// artifact store, `trusted_proxies`, or `[auth.oidc]` client cannot be constructed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `[artifacts]` (such as R2 credentials or endpoint), `trusted_proxies`,
+    /// or `[auth.oidc]` (such as issuer/redirect URLs or `client_secret_file`) is invalid or
+    /// unreadable.
+    pub fn from_config(config: &Config) -> anyhow::Result<Self> {
+        let storage = Arc::new(Storage::new(config, Arc::new(RealFs)));
+        let artifacts = build_artifact_store(config, storage.clone())
+            .context("failed to initialize configured artifact store")?;
+        let trusted_proxies = crate::ratelimit::parse_trusted_proxies(&config.trusted_proxies)
+            .map_err(|e| anyhow::anyhow!("invalid trusted_proxies: {e}"))?;
+        let oidc = config
+            .auth
+            .oidc
+            .as_ref()
+            .map(|cfg| {
+                OidcAuth::new(
+                    cfg,
+                    config.public_origin.as_deref(),
+                    config.auth.local.allow_insecure_lan_cookie,
+                )
+                .map(Arc::new)
+            })
+            .transpose()
+            .context("failed to initialize configured [auth.oidc] client")?;
+        Ok(Self {
+            storage,
+            artifacts,
+            trusted_proxies,
+            oidc,
+        })
+    }
+}
+
 impl AppState {
-    pub fn new(d: Deps) -> Self {
+    /// Construct shared application state, initializing configured artifact storage,
+    /// `trusted_proxies`, and `[auth.oidc]` backends from `d.config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if [`StartupBackends::from_config`] fails.
+    pub fn try_new(d: Deps) -> anyhow::Result<Self> {
+        let backends = StartupBackends::from_config(&d.config)?;
+        Ok(Self::from_parts(d, backends))
+    }
+
+    /// Construct shared application state from pre-initialized [`StartupBackends`].
+    #[must_use]
+    pub fn from_parts(d: Deps, backends: StartupBackends) -> Self {
         let events = EventBus::default();
         let reconcile = Arc::new(Notify::new());
         let jobs = JobManager::new(
@@ -130,40 +192,10 @@ impl AppState {
             d.config.job_workers,
             reconcile.clone(),
         );
-        let storage = Arc::new(Storage::new(&d.config, Arc::new(RealFs)));
-        let artifacts: Arc<dyn ArtifactStore> =
-            match build_artifact_store(&d.config, storage.clone()) {
-                Ok(store) => store,
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        "failed to initialize configured artifact store; falling back to local_fs"
-                    );
-                    Arc::new(LocalFsArtifactStore::new(
-                        d.config.data_dir.clone(),
-                        storage.clone(),
-                    ))
-                }
-            };
         let uploads = Arc::new(UploadManager::new());
-        let trusted_proxies =
-            crate::ratelimit::parse_trusted_proxies(&d.config.trusted_proxies).unwrap_or_default();
-        let oidc = d.config.auth.oidc.as_ref().and_then(|cfg| {
-            match OidcAuth::new(
-                cfg,
-                d.config.public_origin.as_deref(),
-                d.config.auth.local.allow_insecure_lan_cookie,
-            ) {
-                Ok(client) => Some(Arc::new(client)),
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to initialize OIDC client from config");
-                    None
-                }
-            }
-        });
         Self(Arc::new(Inner {
-            storage,
-            artifacts,
+            storage: backends.storage,
+            artifacts: backends.artifacts,
             uploads,
             config: d.config,
             db: d.db,
@@ -184,10 +216,10 @@ impl AppState {
             lifecycle: crate::lifecycle::Lifecycle::new(),
             net: crate::netcond::NetState::default(),
             ratelimit: Arc::new(RateLimiters::default()),
-            trusted_proxies,
+            trusted_proxies: backends.trusted_proxies,
             session_revocations: Arc::new(SessionRevocationHub::default()),
             local_auth: Arc::new(LocalAuthState::default()),
-            oidc,
+            oidc: backends.oidc,
             node_join_failures: crate::ratelimit::RateLimiter::new(
                 5,
                 std::time::Duration::from_secs(300),
@@ -199,5 +231,254 @@ impl AppState {
             node_artifacts_concurrency: Arc::new(Semaphore::new(MAX_NODE_ARTIFACTS)),
             uploads_concurrency: Arc::new(Semaphore::new(MAX_UPLOADS)),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use crate::capacity::FixedProbe;
+    use crate::config::{ArtifactBackend, ArtifactsConfig, Config, OidcConfig};
+    use crate::db::TestDb;
+    use crate::images::FakeImages;
+    use crate::providers::NodeRegistry;
+    use crate::secrets::SecretBox;
+    use crate::test_support::{HeaderIdentity, roomy_host};
+
+    use super::{AppState, Deps};
+
+    fn test_deps(config: Config, db: crate::db::Db) -> Deps {
+        Deps {
+            config,
+            db,
+            nodes: Arc::new(NodeRegistry::new()),
+            auth: Arc::new(HeaderIdentity),
+            probe: Arc::new(FixedProbe::new(roomy_host())),
+            images: Arc::new(FakeImages),
+            secrets: Arc::new(SecretBox::ephemeral()),
+        }
+    }
+
+    fn base_r2_config(secret_file: PathBuf) -> ArtifactsConfig {
+        ArtifactsConfig {
+            backend: ArtifactBackend::R2,
+            endpoint: Some("https://acct.r2.cloudflarestorage.com".into()),
+            bucket: Some("testlab-artifacts".into()),
+            region: "auto".into(),
+            access_key_id: Some("AKIAEXAMPLE".into()),
+            secret_access_key: None,
+            secret_access_key_file: Some(secret_file),
+            allow_http: false,
+            ..ArtifactsConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn try_new_fails_on_invalid_r2_config_instead_of_falling_back_to_local_fs() {
+        let dir = tempfile::tempdir().unwrap();
+        let test_db = TestDb::create().await.unwrap();
+
+        // 1. Missing required R2 endpoint/bucket/credentials fails instead of falling back.
+        let mut missing_fields = Config {
+            data_dir: dir.path().to_owned(),
+            database_url: test_db.url.clone(),
+            ..Config::default()
+        };
+        missing_fields.artifacts.backend = ArtifactBackend::R2;
+        let err = AppState::try_new(test_deps(missing_fields, test_db.pool.clone()))
+            .err()
+            .expect("missing R2 fields must fail AppState::try_new");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failed to initialize configured artifact store"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("artifacts.endpoint"),
+            "unexpected error: {msg}"
+        );
+
+        // 2. Unreadable secret_access_key_file fails instead of falling back to LocalFs.
+        let missing_secret = dir.path().join("does-not-exist.secret");
+        let mut unreadable_secret = Config {
+            data_dir: dir.path().to_owned(),
+            database_url: test_db.url.clone(),
+            ..Config::default()
+        };
+        unreadable_secret.artifacts = base_r2_config(missing_secret);
+        let err = AppState::try_new(test_deps(unreadable_secret, test_db.pool.clone()))
+            .err()
+            .expect("unreadable R2 secret_access_key_file must fail AppState::try_new");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failed to initialize configured artifact store"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("secret_access_key_file"),
+            "unexpected error: {msg}"
+        );
+
+        // 3. Empty secret_access_key_file fails instead of falling back to LocalFs.
+        let empty_secret = dir.path().join("empty.secret");
+        std::fs::write(&empty_secret, "   \n").unwrap();
+        let mut empty_secret_cfg = Config {
+            data_dir: dir.path().to_owned(),
+            database_url: test_db.url.clone(),
+            ..Config::default()
+        };
+        empty_secret_cfg.artifacts = base_r2_config(empty_secret);
+        let err = AppState::try_new(test_deps(empty_secret_cfg, test_db.pool.clone()))
+            .err()
+            .expect("empty R2 secret_access_key_file must fail AppState::try_new");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("empty"), "unexpected error: {msg}");
+
+        // 4. Valid R2 config succeeds and installs R2 backend (not LocalFs).
+        let valid_secret = dir.path().join("valid.secret");
+        std::fs::write(&valid_secret, "super-secret-r2-key\n").unwrap();
+        let mut valid_cfg = Config {
+            data_dir: dir.path().to_owned(),
+            database_url: test_db.url.clone(),
+            ..Config::default()
+        };
+        valid_cfg.artifacts = base_r2_config(valid_secret);
+        let state = AppState::try_new(test_deps(valid_cfg, test_db.pool.clone()))
+            .expect("valid R2 config should succeed");
+        assert_eq!(state.artifacts.backend(), ArtifactBackend::R2);
+    }
+
+    #[tokio::test]
+    async fn try_new_fails_on_invalid_oidc_config_instead_of_setting_oidc_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let test_db = TestDb::create().await.unwrap();
+
+        // 1. Missing redirect_url and public_origin fails instead of leaving oidc = None.
+        let mut missing_redirect = Config {
+            data_dir: dir.path().to_owned(),
+            database_url: test_db.url.clone(),
+            ..Config::default()
+        };
+        missing_redirect.auth.oidc = Some(OidcConfig {
+            issuer_url: "https://idp.example.com".into(),
+            client_id: "testlab".into(),
+            ..OidcConfig::default()
+        });
+        let err = AppState::try_new(test_deps(missing_redirect, test_db.pool.clone()))
+            .err()
+            .expect("OIDC without redirect_url or public_origin must fail AppState::try_new");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failed to initialize configured [auth.oidc] client"),
+            "unexpected error: {msg}"
+        );
+        assert!(msg.contains("redirect_url"), "unexpected error: {msg}");
+
+        // 2. Malformed issuer_url fails instead of leaving oidc = None.
+        let mut bad_issuer = Config {
+            data_dir: dir.path().to_owned(),
+            database_url: test_db.url.clone(),
+            public_origin: Some("https://lab.example.com".into()),
+            ..Config::default()
+        };
+        bad_issuer.auth.oidc = Some(OidcConfig {
+            issuer_url: "https://[::1".into(),
+            client_id: "testlab".into(),
+            ..OidcConfig::default()
+        });
+        let err = AppState::try_new(test_deps(bad_issuer, test_db.pool.clone()))
+            .err()
+            .expect("invalid OIDC issuer_url must fail AppState::try_new");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failed to initialize configured [auth.oidc] client"),
+            "unexpected error: {msg}"
+        );
+        assert!(msg.contains("issuer_url"), "unexpected error: {msg}");
+
+        // 3. Unreadable client_secret_file fails instead of leaving oidc = None.
+        let mut missing_secret = Config {
+            data_dir: dir.path().to_owned(),
+            database_url: test_db.url.clone(),
+            public_origin: Some("https://lab.example.com".into()),
+            ..Config::default()
+        };
+        missing_secret.auth.oidc = Some(OidcConfig {
+            issuer_url: "https://idp.example.com".into(),
+            client_id: "testlab".into(),
+            client_secret_file: Some(dir.path().join("missing-oidc.secret")),
+            ..OidcConfig::default()
+        });
+        let err = AppState::try_new(test_deps(missing_secret, test_db.pool.clone()))
+            .err()
+            .expect("unreadable OIDC client_secret_file must fail AppState::try_new");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failed to initialize configured [auth.oidc] client"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("client_secret_file"),
+            "unexpected error: {msg}"
+        );
+
+        // 4. Empty client_secret_file fails instead of leaving oidc = None.
+        let empty_secret = dir.path().join("empty-oidc.secret");
+        std::fs::write(&empty_secret, "  \n").unwrap();
+        let mut empty_secret_cfg = Config {
+            data_dir: dir.path().to_owned(),
+            database_url: test_db.url.clone(),
+            public_origin: Some("https://lab.example.com".into()),
+            ..Config::default()
+        };
+        empty_secret_cfg.auth.oidc = Some(OidcConfig {
+            issuer_url: "https://idp.example.com".into(),
+            client_id: "testlab".into(),
+            client_secret_file: Some(empty_secret),
+            ..OidcConfig::default()
+        });
+        let err = AppState::try_new(test_deps(empty_secret_cfg, test_db.pool.clone()))
+            .err()
+            .expect("empty OIDC client_secret_file must fail AppState::try_new");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("empty"), "unexpected error: {msg}");
+
+        // 5. Valid OIDC config succeeds and populates state.oidc.
+        let valid_secret = dir.path().join("valid-oidc.secret");
+        std::fs::write(&valid_secret, "oidc-client-secret-value\n").unwrap();
+        let mut valid_cfg = Config {
+            data_dir: dir.path().to_owned(),
+            database_url: test_db.url.clone(),
+            public_origin: Some("https://lab.example.com".into()),
+            ..Config::default()
+        };
+        valid_cfg.auth.oidc = Some(OidcConfig {
+            issuer_url: "https://idp.example.com".into(),
+            client_id: "testlab".into(),
+            client_secret_file: Some(valid_secret),
+            ..OidcConfig::default()
+        });
+        let state = AppState::try_new(test_deps(valid_cfg, test_db.pool.clone()))
+            .expect("valid OIDC config should succeed");
+        assert!(state.oidc.is_some());
+    }
+
+    #[tokio::test]
+    async fn try_new_fails_on_invalid_trusted_proxies() {
+        let dir = tempfile::tempdir().unwrap();
+        let test_db = TestDb::create().await.unwrap();
+        let cfg = Config {
+            data_dir: dir.path().to_owned(),
+            database_url: test_db.url.clone(),
+            trusted_proxies: vec!["not-a-cidr".into()],
+            ..Config::default()
+        };
+        let err = AppState::try_new(test_deps(cfg, test_db.pool.clone()))
+            .err()
+            .expect("invalid trusted_proxies must fail AppState::try_new");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("trusted_proxies"), "unexpected error: {msg}");
     }
 }

@@ -204,7 +204,7 @@ pub async fn test_app_custom(
         config.memory_reserve_mib,
     )));
     let probe = Arc::new(FixedProbe::new(roomy_host()));
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db,
         nodes,
@@ -212,7 +212,8 @@ pub async fn test_app_custom(
         probe: probe.clone(),
         images,
         secrets: std::sync::Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .expect("app state");
     crate::lifecycle::init(&state)
         .await
         .expect("lifecycle settings");

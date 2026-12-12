@@ -176,7 +176,7 @@ async fn vnc_console_through_real_guacd() {
     .unwrap();
     p.start(&name).await.unwrap();
     eprintln!("created and started {name}");
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         probe: Arc::new(SystemProbe {
             data_dir: data_dir.clone(),
             memory_reserve_mib: 0,
@@ -187,7 +187,8 @@ async fn vnc_console_through_real_guacd() {
         auth: Arc::new(DevIdentity::new(DEV_USER)),
         images: Arc::new(NoImages),
         secrets: std::sync::Arc::new(labd::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     let reconciler = labd::reconciler::spawn(state.clone());
     let router = labd::app(state.clone());
     let listener = tokio::net::TcpListener::bind(state.config.listen)

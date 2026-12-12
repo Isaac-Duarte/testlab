@@ -118,7 +118,7 @@ async fn node_ws_security_and_auth_boundaries() {
         session,
         config.stop_timeout_secs,
     )));
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db: db.clone(),
         nodes,
@@ -126,7 +126,8 @@ async fn node_ws_security_and_auth_boundaries() {
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     let router = crate::app(state);
 
     // Origin header is always rejected with 403 on /api/node/ws (CSWSH defense).
@@ -313,7 +314,7 @@ async fn nodes_api_host_capacity_and_token_scopes() {
         .unwrap();
         (r, v)
     };
-    let token_state = AppState::new(Deps {
+    let token_state = AppState::try_new(Deps {
         config: env.app.state.config.clone(),
         db: env.app.state.db.clone(),
         nodes: env.app.state.nodes.clone(),
@@ -321,7 +322,8 @@ async fn nodes_api_host_capacity_and_token_scopes() {
         probe: env.app.probe.clone(),
         images: Arc::new(FakeImages),
         secrets: env.app.state.secrets.clone(),
-    });
+    })
+    .unwrap();
     let token_router = crate::app(token_state);
     for path in ["/api/nodes", "/api/nodes/mac-node"] {
         let resp = token_router

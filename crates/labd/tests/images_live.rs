@@ -135,7 +135,7 @@ async fn start(tag: &str) -> Live {
         "no libvirt worker node enrolled for live test"
     );
     let lib = ImageLibrary::new(Catalog::embedded().clone(), data_dir.clone());
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         probe: Arc::new(SystemProbe {
             data_dir: data_dir.clone(),
             memory_reserve_mib: 4096,
@@ -146,7 +146,8 @@ async fn start(tag: &str) -> Live {
         auth: Arc::new(DevIdentity::new(DEV_USER)),
         images: Arc::new(lib),
         secrets: std::sync::Arc::new(labd::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     let router = labd::app(state.clone());
     let listener = tokio::net::TcpListener::bind(state.config.listen)
         .await

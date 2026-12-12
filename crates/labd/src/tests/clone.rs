@@ -221,7 +221,7 @@ async fn clone_enforces_token_scope_and_machine_prefix_on_new_name() {
         config.memory_reserve_mib,
     )));
     let auth = std::sync::Arc::new(crate::auth::CompositeAuth::new(db_pool.clone(), None));
-    let state = crate::state::AppState::new(crate::state::Deps {
+    let state = crate::state::AppState::try_new(crate::state::Deps {
         config,
         db: db_pool,
         nodes,
@@ -229,7 +229,8 @@ async fn clone_enforces_token_scope_and_machine_prefix_on_new_name() {
         probe: std::sync::Arc::new(crate::capacity::FixedProbe::new(roomy_host())),
         images: std::sync::Arc::new(crate::images::FakeImages),
         secrets: std::sync::Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     crate::lifecycle::init(&state).await.unwrap();
     let bearer_router = crate::app(state.clone());
 
@@ -500,7 +501,7 @@ async fn mcp_clone_machine_enforces_prefix_and_forks_snapshot() {
         config.memory_reserve_mib,
     )));
     let auth = std::sync::Arc::new(crate::auth::CompositeAuth::new(db_pool.clone(), None));
-    let state = crate::state::AppState::new(crate::state::Deps {
+    let state = crate::state::AppState::try_new(crate::state::Deps {
         config,
         db: db_pool,
         nodes,
@@ -508,7 +509,8 @@ async fn mcp_clone_machine_enforces_prefix_and_forks_snapshot() {
         probe: std::sync::Arc::new(crate::capacity::FixedProbe::new(roomy_host())),
         images: std::sync::Arc::new(crate::images::FakeImages),
         secrets: std::sync::Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     crate::lifecycle::init(&state).await.unwrap();
     let router = crate::app(state.clone());
 

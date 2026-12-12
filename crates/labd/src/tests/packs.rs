@@ -569,7 +569,7 @@ async fn rbac_blocks_tokens_from_authoring_sanitizes_members_and_allows_lab_pack
     assert_eq!(revealed["value"], "my-sealed-secret-123");
 
     // Build a production-auth `CompositeAuth` router sharing the same Postgres DB, nodes, and secrets.
-    let token_state = crate::state::AppState::new(crate::state::Deps {
+    let token_state = crate::state::AppState::try_new(crate::state::Deps {
         config: app.state.config.clone(),
         db: app.state.db.clone(),
         nodes: app.state.nodes.clone(),
@@ -577,7 +577,8 @@ async fn rbac_blocks_tokens_from_authoring_sanitizes_members_and_allows_lab_pack
         probe: app.state.probe.clone(),
         images: app.state.images.clone(),
         secrets: app.state.secrets.clone(),
-    });
+    })
+    .unwrap();
     let token_router = crate::app(token_state);
 
     // Mint an ADMIN token with ALL 4 scopes (lab:read, lab:vm, lab:packs, lab:guest).

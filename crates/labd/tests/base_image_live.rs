@@ -133,7 +133,7 @@ async fn start(tag: &str) -> Live {
     );
     let mut lib = ImageLibrary::new(Catalog::embedded().clone(), data_dir.clone());
     lib.build_prefix = "tl-test-golden-".into();
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         probe: Arc::new(SystemProbe {
             data_dir: data_dir.clone(),
             memory_reserve_mib: 4096,
@@ -144,7 +144,8 @@ async fn start(tag: &str) -> Live {
         auth: Arc::new(DevIdentity::new(DEV_USER)),
         images: Arc::new(lib),
         secrets: Arc::new(labd::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     let router = labd::app(state.clone());
     eprintln!("labd (dev mode), data in {}", data_dir.display());
     api(&router, "GET", "/api/me", None).await; // first user = admin

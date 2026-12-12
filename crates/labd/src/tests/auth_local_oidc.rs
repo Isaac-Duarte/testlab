@@ -83,7 +83,7 @@ async fn local_auth_app(tweak: impl FnOnce(&mut Config)) -> LocalAuthHarness {
         config.auth.local.enabled || config.auth.oidc.is_some(),
         config.auth.local.allow_insecure_lan_cookie,
     ));
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db,
         nodes,
@@ -91,7 +91,8 @@ async fn local_auth_app(tweak: impl FnOnce(&mut Config)) -> LocalAuthHarness {
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     crate::lifecycle::init(&state).await.unwrap();
     let router = crate::app(state.clone());
     LocalAuthHarness {

@@ -78,7 +78,7 @@ async fn mcp_app_with_provider() -> (
     keys.insert("k1".to_owned(), jwk);
     let cf = CloudflareAccessAuth::with_static_keys(cf_cfg, keys);
     let auth = Arc::new(CompositeAuth::new(db.clone(), Some(cf)));
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db,
         nodes,
@@ -86,7 +86,8 @@ async fn mcp_app_with_provider() -> (
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     crate::lifecycle::init(&state).await.unwrap();
     (
         crate::app(state.clone()),

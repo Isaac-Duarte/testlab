@@ -55,7 +55,7 @@ async fn labctl_login_verifies_me_and_writes_0600_config() {
         Arc::new(FakeProvider::new()),
         config.memory_reserve_mib,
     )));
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db: pool,
         nodes,
@@ -63,7 +63,8 @@ async fn labctl_login_verifies_me_and_writes_0600_config() {
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(labd::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     labd::lifecycle::init(&state).await.unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -55,7 +55,7 @@ async fn composite_app(
         HashMap::new(),
     );
     let auth = Arc::new(CompositeAuth::new(db.clone(), Some(cf)));
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db,
         nodes,
@@ -63,7 +63,8 @@ async fn composite_app(
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     crate::lifecycle::init(&state).await.unwrap();
     (crate::app(state.clone()), state, (dir, test_db))
 }

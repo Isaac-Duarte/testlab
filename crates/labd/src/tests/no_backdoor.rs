@@ -62,7 +62,7 @@ async fn production_app() -> (
     keys.insert("kid-1".to_owned(), jwk);
     let cf = CloudflareAccessAuth::with_static_keys(cf_cfg, keys);
     let auth = Arc::new(CompositeAuth::new(db.clone(), Some(cf)));
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db,
         nodes,
@@ -70,7 +70,8 @@ async fn production_app() -> (
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     (crate::app(state.clone()), state, kp, (dir, test_db))
 }
 
@@ -405,7 +406,7 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
     keys.insert("kid-1".to_owned(), jwk);
     let cf = CloudflareAccessAuth::with_static_keys(cf_cfg, keys);
     let auth = Arc::new(CompositeAuth::new(db.clone(), Some(cf)));
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db,
         nodes,
@@ -413,7 +414,8 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .unwrap();
     let router = crate::app(state.clone());
 
     let now = time::OffsetDateTime::now_utc().unix_timestamp();

@@ -48,7 +48,7 @@ mod tests;
 use axum::Router;
 use tower_http::trace::TraceLayer;
 
-pub use state::{AppState, Deps};
+pub use state::{AppState, Deps, StartupBackends};
 
 /// Acquire a [`std::sync::Mutex`], recovering the inner guard if a prior holder panicked.
 pub(crate) fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

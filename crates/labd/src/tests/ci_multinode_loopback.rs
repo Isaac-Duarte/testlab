@@ -961,7 +961,7 @@ impl LoopbackCluster {
         } else {
             Arc::new(FakeImages)
         };
-        let state = AppState::new(Deps {
+        let state = AppState::try_new(Deps {
             config,
             db: pool.clone(),
             nodes,
@@ -969,7 +969,8 @@ impl LoopbackCluster {
             probe: probe.clone(),
             images,
             secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-        });
+        })
+        .unwrap();
         crate::lifecycle::init(&state).await.unwrap();
         let router = crate::app(state.clone());
 

@@ -138,7 +138,7 @@ pub(super) async fn tart_env(max_vms: u32, memory_reserve_mib: u64) -> TartTestE
         ImageLibrary::new(Catalog::embedded().clone(), config.data_dir.clone())
             .with_nodes(nodes.clone()),
     );
-    let state = AppState::new(Deps {
+    let state = AppState::try_new(Deps {
         config,
         db,
         nodes,
@@ -146,7 +146,8 @@ pub(super) async fn tart_env(max_vms: u32, memory_reserve_mib: u64) -> TartTestE
         probe: probe.clone(),
         images,
         secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    });
+    })
+    .expect("app state");
     crate::lifecycle::init(&state)
         .await
         .expect("lifecycle init");

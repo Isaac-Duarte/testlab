@@ -15,6 +15,8 @@
 //! [`ClientFrame`]s and a [`Sink`] of [`ServerFrame`]s.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -23,7 +25,7 @@ use uuid::Uuid;
 
 use crate::handshake::GuacdSession;
 use crate::protocol::{Instruction, LengthUnit, Parser};
-use crate::recording::{GuacRecorder, RecordingOutcome, RecordingTarget};
+use crate::recording::{GuacRecorder, RecordingControl, RecordingOutcome, RecordingTarget};
 use crate::status::Status;
 
 /// The WebSocket subprotocol guacamole-common-js asks for.
@@ -77,6 +79,9 @@ pub struct RelayConfig {
     pub read_only: bool,
     /// Optional bounded `.guac` file recording target for server-to-client instructions.
     pub recording: Option<RecordingTarget>,
+    /// Optional shared pause/elapsed-time handle wired into [`GuacRecorder`] when
+    /// [`Self::recording`] is set. When `None`, a fresh unpaused [`RecordingControl`] is used.
+    pub recording_control: Option<RecordingControl>,
 }
 
 impl Default for RelayConfig {
@@ -90,7 +95,25 @@ impl Default for RelayConfig {
             frame_bytes: 8192,
             read_only: false,
             recording: None,
+            recording_control: None,
         }
+    }
+}
+
+impl RelayConfig {
+    /// Attach a shared [`RecordingControl`] (pause flag + monotonic `elapsed_ms`) to this
+    /// relay configuration.
+    #[must_use]
+    pub fn with_recording_control(mut self, control: RecordingControl) -> Self {
+        self.recording_control = Some(control);
+        self
+    }
+
+    /// Attach a shared `Arc<AtomicBool>` pause flag to this relay configuration.
+    #[must_use]
+    pub fn with_recording_pause(mut self, pause: Arc<AtomicBool>) -> Self {
+        self.recording_control = Some(RecordingControl::with_pause_flag(pause));
+        self
     }
 }
 
@@ -207,6 +230,27 @@ where
     let _ = tx.close().await;
 }
 
+/// Relay until either side ends, a side goes idle, or `stop` resolves, wiring `pause` into
+/// the `.guac` recorder so callers can blank secret frames without closing the live console.
+pub async fn relay_with_pause<S, Rx, Tx, Stop>(
+    session: GuacdSession<S>,
+    rx: Rx,
+    tx: Tx,
+    cfg: &RelayConfig,
+    stop: Stop,
+    pause: Arc<AtomicBool>,
+) -> RelayStats
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    Rx: Stream<Item = ClientFrame> + Unpin,
+    Tx: Sink<ServerFrame> + Unpin,
+    Tx::Error: std::fmt::Display,
+    Stop: Future<Output = ()>,
+{
+    let cfg_with_pause = cfg.clone().with_recording_pause(pause);
+    relay(session, rx, tx, &cfg_with_pause, stop).await
+}
+
 /// Relay until either side ends, a side goes idle, or `stop` resolves.
 pub async fn relay<S, Rx, Tx, Stop>(
     session: GuacdSession<S>,
@@ -235,18 +279,21 @@ where
 
     let mut recorder_create_err: Option<String> = None;
     let mut recorder = match &cfg.recording {
-        Some(target) => match GuacRecorder::create(&target.path, target.max_bytes) {
-            Ok(r) => Some(r),
-            Err(e) => {
-                tracing::warn!(
-                    path = %target.path.display(),
-                    error = %e,
-                    "console recording could not be opened; continuing without recording"
-                );
-                recorder_create_err = Some(e.to_string());
-                None
+        Some(target) => {
+            let control = cfg.recording_control.clone().unwrap_or_default();
+            match GuacRecorder::create_with_control(&target.path, target.max_bytes, control) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    tracing::warn!(
+                        path = %target.path.display(),
+                        error = %e,
+                        "console recording could not be opened; continuing without recording"
+                    );
+                    recorder_create_err = Some(e.to_string());
+                    None
+                }
             }
-        },
+        }
         None => None,
     };
 
@@ -914,5 +961,126 @@ mod tests {
         let ops: Vec<&str> = parsed.iter().map(|i| i.opcode.as_str()).collect();
         // Initial size + sync from fake_guacd, plus rect + cfill + sync; nop & disconnect excluded.
         assert_eq!(ops, ["size", "sync", "rect", "cfill", "sync"]);
+    }
+
+    #[tokio::test]
+    async fn relay_pause_blanks_recording_while_keeping_live_browser_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_path = dir.path().join("paused_relay.guac");
+        let control = RecordingControl::new();
+        let (mut h, mut guacd) = start(
+            RelayConfig {
+                recording: Some(RecordingTarget::new(&rec_path, 64 * 1024)),
+                ..RelayConfig::default()
+            }
+            .with_recording_control(control.clone()),
+        )
+        .await;
+        opened(&mut h).await;
+
+        // Pause before sending secret canvas update; live browser still receives it,
+        // but the .guac file must not contain it.
+        control.pause();
+        guacd
+            .write_all(
+                b"3.img,1.4,2.14,1.0,9.image/png,1.0,1.0;4.blob,1.4,12.c2VjcmV0LXB3;3.end,1.4;4.sync,4.2000,1.0;",
+            )
+            .await
+            .unwrap();
+        // Wait until the live browser has received the paused frame so we know the relay processed it.
+        let mut live_saw_secret_frame = false;
+        while !live_saw_secret_frame {
+            let text = recv_text(&mut h).await;
+            if text.contains("c2VjcmV0LXB3") {
+                live_saw_secret_frame = true;
+            }
+        }
+
+        // Unpause and send a public frame + disconnect.
+        control.resume();
+        guacd
+            .write_all(b"4.rect,1.0,1.0,1.0,2.50,2.50;4.sync,4.3000,1.0;10.disconnect;")
+            .await
+            .unwrap();
+
+        let _rest = h.from_relay.collect::<Vec<_>>().await;
+        let stats = h.relay.await.unwrap();
+        assert_eq!(stats.end, EndReason::GuacdClosed);
+        let outcome = stats.recording.expect("recording outcome");
+        assert_eq!(outcome.frames, 2); // initial sync (1234) + resumed sync (3000)
+
+        let data = std::fs::read_to_string(&rec_path).unwrap();
+        assert!(
+            !data.contains("c2VjcmV0LXB3"),
+            "paused frame leaked to .guac"
+        );
+        let parsed = parse_all(&data, LengthUnit::CodePoints).unwrap();
+        let ops: Vec<&str> = parsed.iter().map(|i| i.opcode.as_str()).collect();
+        assert_eq!(ops, ["size", "sync", "rect", "sync"]);
+    }
+
+    #[tokio::test]
+    async fn relay_with_pause_suppresses_frames_via_atomic_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_path = dir.path().join("relay_with_pause.guac");
+        let pause = Arc::new(AtomicBool::new(true));
+
+        let (client, mut server) = duplex(1 << 16);
+        let guacd_task = tokio::spawn(async move {
+            fake_guacd(&mut server, ARGS).await;
+            server
+        });
+        let conn = ConnectionConfig::new("vnc")
+            .set("hostname", "h")
+            .set("port", "1");
+        let sess = handshake(client, &conn, &ClientInfo::default())
+            .await
+            .unwrap();
+        let mut guacd = guacd_task.await.unwrap();
+
+        let (to_relay, rx) = mpsc::unbounded();
+        let (tx, from_relay) = mpsc::unbounded();
+        let cfg = RelayConfig {
+            recording: Some(RecordingTarget::new(&rec_path, 64 * 1024)),
+            ..RelayConfig::default()
+        };
+        let pause_for_relay = Arc::clone(&pause);
+        let relay_handle = tokio::spawn(async move {
+            relay_with_pause(
+                sess,
+                rx,
+                tx,
+                &cfg,
+                std::future::pending::<()>(),
+                pause_for_relay,
+            )
+            .await
+        });
+        let mut h = Harness {
+            to_relay,
+            from_relay,
+            relay: relay_handle,
+        };
+        opened(&mut h).await;
+
+        // Initial size + sync arrived while paused -> suppressed; now unpause and send a frame.
+        pause.store(false, std::sync::atomic::Ordering::SeqCst);
+        guacd
+            .write_all(b"4.rect,1.0,1.0,1.0,2.20,2.20;4.sync,4.5000,1.0;10.disconnect;")
+            .await
+            .unwrap();
+
+        let _frames = h.from_relay.collect::<Vec<_>>().await;
+        let stats = h.relay.await.unwrap();
+        assert_eq!(stats.end, EndReason::GuacdClosed);
+        assert_eq!(stats.recording.as_ref().unwrap().frames, 1);
+
+        let parsed = parse_all(
+            &std::fs::read_to_string(&rec_path).unwrap(),
+            LengthUnit::CodePoints,
+        )
+        .unwrap();
+        let ops: Vec<&str> = parsed.iter().map(|i| i.opcode.as_str()).collect();
+        assert_eq!(ops, ["rect", "sync"]);
     }
 }

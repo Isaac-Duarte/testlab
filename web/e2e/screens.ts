@@ -132,6 +132,16 @@ export const SCREENS: Screen[] = [
 		}
 	},
 	{
+		name: 'tokens',
+		fixture: 'default',
+		who: 'member',
+		open: async (page) => {
+			await page.goto('/tokens');
+			await h1(page, 'API tokens');
+			await expect(page.getByText('No API tokens yet.')).toBeVisible();
+		}
+	},
+	{
 		name: 'team',
 		fixture: 'default',
 		who: 'admin',

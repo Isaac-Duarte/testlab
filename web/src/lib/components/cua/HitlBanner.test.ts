@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cuaApi, type HitlApproval, type HitlMachineState } from '#lib/api/cua.js';
@@ -54,8 +56,41 @@ describe('HitlBanner helpers & SSR render', () => {
 		});
 		expect(hitlStatusLook('approved').label).toBe('Approved');
 		expect(hitlStatusLook('denied').tone).toBe('err');
+		expect(hitlStatusLook('expired')).toEqual({
+			tone: 'stop',
+			shape: 'square',
+			label: 'Expired'
+		});
 		expect(normalizeHitlNote('   ')).toBeUndefined();
 		expect(normalizeHitlNote('  MFA passed  ')).toBe('MFA passed');
+
+		// activePendingApproval falls back to the first pending approval when active_approval_id is
+		// absent or already resolved, and returns null when none are pending.
+		expect(activePendingApproval(undefined)).toBeNull();
+		expect(
+			activePendingApproval({
+				paused: true,
+				active_approval_id: 'resolved-id',
+				verifier_locked: false,
+				approvals: [
+					{ ...PENDING_APPROVAL, id: 'resolved-id', status: 'approved' },
+					PENDING_APPROVAL
+				]
+			})?.id
+		).toBe(PENDING_APPROVAL.id);
+		expect(
+			activePendingApproval({
+				paused: false,
+				verifier_locked: false,
+				approvals: [{ ...PENDING_APPROVAL, status: 'denied' }]
+			})
+		).toBeNull();
+	});
+
+	it('compiles HitlBanner.svelte for client mode with zero compiler warnings', () => {
+		const source = readFileSync(new URL('./HitlBanner.svelte', import.meta.url), 'utf8');
+		const compiled = compile(source, { generate: 'client', filename: 'HitlBanner.svelte' });
+		expect(compiled.warnings).toEqual([]);
 	});
 
 	it('renders nothing when there is no active pending HITL approval or verifier lock', () => {
@@ -77,6 +112,10 @@ describe('HitlBanner helpers & SSR render', () => {
 				}
 			}
 		});
+		expect(body).toContain('aria-label="Human takeover request"');
+		expect(body).toContain(`for="hitl-note-${PENDING_APPROVAL.id}"`);
+		expect(body).toContain(`id="hitl-note-${PENDING_APPROVAL.id}"`);
+		expect(body).toContain('#ap-98765');
 		expect(body).toContain('Awaiting human');
 		expect(body).toContain('Automated input paused');
 		expect(body).toContain('Complete the hardware MFA prompt before continuing checkout');
@@ -84,6 +123,37 @@ describe('HitlBanner helpers & SSR render', () => {
 		expect(body).toContain('Take over');
 		expect(body).toContain('Approve &amp; resume');
 		expect(body).toContain('Deny &amp; resume');
+	});
+
+	it('adapts labels for inConsole mode and hides controls when canAct is false', () => {
+		const inConsole = render(QueryTestWrapper, {
+			props: {
+				component: HitlBanner,
+				props: {
+					machineId: 'm-cua-1',
+					inConsole: true,
+					initialState: PAUSED_STATE
+				}
+			}
+		});
+		expect(inConsole.body).toContain('console-mode');
+		expect(inConsole.body).toContain('Take over screen');
+
+		const readOnly = render(QueryTestWrapper, {
+			props: {
+				component: HitlBanner,
+				props: {
+					machineId: 'm-cua-1',
+					canAct: false,
+					initialState: PAUSED_STATE
+				}
+			}
+		});
+		expect(readOnly.body).toContain(
+			'Only someone with access to this machine can take over or resume it.'
+		);
+		expect(readOnly.body).not.toContain('Approve &amp; resume');
+		expect(readOnly.body).not.toContain('Deny &amp; resume');
 	});
 
 	it('renders a compact verifier notice when verifier_locked is true without a HITL approval', () => {
@@ -96,6 +166,8 @@ describe('HitlBanner helpers & SSR render', () => {
 				}
 			}
 		});
+		expect(body).toContain('role="status"');
+		expect(body).toContain('aria-label="Verifier runbook active"');
 		expect(body).toContain('Verifying');
 		expect(body).toContain('Verifier runbook is running');
 	});
@@ -136,5 +208,22 @@ describe('HitlBanner helpers & SSR render', () => {
 			approved: false
 		});
 		expect(denied.status).toBe('denied');
+	});
+
+	it('propagates API errors from takeover and resume without invoking success callbacks', async () => {
+		vi.spyOn(cuaApi, 'takeoverHitl').mockRejectedValue(new Error('takeover failed'));
+		vi.spyOn(cuaApi, 'resumeHitl').mockRejectedValue(new Error('resume failed'));
+		const onTakeover = vi.fn();
+		const onResolved = vi.fn();
+
+		await expect(performHitlTakeover('m-cua-1', PENDING_APPROVAL.id, onTakeover)).rejects.toThrow(
+			'takeover failed'
+		);
+		await expect(
+			performHitlResume('m-cua-1', PENDING_APPROVAL.id, true, 'ok', onResolved)
+		).rejects.toThrow('resume failed');
+
+		expect(onTakeover).not.toHaveBeenCalled();
+		expect(onResolved).not.toHaveBeenCalled();
 	});
 });

@@ -8,6 +8,12 @@ test('a user can create, view once, list, and revoke a scoped API token', async 
 	page,
 	request
 }) => {
+	const errors: string[] = [];
+	page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+	page.on('console', (msg) => {
+		if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+	});
+
 	await loginAs(page, 'admin');
 	await page.goto('/');
 	await page
@@ -16,6 +22,7 @@ test('a user can create, view once, list, and revoke a scoped API token', async 
 		.click();
 	await expect(page.getByRole('heading', { level: 1, name: 'API tokens' })).toBeVisible();
 	await expect(page.getByText('No API tokens yet.')).toBeVisible();
+	await expectNoOverflow(page);
 
 	// Create a new scoped token with machine_prefix and custom expiry.
 	await page.getByRole('main').getByRole('button', { name: 'New token' }).first().click();
@@ -25,12 +32,13 @@ test('a user can create, view once, list, and revoke a scoped API token', async 
 	await page.getByLabel('Expires in (days)').fill('30');
 	await page.getByRole('button', { name: 'Create token' }).click();
 
-	// Plaintext secret is shown once with a warning and Copy button.
+	// Plaintext secret is shown once with a warning, Copy button, and Done dismiss button.
 	const banner = page.getByRole('region', { name: 'Copy this token now' });
 	await expect(banner).toBeVisible();
 	await expect(banner.getByRole('button', { name: 'Copy' })).toBeVisible();
 	const secret = (await banner.locator('pre').textContent())?.trim() ?? '';
 	expect(secret).toMatch(/^lab_[0-9a-f]{8}_/);
+	await expectNoOverflow(page);
 
 	// Token appears in the table as Active with scopes and prefix restriction.
 	const table = page.getByRole('table', { name: 'API tokens' });
@@ -40,12 +48,22 @@ test('a user can create, view once, list, and revoke a scoped API token', async 
 	await expect(table.getByText('lab:read', { exact: true })).toBeVisible();
 	await expect(table.getByText('lab:vm', { exact: true })).toBeVisible();
 
-	// Reloading hides the one-time secret banner permanently.
+	// Reloading hides the one-time secret banner permanently while the token persists without leaking.
 	await page.reload();
 	await expect(page.getByRole('region', { name: 'Copy this token now' })).toHaveCount(0);
 	await expect(table.getByText('claude-code-laptop')).toBeVisible();
+	await expect(page.getByText(secret)).toHaveCount(0);
 
-	// Revoke the token via the confirmation dialog.
+	// Dismissing the one-time secret banner via Done also clears it cleanly.
+	await page.getByRole('main').getByRole('button', { name: 'New token' }).first().click();
+	await page.getByLabel('Token name').fill('ci-readonly');
+	await page.getByRole('button', { name: 'Create token' }).click();
+	const secondBanner = page.getByRole('region', { name: 'Copy this token now' });
+	await expect(secondBanner).toBeVisible();
+	await secondBanner.getByRole('button', { name: 'Done' }).click();
+	await expect(page.getByRole('region', { name: 'Copy this token now' })).toHaveCount(0);
+
+	// Revoke the first token via the confirmation dialog.
 	await table.getByRole('button', { name: 'Revoke claude-code-laptop' }).click();
 	const dialog = page.getByRole('alertdialog', { name: 'Revoke “claude-code-laptop”?' });
 	await expect(dialog).toBeVisible();
@@ -53,8 +71,9 @@ test('a user can create, view once, list, and revoke a scoped API token', async 
 
 	await expect(table.getByText('Revoked', { exact: true })).toBeVisible();
 	await expect(table.getByRole('button', { name: 'Revoke claude-code-laptop' })).toHaveCount(0);
+	await expectNoOverflow(page);
 
-	// The API reflects the revoked state without ever exposing the secret again.
+	// The API reflects the revoked state without ever exposing any secret again.
 	const listRes = await request.get('/api/tokens', {
 		headers: { 'X-Testlab-Test-User': 'admin@example.com' }
 	});
@@ -64,16 +83,21 @@ test('a user can create, view once, list, and revoke a scoped API token', async 
 		revoked_at: string | null;
 		secret?: string;
 	}[];
-	expect(listed).toHaveLength(1);
-	expect(listed[0]).toMatchObject({ name: 'claude-code-laptop' });
-	expect(listed[0]?.revoked_at).not.toBeNull();
-	expect(listed[0]?.secret).toBeUndefined();
+	expect(listed).toHaveLength(2);
+	const revokedToken = listed.find((t) => t.name === 'claude-code-laptop');
+	const activeToken = listed.find((t) => t.name === 'ci-readonly');
+	expect(revokedToken?.revoked_at).not.toBeNull();
+	expect(revokedToken?.secret).toBeUndefined();
+	expect(activeToken?.revoked_at).toBeNull();
+	expect(activeToken?.secret).toBeUndefined();
 
 	// Audit log shows both actions in plain words.
 	await page.goto('/admin/team');
 	const audit = page.getByRole('table', { name: 'Audit log' });
-	await expect(audit.getByText('Created API token')).toBeVisible();
+	await expect(audit.getByText('Created API token').first()).toBeVisible();
 	await expect(audit.getByText('Revoked API token')).toBeVisible();
+
+	expect(errors).toEqual([]);
 });
 
 for (const width of WIDTHS) {

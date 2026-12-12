@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import { describe, expect, it, vi } from 'vitest';
 import type { TrajectoryEvent } from '#lib/api/cua.js';
@@ -112,10 +114,27 @@ describe('TrajectoryTimeline helpers & SSR render', () => {
 		expect(body).toContain('aria-current="step"');
 	});
 
-	it('renders duplicate seq events cleanly without throwing each_key_duplicate', () => {
+	it('renders duplicate seq (and identical ts_ms) events cleanly with unique client each keys and zero compiler warnings', () => {
+		const source = readFileSync(new URL('./TrajectoryTimeline.svelte', import.meta.url), 'utf8');
+		const compiled = compile(source, {
+			generate: 'client',
+			filename: 'TrajectoryTimeline.svelte'
+		});
+		expect(compiled.warnings).toEqual([]);
+		// Verify the compiled client keyed-each block incorporates the index so colliding seq/ts_ms
+		// values can never trigger Svelte 5's runtime `each_key_duplicate` error.
+		expect(compiled.js.code).toMatch(
+			/\$\.each\([\s\S]*?\(ev, i\)\s*=>\s*`\$\{ev\.seq\}-\$\{ev\.ts_ms\}-\$\{i\}`/
+		);
+
 		const duplicateEvents: TrajectoryEvent[] = [
 			EVENT_1,
-			{ ...EVENT_2, seq: EVENT_1.seq, intent: 'Concurrent second step with colliding seq' }
+			{
+				...EVENT_2,
+				seq: EVENT_1.seq,
+				ts_ms: EVENT_1.ts_ms,
+				intent: 'Concurrent second step with colliding seq'
+			}
 		];
 		const { body } = render(QueryTestWrapper, {
 			props: {
@@ -125,9 +144,38 @@ describe('TrajectoryTimeline helpers & SSR render', () => {
 		});
 		expect(body).toContain('Bring the billing browser window to the front');
 		expect(body).toContain('Concurrent second step with colliding seq');
+		expect(body).toContain('<span class="count num">2</span>');
+		expect(body).toContain('aria-label="Automation trajectory timeline"');
+		expect(body).toContain('tabindex="0"');
+		expect(body).toContain('aria-label="Trajectory steps"');
 	});
 
-	it('dispatches click-to-seek callback with the event guac_offset_ms', () => {
+	it('renders fallback timestamp and Recorded badge when offset/settled are omitted', () => {
+		const minimalEvent: TrajectoryEvent = {
+			seq: 9,
+			ts_ms: 1_765_500_030_000,
+			actor: 'lab_cua1234',
+			tool: 'guest_screenshot',
+			args_redacted: {}
+		};
+		expect(trajectoryStatusLook(minimalEvent)).toEqual({
+			tone: 'stop',
+			shape: 'circle',
+			label: 'Recorded'
+		});
+		const { body } = render(QueryTestWrapper, {
+			props: {
+				component: TrajectoryTimeline,
+				props: { recordingId: 'rec-min', currentMs: 0, initialEvents: [minimalEvent] }
+			}
+		});
+		expect(body).toContain('--:--');
+		expect(body).toContain('Recorded');
+		expect(body).toContain('guest_screenshot');
+		expect(body).not.toContain('aria-current="step"');
+	});
+
+	it('dispatches click-to-seek callback with clamped guac_offset_ms and handles edge cases', () => {
 		const onseek = vi.fn();
 		const target = dispatchTrajectorySeek(EVENT_2, onseek);
 		expect(target).toBe(9_500);
@@ -136,5 +184,12 @@ describe('TrajectoryTimeline helpers & SSR render', () => {
 		const fallback = dispatchTrajectorySeek({ ...EVENT_1, guac_offset_ms: undefined }, onseek);
 		expect(fallback).toBe(0);
 		expect(onseek).toHaveBeenLastCalledWith(0, expect.objectContaining({ seq: 1 }));
+
+		expect(dispatchTrajectorySeek({ ...EVENT_1, guac_offset_ms: -42 })).toBe(0);
+		expect(dispatchTrajectorySeek({ ...EVENT_1, guac_offset_ms: 1234.6 })).toBe(1235);
+		expect(findActiveTrajectorySeq([], 5000)).toBeNull();
+		expect(findActiveTrajectorySeq(EVENTS, Number.NaN)).toBeNull();
+		expect(formatChangedRatio(Number.NaN)).toBe('');
+		expect(formatChangedRatio(1.5)).toBe('100%');
 	});
 });

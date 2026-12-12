@@ -32,14 +32,13 @@ else
   echo "ci.sh: warning: shellcheck not installed; skipping shellcheck" >&2
 fi
 
-# Markers of E2E fake mode (crates/labd/src/e2e.rs). The production binary must have none.
+# Markers of E2E fake mode (crates/labd-e2e/src/e2e.rs). The production binary must have none.
 FAKE_MODE_MARKERS=(TESTLAB-E2E-FAKE-MODE x-testlab-test-user testlab_test_user /__test/reset)
 
 export CARGO_BUILD_WARNINGS=deny
 
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p labd --features e2e --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --workspace
 cargo test --workspace
 cargo test --doc --workspace
@@ -67,10 +66,15 @@ check_dep_absent() {
   done
 }
 
-check_dep_absent labd "lab-libvirt " "virt " "lab-tart " "lab-rfb " "reqwest v0\.12\."
-check_dep_absent lab-node-bin "labctl " "object_store "
+check_dep_absent labd "lab-libvirt " "virt " "lab-tart " "lab-rfb " "lab-node-worker " "labd-e2e " "reqwest v0\.12\."
+check_dep_absent lab-node-bin "labctl " "object_store " "lab-node "
 check_dep_absent labctl "object_store "
-check_dep_absent lab-node "lab-libvirt " "virt " "object_store "
+check_dep_absent lab-node "lab-libvirt " "virt " "object_store " "reqwest " "rustls " "tokio-tungstenite " "tar " "backon "
+check_dep_absent lab-node-proto "reqwest " "rustls " "tokio-tungstenite " "tar " "backon " "object_store "
+check_dep_absent lab-libvirt "reqwest " "rustls " "tokio-tungstenite " "tar " "backon "
+check_dep_absent lab-tart "reqwest " "rustls " "tokio-tungstenite " "tar " "backon "
+check_dep_absent lab-node-worker "lab-libvirt " "virt " "object_store "
+check_dep_absent lab-ssrf "lab-libvirt " "virt " "object_store "
 
 if [[ "$integration" == 1 ]]; then
   cargo test --workspace -- --ignored --test-threads=1
@@ -114,7 +118,7 @@ if [[ "$e2e" == 1 && -f web/e2e/playwright.config.ts ]]; then
     echo "or skip the browser tests: ./ci.sh --no-e2e" >&2
     exit 1
   fi
-  cargo build --quiet -p labd --features e2e --bin labd-e2e
+  cargo build --quiet -p labd-e2e --bin labd-e2e
   # Sanity check for the grep above: the fake-mode binary does have the markers.
   for m in "${FAKE_MODE_MARKERS[@]}"; do
     grep -aqF -- "$m" "$target_dir/debug/labd-e2e" || { echo "ci.sh: marker \"$m\" not found in labd-e2e; update FAKE_MODE_MARKERS" >&2; exit 1; }

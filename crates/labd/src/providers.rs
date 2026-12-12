@@ -38,7 +38,7 @@ pub fn compute_version_status(
     protocol_version: Option<u32>,
 ) -> NodeVersionStatus {
     if let Some(pv) = protocol_version
-        && pv != lab_node::PROTOCOL_VERSION
+        && pv != lab_node_proto::PROTOCOL_VERSION
     {
         return NodeVersionStatus::Incompatible;
     }
@@ -685,27 +685,51 @@ mod tests {
     #[test]
     fn version_status_detects_up_to_date_update_and_incompatible() {
         assert_eq!(
-            compute_version_status(Some("0.1.0"), "0.1.0", Some(lab_node::PROTOCOL_VERSION)),
+            compute_version_status(
+                Some("0.1.0"),
+                "0.1.0",
+                Some(lab_node_proto::PROTOCOL_VERSION)
+            ),
             NodeVersionStatus::UpToDate
         );
         assert_eq!(
-            compute_version_status(Some("0.1.0"), "0.1.2", Some(lab_node::PROTOCOL_VERSION)),
+            compute_version_status(
+                Some("0.1.0"),
+                "0.1.2",
+                Some(lab_node_proto::PROTOCOL_VERSION)
+            ),
             NodeVersionStatus::UpdateAvailable
         );
         assert_eq!(
-            compute_version_status(Some("0.1.3"), "0.1.2", Some(lab_node::PROTOCOL_VERSION)),
+            compute_version_status(
+                Some("0.1.3"),
+                "0.1.2",
+                Some(lab_node_proto::PROTOCOL_VERSION)
+            ),
             NodeVersionStatus::UpToDate
         );
         assert_eq!(
-            compute_version_status(Some("0.1.0"), "0.2.0", Some(lab_node::PROTOCOL_VERSION)),
+            compute_version_status(
+                Some("0.1.0"),
+                "0.2.0",
+                Some(lab_node_proto::PROTOCOL_VERSION)
+            ),
             NodeVersionStatus::Incompatible
         );
         assert_eq!(
-            compute_version_status(Some("1.0.0"), "1.2.0", Some(lab_node::PROTOCOL_VERSION)),
+            compute_version_status(
+                Some("1.0.0"),
+                "1.2.0",
+                Some(lab_node_proto::PROTOCOL_VERSION)
+            ),
             NodeVersionStatus::UpdateAvailable
         );
         assert_eq!(
-            compute_version_status(Some("1.0.0"), "2.0.0", Some(lab_node::PROTOCOL_VERSION)),
+            compute_version_status(
+                Some("1.0.0"),
+                "2.0.0",
+                Some(lab_node_proto::PROTOCOL_VERSION)
+            ),
             NodeVersionStatus::Incompatible
         );
         assert_eq!(

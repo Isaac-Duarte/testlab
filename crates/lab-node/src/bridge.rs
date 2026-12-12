@@ -14,8 +14,8 @@ use lab_core::{ConsoleProtocol, LabError, LabResult};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::protocol::{MAX_STREAM_CHUNK_BYTES, StreamTarget};
 use crate::session::{NodeSession, StreamEvent};
+use lab_node_proto::protocol::{MAX_STREAM_CHUNK_BYTES, StreamTarget};
 use tokio_util::sync::CancellationToken;
 
 /// Timeout for the remote worker node to dial its local console socket and reply `StreamReady`.

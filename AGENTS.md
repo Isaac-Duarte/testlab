@@ -4,23 +4,30 @@ Testlab is a self-hosted multi-node VM test portal: a pure-controller Rust daemo
 
 ## Repo Map & Enforced Architecture Boundaries
 
-- **Rust workspace (`crates/*`, 10 crates):**
-  - `lab-core` — leaf contract crate (domain types, `Provider` trait, `utoipa::ToSchema`, `ts-rs` exports, doctor types); zero HTTP/DB/hypervisor deps.
-  - `lab-node` — Protocol v2 WSS transport, `RemoteProvider`, lazy zero-SSRF `TcpBridge`, `SafeDnsResolver`, worker `NodeClient` (kept separate from `lab-node-bin`).
+- **Rust workspace (`crates/*`, 14 crates):**
+  - `lab-core` — leaf contract crate (domain types, `Provider` trait, `utoipa::ToSchema`, `ts-rs` exports, doctor types, feature-gated PNG/RGB8 helpers); zero HTTP/DB/hypervisor deps.
+  - `lab-node-proto` — lightweight Protocol v2 wire types, worker adapter traits (`NodeHooks`, `NodeMetricsProbe`, `ConsoleDialer`, `ProviderConsoleDialer`), `fsutil`, `process`, pure std IP/hostname checks, and session helpers; zero `reqwest`/`rustls`/`tokio-tungstenite`/`tar`/`backon`/`object_store`.
+  - `lab-ssrf` — shared `SafeDnsResolver`, URL/storage-origin validation, and hardened `reqwest` download client builders shared by `labd` and `lab-node-worker`.
+  - `lab-node` — controller-side Protocol v2 WSS transport (`NodeSession`, `RemoteProvider`, lazy zero-SSRF `TcpBridge`); zero worker/HTTP/hypervisor deps.
+  - `lab-node-worker` — worker-side runtime (`NodeClient`, `NodeArtifactCache`, `ArtifactNodeHooks`, upload/archive/seed helpers); zero hypervisor or `object_store` deps.
   - `lab-node-bin` — platform-conditional `lab-node` binary (`lab-libvirt` on Linux, `lab-tart` on macOS only).
-  - `lab-libvirt` / `lab-tart` — hypervisor providers; never linked into `labd`.
-  - `lab-rfb` — pure-Rust RFB/VNC client, input injector, and visual-settle framebuffer differ (ADR-0009) used by `lab-libvirt` and `lab-tart`; never linked into `labd`.
+  - `lab-libvirt` / `lab-tart` — hypervisor providers (depend on `lab-node-proto`, never `lab-node` or `reqwest`); never linked into `labd`.
+  - `lab-rfb` — pure-Rust RFB/VNC client, input injector, batched `execute_guest_act` runner, and visual-settle framebuffer differ (ADR-0009) used by `lab-libvirt` and `lab-tart`; never linked into `labd`.
   - `lab-guac` — Guacamole protocol relay & `.guac` session recorder.
   - `lab-mcp` — transport-agnostic MCP JSON-RPC 2.0 server (58 tools) shared by `labd` (`/mcp`) and `labctl mcp`.
-  - `labd` — pure controller daemon (Axum, PostgreSQL 17 via `sqlx 0.9`, `object_store` R2 + `LocalFS`, embedded SPA/docs via `rust-embed`; `--features e2e` builds `labd-e2e`).
+  - `labd` — pure controller daemon (Axum, PostgreSQL 17 via `sqlx 0.9`, `object_store` R2 + `LocalFS`, embedded SPA/docs via `rust-embed`).
+  - `labd-e2e` — separate E2E fake-mode daemon crate (`crates/labd-e2e`) for Playwright browser tests and demos; never linked into `labd`.
   - `labctl` — HTTP CLI + local stdio MCP (HTTP + presigned HTTPS only).
 - **Other top-level directories:** `web/` (SvelteKit SPA), `docs-site/` (Astro Starlight docs), `design/` (design tokens & rules), `docs/` (architecture, ADRs `0001`–`0009`, `voice.md`, diagrams), `deploy/` (Docker Compose, Caddy, systemd, install scripts).
 - **Compile-time dependency bans enforced in `ci.sh` & GHA (`cargo tree -e normal`):**
-  - `labd` MUST NOT depend on `lab-libvirt`, `virt`, `lab-tart`, `lab-rfb`, or `reqwest v0.12.*`.
-  - `lab-node-bin` MUST NOT depend on `labctl` or `object_store`.
+  - `labd` MUST NOT depend on `lab-libvirt`, `virt`, `lab-tart`, `lab-rfb`, `lab-node-worker`, `labd-e2e`, or `reqwest v0.12.*`.
+  - `lab-node-bin` MUST NOT depend on `labctl`, `object_store`, or controller `lab-node`.
   - `labctl` MUST NOT depend on `object_store`.
-  - `lab-node` MUST NOT depend on `lab-libvirt`, `virt`, or `object_store`.
-- **E2E fake-mode isolation (`ci.sh`):** default `labd` binary MUST NOT contain `TESTLAB-E2E-FAKE-MODE`, `x-testlab-test-user`, `testlab_test_user`, or `/__test/reset`; `labd-e2e` (`--features e2e`) MUST contain all four.
+  - `lab-node` MUST NOT depend on `lab-libvirt`, `virt`, `object_store`, `reqwest`, `rustls`, `tokio-tungstenite`, `tar`, or `backon`.
+  - `lab-node-proto` MUST NOT depend on `reqwest`, `rustls`, `tokio-tungstenite`, `tar`, `backon`, or `object_store`.
+  - `lab-libvirt` and `lab-tart` MUST NOT depend on `reqwest`, `rustls`, `tokio-tungstenite`, `tar`, or `backon`.
+  - `lab-node-worker` and `lab-ssrf` MUST NOT depend on `lab-libvirt`, `virt`, or `object_store`.
+- **E2E fake-mode isolation (`ci.sh`):** default `labd` binary MUST NOT contain `TESTLAB-E2E-FAKE-MODE`, `x-testlab-test-user`, `testlab_test_user`, or `/__test/reset`; `labd-e2e` (`cargo build -p labd-e2e --bin labd-e2e`) MUST contain all four.
 
 ## Generated Files — Never Hand-Edit
 
@@ -58,7 +65,7 @@ Testlab is a self-hosted multi-node VM test portal: a pure-controller Rust daemo
   - Test **desktop (`1280×800`)** and **phone (`390×844`)** across **dark (default) and light** themes.
   - Assert zero console errors, zero page errors, zero horizontal overflow (`document.documentElement.scrollWidth <= window.innerWidth`), no zero-gap touching controls or clipped focus rings, and **visually inspect the captured PNG screenshots**.
   - **Fast standalone verification** (ideal for deterministic/pauseable states): serve `web/build/` with a lightweight mock API and import Playwright via `createRequire(path.resolve('web/package.json'))('@playwright/test')`.
-  - **Full E2E suite (`cd web && npm run e2e`):** runs `workers: 1` against `labd-e2e` (`cargo build -p labd --features e2e --bin labd-e2e`) + `just test-db` (PostgreSQL 17 required), enforcing zero-diff screenshot goldens (`maxDiffPixels: 0`) and axe WCAG 2.0/2.1 AA (`a11y.spec.ts`).
+  - **Full E2E suite (`cd web && npm run e2e`):** runs `workers: 1` against `labd-e2e` (`cargo build -p labd-e2e --bin labd-e2e`) + `just test-db` (PostgreSQL 17 required), enforcing zero-diff screenshot goldens (`maxDiffPixels: 0`) and axe WCAG 2.0/2.1 AA (`a11y.spec.ts`).
 
 ## Docs Site (`docs-site/`) & SVG Diagrams
 
@@ -93,7 +100,7 @@ Testlab is a self-hosted multi-node VM test portal: a pure-controller Rust daemo
 
 | Scope | Command |
 |---|---|
-| Rust format + clippy (default & `e2e`) + rustdoc | `just fmt-check && just clippy && just doc` |
+| Rust format + clippy + rustdoc | `just fmt-check && just clippy && just doc` |
 | Rust tests (start Postgres first) | `just test-db && just test && just test-doc` |
 | Web frontend CI | `just web-ci` (`cd web && npm run format:check && npm run lint && npm run check && npm test && npm run build`) |
 | Docs site CI (includes `href`/`src` link checker) | `just docs-ci` |

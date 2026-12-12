@@ -1,14 +1,14 @@
-//! Local Apple Silicon macOS Tart [`Provider`] + [`lab_node::client`] adapters.
+//! Local Apple Silicon macOS Tart [`Provider`] + [`lab_node_proto`] adapters.
 //!
 //! Reuses the concrete [`RealTartRunner`] CLI orchestration and [`crate::node::MacOsMetrics`] host
 //! prober in [`crate::node`] without duplicating subprocess logic:
 //! - [`LocalTartProvider`]: implements [`lab_core::Provider`] directly over
 //!   `Arc<RealTartRunner>` with canonical ADR-0003 `labd_instance_id` gating.
-//! - [`MacNodeMetricsProbe`]: implements [`lab_node::client::NodeMetricsProbe`] using
+//! - [`MacNodeMetricsProbe`]: implements [`lab_node_proto::NodeMetricsProbe`] using
 //!   [`crate::node::metrics::HostMetrics`] / [`crate::node::MacOsMetrics`] (`rustix::fs::statvfs`).
-//! - [`TartConsoleDialer`]: implements [`lab_node::client::ConsoleDialer`], verifying instance
+//! - [`TartConsoleDialer`]: implements [`lab_node_proto::ConsoleDialer`], verifying instance
 //!   ownership before dialing the VM's authoritative loopback VNC port or live guest SSH IP.
-//! - [`TartWelcomeHooks`]: implements [`lab_node::client::NodeHooks`] to bind `labd_instance_id`
+//! - [`TartWelcomeHooks`]: implements [`lab_node_proto::NodeHooks`] to bind `labd_instance_id`
 //!   and `effective_max_vms` from `Welcome` and handle `EnsureImage` (`ImageRef::Oci`) pre-pulls.
 
 mod act;
@@ -233,7 +233,7 @@ impl Provider for LocalTartProvider {
         }
         if let Ok(Some(raw_ip)) = self.runner.ip_address(backend_ref).await
             && let Ok(ip) = raw_ip.trim().parse::<IpAddr>()
-            && !lab_node::ssrf::is_disallowed_guest_ip(ip)
+            && !lab_node_proto::is_disallowed_guest_ip(ip)
         {
             out.push(ConsoleEndpoint {
                 protocol: ConsoleProtocol::Ssh,

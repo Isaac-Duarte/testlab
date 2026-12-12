@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use lab_core::xml::esc as xml_esc;
-use lab_node::process::{BoundedCommandError, run_bounded_command};
+use lab_node_proto::process::{BoundedCommandError, run_bounded_command};
 
 use crate::config::{WorkerConfig, write_atomic_file};
 

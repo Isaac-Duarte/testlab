@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use lab_core::doctor::{CheckResult, Status, report};
-use lab_node::process::{BoundedCommandError, run_bounded_command};
+use lab_node_proto::process::{BoundedCommandError, run_bounded_command};
 
 const DOCTOR_CMD_MAX_BYTES: usize = 256 * 1024;
 
@@ -167,7 +167,7 @@ pub(crate) fn fmt_bytes(bytes: u64) -> String {
 
 /// Probe disk `(total_bytes, free_bytes, existing_path)` for `path` via `rustix::fs::statvfs`.
 pub(crate) fn probe_statvfs_bytes(path: &Path) -> Result<(u64, u64, std::path::PathBuf), String> {
-    lab_node::fsutil::probe_disk_space(path)
+    lab_node_proto::fsutil::probe_disk_space(path)
         .map(|d| (d.total_bytes, d.available_bytes, d.probed_path))
         .map_err(|e| e.to_string())
 }

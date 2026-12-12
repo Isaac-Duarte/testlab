@@ -82,9 +82,9 @@ pub fn parse_days(s: &str) -> Result<Option<u32>, ClientError> {
 ///
 /// Mirrors the portal's typed-name confirmation dialog so scripts cannot delete machines
 /// accidentally without explicitly passing `--yes`.
-fn confirm_name(name: &str) -> Result<(), ClientError> {
+fn confirm_name(name: &str, allow_tty: bool) -> Result<(), ClientError> {
     let stdin = std::io::stdin();
-    if !stdin.is_terminal() {
+    if !allow_tty || !stdin.is_terminal() {
         return Err(ClientError::local(
             format!("Deleting {name} needs confirmation"),
             Some("Pass --yes to delete without a prompt (scripts), or run it in a terminal."),
@@ -587,7 +587,7 @@ pub(crate) async fn delete(
 ) -> Result<(), ClientError> {
     let m = ctx.client.api().resolve(machine).await?;
     if !yes {
-        confirm_name(&m.name)?;
+        confirm_name(&m.name, !ctx.non_interactive)?;
     }
     let job = ctx.client.api().delete_machine(m.id, &m.name).await?;
     let what = format!("Delete {}", m.name);
@@ -850,7 +850,7 @@ mod tests {
 
         // 5. Empty spec and SizePreset::Custom are rejected locally.
         let err = resolve_resize_request(&linux, None, ResizeSpec::default()).unwrap_err();
-        assert!(err.message().contains("--size"), "{err}");
+        assert!(err.message().contains("size"), "{err}");
         let err = resolve_resize_request(
             &linux,
             None,

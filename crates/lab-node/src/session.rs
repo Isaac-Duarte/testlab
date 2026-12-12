@@ -16,11 +16,15 @@ use time::OffsetDateTime;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::protocol::{
+use lab_node_proto::protocol::{
     DEFAULT_ARTIFACT_CHUNK_BYTES, DEFAULT_STREAM_CREDIT_WINDOW, HANDSHAKE_TIMEOUT,
     LIVENESS_TIMEOUT, MAX_STREAM_CHUNK_BYTES, NodeCapabilities, NodeMessage, NodeRpcOp,
     NodeRpcResult, PROTOCOL_VERSION, RpcError, StreamTarget, WsFrame, decode_stream_frame,
     encode_stream_frame,
+};
+use lab_node_proto::util::{
+    add_bounded_credits, lock_unpoison, read_unpoison, saturating_sub_atomic, send_json,
+    try_send_json, write_unpoison,
 };
 
 /// Bounded high-priority outbound control queue (`Ping`, `Pong`, `Rpc*`, `StreamCredit`, etc.).
@@ -1286,7 +1290,7 @@ impl StreamWriter {
             },
         )
         .await
-        .map_err(|()| offline_error(&self.node_id))
+        .map_err(|_| offline_error(&self.node_id))
     }
 
     /// Explicitly close the stream and notify the worker node.
@@ -1439,55 +1443,11 @@ fn dispatch_rpc_update(opts: &RpcOptions<'_>, update: RpcUpdate) {
     }
 }
 
-pub(crate) fn add_bounded_credits(credits: &Semaphore, bytes: u32, credit_window: u32) {
-    let max_permits = u64::from(credit_window).saturating_mul(2).max(1);
-    let current = credits.available_permits() as u64;
-    let room = max_permits.saturating_sub(current);
-    let to_add = u64::from(bytes).min(room) as usize;
-    if to_add > 0 {
-        credits.add_permits(to_add);
-    }
-}
-
-pub(crate) fn saturating_sub_atomic(counter: &AtomicU64, amount: u64) {
-    let mut cur = counter.load(Ordering::Acquire);
-    loop {
-        let next = cur.saturating_sub(amount);
-        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => break,
-            Err(observed) => cur = observed,
-        }
-    }
-}
-
-pub(crate) async fn send_json(tx: &mpsc::Sender<WsFrame>, msg: &NodeMessage) -> Result<(), ()> {
-    let text = serde_json::to_string(msg).map_err(|_| ())?;
-    tx.send(WsFrame::Text(text)).await.map_err(|_| ())
-}
-
-pub(crate) fn try_send_json(tx: &mpsc::Sender<WsFrame>, msg: &NodeMessage) {
-    if let Ok(text) = serde_json::to_string(msg) {
-        let _ = tx.try_send(WsFrame::Text(text));
-    }
-}
-
 pub(crate) fn offline_error(node_id: &str) -> LabError {
     LabError::backend(
         format!("Node '{node_id}' is offline"),
         Some("Ensure lab-node is running on the worker host and wait for it to reconnect."),
     )
-}
-
-pub(crate) fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-pub(crate) fn read_unpoison<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    m.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-pub(crate) fn write_unpoison<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    m.write().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

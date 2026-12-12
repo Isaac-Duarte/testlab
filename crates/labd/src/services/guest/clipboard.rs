@@ -17,14 +17,14 @@ use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
 
 /// Maximum UTF-8 bytes allowed for guest clipboard get/set (64 KiB).
-pub(crate) const MAX_CLIPBOARD_BYTES: usize = 65_536;
+pub const MAX_CLIPBOARD_BYTES: usize = 65_536;
 
 /// Marker prefix printed by clipboard `get` scripts before the Base64 UTF-8 payload.
-pub(crate) const CLIPBOARD_B64_PREFIX: &str = "TESTLAB_CLIP_B64:";
+pub const CLIPBOARD_B64_PREFIX: &str = "TESTLAB_CLIP_B64:";
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 pub(super) const CLIPBOARD_PASTE_SETTLE_MS: u64 = 50;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) const CLIPBOARD_PASTE_SETTLE_MS: u64 = 0;
 
 /// Return the OS-appropriate paste keyboard chord (`Cmd+V` on macOS, `Ctrl+V` on Windows/Linux).

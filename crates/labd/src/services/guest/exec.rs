@@ -18,21 +18,21 @@ const MIN_TIMEOUT_SECS: u32 = 1;
 const MAX_TIMEOUT_SECS: u32 = 600;
 
 /// Maximum UTF-8 bytes returned for each of `stdout` and `stderr` in [`GuestExecResponse`].
-pub(crate) const MAX_EXEC_OUTPUT_BYTES: usize = 256 * 1024;
+pub const MAX_EXEC_OUTPUT_BYTES: usize = 256 * 1024;
 
 const AUDIT_COMMAND_PREVIEW_CHARS: usize = 120;
 
 /// Default timeout for `POST /api/machines/{id}/wait-guest` when omitted.
 const DEFAULT_WAIT_GUEST_TIMEOUT_SECS: u32 = 120;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const WAIT_GUEST_POLL_MS: u64 = 1000;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const WAIT_GUEST_POLL_MS: u64 = 5;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const WAIT_GUEST_REBOOT_DROP_MS: u64 = 25_000;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const WAIT_GUEST_REBOOT_DROP_MS: u64 = 100;
 
 /// Suffix appended by `lab-libvirt`'s QGA runner when QEMU itself truncated output.

@@ -355,7 +355,7 @@ pub fn pick_ip<'a>(addrs: impl IntoIterator<Item = &'a str>) -> Option<String> {
         let Ok(ip) = a.parse::<std::net::IpAddr>() else {
             continue;
         };
-        if lab_node::ssrf::is_disallowed_guest_ip(ip) {
+        if lab_node_proto::is_disallowed_guest_ip(ip) {
             continue;
         }
         match ip {

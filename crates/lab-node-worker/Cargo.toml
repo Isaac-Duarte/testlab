@@ -1,0 +1,45 @@
+[package]
+name = "lab-node-worker"
+description = "Worker-side Testlab Protocol v2 runtime: NodeClient, artifact cache, dual-client SSRF transfers, SeedSpec ISO builder, archive bundler, and ArtifactNodeHooks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+lab-core.workspace = true
+lab-node-proto.workspace = true
+lab-ssrf.workspace = true
+async-trait.workspace = true
+backon.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+rustix = { workspace = true, features = ["process"] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar = "0.4.45"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "process", "sync", "time"] }
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+lab-node.workspace = true
+axum.workspace = true
+tempfile.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
+
+[lints]
+workspace = true

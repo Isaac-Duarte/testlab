@@ -25,9 +25,9 @@ const MIN_TIMEOUT_MS: u32 = 100;
 const MAX_TIMEOUT_MS: u32 = 120_000;
 
 const DEFAULT_POLL_MS: u32 = 250;
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const MIN_POLL_MS: u32 = 50;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const MIN_POLL_MS: u32 = 5;
 const MAX_POLL_MS: u32 = 5_000;
 

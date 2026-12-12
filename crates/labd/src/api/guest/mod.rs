@@ -48,8 +48,7 @@ pub use screenshot::{__path_screenshot, screenshot};
 pub use ui_tree::{__path_focus_window, __path_ui_tree, focus_window, ui_tree};
 
 pub(crate) use svc::PUSH_BODY_LIMIT_BYTES;
-#[cfg(test)]
-pub(crate) use svc::{
+pub use svc::{
     CLIPBOARD_B64_PREFIX, MAX_CLIPBOARD_BYTES, MAX_EXEC_OUTPUT_BYTES, MAX_FILE_BYTES,
     UITREE_JSON_PREFIX,
 };

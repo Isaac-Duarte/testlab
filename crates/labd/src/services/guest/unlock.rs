@@ -16,29 +16,29 @@ use crate::auth::CurrentUser;
 use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const UNLOCK_CURTAIN_SETTLE_MS: u64 = 800;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const UNLOCK_CURTAIN_SETTLE_MS: u64 = 1;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const UNLOCK_SHORT_SETTLE_MS: u64 = 300;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const UNLOCK_SHORT_SETTLE_MS: u64 = 1;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const UNLOCK_KEY_PACE_MS: u64 = 35;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const UNLOCK_KEY_PACE_MS: u64 = 0;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const UNLOCK_POLL_INTERVAL_MS: u64 = 1000;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const UNLOCK_POLL_INTERVAL_MS: u64 = 5;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const UNLOCK_POLL_ATTEMPTS: usize = 15;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const UNLOCK_POLL_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Default, PartialEq, Eq)]

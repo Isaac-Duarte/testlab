@@ -11,7 +11,7 @@ use lab_core::{
     GuestActStep, GuestProvider, KeyChordStep, MachineOpsProvider, MouseButton, MouseInputEvent,
     MouseStep, NodeCapacity, Provider, ProviderKind, Resources, SettleOptions, SnapshotProvider,
 };
-use lab_node::client::{ConsoleDialer, NodeHooks, NodeMetricsProbe, WelcomeInfo};
+use lab_node_proto::{ConsoleDialer, NodeHooks, NodeMetricsProbe, WelcomeInfo};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -483,7 +483,7 @@ async fn console_dialer_verifies_ownership_and_blocks_ssrf() {
             .unwrap_err();
         assert_eq!(
             err.code,
-            lab_node::RpcErrorCode::Invalid,
+            lab_node_proto::RpcErrorCode::Invalid,
             "expected Invalid for guest IP {bad_ip}: {err:?}"
         );
         assert!(
@@ -504,7 +504,7 @@ async fn console_dialer_verifies_ownership_and_blocks_ssrf() {
         .dial_console("tl-mac-1", ConsoleProtocol::Rdp)
         .await
         .unwrap_err();
-    assert_eq!(err.code, lab_node::RpcErrorCode::Unsupported);
+    assert_eq!(err.code, lab_node_proto::RpcErrorCode::Unsupported);
 
     // Authoritative loopback VNC listener connects cleanly.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

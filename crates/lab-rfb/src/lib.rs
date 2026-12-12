@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod act;
 pub mod auth;
 pub mod client;
 pub mod diff;
@@ -23,6 +24,10 @@ use std::time::Duration;
 
 use lab_core::LabError;
 
+pub use act::{
+    ActStepsOutcome, RfbActSession, encode_act_png, encode_act_rgb_frame, execute_guest_act_steps,
+    execute_guest_act_with_rfb_session, step_needs_geometry,
+};
 pub use auth::{SecurityType, vnc_des_decrypt_challenge, vnc_des_encrypt_challenge};
 pub use client::{DEFAULT_RFB_IO_TIMEOUT, RfbClient};
 pub use diff::{

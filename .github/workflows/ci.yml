@@ -55,9 +55,7 @@ jobs:
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy
-        run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p labd --features e2e --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Rustdoc
         env:
           RUSTDOCFLAGS: -D warnings
@@ -81,10 +79,15 @@ jobs:
               fi
             done
           }
-          check_dep_absent labd "lab-libvirt " "virt " "lab-tart " "lab-rfb " "reqwest v0\.12\."
-          check_dep_absent lab-node-bin "labctl " "object_store "
+          check_dep_absent labd "lab-libvirt " "virt " "lab-tart " "lab-rfb " "lab-node-worker " "labd-e2e " "reqwest v0\.12\."
+          check_dep_absent lab-node-bin "labctl " "object_store " "lab-node "
           check_dep_absent labctl "object_store "
-          check_dep_absent lab-node "lab-libvirt " "virt " "object_store "
+          check_dep_absent lab-node "lab-libvirt " "virt " "object_store " "reqwest " "rustls " "tokio-tungstenite " "tar " "backon "
+          check_dep_absent lab-node-proto "reqwest " "rustls " "tokio-tungstenite " "tar " "backon " "object_store "
+          check_dep_absent lab-libvirt "reqwest " "rustls " "tokio-tungstenite " "tar " "backon "
+          check_dep_absent lab-tart "reqwest " "rustls " "tokio-tungstenite " "tar " "backon "
+          check_dep_absent lab-node-worker "lab-libvirt " "virt " "object_store "
+          check_dep_absent lab-ssrf "lab-libvirt " "virt " "object_store "
       - name: Tests
         run: |
           cargo test --workspace </dev/null
@@ -168,7 +171,7 @@ jobs:
           ASTRO_TELEMETRY_DISABLED=1 npm run build
       - name: Build and verify labd-e2e binary
         run: |
-          cargo build --quiet -p labd --features e2e --bin labd-e2e
+          cargo build --quiet -p labd-e2e --bin labd-e2e
           for m in TESTLAB-E2E-FAKE-MODE x-testlab-test-user testlab_test_user /__test/reset; do
             grep -aqF -- "$m" target/debug/labd-e2e || { echo "marker \"$m\" not found in labd-e2e" >&2; exit 1; }
           done

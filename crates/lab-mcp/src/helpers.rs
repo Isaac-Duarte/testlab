@@ -9,6 +9,12 @@ use uuid::Uuid;
 
 use crate::error::{ClientError, ClientResult};
 
+/// Transport-neutral hint attached when [`resolve_machine`] finds no matching machine.
+pub const LIST_MACHINES_HINT: &str = "List available machines to see names and IDs.";
+
+/// Transport-neutral hint attached when [`resolve_image`] finds no matching image.
+pub const LIST_IMAGES_HINT: &str = "List available images to see names and IDs.";
+
 /// Desired resource changes for [`resolve_resize_request`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ResizeSpec {
@@ -55,8 +61,10 @@ pub fn resolve_resize_request(
         && spec.disk_gib.is_none()
     {
         return Err(ClientError::local(
-            "say what to change: --size, --cpus, --memory-gib, or --disk-gib",
-            Some("Example: `labctl resize <machine> --size medium --wait`."),
+            "specify what to change: size, vcpus, memory_mib, or disk_gib",
+            Some(
+                "Pass a size preset (small, medium, or large) or individual vCPU, memory, or disk values.",
+            ),
         ));
     }
 
@@ -160,14 +168,14 @@ pub fn parse_condition(
     };
     if group.is_some() && c.mode != NetworkMode::Isolated {
         return Err(ClientError::local(
-            "--group only goes with isolated",
-            Some("Use `labctl net MACHINE isolated --group NAME`."),
+            "group only goes with isolated mode",
+            Some("Select mode 'isolated' when specifying a group name."),
         ));
     }
     if shaping.is_some() && c.mode != NetworkMode::Slow {
         return Err(ClientError::local(
-            "--delay, --jitter, --loss and --rate only go with slow",
-            Some("Use `labctl net MACHINE slow --delay 200 --loss 2`."),
+            "delay, jitter, loss, and rate only go with slow mode",
+            Some("Select mode 'slow' when specifying custom delay, jitter, loss, or rate values."),
         ));
     }
     c.group = group;
@@ -175,13 +183,13 @@ pub fn parse_condition(
         c.shaping = Some(shaping.ok_or_else(|| {
             ClientError::local(
                 "slow needs a preset or custom values",
-                Some("Name a preset (`labctl net-conditions`), or add --delay, --loss or --rate."),
+                Some("Name a network condition preset, or provide delay, loss, or rate values."),
             )
         })?);
     } else if shaping.is_some() {
         return Err(ClientError::local(
             "a preset has its own values",
-            Some("Use `slow --delay ...` for custom values."),
+            Some("Use 'slow' mode with custom delay, jitter, loss, or rate instead of a preset."),
         ));
     }
     Ok(c)
@@ -252,7 +260,7 @@ pub fn resolve_pack<'a>(
         packs,
         query,
         "software pack",
-        "See `labctl pack list`.",
+        "List available software packs to see slugs, names, and IDs.",
         "pack",
         |p| (p.id, &p.slug, &p.name),
     )
@@ -274,7 +282,9 @@ pub fn resolve_pack_profile<'a>(
             )),
             _ => Err(ClientError::local(
                 "there's more than one profile for this pack",
-                Some("Pick one with --profile NAME (see `labctl pack-profile list`)."),
+                Some(
+                    "Specify a profile name or UUID (list available pack profiles to see options).",
+                ),
             )),
         };
     };
@@ -282,7 +292,7 @@ pub fn resolve_pack_profile<'a>(
     if trimmed.is_empty() {
         return Err(ClientError::local(
             format!("no pack profile called \"{q}\""),
-            Some("See `labctl pack-profile list`."),
+            Some("List available pack profiles to see names and IDs."),
         ));
     }
     if let Ok(id) = trimmed.parse::<Uuid>()
@@ -297,7 +307,7 @@ pub fn resolve_pack_profile<'a>(
         [_, ..] => {
             return Err(ClientError::local(
                 format!("\"{q}\" matches more than one profile"),
-                Some("Use the profile UUID instead (see `labctl pack-profile list`)."),
+                Some("Use the profile UUID instead (list available pack profiles to find it)."),
             ));
         }
         [] => {}
@@ -310,7 +320,7 @@ pub fn resolve_pack_profile<'a>(
         [one] => Ok(one),
         [] => Err(ClientError::local(
             format!("no pack profile called \"{q}\""),
-            Some("See `labctl pack-profile list`."),
+            Some("List available pack profiles to see names and IDs."),
         )),
         _ => Err(ClientError::local(
             format!("\"{q}\" matches more than one profile"),
@@ -328,7 +338,7 @@ pub fn resolve_runbook<'a>(
         runbooks,
         query,
         "runbook",
-        "See `labctl runbook list`.",
+        "List available runbooks to see slugs, names, and IDs.",
         "runbook",
         |r| (r.id, &r.slug, &r.name),
     )
@@ -419,7 +429,7 @@ pub fn resolve_image<'a>(images: &'a [Image], query: &str) -> ClientResult<&'a I
     }
     Err(ClientError::local(
         format!("There's no image called '{query}'"),
-        Some("Run `labctl images` to list names and ids."),
+        Some(LIST_IMAGES_HINT),
     ))
 }
 
@@ -456,6 +466,56 @@ pub fn resolve_machine<'a>(machines: &'a [Machine], query: &str) -> ClientResult
     }
     Err(ClientError::local(
         format!("There's no machine called '{query}' that you can see"),
-        Some("Run `labctl machines` to list names and ids."),
+        Some(LIST_MACHINES_HINT),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_neutral(err: &ClientError) {
+        assert!(!err.message().contains("labctl"), "{}", err.message());
+        if let Some(hint) = err.hint() {
+            assert!(!hint.contains("labctl"), "{hint}");
+        }
+    }
+
+    #[test]
+    fn helper_errors_never_reference_labctl_cli() {
+        assert_neutral(&resolve_machine(&[], "missing").unwrap_err());
+        assert_neutral(&resolve_image(&[], "missing").unwrap_err());
+        assert_neutral(&resolve_pack(&[], "missing").unwrap_err());
+        assert_neutral(&resolve_pack_profile(&[], Some("missing")).unwrap_err());
+        assert_neutral(&resolve_pack_profile(&[], Some("")).unwrap_err());
+        assert_neutral(&resolve_runbook(&[], "missing").unwrap_err());
+        assert_neutral(&parse_condition("offline", Some("g".into()), None).unwrap_err());
+        assert_neutral(
+            &parse_condition(
+                "offline",
+                None,
+                Some(NetShaping {
+                    delay_ms: 100,
+                    jitter_ms: 0,
+                    loss_pct: 0.0,
+                    rate_kbit: None,
+                }),
+            )
+            .unwrap_err(),
+        );
+        assert_neutral(&parse_condition("slow", None, None).unwrap_err());
+        assert_neutral(
+            &parse_condition(
+                "3g",
+                None,
+                Some(NetShaping {
+                    delay_ms: 100,
+                    jitter_ms: 0,
+                    loss_pct: 0.0,
+                    rate_kbit: None,
+                }),
+            )
+            .unwrap_err(),
+        );
+    }
 }

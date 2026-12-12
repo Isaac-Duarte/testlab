@@ -25,16 +25,16 @@ use crate::services::trajectory::{NewTrajectoryEvent, actor_label, append_event}
 use crate::state::AppState;
 
 /// Default inter-key delay in milliseconds for secret typing.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const SECRET_KEY_DELAY_MS: u32 = 30;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const SECRET_KEY_DELAY_MS: u32 = 0;
 
 /// Brief settle window kept under the recording pause guard after keystrokes finish so `guacd`
 /// flushes any echoed frame before recording resumes.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const POST_TYPE_PAUSE_SETTLE: Duration = Duration::from_millis(120);
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const POST_TYPE_PAUSE_SETTLE: Duration = Duration::ZERO;
 
 /// Response body for `POST /api/machines/{id}/type-secret`.

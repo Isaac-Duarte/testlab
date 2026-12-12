@@ -33,7 +33,6 @@ which.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-labd = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net"] }
 

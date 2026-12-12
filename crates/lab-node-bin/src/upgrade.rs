@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use futures_util::StreamExt as _;
-use lab_node::ssrf::{SafeDnsResolver, is_forbidden_hostname, is_forbidden_ip};
+use lab_ssrf::{SafeDnsResolver, is_forbidden_hostname, is_forbidden_ip};
 use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 

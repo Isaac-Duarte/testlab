@@ -54,7 +54,7 @@ const SAVE_SPACE_MARGIN_BYTES: u64 = 2 << 30;
 /// Any permission or other error returns `None` so callers fall through to libvirt rather
 /// than misreporting free space from a parent filesystem (e.g. when `save` is bind-mounted).
 fn probe_avail_bytes(dir: &Path) -> Option<(PathBuf, u64)> {
-    match lab_node::fsutil::probe_disk_space(dir) {
+    match lab_node_proto::fsutil::probe_disk_space(dir) {
         Ok(space) => Some((space.probed_path, space.available_bytes)),
         Err(e) => {
             tracing::debug!(

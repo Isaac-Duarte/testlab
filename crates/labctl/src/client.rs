@@ -342,16 +342,7 @@ impl Client {
                     };
                     tokio::time::sleep(delay.min(deadline.saturating_duration_since(now))).await;
                 }
-                Err(err)
-                    if matches!(
-                        err,
-                        ClientError::Unreachable { .. }
-                            | ClientError::Api {
-                                status: 429 | 502 | 503 | 504,
-                                ..
-                            }
-                    ) =>
-                {
+                Err(err) if err.is_transient_poll_error() => {
                     consecutive_transient += 1;
                     let now = tokio::time::Instant::now();
                     if consecutive_transient >= MAX_CONSECUTIVE_TRANSIENT || now >= deadline {
@@ -471,7 +462,7 @@ pub(crate) mod tests {
         let e = resolve_machine(&ms, "3f").unwrap_err();
         assert_eq!(
             e.hint().as_deref(),
-            Some("Run `labctl machines` to list names and ids.")
+            Some(lab_mcp::helpers::LIST_MACHINES_HINT)
         );
     }
 
@@ -566,7 +557,7 @@ pub(crate) mod tests {
         assert_eq!(e.message(), "There's no image called 'no-such-image'");
         assert_eq!(
             e.hint().as_deref(),
-            Some("Run `labctl images` to list names and ids.")
+            Some(lab_mcp::helpers::LIST_IMAGES_HINT)
         );
         let e = resolve_image(&imgs, "").unwrap_err();
         assert_eq!(e.message(), "There's no image called ''");

@@ -1,13 +1,13 @@
 //! Outbound download URL validation and SSRF defense.
 //!
-//! Re-exports the shared [`SafeDnsResolver`] and URL/IP validators from [`lab_node::ssrf`] so
+//! Re-exports the shared [`SafeDnsResolver`] and URL/IP validators from [`lab_ssrf`] so
 //! both `labd` user downloads and `lab-node` object transfers enforce identical SSRF protection
 //! with zero duplication.
 
 use std::time::Duration;
 
 use lab_core::LabResult;
-pub use lab_node::ssrf::{
+pub use lab_ssrf::{
     SafeDnsResolver, is_forbidden_hostname, is_forbidden_ip, validate_storage_origin,
     validate_url_syntax,
 };
@@ -19,11 +19,11 @@ pub fn build_download_client(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> LabResult<reqwest::Client> {
-    #[cfg(feature = "e2e")]
+    #[cfg(feature = "test-support")]
     if !allow_private && std::env::var_os("TESTLAB_E2E_BLOCK_OUTBOUND").is_some() {
         return build_offline_download_client(connect_timeout, read_timeout);
     }
-    lab_node::ssrf::build_download_client_with_user_agent(
+    lab_ssrf::build_download_client_with_user_agent(
         concat!("testlab-labd/", env!("CARGO_PKG_VERSION")),
         allow_private,
         connect_timeout,
@@ -33,10 +33,10 @@ pub fn build_download_client(
 
 /// Fail-closed DNS resolver used by `labd-e2e` when `TESTLAB_E2E_BLOCK_OUTBOUND` is set so
 /// outbound downloads fail immediately even though production download clients call `.no_proxy()`.
-#[cfg(feature = "e2e")]
+#[cfg(feature = "test-support")]
 struct OfflineResolver;
 
-#[cfg(feature = "e2e")]
+#[cfg(feature = "test-support")]
 impl reqwest::dns::Resolve for OfflineResolver {
     fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async {
@@ -48,7 +48,7 @@ impl reqwest::dns::Resolve for OfflineResolver {
     }
 }
 
-#[cfg(feature = "e2e")]
+#[cfg(feature = "test-support")]
 fn build_offline_download_client(
     connect_timeout: Duration,
     read_timeout: Duration,
@@ -92,7 +92,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "e2e")]
+    #[cfg(feature = "test-support")]
     #[tokio::test]
     async fn e2e_offline_download_client_fails_closed_without_network() {
         let client = build_offline_download_client(Duration::from_secs(2), Duration::from_secs(2))

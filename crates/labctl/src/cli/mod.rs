@@ -143,13 +143,46 @@ fn build_client(cli: &Cli) -> Result<Client, crate::client::ClientError> {
     Client::with_auth(&url, auth)
 }
 
+fn render_cli_error(e: &crate::client::ClientError) -> String {
+    let mut out = format!("error: {}\n", e.message());
+    if let Some(hint) = e.hint() {
+        let cli_hint = match hint.as_str() {
+            lab_mcp::helpers::LIST_MACHINES_HINT => "Run `labctl machines` to list names and ids.",
+            lab_mcp::helpers::LIST_IMAGES_HINT => "Run `labctl images` to list names and ids.",
+            other => other,
+        };
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("  hint: {cli_hint}\n"));
+    }
+    if matches!(e, crate::client::ClientError::Api { status: 401, .. }) {
+        out.push_str(
+            "  note: pass an API token with --token / LABCTL_TOKEN (plus CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET when behind Cloudflare Access), or run labd in dev mode. See `labctl --help`.\n",
+        );
+    }
+    out
+}
+
 /// Run a parsed [`Cli`] command and return the process exit code.
 pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    run_inner(cli, false, out, err).await
+}
+
+/// Run a parsed [`Cli`] command treating stdin as non-interactive (even under a TTY) and return
+/// the process exit code.
+pub async fn run_non_interactive(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    run_inner(cli, true, out, err).await
+}
+
+async fn run_inner(
+    cli: Cli,
+    non_interactive: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     if let Command::Doctor { data_dir, config } = &cli.command {
         let user_cfg = match load_user_config() {
             Ok(cfg) => cfg,
             Err(e) => {
-                let _ = err.write_all(e.render().as_bytes());
+                let _ = err.write_all(render_cli_error(&e).as_bytes());
                 UserConfig::default()
             }
         };
@@ -195,7 +228,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         return match Box::pin(commands::login::run_login(args, out)).await {
             Ok(code) => code,
             Err(e) => {
-                let _ = err.write_all(e.render().as_bytes());
+                let _ = err.write_all(render_cli_error(&e).as_bytes());
                 1
             }
         };
@@ -211,14 +244,14 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let config = match crate::mcp::McpConfig::new(prefix.clone()) {
             Ok(c) => c.with_profile(parsed_profile),
             Err(e) => {
-                let _ = err.write_all(e.render().as_bytes());
+                let _ = err.write_all(render_cli_error(&e).as_bytes());
                 return 1;
             }
         };
         let client = match build_client(&cli) {
             Ok(c) => c,
             Err(e) => {
-                let _ = err.write_all(e.render().as_bytes());
+                let _ = err.write_all(render_cli_error(&e).as_bytes());
                 return 1;
             }
         };
@@ -233,20 +266,21 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let client = match build_client(&cli) {
         Ok(c) => c,
         Err(e) => {
-            let _ = err.write_all(e.render().as_bytes());
+            let _ = err.write_all(render_cli_error(&e).as_bytes());
             return 1;
         }
     };
     let mut ctx = Context {
         client: &client,
         json: cli.json,
+        non_interactive,
         out,
         err,
     };
     match Box::pin(commands::dispatch_api(&mut ctx, cli.command)).await {
         Ok(code) => code,
         Err(e) => {
-            let _ = ctx.err.write_all(e.render().as_bytes());
+            let _ = ctx.err.write_all(render_cli_error(&e).as_bytes());
             1
         }
     }

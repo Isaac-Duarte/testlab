@@ -17,7 +17,7 @@ use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
 
 /// Maximum decoded file size for guest file push and pull (16 MiB).
-pub(crate) const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default byte cap for `POST /api/machines/{id}/files/pull` (4 MiB).
 pub(crate) const DEFAULT_PULL_MAX_BYTES: u32 = 4 * 1024 * 1024;

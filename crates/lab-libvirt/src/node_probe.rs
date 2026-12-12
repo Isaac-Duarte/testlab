@@ -1,15 +1,15 @@
-//! Linux KVM worker-node adapters for [`lab_node::client::NodeClient`].
+//! Linux KVM worker-node adapters for `lab-node-worker`'s `NodeClient`.
 //!
 //! Provides:
 //! - [`GatedLibvirtProvider`]: ADR-0003 startup gating wrapper that refuses all hypervisor RPCs
 //!   until `Welcome` delivers the authoritative `labd_instance_id`.
-//! - [`LibvirtWelcomeHooks`]: [`lab_node::client::NodeHooks`] implementation that binds
+//! - [`LibvirtWelcomeHooks`]: [`lab_node_proto::NodeHooks`] implementation that binds
 //!   [`GatedLibvirtProvider`] on `Welcome` and updates effective memory reservation.
-//! - [`LinuxNodeMetricsProbe`]: [`lab_node::client::NodeMetricsProbe`] sampling hostname,
+//! - [`LinuxNodeMetricsProbe`]: [`lab_node_proto::NodeMetricsProbe`] sampling hostname,
 //!   `/proc/meminfo` RAM, CPU threads, `rustix::fs::statvfs` disk space, cached image SHA-256s
 //!   in `<data_dir>/cache/sha256/`, and dynamic [`NodeCapabilities`] (including real
 //!   `/proc/self/status` `CapEff` `CAP_NET_ADMIN` detection for `net_slow_tc`).
-//! - [`LibvirtConsoleDialer`]: SSRF-safe [`lab_node::client::ConsoleDialer`] enforcing ADR-0003
+//! - [`LibvirtConsoleDialer`]: SSRF-safe [`lab_node_proto::ConsoleDialer`] enforcing ADR-0003
 //!   [`crate::guard::ensure_access`] (`Access::Use`) before resolving and dialing the domain's
 //!   authoritative local VNC/SPICE loopback port or live guest IP (`3389`/`22`).
 
@@ -30,8 +30,8 @@ use lab_core::{
     NodeCapabilities, NodeCapacity, ProgressFn, Provider, ProviderKind, Resources, Snapshot,
     SnapshotProvider,
 };
-use lab_node::client::{ConsoleDialer, NodeHooks, NodeMetricsProbe, WelcomeInfo};
-use lab_node::protocol::RpcError;
+use lab_node_proto::protocol::RpcError;
+use lab_node_proto::{ConsoleDialer, NodeHooks, NodeMetricsProbe, WelcomeInfo};
 use tokio::net::TcpStream;
 
 use crate::inspect::{self, DomainFacts};
@@ -61,7 +61,7 @@ pub fn has_cap_net_admin() -> bool {
 ///
 /// Walks up ancestors when `path` does not yet exist (`ENOENT`).
 pub fn probe_disk_gib(path: &Path) -> Option<(u64, u64)> {
-    lab_node::fsutil::probe_disk_gib(path)
+    lab_node_proto::fsutil::probe_disk_gib(path)
 }
 
 /// Scan `<data_dir>/cache/sha256/` for complete cached image artifacts and return sorted unique
@@ -92,7 +92,7 @@ pub fn scan_cached_sha256s(data_dir: &Path) -> Vec<String> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if let Ok(hex) = lab_node::normalize_sha256(stem) {
+        if let Ok(hex) = lab_node_proto::normalize_sha256(stem) {
             digests.insert(hex);
         }
     }
@@ -185,7 +185,7 @@ pub fn resolve_console_target(
                     None,
                 )
             })?;
-            if lab_node::ssrf::is_disallowed_guest_ip(ip) {
+            if lab_node_proto::is_disallowed_guest_ip(ip) {
                 return Err(LabError::invalid(
                     format!("refusing disallowed guest IP {ip} for '{backend_ref}'"),
                     None,

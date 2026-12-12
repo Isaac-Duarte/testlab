@@ -5,8 +5,8 @@ pub(crate) mod clipboard;
 pub(crate) mod exec;
 pub(crate) mod files;
 pub(crate) mod input;
-pub(crate) mod session;
-pub(crate) mod ui_tree;
+pub mod session;
+pub mod ui_tree;
 pub(crate) mod unlock;
 pub(crate) mod wait_for;
 
@@ -23,17 +23,13 @@ use crate::state::AppState;
 
 pub(crate) use act::act;
 pub(crate) use clipboard::clipboard;
-#[cfg(test)]
-pub(crate) use clipboard::{CLIPBOARD_B64_PREFIX, MAX_CLIPBOARD_BYTES};
-#[cfg(test)]
-pub(crate) use exec::MAX_EXEC_OUTPUT_BYTES;
+pub use clipboard::{CLIPBOARD_B64_PREFIX, MAX_CLIPBOARD_BYTES};
+pub use exec::MAX_EXEC_OUTPUT_BYTES;
 pub(crate) use exec::{exec_command, wait_guest};
-#[cfg(test)]
-pub(crate) use files::MAX_FILE_BYTES;
+pub use files::MAX_FILE_BYTES;
 pub(crate) use files::{PUSH_BODY_LIMIT_BYTES, pull_file, push_file};
 pub(crate) use input::{mouse, release_inputs, send_keys};
-#[cfg(test)]
-pub(crate) use ui_tree::UITREE_JSON_PREFIX;
+pub use ui_tree::UITREE_JSON_PREFIX;
 pub(crate) use ui_tree::{FocusWindowResponse, focus_window, ui_tree};
 pub(crate) use unlock::unlock;
 pub(crate) use wait_for::wait_for;

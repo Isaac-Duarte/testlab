@@ -38,30 +38,23 @@ pub mod storage;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
-/// E2E fake mode (fake VMs, test identities, `/__test/reset`): only with `--features e2e`.
-#[cfg(feature = "e2e")]
-pub mod e2e;
-
-#[cfg(test)]
-mod tests;
-
 use axum::Router;
 use tower_http::trace::TraceLayer;
 
 pub use state::{AppState, Deps, StartupBackends};
 
 /// Acquire a [`std::sync::Mutex`], recovering the inner guard if a prior holder panicked.
-pub(crate) fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Acquire a [`std::sync::RwLock`] for reading, recovering the inner guard if poisoned.
-pub(crate) fn read_unpoison<T>(m: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+pub fn read_unpoison<T>(m: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     m.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Acquire a [`std::sync::RwLock`] for writing, recovering the inner guard if poisoned.
-pub(crate) fn write_unpoison<T>(m: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+pub fn write_unpoison<T>(m: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     m.write().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 

@@ -141,7 +141,7 @@ async fn remove_inside(root: &Path, dir: &Path) -> LabResult<()> {
 ///
 /// Call [`Reporting::finish`] once the provider call returns so no trailing throttled update
 /// overwrites a subsequent step or finished job state.
-pub(crate) fn reporter(
+pub fn reporter(
     ctx: &JobCtx,
     step: usize,
     count: usize,
@@ -185,14 +185,14 @@ pub(crate) fn reporter(
 }
 
 /// Handle for the background progress writer started by [`reporter`].
-pub(crate) struct Reporting {
+pub struct Reporting {
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Reporting {
     /// Stop emitting progress updates and wait until any in-flight write completes.
-    pub(crate) async fn finish(self) {
+    pub async fn finish(self) {
         let _ = self.stop.send(());
         let _ = self.task.await;
     }

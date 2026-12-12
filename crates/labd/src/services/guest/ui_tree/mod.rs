@@ -2,7 +2,7 @@
 //! (`POST /api/machines/{id}/focus-window`) services across Windows, Linux (X11 + Wayland), and
 //! macOS (`AXUIElement`).
 
-pub(crate) mod epoch;
+pub mod epoch;
 pub(crate) mod linux;
 pub(crate) mod macos;
 pub(crate) mod windows;
@@ -25,7 +25,7 @@ use crate::services::machines::{audit, node_for_machine};
 use crate::state::AppState;
 
 /// Marker prefix printed by UI tree scripts before the compact JSON payload.
-pub(crate) const UITREE_JSON_PREFIX: &str = "TESTLAB_UITREE_JSON:";
+pub const UITREE_JSON_PREFIX: &str = "TESTLAB_UITREE_JSON:";
 
 /// Marker prefix printed by focus-window scripts before their compact JSON payload.
 pub(crate) const FOCUS_JSON_PREFIX: &str = "TESTLAB_FOCUS_JSON:";

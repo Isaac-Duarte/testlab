@@ -11,9 +11,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::{Sink, Stream};
 use lab_core::{ExecOutput, NodeCapacity, OsFamily, ProviderKind, Resources};
-use lab_node::{
-    NodeClient, NodeClientConfig, NodeSession, NodeSessionConfig, RemoteProvider, WsFrame,
-};
+use lab_node::{NodeSession, NodeSessionConfig, RemoteProvider, WsFrame};
+use lab_node_worker::{NodeClient, NodeClientConfig};
 use lab_tart::node::{
     HostMetrics, NetworkMode, NodeConfig, RealTartRunner, SupervisedRun, TartCli, VncMode,
 };

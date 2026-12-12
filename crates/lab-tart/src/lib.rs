@@ -1,13 +1,13 @@
 //! Local Apple Silicon macOS Tart backend for Testlab (`lab-node`).
 //!
 //! Provides the local [`LocalTartProvider`] ([`lab_core::Provider`]), [`MacNodeMetricsProbe`]
-//! ([`lab_node::client::NodeMetricsProbe`]), [`TartConsoleDialer`]
-//! ([`lab_node::client::ConsoleDialer`]), [`TartWelcomeHooks`] ([`lab_node::client::NodeHooks`]),
+//! ([`lab_node_proto::NodeMetricsProbe`]), [`TartConsoleDialer`]
+//! ([`lab_node_proto::ConsoleDialer`]), [`TartWelcomeHooks`] ([`lab_node_proto::NodeHooks`]),
 //! and the underlying [`node::RealTartRunner`] CLI orchestration and macOS host metrics probe.
 //!
-//! All WebSocket transport, framing, and remote RPC logic lives in [`lab_node`] (Protocol v2),
-//! and the unified worker binary lives in `lab-node-bin`. Zero `libvirt`, `axum`, or `sqlx`
-//! dependencies are pulled in.
+//! All WebSocket transport, framing, and remote RPC logic lives in `lab-node` / `lab-node-worker`
+//! (Protocol v2), and the unified worker binary lives in `lab-node-bin`. Zero `libvirt`, `axum`,
+//! or `sqlx` dependencies are pulled in.
 
 pub mod local_provider;
 pub mod node;
@@ -31,7 +31,7 @@ impl std::fmt::Debug for ConsoleInfo {
     }
 }
 
-pub use lab_node::protocol::{RpcError, RpcErrorCode};
+pub use lab_node_proto::protocol::{RpcError, RpcErrorCode};
 pub use local_provider::{
     LocalTartProvider, MacNodeMetricsProbe, TartConsoleDialer, TartWelcomeHooks,
 };

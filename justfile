@@ -17,10 +17,9 @@ fmt:
 fmt-check:
     cargo fmt --all --check
 
-# Run Clippy across default and e2e targets (warnings denied)
+# Run Clippy across all workspace targets (warnings denied)
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
-    cargo clippy -p labd --features e2e --all-targets -- -D warnings
 
 # Build rustdoc across the workspace, including private items (warnings denied)
 doc:

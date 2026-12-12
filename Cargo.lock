@@ -1759,7 +1759,7 @@ dependencies = [
  "hex",
  "lab-core",
  "lab-libvirt",
- "lab-node",
+ "lab-node-proto",
  "lab-rfb",
  "roxmltree",
  "rustix",
@@ -1793,29 +1793,15 @@ name = "lab-node"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "axum",
- "backon",
- "base64 0.23.1",
  "bytes",
  "futures-util",
- "hex",
  "lab-core",
- "reqwest",
- "rustix",
- "rustls",
- "rustls-pki-types",
- "serde",
+ "lab-node-proto",
  "serde_json",
- "sha2 0.11.3",
- "tar",
- "tempfile",
  "time",
  "tokio",
- "tokio-tungstenite",
  "tokio-util",
  "tracing",
- "uuid",
- "zeroize",
 ]
 
 [[package]]
@@ -1832,7 +1818,9 @@ dependencies = [
  "hex",
  "lab-core",
  "lab-libvirt",
- "lab-node",
+ "lab-node-proto",
+ "lab-node-worker",
+ "lab-ssrf",
  "lab-tart",
  "minisign-verify",
  "reqwest",
@@ -1856,10 +1844,71 @@ dependencies = [
 ]
 
 [[package]]
+name = "lab-node-proto"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "lab-core",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "lab-node-worker"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "backon",
+ "bytes",
+ "futures-util",
+ "hex",
+ "lab-core",
+ "lab-node",
+ "lab-node-proto",
+ "lab-ssrf",
+ "reqwest",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "lab-rfb"
 version = "0.1.0"
 dependencies = [
  "lab-core",
+ "tokio",
+]
+
+[[package]]
+name = "lab-ssrf"
+version = "0.1.0"
+dependencies = [
+ "lab-core",
+ "lab-node-proto",
+ "reqwest",
  "tokio",
 ]
 
@@ -1872,6 +1921,8 @@ dependencies = [
  "futures-util",
  "lab-core",
  "lab-node",
+ "lab-node-proto",
+ "lab-node-worker",
  "lab-rfb",
  "rustix",
  "serde",
@@ -1894,7 +1945,6 @@ dependencies = [
  "clap",
  "lab-core",
  "lab-mcp",
- "labd",
  "reqwest",
  "rpassword",
  "rustix",
@@ -1930,6 +1980,11 @@ dependencies = [
  "lab-guac",
  "lab-mcp",
  "lab-node",
+ "lab-node-proto",
+ "lab-node-worker",
+ "lab-ssrf",
+ "labctl",
+ "labd",
  "mime_guess",
  "object_store",
  "openidconnect",
@@ -1962,6 +2017,29 @@ dependencies = [
  "which",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "labd-e2e"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "clap",
+ "lab-core",
+ "lab-guac",
+ "labd",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "time",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

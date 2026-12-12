@@ -12,6 +12,9 @@ publish = false
 [workspace.dependencies]
 lab-core = { path = "crates/lab-core" }
 lab-node = { path = "crates/lab-node" }
+lab-node-proto = { path = "crates/lab-node-proto" }
+lab-node-worker = { path = "crates/lab-node-worker" }
+lab-ssrf = { path = "crates/lab-ssrf" }
 lab-libvirt = { path = "crates/lab-libvirt" }
 lab-mcp = { path = "crates/lab-mcp" }
 labd = { path = "crates/labd" }

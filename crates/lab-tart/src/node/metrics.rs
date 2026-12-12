@@ -102,14 +102,14 @@ impl HostMetrics for MacOsMetrics {
 ///
 /// Walks up to the nearest existing ancestor directory when `path` does not exist yet.
 pub fn probe_disk_gib(path: &Path) -> Option<(u64, u64)> {
-    lab_node::fsutil::probe_disk_gib(path)
+    lab_node_proto::fsutil::probe_disk_gib(path)
 }
 
 const METRICS_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const METRICS_CMD_MAX_BYTES: usize = 64 * 1024;
 
 async fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let out = lab_node::process::run_bounded_command(
+    let out = lab_node_proto::process::run_bounded_command(
         program,
         args,
         None,

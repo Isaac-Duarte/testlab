@@ -1,0 +1,39 @@
+[package]
+name = "labd-e2e"
+description = "Testlab E2E fake-mode daemon for browser tests and demos (never for production)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+# Browser-test / demo server (fake VMs, test identity header, `/__test/reset`). Never
+# built by default for production or by deploy/install.sh: `cargo build -p labd-e2e --bin labd-e2e`.
+name = "labd-e2e"
+path = "src/main.rs"
+
+[dependencies]
+lab-core.workspace = true
+lab-guac.workspace = true
+labd = { workspace = true, features = ["test-support"] }
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

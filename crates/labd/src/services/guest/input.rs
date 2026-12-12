@@ -42,40 +42,40 @@ const MAX_GEOMETRY_CACHE_ENTRIES: usize = 512;
 /// TTL for cached display geometry entries before re-querying the worker node.
 const GEOMETRY_CACHE_TTL: Duration = Duration::from_secs(30);
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const MOUSE_MOVE_SETTLE_MS: u32 = 30;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const MOUSE_MOVE_SETTLE_MS: u32 = 0;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const MOUSE_CLICK_HOLD_MS: u32 = 40;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const MOUSE_CLICK_HOLD_MS: u32 = 0;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const MOUSE_DOUBLE_CLICK_GAP_MS: u32 = 80;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const MOUSE_DOUBLE_CLICK_GAP_MS: u32 = 0;
 
 /// Initial press dwell before moving on drag (40ms in production).
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const MOUSE_DRAG_PRESS_DWELL_MS: u32 = 40;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const MOUSE_DRAG_PRESS_DWELL_MS: u32 = 0;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const MOUSE_DRAG_STEP_MS: u32 = 15;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const MOUSE_DRAG_STEP_MS: u32 = 0;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const MOUSE_DRAG_RELEASE_SETTLE_MS: u32 = 50;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const MOUSE_DRAG_RELEASE_SETTLE_MS: u32 = 0;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const MOUSE_SCROLL_GAP_MS: u32 = 25;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const MOUSE_SCROLL_GAP_MS: u32 = 0;
 
 #[derive(Debug, Clone, Copy)]

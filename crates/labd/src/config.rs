@@ -194,7 +194,7 @@ pub struct ArtifactsConfig {
     pub allow_http: bool,
     /// Fixed uniform multipart/chunk size in bytes (defaults to 64 MiB per R2 rule `10048`;
     /// only overridable in tests).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[serde(skip)]
     pub test_part_size_bytes: Option<u64>,
 }
@@ -210,7 +210,7 @@ impl Default for ArtifactsConfig {
             secret_access_key: None,
             secret_access_key_file: None,
             allow_http: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             test_part_size_bytes: None,
         }
     }
@@ -220,11 +220,11 @@ impl ArtifactsConfig {
     /// Effective fixed uniform part/chunk size in bytes (64 MiB in production).
     #[must_use]
     pub const fn part_size_bytes(&self) -> u64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(n) = self.test_part_size_bytes {
             return n;
         }
-        lab_node::DEFAULT_ARTIFACT_CHUNK_BYTES
+        lab_node_proto::DEFAULT_ARTIFACT_CHUNK_BYTES
     }
 
     /// Exact `<scheme>://<host>[:<port>]` origin advertised in `Welcome.artifact_storage_origin`
@@ -371,7 +371,7 @@ pub struct Config {
     pub packs_dir: Option<PathBuf>,
     /// Test-only hook allowing local `http://127.0.0.1` mock servers for download tests.
     /// Compiled out in non-test builds; production always enforces strict HTTPS + public-IP SSRF checks.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[serde(skip)]
     pub allow_private_downloads: bool,
 }
@@ -408,7 +408,7 @@ impl Default for Config {
             key_file: PathBuf::from(DEFAULT_KEY_FILE),
             tc_command: vec!["tc".into()],
             packs_dir: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             allow_private_downloads: false,
         }
     }
@@ -418,11 +418,11 @@ impl Config {
     /// Whether outbound downloads may contact private/HTTP test servers (always `false` outside tests).
     #[must_use]
     pub const fn allow_private_downloads_enabled(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.allow_private_downloads
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }

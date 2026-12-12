@@ -91,7 +91,7 @@ impl TartCli for ProcessTartCli {
         max_stdout_bytes: usize,
         timeout: Duration,
     ) -> Result<(ExecOutput, bool), RpcError> {
-        let out = lab_node::process::run_bounded_command(
+        let out = lab_node_proto::process::run_bounded_command(
             &self.tart_bin,
             args,
             stdin_bytes,
@@ -101,11 +101,11 @@ impl TartCli for ProcessTartCli {
         )
         .await
         .map_err(|e| match e {
-            lab_node::process::BoundedCommandError::Spawn(err) => RpcError::backend(
+            lab_node_proto::process::BoundedCommandError::Spawn(err) => RpcError::backend(
                 format!("Couldn't run `{}`: {err}", self.tart_bin),
                 Some("Ensure Cirrus Labs Tart is installed (`brew install cirruslabs/cli/tart`)."),
             ),
-            lab_node::process::BoundedCommandError::Timeout(d) => RpcError::timeout(
+            lab_node_proto::process::BoundedCommandError::Timeout(d) => RpcError::timeout(
                 format!(
                     "`tart {}` timed out after {}s",
                     args.first().map_or("", String::as_str),
@@ -113,7 +113,7 @@ impl TartCli for ProcessTartCli {
                 ),
                 None,
             ),
-            lab_node::process::BoundedCommandError::Io(err) => {
+            lab_node_proto::process::BoundedCommandError::Io(err) => {
                 RpcError::backend(format!("Failed waiting for tart: {err}"), None)
             }
         })?;
@@ -298,14 +298,14 @@ fn reap_child_in_background(
 /// restrict `dir` itself to `0700` on Unix so staged guest files (such as pack registration
 /// configs) are never readable by other local users.
 pub(crate) async fn ensure_private_dir(dir: &Path) -> Result<(), RpcError> {
-    lab_node::fsutil::ensure_private_dir(dir)
+    lab_node_proto::fsutil::ensure_private_dir(dir)
         .await
         .map_err(|e| RpcError::from(&e))
 }
 
 /// Create a brand-new staged file with mode `0600` on Unix.
 pub(crate) async fn create_private_file(path: &Path) -> Result<tokio::fs::File, RpcError> {
-    lab_node::fsutil::create_private_file(path)
+    lab_node_proto::fsutil::create_private_file(path)
         .await
         .map_err(|e| RpcError::from(&e))
 }
@@ -354,52 +354,7 @@ pub(super) async fn write_json_atomic<T: Serialize>(
 pub(crate) fn open_regular_nofollow_sync(
     path: &Path,
 ) -> Result<(std::fs::File, std::fs::Metadata), RpcError> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[expect(
-            clippy::cast_possible_wrap,
-            reason = "POSIX O_NOFOLLOW bit fits cleanly in c_int on Unix targets"
-        )]
-        let nofollow = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
-        opts.custom_flags(nofollow);
-    }
-    #[cfg(not(unix))]
-    {
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|e| RpcError::backend(format!("Couldn't stat staged file: {e}"), None))?;
-        if meta.file_type().is_symlink() {
-            return Err(RpcError::forbidden(
-                format!("Refusing symlink in guest transfer dir: {}", path.display()),
-                None,
-            ));
-        }
-    }
-    let file = opts.open(path).map_err(|e| {
-        #[cfg(unix)]
-        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
-            return RpcError::forbidden(
-                format!("Refusing symlink in guest transfer dir: {}", path.display()),
-                None,
-            );
-        }
-        RpcError::backend(format!("Couldn't open staged file: {e}"), None)
-    })?;
-    let meta = file
-        .metadata()
-        .map_err(|e| RpcError::backend(format!("Couldn't fstat staged file: {e}"), None))?;
-    if !meta.file_type().is_file() {
-        return Err(RpcError::forbidden(
-            format!(
-                "Refusing non-regular file in guest transfer dir: {}",
-                path.display()
-            ),
-            None,
-        ));
-    }
-    Ok((file, meta))
+    lab_node_proto::fsutil::open_regular_nofollow(path).map_err(|e| RpcError::from(&e))
 }
 
 pub(super) struct VncRuntime {

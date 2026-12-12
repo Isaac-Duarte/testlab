@@ -18,14 +18,14 @@ use crate::images::golden::POWERSHELL;
 use crate::state::AppState;
 
 /// Windows Command Prompt executable path inside Windows guests.
-pub(crate) const CMD_EXE: &str = r"C:\Windows\System32\cmd.exe";
+pub const CMD_EXE: &str = r"C:\Windows\System32\cmd.exe";
 
 /// Exit code and stdout marker emitted by interactive wrappers when no active desktop session exists.
-pub(crate) const NO_SESSION_EXIT_CODE: i32 = 78;
-pub(crate) const NO_SESSION_MARKER: &str = "TESTLAB_NO_SESSION";
+pub const NO_SESSION_EXIT_CODE: i32 = 78;
+pub const NO_SESSION_MARKER: &str = "TESTLAB_NO_SESSION";
 
 /// Sentinel prefix framing the structured JSON result printed by the Windows interactive wrapper.
-pub(crate) const WIN_IX_RESULT_PREFIX: &str = "TESTLAB_IX_JSON:";
+pub const WIN_IX_RESULT_PREFIX: &str = "TESTLAB_IX_JSON:";
 
 /// Opt-in Windows user-session named-pipe name (`\\.\pipe\testlab-interactive`) used when a
 /// generic reusable interactive helper is running in the guest, falling back to a transient
@@ -35,7 +35,7 @@ pub(crate) const WIN_INTERACTIVE_PIPE_NAME: &str = "testlab-interactive";
 /// PowerShell prelude injected before user commands to ensure UTF-8 stdout/stderr encoding under
 /// Windows PowerShell 5.1 and 7+, suppress verbose `CategoryInfo` formatting, and prevent native
 /// command stderr from terminating scripts under PowerShell 7+.
-pub(crate) const POWERSHELL_CLEAN_PRELUDE: &str = "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}; $OutputEncoding = [Text.UTF8Encoding]::new($false); $ErrorView = 'ConciseView'; $PSNativeCommandUseErrorActionPreference = $false; ";
+pub const POWERSHELL_CLEAN_PRELUDE: &str = "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}; $OutputEncoding = [Text.UTF8Encoding]::new($false); $ErrorView = 'ConciseView'; $PSNativeCommandUseErrorActionPreference = $false; ";
 
 /// Payload executed either directly via QGA or inside an interactive desktop session.
 #[derive(Debug, Clone, Copy)]
@@ -77,7 +77,7 @@ fn sanitize_guest_username(raw: Option<&str>) -> String {
 
 /// UTF-8 byte order mark (`0xEF 0xBB 0xBF`) prepended to `.ps1` scripts so Windows PowerShell
 /// 5.1 decodes them as UTF-8 instead of the legacy system ANSI codepage.
-pub(crate) const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+pub const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 /// Guest directory holding per-invocation Windows interactive runner, payload, and output files.
 pub(crate) fn windows_interactive_run_dir(run_id: &str) -> String {

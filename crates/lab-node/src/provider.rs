@@ -20,12 +20,12 @@ use lab_core::{
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::bridge::TcpBridge;
-use crate::protocol::{
+use crate::session::{NodeSession, RpcOptions, StreamEvent};
+use lab_node_proto::protocol::{
     ArtifactRef, DEFAULT_MAX_PULL_FILE_BYTES, DEFAULT_MAX_SCREENSHOT_BYTES, ImageRef,
     MAX_STREAM_CHUNK_BYTES, NodeRpcOp, NodeRpcResult, RemoteCreateSpec, StreamTarget, UploadGrant,
     UploadedArtifact,
 };
-use crate::session::{NodeSession, RpcOptions, StreamEvent};
 
 const QUICK_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const CREATE_RPC_TIMEOUT: Duration = Duration::from_mins(30);

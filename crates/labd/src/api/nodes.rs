@@ -558,7 +558,7 @@ pub async fn warm_node_cache(
                     Some("Select a macOS catalog image when warming a Tart node cache."),
                 )
             })?;
-        lab_node::ImageRef::Oci { reference: oci }
+        lab_node_proto::ImageRef::Oci { reference: oci }
     } else {
         let sha256 = rec
             .image
@@ -575,7 +575,7 @@ pub async fn warm_node_cache(
             ImageKind::Golden => "qcow2".to_owned(),
             ImageKind::Iso => "iso".to_owned(),
         };
-        lab_node::ImageRef::Artifact {
+        lab_node_proto::ImageRef::Artifact {
             image_id: rec.image.id,
             sha256,
             size_bytes: rec.image.size_bytes.unwrap_or(0),
@@ -983,7 +983,7 @@ pub async fn node_join(
             node_id: node_rec.id,
             node_token,
             ws_url,
-            protocol_version: lab_node::PROTOCOL_VERSION,
+            protocol_version: lab_node_proto::PROTOCOL_VERSION,
         }),
     )
         .into_response()
@@ -1224,11 +1224,11 @@ pub async fn reap_orphaned_build_vms_on_node(
     removed
 }
 
-/// Bridges Axum's [`WebSocket`] into `lab_node`'s zero-copy [`lab_node::WsFrame`] stream/sink.
+/// Bridges Axum's [`WebSocket`] into `lab_node`'s zero-copy [`lab_node_proto::WsFrame`] stream/sink.
 struct AxumV2WsAdapter(WebSocket);
 
 impl Stream for AxumV2WsAdapter {
-    type Item = Result<lab_node::WsFrame, axum::Error>;
+    type Item = Result<lab_node_proto::WsFrame, axum::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match Pin::new(&mut self.0).poll_next(cx) {
@@ -1240,14 +1240,17 @@ impl Stream for AxumV2WsAdapter {
     }
 }
 
-impl Sink<lab_node::WsFrame> for AxumV2WsAdapter {
+impl Sink<lab_node_proto::WsFrame> for AxumV2WsAdapter {
     type Error = axum::Error;
 
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Pin::new(&mut self.0).poll_ready(cx)
     }
 
-    fn start_send(mut self: Pin<&mut Self>, item: lab_node::WsFrame) -> Result<(), Self::Error> {
+    fn start_send(
+        mut self: Pin<&mut Self>,
+        item: lab_node_proto::WsFrame,
+    ) -> Result<(), Self::Error> {
         Pin::new(&mut self.0).start_send(to_axum_v2_msg(item))
     }
 
@@ -1260,23 +1263,23 @@ impl Sink<lab_node::WsFrame> for AxumV2WsAdapter {
     }
 }
 
-fn from_axum_v2_msg(msg: Message) -> lab_node::WsFrame {
+fn from_axum_v2_msg(msg: Message) -> lab_node_proto::WsFrame {
     match msg {
-        Message::Text(t) => lab_node::WsFrame::Text(t.to_string()),
-        Message::Binary(b) => lab_node::WsFrame::Binary(b),
-        Message::Ping(p) => lab_node::WsFrame::Ping(p),
-        Message::Pong(p) => lab_node::WsFrame::Pong(p),
-        Message::Close(c) => lab_node::WsFrame::Close(c.map(|f| f.reason.to_string())),
+        Message::Text(t) => lab_node_proto::WsFrame::Text(t.to_string()),
+        Message::Binary(b) => lab_node_proto::WsFrame::Binary(b),
+        Message::Ping(p) => lab_node_proto::WsFrame::Ping(p),
+        Message::Pong(p) => lab_node_proto::WsFrame::Pong(p),
+        Message::Close(c) => lab_node_proto::WsFrame::Close(c.map(|f| f.reason.to_string())),
     }
 }
 
-fn to_axum_v2_msg(frame: lab_node::WsFrame) -> Message {
+fn to_axum_v2_msg(frame: lab_node_proto::WsFrame) -> Message {
     match frame {
-        lab_node::WsFrame::Text(t) => Message::Text(t.into()),
-        lab_node::WsFrame::Binary(b) => Message::Binary(b),
-        lab_node::WsFrame::Ping(p) => Message::Ping(p),
-        lab_node::WsFrame::Pong(p) => Message::Pong(p),
-        lab_node::WsFrame::Close(reason) => Message::Close(reason.map(|r| CloseFrame {
+        lab_node_proto::WsFrame::Text(t) => Message::Text(t.into()),
+        lab_node_proto::WsFrame::Binary(b) => Message::Binary(b),
+        lab_node_proto::WsFrame::Ping(p) => Message::Ping(p),
+        lab_node_proto::WsFrame::Pong(p) => Message::Pong(p),
+        lab_node_proto::WsFrame::Close(reason) => Message::Close(reason.map(|r| CloseFrame {
             code: 1000,
             reason: r.into(),
         })),

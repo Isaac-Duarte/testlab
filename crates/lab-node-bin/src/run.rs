@@ -4,17 +4,19 @@
 //! Secret-scrubbing invariant (§8.2): never logs bearer tokens, exec args/env/payloads,
 //! file-transfer payloads, or `SeedSpec` contents.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
 use lab_core::{OsFamily, Provider};
-use lab_node::cache::{
+use lab_node_proto::{ConsoleDialer, NodeHooks, NodeMetricsProbe};
+use lab_node_worker::artifacts::{ArtifactNodeHooks, BackingScanner, sweep_orphaned_staging};
+use lab_node_worker::cache::{
     ArtifactCacheConfig, ArtifactClientConfig, ArtifactHttpClients, NodeArtifactCache,
 };
-use lab_node::client::{ConsoleDialer, NodeClient, NodeClientConfig, NodeHooks, NodeMetricsProbe};
+use lab_node_worker::client::{NodeClient, NodeClientConfig};
 use tokio_util::sync::CancellationToken;
 
-use crate::artifacts::{ArtifactNodeHooks, default_backing_scanner, sweep_orphaned_staging};
 use crate::config::WorkerConfig;
 
 /// Platform-specific worker runtime components wired into [`NodeClient`].
@@ -101,6 +103,28 @@ pub fn build_platform_runtime(cfg: &WorkerConfig) -> PlatformRuntime {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         compile_error!("lab-node only supports Linux (KVM/libvirt) and macOS (Tart)");
+    }
+}
+
+/// Default platform backing-file scanner for safe cache LRU eviction.
+pub fn default_backing_scanner(machines_dir: PathBuf) -> BackingScanner {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(move || {
+            Ok(lab_libvirt::storage::scan_active_backing_refs(
+                &machines_dir,
+            ))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = machines_dir;
+        Arc::new(|| {
+            Ok((
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+            ))
+        })
     }
 }
 

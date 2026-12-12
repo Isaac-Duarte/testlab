@@ -73,7 +73,7 @@ pub use network::{
 pub use node::*;
 pub use packs::*;
 #[cfg(feature = "png")]
-pub use png::encode_rgb8_png;
+pub use png::{downscale_rgb8_area, encode_rgb8_png, scaled_dimensions};
 pub use provider::{
     ArchiveProvider, CloneSpec, ConsoleEndpoint, ConsoleScope, CreateSpec, CuaProvider,
     DiscoveredMachine, DomainSample, ExecOutput, GuestProvider, MachineExport, MachineOpsProvider,

@@ -25,7 +25,7 @@ use crate::RpcError;
 /// Maximum file size for the base64 `tart exec` fallback when VirtioFS isn't mounted (16 MiB).
 const MAX_BASE64_FALLBACK_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum allowed guest screenshot size read from VirtioFS staging (matches `lab-node` 32 MiB cap).
-const MAX_GUEST_SCREENSHOT_BYTES: u64 = lab_node::DEFAULT_MAX_SCREENSHOT_BYTES;
+const MAX_GUEST_SCREENSHOT_BYTES: u64 = lab_node_proto::DEFAULT_MAX_SCREENSHOT_BYTES;
 
 impl RealTartRunner {
     /// List offline APFS snapshots recorded for `backend_ref`.

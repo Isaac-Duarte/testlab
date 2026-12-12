@@ -1,4 +1,4 @@
-//! [`lab_node::client`] adapters for Apple Silicon macOS Tart workers:
+//! [`lab_node_proto`] adapters for Apple Silicon macOS Tart workers:
 //! [`MacNodeMetricsProbe`], [`TartWelcomeHooks`], and [`TartConsoleDialer`].
 
 use std::net::{IpAddr, SocketAddr};
@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{ConsoleProtocol, NodeCapabilities, NodeCapacity};
-use lab_node::client::{ConsoleDialer, NodeHooks, NodeMetricsProbe, RpcContext, WelcomeInfo};
-use lab_node::protocol::{ImageRef, RpcError as NodeRpcError};
+use lab_node_proto::protocol::{ImageRef, RpcError as NodeRpcError};
+use lab_node_proto::{ConsoleDialer, NodeHooks, NodeMetricsProbe, RpcContext, WelcomeInfo};
 use tokio::net::TcpStream;
 
 use super::LocalTartProvider;
@@ -197,7 +197,7 @@ impl ConsoleDialer for TartConsoleDialer {
                         None,
                     )
                 })?;
-                if lab_node::ssrf::is_disallowed_guest_ip(ip) {
+                if lab_node_proto::is_disallowed_guest_ip(ip) {
                     return Err(NodeRpcError::invalid(
                         format!("Refusing disallowed guest SSH IP {ip} for '{backend_ref}'"),
                         None,

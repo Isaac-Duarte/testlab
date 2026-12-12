@@ -14,7 +14,7 @@ use std::io::Read as _;
 
 use flate2::read::ZlibDecoder;
 use lab_core::mouse::png_dimensions;
-use lab_core::png::PNG_MAGIC;
+use lab_core::png::{PNG_MAGIC, downscale_rgb8_area, scaled_dimensions};
 use lab_core::{
     CropRegion, DisplayGeometry, LabError, LabResult, ScreenshotFormat, ScreenshotMeta,
 };
@@ -212,87 +212,6 @@ pub(crate) fn process_screenshot_with_options(
         crop_y,
         format: opts.format,
     })
-}
-
-/// Compute aspect-preserving target dimensions capped so `max(dst_w, dst_h) == max_long_edge`.
-pub(crate) fn scaled_dimensions(src_w: u32, src_h: u32, max_long_edge: u32) -> (u32, u32) {
-    if src_w == 0 || src_h == 0 || src_w.max(src_h) <= max_long_edge {
-        return (src_w, src_h);
-    }
-    if src_w >= src_h {
-        let dst_w = max_long_edge.max(1);
-        let dst_h = ((u64::from(src_h) * u64::from(dst_w) + u64::from(src_w) / 2)
-            / u64::from(src_w))
-        .max(1) as u32;
-        (dst_w, dst_h)
-    } else {
-        let dst_h = max_long_edge.max(1);
-        let dst_w = ((u64::from(src_w) * u64::from(dst_h) + u64::from(src_h) / 2)
-            / u64::from(src_h))
-        .max(1) as u32;
-        (dst_w, dst_h)
-    }
-}
-
-/// Aspect-preserving area-average (box filter) RGB8 downscaler for sharp UI text and edges.
-fn downscale_rgb8_area(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    if src_w == dst_w && src_h == dst_h {
-        return src.to_vec();
-    }
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let mut dst = vec![0u8; dw * dh * 3];
-
-    let scale_x = (sw as f64) / (dw as f64);
-    let scale_y = (sh as f64) / (dh as f64);
-
-    for dy in 0..dh {
-        let sy0 = (dy as f64) * scale_y;
-        let sy1 = ((dy + 1) as f64) * scale_y;
-        let iy0 = (sy0.floor() as usize).min(sh - 1);
-        let iy1 = (sy1.ceil() as usize).min(sh).max(iy0 + 1);
-
-        for dx in 0..dw {
-            let sx0 = (dx as f64) * scale_x;
-            let sx1 = ((dx + 1) as f64) * scale_x;
-            let ix0 = (sx0.floor() as usize).min(sw - 1);
-            let ix1 = (sx1.ceil() as usize).min(sw).max(ix0 + 1);
-
-            let mut acc = [0.0f64; 3];
-            let mut weight_sum = 0.0f64;
-
-            for sy in iy0..iy1 {
-                let wy = ((sy + 1) as f64).min(sy1) - (sy as f64).max(sy0);
-                if wy <= 0.0 {
-                    continue;
-                }
-                let row_base = sy * sw;
-                for sx in ix0..ix1 {
-                    let wx = ((sx + 1) as f64).min(sx1) - (sx as f64).max(sx0);
-                    if wx <= 0.0 {
-                        continue;
-                    }
-                    let w = wx * wy;
-                    let idx = (row_base + sx) * 3;
-                    acc[0] += f64::from(src[idx]) * w;
-                    acc[1] += f64::from(src[idx + 1]) * w;
-                    acc[2] += f64::from(src[idx + 2]) * w;
-                    weight_sum += w;
-                }
-            }
-
-            let out_idx = (dy * dw + dx) * 3;
-            if weight_sum > 0.0 {
-                for ch in 0..3 {
-                    dst[out_idx + ch] = (acc[ch] / weight_sum).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-    }
-
-    dst
 }
 
 fn validate_crop(r: CropRegion, full_w: u32, full_h: u32) -> LabResult<()> {

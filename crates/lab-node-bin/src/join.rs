@@ -18,8 +18,8 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use lab_core::{
     NodeCapabilities, NodeCapacity, NodeJoinRequest, NodeJoinResponse, OsFamily, ProviderKind,
 };
-use lab_node::client::build_ws_tls_config;
-use lab_node::protocol::{HANDSHAKE_TIMEOUT, NodeMessage, PROTOCOL_VERSION};
+use lab_node_proto::protocol::{HANDSHAKE_TIMEOUT, NodeMessage, PROTOCOL_VERSION};
+use lab_node_worker::client::build_ws_tls_config;
 use tokio_tungstenite::tungstenite::Message as TungMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;

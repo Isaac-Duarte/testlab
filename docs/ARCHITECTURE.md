@@ -23,32 +23,40 @@ Testlab splits cleanly into two runtime tiers:
 
 ## Workspace Crate Map
 
-The Rust workspace contains ten crates under `crates/`, enforcing strict compile-time dependency boundaries verified in CI (`cargo tree -e normal`):
+The Rust workspace contains fourteen crates under `crates/`, enforcing strict compile-time dependency boundaries verified in CI (`cargo tree -e normal`):
 
 ```text
                        lab-core (domain types, Provider trait, API/TS schemas, doctor types)
-                     ╱      │         │            │          │       ╲
-                    ╱       │         │            │       lab-rfb     ╲
-             lab-guac   lab-mcp   lab-node         │      ╱       ╲     ╲
-               │         │        ╱   │   ╲   lab-libvirt          lab-tart
-               └────┬────┴───────┘    │    └───┬───┘                  │
-                    ▼                 │        ▼                      ▼
-              labd (pure controller)  │   lab-node-bin (binary `lab-node`:
-              labctl (CLI + stdio MCP)│     linux-* -> lab-libvirt,
-                                      │     darwin-arm64 -> lab-tart)
+                      ╱    │           │                 │            ╲
+                     ╱     │     lab-node-proto       lab-rfb          ╲
+              lab-guac  lab-mcp   ╱    │      ╲       ╱     ╲           ╲
+                 │        │  lab-ssrf  │   lab-node  │       │           ╲
+                 │        │   ╱   ╲    │       │     │       │            │
+                 └────┬───┴──┘     │   ├───────┼─────┤       ▼            ▼
+                      ▼            ▼   ▼       │     │  lab-libvirt   lab-tart
+                labd (controller) ◄────┼───────┘     │       │            │
+                labd-e2e (E2E)    lab-node-worker ───┴───────┴─────┬──────┘
+                labctl (CLI+MCP)                                   ▼
+                                                          lab-node-bin (`lab-node`:
+                                                            linux-* -> lab-libvirt,
+                                                            darwin-arm64 -> lab-tart)
 ```
 
 | Crate | Role | Boundary Guarantee |
 |---|---|---|
-| `lab-core` | Leaf contract crate: domain models (`Machine`, `NodeInfo`, `NodeCapabilities`, `SoftwarePack`, `PackProfile`, `RunbookScript`), `Provider` trait, `ImageRef`, `SeedSpec`, `TokenScope`, `LabError`, `utoipa::ToSchema`, `ts-rs` exports, `doctor` types, and feature-gated `encode_rgb8_png` (`png` feature) | Zero HTTP, DB, or hypervisor dependencies |
-| `lab-node` | Shared Protocol v2 transport library: `NodeMessage`, `NodeRpcOp`, `StreamTarget`, server-side `NodeSession`, `RemoteProvider` (`impl Provider`), lazy zero-SSRF `TcpBridge`, shared `SafeDnsResolver`, and worker `NodeClient` | Kept strictly separate from `lab-node-bin`; zero `lab-libvirt`, `virt`, or `object_store` dependencies |
-| `lab-node-bin` | Thin platform-conditional `lab-node` binary (`join`, `run`, `doctor`, `status`, `service`, `leave`, `upgrade`) with `minisign-verify` signed self-upgrade | Never depends on `labctl` or `object_store`; compiles `lab-libvirt` on Linux and `lab-tart` on macOS only |
-| `lab-libvirt` | Local Linux KVM/libvirt `Provider`: qcow2 overlays & independent CoW forks, Secure Boot OVMF + `swtpm`, internal snapshots, `managedSave`, QGA, `nwfilter`/`tc`, ADR-0003 ownership guard, Linux metrics probe | Never linked into `labd` |
-| `lab-tart` | Local Apple Silicon Tart `Provider`: APFS `clonefile` snapshots/clones, `tart suspend`, `tart-guest-agent`, macOS metrics probe (`rustix::fs::statvfs`) | Never linked into `labd` |
-| `lab-rfb` | Pure-Rust RFB/VNC client, keyboard/mouse input injector, and visual-settle framebuffer differ (ADR-0009) used by `lab-libvirt` and `lab-tart` | Never linked into `labd`; zero hypervisor deps |
+| `lab-core` | Leaf contract crate: domain models (`Machine`, `NodeInfo`, `NodeCapabilities`, `SoftwarePack`, `PackProfile`, `RunbookScript`), `Provider` trait, `ImageRef`, `SeedSpec`, `TokenScope`, `LabError`, `utoipa::ToSchema`, `ts-rs` exports, `doctor` types, and feature-gated PNG/RGB8 helpers (`png` feature) | Zero HTTP, DB, or hypervisor dependencies |
+| `lab-node-proto` | Shared Protocol v2 wire types (`NodeMessage`, `NodeRpcOp`, `StreamTarget`), worker adapter traits (`NodeHooks`, `NodeMetricsProbe`, `ConsoleDialer`, `ProviderConsoleDialer`), `fsutil`, `process`, std-only IP/hostname checks, and session helpers | Zero `reqwest`, `rustls`, `tokio-tungstenite`, `tar`, `backon`, or `object_store` dependencies |
+| `lab-ssrf` | Shared SSRF defense: `SafeDnsResolver`, `validate_url_syntax`, `validate_storage_origin`, and hardened `reqwest` download client builders used by `labd` and `lab-node-worker` | Zero `lab-libvirt`, `virt`, or `object_store` dependencies |
+| `lab-node` | Controller-side Protocol v2 WSS transport: server-side `NodeSession`, `RemoteProvider` (`impl Provider`), and lazy zero-SSRF `TcpBridge` | Zero `lab-libvirt`, `virt`, `object_store`, `reqwest`, `rustls`, `tokio-tungstenite`, `tar`, or `backon` dependencies |
+| `lab-node-worker` | Worker-side runtime: outbound `NodeClient`, `NodeArtifactCache`, `ArtifactNodeHooks`, multipart/chunked `upload`, `archive`, and `seed` ISO builders | Zero `lab-libvirt`, `virt`, or `object_store` dependencies; never linked into `labd` |
+| `lab-node-bin` | Thin platform-conditional `lab-node` binary (`join`, `run`, `doctor`, `status`, `service`, `leave`, `upgrade`) with `minisign-verify` signed self-upgrade | Never depends on `labctl`, `object_store`, or controller `lab-node`; compiles `lab-libvirt` on Linux and `lab-tart` on macOS only |
+| `lab-libvirt` | Local Linux KVM/libvirt `Provider`: qcow2 overlays & independent CoW forks, Secure Boot OVMF + `swtpm`, internal snapshots, `managedSave`, QGA, `nwfilter`/`tc`, ADR-0003 ownership guard, Linux metrics probe | Never linked into `labd`; zero `reqwest`/`rustls`/`tokio-tungstenite`/`tar`/`backon` deps |
+| `lab-tart` | Local Apple Silicon Tart `Provider`: APFS `clonefile` snapshots/clones, `tart suspend`, `tart-guest-agent`, macOS metrics probe (`rustix::fs::statvfs`) | Never linked into `labd`; zero `reqwest`/`rustls`/`tokio-tungstenite`/`tar`/`backon` deps |
+| `lab-rfb` | Pure-Rust RFB/VNC client, keyboard/mouse input injector, batched `execute_guest_act` runner, and visual-settle framebuffer differ (ADR-0009) used by `lab-libvirt` and `lab-tart` | Never linked into `labd`; zero hypervisor deps |
 | `lab-guac` | Guacamole protocol client, WebSocket relay, live read-only joins, and bounded `.guac` session recorder (`GuacRecorder`) | Depends only on `lab-core` |
-| `lab-mcp` | Transport-agnostic MCP JSON-RPC 2.0 server with **58 tools** over `ApiTransport`, enforcing token scopes, optional `machine_prefix`, progress streaming, and sync wait caps | Shared identically by `labd` (`POST /mcp`) and `labctl mcp` |
-| `labd` | Pure controller daemon: Axum API/SSE/WS/MCP, PostgreSQL 17 (`sqlx 0.9`), `NodeRegistry`, atomic scheduler, `JobManager`, unified `ArtifactStore` (`object_store` R2 primary + `LocalFS` fallback), `GuestScriptRunner`, local/TOTP/OIDC/CF auth, embedded SPA & docs. Builds `labd-e2e` behind `--features e2e` | Zero `lab-libvirt`, `virt`, `lab-tart`, `lab-rfb`, or `reqwest 0.12` deps; E2E fakes excluded from production binaries |
+| `lab-mcp` | Transport-agnostic MCP JSON-RPC 2.0 server with **58 tools** over `ApiTransport`, enforcing token scopes, optional `machine_prefix`, progress streaming, transient poll retries, and sync wait caps | Shared identically by `labd` (`POST /mcp`) and `labctl mcp` |
+| `labd` | Pure controller daemon: Axum API/SSE/WS/MCP, PostgreSQL 17 (`sqlx 0.9`), `NodeRegistry`, atomic scheduler, `JobManager`, unified `ArtifactStore` (`object_store` R2 primary + `LocalFS` fallback), `GuestScriptRunner`, local/TOTP/OIDC/CF auth, embedded SPA & docs | Zero `lab-libvirt`, `virt`, `lab-tart`, `lab-rfb`, `lab-node-worker`, `labd-e2e`, or `reqwest 0.12` deps; E2E fakes excluded from production binaries |
+| `labd-e2e` | Separate E2E fake-mode daemon (`crates/labd-e2e`) for browser tests and demos (`FakeProvider`, test identity header/cookie, `/__test/reset`) | Never depended on by `labd`; never deployed |
 | `labctl` | HTTP CLI client (`login`, `nodes`, `machines`, `software`, `runbook`, guest automation, controller `doctor`, local stdio `mcp`) | Zero `object_store` dep; talks to `labd` over HTTP + presigned HTTPS only |
 
 ## Authentication, Authorization & HTTP Hardening
@@ -60,11 +68,11 @@ The Rust workspace contains ten crates under `crates/`, enforcing strict compile
 2. **Scoped Bearer API tokens (`Authorization: Bearer lab_...`):**
    - Used by `labctl` and remote MCP (`POST /mcp`), stored as SHA-256 hashes, verified in constant time, and checked for expiry, revocation, and user `disabled_at` on every request. Never falls back to cookies or Cloudflare Access; `/mcp` rejects browser cookies (`AuthMethod::LocalSession`).
    - Enforces four scopes (`lab:read`, `lab:vm`, `lab:packs`, `lab:guest`), optional server-side `machine_prefix` isolation, and hard `403` blocks on human-only routes (users, invites, team settings, API tokens, node enrollment/mutations, pack/profile/runbook authoring, secret reveals, uploads, guest logins, browser consoles, archive/restore, and image mutations).
-3. **HTTP hardening, 3-profile CSP, concurrency isolation & SSRF guards (`hardening.rs`, `ratelimit.rs`, `ssrf.rs`):**
+3. **HTTP hardening, 3-profile CSP, concurrency isolation & SSRF guards (`hardening.rs`, `ratelimit.rs`, `lab-ssrf` / `ssrf.rs`):**
    - Explicit `Host` allowlist (`allowed_hosts`), exact `Origin` matching (`public_origin`), `Sec-Fetch-Site: cross-site` rejection on cookie-backed mutations, rightmost-untrusted `X-Forwarded-For` parsing against `trusted_proxies` CIDRs, and `CF-Connecting-IP` ignored outside Cloudflare mode (stripped by `deploy/labd.Caddyfile`).
    - Three CSP profiles: strict `default-src 'none'; sandbox` + `Cache-Control: no-store` on `/api/*` & `/mcp`; startup-hashed `script-src 'self' 'sha256-...'` (zero `'unsafe-inline'` scripts) on the SvelteKit SPA; Starlight/Pagefind WASM CSP on `/docs/*`.
    - Separate bounded semaphores keep long-lived `/api/node/ws` connections and multi-GiB `/api/node/artifacts/*` / `/api/images/uploads/*` / `/api/packs/uploads/*` transfers outside the 256-permit `http_concurrency` guard.
-   - Shared `SafeDnsResolver` enforces HTTPS-only outbound downloads and blocks private, loopback, link-local, metadata, ULA, CGNAT, multicast, and DNS-rebound IP addresses across redirects.
+   - Shared `lab-ssrf` (`SafeDnsResolver`) enforces HTTPS-only outbound downloads and blocks private, loopback, link-local, metadata, ULA, CGNAT, multicast, and DNS-rebound IP addresses across redirects.
 
 ## Node Onboarding, Wire Protocol v2 & Zero-SSRF Consoles
 

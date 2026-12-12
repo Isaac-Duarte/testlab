@@ -32,7 +32,7 @@ pub const BUILD_RESOURCES: Resources = Resources {
 };
 
 const CMD: &str = r"C:\Windows\System32\cmd.exe";
-pub(crate) const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+pub const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
 const SETUP_DONE: &str = r"C:\Windows\Temp\testlab-setup.done";
 const SETUP_LOG: &str = r"C:\Windows\Temp\testlab-setup.log";
 /// Non-activating key sent during Step 3 to answer UEFI `cdboot.efi`'s

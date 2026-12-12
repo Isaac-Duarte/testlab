@@ -426,13 +426,13 @@ pub fn server_url_to_ws_url(raw: &str, insecure_http: bool) -> anyhow::Result<St
 
 /// Returns `true` when `host` is a loopback address (`127.0.0.1`, `::1`, `[::1]`, or `localhost`).
 pub fn is_loopback_host(host: &str) -> bool {
-    lab_node::is_loopback_host(host)
+    lab_node_worker::is_loopback_host(host)
 }
 
 /// Validate an explicit storage origin (`https://host[:port]` or `http://host[:port]` with no
 /// path/query/userinfo).
 pub fn validate_origin_syntax(origin: &str) -> anyhow::Result<String> {
-    lab_node::validate_origin_url(origin).map_err(|e| anyhow::anyhow!("{e}"))
+    lab_node_worker::validate_origin_url(origin).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Write a secret file atomically with strict `0600` Unix permissions.
@@ -527,7 +527,7 @@ pub fn write_atomic_file(path: &Path, contents: &[u8], mode: u32) -> anyhow::Res
     tmp.as_file().sync_all()?;
     tmp.persist(path)
         .map_err(|e| anyhow::anyhow!("failed to persist {}: {}", path.display(), e.error))?;
-    lab_node::fsutil::sync_parent_dir(path);
+    lab_node_proto::fsutil::sync_parent_dir(path);
     Ok(())
 }
 

@@ -572,7 +572,7 @@ fn interpolate_u32(start: u32, end: u32, step: u32, total: u32) -> u32 {
 }
 
 /// Minimal dependency-free standard RFC 4648 base64 encoder for leaf `lab-core`.
-fn encode_base64(input: &[u8]) -> String {
+pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let (chunks, remainder) = input.as_chunks::<3>();

@@ -29,7 +29,8 @@ pub use node::*;
 pub use pack::*;
 
 /// Maximum `PATCH` chunk body size (64 MiB + small headroom; fixed uniform part size per §6.4).
-pub const MAX_CHUNK_BODY_BYTES: usize = (lab_node::DEFAULT_ARTIFACT_CHUNK_BYTES as usize) + 1024;
+pub const MAX_CHUNK_BODY_BYTES: usize =
+    (lab_node_proto::DEFAULT_ARTIFACT_CHUNK_BYTES as usize) + 1024;
 
 /// Query string for `PATCH .../uploads/{id}?offset=<bytes>`.
 #[derive(Debug, Default, Deserialize, IntoParams)]

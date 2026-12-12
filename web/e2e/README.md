@@ -37,7 +37,7 @@ npx playwright install chromium
 `e2e/playwright.config.ts` picks a free port, then its `webServer` runs (from the repo root)
 
 ```sh
-cargo build -p labd --features e2e --bin labd-e2e
+cargo build -p labd-e2e --bin labd-e2e
 "${CARGO_TARGET_DIR:-target}/debug/labd-e2e" --port <port> --fixtures web/e2e/fixtures --fixture default
 ```
 
@@ -255,27 +255,25 @@ the very first one an admin if the fixture has no users).
 request from the page carries it (fetch, the live-updates EventSource, navigations).
 `logout(page)` removes it. For `request` (API) calls, send the header.
 
-Using fake mode for a demo: `cargo run -p labd --features e2e --bin labd-e2e --
+Using fake mode for a demo: `cargo run -p labd-e2e --bin labd-e2e --
 --fixtures web/e2e/fixtures --port 7700`, open http://127.0.0.1:7700 and run
 `document.cookie = 'testlab_test_user=admin@example.com'` in the browser console, then
 reload.
 
 ## Why this can't reach production
 
-- Fake mode is the module `labd::e2e` (`crates/labd/src/e2e.rs`), compiled only with the
-  cargo feature `e2e`. The feature is not a default, and nothing in the workspace enables
-  it (only the commands above, explicitly).
-- It's only reachable from a separate binary, `labd-e2e` (`required-features = ["e2e"]`).
-  The `labd` binary never references it: even a build with the feature on serves no
-  `/__test` route and never reads the test header. `deploy/install.sh` builds
-  `cargo build --release -p labd -p labctl`, which has neither.
+- Fake mode lives in the separate `labd-e2e` workspace crate (`crates/labd-e2e`), never
+  depended on by `labd` (`ci.sh` enforces `check_dep_absent labd "labd-e2e "`).
+- It's only reachable from the separate `labd-e2e` binary. The `labd` binary never
+  references it, serves no `/__test` route, and never reads the test header.
+  `deploy/install.sh` builds `cargo build --release -p labd -p labctl`, which excludes it.
 - `labd-e2e` binds 127.0.0.1 whatever you pass, uses a temp folder, an in-memory
   encryption key and no cloudflared, libvirt or production config.
 - `./ci.sh` checks it on every run:
   - the `labd` binary of the default build contains none of the fake-mode markers
     (`TESTLAB-E2E-FAKE-MODE`, `x-testlab-test-user`, `testlab_test_user`, `/__test/reset`),
     and the `labd-e2e` binary does (so the check can't silently pass);
-  - `tests::no_backdoor` (in `cargo test`): the production app, as `main` builds it,
+  - `no_backdoor` (in `cargo test -p labd --test suite`): the production app, as `main` builds it,
     answers the test header and cookie with an error and creates no user, and
     `POST /__test/reset` resets nothing.
 

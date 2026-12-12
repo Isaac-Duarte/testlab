@@ -418,13 +418,13 @@ pub fn scan_active_backing_files(machines_dir: &Path) -> HashSet<PathBuf> {
 }
 
 /// Scan `<machines_dir>` using `qemu-img info` and return `(backing_paths, backing_sha256s)`
-/// so [`lab_node::NodeArtifactCache::evict_lru`] skips every image referenced by any local VM.
+/// so `NodeArtifactCache::evict_lru` skips every image referenced by any local VM.
 pub fn scan_active_backing_refs(machines_dir: &Path) -> (HashSet<PathBuf>, HashSet<String>) {
     let paths = scan_active_backing_files(machines_dir);
     let mut shas = HashSet::new();
     for p in &paths {
         if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-            && let Ok(hex) = lab_node::normalize_sha256(stem)
+            && let Ok(hex) = lab_node_proto::normalize_sha256(stem)
         {
             shas.insert(hex);
         }

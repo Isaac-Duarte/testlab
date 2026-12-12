@@ -87,14 +87,18 @@ See [deploy/README.md](deploy/README.md) for Cloudflare R2 CORS/lifecycle setup,
 | Path | Role |
 |---|---|
 | `crates/lab-core` | Shared domain contracts, `Provider` trait, `NodeInfo`, `SoftwarePack`/`RunbookScript` types, OpenAPI (`utoipa`) & TypeScript (`ts-rs`) schemas, shared `doctor` report types |
-| `crates/lab-node` | Shared Protocol v2 wire library: `NodeSession`, `RemoteProvider`, lazy zero-SSRF `TcpBridge`, `SafeDnsResolver`, and generic worker `NodeClient` (zero hypervisor or S3 deps) |
+| `crates/lab-node-proto` | Lightweight Protocol v2 wire types, worker hook/metrics/console traits, `fsutil`, `process`, and std-only IP/hostname checks |
+| `crates/lab-ssrf` | Shared `SafeDnsResolver`, URL/storage-origin validation, and SSRF-hardened `reqwest` download client builders |
+| `crates/lab-node` | Controller-side Protocol v2 WSS transport: `NodeSession`, `RemoteProvider`, and lazy zero-SSRF `TcpBridge` |
+| `crates/lab-node-worker` | Worker-side runtime: outbound `NodeClient`, `NodeArtifactCache`, `ArtifactNodeHooks`, multipart/chunked uploads, archive & `seed.iso` builders |
 | `crates/lab-node-bin` | Platform-conditional `lab-node` worker binary (`linux` → KVM/libvirt; `macos` → Tart): `join`, `run`, `doctor`, `status`, `service`, `upgrade`, `leave` |
 | `crates/lab-libvirt` | Linux KVM/libvirt `Provider`: qcow2 overlays & CoW forks, Secure Boot OVMF + `swtpm`, internal snapshots, `managedSave`, QGA, `nwfilter`/`tc`, ADR-0003 ownership guard |
 | `crates/lab-tart` | Apple Silicon macOS Tart `Provider`: APFS `clonefile` snapshots/clones, `tart suspend`, `tart-guest-agent`, macOS memory/APFS metrics |
 | `crates/lab-guac` | Guacamole client, WebSocket relay, live read-only session joins, and bounded `.guac` session recorder |
-| `crates/lab-rfb` | Pure-Rust RFB/VNC client, keyboard/mouse input injector, and visual-settle framebuffer differ for worker providers (never linked into `labd`) |
+| `crates/lab-rfb` | Pure-Rust RFB/VNC client, keyboard/mouse input injector, batched `execute_guest_act` runner, and visual-settle framebuffer differ for worker providers (never linked into `labd`) |
 | `crates/lab-mcp` | Transport-agnostic MCP JSON-RPC 2.0 server with 58 tools used by `labd` (`/mcp`) and `labctl mcp` |
 | `crates/labd` | Pure controller daemon: Axum API/SSE/WS/MCP, PostgreSQL 17 (`sqlx 0.9`), `NodeRegistry`, `ArtifactStore` (R2 + `LocalFS`), `GuestScriptRunner`, local/TOTP/OIDC/CF auth, embedded UI & docs |
+| `crates/labd-e2e` | Separate E2E fake-mode daemon (`labd-e2e`) for Playwright browser tests and demos (never depended on by `labd`) |
 | `crates/labctl` | HTTP CLI client (`login`, `nodes`, `machines`, `software`, `runbook`, guest automation, controller `doctor`, stdio `mcp`) |
 | `web/` | Svelte 5 + SvelteKit 3 static SPA (`ts-rs` API types, TanStack Query v6, Vitest + Playwright E2E) |
 | `docs-site/` | Astro Starlight documentation embedded into `labd` at `/docs/` |

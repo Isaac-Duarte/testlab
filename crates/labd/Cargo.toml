@@ -14,23 +14,16 @@ path = "src/lib.rs"
 name = "labd"
 path = "src/main.rs"
 
-[[bin]]
-# Browser-test / demo server (fake VMs, test identity header, `/__test/reset`). Never
-# built by default or by deploy/install.sh: `cargo build -p labd --features e2e --bin labd-e2e`.
-name = "labd-e2e"
-path = "src/bin/labd-e2e.rs"
-required-features = ["e2e"]
-
 [features]
-# Exposes `labd::test_support` (FakeProvider, injectable identity) to other crates' tests.
+# Exposes `labd::test_support` (FakeProvider, injectable identity) and offline E2E download blocking
+# to `labd-e2e` and test targets. Must never be enabled for a production `labd` binary.
 test-support = []
-# E2E FAKE MODE (`labd::e2e`, the `labd-e2e` binary). Tests and demos only; must never be
-# enabled for a production build. ./ci.sh checks the default build doesn't contain it.
-e2e = ["test-support"]
 
 [dependencies]
 lab-core = { workspace = true, features = ["png"] }
 lab-node.workspace = true
+lab-node-proto.workspace = true
+lab-ssrf.workspace = true
 lab-guac.workspace = true
 lab-mcp.workspace = true
 semver = "1"
@@ -79,6 +72,9 @@ zeroize.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+lab-node-worker.workspace = true
+labctl = { path = "../labctl" }
+labd = { path = ".", features = ["test-support"] }
 roxmltree.workspace = true
 tempfile.workspace = true
 tower.workspace = true

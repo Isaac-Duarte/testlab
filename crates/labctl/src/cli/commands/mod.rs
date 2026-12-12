@@ -34,6 +34,8 @@ pub const BUILD_WAIT_TIMEOUT: Duration = Duration::from_hours(3);
 pub(crate) struct Context<'a> {
     pub client: &'a Client,
     pub json: bool,
+    /// When true, treat stdin as non-interactive even if the host process has a TTY (used by tests).
+    pub non_interactive: bool,
     pub out: &'a mut dyn Write,
     pub err: &'a mut dyn Write,
 }

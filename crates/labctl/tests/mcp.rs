@@ -320,15 +320,26 @@ async fn handshake_protocol_negotiation_and_tool_schemas() {
         .await;
     assert_eq!(unknown_tool["error"]["code"], -32602);
 
-    // Every tool in tools/list has valid JSON Schema type:"object" and declared required fields.
+    // Every tool in tools/list has valid JSON Schema type:"object", declared required fields,
+    // and explicit MCP 2025-06-18 annotations.
     let list = mcp.request("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 48);
+    assert_eq!(tools.len(), 58);
     assert!(tools.iter().any(|t| t["name"] == "list_nodes"));
+    assert!(tools.iter().any(|t| t["name"] == "guest_act"));
+    assert!(tools.iter().any(|t| t["name"] == "get_trajectory"));
 
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         assert!(!tool["description"].as_str().unwrap().is_empty(), "{name}");
+        assert!(
+            tool["annotations"].is_object(),
+            "{name} missing annotations"
+        );
+        assert!(
+            tool["annotations"]["destructiveHint"].is_boolean(),
+            "{name} missing destructiveHint"
+        );
         let schema = &tool["inputSchema"];
         assert_eq!(schema["type"], "object", "{name}: {schema}");
         let props = schema["properties"].as_object().unwrap();

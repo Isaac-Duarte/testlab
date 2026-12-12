@@ -3,7 +3,7 @@
 use serde_json::json;
 
 use super::{machine_prop, timeout_prop, wait_prop};
-use crate::protocol::ToolDefinition;
+use crate::protocol::{ToolAnnotations, ToolDefinition};
 
 pub(super) fn defs() -> Vec<ToolDefinition> {
     vec![
@@ -21,6 +21,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::read_only("List Software Packs"),
         },
         ToolDefinition {
             name: "list_pack_profiles",
@@ -35,6 +36,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::read_only("List Pack Profiles"),
         },
         ToolDefinition {
             name: "list_runbooks",
@@ -50,6 +52,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::read_only("List Runbooks"),
         },
         ToolDefinition {
             name: "install_pack",
@@ -76,6 +79,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::write("Install Software Pack"),
         },
         ToolDefinition {
             name: "uninstall_pack",
@@ -94,6 +98,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::destructive("Uninstall Software Pack"),
         },
         ToolDefinition {
             name: "check_pack_health",
@@ -117,6 +122,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::read_only("Check Pack Health"),
         },
         ToolDefinition {
             name: "collect_pack_logs",
@@ -140,6 +146,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::read_only("Collect Pack Logs"),
         },
         ToolDefinition {
             name: "run_pack_action",
@@ -166,6 +173,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::write("Run Pack Action"),
         },
         ToolDefinition {
             name: "run_runbook",
@@ -193,6 +201,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::write("Run Runbook"),
         },
     ]
 }

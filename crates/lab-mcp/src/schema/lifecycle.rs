@@ -3,7 +3,7 @@
 use serde_json::json;
 
 use super::{machine_prop, timeout_prop, wait_prop};
-use crate::protocol::ToolDefinition;
+use crate::protocol::{ToolAnnotations, ToolDefinition};
 
 pub(super) fn defs() -> Vec<ToolDefinition> {
     vec![
@@ -113,6 +113,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::write("Create Machine"),
         },
         ToolDefinition {
             name: "create_machines",
@@ -226,6 +227,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::write("Create Machines Batch"),
         },
         ToolDefinition {
             name: "cancel_job",
@@ -241,6 +243,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::idempotent_write("Cancel Job"),
         },
         ToolDefinition {
             name: "set_expiry",
@@ -264,6 +267,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::idempotent_write("Set Machine Expiry"),
         },
         ToolDefinition {
             name: "keep_running",
@@ -280,6 +284,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::idempotent_write("Set Keep Running"),
         },
         ToolDefinition {
             name: "start_machine",
@@ -299,6 +304,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::idempotent_write("Start Machine"),
         },
         ToolDefinition {
             name: "stop_machine",
@@ -318,6 +324,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::idempotent_write("Stop Machine"),
         },
         ToolDefinition {
             name: "hibernate_machine",
@@ -332,6 +339,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::idempotent_write("Hibernate Machine"),
         },
         ToolDefinition {
             name: "restart_machine",
@@ -351,6 +359,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::write("Restart Machine"),
         },
         ToolDefinition {
             name: "resize_machine",
@@ -392,10 +401,11 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::write("Resize Machine"),
         },
         ToolDefinition {
             name: "clone_machine",
-            description: "Fork/clone an existing machine (running or stopped) or one of its snapshots into a new independent copy-on-write machine.",
+            description: "Fork/clone an existing machine (running, stopped, or hibernated warm checkpoint) or one of its snapshots into a new independent copy-on-write machine.",
             input_schema: json!({
                 "type": "object",
                 "required": ["machine", "name"],
@@ -408,6 +418,15 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                     "snapshot": {
                         "type": "string",
                         "description": "Optional snapshot name on the source machine to fork from. Omit to fork its current state."
+                    },
+                    "from_snapshot": {
+                        "type": "string",
+                        "description": "Optional alias for snapshot used by checkpoint-oriented CUA callers (snapshot takes precedence if both are provided)."
+                    },
+                    "warm_checkpoint": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, clone a warm/hibernated checkpoint (including saved RAM state when supported by the hypervisor)."
                     },
                     "start": {
                         "type": "boolean",
@@ -423,6 +442,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::write("Clone Machine"),
         },
         ToolDefinition {
             name: "delete_machine",
@@ -437,6 +457,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ToolAnnotations::destructive("Delete Machine"),
         },
     ]
 }

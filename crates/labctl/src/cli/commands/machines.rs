@@ -45,6 +45,8 @@ pub(crate) struct CloneArgs {
     pub source: String,
     pub name: String,
     pub snapshot: Option<String>,
+    pub from_snapshot: Option<String>,
+    pub warm_checkpoint: bool,
     pub start: bool,
     pub notes: Option<String>,
     pub expires: Option<String>,
@@ -394,6 +396,8 @@ pub(crate) async fn clone(ctx: &mut Context<'_>, args: CloneArgs) -> Result<(), 
         source,
         name,
         snapshot,
+        from_snapshot,
+        warm_checkpoint,
         start,
         notes,
         expires,
@@ -405,16 +409,18 @@ pub(crate) async fn clone(ctx: &mut Context<'_>, args: CloneArgs) -> Result<(), 
         None => None,
     };
     let m = ctx.client.resolve(&source).await?;
+    let effective_snap = snapshot.as_ref().or(from_snapshot.as_ref());
     let req = lab_core::CloneMachineRequest {
         name: name.clone(),
         snapshot: snapshot.clone(),
         start: Some(start),
         notes,
         expires_at,
-        ..Default::default()
+        warm_checkpoint,
+        from_snapshot: from_snapshot.clone(),
     };
     let (resp, raw) = ctx.client.clone_machine(m.id, &req).await?;
-    let what = match &snapshot {
+    let what = match effective_snap {
         Some(snap) => format!("Clone {} @ {snap} into {name}", m.name),
         None => format!("Clone {} into {name}", m.name),
     };

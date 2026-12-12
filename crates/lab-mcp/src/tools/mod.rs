@@ -2,7 +2,10 @@
 
 mod create;
 mod discovery;
-mod guest;
+mod guest_act;
+mod guest_hitl;
+mod guest_input;
+mod guest_observe;
 mod lifecycle;
 mod network;
 mod packs;
@@ -108,17 +111,30 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "collect_pack_logs" => packs::collect_pack_logs(client, config, args, progress).await,
         "run_pack_action" => packs::run_pack_action(client, config, args, progress).await,
         "run_runbook" => packs::run_runbook(client, config, args, progress).await,
-        // Guest Inspection & Assertions
-        "guest_wait" => guest::guest_wait(client, config, args, progress).await,
-        "guest_exec" => guest::guest_exec(client, config, args, progress).await,
-        "guest_screenshot" => guest::guest_screenshot(client, config, args).await,
-        "guest_push_file" => guest::guest_push_file(client, config, args).await,
-        "guest_pull_file" => guest::guest_pull_file(client, config, args).await,
-        "guest_unlock" => guest::guest_unlock(client, config, args, progress).await,
-        "guest_send_keys" => guest::guest_send_keys(client, config, args).await,
-        "guest_mouse" => guest::guest_mouse(client, config, args).await,
-        "guest_ui_tree" => guest::guest_ui_tree(client, config, args).await,
-        "guest_clipboard" => guest::guest_clipboard(client, config, args).await,
+        // Guest Observation, Exec, Files, UI Tree, Wait, Trajectory
+        "guest_wait" => guest_observe::guest_wait(client, config, args, progress).await,
+        "guest_exec" => guest_observe::guest_exec(client, config, args, progress).await,
+        "guest_screenshot" => guest_observe::guest_screenshot(client, config, args).await,
+        "guest_push_file" => guest_observe::guest_push_file(client, config, args).await,
+        "guest_pull_file" => guest_observe::guest_pull_file(client, config, args).await,
+        "guest_ui_tree" => guest_observe::guest_ui_tree(client, config, args).await,
+        "guest_focus_window" => guest_observe::guest_focus_window(client, config, args).await,
+        "guest_wait_for" => guest_observe::guest_wait_for(client, config, args).await,
+        "get_trajectory" => guest_observe::get_trajectory(client, config, args).await,
+        // Guest Input & Clipboard
+        "guest_unlock" => guest_input::guest_unlock(client, config, args, progress).await,
+        "guest_send_keys" => guest_input::guest_send_keys(client, config, args).await,
+        "guest_mouse" => guest_input::guest_mouse(client, config, args).await,
+        "guest_release_inputs" => guest_input::guest_release_inputs(client, config, args).await,
+        "guest_clipboard" => guest_input::guest_clipboard(client, config, args).await,
+        // Batched Macro Execution
+        "guest_act" => guest_act::guest_act(client, config, args).await,
+        // HITL, Vault Secrets & Headless Recording
+        "guest_request_human" => guest_hitl::guest_request_human(client, config, args).await,
+        "guest_check_human" => guest_hitl::guest_check_human(client, config, args).await,
+        "guest_type_secret" => guest_hitl::guest_type_secret(client, config, args).await,
+        "guest_recording_start" => guest_hitl::guest_recording_start(client, config, args).await,
+        "guest_recording_stop" => guest_hitl::guest_recording_stop(client, config, args).await,
         other => return DispatchOutcome::UnknownTool(other.to_owned()),
     };
 

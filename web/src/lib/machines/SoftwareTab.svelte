@@ -12,7 +12,6 @@
 	import type { ParamDef } from '#lib/api/types/ParamDef.js';
 	import type { RunbookRunResult } from '#lib/api/types/RunbookRunResult.js';
 	import type { RunbookScript } from '#lib/api/types/RunbookScript.js';
-	import type { SoftwarePack } from '#lib/api/types/SoftwarePack.js';
 	import { attempt } from '#lib/data/actions.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import {
@@ -28,7 +27,9 @@
 	import {
 		getSession,
 		machinePacksQuery,
+		packDetailsQuery,
 		packProfilesQuery,
+		packQuery,
 		packsQuery,
 		runbooksQuery
 	} from '#lib/data/queries.svelte.js';
@@ -76,21 +77,9 @@
 		!running ? 'Start the machine first.' : working ? 'Wait for the current job to finish.' : ''
 	);
 
-	// Cache full pack manifests on demand so Day-2 actions and install_options are available.
-	let packDetails = $state<Record<string, SoftwarePack>>({});
-	$effect(() => {
-		const ids = (machinePacks.data ?? []).map((p) => p.pack_id);
-		for (const id of ids) {
-			if (!packDetails[id]) {
-				void packsApi.getPack(id).then(
-					(full) => {
-						packDetails = { ...packDetails, [id]: full };
-					},
-					() => {}
-				);
-			}
-		}
-	});
+	// Load full pack manifests through TanStack Query so they share cache entries,
+	// deduplicate in-flight requests, and never leak across machine switches.
+	const packDetails = packDetailsQuery(() => (machinePacks.data ?? []).map((p) => p.pack_id));
 
 	let expandedChecks = $state<Record<string, boolean>>({});
 	let uninstallTarget = $state<MachinePackDetail | null>(null);
@@ -100,34 +89,21 @@
 	let installPackId = $state('');
 	let installProfileId = $state('');
 	let installOptions = $state<Record<string, unknown>>({});
-	let installPackManifest = $state<SoftwarePack | null>(null);
 	let installBusy = $state(false);
 
 	const installPackSummary = $derived(compatiblePacks.find((p) => p.id === installPackId));
+	const installPackDetail = packQuery(
+		() => installPackId,
+		() => installOpen && !!installPackId
+	);
 	const installProfiles = $derived(
 		installPackId ? profilesForPack(allProfiles.data, installPackId) : []
 	);
 	const installOptionDefs = $derived(
-		(installPackManifest?.manifest.install_options ?? []).filter(
+		(installPackDetail.data?.manifest.install_options ?? []).filter(
 			(o) => !o.os_only || o.os_only.length === 0 || o.os_only.includes(m.os)
 		)
 	);
-
-	async function loadInstallManifest(packId: string) {
-		if (!packId) {
-			installPackManifest = null;
-			return;
-		}
-		if (packDetails[packId]) {
-			installPackManifest = packDetails[packId]!;
-			return;
-		}
-		const full = await packsApi.getPack(packId).catch(() => null);
-		if (full) {
-			packDetails = { ...packDetails, [packId]: full };
-			if (installPackId === packId) installPackManifest = full;
-		}
-	}
 
 	function openInstallDialog(preselectPackId?: string, preselectProfileId?: string) {
 		const target =
@@ -139,7 +115,6 @@
 			(target ? (defaultProfileIdForPack(target, allProfiles.data ?? []) ?? '') : '');
 		installOptions = {};
 		installOpen = true;
-		if (installPackId) void loadInstallManifest(installPackId);
 	}
 
 	function onSelectInstallPack(nextId: string) {
@@ -149,7 +124,6 @@
 			? (defaultProfileIdForPack(summary, allProfiles.data ?? []) ?? '')
 			: '';
 		installOptions = {};
-		void loadInstallManifest(nextId);
 	}
 
 	async function submitInstall(e: SubmitEvent) {
@@ -262,7 +236,7 @@
 	}
 
 	function actionsForPack(pack: MachinePackDetail): PackActionDef[] {
-		const full = packDetails[pack.pack_id];
+		const full = packDetails.byId[pack.pack_id];
 		if (!full?.manifest.actions) return [];
 		return full.manifest.actions.filter(
 			(a) => Boolean(a.os[m.os]) && (!a.requires_installed || isPackInstalledState(pack.state))

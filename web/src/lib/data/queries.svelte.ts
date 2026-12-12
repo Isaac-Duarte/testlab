@@ -1,11 +1,12 @@
 // Shared queries. TanStack dedupes, so any component can ask for the same data.
-import { createQuery } from '@tanstack/svelte-query';
+import { createQueries, createQuery, type QueryObserverResult } from '@tanstack/svelte-query';
 import { getContext, setContext } from 'svelte';
 import { authApi } from '#lib/api/auth.js';
 import { api } from '#lib/api/client.js';
 import { nodesApi } from '#lib/api/nodes.js';
 import { packsApi } from '#lib/api/packs.js';
 import type { Machine } from '#lib/api/types/Machine.js';
+import type { SoftwarePack } from '#lib/api/types/SoftwarePack.js';
 import type { User } from '#lib/api/types/User.js';
 import { keys, queryClient } from './query.js';
 
@@ -78,13 +79,59 @@ export function packsQuery(enabled: () => boolean = () => true) {
 	}));
 }
 
+/** Shared options for a single software pack manifest, usable with `createQuery` and `createQueries`. */
+export function packQueryOptions(id: string) {
+	return {
+		queryKey: keys.pack(id),
+		queryFn: ({ signal }: { signal: AbortSignal }) => packsApi.getPack(id, signal),
+		staleTime: 30_000
+	};
+}
+
 export function packQuery(id: () => string, enabled: () => boolean = () => true) {
-	return createQuery(() => ({
-		queryKey: keys.pack(id()),
-		queryFn: ({ signal }) => packsApi.getPack(id(), signal),
-		staleTime: 30_000,
-		enabled: !!id() && enabled()
-	}));
+	return createQuery(() => {
+		const pid = id();
+		return {
+			...packQueryOptions(pid),
+			enabled: !!pid && enabled()
+		};
+	});
+}
+
+export interface PackDetailsResult {
+	byId: Record<string, SoftwarePack>;
+	isPending: boolean;
+	isFetching: boolean;
+}
+
+/**
+ * Build deduplicated `createQueries` options + combiner for a machine's pack manifests.
+ * Shares `keys.pack(id)` cache entries with `packQuery` and scopes `byId` strictly to
+ * the currently requested IDs so switching machines never surfaces stale manifests.
+ */
+export function packDetailsQueryOptions(ids: readonly string[]) {
+	const uniqueIds = ids.filter((id, idx, arr) => Boolean(id) && arr.indexOf(id) === idx);
+	return {
+		queries: uniqueIds.map((id) => packQueryOptions(id)),
+		combine: (results: readonly QueryObserverResult<SoftwarePack, Error>[]): PackDetailsResult => {
+			const byId: Record<string, SoftwarePack> = {};
+			for (let i = 0; i < uniqueIds.length; i++) {
+				const id = uniqueIds[i];
+				const data = results[i]?.data;
+				if (id && data) byId[id] = data;
+			}
+			return {
+				byId,
+				isPending: results.some((r) => r.isPending),
+				isFetching: results.some((r) => r.isFetching)
+			};
+		}
+	};
+}
+
+/** Fetch full manifests for a dynamic list of pack IDs through TanStack Query. */
+export function packDetailsQuery(ids: () => readonly string[]) {
+	return createQueries(() => packDetailsQueryOptions(ids()));
 }
 
 export function packProfilesQuery(

@@ -77,10 +77,17 @@
 <div class="split">
 	<section class="card pad grow stack" style="gap:18px" aria-labelledby="setup-t">
 		<div
-			style="display:flex;justify-content:space-between;gap:12px;align-items:baseline;flex-wrap:wrap"
+			style="display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap"
 		>
 			<h2 id="setup-t" class="sec-title">Setting up the machine</h2>
-			<span class="sm muted">{job?.state === 'queued' ? 'Queued' : eta}</span>
+			<div class="row" style="gap:10px">
+				<span class="sm muted">{job?.state === 'queued' ? 'Queued' : eta}</span>
+				{#if canAct && job && (job.step_index ?? 0) >= 1}
+					<a class="btn btn-sec btn-sm" href="/machines/{encodeURIComponent(m.id)}/console?watch=1">
+						<Icon name="eye" size={14} />Watch screen
+					</a>
+				{/if}
+			</div>
 		</div>
 		<Progress
 			value={job && job.state !== 'queued' ? job.progress : null}

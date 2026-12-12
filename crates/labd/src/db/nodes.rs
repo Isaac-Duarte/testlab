@@ -953,3 +953,21 @@ pub async fn list_active_build_vms(
     .await
     .db()
 }
+
+/// Look up the active golden/cloud build VM `(node_id, vm_name)` for `job_id`, if any.
+pub async fn get_active_build_vm_by_job(
+    db: &Db,
+    job_id: Uuid,
+) -> LabResult<Option<(String, String)>> {
+    sqlx::query_as(
+        "SELECT node_id, vm_name
+         FROM active_build_vms
+         WHERE job_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1",
+    )
+    .bind(job_id)
+    .fetch_optional(db)
+    .await
+    .db()
+}

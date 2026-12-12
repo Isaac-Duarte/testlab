@@ -1,4 +1,4 @@
-import { str } from './formatters.js';
+import { duration, str } from './formatters.js';
 import type { AuditContext, AuditLine } from './types.js';
 
 export function describeImageAudit({ entry: a, detail: d, name }: AuditContext): AuditLine | null {
@@ -51,6 +51,32 @@ export function describeImageAudit({ entry: a, detail: d, name }: AuditContext):
 				group: 'admin',
 				tone: 'admin'
 			};
+		case 'image.build.console.open': {
+			const parts = [
+				str(d.protocol).toUpperCase(),
+				d.read_only ? (d.joined ? 'read-only (joined)' : 'read-only') : 'interactive'
+			].filter(Boolean);
+			return {
+				what: d.read_only ? 'Watched a base image build' : 'Opened a base image build screen',
+				on: str(d.vm_name) || str(a.target_id),
+				details: parts.join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
+		case 'image.build.console.close': {
+			const parts = [
+				duration(d.duration_secs) ? `After ${duration(d.duration_secs)}` : '',
+				str(d.reason)
+			].filter(Boolean);
+			return {
+				what: 'Closed a base image build screen',
+				on: str(d.vm_name) || str(a.target_id),
+				details: parts.join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
 		case 'image.backup':
 			return {
 				what: 'Backed up a base image',

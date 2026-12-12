@@ -910,3 +910,567 @@ async fn hibernated_machine_rejects_console_and_preserves_recordings_across_life
     let (_, parent_recs) = get(&app, &format!("/api/machines/{mid}/recordings"), ALICE).await;
     assert_eq!(parent_recs.as_array().unwrap().len(), 1);
 }
+
+async fn open_build(app: &TestApp, job_id: Uuid, user: &str, body: Value) -> (StatusCode, Value) {
+    post(
+        app,
+        &format!("/api/images/builds/{job_id}/console"),
+        user,
+        body,
+    )
+    .await
+}
+
+async fn insert_build_job(
+    db: &db::Db,
+    user_id: Uuid,
+    kind: lab_core::JobKind,
+    state: lab_core::JobState,
+    steps: Vec<String>,
+    step_index: Option<u32>,
+    step_label: Option<&str>,
+) -> Uuid {
+    let now = db::now();
+    let id = Uuid::new_v4();
+    let step_count = (!steps.is_empty()).then_some(steps.len() as u32);
+    db::insert_job(
+        db,
+        &lab_core::Job {
+            id,
+            kind,
+            state,
+            machine_id: None,
+            user_id,
+            message: "Building image".into(),
+            progress: Some(0.4),
+            eta_seconds: None,
+            step_index,
+            step_count,
+            step_label: step_label.map(str::to_owned),
+            steps,
+            error: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .unwrap();
+    id
+}
+
+async fn create_fake_build_vm(provider: &FakeProvider, vm_name: &str) {
+    provider
+        .create(&lab_core::CreateSpec {
+            backend_name: vm_name.to_owned(),
+            os: lab_core::OsFamily::Windows,
+            os_variant: "win11-24h2".into(),
+            resources: Resources {
+                vcpus: 4,
+                memory_mib: 4096,
+                disk_gib: 40,
+            },
+            base_image: None,
+            install_media: vec!["/tmp/fake-win11.iso".into()],
+            network: "default".into(),
+        })
+        .await
+        .unwrap();
+    provider.start(vm_name).await.unwrap();
+}
+
+#[tokio::test]
+async fn build_console_admin_opens_tunnels_joins_and_forbids_non_admin() {
+    let (guacd, seen) = fake_guacd().await;
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.guacd_addr = guacd).await;
+    let addr = serve(&app).await;
+
+    let (_, alice) = get(&app, "/api/me", ALICE).await;
+    let (_, _bob) = get(&app, "/api/me", BOB).await;
+    let alice_id: Uuid = alice["id"].as_str().unwrap().parse().unwrap();
+
+    let job_id = insert_build_job(
+        &app.state.db,
+        alice_id,
+        lab_core::JobKind::BuildGolden,
+        lab_core::JobState::Running,
+        crate::images::golden::build_steps_plan(),
+        Some(3),
+        Some("Installing Windows"),
+    )
+    .await;
+    let vm_name = "tl-golden-win11-24h2-a1b2";
+    create_fake_build_vm(&app.provider, vm_name).await;
+    db::register_active_build_vm(&app.state.db, db::LOCAL_NODE_ID, vm_name, Some(job_id))
+        .await
+        .unwrap();
+
+    // Non-admin member gets 403 Forbidden.
+    let (s, v) = open_build(
+        &app,
+        job_id,
+        BOB,
+        json!({ "width": 1280, "height": 800, "dpi": 96, "read_only": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_api_error(&v, "forbidden");
+
+    // Admin opens build console; `record: true` is forced to false.
+    let (s, v) = open_build(
+        &app,
+        job_id,
+        ALICE,
+        json!({ "width": 1280, "height": 800, "dpi": 96, "read_only": true, "record": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["protocol"], "vnc");
+    assert_eq!(v["ws_url"], "/api/console/ws");
+    assert_eq!(v["read_only"], true);
+    assert_eq!(v["recording"], false);
+    assert!(v["recording_id"].is_null());
+    assert_eq!(v["joined"], false);
+
+    // Connect over WebSocket and verify tunnel + audit + ActiveConsoles join.
+    let mut ws1 = connect_ws(addr, v["token"].as_str().unwrap(), ALICE).await;
+    let mut got = vec![];
+    while got.len() < 4 {
+        got.extend(
+            lab_guac::protocol::parse_all(&next(&mut ws1).await.unwrap(), LengthUnit::Utf16)
+                .unwrap(),
+        );
+    }
+    let open_audit = wait_audit(&app, "image.build.console.open").await;
+    assert_eq!(open_audit.target_kind, "job");
+    assert_eq!(
+        open_audit.target_id.as_deref(),
+        Some(job_id.to_string().as_str())
+    );
+    assert_eq!(open_audit.detail["vm_name"], vm_name);
+    assert_eq!(open_audit.detail["read_only"], true);
+
+    // Second read-only viewer joins the active guacd connection instead of kicking the first off.
+    let (s, v2) = open_build(
+        &app,
+        job_id,
+        ALICE,
+        json!({ "width": 1280, "height": 800, "dpi": 96, "read_only": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v2}");
+    assert_eq!(v2["joined"], true);
+    let mut ws2 = connect_ws(addr, v2["token"].as_str().unwrap(), ALICE).await;
+    let mut got2 = vec![];
+    while got2.len() < 4 {
+        got2.extend(
+            lab_guac::protocol::parse_all(&next(&mut ws2).await.unwrap(), LengthUnit::Utf16)
+                .unwrap(),
+        );
+    }
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|i| i.opcode == "select" && i.args == ["$c0ff"]),
+        "second viewer must join active guacd connection id"
+    );
+
+    ws2.send(Message::text("10.disconnect;")).await.unwrap();
+    let _ = next(&mut ws2).await;
+    ws1.send(Message::text("10.disconnect;")).await.unwrap();
+    let _ = next(&mut ws1).await;
+
+    let close_audit = wait_audit(&app, "image.build.console.close").await;
+    assert_eq!(close_audit.target_kind, "job");
+    assert_eq!(
+        close_audit.target_id.as_deref(),
+        Some(job_id.to_string().as_str())
+    );
+    assert_eq!(close_audit.detail["vm_name"], vm_name);
+
+    // Ticket issued before build VM disappears is rejected cleanly on WS upgrade.
+    let (s, v3) = open_build(
+        &app,
+        job_id,
+        ALICE,
+        json!({ "width": 1280, "height": 800, "dpi": 96, "read_only": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v3}");
+    db::clear_active_build_vm(&app.state.db, db::LOCAL_NODE_ID, vm_name)
+        .await
+        .unwrap();
+    let mut ws3 = connect_ws(addr, v3["token"].as_str().unwrap(), ALICE).await;
+    let err_frame = next(&mut ws3).await.unwrap();
+    let parsed = lab_guac::protocol::parse_all(&err_frame, LengthUnit::Utf16).unwrap();
+    assert_eq!(parsed[0].opcode, "error");
+    assert_eq!(parsed[0].args[1], "516"); // ResourceNotFound
+}
+
+#[tokio::test]
+async fn build_console_allows_admin_cookie_and_blocks_bearer_token() {
+    use axum::http::header;
+    use lab_core::TokenScope;
+
+    let dir = tempfile::tempdir().unwrap();
+    let test_db = db::TestDb::create().await.unwrap();
+    let config = crate::config::Config {
+        data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
+        ..crate::config::Config::default()
+    };
+    let db = test_db.pool.clone();
+    db::ensure_local_node(
+        &db,
+        lab_core::ProviderKind::Libvirt,
+        config.memory_reserve_mib,
+    )
+    .await
+    .unwrap();
+    let provider = Arc::new(FakeProvider::new());
+    let nodes = Arc::new(crate::providers::NodeRegistry::new());
+    nodes.register(Arc::new(crate::providers::NodeHandle::local(
+        db::LOCAL_NODE_ID,
+        "Local host",
+        provider.clone(),
+        config.memory_reserve_mib,
+    )));
+    let auth = Arc::new(crate::auth::CompositeAuth::with_options(
+        db.clone(),
+        None,
+        true,
+        true,
+    ));
+    let state = crate::state::AppState::try_new(crate::state::Deps {
+        config,
+        db: db.clone(),
+        nodes,
+        auth,
+        probe: Arc::new(crate::capacity::FixedProbe::new(roomy_host())),
+        images: Arc::new(FakeImages),
+        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+    })
+    .unwrap();
+    crate::lifecycle::init(&state).await.unwrap();
+    let router = crate::app(state.clone());
+
+    // Create admin user, a local browser session cookie, and a full-scope API token.
+    let (admin, _) = db::upsert_user(&db, ALICE, "alice").await.unwrap();
+    let (_, raw_session) = db::create_session(&db, admin.id, time::Duration::hours(1))
+        .await
+        .unwrap();
+    let (_, raw_token) = db::create_token(
+        &db,
+        admin.id,
+        "admin-all-scopes",
+        TokenScope::ALL,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let job_id = insert_build_job(
+        &db,
+        admin.id,
+        lab_core::JobKind::BuildGolden,
+        lab_core::JobState::Running,
+        crate::images::golden::build_steps_plan(),
+        Some(3),
+        Some("Installing Windows"),
+    )
+    .await;
+    let vm_name = "tl-golden-win11-cookie";
+    create_fake_build_vm(&provider, vm_name).await;
+    db::register_active_build_vm(&db, db::LOCAL_NODE_ID, vm_name, Some(job_id))
+        .await
+        .unwrap();
+
+    let body = json!({ "width": 1280, "height": 800, "dpi": 96, "read_only": true }).to_string();
+
+    // Admin session cookie succeeds.
+    let cookie_req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/images/builds/{job_id}/console"))
+        .header(
+            header::COOKIE,
+            format!(
+                "{}={raw_session}",
+                crate::auth_local::INSECURE_LAN_SESSION_COOKIE_NAME
+            ),
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.clone()))
+        .unwrap();
+    let cookie_resp = router.clone().oneshot(cookie_req).await.unwrap();
+    assert_eq!(cookie_resp.status(), StatusCode::OK);
+
+    // Admin Bearer API token with all scopes is hard-blocked (403).
+    let bearer_req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/images/builds/{job_id}/console"))
+        .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let bearer_resp = router.clone().oneshot(bearer_req).await.unwrap();
+    assert_eq!(bearer_resp.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(bearer_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_api_error(&v, "forbidden");
+}
+
+#[tokio::test]
+async fn build_console_job_state_and_phase_errors() {
+    let app = test_app().await;
+    let (_, alice) = get(&app, "/api/me", ALICE).await;
+    let alice_id: Uuid = alice["id"].as_str().unwrap().parse().unwrap();
+    let req = json!({ "width": 1280, "height": 800, "dpi": 96, "read_only": true });
+
+    // Unknown job -> 404.
+    let (s, v) = open_build(&app, Uuid::new_v4(), ALICE, req.clone()).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert_api_error(&v, "not_found");
+
+    // Non-build job -> 409.
+    let other_job = insert_build_job(
+        &app.state.db,
+        alice_id,
+        lab_core::JobKind::CreateMachine,
+        lab_core::JobState::Running,
+        vec![],
+        None,
+        None,
+    )
+    .await;
+    let (s, v) = open_build(&app, other_job, ALICE, req.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_api_error(&v, "conflict");
+
+    // Finished build job -> 409.
+    let finished_job = insert_build_job(
+        &app.state.db,
+        alice_id,
+        lab_core::JobKind::BuildGolden,
+        lab_core::JobState::Succeeded,
+        crate::images::golden::build_steps_plan(),
+        Some(7),
+        Some("Removing the build machine"),
+    )
+    .await;
+    let (s, v) = open_build(&app, finished_job, ALICE, req.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_api_error(&v, "conflict");
+    assert!(
+        v["message"].as_str().unwrap().contains("ended"),
+        "expected ended message: {v}"
+    );
+
+    // Queued build job -> 409 pre-boot message.
+    let queued_job = insert_build_job(
+        &app.state.db,
+        alice_id,
+        lab_core::JobKind::BuildGolden,
+        lab_core::JobState::Queued,
+        crate::images::golden::build_steps_plan(),
+        None,
+        None,
+    )
+    .await;
+    let (s, v) = open_build(&app, queued_job, ALICE, req.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("hasn't started yet"),
+        "expected pre-boot message: {v}"
+    );
+
+    // Running build job before VM is registered -> 409 pre-boot message.
+    let pre_boot_job = insert_build_job(
+        &app.state.db,
+        alice_id,
+        lab_core::JobKind::BuildGolden,
+        lab_core::JobState::Running,
+        crate::images::golden::build_steps_plan(),
+        Some(0),
+        Some("Writing the answer file"),
+    )
+    .await;
+    let (s, v) = open_build(&app, pre_boot_job, ALICE, req.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("hasn't started yet"),
+        "expected pre-boot message: {v}"
+    );
+
+    // Running build job in post-shutdown phase ("Saving the golden image") -> 409 post-shutdown message.
+    let saving_job = insert_build_job(
+        &app.state.db,
+        alice_id,
+        lab_core::JobKind::BuildGolden,
+        lab_core::JobState::Running,
+        crate::images::golden::build_steps_plan(),
+        Some(6),
+        Some("Saving the golden image"),
+    )
+    .await;
+    db::register_active_build_vm(
+        &app.state.db,
+        db::LOCAL_NODE_ID,
+        "tl-golden-shut-down",
+        Some(saving_job),
+    )
+    .await
+    .unwrap();
+    let (s, v) = open_build(&app, saving_job, ALICE, req).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("shut down to save the image"),
+        "expected post-shutdown message: {v}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_builds_resolve_distinct_vms_and_sessions() {
+    let (guacd, _seen) = fake_guacd().await;
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.guacd_addr = guacd).await;
+    let addr = serve(&app).await;
+
+    let (_, alice) = get(&app, "/api/me", ALICE).await;
+    let alice_id: Uuid = alice["id"].as_str().unwrap().parse().unwrap();
+
+    let job_a = insert_build_job(
+        &app.state.db,
+        alice_id,
+        lab_core::JobKind::BuildGolden,
+        lab_core::JobState::Running,
+        crate::images::golden::build_steps_plan(),
+        Some(3),
+        Some("Installing Windows"),
+    )
+    .await;
+    let job_b = insert_build_job(
+        &app.state.db,
+        alice_id,
+        lab_core::JobKind::BuildGolden,
+        lab_core::JobState::Running,
+        crate::images::desktop::steps_plan(),
+        Some(2),
+        Some("Installing the desktop"),
+    )
+    .await;
+
+    let vm_a = "tl-golden-win11-aaaa";
+    let vm_b = "tl-golden-ubuntu-bbbb";
+    create_fake_build_vm(&app.provider, vm_a).await;
+    create_fake_build_vm(&app.provider, vm_b).await;
+    db::register_active_build_vm(&app.state.db, db::LOCAL_NODE_ID, vm_a, Some(job_a))
+        .await
+        .unwrap();
+    db::register_active_build_vm(&app.state.db, db::LOCAL_NODE_ID, vm_b, Some(job_b))
+        .await
+        .unwrap();
+
+    let req = json!({ "width": 1280, "height": 800, "dpi": 96, "read_only": true });
+    let (sa, va) = open_build(&app, job_a, ALICE, req.clone()).await;
+    assert_eq!(sa, StatusCode::OK, "{va}");
+    let (sb, vb) = open_build(&app, job_b, ALICE, req.clone()).await;
+    assert_eq!(sb, StatusCode::OK, "{vb}");
+
+    // Verify each issued ticket targets its own distinct VM and job_id.
+    let ticket_a = app
+        .state
+        .consoles
+        .redeem(va["token"].as_str().unwrap())
+        .unwrap();
+    let ticket_b = app
+        .state
+        .consoles
+        .redeem(vb["token"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(ticket_a.backend_ref, vm_a);
+    assert_eq!(ticket_a.target.session_key(), job_a);
+    assert_eq!(ticket_b.backend_ref, vm_b);
+    assert_eq!(ticket_b.target.session_key(), job_b);
+
+    // Connect a live session for job_a and verify ActiveConsoles isolates job_a vs job_b.
+    let (_, va2) = open_build(&app, job_a, ALICE, req.clone()).await;
+    let mut wsa = connect_ws(addr, va2["token"].as_str().unwrap(), ALICE).await;
+    let mut got = vec![];
+    while got.len() < 4 {
+        got.extend(
+            lab_guac::protocol::parse_all(&next(&mut wsa).await.unwrap(), LengthUnit::Utf16)
+                .unwrap(),
+        );
+    }
+
+    let (sa3, va3) = open_build(&app, job_a, ALICE, req.clone()).await;
+    assert_eq!(sa3, StatusCode::OK, "{va3}");
+    assert_eq!(va3["joined"], true);
+
+    let (sb2, vb2) = open_build(&app, job_b, ALICE, req).await;
+    assert_eq!(sb2, StatusCode::OK, "{vb2}");
+    assert_eq!(vb2["joined"], false);
+
+    wsa.send(Message::text("10.disconnect;")).await.unwrap();
+    let _ = next(&mut wsa).await;
+}
+
+#[tokio::test]
+async fn creating_machine_allows_read_only_watch_and_rejects_interactive() {
+    let app = test_app().await;
+    let m = create_ready(&app, ALICE, "first-boot").await;
+    let mid: Uuid = m["id"].as_str().unwrap().parse().unwrap();
+    let mid_str = mid.to_string();
+
+    // Put the machine into Creating state (simulating first-boot wait_ready).
+    db::set_machine_state(&app.state.db, mid, &MachineState::Creating, None)
+        .await
+        .unwrap();
+
+    // Interactive console (read_only: false) is rejected with 409.
+    let (s, v) = open(&app, &mid_str, ALICE, size()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_api_error(&v, "conflict");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("still being set up"),
+        "{v}"
+    );
+
+    // Read-only watch mode succeeds when a VNC console exists.
+    let (s, v) = open(
+        &app,
+        &mid_str,
+        ALICE,
+        json!({ "width": 1280, "height": 800, "dpi": 96, "read_only": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["protocol"], "vnc");
+    assert_eq!(v["read_only"], true);
+
+    // Read-only watch mode returns 409 when no console is available yet.
+    *app.provider.consoles.lock().unwrap() = Some(vec![]);
+    let (s, v) = open(
+        &app,
+        &mid_str,
+        ALICE,
+        json!({ "width": 1280, "height": 800, "dpi": 96, "read_only": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_api_error(&v, "conflict");
+}

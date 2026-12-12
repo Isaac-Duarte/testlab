@@ -112,7 +112,13 @@
 		};
 	}
 
-	const canStartAction = $derived(!!problem?.canStart && canAct && machine?.state !== 'running');
+	const canStartAction = $derived(
+		!!problem?.canStart &&
+			canAct &&
+			machine?.state !== 'running' &&
+			machine?.state !== 'creating' &&
+			machine?.state !== 'starting'
+	);
 	const isHibernated = $derived(machine?.state === 'hibernated');
 </script>
 

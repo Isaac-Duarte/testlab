@@ -189,6 +189,7 @@ OS catalog and image library.
 | `GET` | `/api/images` | Every installer disc and golden image in the library. |
 | `GET` | `/api/images/backups` | Admins: golden-image backups in the archive, newest first. |
 | `POST` | `/api/images/build` | Admins: build the golden image machines are cloned from. Windows: a fully unattended install (about 15 minutes). Cloud images: the verified download. 202 + job. |
+| `POST` | `/api/images/builds/{job_id}/console` | Admins: get a single-use token (valid 60 s) to view an active golden-image build VM's console in the browser. |
 | `POST` | `/api/images/download` | Admins: download a catalog entry's file (checked against its SHA-256). 202 + job. |
 | `GET` | `/api/images/logs/{job_id}` | Admins: the log of a golden-image build job (plain text). |
 | `POST` | `/api/images/register` | Admins: use a file that's already on the host (e.g. a Windows ISO). It is never moved, modified or deleted by Testlab. 202 + the checksum job. |

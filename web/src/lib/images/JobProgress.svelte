@@ -162,14 +162,16 @@
 			</div>
 		</div>
 		{#if canCancel && (job.state === 'running' || job.state === 'queued')}
-			<button
-				type="button"
-				class="btn btn-gh btn-sm"
-				style="align-self:flex-start"
-				onclick={() => (cancelOpen = true)}
-			>
-				{isBuild ? 'Stop the build…' : 'Cancel…'}
-			</button>
+			<div class="row" style="gap:8px">
+				{#if isBuild && job.state === 'running'}
+					<a class="btn btn-sec btn-sm" href="/images/builds/{encodeURIComponent(jobId)}/console">
+						<Icon name="eye" size={14} />Watch screen
+					</a>
+				{/if}
+				<button type="button" class="btn btn-gh btn-sm" onclick={() => (cancelOpen = true)}>
+					{isBuild ? 'Stop the build…' : 'Cancel…'}
+				</button>
+			</div>
 			<Dialog
 				bind:open={cancelOpen}
 				alert

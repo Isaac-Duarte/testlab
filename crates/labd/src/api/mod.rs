@@ -126,6 +126,7 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         archive::list_backups,
         archive::restore_image,
         console::open_console,
+        console::open_build_console,
         console::console_ws,
         recordings::list_recordings,
         recordings::stream_recording,
@@ -621,6 +622,10 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         )
         .route("/machines/{id}/make-image", post(images::make_image))
         .route("/images/logs/{job_id}", get(images::build_log))
+        .route(
+            "/images/builds/{job_id}/console",
+            post(console::open_build_console),
+        )
         .route("/machines/{id}/login", get(images::machine_login))
         // Software Packs (§9.8)
         .route("/packs", get(packs::list_packs).post(packs::create_pack))

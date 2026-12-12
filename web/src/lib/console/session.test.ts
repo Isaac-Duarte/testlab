@@ -125,6 +125,7 @@ vi.mock('./guacamole.js', () => {
 	};
 });
 
+import { LabApiError } from '#lib/api/client.js';
 import { ConsoleSession } from './session.svelte.js';
 
 function makeHost(): HTMLElement {
@@ -396,6 +397,256 @@ describe('ConsoleSession', () => {
 		);
 		expect(s.record).toBe(true);
 		expect(s.recordingId).toBe('rec-123');
+		stop();
+	});
+
+	it('uses custom opener and retries 409 conflict while retryConflict is enabled', async () => {
+		const opener = vi
+			.fn()
+			.mockRejectedValueOnce(
+				new LabApiError(409, {
+					code: 'conflict',
+					message: 'The build machine hasn’t started yet',
+					hint: null
+				})
+			)
+			.mockResolvedValueOnce({
+				token: 'tok-build',
+				protocol: 'vnc',
+				ws_url: '/api/console/ws',
+				expires_in_secs: 60,
+				read_only: true,
+				recording: false,
+				joined: false
+			});
+
+		const s = new ConsoleSession('job-1', 'Windows 11 base image', undefined, undefined, {
+			readOnly: true,
+			opener,
+			retryConflict: true
+		});
+		const stop = s.mount(makeHost());
+		await flush();
+
+		expect(mocks.openConsole).not.toHaveBeenCalled();
+		expect(opener).toHaveBeenCalledTimes(1);
+		expect(opener).toHaveBeenCalledWith(expect.objectContaining({ read_only: true }));
+		expect(s.phase).toBe('reconnecting');
+		expect(s.waitingForBoot).toBe(true);
+		expect(s.attempt).toBe(1);
+		expect(s.maxAttempts).toBe(MAX_BOOT_RECONNECTS);
+		expect(s.conflictMessage).toBe('The build machine hasn’t started yet');
+
+		await vi.advanceTimersByTimeAsync(2000);
+		await flush();
+		expect(opener).toHaveBeenCalledTimes(2);
+		expect(s.conflictMessage).toBe('');
+
+		mocks.clients.at(-1)!.onstatechange?.(3);
+		expect(s.phase).toBe('connected');
+		expect(s.waitingForBoot).toBe(false);
+		stop();
+	});
+
+	it('setReadOnly toggles readOnly, reconnects, and wires input listeners only when interactive', async () => {
+		const opener = vi
+			.fn()
+			.mockResolvedValueOnce({
+				token: 'tok-ro',
+				protocol: 'vnc',
+				ws_url: '/api/console/ws',
+				expires_in_secs: 60,
+				read_only: true,
+				recording: false,
+				joined: false
+			})
+			.mockResolvedValueOnce({
+				token: 'tok-rw',
+				protocol: 'vnc',
+				ws_url: '/api/console/ws',
+				expires_in_secs: 60,
+				read_only: false,
+				recording: false,
+				joined: false
+			})
+			.mockResolvedValueOnce({
+				token: 'tok-ro-2',
+				protocol: 'vnc',
+				ws_url: '/api/console/ws',
+				expires_in_secs: 60,
+				read_only: true,
+				recording: false,
+				joined: false
+			});
+
+		const s = new ConsoleSession('job-1', 'Windows 11 base image', undefined, undefined, {
+			readOnly: true,
+			opener
+		});
+		const stop = s.mount(makeHost());
+		await flush();
+
+		expect(s.readOnly).toBe(true);
+		expect(mocks.keyboards).toHaveLength(0);
+		expect(mocks.mice).toHaveLength(0);
+
+		// Calling with same value is a no-op.
+		s.setReadOnly(true);
+		expect(opener).toHaveBeenCalledTimes(1);
+
+		// Enable interactive mode.
+		s.setReadOnly(false);
+		await flush();
+		expect(s.readOnly).toBe(false);
+		expect(opener).toHaveBeenCalledTimes(2);
+		expect(opener.mock.calls[1]?.[0]).not.toHaveProperty('read_only');
+		expect(mocks.keyboards).toHaveLength(1);
+		expect(mocks.mice).toHaveLength(1);
+
+		// Switch back to read-only.
+		s.setReadOnly(true);
+		await flush();
+		expect(s.readOnly).toBe(true);
+		expect(opener).toHaveBeenCalledTimes(3);
+		expect(opener.mock.calls[2]?.[0]).toMatchObject({ read_only: true });
+		expect(mocks.keyboards).toHaveLength(1);
+		stop();
+	});
+
+	it('stopForBuildEnded cancels retries and shows non-retryable ended state', async () => {
+		const opener = vi.fn().mockRejectedValue(
+			new LabApiError(409, {
+				code: 'conflict',
+				message: 'The build machine hasn’t started yet',
+				hint: null
+			})
+		);
+		const s = new ConsoleSession('job-1', 'Windows 11 base image', undefined, undefined, {
+			readOnly: true,
+			opener,
+			retryConflict: true
+		});
+		const stop = s.mount(makeHost());
+		await flush();
+		expect(s.phase).toBe('reconnecting');
+
+		s.stopForBuildEnded('Base image build finished', 'The base image is ready on Images.');
+		expect(s.phase).toBe('failed');
+		expect(s.waitingForBoot).toBe(false);
+		expect(s.attempt).toBe(0);
+		expect(s.problem).toMatchObject({
+			title: 'Base image build finished',
+			hint: 'The base image is ready on Images.',
+			retryable: false,
+			canStart: false
+		});
+
+		// Must not retry after stopForBuildEnded.
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(opener).toHaveBeenCalledTimes(1);
+		stop();
+	});
+
+	it('ignores stale in-flight open() responses when setReadOnly, disconnect, or stopForBuildEnded races them', async () => {
+		type Deferred = {
+			resolve: (v: {
+				token: string;
+				protocol: 'vnc';
+				ws_url: string;
+				expires_in_secs: number;
+				read_only: boolean;
+				recording: boolean;
+				joined: boolean;
+			}) => void;
+			reject: (e: unknown) => void;
+		};
+		const pending: Deferred[] = [];
+		const opener = vi.fn(
+			() =>
+				new Promise<Parameters<Deferred['resolve']>[0]>((resolve, reject) => {
+					pending.push({ resolve, reject });
+				})
+		);
+
+		const appendChild = vi.fn();
+		const host = { ...makeHost(), appendChild } as unknown as HTMLElement;
+		const s = new ConsoleSession('job-1', 'Windows 11 base image', undefined, undefined, {
+			readOnly: true,
+			opener,
+			retryConflict: true
+		});
+		const stop = s.mount(host);
+		expect(pending).toHaveLength(1);
+
+		// Toggle readOnly while the first request is still in-flight.
+		s.setReadOnly(false);
+		expect(pending).toHaveLength(2);
+
+		// Second request resolves first; then stale first request resolves later.
+		pending[1]!.resolve({
+			token: 'tok-new',
+			protocol: 'vnc',
+			ws_url: '/api/console/ws',
+			expires_in_secs: 60,
+			read_only: false,
+			recording: false,
+			joined: false
+		});
+		await flush();
+		expect(mocks.clients).toHaveLength(1);
+		expect(mocks.clients[0]!.connect).toHaveBeenCalledWith('token=tok-new');
+
+		pending[0]!.resolve({
+			token: 'tok-stale',
+			protocol: 'vnc',
+			ws_url: '/api/console/ws',
+			expires_in_secs: 60,
+			read_only: true,
+			recording: false,
+			joined: false
+		});
+		await flush();
+		// Stale resolution must not create a second client or duplicate display element.
+		expect(mocks.clients).toHaveLength(1);
+		expect(appendChild).toHaveBeenCalledTimes(1);
+
+		// Now reconnect and call stopForBuildEnded while the 3rd request is in-flight.
+		s.reconnect();
+		expect(pending).toHaveLength(3);
+		s.stopForBuildEnded('Base image build finished', 'Ready on Images.');
+		expect(s.phase).toBe('failed');
+
+		// Even if that in-flight request rejects with 409, it must NOT start a retry timer.
+		pending[2]!.reject(
+			new LabApiError(409, {
+				code: 'conflict',
+				message: 'The build machine hasn’t started yet',
+				hint: null
+			})
+		);
+		await flush();
+		expect(s.phase).toBe('failed');
+		expect(s.problem?.title).toBe('Base image build finished');
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(opener).toHaveBeenCalledTimes(3);
+
+		// And disconnect() while a 4th request is in-flight must ignore its later resolution.
+		s.reconnect();
+		expect(pending).toHaveLength(4);
+		s.disconnect();
+		expect(s.phase).toBe('closed');
+		pending[3]!.resolve({
+			token: 'tok-after-disconnect',
+			protocol: 'vnc',
+			ws_url: '/api/console/ws',
+			expires_in_secs: 60,
+			read_only: false,
+			recording: false,
+			joined: false
+		});
+		await flush();
+		expect(s.phase).toBe('closed');
+		expect(mocks.clients).toHaveLength(1);
 		stop();
 	});
 });

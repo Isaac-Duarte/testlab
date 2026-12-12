@@ -39,14 +39,19 @@
 			const name = m?.name ?? machineId;
 			const requested =
 				(page.url.searchParams.get('protocol') as ConsoleProtocol | null) ?? undefined;
-			const readOnly =
+			const readOnlyParam =
 				page.url.searchParams.get('watch') === '1' ||
 				page.url.searchParams.get('read_only') === '1' ||
 				page.url.searchParams.get('read_only') === 'true';
+			const readOnly = readOnlyParam || m?.state === 'creating';
 			const record =
 				page.url.searchParams.get('record') === '1' ||
 				page.url.searchParams.get('record') === 'true';
-			const s = new ConsoleSession(machineId, name, requested, undefined, { readOnly, record });
+			const s = new ConsoleSession(machineId, name, requested, undefined, {
+				readOnly,
+				record,
+				retryConflict: () => m?.state === 'creating' || m?.state === 'starting'
+			});
 			session = s;
 			return s.mount(el);
 		});

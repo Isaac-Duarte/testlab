@@ -17,15 +17,16 @@ use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use lab_core::{
-    ApiError, LabError, Machine, MachineState, OpenConsoleRequest, OpenConsoleResponse, StorageKind,
+    ApiError, ConsoleEndpoint, ConsoleProtocol, Job, JobKind, JobState, LabError, Machine,
+    MachineState, OpenConsoleRequest, OpenConsoleResponse, StorageKind,
 };
-use lab_guac::ClientInfo;
+use lab_guac::{ClientInfo, GuacError};
 use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
-use crate::console::Ticket;
+use crate::console::{Ticket, TicketTarget};
 use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppError};
 use crate::services::machines::{can_use, node_for_machine};
@@ -121,7 +122,17 @@ pub async fn open_console(
         )
         .into());
     }
-    if m.state != MachineState::Running {
+    if m.state == MachineState::Creating {
+        if !req.read_only {
+            return Err(LabError::conflict(
+                format!("{} is still being set up", m.name),
+                Some(
+                    "Open in read-only watch mode to view first-boot progress, or wait until setup finishes.",
+                ),
+            )
+            .into());
+        }
+    } else if m.state != MachineState::Running {
         return Err(LabError::conflict(
             format!("{} isn't running", m.name),
             Some("Start it first."),
@@ -140,7 +151,11 @@ pub async fn open_console(
 
     let node = node_for_machine(&st, &m).await?;
     let provider = node.provider();
-    let mut endpoints = provider.consoles(&m.backend_ref).await?;
+    let mut endpoints = match provider.consoles(&m.backend_ref).await {
+        Ok(eps) => eps,
+        Err(LabError::NotFound { .. }) if m.state == MachineState::Creating => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
     // When offline or isolated, the host can't reach the guest's own RDP/SSH: only the
     // screen console (a host-side display) works.
     if matches!(
@@ -168,7 +183,7 @@ pub async fn open_console(
 
     let token = st.consoles.issue(Ticket {
         user_id: user.0.id,
-        machine_id: m.id,
+        target: TicketTarget::Machine(m.id),
         node_id: node.id.clone(),
         backend_ref: m.backend_ref.clone(),
         endpoint: picked,
@@ -197,10 +212,197 @@ pub async fn open_console(
     }))
 }
 
+fn is_post_shutdown_phase(job: &Job) -> bool {
+    let label = job.step_label.as_deref().unwrap_or("");
+    if label.contains("Saving the golden image") || label.contains("Removing the build machine") {
+        return true;
+    }
+    if let (Some(idx), Some(count)) = (job.step_index, job.step_count)
+        && count >= 2
+        && idx >= count - 2
+    {
+        return true;
+    }
+    false
+}
+
+fn build_unavailable_error(job: &Job) -> ConsoleError {
+    if is_post_shutdown_phase(job) {
+        LabError::conflict(
+            "The build machine has shut down to save the image",
+            Some("The image is being finalized and will be ready shortly."),
+        )
+        .into()
+    } else {
+        LabError::conflict(
+            "The build machine hasn't started yet",
+            Some("Wait a moment for the build machine to boot, then try again."),
+        )
+        .into()
+    }
+}
+
+fn pick_build_endpoint(
+    job: &Job,
+    endpoints: &[ConsoleEndpoint],
+    requested: Option<ConsoleProtocol>,
+    read_only: bool,
+) -> Result<ConsoleEndpoint, ConsoleError> {
+    if endpoints.is_empty() {
+        return Err(build_unavailable_error(job));
+    }
+    let find = |p: ConsoleProtocol| endpoints.iter().find(|e| e.protocol == p);
+    let picked = if let Some(p) = requested {
+        find(p).ok_or_else(|| {
+            let available: Vec<_> = endpoints
+                .iter()
+                .filter(|e| lab_guac::supported(e.protocol))
+                .map(|e| endpoint::label(e.protocol))
+                .collect();
+            let hint = if available.is_empty() {
+                "Wait until the build machine has finished starting, then try again.".to_owned()
+            } else {
+                format!("Open it with {} instead.", available.join(" or "))
+            };
+            LabError::Conflict {
+                message: format!(
+                    "The build machine has no {} console right now",
+                    endpoint::label(p)
+                ),
+                hint: Some(hint),
+            }
+        })?
+    } else {
+        find(ConsoleProtocol::Vnc)
+            .or_else(|| find(ConsoleProtocol::Spice))
+            .ok_or_else(|| build_unavailable_error(job))?
+    };
+    if let Err(e @ GuacError::Unsupported { .. }) =
+        lab_guac::connection_config_with_options(picked, read_only)
+    {
+        return Err(ConsoleError::Unsupported {
+            message: e.to_string(),
+            hint: e.hint().to_owned(),
+        });
+    }
+    Ok(picked.clone())
+}
+
+/// Admins: get a single-use token (valid 60 s) to view an active golden-image build VM's console in the browser.
+#[utoipa::path(post, path = "/api/images/builds/{job_id}/console", tag = "images",
+    params(("job_id" = Uuid, Path, description = "Build job id")),
+    request_body = OpenConsoleRequest,
+    responses(
+        (status = 200, body = OpenConsoleResponse),
+        (status = 403, body = lab_core::ApiError, description = "Admins with a browser session only"),
+        (status = 404, body = lab_core::ApiError, description = "No such build job"),
+        (status = 409, body = lab_core::ApiError, description = "Not a running golden-image build, or the build machine has no console right now"),
+        (status = 422, body = lab_core::ApiError, description = "The console type can't be shown in the browser (e.g. SPICE)"),
+    ))]
+pub async fn open_build_console(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(job_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<OpenConsoleRequest>,
+) -> Result<ApiJson<OpenConsoleResponse>, ConsoleError> {
+    user.require_human_session()?;
+    user.require_admin()?;
+    endpoint::validate(&req)?;
+
+    let job = db::get_job(&st.db, job_id)
+        .await?
+        .ok_or_else(|| LabError::not_found("That build job"))?;
+    if job.kind != JobKind::BuildGolden {
+        return Err(LabError::conflict(
+            "That job is not an image build",
+            Some("Only golden-image builds have a build machine screen."),
+        )
+        .into());
+    }
+    match job.state {
+        JobState::Running => {}
+        JobState::Queued => {
+            return Err(LabError::conflict(
+                "The build machine hasn't started yet",
+                Some("Wait a moment while the build prepares to start."),
+            )
+            .into());
+        }
+        JobState::Succeeded | JobState::Failed | JobState::Cancelled => {
+            return Err(LabError::conflict(
+                "This image build has already ended",
+                Some("The build machine is only available while the build is running."),
+            )
+            .into());
+        }
+    }
+
+    let Some((node_id, vm_name)) = db::get_active_build_vm_by_job(&st.db, job_id).await? else {
+        return Err(build_unavailable_error(&job));
+    };
+    let Some(node) = st.nodes.get(&node_id).filter(|n| n.is_online()) else {
+        return Err(LabError::conflict(
+            "The compute node running this build is offline",
+            Some("Wait for the compute node to reconnect, then try again."),
+        )
+        .into());
+    };
+
+    let endpoints = match node.provider().consoles(&vm_name).await {
+        Ok(eps) => eps,
+        Err(LabError::NotFound { .. }) => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let picked = pick_build_endpoint(&job, &endpoints, req.protocol, req.read_only)?;
+
+    let join_target = if req.read_only {
+        st.active_consoles.joinable_connection(job_id, req.protocol)
+    } else {
+        None
+    };
+    let (protocol, joined) = match &join_target {
+        Some((_, active_proto)) => (*active_proto, true),
+        None => (picked.protocol, false),
+    };
+
+    let token = st.consoles.issue(Ticket {
+        user_id: user.0.id,
+        target: TicketTarget::BuildJob {
+            job_id,
+            label: vm_name.clone(),
+        },
+        node_id,
+        backend_ref: vm_name,
+        endpoint: picked,
+        client: ClientInfo {
+            width: req.width,
+            height: req.height,
+            dpi: req.dpi,
+            timezone: req.timezone,
+            name: Some(user.0.login.clone()),
+            ..ClientInfo::default()
+        },
+        read_only: req.read_only,
+        join_target,
+        record: false,
+        recording_id: None,
+    });
+    Ok(ApiJson(OpenConsoleResponse {
+        token,
+        protocol,
+        ws_url: WS_PATH.into(),
+        expires_in_secs: st.consoles.ttl().as_secs() as u32,
+        read_only: req.read_only,
+        recording: false,
+        recording_id: None,
+        joined,
+    }))
+}
+
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ConsoleWsQuery {
-    /// From `POST /api/machines/{id}/console`.
+    /// From `POST /api/machines/{id}/console` or `POST /api/images/builds/{job_id}/console`.
     pub token: String,
 }
 

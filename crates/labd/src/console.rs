@@ -1,9 +1,9 @@
 //! Console tickets and in-memory active session tracking.
 //!
 //! * [`ConsoleTickets`]: single-use 60 s tokens handed out by `POST /api/machines/{id}/console`
-//!   and redeemed once by `GET /api/console/ws`.
-//! * [`ActiveConsoles`]: live console sessions per machine (their `guacd` connection id for
-//!   read-only live join, viewer list, and active recording ids).
+//!   and `POST /api/images/builds/{job_id}/console`, redeemed once by `GET /api/console/ws`.
+//! * [`ActiveConsoles`]: live console sessions per machine or build job (their `guacd` connection
+//!   id for read-only live join, viewer list, and active recording ids).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -18,11 +18,35 @@ pub const TICKET_TTL: Duration = Duration::from_secs(60);
 /// Unredeemed tickets kept at most (a runaway client can't grow the map without bound).
 const MAX_TICKETS: usize = 10_000;
 
+/// What a console ticket opens: a user machine or an active golden/cloud image build VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TicketTarget {
+    /// A regular Testlab machine (`machines.id`).
+    Machine(Uuid),
+    /// An active golden/cloud image build VM tracked by its `BuildGolden` job (`jobs.id`).
+    BuildJob {
+        job_id: Uuid,
+        /// Human-readable VM/build label for logs and audit entries.
+        label: String,
+    },
+}
+
+impl TicketTarget {
+    /// Target UUID used to key live sessions in [`ActiveConsoles`].
+    #[must_use]
+    pub const fn session_key(&self) -> Uuid {
+        match self {
+            Self::Machine(id) => *id,
+            Self::BuildJob { job_id, .. } => *job_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Ticket {
     pub user_id: Uuid,
-    pub machine_id: Uuid,
-    /// Compute node id owning the machine (used to lazily bind a `TcpBridge` on remote nodes).
+    pub target: TicketTarget,
+    /// Compute node id owning the VM (used to lazily bind a `TcpBridge` on remote nodes).
     pub node_id: String,
     /// Hypervisor backend reference passed to `StreamTarget::Console` when binding `TcpBridge`.
     pub backend_ref: String,
@@ -112,6 +136,7 @@ impl ConsoleTickets {
 #[derive(Debug, Clone)]
 pub struct LiveConsoleEntry {
     pub session_id: Uuid,
+    /// Target UUID: `machines.id` for machine consoles, or `jobs.id` for image-build consoles.
     pub machine_id: Uuid,
     pub user_login: String,
     pub guacd_connection_id: String,
@@ -173,18 +198,19 @@ impl ActiveConsoles {
         }
     }
 
-    /// Find an active `guacd` connection id on `machine_id` that a read-only viewer can join.
+    /// Find an active `guacd` connection id on `target_id` (machine id or build job id)
+    /// that a read-only viewer can join.
     ///
     /// Prefers an active interactive session first (so watchers share the operator's live
     /// VNC/RDP session without disconnecting them), then falls back to any active session.
     /// If `requested` is `Some`, only sessions matching that protocol are considered.
     pub fn joinable_connection(
         &self,
-        machine_id: Uuid,
+        target_id: Uuid,
         requested: Option<ConsoleProtocol>,
     ) -> Option<(String, ConsoleProtocol)> {
         let map = crate::lock_unpoison(&self.by_machine);
-        let list = map.get(&machine_id)?;
+        let list = map.get(&target_id)?;
         let matches_proto = |e: &&LiveConsoleEntry| {
             !e.guacd_connection_id.is_empty() && requested.is_none_or(|want| e.protocol == want)
         };
@@ -226,7 +252,7 @@ mod tests {
     fn ticket() -> Ticket {
         Ticket {
             user_id: Uuid::new_v4(),
-            machine_id: Uuid::new_v4(),
+            target: TicketTarget::Machine(Uuid::new_v4()),
             node_id: "local".into(),
             backend_ref: "tl-test-vm".into(),
             endpoint: ConsoleEndpoint {
@@ -252,7 +278,7 @@ mod tests {
         let token = store.issue(t.clone());
         assert_eq!(token.len(), 64);
         assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(store.redeem(&token).unwrap().machine_id, t.machine_id);
+        assert_eq!(store.redeem(&token).unwrap().target, t.target);
         assert_eq!(store.redeem(&token).unwrap_err(), RedeemError::Unknown);
         assert_eq!(store.redeem("nope").unwrap_err(), RedeemError::Unknown);
         assert!(store.is_empty());

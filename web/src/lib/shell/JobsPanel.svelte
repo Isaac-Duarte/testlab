@@ -47,14 +47,22 @@
 						{#if j.machine_id && names.has(j.machine_id)}
 							<a
 								href="/machines/{j.machine_id}"
-								style="color:inherit;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+								style="color:inherit;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0"
+								title={j.message}
+							>
+								{title}
+							</a>
+						{:else if j.kind === 'build_golden'}
+							<a
+								href="/images"
+								style="color:inherit;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0"
 								title={j.message}
 							>
 								{title}
 							</a>
 						{:else}
 							<span
-								style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+								style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0"
 								title={j.message}
 							>
 								{title}

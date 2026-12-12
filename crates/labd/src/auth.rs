@@ -908,7 +908,8 @@ pub fn check_api_token_route(
             "POST",
             ["machines", _, "console" | "archive" | "restore"]
             | ["images", "download" | "register" | "build" | "restore"]
-            | ["images", _, "backup"],
+            | ["images", _, "backup"]
+            | ["images", "builds", _, "console"],
         )
         | ("DELETE" | "PATCH", ["images", _]) => return blocked(),
 
@@ -1374,6 +1375,7 @@ mod tests {
             (Method::GET, "/machines/1/login"),
             (Method::GET, "/machines/1/audit"),
             (Method::POST, "/machines/1/console"),
+            (Method::POST, "/images/builds/1/console"),
             (Method::GET, "/console/ws"),
             (Method::GET, "/recordings/1/stream"),
             (Method::DELETE, "/recordings/1"),

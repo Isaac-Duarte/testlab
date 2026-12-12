@@ -41,6 +41,34 @@ describe('describeAudit', () => {
 		expect(
 			describeAudit(entry('image.delete', { name: 'Windows 11 base image', path: '/x' }, 'id'))
 		).toMatchObject({ what: 'Deleted an image', on: 'Windows 11 base image' });
+		expect(
+			describeAudit(
+				entry(
+					'image.build.console.open',
+					{ vm_name: 'tl-golden-win11-a1b2', protocol: 'vnc', read_only: true, joined: true },
+					'job-1'
+				)
+			)
+		).toMatchObject({
+			what: 'Watched a base image build',
+			on: 'tl-golden-win11-a1b2',
+			details: 'VNC, read-only (joined)',
+			group: 'admin'
+		});
+		expect(
+			describeAudit(
+				entry(
+					'image.build.console.close',
+					{ vm_name: 'tl-golden-win11-a1b2', duration_secs: 185, reason: 'client_closed' },
+					'job-1'
+				)
+			)
+		).toMatchObject({
+			what: 'Closed a base image build screen',
+			on: 'tl-golden-win11-a1b2',
+			details: 'After 3 min, client_closed',
+			group: 'admin'
+		});
 	});
 
 	it('marks the automatic clean snapshot', () => {
@@ -282,6 +310,8 @@ describe('describeAudit', () => {
 		'image.download',
 		'image.register',
 		'image.build',
+		'image.build.console.open',
+		'image.build.console.close',
 		'image.backup',
 		'image.restore',
 		'image.delete',

@@ -2,15 +2,18 @@
 // tunnel, and reconnects by itself (with a fresh token, backing off) when guacd drops
 // or while a booting machine's desktop isn't ready yet. Never auto-reconnects after an
 // inactivity disconnect.
-import { api } from '#lib/api/client.js';
+import { api, LabApiError } from '#lib/api/client.js';
 import type { ConsoleProtocol } from '#lib/api/types/ConsoleProtocol.js';
 import type { MachineState } from '#lib/api/types/MachineState.js';
+import type { OpenConsoleRequest } from '#lib/api/types/OpenConsoleRequest.js';
+import type { OpenConsoleResponse } from '#lib/api/types/OpenConsoleResponse.js';
 import Guacamole, { KEYSYM, type Client, type Mouse } from './guacamole.js';
 import {
 	closeReason,
 	consoleProblem,
 	formatIdleDuration,
 	formatIdleMessage,
+	GUAC_STATUS,
 	isBootRetryCode,
 	isIdleDisconnect,
 	MAX_RECONNECTS,
@@ -20,6 +23,18 @@ import {
 	textToKeyEvents,
 	type ConsoleProblem
 } from './rules.js';
+
+export interface ConsoleSessionOptions {
+	readOnly?: boolean;
+	record?: boolean;
+	/** Custom console-opening call (defaults to `api.openConsole(machineId, req)`). */
+	opener?: (req: OpenConsoleRequest) => Promise<OpenConsoleResponse>;
+	/**
+	 * When true (or returning true), HTTP 409 Conflict from the opener is retried using the
+	 * boot-wait backoff instead of failing immediately (e.g. while a build or creating VM boots).
+	 */
+	retryConflict?: boolean | (() => boolean);
+}
 
 export type ConsolePhase =
 	| 'requesting'
@@ -57,6 +72,8 @@ export class ConsoleSession {
 	recordingId = $state<string | null>(null);
 	/** True when this read-only viewer joined an already-active console session. */
 	joined = $state(false);
+	/** Server's 409 message while retrying in boot-wait mode (empty when not waiting on 409). */
+	conflictMessage = $state('');
 
 	#client: Client | null = null;
 	#tunnel: InstanceType<typeof Guacamole.WebSocketTunnel> | null = null;
@@ -69,16 +86,21 @@ export class ConsoleSession {
 	#idleTimer: ReturnType<typeof setTimeout> | undefined;
 	#disposed = false;
 	#ever = false;
+	#openSeq = 0;
+	#opener: ((req: OpenConsoleRequest) => Promise<OpenConsoleResponse>) | undefined;
+	#retryConflict: boolean | (() => boolean) = false;
 
 	constructor(
 		private machineId: string,
 		private machineName: string,
 		private requested?: ConsoleProtocol,
 		private idleTimeoutMs?: number,
-		opts?: { readOnly?: boolean; record?: boolean }
+		opts?: ConsoleSessionOptions
 	) {
 		this.readOnly = !!opts?.readOnly;
 		this.record = !!opts?.record;
+		this.#opener = opts?.opener;
+		this.#retryConflict = opts?.retryConflict ?? false;
 	}
 
 	get live() {
@@ -95,6 +117,7 @@ export class ConsoleSession {
 
 	dispose() {
 		this.#disposed = true;
+		this.#openSeq += 1;
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
 		clearTimeout(this.#idleTimer);
@@ -104,17 +127,20 @@ export class ConsoleSession {
 	}
 
 	disconnect() {
+		this.#openSeq += 1;
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
 		this.attempt = 0;
 		this.waitingForBoot = false;
+		this.conflictMessage = '';
 		this.#teardown(true);
 		this.phase = 'closed';
 	}
 
 	reconnect() {
+		this.#openSeq += 1;
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
 		clearTimeout(this.#idleTimer);
@@ -122,6 +148,7 @@ export class ConsoleSession {
 		this.attempt = 0;
 		this.maxAttempts = MAX_RECONNECTS;
 		this.waitingForBoot = false;
+		this.conflictMessage = '';
 		this.problem = null;
 		this.idleMessage = '';
 		void this.#open();
@@ -130,6 +157,7 @@ export class ConsoleSession {
 	/** Skip the current reconnect backoff wait and try connecting immediately. */
 	retryNow() {
 		if (this.#disposed) return;
+		this.#openSeq += 1;
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
 		void this.#open();
@@ -139,6 +167,7 @@ export class ConsoleSession {
 	stopForMachineState(state: MachineState) {
 		if (this.phase !== 'reconnecting') return;
 		if (state === 'running' || state === 'starting' || state === 'creating') return;
+		this.#openSeq += 1;
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
 		this.#teardown(true);
@@ -180,10 +209,50 @@ export class ConsoleSession {
 
 	/** Stop any pending retry timer when the machine itself can no longer be loaded. */
 	cancelRetry() {
+		this.#openSeq += 1;
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
 		this.attempt = 0;
 		this.waitingForBoot = false;
+		this.conflictMessage = '';
+	}
+
+	/** Stop connecting or retrying when a build job shuts down its VM or reaches a terminal state. */
+	stopForBuildEnded(title: string, hint: string) {
+		if (
+			this.phase === 'failed' &&
+			this.problem?.title === title &&
+			this.problem?.hint === hint &&
+			!this.problem.retryable
+		) {
+			return;
+		}
+		this.#openSeq += 1;
+		clearTimeout(this.#timer);
+		this.#timer = undefined;
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
+		this.#teardown(true);
+		this.attempt = 0;
+		this.waitingForBoot = false;
+		this.conflictMessage = '';
+		this.problem = {
+			title,
+			detail: '',
+			hint,
+			code: 'conflict',
+			status: 409,
+			retryable: false,
+			canStart: false
+		};
+		this.phase = 'failed';
+	}
+
+	/** Switch between read-only watching and interactive control, reconnecting cleanly. */
+	setReadOnly(readOnly: boolean) {
+		if (this.readOnly === readOnly) return;
+		this.readOnly = readOnly;
+		this.reconnect();
 	}
 
 	ctrlAltDel() {
@@ -231,6 +300,7 @@ export class ConsoleSession {
 	}
 
 	#disconnectIdle(heading: string) {
+		this.#openSeq += 1;
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
 		clearTimeout(this.#idleTimer);
@@ -305,6 +375,7 @@ export class ConsoleSession {
 
 	async #open() {
 		if (this.#disposed || !this.#host) return;
+		const seq = ++this.#openSeq;
 		this.#teardown(true);
 		this.#userClosed = false;
 		this.#lastCode = null;
@@ -314,25 +385,32 @@ export class ConsoleSession {
 		let res;
 		try {
 			// A fresh single-use token on every (re)connect.
-			res = await api.openConsole(this.machineId, {
+			const req: OpenConsoleRequest = {
 				...this.#size(),
 				timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
 				...(this.requested ? { protocol: this.requested } : {}),
 				...(this.readOnly ? { read_only: true } : {}),
 				...(this.record ? { record: true } : {})
-			});
+			};
+			res = await (this.#opener ? this.#opener(req) : api.openConsole(this.machineId, req));
 		} catch (e) {
-			if (this.#disposed) return;
+			if (this.#disposed || seq !== this.#openSeq) return;
 			const p = consoleProblem(e, this.machineName);
+			if (p.status === 409 && this.#shouldRetryConflict()) {
+				this.conflictMessage = e instanceof LabApiError ? e.body.message : '';
+				return this.#retryLater(GUAC_STATUS.UPSTREAM_ERROR, this.conflictMessage || null);
+			}
 			// Network blips while reconnecting: keep trying; anything the server refused: stop.
 			if (this.attempt > 0 && p.status === 0) return this.#retryLater();
 			this.attempt = 0;
 			this.waitingForBoot = false;
+			this.conflictMessage = '';
 			this.problem = p;
 			this.phase = 'failed';
 			return;
 		}
-		if (this.#disposed) return;
+		if (this.#disposed || seq !== this.#openSeq) return;
+		this.conflictMessage = '';
 		this.protocol = res.protocol;
 		this.recordingId = res.recording_id ?? null;
 		this.joined = !!res.joined;
@@ -446,5 +524,9 @@ export class ConsoleSession {
 		}
 		this.phase = 'reconnecting';
 		this.#timer = setTimeout(() => void this.#open(), wait);
+	}
+
+	#shouldRetryConflict(): boolean {
+		return typeof this.#retryConflict === 'function' ? this.#retryConflict() : this.#retryConflict;
 	}
 }

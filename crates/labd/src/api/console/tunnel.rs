@@ -17,7 +17,7 @@ use super::can_open_console;
 use super::endpoint::label;
 use crate::api::recordings::recording_file_path;
 use crate::auth::CurrentUser;
-use crate::console::{LiveConsoleEntry, RedeemError, Ticket};
+use crate::console::{LiveConsoleEntry, RedeemError, Ticket, TicketTarget};
 use crate::db;
 use crate::services::machines::{audit, emit_machine};
 use crate::state::AppState;
@@ -29,7 +29,7 @@ const CONSOLE_BRIDGE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn connect_guacd(
     st: &AppState,
-    m: &Machine,
+    target_label: &str,
     ticket: &Ticket,
 ) -> Result<(GuacdSession<tokio::net::TcpStream>, ConsoleProtocol, bool), GuacError> {
     if let Some((ref conn_id, joined_proto)) = ticket.join_target {
@@ -47,7 +47,7 @@ async fn connect_guacd(
                 // Primary session ended between ticket issue and WS upgrade: fall back to a fresh
                 // read-only connection so watching still succeeds cleanly.
                 tracing::debug!(
-                    machine = %m.name,
+                    target = target_label,
                     conn_id,
                     "console: join target closed; opening fresh read-only connection"
                 );
@@ -159,6 +159,27 @@ async fn finalize_recording(
     }
 }
 
+enum ResolvedTarget {
+    Machine(Box<Machine>),
+    BuildJob { job_id: Uuid, label: String },
+}
+
+impl ResolvedTarget {
+    fn display_label(&self) -> &str {
+        match self {
+            Self::Machine(m) => &m.name,
+            Self::BuildJob { label, .. } => label,
+        }
+    }
+
+    const fn session_key(&self) -> Uuid {
+        match self {
+            Self::Machine(m) => m.id,
+            Self::BuildJob { job_id, .. } => *job_id,
+        }
+    }
+}
+
 pub(super) async fn run_tunnel(
     st: AppState,
     user: CurrentUser,
@@ -209,44 +230,85 @@ pub(super) async fn run_tunnel(
             .await;
         }
     };
-    // Re-check: the machine may have gone, or been unshared, since the token was issued.
-    let m = match db::get_machine(&st.db, ticket.machine_id).await {
-        Ok(Some(m)) if can_open_console(&user, &m) => m,
-        Ok(Some(_)) => {
-            return lab_guac::reject(
-                &mut tx,
-                Status::ClientForbidden,
-                "You can no longer open this machine's console.",
-            )
-            .await;
-        }
-        Ok(None) => {
-            return lab_guac::reject(
-                &mut tx,
-                Status::ResourceNotFound,
-                "This machine no longer exists.",
-            )
-            .await;
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "console: loading machine failed");
-            return lab_guac::reject(
-                &mut tx,
-                Status::ServerError,
-                "Something went wrong inside labd.",
-            )
-            .await;
+    // Re-check: the machine or build VM may have gone, or permissions changed, since the token was issued.
+    let target = match &ticket.target {
+        TicketTarget::Machine(machine_id) => match db::get_machine(&st.db, *machine_id).await {
+            Ok(Some(m)) if can_open_console(&user, &m) => ResolvedTarget::Machine(Box::new(m)),
+            Ok(Some(_)) => {
+                return lab_guac::reject(
+                    &mut tx,
+                    Status::ClientForbidden,
+                    "You can no longer open this machine's console.",
+                )
+                .await;
+            }
+            Ok(None) => {
+                return lab_guac::reject(
+                    &mut tx,
+                    Status::ResourceNotFound,
+                    "This machine no longer exists.",
+                )
+                .await;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "console: loading machine failed");
+                return lab_guac::reject(
+                    &mut tx,
+                    Status::ServerError,
+                    "Something went wrong inside labd.",
+                )
+                .await;
+            }
+        },
+        TicketTarget::BuildJob { job_id, label } => {
+            if !user.is_admin() {
+                return lab_guac::reject(
+                    &mut tx,
+                    Status::ClientForbidden,
+                    "Only admins can view image build consoles.",
+                )
+                .await;
+            }
+            match db::get_active_build_vm_by_job(&st.db, *job_id).await {
+                Ok(Some((node_id, vm_name)))
+                    if node_id == ticket.node_id && vm_name == ticket.backend_ref =>
+                {
+                    ResolvedTarget::BuildJob {
+                        job_id: *job_id,
+                        label: label.clone(),
+                    }
+                }
+                Ok(_) => {
+                    return lab_guac::reject(
+                        &mut tx,
+                        Status::ResourceNotFound,
+                        "This build machine is no longer running.",
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, %job_id, "console: loading active build VM failed");
+                    return lab_guac::reject(
+                        &mut tx,
+                        Status::ServerError,
+                        "Something went wrong inside labd.",
+                    )
+                    .await;
+                }
+            }
         }
     };
 
-    let (session, protocol, joined) = match connect_guacd(&st, &m, &ticket).await {
+    let (session, protocol, joined) = match connect_guacd(&st, target.display_label(), &ticket)
+        .await
+    {
         Ok(ok) => ok,
         Err(e) => {
             let proto = ticket
                 .join_target
                 .as_ref()
                 .map_or(ticket.endpoint.protocol, |(_, p)| *p);
-            tracing::warn!(machine = %m.name, protocol = label(proto), error = %e, "console: guacd handshake failed");
+            tracing::warn!(target = target.display_label(), protocol = label(proto), error = %e, "console: guacd handshake failed");
             let status = match &e {
                 GuacError::Connect { .. } => Status::UpstreamNotFound,
                 GuacError::Timeout(_) => Status::UpstreamTimeout,
@@ -266,7 +328,12 @@ pub(super) async fn run_tunnel(
     };
 
     let started_at = db::now();
-    let recording_setup = start_recording_row(&st, &user, &m, &ticket, protocol, started_at).await;
+    let recording_setup = match &target {
+        ResolvedTarget::Machine(m) => {
+            start_recording_row(&st, &user, m, &ticket, protocol, started_at).await
+        }
+        ResolvedTarget::BuildJob { .. } => None,
+    };
     let recording_id = recording_setup.as_ref().map(|(id, _)| *id);
     let recording_target = recording_setup
         .as_ref()
@@ -282,17 +349,7 @@ pub(super) async fn run_tunnel(
     };
     let tunnel_id = cfg.tunnel_id;
     let guacd_connection = session.connection_id.clone();
-    tracing::info!(
-        machine = %m.name,
-        user = %user.0.login,
-        protocol = label(protocol),
-        read_only = ticket.read_only,
-        joined,
-        ?recording_id,
-        %tunnel_id,
-        %guacd_connection,
-        "console opened"
-    );
+
     let mut open_detail = serde_json::json!({
         "protocol": protocol,
         "tunnel_id": tunnel_id,
@@ -303,14 +360,59 @@ pub(super) async fn run_tunnel(
     if let Some(rec_id) = recording_id {
         open_detail["recording_id"] = rec_id.to_string().into();
     }
-    if let Err(e) = audit(&st, &user, "console.open", &m, open_detail).await {
-        tracing::warn!(error = %e, "console: audit failed");
+    match &target {
+        ResolvedTarget::Machine(m) => {
+            tracing::info!(
+                machine = %m.name,
+                user = %user.0.login,
+                protocol = label(protocol),
+                read_only = ticket.read_only,
+                joined,
+                ?recording_id,
+                %tunnel_id,
+                %guacd_connection,
+                "console opened"
+            );
+            if let Err(e) = audit(&st, &user, "console.open", m, open_detail).await {
+                tracing::warn!(error = %e, "console: audit failed");
+            }
+        }
+        ResolvedTarget::BuildJob {
+            job_id,
+            label: build_label,
+        } => {
+            tracing::info!(
+                job = %job_id,
+                build_vm = %build_label,
+                user = %user.0.login,
+                protocol = label(protocol),
+                read_only = ticket.read_only,
+                joined,
+                %tunnel_id,
+                %guacd_connection,
+                "build console opened"
+            );
+            open_detail["vm_name"] = build_label.clone().into();
+            open_detail["node_id"] = ticket.node_id.clone().into();
+            if let Err(e) = db::audit(
+                &st.db,
+                Some(&user.0),
+                "image.build.console.open",
+                "job",
+                Some(job_id.to_string()),
+                user.audit_detail(open_detail),
+            )
+            .await
+            {
+                tracing::warn!(error = %e, %job_id, "build console: audit failed");
+            }
+        }
     }
 
     // Track active session in memory so viewers see live badge & can join read-only.
     let active_guard = st.active_consoles.register(LiveConsoleEntry {
         session_id: tunnel_id,
-        machine_id: m.id,
+        machine_id: target.session_key(),
         user_login: user.0.login.clone(),
         guacd_connection_id: guacd_connection,
         protocol,
@@ -318,10 +420,16 @@ pub(super) async fn run_tunnel(
         recording_id,
         started_at,
     });
-    // An open console keeps the machine from counting as idle; closing it counts as activity.
-    let open = st.lifecycle.console_opened(m.id);
-    let _ = emit_machine(&st, m.id).await;
-    crate::lifecycle::touch(&st, m.id).await;
+    // An open machine console keeps the machine from counting as idle; closing it counts as activity.
+    let open = match &target {
+        ResolvedTarget::Machine(m) => {
+            let guard = st.lifecycle.console_opened(m.id);
+            let _ = emit_machine(&st, m.id).await;
+            crate::lifecycle::touch(&st, m.id).await;
+            Some(guard)
+        }
+        ResolvedTarget::BuildJob { .. } => None,
+    };
 
     let shutdown_token = st.shutdown.clone();
     let revoked_fut = user
@@ -341,21 +449,14 @@ pub(super) async fn run_tunnel(
 
     drop(active_guard);
     drop(open);
-    let _ = emit_machine(&st, m.id).await;
-    crate::lifecycle::touch(&st, m.id).await;
+    if let ResolvedTarget::Machine(m) = &target {
+        let _ = emit_machine(&st, m.id).await;
+        crate::lifecycle::touch(&st, m.id).await;
+    }
 
     finalize_recording(&st, recording_setup, &stats).await;
 
     let secs = (stats.duration.as_secs_f64() * 1000.0).round() / 1000.0;
-    tracing::info!(
-        machine = %m.name,
-        user = %user.0.login,
-        %tunnel_id,
-        read_only = ticket.read_only,
-        end = stats.end.as_str(),
-        duration_secs = secs,
-        "console closed"
-    );
     let mut detail = serde_json::json!({
         "protocol": protocol,
         "tunnel_id": tunnel_id,
@@ -378,7 +479,49 @@ pub(super) async fn run_tunnel(
     {
         detail["error"] = e.clone().into();
     }
-    if let Err(e) = audit(&st, &user, "console.close", &m, detail).await {
-        tracing::warn!(error = %e, "console: audit failed");
+    match &target {
+        ResolvedTarget::Machine(m) => {
+            tracing::info!(
+                machine = %m.name,
+                user = %user.0.login,
+                %tunnel_id,
+                read_only = ticket.read_only,
+                end = stats.end.as_str(),
+                duration_secs = secs,
+                "console closed"
+            );
+            if let Err(e) = audit(&st, &user, "console.close", m, detail).await {
+                tracing::warn!(error = %e, "console: audit failed");
+            }
+        }
+        ResolvedTarget::BuildJob {
+            job_id,
+            label: build_label,
+        } => {
+            tracing::info!(
+                job = %job_id,
+                build_vm = %build_label,
+                user = %user.0.login,
+                %tunnel_id,
+                read_only = ticket.read_only,
+                end = stats.end.as_str(),
+                duration_secs = secs,
+                "build console closed"
+            );
+            detail["vm_name"] = build_label.clone().into();
+            detail["node_id"] = ticket.node_id.clone().into();
+            if let Err(e) = db::audit(
+                &st.db,
+                Some(&user.0),
+                "image.build.console.close",
+                "job",
+                Some(job_id.to_string()),
+                user.audit_detail(detail),
+            )
+            .await
+            {
+                tracing::warn!(error = %e, %job_id, "build console: audit failed");
+            }
+        }
     }
 }

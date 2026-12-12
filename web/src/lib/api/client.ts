@@ -295,6 +295,13 @@ export const api = {
 		get<JobLogLine[]>(`/jobs/${enc(id)}/log${queryString(q)}`, signal),
 	openConsole: (id: string, req: OpenConsoleRequest) =>
 		request<OpenConsoleResponse, OpenConsoleRequest>('POST', `/machines/${enc(id)}/console`, req),
+	/** Open the live screen of a running golden-image build (admins, human session). */
+	openBuildConsole: (jobId: string, req: OpenConsoleRequest) =>
+		request<OpenConsoleResponse, OpenConsoleRequest>(
+			'POST',
+			`/images/builds/${enc(jobId)}/console`,
+			req
+		),
 	recordings: (machineId: string, signal?: AbortSignal) =>
 		get<ConsoleRecording[]>(`/machines/${enc(machineId)}/recordings`, signal),
 	recordingStreamUrl: (recordingId: string, download = false) =>

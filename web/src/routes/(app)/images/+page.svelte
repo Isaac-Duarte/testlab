@@ -203,13 +203,24 @@
 									)}, {dateTime(i.created_at)}.
 									{c.disk_gib} GB disk{bakedPacksNote(i)}.
 								</span>
-								{#if i.state === 'pending' && j}
-									<Progress
-										size="hair"
-										value={j.state === 'queued' ? null : j.progress}
-										label="{i.name}: {j.message}"
-									/>
-									<span class="xs muted" style="overflow-wrap:anywhere">{j.message}</span>
+								{#if i.state === 'pending'}
+									{#if j}
+										<Progress
+											size="hair"
+											value={j.state === 'queued' ? null : j.progress}
+											label="{i.name}: {j.message}"
+										/>
+										<span class="xs muted" style="overflow-wrap:anywhere">{j.message}</span>
+									{/if}
+									{#if c.source_machine_id}
+										<a
+											class="btn btn-sec btn-sm self-start"
+											style="margin-top:4px"
+											href="/machines/{encodeURIComponent(c.source_machine_id)}/console?watch=1"
+										>
+											<Icon name="eye" size={14} />Watch screen
+										</a>
+									{/if}
 								{:else if i.state === 'failed' && i.error}
 									<span class="xs err-text" style="overflow-wrap:anywhere">{i.error}</span>
 								{:else if i.state === 'ready'}

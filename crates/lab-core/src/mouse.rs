@@ -13,7 +13,10 @@ use crate::{LabError, LabResult};
 pub const TABLET_MAX: u32 = 32_767;
 
 /// Low-level pointer button or scroll wheel event for [`crate::Provider::send_mouse`].
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, ts_rs::TS, utoipa::ToSchema,
+)]
+#[ts(export, export_to = "../../../web/src/lib/api/types/")]
 #[serde(rename_all = "kebab-case")]
 pub enum MouseButton {
     Left,
@@ -21,6 +24,8 @@ pub enum MouseButton {
     Right,
     WheelUp,
     WheelDown,
+    WheelLeft,
+    WheelRight,
 }
 
 impl MouseButton {
@@ -32,6 +37,8 @@ impl MouseButton {
             Self::Right => "right",
             Self::WheelUp => "wheel-up",
             Self::WheelDown => "wheel-down",
+            Self::WheelLeft => "wheel-left",
+            Self::WheelRight => "wheel-right",
         }
     }
 }

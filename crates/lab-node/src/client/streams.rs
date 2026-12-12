@@ -15,7 +15,8 @@ use uuid::Uuid;
 
 use super::ConsoleDialer;
 use crate::protocol::{
-    MAX_STREAM_CHUNK_BYTES, NodeMessage, RpcError, StreamTarget, WsFrame, encode_stream_frame,
+    DEFAULT_MAX_SCREENSHOT_BYTES, MAX_STREAM_CHUNK_BYTES, NodeMessage, RpcError, StreamTarget,
+    WsFrame, encode_stream_frame,
 };
 use crate::session::{saturating_sub_atomic, send_json};
 
@@ -106,6 +107,19 @@ pub(super) async fn handle_stream(
                 credit_window,
                 provider.as_ref(),
                 &staging_dir,
+                cancel,
+            )
+            .await;
+        }
+        StreamTarget::Screenshot { backend_ref } => {
+            handle_screenshot_stream(
+                stream_id,
+                &backend_ref,
+                in_rx,
+                &outbound,
+                &send_credits,
+                credit_window,
+                provider.as_ref(),
                 cancel,
             )
             .await;
@@ -526,6 +540,82 @@ async fn handle_pull_file_stream(
         }
     }
     let _ = tokio::fs::remove_file(&tmp_path).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_screenshot_stream(
+    stream_id: u32,
+    backend_ref: &str,
+    mut in_rx: mpsc::UnboundedReceiver<NodeStreamInbound>,
+    outbound: &NodeOutbound,
+    send_credits: &Semaphore,
+    credit_window: u32,
+    provider: &dyn Provider,
+    cancel: CancellationToken,
+) {
+    let bytes = match provider
+        .screenshot(backend_ref)
+        .await
+        .map_err(RpcError::from)
+    {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = send_stream_close(&outbound.control, stream_id, None, Some(err)).await;
+            return;
+        }
+    };
+
+    let total = bytes.len() as u64;
+    if total > DEFAULT_MAX_SCREENSHOT_BYTES {
+        let _ = send_stream_close(
+            &outbound.control,
+            stream_id,
+            None,
+            Some(RpcError::invalid(
+                format!(
+                    "Screenshot ({total} bytes) exceeds the {DEFAULT_MAX_SCREENSHOT_BYTES} byte stream limit"
+                ),
+                None,
+            )),
+        )
+        .await;
+        return;
+    }
+
+    if send_json(&outbound.control, &NodeMessage::StreamReady { stream_id })
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let max_chunk = MAX_STREAM_CHUNK_BYTES.min(credit_window as usize).max(1);
+    for chunk in bytes.chunks(max_chunk) {
+        let send_fut = send_credited_chunk(
+            stream_id,
+            chunk,
+            send_credits,
+            credit_window,
+            &outbound.data,
+            &cancel,
+        );
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            ctrl = in_rx.recv() => {
+                if matches!(ctrl, Some(NodeStreamInbound::Close) | None) {
+                    return;
+                }
+            }
+            res = send_fut => {
+                if res.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Send clean EOF on the data lane so it cannot overtake trailing screenshot chunks.
+    let _ = send_stream_close(&outbound.data, stream_id, Some(total), None).await;
 }
 
 async fn ensure_private_dir(path: &Path) -> Result<(), RpcError> {

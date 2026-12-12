@@ -189,6 +189,84 @@ pub trait Provider: Send + Sync {
         Err(crate::LabError::unsupported("Sending mouse input"))
     }
 
+    /// Deliver a batched sequence of keyboard chord steps on the worker node in a single call.
+    ///
+    /// Default fallback delegates [`crate::KeyAction::Press`] and [`crate::KeyAction::Hold`] steps
+    /// to [`Self::send_key`]; backends with split key event support (e.g. QMP `input-send-event`
+    /// or RFB) override this to handle `Down`/`Up`, inter-step delays, and RAII modifier cleanup.
+    async fn send_key_sequence(
+        &self,
+        backend_ref: &str,
+        steps: &[crate::KeyChordStep],
+        default_delay_ms: u32,
+    ) -> LabResult<()> {
+        let _ = default_delay_ms;
+        for step in steps {
+            match step.action {
+                crate::KeyAction::Press | crate::KeyAction::Hold { .. } => {
+                    if !step.keycodes.is_empty() {
+                        self.send_key(backend_ref, &step.keycodes).await?;
+                    }
+                }
+                crate::KeyAction::Down | crate::KeyAction::Up => {
+                    return Err(crate::LabError::unsupported("Split key down/up events"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Deliver a batched sequence of pointer steps (with optional per-step dwell) in one call.
+    ///
+    /// Default fallback delegates each step's events to [`Self::send_mouse`].
+    async fn send_mouse_sequence(
+        &self,
+        backend_ref: &str,
+        steps: &[crate::MouseStep],
+    ) -> LabResult<()> {
+        for step in steps {
+            if !step.events.is_empty() {
+                self.send_mouse(backend_ref, &step.events).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Query the running machine's physical and logical display geometry cheaply.
+    ///
+    /// Default fallback inspects the PNG `IHDR` dimensions of [`Self::screenshot`]; backends with
+    /// cached or RFB-reported display dimensions override this to avoid full framebuffer captures.
+    async fn display_geometry(&self, backend_ref: &str) -> LabResult<crate::DisplayGeometry> {
+        let png = self.screenshot(backend_ref).await?;
+        let (w, h) = crate::mouse::png_dimensions(&png).ok_or_else(|| {
+            crate::LabError::backend(
+                "Couldn't determine display geometry from screenshot PNG header",
+                None,
+            )
+        })?;
+        Ok(crate::DisplayGeometry::from_physical(w, h))
+    }
+
+    /// Release any currently held virtual keys, modifiers, or mouse buttons on a running machine.
+    ///
+    /// Backends that do not track held state default to a no-op `Ok(())`.
+    async fn release_all_inputs(&self, backend_ref: &str) -> LabResult<()> {
+        let _ = backend_ref;
+        Ok(())
+    }
+
+    /// Execute a sequential macro of guest input steps on the worker node, failing fast on error
+    /// and optionally capturing a settled post-action screenshot.
+    ///
+    /// Default fallback executes steps sequentially via [`crate::execute_guest_act_default`].
+    async fn execute_guest_act(
+        &self,
+        backend_ref: &str,
+        req: &crate::GuestActRequest,
+    ) -> LabResult<crate::GuestActResponse> {
+        crate::execute_guest_act_default(self, backend_ref, req).await
+    }
+
     // ---- archiving. Defaults: not supported by this backend. ----
 
     /// Bytes a flattened copy of this (stopped) machine's disks needs at most, before
@@ -394,4 +472,238 @@ pub struct NicInfo {
     pub mac: Option<String>,
     /// The host-side device while it runs (libvirt: the tap, e.g. "vnet12").
     pub tap: Option<String>,
+}
+
+#[cfg(test)]
+mod default_cua_tests {
+    use std::future::Future;
+    use std::path::Path;
+    use std::pin::pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{
+        DisplayGeometry, GuestActRequest, GuestActStep, KeyAction, KeyChordStep, MouseButton,
+        MouseInputEvent, MouseStep, ScreenshotFormat,
+    };
+
+    fn block_on_ready<F: Future>(fut: F) -> F::Output {
+        let mut fut = pin!(fut);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("mock provider future unexpectedly yielded Pending"),
+        }
+    }
+
+    fn minimal_png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut png = Vec::with_capacity(24);
+        png.extend_from_slice(crate::png::PNG_MAGIC);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&w.to_be_bytes());
+        png.extend_from_slice(&h.to_be_bytes());
+        png
+    }
+
+    struct StubProvider {
+        keys: Mutex<Vec<Vec<u32>>>,
+        mouse: Mutex<Vec<Vec<MouseInputEvent>>>,
+        png: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl Provider for StubProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Libvirt
+        }
+        async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
+            Ok(Vec::new())
+        }
+        async fn state(&self, _: &str) -> LabResult<MachineState> {
+            Ok(MachineState::Running)
+        }
+        async fn create(&self, _: &CreateSpec) -> LabResult<String> {
+            Ok(String::new())
+        }
+        async fn start(&self, _: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn stop(&self, _: &str, _: bool) -> LabResult<()> {
+            Ok(())
+        }
+        async fn reboot(&self, _: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn delete(&self, _: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn snapshots(&self, _: &str) -> LabResult<Vec<Snapshot>> {
+            Ok(Vec::new())
+        }
+        async fn snapshot(&self, _: &str, _: &str, _: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn revert(&self, _: &str, _: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn delete_snapshot(&self, _: &str, _: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn consoles(&self, _: &str) -> LabResult<Vec<ConsoleEndpoint>> {
+            Ok(Vec::new())
+        }
+        async fn ip_address(&self, _: &str) -> LabResult<Option<String>> {
+            Ok(None)
+        }
+        async fn exec(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[String],
+            _: Option<Duration>,
+        ) -> LabResult<ExecOutput> {
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        async fn push_file(&self, _: &str, _: &Path, _: &str) -> LabResult<u64> {
+            Ok(0)
+        }
+        async fn pull_file(&self, _: &str, _: &str, _: &Path) -> LabResult<u64> {
+            Ok(0)
+        }
+        async fn screenshot(&self, _: &str) -> LabResult<Vec<u8>> {
+            Ok(self.png.clone())
+        }
+        async fn send_key(&self, _: &str, keycodes: &[u32]) -> LabResult<()> {
+            self.keys.lock().unwrap().push(keycodes.to_vec());
+            Ok(())
+        }
+        async fn send_mouse(&self, _: &str, events: &[MouseInputEvent]) -> LabResult<()> {
+            self.mouse.lock().unwrap().push(events.to_vec());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn default_provider_cua_fallbacks_work_and_fail_fast() {
+        let p = StubProvider {
+            keys: Mutex::new(Vec::new()),
+            mouse: Mutex::new(Vec::new()),
+            png: minimal_png_header(1280, 800),
+        };
+
+        // display_geometry falls back to PNG IHDR dimensions.
+        let geom = block_on_ready(p.display_geometry("vm1")).unwrap();
+        assert_eq!(geom, DisplayGeometry::from_physical(1280, 800));
+
+        // release_all_inputs defaults to no-op Ok(()).
+        block_on_ready(p.release_all_inputs("vm1")).unwrap();
+
+        // send_key_sequence delegates Press/Hold and rejects split Down/Up by default.
+        block_on_ready(p.send_key_sequence(
+            "vm1",
+            &[
+                KeyChordStep::press(vec![28]),
+                KeyChordStep {
+                    keycodes: vec![57],
+                    action: KeyAction::Hold { hold_ms: 100 },
+                    delay_ms: Some(10),
+                },
+            ],
+            40,
+        ))
+        .unwrap();
+        assert_eq!(*p.keys.lock().unwrap(), vec![vec![28], vec![57]]);
+
+        let err = block_on_ready(p.send_key_sequence(
+            "vm1",
+            &[KeyChordStep {
+                keycodes: vec![29],
+                action: KeyAction::Down,
+                delay_ms: None,
+            }],
+            0,
+        ))
+        .unwrap_err();
+        assert_eq!(err.code(), "unsupported");
+
+        // send_mouse_sequence delegates each step.
+        block_on_ready(p.send_mouse_sequence(
+            "vm1",
+            &[MouseStep::new(
+                vec![MouseInputEvent::Button {
+                    button: MouseButton::WheelRight,
+                    down: true,
+                }],
+                Some(20),
+            )],
+        ))
+        .unwrap();
+        assert_eq!(p.mouse.lock().unwrap().len(), 1);
+
+        // execute_guest_act executes sequentially and attaches screenshot when requested.
+        let act_req = GuestActRequest {
+            steps: vec![
+                GuestActStep::Click {
+                    x: Some(640),
+                    y: Some(400),
+                    target_ref: None,
+                    epoch: None,
+                    modifiers: vec![],
+                },
+                GuestActStep::Type {
+                    text: "hi".into(),
+                    delay_ms: None,
+                    unicode_mode: None,
+                },
+                GuestActStep::Sleep { ms: 50 },
+            ],
+            include_screenshot: true,
+            ..Default::default()
+        };
+        let resp = block_on_ready(p.execute_guest_act("vm1", &act_req)).unwrap();
+        assert_eq!(resp.steps_executed, 3);
+        assert_eq!(resp.failed_step, None);
+        assert!(resp.error.is_none());
+        assert!(resp.screenshot_base64.is_some());
+        let meta = resp.screenshot_meta.unwrap();
+        assert_eq!((meta.width, meta.height), (1280, 800));
+        assert_eq!(meta.format, ScreenshotFormat::Png);
+
+        // Fail-fast on unresolved target_ref stops before subsequent steps.
+        let fail_req = GuestActRequest {
+            steps: vec![
+                GuestActStep::Move {
+                    x: Some(10),
+                    y: Some(20),
+                    target_ref: None,
+                    epoch: None,
+                },
+                GuestActStep::Click {
+                    x: None,
+                    y: None,
+                    target_ref: Some("e1".into()),
+                    epoch: Some(1),
+                    modifiers: vec![],
+                },
+                GuestActStep::Key {
+                    keys: vec!["Enter".into()],
+                    delay_ms: None,
+                },
+            ],
+            include_screenshot: false,
+            ..Default::default()
+        };
+        let fail_resp = block_on_ready(p.execute_guest_act("vm1", &fail_req)).unwrap();
+        assert_eq!(fail_resp.steps_executed, 1);
+        assert_eq!(fail_resp.failed_step, Some(1));
+        assert!(fail_resp.error.as_deref().unwrap().contains("target_ref"));
+    }
 }

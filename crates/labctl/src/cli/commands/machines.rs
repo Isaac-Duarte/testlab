@@ -411,6 +411,7 @@ pub(crate) async fn clone(ctx: &mut Context<'_>, args: CloneArgs) -> Result<(), 
         start: Some(start),
         notes,
         expires_at,
+        ..Default::default()
     };
     let (resp, raw) = ctx.client.clone_machine(m.id, &req).await?;
     let what = match &snapshot {

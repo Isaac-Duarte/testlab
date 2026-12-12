@@ -406,6 +406,7 @@ pub(crate) async fn ui_tree(
         window,
         max_depth,
         max_elements,
+        ..Default::default()
     };
     let resp = ctx.client.guest_ui_tree(m.id, &req).await?;
     let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
@@ -563,6 +564,7 @@ pub(crate) async fn send_keys(
         keys,
         text,
         delay_ms,
+        ..Default::default()
     };
     let resp = ctx.client.guest_send_keys(m.id, &req).await?;
     let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
@@ -613,6 +615,7 @@ pub(crate) async fn mouse(ctx: &mut Context<'_>, args: MouseArgs) -> Result<(), 
         scroll_delta: args.scroll_delta,
         screen_width: args.screen_width,
         screen_height: args.screen_height,
+        ..Default::default()
     };
     let resp = ctx.client.guest_mouse(m.id, &req).await?;
     let raw = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);

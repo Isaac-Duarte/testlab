@@ -14,9 +14,10 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::{BufMut as _, Bytes, BytesMut};
 use lab_core::{
-    CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, DiscoveredMachine, DomainSample,
-    ExecOutput, LabError, MachineExport, MachineState, MouseInputEvent, NetworkPlan, NicInfo,
-    NodeCapacity, OsFamily, ProviderKind, Resources, Snapshot,
+    CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, DiscoveredMachine, DisplayGeometry,
+    DomainSample, ExecOutput, GuestActRequest, GuestActResponse, KeyChordStep, LabError,
+    MachineExport, MachineState, MouseInputEvent, MouseStep, NetworkPlan, NicInfo, NodeCapacity,
+    OsFamily, ProviderKind, Resources, Snapshot,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -36,6 +37,9 @@ pub const DEFAULT_ARTIFACT_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Default maximum bytes streamed for a [`StreamTarget::PullFile`] (64 MiB).
 pub const DEFAULT_MAX_PULL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default maximum bytes streamed for a [`StreamTarget::Screenshot`] (32 MiB).
+pub const DEFAULT_MAX_SCREENSHOT_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Interval between node heartbeats and WebSocket pings (below 100s proxy/NAT idle timeouts).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
@@ -375,6 +379,8 @@ pub enum StreamTarget {
         guest_path: String,
         max_bytes: u64,
     },
+    /// Raw binary framebuffer screenshot capture (node captures PNG -> streams 64 KiB binary chunks -> `StreamClose`).
+    Screenshot { backend_ref: String },
 }
 
 /// Remote procedure calls dispatched from `labd` to a compute worker node (full `Provider` parity).
@@ -468,6 +474,26 @@ pub enum NodeRpcOp {
         backend_ref: String,
         events: Vec<MouseInputEvent>,
     },
+    SendKeySequence {
+        backend_ref: String,
+        steps: Vec<KeyChordStep>,
+        #[serde(default)]
+        default_delay_ms: u32,
+    },
+    SendMouseSequence {
+        backend_ref: String,
+        steps: Vec<MouseStep>,
+    },
+    DisplayGeometry {
+        backend_ref: String,
+    },
+    ReleaseAllInputs {
+        backend_ref: String,
+    },
+    ExecuteGuestAct {
+        backend_ref: String,
+        req: GuestActRequest,
+    },
 
     // Consoles (logical endpoints only; TcpBridge binds lazily on connect)
     Consoles {
@@ -540,6 +566,11 @@ impl NodeRpcOp {
             Self::Screenshot { .. } => "screenshot",
             Self::SendKey { .. } => "send_key",
             Self::SendMouse { .. } => "send_mouse",
+            Self::SendKeySequence { .. } => "send_key_sequence",
+            Self::SendMouseSequence { .. } => "send_mouse_sequence",
+            Self::DisplayGeometry { .. } => "display_geometry",
+            Self::ReleaseAllInputs { .. } => "release_all_inputs",
+            Self::ExecuteGuestAct { .. } => "execute_guest_act",
             Self::Consoles { .. } => "consoles",
             Self::Nic { .. } => "nic",
             Self::ApplyNetwork { .. } => "apply_network",
@@ -576,6 +607,11 @@ impl NodeRpcOp {
             | Self::Screenshot { backend_ref }
             | Self::SendKey { backend_ref, .. }
             | Self::SendMouse { backend_ref, .. }
+            | Self::SendKeySequence { backend_ref, .. }
+            | Self::SendMouseSequence { backend_ref, .. }
+            | Self::DisplayGeometry { backend_ref }
+            | Self::ReleaseAllInputs { backend_ref }
+            | Self::ExecuteGuestAct { backend_ref, .. }
             | Self::Consoles { backend_ref }
             | Self::Nic { backend_ref }
             | Self::ApplyNetwork { backend_ref, .. }
@@ -595,7 +631,7 @@ impl NodeRpcOp {
 
 impl fmt::Debug for NodeRpcOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Redact Exec argv and SeedSpec contents in Debug output (§8.2 secret scrubbing).
+        // Redact Exec argv, keyboard input payloads, GuestAct steps, and SeedSpec contents (§8.2).
         match self {
             Self::Exec {
                 backend_ref,
@@ -608,6 +644,33 @@ impl fmt::Debug for NodeRpcOp {
                 .field("program", program)
                 .field("args", &"<redacted>")
                 .field("timeout_secs", timeout_secs)
+                .finish(),
+            Self::SendKey {
+                backend_ref,
+                keycodes,
+            } => f
+                .debug_struct("SendKey")
+                .field("backend_ref", backend_ref)
+                .field("key_count", &keycodes.len())
+                .field("keycodes", &"<redacted>")
+                .finish(),
+            Self::SendKeySequence {
+                backend_ref,
+                steps,
+                default_delay_ms,
+            } => f
+                .debug_struct("SendKeySequence")
+                .field("backend_ref", backend_ref)
+                .field("step_count", &steps.len())
+                .field("default_delay_ms", default_delay_ms)
+                .field("steps", &"<redacted>")
+                .finish(),
+            Self::ExecuteGuestAct { backend_ref, req } => f
+                .debug_struct("ExecuteGuestAct")
+                .field("backend_ref", backend_ref)
+                .field("step_count", &req.steps.len())
+                .field("include_screenshot", &req.include_screenshot)
+                .field("steps", &"<redacted>")
                 .finish(),
             other => f
                 .debug_struct("NodeRpcOp")
@@ -627,7 +690,7 @@ pub enum NodeRpcResult {
     OptString(Option<String>),
     Bool(bool),
     U64(u64),
-    /// Binary payload (e.g. PNG screenshot), base64-encoded inside JSON.
+    /// Binary payload (e.g. legacy PNG screenshot), base64-encoded inside JSON.
     Bytes(#[serde(with = "base64_bytes")] Vec<u8>),
     MachineState(MachineState),
     Machines(Vec<DiscoveredMachine>),
@@ -637,11 +700,13 @@ pub enum NodeRpcResult {
     Nic(NicInfo),
     Exec(ExecOutput),
     Uploaded(UploadedArtifact),
+    DisplayGeometry(DisplayGeometry),
+    GuestAct(GuestActResponse),
 }
 
 impl fmt::Debug for NodeRpcResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Redact Exec stdout/stderr and ConsoleEndpoint passwords in Debug output (§8.2).
+        // Redact Exec stdout/stderr, ConsoleEndpoint passwords, and raw screenshot payloads (§8.2).
         match self {
             Self::Unit => f.write_str("Unit"),
             Self::String(s) => f.debug_tuple("String").field(s).finish(),
@@ -668,6 +733,13 @@ impl fmt::Debug for NodeRpcResult {
                 .field("stderr_len", &e.stderr.len())
                 .finish(),
             Self::Uploaded(u) => f.debug_tuple("Uploaded").field(u).finish(),
+            Self::DisplayGeometry(g) => f.debug_tuple("DisplayGeometry").field(g).finish(),
+            Self::GuestAct(r) => f
+                .debug_struct("GuestAct")
+                .field("steps_executed", &r.steps_executed)
+                .field("failed_step", &r.failed_step)
+                .field("has_screenshot", &r.screenshot_base64.is_some())
+                .finish(),
         }
     }
 }
@@ -1002,6 +1074,135 @@ mod tests {
         let rdbg = format!("{res:?}");
         assert!(!rdbg.contains("secret-stdout-payload"));
         assert!(!rdbg.contains("secret-stderr-payload"));
+
+        // SendKey, SendKeySequence, and ExecuteGuestAct MUST redact keycodes and typed secrets.
+        let sk = NodeRpcOp::SendKey {
+            backend_ref: "vm-1".into(),
+            keycodes: vec![30, 48, 46, 32],
+        };
+        let sk_dbg = format!("{sk:?}");
+        assert!(!sk_dbg.contains("30"));
+        assert!(!sk_dbg.contains("48"));
+        assert!(sk_dbg.contains("<redacted>"));
+
+        let sks = NodeRpcOp::SendKeySequence {
+            backend_ref: "vm-1".into(),
+            steps: vec![KeyChordStep {
+                keycodes: vec![42, 30, 17],
+                action: lab_core::KeyAction::Hold { hold_ms: 120 },
+                delay_ms: Some(15),
+            }],
+            default_delay_ms: 40,
+        };
+        let sks_dbg = format!("{sks:?}");
+        assert!(!sks_dbg.contains("42"));
+        assert!(!sks_dbg.contains("120"));
+        assert!(sks_dbg.contains("<redacted>"));
+
+        let act = NodeRpcOp::ExecuteGuestAct {
+            backend_ref: "vm-1".into(),
+            req: GuestActRequest {
+                steps: vec![lab_core::GuestActStep::Type {
+                    text: "SuperSecretPassword!".into(),
+                    delay_ms: None,
+                    unicode_mode: None,
+                }],
+                include_screenshot: true,
+                ..Default::default()
+            },
+        };
+        let act_dbg = format!("{act:?}");
+        assert!(!act_dbg.contains("SuperSecretPassword!"));
+        assert!(act_dbg.contains("<redacted>"));
+
+        let act_res = NodeRpcResult::GuestAct(GuestActResponse {
+            steps_executed: 1,
+            failed_step: None,
+            error: None,
+            settle: None,
+            screenshot_base64: Some("SECRET_BASE64_PAYLOAD".into()),
+            screenshot_meta: None,
+        });
+        let act_res_dbg = format!("{act_res:?}");
+        assert!(!act_res_dbg.contains("SECRET_BASE64_PAYLOAD"));
+        assert!(act_res_dbg.contains("has_screenshot: true"));
+    }
+
+    #[test]
+    fn cua_rpc_ops_results_and_screenshot_stream_target_round_trip() {
+        let stream_msg = NodeMessage::StreamOpen {
+            stream_id: 9,
+            target: StreamTarget::Screenshot {
+                backend_ref: "tl-vm-1".into(),
+            },
+        };
+        let sjson = serde_json::to_string(&stream_msg).unwrap();
+        assert!(sjson.contains(r#""kind":"screenshot""#));
+        assert!(matches!(
+            serde_json::from_str::<NodeMessage>(&sjson).unwrap(),
+            NodeMessage::StreamOpen {
+                stream_id: 9,
+                target: StreamTarget::Screenshot { .. }
+            }
+        ));
+
+        for op in [
+            NodeRpcOp::SendKeySequence {
+                backend_ref: "vm-1".into(),
+                steps: vec![KeyChordStep::press(vec![28])],
+                default_delay_ms: 25,
+            },
+            NodeRpcOp::SendMouseSequence {
+                backend_ref: "vm-1".into(),
+                steps: vec![MouseStep::new(
+                    vec![MouseInputEvent::AbsMove { x: 100, y: 200 }],
+                    Some(30),
+                )],
+            },
+            NodeRpcOp::DisplayGeometry {
+                backend_ref: "vm-1".into(),
+            },
+            NodeRpcOp::ReleaseAllInputs {
+                backend_ref: "vm-1".into(),
+            },
+            NodeRpcOp::ExecuteGuestAct {
+                backend_ref: "vm-1".into(),
+                req: GuestActRequest {
+                    steps: vec![lab_core::GuestActStep::Sleep { ms: 25 }],
+                    ..Default::default()
+                },
+            },
+        ] {
+            assert_eq!(op.backend_ref(), Some("vm-1"));
+            let msg = NodeMessage::RpcRequest {
+                id: 99,
+                timeout_ms: 10_000,
+                op,
+            };
+            let json = serde_json::to_string(&msg).unwrap();
+            let _: NodeMessage = serde_json::from_str(&json).unwrap();
+        }
+
+        for result in [
+            NodeRpcResult::DisplayGeometry(DisplayGeometry::from_physical_with_scale(
+                2880, 1800, 2.0,
+            )),
+            NodeRpcResult::GuestAct(GuestActResponse {
+                steps_executed: 2,
+                failed_step: None,
+                error: None,
+                settle: None,
+                screenshot_base64: None,
+                screenshot_meta: None,
+            }),
+        ] {
+            let msg = NodeMessage::RpcResponse {
+                id: 99,
+                result: Ok(result),
+            };
+            let json = serde_json::to_string(&msg).unwrap();
+            let _: NodeMessage = serde_json::from_str(&json).unwrap();
+        }
     }
 
     #[test]

@@ -185,7 +185,8 @@ pub struct ArtifactsConfig {
     pub region: String,
     /// R2/S3 Access Key ID.
     pub access_key_id: Option<String>,
-    /// Inline R2/S3 Secret Access Key (prefer `secret_access_key_file` or env in production).
+    /// Inline R2/S3 Secret Access Key (fallback; prefer `secret_access_key_file` /
+    /// `LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE` in production).
     pub secret_access_key: Option<String>,
     /// Absolute path to a mode `0600` file holding the R2/S3 Secret Access Key.
     pub secret_access_key_file: Option<PathBuf>,
@@ -243,16 +244,10 @@ impl ArtifactsConfig {
         Some(origin)
     }
 
-    /// Resolve R2/S3 secret access key from inline `secret_access_key` or `secret_access_key_file`.
+    /// Resolve R2/S3 secret access key, preferring `secret_access_key_file`
+    /// (`LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE`) and falling back to inline
+    /// `secret_access_key` (`LABD_ARTIFACTS_SECRET_ACCESS_KEY`).
     pub fn resolve_secret_access_key(&self) -> anyhow::Result<Option<Zeroizing<String>>> {
-        if let Some(s) = self
-            .secret_access_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Ok(Some(Zeroizing::new(s.to_owned())));
-        }
         if let Some(path) = &self.secret_access_key_file {
             let raw = Zeroizing::new(std::fs::read_to_string(path).with_context(|| {
                 format!(
@@ -268,6 +263,14 @@ impl ArtifactsConfig {
                 );
             }
             return Ok(Some(Zeroizing::new(trimmed.to_owned())));
+        }
+        if let Some(s) = self
+            .secret_access_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(Zeroizing::new(s.to_owned())));
         }
         Ok(None)
     }
@@ -323,7 +326,7 @@ pub struct Config {
     pub auth: AuthConfig,
     /// Central artifact storage settings (`[artifacts]`: Cloudflare R2 primary or `local_fs` fallback).
     pub artifacts: ArtifactsConfig,
-    /// DEV ONLY: treat every request as this email and skip Cloudflare Access / token checks.
+    /// DEV ONLY: treat every request as this email and skip local/OIDC/Cloudflare Access and token checks.
     pub dev_user: Option<String>,
     /// DEV ONLY: register an in-memory fake libvirt provider (no real VMs).
     pub dev_fake_provider: bool,
@@ -1068,5 +1071,118 @@ mod tests {
     #[test]
     fn legacy_tart_section_is_rejected() {
         assert!(Config::from_toml("[tart]\nenabled = true\n").is_err());
+    }
+
+    #[test]
+    fn artifacts_secret_access_key_file_precedence_trimming_and_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_path = dir.path().join("r2_secret");
+        std::fs::write(&secret_path, "  file-secret-value\r\n").unwrap();
+
+        // 1. `_FILE` env var alone satisfies R2 validation and trims surrounding whitespace/newlines.
+        let mut c = Config::default();
+        c.apply_env(|k| match k {
+            "LABD_ARTIFACTS_BACKEND" => Some("r2".into()),
+            "LABD_ARTIFACTS_ENDPOINT" => Some("https://acct.r2.cloudflarestorage.com".into()),
+            "LABD_ARTIFACTS_BUCKET" => Some("testlab-artifacts".into()),
+            "LABD_ARTIFACTS_ACCESS_KEY_ID" => Some("akid".into()),
+            "LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE" => {
+                Some(format!("  {}  ", secret_path.display()))
+            }
+            _ => None,
+        })
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(
+            c.artifacts.secret_access_key_file.as_deref(),
+            Some(secret_path.as_path())
+        );
+        assert_eq!(
+            c.artifacts
+                .resolve_secret_access_key()
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("file-secret-value")
+        );
+
+        // 2. When both `_FILE` and inline env var are set, `_FILE` takes precedence.
+        c.apply_env(|k| match k {
+            "LABD_ARTIFACTS_SECRET_ACCESS_KEY" => Some("inline-fallback-secret".into()),
+            _ => None,
+        })
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(
+            c.artifacts
+                .resolve_secret_access_key()
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("file-secret-value")
+        );
+
+        // 3. Clearing `_FILE` (empty string) falls back to `LABD_ARTIFACTS_SECRET_ACCESS_KEY`.
+        c.apply_env(|k| match k {
+            "LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE" => Some("   ".into()),
+            "LABD_ARTIFACTS_SECRET_ACCESS_KEY" => Some("  inline-fallback-secret \n".into()),
+            _ => None,
+        })
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.artifacts.secret_access_key_file, None);
+        assert_eq!(
+            c.artifacts
+                .resolve_secret_access_key()
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("inline-fallback-secret")
+        );
+    }
+
+    #[test]
+    fn artifacts_secret_access_key_file_validation_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Relative path is rejected in R2 mode.
+        let mut c = Config::default();
+        c.apply_env(|k| match k {
+            "LABD_ARTIFACTS_BACKEND" => Some("r2".into()),
+            "LABD_ARTIFACTS_ENDPOINT" => Some("https://acct.r2.cloudflarestorage.com".into()),
+            "LABD_ARTIFACTS_BUCKET" => Some("testlab-artifacts".into()),
+            "LABD_ARTIFACTS_ACCESS_KEY_ID" => Some("akid".into()),
+            "LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE" => Some("relative/secret".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(c.validate().is_err());
+
+        // Empty/whitespace-only secret file fails fast on resolution.
+        let empty_path = dir.path().join("empty_secret");
+        std::fs::write(&empty_path, " \n\t ").unwrap();
+        c.artifacts.secret_access_key_file = Some(empty_path);
+        c.validate().unwrap();
+        let err = c.artifacts.resolve_secret_access_key().unwrap_err();
+        assert!(err.to_string().contains("is empty"), "{err}");
+
+        // Unreadable/missing secret file fails fast on resolution even if inline fallback exists.
+        c.artifacts.secret_access_key = Some("inline-secret".into());
+        c.artifacts.secret_access_key_file = Some(dir.path().join("missing_secret"));
+        let err = c.artifacts.resolve_secret_access_key().unwrap_err();
+        assert!(err.to_string().contains("can't read"), "{err}");
+
+        // In LocalFS mode, having `_FILE` set (e.g. Compose default mount) validates cleanly.
+        let mut local = Config::default();
+        local
+            .apply_env(|k| match k {
+                "LABD_ARTIFACTS_BACKEND" => Some("local_fs".into()),
+                "LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE" => {
+                    Some("/run/secrets/labd_artifacts_secret_access_key".into())
+                }
+                _ => None,
+            })
+            .unwrap();
+        local.validate().unwrap();
     }
 }

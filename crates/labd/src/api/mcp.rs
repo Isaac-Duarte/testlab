@@ -4,7 +4,7 @@
 //! [`tower::ServiceExt::oneshot`] transport against [`crate::api::protected_routes`].
 //!
 //! - `POST /mcp`: requires Bearer API token authentication (or `dev_user` in local dev);
-//!   rejects Cloudflare Access browser cookies/JWTs with `401`.
+//!   rejects browser session cookies and Cloudflare Access JWTs with `401`.
 //! - `GET /mcp` and `DELETE /mcp`: return `405 Method Not Allowed` (stateless).
 //! - Long-running tool calls stream `text/event-stream` with 15s `: keep-alive\n\n` heartbeats
 //!   when the client sends `Accept: text/event-stream` (defeating Cloudflare's 100s timeout).

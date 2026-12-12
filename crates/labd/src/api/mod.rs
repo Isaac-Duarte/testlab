@@ -45,9 +45,10 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
 #[openapi(
     info(
         title = "Testlab API",
-        description = "labd JSON API. Requests authenticate via Cloudflare Access JWT (human browser) \
-                       or scoped Bearer API tokens (CLI and remote MCP). \
-                       Every non-2xx response body is an ApiError.",
+        description = "labd JSON API. Human browser sessions authenticate via local accounts \
+                       (with optional TOTP 2FA), OIDC, or optional Cloudflare Access JWTs; \
+                       CLI (`labctl`) and remote MCP (`/mcp`) clients authenticate via scoped \
+                       Bearer API tokens. Every non-2xx response body is an ApiError.",
     ),
     paths(
         health,

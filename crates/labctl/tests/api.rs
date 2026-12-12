@@ -292,11 +292,11 @@ async fn unauthenticated_explains_token_auth() {
     let url = serve(app.router.clone()).await;
     let o = labctl(&url, &["machines"]).await;
     assert_eq!(o.code, 1);
-    assert!(
-        o.stderr.starts_with("error: Couldn't identify you\n  hint: Sign in through Cloudflare Access or pass a Bearer API token\n  note: pass an API token with --token / LABCTL_TOKEN"),
-        "{}",
-        o.stderr
+    let expected_prefix = format!(
+        "error: Couldn't identify you\n  hint: {}\n  note: pass an API token with --token / LABCTL_TOKEN",
+        labd::error::SIGN_IN_HINT
     );
+    assert!(o.stderr.starts_with(&expected_prefix), "{}", o.stderr);
 }
 
 #[tokio::test]

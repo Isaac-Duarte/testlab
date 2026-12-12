@@ -7,7 +7,7 @@ description: labd's JSON API, generated from its OpenAPI document.
 
 Everything the web UI does goes through this API. The full, machine-readable description (request and response shapes) is served by labd itself at [`/api/openapi.json`](/api/openapi.json).
 
-- **Authentication**: human browser sessions authenticate via Cloudflare Access (`Cf-Access-Jwt-Assertion`), while CLI (`labctl`) and remote MCP (`/mcp`) clients authenticate via scoped Bearer API tokens (`Authorization: Bearer lab_...`). Only `/api/health` answers without authentication.
+- **Authentication**: human browser sessions authenticate via invite-only local accounts (with optional TOTP 2FA), OIDC, or optional Cloudflare Access (`Cf-Access-Jwt-Assertion`), while CLI (`labctl`) and remote MCP (`/mcp`) clients authenticate via scoped Bearer API tokens (`Authorization: Bearer lab_...`). Only `/api/health` and the public sign-in endpoints (`/api/auth/*`, `/api/node/join`) answer without a session or API token.
 - **Errors**: every non-2xx answer is `{"code", "message", "hint"}`.
 - **Jobs**: long operations answer with a job; follow it at `/api/jobs/{id}` or the live `/api/events` stream.
 - **labctl** wraps the common calls: see [labctl commands](/docs/reference/labctl/).

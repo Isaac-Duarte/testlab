@@ -1,8 +1,10 @@
-//! Dual-layer authentication and authorization:
+//! Multi-method authentication and authorization:
 //!
-//! - **Human browser sessions**: verified Cloudflare Access RS256 JWTs from
-//!   `Cf-Access-Jwt-Assertion` against cached JWKS (`https://<team>/cdn-cgi/access/certs`)
-//!   with a mandatory `allowed_emails` allowlist. Never trusts `Cf-Access-Authenticated-User-Email`.
+//! - **Human browser sessions**: DB-backed session cookies from invite-only local accounts
+//!   (Argon2id + optional TOTP 2FA) or OIDC + PKCE, plus optional Cloudflare Access RS256 JWTs
+//!   from `Cf-Access-Jwt-Assertion` verified against cached JWKS
+//!   (`https://<team>/cdn-cgi/access/certs`) with a mandatory `allowed_emails` allowlist
+//!   (never trusts `Cf-Access-Authenticated-User-Email`).
 //! - **Remote MCP & CLI (`labctl`)**: scoped Bearer API tokens (`Authorization: Bearer lab_...`)
 //!   backed by SHA-256 hashes in PostgreSQL (`api_tokens`), with constant-time verification,
 //!   per-request revocation/expiry checks, granular scopes (`lab:read`, `lab:vm`, `lab:packs`,

@@ -9,7 +9,7 @@ Testlab splits storage into **central canonical artifacts** (Cloudflare R2 prima
 
 ## Cloudflare R2 (recommended primary)
 
-Enable R2 (`LABD_ARTIFACTS_BACKEND=r2` or `[artifacts] backend = "r2"`) so `labd` acts as a lightweight metadata/presigning control plane:
+Enable R2 (`LABD_ARTIFACTS_BACKEND=r2` or `[artifacts] backend = "r2"`) so `labd` acts as a lightweight metadata/presigning control plane. Store the R2 secret access key in a mode `0600` file via `LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE` (mounted at `/run/secrets/labd_artifacts_secret_access_key` from `deploy/secrets/labd_artifacts_secret_access_key` in Docker Compose, or `secret_access_key_file` in `labd.toml` on bare metal; inline `LABD_ARTIFACTS_SECRET_ACCESS_KEY` remains available as a fallback outside Docker):
 
 - **Controller local disk:** only **~1–5 GiB** (PostgreSQL 17, logs, short `.guac` recordings).
 - **Direct transfers:** multi-GiB golden images (`goldens/sha256/*`), ISOs (`library/sha256/*`), cross-node archives (`archives/*.tar`), and pack artifacts (`packs/sha256/*`) flow directly between workers/browsers/`labctl` and R2 via 15-minute presigned URLs using fixed **64 MiB** uniform multipart parts (zero WAN hairpin, zero R2 egress fees).

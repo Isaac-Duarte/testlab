@@ -1,5 +1,5 @@
 //! labd: the Testlab daemon. JSON API under `/api`, Streamable HTTP MCP under `/mcp`,
-//! background jobs and reconciler, Cloudflare Access + Bearer token auth, and the embedded web UI.
+//! background jobs and reconciler, local/OIDC/Cloudflare Access + Bearer token auth, and the embedded web UI.
 
 pub mod api;
 pub mod artifacts;
